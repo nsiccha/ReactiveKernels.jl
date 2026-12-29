@@ -5684,19 +5684,26 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         # (`_jax_branch_type`). So is an integer value known while tracing:
         # it may be a prepared `StaticInt`, which is not a JAX value.
         none = _PyVal("None", Nothing)
+        function packed(c)
+            # The runtime cast changes the representation, not which Julia
+            # types this arm can produce. Keep them for the outer join.
+            packed_value = _jax_without_row_count(_jax_carry_value(ctx, c))
+            _jax_authored_has_types(c) || _jax_has_constant(c) ?
+                _jax_with_origin(packed_value, c.origin) : packed_value
+        end
         values = _PyVal[v.T === Nothing ? none :
                         v.static && v.T isa Type && v.T <: Integer && !(v.T <: Bool) ?
-                        _jax_carry_value(ctx, v) : v]
+                        packed(v) : v]
         types = Any[_jax_typeof(v)]
         for n in carried
             c = ctx.locals[n]
-            push!(values, _jax_without_row_count(_jax_carry_value(ctx, c)))
+            push!(values, packed(c))
             push!(types, _jax_is_scalar(c.T) && isconcretetype(c.T) ? c.T : before[n].T)
         end
         for n in fresh
             c = _jax_fresh_local(ctx, n)
             push!(reached[n], outside(c))
-            push!(values, c.T === Nothing ? none : _jax_without_row_count(_jax_carry_value(ctx, c)))
+            push!(values, c.T === Nothing ? none : packed(c))
             push!(types, c.T)
         end
         left[number] = _PyVal[outside(v); _PyVal[outside(ctx.locals[n]) for n in carried]; _PyVal[last(reached[n]) for n in fresh]]
@@ -5723,6 +5730,13 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     branch = _jax_conditional(ctx, condition, arm(1, ex.args[2]), arm(2, otherwise); settle, cond)
     branch.T === Union{} && return branch
     result = _jax_bind!(ctx, :branch, branch)
+    # The tuple also carries locals assigned in either arm. Project their
+    # Julia type choices along with the numerical values and bounds.
+    function projected(v, k)
+        result.origin isa _JaxRecordLayout || return v
+        field = result.origin.fields[k + 1]
+        _jax_authored_has_types(field) ? _jax_with_origin(v, field.origin) : v
+    end
     function port(n, k)
         layout, T = moved[n]
         v = _jax_length_unport(ctx, _py_atom(result.code) * "[" * string(k) * "]", T, layout)
@@ -5741,6 +5755,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         _all_of(v -> v.code == b.code && v.limit == b.limit, ends) || isempty(b.limit) || _jax_is_array(T) ||
             (v = ctx.locals[n]; ctx.locals[n] = _jax_branch_bound(ctx,
                 _PyVal(v.code, T, false, v.extent, "", v.padded, v.origin, v.field_extents), first(ends), last(ends)))
+        ctx.locals[n] = projected(ctx.locals[n], k)
     end
     # A fresh local has the branch's type for it; an integer keeps the larger
     # of the arms' bounds, as the branch's own value does (`_jax_branch_bound`).
@@ -5750,10 +5765,11 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         T = _jax_is_tuple(result.T) && result.T <: Tuple ? fieldtype(result.T, k + 1) : Any
         v = _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false))
         values = reached[n]
-        ctx.locals[n] = isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values))
+        ctx.locals[n] = projected(isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values)), k)
     end
     haskey(moved, nothing) && return port(nothing, 0)
-    _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[0]", result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any))
+    projected(_jax_read_by_layout(_PyVal(_py_atom(result.code) * "[0]",
+        result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any)), 0)
 end
 
 # The arms with a port in place of each local whose lengths an arm changes
@@ -5888,6 +5904,11 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
         condition = _jax_share_branch_record!(ctx, condition, (then_built, else_built))
     end
     A, B = then_built.value.T, else_built.value.T
+    # Keep the choice of Julia type even when both arms will have the same
+    # JAX dtype. A later `isa` must not evaluate the condition a second time.
+    if A !== Union{} && B !== Union{} && _jax_mixed_arms(then_built.value, else_built.value)
+        condition = _jax_bind!(ctx, :condition, condition)
+    end
     (_jax_translation_only(then_built.value) || _jax_translation_only(else_built.value)) &&
         _jax_error("returning a callable or type from a conditional has no JAX translation",
                    _jax_where(ctx))
@@ -5901,14 +5922,13 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
     # physical arrays. A local length name cannot escape either arm's scope.
     if A !== Union{} && B !== Union{}
         port = _jax_conditional_ports(ctx, condition, then_built, else_built, T, seldom)
-        port === nothing || return condition.static ? port :
-            _jax_authored_branch_types(port, then_built.value, else_built.value)
+        port === nothing || return _jax_authored_branch_types(port, then_built.value, else_built.value, condition)
     end
     # A Python conditional returns the taken arm's value as Julia does.
     bounded(v) = begin
         result = _jax_branch_bound(ctx, _jax_read_by_layout(v), _jax_bound_outside(then_built.scope, then_built.value),
                                    _jax_bound_outside(else_built.scope, else_built.value))
-        condition.static ? result : _jax_authored_branch_types(result, then_built.value, else_built.value)
+        _jax_authored_branch_types(result, then_built.value, else_built.value, condition)
     end
     condition.static && return bounded(_jax_static_branch!(ctx, condition, then_built, else_built, T))
     # A `jax.lax.cond`'s arms return the branch's type (`_jax_branch_value`).
@@ -5942,11 +5962,17 @@ _jax_authored_type_alternatives(v::_PyVal) =
 _jax_authored_has_types(v::_PyVal) =
     v.origin isa NamedTuple && haskey(v.origin, :authored_type_alternatives) ||
     v.origin isa _JaxRecordLayout && _any_of(_jax_authored_has_types, v.origin.fields)
-function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal)
+_jax_mixed_arms(a, b) = a.T !== b.T || _jax_authored_has_types(a) || _jax_authored_has_types(b) ||
+    _jax_has_constant(a) || _jax_has_constant(b)
+_jax_isa_types(v::_PyVal) = v.origin isa _JaxSometimesIrrational ? (v.T, Base.AbstractIrrational) :
+    v.origin isa NamedTuple && haskey(v.origin, :authored_type_alternatives) ?
+    v.origin.authored_type_alternatives : (_jax_authored_type(v),)
+function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal, condition = nothing)
+    (a.T === Union{} || b.T === Union{}) && return value
     if _jax_is_tuple(value.T) && _jax_is_tuple(a.T) && _jax_is_tuple(b.T)
-        a.T === b.T && !_jax_authored_has_types(a) && !_jax_authored_has_types(b) && return value
+        _jax_mixed_arms(a, b) || return value
         fields = _PyVal[_jax_authored_branch_types(_jax_record_field(value, k),
-                            _jax_record_field(a, k), _jax_record_field(b, k))
+                            _jax_record_field(a, k), _jax_record_field(b, k), condition)
                         for k in 1:fieldcount(value.T)]
         old = value.origin
         origin = _JaxRecordLayout(fields, old isa _JaxRecordLayout ? old.axis_extent : "",
@@ -5954,13 +5980,16 @@ function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal)
         return _PyVal(value.code, value.T, value.static, value.extent, value.limit,
                       value.padded, origin, value.field_extents)
     end
-    types = _unique((_jax_authored_type_alternatives(a)..., _jax_authored_type_alternatives(b)...))
+    yes, no = _jax_isa_types(a), _jax_isa_types(b)
+    types = _unique((yes..., no...))
     length(types) > 1 && all(T -> T isa Type && T <: Union{Number,AbstractArray}, types) || return value
     # The branch constructors (including array-port unpacking) create a new
     # value without an origin. Bounds live in `limit` and remain unchanged.
-    origin = (; authored_type_alternatives = Tuple(types), previous = value.origin,
-               authored_direct_branch = true)
-    _PyVal(value.code, value.T, value.static, value.extent, value.limit, value.padded, origin, value.field_extents)
+    # The arms' local names cannot leave them. Only the predicate, defined
+    # outside both arms, and the types possible on each side are needed.
+    authored_choice = condition === nothing ? nothing : (; condition.code, condition.static, yes, no)
+    _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
+                              authored_direct_branch = true, authored_choice))
 end
 
 # The integer `v` an arm leaves, its value or bound in names from outside: a
@@ -11795,14 +11824,47 @@ _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_PyVal}) =
     _jax_type_value(eltype(_jax_type_of(only(args))))
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
     _jax_type_value(_jax_authored_type(only(args)))
+# A tuple and its fields can share one predicate. Reconstruct the type on
+# either side without enumerating combinations of independent fields.
+function _jax_isa_choice(x)
+    if x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Tuple
+        for field in x.origin.fields
+            choice = _jax_isa_choice(field)
+            choice === nothing || return choice
+        end
+    end
+    x.origin isa NamedTuple ? get(x.origin, :authored_choice, nothing) : nothing
+end
+function _jax_isa_type(x, code = nothing, take = true)
+    if x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Tuple && _jax_authored_has_types(x)
+        return Tuple{(_jax_isa_type(f, code, take) for f in x.origin.fields)...}
+    end
+    choice = _jax_isa_choice(x)
+    types = choice !== nothing && choice.code == code ? (take ? choice.yes : choice.no) : _jax_isa_types(x)
+    length(types) == 1 ? only(types) : Union{types...}
+end
+# An abstract annotation is an upper bound. Only disjoint types prove
+# false. Every possible source type must give the same answer to fold it.
+function _jax_isa_answer(@nospecialize(S), @nospecialize(T))
+    S isa Type && T isa Type || return nothing
+    S <: T && return true
+    typeintersect(S, T) === Union{} && return false
+    nothing
+end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyVal})
     x, target = args
-    S, T = _jax_authored_type(x), _jax_type_of_value(target)
-    if S isa Type && T isa Type
-        S <: T && return _jax_literal(true)
-        # An abstract annotation is an upper bound. Only disjoint types prove
-        # false; a partial overlap still needs a runtime type test.
-        typeintersect(S, T) === Union{} && return _jax_literal(false)
+    S, T = _jax_isa_type(x), _jax_type_of_value(target)
+    answer = _jax_isa_answer(S, T)
+    answer === nothing || return _jax_literal(answer)
+    choice = _jax_isa_choice(x)
+    if choice !== nothing
+        yes = _jax_isa_answer(_jax_isa_type(x, choice.code, true), T)
+        no = _jax_isa_answer(_jax_isa_type(x, choice.code, false), T)
+        if yes !== nothing && no !== nothing
+            yes == no && return _jax_literal(yes)
+            test = _PyVal(choice.code, Bool, choice.static)
+            return yes ? test : _jax_call(ctx, !, [test])
+        end
     end
     _jax_error("`isa` cannot be decided from the Julia argument type `", S,
                "` and target type `", T, "`", _jax_where(ctx))
@@ -13855,7 +13917,10 @@ _jax_plain_function_result(v::_PyVal) = isempty(v.extent) && isempty(v.limit) &&
 function _jax_function_result(ctx, v)
     _jax_plain_function_result(v) && return v.code, v, nothing
     parts = String[]
-    pack(code) = isempty(code) ? "" : begin
+    # Multiple fields can share a predicate. They need the same name for
+    # it in the caller, including when testing the type of the whole tuple.
+    positions = Dict{String,String}()
+    pack(code) = isempty(code) ? "" : get!(positions, code) do
         push!(parts, code)
         "__rk_function_result__[" * string(length(parts) - 1) * "]"
     end
@@ -13884,12 +13949,30 @@ _jax_map_value(v::_PyVal, code) = _PyVal(code(v.code), v.T, v.static,
     code(v.extent), code(v.limit), v.padded, _jax_map_origin(v.origin, code),
     map(code, v.field_extents))
 _jax_map_origin(origin, code) = origin
+function _jax_map_choice(o::NamedTuple, code; prepared = false)
+    choice = get(o, :authored_choice, nothing)
+    choice === nothing && return o
+    mapped = merge(choice, (; code = code(choice.code), static = !prepared && choice.static))
+    merge(o, (; authored_choice = mapped))
+end
+_jax_map_origin(o::NamedTuple, code) = _jax_map_choice(o, code)
 _jax_map_origin(o::_JaxOrigin, code) =
     _JaxOrigin(o.key, o.position, code(o.offset), o.path, code(o.scale))
 _jax_map_origin(o::_JaxBetween, code) =
     _JaxBetween(_jax_map_value(o.lo, code), _jax_map_value(o.hi, code))
-_jax_map_origin(o::_JaxRecordLayout, code) = isempty(o.axis_extent) ? o :
-    _JaxRecordLayout(o.fields, code(o.axis_extent), o.padded_axes)
+function _jax_map_choice(o::_JaxRecordLayout, code; prepared = false)
+    fields = o.fields
+    if _any_of(_jax_authored_has_types, fields)
+        fields = _PyVal[_jax_authored_has_types(f) ? _jax_with_origin(f, _jax_map_choice(f.origin, code; prepared)) : f
+                        for f in fields]
+    end
+    fields === o.fields && return o
+    _JaxRecordLayout(fields, o.axis_extent, o.padded_axes)
+end
+function _jax_map_origin(o::_JaxRecordLayout, code)
+    result = _jax_map_choice(o, code)
+    isempty(o.axis_extent) ? result : _JaxRecordLayout(result.fields, code(o.axis_extent), o.padded_axes)
+end
 
 # A module-level function cannot close over a caller's branch/plate mask.
 # Pass that mask explicitly, then translate the body in its own guard scope.
@@ -14449,6 +14532,17 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getglobal), args::Vecto
         _jax_error("`getglobal` of a module not known while emitting", _jax_where(ctx))
     _jax_module_global(ctx, args[1].T.f, _jax_static_symbol(ctx, args[2]), getglobal)
 end
+# Equal promoted field types do not prove a computed index has just one
+# Julia type. The index can select a different predicate in each field.
+function _jax_indexed_types(value, x)
+    _jax_authored_has_types(x) && x.origin isa _JaxRecordLayout || return value
+    fields = x.origin.fields
+    types = _unique(t for f in fields for t in _jax_isa_types(f))
+    length(types) > 1 || return value
+    _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
+                              authored_direct_branch = false))
+end
+
 # A tuple element by a static index (lowered `getindex`/`getfield`, and
 # `first`/`last`), or an array's first or last element.
 function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
@@ -14463,7 +14557,7 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
         fields = T === nothing ? () : fieldtypes(T)
         if ctx.host !== nothing && !isempty(fields) && i.T isa Type && i.T <: Integer &&
            (allequal(fields) || i.origin isa _HostPlateIndex)
-            return _host_tuple_element(ctx, x, i, fields)
+            return _jax_indexed_types(_host_tuple_element(ctx, x, i, fields), x)
         end
         ctx.host === nothing && !isempty(fields) && first(fields) <: Number &&
             all(==(first(fields)), fields) && i.T isa Type && i.T <: Integer ||
@@ -14475,8 +14569,9 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
         # Keep its shape/provenance metadata for allocations and loops.
         length(fields) == 1 && return x.T isa _JaxAggregate ?
             only(x.T.fields) : _jax_record_field(x, 1)
-        return _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
-                      ")[" * _jax_minus_one(i) * "]", first(fields))
+        value = _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
+                       ")[" * _jax_minus_one(i) * "]", first(fields))
+        return _jax_indexed_types(value, x)
     end
     k = parse(Int, i.code)
     x.T isa _JaxAggregate && return x.T.fields[k]
@@ -17378,7 +17473,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :row_positions, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions, :matrix_table) ||
+    bounds = filter(b -> b[2] ∉ (:branch_choice, :integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :row_positions, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions, :matrix_table) ||
                          b[1]::String in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -17824,6 +17919,9 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) :
             _jax_nested_records(T) ? _jax_element_layout(eltype(T)) :
             !host && keyed && _jax_listed_rows(T) ? _JaxListedRows() : nothing
+        if keyed && haskey(mod.helper_names, (:prepared_branch, key))
+            origin = mod.helper_names[(:prepared_branch, key)]
+        end
         scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields, origin)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
