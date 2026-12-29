@@ -30,19 +30,22 @@ are recorded in the git history only.
   `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
   holds for a named `f` and entries of type `Float64` or `Float32`. These still
   make their array: a function written in place, `sum(x -> x > 0, r .- m)`, an
-  `f` for which the author wrote their own `sum` or `mapreduce`, a call with a
-  keyword, a sum inside a branch of the cell, and every cell with `prepare`. The
-  gradient of such a cell makes fewer arrays than before, not none. On
-  Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the memory
-  it took before.
+  `f` for which the author wrote their own `sum` or `mapreduce`, an `f` of no
+  known type when the kernel is prepared, such as a global that is not `const`,
+  a call with a keyword, a sum inside a branch of the cell, and every cell with
+  `prepare`. The gradient of such a cell makes fewer arrays than before, not
+  none. On Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the
+  memory it took before.
 
 ## 0.2.427
 
 - **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own
   `sum(::typeof(f), ::Vector{Float64})`, or their own `mapreduce`, with `prepare_nonallocating`. The
   kernel added up `f` of each entry instead, and an empty row threw. Such a sum is now called as it is
-  written, so its cell makes the vector `y`. Any other sum keeps the array that all cells share. A
-  method that is added after the kernel was prepared is not seen. `prepare` was right.
+  written, so its cell makes the vector `y`. So is a sum whose function has no known type when the
+  kernel is prepared, such as a global that is not `const` or an entry of a `Vector{Function}`. Any
+  other sum keeps the array that all cells share. A method that is added after the kernel was
+  prepared is not seen. `prepare` was right.
 
 ## 0.2.426
 
