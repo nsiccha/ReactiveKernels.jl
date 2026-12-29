@@ -1032,8 +1032,8 @@ end
     exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
     @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
-    # WebGPU does not take this one yet: it has no `add_inverse!` for its arrays.
-    source = shader_unless(e -> e isa MethodError && e.f === ReactiveKernelsDerivatives.add_inverse!, g, map(x -> Float32.(x), args)...)
+    # WebGPU does not take this one yet: it has no `add_inverse!` for its arrays, and says so.
+    source = shader_unless(e -> e isa ReactiveKernels.WGSLEmissionError && occursin("`add_inverse!`", e.message), g, map(x -> Float32.(x), args)...)
     @test source === nothing || occursin("@compute", source.shader)
 end
 @testset "a normal density over no columns, with an infinite weight" begin

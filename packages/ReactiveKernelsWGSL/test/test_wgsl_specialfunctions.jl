@@ -21,6 +21,36 @@ end
     end
 end
 
+# Functions that call C or themselves, called by the kernel and by functions of the author's.
+wgsl_halved_besselk(x) = besselk(2.0, x) / 2
+wgsl_moved_besselk(x) = 1 + wgsl_halved_besselk(x)
+wgsl_vectors_only(x::Vector{Float64}) = 2 .* x
+wgsl_scaled_only(x::Vector{Float64}; by) = by .* x
+@kernel wgsl_not_in_shaders(x::Vector{Float64}) = begin
+    direct::Float64 = besselk(2.0, x[1])
+    scaled::Float64 = besselix(0.0, x[1])
+    of_zeta::Float64 = zeta(2.0, x[1])
+    dotted::Float64 = sum(besselk.(2.0, x))
+    in_a_function::Float64 = sum(v -> besselk(2.0, v), x)
+    by_helpers::Float64 = wgsl_moved_besselk(x[1])
+    of_vectors::Float64 = sum(wgsl_vectors_only(2 .* x))
+    with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
+end
+@testset "WebGPU: a refusal names the call that stands in the kernel: $want" for (want, words) in (
+        :direct => ("in `besselk`", "C function"), :scaled => ("in `besselix`", "C function"), :of_zeta => ("`zeta`",),
+        :dotted => ("in `besselk`", "C function"), :in_a_function => ("in `besselk`", "C function"),
+        :by_helpers => ("in `wgsl_moved_besselk`, which calls `wgsl_halved_besselk`, which calls `besselk`", "C function"),
+        :of_vectors => ("`wgsl_vectors_only` takes no others",), :with_keyword => ("`wgsl_scaled_only` takes no others",))
+    message = try
+        wgsl_source(wgsl_not_in_shaders, [1.5, 0.5]; want)
+        "a shader"
+    catch e
+        e isa WGSLEmissionError || rethrow()
+        e.message
+    end
+    @test all(word -> occursin(word, message), words)
+end
+
 @testset "WebGPU: loggamma and the series of rk_logbesselix" begin
     @test Base.get_extension(ReactiveKernelsWGSL, :ReactiveKernelsWGSLSpecialFunctionsExt) !== nothing
     xs = [1e-28, 0.125, 0.5, 0.9, 1.0, 1.5, 2.0, 2.5, 7.5, 8.0, 1e4, 1e20, -1.5, -3.25]

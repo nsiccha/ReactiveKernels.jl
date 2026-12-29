@@ -23,6 +23,16 @@ end
 @inline _as_julias(x::ArrayList) = Vector{_entry_type(x)}[Array(_read(x, k)) for k in 1:length(x)]
 @inline _as_julias(x::ArrayList{<:ArrayList}) = [_as_julias(_read(x, k)) for k in 1:length(x)]
 @inline _as_julias(x::Several) = _entries((_, y) -> _as_julias(y), nothing, x)
+# A factorization, a triangle and the like keep their kind around the array that they hold.
+const _ArrayOfArena = Union{DeviceArray,Wrapped}
+for W in (:LowerTriangular, :UnitLowerTriangular, :UpperTriangular, :UnitUpperTriangular, :Diagonal)
+    @eval @inline _as_julias(x::LinearAlgebra.$W{<:Any,<:_ArrayOfArena}) = LinearAlgebra.$W(_as_julias(parent(x)))
+end
+for W in (:Symmetric, :Hermitian)
+    @eval @inline _as_julias(x::LinearAlgebra.$W{<:Any,<:_ArrayOfArena}) = LinearAlgebra.$W(_as_julias(parent(x)), Symbol(x.uplo))
+end
+@inline _as_julias(x::LinearAlgebra.Cholesky{<:Any,<:_ArrayOfArena}) = LinearAlgebra.Cholesky(_as_julias(x.factors), x.uplo, x.info)
+@inline _as_julias(x::LinearAlgebra.LU{<:Any,<:_ArrayOfArena}) = LinearAlgebra.LU(_as_julias(x.factors), _as_julias(x.ipiv), x.info)
 
 """
     NeedsJulias

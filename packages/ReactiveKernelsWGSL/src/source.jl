@@ -130,7 +130,7 @@ function Emission.emission(::WGSLTarget, ::typeof(wgsl_source), p::Procedure, in
     callees = _device_source_callees(p, externals)
     if storage === nothing
         examples = map((n, x) -> n in shared ? _for_all(x) : x, Tuple(p.inputs), inputs)
-        storage = ProceduresDevice._storage_needed(p, examples, callees, externals)
+        storage = _measured(() -> ProceduresDevice._storage_needed(p, examples, callees, externals))
     end
     code, u, ports, held = _one_item(p, inputs, shared, callees; pairs)
     simplify!(code)
@@ -187,9 +187,17 @@ function _storage_values(p, u)
     end
     buffers, held
 end
+# The storage as a run on the processor finds it. A function that has no method for an array
+# of an item's storage, in whatever it is wrapped, is refused here.
+_measured(run) = try run() catch e
+    e isa MethodError && e.args isa Tuple && any(x -> ProceduresDevice._has_arena(typeof(x)), e.args) || rethrow()
+    types = Any[Core.Typeof(x) for x in e.args]
+    _refuse_julias(string("`", _name_of_callee(e.f, types), "` has no method for arguments of the types ", join(map(_julia_type, types), ", "), " that hold one of an item's"))
+end
 # What needs Julia's own arrays, as the reading of a kernel or the types of a call show.
 _or_refuse(print) = try print() catch e; why = ProceduresDevice._why_julias(e); why === nothing ? rethrow() : _refuse_julias(why) end
-_refuse_julias(why::String) = _refuse("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
+_refuse_julias(why::String) = _refuse(_why_not_julias(why))
+_why_not_julias(why) = string("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
 _refuse_julias(callee) = ProceduresDevice._first_within(c -> c isa ProceduresDevice.OnJulias ? _refuse_julias(c.why) : nothing, callee)
 # The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
 function _item_code(p, u, buffers, given, made, callees; pairs = false)

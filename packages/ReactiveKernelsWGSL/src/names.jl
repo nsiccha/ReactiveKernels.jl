@@ -64,13 +64,13 @@ function _function_of(origins)
     k = findlast(o -> any(f -> basename(o.file) == basename(f) && dirname(o.file) == dirname(f), _FUNCTION_FILES) && !(o.name in _NO_FUNCTIONS), origins)
     k === nothing ? nothing : (Symbol(origins[k].name), origins[k+1:end])
 end
-# Where the author wrote it: the innermost line of a file that is neither Julia's nor
-# of the code that ReactiveKernels generates.
+# Whether a file is ReactiveKernels' own, or that of the functions it generates.
+_is_ours(file) = startswith(file, joinpath(pkgdir(ReactiveKernels), "")) || startswith(file, joinpath(pkgdir(@__MODULE__), "src", "")) || occursin("RuntimeGeneratedFunctions", file)
+# Whether it is an author's: neither ours nor Julia's.
+_is_authors(file) = (isabspath(file) || startswith(file, "REPL[")) && !_is_ours(file) && !startswith(file, Sys.STDLIB)
+# Where the author wrote it: the innermost line of such a file.
 function _author_line(origins)
-    k = findfirst(origins) do o
-        (isabspath(o.file) || startswith(o.file, "REPL[")) && !startswith(o.file, joinpath(pkgdir(ReactiveKernels), "")) &&
-            !startswith(o.file, joinpath(@__DIR__, "")) && !startswith(o.file, Sys.STDLIB) && !occursin("RuntimeGeneratedFunctions", o.file)
-    end
+    k = findfirst(o -> _is_authors(o.file), origins)
     k === nothing ? nothing : origins[k]
 end
 

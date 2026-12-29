@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8
+
+- A refusal by `wgsl_source` begins with the functions through which the kernel comes to
+  what a shader cannot do. For `f(x) = besselk(2.0, x) / 2` it says "in `f`, which calls
+  `besselk`". It named only a C function further inside.
+- `wgsl_source` throws a `WGSLEmissionError` that names the function and the types of its
+  arguments where a function has no method for an item's arrays. With a factorization
+  among the arguments, as in the gradient of a normal density over the columns of a
+  matrix, it ended in a `MethodError`. Requires ReactiveKernels 0.2.425.
+
 ## 0.1.7
 
 - `wgsl_source` accepts a summed `plate` with a power beside another part and a factor

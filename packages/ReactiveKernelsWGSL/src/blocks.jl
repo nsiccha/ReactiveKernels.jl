@@ -6,6 +6,17 @@
 # operator of WGSL; `print.jl` spells them.
 
 _refuse(parts...) = throw(WGSLEmissionError(string(parts...)))
+# The same with the functions through which the kernel comes to statement `i` of `code`, so
+# that an author sees the call that stands in the kernel. Those of ReactiveKernels are left
+# out, and Julia's own where others are among them, such as the one that `map` is given.
+function _refuse_at(code::Core.CodeInfo, i::Int, e::WGSLEmissionError)
+    frames = [f for f in reverse(ReactiveKernels._code_frames(code, i)) if !(f.file in (:none, Symbol(""))) &&
+        !_is_ours(string(f.file)) && !startswith(string(f.name), r"macro expansion|#")]
+    authors = [f for f in frames if _is_authors(string(f.file))]
+    names = unique(f.name for f in (isempty(authors) ? frames : authors))
+    isempty(names) && throw(e)
+    _refuse("in `", join(names, "`, which calls `"), "`: ", e.message)
+end
 
 # WGSL has 32-bit numbers: `Float64` and `Int` are printed as those. Smaller ones
 # would have to wrap where Julia's do, and are refused.
@@ -171,7 +182,11 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
                 block.last = Branch(defined, last_part[b], last_part[b] - 1)
                 block = item.blocks[last_part[b]]
             else
-                values[i] = _statement!(item, block, st, type_of_value(i), read)
+                values[i] = try
+                    _statement!(item, block, st, type_of_value(i), read)
+                catch e
+                    e isa WGSLEmissionError ? _refuse_at(code, i, e) : rethrow()
+                end
             end
             ended && break
         end
@@ -268,14 +283,47 @@ function _refuse_needed(statements)
         _or_refuse(() -> ProceduresDevice._needs_julias(why isa Union{String,Type} ? why : "a step of it"))
     end
 end
+# The function and the types of the arguments of a call for which it has no method: Julia
+# leaves such a call as it is. `nothing` for any other statement.
+function _without_method(code::Core.CodeInfo, i::Int)
+    st = code.code[i]
+    Meta.isexpr(st, :call) && CC.widenconst(code.ssavaluetypes[i]) === Union{} || return nothing
+    f = st.args[1]
+    f isa GlobalRef && (f = getglobal(f.mod, f.name))
+    f isa QuoteNode && (f = f.value)
+    f isa Union{Core.Builtin,Core.SSAValue,Core.Argument,Core.SlotNumber,Expr} && return nothing
+    types = Any[_type_of(code, x) for x in st.args[2:end]]
+    hasmethod(f, Tuple{types...}) ? nothing : (f, types)
+end
+function _type_of(code::Core.CodeInfo, @nospecialize(x))
+    x isa Core.SSAValue && return CC.widenconst(code.ssavaluetypes[x.id])
+    x isa Core.Argument && return CC.widenconst(code.slottypes[x.n])
+    x isa Core.SlotNumber && return CC.widenconst(code.slottypes[x.id])
+    x isa GlobalRef && return Core.Typeof(getglobal(x.mod, x.name))
+    x isa QuoteNode ? Core.Typeof(x.value) : Core.Typeof(x)
+end
+# Whether it has one for the arguments as Julia's own; tests of a broadcast are a `BitArray` there.
+function _takes_julias(@nospecialize(f), types)
+    any(bits -> (own = Any[(J = _julia_type(T); bits && J <: Array{Bool} ? BitArray{ndims(J)} : J) for T in types];
+        own != types && hasmethod(f, Tuple{own...})), (false, true))
+end
+# With keyword arguments, the function comes second.
+_name_of_callee(@nospecialize(f), types) = f === Core.kwcall ? _callable_name(types[2]) : f isa Function ? nameof(f) : f
 # The same where Julia has left the call of a function that always throws, such as `l[1] = x`.
 function _refuse_hidden(code::Core.CodeInfo, methods, depth = 3)
     _refuse_needed(code.code)
+    for i in eachindex(code.code)
+        lacking = _without_method(code, i)
+        lacking === nothing && continue
+        name = string("`", _name_of_callee(lacking...), "`")
+        _refuse_at(code, i, WGSLEmissionError(_takes_julias(lacking...) ? _why_not_julias(string(name, " takes no others")) :
+            string(name, " has no method for arguments of the types ", join(map(_julia_type, last(lacking)), ", "))))
+    end
     depth == 0 && return
     for st in code.code
         _invoked(st) === nothing && continue
         called = _instance(st).specTypes
-        any(T -> T isa Type && T <: ProceduresDevice._AsArray, called.parameters) || continue
+        any(T -> T isa Type && (T <: ProceduresDevice._AsArray || ProceduresDevice._has_arena(T)), called.parameters) || continue
         for (inner, T) in Base.code_typed_by_type(called; optimize = true, interp = GPUInference(methods))
             T === Union{} && inner isa Core.CodeInfo && _refuse_hidden(inner, methods, depth - 1)
         end
@@ -438,7 +486,8 @@ function _invoke!(item, block, st, @nospecialize(T), read, assign!)
 end
 _callable_name(@nospecialize(f)) = Base.issingletontype(f) && f <: Function ? f.instance : f
 # A type of the device form as the author of a kernel knows it.
-_julia_type(@nospecialize(T)) = T
+_julia_type(@nospecialize(T)) = T isa Type && ProceduresDevice._has_arena(T) ? _own_type(T, Base.promote_op(ProceduresDevice._as_julias, T)) : T
+_own_type(@nospecialize(T), @nospecialize(J)) = isconcretetype(J) ? J : T
 _julia_type(::Type{<:ProceduresDevice.DeviceArray{T,N}}) where {T,N} = Array{T,N}
 _julia_type(::Type{<:ProceduresDevice.ArrayList{V}}) where {V} = Vector{_julia_type(V)}
 function _julia_type(::Type{S}) where {S<:Union{Tuple,NamedTuple}}
