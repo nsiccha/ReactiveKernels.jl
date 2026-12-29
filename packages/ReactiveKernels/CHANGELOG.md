@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.455
+## 0.2.456
 
 - **Faster:** with bound data, a normal density whose coefficients are separate numbers, as in
   `mu = a .+ b .* x1 .+ c .* x2`, can take its sum of squares from a stored fit. With up to 63
@@ -33,6 +33,17 @@ are recorded in the git history only.
   were wrong, without an error (seen with Enzyme 0.13.239, 0.13.240 and 0.13.242). The fault is in Enzyme, and
   this change does not repair it: a loop of your own over a triangle can meet it too. See
   `docs/src/registered-enzyme.md`.
+
+## 0.2.455
+
+- Inspect a kernel without running it. `recipe_source` gives the stored
+  equation, input names, scope and captures. `call_bindings` matches written
+  arguments to inputs and exposes omitted defaults. `statement_writes`
+  reports the writes visible to the kernel's syntax check.
+- Translators can ask `Emission.is_record_type` which structs are represented
+  by fields and `Emission.has_recorded_source` whether Julia selects a method
+  with recorded source. Reading a keyword record no longer evaluates the
+  method's argument type expressions again.
 
 ## 0.2.454
 
@@ -59,7 +70,7 @@ are recorded in the git history only.
 - `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
   It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
   `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
-  ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.19, ReactiveKernelsDerivatives
+  ReactiveKernelsCpp 0.1.25, ReactiveKernelsJAX 0.1.22, ReactiveKernelsDerivatives
   0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
   already ran these chains and do not change.
 
