@@ -8,6 +8,7 @@ using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using ReactiveKernelsWGSL
 using KernelAbstractions: KernelAbstractions
+using LinearAlgebra: Cholesky, Diagonal, Hermitian, LU, LowerTriangular, Symmetric, UnitUpperTriangular, cholesky, logdet, lu
 using Test
 
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -1433,6 +1434,26 @@ device_rows_only(l::Vector{Vector{Float64}}) = sum(sum, l)
         device_vector_only([v, 2v])
     end
 end
+# The same for what holds an array of Julia's own inside.
+device_factor_only(C::Cholesky{Float64,M}) = logdet(C)
+device_lu_only(F::LU{Float64,M}) = sum(F.factors) + F.p[1]
+device_lower_only(L::LowerTriangular{Float64,M}) = sum(L)
+device_unit_only(U::UnitUpperTriangular{Float64,M}) = sum(U)
+device_symmetric_only(S::Union{Symmetric{Float64,M},Hermitian{Float64,M}}) = S[2, 1] + 2 * S[1, 2] + 3 * parent(S)[2, 1]
+device_diagonal_only(d::Diagonal{Float64,V}) = sum(d)
+device_pair_only((C, x)::Tuple{Cholesky{Float64,M},V}) = logdet(C) + sum(x)
+@kernel calls_holders_only(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    m = x .* x' .+ (eachindex(x) .== eachindex(x)') .+ 0.01 .* eachindex(x)
+    spd = x .* x' .+ (eachindex(x) .== eachindex(x)')
+    factor = device_factor_only(cholesky(Symmetric(spd)))
+    pivoted = device_lu_only(lu(m))
+    lower = device_lower_only(LowerTriangular(2 .* m))
+    unit = device_unit_only(UnitUpperTriangular(2 .* m))
+    upper_read = device_symmetric_only(Symmetric(2 .* m, :U))
+    lower_read = device_symmetric_only(Hermitian(2 .* m, :L))
+    diagonal = device_diagonal_only(Diagonal(2 .* x))
+    of_pair = device_pair_only((cholesky(Symmetric(spd)), 2 .* x))
+end
 @testset "reductions inside of reductions" begin
     x, rows = [0.3, 0.1, 0.25], [[1.0, 2.0], [3.0, 4.0, 5.0]]
     for want in nested_reductions.want_names
@@ -1444,7 +1465,7 @@ end
 
 @testset "what needs Julia's own arrays" begin
     x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
-    for k in (needs_arrays, calls_for_arrays, calls_vectors_only, needs_none), want in k.want_names
+    for k in (needs_arrays, calls_for_arrays, calls_vectors_only, calls_holders_only, needs_none), want in k.want_names
         alone = prepare_nonallocating(plated_method(k, (want,), (x, rows)))
         # The second call keeps to what the first has found out.
         @test alone(x, rows) == prepare(k; want)(x, rows)

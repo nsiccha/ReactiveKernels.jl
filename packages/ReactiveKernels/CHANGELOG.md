@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.450
+
+- `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped
+  matrix to a function which is only for those around Julia's own arrays, as
+  `f(C::Cholesky{Float64,Matrix{Float64}})`. It ended in a `MethodError`. As for
+  `f(v::Vector{Float64})`, Julia runs such a kernel with its own arrays, which it allocates.
+  This holds for `Cholesky`, `LU`, `Symmetric`, `Hermitian`, `Diagonal` and the four triangles.
+
 ## 0.2.449
 
 - `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
