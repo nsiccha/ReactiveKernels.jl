@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.448
+
+- **Fixed: a whole-number exponent beside a 32-bit literal gives the `Float64` that Julia gives.** For a whole number `k`,
+  `1f0 - exp(k)`, `exp(k) - 1f0`, `log(1f0 + exp(k))`, `log(1f0 - exp(k))`, `1f0 - logistic(k)`, `log(1f0 * exp(k))`,
+  `y / (1f0 * exp(k))` and `log(exp(k) + exp(a))` with a 32-bit `a` were rounded to a `Float32`. `exp(k)` is a `Float64`
+  in Julia, so the result is one too.
+- **Fixed, a wrong value with reused arrays:** `p = logistic.(f(x))` with a function `f` of your own, and then `log1p.(.-p)`,
+  gave `-Inf` for a large `f(x)` with `prepare_nonallocating`, as plain Julia does. It keeps its digits now, as with
+  `prepare`. The same goes for `p = 1 ./ (1 .+ exp.(-f(x)))`. `f` is still called once.
+
 ## 0.2.447
 
 - **Faster: `log1pexp.(x)`, `log.(logistic.(x))` and every other softplus written with dots,** where the call makes an
