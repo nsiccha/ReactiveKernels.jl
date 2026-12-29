@@ -45,6 +45,32 @@ end
     # Plain Julia does not reach `log(s)` without a row.
     @test f(0.3, -1.0) === 0.0
 end
+
+# The loop in a generated gradient can name its row count before the loop.
+@kernel named_row_count(y::V, m::Float64) = begin
+    lp::Float64 = begin
+        n = length(eachindex(y))
+        t = 0.0
+        for i in 1:n
+            t += m * log(y[i])
+        end
+        t
+    end
+end
+@testset "a named row count from eachindex" begin
+    for rows in (0, 3, 1000)
+        y = [0.5 + mod(i, 7) for i in 1:rows]
+        f = prepare(named_row_count; want = :lp, bound = (; y), type_stability = :error)
+        @test kept(f, y) == [log.(y)]
+        @test f(0.7) ≈ 0.7 * sum(log.(y))
+        @test only(slope(f, 0.7)) ≈ sum(log.(y))
+        push!(y, 1.0)
+        @test_throws DimensionMismatch f(0.7)
+    end
+    bad = prepare(named_row_count; want = :lp, bound = (; y = [1.0, -1.0]))
+    @test thrown(bad, 0.7) == (DomainError, -1.0)
+end
+
 @testset "data that the term refuses, and new data after it" begin
     cache = PreparationCache()
     good, bad = [0.5, 1.5], [0.5, -1.5]

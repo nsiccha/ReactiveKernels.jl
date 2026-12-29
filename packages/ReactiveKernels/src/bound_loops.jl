@@ -419,6 +419,15 @@ _loop_has_work(ex) = _kernel_split_worthwhile(_loop_inputs(ex))
 function _loop_inputs(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
+    # A generated loop can name its row count as n = length(eachindex(y)).
+    # Count this like length(y) for cost only. The range still uses eachindex.
+    if Meta.isexpr(ex, :call, 2) && _loop_callee_name(ex.args[1]) === :length
+        indices = ex.args[2]
+        if Meta.isexpr(indices, :call, 2) && _loop_callee_name(indices.args[1]) === :eachindex &&
+           indices.args[2] isa Symbol
+            return Expr(:call, :length, indices.args[2])
+        end
+    end
     inputs = Expr(ex.head, Any[_loop_inputs(arg) for arg in ex.args]...)
     _cell_index_source(inputs) || return inputs
     base, indices = ex.head === :ref ? (inputs.args[1], inputs.args[2:end]) :
