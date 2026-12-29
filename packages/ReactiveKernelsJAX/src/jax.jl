@@ -1698,6 +1698,8 @@ end
 # of one entry for every axis of `target` that it lacks. JAX lines the axes up
 # from the last one, Julia from the first.
 function _jax_broadcast_stored(ctx, target, v, ex)
+    fields = _jax_broadcast_fields(ctx, v)
+    fields === nothing || (v = _jax_stored_fields(ctx, _jax_eltype(target.T), v, fields))
     r = _jax_rank(target.T)
     _jax_translation_only(v) && _jax_error("`", ex, "` stores a callable or type", _jax_where(ctx))
     # A row and its length-sized temporary have the same logical axis.
@@ -11006,6 +11008,8 @@ function _jax_zero_predicate_reduction(ctx::_JaxContext, f, name, args)
 end
 for (f, name) in ((all, "jnp.all"), (any, "jnp.any"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        length(args) == 1 && args[1].T isa Type && args[1].T <: Tuple{Bool,Vararg{Bool}} &&
+            return _PyVal($name * "(" * _jax_tuple_array_code(args[1]) * ")", Bool, args[1].static)
         # Padding is not an entry: `all` of an empty row is true, `any` false.
         length(args) == 1 && return _PyVal($name * "(" *
             _jax_padded_reduced(ctx, $f, args[1], $(f === all ? "True" : "False")) * ")",
@@ -12369,6 +12373,14 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
         callback = _jax_type_callee(args[2].T)
         callback === nothing || return _jax_broadcast(ctx, callback, args[1:1]; equal_sizes)
     end
+    shifted = _jax_shifted_range(ctx, f, args)
+    shifted === nothing || return shifted
+    counts = Union{Nothing,Int}[_jax_broadcast_fields(ctx, a) for a in args]
+    if _any_of(!isnothing, counts)
+        _any_of(a -> _jax_is_array(a.T) || _jax_record_array(a), args) ||
+            return _jax_tuple_broadcast(ctx, f, args, counts)
+        args = _jax_tuple_entries(ctx, f, args, counts)
+    end
     if any(a -> _jax_ragged(a.T), args)
         for a in args
             callback = _jax_type_callee(a.T)
@@ -12377,8 +12389,6 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
                            "Use a loop so that each write reaches the row", _jax_where(ctx))
         end
     end
-    shifted = _jax_shifted_range(ctx, f, args)
-    shifted === nothing || return shifted
     _any_of(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     f === getindex && length(args) == 2 && _jax_positions(args[1].T) &&
         return _jax_position_column(ctx, args...)
@@ -12400,18 +12410,6 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     if f in (trunc, floor, ceil, round) && length(args) == 2
         T = _jax_type_of_value(args[1])
         T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
-    end
-    # Beside a vector, (v,) repeats v whole, just as Ref(v) does. NumPy
-    # would expose v's own axes. Longer tuples need their own element axis.
-    for (i, a) in pairs(args)
-        T = _jax_fixed_tuple_type(a)
-        T !== nothing && T <: Tuple && _jax_holds_vectors(T) || continue
-        fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractArray &&
-            any(x -> _jax_rank(x.T) == 1, args) ||
-            _jax_error("broadcasting over a tuple containing arrays needs a single array beside a vector",
-                       _jax_where(ctx))
-        args = copy(args)
-        args[i] = _jax_call_positional(ctx, Ref, [_jax_tuple_element(ctx, a, _jax_literal(1))])
     end
     rows = _host_row_broadcast(ctx, f, args)
     rows === nothing || return rows

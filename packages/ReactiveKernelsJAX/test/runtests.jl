@@ -11,6 +11,7 @@ const FILES = [
     "test_jax_array_lists.jl",
     "test_jax_dotted_stores.jl",
     "test_jax_dotted_keywords.jl",
+    "test_jax_tuple_broadcasts.jl",
     "test_jax_source.jl",
     "test_jax_packed_matrices.jl",
     "test_jax_padded_matrix_gathers.jl",
