@@ -1035,7 +1035,7 @@ function _build_source_kernels!(kernels::Vector{KernelSpec}, @nospecialize(x))
 end
 
 # What a memo's result depends on beyond the constructor. A child kernel is
-# compared by its revision, a recipe source by its expression, a binding by
+# compared by its revision, a recipe source by its expression (`_same_code`), a binding by
 # its object (and a kernel's revision). An expression compares a kernel it
 # holds by identity, which an edit of the kernel keeps, so the key also has the
 # revision of each such kernel. `nothing`: it cannot be compared.
@@ -1068,7 +1068,7 @@ function _build_memo_key(memo::_BuildMemo, args)
     key
 end
 
-_build_memo_same(a::Expr, b::Expr) = isequal(a, b)
+_build_memo_same(a::Expr, b::Expr) = _same_code(a, b)
 _build_memo_same(a::NamedTuple, b::NamedTuple) = a == b
 _build_memo_same(a::Tuple, b::Tuple) =
     length(a) == length(b) && all(map(_build_memo_same, a, b))

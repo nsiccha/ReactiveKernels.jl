@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.13
+
+- Regenerate JAX modules that test the type of a branch result with `isa`.
+  For `x = c > 0 ? 1 : 2.0`, `x isa Float64` used to be true even when
+  Julia chose the integer. The test now follows the selected arm. If the
+  possible types disagree and the choice is unavailable, `jax_source`
+  reports the undecidable `isa` instead of guessing.
+
+## 0.1.12
+
+- `jax_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "the construct `parameters` has no JAX translation yet". A splat beside a
+  keyword in a dotted call raises `JAXEmissionError`.
+  Needs ReactiveKernels 0.2.426.
+
 ## 0.1.11
 
 - On Julia 1.13, `jax_source` again translates positional calls such as

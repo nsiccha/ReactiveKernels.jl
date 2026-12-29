@@ -103,6 +103,27 @@ const SPEC = @kernel type_values(x::Vector{Float64}, c::Matrix{Int},
 end
 end
 
+# A plate whose rows index two arrays ahead of shared work (`log(sigma)`): both
+# may throw, so the program runs the first cell's reads and `a .+ b` once ahead
+# of its loop. `1.0 * loc` keeps the reads as inlined statements, whose row is
+# an expression and not a name.
+module PlateHeadFixture
+using ReactiveKernels
+const SPEC = @kernel plate_head(mu::Vector{Float64}, field::Vector{Float64}, sigma::Float64,
+                                rows::Vector{Int}, cols::Vector{Int},
+                                y::Vector{Float64}) = begin
+    cells = plate(rows, cols, y) do s, j, v
+        a = mu[s]
+        b = field[j]
+        loc = a .+ b
+        m = 1.0 * loc
+        ls = log(sigma)
+        -ls - 0.5 * ((v - m) / sigma)^2
+    end
+    total::Float64 = sum(cells)
+end
+end
+
 # A scan whose integer seed the step turns into floats, so the native lowering
 # runs its first step outside the loop (`_scan_unpeeled`). That peeled step's
 # dotted call reads the scan's carry and sequence element, locals of the
@@ -1128,6 +1149,31 @@ end
                                              :((carry, out) = (unknown, 1.0)), value_names)
         @test !haskey(types, :carry)
         @test types[:seed] === Vector{Int}
+    end
+
+    @testset "a plate's first cell ahead of its loop keeps its slots typed" begin
+        # `a = mu[row]` was typed over its arguments' names. The row there is
+        # the plate's read, an expression, and counted as `Any`: `a .+ b` over
+        # two numbers kept a `Ref{Any}` slot and was reported as not type
+        # stable (snag platecall-type-s-eea7b9ae).
+        spec = PlateHeadFixture.SPEC
+        have = (:mu, :field, :sigma, :rows, :cols, :y)
+        args = ([0.3, -0.2, 0.9], [0.1, 0.4, -0.7], 1.7, [1, 3, 2, 3], [3, 2, 1, 2],
+                [0.5, 0.1, -0.3, 2.0])
+        # The program reads no value back untyped: the strictest check passes.
+        k = @test_logs min_level = Logging.Warn prepare_nonallocating(
+            spec; have, want = :total, type_stability = :error,
+            type_stability_level = :all)
+        @test occursin("plate_head_a", string(k.ast))
+        # Every value of a cell is a number: the program needs no slot.
+        @test all(isnothing, k.caches)
+        ordinary = prepare(spec; have, want = :total)
+        @test k(args...) === ordinary(args...)
+        # The first cell still raises first, before the shared `log(sigma)`.
+        outside = Base.setindex(args, [4, 3, 2, 3], 4)
+        @test_throws BoundsError k(outside...)
+        @test_throws BoundsError k(Base.setindex(outside, -1.0, 3)...)
+        @test_throws DomainError k(Base.setindex(args, -1.0, 3)...)
     end
 
     @testset "a scan's steps refill buffers of their own as it advances" begin
