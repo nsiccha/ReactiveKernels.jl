@@ -154,6 +154,10 @@ end
     isfinite(partial) && partial >= count * 7.888609f-31
 @in_singles @inline _plate_square_sum_usable(partial::Float64, count, term::Float64, factor::Float64) =
     isfinite(partial) && partial >= count * 0x1p-100
+# Beside a power, each row's own is checked (`_plate_power_range_key`): the bits of the smallest power of all rows,
+# as a whole number, against those of the smallest normal number. Here both have 32 bits.
+@on_gpu @inline _plate_key(x::Float64) = reinterpret(UInt32, Float32(x))
+@on_gpu @inline _plate_full_key() = typemax(UInt32)
 @in_singles Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
 @in_singles Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
 @in_singles Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)

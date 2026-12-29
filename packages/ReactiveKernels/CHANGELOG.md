@@ -22,6 +22,127 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.426
+
+- `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
+  generators. It splits a dotted call with keywords, `f.(x; k = v)`, into the
+  arguments that broadcast and the keyword values that go whole to every call.
+  ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12 use it. Native
+  kernels already ran these calls and do not change.
+
+## 0.2.425
+
+- **Fixed:** the text of `string(code_expr(kernel))` is Julia syntax again for a kernel that
+  writes `x'`. The program had `'` on a generated name, which Julia prints as `var"#x#op1"'`
+  and does not read back: the text gave a `ParseError`, or, as for `x' .+ y'`, another program
+  without an error. The program now calls `Base.adjoint`, which `'` stands for, and computes
+  what it did.
+- **Fixed, wrong value, without an error:** in a module that defines a `'` of its own, a kernel
+  prepared with `prepare` called Base's `adjoint` for `x'` instead of the module's function.
+
+## 0.2.424
+
+- `prepare_nonallocating`, and the samplers and gradients prepared through it,
+  no longer warns that a plate over concretely typed arrays is not type stable
+  when its cells index arrays ahead of work the rows share, as in
+
+  ```julia
+  loc = mu[s] .+ field[j]
+  m = 1.0 * loc
+  ls = log(sigma)
+  ```
+
+  The program runs the first cell's reads once ahead of its loop. It typed
+  `mu[s]` there as `Any`, so `.+` over two numbers kept an untyped
+  (`Ref{Any}`) cache slot, which the type-stability check reported at
+  `_cache_apply_as!`. The numbers are now added directly, without a slot.
+  Values and gradients are unchanged: the program already checked the slot's
+  content against the type of the result.
+
+## 0.2.423
+
+- **Fixed, wrong value:** two calls that differ only in the type of a written number, such as `g(x, 1)`
+  and `g(x, 1.0)`, are no longer taken for the same call. `g` may have a method for each.
+  - `ReactiveKernels.@additive_endpoints`: where two recipes of the total had such fixed terms, the
+    live part of one could be added to the fixed term of the other. In an example the two
+    parts added up to 0.644 for a score of 2.144. Such recipes now have no fixed term in common.
+  - `merge` and `compose` kept the definition of one kernel and ignored the other without a message,
+    so the result depended on their order.
+- **Breaking:** `merge` and `compose` now refuse two definitions of a name that differ in the type of a
+  written number, also where both give the same value, as `x + 1` and `x + 1.0` do for a
+  `Float64`. Write the number the same way in both, or name the later definition with `replace = (:y,)`.
+
+## 0.2.422
+
+- The check of each row's power in a summed `plate` can be printed as a WebGPU
+  shader. See ReactiveKernelsWGSL 0.1.7. Native results are the same.
+
+## 0.2.421
+
+- **Fixed: a slope was `NaN` with the generated reverse pass of a plate.** This
+  concerns `with_plate_reverse(f, true)` alone, which is off by default. A plate
+  that reads `z[g]` and also has a shared active number, such as a scale, summed
+  `z[j]` times its cotangent over all groups. A group that no row reads has the
+  cotangent zero, and an infinite or `NaN` value of it made the shared number's
+  slope `NaN`. Such a group now adds nothing, as in Enzyme's own reverse pass.
+  Where `z` is differentiated too, a group that rows do read, with a cotangent
+  of exactly zero, adds nothing either. That is the true slope wherever the
+  plate's value is finite, and Enzyme's own reverse pass gives `NaN` there. With
+  the shared number alone differentiated, each cell forms its own product, and
+  the slope stays `NaN` in both.
+
+## 0.2.420
+
+- **Fixed, wrong value: the log density of a regression with bound data at a tiny scale,** where the
+  coefficients meet the data exactly. With bound data the core keeps a least-squares fit in place of
+  the rows. Its best coefficients were right to about 32 digits only, and dividing by the square of a
+  tiny scale made that visible, without an error. With 434 rows, four coefficients and `s = 1e-60`, the
+  log density was 59,054.15 where 59,560.50 is right. Kernels with `X * beta .+ alpha[g]` were wrong
+  from about `s = 1e-12`, there also for data met up to rounding.
+  - Binding now keeps coefficients that meet every row exactly as they are, and tests that in exact
+    arithmetic. Any other fit has to be close enough to the best one for every scale; if it is not, the
+    binding goes over its rows.
+  - A fit with a matrix and groups is corrected from the original rows where its residual is small
+    beside the terms, for example for responses around 1e8. Its values can then change in the last
+    digits.
+  - A kept sum of exactly 0 counts where binding has proven it: some coefficients meet every row of the
+    data exactly, offsets and computed columns included. The rows themselves can round there. For `X * q`
+    with `X = [z ones(n) x]`, a tiny `z` is lost in `(z + 1) - x`.
+  - Where a fit leaves only the last digits of its terms, binding computes that rest as in threefold
+    precision before it gives the fit up. That needs data that enter the fit unrounded.
+  - Any other call that cannot use its kept sum now adds up the rows as the kernel writes them, for
+    example at scales whose square is no normal number. Before, a kernel with `X * q`, groups or both
+    added up rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
+    `t + (a + b)`. With several plates over such means, each decides by itself.
+    Sums with weights per row that a call changes keep their own check, which this does not touch.
+  - Binding such a fit takes one more pass over the rows.
+
+## 0.2.419
+
+- **Fixed, wrong value without an error:** where the start and the output times of an ODE solve
+  (`rk_ode_rk45_tol`, `rk_ode_bdf_tol`) were both 32-bit numbers, the last output could belong to
+  a later time. For `u' = -0.7u` from `0.1f0` with outputs at `[0.3f0, 0.7f0, 1.9f0]` it was 8 %
+  too small. The other outputs of such solves can change in their last digits.
+- **Fixed, wrong value:** these solves returned `NaN` at an output where the right-hand side is not
+  finite, also where the solution is an ordinary number. The output before it was `NaN` too, and
+  the one after it if that was the last. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only,
+  outputs at 0.5, 1 and 2 were all `NaN`. An output is now the state that the solver saved. That
+  also takes two calls of the right-hand side less for each output. Not repaired: while Enzyme
+  differentiates, the outputs are computed as before, so the gradient of such a solve can still
+  be `NaN`. C++, JAX and JavaScript have solvers of their own.
+
+## 0.2.418
+
+- **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
+  number for the same call. With `g(z, ::Int) = z` and `g(z, ::Float64) = 2z`, the sum of
+  `g(y, 1) * g(y, 1.0) - log(b)` over `[1.0, 3.0]` was 8.61 at `b = 2` where Julia gives 18.61. It now
+  has Julia's value. Kernels with bound data were right.
+- **Fixed, wrong value at the ends of the range:** a summed plate computes a factor that all cells
+  share once, and uses it only while it is a normal number. A product on the way to it could lose its
+  digits without notice: the sum of `y / b / b * c` was 0.375 where Julia gives 0.333, at
+  `y = b = 3 * 2.0^535` and `c = 2.0^535`. Now each step is checked, and the plate's own loop runs
+  where one is no normal number.
+
 ## 0.2.417
 
 - **Faster first use of large models.** A program that is evaluated once is no

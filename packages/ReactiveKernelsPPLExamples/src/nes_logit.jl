@@ -16,7 +16,7 @@ export NES_LOGIT_SOURCE, evaluate_nes_logit_source
 # Real data (full) from posteriordb `nes_logit_data-nes_logit_model`, loaded via PosteriorDB.jl.
 let d = _posteriordb_data("nes_logit_data-nes_logit_model")
     global const NES_LOGIT_INCOME = Float64.(d["income"])
-    global const NES_LOGIT_VOTE = Bool.(d["vote"])
+    global const NES_LOGIT_VOTE = Vector{Bool}(d["vote"])
 end
 
 const NES_LOGIT_SOURCE = raw"""
