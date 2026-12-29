@@ -7,6 +7,10 @@
   entries give `init`, also in a row of a ragged input, and the result has the
   type Julia gives `init` and the entries together. Earlier versions stopped
   with "keyword arguments init to `maximum` have no JAX translation".
+- **Fixed:** re-export modules that take `maximum` or `minimum` of signed integers
+  over a generator with an unsigned `init`. `maximum(n for n in [-1, 4]; init = UInt64(1))`
+  was 18446744073709551615 without an error. The module now throws an
+  `InexactError`, as Julia does, also for a negative `init` beside unsigned entries.
 
 ## 0.1.17
 
