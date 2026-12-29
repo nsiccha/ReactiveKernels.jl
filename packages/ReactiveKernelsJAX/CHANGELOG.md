@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.21
+
+- **Fixed:** `jax_source` translates `div`, `fld` and `cld` of a float and an
+  integer, such as `div(7.0, 2)`, and `typeof(x) === typeof(y)`. It wrote
+  `if (<type> is <type>):`, and Python could not load the module.
+  A comparison that depends on the data, such as `typeof(x) === Float64`
+  after `x = c > 0 ? 1 : 2.0`, is refused by name. So is one in or after a
+  loop whose steps change the type of `x`, and one of two array types with the
+  same element type and number of dimensions, such as
+  `typeof(x) === Vector{Float64}`: `x` can be a view or a range in Julia.
+- In a program that compares types, `jax_source` also refuses a call for which
+  such an `x` selects one of several methods that a user or a package defines,
+  an array whose element type depends on the data, a scan whose steps change the
+  type of its carry, and a range whose entries are not `Int`s, such as
+  `Int32(1):Int32(3)`. When checking a call would require enumerating more
+  than 64 combinations of argument types, export stops with a diagnostic.
+- `jax_source` refuses a program in which a type or a function would reach the
+  module's text as such a placeholder. The message quotes the line.
+
 ## 0.1.20
 
 - **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in
