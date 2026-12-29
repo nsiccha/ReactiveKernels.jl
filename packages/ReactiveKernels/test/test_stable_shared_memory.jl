@@ -691,12 +691,15 @@ end
         # Types that are computed. Julia computes that of `z::T = v` at each assignment to `z`.
         :(k = Vector{eltype(q)}(undef, 2)), :(k = q::typeof(q)), _block(:(z::typeof(q) = q), :(z = 2 .* q)), :(local z::typeof(q) = q),
         :((a::Float64, b::typeof(q[1])) = q),
-        # The ranges of a loop, and the names that it binds.
+        # The ranges of a loop, the names that it binds, and an entry that it writes.
         :(for i in 1:2, j in 1:2; k = i + j; end), :(for (i, a) in enumerate(q); k = a; end), _block(:(i = 0), :(for outer i in 1:2; k = i; end)),
+        _block(:(k = zeros(2)), :(for (i, k[1]) in enumerate(q); end)),
         # Functions that run where they stand, and the call that a `do` block belongs to.
         :(k = ((v, w) -> v + w)(q[1], q[2])), :(k = map(q) do v; v + 1; end),
         # Fields, entries and keys.
-        :(k = (; a = OneField(q)).a.f), _block(:(r = OneField(1.0)), :(r.f = 2.0)), _block(:(d = Dict{Any,Any}()), :(d[1] = 2)), _block(:(k = zeros(2)), :(k[1:2] .+= q[1]))]
+        :(k = (; a = OneField(q)).a.f), _block(:(r = OneField(1.0)), :(r.f = 2.0)), _block(:(d = Dict{Any,Any}()), :(d[1] = 2)), _block(:(k = zeros(2)), :(k[1:2] .+= q[1])),
+        # Quoted code with a value put into it.
+        Expr(:(=), :k, Expr(:quote, Expr(:call, :+, 1, Expr(:$, :(q[1])))))]
     ran = 0
     # What a body does before `e = exp.(h)` or after it.
     for (plant, before) in ((:(h = g), true), (:(h = g), false), (:(g[1] = 3.0), false), (:(h[1] = 3.0), false)), planted in _planted(Base.remove_linenums!(deepcopy(form)), plant)

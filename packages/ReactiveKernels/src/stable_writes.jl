@@ -112,8 +112,8 @@ _rw_is_function(ex) = ex isa Expr && (_symbol_in(ex.head, _RW_CLOSURES) || _rw_s
 # Whether `ex` writes in place anywhere or holds a function: most bodies do neither.
 function _rw_may_write(ex)
     ex isa Expr || return false
-    ex.head in _RW_OPAQUE && return false
     (_symbol_in(ex.head, _RW_CLOSURES) || _rw_jumps(ex)) && return true
+    ex.head in _RW_OPAQUE && return false
     if ex.head === :(=)
         left = ex.args[1]
         left isa Symbol || return true
@@ -124,9 +124,12 @@ function _rw_may_write(ex)
 end
 
 # Whether what `ex` does can be done again later. Julia computes the type in `z::T = v`
-# at every assignment to `z`, so a type that assigns or writes is a jump too.
+# at every assignment to `z`, so a type that assigns or writes is a jump too. So is quoted
+# code with a `$`, whose value is computed: the rewrites read no quoted code.
 _rw_jumps(ex::Expr) = ex.head === :symbolicgoto || ex.head === :macrocall && _called_name(ex.args[1]) === Symbol("@goto") ||
-    ex.head === :(::) && (_rw_may_write(last(ex.args)) || !isempty(_rw_closure_assigned!(Dict{Symbol,Int}(), last(ex.args), nothing)))
+    ex.head === :(::) && (_rw_may_write(last(ex.args)) || !isempty(_rw_closure_assigned!(Dict{Symbol,Int}(), last(ex.args), nothing))) ||
+    ex.head === :quote && _rw_interpolates(ex)
+_rw_interpolates(ex) = ex isa Expr && (ex.head === :$ || _any_of(_rw_interpolates, ex.args))
 
 # A function `f!`, but for the lowering's own that take and give back buffers.
 # Where the lowering puts a call of these, the first argument is a slot, a table

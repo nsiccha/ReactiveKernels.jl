@@ -2065,7 +2065,8 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         for s in (spec isa Expr && spec.head === :block ? spec.args : Any[spec])
             s isa Expr && s.head === :(=) || continue
             foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], s.args[1]))
-            _rw_count!(counts, s.args[2], writes)
+            # `for x[(y = 2; 1)] in xs` computes a part of its left side too.
+            foreach(a -> _rw_count!(counts, a, writes), s.args)
         end
     elseif ex.head in _RW_CLOSURES
         # A closure can assign a name of the enclosing body (a boxed capture):
