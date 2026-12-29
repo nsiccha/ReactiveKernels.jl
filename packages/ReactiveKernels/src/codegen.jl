@@ -1152,7 +1152,7 @@ end
 # are the separate `prefix`, which a lowering runs once before its first step
 # and only when a step runs.
 function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry,
-                             output; strips = nothing, type_offset = nothing)
+                             output; strips = nothing, type_offset = nothing, given = nothing)
     step = op.kernel
     # `A` marks the atomic operands: index 1 (the carry seed) plus the `Ref`
     # shareds.  The iterated sequences are the remaining operand indices; each is
@@ -1191,7 +1191,7 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
         Any[callargs[i] for i in shared_positions]))
     step_statements = _embedded_statements(
         step_ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
-        kept = _scan_kept_locals(op, moved))
+        kept = _scan_kept_locals(op, moved, given))
     step_body = Expr(:block, elements..., step_statements...)
     # The step's static output type for an empty sequence: the step's argument
     # types are the carry seed, one element of each sequence and the shared
@@ -1268,11 +1268,12 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
 end
 
 # Of the locals `moved` ahead of a scan, those whose value the steps' own calls may write
-# over (`_reused_recipes`), with `true` or the names of the operands that decide it.
-function _scan_kept_locals(op::_AuthoredScanOp, moved)
+# over (`_reused_recipes`), with `true` or the names of the operands that decide it. `given` holds the
+# inputs of the scan's recipe, where they are known.
+function _scan_kept_locals(op::_AuthoredScanOp, moved, given)
     isempty(moved) && return nothing
     sp = op.kernel.plan
-    filter!(entry -> _symbol_in(first(entry), moved), _kept_locals(sp, eachindex(sp.recipes), sp))
+    filter!(entry -> _symbol_in(first(entry), moved), _kept_locals(sp, eachindex(sp.recipes), sp, _given_types(op, given)))
 end
 
 # The positions of a scan step's shared parameters among its HAVE ports
@@ -1333,14 +1334,14 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
                                       pointwise_recycled = nothing,
                                       type_offset = nothing, strips = nothing,
                                       terminals = nothing, columns = nothing,
-                                      element_type = nothing, typed::Bool = false)
+                                      element_type = nothing, typed::Bool = false, given = nothing)
     _scan_has_history(op) && return _lower_authored_scan_history_native!(
-        body, op, callargs, lhs, offset; recycled, typed)
+        body, op, callargs, lhs, offset; recycled, typed, given)
     indices, index, carry, output, output_type, position = gensym.((:scan_indices,
         :scan_index, :scan_carry, :scan_output, :scan_output_type, :scan_position))
     (; seqs, xs, step_body, prefix, inferred_output_type, inferred_carry_type) =
         _authored_scan_step(op, callargs, offset, index, carry, output; strips,
-                            type_offset)
+                            type_offset, given)
     typeof_ref = GlobalRef(Base, :typeof)
     invariant = Any[]
     # `typing` runs before the emptiness branch: it binds the inferred output
@@ -1501,7 +1502,7 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         # the materialized scan and its original source callables.
         fallback = Expr(:block)
         _lower_authored_scan_native!(fallback, op, callargs, terminals.scan_lhs,
-            offset; recycled, type_offset)
+            offset; recycled, type_offset, given)
         for term in terminals.items
             input = terminals.scan_lhs
             if term.transform !== nothing
@@ -1580,7 +1581,7 @@ end
 # when the body is compiled; otherwise the ordinary scan and the reader's own
 # call `reader_call` run.
 function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
-        offset, demand, reader_args, lhs, reader_call; type_offset = nothing)
+        offset, demand, reader_args, lhs, reader_call; type_offset = nothing, given = nothing)
     # Binding and source splitting can lift `lo:hi` into a reader argument.
     # Its concrete type selects slice demand here; integer and other index
     # arguments retain the existing element/fallback path. Inspect the range
@@ -1598,9 +1599,9 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
             hi = Expr(:call, GlobalRef(Base, :last), parameter)))::NamedTuple
         range_body, element_body = Expr(:block), Expr(:block)
         _lower_authored_scan_slice_native!(range_body, op, callargs, offset,
-            window, arguments, lhs, reader_call; type_offset)
+            window, arguments, lhs, reader_call; type_offset, given)
         _lower_authored_scan_slice_native!(element_body, op, callargs, offset,
-            element, arguments, lhs, reader_call; type_offset)
+            element, arguments, lhs, reader_call; type_offset, given)
         push!(body.args, Expr(:if, :($argument isa $(UnitRange{Int})),
                              range_body, element_body))
         return body
@@ -1608,7 +1609,7 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
     indices, index, carry, output = gensym.((:scan_indices, :scan_index,
         :scan_carry, :scan_output))
     (; seqs, xs, step_body, prefix, inferred_output_type, inferred_carry_type) =
-        _authored_scan_step(op, callargs, offset, index, carry, output; type_offset)
+        _authored_scan_step(op, callargs, offset, index, carry, output; type_offset, given)
     init = Int(_scan_includes_init(op))
     seed = callargs[1]
     # Evaluate each reader argument once, as its call would.
@@ -1626,7 +1627,7 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
 
     ordinary = Expr(:block)
     trajectory = gensym(:scan_trajectory)
-    _lower_authored_scan_native!(ordinary, op, callargs, trajectory, offset; type_offset)
+    _lower_authored_scan_native!(ordinary, op, callargs, trajectory, offset; type_offset, given)
     ordinary_args = copy(reader_args)
     ordinary_args[demand.position] = trajectory
     push!(ordinary.args, Expr(:(=), lhs, Expr(:call, reader_call, ordinary_args...)))
@@ -1785,7 +1786,7 @@ end
 # they wrote, not what the local's type makes of it.
 function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callargs,
                                               lhs, offset; recycled = nothing,
-                                              typed::Bool = false)
+                                              typed::Bool = false, given = nothing)
     lhs === nothing && throw(ArgumentError(
         "a `history =` scan materializes its output vector"))
     buffer = typed ? gensym(:scan_history_buffer) : lhs
@@ -1809,7 +1810,7 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
     push!(arguments, earlier)
     step_body = _embedded_statements(
         step.ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
-        kept = _scan_kept_locals(op, moved))
+        kept = _scan_kept_locals(op, moved, given))
     module_ref(name) = GlobalRef(@__MODULE__, name)
     start = gensym(:scan_history_offset)
     record = Any[
@@ -2491,7 +2492,7 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
     end
     if isempty(outer) || _any_of(_plate_shares_array_work, records)
         emit_plates!(body, false, false; ordinary = true)
-        return _lower_authored_scan_native!(body, op, callargs, lhs, offset;
+        return _lower_authored_scan_native!(body, op, callargs, lhs, offset; given = scan_recipe.inputs,
                                             type_offset, recycled, columns, element_type)
     end
     lo, hi, axis = gensym(:strip_lo), gensym(:strip_hi), gensym(:strip_axis)
@@ -2508,11 +2509,11 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
             $lo + $(GlobalRef(@__MODULE__, :_PLATE_STRIP)) - 1,
             $(GlobalRef(Base, :last))($axis))))
     emit_plates!(bind_views(fused), true, false)
-    _lower_authored_scan_native!(fused, op, callargs, lhs, offset; type_offset,
+    _lower_authored_scan_native!(fused, op, callargs, lhs, offset; type_offset, given = scan_recipe.inputs,
         recycled, columns, element_type, strips = (; positions, lo, hi, axis, refill,
                                        hoisted = hoisting.lhs))
     ordinary = emit_plates!(Expr(:block), false, false; ordinary = true)
-    _lower_authored_scan_native!(ordinary, op, callargs, lhs, offset; type_offset,
+    _lower_authored_scan_native!(ordinary, op, callargs, lhs, offset; type_offset, given = scan_recipe.inputs,
                                  recycled, columns, element_type)
     ready = Expr(:call, GlobalRef(@__MODULE__, :_plate_strip_ready), outer..., others...)
     isempty(hoisting.types) || (ready = Expr(:&&, ready,
@@ -5916,7 +5917,7 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
     end
     if recipe.op isa _AuthoredScanOp
         _lower_authored_scan_native!(body, recipe.op, args, out, slots.offset;
-                                     slots.type_offset, recycled)
+                                     slots.type_offset, recycled, given = recipe.inputs)
         return body
     end
     # The destination form reads each argument where its source does, so
@@ -7245,7 +7246,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             input, index, looped) for input in scan_recipe.inputs]
         slots = getfield(c, :scan_offsets)[scan_index]
         _lower_authored_scan_slice_native!(block, scan_recipe.op, scan_args,
-            slots.offset, demand, args, out, operation; slots.type_offset)
+            slots.offset, demand, args, out, operation; slots.type_offset, given = scan_recipe.inputs)
     end
     # The first cell up to its late invariants, ahead of the cell loop
     # (`late_prologue`): the late invariants are then computed above the loop,
@@ -9939,7 +9940,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_native!(
                     body, scan_recipe.op, scan_args, nothing, scan_offset; consumer,
                     pointwise_recycled = recycled(pointwise_id),
-                    type_offset = scan_type_offset)
+                    type_offset = scan_type_offset, given = scan_recipe.inputs)
             elseif r.id in strip_members
                 hints = type_hints === nothing ? nothing :
                     Any[type_hints[canon_id(g, v.id)] for v in r.inputs]
@@ -10167,7 +10168,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     (r, callargs, scan_index, type_offset, slice)
             elseif terminal !== nothing
                 _lower_authored_scan_native!(body, r.op, callargs, nothing,
-                    scan_index; type_offset,
+                    scan_index; type_offset, given = r.inputs,
                     recycled = recycled(canon_id(g, only(r.outputs).id)),
                     terminals = (; items = terminal_records, scan_lhs = lhs,
                         eltype = declare_types ? _scan_terminal_eltype(valtype(only(r.outputs))) : nothing))
@@ -10185,7 +10186,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             elseif consumer === nothing
                 output = only(r.outputs)
                 _lower_authored_scan_native!(body, r.op, callargs, lhs, scan_index;
-                    type_offset, recycled = lhs === nm(output) ?
+                    type_offset, given = r.inputs, recycled = lhs === nm(output) ?
                         recycled(canon_id(g, output.id)) : nothing, columns,
                     element_type = _declared_buffer_eltype(declare_types, r),
                     typed = declare_types && _assigned_type(r, output) !== Any)
@@ -10262,7 +10263,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_slice_native!(body, scan_recipe.op, scan_args,
                     scan_offset, slice, callargs, lhs,
                     Expr(:ref, _CALLABLES_ARG, length(runtime_ops));
-                    type_offset = scan_type_offset)
+                    type_offset = scan_type_offset, given = scan_recipe.inputs)
                 continue
             end
             if r.op isa _BoundConstant

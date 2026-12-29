@@ -66,13 +66,15 @@ _called_plan(@nospecialize(op)) = nothing
 _called_plan(@nospecialize(op::PreparedKernel)) = (p = getfield(op, :plan); p isa Plan ? p : nothing)
 _called_plan(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp})) = _called_plan(getfield(op, :kernel))
 _called_plan(op::_AuthoredPlateCellOp) = _called_plan(op.plate)
-# Functions of Julia that call nothing they are given, first those that give no entry of it back either:
-# a dotted call collects a generator, which calls its function, and `vec.(xs)` holds what that gives. A
-# name that is missing here costs a question that the compiler answers, never a wrong value.
-const _CALL_NOTHING = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(===), :(!=), :(!==), :<, :<=, :>, :>=,
-    :(:), :min, :max, :muladd, :clamp, :inv, :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh,
-    :log1p, :expm1, :sign, :isfinite, :isnan, :getindex, :size, :axes, :length, :eachindex, :hcat, :vcat, :hvcat, :dot,
-    :ifelse, :zeros, :ones, :fill, :similar, :zero, :one)
+# Functions whose dotted call gives numbers and arrays of them, and other functions that call nothing they
+# are given, first those that give no entry of it back either: a dotted call collects a generator, which
+# calls its function, and `vec.(xs)` holds what that gives. A name that is missing here costs a
+# question that the compiler answers, never a wrong value.
+const _GIVE_NUMBERS = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(===), :(!=), :(!==), :<, :<=, :>, :>=,
+    :muladd, :inv, :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign,
+    :isfinite, :isnan, :log2, :log10, :exp2, :exp10, :logistic, :logit, :log1pexp, :log1mexp, :loggamma)
+const _CALL_NOTHING = (_GIVE_NUMBERS..., :(:), :min, :max, :clamp, :getindex, :size, :axes, :length, :eachindex, :hcat,
+    :vcat, :hvcat, :dot, :ifelse, :zeros, :ones, :fill, :similar, :zero, :one)
 const _CALL_NOTHING_ALONE = (_CALL_NOTHING..., :identity, :adjoint, :transpose, Symbol("'"), :view, :reshape, :vec, :float)
 # The names that `ex` hands to a call of another function than those, or runs through as a loop does,
 # and the names of values (`own`) that it calls, whatever function of Julia has the same name.
@@ -80,8 +82,7 @@ const _CALL_NOTHING_ALONE = (_CALL_NOTHING..., :identity, :adjoint, :transpose, 
 function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
     ex isa Expr && !(ex.head in (:quote, :inert)) || return names
     if Meta.isexpr(ex, :call) || _cell_dotted_call(ex)
-        callee = _kernel_split_callee_name(ex.args[1])
-        callee isa Symbol && startswith(String(callee), ".") && (callee = Symbol(String(callee)[2:end]))
+        callee = _undotted_callee(ex)
         called = _symbol_in(callee, own)
         called && push!(names, callee)
         !called && _symbol_in(callee, Meta.isexpr(ex, :call) ? _CALL_NOTHING_ALONE : _CALL_NOTHING) ||
@@ -95,6 +96,11 @@ function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
     foreach(a -> _handed_on!(names, a, own), ex.args)
     names
 end
+# `+` for `a .+ b` and `a + b`, `f` for `f.(x)` and `f(x)`.
+function _undotted_callee(ex::Expr)
+    callee = _kernel_split_callee_name(ex.args[1])
+    callee isa Symbol && startswith(String(callee), ".") ? Symbol(String(callee)[2:end]) : callee
+end
 # `x`, computed from `operands`: a copy if one of them may be a function that writes over it at its
 # next call, by their types. For numbers, arrays of them and Julia's functions it is `x` itself, and
 # the compiler leaves nothing of the question.
@@ -104,38 +110,62 @@ end
 
 # How a loop keeps the value of `r` for later cells or steps: `false` as it is, `true` as a copy, or
 # the positions of the inputs that decide it.
-function _kept_form(r::Recipe)
-    _reuses_storage(r) && return true
-    !r.effectful && !(r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp}) &&
-        _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) || return false
-    asked = _asked_inputs(r)
-    isempty(asked) ? false : asked
-end
+_kept_form(r::Recipe) = _reuses_storage(r) || _kept_form_of(r, _asked_inputs(r))
+_kept_form_of(r::Recipe, asked::Vector{Int}) = !isempty(asked) && !r.effectful &&
+    !(r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp}) && _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && asked
 _kept_form(r::Recipe, args) = (form = _kept_form(r); form isa Bool ? form : Any[args[i] for i in form])
 # The recipes of a cell or step whose value another call there may write over, with the form in which
 # each is kept: with one such call alone nothing does. To read an input that holds a function counts as a
 # call, since a generator calls its function wherever it is read, as in `s .* i`. `given` holds the types
-# of the inputs outside the cell, where they are known (`_given_types`).
+# of the inputs outside the cell, where they are known (`_given_types`). What holds no function by these,
+# and what Julia's functions give for it, needs no question: a cell that calls only those keeps its form.
 function _reused_recipes(p::Plan, given = nothing)
     reused = Dict{Int,Union{Bool,Vector{Int}}}()
-    holding = Set{ValueId}(canon_id(p.graph, v.id) for (k, v) in enumerate(p.have)
-        if (T = given === nothing ? valtype(v) : given[k]; T === Any || _may_call_others(T)))
+    id(v) = canon_id(p.graph, v.id)
+    data = Set{ValueId}()
+    inputs = Set{ValueId}()
+    for (k, v) in enumerate(p.have)
+        T = given === nothing ? valtype(v) : given[k]
+        push!(T === Any || _may_call_others(T) ? inputs : data, id(v))
+    end
     calls = 0
-    for r in p.recipes
-        (_may_call_given(r) || _any_of(v -> canon_id(p.graph, v.id) in holding, r.inputs)) && (calls += 1)
-    end
-    calls > 1 || return reused
+    forms = Pair{Int,Union{Bool,Vector{Int}}}[]
     for (i, r) in enumerate(p.recipes)
+        others = _calls_others(r)
+        asked = others ? Int[] : filter!(k -> !(id(r.inputs[k]) in data), _asked_inputs(r))
+        (others || !isempty(asked) || _any_of(v -> id(v) in inputs, r.inputs)) && (calls += 1)
+        others || !_gives_numbers(r) && !_all_of(v -> id(v) in data, r.inputs) || _holds_function(r.op) ||
+            foreach(v -> push!(data, id(v)), r.outputs)
         length(r.outputs) == 1 || continue
-        form = _kept_form(r)
-        form === false || (reused[i] = form)
+        form = _reuses_storage(r) || _kept_form_of(r, asked)
+        form === false || push!(forms, i => form)
     end
+    calls > 1 && foreach(((i, form),) -> reused[i] = form, forms)
     reused
 end
+_holds_function(@nospecialize(op)) = op isa _BoundConstant && _is_other_function(getfield(op, :value))
+# Whether `r` is a dotted calculation with numbers, as `exp.(x)` and `a .+ b`.
+function _gives_numbers(r::Recipe)
+    ex = r.source
+    ex isa Expr && (_cell_dotted_call(ex) || Meta.isexpr(ex, :call) && startswith(String(_dotted_name(ex)), ".")) || return false
+    callee = _undotted_callee(ex)
+    _symbol_in(callee, _GIVE_NUMBERS) && !_symbol_in(callee, _recipe_source_names(r))
+end
+_dotted_name(ex::Expr) = (f = _kernel_split_callee_name(ex.args[1]); f isa Symbol ? f : Symbol(""))
 # The types of what a plate gives to its cells. Of an axis only the entries are read there: one of
 # unknown type, as `1:n` is, is taken to hold no functions.
 _given_types(@nospecialize(callvalues), @nospecialize(atomic)) =
     Any[(T = valtype(v); T === Any && !(k in atomic) ? Nothing : T) for (k, v) in enumerate(callvalues)]
+# The same for the step of a scan, whose inputs are the carry, the entries, what is shared and the history.
+function _given_types(op::_AuthoredScanOp, inputs)
+    inputs === nothing && return nothing
+    atomic = typeof(op).parameters[2]
+    length(inputs) == length(op.kernel.plan.have) || return nothing
+    n = length(inputs) - _scan_has_history(op)
+    types = _given_types(inputs, atomic)
+    Any[types[1]; [types[k] for k in 2:n if !(k in atomic)]; [types[k] for k in 2:n if k in atomic];
+        (_scan_has_history(op) ? Any[types[end]] : Any[])]
+end
 # The statements of `x = value` with a copy of the value, for the emission of a loop. The copy
 # is a statement of its own, for which a program without allocations keeps an array. `keep` is
 # `false`, `true` or the operands that decide it.

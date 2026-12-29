@@ -128,9 +128,11 @@ function _may_call_others(@nospecialize(T), depth::Int = 0)
     T isa Type && depth < 8 || return true
     T <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing,Type,Module} && return false
     T <: AbstractArray && return _may_call_others(eltype(T), depth + 1)
-    T isa DataType && isconcretetype(T) && _julia_function(T) || return true
+    T isa DataType && isconcretetype(T) && (_julia_function(T) || _numbers_function(T)) || return true
     _any_of(S -> _may_call_others(S, depth + 1), fieldtypes(T))
 end
+# The functions of these packages are of numbers, and what they give is new.
+_numbers_function(@nospecialize(T)) = nameof(Base.moduleroot(_parentmodule(T))) in (:LogExpFunctions, :SpecialFunctions)
 # The value to keep of such a call: a copy of its own.
 _kept_value(x) = _owned_copy(_no_generator(x))
 _no_generator(x) = x
