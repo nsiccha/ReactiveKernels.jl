@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
+
 ## 0.2.452
 
 - `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
