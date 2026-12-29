@@ -109,6 +109,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :||
         choice!(b, s, lower!(b, s, args[1]), true, length(args) == 2 ? args[2] : Expr(:||, args[2:end]...))
     elseif head === :comparison
+        # A chain with a dot goes entry by entry.
+        written = RK.Emission.written_comparisons(ex)
+        written === ex || return lower!(b, s, written)
         # An operand in the middle stands in two comparisons, and Julia computes it once.
         any(sets_or_writes, args[3:2:end-2]) &&
             refuse("`", ex, "`, which sets or writes in its middle; do that on a line of its own")

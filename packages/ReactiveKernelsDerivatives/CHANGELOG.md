@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10
+
+- `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,
+  also with plain comparisons in it (`0.0 < b .< q`). It stopped with "a branch on a
+  BitVector". Needs ReactiveKernels 0.2.445.
+
 ## 0.1.9
 
 - The slope of `log1p.(-(1 ./ (1 .+ exp.(-x))))` keeps its digits. It was 3.5 % off at 34, `-Inf` at 40, 300
