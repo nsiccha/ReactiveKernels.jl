@@ -1132,8 +1132,8 @@ const _HOST_LENGTH_CHANGES = (push!, append!, pushfirst!, prepend!, insert!, pop
                               filter!, unique!, keepat!)
 const _HOST_OPERANDS = (:tuple, :vect, :ref, :vcat, :hcat, :typed_vcat, :typed_hcat, :hvcat, :string)
 # `ex` with what `f` gives for each operand, which it is called with in the order in which Julia
-# evaluates them: a keyword comes after the arguments. `fused`: with those of the dotted calls in it.
-function _host_operands(f, ex; fused = false)
+# evaluates them (`_host_operand_places`). `fused`: with those of the dotted calls in it.
+function _host_operands(f, ex; fused = false, dotted = false)
     keyword(a) = Meta.isexpr(a, ex.head === :tuple ? (:kw, :(=)) : :kw, 2)
     function operand(a)
         keyword(a) && return Expr(a.head, a.args[1], operand(a.args[2]))
@@ -1147,16 +1147,30 @@ function _host_operands(f, ex; fused = false)
         fused && _host_dot_call(a) ? _host_operands(f, a; fused) : f(a)
     end
     if ex.head === :. && fused
-        inner = _host_operands(f, Expr(:call, ex.args[1], ex.args[2].args...); fused)
+        inner = _host_operands(f, Expr(:call, ex.args[1], ex.args[2].args...); fused, dotted = true)
         return Expr(:., ex.args[1], Expr(:tuple, inner.args[2:end]...))
     end
     args = Any[ex.args...]
-    places = (ex.head === :call ? 2 : 1):length(args)
-    rank(a) = Meta.isexpr(a, :parameters) ? 2 : keyword(a) && ex.head === :call ? 1 : 0
-    for r in 0:2, k in places
-        rank(ex.args[k]) == r && (args[k] = operand(ex.args[k]))
-    end
+    _each(k -> args[k] = operand(ex.args[k]), _host_operand_places(ex; dotted))
     Expr(ex.head, args...)
+end
+# The places in `ex.args` of its operands, in the order in which Julia evaluates them. With a
+# keyword a call reads last the arguments that are only names (`Emission.call_order`); of these a
+# dotted call reads a field `p.a` with the others, and it takes its keywords after those.
+function _host_operand_places(ex; dotted = false)
+    places = collect(Int, (ex.head === :call ? 2 : 1):length(ex.args))
+    of(test) = filter(k -> test(ex.args[k])::Bool, places)
+    parameters = of(a -> Meta.isexpr(a, :parameters))
+    ex.head === :call || return Int[of(a -> !Meta.isexpr(a, :parameters)); parameters]
+    keywords, positional = of(a -> Meta.isexpr(a, :kw)), of(a -> !Meta.isexpr(a, (:kw, :parameters)))
+    isempty(keywords) && isempty(parameters) && return positional
+    if dotted
+        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) || Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
+        return Int[filter(k -> !name(ex.args[k]), positional); keywords; parameters; filter(k -> name(ex.args[k]), positional)]
+    end
+    listed = Int[positional; keywords]
+    _each(k -> append!(listed, fill(k, length(ex.args[k].args))), parameters)
+    unique(listed[Emission.call_order(ex.args[2:end])])
 end
 # `f.(a, b)` and `a .+ b`.
 _host_dot_call(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) ||
