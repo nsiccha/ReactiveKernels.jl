@@ -37,6 +37,8 @@ are recorded in the git history only.
   passed on, as in `map(g, (w,))`, the copy is allocated at every call.
   Nothing is copied where the kernel calls Julia's own functions with numbers, text and arrays of them. A
   struct of a package counts as a function, since it can be one.
+  Not covered: a form that keeps all digits can still read such an array after a later call, as `log.(e)`
+  does in `u = g(q); e = exp.(u); c = g(w); y = sum(log.(e)) + sum(c)`. There `y` is wrong, as before.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
   (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in

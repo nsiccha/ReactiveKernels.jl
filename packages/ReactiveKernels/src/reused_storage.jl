@@ -43,6 +43,7 @@ _calls_others(@nospecialize(op::_KernelSourceOp), source) = !(source isa Union{E
 function _asked_inputs(r::Recipe)
     asked = Int[i for (i, v) in enumerate(r.inputs) if valtype(v) === Any]
     isempty(asked) && return asked
+    r.op isa Function && _symbol_in(nameof(r.op), _CALL_NOTHING_ALONE) && return empty!(asked)
     p = _called_plan(r.op)
     p === nothing || return _any_of(_may_call_given, p.recipes) ? asked : empty!(asked)
     r.source isa Expr || return r.source isa Symbol ? empty!(asked) : asked
@@ -67,39 +68,33 @@ _called_plan(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp})) = _call
 _called_plan(op::_AuthoredPlateCellOp) = _called_plan(op.plate)
 # Functions of Julia that call nothing they are given. A name that is missing here costs a
 # question that the compiler answers, never a wrong value.
-const _ARITHMETIC = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(!=), :<, :<=, :>, :>=, :min, :max, :muladd,
-    :clamp, :inv, :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign,
-    :isfinite, :isnan)
-const _CALL_NOTHING = (_ARITHMETIC..., :(===), :(!==), :(:), :adjoint, :transpose, Symbol("'"), :getindex, :view, :size,
-    :axes, :length, :eachindex, :reshape, :vec, :hcat, :vcat, :hvcat, :dot, :ifelse, :zeros, :ones, :fill, :similar, :zero,
-    :one, :float)
-# The names that `ex` hands to a call of another function than those, and the names of values (`own`)
-# that it calls, whatever function of Julia has the same name. `sum(xs)` counts too: `xs` can be a
-# generator, which calls its function. The array of a dotted calculation is none: `sum(q .* a)`.
+const _CALL_NOTHING = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(===), :(!=), :(!==), :<, :<=, :>, :>=,
+    :(:), :min, :max, :muladd, :clamp, :inv, :adjoint, :transpose, Symbol("'"), :exp, :log, :sqrt, :abs, :abs2,
+    :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign, :isfinite, :isnan, :getindex, :view, :size, :axes, :length,
+    :eachindex, :reshape, :vec, :hcat, :vcat, :hvcat, :dot, :ifelse, :zeros, :ones, :fill, :similar, :zero, :one, :float)
+# The same undotted: `identity.(xs)` collects a generator, which calls its function.
+const _CALL_NOTHING_ALONE = (_CALL_NOTHING..., :identity)
+# The names that `ex` hands to a call of another function than those, or runs through as a loop does,
+# and the names of values (`own`) that it calls, whatever function of Julia has the same name.
+# `sum(xs)` counts too: `xs` can be a generator.
 function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
     ex isa Expr && !(ex.head in (:quote, :inert)) || return names
     if Meta.isexpr(ex, :call) || _cell_dotted_call(ex)
-        callee = _undotted_callee(ex)
+        callee = _kernel_split_callee_name(ex.args[1])
+        callee isa Symbol && startswith(String(callee), ".") && (callee = Symbol(String(callee)[2:end]))
         called = _symbol_in(callee, own)
         called && push!(names, callee)
-        reduces = !called && _symbol_in(callee, _REDUCTIONS)
-        !called && _symbol_in(callee, _CALL_NOTHING) ||
-            foreach(a -> reduces && _is_calculated_array(a, own) || _kernel_collect_symbols!(names, a),
-                ex.head === :call ? view(ex.args, 2:length(ex.args)) : (ex.args[2]::Expr).args)
+        !called && _symbol_in(callee, Meta.isexpr(ex, :call) ? _CALL_NOTHING_ALONE : _CALL_NOTHING) ||
+            foreach(a -> _kernel_collect_symbols!(names, a), ex.head === :call ? view(ex.args, 2:length(ex.args)) :
+                                                             (ex.args[2]::Expr).args)
+    elseif Meta.isexpr(ex, (:generator, :for))
+        foreach(a -> _kernel_collect_symbols!(names, a), ex.head === :for ? view(ex.args, 1:1) : view(ex.args, 2:length(ex.args)))
+    elseif Meta.isexpr(ex, :...) || Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], (:tuple, :parameters))
+        _kernel_collect_symbols!(names, last(ex.args))
     end
     foreach(a -> _handed_on!(names, a, own), ex.args)
     names
 end
-const _REDUCTIONS = (:sum, :prod, :maximum, :minimum, :extrema, :count, :any, :all)
-# `+` for `a .+ b` and `a + b`, `f` for `f.(x)` and `f(x)`.
-function _undotted_callee(ex::Expr)
-    callee = _kernel_split_callee_name(ex.args[1])
-    callee isa Symbol && startswith(String(callee), ".") ? Symbol(String(callee)[2:end]) : callee
-end
-_is_calculated_array(ex, own) = ex isa Expr && _is_dotted_call(ex) &&
-    (f = _undotted_callee(ex); !_symbol_in(f, own) && _symbol_in(f, _ARITHMETIC))
-_is_dotted_call(ex::Expr) = _cell_dotted_call(ex) || Meta.isexpr(ex, :call) &&
-    (f = _kernel_split_callee_name(ex.args[1]); f isa Symbol && startswith(String(f), "."))
 # `x`, computed from `operands`: a copy if one of them may be a function that writes over it at its
 # next call, by their types. For numbers, arrays of them and Julia's functions it is `x` itself, and
 # the compiler leaves nothing of the question.
@@ -118,12 +113,16 @@ function _kept_form(r::Recipe)
 end
 _kept_form(r::Recipe, args) = (form = _kept_form(r); form isa Bool ? form : Any[args[i] for i in form])
 # The recipes of a cell or step whose value another call there may write over, with the form in which
-# each is kept: with one such call alone nothing does.
-function _reused_recipes(p::Plan)
+# each is kept: with one such call alone nothing does. To read an input that holds a function counts as a
+# call, since a generator calls its function wherever it is read, as in `s .* i`. `given` holds the types
+# of the inputs outside the cell, where they are known (`_given_types`).
+function _reused_recipes(p::Plan, given = nothing)
     reused = Dict{Int,Union{Bool,Vector{Int}}}()
+    holding = Set{ValueId}(canon_id(p.graph, v.id) for (k, v) in enumerate(p.have)
+        if (T = given === nothing ? valtype(v) : given[k]; T === Any || _may_call_others(T)))
     calls = 0
     for r in p.recipes
-        _may_call_given(r) && (calls += 1)
+        (_may_call_given(r) || _any_of(v -> canon_id(p.graph, v.id) in holding, r.inputs)) && (calls += 1)
     end
     calls > 1 || return reused
     for (i, r) in enumerate(p.recipes)
@@ -133,6 +132,10 @@ function _reused_recipes(p::Plan)
     end
     reused
 end
+# The types of what a plate gives to its cells. Of an axis only the entries are read there: one of
+# unknown type, as `1:n` is, is taken to hold no functions.
+_given_types(@nospecialize(callvalues), @nospecialize(atomic)) =
+    Any[(T = valtype(v); T === Any && !(k in atomic) ? Nothing : T) for (k, v) in enumerate(callvalues)]
 # The statements of `x = value` with a copy of the value, for the emission of a loop. The copy
 # is a statement of its own, for which a program without allocations keeps an array. `keep` is
 # `false`, `true` or the operands that decide it.
@@ -153,10 +156,10 @@ function _keep_last!(block::Expr, written::Int, form, args, out)
 end
 # The locals of the program of `q` that hold the values of the recipes `indices` of `p` and are kept as
 # copies, with `true` or the names of the operands that decide it.
-function _kept_locals(p::Plan, indices, q::Plan)
+function _kept_locals(p::Plan, indices, q::Plan, given = nothing)
     names = _varnames(q)
     kept = Dict{Symbol,Union{Bool,Vector{Any}}}()
-    for (i, form) in _reused_recipes(p)
+    for (i, form) in _reused_recipes(p, given)
         i in indices || continue
         r = p.recipes[i]
         kept[names[canon_id(q.graph, only(r.outputs).id)]] =

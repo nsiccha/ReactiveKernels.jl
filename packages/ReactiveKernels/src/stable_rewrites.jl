@@ -891,6 +891,39 @@ function _rw_named_value(x, env)
     nothing
 end
 
+# What the copy `ex` (`reused_storage.jl`) holds the value of, if that reads the result of a call, or
+# `nothing`. A function can give storage that it writes over at its next call: `log.(e)` with
+# `e = copy(exp.(u))` and `u = g(q)` is `u` as it was, which nothing holds any more.
+function _rw_copied_result(ex, ctx, env)
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 && _rw_is_copy(_rw_resolve(ex.args[1], @__MODULE__)) || return nothing
+    value = _rw_named_value(ex.args[2], env)
+    value isa Expr && _rw_reads_result(value, ctx, env) ? value : nothing
+end
+_rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside
+# Whether `x`, computed again where it is read, reads such a result.
+function _rw_reads_result(x, ctx, env)
+    x isa Symbol && return _rw_names_result(x, ctx, env)
+    x isa Expr || return false
+    Meta.isexpr(x, :call) || return true
+    f = _rw_resolve(x.args[1], @__MODULE__)
+    operands = @view x.args[(_rw_is_broadcasted(f) ? 3 : 2):end]
+    !_rw_computes(f, operands) || _any_of(a -> _rw_reads_result(a, ctx, env), operands)
+end
+# Whether `name` can hold one. What a dotted call or arithmetic computed is new, and an input of the
+# program is no result of its calls.
+function _rw_names_result(name::Symbol, ctx, env)
+    haskey(env, name) || return _symbol_get(ctx.counts, name, 0) > 0
+    value = _rw_named_value(name, env)
+    Meta.isexpr(value, :let) && (value = _rw_peel_let(value, _ -> true))
+    value === nothing || value isa Union{Expr,_RwOuter,_RwRounding,_RwBeforeWrite} || return false
+    Meta.isexpr(value, :call) || return true
+    f = _rw_resolve(value.args[1], @__MODULE__)
+    !(_rw_is_copy(f) || _rw_materializes(f) && _rw_is_dotted_node(value.args[2]) ||
+      !_rw_is_broadcasted(f) && _rw_computes(f, @view(value.args[2:end])))
+end
+_rw_is_dotted_node(x) = Meta.isexpr(x, :call) && _rw_is_broadcasted(_rw_resolve(x.args[1], @__MODULE__))
+_rw_computes(f, operands) = _rw_materializes(f) || _rw_is_broadcasted(f) || f === _native_mul || _rw_new_value(f, operands)
+
 # The calls `_rw_view` reads through to the dotted call they hold.
 _rw_wrapper(f) = f === _native_broadcast_materialize || f === Base.Broadcast.materialize ||
     f === _cell_array_broadcast || f === _cell_array_materialize || f === _cell_array_as
@@ -918,7 +951,7 @@ function _rw_view(ex, ctx::_RwContext, env)
     f = _rw_resolve(callee, @__MODULE__)
     f === nothing && return nothing
     # A copy holds the values of what it copies (`reused_storage.jl`).
-    (f === _owned_copy || f === _owned_copy_beside) && !isempty(args) &&
+    _rw_is_copy(f) && !isempty(args) &&
         return _rw_view(_rw_named_value(args[1], env), ctx, env)
     # A materialized or lazy cell array of a broadcast holds its entries as
     # they are (`_cell_array_materialize` of a `Broadcasted` keeps each one).
@@ -2700,7 +2733,11 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             value = a[2]
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
-            _rw_define!(scope, a[1], definition)
+            # What a copy is made of may be computed from storage that a later call writes over. The
+            # copy then stands for its definition only where all of this is of numbers.
+            copied = _rw_copied_result(value, ctx, env)
+            _rw_define!(scope, a[1], something(copied, definition))
+            copied === nothing || (scope.before_write[] = true; _rw_set!(scope, a[1], _RwBeforeWrite(copied)))
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end

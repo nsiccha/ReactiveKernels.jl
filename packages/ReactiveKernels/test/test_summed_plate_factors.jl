@@ -1833,6 +1833,13 @@ end
         @test slopes[i] ≈ Float64((at(step) - at(-step)) / 2step) rtol = 1e-10
     end
 end
+# Inputs with the names of the steps that a factor is computed in.
+@kernel named_step_1(y::Vector{Float64}, step_1::Float64) = begin z = plate(y) do yi; step_1 * (yi / step_1)^2; end; total = sum(z) end
+@kernel named_step_2(y::Vector{Float64}, step_2::Float64) = begin z = plate(y) do yi; step_2 * (yi / step_2)^2; end; total = sum(z) end
+@kernel named_step_3(y::Vector{Float64}, step_3::Float64) = begin z = plate(y) do yi; step_3 * (yi / step_3)^2; end; total = sum(z) end
+@testset "an input with the name of a step" for kernel in (named_step_1, named_step_2, named_step_3)
+    @test prepare(kernel)([0.3, -1.2, 2.5], 1.7) ≈ sum(1.7 .* ([0.3, -1.2, 2.5] ./ 1.7) .^ 2)
+end
 
 @testset "two calls that differ in the type of a literal: $name" for (name, _) in TYPED_FORMS
     cell, spec, y = getglobal(@__MODULE__, Symbol(:typed_cell_, name)), getglobal(@__MODULE__, Symbol(:typed_, name)), [1.0, 3.0]

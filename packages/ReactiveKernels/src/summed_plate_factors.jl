@@ -1174,7 +1174,8 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
         known(computed) ? (tried[step] = Symbol(step, "_tried")) :
             step === computed || push!(calls, Expr(:(=), step, computed))
         # A shared value has the name of this factor too: another plate can be divided by the same one.
-        used[step] = step === computed ? Symbol(prefix, "_", step, "_used") : Symbol(step, "_used")
+        # It can be called `step_2` itself.
+        used[step] = step === computed ? Symbol(prefix, "_shared_", step, "_used") : Symbol(step, "_used")
     end
     # A sign or a size has no name of its own and stands around the name of a step.
     trying(a) = a isa Symbol ? get(tried, a, a) : known(a) ? through(trying, a) : a

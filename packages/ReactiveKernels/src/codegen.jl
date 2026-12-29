@@ -5863,7 +5863,7 @@ Base.@nospecializeinfer function _plate_shared_invariants(
     # every copy of the cells reads it, and none declares it again
     # (`_lower_authored_plate_loop_native!`).
     declared = Set{Symbol}()
-    reused = _reused_recipes(inner)
+    reused = _reused_recipes(inner, _given_types(callvalues, atomic))
     for (recipe_index, recipe) in enumerate(inner.recipes)
         output = only(recipe.outputs)
         cid = canon_id(g, output.id)
@@ -6316,7 +6316,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
             arguments = Any[_lane_argument(program, last(pair)) for pair in kept]
             append!(region_lanes.lanes, (lane for (_, lane) in lanes if first(lane) in arguments))
         end
-        push!(regions, (; region.indices, kept = _kept_locals(inner, region.indices, q), ast = program, offset = length(runtime_ops),
+        push!(regions, (; region.indices, kept = _kept_locals(inner, region.indices, q, _given_types(callvalues, atomic)), ast = program, offset = length(runtime_ops),
                         inputs = q.have, outputs = q.want, slot_arguments = arguments,
                         slots = Symbol[slot for slot in arguments if slot isa Symbol]))
         append!(runtime_ops, _table_ops(region_constants, region_callables, region_recipes))
@@ -7218,7 +7218,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     cells || append!(body.args, share_tables)
     # What the plate computes once for several cells, a later cell reads after other
     # calls: it is kept as a copy where one of those may write over it (`_kept_form`).
-    reused = _reused_recipes(inner)
+    reused = _reused_recipes(inner, _given_types(callvalues, atomic))
     function lower_kept!(block, recipe_index, args, out, operation, looped)
         written = length(block.args)
         lower_recipe!(block, recipe_index, args, out, operation, looped)
