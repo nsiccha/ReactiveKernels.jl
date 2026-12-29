@@ -72,7 +72,7 @@ function row(f, stored, n)
         _, value = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, slope), Const(y),
                             Duplicated(slots(), slots()))
         right, expected = by_hand(f, x, y)
-        value ≈ right && all(same, slope, expected) ? "right" :
+        value ≈ right && all(same.(slope, expected)) ? "right" :
             "WRONG: value $value for $right, gradient $slope for $expected"
     catch err
         "ERROR: " * first(eachsplit(sprint(showerror, err), '\n'))
