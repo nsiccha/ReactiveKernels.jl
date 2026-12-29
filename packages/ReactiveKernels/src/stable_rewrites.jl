@@ -2935,7 +2935,7 @@ _rw_is_dotted_node(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
 _rw_dots_numbers(x) = _rw_is_dotted_node(x) && _rw_numbers(_rw_resolve(x.args[2], @__MODULE__))
 _rw_numbers(f) = f === _native_mul || _any_of(g -> g === f, (+, -, *, /, \, ^)) || _rw_of_numbers(f)
 _rw_own_operation(f) = !(f isa Union) &&
-    Base.moduleroot(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) === @__MODULE__
+    _module_root(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) === @__MODULE__
 # Whether `op`, a function, a type, an object that can be called or a step of a program, may run a
 # function that is not Julia's own, apart from its operands. Not every operation is known.
 function _rw_runs_others(op)
