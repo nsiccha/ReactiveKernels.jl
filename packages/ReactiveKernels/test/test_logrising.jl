@@ -100,4 +100,122 @@ end
     @test reverse[1] === (Float32(both_cut(2.5f0, 3.0)[2]), both_cut(2.5f0, 3.0)[3])
 end
 
+@kernel gamma_steps(a::Float64, m::Vector{Float64}) = begin
+    lp::Float64 = begin
+        total = 0.0
+        for i in eachindex(m)
+            k = m[i]
+            total += SpecialFunctions.loggamma(a + k) - SpecialFunctions.loggamma(a)
+        end
+        total
+    end
+end
+
+@testset "the authored difference of two log-gammas keeps a fractional count's increment" begin
+    # `loggamma(a + m) - loggamma(a)` in a kernel becomes `_rk_gamma_increment`. Above 32
+    # a fractional count took the plain difference, which loses the increment at a large
+    # shape: at a = 1e16 and m = 40.5 it gave 1408 where 1492.08 is right.
+    step = ReactiveKernels._rk_gamma_increment
+    f = SpecialFunctions.loggamma
+    for a in (256.0, 1e3, 1e6, 1e9, 1e12, 1e16), m in (32.5, 33.25, 40.5, 64.5, 1000.75)
+        expected = reference(a, m)[1]
+        for count_first in (false, true)
+            @test step(f, a, m, count_first, false) ≈ expected rtol = 2e-14
+            @test step(f, a, m, count_first, true) ≈ -expected rtol = 2e-14
+        end
+        # The same value as a whole count's path gives beside it.
+        @test step(f, a, m, false, false) === rising(a, m)
+        # The partials are the graph's, as for a whole count.
+        value, da, dm = derivative_cut(rising, (true, true), a, m)
+        # No absolute tolerance: at a = 1e16 the slope itself is of that size.
+        @test da ≈ reference(a, m)[2] rtol = 2e-13
+        @test dm === Float64(SpecialFunctions.digamma(a + m))
+    end
+    # The plain difference is what loses it.
+    @test !isapprox(f(1e16 + 40.5) - f(1e16), reference(1e16, 40.5)[1]; rtol = 1e-2)
+    # Below the expansion's first shape the plain difference stands, and it is accurate there.
+    for a in (0.7, 2.5, 240.0), m in (32.5, 40.5, 1000.75)
+        @test step(f, a, m, false, false) === f(a + m) - f(a)
+        @test step(f, a, m, true, false) === f(m + a) - f(a)
+        @test step(f, a, m, false, true) === f(a) - f(a + m)
+        @test step(f, a, m, false, false) ≈ reference(a, m)[1] rtol = 2e-13
+    end
+    # A count that is no number, a shape below zero and a shape of another number type keep
+    # the authored difference with its errors and its type.
+    @test isnan(step(f, 1e6, NaN, false, false))
+    @test step(f, 1f6, 40.5f0, false, false) === f(1f6 + 40.5f0) - f(1f6)
+    @test step(f, big"1e6", 40.5, false, false) == f(big"1e6" + 40.5) - f(big"1e6")
+    @test step(f, -1.5, 40.5, false, false) === f(-1.5 + 40.5) - f(-1.5)
+    @test_throws DomainError step(f, -2.5, 40.5, false, false)
+    # In a kernel, through the rewrite; without it the plain difference stands.
+    counts = [32.5, 40.5, 64.5, 3.0, 40.0]
+    @test occursin("_rk_gamma_increment", string(code_expr(prepare(gamma_steps))))
+    @test !occursin("_rk_gamma_increment", string(code_expr(prepare(gamma_steps; simplify = false))))
+    for a in (1e3, 1e12, 1e16)
+        expected = sum(reference(a, m)[1] for m in counts)
+        @test prepare(gamma_steps)(a, counts) ≈ expected rtol = 2e-13
+    end
+    @test !isapprox(prepare(gamma_steps; simplify = false)(1e16, counts),
+        sum(reference(1e16, m)[1] for m in counts); rtol = 1e-2)
+end
+
+@testset "a count below zero keeps the increment at a large shape" begin
+    # `loggamma(a + m) - loggamma(a)` with m < 0 took the plain difference at every
+    # shape. At a = 1e16 that is 2.9 % off for m = -40.5, and wholly wrong for -0.5.
+    # From a shape of 256 on, with a + m at least 256 and at least half the shape, it
+    # takes the differenced expansion.
+    step = ReactiveKernels._rk_gamma_increment
+    f = SpecialFunctions.loggamma
+    for a in (1e3, 1e6, 1e9, 1e12, 1e16), m in (-0.5, -3, -40.5, -70, -200.25)
+        expected, expected_slope = reference(a, m)
+        @test rising(a, m) ≈ expected rtol = 2e-14
+        for count_first in (false, true)
+            @test step(f, a, m, count_first, false) ≈ expected rtol = 2e-14
+            @test step(f, a, m, count_first, true) ≈ -expected rtol = 2e-14
+        end
+        value, da, dm = derivative_cut(rising, (true, true), a, m)
+        @test value === rising(a, m)
+        @test da ≈ expected_slope rtol = 2e-13
+        @test dm ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
+    end
+    @test !isapprox(f(1e16 - 40.5) - f(1e16), reference(1e16, -40.5)[1]; rtol = 1e-2)
+    # Where a + m is below 256 or below half the shape the plain difference stands,
+    # and it is accurate there.
+    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (300.0, -44.5), (2.5, -1), (240.0, -3.5))
+        @test rising(a, m) === f(a + m) - f(a)
+        @test step(f, a, m, false, false) === f(a + m) - f(a)
+        @test rising(a, m) ≈ reference(a, m)[1] rtol = 2e-13
+    end
+    # Below half the shape the expansion would lose the slope (1.4e-9 off here), so
+    # the two digammas stand, which are accurate there.
+    let (a, m) = (1e12, -999_999_999_000.0)
+        value, da, dm = derivative_cut(rising, (true, true), a, m)
+        @test !ReactiveKernels._logrising_stirling_domain(a, m)
+        @test da ≈ reference(a, m)[2] rtol = 2e-13
+    end
+    # A count above zero answers as before the change of the domain.
+    for a in (0.7, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
+        before = (a >= 256) & isfinite(a) & (m >= 0) & isfinite(zero(a) + m)
+        @test ReactiveKernels._logrising_stirling_domain(a, m) === before
+    end
+    @test !ReactiveKernels._logrising_stirling_domain(1e6, -Inf)
+    @test !ReactiveKernels._logrising_stirling_domain(Inf, -1.0)
+end
+
+@testset "a shape that is a whole number" begin
+    # A product of the factors, or `a + m`, does not fit into the shape's own type.
+    for (a, m) in ((1000, 20), (1000, 32), (12, 30), (100000, 33), (Int8(100), Int8(30)), (Int16(200), Int16(32700)),
+            (Int16(30000), Int16(5000)), (Int32(2_000_000_000), Int32(200_000_000)), (UInt32(10), 20),
+            (UInt64(1000), -3), (3000//1, -5//2), (3000//1, 5), (true, 3))
+        value, slope, in_count = @inferred both_cut(a, m)
+        @test (value, slope, in_count) === both_cut(Float64(a), m)
+        expected, expected_slope = reference(a, m)
+        @test (@inferred rising(a, m)) === value
+        @test value ≈ expected rtol = 2e-13
+        @test slope ≈ expected_slope rtol = 2e-12
+        @test in_count ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
+    end
+    @test ReactiveKernels._logrising_value(big(1000), 32) isa BigFloat
+end
+
 end

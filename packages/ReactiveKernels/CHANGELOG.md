@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.430
+
+- **Fixed: `loggamma(a + m) - loggamma(a)` lost its digits at a large `a`.** The
+  difference of two large numbers replaced the increment for a count `m` that is
+  no whole number and above 32, and for every count below zero. At `a = 1e6` the
+  result was off in the 11th or 12th digit, and at `a = 1e16` it was wrong: 1408
+  where 1492.08 is right for `m = 40.5`, and 0 where -18.42 is right for `m = -0.5`.
+  From `a = 256` on, these counts now go through the same series as a whole
+  count. A count below zero does so while `a + m` is at least 256 and at least
+  half of `a`. Two forms are not rewritten and still give what plain Julia gives: a
+  difference written with a minus, `loggamma(a) - loggamma(a - k)`, and one whose
+  `a` or `m` is neither a name nor a number, such as
+  `loggamma(a[i] + m[i]) - loggamma(a[i])` in a plate. There, name both first:
+  `x = a[i]; n = m[i]; loggamma(x + n) - loggamma(x)`.
+
 ## 0.2.429
 
 - **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
