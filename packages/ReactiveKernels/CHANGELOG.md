@@ -40,6 +40,9 @@ are recorded in the git history only.
   A form that keeps all digits read such an array after a later call, also without a loop, as `log.(e)`
   did in `u = g(q); e = exp.(u); c = g(w); y = sum(log.(e)) + sum(c)`. It now reads a copy, for which
   `prepare_nonallocating` allocates at every call.
+  Kernels that `vectorize` evaluates at many positions had the same fault, also with `reuse = true`: what does
+  not depend on the position is computed ahead for all cells, and cells with equal arguments share a call. So
+  had the total and the entries of a `plate` that gives such arrays, as `sum(p)` and `p[1]` with one cell.
   Not covered, and wrong as before: a kernel that the caller gives such an array itself and that calls the
   function, a method of a package for `*`, `getindex` or another function of Julia that gives such an
   array, a `plate` over a list of generators without a declared type, a kernel that is called in the
