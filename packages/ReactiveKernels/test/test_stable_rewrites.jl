@@ -1092,6 +1092,12 @@ end
     @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
     @test prepare(stable_dotted_sigmoid_minus)([0.5, 40.0]) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
 end
+# An index vector that can refuse to be read.
+struct GatedIndex <: AbstractVector{Int}
+    open::Base.RefValue{Bool}
+end
+Base.size(::GatedIndex) = (2,)
+Base.getindex(v::GatedIndex, i::Int) = v.open[] ? i : throw(ArgumentError("not open"))
 @testset "the written logistic with dots, of which only the logarithm is read" begin
     x = collect(range(-3.0, 3.0; length = 1000))
     for p in _STABLE_REWRITE_PREPARERS
@@ -1123,6 +1129,21 @@ end
     @test k(Base.broadcasted(sqrt, [4.0]), [0.5, 1.0]) == 1.5
     @test_throws DomainError k(Base.broadcasted(sqrt, [-1.0]), [0.5, 1.0])
     @test_throws MethodError k(Base.broadcasted(-, [1.0], [1.0], [1.0]), [0.5, 1.0])
+    # Places without a number, and a view whose index is read from an array of a package's own.
+    @test_throws UndefRefError k(Ref{Union{}}(), [0.5, 1.0])
+    @test_throws UndefRefError k(Vector{Union{}}(undef, 1), [0.5, 1.0])
+    @test_throws UndefRefError k(view(Vector{Union{}}(undef, 1), 1:1), [0.5, 1.0])
+    @test k(Union{}[], [0.5, 1.0]) == 1.5
+    gate = GatedIndex(Ref(true))
+    z = view([1.0, 2.0], gate)
+    @test k(z, [0.5, 1.0]) == 1.5
+    gate.open[] = false
+    @test_throws ArgumentError k(z, [0.5, 1.0])
+    # A view with an index of Julia's own is as plain as the array.
+    for z in (view([1.0, 2.0], 1:2), view([1.0, 2.0], :), view([1.0, 2.0], [2, 1]), view([1.0 2.0; 3.0 4.0], 2, :), view([1.0, 2.0], 2:-1:1))
+        @test k(z, [0.5, 1.0]) == 1.5
+        @test RK._rw_plain_entries(z)
+    end
 end
 
 # The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and

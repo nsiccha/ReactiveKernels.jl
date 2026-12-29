@@ -3132,10 +3132,15 @@ end
 @inline _rw_never_throws(::Union{typeof(+),typeof(-),typeof(*),typeof(/),typeof(_native_mul)}, a, b) = true
 @inline _rw_never_throws(::Union{typeof(-),_RwExp}, a) = true
 @inline _rw_never_throws(f, args...) = false
-@inline _rw_plain_entries(::Union{_RwPlainNumber,Bool}) = true
-@inline _rw_plain_entries(::Union{Array{<:Union{_RwPlainNumber,Bool}},SubArray{<:Union{_RwPlainNumber,Bool},<:Any,<:Array},
-    Base.RefValue{<:Union{_RwPlainNumber,Bool}},Tuple{Vararg{Union{_RwPlainNumber,Bool}}}}) = true
+const _RwPlainIndex = Union{Base.BitInteger,Base.OneTo{Int},Base.Slice{Base.OneTo{Int}},UnitRange{<:Base.BitInteger},
+                            StepRange{<:Base.BitInteger,<:Base.BitInteger},Vector{Int}}
+@inline _rw_plain_entries(::Union{_RwPlainNumber,Bool,Tuple{Vararg{Union{_RwPlainNumber,Bool}}}}) = true
+@inline _rw_plain_entries(::Union{Array{T},SubArray{T,<:Any,<:Array,<:Tuple{Vararg{_RwPlainIndex}}},Base.RefValue{T}}) where {T} =
+    _rw_plain_type(T)
 @inline _rw_plain_entries(_) = false
+# Every place of an array of these holds a number. `Union{}` is a subtype of each of them too,
+# and a place of that type throws when it is read. So may an index vector of a package's own.
+@inline _rw_plain_type(::Type{T}) where {T} = isbitstype(T) && T <: Union{_RwPlainNumber,Bool}
 @inline _rw_all_plain() = true
 @inline _rw_all_plain(a, others...) = _rw_plain_entries(a) && _rw_all_plain(others...)
 # The function and the operands of a dotted call that is part of a broadcast, or `nothing`.
