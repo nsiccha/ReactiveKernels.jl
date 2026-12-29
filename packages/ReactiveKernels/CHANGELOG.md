@@ -174,11 +174,12 @@ are recorded in the git history only.
 - One `@traceable` method of a function of Julia's own, as `Base.size` for a type of yours, no longer
   makes such a method allocate wherever it asks `size(A, 1)` of a plain matrix. A graphics card
   refused that method. The values were right.
-- Another package's `similar` for its own element type no longer makes Julia discard compiled code of
-  sums over plates and of methods, which it then compiled again.
-- Loading DataStructures no longer makes Julia discard compiled code of the preparation with bound
-  data and of gradients, which it then compiled again. This was so since repeated data rows are
-  prepared once.
+- Preparing a summed plate or collecting the input types of a scan used to depend on
+  `similar` for unrelated element types. Loading another package could then make Julia
+  recompile that code. These steps now give their lists explicit types.
+- When preparing a kernel with repeated data rows, ReactiveKernels now collects the
+  columns each row reads without depending on the iteration methods of DataStructures.
+  Loading DataStructures can still make Julia recompile some expression rewrites.
 - `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
   `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
   ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.24 and ReactiveKernelsJS 0.1.13.
