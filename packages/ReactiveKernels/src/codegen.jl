@@ -6880,12 +6880,16 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
             _cell_array_function(first(call.args)) === sum || return call
         operand = last(call.args)
-        if length(call.args) == 2 && _cell_materialize(operand)
-            # The dotted form checks its actual element type at the call.
-            T = get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any)
-            T in (Float32, Float64) || return call
+        if _cell_materialize(operand)
+            # `sum(dots)` or `sum(f, dots)`. The slot holds the entries, whose type
+            # `f` can change; the call checks their actual type.
+            _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), call.args) && return call
+            T = length(call.args) == 2 ?
+                get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any) :
+                _plate_dots_eltype(lanes, p, inputs, operand)
+            T in (Float32, Float64) && _plate_sum_takes_view(lanes, p, inputs, call, T) || return call
             helper = :_plate_broadcast_sum
-            args = (first(call.args), operand.args[2])
+            args = (call.args[1:end-1]..., operand.args[2])
         else
             # Only a vector computed in this cell. A nested plate already
             # stores its output in its own lane or streams it into the sum.
@@ -6911,10 +6915,10 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
     lowered === source ? nothing : lowered
 end
 
-# Whether `sum(y)` or `sum(f, y)` picks the same methods for a view of a kept array
-# as for the `Vector{T}` of the authored line. An author's own `sum` or `mapreduce`
-# for their function and a `Vector` does not take a view. Such a sum stays as it is
-# written, and its cell makes the vector.
+# Whether `sum(y)` or `sum(f, y)`, where `y` may be a dotted expression, picks the
+# same methods for a view of a kept array as for the `Vector{T}` of the authored
+# line. An author's own `sum` or `mapreduce` for their function and a `Vector` does
+# not take a view. Such a sum stays as it is written, and its cell makes the vector.
 #
 # The array cannot get each cell's length instead (`resize!`): Enzyme repeats every
 # change of length on the shadow and takes it back in the reverse pass, so after one
@@ -6923,9 +6927,7 @@ end
 Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, call::Expr, @nospecialize(T))
     F = typeof(identity)
     if length(call.args) == 3
-        types = _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any)
-                                   for (name, v) in inputs))
-        F = _nonalloc_expr_type(types, _plate_sum_function(call.args[2]))
+        F = _plate_sum_type(lanes, p, inputs, call.args[2])
         F isa DataType && (isconcretetype(F) || F <: Type) || return false
     end
     V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
@@ -6935,7 +6937,11 @@ Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, c
     (length(call.args) == 3 ? same(typeof(sum), F) : same(typeof(sum))) &&
         same(typeof(mapreduce), F, typeof(Base.add_sum))
 end
-# The function of a sum with each `Module.name` in it as a `GlobalRef`.
+# The type of an operand of a sum over the cell's own names, each `Module.name` in
+# it read as a `GlobalRef`.
+Base.@nospecializeinfer _plate_sum_type(lanes, p::Plan, inputs, @nospecialize(ex)) = _nonalloc_expr_type(
+    _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any) for (name, v) in inputs)),
+    _plate_sum_function(ex))
 _plate_sum_function(x) = x
 function _plate_sum_function(x::Expr)
     if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
@@ -6943,6 +6949,13 @@ function _plate_sum_function(x::Expr)
         owner isa Module && return GlobalRef(owner, x.args[2].value)
     end
     Expr(x.head, (_plate_sum_function(a) for a in x.args)...)
+end
+
+# The element type of a dotted vector over the cell's own names, `Any` where
+# the names' types do not tell it.
+Base.@nospecializeinfer function _plate_dots_eltype(lanes, p::Plan, inputs, @nospecialize(dots))
+    V = _plate_sum_type(lanes, p, inputs, dots)
+    V isa DataType && V <: Vector && isconcretetype(V) ? eltype(V) : Any
 end
 
 # The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
