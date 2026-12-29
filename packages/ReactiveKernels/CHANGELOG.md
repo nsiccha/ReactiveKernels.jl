@@ -24,6 +24,9 @@ are recorded in the git history only.
 
 ## 0.2.445
 
+- The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
+  output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
+  vector. Small integers now widen as in Julia's `sum`, also for a declared output type.
 - A kernel that calls a function which writes over its last result, as every program of
   `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
   values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls

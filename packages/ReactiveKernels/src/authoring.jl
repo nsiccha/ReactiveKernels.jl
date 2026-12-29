@@ -8753,8 +8753,11 @@ recipes that depend only on shared scalar ports are computed once, and the
 single scalar `want` is mapped over the batched values and reduced (a sum by
 default). Pass `reduce = nothing` to collect the per-element wants instead.
 
-The generated map/reduction form is allocation-free for native reducing
-execution. See [`lower_batched`](@ref). `simplify` is as for
+The native sum needs no intermediate array for a concrete numeric result.
+It infers the cell type even for empty inputs and widens small integers as
+Julia's `sum` does. When inference leaves the result unknown, it collects
+the cells for `sum`. Declare the output type to give an empty batch a zero
+in that case. See [`lower_batched`](@ref). `simplify` is as for
 [`prepare`](@ref): unless it is `false`, numerically fragile compositions are
 computed in their stable form (`log(exp(u))` as `u`).
 """

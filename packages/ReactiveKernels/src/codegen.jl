@@ -6076,8 +6076,9 @@ end
 # The type a value of type `T` has once assigned to a local of type `D`.
 _assigned_value_type(@nospecialize(D), @nospecialize(T)) =
     D === Any ? T : isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
-function _declared_body_type(declared, recipe, output, T)
-    D = declared ? _assigned_type(recipe, output) : Any
+_declared_body_type(declared, recipe, output, T) =
+    _declared_body_type(declared ? _assigned_type(recipe, output) : Any, T)
+function _declared_body_type(D, T)
     D === Any && return T
     isconcretetype(D) && return D
     # An abstract declaration can still change the value's concrete type,
@@ -11324,6 +11325,29 @@ end
 _replicated_lane_producer(r::Recipe) =
     r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} || _lane_source_eligible(r)
 
+# Infer a broadcast read without indexing, even on empty axes. A custom
+# array's getindex can give a more precise type than its eltype.
+@inline _batched_read_type(arg, ::NTuple{N,Any}) where {N} =
+    _promote_op(Base.Broadcast._broadcast_getindex, typeof(arg), CartesianIndex{N})
+
+# Shared values are already available. Propagate the read types through the
+# remaining recipes, including each local's conversion in both cell loops.
+function _batched_sum_type!(body, p::Plan, groups, name, prepared, axes, want)
+    declared = valtype(want)
+    isconcretetype(declared) && return declared
+    cid(v) = canon_id(p.graph, v.id)
+    types = Dict{ValueId,Any}(id => Expr(:call, GlobalRef(@__MODULE__, :_batched_read_type), arg, axes)
+                              for (id, arg) in prepared)
+    for (_, members) in groups, k in members
+        r = p.recipes[k]
+        out = only(r.outputs)
+        inputs = (get(types, cid(v), Expr(:call, GlobalRef(Core, :Typeof), name(v))) for v in r.inputs)
+        types[cid(out)] = _declared_body_type(valtype(out), _slot_type_expr(r, k, inputs))
+    end
+    inferred = only(_bind_native_type_exprs!(body, [types[cid(want)]]))
+    Expr(:call, GlobalRef(@__MODULE__, :_plate_result_eltype), inferred, declared)
+end
+
 """
     lower_batched(p::Plan; batched, reduce = :+) -> Expr
 
@@ -11342,12 +11366,14 @@ coordinates without an intermediate buffer. Recipes independent of every
 batched port are emitted once above the traversal.
 
 The single scalar `want` is accumulated by `reduce` (default `:+`, a sum).
+The sum infers the cell type without evaluating a sample. It uses Julia's
+integer widening and collects the cells if their type stays unknown.
 Pass `reduce=nothing` to collect the broadcast-shaped pointwise wants instead;
 only that requested output is materialized.
 
 Restricted (this lowering) to single-output recipes and a single scalar `want`
-that is itself batched (the per-element density). `reduce` is spliced as a bare
-callee, so use a `Base` reducer symbol (`:+`).
+that is itself batched (the per-element density). Other reducers are spliced
+as bare callees, so use a `Base` reducer symbol such as `:max`.
 """
 function lower_batched(p::Plan; batched, reduce = :+)
     g = p.graph
@@ -11492,10 +11518,11 @@ function lower_batched(p::Plan; batched, reduce = :+)
         push!(loopbody.args,
               Expr(:(=), Expr(:ref, result, index), nm(want)))
     elseif reduce === :+
+        T = _batched_sum_type!(body, p, ordered_groups, nm, prepared_arguments, output_axes, want)
         push!(body.args, Expr(:(=), result,
-            Expr(:call, GlobalRef(Base, :zero), valtype(want))))
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed), T, valtype(want))))
         push!(loopbody.args, Expr(:(=), result,
-            Expr(:call, reduce, result, nm(want))))
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, nm(want))))
     else
         # Any other operator starts from the first cell, as Julia's `reduce`.
         push!(body.args, Expr(:local, Expr(:(::), result, valtype(want))))
@@ -11526,7 +11553,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
     # Without a cell: what Julia's `reduce` gives or throws.
     reduce === nothing || reduce === :+ || push!(body.args, Expr(:if, first_coordinate,
         Expr(:(=), result, Expr(:call, GlobalRef(Base, :reduce_empty), reduce, valtype(want)))))
-    push!(body.args, Expr(:return, result))
+    total = reduce === :+ ? Expr(:call, GlobalRef(@__MODULE__, :_plate_total_value), result) : result
+    push!(body.args, Expr(:return, total))
     Expr(:function, Expr(:tuple, argexprs...), body)
 end
 
@@ -11567,7 +11595,7 @@ function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_argu
     value = looped[canon_id(g, want.id)]
     push!(cell.args, reduce === nothing ?
         _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
-        Expr(:(=), result, Expr(:call, reduce, result, value)))
+        Expr(:(=), result, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, value)))
     _plate_has_loop_control(cell) && return nothing
     loop(cell) = macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
         LineNumberNode(0), Expr(:for, Expr(:(=), linear,
