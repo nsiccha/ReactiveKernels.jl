@@ -178,9 +178,9 @@ are recorded in the git history only.
   prepared once.
 - `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
   `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
-  ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.18 and ReactiveKernelsJS 0.1.12.
+  ReactiveKernelsCpp 0.1.24, ReactiveKernelsJAX 0.1.21 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
-  ReactiveKernelsJAX, under 0.1.18.
+  ReactiveKernelsJAX, under 0.1.21.
 
 ## 0.2.445
 
