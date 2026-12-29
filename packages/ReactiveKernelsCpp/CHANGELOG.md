@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.21
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse a `name` that C++ or the C library
+  already has, such as `double`, `size_t`, `round`, `gamma` or `index`. They returned a
+  source that the C++ compiler then refused. Names that only the headers of Eigen,
+  Boost, CBLAS or the FFT bring in, such as `time` or `link`, are refused only for a
+  source that includes them. `ProceduresCpp.cpp_function` refuses the types and macros
+  of the headers too. It still takes `round`, which is an overload there.
+
 ## 0.1.20
 
 - **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or

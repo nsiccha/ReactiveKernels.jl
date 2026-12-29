@@ -66,6 +66,13 @@ end
     r = e .- m
     total::Float64 = sum(abs2.(r)) + sum(e)
 end
+# A loop in an expression, between steps with slots.
+@kernel summed(x::Vector{Float64}, y::Vector{Float64}) = begin
+    v = tanh.(x[1] .* y)
+    s::Float64 = sum(v[t] * y[t] for t in 1:length(y))
+    w = v .* s
+    total::Float64 = sum(abs2.(w)) + x[2] * s
+end
 # The last step's result has no slot, and no step with one reads it.
 @kernel valued(x::Vector{Float64}, y::Vector{Float64}) = begin
     v = x[1] .* y
@@ -96,6 +103,7 @@ const ER_CASES = (
     (ER.branches, (:x, :y, :flag), (ER_X, ER_Y, 1.0)),
     (ER.branches, (:x, :y, :flag), (ER_X, ER_Y, -1.0)),
     (ER.scanned, (:x, :y), (ER_X, ER_Y)),
+    (ER.summed, (:x, :y), (ER_X, ER_Y)),
     (ER.valued, (:x, :y), (ER_X, abs.(ER_Y))))
 
 er_prepare(kernel, have, args) =
@@ -211,6 +219,7 @@ end
     run = ER_RK._ad_na_ordered(er_prepare(kernel, have, args))
     value = called(args...)
     @test ER_RK._ad_exemplar_run!(run, args) === nothing
+    @test !ER_RK._ad_exemplar_body(run).compiled
     @test any(slot -> slot isa Base.RefValue, er_slots(run))
     @test er_differs(er_slots(run), er_slots(called)) === nothing
     # The kernel's own calls go on from there, as after a first call.
