@@ -2344,9 +2344,9 @@ convention the limits of the slopes inside the interval, which can be infinite. 
 can turn a very small one into 0 or give it the wrong sign: by `b` at `x = 0`,
 `gradient_kernel` returns 0 for the shapes (0.5, 1e16) and about -2e-16 for
 `(eps(), prevfloat(2.0))`, where the limit is about 1e-16.
-At `x = 0` and `x = 1` Enzyme 0.13.235 returns `NaN` by `a` and `b` for the five pairs of
-shapes above 2.5e305 that were tested. At `x = 1` it returns the wrong infinity by `x` for
-these and for some smaller shapes, such as (2, 3).
+For the five pairs of shapes above 2.5e305 tested on Julia 1.10.12, Enzyme 0.13.235
+returned `NaN` by `a` and `b` at both ends. At `x = 1` it also returned `Inf` by `x`
+where the limit is `-Inf`.
 The sign of an infinite slope at `x = -0.0` is not promised.
 
 The form by log odds, `logit_mu` with `precision`, does not promise its slopes there yet.

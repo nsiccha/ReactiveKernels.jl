@@ -147,16 +147,17 @@ end
     @test prepare(beta_rows_by_log_odds; want = :lp)([x], t, p) ≈ (p - 1) * near - far + log(p) - abs(t) rtol = 1e-12
 end
 
-# Enzyme's slopes against `limits`. `faults` are wrong slopes that were read with registered
-# Enzyme and are the backend's: a release may repair them, so there each is that number or
-# its limit. A build of Enzyme's `dogfood` line has the faults `on_dogfood` too, and else the
-# limits. `known` are wrong slopes that come from the law itself, on every line.
+# Registered Enzyme may give a recorded `fault` or the limit. On the `dogfood` line,
+# pin the faults seen on that line and allow either answer only for the cases in
+# `or_right_on_dogfood`. The law itself gives the slopes in `known` on every line.
 dogfood_repairs(name) = isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(name)
-function test_enzyme_beta_slopes(name, slopes, points, limits, faults; on_dogfood = Dict(), known = Dict())
+function test_enzyme_beta_slopes(name, slopes, points, limits, faults;
+        on_dogfood = Dict(), or_right_on_dogfood = Dict(), known = Dict())
     ours = isdefined(Enzyme, :require_dogfood_repairs)
     build = ours ? " of the `dogfood` line with the library $(first(basename(dirname(dirname(Enzyme.dogfood_libenzyme().loaded))), 9))" : ""
     got = map(slopes, points)
-    test_beta_slopes(got, points, limits, ours ? merge(known, on_dogfood) : known; or_right = ours ? Dict() : faults)
+    test_beta_slopes(got, points, limits, ours ? merge(known, on_dogfood) : known;
+        or_right = ours ? or_right_on_dogfood : faults)
     right = count(((point, i),) -> beta_slope_agrees(got[findfirst(==(point), points)][i], limits(point...)[i]), collect(keys(faults)))
     println("  Slopes of `beta` ", name, ": Enzyme has ", right, " of ", length(faults), " right that were read as wrong (Julia ", VERSION,
         ", Enzyme ", pkgversion(Enzyme), build, ", EnzymeCore ", pkgversion(Enzyme.EnzymeCore), ")")
@@ -171,13 +172,13 @@ end
         @test all(isinf(limit) ? sign(near) == sign(limit) && abs(near) > 15 : isapprox(near, limit; atol = 1e-10)
             for (near, limit) in zip(inside, beta_end_slopes(x, a, b)))
     end
-    # The faults were read with Julia 1.10.12, Enzyme 0.13.235 and the library f534cd912 of its `dogfood` line.
     @testset "by the shapes" begin
-        # An infinity of the wrong sign, `benchmark/enzyme_log1p_sign.jl` (log1p-neg-x-slop-ff7b0d95).
-        # The library 566631ff6 of the `dogfood` line has the repair.
+        # The previous formula gave the wrong sign with Enzyme 0.13.235 on Julia 1.10.12.
+        # This one gave all five limits. Older builds without the signed-zero repair
+        # may still give the wrong sign (see `benchmark/enzyme_log1p_sign.jl`).
         wrong_sign = Dict(((1.0, a, b), 1) => (b > 1 ? Inf : -Inf) for (a, b) in ((1.0, 2.0), (2.0, 3.0), (1.0, 0.5), (0.5, 0.5), (0.5, 2.0)))
         test_enzyme_beta_slopes("by the shapes", slopes(law), BETA_END_POINTS, beta_end_slopes, wrong_sign;
-            on_dogfood = dogfood_repairs(:signed_zero_divisors) ? Dict() : wrong_sign)
+            or_right_on_dogfood = dogfood_repairs(:signed_zero_divisors) ? Dict() : wrong_sign)
     end
     @testset "by two extremely large shapes" begin
         # For the slope of `b / a`, an ordinary number, registered Enzyme divides by

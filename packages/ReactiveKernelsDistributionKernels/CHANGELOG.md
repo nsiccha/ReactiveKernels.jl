@@ -31,11 +31,10 @@
   shapes they are now the limits of the slopes inside the interval, by `x`, `a`
   and `b`, as the docstring states. Rounding can turn a very small slope by a
   shape into 0 or give it the wrong sign, as the docstring shows.
-- **Enzyme 0.13.235 does not give all of these slopes.** The one by `x` at `x = 1`
-  is the wrong infinity for the shapes (1, 2), (2, 3), (1, 0.5), (0.5, 0.5) and
-  (0.5, 2), of the eight ordinary pairs that were tested. For the five pairs above
-  2.5e305 that were tested it is too, and the slopes by `a` and `b` are `NaN` at
-  both ends.
+- **Enzyme 0.13.235 on Julia 1.10.12** gave the right slope by `x` at both
+  ends for all eight ordinary pairs tested. For the five pairs of shapes above
+  2.5e305 it gave `Inf` instead of `-Inf` by `x` at `x = 1` and `NaN` by both
+  shapes at both ends.
 - **Changed:** the slopes of `beta(; logit_mu, precision).logpdf(x)` at 0 and 1 were
   0 too. They are not promised yet: at `x = 0` and `logit_mu = 0` the one by
   `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested.
