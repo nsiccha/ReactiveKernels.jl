@@ -340,6 +340,86 @@ end
         @test grown < 100 * (8 + 16)    # a number of the result, and less than one allocation, per step
     end
 end
+# What does not read the position is computed once for all positions, in a loop of its own, and cells with
+# equal arguments share a call: each position reads the arrays after the calls of every cell.
+@kernel rs_position_two(theta, t) = begin
+    total = sum(plate(t) do x; a = theta[1] * sum(buffered(x)); a + theta[2] * sum(buffered(x .+ 1)); end)
+end
+@kernel rs_position_chain(theta, t, s) = begin
+    total = sum(plate(t, s) do x, y; v = buffered(x); a = theta[1] * sum(v); a + theta[2] * sum(buffered(v .* y)); end)
+end
+@kernel rs_position_live(theta, t) = begin
+    total = sum(plate(t) do x; a = theta[1] * sum(buffered(x)); a + sum(buffered(theta .* 2)); end)
+end
+@kernel rs_position_given(theta, t, g) = begin
+    total = sum(plate(t) do x; a = theta[1] * sum(g(x)); a + theta[2] * sum(map(g, (x .+ 1,))[1]); end)
+end
+@kernel rs_position_index(theta, t) = begin
+    total = sum(plate(eachindex(t)) do i; v = buffered(t[i]); theta[1] * sum(v) + theta[2] * v[1]; end)
+end
+@kernel rs_position_record(theta, t) = begin
+    total = sum(plate(t) do x; v = (; a = buffered(x), n = 2); theta[1] * sum(v.a) + theta[2] * v.n; end)
+end
+@kernel rs_position_total(theta, t, one) = begin
+    total = sum(plate(t) do x; v = sum(plate(one) do a; buffered(a .* x); end); theta[1] * sum(v) + theta[2] * v[1]; end)
+end
+@testset "position batching" begin
+    thetas = [0.1 0.4 0.7; 0.2 0.5 0.8]
+    a, b, c = [1.0, 2.0], [3.0, 5.0], [4.0, 1.0]
+    equal, same = [a, b, copy(a), c, copy(b)], [a, b, a, c, b]
+    s = [1.0, 2.0, 1.0, 3.0, 2.0]
+    two(h, t, _...) = sum(h[1] * sum(fresh(x)) + h[2] * sum(fresh(x .+ 1)) for x in t)
+    record(h, t) = sum(h[1] * sum(fresh(x)) + 2h[2] for x in t)
+    first_entry(h, t, _...) = sum(h[1] * sum(fresh(x)) + h[2] * fresh(x)[1] for x in t)
+    @testset "$name" for (name, kernel, julia, rest) in (
+            ("two calls", rs_position_two, two, ()),
+            ("a call of a call", rs_position_chain,
+             (h, t, s) -> sum(h[1] * sum(fresh(x)) + h[2] * sum(fresh(fresh(x) .* y)) for (x, y) in zip(t, s)), (s,)),
+            ("a call that reads the position", rs_position_live,
+             (h, t) -> sum(h[1] * sum(fresh(x)) + sum(fresh(h .* 2)) for x in t), ()),
+            ("a function given to the kernel", rs_position_given, two, (buffered,)),
+            ("cells by index", rs_position_index, first_entry, ()),
+            ("a record", rs_position_record, record, ()),
+            ("the total of one cell", rs_position_total, first_entry, ([1.0],)))
+        for t in (equal, same)
+            want = [julia(h, t, rest...) for h in eachcol(thetas)]
+            @test [prepare(kernel)(h, t, rest...) for h in eachcol(thetas)] ≈ want
+            @test vectorize(prepare(kernel); batched = :theta)(thetas, t, rest...) ≈ want
+            @test vectorize(prepare(kernel); batched = :theta, reuse = true)(thetas, t, rest...) ≈ want
+        end
+        names = Tuple(v.name for v in prepare(kernel).plan.have[2:end])
+        bound = NamedTuple{names}((equal, rest...))
+        @test vectorize(prepare(kernel; bound); batched = :theta)(thetas) ≈ [julia(h, equal, rest...) for h in eachcol(thetas)]
+    end
+end
+# With one cell the total of a plate, and its first entry, are the array of that cell.
+@kernel rs_one_cell(x::V, w::V, one::V) = begin
+    t = sum(plate(one) do a; buffered(a .* x); end)
+    y = sum(t .* w) + sum(buffered(w))
+end
+@kernel rs_one_entry(x::V, w::V, one::V) = begin
+    p = plate(one) do a; buffered(a .* x); end
+    t = p[1]
+    y = sum(t .* w) + sum(buffered(w))
+end
+@kernel rs_one_cell_inside(x::V, w::V, one::V) = begin
+    y = sum(plate(x) do b; t = sum(plate(one) do a; buffered(a .* b .* W2); end); sum(t .* w) + sum(buffered(w .* b)); end)
+end
+@kernel rs_one_entry_shared(x::V, w::V, one::V) = begin
+    y = sum(plate(x) do b; p = plate(one) do a; buffered(a .* w); end; t = p[1]; sum(t .* b) + sum(buffered(w .* b)); end)
+end
+@testset "a plate of one cell: $name" for (name, kernel, want) in (
+        ("its total", rs_one_cell, sum(fresh(1.5 .* Q) .* W) + sum(fresh(W))),
+        ("its entry", rs_one_entry, sum(fresh(1.5 .* Q) .* W) + sum(fresh(W))),
+        ("its total in a cell", rs_one_cell_inside, sum(sum(fresh(1.5 .* b .* W2) .* W) + sum(fresh(W .* b)) for b in Q)),
+        ("its entry for all cells", rs_one_entry_shared, sum(sum(fresh(1.5 .* W) .* b) + sum(fresh(W .* b)) for b in Q)))
+    inputs = (; x = Q, w = W, one = [1.5])
+    for prepared in (prepare, prepare_nonallocating), names in ((), (:one,), (:x, :one), (:w, :one), (:x, :w, :one))
+        rest = [v for (name, v) in pairs(inputs) if !(name in names)]
+        k = prepared(kernel; bound = NamedTuple{names}(inputs))
+        @test k(rest...) ≈ k(rest...) ≈ want
+    end
+end
 @testset "`prepare_nonallocating` keeps the copy's array" begin
     @test warm(prepare_nonallocating(rs_scan_buffered), Q, W, 3) == 0
     @test warm(prepare_nonallocating(rs_scan_PROGRAM), Q, W, 3) == 0

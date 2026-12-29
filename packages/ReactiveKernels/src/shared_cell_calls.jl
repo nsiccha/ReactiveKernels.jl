@@ -552,7 +552,7 @@ function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{Valu
                     held = all(id -> !(id in varying) || id in one_object, ids)
                     if !package_calls_only || held || package
                         by_value = Tuple(id in varying && (package || !(id in one_object)) for id in ids)
-                        shared = Recipe(q.id, q.inputs, q.outputs, _SharedCall{by_value}(q.op),
+                        shared = Recipe(q.id, q.inputs, q.outputs, _SharedCall{by_value}(_kept_call(q)),
                                         q.cost, nothing, false)
                         readable[q.id] = shared
                         push!(one_object, output)

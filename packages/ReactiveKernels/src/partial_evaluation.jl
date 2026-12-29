@@ -99,17 +99,16 @@ _PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
 # program receives a fresh binding at each invocation.
 function _prefix_plan(p, have, outputs, recipes, speculative)
     speculative === nothing &&
-        return _partial_subplan(p, have, outputs, Recipe[_kept_recipe(r) for r in recipes])
+        return _kept_subplan(p, have, outputs, recipes)
     g = p.graph
-    private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
-                    nothing, g.checks)
+    private = _with_private_values(g)
     context = value!(private, :binding_cache, _BindingContext)
     wrapped = _vector(Recipe, recipes) do r
-        _binding_candidate(r, speculative) || return _kept_recipe(r)
+        _binding_candidate(r, speculative) || return r
         Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
-    _partial_subplan(private, Value[context; have], outputs, wrapped)
+    _kept_subplan(private, Value[context; have], outputs, wrapped)
 end
 
 # The program of the part of `p`'s data prefix that computes `outputs` by
@@ -3495,7 +3494,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
         reverse!(strict)
         values = try
             _partial_prefix_values(operands,
-                _prepare_plan(_partial_bound_plan(p, b, operands, Recipe[_kept_recipe(r) for r in strict]))(data...))
+                _prepare_plan(_partial_bound_plan(p, b, operands, strict))(data...))
         catch err
             err isa InterruptException && rethrow()
             return nothing
@@ -3617,13 +3616,13 @@ end
 
 # The prefix plan: bound ports in, hoisted constants out.
 _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
-    _partial_bound_plan(p, b, b.constants, Recipe[_kept_recipe(r) for r in b.prefix])
+    _partial_bound_plan(p, b, b.constants, b.prefix)
 
 # The plan of `recipes`, some of the prefix's. The check of a call that is also
 # given a live argument runs in the residual. What the call computes from bound
 # arguments alone is computed here, so these are checked here, before it.
 function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, recipes::Vector{Recipe})
-    plan = _partial_subplan(p, b.bound, want, recipes)
+    plan = _kept_subplan(p, b.bound, want, recipes)
     g = p.graph
     bound_ids = Set(canon_id(g, v.id) for v in b.bound)
     made(v) = haskey(plan.producer, canon_id(g, v.id))

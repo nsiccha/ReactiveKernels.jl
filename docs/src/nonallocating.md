@@ -25,13 +25,13 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as input. A kernel that calls such a program needs no copy of its own: it copies the result where it keeps it for later cells, steps or calls.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as input. A kernel that calls such a program makes the copies it needs.
 
 [Inputs stay unchanged](inputs.md).
 
 A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, unless one product or elementary dotted expression reads the array: `z .+ reshape(v, 1, :)`. An input vector allows several such reads. `permutedims(v)` follows these rules. Reshaping an input keeps Julia's aliasing.
 
-The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can still allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while writing the next. A step whose value outlives its iteration allocates afresh at every step instead: an array the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step with a loop statement (not a generator's `sum`), or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled, not allocated, on each call.
+The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while writing the next. A step whose value outlives its iteration allocates afresh at every step instead: an array the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step with a loop statement (not a generator's `sum`), or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled, not allocated, on each call.
 
 A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. The branch's value has the type Julia infers for the whole branch, so when the argument types decide the condition (`typeof(x) <: AbstractMatrix ? f(x) : g(x)`), only the arm Julia runs needs to type for them. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
 
@@ -80,7 +80,7 @@ Each preparation owns reusable buffers for numeric vector literals and nested
 plates, including eligible embedded kernels. Cell counts and shapes can change.
 Consecutive cells reuse dense intermediate buffers when axes match and the
 result retains no reference, even inside tuples or `Diagonal`. Otherwise they
-allocate fresh storage.
+allocate.
 
 A final broadcast, gather or inner plate loop can fill each cell's dense
 result directly. Equal-sized rows keep separate buffers.
@@ -88,7 +88,7 @@ result directly. Equal-sized rows keep separate buffers.
 ## Caller-owned outputs
 
 Pass the destination first on each call to a [`prepare_into`](@ref) writer.
-Here MutatingFunctions joins two broadcasts into one loop, which we can check
+MutatingFunctions joins these two broadcasts into one loop, which we check
 before running the kernel.
 
 ```@example buffers
@@ -106,7 +106,7 @@ shift!(a, b, [1., 2.])
 (; a, b)
 ```
 
-A `true` answer from [`writes_directly`](@ref) guarantees one pass into a
+`true` from [`writes_directly`](@ref) guarantees one pass into a
 disjoint dense `Array` with the result's axes and element type. Supply all
 inputs explicitly at their prepared types, outside automatic differentiation.
 A single broadcast can qualify too. In `x .- sum(x)`, the sum already needs
@@ -116,7 +116,7 @@ One loop takes arithmetic, comparisons and `ifelse.` on vectors or on matrices,
 also undotted (`x + y`, `c * x`). A mask on its own line (`low = x .< y`) or a
 step with `exp.` prevents it.
 
-With `false`, a writer can still reuse private buffers and copy the result,
+With `false`, a writer can reuse private buffers and copy the result,
 allocating zero bytes, given exemplars or concrete input declarations.
 Overlapping calls use independent storage.
 
@@ -143,7 +143,7 @@ Julia's assignment rules. Position readers also accept
 
 ForwardDiff can differentiate the pointwise writer. On Julia 1.10.12,
 Enzyme 0.13.221 raises `EnzymeNoDerivativeError` in the storage-overlap
-check when differentiating the same writer in reverse mode
+check in reverse mode
 (`benchmark/enzyme_prepare_into_overlap.jl`).
 
 ## Rows read at an index

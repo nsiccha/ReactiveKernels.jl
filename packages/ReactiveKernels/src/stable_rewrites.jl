@@ -1099,13 +1099,17 @@ function _rw_set!(scope, name::Symbol, value)
     value isa _RwAbsent ? delete!(scope.defs, name) : (scope.defs[name] = value)
 end
 
-function _rw_define!(scope, name::Symbol, value)
+# `authored` is the value with the names that the program gives its operands. `value` can read them
+# under names of their own (`_rw_keep_operands`), which hold the same arrays where no copy is needed.
+function _rw_define!(scope, name::Symbol, value, authored = nothing)
     # A name that a function of the body assigns can change with any call.
     unsteady = scope.writes.unsteady
-    isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value)) ||
+    isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value) ||
+                           _rw_reads_any(unsteady, authored)) ||
         (value = _RwOuter())
     _rw_set!(scope, name, value)
     _rw_index_reads!(scope, name, value, value isa _RwRounding ? value.rhs : value)
+    _rw_index_reads!(scope, name, value, authored)
 end
 _rw_reads_any(names, ex) = ex isa Symbol ? ex in names :
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) && _any_of(a -> _rw_reads_any(names, a), ex.args)
@@ -2759,7 +2763,8 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             value = a[2]
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
-            _rw_define!(scope, a[1], kept === nothing || T !== nothing ? definition : kept.definition)
+            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition) :
+                _rw_define!(scope, a[1], kept.definition, value)
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end

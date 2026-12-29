@@ -98,15 +98,15 @@ function _asked_names(x::_BlockParts, ex)
         if x.names[k] in given && (k > n || valtype(x.recipe.inputs[k]) === Any)]
 end
 function _calls_others(mod::Module, captures, ex)
-    ex isa Expr || return _is_other_function(_source_value(mod, captures, ex))
+    ex isa Expr || return _calls_out(_source_value(mod, captures, ex))
     ex.head in (:quote, :inert) && return false
     # A field, or `Module.f`.
     Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
-        return _is_other_function(_source_value(mod, captures, ex)) || _calls_others(mod, captures, ex.args[1])
+        return _calls_out(_source_value(mod, captures, ex)) || _calls_others(mod, captures, ex.args[1])
     callee = Meta.isexpr(ex, :call) || _cell_dotted_call(ex) ? ex.args[1] : nothing
     if callee !== nothing && !(callee isa Symbol && startswith(String(callee), "."))
         f = _source_value(mod, captures, callee)
-        (f === nothing || _is_other_function(f)) && return true
+        (f === nothing || _calls_out(f)) && return true
     end
     # The name of a keyword is no value.
     _any_of(k -> _calls_others(mod, captures, ex.args[k]), (ex.head === :kw ? 2 : 1):length(ex.args))
@@ -115,6 +115,10 @@ _source_value(mod::Module, captures, ex) =
     ex isa Symbol && haskey(captures, ex) ? getfield(captures, ex) :
     ex isa Union{Symbol,Expr,GlobalRef,QuoteNode} ? _named_callee(mod, ex) : ex
 _is_other_function(@nospecialize(f)) = _may_call_others(Core.Typeof(f))
+# The same for a function in a program: those of this package, which a rewrite puts there, keep
+# nothing, unless they hold another one.
+_calls_out(@nospecialize(f)) = _is_other_function(f) &&
+    !(f isa Function && @__MODULE__() === Base.moduleroot(_parentmodule(f)) && !_any_of(_may_call_others, fieldtypes(typeof(f))))
 # Whether the value `v` may be such a function or hold one. A value of unknown type does not
 # count here: that is every one that a kernel makes without a declared type, and every input of
 # a cell. For those the program asks (`_asked_inputs`).
@@ -335,7 +339,7 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
     mod isa Module || return nothing
     whole = _kernel_expand_dots(r.source, mod)
     captures, memo = _source_captures(record), _StoreMemo()
-    memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), r.inputs)
+    memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), _items(r.inputs))
     fixed = Set{Symbol}()
     assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
     count, refused = length(names), Set{Any}(refused)
