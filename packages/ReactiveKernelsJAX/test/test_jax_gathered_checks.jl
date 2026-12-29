@@ -74,10 +74,17 @@ end
     t = log(-x)
     t + s
 end
+@traceable function after_selection(x::Float64, v::Vector{Float64}, w::Vector{Float64})
+    kept = v[x .* v .> 0.0]
+    s = sum(map(a -> a * x * w[2], kept))
+    t = log(-x)
+    s + t
+end
 @kernel mapped(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
     y = before_map(x, v, w)
     z = after_map(x, v, w)
     b = after_branch(x, v, w)
+    c = after_selection(x, v, w)
 end
 
 message(f, args...) = try f(args...) catch e; e isa ArgumentError ? e.msg : string(nameof(typeof(e))) end
@@ -87,7 +94,7 @@ reports(text) = count("_rk_check(", text)
 
 @testset "first failure across a map" begin
     have = (:x, :v, :w)
-    functions = (before = :y, after = :z, guarded = :b)
+    functions = (before = :y, after = :z, guarded = :b, selected = :c)
     source = jax_source(mapped; have, functions)
     for (name, want) in pairs(functions)
         native = prepare(mapped; have, want)
@@ -103,6 +110,7 @@ reports(text) = count("_rk_check(", text)
             write(joinpath(dir, "driver.py"), raw"""
 import jax
 import jax.numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 import numpy as np
 import mapped
 
@@ -134,6 +142,33 @@ guarded = jax.jit(mapped.guarded)
 np.testing.assert_allclose(guarded(-2., -one, one), np.log(2.))
 fails("DomainError", guarded, 2., -one, one)
 fails("BoundsError", guarded, 2., jnp.array([-1., 1.]), one)
+
+# The map lives inside a helper that skips the computation if the mask
+# selects nothing. Only an active map can fail before the logarithm.
+for run, grad in ((mapped.selected, False), (jax.jit(mapped.selected), False),
+                  (jax.jit(jax.grad(mapped.selected)), True)):
+    fails("BoundsError", run, 2., one, one)
+    fails("DomainError", run, 2., -one, one)
+    np.testing.assert_allclose(run(-2., one, one), -0.5 if grad else np.log(2.))
+    np.testing.assert_allclose(run(-2., -one, two), -1.5 if grad else np.log(2.) + 2.)
+
+# A single device suffices to check a named mesh. The flag must accept
+# a batch on that mesh and the empty arm must preserve manual axes.
+specs = (P("d"), P("d", None), P())
+vals = (-2. * two, jnp.array([[-1.], [1.]]), two)
+mesh = jax.make_mesh((1,), ("d",), axis_types=(AxisType.Explicit,))
+with jax.set_mesh(mesh):
+    inputs = [jax.device_put(x, NamedSharding(mesh, s)) for x, s in zip(vals, specs)]
+    for f, expected in ((mapped.selected, [np.log(2.) + 2., np.log(2.)]),
+                        (jax.grad(mapped.selected), [-1.5, -0.5])):
+        batch = jax.vmap(f, in_axes=(0, 0, None))
+        np.testing.assert_allclose(jax.jit(batch)(*inputs), expected)
+
+def local(x, v, w):
+    return jnp.reshape(mapped.selected(x[0], v[0], w), (1,))
+mesh = jax.make_mesh((1,), ("d",), axis_types=(AxisType.Auto,))
+manual = jax.shard_map(local, mesh=mesh, in_specs=specs, out_specs=P("d"))
+np.testing.assert_allclose(jax.jit(manual)(*vals), [np.log(2.) + 2.])
 """)
             @test rk_jax_passes(`$(joinpath(dir, "driver.py"))`)
         end

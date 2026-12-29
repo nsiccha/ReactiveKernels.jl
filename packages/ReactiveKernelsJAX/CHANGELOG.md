@@ -11,6 +11,9 @@
   Starting from the same `v`, `sum((a for a in v); init = (v = [2, 3]; 1))` gives 4.
   The generated module and `prepare_data` evaluate the iterator once and read
   the names captured by the filter and body after both arguments are ready.
+- With the default runtime checks, a failed read in a map over a filtered
+  vector is reported before a later error. When the filter selects nothing
+  the read is skipped. The empty branch preserves the result's sharding.
 - **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.

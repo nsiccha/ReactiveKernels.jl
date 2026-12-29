@@ -4870,6 +4870,11 @@ end
 # and so do the checks of a branch that only checks (`_jax_lift_checks!`).
 # `reporting` names the module's helpers that do one of these.
 function _jax_gathered_checks(text::AbstractString, reporting::Set{String}, ordered)
+    # The nonempty arm calls an argument. Its checks are in the caller's
+    # closure, so the helper alone has no reporting name to match below.
+    if ordered && text == rstrip(_JAX_IF_NONEMPTY)
+        return replace(text, "jax.lax.cond(" => "_rk_cond(")
+    end
     several = count(_PY_CHECK_CALL, text) > 1
     several || ordered && _jax_reports(text, reporting) && occursin(_PY_CHECK_TRANSFORM, text) || return text
     used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
@@ -13086,8 +13091,8 @@ _jax_function_of(v::_PyVal) = v.T isa _JaxCallable ? v.T.f :
 const _JAX_IF_NONEMPTY = """
 def _rk_if_nonempty(active, compute):
     def empty():
-        return jax.tree_util.tree_map(lambda s: jnp.zeros(s.shape, s.dtype),
-                                      jax.eval_shape(compute))
+        # Match the other arm's sharding as well as its shape and dtype.
+        return jax.tree_util.tree_map(jnp.zeros_like, jax.eval_shape(compute))
     return jax.lax.cond(active, compute, empty)
 """
 
