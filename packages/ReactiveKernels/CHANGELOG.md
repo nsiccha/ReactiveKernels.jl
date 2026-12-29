@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.446
+
+- **Fixed:** a cell or a footprint of one read whose index uses a function or a
+  constant of the module, such as `v[near(r)]` in a plate over an array `v` that the
+  kernel makes, or `view(x, near(r):4)`, stopped with "`near` not defined". It now
+  reads its entries, as `v[near(r)] * 2` did.
+- **Fixed:** in `kernel_from_expr` and `compile_helper`, `end` and `begin` inside a
+  function or a comprehension in brackets, such as `sum(w[[end - i for i in 1:4]])`
+  or `w[maximum(getindex(q, end - i) for i in 1:4)]`, stopped with "`end` not
+  defined". They now stand for the last and first index of the array before the
+  brackets, as in Julia and in `@kernel`. The device form of a procedure had the
+  same fault with a comprehension, also in `@kernel`.
+
 ## 0.2.445
 
 - The plan that JAX and C++ export a plate cell from holds no index program, so

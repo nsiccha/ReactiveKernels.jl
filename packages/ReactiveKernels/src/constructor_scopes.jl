@@ -354,7 +354,8 @@ function _constructor_refusal(source::Expr, supplied)
     # Without an assignment every variable keeps the value it starts with.
     _kernel_fold_term_escapes(source.args[2]) || return nothing
     check = _ScopeCheck(Symbol[], Int[], Set{Symbol}(supplied), nothing)
-    _scope_walk!(check, _ScopeFunction(0), _ScopeFlow(), Dict{Symbol,Int}(), source)
+    _scope_walk!(check, _ScopeFunction(0), _ScopeFlow(), Dict{Symbol,Int}(),
+                 _constructor_spell_ends(source))
     check.problem
 end
 _constructor_can_lift(source, supplied) = _constructor_refusal(source, supplied) === nothing

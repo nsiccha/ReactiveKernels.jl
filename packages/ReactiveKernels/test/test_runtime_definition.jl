@@ -260,6 +260,40 @@ end
     end
 end
 
+@testset "end inside a function in brackets is that of the brackets" begin
+    w, q = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], [1, 2, 3, 4, 5, 2, 1, 1]
+    m = reshape(collect(1.0:6.0), 2, 3)
+    for (body, expected) in (
+            (:(sum(w[[end - i for i in 1:4]])), sum(w[2:5])),
+            (:(sum(w[[getindex(q, end - i) for i in 1:4]])), sum(w[q[2:5]])),
+            (:(w[maximum(getindex(q, end - i) for i in 1:4)]), w[maximum(q[2:5])]),
+            (:(sum(w[map(i -> getindex(q, end - i), 1:4)])), sum(w[q[2:5]])),
+            (:(sum(w[[begin + i for i in 0:1]])), sum(w[1:2])),
+            (:(sum(w[[q[end - i] for i in 0:1]])), sum(w[q[7:8]])),
+            (:(sum(w[[q[1:end][i] for i in 1:2]])), sum(w[q[1:2]])),
+            (:(sum(m[1, [end - i for i in 0:1]]) + m[[end - i for i in 0:0], 2][1]), sum(m[1, 2:3]) + m[2, 2]),
+            (:(sum(m[[end - i for i in 0:1], end])), sum(m[:, 3])),
+            (:(sum(w[[w[[end - j for j in 0:i]][end] > 0 ? end - i : 1 for i in 1:2]])), sum(w[4:5])))
+        definition = :(ends(w::Vector{Float64}, q::Vector{Int}, m::Matrix{Float64}) = $body)
+        kernel = kernel_from_expr(definition; mod = @__MODULE__)
+        @test prepare(kernel; have = (:w, :q, :m))(w, q, m) ≈ expected
+    end
+    # Such a function reads the array, so one that is assigned again after the function is
+    # created, or that a `let` in it hides, is refused as with `lastindex(z)` written out.
+    # Of `end` and `begin` themselves Julia has no last index.
+    for (body, message) in ((:(begin z = w; s = z[(f = (i -> end - i); f(0))]; z = q[1:2]; s + f(0) end), "Julia"),
+                            (:(sum(held[map(i -> (let; held = q; held[1] * 0; end) + end - i, 0:1)])), "Julia"),
+                            (:(w[end[map(i -> end - i, 0:0)[1]]]), "`end` not defined"),
+                            (:(w[begin[maximum(begin for i in 0:0)]]), "`begin` not defined"))
+        definition = :(ends(w::Vector{Float64}, q::Vector{Int}) = $body)
+        @test_throws message prepare(kernel_from_expr(definition; mod = @__MODULE__, bindings = (; held = copy(w))))(w, q)
+    end
+    squares = prepare(kernel_from_expr(:(squares(w::Vector{Float64}) = sum(w[[end - i for i in 1:4]] .^ 2)); mod = @__MODULE__))
+    slope = zero(w)
+    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(squares), Enzyme.Active, Enzyme.Duplicated(copy(w), slope))
+    @test slope ≈ [0.0; 2 .* w[2:5]; 0.0]
+end
+
 # Several results of one call in a kernel that is called per element.
 @testset "a comprehension calls a kernel that takes a call apart" begin
     pair(x) = (x + 1, 2x)
