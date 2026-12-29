@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.445
+## 0.2.455
 
 - **Faster:** with bound data, a normal density whose coefficients are separate numbers, as in
   `mu = a .+ b .* x1 .+ c .* x2`, can take its sum of squares from a stored fit. With up to 63
@@ -33,6 +33,105 @@ are recorded in the git history only.
   were wrong, without an error (seen with Enzyme 0.13.239, 0.13.240 and 0.13.242). The fault is in Enzyme, and
   this change does not repair it: a loop of your own over a triangle can meet it too. See
   `docs/src/registered-enzyme.md`.
+
+## 0.2.454
+
+- Strict preparation of a regression with bound columns could fail when
+  constructing the fitted mean, even for 31 columns and 31 scalar coefficients.
+  The fit now keeps the argument types and the same arithmetic.
+
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
+
+## 0.2.452
+
+- `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
+  largest eigenvalue of a symmetric positive operator from vector products.
+  Julia uses KrylovKit's Lanczos solver. A failed residual check returns
+  `(NaN, false)`. A successful check can still miss a larger eigenvalue.
+
+## 0.2.451
+
+- `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
+  It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
+  `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
+  ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.19, ReactiveKernelsDerivatives
+  0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
+  already ran these chains and do not change.
+
+## 0.2.450
+
+- `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped
+  matrix to a function which is only for those around Julia's own arrays, as
+  `f(C::Cholesky{Float64,Matrix{Float64}})`. It ended in a `MethodError`. As for
+  `f(v::Vector{Float64})`, Julia runs such a kernel with its own arrays, which it allocates.
+  This holds for `Cholesky`, `LU`, `Symmetric`, `Hermitian`, `Diagonal` and the four triangles.
+
+## 0.2.449
+
+- `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
+  matrix `Y` and a vector `u`. Since 0.2.436 it threw
+  `MethodError: no method matching exp(::Vector{Float64})`, and with a unit, as in
+  `Y ./ (1.0 .* exp.(u))`, a `BoundsError`. `prepare` was not affected.
+
+## 0.2.448
+
+- **Fixed: a whole-number exponent beside a 32-bit literal gives the `Float64` that Julia gives.** For a whole number `k`,
+  `1f0 - exp(k)`, `exp(k) - 1f0`, `log(1f0 + exp(k))`, `log(1f0 - exp(k))`, `1f0 - logistic(k)`, `log(1f0 * exp(k))`,
+  `y / (1f0 * exp(k))` and `log(exp(k) + exp(a))` with a 32-bit `a` were rounded to a `Float32`. `exp(k)` is a `Float64`
+  in Julia, so the result is one too.
+- **Fixed, a wrong value with reused arrays:** `p = logistic.(f(x))` with a function `f` of your own, and then `log1p.(.-p)`,
+  gave `-Inf` for a large `f(x)` with `prepare_nonallocating`, as plain Julia does. It keeps its digits now, as with
+  `prepare`. The same goes for `p = 1 ./ (1 .+ exp.(-f(x)))`. `f` is still called once.
+
+## 0.2.447
+
+- **Faster: `log1pexp.(x)`, `log.(logistic.(x))` and every other softplus written with dots,** where the call makes an
+  array of `Float64` by itself: as a value, inside `sum`, or in a generated gradient. `prepare` now computes several
+  entries at a time, as it does in a summed plate and as `prepare_nonallocating` did for `log1pexp.(x)`. The latter
+  does it for the written-out spellings too. For 1,000 entries `sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))` needs about a
+  seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.444 than before.
+- **The last digits of an entry can differ from Julia's own function in these calls:** by one unit in the last place,
+  and by two at a few arguments just above zero (`log1pexp(0.001488)`). In a survey of 400,000 numbers both were at
+  most about 1.5 units from the exact value.
+- **Which calls keep Julia's digits:** arrays of up to 3 entries, now also with
+  `prepare_nonallocating`, so an entry's last digit can depend on the length of the array; other number types; a
+  column or row that is spread over a matrix; processors with vectors of fewer than four numbers; and Enzyme applied
+  to a kernel from `prepare`. Applied to one with reused arrays, it takes the faster form at every length.
+- **A comparison for equality can turn:** a kernel that compares such an entry, or a sum of them, with an equal number
+  computed elsewhere can take another branch in its generated gradient than in its value alone. The slope belongs to
+  the value that is returned with it.
+- Corrected statement: a cell of a summed plate can differ from `rk_log1pexp` by two units in the last place, at a few
+  arguments between 0 and 1 (`0.0013441836354236014`). Earlier entries said one.
+- **Fixed, wrong value: an array type's own broadcast of a softplus, with `prepare_nonallocating`.** Where a package
+  defines `Base.broadcasted(::typeof(log1pexp), x::ItsArray)`, that method was not called. A softplus over an array
+  type that is not Julia's own now always runs as Julia runs it, also where that is slower than before: one entry at a
+  time.
+- **Fixed, wrong value: `rk_log1pexp_nonpositive(x)` for `x` between about 706.9 and 709.7** was `Inf` in a summed
+  plate and with `prepare_nonallocating`. It is `x` there, as when it is called by itself.
+
+## 0.2.446
+
+- **Fixed:** a cell or a footprint of one read whose index uses a function or a
+  constant of the module, such as `v[near(r)]` in a plate over an array `v` that the
+  kernel makes, or `view(x, near(r):4)`, stopped with "`near` not defined". It now
+  reads its entries, as `v[near(r)] * 2` did.
+- **Fixed:** in `kernel_from_expr` and `compile_helper`, `end` and `begin` inside a
+  function or a comprehension in brackets, such as `sum(w[[end - i for i in 1:4]])`
+  or `w[maximum(getindex(q, end - i) for i in 1:4)]`, stopped with "`end` not
+  defined". They now stand for the last and first index of the array before the
+  brackets, as in Julia and in `@kernel`. The device form of a procedure had the
+  same fault with a comprehension, also in `@kernel`.
+
+## 0.2.445
+
+- The plan that JAX and C++ export a plate cell from holds no index program, so
+  `jax_source` and `cpp_source` export a cell that finds its entries with a function
+  of the module. ReactiveKernelsJAX 0.1.20 and ReactiveKernelsCpp 0.1.23 need it.
 
 ## 0.2.444
 

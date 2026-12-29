@@ -393,6 +393,223 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     end
 end
 
+# A dotted softplus that makes its own array, in every spelling, and the calls
+# that keep Base's loop beside it.
+@kernel dotted_softplus(x) = begin y = log1pexp.(x) end
+@kernel dotted_owned(x) = begin y = rk_log1pexp.(x) end
+@kernel dotted_log1p(x) = begin y = log1p.(exp.(x)) end
+@kernel dotted_log(x) = begin y = log.(1 .+ exp.(x)) end
+@kernel dotted_logistic(x) = begin y = log.(logistic.(x)) end
+@kernel dotted_complement(x) = begin y = log1p.(-logistic.(x)) end
+@kernel dotted_written(x) = begin y = log.(1 ./ (1 .+ exp.(-x))) end
+@kernel dotted_written_complement(x) = begin y = log1p.(-(1 ./ (1 .+ exp.(-x)))) end
+@kernel dotted_total(x) = begin s = sum(log.(logistic.(x))) end
+@kernel dotted_linear(x, a, b) = begin y = log1pexp.(a .+ b .* x) end
+@kernel dotted_beside_sine(x) = begin y = log1pexp.(1 .+ sin.(x)) end
+@kernel dotted_fused(x, w) = begin y = log1pexp.(x) .+ log.(w) end
+@kernel dotted_twice(x) = begin y = log1pexp.(1 .+ log1pexp.(x)) end
+@kernel dotted_exponential(x) = begin y = exp.(x) end
+@kernel dotted_nonpositive(x) = begin y = rk_log1pexp_nonpositive.(x) end
+# With a declared input type the check for type stability follows the whole call.
+@kernel typed_softplus(x::Vector{Float64}) = begin y = log1pexp.(x) end
+@kernel typed_logistic(x::Vector{Float64}) = begin y = log.(logistic.(x)) end
+@kernel typed_total(x::Vector{Float64}) = begin s::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-x))))) end
+@kernel typed_nonpositive(x::Vector{Float64}) = begin y = rk_log1pexp_nonpositive.(x) end
+# Arrays whose type has its own broadcast of the function.
+struct OwnSoftplus <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+struct OwnOperand <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+# Its lazy call has the types that Julia's own has, and other values.
+struct OwnScale <: AbstractVector{Float64}
+    data::Vector{Float64}
+    scale::Float64
+end
+Base.size(x::OwnScale) = size(x.data)
+Base.getindex(x::OwnScale, i::Int) = x.data[i] * x.scale
+Base.broadcasted(::typeof(log1pexp), x::OwnScale) = Base.Broadcast.Broadcasted(
+    Base.Broadcast.DefaultArrayStyle{1}(), log1pexp, (OwnScale(x.data, x.scale / 2),), nothing)
+# A view of Julia's own array by indices of a type of its own.
+struct OwnIndices <: AbstractVector{Int}
+    n::Int
+end
+Base.size(i::OwnIndices) = (i.n,)
+Base.getindex(::OwnIndices, j::Int) = j
+const OwnView = SubArray{Float64,1,Vector{Float64},Tuple{OwnIndices}}
+Base.broadcasted(::typeof(log1pexp), x::OwnView) = Base.broadcasted(abs, x)
+# The result's array is of its own choice too.
+struct OwnResult <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::OwnResult) = size(x.data)
+Base.getindex(x::OwnResult, i::Int) = x.data[i]
+Base.similar(bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1},A,typeof(log1pexp),Tuple{OwnResult}},
+             ::Type{Float64}) where {A} = view(Vector{Float64}(undef, length(bc)), :)
+Base.size(x::Union{OwnSoftplus,OwnOperand}) = size(x.data)
+Base.getindex(x::Union{OwnSoftplus,OwnOperand}, i::Int) = x.data[i]
+Base.broadcasted(::typeof(log1pexp), x::OwnSoftplus) = Base.broadcasted(abs, x.data)
+Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp, Base.broadcasted(*, 0.5, x.data))
+
+@testset "a dotted softplus that makes its own array is a vector loop" begin
+    RKS = ReactiveKernels
+    wide = RKS._vector_doubles() >= RKS._VECTOR_SOFTPLUS_DOUBLES
+    point(i) = 3 * sin(i) * i
+    tails = [-800.0, -745.2, -40.0, -37.0, -5.0, -0.5, -0.0, 0.0, 0.3, 12.0, 34.0, 40.0, 710.0, 800.0, Inf, -Inf, NaN]
+    near(got, want) = axes(got) == axes(want) && typeof(got) == typeof(want) &&
+        all(isequal(a, b) || _ulps(a, b) <= 2 for (a, b) in zip(got, want))
+    # The vector softplus is two steps from `LogExpFunctions.log1pexp` at the
+    # first three (Julia 1.10), and two from `rk_log1pexp` at the last two.
+    apart = repeat([0.001488, 0.006222, 0.010214, 0.0013441836354236014, 0.0286135416666497], 5)
+    # Each entry lies within 1.6 units in the last place of the exact value. (The
+    # vector softplus reaches 1.5, below about -708; Julia's function 1.4.)
+    exact(f, x) = f === loglogistic ? -log1p(exp(-big(x))) : f === log1mlogistic ? -log1p(exp(big(x))) : log1p(exp(big(x)))
+    right(got, f, x) = all(zip(got, x)) do (y, xi)
+        e = exact(f, xi)
+        isequal(y, Float64(e)) || abs(y - e) / eps(Float64(e)) <= 1.6
+    end
+    spellings = ((dotted_softplus, log1pexp, "_vector_log1pexp"), (dotted_owned, rk_log1pexp, "_vector_rk_log1pexp"),
+                 (dotted_log1p, log1pexp, "_vector_log1p_of"), (dotted_log, log1pexp, "_vector_log_one_plus_of"),
+                 (dotted_logistic, loglogistic, "_vector_log_of"), (dotted_complement, log1mlogistic, "_vector_log1p_neg_of"),
+                 (dotted_written, loglogistic, "_vector_log_sigmoid"),
+                 (dotted_written_complement, log1mlogistic, "_vector_log1m_sigmoid"))
+    for (kernel, f, twin) in spellings
+        k = prepare(kernel)
+        @test occursin("_vector_materialize", string(code_expr(k))) == wide
+        @test occursin(twin * ",", string(code_expr(k))) == wide
+        for x in (tails, apart, (point.(1:n) for n in (0, 1, 3, 4, 7, 8, 9, 513))..., view(repeat(tails, 2), 2:33),
+                  view(repeat(tails, 2), 1:3:34), reshape(point.(1:60), 20, 3), view(reshape(point.(1:60), 20, 3), 2:19, 1:2))
+            @test near(k(x), f.(x))
+            @test near(prepare_nonallocating(kernel, x)(x), f.(x))
+            @test right(k(x), f, x)
+            @test right(prepare_nonallocating(kernel, x)(x), f, x)
+        end
+        # Over so few entries Base's loop is the faster one, so the digits are the source's.
+        @test k([0.3, -40.0, 12.5]) == f.([0.3, -40.0, 12.5])
+        @test prepare_nonallocating(kernel, tails)([0.3, -40.0, 12.5]) == f.([0.3, -40.0, 12.5])
+        # Another number type keeps the source's function.
+        for x in (Float32[-3, 0, 5, 40, 2], [-3, 0, 5, 40, 2], big.([-3.0, 0, 5, 40, 2]))
+            @test isequal(k(x), f.(x)) && typeof(k(x)) == typeof(f.(x))
+        end
+    end
+    # The sum of such an array, in both preparations.
+    let x = point.(1:513)
+        @test occursin("_vector_materialize", string(code_expr(prepare(dotted_total)))) == wide
+        @test occursin("_vector_lazy", string(code_expr(prepare_nonallocating(dotted_total, x)))) == wide
+        @test prepare(dotted_total)(x) ≈ sum(loglogistic, x) rtol = 1e-14
+        @test prepare_nonallocating(dotted_total, x)(x) ≈ sum(loglogistic, x) rtol = 1e-14
+    end
+
+    # The same call gives the same numbers from a fresh array and from a reused
+    # one, on the first call and on every later one, whatever the length before.
+    # At these arguments the two functions differ in the last digit.
+    for n in (1, 3, 4, 7, 8, 16), before in (1, 8, 40)
+        x = apart[1:n]; other = fill(0.3, before)
+        for (kernel, more) in ((dotted_softplus, ()), (dotted_logistic, ()), (dotted_linear, ([0.0], 1.0)),
+                               (dotted_linear, (0.0, 1.0)), (dotted_linear, (zeros(n), 1.0)))
+            want = prepare(kernel)(x, more...)
+            fresh = prepare_nonallocating(kernel, x, more...)
+            @test isequal(copy(fresh(x, more...)), want) && isequal(copy(fresh(x, more...)), want)
+            length(more) == 2 && length(more[1]) == n > 1 && continue
+            resized = prepare_nonallocating(kernel, other, more...); resized(other, more...)
+            @test isequal(copy(resized(x, more...)), want) && isequal(copy(resized(x, more...)), want)
+        end
+    end
+
+    # Such a kernel is type stable down to the loop, with and without a declared
+    # input type: nothing in the call asks the compiler.
+    let x = point.(1:40), X = reshape(point.(1:40), 8, 5)
+        for (kernel, f, arguments) in (
+                (dotted_softplus, x -> log1pexp.(x), ((x,), (view(x, 2:30),), (X,))),
+                (typed_softplus, x -> log1pexp.(x), ((x,),)),
+                (dotted_logistic, x -> loglogistic.(x), ((x,), (X,))),
+                (typed_logistic, x -> loglogistic.(x), ((x,),)),
+                (typed_total, x -> sum(log1mlogistic, x), ((x,),)),
+                (dotted_nonpositive, x -> rk_log1pexp_nonpositive.(x), ((-abs.(x),),)),
+                (typed_nonpositive, x -> rk_log1pexp_nonpositive.(x), ((-abs.(x),),)),
+                (dotted_linear, (x, a, b) -> log1pexp.(a .+ b .* x), ((x, [0.5], 1.0), (X, point.(1:8), 1.0)))),
+            args in arguments
+            want = f(args...)
+            same(got) = got isa Number ? isapprox(got, want; rtol = 1e-14) : near(got, want)
+            @test same(prepare(kernel; type_stability = :error)(args...))
+            @test same(prepare_nonallocating(kernel, args...; type_stability = :error)(args...))
+        end
+    end
+
+    # A kernel loaded with a package is called before this process has prepared
+    # one, and again after it has.
+    for n in (1, 3, 4, 5, 6, 7, 8, 16)
+        x = apart[1:n]; k = prepare(dotted_softplus); reused = prepare_nonallocating(dotted_softplus, x)
+        want, asked = k(x), RKS._VECTOR_FOLDS[]
+        try
+            for f in (k, reused)
+                RKS._VECTOR_FOLDS[] = 0
+                @test isequal(copy(f(x)), want)
+            end
+        finally
+            RKS._VECTOR_FOLDS[] = asked
+        end
+    end
+
+    # Arithmetic of numbers and of arrays of the result's own axes, or of one
+    # entry over a vector, stays in the vector loop. A column spread over a
+    # matrix, or a call that keeps the loop scalar, keeps the source's call, bit
+    # for bit.
+    linear = prepare(dotted_linear)
+    let x = point.(1:40), X = reshape(point.(1:40), 8, 5), column = point.(1:8)
+        @test near(linear(x, 0.5, -1.25), log1pexp.(0.5 .+ -1.25 .* x))
+        @test near(linear(x, reverse(x), 2.0), log1pexp.(reverse(x) .+ 2.0 .* x))
+        @test linear(X, column, 2.0) == log1pexp.(column .+ 2.0 .* X)
+        @test prepare_nonallocating(dotted_linear, X, column, 2.0)(X, column, 2.0) == log1pexp.(column .+ 2.0 .* X)
+        @test near(linear(x, [0.5], 1.0), log1pexp.([0.5] .+ 1.0 .* x))
+        @test linear(column, column', 1.0) == log1pexp.(column' .+ 1.0 .* column)
+        @test prepare(dotted_beside_sine)(x) == log1pexp.(1 .+ sin.(x))
+        @test prepare(dotted_twice)(x) == prepare_nonallocating(dotted_twice, x)(x) == log1pexp.(1 .+ log1pexp.(x))
+        @test prepare(dotted_fused)(x, abs.(x) .+ 1) == log1pexp.(x) .+ log.(abs.(x) .+ 1)
+        @test_throws DimensionMismatch linear(x, column, 1.0)
+        @test_throws DimensionMismatch linear(x, Float64[], 1.0)
+    end
+    @test !occursin("_vector_", string(code_expr(prepare(dotted_fused))))
+    @test !occursin("_vector_", string(code_expr(prepare(dotted_exponential))))
+    @test linear(0.7, 0.5, -1.25) === log1pexp(0.5 + -1.25 * 0.7)
+
+    # An author's own broadcast of the function is asked, and answers.
+    for own in (OwnSoftplus(point.(1:40)), OwnOperand(point.(1:40)), OwnScale(point.(1:40), 1.0),
+                view(point.(1:40), OwnIndices(40)), OwnResult(point.(1:40)), OwnResult([0.5]))
+        want = log1pexp.(own)
+        @test near(prepare(dotted_softplus)(own), want)
+        @test near(prepare(dotted_softplus; type_stability = :error)(own), want)
+        @test near(prepare_nonallocating(dotted_softplus, own)(own), want)
+    end
+    @test prepare(dotted_softplus)(OwnSoftplus(fill(-2.0, 8))) == fill(2.0, 8)
+
+    # Beyond its contract the softplus of a nonpositive argument is
+    # `log1p(exp(x))`, finite as long as `exp(x)` is.
+    let x = [-3.0, 0.0, 5.0, 36.0, 699.0, 700.5, 706.8, 707.0, 708.0, 709.7, 709.79, 800.0, Inf, -Inf, NaN]
+        want = log1p.(exp.(x))
+        @test near(prepare(dotted_nonpositive)(x), want)
+        @test near(prepare_nonallocating(dotted_nonpositive, x)(x), want)
+    end
+
+    # The loop is vector code, and its type is known.
+    if wide
+        x = point.(1:64); lazy = Base.Broadcast.broadcasted(log1pexp, x)
+        io = IOBuffer()
+        code_llvm(io, RKS._materialize_direct!, Tuple{Vector{Float64},typeof(Base.Broadcast.instantiate(
+            Base.Broadcast.broadcasted(RKS._vector_log1pexp, x)))}; debuginfo = :none)
+        @test occursin(r"<\d+ x double>", String(take!(io)))
+        @test @inferred(RKS._vector_materialize(RKS._vector_log1pexp, lazy)) isa Vector{Float64}
+    end
+
+    # Enzyme applied to the prepared kernel runs the source's call: its slopes
+    # are those of the call as the source has it.
+    let x = point.(1:40), k = prepare(dotted_logistic)
+        slope(f) = (g = zero(x); Enzyme.autodiff(Enzyme.Reverse, f, Enzyme.Active, Enzyme.Duplicated(copy(x), g)); g)
+        @test all(isapprox.(slope(x -> sum(k(x))), logistic.(-x); rtol = 1e-14))
+    end
+end
+
 # A Bernoulli-logit cell spelled with the softplus of `-|t|`, as a stable law
 # writes it: `log1pexp(t) = max(t, 0) + log1pexp(-|t|)`.
 @kernel nonpositive_cells(y::Vector{Float64}, x::Vector{Float64}, a::Float64) = begin
@@ -403,6 +620,13 @@ end
     end
     total::Float64 = sum(cells)
     return total
+end
+
+@kernel nonpositive_total(x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        rk_log1pexp_nonpositive(xi)
+    end
+    total::Float64 = sum(cells)
 end
 
 @testset "the softplus of an argument that is never positive" begin
@@ -421,8 +645,17 @@ end
         @test vf(x) === ReactiveKernels._vector_softplus(x)
     end
     @test isnan(f(NaN)) && all(isnan, derivative_cut(f, (true,), NaN))
-    # A positive argument is outside its contract: it is `log1p(exp(x))`.
+    # A positive argument is outside its contract: it is `log1p(exp(x))`, also
+    # in a vector loop and beside its partial.
     @test f(1.0) === log1p(exp(1.0)) && f(800.0) === Inf
+    joint = ReactiveKernels._vector_softplus_nonpositive_joint
+    for x in (699.0, 706.8, 707.0, 708.0, 709.7)
+        @test f(x) === x
+        @test vf(x) === x
+        @test derivative_cut(joint, (true,), x) === (x, 1.0)
+    end
+    @test vf(709.79) === vf(800.0) === Inf && isnan(vf(NaN))
+    @test prepare(nonpositive_total)(fill(708.0, 21)) === 708.0 * 21
     # Ordinary AD of a function that calls it uses its rule's partial.
     for x in (-50.0, -1.0, -0.0, 0.0), seed in (-1.3, 1.0)
         partial = last(derivative_cut(rk_log1pexp, (true,), x))

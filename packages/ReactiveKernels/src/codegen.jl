@@ -11876,11 +11876,22 @@ function _distinguish_module_generations(ast::Expr)
          Expr(:block, _ModuleGenerations(Tuple(sort!(generations; alg = InsertionSort))), ast.args[2]))
 end
 
+# What `RuntimeGeneratedFunctions.get_expression(f)` returns. A package that
+# prepares kernels inside one call while it is precompiled gets its cache of
+# expressions during that call. `get_expression` would read the new binding from
+# an older world, which Julia 1.12 warns about and a later version refuses.
+Base.@nospecializeinfer function _stored_expression(@nospecialize(f))
+    program = _native_generated_function(f)::RuntimeGeneratedFunctions.RuntimeGeneratedFunction
+    parameters = (typeof(program)::DataType).parameters
+    argnames = parameters[1]::Tuple{Vararg{Symbol}}
+    Expr(:->, Expr(:tuple, argnames...), _companion_cached_body(parameters[2], parameters[4]))
+end
+
 # The expression of the compiled program `f` as it was lowered, without the
 # statement `_distinguish_module_generations` added and without the statement
 # scopes `_compile` added (`_source_markers`, ad_cost.jl).
 function _program_expression(@nospecialize(f))
-    ex = _strip_source_markers(RuntimeGeneratedFunctions.get_expression(f))
+    ex = _strip_source_markers(_stored_expression(f))
     ex isa Expr && length(ex.args) == 2 || return ex
     body = ex.args[2]
     body isa Expr && body.head === :block && length(body.args) == 2 &&
@@ -14489,9 +14500,9 @@ function _prepare_plan(p::Plan; passes = (), bound = (), on_error = nothing,
                        _exemplar_types = nothing)
     body() = _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating,
                                 _exemplar_types)
-    # See `_CELL_CAPTURED_PROGRAMS`.
+    # See `_CELL_INDEX_PROGRAMS`.
     planned() = isempty(passes) && on_error === nothing ? body() :
-        task_local_storage(body, _CELL_CAPTURED_PROGRAMS, false)
+        task_local_storage(body, _CELL_INDEX_PROGRAMS, :plain)
     on_error === nothing ? planned() : task_local_storage(planned, _INLINE_SOURCES_OFF, true)
 end
 

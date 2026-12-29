@@ -576,8 +576,12 @@ include("mixed_least_squares.jl")
 @inline _ls_source_length(x::AbstractVector) = length(x)
 @inline _ls_source_entry(x::Number, j) = x
 @inline _ls_source_entry(x::AbstractVector, j) = x[firstindex(x) + j - 1]
+# Above 32 entries Base.tail leaves a call to argtail dispatched at run
+# time. A tuple of Float64 coefficients has exactly one entry per column.
+@inline _ls_long_scalars(xs::Tuple) = length(xs) > 32 && xs isa Tuple{Vararg{Float64}}
 @inline _ls_dense_entry(s::Tuple{Any}, j) = _ls_source_entry(first(s), j)
 @inline function _ls_dense_entry(s::Tuple, j)
+    _ls_long_scalars(s) && return s[j]
     n = _ls_source_length(first(s))
     j <= n ? _ls_source_entry(first(s), j) : _ls_dense_entry(Base.tail(s), j - n)
 end
@@ -971,8 +975,12 @@ only that location, which the eligible arm drops (`_ls_class_residual`).
 """
 struct _LSLocationCall{S,ND,NL,DROP} end
 _LSLocationCall(S, ndata::Int, nlive::Int, drop::Tuple) = _LSLocationCall{S,ndata,nlive,drop}()
-@inline function (::_LSLocationCall{S,ND,NL})(stats, response,
-                                             args::Vararg{Any,N}) where {S,ND,NL,N}
+@inline (f::_LSLocationCall)(stats, response, args::Vararg{Any,N}) where {N} =
+    _ls_location_from_args(f, stats, response, args)
+# A weighted total already has the tuple. Splatting it into another call can
+# leave runtime dispatch even with only 31 data and 31 live arguments.
+@inline function _ls_location_from_args(::_LSLocationCall{S,ND,NL}, stats, response,
+                                        args::Tuple) where {S,ND,NL}
     data = ntuple(k -> args[k], Val(ND))
     live = ntuple(k -> args[ND + k], Val(NL))
     T = _ls_location_eltype(data, live)
@@ -981,8 +989,22 @@ end
 _ls_drop(::_LSLocationCall{S,ND,NL,DROP}) where {S,ND,NL,DROP} = DROP
 _ls_eltype(x::Number) = typeof(x)
 _ls_eltype(x::AbstractArray) = eltype(x)
-_ls_location_eltype(data, live) =
-    promote_type(Float64, map(_ls_eltype, data)..., map(_ls_eltype, live)...)
+# Tuple map uses Any from 32 arguments on. Even with shorter tuples the
+# splat inside promote_type can lose the result type. Read the types in
+# argument order, then combine them in the order of Base.promote_type
+# (right to left on Julia 1.10, left to right since Julia 1.11).
+@inline @generated function _ls_location_eltype(data::Tuple, live::Tuple)
+    types = Expr(:tuple, :Float64,
+                 (:(_ls_eltype(data[$i])) for i in 1:fieldcount(data))...,
+                 (:(_ls_eltype(live[$i])) for i in 1:fieldcount(live))...)
+    entries = [:(t[$i]) for i in eachindex(types.args)]
+    combine(a, b) = :(promote_type($a, $b))
+    result = VERSION < v"1.11.0-" ? foldr(combine, entries) : foldl(combine, entries)
+    quote
+        t = $types
+        $result
+    end
+end
 
 # The type the plan gives a location's value before any call: always a vector,
 # with the entries `_ls_location_eltype` finds where the declared types of its
