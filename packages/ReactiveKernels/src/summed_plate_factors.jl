@@ -1135,34 +1135,63 @@ function _spf_factor_steps!(statements::Vector{Pair{Symbol,Any}}, made::Vector{P
     end
     value = c
     if c.head === :call
-        f = _rw_resolve(c.args[1], @__MODULE__)
-        sign = (f === Base.:- || f === Base.abs) && length(c.args) == 2
-        operands = f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
-            f === Base.:^ || f === Base.abs2 || sign ? (2:2) : (1:0)
+        operands = _spf_step_operands(c)
         value = Expr(:call, Any[k in operands ? _spf_factor_steps!(statements, made, a, prefix) : a
                                 for (k, a) in enumerate(c.args)]...)
-        sign && return value
+        f = _rw_resolve(c.args[1], @__MODULE__)
+        (f === Base.:- || f === Base.abs) && length(c.args) == 2 && return value
     end
     name = Symbol(prefix, "_step_", length(statements) + 1)
     push!(statements, name => value)
     push!(made, c => name)
     name
 end
-# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. Each step
-# is checked before the next one reads it: what is computed and then discarded is
-# still differentiated, with a zero adjoint, and zero times an infinite step is NaN.
+# The arguments of the call `c` that are steps of their own: none of a call of the author's.
+function _spf_step_operands(c::Expr)
+    f = _rw_resolve(c.args[1], @__MODULE__)
+    f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
+        f === Base.:^ || f === Base.abs2 || f === Base.inv ||
+        (f === Base.:- || f === Base.abs) && length(c.args) == 2 ? (2:2) : (1:0)
+end
+# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. What is
+# computed and then discarded is still differentiated, with a zero adjoint, and zero times an
+# infinite slope is NaN: the slope of `r^2` is `2r`, that of `inv(b)` is `inv(b)^2`. So the steps are
+# computed twice: once to decide, which nothing differentiates, and then from values that are 1 where
+# the factor cannot be used (`_plate_safe_operand`). A call of the author's is evaluated once.
 function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     statements = Pair{Symbol,Any}[]
     value = _spf_factor_steps!(statements, Pair{Any,Symbol}[], c, prefix)
     # The last step is the factor.
     !isempty(statements) && first(statements[end]) === value && (value = last(pop!(statements)))
+    known(x) = Meta.isexpr(x, :call) && !isempty(_spf_step_operands(x::Expr))
+    through(f, x::Expr) = (operands = _spf_step_operands(x);
+        Expr(:call, Any[k in operands ? f(a) : a for (k, a) in enumerate(x.args)]...))
     usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
-    admitted = Expr(:block, Expr(:(=), name, value), usable(:_plate_factor_usable, name))
-    for (step, computed) in reverse(statements)
-        admitted = Expr(:block, (step === computed ? () : (Expr(:(=), step, computed),))...,
-                        usable(:_plate_step_usable, step), Expr(:if, fast, admitted))
+    safe(x) = Expr(:call, GlobalRef(@__MODULE__, :_plate_safe_operand), fast, x)
+    calls, kept = Any[], Any[]
+    tried, used = Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}()
+    for (step, computed) in statements
+        known(computed) ? (tried[step] = Symbol(step, "_tried")) :
+            step === computed || push!(calls, Expr(:(=), step, computed))
+        used[step] = Symbol(step, "_used")
     end
-    Expr(:if, fast, admitted)
+    trying(a) = a isa Symbol ? get(tried, a, a) : a
+    using_(a) = a isa Symbol ? used[a] : safe(a)
+    decided = if known(value)
+        usable(:_plate_factor_usable, through(trying, value))
+    else
+        push!(calls, Expr(:(=), name, value))
+        usable(:_plate_factor_usable, name)
+    end
+    for (step, computed) in reverse(statements)
+        decided = Expr(:block, (known(computed) ? (Expr(:(=), tried[step], through(trying, computed)),) : ())...,
+                       usable(:_plate_step_usable, trying(step)), Expr(:if, fast, decided))
+    end
+    for (step, computed) in statements
+        push!(kept, Expr(:(=), used[step], known(computed) ? through(using_, computed) : safe(step)))
+    end
+    known(value) && push!(kept, Expr(:(=), name, through(using_, value)))
+    Expr(:if, fast, Expr(:block, calls..., decided, kept...))
 end
 # Whether the pass formed `c`, or it reads a value. A literal and its negative stay in the cell as they are.
 _spf_formed_factor(c) = _spf_reads_value(c) || c isa Expr && !(_spf_negated(c) && !(c.args[2] isa Expr))
@@ -1401,6 +1430,9 @@ end
 # A step on the way to a factor. An array is one only in a product that the cell has as written.
 @inline _plate_step_usable(c::AbstractFloat) = _plate_factor_usable(c)
 @inline _plate_step_usable(c) = !(c isa Number) || isfinite(c)
+# A value that a factor is computed from: 1 where the factor is not used.
+@inline _plate_safe_operand(usable::Bool, x::AbstractFloat) = ifelse(usable, x, one(x))
+@inline _plate_safe_operand(usable::Bool, x) = x
 
 # A block this pass produced: one of its statements binds the count. The name
 # carries a further suffix where the plate stands in a cell that was embedded in

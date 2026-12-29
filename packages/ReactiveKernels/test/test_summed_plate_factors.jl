@@ -1769,6 +1769,32 @@ end
     @test_broken slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
 end
 
+# A power that overflows is not used. Its slope is infinite, and what is discarded has a zero adjoint.
+for n in 2:4
+    @eval @kernel $(Symbol(:log_scale_, n))(y::Vector{Float64}, m::Vector{Float64}, t::Float64) = begin
+        r = exp(-t)
+        rows = plate(y, m) do yi, mi
+            -0.5 * ((yi - mi) * r)^$n - t
+        end
+        total::Float64 = sum(rows)
+        return total
+    end
+end
+@testset "the slope of a discarded power: $n" for n in 2:4
+    k = prepare(getglobal(@__MODULE__, Symbol(:log_scale_, n)))
+    @test _factored(k)
+    slope(y, m, t) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y), Enzyme.Const(m), Enzyme.Active(t))[1][3]
+    value(y, m, t) = sum(-0.5 .* ((y .- m) .* exp(-big(t))) .^ n .- t)
+    exact(y, m, t) = Float64(n * sum(0.5 .* ((y .- m) .* exp(-big(t))) .^ n) - length(y))
+    for t in (-709.7, -709.2, -709.0, -400.0, -360.0, -350.0, -240.0, -100.0, -1.0, 1.0, 100.0, 240.0, 360.0, 400.0, 709.0),
+            (y, m) in (([1.0, 1.0], [1.0, 1.0]), ([1e-300, 0.0], [0.0, 0.0]), ([1.1, 0.7], [1.0, 1.0]))
+        want = exact(y, m, t)
+        isfinite(want) && isfinite(Float64(value(y, m, t))) || continue
+        @test k(y, m, t) ≈ Float64(value(y, m, t)) rtol = 1e-12
+        @test slope(y, m, t) ≈ want rtol = 1e-9
+    end
+end
+
 # `==` takes `1` for `1.0` in two pieces of source, and `g` does not.
 g_type(z, ::Union{Int,Bool,Float32}) = z
 g_type(z, ::Float64) = 2z
