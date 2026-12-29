@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.57
+## 0.1.58
 
 - **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
   `x = 1` for all shapes. It is now the density of `Distributions.Beta(a, b)`
@@ -12,6 +12,15 @@
   precision. It is `-Inf`, as for shapes that are `NaN`.
 - **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
   `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
+
+## 0.1.57
+
+- **Fixed:** `dirichlet(alpha).logpdf(x)` takes any `AbstractVector{Float64}`
+  for `x`, as `categorical_logit` does for its logits. A plate over the columns
+  of a matrix hands on views, which it refused with a `MethodError` since
+  ReactiveKernels 0.1.442 checks declared arguments.
+- **To do when you export it:** with `x` as an input, `cpp_source`, `js_source`
+  and `jax_source` now need its type: `types = (; x = Vector{Float64})`.
 
 ## 0.1.56
 

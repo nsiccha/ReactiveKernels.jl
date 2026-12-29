@@ -1835,7 +1835,8 @@ end
 # Simplex family; the conjugate prior for Categorical/Multinomial (Dirichlet).
 # `alpha` is the concentration vector. One whole-vector graph (like `mvnormal`),
 # not a scalar plate: the observation is a single point on the probability
-# simplex. `logpdf` normalizes with the log multivariate Beta,
+# simplex, which may be a view: a plate over the columns of a matrix hands on
+# views. `logpdf` normalizes with the log multivariate Beta,
 # B(alpha) = Σ loggamma(αᵢ) − loggamma(Σ αᵢ). Only `logpdf` is exposed (a
 # vector-valued family has no scalar cdf/quantile). Guard the normalizer
 # separately so it can still be prepared once for a fixed concentration.
@@ -1845,7 +1846,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
     positive_shapes::Bool = minimum(alpha) > 0
     log_normalizer::Float64 = positive_shapes ? loggamma(sum(alpha)) - sum(loggamma, alpha) : -Inf
 
-    logpdf(x::Vector{Float64})::Float64 = begin
+    logpdf(x::AbstractVector{Float64})::Float64 = begin
         valid::Bool = positive_shapes && minimum(x) > 0
         value::Float64 = valid ? log_normalizer + sum((alpha .- 1) .* log.(x)) : -Inf
         value
@@ -2370,6 +2371,9 @@ const inverse_gamma = _OTHER_DISTRIBUTION_BINDINGS[16]
 Dirichlet law of a probability vector `x` with concentrations `alpha`: the
 same law as `Distributions.Dirichlet(alpha)`. If any concentration is
 nonpositive or NaN, `logpdf` returns `-Inf`.
+
+`x` is any `AbstractVector{Float64}`, such as a column that a plate over
+`eachcol` hands on.
 
 Endpoints: `logpdf(x)`.
 """

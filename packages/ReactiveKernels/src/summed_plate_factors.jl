@@ -1179,10 +1179,14 @@ function _spf_power_checks!(checks, ex, factor)
 end
 
 @inline _plate_power_range_key(power::Float64, base, factor::Float64) =
-    ifelse(iszero(base), typemax(UInt64), reinterpret(UInt64, abs(power)))
+    ifelse(iszero(base), _plate_full_key(), _plate_key(abs(power)))
 @inline _plate_power_range_key(power::T, base, factor::T) where {T<:AbstractFloat} =
-    ifelse(abs(power) >= floatmin(power) || iszero(base), typemax(UInt64), zero(UInt64))
-@inline _plate_power_range_key(power, base, factor) = zero(UInt64)
+    ifelse(abs(power) >= floatmin(power) || iszero(base), _plate_full_key(), zero(_plate_full_key()))
+@inline _plate_power_range_key(power, base, factor) = zero(_plate_full_key())
+# The bits of a number that is not negative, as a whole number in the same order, and the largest such number.
+# A shader keeps a `Float64` in 32 bits and has methods of its own for these two (`storage.jl` of ReactiveKernelsWGSL).
+@inline _plate_key(x::Float64) = reinterpret(UInt64, x)
+@inline _plate_full_key() = typemax(UInt64)
 
 # A condition the cells share is decided once only where that changes nothing a
 # caller observes (CONTRIBUTING.md, Lazy branches). Statements that set `fast`,
@@ -1339,7 +1343,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     partial_ok = square ?
         :($(GlobalRef(@__MODULE__, :_plate_square_sum_usable))($partial, $count, $term, $factor)) :
         :($(_spf_ref(:isfinite))($partial))
-    isempty(checks) || (partial_ok = :($precise >= $(reinterpret(UInt64, floatmin(Float64))) && $partial_ok))
+    isempty(checks) || (partial_ok = :($precise >= $(GlobalRef(@__MODULE__, :_plate_key))($(_spf_ref(:floatmin))($(_spf_ref(:Float64)))) && $partial_ok))
     keep = runtime ? quote
         $fast = $partial_ok
         if $fast
@@ -1385,7 +1389,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
          decided...,
          shared...,
          folded...,
-         (isempty(checks) ? () : (:($precise = $(typemax(UInt64))),))...,
+         (isempty(checks) ? () : (:($precise = $(GlobalRef(@__MODULE__, :_plate_full_key))()),))...,
          (usable === nothing ? () : (usable,))...,
          factored_loop.args...)
 end
