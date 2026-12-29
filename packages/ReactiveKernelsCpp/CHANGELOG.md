@@ -2,9 +2,10 @@
 
 ## 0.1.21
 
-- `cpp_source` of `exp`, `log`, `sqrt`, `sin`, `cos`, `tan`, `tanh` or `atanh` of a
-  whole matrix says that the call is not translated, and to write `exp.(x)` if each
-  entry is meant. It ended in "no method matching AbstractFloat(::Type{Matrix{Float64}})".
+- With `runtime = :portable`, `cpp_source` of `exp`, `log`, `sqrt`, `sin`, `cos`, `tan`,
+  `tanh` or `atanh` of a whole matrix says that the call is not translated, and to write
+  `exp.(x)` if each entry is meant. It ended in "no method matching
+  AbstractFloat(::Type{Matrix{Float64}})". The default runtime takes no matrix as an input.
 
 ## 0.1.20
 
