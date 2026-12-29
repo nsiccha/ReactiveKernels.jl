@@ -410,6 +410,11 @@ end
 @kernel dotted_twice(x) = begin y = log1pexp.(1 .+ log1pexp.(x)) end
 @kernel dotted_exponential(x) = begin y = exp.(x) end
 @kernel dotted_nonpositive(x) = begin y = rk_log1pexp_nonpositive.(x) end
+# With a declared input type the check for type stability follows the whole call.
+@kernel typed_softplus(x::Vector{Float64}) = begin y = log1pexp.(x) end
+@kernel typed_logistic(x::Vector{Float64}) = begin y = log.(logistic.(x)) end
+@kernel typed_total(x::Vector{Float64}) = begin s::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-x))))) end
+@kernel typed_nonpositive(x::Vector{Float64}) = begin y = rk_log1pexp_nonpositive.(x) end
 # Arrays whose type has its own broadcast of the function.
 struct OwnSoftplus <: AbstractVector{Float64}
     data::Vector{Float64}
@@ -512,9 +517,30 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
         end
     end
 
+    # Such a kernel is type stable down to the loop, with and without a declared
+    # input type: nothing in the call asks the compiler.
+    let x = point.(1:40), X = reshape(point.(1:40), 8, 5)
+        for (kernel, f, arguments) in (
+                (dotted_softplus, x -> log1pexp.(x), ((x,), (view(x, 2:30),), (X,))),
+                (typed_softplus, x -> log1pexp.(x), ((x,),)),
+                (dotted_logistic, x -> loglogistic.(x), ((x,), (X,))),
+                (typed_logistic, x -> loglogistic.(x), ((x,),)),
+                (typed_total, x -> sum(log1mlogistic, x), ((x,),)),
+                (dotted_nonpositive, x -> rk_log1pexp_nonpositive.(x), ((-abs.(x),),)),
+                (typed_nonpositive, x -> rk_log1pexp_nonpositive.(x), ((-abs.(x),),)),
+                (dotted_linear, (x, a, b) -> log1pexp.(a .+ b .* x), ((x, [0.5], 1.0), (X, point.(1:8), 1.0)))),
+            args in arguments
+            want = f(args...)
+            same(got) = got isa Number ? isapprox(got, want; rtol = 1e-14) : near(got, want)
+            @test same(prepare(kernel; type_stability = :error)(args...))
+            @test same(prepare_nonallocating(kernel, args...; type_stability = :error)(args...))
+        end
+    end
+
     # A kernel loaded with a package is called before this process has prepared
     # one, and again after it has.
-    let x = apart[1:5], k = prepare(dotted_softplus), reused = prepare_nonallocating(dotted_softplus, x)
+    for n in (1, 3, 4, 5, 6, 7, 8, 16)
+        x = apart[1:n]; k = prepare(dotted_softplus); reused = prepare_nonallocating(dotted_softplus, x)
         want, asked = k(x), RKS._VECTOR_FOLDS[]
         try
             for f in (k, reused)

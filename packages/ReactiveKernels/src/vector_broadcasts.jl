@@ -83,20 +83,21 @@ end
         Base.Broadcast.Broadcasted(bc.style, twin, bc.args, bc.axes) : bc
 
 # From how many entries on the vector loop is used. Over fewer, Base's loop was
-# the faster one: with a masked last step (`_vector_folds`, eight doubles) one
-# entry took 45 ns against 32 ns and four were level; without one (four
-# doubles) seven took 128 ns against 111 ns and eight 82 ns against 118 ns
-# (Julia 1.10.12).
-# A kernel that a package has prepared and saved may be called before this
-# process has asked which it is: ask then, or its numbers would change later.
-@inline _vector_least() = (_VECTOR_FOLDS[] == 0 ? _vector_folds() : _VECTOR_FOLDS[] == 1) ? 4 : 8
+# the faster one: with eight doubles in a vector one entry took 45 ns against
+# 32 ns and four were level. With four doubles, where the last entries run one
+# at a time, four took 558 instructions against 742, five 870 against 888 and
+# seven 1,292 against 1,180 (Julia 1.10.12).
+# It is one number for every processor. A call that asked `_vector_folds` would
+# hold a call dispatched at run time, which `type_stability = :error` refuses,
+# and a saved kernel's numbers could depend on whether the process has asked.
+const _VECTOR_LEAST = 4
 # Whether an instantiated call that holds a twin runs the source's function
 # after all: over too few entries, and where an operand is spread in a way that
 # leaves the loop scalar. A fresh and a reused array ask the same question, so
 # equal calls give equal numbers. Enzyme over a program with reused arrays
 # differentiates the twin at every length.
 @inline _vector_refused(ready) = _vector_twin_source(ready.f)[3] >= 0 && !EnzymeCore.within_autodiff() &&
-    !(length(ready) >= _vector_least() && _cell_broadcast_eltype(ready) === Float64 &&
+    !(length(ready) >= _VECTOR_LEAST && _cell_broadcast_eltype(ready) === Float64 &&
       _vector_spreads(axes(ready), ready.args))
 @inline _vector_source_call(bc) =
     Base.Broadcast.Broadcasted(bc.style, _vector_twin_source(bc.f)[2], bc.args, bc.axes)

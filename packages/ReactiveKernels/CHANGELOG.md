@@ -32,7 +32,7 @@ are recorded in the git history only.
 - **The last digits of an entry can differ from Julia's own function in these calls:** by one unit in the last place,
   and by two at a few arguments just above zero (`log1pexp(0.001488)`). In a survey of 400,000 numbers both were at
   most about 1.5 units from the exact value.
-- **Which calls keep Julia's digits:** short arrays, up to 3 or 7 entries by processor, now also with
+- **Which calls keep Julia's digits:** arrays of up to 3 entries, now also with
   `prepare_nonallocating`, so an entry's last digit can depend on the length of the array; other number types; a
   column or row that is spread over a matrix; processors with vectors of fewer than four numbers; and Enzyme applied
   to a kernel from `prepare`. Applied to one with reused arrays, it takes the faster form at every length.
