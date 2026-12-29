@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.427
+
+- **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
+  `X[i, 1] * b1 + X[i, 2] * b2`, no longer calls a function for each entry. On 1,000 rows this took
+  50 to 70 times as long as plain Julia, and now takes about as long.
+- **Breaking for gradients with released Enzyme:** where the column is chosen at run time, as in
+  `X[i, columns[i]]`, and one of the joined columns is a constant of the derivative, released Enzyme
+  now refuses with an `EnzymeRuntimeActivityError`. Read the columns apart,
+  `columns[i] == 1 ? x1[i] : x2[i]`, or differentiate by all of them.
+
 ## 0.2.426
 
 - `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
