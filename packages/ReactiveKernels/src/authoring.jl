@@ -1777,9 +1777,12 @@ _only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a
 # An argument can update a caller's local even inside a `let`. Tuple fields
 # and generator bindings do not assign in the caller.
 function _kernel_call_assigns(ex, binding = false)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
-    (ex.head === :(=) ? !binding : _plan_update_head(ex.head)) && return true
-    _any_of(arg -> _kernel_call_assigns(arg, ex.head in (:tuple, :parameters, :generator)), ex.args)
+    ex isa Expr || return false
+    head = ex.head
+    head in (:quote, :inert) && return false
+    (head === :(=) ? !binding : _plan_update_head(head)) && return true
+    binds = head in (:tuple, :parameters, :generator)
+    _any_of(arg -> _kernel_call_assigns(arg, binds), ex.args)
 end
 
 # The last keyword that cannot move after the semicolon: a computation before
