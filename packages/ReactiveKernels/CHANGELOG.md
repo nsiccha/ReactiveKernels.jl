@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.428
+
+- **`sum(f, dots)` in a plate cell makes no array with `prepare_nonallocating`.**
+  A cell like `sum(abs2, r .- m)` made an array for `r .- m` in every cell and
+  every call. It now writes the entries into one array that all cells share, as
+  `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
+  holds for a named `f` and entries of type `Float64` or `Float32`. These still
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, an
+  `f` for which the author wrote their own `sum` or `mapreduce`, a call with a
+  keyword, a sum inside a branch of the cell, and every cell with `prepare`. The
+  gradient of such a cell makes fewer arrays than before, not none. On
+  Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the memory
+  it took before.
+
 ## 0.2.427
 
 - **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own

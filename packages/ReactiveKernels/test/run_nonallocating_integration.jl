@@ -61,6 +61,7 @@ const FILES = [
     "test_nonallocating_marked_loops.jl",
     "test_nonallocating_plate_steps.jl",
     "test_nonallocating_shared_cells.jl",
+    "test_cell_dotted_sums.jl",
     "test_nonallocating_throwing_exemplar.jl",
     "test_nonallocating_exemplar_run.jl",
     "test_nonallocating_plate_record.jl",
