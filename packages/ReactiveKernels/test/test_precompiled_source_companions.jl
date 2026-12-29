@@ -89,10 +89,17 @@ using ReactiveKernels, Test
             Pkg.precompile()
             """
         julia = Base.julia_cmd()
+        output = IOBuffer()
         setup_ok = success(pipeline(`$julia --startup-file=no --project=$env -e $setup`;
-                                    stdout = stdout, stderr = stderr))
+                                    stdout = output, stderr = output))
+        printed = String(take!(output))
+        print(printed)
         @test setup_ok
         setup_ok || return
+        # `make_graphs` prepares kernels in the call that creates the image's
+        # cache of expressions. Reading that cache from the older world makes
+        # Julia 1.12 and later print a warning while the image is built.
+        @test !occursin("prior to its definition world", printed)
         # Both matrix broadcast generators inspect the stable division helpers.
         # Exercise the paths with and without a shared operand in both worlds.
         matrix_probe = """

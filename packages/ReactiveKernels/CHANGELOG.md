@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.453
+## 0.2.454
 
 - The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
   output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
@@ -184,6 +184,13 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.24 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.24.
+
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
 
 ## 0.2.452
 
