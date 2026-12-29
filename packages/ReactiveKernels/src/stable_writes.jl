@@ -83,10 +83,13 @@ mutable struct _RwNotes
     jumps::Bool                  # `@goto`: the order of the statements says nothing
     params::Vector{Symbol}       # of the body
     spare::Set{Symbol}           # outputs that a scan makes ahead of its branches (`_rw_spare`)
+    body::Any
+    recipes::Any                 # what the body calls through its table of callables
+    occurrences::Dict{Symbol,Int}   # of each name in the body, once they are needed
 end
-_RwNotes(params::Vector{Symbol}) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
+_RwNotes(params::Vector{Symbol}, body = nothing, @nospecialize(recipes = ())) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
-    Tuple{Expr,Symbol}[], Expr[], false, params, Set{Symbol}())
+    Tuple{Expr,Symbol}[], Expr[], false, params, Set{Symbol}(), body, recipes, Dict{Symbol,Int}())
 
 # `x .= v` and `x .+= v`, beside the updates of `owned_inputs.jl` (`_write_updating`).
 const _RW_DOTTED_UPDATES = (:(.=), (Symbol(".", op) for op in _WRITE_UPDATING)...)
@@ -248,6 +251,7 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
         end
         base = _rw_given_back(n, ex)
         base === ex || return _rw_new(n, base, copied)
+        _rw_step_holds(_rw_step(n, ex)) == _RW_HELD || return _RW_NEW_ARRAY
         f = _rw_known(n, ex.args[1])
         f === nothing && return _RW_GIVEN
         (f === copy || f === deepcopy) && !(length(ex.args) == 2 && _rw_copies_array(n, ex.args[2], copied)) &&
@@ -266,6 +270,34 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
         return _rw_new(n, last(ex.args), copied)
     end
     _RW_GIVEN
+end
+# The step that `__cache_apply__(__caches__[j], __callables__[k], …)` runs
+# (`prepare_nonallocating`), or `nothing`.
+function _rw_step(n::_RwNotes, ex::Expr)
+    ex.head === :call && length(ex.args) >= 3 && ex.args[1] === _CACHE_APPLY_ARG || return nothing
+    k = _callable_slot(ex.args[3])
+    k !== nothing && 1 <= k <= length(n.recipes) ? n.recipes[k] : nothing
+end
+# How much of its operands the array of a step holds. The first three stand for
+# `zeros`, a comprehension and the `copy` of an `Array`, and their array is as new:
+# a buffer is filled again only if no operand shares memory with it, and in a loop
+# only if no value still in use lives in it. Of no other step is this said here.
+_rw_step_holds(::Union{_FillForUpdate,_CollectStep}) = _RW_NOT_HELD
+_rw_step_holds(::_CopyForUpdate) = _RW_ENTRY_HELD
+_rw_step_holds(@nospecialize(op)) = _RW_HELD
+# `y = x`, where `x` got a new array in the same block and stands nowhere else in the
+# body: `y` is the array's only name. The non-allocating lowering names a step's array
+# before it gives it the name that the body has for it. What the lowering says of an
+# output of its own it does not say of `y`, which the body can write at any time.
+function _rw_handed_on(n::_RwNotes, name::Symbol, copied::Vector{Symbol})
+    made = get(n.made, name, _RwMade[])
+    length(made) == 1 && !(name in n.params) || return _RW_GIVEN
+    m = only(made)
+    m.kind != _RW_GIVEN && m.path == n.path || return _RW_GIVEN
+    isempty(n.occurrences) && _rw_occurrences!(n.occurrences, n.body)
+    get(n.occurrences, name, 0) == 2 || return _RW_GIVEN
+    append!(copied, m.copied)
+    min(m.kind, _RW_NEW_ARRAY)
 end
 # A scan makes its output ahead of its branches where it knows the type, and each
 # branch takes that one or makes its own (`_lower_authored_scan_native!`):
@@ -367,8 +399,9 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         end
     elseif head === :(=) && length(ex.args) == 2
         _rw_note!(n, ex.args[2], _RW_HELD)
-        copied = Symbol[]
-        _rw_note_left!(n, ex, ex.args[1], _rw_new(n, ex.args[2], copied), copied)
+        copied, value = Symbol[], ex.args[2]
+        kind = value isa Symbol ? _rw_handed_on(n, value, copied) : _rw_new(n, value, copied)
+        _rw_note_left!(n, ex, ex.args[1], kind, copied)
         ex.args[1] isa Symbol && _rw_spare(n, ex.args[2]) && push!(n.spare, ex.args[1])
         foreach(name -> _rw_share!(n, name, held), _rw_binds!(Symbol[], ex.args[1]))
     elseif _symbol_in(head, _RW_DOTTED_UPDATES)
@@ -512,7 +545,7 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
     elseif _rw_applied(n, ex) !== nothing
         _rw_note_applied!(n, ex, held)
     else
-        most = f === nothing ? _RW_HELD : _rw_holds(f)
+        most = f === nothing ? _rw_step_holds(_rw_step(n, ex)) : _rw_holds(f)
         # The functions that compute a dotted call where it stands; others of the
         # package can hold it.
         computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast
@@ -646,18 +679,19 @@ end
 const _RW_EVERY_ARRAY = Symbol("#every array#")
 
 """
-    _rw_find_writes!(writes, body, params)
+    _rw_find_writes!(writes, body, params, recipes = ())
 
 Puts into `writes.found`, for each expression of `body` that writes in place,
 the names it writes: the name of an array that is alone, and `_RW_EVERY_ARRAY`
 as well where another name may see the write. Puts into `writes.unsteady` the
 names that a function of the body may assign at any time, and into
 `writes.held` the dotted calls that may read their arrays after such a write.
-`params` are the body's parameters.
+`params` are the body's parameters, and `recipes` what it calls through its table
+of callables.
 """
-function _rw_find_writes!(writes, body, params::Vector{Symbol})
+function _rw_find_writes!(writes, body, params::Vector{Symbol}, @nospecialize(recipes = ()))
     _rw_may_write(body) || return
-    n = _RwNotes(params)
+    n = _RwNotes(params, body, recipes)
     union!(n.bound, params, keys(_rw_count!(Dict{Symbol,Int}(), body)))
     _rw_note!(n, body, _RW_HELD)
     put(ex, name) = (push!(get!(() -> Symbol[], writes.found, ex)::Vector{Symbol}, name); nothing)

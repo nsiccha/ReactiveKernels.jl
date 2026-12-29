@@ -2846,7 +2846,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
     scope = _RwScope()
-    _rw_find_writes!(scope.writes, ast.args[2], _rw_binds!(Symbol[], ast.args[1]))
+    _rw_find_writes!(scope.writes, ast.args[2], _rw_binds!(Symbol[], ast.args[1]), recipes)
     counts = _rw_count!(Dict{Symbol,Int}(), ast.args[2], scope.writes)
     params = Set{Symbol}()
     for arg in ast.args[1].args

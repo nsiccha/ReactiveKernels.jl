@@ -776,6 +776,62 @@ end
     end
 end
 
+# `prepare_nonallocating` gets the arrays that a body makes and then fills from steps,
+# which use their memory again, and may name a step's array before it gives it the
+# body's name. Such an array is as new as that of `zeros` and `copy`, so writes into it leave
+# the protected division by `w`. Its form reads `a`, of which the program does not say
+# that it is a number.
+@testset "the pass: the array of a step that a body fills" begin
+    step(k, operands...) = Expr(:call, RK._CACHE_APPLY_ARG, Expr(:ref, :__caches__, k), Expr(:ref, RK._CALLABLES_ARG, k), operands...)
+    steps = (RK._FillForUpdate(zeros, Val(1), Float64), RK._CopyForUpdate(), RK._CollectStep{Float64,1}(), RK._MaterializeStep())
+    scale = (:(if length(q) > 1; a = q[2]; else; a = 0.0; end), :(w = exp(a)))
+    fill(g) = :(for k in 1:length(q); r = q[k] / w; $g[k] += r; end)
+    protected(statements...) = count("_rk_div_by_of", string(RK._stable_rewrites(Expr(:->,
+        Expr(:tuple, RK._CALLABLES_ARG, :__caches__, :(q::Vector{Float64}), :(z::Vector{Float64})), Expr(:block, statements...)), steps)))
+    n = :(length(q))
+    @test protected(:(g = zeros($n)), scale..., fill(:g), :g) == 1
+    for made in (step(1, n, :q), step(2, :z, :q), step(3, n, :q))
+        @test protected(:(g = $made), scale..., fill(:g), :g) == 1
+        @test protected(:(s = $made), :(g = s), scale..., fill(:g), :g) == 1
+        # Made in every pass of a loop.
+        @test protected(scale..., :(for j in 1:2; s = $made; g = s; $(fill(:g)); end), :q) == 1
+        # `s` is one array in both passes, a second name for it, and an array that the scale reads.
+        @test protected(:(s = $made), scale..., :(for j in 1:2; g = s; $(fill(:g)); end), :q) == 0
+        @test protected(:(s = $made), :(g = s), :(h = s), scale..., fill(:g), :h) == 0
+        @test protected(:(s = $made), :(g = s), :(if length(q) > 1; a = q[2]; else; a = g; end), :(w = exp(a)), fill(:g), :g) == 0
+    end
+    # The operands of a step stand beside it only to be compared with its memory.
+    @test protected(:(g = $(step(1, n))), :(h = $(step(3, n, :g))), scale..., fill(:g), fill(:h), :((g, h))) == 2
+    # A dotted call can give back what it was given, and of a step that is not in the table nothing is known.
+    @test protected(:(s = $(step(4, :(Base.broadcasted(identity, Ref(z)))))), :(g = s), scale..., fill(:g), :g) == 0
+    @test protected(:(g = $(step(5, n))), scale..., fill(:g), :g) == 0
+end
+
+# The division of 0 by `exp(-800)`, as written `0 / 0`, beside writes into such an array.
+@kernel scale_beside_a_filled_array(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        g = zeros(length(q))
+        if length(q) > 1
+            a = q[2]
+        else
+            a = 0.0
+        end
+        w = exp(a)
+        for k in eachindex(q)
+            r = (k * q[1]) / w
+            g[k] += r
+        end
+        sum(g) + a
+    end
+end
+@testset "a write through a second name: a filled array has none" begin
+    for prepared in PREPARERS
+        k = prepared === prepare ? prepare(scale_beside_a_filled_array) : prepared(scale_beside_a_filled_array, zeros(2))
+        @test k([0.0, -800.0]) == -800.0
+        @test k([2.0, 0.5]) ≈ 6exp(-0.5) + 0.5 rtol = 1e-14
+    end
+end
+
 # The non-allocating lowering writes its lazy broadcasts with Base's
 # `broadcasted`, as an author would, and hands each to a step of its own or to
 # a function of the package (`src/nonallocating.jl`). Those read it where they

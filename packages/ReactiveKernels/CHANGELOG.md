@@ -35,7 +35,8 @@ are recorded in the git history only.
   or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
   `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
   After such a write a form that reads only numbers is still used: with `a = q[1] - 800; e = exp(a); y = f(q);
-  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, unless the array that is
+  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, nor one that reads a number
+  which an `if` statement assigns in its branches, unless the array that is
   written is surely new, such as `zeros(2)`, or was made later. This can cost a finite number: with
   `x = 2 .* q; e = exp.(x); y = f(x); y[1] = 3` and an `f` that copies, `log.(e)` was `x` and is `-Inf` now
   where `exp` gives 0, as in Julia. Whether `f` copies or gives `x` itself back is not known before the run.
