@@ -4,7 +4,7 @@
 
 1. Start from the commit to test. If `main` has a newer version of these scripts, merge it first.
 2. Change `request.toml`, and nothing else. Its comments name every key.
-3. Check the request: `python3 -B .github/ci-test/plan.py`. It says within a second what is wrong, or which jobs would run.
+3. Check the request: `python3 -B .github/ci-test/plan.py`. It says within seconds what is wrong, which jobs would run, and what a pattern leaves out.
 4. Commit, then `kb-ci-test all`. The commit is not for landing.
 
 ```toml

@@ -39,6 +39,7 @@ class Folder(Commit):
     def __init__(self, root): self.root = root; self.texts = {}
     def text(self, path):
         p = os.path.join(self.root, path); return open(p).read() if os.path.exists(p) else ""
+    def packages(self): return {p for p in os.listdir(f"{self.root}/packages") if os.path.exists(f"{self.root}/packages/{p}/Project.toml")}
 
 def runner(commit, name):
     "The runner that knows a test file: one that takes names, `plain` for a package whose runner takes none, or nothing."
@@ -46,7 +47,9 @@ def runner(commit, name):
     runners = [r for r in (f"{tests}/runtests.jl", f"{tests}/run_nonallocating_integration.jl") if commit.text(r)]
     if not runners: return None
     if "run_files.jl" not in commit.text(runners[0]): return "plain"
-    return next((r for r in runners if re.search(rf'["/]{re.escape(file)}\.jl"', commit.text(r))), None)
+    # The runner of another package names a file with its folder, as that of the PPL examples does the files that need the ODE solvers.
+    return next((r for r in runners if re.search(rf'["/]{re.escape(file)}\.jl"', commit.text(r))), None) or \
+        next((r for r in (f"packages/{p}/test/runtests.jl" for p in sorted(commit.packages() - {package})) if f'"../../{package}/test/{file}.jl"' in commit.text(r) and "run_files.jl" in commit.text(r)), None)
 
 def texts_of(commit, name):
     "The text of a test file and of every file of its folder that it names."
@@ -60,12 +63,14 @@ def texts_of(commit, name):
 
 def needed(commit, names, more):
     "The packages of the repository that these test files load, with those that they need themselves."
-    here = commit.packages(); todo = {n.split("/")[0] for n in names} | set(more) | {CORE}; found = set()
+    # A package whose runner runs one of the files brings what its own tests load.
+    tested = {n.split("/")[0] for n in names} | {r.split("/")[1] for n in names if "/" in (r := runner(commit, n) or "")}
+    here = commit.packages(); todo = tested | set(more) | {CORE}; found = set()
     for n in names: todo |= set(re.findall(r"\bReactiveKernels[A-Z]\w*", texts_of(commit, n))) & (here | {"ReactiveKernelsPPL"})
     while todo:
         p = todo.pop(); found.add(p)
         project = tomllib.loads(commit.text(f"packages/{p}/Project.toml"))
-        loads = set(project.get("deps", {})) | (set(project.get("targets", {}).get("test", [])) if any(n.startswith(p + "/") for n in names) else set())
+        loads = set(project.get("deps", {})) | (set(project.get("targets", {}).get("test", [])) if p in tested else set())
         todo |= {d for d in loads if d in here or d == "ReactiveKernelsPPL"} - found
     return sorted(found)
 
@@ -84,7 +89,7 @@ def read_request(path):
     return {**KEYS, **request}
 
 def plan(request, fetch=False):
-    wrong = []; r = request
+    wrong = []; left = []; r = request
     def no(text): wrong.append(text)
     if r["compare"] not in ("red", "all"): no(f"compare = \"{r['compare']}\": it is \"red\" or \"all\"")
     for v in r["julia"]:
@@ -110,7 +115,11 @@ def plan(request, fetch=False):
             tests = f"packages/{package}/test/"
             if "*" in file:
                 found = sorted(p[len(tests):-3] for p in change.paths if fnmatch.fnmatchcase(p, f"{tests}{file}.jl") and "/" not in p[len(tests):] and os.path.basename(p).startswith("test_"))
-                found = [f for f in found if runner(change, f"{package}/{f}")]
+                without = [f for f in found if not runner(change, f"{package}/{f}")]; found = [f for f in found if f not in without]
+                texts = "".join(change.text(p) for p in change.paths if p.startswith(tests))
+                inside = [f for f in without if f'{f}.jl"' in texts]; unknown = [f for f in without if f not in inside]
+                if inside: left.append(f"`{given}`: {len(inside)} files are not named here, since other test files include them")
+                if unknown: left.append(f"`{given}` leaves out what no runner and no test file names: {', '.join(unknown)}")
                 if not found: no(f"{key}: no test file fits `{given}`")
                 out += [f"{package}/{f}" for f in found if f"{package}/{f}" not in out]; continue
             if f"{tests}{file}.jl" not in change.paths:
@@ -143,16 +152,17 @@ def plan(request, fetch=False):
                 new=[f for f in both if main and not runner(main, f)], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
     tests += [dict(name=f"{e['name']}, Julia {r['julia'][0]}", id=f"extra-{i + 1}", julia=r["julia"][0], files=[], alone=[], extra=i, new=[], jax="ReactiveKernelsJAX" in packages) for i, e in enumerate(r["extra"])]
     return dict(change=change.sha, main=main.sha if main else "", packages=" ".join(packages), environments=[dict(julia=v) for v in r["julia"]],
-        tests=[t | dict(at_once=r["at_once"], minutes=r["minutes"]) for t in tests], compare=r["compare"] if main else "")
+        tests=[t | dict(at_once=r["at_once"], minutes=r["minutes"]) for t in tests], compare=r["compare"] if main else ""), left
 
 if __name__ == "__main__":
-    try: found = plan(read_request(f"{HERE}/request.toml"), "--fetch" in sys.argv[1:])
+    try: found, left = plan(read_request(f"{HERE}/request.toml"), "--fetch" in sys.argv[1:])
     except Refused as e:
         for l in str(e).split("\n"): print(f"::error::{l}" if os.environ.get("GITHUB_ACTIONS") else f"WRONG REQUEST: {l}")
         sys.exit(1)
     print(f"TEST {found['change']}" + (f" beside {found['main']}, {'every file' if found['compare'] == 'all' else 'the files that fail'}" if found["main"] else ""))
     for t in found["tests"]: print(f"JOB {t['name']}: {' '.join(t['files'])}" + (f" | alone: {' '.join(t['alone'])}" if t["alone"] else "") + (f" | not on the other commit: {' '.join(t['new'])}" if t["new"] else ""))
     print(f"PACKAGES {found['packages']}")
+    for l in left: print(f"NOTE: {l}")
     if "--fetch" not in sys.argv[1:]:
         for sha in filter(None, (found["change"], found["main"])):
             if git("merge-base", "--is-ancestor", sha, "HEAD", check=False) is None: print(f"NOTE: {sha} is no ancestor of this commit. The run only finds it if a branch on GitHub already holds it.")

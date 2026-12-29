@@ -8,7 +8,7 @@ def check(what, good, seen=""):
 JULIA = r'''#!/usr/bin/env python3
 import os, sys, time
 file = sys.argv[-1][:-3]; side = os.path.basename(os.getcwd()); name = f"packages/ReactiveKernels/test/{file}.jl"; text = open(name).read(); log = os.environ["CALLS"]
-open(log, "a").write(f"start {side} {file} {time.time()}\n"); time.sleep(0.4)
+open(log, "a").write(f"start {side} {file} {time.time()}\n"); open(log + ".args", "a").write(" ".join(sys.argv) + "\n"); time.sleep(0.4)
 bad = "FAILS" in text; print(f"TEST_FILE queued {name}\nTEST_FILE start {name}")
 if bad: print(f"toy: Test Failed at /x/{file}.jl:7\n  Expression: f(1) == 2\n   Evaluated: {3} == 2\n\nStacktrace:")
 print(f"TEST_FILE {'failed' if bad else 'passed'} {name} 0.4 s")
@@ -52,6 +52,12 @@ with tempfile.TemporaryDirectory() as d:
     code, text, out = planned('[[extra]]\nname = "x"\nrun = "echo A STEP $ENV_CHANGE; false; echo NOT HERE"'); check("only a step of its own", code == 0 and len(json.loads(out["tests"])) == 1, text); step = json.loads(out["tests"])[0]
     git("remote", "add", "origin", repo); git("branch", "there", old); code, text, out = planned('commit = "there"\n' + F("test_a"), "--fetch"); check("a branch of the remote", code == 0 and out["change"] == old, text)
     code, text, out = planned('commit = "nowhere"\n' + F("test_a"), "--fetch"); check("refused: a branch that the remote does not have", code == 1 and "GitHub has no commit `nowhere`" in text, text)
+    # A file that only the runner of another package names, one that another file includes, and one that nobody names.
+    put("packages/Other/Project.toml", 'name = "Other"\n[extras]\nSolver = "1"\n[targets]\ntest = ["ReactiveKernelsHelp"]\n'); put("packages/ReactiveKernelsHelp/Project.toml", 'name = "ReactiveKernelsHelp"\n')
+    put("packages/Other/test/runtests.jl", 'include("../../ReactiveKernels/test/run_files.jl")\n"../../ReactiveKernels/test/test_far.jl",'); put(f"{core}/test/test_far.jl", "")
+    put(f"{core}/test/test_inner.jl", ""); put(f"{core}/test/test_a.jl", 'include("test_inner.jl")'); far = commit("a file of another runner")
+    code, text, out = planned(f'commit = "{far}"\n' + F("test_far")); check("the runner of another package, with what its tests load", code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsHelp", text + str(out))
+    code, text, out = planned(f'commit = "{far}"\n' + F("test_*")); check("a pattern says what it leaves out", code == 0 and "ReactiveKernels/test_far" in out["tests"] and "1 files are not named here" in text and "names: test_unlisted" in text, text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):
@@ -73,6 +79,7 @@ with tempfile.TemporaryDirectory() as d:
     code, text, calls, most, _ = ran(f'commit = "{old}"\n' + F("test_a", "test_b")); check("without another commit green is green", code == 0 and "MEMORY" in text and "STEP 2 files, 2 at a time" in text, text)
     code, text, calls, most, order = ran(C + 'compare = "all"\n' + F("test_a", "test_b", "test_both_red") + A, at_once=3); check("three at a time and not more", most == 3, order)
     last = [c for c in order if c[2] != "test_time"][-1]; first = [c for c in order if c[2] == "test_time"]; check("the file that measures runs after the others, one side after the other", float(last[3]) <= float(first[0][3]) and [c[0] for c in first] == ["start", "end"] * 2, order)
+    code, text, calls, most, order = ran(f'commit = "{far}"\n' + F("test_far")); check("a file of another runner runs", code == 0 and calls == {("change", "test_far")} and "packages/Other/test/runtests.jl" in open(f"{d}/temp/calls.args").read(), text)
     code, text, *_ = ran(F("test_a"), "--extra", plan=step); request('[[extra]]\nname = "x"\nrun = "echo A STEP $ENV_CHANGE; false; echo NOT HERE"')
     r = subprocess.run([sys.executable, "-B", f"{repo}/.github/ci-test/run.py", "--extra"], capture_output=True, text=True, env={**os.environ, "PLAN": json.dumps(step), "GITHUB_WORKSPACE": d, "RUNNER_TEMP": d})
     check("a step knows the environment and stops at its first error", r.returncode == 1 and f"\nA STEP {d}/env/change\n" in r.stdout and "\nNOT HERE" not in r.stdout, r.stdout + r.stderr)
