@@ -386,7 +386,8 @@ function partition_locality(kernel::PreparedKernel)
     p = _lowering_plan(kernel.plan)
     signature = _exact_signature(kernel)
     argument_types = signature === Nothing ? nothing : Any[fieldtypes(signature)...]
-    q, cells = _cell_outlined_pushdowns(p; argument_types)
+    rewrites = _CellRewrites(p, argument_types, true)
+    q, cells = _cell_runs_captured(kernel) ? _cell_captured_rewrites(rewrites, p) : rewrites(nothing)
     cells === nothing && return Any[]
     _cell_locality(q, cells)
 end
@@ -1689,9 +1690,12 @@ function _partition_footprint_kernel(kernel::PreparedKernel, selection; argument
     exemplar_types = argument_types === nothing ? _plan_port_exemplar_types(p, kernel, Any) :
         _plan_port_types(p, Any[argument_types...], Any)
     exact_signature = exemplar_types === nothing ? Nothing : Tuple{exemplar_types...}
-    ast, constants, callables, recipes = _sharing_cell_plans() do
-        _lower_with_ops(p; footprint = true, footprint_selection = selection,
-                        footprint_per_output = per_output, exemplar_types)
+    # What the kernel computes whole it reads whole, so plan as it was planned.
+    ast, constants, callables, recipes = _cell_planned_as(kernel) do
+        _sharing_cell_plans() do
+            _lower_with_ops(p; footprint = true, footprint_selection = selection,
+                            footprint_per_output = per_output, exemplar_types)
+        end
     end
     _prepare(p, ast, constants, _native_table(ast, callables), recipes; exact_signature)
 end
