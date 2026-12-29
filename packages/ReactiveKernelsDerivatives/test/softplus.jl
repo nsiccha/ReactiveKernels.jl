@@ -5,6 +5,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFu
 import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+using LogExpFunctions: log1pexp, logistic, loglogistic
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Softplus
@@ -271,5 +272,47 @@ isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKer
     else
         @warn "no Chrome with WebGPU: the shader was printed and did not run"
         @test_broken false
+    end
+end
+
+# A comparison of one entry with a number computed elsewhere turns on the last
+# digit, and the vector softplus and `LogExpFunctions.log1pexp` can differ there.
+# So the routes need not take the same arm. In every call the slope belongs to
+# the value that the call returns.
+@kernel arm_of_logistic(x::Vector{Float64}, t::Float64, c::Float64, i::Int) = begin
+    y = log.(logistic.(x))
+    s::Float64 = y[i] == c ? t : -t
+end
+@kernel arm_of_softplus(x::Vector{Float64}, t::Float64, c::Float64, i::Int) = begin
+    y = log1pexp.(x)
+    s::Float64 = y[i] == c ? t : -t
+end
+@testset "a branch on the last digit of one entry: $name" for (name, kernel, x, c, i) in (
+        ("logistic", arm_of_logistic, [-800.0, -745.2, -40.0, -37.0, -5.0, -0.5, -0.0, 0.0, 0.3, 1.0, 12.0, 34.0, 36.5, 40.0, 710.0],
+         loglogistic(34.0), 12),
+        ("softplus", arm_of_softplus, repeat([0.001488, 0.006222, 0.010214], 8), log1pexp(0.001488), 1))
+    # The last entry is exactly 0 by both functions: there the arm is known.
+    x = [x; name == "logistic" ? Inf : -Inf]; last_entry = length(x)
+    args = (x, 2.0, c, i)
+    mode = AutoEnzyme(; mode = Enzyme.Reverse)
+    by_backend(f) = (op = prepare_ad(f, mode, args...; active = :t); (a...) -> ad_value_and_gradient(op, a...))
+    by_enzyme(f) = function (x, t, c, i)
+        slopes, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active, Enzyme.Const(x),
+                                        Enzyme.Active(t), Enzyme.Const(c), Enzyme.Const(i))
+        value, slopes[2]
+    end
+    plain, reused = prepare(kernel), prepare_nonallocating(kernel, args...)
+    generated = gradient_kernel(kernel; active = :t)
+    arms = ((2.0, 1.0), (-2.0, -1.0))
+    for route in (plain, reused)
+        @test route(args...) in first.(arms)
+        @test route(x, 2.0, 0.0, last_entry) === 2.0
+        @test route(x, 2.0, 1.0, last_entry) === -2.0
+    end
+    for route in (by_backend(plain), by_backend(reused), by_enzyme(plain), by_enzyme(reused),
+                  prepare(generated), prepare_nonallocating(generated, args...))
+        @test route(args...) in arms
+        @test route(x, 2.0, 0.0, last_entry) === (2.0, 1.0)
+        @test route(x, 2.0, 1.0, last_entry) === (-2.0, -1.0)
     end
 end

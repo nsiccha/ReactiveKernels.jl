@@ -56,7 +56,7 @@
 
 "Materialize a lazily-built broadcast; in-place layers may reuse a destination."
 struct _MaterializeStep end
-@inline (::_MaterializeStep)(bc) = Base.Broadcast.materialize(bc)
+@inline (::_MaterializeStep)(bc) = _vector_fresh(bc)
 
 # A broadcast that calls a vector softplus (`_vector_softplus_twins`) or
 # reads a range gather can read each array at the destination's own index

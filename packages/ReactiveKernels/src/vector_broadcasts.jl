@@ -88,17 +88,28 @@ end
 # doubles) seven took 128 ns against 111 ns and eight 82 ns against 118 ns
 # (Julia 1.10.12).
 @inline _vector_least() = _VECTOR_FOLDS[] == 1 ? 4 : 8
-# The same for a step that fills a reused array: the lazy call holds the twin
-# already, and over too few entries the step computes the source's call.
-@inline _vector_too_short(bc) = _vector_twin_source(bc.f)[3] >= 0 && length(bc) < _vector_least() &&
-    !EnzymeCore.within_autodiff()
+# Whether an instantiated call that holds a twin runs the source's function
+# after all: over too few entries, and where an operand is spread in a way that
+# leaves the loop scalar. A fresh and a reused array ask the same question, so
+# equal calls give equal numbers. Enzyme over a program with reused arrays
+# differentiates the twin at every length.
+@inline _vector_refused(ready) = _vector_twin_source(ready.f)[3] >= 0 && !EnzymeCore.within_autodiff() &&
+    !(length(ready) >= _vector_least() && _cell_broadcast_eltype(ready) === Float64 &&
+      _vector_spreads(axes(ready), ready.args))
 @inline _vector_source_call(bc) =
     Base.Broadcast.Broadcasted(bc.style, _vector_twin_source(bc.f)[2], bc.args, bc.axes)
+# A step's fresh array.
+@inline _vector_fresh(bc) = Base.Broadcast.materialize(bc)
+@inline function _vector_fresh(bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
+    _vector_twin_source(bc.f)[3] >= 0 || return Base.Broadcast.materialize(bc)
+    ready = Base.Broadcast.instantiate(bc)
+    _vector_refused(ready) ? Base.Broadcast.materialize(_vector_source_call(ready)) :
+        Base.Broadcast.materialize(ready)
+end
 
 # The call's array: the vector loop where every operand is a number or one of
-# Julia's own arrays with the result's axes, or arithmetic of these that leaves
-# the loop vector code (`_vector_safe_operand`), and the source's call anywhere
-# else.
+# Julia's own arrays, or arithmetic of these that leaves the loop vector code
+# (`_vector_safe_operand`), and the source's call anywhere else.
 @inline _vector_materialize(twin, x) = _native_broadcast_materialize(x)
 @inline _vector_materialize(twin, bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) =
     _native_broadcast_materialize(bc)
@@ -108,10 +119,10 @@ end
         !EnzymeCore.within_autodiff() ||
         return _native_broadcast_materialize(bc)
     ready = Base.Broadcast.instantiate(Base.Broadcast.Broadcasted(bc.style, twin, bc.args, nothing))
-    _cell_broadcast_eltype(ready) === Float64 && length(ready) >= _vector_least() &&
-        _vector_reads(axes(ready), ready.args) ||
-        return _native_broadcast_materialize(bc)
-    _materialize_direct!(similar(ready, Float64), ready)
+    _vector_refused(ready) && return _native_broadcast_materialize(bc)
+    dest = similar(ready, Float64)
+    _vector_reads(axes(ready), ready.args) ? _materialize_direct!(dest, ready) :
+        copyto!(dest, Base.Broadcast.preprocess(nothing, ready))
 end
 @inline @generated _vector_safe_arguments(args::Tuple) = _vector_safe_broadcast(args.parameters)
 
@@ -122,3 +133,13 @@ end
 @inline _vector_reads(ax, ::Union{Number,Ref,AbstractArray{<:Any,0}}) = true
 @inline _vector_reads(ax, x::AbstractArray) = axes(x) == ax
 @inline _vector_reads(ax, bc::Base.Broadcast.Broadcasted) = _vector_reads(ax, bc.args)
+# The same, or one entry spread over a vector: Base's loop is vector code there
+# too (1000 entries with `prepare`: 17,300 cycles, 41,700 with the source's
+# function). A column spread over a matrix of 1000 by 4 leaves it scalar (with
+# reused arrays 383,000 cycles, 172,000 with the source's function).
+@inline _vector_spreads(ax, ::Tuple{}) = true
+@inline _vector_spreads(ax, args::Tuple) =
+    _vector_spreads(ax, first(args)) && _vector_spreads(ax, Base.tail(args))
+@inline _vector_spreads(ax, x) = _vector_reads(ax, x)
+@inline _vector_spreads(ax::Tuple{Any}, x::AbstractVector) = axes(x) == ax || length(x) == 1
+@inline _vector_spreads(ax, bc::Base.Broadcast.Broadcasted) = _vector_spreads(ax, bc.args)

@@ -454,8 +454,16 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
     tails = [-800.0, -745.2, -40.0, -37.0, -5.0, -0.5, -0.0, 0.0, 0.3, 12.0, 34.0, 40.0, 710.0, 800.0, Inf, -Inf, NaN]
     near(got, want) = axes(got) == axes(want) && typeof(got) == typeof(want) &&
         all(isequal(a, b) || _ulps(a, b) <= 2 for (a, b) in zip(got, want))
-    # Here the vector softplus and `log1pexp` of Julia 1.10 are two steps apart.
-    apart = repeat([0.001488, 0.006222, 0.010214], 8)
+    # The vector softplus is two steps from `LogExpFunctions.log1pexp` at the
+    # first three (Julia 1.10), and two from `rk_log1pexp` at the last two.
+    apart = repeat([0.001488, 0.006222, 0.010214, 0.0013441836354236014, 0.0286135416666497], 5)
+    # Each entry lies within 1.6 units in the last place of the exact value. (The
+    # vector softplus reaches 1.5, below about -708; Julia's function 1.4.)
+    exact(f, x) = f === loglogistic ? -log1p(exp(-big(x))) : f === log1mlogistic ? -log1p(exp(big(x))) : log1p(exp(big(x)))
+    right(got, f, x) = all(zip(got, x)) do (y, xi)
+        e = exact(f, xi)
+        isequal(y, Float64(e)) || abs(y - e) / eps(Float64(e)) <= 1.6
+    end
     spellings = ((dotted_softplus, log1pexp, "_vector_log1pexp"), (dotted_owned, rk_log1pexp, "_vector_rk_log1pexp"),
                  (dotted_log1p, log1pexp, "_vector_log1p_of"), (dotted_log, log1pexp, "_vector_log_one_plus_of"),
                  (dotted_logistic, loglogistic, "_vector_log_of"), (dotted_complement, log1mlogistic, "_vector_log1p_neg_of"),
@@ -469,6 +477,8 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
                   view(repeat(tails, 2), 1:3:34), reshape(point.(1:60), 20, 3), view(reshape(point.(1:60), 20, 3), 2:19, 1:2))
             @test near(k(x), f.(x))
             @test near(prepare_nonallocating(kernel, x)(x), f.(x))
+            @test right(k(x), f, x)
+            @test right(prepare_nonallocating(kernel, x)(x), f, x)
         end
         # Over so few entries Base's loop is the faster one, so the digits are the source's.
         @test k([0.3, -40.0, 12.5]) == f.([0.3, -40.0, 12.5])
@@ -486,15 +496,33 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
         @test prepare_nonallocating(dotted_total, x)(x) ≈ sum(loglogistic, x) rtol = 1e-14
     end
 
-    # Arithmetic of arrays of the result's own axes stays in the vector loop. An
-    # operand that is spread over the result, or a call that keeps the loop
-    # scalar, keeps the source's call, bit for bit.
+    # The same call gives the same numbers from a fresh array and from a reused
+    # one, on the first call and on every later one, whatever the length before.
+    # At these arguments the two functions differ in the last digit.
+    for n in (1, 3, 4, 7, 8, 16), before in (1, 8, 40)
+        x = apart[1:n]; other = fill(0.3, before)
+        for (kernel, more) in ((dotted_softplus, ()), (dotted_logistic, ()), (dotted_linear, ([0.0], 1.0)),
+                               (dotted_linear, (0.0, 1.0)), (dotted_linear, (zeros(n), 1.0)))
+            want = prepare(kernel)(x, more...)
+            fresh = prepare_nonallocating(kernel, x, more...)
+            @test isequal(copy(fresh(x, more...)), want) && isequal(copy(fresh(x, more...)), want)
+            length(more) == 2 && length(more[1]) == n > 1 && continue
+            resized = prepare_nonallocating(kernel, other, more...); resized(other, more...)
+            @test isequal(copy(resized(x, more...)), want) && isequal(copy(resized(x, more...)), want)
+        end
+    end
+
+    # Arithmetic of numbers and of arrays of the result's own axes, or of one
+    # entry over a vector, stays in the vector loop. A column spread over a
+    # matrix, or a call that keeps the loop scalar, keeps the source's call, bit
+    # for bit.
     linear = prepare(dotted_linear)
     let x = point.(1:40), X = reshape(point.(1:40), 8, 5), column = point.(1:8)
         @test near(linear(x, 0.5, -1.25), log1pexp.(0.5 .+ -1.25 .* x))
         @test near(linear(x, reverse(x), 2.0), log1pexp.(reverse(x) .+ 2.0 .* x))
         @test linear(X, column, 2.0) == log1pexp.(column .+ 2.0 .* X)
-        @test linear(x, [0.5], 1.0) == log1pexp.([0.5] .+ 1.0 .* x)
+        @test prepare_nonallocating(dotted_linear, X, column, 2.0)(X, column, 2.0) == log1pexp.(column .+ 2.0 .* X)
+        @test near(linear(x, [0.5], 1.0), log1pexp.([0.5] .+ 1.0 .* x))
         @test linear(column, column', 1.0) == log1pexp.(column' .+ 1.0 .* column)
         @test prepare(dotted_beside_sine)(x) == log1pexp.(1 .+ sin.(x))
         @test prepare(dotted_twice)(x) == prepare_nonallocating(dotted_twice, x)(x) == log1pexp.(1 .+ log1pexp.(x))
@@ -582,7 +610,9 @@ end
     @test f(1.0) === log1p(exp(1.0)) && f(800.0) === Inf
     joint = ReactiveKernels._vector_softplus_nonpositive_joint
     for x in (699.0, 706.8, 707.0, 708.0, 709.7)
-        @test vf(x) === f(x) === x && derivative_cut(joint, (true,), x) === (x, 1.0)
+        @test f(x) === x
+        @test vf(x) === x
+        @test derivative_cut(joint, (true,), x) === (x, 1.0)
     end
     @test vf(709.79) === vf(800.0) === Inf && isnan(vf(NaN))
     @test prepare(nonpositive_total)(fill(708.0, 21)) === 708.0 * 21
