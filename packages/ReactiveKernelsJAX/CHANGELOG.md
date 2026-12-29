@@ -2,6 +2,10 @@
 
 ## 0.1.15
 
+- **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
+  meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
+  `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
+  `c = Float32(pi)`. Kernels with `Float64` inputs alone are not affected.
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type

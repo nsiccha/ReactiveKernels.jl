@@ -1149,12 +1149,18 @@ end
 # `c = pi` that a loop or a branch gives another value: one text reads both, and beside a `Float32`
 # number they have different types.
 struct _JaxSometimesIrrational end
-_jax_is_constant(v::_PyVal) = v.origin isa Union{_JaxIrrational,_JaxSometimesIrrational}
+_jax_is_constant(v::_PyVal) = _jax_constant_mark(v.origin) isa Union{_JaxIrrational,_JaxSometimesIrrational}
+# The record of the types that a branch can give keeps the mark in `previous`.
+_jax_constant_mark(origin) = origin
+_jax_constant_mark(origin::NamedTuple) = _jax_constant_mark(get(origin, :previous, nothing))
 _jax_has_constant(v) = _jax_is_constant(v) ||
     v.origin isa _JaxRecordLayout && any(_jax_has_constant, v.origin.fields)
 _jax_sometimes(vs::_PyVal...) = _any_of(_jax_is_constant, vs) ? _JaxSometimesIrrational() : nothing
 # `Float64(pi)`, or `pi` in a `Float64` local, is a number as any other.
 _jax_rounded(v::_PyVal) = v.origin isa _JaxIrrational ? _PyVal(v.code, v.T, v.static) : v
+# So is a value that may be `pi`, once it is a `Float64` or a `Float32`. A `Real` can still be `pi`.
+_jax_rounded(v::_PyVal, @nospecialize(T)) =
+    T isa Type && T <: AbstractFloat && isconcretetype(T) && _jax_is_constant(v) ? _PyVal(v.code, v.T, v.static) : _jax_rounded(v)
 # `pi isa Float64` is false: a declared local converts it for that reason.
 _jax_authored_type(v::_PyVal) = v.origin isa _JaxIrrational ? v.origin.T : _jax_argument_type(v)
 _jax_irrational(code, x::Irrational) = _PyVal(code, Float64, true, "", "", 0, _JaxIrrational(typeof(x)))
@@ -5778,7 +5784,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     function projected(v, k)
         result.origin isa _JaxRecordLayout || return v
         field = result.origin.fields[k + 1]
-        _jax_authored_has_types(field) ? _jax_with_origin(v, field.origin) : v
+        _jax_authored_has_types(field) || _jax_has_constant(field) ? _jax_with_origin(v, field.origin) : v
     end
     function port(n, k)
         layout, T = moved[n]
@@ -6023,6 +6029,7 @@ function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal, conditi
         return _PyVal(value.code, value.T, value.static, value.extent, value.limit,
                       value.padded, origin, value.field_extents)
     end
+    value = _jax_branch_constant(value, a, b)
     yes, no = _jax_isa_types(a), _jax_isa_types(b)
     types = _unique((yes..., no...))
     length(types) > 1 && all(T -> T isa Type && T <: Union{Number,AbstractArray}, types) || return value
@@ -6458,7 +6465,7 @@ function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
                        alternatives, " erased by JAX promotion", _jax_where(ctx))
         end
     end
-    S isa Type && S <: T && return _jax_rounded(x)
+    S isa Type && S <: T && return _jax_rounded(x, T)
     if S isa Type && _jax_return_type(convert, Any[Type{T}, S]) === Union{}
         _jax_error("authored local conversion from ", S, " to ", T,
                    " has no returning Julia method", _jax_where(ctx))
@@ -9455,7 +9462,7 @@ end
 # type of the value it meets, in a longer sum or product that of the terms before it.
 function _jax_constants_beside_single(f, args::Vector{_PyVal})
     constant(a) = a.origin isa _JaxIrrational
-    sometimes(a) = (a.origin isa NamedTuple ? get(a.origin, :previous, nothing) : a.origin) isa _JaxSometimesIrrational
+    sometimes(a) = _jax_constant_mark(a.origin) isa _JaxSometimesIrrational
     # A tuple assignment can swap the constant and the Float32. Either
     # local may now be Float64, even the one that began as a Float32.
     any(sometimes, args) && any(a -> _jax_is_single(a) ||
@@ -11156,7 +11163,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     T = length(args) == 2 ? _jax_type_of_value(args[1]) : nothing
     x = args[end]
     T isa Type && x.T isa Type || return _jax_traceable_or_lowered(ctx, convert, args)
-    x.T <: T && return _jax_rounded(x)
+    x.T <: T && return _jax_rounded(x, T)
     isconcretetype(T) && T <: Union{AbstractFloat,Integer} && x.T <: Real &&
         return _jax_declared_conversion(ctx, T, x)
     _jax_traceable_or_lowered(ctx, convert, args)
@@ -12323,7 +12330,7 @@ end
 
 # A Julia type called as a function: a conversion.
 function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
-    T <: Real && length(args) == 1 && (args = [_jax_rounded(only(args))])
+    T <: Real && length(args) == 1 && (args = [_jax_rounded(only(args), T)])
     # The standard empty constructor uses the literal record representation.
     isempty(args) && T === NamedTuple &&
         return _jax_record_value(_PyVal[], typeof(NamedTuple()))
