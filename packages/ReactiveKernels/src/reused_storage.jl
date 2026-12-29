@@ -19,7 +19,7 @@ end
     (x = op.f(args...); _any_of(a -> _is_other_function(a), args) ? _owned_copy(x) : x)
 
 # These operations give a value of their own, whatever they call.
-const _OwnValue = Union{_AuthoredPlateLike,_AuthoredScanOp,_SharedCall,_PositionSharedEntry,_KeptOperation,_AskedOperation}
+const _OwnValue = Union{_AuthoredPlateLike,_AuthoredScanOp,_SharedCall,_PositionSharedEntry,_KeptOperation,_AskedOperation,_BindingCall}
 _kernel_ignore_throw_op(op::_KeptOperation) = _KeptOperation(_kernel_ignore_throw_op(op.f))
 _kernel_ignore_throw_op(op::_AskedOperation) = _AskedOperation(_kernel_ignore_throw_op(op.f))
 # Whether the value of `r` may be storage of a function that it calls.
@@ -223,3 +223,27 @@ function _kept_recipe(r::Recipe)
     op === r.op ? r :
         Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, r.source)
 end
+# The same as a step of `recipes`. The total of a plate stays recognizable, since only the plate knows what
+# the total of no cells is: a recipe of its own copies it. It is the array of a cell where there is one cell
+# alone. `graph()` has room for a value, and `fresh()` is an id for a recipe.
+function _push_kept!(recipes::Vector{Recipe}, r::Recipe, graph, fresh)
+    copied = _kept_recipe(r)
+    (copied === r || _plate_fold_description(r) === nothing) && return push!(recipes, copied)
+    total = only(r.outputs)
+    given = value!(graph(), total.name, valtype(total))
+    push!(recipes, Recipe(r.id, r.inputs, (given,), r.op, r.cost, r.cse_key, r.effectful, r.source),
+        Recipe(fresh(), (given,), (total,), _owned_copy, 0.0, nothing, false))
+end
+# The plan of `recipes`, which preparation runs, with a copy of each value that needs one.
+function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{Value}, recipes::Vector{Recipe})
+    g = p isa Plan ? p.graph : p
+    private = Ref(g)
+    graph() = (private[] === g && (private[] = _with_private_values(g)); private[])
+    id = Ref(minimum((q.id for q in recipes); init = 0))
+    kept = Recipe[]
+    foreach(r -> _push_kept!(kept, r, graph, () -> id[] -= 1), recipes)
+    _partial_subplan(private[], have, want, kept)
+end
+# The same graph with room for values of its own.
+_with_private_values(g::Graph) =
+    Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version, nothing, g.checks)

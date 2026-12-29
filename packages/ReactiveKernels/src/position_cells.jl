@@ -172,12 +172,14 @@ Base.@nospecializeinfer function _replicated_split_plate(
     selected = _shared_cell_calls(cg, selected, varying, readable, same)
     # A position reads them after the calls of every cell.
     stored = Set{ValueId}(canon_id(ig, v.id) for v in frontier)
-    selected = Recipe[canon_id(ig, only(q.outputs).id) in stored ? _kept_recipe(q) : q for q in selected]
+    kept = Recipe[]
+    foreach(q -> canon_id(ig, only(q.outputs).id) in stored ? _push_kept!(kept, q, () -> cg, inner_fresh) : push!(kept, q),
+            selected)
+    foreach(q -> get!(readable, q.id, q), kept)
 
     template = Plan(cg, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    prefix_plan = _partial_subplan(template, inner.have[positions], Value[cells],
-                                   selected)
+    prefix_plan = _partial_subplan(template, inner.have[positions], Value[cells], kept)
     position_plan = _partial_subplan(template, push!(_vector(Value, inner.have), cells),
                                      inner.want, keep)
     prefix_kernel = _position_cell_kernel(prefix_plan, readable)
