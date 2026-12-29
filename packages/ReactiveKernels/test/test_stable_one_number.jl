@@ -121,6 +121,17 @@ end
 end
 plain_matrix_logs(A, B) = (log.(1 .+ exp(A)), log.(exp(A) .+ exp(B)), log.(exp(A)), log1p.(-exp(B)),
                            log.(1 .- exp(B)), log.(1 .- exp(B)))
+# A dotted exponential of a vector is one scale per row of the matrix, not a matrix function.
+@kernel son_row_scales(Y::Matrix{Float64}, u::Vector{Float64}) = begin
+    scale = exp.(u)
+    a = Y ./ scale
+    b = (Y .- 0.3) ./ exp.(u)
+    c = Y ./ (1.0 .* exp.(u))
+    d = Y ./ (exp.(u) .* 1.0)
+    total = sum(abs2, Y ./ scale)
+    return (a, b, c, d, total)
+end
+plain_row_scales(Y, u) = (Q = Y ./ exp.(u); (Q, (Y .- 0.3) ./ exp.(u), Q, Q, sum(abs2, Q)))
 @kernel son_log_add(s::Float64, x::Vector{Float64}) = begin
     y = log.(exp(s) .+ exp.(x))
     return y
@@ -158,6 +169,17 @@ end
     k = prepare_nonallocating(son_mix, 0.3, a, b)
     # An exponential for each entry takes more than ten times as long.
     @test son_best(k, 0.3, a, b) < 4 * son_best(son_plain, 0.3, a, b)
+end
+@testset "a matrix with one scale per row: $(size(Y)), $(length(u))" for (Y, u) in (
+        ([sin(i + 7j) for i in 1:4, j in 1:4], cos.(1:4)), ([sin(i + 7j) for i in 1:4, j in 1:3], cos.(1:4)),
+        ([1.0 2.0 3.0], cos.(1:4)), ([1.0 2.0; 3.0 4.0], [0.4]), (zeros(4, 0), cos.(1:4)),
+        ([1.0 2.0; 3.0 4.0; 5.0 6.0], [-700.0, 0.0, 700.0]))
+    for k in (prepare(son_row_scales), prepare_nonallocating(son_row_scales), prepare_nonallocating(son_row_scales, Y, u))
+        for (got, want) in zip(k(Y, u), plain_row_scales(Y, u))
+            @test size(got) == size(want) && isapprox(got, want; rtol = 1e-12)
+        end
+        size(Y, 1) == length(u) && @test_throws DimensionMismatch k(Y, [u; 0.0])
+    end
 end
 @testset "a matrix: the matrix exponential" begin
     A = [0.1 0.2; 0.3 -0.1]
