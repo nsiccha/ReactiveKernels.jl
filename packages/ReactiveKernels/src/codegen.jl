@@ -960,10 +960,23 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     _any_of(statement -> statement isa Expr && statement.head === :return,
         bodyargs[1:(return_index - 1)]) && throw(ArgumentError(
             "embedded RK kernel has an early return"))
-    for statement in bodyargs[1:(return_index - 1)]
+    # A plate first binds an uninitialized buffer and finishes it after its
+    # loop. Only the completed array can be read to keep its entries.
+    finished = Dict{Symbol,Int}()
+    if kept !== nothing && !isempty(kept) && moved === nothing
+        for i in 1:(return_index - 1)
+            name = _assignment_symbol(bodyargs[i])
+            name === nothing && continue
+            form = _symbol_get(kept, name, false)
+            form isa Vector{Any} && isempty(form) && (finished[name] = i)
+        end
+    end
+    for i in 1:(return_index - 1)
+        statement = bodyargs[i]
         statement isa LineNumberNode && continue
-        assigned = Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol ? statement.args[1] : nothing
-        keep = kept === nothing || assigned === nothing ? false : _symbol_get(kept, assigned, false)
+        assigned = _assignment_symbol(statement)
+        keep = kept === nothing || assigned === nothing || get(finished, assigned, i) != i ?
+            false : _symbol_get(kept, assigned, false)
         if keep isa Vector{Any}
             # An operand that the statement no longer spells is not asked: it gets the copy.
             read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
@@ -972,12 +985,13 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
         end
         append!(moved !== nothing && assigned !== nothing && _symbol_in(assigned, moved) ? prefix : statements,
                 _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
-        # A branch assigns what is read of a scan, which runs there, and one statement can assign two values.
+        # A scan can assign its trajectory or a reader in the arms of an
+        # emptiness test. One statement can also assign two values.
         several = Meta.isexpr(statement, :(=), 2) && Meta.isexpr(statement.args[1], :tuple)
         kept !== nothing && moved === nothing && (several || Meta.isexpr(statement, :if)) && !isempty(kept) || continue
         for name in _local_symbols!(Set{Symbol}(), statement)
             keep = _symbol_get(kept, name, false)
-            keep === true || several && keep isa Vector{Any} || continue
+            keep === true || keep isa Vector{Any} && (several || isempty(keep)) || continue
             append!(statements, _kept_statements(Expr(:(=), names[name], names[name]),
                 keep === true || Any[_rewrite_embedded(a, names, op_offset) for a in keep]))
         end
@@ -10992,13 +11006,14 @@ function _replicated_parts(p::Plan, analysis)
     g = p.graph
     # Position-invariant cell values of position-dependent plates join the
     # prefix as plates of their own (`_replicated_shared_cells`).
-    p = _replicated_shared_cells(p, shared)
+    kept_cells = Set{Int}()
+    p = _replicated_shared_cells(p, shared, kept_cells)
     prefix, residual, prefix_owned = _partial_split(p, shared)
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     prefix_want = Value[v for v in constants if !(canon_id(g, v.id) in have_ids)]
     residual_plan = _partial_subplan(p, vcat(mapped_have, constants), p.want, residual)
-    (; plan = p, prefix = _partial_subplan(p, shared_have, prefix_want, prefix),
+    (; plan = p, kept_cells, prefix = _partial_subplan(p, shared_have, prefix_want, prefix),
        residual = _lane_fuse_gathered_sums(residual_plan))
 end
 
@@ -11024,8 +11039,7 @@ end
 # earlier ones.
 function _replicated_kept_locals(parts)
     shared = _lowering_plan(parts.prefix)
-    calls, _ = _reusing_calls(parts.residual)
-    _kept_locals(shared, eachindex(shared.recipes), shared, nothing, calls)
+    _kept_locals(shared, eachindex(shared.recipes), shared; batch = parts)
 end
 
 # A bound constant keeps its exact value type (a bound view stays a view).
