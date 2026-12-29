@@ -66,14 +66,14 @@ _called_plan(@nospecialize(op)) = nothing
 _called_plan(@nospecialize(op::PreparedKernel)) = (p = getfield(op, :plan); p isa Plan ? p : nothing)
 _called_plan(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp})) = _called_plan(getfield(op, :kernel))
 _called_plan(op::_AuthoredPlateCellOp) = _called_plan(op.plate)
-# Functions of Julia that call nothing they are given. A name that is missing here costs a
-# question that the compiler answers, never a wrong value.
+# Functions of Julia that call nothing they are given, first those that give no entry of it back either:
+# a dotted call collects a generator, which calls its function, and `vec.(xs)` holds what that gives. A
+# name that is missing here costs a question that the compiler answers, never a wrong value.
 const _CALL_NOTHING = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(===), :(!=), :(!==), :<, :<=, :>, :>=,
-    :(:), :min, :max, :muladd, :clamp, :inv, :adjoint, :transpose, Symbol("'"), :exp, :log, :sqrt, :abs, :abs2,
-    :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign, :isfinite, :isnan, :getindex, :view, :size, :axes, :length,
-    :eachindex, :reshape, :vec, :hcat, :vcat, :hvcat, :dot, :ifelse, :zeros, :ones, :fill, :similar, :zero, :one, :float)
-# The same undotted: `identity.(xs)` collects a generator, which calls its function.
-const _CALL_NOTHING_ALONE = (_CALL_NOTHING..., :identity)
+    :(:), :min, :max, :muladd, :clamp, :inv, :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh,
+    :log1p, :expm1, :sign, :isfinite, :isnan, :getindex, :size, :axes, :length, :eachindex, :hcat, :vcat, :hvcat, :dot,
+    :ifelse, :zeros, :ones, :fill, :similar, :zero, :one)
+const _CALL_NOTHING_ALONE = (_CALL_NOTHING..., :identity, :adjoint, :transpose, Symbol("'"), :view, :reshape, :vec, :float)
 # The names that `ex` hands to a call of another function than those, or runs through as a loop does,
 # and the names of values (`own`) that it calls, whatever function of Julia has the same name.
 # `sum(xs)` counts too: `xs` can be a generator.

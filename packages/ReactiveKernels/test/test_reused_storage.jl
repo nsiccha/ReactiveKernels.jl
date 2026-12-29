@@ -52,6 +52,8 @@ share(b) = b[1] / sum(b)
 # A stable form (`log.(exp.(x))` is `x`) reads what the copy was made of, which a later call writes over.
 @reuse_case rs_plate_log plate(1:n) do i; e = exp.(f(q)); c = f(w .* i); sum(log.(e)) * i + sum(c); end
 @reuse_case rs_plate_log_steps plate(1:n) do i; p = 1 ./ (1 .+ exp.(.-f(q))); c = f(w .* i); sum(log.(p)) * i + sum(c); end
+@reuse_case rs_plate_log_outside begin u = f(q); plate(1:n) do i; p = logistic.(u); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
+@reuse_case rs_plate_log_given begin u = f(q); plate(1:n) do i; a = map(identity, (u,))[1]; p = logistic.(a); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
 scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
@@ -74,6 +76,8 @@ const JULIA = Dict(
     "rs_plate_decided" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_log" => (q, w, n) -> [sum(fresh(q)) * i + sum(fresh(w .* i)) for i in 1:n],
     "rs_plate_log_steps" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
+    "rs_plate_log_outside" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
+    "rs_plate_log_given" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
     "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
 const Q, Q2, W, W2 = [0.4, 0.3], [0.1, 0.9], [0.7, 0.4], [0.2, 1.3]
 agrees(x, y) = size(x) == size(y) && isapprox(x, y; rtol = 1e-12)
@@ -125,6 +129,7 @@ end
 @kernel rs_in_list(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = [x for x in s][1]; b = g(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_splat(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = (s...,)[1]; b = g(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_parts(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); (a,) = s; b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_dotted(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = vec.(s)[1]; b = g(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_arm(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; i > 0 ? (a = w |> g; b = g(q .* i .+ a); b[1] / sum(b)) : 0.0; end end
 @kernel rs_in_made(q::V, w::V, n::Int, g) = begin h = g ∘ identity; y = plate(1:n) do i; a = map(h, (w,))[1]; b = h(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_scan(q::V, w::V, n::Int, g) = begin y = scan(1:n; init = q) do r, i; a = map(g, (w,))[1]; b = g(r .+ a); c = b ./ sum(b); (c, c[1]); end end
@@ -132,7 +137,7 @@ end
 @kernel rs_in_reduced(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = sum(s); b = g(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_region(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; t = plate(w) do x; 0 * x; end; a = map(g, (w,))[1]; b = g(q .* i .+ a); b[1] / sum(b) + sum(t); end end
 @testset "a function given to the kernel: $name" for (name, kernel) in pairs((; rs_in, rs_in_direct, rs_in_piped, rs_in_declared,
-        rs_in_both, rs_in_lazy, rs_in_list, rs_in_splat, rs_in_parts, rs_in_arm, rs_in_made, rs_in_scan, rs_in_alias, rs_in_reduced, rs_in_region))
+        rs_in_both, rs_in_lazy, rs_in_list, rs_in_splat, rs_in_parts, rs_in_dotted, rs_in_arm, rs_in_made, rs_in_scan, rs_in_alias, rs_in_reduced, rs_in_region))
     julia(q, w, n) = kernel === rs_in_scan ? scanned(q, w, n, (r, i, o) -> r[1]) : [share(fresh(q .* i .+ fresh(w))) for i in 1:n]
     for prepared in (prepare, prepare_nonallocating), g in (buffered, fresh, PROGRAM)
         g === PROGRAM && kernel === rs_in_declared && continue
@@ -175,6 +180,23 @@ scaled(a) = 1.0 * a
 @testset "stable forms of shared work" begin
     @test prepare(rs_logistic_called)(-800.0, -900.0, [1.0, 2.0]) ≈ -3 * 800.0 - 2 * 900.0
     @test prepare(rs_logistic)(-800.0, -900.0, [1.0, 2.0]) ≈ -3 * 800.0 - 2 * 900.0
+end
+# The same of arrays, which the cells read through a copy.
+@kernel rs_far(w::V, x::V) = begin y = plate(x) do xi; p = logistic.(w); xi * sum(log.(p)); end; end
+@kernel rs_far_sums(w::V, x::V) = begin y = plate(x) do xi; v = cumsum(w); p = logistic.(v); xi * sum(log.(p)); end; end
+@kernel rs_far_product(w::V, x::V, a::Matrix{Float64}) = begin y = plate(x) do xi; v = a * w; p = logistic.(v); xi * sum(log.(p)); end; end
+@kernel rs_far_entries(w::V, x::V, at::Vector{Int}) = begin y = plate(x) do xi; v = w[at]; p = logistic.(v); xi * sum(log.(p)); end; end
+@kernel rs_far_outside(w::V, x::V) = begin v = cumsum(w); y = plate(x) do xi; p = logistic.(v); xi * sum(log.(p)); end; end
+@kernel rs_far_moved(w::V, x::V, b::Float64) = begin y = plate(x) do xi; p = logistic.(w .+ b); xi * sum(log.(p)) + sum(log1p.(.-p)); end; end
+@testset "stable forms of shared arrays" for prep in (prepare, prepare_nonallocating)
+    w, x = [-800.0, -1.0], [1.0, 2.0]
+    at(v) = sum(v .- log1p.(exp.(v)))
+    @test prep(rs_far)(w, x) ≈ at(w) .* x
+    @test prep(rs_far_sums)(w, x) ≈ at(cumsum(w)) .* x
+    @test prep(rs_far_product)(w, x, [1.0 0.0; 0.0 1.0]) ≈ at(w) .* x
+    @test prep(rs_far_entries)(w, x, [2, 1]) ≈ at(w) .* x
+    @test prep(rs_far_outside)(w, x) ≈ at(cumsum(w)) .* x
+    @test prep(rs_far_moved)(w, x, 0.0) ≈ at(w) .* x .- log1p(exp(-1.0))
 end
 
 @kernel rs_top(q::V, w::V) = begin a = PROGRAM(w); s = q .+ a; b = PROGRAM(s); y = b[1] / sum(b) end
