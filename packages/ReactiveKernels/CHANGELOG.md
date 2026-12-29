@@ -22,13 +22,74 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.449
+## 0.2.457
 
 - **Fixed:** the generated reverse of a plate can now follow a scalar call to
   `LogExpFunctions.log1pexp` or `LogExpFunctions.loglogistic` when Julia reads
   the module in a separate step. On Julia 1.12 with bounds checks enabled,
   `plate_reverse_report` could report a missing derivative for a temporary
   name in a cell computing `log1p(exp(x))` or `log(logistic(x))`.
+
+## 0.2.456
+
+- **Fixed:** code generators no longer treat `Union{}` as an array with
+  stored entries. In JAX data preparation this could stop export before a
+  branch assigned a local variable.
+
+## 0.2.455
+
+- Inspect a kernel without running it. `recipe_source` gives the stored
+  equation, input names, scope and captures. `call_bindings` matches written
+  arguments to inputs and exposes omitted defaults. `statement_writes`
+  reports the writes visible to the kernel's syntax check.
+- Translators can ask `Emission.is_record_type` which structs are represented
+  by fields and `Emission.has_recorded_source` whether Julia selects a method
+  with recorded source. Reading a keyword record no longer evaluates the
+  method's argument type expressions again.
+
+## 0.2.454
+
+- Strict preparation of a regression with bound columns could fail when
+  constructing the fitted mean, even for 31 columns and 31 scalar coefficients.
+  The fit now keeps the argument types and the same arithmetic.
+
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
+
+## 0.2.452
+
+- `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
+  largest eigenvalue of a symmetric positive operator from vector products.
+  Julia uses KrylovKit's Lanczos solver. A failed residual check returns
+  `(NaN, false)`. A successful check can still miss a larger eigenvalue.
+
+## 0.2.451
+
+- `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
+  It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
+  `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
+  ReactiveKernelsCpp 0.1.25, ReactiveKernelsJAX 0.1.22, ReactiveKernelsDerivatives
+  0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
+  already ran these chains and do not change.
+
+## 0.2.450
+
+- `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped
+  matrix to a function which is only for those around Julia's own arrays, as
+  `f(C::Cholesky{Float64,Matrix{Float64}})`. It ended in a `MethodError`. As for
+  `f(v::Vector{Float64})`, Julia runs such a kernel with its own arrays, which it allocates.
+  This holds for `Cholesky`, `LU`, `Symmetric`, `Hermitian`, `Diagonal` and the four triangles.
+
+## 0.2.449
+
+- `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
+  matrix `Y` and a vector `u`. Since 0.2.436 it threw
+  `MethodError: no method matching exp(::Vector{Float64})`, and with a unit, as in
+  `Y ./ (1.0 .* exp.(u))`, a `BoundsError`. `prepare` was not affected.
 
 ## 0.2.448
 

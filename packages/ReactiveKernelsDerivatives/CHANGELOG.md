@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.12
+
+- `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,
+  also with plain comparisons in it (`0.0 < b .< q`). It stopped with "a branch on a
+  BitVector". Needs ReactiveKernels 0.2.451.
+
+## 0.1.11
+
+- **Fixed:** for an empty array, the gradient of a kernel that uses `sum(exp, x)` now reports an empty reduction instead of returning 0 beside the
+  gradient, as Julia and the kernel do. The same holds for a function of yours and for any other `f` without a rule for an empty sum. The gradient
+  throws an `ArgumentError`. Julia 1.10 throws a `MethodError` here, with the same text, and Julia 1.12 an `ArgumentError`. With `abs`, `abs2` or
+  `identity` the empty sum still gives 0. Where you want 0 for no entries, write `sum(f.(x))` or `sum(f, x; init = 0.0)`.
+
 ## 0.1.10
 
 - **Fixed, a slope that was `Inf` far out:** that of `log.(3 .* logistic.(x))` in `x` below -709, also with a parameter, data or

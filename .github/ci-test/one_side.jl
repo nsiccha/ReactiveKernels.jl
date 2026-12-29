@@ -3,7 +3,6 @@
 # contains one of the words of ENV["SHOW"] (separated by |). Ends red if a check failed.
 using Test
 const runner, files = abspath(ARGS[1]), ARGS[2:end]
-const outer = Test.DefaultTestSet("outer")
 const environment = joinpath(dirname(Base.active_project()), "Manifest.toml")
 const resolved = read(environment, String)
 function walk(io, set, above)
@@ -25,7 +24,7 @@ function library()
     says = isempty(enzyme) || !isdefined(only(enzyme), :dogfood_libenzyme) ? "this Enzyme declares none" : replace(string(Base.invokelatest(only(enzyme).dogfood_libenzyme)), r"\s+" => " ")
     string(only(jll).libEnzyme_path, " | dogfood_libenzyme(): ", says)
 end
-atexit() do
+function report_results(outer)
     loaded = String[]
     for name in ("Enzyme", "EnzymeCore", "ReactiveKernels")
         m = [m for (id, m) in Base.loaded_modules if id.name == name]
@@ -35,9 +34,10 @@ atexit() do
     foreach(f -> endswith(f, ".jl") && println("LOADED ", f, ": ", join(loaded, ", ")), files)
     of_enzyme = library(); foreach(f -> endswith(f, ".jl") && println("LIBRARY ", f, ": ", of_enzyme), files)
     (bad, n) = open(io -> walk(io, outer, String[]), ENV["SETS"], "w")
-    println("SETS end: ", n, " test sets, ", bad, " checks failed; environment ", read(environment, String) == resolved ? "unchanged" : "CHANGED")
+    unchanged = read(environment, String) == resolved
+    println("SETS end: ", n, " test sets, ", bad, " checks failed; environment ", unchanged ? "unchanged" : "CHANGED")
     flush(stdout)
-    exit(bad == 0 && read(environment, String) == resolved ? 0 : 1)
+    bad == 0 && unchanged || exit(1)
 end
 empty!(ARGS)
 if basename(runner) in ("runtests.jl", "plain_runner.jl")
@@ -46,5 +46,9 @@ else
     foreach(f -> println("TEST_FILE queued packages/ReactiveKernels/test/", f), files)
     append!(ARGS, ["--here"; files])
 end
-Test.push_testset(outer)
-include(runner)
+@testset "outer" begin
+    # Keep the set even if finishing it throws or the --here runner calls exit().
+    outer = Test.get_testset()
+    atexit(() -> report_results(outer))
+    include(runner)
+end

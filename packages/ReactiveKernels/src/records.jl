@@ -59,8 +59,9 @@ function _record_struct(@nospecialize(T))
 end
 _record_array(@nospecialize(T)) = T isa DataType && T <: AbstractArray && !(T <: Array) &&
     _record_struct(T)
-# An array held as stored entries.
-_stored_array(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_record_array(T)
+# An unassigned local can have type Union{}. It is a subtype of every
+# array type, but has no storage or element type.
+_stored_array(@nospecialize(T)) = T isa Type && T !== Union{} && T <: AbstractArray && !_record_array(T)
 
 # The method a call on a record selects, and whether Julia or this package
 # wrote it: `nothing` when no one method applies.

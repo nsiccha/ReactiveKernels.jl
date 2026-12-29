@@ -34,6 +34,17 @@ end
     r = q .* y
     total::Float64 = sum(q) + sum(r) * sum(r .+ q)
 end
+# A plate beside a step with a slot of its own, read twice. Only the test of a
+# renewal reads `beside`, so no other call compiles its step.
+beside(v, s) = v - s
+@kernel cells_and_step(x::Vector{Float64}, y::Vector{Float64}) = begin
+    q = plate(y) do yi
+        cell::Float64 = sin(x[1] * yi) + x[2]
+        cell
+    end
+    v = beside.(y, x[1])
+    total::Float64 = sum(q) + sum(abs2.(v)) + x[2] * sum(v)
+end
 @kernel array_cells(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
     cells = plate(rows) do row
         a = x[1] .* row
@@ -124,7 +135,11 @@ er_differs(a::Base.RefValue, b::Base.RefValue, at = "") =
     typeof(a) === typeof(b) ? er_differs(a[], b[], at) : (at, a, b)
 er_differs(a::ER_RK._NonallocTables, b::ER_RK._NonallocTables, at = "") =
     er_differs(a.caches, b.caches, at)
-er_differs(a::ER.Cholesky, b::ER.Cholesky, at = "") = er_differs(a.factors, b.factors, at)
+# The other half of `factors` is not part of a factorization. On Julia 1.12,
+# `cholesky` leaves it as the memory was.
+er_differs(a::ER.Cholesky, b::ER.Cholesky, at = "") =
+    er_differs((a.uplo, a.info, er_half(a)), (b.uplo, b.info, er_half(b)), at)
+er_half(F) = F.uplo == 'U' ? ER.triu(F.factors) : ER.tril(F.factors)
 er_differs(a::ER_EXT._NestedPlateCache, b::ER_EXT._NestedPlateCache, at = "") =
     typeof(a) === typeof(b) ? er_differs((a.result, a.tables, a.shapes),
                                          (b.result, b.tables, b.shapes), at * " plate") : (at, a, b)
@@ -155,7 +170,7 @@ er_compiled(f, op) = any(mi -> occursin(string(nameof(op)), string(mi.specTypes)
 @testset "renewing at another plate length reuses the sizing code" begin
     have = (:x, :y)
     args = (ER_X, ER_Y)
-    k = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, args))
+    k = ER_RK._ad_na_ordered(er_prepare(ER.cells_and_step, have, args))
     sizing = ER_RK._ADExemplarRun
     before = er_native(sizing.run)      # what package images hold
     # Preparation asks for a record. A renewal uses the same body without it.
@@ -163,13 +178,13 @@ er_compiled(f, op) = any(mi -> occursin(string(nameof(op)), string(mi.specTypes)
     body = ER_RK._ad_exemplar_body(k)
     @test !body.compiled
     steps = er_native(sizing.fresh!)
-    @test !isempty(steps)
+    @test er_compiled(sizing.fresh!, ER.beside)
     longer = (ER_X, repeat(ER_Y, 3))
     ER_RK._ad_exemplar_run!(k, longer)
     @test ER_RK._ad_exemplar_body(k) === body
     @test er_native(sizing.run) == before
     @test er_native(sizing.fresh!) == steps
-    called = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, longer))
+    called = ER_RK._ad_na_ordered(er_prepare(ER.cells_and_step, have, longer))
     called(longer...)
     @test er_differs(er_slots(k), er_slots(called)) === nothing
 end
