@@ -347,6 +347,13 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 @_record_source @inline _rk_log1m_sigmoid(c1, c2, f::F, u) where {F} = log1p(-(c1 / (c2 + f(-u))))
 @_record_source @inline _rk_log1m_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Real) =
     convert(_rw_float(c1, c2, u), LogExpFunctions.log1mlogistic(u))
+# The exponent is `-u` in the type of `u`: for a whole number it may wrap, as
+# `-UInt8(1)` does, and becomes a float only then. The pass writes `u = -w` for an
+# authored `exp(w)`, and `-(-w)` is `w` again in every such type.
+@_record_source @inline _rk_log_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Integer) =
+    convert(_rw_float(c1, c2, u), LogExpFunctions.loglogistic(-float(-u)))
+@_record_source @inline _rk_log1m_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Integer) =
+    convert(_rw_float(c1, c2, u), LogExpFunctions.log1mlogistic(-float(-u)))
 
 # Total built-in real methods of stable helpers whose bodies call `log1pexp`,
 # `loglogistic`, `log1mlogistic`, `expm1`, or `_tie_exact_logaddexp`, which
@@ -1369,33 +1376,47 @@ function _rw_unary(a, ctx, env, outer, pred)
     (inner, x)
 end
 
-# `c1 / (c2 + f(w))` with literal ones and `f` an exponential, as `(f, c1, c2, u)`
-# with `u = -w`.
+# `c1 / (c2 + f(w))` with literal ones and `f` an exponential, as
+# `(f, c1, c2, u, dotted)` with `u = -w`. The sum and the exponential are both of
+# one number, or both dotted and fused, so that each entry of `w` has its own:
+# `1 .+ exp(A)` reads the exponential of a matrix, and so does an `exp.(Ref(A))`
+# that is an array before the sum reads it.
 function _rw_sigmoid(a, ctx, env, outer)
     inner, def = _rw_operand(a, ctx, env)
     inner === nothing && return nothing
     _rw_fits(outer, inner) && inner.f === (/) && length(inner.args) == 2 &&
         _rw_one(inner.args[1]) || return nothing
     den = _rw_view(inner.args[2], ctx, env)
-    den !== nothing && den.f === (+) && length(den.args) == 2 && !den.broadcast ||
-        return nothing
+    den !== nothing && den.f === (+) && length(den.args) == 2 || return nothing
+    dotted = den.broadcast
+    !dotted || inner.broadcast && _rw_fused(inner.args[2]) || return nothing
     c2, e = _rw_one(den.args[1]) ? (den.args[1], den.args[2]) :
             _rw_one(den.args[2]) ? (den.args[2], den.args[1]) : (nothing, nothing)
     c2 === nothing && return nothing
     ev = _rw_view(e, ctx, env)
-    ev !== nothing && _rw_is_exp(ev.f) && length(ev.args) == 1 && !ev.broadcast ||
-        return nothing
+    ev !== nothing && _rw_is_exp(ev.f) && length(ev.args) == 1 && ev.broadcast == dotted &&
+        (!dotted || _rw_fused(e)) || return nothing
     # `exp(-u)`, inline or through a name's definition (`v = -u; exp(v)`), reads `u`.
     w = only(ev.args)
     neg, named = _rw_operand(w, ctx, env)
-    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && !neg.broadcast
+    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && neg.broadcast == dotted
         u = only(neg.args)
-        _rw_movable(u, def || named, ctx, env) && return (ev.f, inner.args[1], c2, u)
+        _rw_movable(u, def || named, ctx, env) && return (ev.f, inner.args[1], c2, u, dotted)
     end
     # Any other operand: `c1 / (c2 + exp(w))` is the logistic of `u = -w`,
     # negated where the site computes it, which is exact.
     _rw_movable(w, def, ctx, env) || return nothing
-    (ev.f, inner.args[1], c2, Expr(:call, GlobalRef(Base, :-), w))
+    minus = GlobalRef(Base, :-)
+    u = dotted ? Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), minus, w) : Expr(:call, minus, w)
+    (ev.f, inner.args[1], c2, u, dotted)
+end
+# A dotted call that is part of the broadcast around it, not an array of its own.
+_rw_fused(ex) = Meta.isexpr(ex, :call) && _rw_is_broadcasted(_rw_resolve(ex.args[1], @__MODULE__))
+# Around an undotted `1 + exp(-u)` a dotted call reads one number, or Julia throws.
+function _rw_emit_sigmoid(ctx::_RwContext, outer::_RwView, helper::Symbol, (f, c1, c2, u, dotted))
+    ctx.parts && outer.broadcast && !dotted || return _rw_emit(ctx, outer, helper, c1, c2, _rw_ref(f), u)
+    Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
+         _rw_emit(ctx, _RwView(outer.f, Any[], false), helper, c1, c2, _rw_ref(f), u))
 end
 
 # --- the rules -----------------------------------------------------------------
@@ -1470,7 +1491,7 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         # log(1 / (1 + exp(-u)))
         s = _rw_sigmoid(a, ctx, env, outer)
         s === nothing && return nothing
-        return _rw_emit(ctx, outer, :_rk_log_sigmoid, s[2], s[3], _rw_ref(s[1]), s[4])
+        return _rw_emit_sigmoid(ctx, outer, :_rk_log_sigmoid, s)
     elseif (inner.f === (*) || inner.f === _native_mul) && length(inner.args) == 2 &&
            any(_rw_one, inner.args)
         # log(1.0 * exp(x)), log(1.0 * logistic(x)): a law's argument behind
@@ -1500,7 +1521,7 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     # log1p(-(1 / (1 + exp(-u))))
     s = _rw_sigmoid(b, ctx, env, outer)
     if s !== nothing && _rw_movable(s[4], def, ctx, env)
-        return _rw_emit(ctx, outer, :_rk_log1m_sigmoid, s[2], s[3], _rw_ref(s[1]), s[4])
+        return _rw_emit_sigmoid(ctx, outer, :_rk_log1m_sigmoid, s)
     end
     # log1p(-logistic(x)), log1p(-exp(x))
     hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)

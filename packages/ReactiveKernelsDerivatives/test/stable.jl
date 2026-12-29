@@ -235,7 +235,7 @@ for T in (Float64, Float32)
             s = 1 / (1 + exp(-q[1]))
             lp::$T = log1p(-s) + 2 * log(1 / (1 + exp(-q[2])))
         end
-        # With dots the core computes it as it is written.
+        # The same with dots.
         @kernel $(here(:written_out_dotted))(q::$V) = begin
             lp::$T = sum(log1p.(-(1 ./ (1 .+ exp.(-q))))) + sum(log.(1 ./ (1 .+ exp.(-q))))
         end
@@ -493,12 +493,11 @@ end
     end
 end
 
-@testset "1 ./ (1 .+ exp.(-x)) loses digits as with Enzyme, $T" for T in (Float64, Float32)
-    # The value has lost them too: at 34 it is -33.96, and the slope 3% off.
-    enzyme = ad_value_and_gradient_kernel(of(:written_out_dotted, T), AutoEnzyme(); active = :q, want = :lp)
-    for x in (T === Float64 ? T[5, 20, 34, 36, 40, 700, 800, -5, -40] : T[5, 12, 15, 20, 80, 100, -5, -20]), simplify in (true, false)
-        (value, slopes), (their_value, their_slopes) = slope_of(:written_out_dotted, T; simplify)(T[x]), enzyme(T[x])
-        @test value === their_value && isapprox(slopes, their_slopes; rtol = 4eps(T), nans = true)
+@testset "1 ./ (1 .+ exp.(-x)) keeps its digits, $T" for T in (Float64, Float32)
+    for x in (T === Float64 ? T[5, 20, 34, 36, 40, 700, 800, -5, -40, -600] : T[5, 12, 15, 20, 80, 100, -5, -20, -80]), simplify in (true, false)
+        value, slopes = slope_of(:written_out_dotted, T; simplify)(T[x])
+        @test value ≈ T(-log1p(exp(big(x))) - log1p(exp(-big(x)))) rtol = 8eps(T)
+        @test only(slopes) ≈ T(1 - 2 / (1 + exp(-big(x)))) rtol = 8eps(T)
     end
 end
 

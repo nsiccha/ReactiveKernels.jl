@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.438
+
+- **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
+  `log1p(-(1 / (1 + exp(k))))` were wrong, without an error, for an unsigned `k` and for the smallest number of a
+  signed type: the kernel took `-k` in the type of `k`, where `-UInt8(1)` is 255. For `UInt8(1)` the first gave
+  -1.8e-111 where Julia gives -1.313. Both now have the exponent that Julia has. So `log(1 / (1 + exp(-k)))` changes
+  too: for `UInt8(1)`, where Julia's `-k` is 255, it gives Julia's -255.0 now and gave -0.313.
+- **The same form with dots keeps its digits.** `log.(1 ./ (1 .+ exp.(-x)))` and `log1p.(-(1 ./ (1 .+ exp.(-x))))` are
+  now computed as the form of one number was before. For `x = [40.0]` the second gave `-Inf`, as plain Julia does, and
+  gives -40.0 now. Its generated slope was 3.5 % off at 34 and `-Inf` from 40 on, and is right now.
+- `log.(1 ./ (1 + exp(-A)))` with a matrix `A` throws an error, as Julia does, where a number is added to a matrix.
+  It gave numbers before.
+
 ## 0.2.437
 
 - **Fixed, wrong value:** a kernel could return a wrong number, without an error, when a statement

@@ -968,6 +968,117 @@ const _STABLE_REWRITE_PREPARERS =
     end
 end
 
+# With dots, `1 ./ (1 .+ exp.(w))` is the logistic of `-w` for each entry of `w`.
+@kernel stable_dotted_sigmoid(x::Vector{Float64}) = begin
+    out = sum(log.(1 ./ (1 .+ exp.(-x))))
+    return out
+end
+@kernel stable_dotted_sigmoid_complement(x::Vector{Float64}) = begin
+    out = sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))
+    return out
+end
+@kernel stable_dotted_sigmoid_named(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(.-x))
+    out = sum(log.(p) .+ log1p.(.-p))
+    return out
+end
+@kernel stable_dotted_sigmoid_exponent(x::Vector{Float64}) = begin
+    out = sum(log.(1 ./ (1 .+ exp.(2.0 .* x .+ 1.0))))
+    return out
+end
+
+@testset "the written logistic with dots" begin
+    sigmoid(u) = 1 / (1 + exp(-big(u)))
+    for (kernel, value, slope) in (
+            (stable_dotted_sigmoid, _log_sigmoid, u -> sigmoid(-u)),
+            (stable_dotted_sigmoid_complement, u -> _log_sigmoid(-u), u -> -sigmoid(u)),
+            (stable_dotted_sigmoid_named, u -> _log_sigmoid(u) + _log_sigmoid(-u), u -> 1 - 2sigmoid(u)),
+            (stable_dotted_sigmoid_exponent, u -> _log_sigmoid(-2big(u) - 1), u -> -2sigmoid(2big(u) + 1)))
+        for k in map(p -> p(kernel), _STABLE_REWRITE_PREPARERS)
+            for x in (-600.0, -40.0, 0.0, 3.0, 34.0, 36.0, 40.0, 700.0)
+                @test _close(k([x]), value(x))
+                @test _close(only(_vgradient(k, [x])), slope(x))
+            end
+            @test _close(k([-3.0, 0.5, 40.0]), sum(value, [-3.0, 0.5, 40.0]))
+            @test k(Float64[]) == 0
+        end
+    end
+    @test prepare(stable_dotted_sigmoid_complement; simplify = false)([40.0]) == -Inf
+end
+
+# The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and
+# `-typemin(Int64)` is `typemin(Int64)`.
+for T in (UInt8, UInt32, Int8, Int64, Bool)
+    @eval @kernel $(Symbol(:whole_sigmoid_, T))(q::Vector{$T}) = begin
+        a = log(1 / (1 + exp(q[1])))
+        b = log(1 / (1 + exp(-q[1])))
+        c = log1p(-(1 / (1 + exp(q[1]))))
+        d = log1p(-(1 / (1 + exp(-q[1]))))
+        numbers = (a, b, c, d)
+        e = log.(1 ./ (1 .+ exp.(q)))
+        f = log.(1 ./ (1 .+ exp.(.-q)))
+        g = log1p.(.-(1 ./ (1 .+ exp.(q))))
+        h = log1p.(-(1 ./ (1 .+ exp.(-q))))
+        out = (numbers, e, f, g, h)
+        return out
+    end
+end
+# `log(1 / (1 + exp(w)))` of the number `w`, and `log1p(-1 / (1 + exp(w)))`.
+_log_written(w) = w > 1000 ? -Float64(w) : Float64(-log1p(exp(big(w))))
+_log1p_written(w) = w < -1000 ? Float64(w) : Float64(-log1p(exp(-big(w))))
+
+@testset "the written logistic of a whole number, $T" for T in (UInt8, UInt32, Int8, Int64, Bool)
+    for k in map(p -> p(getfield(@__MODULE__, Symbol(:whole_sigmoid_, T))), _STABLE_REWRITE_PREPARERS),
+        q in (T[1, 0], T[typemin(T), typemax(T)])
+        numbers, e, f, g, h = k(q)
+        @test all(_close.(numbers, (_log_written(q[1]), _log_written(-q[1]), _log1p_written(q[1]), _log1p_written(-q[1]))))
+        @test e isa Vector{Float64} && all(_close.(e, _log_written.(q)))
+        @test f isa Vector{Float64} && all(_close.(f, _log_written.(.-q)))
+        @test g isa Vector{Float64} && all(_close.(g, _log1p_written.(q)))
+        @test h isa Vector{Float64} && all(_close.(h, _log1p_written.(.-q)))
+    end
+end
+
+@kernel sigmoid_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_of_ref(q::Base.RefValue{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_of_entries(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(-A)))
+    return out
+end
+# Of a matrix, `exp` is the matrix exponential, also of the one matrix in a `Ref`.
+@kernel sigmoid_of_matrix(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp(-A)))
+    return out
+end
+@kernel sigmoid_of_matrix_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
+    e = exp.(q)
+    out = log.(1 ./ (1 .+ e))
+    return out
+end
+# Julia adds no matrix to a number.
+@kernel sigmoid_of_matrix_sum(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 + exp(-A)))
+    return out
+end
+
+@testset "the written logistic of a tuple, a Ref and a matrix" begin
+    A = [0.1 0.2; 0.3 0.4]
+    for p in _STABLE_REWRITE_PREPARERS
+        @test all(_close.(p(sigmoid_of_tuple)((1.0, 40.0)), (_log_written(1), _log_written(40))))
+        @test _close(p(sigmoid_of_ref)(Ref(40.0)), _log_written(40))
+        @test p(sigmoid_of_entries)(A) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
+        @test p(sigmoid_of_matrix)(A) ≈ log.(1 ./ (1 .+ exp(-A))) rtol = 1e-14
+        @test p(sigmoid_of_matrix_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp(A))) rtol = 1e-14
+        @test_throws MethodError p(sigmoid_of_matrix_sum)(A)
+    end
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one
