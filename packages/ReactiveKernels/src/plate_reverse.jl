@@ -3984,20 +3984,6 @@ function _pr_sum_leaves(@nospecialize(T), ex)
     nothing
 end
 
-# A type guard reads the row type of storage and of the arrays the compiler keeps
-# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
-# lazy sum runs the arm with its authored checks, which takes no rule. Every
-# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
-# `Float64`: the guards of an AD program prepared under the `"vector"` setting
-# read that type (`_pr_lazy_sum_guards`).
-@generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
-    isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
-    :(_plate_guard_argument_type(T, atomic...))
-_pr_lazy_sum_guards(ast) = _index_run_replace(ast) do node
-    Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_guard_argument_type) || return node
-    Expr(:call, GlobalRef(@__MODULE__, :_pr_guard_argument_type), node.args[2:end]...)
-end
-
 # `f` over a call's operands with each lazy sum's terms in its place: `Sums`
 # holds, per sum, its position and those of its terms among the `N` expanded
 # operands (`M` before). A reverse's call continues with its seed, its schedule
@@ -4558,6 +4544,23 @@ _pr_row_operand(@nospecialize(T)) = _pr_dense_row_operand(T) ||
 # indices address. A plate that reads a few entries of a long vector would
 # clear and scale all of it on every call: such a call stays inline.
 const _PR_MAX_ROOT_PER_CELL = 8
+
+# Define the generator after the row predicates that `_pr_sum_leaves`
+# calls for dense and gathered operands.
+#
+# A type guard reads the row type of storage and of the arrays the compiler keeps
+# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
+# lazy sum runs the arm with its authored checks, which takes no rule. Every
+# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
+# `Float64`: the guards of an AD program prepared under the `"vector"` setting
+# read that type (`_pr_lazy_sum_guards`).
+@generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
+    isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
+    :(_plate_guard_argument_type(T, atomic...))
+_pr_lazy_sum_guards(ast) = _index_run_replace(ast) do node
+    Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_guard_argument_type) || return node
+    Expr(:call, GlobalRef(@__MODULE__, :_pr_guard_argument_type), node.args[2:end]...)
+end
 
 # The target of a call with operands of types `types`, as an expression in
 # `rule` and `args` that `make` turns into the result (the target itself, or
