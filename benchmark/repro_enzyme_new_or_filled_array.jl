@@ -21,8 +21,8 @@
 #
 # Each row runs in a process of its own, since a row can end its process:
 #   julia --project=<environment with Enzyme> repro_enzyme_new_or_filled_array.jl
-# `scaled` is to be read with bounds checks on. Without them the write past the
-# stored array passes silently, and the row can print "right":
+# `scaled` is to be read with bounds checks on. Without them a row can print
+# "right" where the checks stop at a write past the stored array:
 #   julia --check-bounds=yes --project=<environment with Enzyme> repro_enzyme_new_or_filled_array.jl
 using Enzyme
 
