@@ -192,8 +192,8 @@ end
     @test agrees(halves(:(local s = 0)), (:n,), 2) === 1.0
     @test agrees(:(begin return let s::Int = 0; for i in 1:n; s += 0.5; end; s; end; end), (:n,), 2) === InexactError
     # What a declaration's value reads and assigns belongs to the body.
-    @test agrees(:(begin s = 0; $(loop(:s)); local t = s; return t; end), (:n, :x), 3, 2) == 12
-    @test agrees(:(begin s = 0; local t::Float64 = begin; $(loop(:s)); 1; end; return (s, t); end), (:n, :x), 3, 2) == (12, 1.0)
+    @test agrees(:(begin s = 0; $(loop(:s)); local v = s; return v; end), (:n, :x), 3, 2) == 12
+    @test agrees(:(begin s = 0; local v::Float64 = begin; $(loop(:s)); 1; end; return (s, v); end), (:n, :x), 3, 2) == (12, 1.0)
     # A `let` hides the names it binds and shares the others.
     @test agrees(:(begin s = 1; r = 0
         v = let s = s + 1, t = s; for i in 1:n; s = s + t; r = r + i; end; u = s; u; end
