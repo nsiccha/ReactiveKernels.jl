@@ -2547,7 +2547,7 @@ struct _JsWithKeywords{F,K<:NamedTuple} <: Function
     f::F
     keywords::K
 end
-(c::_JsWithKeywords)(args...) = Core.kwcall(c.keywords, c.f, args...)
+(c::_JsWithKeywords)(args...) = Core.kwcall(getfield(c, :keywords), getfield(c, :f), args...)
 function _js_broadcasted_with_keywords(ir, args, T)
     keywords, f = args[1], args[3]
     K = _js_type(keywords)
