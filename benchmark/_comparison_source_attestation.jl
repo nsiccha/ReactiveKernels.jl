@@ -22,7 +22,7 @@ const EIGHT_SCHOOLS_MODEL_SOURCE_CURRENT_DELTA =
 const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
     "additive two-model native/bound/nonallocating matrix; published Turing/manual AD baselines unchanged; documentation markers plus terminal definition-only include guard"
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
-    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe."
+    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe. The packed W is made from a copied slice, since W is declared a Matrix and a reshaped view is none."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
     "The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
@@ -307,17 +307,22 @@ function eight_schools_model_source_matches_recorded_current(current, recorded)
     transformed == recorded
 end
 
-# The two MNIST kernels have identical packed/structured coefficient edges.
+# The two MNIST kernels have identical packed/structured coefficient edges. The
+# published source reshaped a view for `W::Matrix{Float64}`, when a declared
+# input was not checked yet.
 function _mnist_before_recipes(current)
     block = """
         @recipe W::Matrix{Float64} =
-            reshape(view(unconstrained, 1:(nonreference * feature_count)),
+            reshape(unconstrained[1:(nonreference * feature_count)],
                     nonreference, feature_count)
         @recipe b::Vector{Float64} =
             unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
         @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
     """
-    _replace_exactly(_normalized_text(current), block, replace(block, "@recipe " => ""), 2)
+    published = replace(block, "@recipe " => "",
+        "unconstrained[1:(nonreference * feature_count)]" =>
+            "view(unconstrained, 1:(nonreference * feature_count))")
+    _replace_exactly(_normalized_text(current), block, published, 2)
 end
 
 function mnist_model_source_preserves_published_authority(current, published)

@@ -410,6 +410,64 @@ first_cell_log(x) = (FIRST_CELL_CALLS[] += 1; log(x))
     return total
 end
 
+@kernel unread_group(sd::Float64, z::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    cells = plate(y, z[g]) do yi, zi
+        t = sd * zi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "a group that no row reads adds nothing to a shared slope" begin
+    y, g = [1.0 + k % 4 for k in 1:200], [isodd(k) ? 1 : 3 for k in 1:200]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    kernel = prepare(unread_group)
+    ads = map((true, false)) do rule
+        with_plate_reverse(() -> prepare_ad(kernel, backend, 0.7, [0.1, 0.2, 0.3], y, g; active = (:sd, :z)), rule)
+    end
+    @test with_plate_reverse(() -> plate_reverse_report(kernel, 1), true) == [:total => "rule"]
+    (_, (right, _)) = ad_value_and_gradient(ads[2], 0.7, [0.1, 0.2, 0.3], y, g)
+    for unread in (0.2, Inf, -Inf, NaN)
+        z = [0.1, unread, 0.3]
+        (value, (dsd, dz)), (other, (dsd2, dz2)) = map(ad -> ad_value_and_gradient(ad, 0.7, z, y, g), ads)
+        @test value ≈ other rtol = 1e-13
+        @test dsd ≈ dsd2 rtol = 1e-13
+        @test dsd ≈ right rtol = 1e-13
+        @test dz ≈ dz2 rtol = 1e-13
+        @test dz[2] == 0
+    end
+    # A group that rows read keeps its value in the slope.
+    for read in (-Inf, NaN)
+        slopes = map(ad -> ad_value_and_gradient(ad, 0.7, [0.1, 0.2, read], y, g)[2][1], ads)
+        @test isequal(slopes...)
+    end
+end
+
+# `exp(sd * -Inf)` is zero and so is its cotangent: the group is read, the value
+# is finite, and the slope is that of the other rows. Enzyme's own reverse gives
+# `NaN` for `sd` here, so the slope is compared with the sum over the other rows
+# and with a central difference. With `sd` alone active both reverses give `NaN`.
+@kernel vanishing_group(sd::Float64, z::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    cells = plate(y, z[g]) do yi, zi
+        yi * exp(sd * zi)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "a group with a cotangent of zero adds nothing to a shared slope" begin
+    y, g, z = [1.0 + k % 4 for k in 1:200], [mod1(k, 3) for k in 1:200], [0.1, 0.2, -Inf]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    kernel = prepare(vanishing_group)
+    @test with_plate_reverse(() -> plate_reverse_report(kernel, 1), true) == [:total => "rule"]
+    ad = with_plate_reverse(() -> prepare_ad(kernel, backend, 0.7, z, y, g; active = (:sd, :z)), true)
+    value, (dsd, dz) = ad_value_and_gradient(ad, 0.7, z, y, g)
+    read = [k for k in 1:200 if g[k] != 3]
+    @test value ≈ sum(y[k] * exp(0.7 * z[g[k]]) for k in read) rtol = 1e-13
+    @test dsd ≈ sum(y[k] * z[g[k]] * exp(0.7 * z[g[k]]) for k in read) rtol = 1e-13
+    @test dsd ≈ (kernel(0.7 + 1e-5, z, y, g) - kernel(0.7 - 1e-5, z, y, g)) / 2e-5 rtol = 1e-8
+    @test dz[3] == 0
+end
+
 @testset "shared work at the first cell of a gathered plate" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     function reference(z, groups, y, sigma)

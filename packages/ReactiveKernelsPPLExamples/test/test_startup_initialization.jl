@@ -256,31 +256,33 @@ const _M = ReactiveKernelsPPLExamples
         @test all(isfinite, (iv, tv, hv, gv))
 
         # Only after first use, prove each template is exactly the full authored
-        # source graph at the same point.
+        # source graph at the same point. A source defines its helper functions
+        # when it is evaluated, and Julia 1.12 finds functions that new only by
+        # `invokelatest` from the same test.
         ipv(g) = prepare(g; have = (:unconstrained, :y), want = :posterior,
                          bound = (; y = I.IRT_2PL_Y))(iq)
         @test ipv(I.build_irt_2pl_graph()) ==
-              ipv(compose(I.evaluate_irt_2pl_source().model))
+              Base.invokelatest(ipv, compose(I.evaluate_irt_2pl_source().model))
         tpv(g) = prepare(g; have = (:unconstrained, :ii, :jj, :y, :W, :I),
                          want = :posterior,
                          bound = (; ii = T.TWOPL_LR_II, jj = T.TWOPL_LR_JJ,
                                     y = T.TWOPL_LR_Y, W = T.TWOPL_LR_W,
                                     I = T.TWOPL_LR_I))(tq)
         @test tpv(T.build_2pl_latent_reg_irt_graph()) ==
-              tpv(compose(T.evaluate_2pl_latent_reg_irt_source().model))
+              Base.invokelatest(tpv, compose(T.evaluate_2pl_latent_reg_irt_source().model))
         hpv(g) = prepare(g; have = (:unconstrained, :ii, :jj, :y, :I, :J),
                          want = :posterior,
                          bound = (; ii = H.HIER_2PL_II, jj = H.HIER_2PL_JJ,
                                     y = H.HIER_2PL_Y, I = H.HIER_2PL_I,
                                     J = H.HIER_2PL_J))(hq)
         @test hpv(H.build_hier_2pl_graph()) ==
-              hpv(compose(H.evaluate_hier_2pl_source().model))
+              Base.invokelatest(hpv, compose(H.evaluate_hier_2pl_source().model))
         gpv(g) = prepare(g; have = (:unconstrained, :ii, :jj, :y, :W, :I),
                          want = :posterior,
                          bound = (; ii = G.GPCM_LR_II, jj = G.GPCM_LR_JJ,
                                     y = G.GPCM_LR_Y, W = G.GPCM_LR_W,
                                     I = G.GPCM_LR_I))(gq)
         @test gpv(G.build_gpcm_latent_reg_irt_graph()) ==
-              gpv(compose(G.evaluate_gpcm_latent_reg_irt_source().model))
+              Base.invokelatest(gpv, compose(G.evaluate_gpcm_latent_reg_irt_source().model))
     end
 end

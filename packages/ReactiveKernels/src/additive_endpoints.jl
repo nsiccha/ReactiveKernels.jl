@@ -137,7 +137,7 @@ function _kernel_additive_endpoints(def, method, fixedports, live_name, offset_n
     exprs = isempty(finals) ? Any[ending] : [_additive_rhs(s) for s in finals]
     parts = [_additive_parts(x, names, fixed, mod, neutral) for x in exprs]
     offset = last(first(parts))
-    offset !== nothing && all(p -> isequal(last(p), offset), parts) || return unsplit()
+    offset !== nothing && all(p -> _same_code(last(p), offset), parts) || return unsplit()
     live = [something(first(p), neutral) for p in parts]
     if isempty(finals)
         live_tail = live
