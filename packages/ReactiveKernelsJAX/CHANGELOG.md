@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.15
+
+- **Fixed, wrong value, without an error:** `jax_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `JAXEmissionError`. Generate such
+  modules again. Needs ReactiveKernels 0.2.434.
+
 ## 0.1.14
 
 - **Fixed:** re-export modules that compute with an integer input narrower than

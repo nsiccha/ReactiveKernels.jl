@@ -31,6 +31,9 @@ are recorded in the git history only.
   that reads `loc[i]` used the first entry's value. The same happened for a gather inside the call
   (`sum.(pred[g])`) and for one row of a `vcat` of such values. A partition with several rows per
   label, and the whole plate, were right.
+- **Fixed, error and wrong value:** the loop over a label's rows in the device form of a partition
+  (`KernelCallee` in a `Procedure`) did the same for every label. ReactiveKernelsCpp 0.1.20 and
+  ReactiveKernelsJAX 0.1.15 fix it for the sources they write.
 
 ## 0.2.433
 
