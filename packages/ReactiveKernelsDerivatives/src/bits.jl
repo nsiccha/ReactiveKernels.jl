@@ -142,12 +142,12 @@ function operands_of(s, code, type_of, value_of)
     head, types, values
 end
 """
-Whether it is known what stands in the operand `x` of type `T`: in a tuple, and in the parameters of a type that the
-compiler knows, as in `tuple(T.parameters...)`. StaticArrays reads the size of an array that way.
+Whether it is known what stands in the operand `x` of type `T`: in a tuple, and in a `SimpleVector` that the compiler
+has as a constant, as it can have `T.parameters` in `tuple(T.parameters...)`. StaticArrays reads the size of an array that way.
 """
 knows_entries(code, x, T) = T <: Tuple && isconcretetype(T) ||
     T === Core.SimpleVector && x isa Core.SSAValue && code.ssavaluetypes[x.id] isa Core.Const
-"The types of the entries of `x` of type `T`, a tuple or known parameters. That one says `DataType` where `Float64` stands in it, and Julia keeps `Type{Float64}` beside it."
+"The types of the entries of `x` of type `T`, a tuple or a known `SimpleVector`. That one says `DataType` where `Float64` stands in it, and Julia keeps `Type{Float64}` beside it."
 function entry_types(code, x, T)
     known = x isa Core.SSAValue ? code.ssavaluetypes[x.id] : nothing
     known isa Core.Const && return Any[Core.Typeof(value) for value in known.val]

@@ -9,8 +9,8 @@
   your function, as it was where that function calls the method itself. A method that computes with the number is taken as before.
   Where Julia does not know which type is constructed, each method that you have for such an object counts.
   The same goes for a conversion into a type of yours, also inside of another: `convert(Tuple{Mine}, xs)`, `Ref{Mine}(x)`.
-  Found too is a function of yours that reads bits and is handed on as the parameter of a type, as in `f(Val{as_bits}.parameters..., x)`.
-  The size of an array that stands in its type, as in StaticArrays, is known to be harmless.
+  The check now also follows a function of yours that is passed as in `f(Val{as_bits}.parameters..., x)`, where Julia knows the list
+  of parameters there. In the same way it reads the `size` of a static array, which stands in its type, and does not take it for bits.
   Still not found, with a gradient of 0, is such a method where Julia cannot work out which function its own code calls there.
   `gradient_kernel` can take longer for a kernel that calls functions of yours, as more code is read.
 
