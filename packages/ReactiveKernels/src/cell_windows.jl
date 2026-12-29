@@ -419,6 +419,24 @@ Base.IndexStyle(::Type{<:_CellOne}) = IndexLinear()
 @inline _cell_scalar_hold(x) = _CellOne(x)
 
 """
+    _CellElement(value)
+
+One element of a vector as an operand of a dotted call at one row
+(`_cell_scalar_window!`). The call takes `value` as that one element, as it does
+where it runs over the vector: `sum.(cells)` is `sum(cells[i])` at row `i`. Bare,
+an array would be run over, and `sum` applied to each of its entries. It is
+immutable, so it allocates nothing.
+"""
+struct _CellElement{T} <: Ref{T}
+    value::T
+end
+Base.getindex(x::_CellElement) = x.value
+# What a dotted call takes as one element already stays as it is.
+const _CELL_ONE_ELEMENT = Union{Number,Missing,Nothing,AbstractString,Symbol,AbstractChar}
+@inline _cell_scalar_element(x::_CELL_ONE_ELEMENT) = x
+@inline _cell_scalar_element(x) = _CellElement(x)
+
+"""
     _CellOneRow(values)
 
 A matrix value's one row, as the 1×K matrix over `values`, its K entries in
@@ -949,6 +967,8 @@ struct _CellForm
     parts::Vector{Any}
     vias::Vector{Vector{Int}}
     # A range/reshape's literal dimensions, or a plate's capture index programs.
+    # `:gather` for a gather that is the whole expression (`A[I]`), which a
+    # pointwise form does not tell from one inside a dotted call (`f.(A[I])`).
     literal::Any
     # Per input, each gather's index-input position and trailing-axis pattern,
     # with integer indices represented by 1: `(1, Colon())` for `A[I, k, :]`.
@@ -1325,8 +1345,10 @@ function _cell_form(r::Recipe; outlined::Bool = false)
         foreach(part -> part isa Int || push!(uses[part.input], :whole), literal)
     elseif native isa Expr && native.head === :ref
         gather!(native) || return nothing
+        literal = :gather
     elseif readonly(native)
         gather!(Expr(:ref, native.args[2], native.args[3])) || return nothing
+        literal = :gather
     elseif native isa Expr && native.head === :call && length(native.args) >= 2 &&
            native.args[1] == GlobalRef(@__MODULE__, :_native_hcat) &&
            all(arg -> arg isa Symbol && haskey(position, arg), native.args[2:end])
@@ -4208,7 +4230,14 @@ function _cell_scalar_eligible(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cel
         f.operand == 0 && return false
         type_of(f.operand) <: AbstractVector || return false
     end
+    # A dotted call would run over an array that a gather, a column or a product
+    # inside it gives at the row, so those must hold elements it takes as one. A
+    # broadcast operand may be any element (`_CellElement`), and so may a gather
+    # that is the whole expression, whose element is held (`_cell_scalar_hold`).
+    dotted = f.kind === :pointwise && f.literal !== :gather
     for (j, role) in enumerate(f.roles)
+        dotted && role in (:column, :factor_leaf, :gather, :linear_gather) &&
+            !(type_of(j) <: AbstractArray{<:_CELL_ONE_ELEMENT}) && return false
         if role in (:leaf, :index)
             type_of(j) <: Union{Number,AbstractVector} || return false
         elseif role === :column
@@ -4785,9 +4814,13 @@ function _cell_scalar_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cell
         role = f.roles[j]
         pushed = icid in d.pushed
         if role === :leaf
-            push!(args, pushed ?
+            operand = pushed ?
                 Expr(:call, _cell_ref(:_cell_scalar_value), _cell_take!(e, icid, reads[j])) :
-                _cell_scalar_operand!(e, icid, U, :_cell_scalar_operand))
+                _cell_scalar_operand!(e, icid, U, :_cell_scalar_operand)
+            T = get(d.types, icid, Any)
+            f.kind === :pointwise && !(T <: Union{Number,AbstractArray{<:_CELL_ONE_ELEMENT}}) &&
+                (operand = Expr(:call, _cell_ref(:_cell_scalar_element), operand))
+            push!(args, operand)
         elseif role === :column
             push!(args, pushed ?
                 Expr(:call, _cell_ref(:_cell_scalar_row), _cell_take!(e, icid, reads[j])) :
@@ -4818,13 +4851,14 @@ function _cell_scalar_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cell
         end
     end
     call = _slot_call_expr(r, d.slots[r.id], args)
-    # An element proved not to be a number keeps an axis (`_cell_scalar_hold`).
-    T = get(d.types, cid, Any)
-    element = T isa Type && T <: AbstractVector ? eltype(T) : Any
-    element === Any || element <: Number ||
-        (call = Expr(:call, _cell_ref(:_cell_scalar_hold), call))
-    _cell_bind!(e, :cell_rows, call)
+    _cell_bind!(e, :cell_rows, _cell_held(e, cid, call))
 end
+
+# `call`, the element of vector value `cid` at one row, held in its one-element
+# vector unless it is a number (`_cell_scalar_hold`).
+_cell_held(e::_CellEmitter, cid::ValueId, call) =
+    get(e.pushdowns.types, cid, Any) <: AbstractVector{<:Number} ? call :
+        Expr(:call, _cell_ref(:_cell_scalar_hold), call)
 
 # A `vcat` at one row: the entry of the operand holding it (`_cell_vcat_one`),
 # each operand at its own rows as `_cell_vcat_window!` reads them.
@@ -4837,8 +4871,8 @@ function _cell_scalar_vcat!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_CellFo
         input in d.pushed ? _cell_take!(e, input, local_rows) :
             _cell_operand_row!(e, input, local_rows)
     end
-    _cell_bind!(e, :cell_rows, Expr(:call, _cell_ref(:_cell_vcat_one), U, starts,
-        Expr(:tuple, parts...)))
+    _cell_bind!(e, :cell_rows, _cell_held(e, cid, Expr(:call, _cell_ref(:_cell_vcat_one),
+        U, starts, Expr(:tuple, parts...))))
 end
 
 # An unpushed operand at one row as a number (`read = :_cell_scalar_operand`)
