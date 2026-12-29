@@ -58,7 +58,7 @@ A splat beside a keyword, as in `f.(args...; k = v)` or `f.(x; options...)`, rai
 
 ## A dotted chain of comparisons
 
-`lo .< x .< hi` is `(lo .< x) .& (x .< hi)`, as in Julia (ReactiveKernelsJAX 0.1.19 and
+`lo .< x .< hi` is `(lo .< x) .& (x .< hi)`, as in Julia (ReactiveKernelsJAX 0.1.22 and
 later). Unlike `lo < x < hi` it computes every operand. One in the middle, such as `exp.(x)`
 in `lo .< exp.(x) .< hi`, is computed once.
 
