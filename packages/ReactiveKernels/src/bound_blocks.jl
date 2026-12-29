@@ -118,7 +118,7 @@ _is_other_function(@nospecialize(f)) = _may_call_others(Core.Typeof(f))
 # The same for a function in a program: those of this package, which a rewrite puts there, keep
 # nothing, unless they hold another one.
 _calls_out(@nospecialize(f)) = _is_other_function(f) &&
-    !(f isa Function && @__MODULE__() === Base.moduleroot(_parentmodule(f)) && !_any_of(_may_call_others, fieldtypes(typeof(f))))
+    !(f isa Function && @__MODULE__() === _module_root(_parentmodule(f)) && !_any_of(_may_call_others, fieldtypes(typeof(f))))
 # Whether the value `v` may be such a function or hold one. A value of unknown type does not
 # count here: that is every one that a kernel makes without a declared type, and every input of
 # a cell. For those the program asks (`_asked_inputs`).
@@ -136,7 +136,7 @@ function _may_call_others(@nospecialize(T), depth::Int = 0)
     _any_of(S -> _may_call_others(S, depth + 1), fieldtypes(T))
 end
 # The functions of these packages are of numbers, and what they give is new.
-_numbers_function(@nospecialize(T)) = nameof(Base.moduleroot(_parentmodule(T))) in (:LogExpFunctions, :SpecialFunctions)
+_numbers_function(@nospecialize(T)) = nameof(_module_root(_parentmodule(T))) in (:LogExpFunctions, :SpecialFunctions)
 # The value to keep of such a call: a copy of its own.
 _kept_value(x) = _owned_copy(_no_generator(x))
 _no_generator(x) = x
