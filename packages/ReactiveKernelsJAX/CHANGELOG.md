@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.24
+
+- **Fixed, wrong values and gradients:** When Julia selected a more specific
+  method without `@traceable`, `jax_source` could use the body of a broader
+  `@traceable` method. This affected calls without explicit keywords, including
+  calls that use keyword defaults. Re-export affected modules and run
+  `prepare_data` again.
+
 ## 0.1.23
 
 - `jax_source` translates `rk_try_largest_eigenvalue` from ReactiveKernels

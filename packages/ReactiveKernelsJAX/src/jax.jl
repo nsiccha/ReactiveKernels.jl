@@ -13876,6 +13876,28 @@ end
 # The calls of helpers being translated, outermost first, by signature.
 const _JAX_SOURCE_CALLS = Any[]
 
+# Each registry sees only some methods of `f`. A positional call can select
+# either kind of record, or a more specific method with no record at all.
+# With explicit keywords Julia dispatches through the keyword sorter instead.
+Base.@nospecializeinfer function _jax_recorded_source(@nospecialize(f), types, kw)
+    for registry in (_traceable_keyword_source, _traceable_source)
+        registry === _traceable_source && !isempty(kw) && break
+        source = registry(typeof(f), types...)
+        source === nothing && continue
+        # An extension can supply just (names, body, module), as for a CZT plan.
+        length(source) < 4 && return source
+        calltypes, expected = if isempty(kw)
+            (Tuple{typeof(f),types...}, source[4])
+        else
+            KT = NamedTuple{Tuple(first.(kw)),Tuple{(_jax_argument_type(a) for (_, a) in kw)...}}
+            (Tuple{typeof(Core.kwcall),KT,typeof(f),types...}, source[8])
+        end
+        called = try which(calltypes) catch; nothing end
+        called !== nothing && called.sig == expected && return source
+    end
+    nothing
+end
+
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
 Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal},
@@ -13884,20 +13906,7 @@ Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecia
     # rewrite's `_rk_log_of(exp, x)` selects its `::typeof(exp)` method).
     types = Any[_jax_argument_type(a) for a in args]
     all(T -> T isa Type, types) || return nothing
-    source = _traceable_keyword_source(typeof(f), types...)
-    if source !== nothing
-        # A more specific unrecorded method must keep its own body. Julia's
-        # keyword sorter may select a different method than a positional call.
-        calltypes, expected = if isempty(kw)
-            (Tuple{typeof(f),types...}, source[4])
-        else
-            KT = NamedTuple{Tuple(first.(kw)),Tuple{(_jax_argument_type(a) for (_, a) in kw)...}}
-            (Tuple{typeof(Core.kwcall),KT,typeof(f),types...}, source[8])
-        end
-        called = try which(calltypes) catch; nothing end
-        (called === nothing || called.sig != expected) && (source = nothing)
-    end
-    source === nothing && isempty(kw) && (source = _traceable_source(typeof(f), types...))
+    source = _jax_recorded_source(f, types, kw)
     # A method a package generates: its source from a registered provider.
     # Julia selects the method of a keyword call by its positional argument
     # types alone, so a keyword call asks the same question; only a source
