@@ -14,24 +14,25 @@ end
 
 # Whether the value of `r` may be storage of a function that it calls.
 _reuses_storage(r::Recipe) = !r.effectful && !(r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp}) &&
-    _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && _calls_others(r.op, r.source)
+    _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && _calls_others(r)
+_calls_others(r::Recipe) = _calls_others(r.op, r.source) || _any_of(_brings_function, r.inputs)
 _calls_others(@nospecialize(op), source) = true
 _calls_others(@nospecialize(op::Type), source) = false
 _calls_others(@nospecialize(op::Function), source) =
     !_julia_function(op) && Base.moduleroot(_parentmodule(op)) !== @__MODULE__
 _calls_others(op::_BoundConstant, source) = false
-_calls_others(op::Union{_GuardedOp,_KeptOperation}, source) = _calls_others(getfield(op, :f), source)
+_calls_others(op::Union{_GuardedOp,_KeptOperation,_NoGeneratorOperation}, source) = _calls_others(getfield(op, :f), source)
 _calls_others(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp}), source) = _calls_others(getfield(op, :kernel), source)
 _calls_others(op::_AuthoredPlateCellOp, source) = _calls_others(op.plate, source)
 _calls_others(@nospecialize(op::PreparedKernel), source) =
-    !(getfield(op, :plan) isa Plan) || _any_of(q -> _calls_others(q.op, q.source), op.plan.recipes)
+    !(getfield(op, :plan) isa Plan) || _any_of(_calls_others, op.plan.recipes)
 _calls_others(@nospecialize(op::_KernelSourceOp), source) = !(source isa Union{Expr,Symbol}) ||
     _calls_others(_kernel_endpoint_source_module(op), _operation_captures(op), source)
 
 # The recipes of a cell or step whose value another call there may write over: with one
 # such call alone nothing does.
 function _reused_recipes(p::Plan)
-    found = Int[i for (i, r) in enumerate(p.recipes) if _calls_others(r.op, r.source)]
+    found = Int[i for (i, r) in enumerate(p.recipes) if _calls_others(r)]
     length(found) > 1 || return Int[]
     filter!(i -> length(p.recipes[i].outputs) == 1 && _reuses_storage(p.recipes[i]), found)
 end

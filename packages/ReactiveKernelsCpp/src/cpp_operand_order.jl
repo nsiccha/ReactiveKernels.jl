@@ -51,7 +51,7 @@ function _cpp_values_in_order!(ctx, positional, keywords, steps)
         if step <= length(positional) && Meta.isexpr(x, :..., 1)
             values = _cpp_splat!(ctx, x)
             values isa Vector || return values
-            given[step] = values
+            given[step] = Any[_cpp_keep!(ctx, value, order, place) for value in values]
         else
             value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place), false)
             _cpp_is_bottom(value) && return value

@@ -37,6 +37,11 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_plate_two plate(1:n) do i; a = f(w); c = f(q); b = f(a .* i .+ c); b[1] / sum(b .+ a); end
 @reuse_case rs_plate_axes plate(1:n, (1:2)') do i, j; a = f(w .* i); b = f(q .* j .+ a); b[1] / sum(b); end
 @reuse_case rs_plate_nested plate(1:n) do i; a = f(w); inner = plate(1:2) do j; b = f(q .* j .+ a .* i); b[1] / sum(b); end; sum(inner); end
+# One call for all cells that take the arm.
+@reuse_case rs_plate_arm plate(1:n) do i; i > 1 ? (a = f(w); b = f(q .* i .+ a); b[1] / sum(b)) : 0.0; end
+# The function is passed to one of Julia's.
+@reuse_case rs_plate_piped plate(1:n) do i; a = w |> f; b = f(q .* i .+ a); b[1] / sum(b); end
+@reuse_case rs_scan_mapped scan(1:n; init = q) do r, i; a = map(f, (w,))[1]; s = r .+ a; b = f(s); c = b ./ sum(b); (c, c[1]); end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
 scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
@@ -44,6 +49,9 @@ const JULIA = Dict(
     "rs_scan" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
     "rs_scan_one_statement" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
     "rs_scan_history" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1] + (i > 1 ? o[i-1] : 0.0)),
+    "rs_scan_mapped" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
+    "rs_plate_arm" => (q, w, n) -> [i > 1 ? share(fresh(q .* i .+ fresh(w))) : 0.0 for i in 1:n],
+    "rs_plate_piped" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_one_statement" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_two" => (q, w, n) -> [(b = fresh(fresh(w) .* i .+ fresh(q)); b[1] / sum(b .+ fresh(w))) for i in 1:n],

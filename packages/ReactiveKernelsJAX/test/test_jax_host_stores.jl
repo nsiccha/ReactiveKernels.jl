@@ -931,8 +931,8 @@ foreach(on_the_host, (saved_zip, growing_each_pass, converted_row, integer_rows,
     t
 end
 # `collect` and `Dict` read an iterator at once: what they make is new, also where a function sorts it in place.
-@traceable sorted_pairs(a, b) = begin r = collect(zip(a, b)); sort!(r; by = last, rev = true); r[1][1] + 10r[end][1] end
-@traceable sorted_places(a, b) = begin r = collect(enumerate(zip(a, b))); sort!(r; by = p -> p[2][1]); r[1][1] + 10r[end][2][2] end
+@traceable sorted_pairs(a, b) = begin r = collect(zip(a, b)); sort!(r; by = p -> p[2]); r[1][1] + 10r[end][1] end
+@traceable sorted_places(a, b) = begin r = collect(enumerate(zip(a, b))); sort!(r; by = p -> p[2][1]); r[1][1] + 10r[end][1] + r[end][2][2] end
 @traceable collected_and_sorted(x) = begin u = 2 .* x; sorted_pairs(u, [3.0, 1.0, 2.0, 4.0]) + 100u[1] end
 @traceable collected_twice_and_sorted(x) = begin u = 2 .* x; sorted_places(u, x) + 100u[1] end
 @traceable replaced_in_a_dictionary(x) = begin u = 2 .* x; d = Dict(zip(1:4, u)); d[1] = 50.0; d[1] + d[2] + 100u[1] end

@@ -52,9 +52,17 @@ end
 @block_case bb_carried [] let r = q, A = S; for i in 1:n; r = r .+ sum(sin, exp.(A)); A = A .* 1.1; end; r end
 @block_case bb_arm [] let r = q; for i in 1:n; A = S; if r[1] > 1.02; A = S .+ 1; end; r = r .+ sum(sin, exp.(A)); end; r end
 @block_case bb_short [] let r = q; A = S; for i in 1:n; r[1] > 1.02 && (A = 2 .* S); r = r .+ sum(sin, exp.(A)); end; r end
+# The name takes another value inside an expression: in a call, a condition, an update or an index.
+@block_case bb_inside_call [] let r = q; for i in 1:n; A = S; t = 1.0 + (A = cos.(r * r'); tr(A)); r = r .+ t .+ sum(sin, exp.(A)); end; r end
+@block_case bb_inside_sum [] let r = q; for i in 1:n; A = S; t = (A = cos.(r * r'); 1.0) + sum(sin, exp.(A)); r = r .+ t; end; r end
+@block_case bb_inside_condition [] let r = q; for i in 1:n; A = S; big = r[1] > 1.02 && (A = 2 .* S; true); r = r .+ big .+ sum(sin, exp.(A)); end; r end
+@block_case bb_inside_update [] let r = q; for i in 1:n; A = S; t = 0.0; t += (A = cos.(r * r'); tr(A)) + sum(sin, exp.(A)); r = r .+ t; end; r end
+@block_case bb_inside_index [Float64] let r = q, c = zeros(2); for i in 1:n; A = S; c[(A = cos.(r * r'); 1)] = sum(sin, exp.(A)); r = r .+ c[1] .+ sum(sin, exp.(A)); end; r end
 # A function keeps storage and writes over what it gave.
 const BUFFER = zeros(2)
 storing(x) = (BUFFER .= 2 .* view(x, 1:2); BUFFER)
+@block_case bb_piped [Array] let r = q; for i in 1:n; a = S |> storing; s = r .+ a; b = storing(s); r = b ./ sum(b); end; r end
+@block_case bb_mapped [Array] let r = q; for i in 1:n; a = map(storing, (S,))[1]; s = r .+ a; b = storing(s); r = b ./ sum(b); end; r end
 @block_case bb_storing [Array] let r = q; for i in 1:n; a = storing(S); s = r .+ a; b = storing(s); r = b ./ sum(b); end; r end
 # Julia lowers these scopes itself, and the block stays as it is.
 @block_case bb_inbounds [] let r = copy(q); for i in 1:n; @inbounds for j in 1:2; r[j] += exp.(S)[j, 1]; end; end; r end

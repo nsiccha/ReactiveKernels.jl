@@ -82,23 +82,46 @@ function _reads_data(x::_BlockParts, ex, data)
     reads && !_may_store(ex, x.mod, x.captures, x.memo) &&
         !_makes_generator(ex, x.mod, ())
 end
-# Whether `ex` calls a function that is not Julia's own. What it does with its result is not
-# known: one without allocations writes over it at its next call, one may give a generator.
-_calls_others(x::_BlockParts, ex) = _calls_others(x.mod, x.captures, ex)
+# Whether `ex` calls a function that is not Julia's own, or passes one, as `map(f, xs)` and
+# `x |> f` do. What it does with its result is not known: one without allocations writes over
+# it at its next call, one may give a generator.
+function _calls_others(x::_BlockParts, ex)
+    _calls_others(x.mod, x.captures, ex) && return true
+    read = _kernel_collect_symbols!(Set{Symbol}(), ex)
+    _any_of(k -> x.names[k] in read && _brings_function(x.recipe.inputs[k]), eachindex(x.recipe.inputs))
+end
 function _calls_others(mod::Module, captures, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex isa Expr || return _is_other_function(_source_value(mod, captures, ex))
+    ex.head in (:quote, :inert) && return false
+    # A field, or `Module.f`.
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
+        return _is_other_function(_source_value(mod, captures, ex)) || _calls_others(mod, captures, ex.args[1])
     callee = Meta.isexpr(ex, :call) || _cell_dotted_call(ex) ? ex.args[1] : nothing
     if callee !== nothing && !(callee isa Symbol && startswith(String(callee), "."))
-        f = callee isa Symbol && haskey(captures, callee) ? getfield(captures, callee) : _named_callee(mod, callee)
+        f = _source_value(mod, captures, callee)
         f isa Type || f isa Function && _julia_function(f) || return true
     end
-    _any_of(a -> _calls_others(mod, captures, a), ex.args)
+    # The name of a keyword is no value.
+    _any_of(k -> _calls_others(mod, captures, ex.args[k]), (ex.head === :kw ? 2 : 1):length(ex.args))
+end
+_source_value(mod::Module, captures, ex) =
+    ex isa Symbol && haskey(captures, ex) ? getfield(captures, ex) : ex isa Function ? ex : _named_callee(mod, ex)
+_is_other_function(@nospecialize(f)) = f isa PreparedKernel || f isa Function && !_julia_function(f)
+# Whether the value `v` may be such a function.
+function _brings_function(v::Value)
+    T = valtype(v)
+    T isa Type && T !== Union{} && T <: Union{Function,PreparedKernel} || return false
+    !(Base.issingletontype(T) && _julia_function(T.instance))
 end
 # The value to keep of such a call: a copy of its own.
 _kept_value(x) = _owned_copy(_no_generator(x))
 _no_generator(x) = x
 _no_generator(x::Random.AbstractRNG) = throw(ArgumentError("a random generator is made where it is used"))
 _no_generator(x::Union{Tuple,NamedTuple}) = (foreach(_no_generator, x); x)
+struct _NoGeneratorOperation{F}
+    f::F
+end
+@inline (op::_NoGeneratorOperation)(args::Vararg{Any,N}) where {N} = _no_generator(op.f(args...))
 
 # `ex` in terms of inputs and parts, or `nothing` where a part that it needs is refused.
 function _with_data(x::_BlockParts, ex, data)
@@ -189,10 +212,12 @@ function _take_block_parts!(x::_BlockParts, ex, data)
     if head === :block
         return Expr(:block, Any[_take_statement_parts!(x, a, data, k == length(args)) for (k, a) in enumerate(args)]...)
     elseif head === :(=) && length(args) == 2 && !Meta.isexpr(args[1], (:call, :where))
-        value = _is_statement(args[2]) ? _take_inner_parts!(x, args[2], data) : _take_parts!(x, args[2], data)
+        value = (_is_statement(args[2]) ? _take_inner_parts! : _take_value_parts!)(x, args[2], data)
         return Expr(:(=), args[1], _assign_data!(x, data, args[1], args[2], value))
     elseif head === :let && length(args) == 2
         inner = copy(data)
+        # `let a` makes a new `a` without a value.
+        foreach(b -> b isa Symbol && delete!(inner, b), _body_let_bindings(ex))
         taken = Expr(:let, _take_block_parts!(x, args[1], inner), _take_block_parts!(x, args[2], inner))
         _forget!(data, ex)
         return taken
@@ -207,15 +232,20 @@ function _take_block_parts!(x::_BlockParts, ex, data)
         _forget!(data, ex)
         return Expr(head, condition, args[2:end]...)
     elseif head === :local
+        foreach(a -> a isa Symbol && delete!(data, a), args)
         return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? _take_block_parts!(x, a, data) : a for a in args]...)
     elseif (_write_updating(head) || _write_dotted(head)) && length(args) == 2
-        value = _take_parts!(x, args[2], data)
+        # `x[i] += v` reads its left side first.
+        _forget!(data, args[1])
+        value = _take_value_parts!(x, args[2], data)
         _forget!(data, ex)
         return Expr(head, args[1], value)
     end
-    _forget!(data, ex)
-    _take_parts!(x, ex, data)
+    _take_value_parts!(x, ex, data)
 end
+# The same for one expression. What a name stands for that is assigned inside it, as in
+# `1 + (a = f(q); a)`, depends on the place: there it stands for nothing.
+_take_value_parts!(x::_BlockParts, ex, data) = (_forget!(data, ex); _take_parts!(x, ex, data))
 # A call whose value nobody takes, such as a check, stays: its part would never be read.
 function _take_statement_parts!(x::_BlockParts, ex, data, last::Bool)
     (last || _is_statement(ex)) && return _take_block_parts!(x, ex, data)
@@ -250,6 +280,8 @@ function _assign_data!(x::_BlockParts, data, lhs, rhs, value)
         end
     end
     foreach(n -> delete!(data, n), _kernel_assignment_names!(Set{Symbol}(), lhs))
+    # `x[(a = 2; a)] = v`
+    _forget!(data, lhs)
     known === nothing || (data[lhs] = known)
     value
 end
@@ -379,8 +411,9 @@ function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculativ
         for q in step.selected
             output = only(q.outputs)
             value = value!(copied, Symbol(first(r.outputs).name, :_step_, output.name), Any)
-            part = Recipe(next_id[], Tuple(available[cid(v)] for v in q.inputs), (value,), q.op,
-                          q.cost, nothing, false, q.source)
+            # A generator that a step makes stays there: kept, it would go on from call to call.
+            part = Recipe(next_id[], Tuple(available[cid(v)] for v in q.inputs), (value,),
+                          _calls_others(q) ? _NoGeneratorOperation(q.op) : q.op, q.cost, nothing, false, q.source)
             next_id[] -= 1
             push!(recipes, part)
             readable === nothing || (readable[part.id] = part)

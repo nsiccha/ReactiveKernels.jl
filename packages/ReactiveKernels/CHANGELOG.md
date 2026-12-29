@@ -28,8 +28,9 @@ are recorded in the git history only.
   `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
   values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls
   without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
-  or step on, or at every call with bound data, without an error. The kept array is now a copy, made
-  once and not in every pass, and `prepare_nonallocating` reuses it. Nothing changes for a kernel that
+  or step on, or at every call with bound data, without an error. The same holds for a call in one arm
+  of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`.
+  The kept array is now a copy, made once and not in every pass, and `prepare_nonallocating` reuses it. Nothing changes for a kernel that
   calls Julia's own functions alone.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
@@ -51,13 +52,15 @@ are recorded in the git history only.
   by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
   A block that is written with `begin` had this already. Ten passes that call three kernels allocated
   26 kB at every call and now allocate nothing after the first. A `let` that assigns a name from outside
-  it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before.
+  it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before, and so does
+  `x[i:j] .+= …` with a `let` that writes into an array.
 - `prepare_nonallocating` keeps the arrays of a loop also where the loop writes with `x .= …`, `x .+= …`
   or `x[:, k] .= …`, and runs the broadcast into `x` itself. One such line made every array of every
   pass anew: ten passes of `s = 0.5 .* r; r .= s .+ 1.0` over 50 entries allocated 5 kB at every call
   and now allocate nothing after the first.
 - **Fixed:** loading FillArrays, and with it Distributions, discarded 418 compiled functions of
-  `prepare_nonallocating`, which Julia then compiled again. No value was wrong.
+  `prepare_nonallocating`, which Julia then compiled again. NLopt discarded 153 functions and
+  CategoricalArrays 13 that kernels with bound data and `jax_source` use. No value was wrong.
 - `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
   a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
 

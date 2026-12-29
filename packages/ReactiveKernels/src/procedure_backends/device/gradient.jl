@@ -83,7 +83,7 @@ const _HoldsNone = Union{Type,Module,Method,Expr,Symbol,AbstractString,AbstractC
 # The fields of a value that can hold one: of a function or a kernel, what it has read from
 # around it and what it was given.
 _fields_of_a_call(@nospecialize(T)) = T <: _KernelSource ? (:captures,) : T <: PreparedKernel ? (:constants, :callables) :
-    T <: ADDerivativeKernel ? (:call, :external_values) : T <: Procedures.Callee ? filter(_field_of_a_callee, fieldnames(T)) : fieldnames(T)
+    T <: ADDerivativeKernel ? (:call, :external_values) : T <: Procedures.Callee ? _tuple(n for n in fieldnames(T) if _field_of_a_callee(n)) : fieldnames(T)
 # By `===`: a package that defines `==` of a `Symbol` and its own type would discard this code (test_symbol_invalidation.jl).
 _field_of_a_callee(name) = name === :f || name === :callee || name === :prepared || name === :bound
 function _of_a_slot(@nospecialize(T), code, inside = ())

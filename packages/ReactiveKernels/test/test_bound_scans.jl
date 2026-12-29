@@ -4,7 +4,7 @@ module BoundScansTest
 # prepared, and the scan's values are those of the same Julia code, for every number of steps.
 
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme
-using LinearAlgebra, Test
+using LinearAlgebra, Random, Test
 
 const V = Vector{Float64}
 const M = Matrix{Float64}
@@ -86,6 +86,20 @@ end
 @kernel bs_check(q::V, S::M, n::Int) = begin
     out = scan(1:n; init = q) do r, i; s = r .+ positive(S); (s, sum(s)); end
 end
+# Kept, a generator would go on from call to call.
+seeded(S) = Xoshiro(round(Int, 10 * sum(S)))
+draws(g, r) = r .+ randn(g, length(r))
+@kernel bs_generator(q::Vector{Float64}, S::Matrix{Float64}, n::Int) = begin
+    out = scan(1:n; init = q) do r, i; g = seeded(S); s = draws(g, r); (s, sum(s)); end
+end
+@testset "a generator" begin
+    for prepared in (prepare, prepare_nonallocating)
+        kernel, free = prepared(bs_generator; bound = (; S = S1)), prepared(bs_generator)
+        want = free(Q, S1, 3)
+        @test kernel(Q, 3) == want == kernel(Q, 3) == free(Q, S1, 3)
+    end
+end
+
 @testset "a value that Julia cannot compute" begin
     bad = -S1
     for (case, message) in ((bs_statement, PosDefException), (bs_inline, PosDefException), (bs_check, ErrorException))

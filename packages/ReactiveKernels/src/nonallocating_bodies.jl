@@ -110,13 +110,7 @@ function _body_declared!(names::Set{Symbol}, ex)
     names
 end
 
-# The names a `let` binds before its body runs.
-function _body_let_names!(names::Set{Symbol}, ex::Expr)
-    for binding in _body_let_bindings(ex)
-        _lhs_names!(names, Meta.isexpr(binding, :(=), 2) ? binding.args[1] : binding)
-    end
-    names
-end
+# What a `let` binds before its body runs.
 _body_let_bindings(ex::Expr) = Meta.isexpr(ex.args[1], :block) ?
     filter(a -> !(a isa LineNumberNode), ex.args[1].args) : Any[ex.args[1]]
 
@@ -370,9 +364,14 @@ function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs
     array isa Symbol || return false
     indices = _kernel_ref_indices(lhs.args[1], lhs.args[2:end])
     if _body_has_inline(rhs)
-        # `x[i] += v` reads `x[i]` before it computes `v`.
-        head === :(=) || return _body_store!(out, b, :(=), lhs,
-                                             Expr(:call, _body_operator(head), lhs, rhs), scope)
+        if head !== :(=)
+            # `x[i] += v` reads `i` and `x[i]` before it computes `v`. `x[i] = v` computes `v` first.
+            scope = copy(scope)
+            indices = _body_hold_indices!(out, b, indices, scope)
+            indices === nothing && return false
+            lhs = Expr(:ref, lhs.args[1], indices...)
+            return _body_store!(out, b, :(=), lhs, Expr(:call, _body_operator(head), lhs, rhs), scope)
+        end
         value = gensym(:value)
         _body_assign!(out, b, value, rhs, scope) || return false
         scope = copy(scope)
@@ -393,6 +392,13 @@ function _body_dotted_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, l
     array = named isa Symbol ? _symbol_get(scope, named, nothing) : nothing
     array isa Symbol || return false
     indices = indexed ? _kernel_ref_indices(named, lhs.args[2:end]) : ()
+    if indexed && _body_has_inline(rhs)
+        # Julia reads the indices before `v`, and for `x[i] .+= v` a copy of the entries.
+        head !== :.= && _may_store(rhs, b.ctx.mod, (;), _StoreMemo()) && return false
+        scope = copy(scope)
+        indices = _body_hold_indices!(out, b, indices, scope)
+        indices === nothing && return false
+    end
     head === :.= || (rhs = Expr(:call, Symbol(chop(String(head))),
         indexed ? Expr(:call, GlobalRef(Base, :view), named, indices...) : named, rhs))
     value = _body_operand!(out, b, rhs, scope)
@@ -400,6 +406,25 @@ function _body_dotted_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, l
     push!(out, Expr(:.=, indexed ? Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...) :
                          array, value))
     true
+end
+
+# The indices of a store with names for what they read of an array, or `nothing`: a later
+# statement may write there. The names in them are not assigned again (`_body_rebinds`).
+function _body_hold_indices!(out::Vector{Any}, b::_BodyLowering, indices, scope::Dict{Symbol,Any})
+    held = Any[]
+    for index in indices
+        value = _body_hold_index!(out, b, index, scope)
+        value === nothing && return nothing
+        push!(held, something(value))
+    end
+    held
+end
+function _body_hold_index!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
+    ex isa Expr || return Some(ex)
+    Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && _symbol_in(ex.args[1], (:(:), :+, :-, :*)) ||
+        return _body_taken!(out, b, ex, scope)
+    args = _body_hold_indices!(out, b, @view(ex.args[2:end]), scope)
+    args === nothing ? nothing : Some(Expr(:call, ex.args[1], args...))
 end
 
 # --- blocks and calls that run in place ----------------------------------------
@@ -574,9 +599,13 @@ end
 function _body_rebinds(ex, scope::Dict{Symbol,Any}, hidden::Set{Symbol})
     ex isa Expr && !(ex.head in (:quote, :inert)) || return false
     if ex.head === :let
-        hidden = _body_declared!(_body_let_names!(copy(hidden), ex), ex.args[2])
-        return any(a -> _body_rebinds(Meta.isexpr(a, :(=), 2) ? a.args[2] : a, scope, hidden),
-                   _body_let_bindings(ex)) || _body_rebinds(ex.args[2], scope, hidden)
+        # Each value of the header is computed before its name is bound.
+        hidden = copy(hidden)
+        for binding in _body_let_bindings(ex)
+            Meta.isexpr(binding, :(=), 2) && _body_rebinds(binding.args[2], scope, hidden) && return true
+            _lhs_names!(hidden, Meta.isexpr(binding, :(=), 2) ? binding.args[1] : binding)
+        end
+        return _body_rebinds(ex.args[2], scope, _body_declared!(hidden, ex.args[2]))
     elseif ex.head in _BODY_STORES && length(ex.args) == 2
         any(n -> haskey(scope, n) && !(n in hidden), _lhs_names!(Set{Symbol}(), ex.args[1])) &&
             return true

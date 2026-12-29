@@ -21,6 +21,8 @@ const CASES = [
     (:both_sides,      :(k = 1.0; four(k, 2.0, to = (k = 3x[1]; k); by = (k = x[1] + k; k))), nothing, nothing),
     (:field,           :(p = (; a = 1.0); shift(p.a; by = (p = (; a = x[1]); 1.0))),    nothing,    nothing),
     (:splat,           :(t = (1.0, 2.0); four(t...; by = (t = (x[1], 3.0); 1.0))),      nothing,    nothing),
+    (:splat_values,    :(k = 1.0; four((2k, k)...; by = (k = x[1]; 10k))),              nothing,    nothing),
+    (:splat_array,     :(v = [1.0, 2.0]; total((v,)...; by = (v = [x[1], 3.0, 5.0]; 1.0))), nothing, nothing),
     (:array,           :(v = [1.0, 2.0]; total(v; by = (v = [x[1], 3.0, 5.0]; 1.0))),   nothing,    nothing),
     (:written,         :(v = [1.0, 2.0]; total(v; by = (v[1] = x[1]; 1.0))),            nothing,    nothing),
     (:written_copy,    :(v = [1.0, 2.0]; total(2 .* v; by = (v[1] = x[1]; 1.0))),       nothing,    nothing),

@@ -3186,7 +3186,7 @@ end
 # values (`Emission.dotted_keywords`), broadcast over the arguments alone.
 function _jax_dotted_keywords(ctx::_JaxContext, call)
     n = length(call.operands)
-    computed = map(call.order) do j
+    computed = _vector(Any, call.order) do j
         j <= n && return _jax_expr(ctx, call.operands[j])
         name, value = call.keywords[j-n]
         _jax_bind!(ctx, name, _jax_expr(ctx, value))

@@ -164,6 +164,40 @@ const lb_method = KernelSpec(Procedure(:lb_method; inputs = [:q => Vector{Float6
     body = [Repeat(:n, [Call(:q, KernelCallee(lb_filled), (:q,)), Call(:q, KernelCallee(lb_half), (:q,))])]))
 lb_method_julia(q, n) = (for _ in 1:n; q = lb_half_julia(lb_filled_julia(q)); end; q)
 
+# A block writes what the store around it reads. Julia takes the index and, for `+=`, the old
+# value before it runs the block; for `=` it takes the index after it.
+const LB_STORES = Tuple{Any,Any}[]
+macro lb_store(name, statement)
+    plain = Symbol(name, :_julia)
+    body = quote
+        r = copy(q)
+        k = ones(Int, 2)
+        for i in 1:n
+            s = 0.5 .* r
+            $statement
+            r[3] += s[1]
+        end
+        r .+ k[1]
+    end
+    esc(quote
+        @kernel $name(q::Vector{Float64}, n::Int) = begin
+            out = $body
+        end
+        $plain(q, n) = $body
+        push!(LB_STORES, ($name, $plain))
+    end)
+end
+@lb_store lb_index_update r[k[1]] += let; k[1] = 3 - k[1]; s[2] + 1.0; end
+@lb_store lb_index_value r[k[1]] = let; k[1] = 3 - k[1]; s[2] + 1.0; end
+@lb_store lb_index_sum r[k[1]+1] -= let; k[1] = 3 - k[1]; s[2] + 1.0; end
+@lb_store lb_index_filled r[k[1]:4] .= let; k[1] = 3 - k[1]; s[2]; end
+@lb_store lb_index_added r[k[1]:end] .+= let; k[1] = 3 - k[1]; s[2]; end
+@lb_store lb_entries_added r[1:2] .+= let; r[1] = 5.0; s[2]; end
+@lb_store lb_array_added r .+= let; r[1] = 5.0; s[2]; end
+@lb_store lb_index_name (j = 1; r[j] += let; j = 2; s[2]; end; r[4] += j)
+# The value of `a` assigns the `x` around the block, whose own `x` comes after it.
+@lb_store lb_header (x = 1.0; t = x .+ let a = (x = 2.0; 0.5 .* r), x = 3.0; a .* x; end; r[1] = t[2] + x)
+
 lb_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 const LB_Q = [0.4, -0.3, 0.8, 0.1, -0.6]
 
@@ -192,6 +226,17 @@ const LB_Q = [0.4, -0.3, 0.8, 0.1, -0.6]
         @test lb_bytes(prepare(k), LB_Q, 50) > 100 * sizeof(LB_Q)
         @test lb_bytes(prepare_nonallocating(k), LB_Q, 50) <= 64
     end
+end
+
+@testset "a block that writes what the store around it reads" begin
+    for (k, julia) in LB_STORES
+        plain, kept = prepare(k), prepare_nonallocating(k)
+        for n in (0, 1, 2, 5)
+            @test plain(LB_Q, n) ≈ julia(LB_Q, n) rtol = 1e-13
+            @test kept(LB_Q, n) ≈ julia(LB_Q, n) rtol = 1e-13
+        end
+    end
+    @test length(LB_STORES) == 9
 end
 
 @kernel lb_energy(q::Vector{Float64}, n::Int) = begin

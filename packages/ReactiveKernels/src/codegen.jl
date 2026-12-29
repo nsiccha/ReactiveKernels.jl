@@ -4872,7 +4872,8 @@ function _native_plate_inline_arm(entry, by_name, declarations)
             push!(invariant, output)
             T = _assigned_type(q, outval)
             push!(declarations, Expr(:local, T === Any ? local_name : Expr(:(::), local_name, T)))
-            push!(once.args, Expr(:(=), local_name, call))
+            # Later cells read it after other calls (`_reuses_storage`).
+            append!(once.args, _kept_statements(Expr(:(=), local_name, call), _reuses_storage(q)))
         else
             q.op isa _BoundConstant ||
                 _declare_typed_output!(cell, outval, local_name, cell_declared)
