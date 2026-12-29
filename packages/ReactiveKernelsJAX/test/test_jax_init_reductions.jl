@@ -50,13 +50,13 @@ end
 @case "comma" maximum(abs, v, init = a) + sum(v, init = a)
 
 # The type that `init` and the entries give together.
-macro typed(name, V, values, ex)
+macro typed(name, V, values, ex, inputs = :(($values, $values[1:0, ntuple(_ -> :, ndims($values) - 1)...])))
     esc(quote
         k = @kernel $(gensym(:typed))(a::Float64, v::$V) = begin
             total = $ex
             return total
         end
-        for w in ($values, $values[1:0, ntuple(_ -> :, ndims($values) - 1)...]), data in ((), (:v,))
+        for w in $inputs, data in ((), (:v,))
             push!(CASES, (; name = $name * ", $(length(w)) entries" * (isempty(data) ? "" : ", v is data"), kernel = k,
                           args = (0.7, w), have = (:a, :v), data, want = :total, grad = true))
         end
@@ -67,6 +67,13 @@ end
 @typed "integers from an integer" Vector{Int} [3, -4] a * maximum(abs, v; init = 1) + minimum(v; init = 1)
 @typed "singles from a double" Vector{Float32} Float32[0.1, 0.2] a * maximum(v; init = 0.05) + minimum(v; init = 0.15)
 @typed "Booleans" Vector{Bool} [true, false] a * maximum(v; init = 0.5) + minimum(v; init = 0.5)
+@typed "small integers" Vector{UInt8} UInt8[200, 3] a * maximum(v; init = -1) + minimum(n for n in v; init = -7)
+@typed "unsigned from a literal" Vector{UInt64} UInt64[7, 3] a * maximum(v; init = 5) + minimum(n for n in v; init = 5)
+# Where an entry and `init` have no common value, Julia throws, and only for the entries it reads.
+@typed "no unsigned entry" Vector{Int} [-1, 4] a * maximum(v; init = UInt64(1)) ([-1, 4],)
+@typed "no unsigned entry, generator" Vector{Int} [-1, 4] a * maximum(n for n in v; init = UInt64(1)) ([-1, 4],)
+@typed "a filtered entry" Vector{Int} [-1, 4] a * maximum(n for n in v if n > 0; init = UInt64(1)) ([-1, 4],)
+@typed "no unsigned init" Vector{UInt64} UInt64[7, 3] a * maximum(v; init = -1) (UInt64[7, 3],)
 @typed "a matrix" Matrix{Float64} [1.0 -2.0; 3.0 0.5] a * maximum(v; init = 0.25)
 # Rows of different lengths, one without entries.
 const ROWS = [[0.3, -1.7, 2.6], Float64[], [-4.0], [0.2, 0.1]]

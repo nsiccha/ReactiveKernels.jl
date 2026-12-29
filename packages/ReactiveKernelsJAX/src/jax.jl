@@ -4066,6 +4066,15 @@ function _jax_generator_extremum(ctx, f, entries, masks, E, init)
     device = ctx.host === nothing
     np = device ? "jnp." : "np."
     dtype = device ? _jax_dtype(R) : _host_dtype(R)
+    if _jax_fixed_integer(R) && _jax_fixed_integer(E) && _jax_fixed_integer(init.T)
+        # Beside a `UInt64`, Julia converts a signed `init` or entry, which throws below zero.
+        # An entry that takes no part is not converted.
+        init = _jax_converted_integer(ctx, init, R)
+        if R <: Unsigned && E <: Signed
+            isempty(masks) || (entries = np * "where(" * _jax_generator_mask(masks) * ", " * entries * ", 0)")
+            entries = _jax_converted_integer(ctx, _PyVal(entries, Vector{E}), R).code
+        end
+    end
     values = np * "asarray(" * entries * ", dtype=" * dtype * ")"
     mask = isempty(masks) ? "" : ", where=" * _jax_generator_mask(masks)
     name = f === maximum ? "max" : "min"
