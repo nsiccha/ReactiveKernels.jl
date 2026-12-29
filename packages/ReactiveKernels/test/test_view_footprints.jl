@@ -1133,6 +1133,55 @@ next_row(r) = mod1(r + 1, 4)
     end
 end
 
+gathered_place(a, r) = a[r]
+gathered_span(a, r) = a[r]:a[r]+1
+footprint_entries(entries, x) = entries === :whole ? eachindex(x) : entries
+@testset "one read at an index that a function of the module finds" begin
+    x, a, rows, picks = [0.5, 1.0, 1.5, 2.0], [2, 3, 1], [1, 2, 3], [2, 1, 3]
+    have = (:x, :a, :rows, :picks)
+    for (body, reads) in ((:(x[gathered_place(a, r)]), [[3], [2], [1]]),
+                          (:(sum(view(x, gathered_span(a, r)))), [[3, 4], [2, 3], [1, 2]]))
+        kernel = kernel_from_expr(:(placed(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+            values = plate(rows) do r
+                $body
+            end
+            terms = plate(picks) do p
+                exp(values[p])
+            end
+            return terms
+        end); mod = @__MODULE__)
+        whole = prepare(kernel; have, want = :terms)(x, a, rows, picks)
+        for bound in ((;), (; a), (; rows, picks), (; a, rows, picks))
+            cell = prepare(plate_cell(kernel, :terms; index = :t); have = (have..., :t), want = :terms_cell, bound)
+            live = Tuple(n === :x ? x : (; a, rows, picks)[n] for n in have if !haskey(bound, n))
+            for t in 1:3
+                @test cell(live..., t) ≈ whole[t]
+                @test issubset(reads[t], vec(collect(footprint_entries(partition_footprint(cell, live..., t).x, x))))
+            end
+        end
+        # Of a view inside a call the footprint says `:whole`.
+        body.head === :ref || continue
+        cell = prepare(plate_cell(kernel, :terms; index = :t); have = (have..., :t), want = :terms_cell, bound = (; a, rows, picks))
+        @test [partition_footprint(cell, x, t).x for t in 1:3] == reads
+    end
+    # The same view in a kernel of its own.
+    viewed = kernel_from_expr(:(viewed(x::Vector{Float64}, a::Vector{Int}, r::Int) = begin
+        part = view(x, gathered_span(a, r))
+        total = part[1] * 2
+        return total
+    end); mod = @__MODULE__)
+    single = prepare(viewed; have = (:x, :a, :r), want = :total)
+    @test single(x, a, 2) == 3.0
+    @test partition_footprint(single, x, a, 2).x == [3]
+    # A chain of dotted comparisons has no spelling with its functions' modules.
+    chained = prepare(kernel_from_expr(:(chained(x::Vector{Float64}, a::Vector{Int}) = begin
+        part = view(x, 1 .<= a .<= 2)
+        total = part[1] * 2
+        return total
+    end); mod = @__MODULE__); have = (:x, :a), want = :total)
+    @test chained(x, [4, 3, 1, 2]) == 3.0
+    @test partition_footprint(chained, x, [4, 3, 1, 2]).x == [3]
+end
 @testset "footprints through typed and untyped views" begin
     u, c = collect(0.1:0.1:0.6), [1.0, 2.0]
     for (k, expected) in ((typed_copy, [2, 3, 4]), (untyped_view, [3]),

@@ -124,8 +124,10 @@ _vector_tail_copy(ex::Expr, new) = get(new, ex) do
 end
 
 # `ex` with each summed vector-softplus plate loop followed by its last step,
-# in the body and in its plate programs; `ex` itself when it holds no such
-# loop. A loop holds a vector softplus only where the CPU's vectors are wide
+# in the body and in its plate programs, and with each dotted softplus that
+# makes its own array as a vector loop (`_vector_broadcast`,
+# vector_broadcasts.jl); `ex` itself when it holds neither. A loop holds a
+# vector softplus only where the CPU's vectors are wide
 # enough (`_vector_softplus_twin`), so a body without one asks nothing of the
 # CPU.
 _vector_tails(ex) = ex
@@ -135,7 +137,7 @@ function _vector_tails(program::_PlateProgram)
 end
 function _vector_tails(ex::Expr)
     ex.head in (:quote, :inert) && return ex
-    rewritten = _vector_tail_loop(ex)
+    rewritten = something(_vector_tail_loop(ex), _vector_broadcast(ex), Some(nothing))
     rewritten === nothing || return rewritten
     args = Any[_vector_tails(arg) for arg in ex.args]
     any(i -> args[i] !== ex.args[i], eachindex(args)) ? Expr(ex.head, args...) : ex

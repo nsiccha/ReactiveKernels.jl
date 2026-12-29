@@ -5376,7 +5376,8 @@ Base.@nospecializeinfer function _kernel_compiled_source(
     body = _type_capture_scope(source.args[2], captures)
     body === source.args[2] || (source = Expr(:->, params, body))
     params = params isa Expr && params.head === :tuple ? params.args : Any[params]
-    companion = compile(_kernel_hygienic_source(source, names, params, mod))
+    # Printers and the plate reverse read the companion's calls.
+    companion = _compile_as_written(_kernel_hygienic_source(source, names, params, mod))
     T = _KernelSource{typeof(captures),typeof(companion),Nothing}
     _kernel_new_instance(T, (captures, companion, nothing))::_KernelSource
 end

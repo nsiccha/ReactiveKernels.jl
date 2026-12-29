@@ -72,6 +72,24 @@ function _footprint_access(r::Recipe; typed::Bool = true, checked::Bool = false)
        declared_check)
 end
 
+# The expression of an access for code that runs outside the recipe's module: the
+# names it reads there, such as the function `f` of `v[f(r)]`, name that module.
+# `nothing` where one of them has no constant value there. A chain of dotted
+# comparisons (`1 .<= b .<= 2`) has no such spelling, so an expression with one
+# stays as written if all its names are Base's.
+function _footprint_qualified(access)
+    (; native, params, mod) = access
+    mod === nothing && return native
+    qualified = _inline_qualify(native, mod, Dict{Symbol,Symbol}(q => q for q in params))
+    qualified === nothing || return qualified
+    _all_of(_source_symbols!(Set{Symbol}(), native)) do name
+        _any_of(q -> q === name, params) && return true
+        base = Symbol(lstrip(String(name), '.'))
+        value = _global_value(mod, base)
+        value !== nothing && value === _global_value(Base, base)
+    end ? native : nothing
+end
+
 # Calls that read only an array's shape. An index map (`LinearIndices`, or a
 # view of one) has its array's axes, so an index expression may read the
 # viewed array through them: `view(u, 1:length(u))`.
@@ -357,7 +375,9 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
                 args = _tuple(j == access.slot ? source : mapped[cid(v)]
                              for (j, v) in enumerate(r.inputs))
                 w = fresh()
-                f = compile(Expr(:->, Expr(:tuple, access.params...), access.native))
+                native = _footprint_qualified(access)
+                native === nothing && return nothing
+                f = compile(Expr(:->, Expr(:tuple, access.params...), native))
                 add!(g; inputs=args, outputs=(w,), op=f)
                 if access.kind === :view
                     views[cid(only(r.outputs))] = w

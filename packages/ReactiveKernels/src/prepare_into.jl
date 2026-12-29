@@ -378,7 +378,7 @@ function _into_lowering(k, direct, types, cache_apply)
     push!(ctx.stmts, Expr(:return, result))
     buffered = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         _CACHES_ARG, _CACHE_APPLY_ARG, ports...),
-        Expr(:block, _vector(_nonalloc_broadcast_constants, Any, ctx.stmts)...))
+        Expr(:block, _vector(s -> _nonalloc_broadcast_constants(_vector_steps(s, ctx.ops)), Any, ctx.stmts)...))
     kernel = NonAllocatingKernel{S}(compile(_nonallocating_body(buffered)), k.constants,
         Tuple(ctx.ops), Tuple(ctx.caches), cache_apply, k.inputs, k.outputs, k.plan, buffered)
     _IntoScratch{S,typeof(kernel)}(kernel, false)
