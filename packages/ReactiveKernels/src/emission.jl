@@ -192,6 +192,9 @@ end
 
 # --- the code of an operation ------------------------------------------------
 
+# A record's type has its source in it, so it is one program's own: these methods are
+# compiled once for all records (`@nospecialize`, `getfield`), not again per program.
+
 """
     operation_body(refuse, f) -> (parameters, body, captures)
     operation_body(refuse, f, source) -> (parameters, body, captures)
@@ -207,18 +210,20 @@ returns the recipe's own expression: that accumulator is Julia-specific.
 
 `refuse(message...)` throws the target's error where `f` has no such body.
 """
-function operation_body(@nospecialize(refuse), f::_KernelSource)
-    f.companion === nothing &&
+Base.@nospecializeinfer function operation_body(@nospecialize(refuse), @nospecialize(f::_KernelSource))
+    companion = getfield(f, :companion)
+    companion === nothing &&
         refuse("an embedded operation whose source Julia owns has no generated body")
-    ex = _program_expression(f.companion)
+    ex = _program_expression(companion)
     ex isa Expr && ex.head === :-> || refuse("an unexpected generated body `", ex, "`")
     params = ex.args[1] isa Expr ? Symbol[a for a in ex.args[1].args] : Symbol[ex.args[1]]
-    body, captures = unpack_captures(ex.args[2], first(params), f.captures)
+    body, captures = unpack_captures(ex.args[2], first(params), getfield(f, :captures))
     params[2:end], body, captures
 end
-operation_body(@nospecialize(refuse), f::Union{_KernelSplit,_KernelReduction}) = operation_body(refuse, f.call)
-operation_body(@nospecialize(refuse), f) = refuse("an embedded operation `", typeof(f), "` without its source")
-function operation_body(@nospecialize(refuse), f, source)
+Base.@nospecializeinfer operation_body(@nospecialize(refuse), @nospecialize(f::Union{_KernelSplit,_KernelReduction})) =
+    operation_body(refuse, getfield(f, :call))
+Base.@nospecializeinfer operation_body(@nospecialize(refuse), @nospecialize(f)) = refuse("an embedded operation `", typeof(f), "` without its source")
+Base.@nospecializeinfer function operation_body(@nospecialize(refuse), @nospecialize(f), source)
     record = _source_record(f)
     if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
         # A source Julia owns has no generated body: its own text, under the
@@ -242,7 +247,7 @@ has_unseeded_sum(ex) = ex isa Expr && ex.head !== :quote &&
      ex.args[1] === GlobalRef(ReactiveKernels, :_native_sum_value) ||
      any(has_unseeded_sum, ex.args))
 
-function unpack_captures(body, environment::Symbol, captures)
+Base.@nospecializeinfer function unpack_captures(body, environment::Symbol, @nospecialize(captures))
     inner = body
     while inner isa Expr && inner.head === :block &&
           count(a -> !(a isa LineNumberNode), inner.args) == 1
@@ -273,8 +278,11 @@ Whether a target reads the companion of the whole conditional instead of one
 arm at a time. A branch retains one source for the whole conditional; the
 companion of that same expression keeps each arm lazy.
 """
-translates_whole_branch(b::_KernelBranch, source) =
-    _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
+Base.@nospecializeinfer function translates_whole_branch(@nospecialize(b::_KernelBranch), source)
+    _has_generator(source) || return false
+    call = getfield(b, :call)
+    call isa _KernelSource && getfield(call, :companion) !== nothing
+end
 
 """
     recorded_lambda(refuse, args) -> Union{Nothing,Tuple}
@@ -422,9 +430,10 @@ end
 
 The values an embedded operation captured, by name, or `nothing`.
 """
-captured_values(f::_KernelSource) = f.captures
-captured_values(f::Union{_KernelSplit,_KernelReduction}) = captured_values(f.call)
-captured_values(f) = nothing
+Base.@nospecializeinfer captured_values(@nospecialize(f::_KernelSource)) = getfield(f, :captures)
+Base.@nospecializeinfer captured_values(@nospecialize(f::Union{_KernelSplit,_KernelReduction})) =
+    captured_values(getfield(f, :call))
+Base.@nospecializeinfer captured_values(@nospecialize(f)) = nothing
 
 """
     record_module(f) -> Module
@@ -432,13 +441,15 @@ captured_values(f) = nothing
 The module whose names a record's generated body leaves unqualified: the
 context its companion was compiled in, else the module of its authored code.
 """
-record_module(f::Union{_KernelSplit,_KernelReduction}) = record_module(f.call)
-record_module(f::_KernelSource) = companion_module(f.companion, f)
-record_module(f) = _kernel_endpoint_source_module(f)
-companion_module(c::_PrecompileWarmFunction, f) = companion_module(c.f, f)
-companion_module(::RuntimeGeneratedFunctions.RuntimeGeneratedFunction{A,C,M},
-                      f) where {A,C,M} = parentmodule(M)
-companion_module(_, f) = _kernel_endpoint_source_module(f)
+Base.@nospecializeinfer record_module(@nospecialize(f::Union{_KernelSplit,_KernelReduction})) =
+    record_module(getfield(f, :call))
+Base.@nospecializeinfer record_module(@nospecialize(f::_KernelSource)) = companion_module(getfield(f, :companion), f)
+Base.@nospecializeinfer record_module(@nospecialize(f)) = _kernel_endpoint_source_module(f)
+Base.@nospecializeinfer companion_module(@nospecialize(c::_PrecompileWarmFunction), @nospecialize(f)) =
+    companion_module(getfield(c, :f), f)
+Base.@nospecializeinfer companion_module(@nospecialize(c::RuntimeGeneratedFunctions.RuntimeGeneratedFunction),
+                                          @nospecialize(f)) = parentmodule(typeof(c).parameters[3])
+Base.@nospecializeinfer companion_module(@nospecialize(c), @nospecialize(f)) = _kernel_endpoint_source_module(f)
 
 # --- reading expressions ------------------------------------------------------
 
@@ -779,9 +790,10 @@ function enclosing_value end
 """
     translated_type(scope, x)
 
-The Julia type of the target's translated value `x`.
+The Julia type of the target's translated value `x`, or `Any` where it is not
+known, as in a scope that only finds which values a recipe reads.
 """
-function translated_type end
+translated_type(scope, x) = Any
 
 # --- asked of a target by the data-versus-varying split -----------------------
 

@@ -334,7 +334,9 @@ const _CLEAN_VALUE_WALKS = Dict{UInt,Vector{Tuple{WeakRef,Set{Any}}}}()
 const _CLEAN_VALUE_WALKS_LOCK = ReentrantLock()
 const _CLEAN_VALUE_WALKS_ADDED = Ref(0)
 
+# A generator (`_in_generator`) may not wait for this table's lock and walks each time.
 Base.@nospecializeinfer function _clean_walk_key(@nospecialize(kernel), argument_types)
+    _in_generator() && return nothing, nothing
     program = hasfield(typeof(kernel), :ast) ? getfield(kernel, :ast) : nothing
     program isa Expr || return nothing, nothing
     program, (typeof(kernel), Tuple(argument_types), Base.get_world_counter())
@@ -455,13 +457,25 @@ function _uninferred_value_message(u::_UninferredValue; summarized = nothing, de
     # (`construction_iteration.jl`).
     text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     inputs = _diagnostic_join(text, u.input_types, "input types", summarized; delim = ", ")
-    "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
-    "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
-    "input types ($inputs). Recipes and plate cells that read it dispatch " *
+    start = "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
+        "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
+        "input types ($inputs). "
+    if _several_number_types(u.inferred)
+        # `xi > 0 ? xi : 0`. The two types can also come from a container or a helper,
+        # and Julia may split so small a union without a dispatch.
+        types = _diagnostic_join(T -> "`$(text(T))`", Base.uniontypes(u.inferred), "types", summarized; delim = " or ")
+        return start * "It can return $types, so its type is known only during the call. " *
+            "$_AD_INSTABILITY_WARNING If a branch returns `0` where the other returns `xi`, " *
+            "write `zero(xi)` to give both results the same type."
+    end
+    start * "Recipes and plate cells that read it dispatch " *
     "at run time on every evaluation. $_AD_INSTABILITY_WARNING " *
     "Make the called function's result inferable, or " *
     "assert its type inside that function (`f(args...) = (...)::T`)."
 end
+
+_several_number_types(@nospecialize(T)) =
+    T isa Union && all(S -> S <: Number && isconcretetype(S), Base.uniontypes(T))
 
 """
     TypeInstabilityError(messages)
@@ -563,7 +577,7 @@ _type_stability_preference_cache(::Val{:unbound_names}) = _TYPE_STABILITY_PREFER
 function _type_stability_preference(setting::Val{S}) where {S}
     _cached_preference(_type_stability_preference_cache(setting)) do
         choices = string.(_type_stability_choices(setting))
-        value = Preferences.load_preference(_PREFERENCE_UUID, string(S), first(choices))
+        value = _load_preference(string(S), first(choices))
         value in choices || throw(ArgumentError(
             "the ReactiveKernels preference `$S` must be one of " *
             "$(join(repr.(choices), ", ")); got $(repr(value))"))
@@ -612,7 +626,7 @@ _with_type_stability_setting(f, setting::Val, value) =
 
 # Julia's own modules: Base, Core and the standard libraries.
 function _julia_own_module(m::Module)
-    root = Base.moduleroot(m)
+    root = _module_root(m)
     (root === Base || root === Core) && return true
     path = pathof(root)
     path !== nothing && startswith(path, Sys.STDLIB)
@@ -654,7 +668,7 @@ function _rk_repository_package(id::Base.PkgId)
     uuid in _RK_PACKAGE_UUIDS ||
         any(package -> Base.uuid5(package, id.name) == uuid, _RK_PACKAGE_UUIDS)
 end
-_rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(Base.moduleroot(m)))
+_rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(_module_root(m)))
 
 # `_rk_repository_module` is RK's one test of "RK's own": the `:rk` audit
 # recurses into exactly these packages, and `jax_source` names their helpers

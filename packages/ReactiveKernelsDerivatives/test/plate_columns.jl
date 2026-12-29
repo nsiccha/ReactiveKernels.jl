@@ -230,12 +230,7 @@ end
     reusing = prepare_nonallocating(g, input(5, 4)...)
     for args in (input(5, 4), input(2, 1), input(3, 0), input(4, 60), input(70, 3))
         value, slope = prepare(g)(args...)
-        if name === :law_of_entries && isempty(args[2])
-            # The density has no value here: the core cannot tell the type of a cell.
-            @test_throws ArgumentError f(args...)
-            @test (value, slope) == (0, [0, 0]) == reusing(args...)
-            continue
-        end
+        name === :law_of_entries && isempty(args[2]) && @test (value, slope) == (0, [0, 0]) == reusing(args...)
         @test value ≈ f(args...) && all(isfinite, slope)
         # On Julia 1.12.7 the registered Enzyme 0.13.233 puts the slope of `maximum(c)` over a column `c` into another row where a second term reads `c`, as in
         # `dot(c, a) + maximum(c)`, also in plain Julia without a kernel. Here it gives -1.63 where the difference is -0.477, and then Julia crashes:

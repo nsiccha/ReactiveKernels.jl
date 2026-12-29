@@ -61,6 +61,7 @@ const FILES = [
     "test_nonallocating_marked_loops.jl",
     "test_nonallocating_plate_steps.jl",
     "test_nonallocating_shared_cells.jl",
+    "test_cell_dotted_sums.jl",
     "test_nonallocating_throwing_exemplar.jl",
     "test_nonallocating_exemplar_run.jl",
     "test_nonallocating_plate_record.jl",
@@ -75,9 +76,11 @@ const FILES = [
     "test_plate_direct_reads_nonallocating.jl",
     "test_stable_rewrites_nonallocating.jl",
 ]
-# These count the methods a first call compiles, so no other file runs before them.
+# These count the methods a first call compiles, so no other file runs before them. The last one
+# calls gradients at new lengths, where registered Enzyme can write outside of an array
+# (`fixtures/enzyme_new_lengths.jl`), so no other file runs after it.
 const OWN_PROCESS = ("test_nonallocating_fresh_kernels.jl", "test_nonallocating_exemplar_run.jl",
-                     "test_nonallocating_sweep_order.jl")
+                     "test_nonallocating_sweep_order.jl", "test_nonallocating_gradient_lengths.jl")
 @assert OWN_PROCESS ⊆ basename.(FILES)
 const TEST_FLAGS = `--check-bounds=yes`
 const DEFAULT_FLAGS = `--check-bounds=auto`

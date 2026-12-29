@@ -5,10 +5,11 @@
 # Σ_{j<m} 1/(a + j). In the ordinary shape range each chunk carries four
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
-# below. Longer whole counts, and fractional counts, of a shape of at least
-# _LOGRISING_STIRLING_MIN use a differenced Stirling expansion, where
-# subtracting the two log-gammas or digammas loses the increment; other
-# counts and shapes take the `loggamma`/`digamma` difference.
+# below. Longer whole counts, fractional counts, and counts below zero down
+# to half the shape, of a shape of at least _LOGRISING_STIRLING_MIN use a
+# differenced Stirling expansion, where subtracting the two log-gammas or
+# digammas loses the increment; other counts and shapes take the
+# `loggamma`/`digamma` difference.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
@@ -202,18 +203,25 @@ const _LOGRISING_SHORT_MAX = _logrising_short_max()
     _logrising_product_domain(a, m) &
         ((m <= _logrising_short_max()) | (a >= _logrising_stirling_min()))
 
-# The expansion holds for any finite count m >= 0 once both a and a + m are
-# at least _LOGRISING_STIRLING_MIN; whole counts are not required. It takes
-# what `_logrising_large_domain` leaves: a fractional count, and a shape of a
-# number type that has no large-shape threshold of its own.
+# The expansion holds for any finite count once both a and a + m are at least
+# _LOGRISING_STIRLING_MIN; whole counts are not required. A count below zero
+# is taken down to half the shape: there the two log-gammas lose the increment
+# as they do for a count above zero, and further down `log1p(m / a)` loses the
+# slope while the two log-gammas are accurate. It takes what
+# `_logrising_large_domain` leaves: a fractional count, a count below zero,
+# and a shape of a number type that has no large-shape threshold of its own.
 @_record_source @inline function _logrising_stirling_domain(a, m)
-    return (a >= _logrising_stirling_min()) & isfinite(a) &
-        (m >= 0) & isfinite(zero(a) + m)
+    high = a + m
+    return (a >= _logrising_stirling_min()) & isfinite(a) & isfinite(zero(a) + m) &
+        (high >= _logrising_stirling_min()) & (high >= a / 2)
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
 # arms (a vectorized backend's select) multiplies no factor out of range.
-@_record_source @inline function _logrising_value(a, m)
+# A shape that is a whole number becomes a float first: a product of its factors,
+# or `a + m` in a narrow type, does not fit into the shape's own type.
+@_record_source @inline function _logrising_value(shape, m)
+    a = float(shape)
     product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
@@ -224,7 +232,8 @@ end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
 # that emit only values need not translate an unused digamma calculation.
-@_record_source @inline function _logrising_joint(a, m)
+@_record_source @inline function _logrising_joint(shape, m)
+    a = float(shape)
     product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
@@ -233,8 +242,8 @@ end
             _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m)))
 end
 
-# Shapes retain their arithmetic type (including Float32's shorter product
-# chunks), while counts may be integral or real. Only the published values
+# Shapes that are floats retain their arithmetic type (including Float32's shorter
+# product chunks), while counts may be integral or real. Only the published values
 # and partials convert to Float64; input declarations must not reject counts.
 @kernel _rk_logrising_graph(a::Real, m::Real) = begin
     y::Float64 = _logrising_value(a, m)
@@ -264,8 +273,11 @@ end
 
 # A literal difference can lose the increment on either side of the product
 # cutoff. Go through the shared graph for these shapes, also on the reverse path.
+# A fractional count is among them: the graph takes the differenced Stirling
+# expansion for it, which holds for every count. `_logrising_stirling_domain`
+# holds the whole counts of `_logrising_large_domain` too.
 @_record_source function _gamma_increment_fallback(f::F, a, m, count_first, reverse) where {F}
-    if _logrising_large_domain(a, m)
+    if _logrising_stirling_domain(a, m)
         step = _rk_logrising(a, m)
         return reverse ? zero(step) - step : step
     end

@@ -46,6 +46,11 @@ nested clause, and elements that are not numbers, raise `CppEmissionError`.
 A sum needs no vector and takes several iterators beside a filter (0.2.289 and
 later): `sum(x[i] * x[j] for i in 1:n, j in 1:n if i < j; init = 0.0)`. As in
 Julia, no range reads another's index, and the first index runs fastest.
+`prod`, `maximum` and `minimum` of a generator translate in the same way
+(ReactiveKernelsCpp 0.1.22 and later), with or without `init`, and so does a
+function beside the generator, `maximum(abs, (x - m for x in v); init = 0.0)`.
+Without `init`, a generator that yields nothing raises an error (status 10)
+where Julia does. `sum(x for x in v)` is then zero and `prod(x for x in v)` one.
 
 ## One name while it grows
 

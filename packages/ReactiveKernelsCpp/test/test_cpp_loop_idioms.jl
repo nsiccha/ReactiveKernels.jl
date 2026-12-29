@@ -2,8 +2,9 @@ module CppLoopIdiomsTests
 
 # Idioms of one-pass loops over a series that `cpp_source` refused until
 # 0.2.97: a loop under `@inbounds` or `@simd`, `isless` of numbers, and a named
-# tuple type called on a tuple. Each emitted kernel is compiled and compared
-# with the native `prepare` of the same kernel, its errors with Julia's.
+# tuple type called on a tuple; and a loop with the mark that `@simd` leaves.
+# Each emitted kernel is compiled and compared with the native `prepare` of the
+# same kernel, its errors with Julia's.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
@@ -73,6 +74,25 @@ end
 @form BOTH inbounds_guarded [guarded_sum(x)]
 @form BOTH simd_loop simd_scaled(x, 1.0 * n)
 @form BOTH inbounds_block qualified_block(x)
+# The mark that `@simd` leaves at the end of its loop, which generated source writes
+# without the macro. One loop only adds up, one also fills an array, behind a `continue`.
+const SIMD_MARK = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
+@eval @form BOTH marked_loops begin
+    s = 0.0
+    for i in eachindex(x)
+        s += x[i]
+        $SIMD_MARK
+    end
+    out = zeros(length(x) + 1)
+    for i in eachindex(x)
+        x[i] > 0 || continue
+        out[i] = n * x[i]
+        out[length(x) + 1] += out[i]
+        $SIMD_MARK
+    end
+    out[1] += s
+    out
+end
 @form BOTH inbounds_while_loop inbounds_while(x)
 @form BOTH inbounds_in_kernel begin
     s = 0.0

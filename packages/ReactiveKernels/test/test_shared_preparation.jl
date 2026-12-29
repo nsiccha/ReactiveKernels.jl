@@ -129,8 +129,8 @@ end
     @test length(cache) == 2
 
     # A binding of differently TYPED data on the same ports reuses the entry
-    # (no re-planning, same prefix kernel) and, since the inner-plate pass
-    # leaves this plate alone, the same compiled residual.
+    # (no re-planning, same prefix kernel). Its residual is lowered once for the
+    # type, here to the same compiled body.
     fill!(C.calls, 0)
     k5 = prepare!(cache, C.explicit; bound = (; data = [2, 3]))
     @test C.calls == [1, 0, 0]
@@ -290,12 +290,16 @@ end
     @test length(only(entries).fused) == 1
     @test all(r -> !(r.op isa ReactiveKernels._BoundConstant),
               only(values(only(entries).fused)))
-    # The same through a caller-owned cache, and across a kernel's type.
+    # The same through a caller-owned cache. A kernel with parameters of another type is
+    # lowered once more, here to the same compiled body.
     cache = PreparationCache()
     k1 = prepare!(cache, F.simulation; bound = (; kernel, plan = F.schedule(30, 2)))
     k2 = prepare!(cache, F.simulation; bound = (; kernel = (; k = 1, F = 2), plan = F.schedule(31, 2)))
-    @test k2.ast === k1.ast
+    @test k2.f === k1.f && k2.ast !== k1.ast
     @test k2([1.0, 2.0]) ≈ F.reference((; k = 1, F = 2), F.schedule(31, 2), [1.0, 2.0])
+    k3 = prepare!(cache, F.simulation; bound = (; kernel, plan = F.schedule(33, 3)))
+    @test k3.ast === k1.ast
+    @test length(only(values(cache.bound)).templates) == 2
 
     # Specialized (array data) and unspecialized (tuple data, which the pass
     # does not cache) bindings interleaved: each follows the pass's verdict for
@@ -452,7 +456,7 @@ end
     @test only(values(programs)) === program
     @test k1(q) == 2 * sum([1.0, 4.0, 9.0] .* q)
     @test k2(q) == 2 * sum([9.0, 4.0, 1.0] .* q)
-    # Element types do not split the entry; the kept program serves them too.
+    # Element types do not split the entry; the kept prefix program serves them too.
     k3 = bind(F.scaled, Float32[1, 1, 2])
     @test only(values(programs)) === program
     @test k3(q) ≈ 2 * sum([1.0, 1.0, 4.0] .* q)
@@ -1103,7 +1107,13 @@ end
         @test Tuple(v.name for v in inputs(k2)) == (:x, :y)
         @test k2(2, 5) == 21
         @test k1(2, 5) == 13
-        @test k2.ast === k1.ast
+        # `sum(offsets) - 3 * sum(weights)` is an `Int` with these weights, a `Float64` with the
+        # first: another type, so another program, here with the same compiled body. In either
+        # order the types of the first share its program.
+        @test k2.f === k1.f && k2.ast !== k1.ast
+        k3 = bind((; offsets = 2:6, weights = [1.0]))
+        @test k3(2, 5) == 39
+        @test k3.ast === k1.ast
         kept = cache === nothing ? ReactiveKernels._graph_preparations(spec.graph) : cache
         @test length(kept) == 1
         @test offsets == [3, 5]

@@ -968,6 +968,349 @@ const _STABLE_REWRITE_PREPARERS =
     end
 end
 
+# With dots, `1 ./ (1 .+ exp.(w))` is the logistic of `-w` for each entry of `w`.
+@kernel stable_dotted_sigmoid(x::Vector{Float64}) = begin
+    out = sum(log.(1 ./ (1 .+ exp.(-x))))
+    return out
+end
+@kernel stable_dotted_sigmoid_complement(x::Vector{Float64}) = begin
+    out = sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))
+    return out
+end
+@kernel stable_dotted_sigmoid_named(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(.-x))
+    out = sum(log.(p) .+ log1p.(.-p))
+    return out
+end
+@kernel stable_dotted_sigmoid_exponent(x::Vector{Float64}) = begin
+    out = sum(log.(1 ./ (1 .+ exp.(2.0 .* x .+ 1.0))))
+    return out
+end
+
+@testset "the written logistic with dots" begin
+    sigmoid(u) = 1 / (1 + exp(-big(u)))
+    for (kernel, value, slope) in (
+            (stable_dotted_sigmoid, _log_sigmoid, u -> sigmoid(-u)),
+            (stable_dotted_sigmoid_complement, u -> _log_sigmoid(-u), u -> -sigmoid(u)),
+            (stable_dotted_sigmoid_named, u -> _log_sigmoid(u) + _log_sigmoid(-u), u -> 1 - 2sigmoid(u)),
+            (stable_dotted_sigmoid_exponent, u -> _log_sigmoid(-2big(u) - 1), u -> -2sigmoid(2big(u) + 1)))
+        for k in map(p -> p(kernel), _STABLE_REWRITE_PREPARERS)
+            for x in (-600.0, -40.0, 0.0, 3.0, 34.0, 36.0, 40.0, 700.0)
+                @test _close(k([x]), value(x))
+                @test _close(only(_vgradient(k, [x])), slope(x))
+            end
+            @test _close(k([-3.0, 0.5, 40.0]), sum(value, [-3.0, 0.5, 40.0]))
+            @test k(Float64[]) == 0
+        end
+    end
+    @test prepare(stable_dotted_sigmoid_complement; simplify = false)([40.0]) == -Inf
+end
+
+# The quotient under a name is not computed where only its logarithm is read.
+@kernel stable_dotted_sigmoid_unread(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ 1.0)))
+    out = sum(log.(p))
+    return out
+end
+# What it throws stays: for arrays whose lengths do not match, or for entries that are matrices.
+@kernel stable_dotted_sigmoid_flag(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ y)))
+        flag ? sum(log.(p)) : 7.0
+    end
+    return out
+end
+@kernel stable_dotted_sigmoid_unread_block(z, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(z))
+        sum(log.(exp.(x)))
+    end
+    return out
+end
+@kernel stable_dotted_sigmoid_unread_product(z, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(2 .* z))
+        sum(log.(exp.(x)))
+    end
+    return out
+end
+@kernel stable_dotted_sigmoid_two_arrays(x::Vector{Float64}, y::Vector{Float64}) = begin
+    out::Float64 = begin
+        t = 0.0
+        for i in 1:2
+            p = 1 ./ (1 .+ exp.(x .+ y))
+            i > 2 && (t += sum(log.(p)))
+            t += sum(log.(exp.(x)))
+        end
+        t
+    end
+    return out
+end
+# Beside both logarithms the array in the exponent is made once, and the quotient not at all.
+@kernel stable_dotted_sigmoid_both(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(-x))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
+const _SIGMOID_CALLS = Ref(0)
+_counted_double(x) = (_SIGMOID_CALLS[] += 1; 2 .* x)
+@kernel stable_dotted_sigmoid_counted(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(-_counted_double(x)))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
+# Julia has no `-x` of a tuple, and has `.-x`.
+@kernel stable_dotted_sigmoid_minus(x) = begin
+    p = 1 ./ (1 .+ exp.(-x))
+    out = sum(log.(p))
+    return out
+end
+@kernel stable_dotted_sigmoid_dotted_minus(x) = begin
+    p = 1 ./ (1 .+ exp.(.-x))
+    out = sum(log.(p))
+    return out
+end
+@testset "the written logistic with dots, of which both logarithms are read" begin
+    x = collect(range(-50.0, 50.0; length = 1000))
+    exact(x) = sum(u -> _log_sigmoid(u) / 4 + 3 * _log_sigmoid(-u) / 4, big.(x))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_dotted_sigmoid_both) : p(stable_dotted_sigmoid_both, x)
+        value = k(x)
+        k(x)
+        @test _close(value, exact(x))
+        # The array `-x` and the array of the sum, or none.
+        @test @allocated(k(x)) < 2.5 * sizeof(x)
+        k = p === prepare ? p(stable_dotted_sigmoid_counted) : p(stable_dotted_sigmoid_counted, x)
+        _SIGMOID_CALLS[] = 0
+        value = k(x)
+        @test _SIGMOID_CALLS[] == 1
+        # With reused arrays the value is Julia's `-Inf`, as with `logistic.` (todo `1xgc6di`).
+        @test _close(value, exact(2x)) broken = p !== prepare
+        p === prepare || @test value === -Inf
+    end
+    @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
+    @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
+    @test prepare(stable_dotted_sigmoid_minus)([0.5, 40.0]) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
+end
+# An index vector that can refuse to be read.
+struct GatedIndex <: AbstractVector{Int}
+    open::Base.RefValue{Bool}
+end
+Base.size(::GatedIndex) = (2,)
+Base.getindex(v::GatedIndex, i::Int) = v.open[] ? i : throw(ArgumentError("not open"))
+@testset "the written logistic with dots, of which only the logarithm is read" begin
+    x = collect(range(-3.0, 3.0; length = 1000))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_dotted_sigmoid_unread) : p(stable_dotted_sigmoid_unread, x)
+        value = k(x)
+        k(x)
+        @test _close(value, sum(_log_sigmoid, 2big.(x) .+ 1))
+        # One array, of the logarithms, or none.
+        @test @allocated(k(x)) < 1.5 * sizeof(x)
+    end
+    k = prepare(stable_dotted_sigmoid_two_arrays)
+    @test k([0.5, 1.0], [1.0, 2.0]) == 3.0
+    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0])
+    k = prepare(stable_dotted_sigmoid_flag)
+    @test k([0.5, 1.0], [1.0, 2.0], false) == 7.0
+    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0], false)
+    k = prepare(stable_dotted_sigmoid_unread_block)
+    @test k([0.5, 1.0], [0.5, 1.0]) == 1.5
+    A = [0.1 0.2; 0.3 0.4]
+    @test_throws MethodError k([A, A], [0.5, 1.0])
+    @test_throws MethodError k(Ref(A), [0.5, 1.0])
+    # Numbers whose arithmetic can throw.
+    k = prepare(stable_dotted_sigmoid_unread_product)
+    @test k([1//1], [0.5, 1.0]) == 1.5
+    @test_throws OverflowError k([typemax(Int)//1], [0.5, 1.0])
+    @test_throws UndefRefError k(Vector{Real}(undef, 1), [0.5, 1.0])
+    # A broadcast that is not computed yet, of a function that can throw.
+    k = prepare(stable_dotted_sigmoid_unread_block)
+    @test k(Base.broadcasted(sqrt, [4.0]), [0.5, 1.0]) == 1.5
+    @test_throws DomainError k(Base.broadcasted(sqrt, [-1.0]), [0.5, 1.0])
+    @test_throws MethodError k(Base.broadcasted(-, [1.0], [1.0], [1.0]), [0.5, 1.0])
+    # Places without a number, and a view whose index is read from an array of a package's own.
+    @test_throws UndefRefError k(Ref{Union{}}(), [0.5, 1.0])
+    @test_throws UndefRefError k(Vector{Union{}}(undef, 1), [0.5, 1.0])
+    @test_throws UndefRefError k(view(Vector{Union{}}(undef, 1), 1:1), [0.5, 1.0])
+    @test k(Union{}[], [0.5, 1.0]) == 1.5
+    gate = GatedIndex(Ref(true))
+    z = view([1.0, 2.0], gate)
+    @test k(z, [0.5, 1.0]) == 1.5
+    gate.open[] = false
+    @test_throws ArgumentError k(z, [0.5, 1.0])
+    # A view with an index of Julia's own is as plain as the array.
+    for z in (view([1.0, 2.0], 1:2), view([1.0, 2.0], :), view([1.0, 2.0], [2, 1]), view([1.0 2.0; 3.0 4.0], 2, :), view([1.0, 2.0], 2:-1:1))
+        @test k(z, [0.5, 1.0]) == 1.5
+        @test RK._rw_plain_entries(z)
+    end
+end
+
+# The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and
+# `-typemin(Int64)` is `typemin(Int64)`.
+for T in (UInt8, UInt32, Int8, Int64, Bool)
+    @eval @kernel $(Symbol(:whole_sigmoid_, T))(q::Vector{$T}) = begin
+        a = log(1 / (1 + exp(q[1])))
+        b = log(1 / (1 + exp(-q[1])))
+        c = log1p(-(1 / (1 + exp(q[1]))))
+        d = log1p(-(1 / (1 + exp(-q[1]))))
+        numbers = (a, b, c, d)
+        e = log.(1 ./ (1 .+ exp.(q)))
+        f = log.(1 ./ (1 .+ exp.(.-q)))
+        g = log1p.(.-(1 ./ (1 .+ exp.(q))))
+        h = log1p.(-(1 ./ (1 .+ exp.(-q))))
+        out = (numbers, e, f, g, h)
+        return out
+    end
+end
+# `log(1 / (1 + exp(w)))` of the number `w`, and `log1p(-1 / (1 + exp(w)))`.
+_log_written(w) = w > 1000 ? -Float64(w) : Float64(-log1p(exp(big(w))))
+_log1p_written(w) = w < -1000 ? Float64(w) : Float64(-log1p(exp(-big(w))))
+
+@testset "the written logistic of a whole number, $T" for T in (UInt8, UInt32, Int8, Int64, Bool)
+    for k in map(p -> p(getfield(@__MODULE__, Symbol(:whole_sigmoid_, T))), _STABLE_REWRITE_PREPARERS),
+        q in (T[1, 0], T[typemin(T), typemax(T)])
+        numbers, e, f, g, h = k(q)
+        @test all(_close.(numbers, (_log_written(q[1]), _log_written(-q[1]), _log1p_written(q[1]), _log1p_written(-q[1]))))
+        @test e isa Vector{Float64} && all(_close.(e, _log_written.(q)))
+        @test f isa Vector{Float64} && all(_close.(f, _log_written.(.-q)))
+        @test g isa Vector{Float64} && all(_close.(g, _log1p_written.(q)))
+        @test h isa Vector{Float64} && all(_close.(h, _log1p_written.(.-q)))
+    end
+end
+
+# `exp` of a whole number is a `Float64`, also beside a literal of 32 bits.
+for T in (UInt8, Int8, Bool)
+    @eval @kernel $(Symbol(:whole_sigmoid_beside_, T))(q::Vector{$T}) = begin
+        a = log(1.0f0 / (1.0f0 + exp(q[1])))
+        b = log1p(-(1.0f0 / (1 + exp(-q[1]))))
+        numbers = (a, b)
+        c = log.(1.0f0 ./ (1.0f0 .+ exp.(q)))
+        d = log1p.(-(1.0f0 ./ (1.0f0 .+ exp.(q))))
+        e = log.(1 ./ (1.0f0 .+ exp.(.-q)))
+        f = log.(1.0f0 ./ (1 .+ exp.(q)))
+        g = plate(q) do v
+            log(1.0f0 / (1.0f0 + exp(v)))
+        end
+        out = (numbers, c, d, e, f, g)
+        return out
+    end
+end
+
+@testset "the written logistic of a whole number beside a literal of 32 bits, $T" for T in (UInt8, Int8, Bool)
+    for k in map(p -> p(getfield(@__MODULE__, Symbol(:whole_sigmoid_beside_, T))), _STABLE_REWRITE_PREPARERS)
+        q = T[1, 0]
+        numbers, c, d, e, f, g = k(q)
+        @test numbers isa Tuple{Float64,Float64} && all(_close.(numbers, (_log_written(q[1]), _log1p_written(-q[1]))))
+        for (got, value) in ((c, _log_written.(q)), (d, _log1p_written.(q)), (e, _log_written.(.-q)),
+                             (f, _log_written.(q)), (g, _log_written.(q)))
+            @test got isa Vector{Float64} && all(_close.(got, value))
+        end
+    end
+end
+
+@kernel sigmoid_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_complement_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log1p.(.-(1 ./ (1 .+ exp.(.-q))))
+    return out
+end
+# `-(1//2)` of unsigned numbers throws, where the program writes it.
+@kernel sigmoid_of_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log.(1f0 ./ (1f0 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_complement_of_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log1p.(.-(1 ./ (1 .+ exp.(q))))
+    return out
+end
+@kernel sigmoid_of_minus_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log.(1 ./ (1 .+ exp.(.-q)))
+    return out
+end
+@testset "the written logistic of a rational number" begin
+    q = Rational{UInt8}[1//2]
+    for p in _STABLE_REWRITE_PREPARERS
+        out = p(sigmoid_of_rational)(q)
+        @test out isa Vector{Float64} && _close(only(out), _log_written(0.5))
+        @test _close(only(p(sigmoid_complement_of_rational)(q)), _log1p_written(0.5))
+        @test_throws OverflowError p(sigmoid_of_minus_rational)(q)
+    end
+end
+# A tuple has no minus of its own.
+@kernel sigmoid_minus_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+    return out
+end
+@kernel sigmoid_minus_of_named_tuple(q::Tuple{Float64,Float64}) = begin
+    s = 1 ./ (1 .+ exp.(2.0 .* q))
+    out = log1p.(-s)
+    return out
+end
+@kernel sigmoid_of_ref(q::Base.RefValue{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_of_entries(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp.(-A)))
+    return out
+end
+# Of a matrix, `exp` is the matrix exponential, also of the one matrix in a `Ref`.
+@kernel sigmoid_of_matrix(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 .+ exp(-A)))
+    return out
+end
+@kernel sigmoid_of_matrix_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
+    e = exp.(q)
+    out = log.(1 ./ (1 .+ e))
+    return out
+end
+@kernel sigmoid_of_minus_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
+    v = .-q
+    out = log.(1 ./ (1 .+ exp.(v)))
+    return out
+end
+# Julia adds no matrix to a number.
+@kernel sigmoid_of_matrix_sum(A::Matrix{Float64}) = begin
+    out = log.(1 ./ (1 + exp(-A)))
+    return out
+end
+
+@testset "the written logistic of a tuple, a Ref and a matrix" begin
+    A = [0.1 0.2; 0.3 0.4]
+    for p in _STABLE_REWRITE_PREPARERS
+        @test all(_close.(p(sigmoid_of_tuple)((1.0, 40.0)), (_log_written(1), _log_written(40))))
+        @test all(_close.(p(sigmoid_complement_of_tuple)((1.0, 40.0)), (_log1p_written(-1), _log1p_written(-40))))
+        @test_throws MethodError p(sigmoid_minus_of_tuple)((1.0, 2.0))
+        @test_throws MethodError p(sigmoid_minus_of_named_tuple)((1.0, 2.0))
+        @test _close(p(sigmoid_of_ref)(Ref(40.0)), _log_written(40))
+        @test p(sigmoid_of_entries)(A) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
+        @test p(sigmoid_of_matrix)(A) ≈ log.(1 ./ (1 .+ exp(-A))) rtol = 1e-14
+        @test p(sigmoid_of_matrix_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp(A))) rtol = 1e-14
+        @test p(sigmoid_of_minus_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
+        @test_throws MethodError p(sigmoid_of_matrix_sum)(A)
+    end
+end
+
+# A reactive state knows the types of a recipe's operands. Where they do not tell, as for
+# `q` without a type, it asks when it runs.
+@kernel sigmoid_minus_of_vector(q::Vector{Float64}) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+end
+@kernel sigmoid_minus_of_any(q) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+end
+
+@testset "a reactive state of the written logistic" begin
+    state(k, q) = _reactive_value(prepare_reactive(k), k.out, q)
+    @test all(_close.(state(sigmoid_minus_of_vector, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
+    @test all(_close.(state(sigmoid_minus_of_any, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
+    @test_throws MethodError state(sigmoid_minus_of_tuple, (1.0, 2.0))
+    @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one
@@ -1206,7 +1549,7 @@ end
 @testset "a plate cell's own definitions" begin
     # A conditional assignment may not run, and a let binding is local.
     # Neither makes a later read independent of the previous cell.
-    counts = RK._rw_cell_counts(quote
+    cell = quote
         x = input
         if flag
             y = x
@@ -1217,7 +1560,10 @@ end
             use(z)
         end
         use(x, y, z)
-    end, Dict{Symbol,Int}())
+    end
+    writes = RK._RwWrites()
+    RK._rw_find_writes!(writes, cell, [:input, :flag])
+    counts = RK._rw_cell_counts(cell, Dict{Symbol,Int}(), writes)
     @test counts == Dict(:x => 1, :y => 2, :z => 2)
     own = quote
         y = x[i]

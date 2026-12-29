@@ -100,6 +100,7 @@ def _rk_row_values(row):
 
 
 def _rk_row_entry(table, index, length):
+    index = jnp.asarray(index, dtype=int)
     def read(column):
         if not column.shape[0]:
             return jnp.zeros(column.shape[1:], dtype=column.dtype)
@@ -177,7 +178,7 @@ def _rk_select_subject(column, i):
 
 
 def _rk_valid_indices(indices, count, length):
-    ids = _rk_row_values(indices)
+    ids = _rk_row_values(indices).astype(int)
     return jnp.all((jnp.arange(ids.shape[0]) >= count) | ((ids >= 1) & (ids <= length)))
 
 
@@ -230,6 +231,19 @@ def _rk_vcat_tail(row):
     def read(i):
         return jax.lax.cond(i < row.length, lambda: row[i], lambda: zero)
     return jax.lax.map(read, jnp.arange(row.shape[0]))
+
+
+def _rk_repeated_row(row):
+    """Copy a numeric row into array storage, its last entry repeated past its end.
+
+    A function of one entry then has a value and a slope at every stored one. An array
+    is stored that way already."""
+    if not isinstance(row, _RKChainRow):
+        return row
+    if not row.shape[0]:
+        return jnp.empty(0, dtype=row.dtype)
+    at = jnp.minimum(jnp.arange(row.shape[0]), jnp.maximum(row.length - 1, 0))
+    return _rk_vcat_tail(row)[at] if row.gather is None else row.gather(at)
 
 
 def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):

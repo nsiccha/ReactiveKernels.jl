@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include("../../ReactiveKernels/test/plate_partition_cases.jl")
+include("../../ReactiveKernels/test/array_cell_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)
@@ -279,5 +280,66 @@ called(a, t) = a * t
     end); mod = @__MODULE__)
     spec = plate_cell(kernel, :entries; index = :row, name = :selected)
     @test occursin("exp", string(cpp_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
+
+@testset "C++ reads one row of a dotted call over array cells" begin
+    names, (x, y, g) = keys(ARRAY_CELL_CALLS), ARRAY_CELL_INPUTS
+    sources = [cpp_source(array_cell_selection(call); have = (:x, :y, :g, :row), want = :selected, types = (; row = Int), name)
+               for (name, call) in pairs(ARRAY_CELL_CALLS)]
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "no C++ compiler"
+    else
+        lines = mktempdir() do dir
+            calls = join(("std::printf(\"%.17g\\n\", (double)$name(V(x), V(y), V(g), row));" for name in names), "\n    ")
+            write(joinpath(dir, "main.cpp"), """
+                #include <cstdio>
+                #include <vector>
+                $(join(sources, "\n"))
+                #define V(x) x.data(), (int64_t)x.size()
+                int main() {
+                  std::vector<double> x = $(braced(x)), y = $(braced(y));
+                  std::vector<int64_t> g = $(braced(g));
+                  for (int64_t row = 1; row <= 4; ++row) {
+                    $calls
+                  }
+                }
+                """)
+            run(`$compiler -std=c++17 -O1 $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
+            readlines(`$(joinpath(dir, "main"))`)
+        end
+        values = reshape(parse.(Float64, lines), length(names), 4)
+        @testset "$name" for (k, name) in enumerate(names)
+            @test values[k, :] ≈ array_cell_entries(ARRAY_CELL_CALLS[name]) rtol = 1e-14
+        end
+    end
+end
+
+# Native cells read such an array only at the positions that the bound function
+# gives. C++ reads the whole array, whatever the index is.
+@testset "C++ cells find their indices with a bound function" begin
+    place(a, r, j) = a[2 * (r - 1) + j]
+    for cell in (:(sum(field[place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[end - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[length(field) - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0)))
+        source = :(bound_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+            field = x[1:4]
+            values = plate(rows) do r
+                $cell
+            end
+            entries = plate(picks) do p
+                exp(values[p])
+            end
+            return entries
+        end)
+        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings = (; place))
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected)
+        have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
+        x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+        native = prepare(spec; have, want, bound = (; a, rows, picks))
+        @test length(partition_footprint(native, x, 1).x) < 4
+        @test occursin("selected", string(cpp_source(spec; have, want, types, name = :selected)))
+    end
 end
 end
