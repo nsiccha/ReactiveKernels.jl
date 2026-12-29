@@ -3421,6 +3421,8 @@ const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
 @testset "an input declared for any storage is taken as a dense array" begin
     text(kernel; options...) = string(jax_source(kernel; options...))
     @test text(open_storage) == text(open_storage; types = DENSE_STORAGE)
+    # Types for some of the inputs leave the others as they are without.
+    @test text(open_storage) == text(open_storage; types = (; w = Vector{Float64})) == text(open_storage; types = (; X = Matrix{Float64}))
     # Also where the inputs outside of `data` go into functions of their own.
     data, functions = (; X = [1.0 2.0; 3.0 4.0]), (value = :value,)
     @test text(open_storage; data, functions) == text(open_storage; data, functions, types = (; w = Vector{Float64}))

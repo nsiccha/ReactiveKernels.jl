@@ -18939,7 +18939,7 @@ _jax_py_literal(x::AbstractDict) =
 _jax_py_literal(x) = throw(ArgumentError("jax_source: no Python literal for a `$(typeof(x))` constant"))
 
 Base.@nospecializeinfer function _jax_have_types(p::Plan, @nospecialize(types))
-    types isa Dict{Symbol,Any} && (types = Any[get(types, v.name, valtype(v)) for v in p.have])
+    types isa Dict{Symbol,Any} && (types = Any[get(types, v.name, _export_type(v)) for v in p.have])
     _translation_input_types(p, types, "jax_source"; concrete = _concrete_value_type)
 end
 
