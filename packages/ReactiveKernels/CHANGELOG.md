@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.427
+
+- **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
+  all of them, so its time grew with the square of the group. It now grows with the number of rows. Rows that neither increase
+  nor lie close together are sorted first, which takes longer. Values, slopes and the errors for a row that does not exist are
+  the same as before.
+
 ## 0.2.426
 
 - `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
