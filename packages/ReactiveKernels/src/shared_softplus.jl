@@ -151,9 +151,13 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 
 # The vector loop's softplus of an argument that is never positive: the vector
 # softplus's value without its `abs` and `max` (the same bits there), and the
-# derivative cut of `rk_log1pexp_nonpositive`, bit for bit.
+# derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A positive argument
+# gets `log1p(exp(x))` too. SLEEFPirates' `log1p` returns `Inf` above `1e307`,
+# where that is `x` as long as `exp(x)` is finite.
 @_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
-    _vector_log1p(_native_scalar_exp(x))
+    _vector_log1p_exp(x, _native_scalar_exp(x))
+@_record_source @inline _vector_log1p_exp(x::Float64, q::Float64) =
+    ifelse((x > 700.0) & (q < Inf), x, _vector_log1p(q))
 @kernel _vector_softplus_nonpositive_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_nonpositive_value(x)
     q::Float64 = exp(x)
@@ -188,7 +192,7 @@ const _vector_softplus_joint = scalar_derivative_rule(_vector_softplus_joint_gra
 @kernel _vector_softplus_nonpositive_joint_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_nonpositive_value(x)
     q::Float64 = _native_scalar_exp(x)
-    @recipe (value, partial::Float64) = (_vector_log1p(q), q / (1 + q))
+    @recipe (value, partial::Float64) = (_vector_log1p_exp(x, q), q / (1 + q))
     return value, partial
 end
 const _vector_softplus_nonpositive_joint = scalar_derivative_rule(

@@ -3296,8 +3296,11 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     # vector-safe arithmetic of arrays, is a vector loop: it applies the
     # vector softplus (shared_softplus.jl). Fused into a larger broadcast it
     # keeps the source's, since that loop may hold a call that stays scalar.
+    # An array type of another package may have its own `broadcasted` method for
+    # the source's function: over such operands the source's call is made, and
+    # its result gets the vector softplus (`_vector_steps`).
     twin = allow_lazy_broadcast ? nothing : _vector_softplus_twin(f)
-    if twin !== nothing && _vector_safe_broadcast(types)
+    if twin !== nothing && _vector_safe_broadcast(types) && all(_julia_operand, types)
         f = getglobal(@__MODULE__, twin)
         fref = GlobalRef(@__MODULE__, twin)
         ftype = _nonalloc_constant_type(f)
@@ -3336,6 +3339,18 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     T isa Type && !_gives_one_result(BT) || return nothing
     (_materialize_broadcast!(ctx, bc, T), T)
 end
+
+# Whether an operand of this type is one of Julia's numbers, an array of Julia's
+# own of these or a lazy call of such operands, for which only Julia's
+# `broadcasted` methods apply.
+_julia_operand(T) = T isa Type && (T <: _JoinedNumber ||
+    isconcretetype(T) && (T <: Array{<:_JoinedNumber} ||
+        T <: Base.ReshapedArray && _julia_operand(fieldtype(T, :parent)) ||
+        T <: SubArray && _julia_operand(fieldtype(T, :parent)) &&
+            all(I -> I <: _JuliaIndex, fieldtype(T, :indices).parameters) ||
+        T <: Base.Broadcast.Broadcasted && all(_julia_operand, fieldtype(T, :args).parameters)))
+const _JuliaIndex = Union{Base.BitInteger,Array{<:Base.BitInteger},UnitRange{<:Base.BitInteger},
+    StepRange{<:Base.BitInteger,<:Base.BitInteger},Base.OneTo{<:Base.BitInteger},Base.Slice{<:Base.OneTo}}
 
 # Over numbers and `Ref`s alone a broadcast makes no array: it gives what its
 # function returns, which may be one of the arguments. Such a call is left as it

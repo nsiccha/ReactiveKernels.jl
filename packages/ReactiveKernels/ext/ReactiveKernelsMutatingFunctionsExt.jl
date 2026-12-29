@@ -1045,9 +1045,11 @@ end
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
        eltype(cache) &&
        !ReactiveKernels._broadcast_reads_whole(cache, bc)
-        ReactiveKernels._direct_broadcast(cache, instantiated) &&
-            return ReactiveKernels._materialize_direct!(cache, instantiated)
-        return Base.Broadcast.materialize!(cache, instantiated)
+        ReactiveKernels._direct_broadcast(cache, instantiated) ||
+            return Base.Broadcast.materialize!(cache, instantiated)
+        ReactiveKernels._vector_too_short(instantiated) && return ReactiveKernels._materialize_direct!(
+            cache, ReactiveKernels._vector_source_call(instantiated))
+        return ReactiveKernels._materialize_direct!(cache, instantiated)
     end
     Base.Broadcast.materialize(instantiated)
 end

@@ -5,8 +5,10 @@
 # such a call makes its array by itself, a prepared kernel computes it with the
 # vector softplus (shared_softplus.jl), as a summed plate's cells do and as a
 # program with reused arrays does: a gradient over 1000 entries took a fifth of
-# the instructions. The values agree with the source's to one unit in the
-# last place.
+# the instructions. The values differ from the source's in the last digits: from
+# `LogExpFunctions.log1pexp` by one step in most such places and by two at a
+# few arguments just above zero, where that function computes `log1p(exp(x))`
+# and the vector softplus `x + log1p(exp(-x))`.
 #
 # `_vector_tails` puts `_vector_materialize` in place of the call, so it is in
 # the body `code_expr` shows and in no body that a derivative is taken of.
@@ -26,6 +28,21 @@ end
 _vector_dotted_callee(a) = Meta.isexpr(a, :call, 2) && _vector_log_callee(a.args[1]) === _RwFn ? a.args[2] : a
 # The step that fills a reused array reads its operands directly for them too.
 @inline _prefer_direct_function(::Union{map(typeof, _RK_VECTOR_HELPERS)...}) = true
+
+# Each twin with the function it stands for and the number of its operands.
+const _VECTOR_TWIN_SOURCES = (
+    map(row -> (getglobal(@__MODULE__, row[2]), row[1], 1), _vector_softplus_twins())...,
+    map(row -> (row[2], row[1], row[3] + 1), _VECTOR_HELPER_TWINS)...)
+@inline _vector_twin_source(twin) = _vector_twin_row(twin, _VECTOR_TWIN_SOURCES)
+@inline _vector_twin_row(twin, ::Tuple{}) = (twin, twin, -1)
+@inline _vector_twin_row(twin, rows::Tuple) =
+    twin === first(rows)[1] ? first(rows) : _vector_twin_row(twin, Base.tail(rows))
+# Whether the lazy call is the one the twin was chosen for. An author's own
+# `Base.broadcasted` method for the function may answer with another call.
+@inline function _vector_twin_applies(twin, bc)
+    _, source, operands = _vector_twin_source(twin)
+    bc.f === source && length(bc.args) == operands
+end
 
 # The twin of the function that the lazy call `ex` applies, or `nothing`.
 function _vector_lazy_twin(ex)
@@ -54,7 +71,7 @@ function _vector_steps(ex::Expr, ops)
     ex.head in _RW_OPAQUE && return ex
     args = Any[_vector_steps(a, ops) for a in ex.args]
     step = length(ex.args) == 4 ? _nonalloc_step_index(ex, length(ops)) : nothing
-    if step !== nothing && ops[step] isa _MaterializeStep
+    if step !== nothing && _unresized(ops[step]) isa _MaterializeStep
         twin = _vector_lazy_twin(ex.args[4])
         twin === nothing || (args[4] = Expr(:call, GlobalRef(@__MODULE__, :_vector_lazy), twin, args[4]))
     end
@@ -62,7 +79,8 @@ function _vector_steps(ex::Expr, ops)
 end
 @inline _vector_lazy(twin, x) = x
 @inline _vector_lazy(twin, bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
-    _vector_safe_arguments(bc.args) ? Base.Broadcast.Broadcasted(bc.style, twin, bc.args, bc.axes) : bc
+    _vector_twin_applies(twin, bc) && _vector_safe_arguments(bc.args) ?
+        Base.Broadcast.Broadcasted(bc.style, twin, bc.args, bc.axes) : bc
 
 # From how many entries on the vector loop is used. Over fewer, Base's loop was
 # the faster one: with a masked last step (`_vector_folds`, eight doubles) one
@@ -70,6 +88,12 @@ end
 # doubles) seven took 128 ns against 111 ns and eight 82 ns against 118 ns
 # (Julia 1.10.12).
 @inline _vector_least() = _VECTOR_FOLDS[] == 1 ? 4 : 8
+# The same for a step that fills a reused array: the lazy call holds the twin
+# already, and over too few entries the step computes the source's call.
+@inline _vector_too_short(bc) = _vector_twin_source(bc.f)[3] >= 0 && length(bc) < _vector_least() &&
+    !EnzymeCore.within_autodiff()
+@inline _vector_source_call(bc) =
+    Base.Broadcast.Broadcasted(bc.style, _vector_twin_source(bc.f)[2], bc.args, bc.axes)
 
 # The call's array: the vector loop where every operand is an array of the
 # result's own axes or a number, or arithmetic of these that leaves the loop
@@ -79,7 +103,8 @@ end
     _native_broadcast_materialize(bc)
 @inline function _vector_materialize(twin::F,
         bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) where {F}
-    bc.axes === nothing && _vector_safe_arguments(bc.args) && !EnzymeCore.within_autodiff() ||
+    bc.axes === nothing && _vector_twin_applies(twin, bc) && _vector_safe_arguments(bc.args) &&
+        !EnzymeCore.within_autodiff() ||
         return _native_broadcast_materialize(bc)
     ready = Base.Broadcast.instantiate(Base.Broadcast.Broadcasted(bc.style, twin, bc.args, nothing))
     _cell_broadcast_eltype(ready) === Float64 && length(ready) >= _vector_least() &&

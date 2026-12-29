@@ -73,7 +73,7 @@ function _constructor_lambda(params, body, visible, mod, constants::_Constructor
     # A returned callback needs the same module and type identities after
     # it has escaped its parent's call. Only rewrap the names it captures.
     expr.args[2] = _helper_scope(lifted, filter(in(outer), names))
-    code = compile(_kernel_hygienic_source(expr, names, params, mod))
+    code = _compile_as_written(_kernel_hygienic_source(expr, names, params, mod))
     values = Any[n in outer ? Expr(:call, GlobalRef(Base, :Val), n) : n for n in names]
     fields = Expr(:call, NamedTuple{names}, Expr(:tuple, values...))
     Expr(:call, GlobalRef(@__MODULE__, :_KernelSource), fields, QuoteNode(code), nothing)

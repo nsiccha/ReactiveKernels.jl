@@ -61,6 +61,9 @@ end
 @kernel js_dot_div_unit(x::Vector{Float64}, s::Float64) = begin y = s ./ (1.0 .* exp.(x)) end
 @kernel js_dot_pow(x::Vector{Float64}) = begin y = exp.(x) .^ -2 end
 @kernel js_dot_sqrt(x::Vector{Float64}) = begin y = sqrt.(exp.(x)) end
+# The sum of such an array: a softplus here is a vector loop in Julia's own kernel.
+@kernel js_dot_softplus_sum(x::Vector{Float64}) = begin s = sum(log.(logistic.(x))) end
+@kernel js_dot_written_sum(x::Vector{Float64}) = begin s = sum(log1p.(-(1 ./ (1 .+ exp.(-x))))) end
 # The logistic function written out. A tuple has no undotted minus, so the type of `x` counts.
 @kernel js_dot_written(x::Vector{Float64}) = begin y = log.(1 ./ (1 .+ exp.(-x))) end
 @kernel js_dot_written_minus(x::Vector{Float64}) = begin y = log1p.(-(1 ./ (1 .+ exp.(x)))) end
@@ -125,6 +128,8 @@ const DOTTED = [
     (:js_dot_log_unit, "_rk_log_unit_of", [(DOTTED_X,)]),
     (:js_dot_log1p, "_rk_log1p_of", [(DOTTED_X,)]),
     (:js_dot_log1p_neg, "_rk_log1p_neg_of", [(DOTTED_X,)]),
+    (:js_dot_softplus_sum, "_rk_log_of", [(DOTTED_X,)]),
+    (:js_dot_written_sum, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
     (:js_dot_written, "_rk_log_sigmoid", [(DOTTED_X,)]),
     (:js_dot_written_minus, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
     (:js_dot_written_minus_of_minus, "_rk_log1m_sigmoid", [(DOTTED_X,)]),

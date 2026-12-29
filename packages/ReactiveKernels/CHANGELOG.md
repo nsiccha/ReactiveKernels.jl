@@ -29,9 +29,14 @@ are recorded in the git history only.
   entries at a time, as it does in a summed plate and as `prepare_nonallocating` did for `log1pexp.(x)`. The latter
   does it for the written-out spellings too. For 1,000 entries `sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))` needs about a
   seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.441 than before.
-  **An entry can differ in its last digit** from Julia's own function, by one unit in the last place. Short arrays, up
-  to 3 or 7 entries by processor, keep Julia's loop in `prepare`. So do other number types, an operand that is spread
-  over the result, and processors with vectors of fewer than four numbers.
+  **The last digits of an entry can differ** from Julia's own function: in these calls by one unit in the last place,
+  and by two at a few arguments just above zero (`log1pexp(0.001488)`). Short arrays, up to 3 or 7 entries by
+  processor, keep Julia's digits. So an entry's last digit can depend on the length of the array. Other number types,
+  an operand that is spread over the result and processors with vectors of fewer than four numbers keep Julia's too.
+- **Fixed, wrong value: an array type's own broadcast of a softplus, with `prepare_nonallocating`.** Where a package
+  defines `Base.broadcasted(::typeof(log1pexp), x::ItsArray)`, that method was not called.
+- **Fixed, wrong value: `rk_log1pexp_nonpositive(x)` for `x` between about 706.9 and 709.7** was `Inf` in a summed
+  plate and with `prepare_nonallocating`. It is `x` there, as when it is called by itself.
 
 ## 0.2.441
 

@@ -344,11 +344,12 @@ function _stable_recipe_op(r::Recipe, producers = ())
         definition === nothing || (definitions[params[position]] = definition)
     end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, params...), Expr(:block, form))
-    # `js_source` reads this program, with broadcasts of its own.
+    # `js_source` reads this program, with broadcasts of its own, so its calls
+    # stay as they are written.
     rewritten = _stable_rewrites(ast, Tuple(recipes), definitions; asks = types)
     rewritten === ast && return r.op
     constants, callables = _lowering_tables(Any[q.op for q in recipes])
-    _StableRecipeOp(compile(rewritten), constants, _native_table(rewritten, callables))
+    _StableRecipeOp(_compile_as_written(rewritten), constants, _native_table(rewritten, callables))
 end
 # Recipe `r` at table position `slot` as the statement over `args` that the
 # rewrites read, or `nothing` where it keeps its call. A function's call is
