@@ -794,6 +794,7 @@ function __init__()
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
     ReactiveKernels._PR_INDEX_RUN_REFUSAL[] = _index_run_refusal()
+    ReactiveKernels._AD_NEW_ARRAY_LOST[] = _new_array_lost()
     ReactiveKernels._PR_INERT_REFUSAL[] = _inert_operand_refusal()
     ReactiveKernels._DERIVATIVE_REPORTER[] =
         _derivative_report_available() ? _enzyme_derivative_report : missing
@@ -1169,6 +1170,14 @@ end
     :(getfield(args, $(length(args.parameters))).val) : :(nothing)
 @generated _pr_with_slot(args::Tuple, result::Tuple) =
     _pr_slotted_args(args.parameters) ? :((result..., nothing)) : :(result)
+
+# Enzyme snag `registered-enzym-f927f683`. On Julia 1.12 the derivative
+# of `_ad_na_materialize_loop!` can lose the call marked `@noinline` in
+# both modes. Ask the loaded package once, outside differentiated code.
+function _new_array_lost()
+    v"1.12-" <= VERSION < v"1.13-" || return false
+    _lacks_enzyme_repair(:noinline_replaced_calls)
+end
 
 # A generated plate reverse scheduled by index runs (src/plate_reverse_runs.jl)
 # reads the run metadata, an unchanged `Const` tuple holding two index vectors,

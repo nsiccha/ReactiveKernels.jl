@@ -113,12 +113,33 @@ using ReactiveKernels, Test
                 @test (@inferred ReactiveKernels._native_broadcast_materialize(div)) ≈ A ./ exp.(u)
             end
             """
+        # A package image can hide a helper defined after its generator.
+        # Exercise the joined loop and the lazy sum guard in both processes.
+        loop_probe = """
+            let rk = ReactiveKernels, x = [1.0]
+                # Sum x ./ exp(scale). The shared factor makes the generator
+                # check the operand type as well as emit the length checks.
+                step = rk._JoinedCall{rk._rk_div_by_half_of, Tuple{rk._JoinedOperand{1},
+                    rk._JoinedLiteral{exp}, rk._JoinedOperand{2}, rk._JoinedOperand{3}}}
+                loop = rk._JoinedLoop{Tuple{step}, Tuple{Float64},
+                                      Tuple{rk._JoinedEntry{1}}, Tuple{Float64}}()
+                scale = log(4.0)
+                half = exp(-scale / 2)
+                @test (@inferred rk._joined_run!(loop, length(x), nothing, x, scale, half)) ==
+                    (nothing, sum(x ./ exp(scale)))
+                for term in (x, view(x, [1]))
+                    bc = Base.Broadcast.broadcasted(+, term, x)
+                    @test (@inferred rk._pr_guard_argument_type(typeof(bc))) === Float64
+                end
+            end
+            """
         # Loading RK from source preserves the definition worlds of its
         # globals. A later-defined wrapper type must not be referenced by an
         # earlier source-call generator, even for an ordinary RK-owned cache.
         source_probe = """
             using Test, ReactiveKernels
             $matrix_probe
+            $loop_probe
             @kernel affine(x::Float64) = begin
                 y = 2 * x + 1
                 return y
@@ -159,6 +180,7 @@ using ReactiveKernels, Test
         probe = """
             using Test, ReactiveKernels, WarmSourceConsumer
             $matrix_probe
+            $loop_probe
             include($(repr(audit)))
             using .TypeStabilityAudit: findings, rk_or_generated
             const RK = ReactiveKernels

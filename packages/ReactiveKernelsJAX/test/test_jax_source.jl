@@ -2380,7 +2380,7 @@ end
     src = jax_source(jax_cell_shared_length; have = (:theta, :x, :H), want = :total,
                      data = (; x, H = 5))
     device_part = split(string(src), "\ndef kernel")[2]
-    @test occursin(r"jax\.vmap\(\w+_cell\w*, in_axes=\(0, None, None\)\)\(theta, x, H\)", device_part)
+    @test occursin(r"_rk_vmap\(\w+_cell\w*, in_axes=\(0, None, None\)\)\(theta, x, H\)", device_part)
     @test occursin(r"jnp\.arange\(2, H\w* \+ 1\)", device_part)
     @test occursin(r"jnp\.full\(\(H\w*,\), t", device_part)
     # The loop belongs to the called authored helper. Follow that call

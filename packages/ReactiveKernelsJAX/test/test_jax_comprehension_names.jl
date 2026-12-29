@@ -1,6 +1,6 @@
 module JAXComprehensionNameTests
 # A comprehension's Python names come from the source (snag
-# jax-source-on-rk-d32d60bd): `c = [f(k) for k in 1:K]` binds the `jax.vmap`
+# jax-source-on-rk-d32d60bd): `c = [f(k) for k in 1:K]` binds the map
 # straight to `c`, over `jnp.arange` itself, with a `lambda` element when the
 # element is one expression and a `def c_element` when it has statements. No
 # `element`/`indices`/`values` scaffolding and no `c = values` alias. Values
@@ -38,11 +38,14 @@ const MIX = (have = (:w, :trans, :b), want = :total,
     # The entries it reads at its own index are its arguments.
     @test occursin("    def c_element(k):\n        def element(i, w_i, trans_i):\n", mix)
     @test occursin("            return w_i * trans_i[k - 1]\n", mix)
-    @test occursin("    c = jax.vmap(c_element)(jnp.arange(1, K + 1))", mix)
-    # `m`'s reads of `c` and `b` stay within `1:K`, but the emitter does not
-    # see that the name `K` is `b.size`: its checks hold while JAX traces, so
-    # its element may be a `lambda` or `m_element`.
-    @test occursin(r"(?m)^    m = jax\.vmap\((lambda k|m_element\))", mix)
+    # Both maps have checks. The values keep their mapped axes and the
+    # single flag that orders the reports comes back unbatched.
+    @test occursin("value, passed = jax.vmap(cell, in_axes, (out_axes, None))(*args)", mix)
+    @test occursin("    c = _rk_vmap(c_element)(jnp.arange(1, K + 1))", mix)
+    # The emitter checks the reads of c and b in m_element because it
+    # does not know K is b.size. Both checks hold while JAX traces.
+    @test occursin("    m = _rk_vmap(m_element)(jnp.arange(1, K + 1), " *
+                   "_rk_entries(c, 0, K), _rk_entries(b, 0, K))", mix)
     # No scaffolding in the kernel's body: no `def element` there (a nested
     # generator's is one level deeper) and no `element`, `indices` or
     # `values` binding. (The inner sum names its `values` in `c_element`: the
