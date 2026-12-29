@@ -398,9 +398,12 @@ end
 @kernel rs_shared_mapped(theta, w) = begin a = map(buffered, (w,)); s = sum(theta .* a[1]); y = s + sum(buffered(theta .+ 1)) end
 @kernel rs_shared_entry(theta, w) = begin p = plate(w[1:1]) do x; buffered(w .* x); end; s = sum(theta .* p[1]); y = s + sum(buffered(theta .+ 1)) end
 @kernel rs_shared_total(theta, w) = begin p = sum(plate(w[1:1]) do x; buffered(w .* x); end); s = sum(theta .* p); y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_two(theta, w) = begin (a, n) = (buffered(w), sum(w)); s = sum(theta .* a) + 0 * n; y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_pair(theta, w) = begin (a, n) = paired(w); s = sum(theta .* a) + 0 * n; y = s + sum(buffered(theta .+ 1)) end
 @testset "position batching without cells: $name" for (name, kernel) in (
         ("a call", rs_shared_call), ("a record", rs_shared_record), ("a function of Julia", rs_shared_mapped),
-        ("the entry of one cell", rs_shared_entry), ("the total of one cell", rs_shared_total))
+        ("the entry of one cell", rs_shared_entry), ("the total of one cell", rs_shared_total),
+        ("two values", rs_shared_two), ("two values of a call", rs_shared_pair))
     thetas, w = [0.1 0.4 0.7; 0.2 0.5 0.8], [1.0, 2.0]
     want = [sum(h .* fresh(w)) + sum(fresh(h .+ 1)) for h in eachcol(thetas)]
     @test [prepare(kernel)(h, w) for h in eachcol(thetas)] ≈ want
@@ -450,10 +453,11 @@ end
 @kernel rs_scan_first(x::V, w::V, s::V, t::Vector{V}) = begin
     y = sum(plate(t) do ti; p = scan(s; init = 0.0) do r, a; (r + a, buffered(a .* w)); end; sum(p[1] .* ti) + sum(buffered(x .* ti)); end)
 end
-@testset "an entry of a scan in a cell: $name" for (name, kernel, at) in (
-        ("the last", rs_scan_entry, 3), ("the last state", rs_scan_state, 3), ("the first", rs_scan_first, 1))
-    inputs = (; x = [0.4, 0.3], w = W, s = [1.5, 0.5, 0.8], t = [[1.0, 2.0], [3.0, 5.0], [1.0, 2.0]])
-    want = sum(sum(fresh(inputs.s[at] .* W) .* ti) + sum(fresh(inputs.x .* ti)) for ti in inputs.t)
+# The entries of several steps are one array, in plain Julia too, so the first is read of a scan of one step.
+@testset "an entry of a scan in a cell: $name" for (name, kernel, s) in (
+        ("the last", rs_scan_entry, [1.5, 0.5, 0.8]), ("the last state", rs_scan_state, [1.5, 0.5, 0.8]), ("the first", rs_scan_first, [1.5]))
+    inputs = (; x = [0.4, 0.3], w = W, s, t = [[1.0, 2.0], [3.0, 5.0], [1.0, 2.0]])
+    want = sum(sum(fresh(last(s) .* W) .* ti) + sum(fresh(inputs.x .* ti)) for ti in inputs.t)
     for prepared in (prepare, prepare_nonallocating), names in ((), (:t,), (:s,), (:w, :s), (:w, :s, :t), (:x, :w, :s, :t))
         rest = [v for (name, v) in pairs(inputs) if !(name in names)]
         k = prepared(kernel; bound = NamedTuple{names}(inputs))

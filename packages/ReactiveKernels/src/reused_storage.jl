@@ -169,7 +169,6 @@ function _reusing_calls(p::Plan, given = nothing)
         (others || !isempty(asked) || _any_of(v -> id(v) in inputs, _items(r.inputs))) && (calls += 1)
         others || !_gives_numbers(r) && !_all_of(v -> id(v) in data, _items(r.inputs)) || _holds_function(r.op) ||
             foreach(v -> push!(data, id(v)), r.outputs)
-        length(r.outputs) == 1 || continue
         form = _reuses_entries(r) ? Int[] : _reuses_storage(r) || _kept_form_of(r, asked)
         form === false && continue
         push!(forms, i => form)
@@ -230,8 +229,8 @@ function _kept_locals(p::Plan, indices, q::Plan, given = nothing, beside::Int = 
     for (i, form) in _reused_recipes(p, given, beside)
         i in indices || continue
         r = p.recipes[i]
-        kept[names[canon_id(q.graph, only(r.outputs).id)]] =
-            form isa Bool ? form : Any[names[canon_id(q.graph, r.inputs[k].id)] for k in form]
+        foreach(v -> kept[names[canon_id(q.graph, v.id)]] =
+            form isa Bool ? form : Any[names[canon_id(q.graph, r.inputs[k].id)] for k in form], r.outputs)
     end
     kept
 end
@@ -276,6 +275,13 @@ function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{V
     foreach(r -> r.op isa _AuthoredPlateLike && canon_id(g, only(r.outputs).id) in folded ? push!(kept, r) :
         _push_kept!(kept, r, graph, () -> id[] -= 1), recipes)
     _partial_subplan(private[], have, want, kept)
+end
+# The part of a batched kernel that is computed once for all positions, as a program of its own: every position reads
+# its values after the calls of the earlier ones.
+function _kept_shared_part(parts)
+    shared = parts.prefix
+    _reusing_calls(shared)[1] + _reusing_calls(parts.residual)[1] > 1 || return shared
+    _kept_subplan(shared, shared.have, shared.want, shared.recipes)
 end
 # What to copy so that the values `ids` of `recipes` can be read after later calls. A value can be a part of what an
 # earlier recipe's call gave, as `v.a` and `v[1]` are. First the recipes that give a copy of their value, which costs

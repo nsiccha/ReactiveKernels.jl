@@ -1457,28 +1457,35 @@ struct _PlateWhole{T}
 end
 struct _PlateUnsized end
 @inline _plate_size(x::Base.IEEEFloat) = (low = _plate_power_below(x); _PlateSize(low, low + low))
-@inline _plate_size(x::Number) = (size = abs(x); _PlateSize(size, size))
+@inline _plate_size(x::Union{AbstractFloat,Integer,Rational,Complex}) = (size = abs(x); _PlateSize(size, size))
+# A number type of a package need not have `abs`: its value stands for its size, with its sign.
+@inline _plate_size(x::Real) = _PlateSize(x, x)
 @inline _plate_size(x::Union{_PlateSize,_PlateUnsized}) = x
 @inline _plate_size(x) = _PlateWhole(x)
 # 0 for a number below the normal ones, and `Inf` for one that is not finite. A shader keeps a `Float64` in 32 bits and
 # has a method of its own.
 @inline _plate_power_below(x::T) where {T<:Base.IEEEFloat} =
     reinterpret(T, reinterpret(Base.uinttype(T), x) & Base.exponent_mask(T))
-# The size of `f(args...)`, a product, a power or an inverse of sizes, which grows with all of them or falls with its only
-# one; and its value where no argument has a size.
+# The size of `f(args...)`, a product, a power or an inverse of sizes, which grows with all of them, or falls with the only
+# one of an inverse or a negative power; and its value where no argument has a size.
 @inline function _plate_step(f::F, args::Vararg{Any,N}) where {F,N}
     _plate_has_size(args...) || return f(map(_plate_whole, args)...)
     _plate_has_whole(args...) && return _PlateUnsized()
-    _plate_between(f(map(_plate_low, args)...), f(map(_plate_high, args)...))
+    low, high = f(map(_plate_low, args)...), f(map(_plate_high, args)...)
+    _plate_falls(f, args...) ? _plate_between(high, low) : _plate_between(low, high)
 end
+@inline _plate_falls(f, args::Vararg{Any,N}) where {N} = false
+@inline _plate_falls(::typeof(inv), x) = true
+@inline _plate_falls(::typeof(^), x, power::Real) = power < 0
+@inline _plate_falls(::typeof(Base.literal_pow), ::typeof(^), x, ::Val{P}) where {P} = P isa Real && P < 0
 @inline _plate_has_size() = false
 @inline _plate_has_size(x, rest::Vararg{Any,N}) where {N} = _plate_has_size(rest...)
 @inline _plate_has_size(::Union{_PlateSize,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
 @inline _plate_has_whole() = false
 @inline _plate_has_whole(x, rest::Vararg{Any,N}) where {N} = _plate_has_whole(rest...)
 @inline _plate_has_whole(::Union{_PlateWhole,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
-@inline _plate_between(x::Real, y::Real) = _PlateSize(min(x, y), max(x, y))
-@inline _plate_between(x, y) = _PlateUnsized()
+@inline _plate_between(low::Real, high::Real) = _PlateSize(low, high)
+@inline _plate_between(low, high) = _PlateUnsized()
 @inline _plate_low(x) = x
 @inline _plate_low(x::_PlateSize) = x.low
 @inline _plate_high(x) = x

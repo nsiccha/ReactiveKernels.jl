@@ -972,11 +972,14 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
         end
         append!(moved !== nothing && assigned !== nothing && _symbol_in(assigned, moved) ? prefix : statements,
                 _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
-        # A branch assigns what is read of a scan, which runs there.
-        kept !== nothing && moved === nothing && Meta.isexpr(statement, :if) && !isempty(kept) || continue
+        # A branch assigns what is read of a scan, which runs there, and one statement can assign two values.
+        several = Meta.isexpr(statement, :(=), 2) && Meta.isexpr(statement.args[1], :tuple)
+        kept !== nothing && moved === nothing && (several || Meta.isexpr(statement, :if)) && !isempty(kept) || continue
         for name in _local_symbols!(Set{Symbol}(), statement)
-            _symbol_get(kept, name, false) === true || continue
-            append!(statements, _kept_statements(Expr(:(=), names[name], names[name]), true))
+            keep = _symbol_get(kept, name, false)
+            keep === true || several && keep isa Vector{Any} || continue
+            append!(statements, _kept_statements(Expr(:(=), names[name], names[name]),
+                keep === true || Any[_rewrite_embedded(a, names, op_offset) for a in keep]))
         end
     end
     returned = _rewrite_embedded(
