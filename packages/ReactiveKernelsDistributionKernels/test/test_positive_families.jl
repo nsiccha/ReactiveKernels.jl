@@ -45,6 +45,18 @@ end
     @test shapes(0.0, 1.0, 2.0) == log(2.0)
     @test linked(0.0, 0.0, 2.0) == linked(1.0, 0.0, 2.0) == 0.0
     @test shapes(0.0, -1.0, 2.0) === shapes(1.0, 1.0, NaN) === -Inf
+    # `logbeta` overflows for two shapes near the largest number, also where one
+    # is much smaller. The density at an end is zero there as for all above one.
+    large = (1.0e289, 1.01e290, 2.0^970, 1.0e293, 1.0e300, 1.0e305, 2.55e305, 2.555e305, 1.0e306, 1.7e308, floatmax(Float64))
+    @testset "large shapes $a and $b" for a in large, b in large
+        @test shapes(0.0, a, b) === shapes(1.0, a, b) === -Inf
+        isfinite(a + b) && @test linked(0.0, log(a) - log(b), a + b) === linked(1.0, log(a) - log(b), a + b) === -Inf
+    end
+    # Once these two pass, the stand-in `_subtract_large_logbeta` can go.
+    @testset "`logbeta` of SpecialFunctions for two large shapes" begin
+        @test_broken SpecialFunctions.logbeta(1.0e306, 1.0e306) ≈ -1.3862943611198906e306
+        @test_broken SpecialFunctions.logbeta(2.555e305, 2.555e305) ≈ -3.541982092661321e305
+    end
     # Infinite log odds leave a shape of zero and NaN ones no shape.
     @testset "log odds $logit_mu" for logit_mu in (Inf, -Inf, NaN), precision in (1e-310, 1.0, 2.0, Inf), x in points
         @test linked(x, logit_mu, precision) === -Inf
@@ -68,29 +80,122 @@ end
     end
 end
 
+# Over fixed observations the logarithms are taken once, when these are bound, and
+# the normalization once a call.
+@kernel beta_rows_by_shapes(x::Vector{Float64}, a::Float64, b::Float64) = begin
+    rows = plate(x) do xi
+        S.beta(a, b).logpdf(xi)
+    end
+    lp::Float64 = sum(rows)
+end
+@kernel beta_rows_by_log_odds(x::Vector{Float64}, t::Float64, p::Float64) = begin
+    rows = plate(x) do xi
+        S.beta(; logit_mu = t, precision = p).logpdf(xi)
+    end
+    lp::Float64 = sum(rows)
+end
+# The program as one tree: a plate's loop stands in it as an object that holds its code.
+opened(ex) = ex isa Expr ? Expr(ex.head, map(opened, ex.args)...) :
+    ex isa ReactiveKernels._PlateProgram ? opened(ex.ast) : ex
+# What `ex` sets outside its loops, as pairs of a name and its value, and the first
+# arms of the conditions inside them.
+function outside_and_arms!(set, arms, ex, in_loop = false)
+    ex isa Expr || return set, arms
+    in_loop || !(ex.head === :(=) && ex.args[1] isa Symbol) || push!(set, ex.args[1] => ex.args[2])
+    in_loop && ex.head === :if && push!(arms, ex.args[2])
+    foreach(arg -> outside_and_arms!(set, arms, arg, in_loop || ex.head in (:while, :for)), ex.args)
+    set, arms
+end
+expressions(ex) = ex isa Expr ? Any[ex; mapreduce(expressions, vcat, ex.args; init = Any[])] : Any[ex]
+reads(ex, name) = any(x -> x isa Symbol && contains(String(x), name), expressions(ex))
+# The arms of an ordinary row: the innermost ones that read a logarithm bound with the
+# observations. The program can hold several copies of its loop.
+function ordinary_arms(program)
+    set, arms = outside_and_arms!(Pair{Symbol,Any}[], Any[], opened(program))
+    logs(arm) = reads(arm, r"log_x|log1m_x")
+    set, filter(arm -> logs(arm) && !any(x -> Meta.isexpr(x, (:if, :elseif)) && logs(x), expressions(arm)), arms)
+end
+# Such an arm reads both logarithms and one of the names `normalizations`, and calls
+# only these functions.
+only_arithmetic(arm, normalizations) = reads(arm, "log_x") && reads(arm, "log1m_x") &&
+    any(in(normalizations), filter(x -> x isa Symbol, expressions(arm))) &&
+    all(x -> x.args[1] isa GlobalRef && x.args[1].name in (:+, :-, :*, :_plate_read, :_broadcast_getindex, :_native_mul),
+        filter(x -> Meta.isexpr(x, :call), expressions(arm)))
+@testset "beta over fixed observations: what a call still computes, $name" for (name, density, parameters, normalization) in (
+        ("by the shapes", beta_rows_by_shapes, (2.5, 4.0), "log_beta"),
+        ("by the log odds", beta_rows_by_log_odds, (-0.4, 6.0), "shared_normalization"))
+    xs = [0.02, 0.3, 0.5, 0.97, 0.0, 1.0, -0.1]
+    f = prepare(density; want = :lp, bound = (; x = xs))
+    logs = [0 < x < 1 ? log(x) : 0.0 for x in xs], [0 < x < 1 ? log1p(-x) : 0.0 for x in xs]
+    @test all(in(filter(c -> c isa Vector{Float64}, collect(Any, f.constants))), logs)
+    # The normalization is computed before the rows, and every arm of an ordinary row
+    # reads it and the bound logarithms and calls nothing but arithmetic.
+    set, arms = ordinary_arms(code_expr(f))
+    before = [name for (name, value) in set if contains(String(name), normalization) && value isa Expr]
+    @test !isempty(arms) && all(arm -> only_arithmetic(arm, before), arms)
+    inner = prepare(density; want = :lp, bound = (; x = xs[1:4]))
+    @test inner(parameters...) ≈ sum(prepare(density; want = :lp)([x], parameters...) for x in xs[1:4])
+    @test f(parameters...) === -Inf
+end
+# With log odds and precision given, the density is not taken from the two shapes,
+# of which one can be too small for a `Float64`. For log odds `t` far from 0, or a
+# very small precision `p`, the smaller shape `s` is about `p * exp(-abs(t))`, and
+# the density `s * x^(a - 1) * (1 - x)^(b - 1)`.
+@testset "beta by log odds where a shape is too small: $x, $t, $p" for (x, t, p) in (
+        (0.5, 745.0, 1.0), (0.97, 745.0, 1.0), (0.02, -745.0, 1.0), (0.5, -800.0, 2.0), (0.02, 40.0, 1.0e-310))
+    near, far = t > 0 ? (log(x), log1p(-x)) : (log1p(-x), log(x))
+    @test prepare(beta_rows_by_log_odds; want = :lp)([x], t, p) ≈ (p - 1) * near - far + log(p) - abs(t) rtol = 1e-12
+end
+
+# Enzyme's slopes against `limits`. `faults` are wrong slopes that were read with registered
+# Enzyme and are the backend's: a release may repair them, so there each is that number or
+# its limit. A build of Enzyme's `dogfood` line has the faults `on_dogfood` too, and else the
+# limits. `known` are wrong slopes that come from the law itself, on every line.
+dogfood_repairs(name) = isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(name)
+function test_enzyme_beta_slopes(name, slopes, points, limits, faults; on_dogfood = Dict(), known = Dict())
+    ours = isdefined(Enzyme, :require_dogfood_repairs)
+    build = ours ? " of the `dogfood` line with the library $(first(basename(dirname(dirname(Enzyme.dogfood_libenzyme().loaded))), 9))" : ""
+    got = map(slopes, points)
+    test_beta_slopes(got, points, limits, ours ? merge(known, on_dogfood) : known; or_right = ours ? Dict() : faults)
+    right = count(((point, i),) -> beta_slope_agrees(got[findfirst(==(point), points)][i], limits(point...)[i]), collect(keys(faults)))
+    println("  Slopes of `beta` ", name, ": Enzyme has ", right, " of ", length(faults), " right that were read as wrong (Julia ", VERSION,
+        ", Enzyme ", pkgversion(Enzyme), build, ", EnzymeCore ", pkgversion(Enzyme.EnzymeCore), ")")
+end
+
 @testset "beta slopes at the ends of its interval are the limits from inside" begin
     law = prepare(S.beta.logpdf; have = (:x, :a, :b), want = :logpdf)
-    slopes(f, point) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, Enzyme.Active.(point)...)[1]
+    slopes(f) = point -> Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, Enzyme.Active.(point)...)[1]
     # The reference: just inside, the slopes are near these numbers or grow without a bound.
     for (x, a, b) in BETA_END_POINTS
-        inside = slopes(law, (x == 0 ? 1e-300 : prevfloat(1.0), a, b))
+        inside = slopes(law)((x == 0 ? 1e-300 : prevfloat(1.0), a, b))
         @test all(isinf(limit) ? sign(near) == sign(limit) && abs(near) > 15 : isapprox(near, limit; atol = 1e-10)
             for (near, limit) in zip(inside, beta_end_slopes(x, a, b)))
     end
-    # Enzyme differentiates `log1p(-x)` to an infinity of the wrong sign at 1.
-    wrong_sign = Dict(((1.0, a, b), 1) => (b > 1 ? Inf : -Inf) for (a, b) in ((1.0, 2.0), (2.0, 3.0), (1.0, 0.5), (0.5, 0.5), (0.5, 2.0)))
+    # The faults were read with Julia 1.10.12, Enzyme 0.13.235 and the library f534cd912 of its `dogfood` line.
     @testset "by the shapes" begin
-        test_beta_slopes([slopes(law, point) for point in BETA_END_POINTS], BETA_END_POINTS, beta_end_slopes, wrong_sign)
+        # An infinity of the wrong sign, `benchmark/enzyme_log1p_sign.jl` (log1p-neg-x-slop-ff7b0d95).
+        # The library 566631ff6 of the `dogfood` line has the repair.
+        wrong_sign = Dict(((1.0, a, b), 1) => (b > 1 ? Inf : -Inf) for (a, b) in ((1.0, 2.0), (2.0, 3.0), (1.0, 0.5), (0.5, 0.5), (0.5, 2.0)))
+        test_enzyme_beta_slopes("by the shapes", slopes(law), BETA_END_POINTS, beta_end_slopes, wrong_sign;
+            on_dogfood = dogfood_repairs(:signed_zero_divisors) ? Dict() : wrong_sign)
+    end
+    @testset "by two extremely large shapes" begin
+        # For the slope of `b / a`, an ordinary number, registered Enzyme divides by
+        # `a * a`, which overflows: `benchmark/enzyme_quotient_of_large_numbers.jl`.
+        @test all(point -> law(point...) == -Inf, BETA_LARGE_POINTS)
+        lost = Dict((point, i) => NaN for point in BETA_LARGE_POINTS for i in 2:3)
+        # By `x` at 1 it has the wrong sign here too.
+        wrong_sign = Dict(((1.0, a, b), 1) => Inf for (a, b) in BETA_LARGE_SHAPES)
+        test_enzyme_beta_slopes("by two extremely large shapes", slopes(law), BETA_LARGE_POINTS, beta_end_slopes,
+            merge(lost, wrong_sign); on_dogfood = dogfood_repairs(:signed_zero_divisors) ? Dict() : wrong_sign)
     end
     @testset "by the log odds" begin
         linked = prepare(S.beta.logpdf; have = (:x, :logit_mu, :precision), want = :logpdf)
-        # At a precision of 2 both shapes are one. The compiler then puts 0 for
-        # `shape - 1` in the arm of `shape == 1`, and Enzyme's slope loses `log(0)`:
-        # `benchmark/enzyme_slope_in_equality_branch.jl`.
-        known = Dict(((0.0, 0.0, 1.0), 2) => NaN, ((0.0, 0.0, 4.0), 2) => NaN,
-            ((1.0, 0.0, 1.0), 1) => -Inf, ((1.0, 0.0, 4.0), 1) => Inf,
-            (((x, 0.0, 2.0), 2) => 0.0 for x in (0.0, 1.0))..., (((x, 0.0, 2.0), 3) => 1.0 for x in (0.0, 1.0))...)
-        test_beta_slopes([slopes(linked, point) for point in BETA_ODDS_END_POINTS], BETA_ODDS_END_POINTS, beta_odds_end_slopes, known)
+        wrong_sign = Dict(((1.0, 0.0, 1.0), 1) => -Inf, ((1.0, 0.0, 4.0), 1) => Inf)
+        # Two infinite parts of the shapes' slopes cancel in the law's own arithmetic,
+        # which promises no slopes there. The generated gradient and `jax.grad` have it too.
+        test_enzyme_beta_slopes("by the log odds", slopes(linked), BETA_ODDS_END_POINTS, beta_odds_end_slopes, wrong_sign;
+            on_dogfood = dogfood_repairs(:signed_zero_divisors) ? Dict() : wrong_sign, known = BETA_ODDS_KNOWN)
     end
 end
 

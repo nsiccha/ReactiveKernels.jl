@@ -3,10 +3,25 @@
 ## 0.1.58
 
 - **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
-  `x = 1` for all shapes. It is now the density of `Distributions.Beta(a, b)`
-  there: finite where the shape on that side is 1, so `beta(1, b)` has
+  `x = 1` for all shapes. For finite shapes it is now the limit from inside the
+  interval: finite where the shape on that side is 1, so `beta(1, b)` has
   `log(b)` at 0, and `Inf` where that shape is below 1. With finite parameters
-  in the law's domain, the density at every other `x` is what it was.
+  in the law's domain, the density at every other `x` is what it was. Between
+  the ends it is still wrong (`Inf` or `NaN`) for two shapes as large as
+  2.555e305 or 1e306, where `logbeta` of SpecialFunctions 2.9.2 overflows. At the
+  ends a formula of our own stands in for it.
+  On the CPU tested, JAX 0.12.2.dev20261226 treated an `x` closer to 0 than
+  2.2250738585072014e-308 as zero, on either side of it, so it returns the
+  density of the end there. For such a negative `x` it returned `-Inf` before,
+  which is right.
+- **Faster:** in a `plate` over observations bound with `prepare(...; bound)`, the
+  density of `beta` takes `log(x)` and `log1p(-x)` once, when they are bound, and the
+  normalization once a call. It took the normalization in every row, and by the log
+  odds both logarithms too. This holds for observations from 2.2250738585072014e-308
+  up to below 1 and both shapes from 1e-290 to 1e290. In the form by log odds it also
+  needs a finite positive precision, finite log odds and `exp(-abs(logit_mu))` of at
+  least 1e-290. Any other row computes its own logarithms, its own normalization or both.
+  The gradient of `gradient_kernel` still takes the logarithms in every row.
 - **Fixed:** `beta(; logit_mu, precision).logpdf(x)` was `NaN` inside the
   interval for `logit_mu = NaN`, and for infinite log odds with infinite
   precision. It is `-Inf`, as for shapes that are `NaN`.
@@ -14,13 +29,16 @@
   `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
 - **Fixed:** all slopes of `beta(a, b).logpdf(x)` at 0 and 1 were 0. For finite
   shapes they are now the limits of the slopes inside the interval, by `x`, `a`
-  and `b`, as the docstring states. Enzyme 0.13.235 gives the slope by `x` at
-  `x = 1` the wrong infinity for the shapes (1, 2), (2, 3), (1, 0.5), (0.5, 0.5)
-  and (0.5, 2), of the eight pairs that were tested.
+  and `b`, as the docstring states. Rounding can turn a very small slope by a
+  shape into 0 or give it the wrong sign, as the docstring shows.
+- **Enzyme 0.13.235 does not give all of these slopes.** The one by `x` at `x = 1`
+  is the wrong infinity for the shapes (1, 2), (2, 3), (1, 0.5), (0.5, 0.5) and
+  (0.5, 2), of the eight ordinary pairs that were tested. For the five pairs above
+  2.5e305 that were tested it is too, and the slopes by `a` and `b` are `NaN` at
+  both ends.
 - **Changed:** the slopes of `beta(; logit_mu, precision).logpdf(x)` at 0 and 1 were
   0 too. They are not promised yet: at `x = 0` and `logit_mu = 0` the one by
-  `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested. Enzyme gives
-  0 for 2.
+  `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested.
 
 ## 0.1.57
 

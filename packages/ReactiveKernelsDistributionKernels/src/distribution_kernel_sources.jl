@@ -1353,46 +1353,80 @@ end
 # derivative can overflow. The shifted recurrence uses its supplied log odds.
 ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
 
+# A stand-in for `value - logbeta(a, b)` at an end of the interval, where both
+# shapes are above `_large_shape()`. `logbeta` of SpecialFunctions 2.9.2 overflows
+# for two finite shapes of about 2.6e305: `logbeta(1e306, 1e306)` is NaN, and the
+# density at an end was -Inf - NaN. No repair of it is planned (KB row 13oe6fq).
+# test_positive_families.jl fails once the two calls are right: then this goes.
+# It is the leading part of Stirling's formula. The rest is below the rounding of
+# shapes this large. Each part is added on its own, since their sum can overflow.
+ReactiveKernels.@_record_source @inline _large_shape() = 1.0e290
+ReactiveKernels.@_record_source @inline _subtract_large_logbeta(value, a, b) =
+    value + a * log1p(b / a) + b * log1p(a / b)
+
+# Whether the rows of a plate can share the normalization of these two shapes.
+# Its slopes, summed over many rows and times a shape, are then still finite.
+ReactiveKernels.@_record_source @inline _shares_logbeta(a, b) =
+    1.0e-290 <= min(a, b) && max(a, b) <= _large_shape()
+
+# The logarithm of `x^(a - 1) * (1 - x)^(b - 1)`. At an end one power is infinite or
+# zero, and 1 where its shape is one: its slope by that shape is `log(0)`, which
+# `xlogy` keeps. It takes the end as a number, since the slope by x is not 0 / 0.
+ReactiveKernels.@_record_source @inline _beta_powers(x, a, b) =
+    (x == 0 && a == 1 ? LogExpFunctions.xlogy(a - 1, 0.0) : (a - 1) * log(x)) +
+    (x == 1 && b == 1 ? LogExpFunctions.xlogy(b - 1, 0.0) : (b - 1) * log1p(-x))
+
 # Continuous unit-interval family with two positive shapes. `cdf` is the
 # regularized incomplete beta I_x(a, b); `quantile` its inverse.
 @kernel _beta_linked_logpdf(x::Float64, logit_mu::Float64, precision::Float64) = begin
-    inside::Bool = 0 <= x && x <= 1
-    log_x::Float64 = 0 < x && x < 1 ? log(x) : 0.0
-    log1m_x::Float64 = 0 < x && x < 1 ? log1p(-x) : 0.0
+    # An ordinary row reads `log_x`, `log1m_x`, the shapes and the normalization.
+    # Each is a value of its own, so a plate takes the logarithms of fixed
+    # observations once, when they are bound, and the rest once a call. Any
+    # other row computes its own, and no slope of a shared value is infinite.
+    # The steps without a cost are parts of this one way, for the planner too.
+    ordinary::Bool = _min_normal_shape() <= x && x < 1
+    log_x::Float64 = ordinary ? log(x) : 0.0
+    log1m_x::Float64 = ordinary ? log1p(-x) : 0.0
+    @recipe (cost = 0) given::Bool = 0 < precision && precision < Inf && -Inf < logit_mu && logit_mu < Inf
+    @recipe (cost = 0) shapes = _beta_logit_shapes(given ? logit_mu : 0.0, given ? precision : 1.0)
+    @recipe (cost = 0) shared_a::Float64 = shapes[1]
+    @recipe (cost = 0) shared_b::Float64 = shapes[2]
+    @recipe (cost = 0) shared_odds::Float64 = shapes[3]
+    @recipe (cost = 0) a_minus_one::Float64 = shared_a - 1
+    @recipe (cost = 0) b_minus_one::Float64 = shared_b - 1
+    @recipe (cost = 0) usual::Bool = given && 1.0e-290 <= shared_odds && _shares_logbeta(shared_a, shared_b)
+    @recipe (cost = 0) shared_normalization::Float64 = usual ? -logbeta(shared_a, shared_b) : 0.0
     # Infinite log odds leave a shape of zero, and NaN log odds no shape. Finite
     # ones leave two positive shapes, also where one is too small for a Float64.
-    value::Float64 = if inside && precision > 0 && -Inf < logit_mu && logit_mu < Inf
-        shapes = _beta_logit_shapes(logit_mu, precision)
-        linked_a = shapes[1]
-        linked_b = shapes[2]
-        odds = shapes[3]
-        # B(a+1,b+1) = B(a,b) a b / (precision (1+precision)).
+    value::Float64 = if ordinary && usual
+        a_minus_one * log_x + b_minus_one * log1m_x + shared_normalization
+    elseif !(0 <= x && x <= 1 && precision > 0 && -Inf < logit_mu && logit_mu < Inf)
+        -Inf
+    elseif usual
+        _beta_powers(x, shared_a, shared_b) + shared_normalization
+    else
+        own_shapes = _beta_logit_shapes(logit_mu, precision)
+        linked_a = own_shapes[1]
+        linked_b = own_shapes[2]
+        # B(a+1,b+1) = B(a,b) a b / (precision (1+precision)). `exp(log_odds)` is
+        # `own_shapes[3]` again: read from there, some slopes by `logit_mu` are 0 that
+        # are right so, such as at x = 0.02, log odds of 0 and a precision of 1e-310.
         normalization = if min(linked_a, linked_b) < _min_normal_shape()
             log_odds = ifelse(logit_mu > 0, -logit_mu, logit_mu)
-            log(precision) - log1p(precision) + log_odds - 2 * log1p(odds) -
+            log(precision) - log1p(precision) + log_odds - 2 * log1p(exp(log_odds)) -
                 logbeta(1 + linked_a, 1 + linked_b)
+        elseif (x == 0 || x == 1) && min(linked_a, linked_b) > _large_shape()
+            _subtract_large_logbeta(0.0, linked_a, linked_b)
         else
             -logbeta(linked_a, linked_b)
         end
-        if 0 < x && x < 1
-            (linked_a - 1) * log_x + (linked_b - 1) * log1m_x + normalization
-        else
-            # At an end one power is infinite or zero, and 1 where its shape is
-            # one. The logarithms are taken here, so no other x meets log(0).
-            power = x == 0 && linked_a == 1 ?
-                LogExpFunctions.xlogy(linked_a - 1, 0.0) : (linked_a - 1) * log(x)
-            complement_power = x == 1 && linked_b == 1 ?
-                LogExpFunctions.xlogy(linked_b - 1, 0.0) : (linked_b - 1) * log1p(-x)
-            power + complement_power + normalization
-        end
-    else
-        -Inf
+        _beta_powers(x, linked_a, linked_b) + normalization
     end
 end
 
 const BETA_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _beta_linked_logpdf, logbeta,
-    _logit_mean, _logit_mean_complement
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _beta_linked_logpdf, _beta_powers, logbeta,
+    _large_shape, _logit_mean, _logit_mean_complement, _min_normal_shape, _shares_logbeta, _subtract_large_logbeta
 using SpecialFunctions: beta_inc, beta_inc_inv
 
 import LogExpFunctions
@@ -1426,13 +1460,19 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        # An end is in the support: `0 * log(0)` is 0 where its shape is one,
-        # and its slope by that shape is `log(0)`, which `xlogy` keeps. It takes
-        # the end as a number, since its slope by x is zero there and not 0 / 0.
-        @recipe value::Float64 = a > 0 && b > 0 && 0 <= x && x <= 1 ?
-            (0 < x && x < 1 ? a_minus_one * log(x) + b_minus_one * log1p(-x) :
-             (x == 0 && a == 1 ? LogExpFunctions.xlogy(a_minus_one, 0.0) : a_minus_one * log(x)) +
-             (x == 1 && b == 1 ? LogExpFunctions.xlogy(b_minus_one, 0.0) : b_minus_one * log1p(-x))) - logbeta(a, b) : -Inf
+        # As in `_beta_linked_logpdf`: what an ordinary row reads is shared, and
+        # any other row computes its own. The steps without a cost leave the
+        # planner the way it takes: these shapes if given, else the log odds.
+        @recipe (cost = 0) ordinary::Bool = _min_normal_shape() <= x && x < 1
+        @recipe (cost = 0) log_x::Float64 = ordinary ? log(x) : 0.0
+        @recipe (cost = 0) log1m_x::Float64 = ordinary ? log1p(-x) : 0.0
+        @recipe (cost = 0) usual::Bool = _shares_logbeta(a, b)
+        @recipe (cost = 0) log_beta::Float64 = usual ? logbeta(a, b) : 0.0
+        # Both ends are in the support.
+        @recipe value::Float64 = ordinary && usual ? a_minus_one * log_x + b_minus_one * log1m_x - log_beta :
+            a > 0 && b > 0 && 0 <= x && x <= 1 ?
+            ((x == 0 || x == 1) && min(a, b) > _large_shape() ? _subtract_large_logbeta(_beta_powers(x, a, b), a, b) :
+             _beta_powers(x, a, b) - (usual ? log_beta : logbeta(a, b))) : -Inf
         value
     end
     cdf(x::Float64)::Float64 =
@@ -2299,14 +2339,19 @@ const gamma = _OTHER_DISTRIBUTION_BINDINGS[11]
 Beta law of `x` in `[0, 1]` with shapes `a > 0` and `b > 0`: the same law as
 `Distributions.Beta(a, b)`. For nonpositive or NaN shapes, `logpdf` returns `-Inf`.
 
-For finite shapes the slopes of `logpdf` by `x`, `a` and `b` at `x = 0` and `x = 1`
-are by convention the limits of the slopes inside the interval, which can be infinite.
+For finite shapes the slopes of `logpdf` by `x`, `a` and `b` at `x = 0` and `x = 1` are by
+convention the limits of the slopes inside the interval, which can be infinite. Rounding
+can turn a very small one into 0 or give it the wrong sign: by `b` at `x = 0`,
+`gradient_kernel` returns 0 for the shapes (0.5, 1e16) and about -2e-16 for
+`(eps(), prevfloat(2.0))`, where the limit is about 1e-16.
+At `x = 0` and `x = 1` Enzyme 0.13.235 returns `NaN` by `a` and `b` for the five pairs of
+shapes above 2.5e305 that were tested. At `x = 1` it returns the wrong infinity by `x` for
+these and for some smaller shapes, such as (2, 3).
 The sign of an infinite slope at `x = -0.0` is not promised.
 
 The form by log odds, `logit_mu` with `precision`, does not promise its slopes there yet.
 At `x = 0`, `logit_mu = 0` and `precision = 2`, for example, the limit by `logit_mu` is
-`-Inf`: `gradient_kernel` and `jax.grad` return `NaN`, and Enzyme 0.13.235 returns 0.
-The limit by `precision` is `-Inf` too, and Enzyme returns about 1.
+`-Inf`: `gradient_kernel`, `jax.grad` and Enzyme 0.13.235 return `NaN`.
 
 Named bindings: supply `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu`.
 
