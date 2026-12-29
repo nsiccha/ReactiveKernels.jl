@@ -421,9 +421,130 @@ end
     @test prepare_batched(rs_batched_number; batched = :x)(xs, W) ≈ want
     @test vectorize(prepare(rs_batched_number); batched = :x)(xs, W) ≈ want
 end
+# Each position reads the shared result before calling the same function on its own input.
+# Two readers make the scan keep its trajectory. A single reader can run the scan itself.
+@kernel rs_shared_scan(theta, w, scale) = begin
+    p = scan(w; init = 0.0) do c, x
+        (c + x, buffered(x .* w))
+    end
+    l = p[end]
+    n = length(p)
+    s = sum(theta .* l) * n
+    y = s + scale * sum(buffered(theta))
+end
+@kernel rs_shared_pipe(theta, w, g) = begin
+    p = plate(w[1:1]) do x
+        (w .* x) |> g
+    end
+    s = sum(theta .* p[1])
+    y = s + sum(g(theta))
+end
+@kernel rs_shared_map(theta, w, g) = begin
+    p = scan(w; init = 0.0) do c, x
+        (c + x, map(g, (w .* x,)))
+    end
+    l = last(p)
+    s = sum(theta .* l[1])
+    y = s + sum(theta |> g)
+end
+@kernel rs_shared_slice(theta, w, g) = begin
+    p = scan(w[1:1]; init = w) do c, x
+        q = g(c .* x)
+        (q, q)
+    end
+    l = p[1:1]
+    s = sum(theta .* l[1])
+    y = s + sum(g(theta))
+end
+@testset "shared entries across positions: $name" for (name, spec, extra, julia) in (
+        ("materialized scan", rs_shared_scan, (; scale = 1.5),
+            (h, w) -> sum(h .* fresh(last(w) .* w)) * length(w) + 1.5 * sum(fresh(h))),
+        ("pipe in a plate", rs_shared_pipe, (; g = buffered),
+            (h, w) -> sum(h .* fresh(first(w) .* w)) + sum(fresh(h))),
+        ("slice of arrays", rs_shared_slice, (; g = buffered),
+            (h, w) -> sum(h .* fresh(first(w) .* w)) + sum(fresh(h))),
+        ("map in a scan", rs_shared_map, (; g = buffered),
+            (h, w) -> sum(h .* fresh(last(w) .* w)) + sum(fresh(h))))
+    theta = [0.1 0.4 0.7; 0.2 0.5 0.8]
+    schedule = NativeScheduling(chunk_size = 2, workers = 1)
+    for (bound, args) in ((NamedTuple(), values(extra)), (extra, ()))
+        scalar = prepare(spec; bound)
+        for reuse in (false, true), options in ((;), (; schedule))
+            k = vectorize(scalar; batched = :theta, reuse, options...)
+            for (positions, w) in ((theta, W), (reverse(theta; dims = 2), W2))
+                @test k(positions, w, args...) ≈ [julia(h, w) for h in eachcol(positions)]
+            end
+        end
+    end
+    fixed = prepare(spec; bound = (; w = W, extra...))
+    k = vectorize(fixed; batched = :theta, reuse = true)
+    for positions in (theta, reverse(theta; dims = 2))
+        @test k(positions) ≈ [julia(h, W) for h in eachcol(positions)]
+    end
+end
+
+plus_one(v) = sum(v) + 1.0
+@kernel rs_number_slice(theta, w::V) = begin
+    p = scan(w; init = 0.0) do c, x
+        q = number(0.1c + x)
+        (q, q)
+    end
+    l = p[2:end]
+    y = sum(l .* theta[1]) + number(theta[2])
+end
+@kernel rs_number_broadcast(theta, w::V) = begin
+    a = number.(w)
+    s = sum(a)
+    y = s * theta[1] + sum(logistic.(a .* theta[2]))
+end
+@kernel rs_number_key(theta, rows) = begin
+    y = sum(plate(rows) do row
+        v = plate(row) do x
+            number(x)
+        end
+        theta[1] * plus_one(v)
+    end)
+end
+@testset "shared arrays of numbers keep their own storage" begin
+    theta = [0.1 0.4 0.7; 0.2 0.5 0.8]
+    w = collect(range(0.1, 2.0; length = 2000))
+    path = accumulate((c, x) -> number(0.1c + x), w; init = 0.0)
+    a = number.(w)
+    for (spec, julia) in ((rs_number_slice, h -> sum(path[2:end]) * h[1] + number(h[2])),
+                          (rs_number_broadcast, h -> sum(a) * h[1] + sum(logistic.(a .* h[2]))))
+        k = vectorize(prepare(spec); batched = :theta, reuse = true)
+        @test @inferred(k(theta, w)) ≈ julia.(eachcol(theta))
+        @test allocated_after(k, theta, w) < sizeof(w) ÷ 2
+        scheduled = vectorize(prepare(spec); batched = :theta, schedule = NativeScheduling(chunk_size = 3, workers = 1))
+        @test scheduled(theta, w) ≈ julia.(eachcol(theta))
+        @test allocated_after(scheduled, theta, w) < 3 * sizeof(w) ÷ 2
+    end
+    # Each row of the inner plate keys a shared call. Its loop still runs inline,
+    # allocating one array per row plus the table, as it does for plain arithmetic.
+    rows = [w[1:50] .+ (i % 3) for i in 1:30]
+    k = vectorize(prepare(rs_number_key); batched = :theta, reuse = true)
+    @test k(theta, rows) ≈ theta[1, :] .* sum(plus_one(number.(row)) for row in rows)
+    @test allocated_after(k, theta, rows) < 3 * sum(sizeof, rows)
+end
+# A call for a new key needs a copy before another call overwrites the
+# buffer. The finished plate can keep those copies, including repeated keys.
+const SHARED_BUFFER = zeros(2000)
+shared_vector(row) = (SHARED_BUFFER .= row; SHARED_BUFFER)
+@kernel rs_shared_vector(theta, rows) = begin
+    y = sum(plate(rows) do row
+        v = shared_vector(row)
+        v[1] * theta[1] + v[2] * theta[2]
+    end)
+end
+@testset "shared entries are copied once per distinct row" begin
+    theta = [0.1 0.4 0.7; 0.2 0.5 0.8]
+    rows = [[x] for x in repeat([1.0, 2.0, 3.0], 10)]
+    k = vectorize(prepare(rs_shared_vector); batched = :theta, reuse = true)
+    @test k(theta, rows) ≈ sum(only, rows) .* sum.(eachcol(theta))
+    @test allocated_after(k, theta, rows) < 6 * sizeof(SHARED_BUFFER)
+end
 # One object stands for one value where cells share a call, so a call that reads such an array is computed for
 # each of its values.
-plus_one(v) = sum(v) + 1.0
 @kernel rs_read_shared(theta, t, g) = begin c = plate(t) do x; v = g(x); plus_one(v); end; y = theta[1] * sum(c) end
 @kernel rs_read_shared_mapped(theta, t, g) = begin c = plate(t) do x; v = map(g, (x,)); plus_one(v[1]); end; y = theta[1] * sum(c) end
 @kernel rs_read_shared_record(theta, t, g) = begin c = plate(t) do x; v = (; a = g(x)); plus_one(v.a); end; y = theta[1] * sum(c) end
