@@ -20,6 +20,7 @@ using RuntimeGeneratedFunctions
 import OutputSignatures
 using InverseFunctions: inverse, NoInverse
 using LinearAlgebra
+import KrylovKit
 using LogExpFunctions
 using Random
 import Random123
@@ -113,6 +114,7 @@ include("stateful.jl")
 include("stateful_cells.jl")
 include("visualization.jl")
 include("display.jl")
+include("inspection.jl")
 include("beta_continued_fraction.jl")
 include("logrising.jl")
 include("gamma_incomplete.jl")
@@ -137,6 +139,7 @@ include("vector_broadcasts.jl")
 include("numerical_failure.jl")
 include("cholesky.jl")
 include("dense_factorizations.jl")
+include("matrix_free_eigen.jl")
 include("identity_matrix.jl")
 include("gaussian_projection.jl")
 include("matvec_rule.jl")
@@ -196,6 +199,7 @@ export rk_log1pexp, rk_log1pexp_nonpositive, rk_expm1, rk_logbesselix
 export rk_cholesky_lower, rk_try_cholesky_lower, rk_try_triangular_solve
 export seldom, only_saves_work
 export rk_try_symmetric_eigen, rk_try_qr, rk_try_svd, rk_try_least_squares
+export rk_try_largest_eigenvalue
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_index,
     random_uniforms, random_normals, random_gamma, random_gammas
@@ -219,6 +223,7 @@ export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_s
     cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppBuildError
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory, calls_input, call_arguments, selected_recipe
+export recipe_source, call_bindings, statement_writes
 export KernelCallee
 # Reactive layer
 export ReactiveState, set!, get!, freeze!, unfreeze!, checkpoint, materialize!

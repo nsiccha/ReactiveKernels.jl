@@ -1,6 +1,7 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
 import Enzyme
 include(joinpath(@__DIR__, "fixtures", "thread_repair_warning.jl"))
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 # `prepare_ad` evaluates a non-allocating kernel once at its exemplars and reads
 # the types, sizes and folded values its steps leave in their slots
@@ -294,16 +295,28 @@ end
     end
 end
 
-@testset "an exemplar that throws warns, and the gradient is right elsewhere" begin
+@testset "an exemplar that throws warns before the first gradient call" begin
     y = abs.(ER_Y) .+ 0.1
     k = er_prepare(ER.logarithms, (:x, :y), (-ER_X, y))
     ad = @test_logs (:warn, r"Non-allocating AD preparation evaluates the program once") match_mode = :any prepare_ad(
         k, AutoEnzyme(mode = Enzyme.Reverse), -ER_X, y; active = :x)
+    if NEW_ARRAY_REFUSED
+        # A failed log left an empty slot. On Julia 1.12, registered
+        # Enzyme 0.13.240 gave -5.928 for +3.890 on the first valid call.
+        check_new_array_refusal(() -> ad_value_and_gradient(ad, ER_X, y), (0,), size(y))
+        # With a filled slot, both the gradient and the domain check work.
+        ad = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), ER_X, y; active = :x)
+    end
     value, g = ad_value_and_gradient(ad, ER_X, y)
     a = ER_X[1] .* y
     @test value ≈ sum(log.(a) .* a)
     @test g ≈ [sum(y .* (log.(a) .+ 1)), 0.0]
     @test_throws DomainError ad_value_and_gradient(ad, -ER_X, y)
+    if NEW_ARRAY_REFUSED || NEW_ARRAY_REPAIRED
+        reference = (sum(log.(a) .* a), [sum(y .* (log.(a) .+ 1)), 0.0])
+        fresh = er_prepare(ER.logarithms, (:x, :y), (-ER_X, y))
+        check_new_array_pushforward(fresh, :x, (-ER_X, y), (ER_X, y), reference, (0,), size(y))
+    end
 end
 
 @testset "gradient setup compiles no refill of a step's buffer" begin

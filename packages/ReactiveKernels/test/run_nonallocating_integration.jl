@@ -19,6 +19,8 @@ const FILES = [
     "test_nonallocating_image_invalidation.jl",
     "test_nonallocating_reduced_broadcasts.jl",
     "test_nonallocating_gradient_lengths.jl",
+    "test_nonallocating_new_arrays.jl",
+    "test_nonallocating_new_array_types.jl",
     "test_literal_broadcast_nonallocating.jl",
     "test_literal_broadcast_nonallocating_ad.jl",
     "test_declared_type_nonallocating.jl",

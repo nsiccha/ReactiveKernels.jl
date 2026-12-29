@@ -33,4 +33,5 @@ The artifact `logs-…` holds the whole logs of both sides, `change` and `main` 
 
 ## Changing the scripts
 
-`python3 -B .github/ci-test/test_request.py` and `python3 -B -I .github/ci-test/test_beside.py` test them in seconds, without Julia.
+`python3 -B .github/ci-test/test_request.py` and `python3 -B -I .github/ci-test/test_beside.py` test the request and comparison without Julia.
+Run `julia --startup-file=no .github/ci-test/test_one_side.jl` on each Julia version to check the test counts and process exit codes. It uses only the standard library.

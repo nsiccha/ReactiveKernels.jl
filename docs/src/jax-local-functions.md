@@ -56,6 +56,12 @@ print(jax_source(deviations; have = (:x, :w), want = :y))
 A splat beside a keyword, as in `f.(args...; k = v)` or `f.(x; options...)`, raises
 `JAXEmissionError`.
 
+## A dotted chain of comparisons
+
+`lo .< x .< hi` is `(lo .< x) .& (x .< hi)`, as in Julia (ReactiveKernelsJAX 0.1.22 and
+later). Unlike `lo < x < hi` it computes every operand. One in the middle, such as `exp.(x)`
+in `lo .< exp.(x) .< hi`, is computed once.
+
 ## A dotted call over a tuple
 
 `f.((a, b), c)` calls `f` for each field and gives the tuple `(f(a, c), f(b, c))`, as in Julia

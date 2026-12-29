@@ -22,6 +22,67 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.457
+
+- **Breaking change for Enzyme derivatives of non-allocating kernels on Julia 1.12.**
+  When a broadcast needs a new array, Enzyme can
+  silently return the wrong value or derivative, or write past the buffer.
+  Forward and reverse calls now throw `ReactiveKernels.NewArrayGradientError`
+  at that step unless Enzyme reports the repair `noinline_replaced_calls`.
+  The stored array may be missing, have different axes or element type,
+  be read as a whole, or share storage with another operand. This includes
+  calls that previously returned correct results, even when the new result
+  is shorter. Preparing again with the current arguments
+  can help when the buffer size changed. A loop reading its own buffer in
+  a different order can still need a new array at the same size.
+  Ordinary kernel evaluation is unchanged.
+
+## 0.2.456
+
+- **Fixed:** code generators no longer treat `Union{}` as an array with
+  stored entries. In JAX data preparation this could stop export before a
+  branch assigned a local variable.
+
+## 0.2.455
+
+- Inspect a kernel without running it. `recipe_source` gives the stored
+  equation, input names, scope and captures. `call_bindings` matches written
+  arguments to inputs and exposes omitted defaults. `statement_writes`
+  reports the writes visible to the kernel's syntax check.
+- Translators can ask `Emission.is_record_type` which structs are represented
+  by fields and `Emission.has_recorded_source` whether Julia selects a method
+  with recorded source. Reading a keyword record no longer evaluates the
+  method's argument type expressions again.
+
+## 0.2.454
+
+- Strict preparation of a regression with bound columns could fail when
+  constructing the fitted mean, even for 31 columns and 31 scalar coefficients.
+  The fit now keeps the argument types and the same arithmetic.
+
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
+
+## 0.2.452
+
+- `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
+  largest eigenvalue of a symmetric positive operator from vector products.
+  Julia uses KrylovKit's Lanczos solver. A failed residual check returns
+  `(NaN, false)`. A successful check can still miss a larger eigenvalue.
+
+## 0.2.451
+
+- `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
+  It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
+  `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
+  ReactiveKernelsCpp 0.1.25, ReactiveKernelsJAX 0.1.22, ReactiveKernelsDerivatives
+  0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
+  already ran these chains and do not change.
+
 ## 0.2.450
 
 - `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped

@@ -12,6 +12,48 @@
 const NEW_ARRAY_REPAIRED = isdefined(Enzyme, :has_dogfood_repair) &&
     Enzyme.has_dogfood_repair(:noinline_replaced_calls)
 
+# Independent of the flag the package sets when it loads the extension.
+# On Julia 1.12 the derivative must stop before an affected broadcast,
+# including in forward mode. The same call in ordinary Julia still works.
+const NEW_ARRAY_REFUSED = VERSION.major == 1 && VERSION.minor == 12 && !NEW_ARRAY_REPAIRED
+
+# Check the actual call, including both sizes. Preparation warnings alone
+# do not establish that the affected derivative stopped.
+function check_new_array_refusal(f, stored, needed, reason = :axes)
+    err = try
+        f()
+        nothing
+    catch e
+        e isa ReactiveKernels.NewArrayGradientError || rethrow()
+        e
+    end
+    @test err isa ReactiveKernels.NewArrayGradientError
+    if err isa ReactiveKernels.NewArrayGradientError
+        @test (err.stored, err.needed, err.reason) == (stored, needed, reason)
+        @test occursin("`noinline_replaced_calls`", sprint(showerror, err))
+    end
+    return err
+end
+
+# Check a single direction against the hand-derived slopes of the first
+# argument. Forward and reverse mode can differ even on the same input.
+function check_new_array_pushforward(k, active, from, to, reference, stored, needed, reason = :axes)
+    direction(x) = reshape([1.0 - 0.3i for i in 1:length(x)], size(x))
+    backend = AutoEnzyme(; mode = Enzyme.Forward)
+    push = prepare_ad_pushforward(k, backend, (direction(first(from)),), from...; active)
+    v = direction(first(to))
+    call() = ad_value_and_pushforward(push, (v,), to...)
+    if NEW_ARRAY_REFUSED
+        check_new_array_refusal(call, stored, needed, reason)
+    else
+        @test NEW_ARRAY_REPAIRED
+        value, derivative = call()
+        expected, slopes = reference
+        @test value ≈ expected
+        @test only(derivative) ≈ sum(slopes .* v)
+    end
+end
+
 # Whether checks with such calls are skipped: wherever the repair is not known to be there. Prints
 # their name, the kind of `calls` they make, how many checks do not run, and what `stays`. A check
 # that stays at the prepared lengths does not show that a gradient comes back to them.

@@ -94,6 +94,7 @@ _joined_exact(f) = f === _joined_product || f === _joined_plus || f === _joined_
 @inline _joined_one_size(x::AbstractMatrix, y::AbstractMatrix) = size(x) == size(y)
 
 const _JOINED_BLOCK = 1024
+const _JoinedNumber = Union{Base.IEEEFloat,Base.BitInteger,Bool}
 
 """
     _joined_run!(loop, n, arrays..., operands...) -> (arrays..., totals...)
@@ -122,6 +123,20 @@ _joined_buffers(ex) = Meta.isexpr(ex, :call) && first(ex.args) == GlobalRef(@__M
     ex.args[4:(3 + _joined_steps(ex.args[2]))] : nothing
 _joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
 
+# The lengths of the steps and then of the sums along `axis`, as statements that
+# name them.
+function _joined_lengths_source(steps, sums, operand, rows, axis)
+    count(::Type{<:_JoinedLiteral}) = 1
+    count(::Type{_JoinedOperand{K}}) where {K} = :(_joined_count($(operand(K)), $axis))
+    count(::Type{_JoinedEntry{K}}) where {K} = rows(K)
+    count(::Type{_JoinedCall{f,Args}}) where {f,Args} =
+        foldl((n, m) -> :(_joined_common($(_joined_exact(f)), $n, $m)), map(count, fieldtypes(Args)))
+    [:($(rows(k)) = $(count(E))) for (k, E) in enumerate((steps..., sums...))]
+end
+
+# The generator needs both `_JoinedNumber` and `_joined_lengths_source`
+# in its definition world, even when the lengths are unused at run time.
+#
 # The loop, in a call of its own with nothing beside it: Enzyme then runs it and
 # its reverse in one pass over the rows.
 @noinline @generated function _joined_rows!(::_JoinedLoop{Steps,Elements,Sums,Totals}, n::Int,
@@ -180,16 +195,6 @@ _joined_steps(::_JoinedLoop{Steps}) where {Steps} = fieldcount(Steps)
     end
 end
 
-# The lengths of the steps and then of the sums along `axis`, as statements that
-# name them.
-function _joined_lengths_source(steps, sums, operand, rows, axis)
-    count(::Type{<:_JoinedLiteral}) = 1
-    count(::Type{_JoinedOperand{K}}) where {K} = :(_joined_count($(operand(K)), $axis))
-    count(::Type{_JoinedEntry{K}}) where {K} = rows(K)
-    count(::Type{_JoinedCall{f,Args}}) where {f,Args} =
-        foldl((n, m) -> :(_joined_common($(_joined_exact(f)), $n, $m)), map(count, fieldtypes(Args)))
-    [:($(rows(k)) = $(count(E))) for (k, E) in enumerate((steps..., sums...))]
-end
 # The length of step `K` along `axis`. `xs` has the loop's vectors or matrices, and
 # `nothing` for a number.
 @inline _joined_rows_of(loop, step, axis::Val, n::Int, xs::Vararg{Any,N}) where {N} =
@@ -224,7 +229,6 @@ const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, mu
     _joined_product, _joined_plus, _joined_minus, <, <=, >, >=, ==, !=, !, &, |,
     zero, one, identity, isnan,
     _rk_div_by_half_of, _rk_div_by_unit_half_of])
-const _JoinedNumber = Union{Base.IEEEFloat,Base.BitInteger,Bool}
 const _JoinedVector = Union{Vector{<:_JoinedNumber},
     SubArray{<:_JoinedNumber,1,<:Vector,<:Tuple{AbstractUnitRange{Int}},true}}
 const _JoinedArray = Union{_JoinedVector,Matrix{<:_JoinedNumber}}
