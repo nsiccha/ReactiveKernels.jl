@@ -1916,7 +1916,9 @@ end
 # Σ over the operand's storage of value × buffer: for a gathered operand
 # (`view(z, g)`, prepared as broadcast extrusion) its parent's length, not the
 # cells'. The buffer is a view of the same index vector (the Enzyme extension
-# builds it from the operand's own indices).
+# builds it from the operand's own indices). An entry whose cotangent is zero, as
+# that of an entry no cell reads, adds nothing even where its value is not finite
+# (`_pr_scaled`).
 @inline _pr_gather_dot(A::Base.Broadcast.Extruded, buffer) = _pr_gather_dot(A.x, buffer)
 function _pr_gather_dot(x::AbstractVector, buffer::SubArray)
     # A buffer in cell order (a plain vector's, or a `:cells` tape's) is indexed
@@ -1924,7 +1926,7 @@ function _pr_gather_dot(x::AbstractVector, buffer::SubArray)
     p, q = _pr_gather_value(typeof(buffer)) ? (_pr_gather_root(x), _pr_gather_root(buffer)) : (x, buffer)
     acc = zero(eltype(p)) * zero(eltype(q))
     @inbounds for j in eachindex(p, q)
-        acc += p[j] * q[j]
+        acc += _pr_scaled(p[j], q[j])
     end
     acc
 end
@@ -3982,11 +3984,12 @@ function _pr_sum_leaves(@nospecialize(T), ex)
     nothing
 end
 
-# A type guard reads the row type of storage only, and `Any` for a lazy value,
-# so a plate over a lazy sum runs the arm with its authored checks, which takes
-# no rule. Every entry of a sum `_pr_sum_leaves` takes apart is converted to its
-# element type `Float64`: the guards of an AD program prepared under the
-# `"vector"` setting read that type (`_pr_lazy_sum_guards`).
+# A type guard reads the row type of storage and of the arrays the compiler keeps
+# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
+# lazy sum runs the arm with its authored checks, which takes no rule. Every
+# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
+# `Float64`: the guards of an AD program prepared under the `"vector"` setting
+# read that type (`_pr_lazy_sum_guards`).
 @generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
     isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
     :(_plate_guard_argument_type(T, atomic...))

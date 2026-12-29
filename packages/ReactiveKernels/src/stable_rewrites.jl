@@ -1426,10 +1426,12 @@ end
 # `x`, or when it is `nothing` what `alternative()` gives.
 _rw_or(x, alternative) = x === nothing ? alternative() : x
 # `lazy` is the context around a lazy denominator's choice
-# (`_rw_div_conditional`), whose arm is `outer`.
+# (`_rw_div_conditional`), whose arm is `outer`: around the outermost one where
+# a choice stands in an arm of another.
 function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     length(outer.args) == 2 || return nothing
-    conditional = _rw_div_conditional(outer, ctx, env)
+    around = lazy === nothing ? ctx : lazy
+    conditional = _rw_div_conditional(outer, ctx, env, around)
     conditional === nothing || return conditional
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
     if hit === nothing
@@ -1440,17 +1442,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             ctx, env, outer, :_rk_div_by_unit_half_of, :_rk_unit_half_scale, c, f, x)
         # The reciprocal before the nearest plate's cells, read by the cells
         # of that plate's copy where it is finite (`_rk_div_by_unit_scale`,
-        # `_rw_loop_version`): in a lazy denominator's arm or a branch arm of
-        # the cell, the plate as seen around the arm's choice
-        # (`_rw_arm_version`).
+        # `_rw_plate_version`).
         operands = Any[c, f, x]
         part = outer.broadcast ? nothing :
-            lazy === nothing ? (ctx.parts ?
-                _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_unit_scale, operands),
-                       () -> _rw_arm_version(ctx, env, :_rk_div_by_unit_scale, operands)) :
-                nothing) :
-            lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
-            nothing
+            _rw_plate_version(around, env, :_rk_div_by_unit_scale, operands)
         half = part === nothing && lazy === nothing && !outer.broadcast ?
             _rw_loop_half(ctx, env, :_rk_unit_half_scale, operands) : nothing
         half === nothing ||
@@ -1464,10 +1459,7 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         ctx, env, outer, :_rk_div_by_half_of, :_rk_half_scale, f, x)
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
-        lazy === nothing ? (ctx.parts ?
-            _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x]),
-                   () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) : nothing) :
-        lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
+        _rw_plate_version(around, env, :_rk_div_by_finite_scale, Any[f, x])
     half = scale === nothing && lazy === nothing && !outer.broadcast ?
         _rw_loop_half(ctx, env, :_rk_half_scale, Any[f, x]) : nothing
     half === nothing ||
@@ -1483,7 +1475,9 @@ end
 # unit-scaled or not, in the copy of the plate where it is finite
 # (`_rk_div_by_unit_scale`, `_rk_div_by_finite_scale`, `_rw_versioned_loop`):
 # the cells that select its arm then read it, and the others never use it.
-function _rw_div_conditional(outer::_RwView, ctx, env)
+# `around` is the context in which the cell chooses: an arm that chooses again
+# passes it on, since the context of an arm hides the plate.
+function _rw_div_conditional(outer::_RwView, ctx, env, around)
     outer.broadcast && return nothing
     denominator = outer.args[2]
     denominator isa Expr && denominator.head === :if && length(denominator.args) == 3 ||
@@ -1499,7 +1493,7 @@ function _rw_div_conditional(outer::_RwView, ctx, env)
     localctx = _RwContext(ctx.recipes, ctx.counts, ctx.params, ctx.reads,
                           ctx.hoisted, _RwLoop[_rw_barrier()], ctx.parts,
                           ctx.vectorize_cells, ctx.named, ctx.program)
-    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env; lazy = ctx)
+    rewritten = Any[_rw_rule_div(_RwView(/, Any[name, arm], false), localctx, env; lazy = around)
                     for arm in arms]
     all(isnothing, rewritten) && return nothing
     results = Any[r === nothing ? Expr(:call, GlobalRef(Base, :/), name, arm) : r
@@ -1781,6 +1775,13 @@ function _rw_arm_version(ctx::_RwContext, env, helper::Symbol, operands)
     plate = last(ctx.loops).plate
     plate === nothing ? nothing : _rw_loop_version(ctx, env, helper, operands, plate)
 end
+
+# The versioned part of the nearest plate around a site: its own cells
+# (`_rw_loop_version`), or those around the branch arms it stands in
+# (`_rw_arm_version`).
+_rw_plate_version(ctx::_RwContext, env, helper::Symbol, operands) = ctx.parts ?
+    _rw_or(_rw_loop_version(ctx, env, helper, operands),
+           () -> _rw_arm_version(ctx, env, helper, operands)) : nothing
 
 # The plate loop `result` (rewritten from `original`) in its two copies
 # (`_rw_loop_version`): where every versioned part allows it, the cells read

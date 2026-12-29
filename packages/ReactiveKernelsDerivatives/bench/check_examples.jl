@@ -62,8 +62,7 @@ function data_of(label, names)
     isempty(keys_of) && error("not in the registry")
     set = PDB.dataset(PDB.posterior(PDB.database(), first(keys_of)))
     bound = Base.invokelatest(All80Registry.REGISTRY[first(keys_of)].bind, PDB.load(set))
-    # The registry has truth values as a `BitVector`, which a kernel with a `Vector{Bool}` does not take.
-    Any[haskey(bound, k) ? (bound[k] isa BitArray ? Array(bound[k]) : bound[k]) : error("the registry has no `$k`") for k in names]
+    Any[haskey(bound, k) ? bound[k] : error("the registry has no `$k`") for k in names]
 end
 
 "One row for each point, with the keys of the scoreboard, or the reason why there is none."

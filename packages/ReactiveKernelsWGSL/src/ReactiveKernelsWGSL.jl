@@ -24,7 +24,7 @@ using ReactiveKernels: Emission, KernelCallee, KernelSpec, Plan, Procedures, Pro
 # The draws (`words.jl`) and plate checks (`storage.jl`, `pairs.jl`),
 # which have methods of their own in a shader.
 import ReactiveKernels: random_fold, random_uniform, _random_signed_uniform, _random_index_candidate, _random_unit,
-    _plate_evalpoly_ready, _plate_square_sum_usable
+    _plate_evalpoly_ready, _plate_square_sum_usable, _plate_key, _plate_full_key
 
 export wgsl_source, wgsl_precision, wgsl_refusals, WGSLEmissionError, WGSLSource, WGSLPrecision, WGSLRefusal, WGSLRefusals
 

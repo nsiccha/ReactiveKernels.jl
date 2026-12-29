@@ -419,6 +419,19 @@ function _inline_qualify(ex, mod::Module, renamed::Dict{Symbol,Symbol})
             end
         end
         return Expr(head, args...)
+    elseif head === Symbol("'") && length(ex.args) == 1
+        # `x'` calls the function that `'` names where the source was written,
+        # so the statement calls it by name, as it does every other function.
+        # Left as `'`, it would mean Base's in the body, and its text would not
+        # read back: Julia prints `'` on a generated name as `var"#x#op1"'`,
+        # which its parser takes for something else.
+        operand = _inline_qualify(ex.args[1], mod, renamed)
+        operand === nothing && return nothing
+        _global_value(mod, head) === Some(Base.adjoint) && !haskey(renamed, head) &&
+            return Expr(:call, GlobalRef(Base, :adjoint), operand)
+        callee = _inline_qualify(head, mod, renamed)
+        callee === nothing && return nothing
+        return Expr(:call, callee, operand)
     end
     args = Any[]
     for arg in ex.args

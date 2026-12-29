@@ -35,6 +35,20 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         desugared = without_line_numbers(desugar_do(call.args...))
         @test desugared == without_line_numbers(:(map((x,) -> x + a, xs; init = 0)))
         @test symbols_read!(Symbol[], desugared) == [:map, :+, :a, :xs]
+        # Only the arguments broadcast. Every keyword's value but a literal gets a name.
+        parts = dotted_keywords(refuse, :(f.(x, k = g(x); l, m = 2)))
+        @test parts.operands == [:x]
+        @test last.(parts.keywords) == [:(g(x)), :l]
+        # Julia reads an argument that is a name last.
+        @test parts.order == [2, 3, 1]
+        @test dotted_keywords(refuse, :(f.(x, 2x, 3; k))).order == [2, 3, 4, 1]
+        k, l = first.(parts.keywords)
+        element = only(parts.lambda.args[1].args)
+        @test allunique([k, l, element, :f, :x, :g, :k, :l, :m])
+        @test parts.lambda.args[2] == :(f($element; k = $k, l = $l, m = 2))
+        @test all(ex -> dotted_keywords(refuse, ex) === nothing, (:x, :(f.(x)), :(f(x; k = 1)), :(x.k), :(x .+ 1)))
+        @test_throws Refused dotted_keywords(refuse, :(f.(x; k...)))
+        @test_throws Refused dotted_keywords(refuse, :(f.(x...; k = 1)))
         @test binder_names!(Set{Symbol}(), :((a, (; b, c::Int)))) == Set([:a, :b, :c])
         @test splice_static_parameters(:(exp(k * x)), (; k = 2)) == :(exp(2 * x))
         @test splice_static_parameters(:(k = 1; k), (; k = 2)) == :(k = 1; k)

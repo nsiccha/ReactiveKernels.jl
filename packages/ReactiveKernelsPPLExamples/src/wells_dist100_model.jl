@@ -17,7 +17,7 @@ export WELLS_DIST100_SOURCE, evaluate_wells_dist100_source
 # Real data (full) from posteriordb `wells_data-wells_dist100_model`, loaded via PosteriorDB.jl.
 let d = _posteriordb_data("wells_data-wells_dist100_model")
     global const WELLS_DIST100_DIST = Float64.(d["dist"])
-    global const WELLS_DIST100_SWITCHED = Bool.(d["switched"])
+    global const WELLS_DIST100_SWITCHED = Vector{Bool}(d["switched"])
 end
 
 const WELLS_DIST100_SOURCE = raw"""

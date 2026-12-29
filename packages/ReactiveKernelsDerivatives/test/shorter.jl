@@ -23,6 +23,13 @@ end
 @kernel two_entries(q::V, y::V) = begin
     lp = -sum(abs2, y .- q[1]) / 2 - q[2]^2
 end
+# Plates that become one loop, whose cells add to a slope at the row's own position.
+@kernel own_entries(q::V, y::V) = begin
+    lp::Float64 = sum(plate(q, y) do qi, yi; yi > 0 ? log(yi) * qi : qi^2 * yi; end)
+end
+@kernel one_array(q::V, y::V) = begin
+    lp::Float64 = sum(plate(q) do qi; qi > 0 ? log(qi) : qi^2; end) * y[1]
+end
 @kernel one_size(q::V, y::V) = begin
     lp = -sum(abs2, y .- q) / 2
 end
@@ -1202,7 +1209,8 @@ end
     compiler = Sys.which("c++")
     q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
     for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
-        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"))
+        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"),
+        (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"))
         g = gradient_kernel(kernel; active = :q)
         @test occursin(called, source_of(g))
         cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
@@ -1234,6 +1242,19 @@ end
             prepared = prepare_ad(prepare(helpers_in_a_cell; want = :total), AutoEnzyme(; mode = Enzyme.Reverse), q, x; active = :q)
             @test last(ad_value_and_gradient(prepared, q, x)) ≈ slope rtol = 1e-7
         end
+    end
+end
+
+# JAX changes an array in a loop only where it sees which one a call changes.
+@testset "a plate as one loop in JAX: $name" for (name, q) in ((:own_entries, [0.1, 0.2, 0.4]), (:one_array, [0.1, -0.2, 0.4]))
+    g, y = gradient_kernel(getglobal(Shorter, name); active = :q), [0.7, -0.2, 0.5]
+    @test occursin("add_entry!", source_of(g))
+    jax, python = string(ReactiveKernels.jax_source(g; name = :slope)), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
+    python === nothing || mktempdir() do folder
+        file = joinpath(folder, "plate.py")
+        write(file, jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
+            "value, slopes = slope(jnp.array($q), jnp.array($y))\nprint(float(value), *slopes.tolist())\n")
+        @test parse.(Float64, split(read(`$python $file`, String))) ≈ reduce(vcat, prepare(g)(q, y))
     end
 end
 

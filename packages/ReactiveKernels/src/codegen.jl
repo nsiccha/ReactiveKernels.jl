@@ -2982,11 +2982,14 @@ end
 # that value is computed, so its arguments stay with the recipe computing it.
 # A check whose argument left the plan would leave the plan's checks with it
 # (`_plan_checks`): a bound size read only by `input_check!` (todo `0r7gp8k`).
-function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[])
+# `value_types()`: the types of the plan's values (`_plate_contract_value_types`),
+# asked for only where a check alone reads an operand.
+function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[];
+                                      value_types = nothing)
     changed = false
     for (index, r) in enumerate(recipes)
         r === nothing && continue
-        trimmed = _plate_without_unread_operands(r)
+        trimmed = _plate_without_unread_operands(g, r; value_types)
         trimmed === nothing && continue
         recipes[index] = trimmed
         changed = true
@@ -3018,9 +3021,9 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     true
 end
 
-# Plate (or cell) recipe `r` without the shared operands its cell does
+# Plate (or cell) recipe `r` of `g` without the shared operands its cell does
 # not read, or `nothing` when it reads them all.
-function _plate_without_unread_operands(r::Recipe)
+function _plate_without_unread_operands(g::Graph, r::Recipe; value_types = nothing)
     cell = r.op isa _AuthoredPlateCellLike
     op = cell ? r.op.plate : r.op
     op isa _AuthoredPlateLike || return nothing
@@ -3033,12 +3036,34 @@ function _plate_without_unread_operands(r::Recipe)
         push!(read, canon_id(ig, v.id))
     end
     atomic = _plate_atomic(op)
+    inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
+    # So do the cell's checks: without one of its arguments a check would leave
+    # the cell, with what it asks of the others (todo `1wsebma`). An operand
+    # whose type `g` proves, or whose inferred type is the declared one, passes:
+    # no check has to read it.
+    operands = Dict{ValueId,Value}()
+    for position in atomic
+        cid = canon_id(ig, inner.have[position::Int].id)
+        cid in read || (operands[cid] = inputs[position::Int])
+    end
+    isempty(operands) && return nothing
+    passes(a, T) = a isa Value && (operand = get(operands, canon_id(ig, a.id), nothing);
+                                   operand !== nothing && (_kernel_source_proves(g, operand, T) ||
+                                       _value_type_proves(value_types, canon_id(g, operand.id), T)))
+    for c in inner.checks
+        types = _authored_check(c.f) ? _plate_check_signature(c.f) : ()
+        for (i, a) in enumerate(c.args)
+            a isa Value && !(length(types) == length(c.args) && passes(a, types[i])) &&
+                push!(read, canon_id(ig, a.id))
+        end
+    end
     unread = Set{Int}()
     for position in atomic
         canon_id(ig, inner.have[position::Int].id) in read || push!(unread, position::Int)
     end
     isempty(unread) && return nothing
-    inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
+    ig = _graph_without_check_arguments(ig, Set{ValueId}(
+        cid for cid in keys(operands) if !(cid in read)))
     kept = Int[]
     for position in 1:length(inputs)::Int
         position in unread || push!(kept, position)
@@ -3049,7 +3074,7 @@ function _plate_without_unread_operands(r::Recipe)
         push!(checks, _moved_positions(moved, group))
     end
     draft = _AuthoredPlateDraft{_moved_positions(moved, atomic)}(
-        _partial_subplan(inner, inner.have[kept], inner.want, collect(inner.recipes)),
+        _partial_subplan(ig, inner.have[kept], inner.want, collect(inner.recipes)),
         body.lowered_recipes, Tuple(checks))
     cell || return Recipe(r.id, _slice(inputs, kept), r.outputs, draft, r.cost, nothing,
                           r.effectful, r.source)
@@ -3057,6 +3082,32 @@ function _plate_without_unread_operands(r::Recipe)
            _AuthoredPlateCellDraft(draft, r.op.locality, r.op.rows, r.op.partitioned,
                                    r.op.plan, r.op.plan_constant),
            r.cost, nothing, r.effectful, r.source)
+end
+
+_value_type_proves(value_types, id::ValueId, @nospecialize(T)) =
+    value_types !== nothing && _check_type_proven(get(value_types(), id, Any), T)
+
+# `g`, where the check of a call asks nothing of the arguments in `dropped`,
+# canonical ids. A check of such arguments alone keeps them: a plan without them
+# leaves it out.
+function _graph_without_check_arguments(g::Graph, dropped::Set{ValueId})
+    checks = copy(g.checks)
+    changed = false
+    for (index, c) in enumerate(checks)
+        types = _call_check_types(c)
+        types === nothing && continue
+        kept = Int[i for (i, a) in enumerate(c.args)
+                   if !(a isa Value && canon_id(g, a.id) in dropped)]
+        (isempty(kept) || length(kept) == length(c.args)) && continue
+        names = typeof(c.f).parameters[2]::Tuple
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, Any[types[i] for i in kept]...),
+                               Tuple(Any[names[i] for i in kept])}(c.f.body)
+        checks[index] = InputCheck(c.input, f, Tuple(Any[c.args[i] for i in kept]))
+        changed = true
+    end
+    changed || return g
+    Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
+          g.version, nothing, checks)
 end
 
 # Whether a plate several cells read (`consumers`, cell recipes) is left for the
@@ -3190,7 +3241,12 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
         end
         changed |= progressed
     end
-    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks)
+    # Not the types a check enforces (`checked`): no check may rest on another here.
+    given_types = Ref{Any}(nothing)
+    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks; value_types = () -> begin
+        given_types[] === nothing && (given_types[] = _plate_contract_value_types(p; have_types))
+        given_types[]
+    end)
     changed || return p
     selected = Recipe[_built_plate_recipe(r) for r in recipes if r !== nothing]
     producer = _producers(p.graph, selected)
@@ -5472,8 +5528,11 @@ function _plate_runtime_guard(inner::Plan, types)
         length(required) == length(check.args) || return false
         for (a, D) in zip(check.args, required)
             T = a isa Value ? get(types, canon_id(inner.graph, a.id), Any) : typeof(a)
+            # An array the compiler keeps unevaluated passes as the array it
+            # stands for, as in the check itself (`_cell_array_check_passes`).
+            authored = Expr(:call, GlobalRef(@__MODULE__, :_cell_array_authored_type), T)
             test = Expr(:&&, Expr(:call, GlobalRef(Base, :isconcretetype), T),
-                Expr(:call, GlobalRef(Core, :(<:)), T, D))
+                Expr(:call, GlobalRef(Core, :(<:)), authored, D))
             condition = condition === true ? test : Expr(:&&, condition, test)
         end
     end
@@ -6690,8 +6749,11 @@ Base.@nospecializeinfer function _plate_cell_types!(
                 Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
             Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+            # Rows the compiler keeps unevaluated have the type of the array
+            # they stand for: each of their reads returns its element type.
             Expr(:call, GlobalRef(@__MODULE__, :_plate_guard_argument_type),
-                Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position]))
+                Expr(:call, GlobalRef(@__MODULE__, :_cell_array_authored_type),
+                    Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position])))
         if input_type_hints !== nothing
             hint = Expr(:call, GlobalRef(@__MODULE__, :_plate_argument_type),
                         input_type_hints[position], position in atomic)
@@ -6838,6 +6900,7 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
             V = get(lanes.types, id, Any)
             V === Vector{Float32} || V === Vector{Float64} || return call
             T = eltype(V)
+            _plate_sum_takes_view(lanes, p, inputs, call, T) || return call
             helper = :_plate_vector_sum
             args = call.args
         end
@@ -6846,6 +6909,40 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Expr(:call, GlobalRef(@__MODULE__, helper), slot, args...)
     end
     lowered === source ? nothing : lowered
+end
+
+# Whether `sum(y)` or `sum(f, y)` picks the same methods for a view of a kept array
+# as for the `Vector{T}` of the authored line. An author's own `sum` or `mapreduce`
+# for their function and a `Vector` does not take a view. Such a sum stays as it is
+# written, and its cell makes the vector.
+#
+# The array cannot get each cell's length instead (`resize!`): Enzyme repeats every
+# change of length on the shadow and takes it back in the reverse pass, so after one
+# gradient the array and its shadow differ in length (`_unresized` keeps other
+# buffers from it).
+Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, call::Expr, @nospecialize(T))
+    F = typeof(identity)
+    if length(call.args) == 3
+        types = _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any)
+                                   for (name, v) in inputs))
+        F = _nonalloc_expr_type(types, _plate_sum_function(call.args[2]))
+        F isa DataType && (isconcretetype(F) || F <: Type) || return false
+    end
+    V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
+    picked(types...) = Base._which(Tuple{types...}; raise = false)
+    same(types...) = (a = picked(types..., V); b = picked(types..., W);
+                      a !== nothing && b !== nothing && a.method === b.method)
+    (length(call.args) == 3 ? same(typeof(sum), F) : same(typeof(sum))) &&
+        same(typeof(mapreduce), F, typeof(Base.add_sum))
+end
+# The function of a sum with each `Module.name` in it as a `GlobalRef`.
+_plate_sum_function(x) = x
+function _plate_sum_function(x::Expr)
+    if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        owner = x.args[1] isa Module ? x.args[1] : _cell_array_function(x.args[1])
+        owner isa Module && return GlobalRef(owner, x.args[2].value)
+    end
+    Expr(x.head, (_plate_sum_function(a) for a in x.args)...)
 end
 
 # The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
@@ -8635,6 +8732,12 @@ const _LS_ARM_MARK = LineNumberNode(0, Symbol("#least-squares-arm"))
 _ls_arm_block(statements) = Expr(:block, _LS_ARM_MARK, statements...)
 _is_ls_arm_block(node) = node isa Expr && node.head === :block &&
     !isempty(node.args) && first(node.args) == _LS_ARM_MARK
+# A region whose statistics' arm can leave for its row arm (`_ls_refusable`): the
+# row arm stands behind the statistics' arm, first in the last statement's `if`.
+const _LS_REGION_MARK = LineNumberNode(0, Symbol("#least-squares-region"))
+_ls_region_block(statements) = Expr(:block, _LS_REGION_MARK, statements...)
+_is_ls_region_block(node) = node isa Expr && node.head === :block &&
+    !isempty(node.args) && first(node.args) == _LS_REGION_MARK
 
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
@@ -8736,6 +8839,11 @@ _program_plate_count(node) = 0
 function _program_plate_count(node::Expr)
     node.head === :quote && return 0
     _is_plate_block(node) && return 1
+    if _is_ls_region_block(node)
+        _, rows, rest = last(node.args).args
+        return max(_program_plate_count(rows), _program_plate_count(rest) +
+            sum(_program_plate_count, node.args[2:end-1]; init = 0))
+    end
     if node.head in (:if, :elseif)
         return _program_plate_count(node.args[1]) +
             maximum(_program_plate_count, node.args[2:end]; init = 0)
@@ -9282,6 +9390,10 @@ end
 # a package image that prepared a program held no compiled lowering and every
 # process inferred and compiled it again at its first preparation. Behind the
 # barrier each lowering is inferred on its own, and an image keeps its code.
+# `_lower_with_ops_collecting` calls itself behind the same barrier. Every call
+# has the same compiled body, so one direct call puts a version without code
+# beside the compiled one, and Julia 1.10 enables only the former when it loads
+# the image (`test_image_lowering.jl`).
 # The exemplar types cross it as one vector: a tuple's type holds its length,
 # so every number of HAVE values would compile the whole lowering again.
 function _lower_with_ops(p::Plan; exemplar_types = nothing,
@@ -9425,12 +9537,12 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                          plate_programs::Bool = false)
     # The footprint variant (`partition_footprint`, plate_partition.jl): the
     # body records every read of a HAVE port and returns them instead of the
-    # wanted values.
+    # wanted values. For the barriers here and below see `_lower_with_ops`.
     footprint && return task_local_storage(
             _FOOTPRINT, _FootprintRecords(footprint_selection, footprint_per_output)) do
-        _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                   plate_element_types, type_hints, exemplar_types, inline_sources,
-                                   shares, cell_have_types, contract_have_types)
+        Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+            recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+            shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
     end
     # Only the lowering the footprint was asked for records reads and returns
     # them: a lowering nested in it (a plate body, an embedded kernel) runs
@@ -9438,9 +9550,9 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     recording = get(task_local_storage(), _FOOTPRINT, nothing)
     if recording !== nothing
         recording.active && return task_local_storage(_FOOTPRINT, nothing) do
-            _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                       plate_element_types, type_hints, exemplar_types, inline_sources,
-                                       shares, cell_have_types, contract_have_types)
+            Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+                recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+                shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
         end
         recording.active = true
     end
@@ -10147,16 +10259,11 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             guards = Dict(id => region_guards[owner] for (id, owner) in regions),
             recipes = runtime_recipes, ops = runtime_ops))
     push!(body.args, Expr(:return, retval))
-    # Compose before index runs duplicate a cell body into grouped/flat arms;
-    # otherwise those mutually exclusive definitions appear to escape here.
-    inline_embedded && native_passes && (body = _lower_cell_arrays_native(body, runtime_recipes))
-    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
-    # before index runs group the cells that remain.
-    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops, runtime_recipes, argexprs))
-    # A factored sum of squared residuals over bound data reads its frozen
-    # least-squares statistics (bound_statistics.jl).
-    inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))
-    inline_embedded && native_passes && (body = _lower_index_runs_native(body, runtime_ops))
+    if inline_embedded && native_passes
+        # The schedules in the key of a kept program: those of the plan's own gathers.
+        keyed = Set{Symbol}(nm(r.inputs[3]) for r in p.recipes if r.op === _readonly_gather_runs)
+        body = _lower_body_native(body, runtime_ops, runtime_recipes, argexprs, keyed)
+    end
     # A partition with a plan port reads its integer bookkeeping from the
     # port's value, computed once per label; in plan mode the body computes
     # and returns that bookkeeping instead (`_partition_plan_lowering`,
@@ -10171,6 +10278,23 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     ast = Expr(:function, Expr(:tuple, argexprs...), body)
     constants, callables = _lowering_tables(runtime_ops)
     ast, constants, callables, Tuple(runtime_recipes)
+end
+
+# The passes over a lowered body with its embedded kernels and regions, once and
+# in this order. `arguments` are the names the body's function takes, `keyed` the
+# metadata whose index schedule is in the key of a kept program
+# (`_lower_index_runs_native`).
+function _lower_body_native(body::Expr, ops, recipes, arguments, keyed::Set{Symbol})
+    # Compose before index runs duplicate a cell body into grouped/flat arms;
+    # otherwise those mutually exclusive definitions appear to escape here.
+    body = _lower_cell_arrays_native(body, recipes)
+    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
+    # before index runs group the cells that remain.
+    body = _lower_summed_plate_factors_native(body, ops, recipes, arguments)
+    # A factored sum of squared residuals over bound data reads its frozen
+    # least-squares statistics (bound_statistics.jl).
+    body = _lower_bound_statistics_native(body, ops)
+    _lower_index_runs_native(body, ops, keyed)
 end
 
 # The two tables of a lowering over the operations it collected, one entry per
@@ -14113,11 +14237,12 @@ hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
 Preparing a `Graph` (or an authored `KernelSpec`) with a non-empty `bound`
-reuses everything that does not depend on the bound values — the plan, the
-compiled data-only prefix and the compiled residual — from earlier bindings of
-the same graph version, HAVE/WANT boundary, bound port set and passes, exactly
-as [`prepare!`](@ref) does with a [`PreparationCache`](@ref). A binding of new
-values then costs the prefix's execution, not a fresh planning, lowering and
+reuses the plan and the compiled data-only prefix from earlier bindings of the
+same graph version, HAVE/WANT boundary, bound port set and passes, and the
+compiled residual of an earlier binding that gave it values of the same types,
+exactly as [`prepare!`](@ref) does with a [`PreparationCache`](@ref), which also
+names the residuals that are lowered at every binding. Otherwise a binding of
+new values costs the prefix's execution, not a fresh planning, lowering and
 compilation. The graph holds these entries, so they live as long as the graph,
 a mutation of the graph starts afresh, and they keep no bound values. Passes
 that are not singletons (closures) are not retained: such a binding is

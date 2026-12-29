@@ -103,7 +103,11 @@ const _CODE_FINDINGS_MAX_UNION = 4
 # - `_ad_backend_call` (ad_derivative_kernels.jl): a derivative kernel's call of
 #   its AD backend, whose code is not the kernel's. It is a boundary below, and
 #   named here for where the compiler inlines it.
-const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,), (:_ad_backend_call,))
+# - `_into_seen` (prepare_into.jl): what the search for a shared array has seen in
+#   nested data. Julia's `IdSet` keeps its entries untyped. They are only compared
+#   by identity, which dispatches nothing, and none is read back, so no value of the
+#   program comes from there. The function does nothing else.
+const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,), (:_ad_backend_call,), (:_into_seen,))
 
 # RK's deliberate dynamic boundaries: functions of RK's own that a prepared
 # program calls with concretely typed operands, and that hand those operands on

@@ -2271,6 +2271,8 @@ end
 
 function _cpp_statement!(ctx, ex)
     ex isa LineNumberNode && return
+    # What `@simd` leaves in its loop, as generated source writes it: a hint like the macro.
+    Meta.isexpr(ex, :loopinfo) && return
     _cpp_transparent_macro(ex) && return _cpp_statement!(ctx, ex.args[end])
     if ex isa Expr && ex.head in (:&&, :||) && _cpp_only_runs(ex)
         condition, statement = ex.args
@@ -2864,6 +2866,8 @@ function _cpp_expr(ctx, ex; final = false)
         _cpp_statement!(ctx, ex)
         return _CppValue("", Nothing)
     elseif ex.head === :.
+        call = Emission.dotted_keywords(_cpp_refusal(ctx), ex)
+        call === nothing || return _cpp_dotted_keywords(ctx, call)
         object = _cpp_expr(ctx, ex.args[1])
         field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
         object isa Module && return _cpp_lookup(_cpp_subcontext(ctx; mod = object, locals = Dict{Symbol,Any}()), field)

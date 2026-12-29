@@ -27,7 +27,7 @@ export HIER_2PL_SOURCE, evaluate_hier_2pl_source
 let d = _posteriordb_data("sat-hier_2pl")
     global const HIER_2PL_II = Int.(d["ii"])
     global const HIER_2PL_JJ = Int.(d["jj"])
-    global const HIER_2PL_Y = Bool.(d["y"])
+    global const HIER_2PL_Y = Vector{Bool}(d["y"])
     global const HIER_2PL_I = Int(d["I"])
     global const HIER_2PL_J = Int(d["J"])
 end

@@ -1489,7 +1489,8 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _host_note_holder!(h, name, v)
     source === nothing || _each(m -> m == name || push!(h.apart, (name, String(m))), _py_names(source))
     # `c = pi` is rounded where a call reads it, as `pi` is.
-    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, _host_value_origin(v))
+    origin = _jax_authored_has_types(v) ? v.origin : _host_value_origin(v)
+    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, origin)
     nothing
 end
 
@@ -2168,7 +2169,19 @@ function _host_arm!(ctx::_JaxContext, build, result::AbstractString)
     v
 end
 # What two arms leave under the name `code`.
-_host_joined(code, a::_PyVal, b::_PyVal) = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
+function _host_joined(code, a::_PyVal, b::_PyVal, condition)
+    a === b && a.code == code && _jax_authored_has_types(a) && return a
+    value = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
+    _jax_mixed_arms(a, b) ? _jax_authored_branch_types(value, a, b, condition) : value
+end
+
+# Either arm can reassign even a plain local that held the predicate. Keep
+# the value read by the if for a subsequent type test in prepare_data.
+function _host_branch_condition!(ctx, condition)
+    name = _jax_fresh(ctx, :condition)
+    _jax_emit!(ctx, name * " = " * condition.code)
+    _PyVal(name, Bool, true)
+end
 
 _host_join(A, B) = A === B ? A : A === Union{} ? B : B === Union{} ? A :
     promote_type(_jax_typeof_T(A), _jax_typeof_T(B))
@@ -2178,10 +2191,8 @@ _jax_typeof_T(@nospecialize(T)) = T isa Type ? T : Any
 function _host_if(ctx::_JaxContext, ex, value::Bool)
     condition = _jax_expr(ctx, ex.args[1])
     condition.code in ("True", "False") && return _host_decided_if(ctx, ex, condition, value)
-    lists = copy(ctx.host.lists)
+    condition = _host_branch_condition!(ctx, condition)
     _, made = _host_capture(() -> _host_prepare!(ctx, ex.args[2:end]; conditional = true), ctx)
-    # `if sum(2 .* v) > 1; push!(v, x); end`: the condition reads `v` before it is a list.
-    issubset(ctx.host.lists, lists) || (condition = _jax_bind!(ctx, :condition, condition))
     append!(ctx.scope.lines, made)
     before = copy(ctx.locals)
     values = Set(keys(ctx.scope.values))
@@ -2205,9 +2216,9 @@ function _host_if(ctx::_JaxContext, ex, value::Bool)
     _host_join_facts!(ctx.host, facts_then, _host_facts(ctx.host); owned = true)
     _host_restore!(ctx, before, values)
     for (s, v) in before
-        ctx.locals[s] = _host_joined(v.code, after_then[s], after_else[s])
+        ctx.locals[s] = _host_joined(v.code, after_then[s], after_else[s], condition)
     end
-    value ? _host_joined(result, taken, other) : _PyVal("None", Nothing, true)
+    value ? _host_joined(result, taken, other, condition) : _PyVal("None", Nothing, true)
 end
 # An `if` whose condition is decided while emitting (`eltype(x) <: Integer`,
 # `length(t) > 0` of a tuple) takes its arm alone, in line: Julia never runs
@@ -2237,6 +2248,7 @@ end
 function _host_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_build)
     condition.code in ("True", "False") &&
         return (condition.code == "True" ? then_build : else_build)()
+    condition = _host_branch_condition!(ctx, condition)
     before = copy(ctx.locals)
     values = Set(keys(ctx.scope.values))
     result = _jax_fresh(ctx, :value)
@@ -2246,7 +2258,7 @@ function _host_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else
     _jax_emit!(ctx, "else:")
     other = _host_arm!(ctx, else_build, result)
     _host_restore!(ctx, before, values)
-    _host_joined(result, taken, other)
+    _host_joined(result, taken, other, condition)
 end
 
 # Whether `ex` ends a loop around it, or a pass of one. What it did before is seen afterwards.
@@ -2362,13 +2374,13 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            return "range(" * lo.code * ", " * _jax_plus_one(hi) * ")", Int
+            return "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")", Int
         elseif f === Colon() && length(args) == 3
             lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, step, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
+            stop = "(" * _jax_range_end(ctx, hi).code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
         elseif f === vec && length(args) == 1
             # The entries of the matrix itself, also those that the loop stores before it gets there.
@@ -4070,7 +4082,14 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     name = _jax_identifier(scope.used, hint)
     push!(params, name)
     push!(passed, v)
-    _PyVal(name, T, true, "", "", 0, _host_value_origin(v))
+    function predicate(code)
+        param = _jax_identifier(scope.used, :condition)
+        push!(params, param)
+        push!(passed, _PyVal(code, Bool, true))
+        param
+    end
+    origin = _jax_authored_has_types(v) ? _jax_map_choice(v.origin, predicate) : _host_value_origin(v)
+    _PyVal(name, T, true, "", "", 0, origin)
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
     T.f isa _HostLocalFunction && !isempty(T.f.captures) && !T.f.given &&
@@ -4103,7 +4122,7 @@ function _host_input_key(a::_PyVal)
     end
     a.origin isa _JaxRecordLayout && _jax_has_constant(a) &&
         return (a.T, Tuple(_host_input_key(v) for v in a.origin.fields))
-    (a.T, _host_value_origin(a))
+    (a.T, _jax_authored_has_types(a) ? a.origin : _host_value_origin(a))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAggregate)
     fields = _vector(((i, a),) -> _host_function_input!(scope, params, passed, Symbol(hint, :_, i), a),
@@ -4240,7 +4259,13 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
                        "` has no host translation", _jax_where(ctx))
         lines = String["def " * name * "(" * join(params, ", ") * "):"]
         append!(lines, scope.lines)
-        v.T === Union{} || push!(lines, "    return " * v.code)
+        if _jax_authored_has_types(v) && isempty(inner.host.returns)
+            code, result, flat = _jax_function_result(inner, v)
+            ctx.mod.helper_names[(:host_branch_result, name)] = (result, flat)
+            push!(lines, "    return " * code)
+        else
+            v.T === Union{} || push!(lines, "    return " * v.code)
+        end
         push!(ctx.mod.helpers, _host_helper_text(ctx, join(lines, "\n")))
         ctx.mod.helper_names[key] = name
         inferred = if isempty(kw)
@@ -4268,8 +4293,10 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
               for (p, a) in _zip(params, passed)]
     isempty(owned) || _host_check_held(ctx, f, given, before)
     symbols = ctx.mod.helper_names[(:host_traceable_symbols, name)]
-    _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
-                                 "", "", 0, symbols))
+    call = _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
+                                         "", "", 0, symbols))
+    branch = get(ctx.mod.helper_names, (:host_branch_result, name), nothing)
+    branch === nothing ? call : _jax_function_return!(ctx, branch..., call.code)
 end
 
 # The Python name of the local whose value `v` is, also of a list that is read as an array.
@@ -4985,7 +5012,7 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
     last_line = lines[end]
     prefix = "    return {"
     startswith(last_line, prefix) || error("prepare_data does not end in its dict")
-    for helper in ("StaticInt" => _JAX_STATIC_INT, (_JAX_PREPARED_BOUNDS[k] for (_, k, _) in bounds)...)
+    for helper in ("StaticInt" => _JAX_STATIC_INT, (_JAX_PREPARED_BOUNDS[k] for (_, k, _) in bounds if k !== :branch_choice)...)
         name, text = helper
         haskey(mod.helper_names, (:helper, name)) && continue
         mod.helper_names[(:helper, name)] = name
@@ -5003,6 +5030,10 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         at = findfirst(entry -> all(k -> !(k in remaining), entry[3]), pending)
         at === nothing && error("circular prepared layout dependencies")
         name, kind, keys = popat!(pending, at)
+        if kind === :branch_choice
+            push!(out, "    " * result * "[\"" * name * "\"] = np.bool_(" * only(keys) * ")")
+            continue
+        end
         if kind in (:cell_verdict, :cell_index_bound)
             # The operands of the check read the prepared data as `P`.
             push!(out, "    " * result * "[\"" * name * "\"] = " * first(_JAX_PREPARED_BOUNDS[kind]) *
@@ -6236,6 +6267,12 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         Any[T === nothing ? v.T : T for (v, T) in _zip(values, types)]
     entries = String[]
     for (constant, v, T, name) in _zip(split.constants, values, types, names)
+        # A device-side type test may read the host's decision. Like other
+        # auxiliary inputs the Bool crosses only if the device reads it.
+        if _jax_authored_has_types(v)
+            mod.helper_names[(:prepared_branch, name)] = _jax_map_choice(v.origin,
+                code -> _jax_prepared_bound!(ctx, :branch_choice, code); prepared = true)
+        end
         if _jax_translation_only(v)
             err = JAXEmissionError("returning a callable or reference from `prepare_data` has no host translation")
             producer = get(p.producer, canon_id(p.graph, constant.id), nothing)

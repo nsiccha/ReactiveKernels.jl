@@ -166,7 +166,8 @@ function _jax_record_bounds(ctx::_JaxContext, args::Vector{_PyVal})
         n = length(indices) == N ? _jax_record_extent(ctx, A, _jax_literal(d)) : _jax_record_length(ctx, A)
         bounds = _jax_static_integer_bounds(i)
         bounds !== nothing && !i.static && bounds[1] == "1" && bounds[2] == n.code && continue
-        valid = _PyVal("((" * i.code * " >= 1) & (" * i.code * " <= " * n.code * "))", Bool,
+        at = _jax_tested_index(ctx, i).code
+        valid = _PyVal("((" * at * " >= 1) & (" * at * " <= " * n.code * "))", Bool,
                        i.static && n.static)
         _jax_call(ctx, _runtime_check, _PyVal[valid, _PyVal(repr("BoundsError: array index out of bounds"),
                                                            BoundsError)])

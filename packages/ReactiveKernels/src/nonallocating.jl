@@ -1396,6 +1396,9 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         return (node, _nonalloc_constant_type(something(resolved)))
     end
     node isa Expr || return (node, _nonalloc_constant_type(node))
+    # The exponent of a literal power that is lowered already, `Val(2)`. Inferred
+    # from an `Int`, its type would lose the number (`_decompose_broadcast`).
+    _nonalloc_constant_operand(node) && return (node, Val{node.args[2]})
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -3991,7 +3994,10 @@ _nonalloc_type_kept!(types::Dict{Symbol,Any}, name::Symbol, T) =
 # The static type of the value a kept statement assigns: a direct or inlined
 # recipe's result over its arguments' types, as the step rule types a recipe
 # call (`_nonalloc_step!`), or else the expression's own. Hoisted calls retain
-# their types too, so a broadcast reading them can use a typed buffer.
+# their types too, so a broadcast reading them can use a typed buffer. An
+# argument can be an expression, such as the row a plate reads at its first
+# cell ahead of shared work: it has its own static type. Taken as `Any`, it
+# left `a = x[row]` untyped, and `a .+ b` kept a `Ref{Any}` slot.
 function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
                              types::Dict{Symbol,Any}, rhs)
     inlined = _inline_statement_call(rhs)
@@ -4003,7 +4009,8 @@ function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
     i, args = inlined
     1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
         return Any
-    _static_type(prog.ops[i], _nonalloc_argument_types(types, args)...)
+    _static_type(prog.ops[i],
+        (_nonalloc_expr_type(types, a, prog.ops) for a in args)...)
 end
 
 # Drop the type of every local that `ex` assigns, other than the plan's values.

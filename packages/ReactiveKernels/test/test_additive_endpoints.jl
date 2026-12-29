@@ -29,6 +29,26 @@ ReactiveKernels.@additive_endpoints score (kernel, offset) (x,) @kernel differen
     end
 end
 
+# Two producers whose fixed terms differ only in the type of a written number, and so in value.
+typed(x, ::Int) = x
+typed(x, ::Float64) = 2x
+ReactiveKernels.@additive_endpoints score (kernel, offset) (x,) @kernel two_types(a::Float64) = begin
+    b::Float64 = exp(a)
+    score(x::Float64)::Float64 = begin
+        total::Float64 = sin(a) + typed(x, 1)
+        @recipe total::Float64 = (sin(log(b)) - x * (b / b)) + typed(x, 1.0)
+        return total
+    end
+end
+ReactiveKernels.@additive_endpoints score (kernel, offset) (x,) @kernel one_type(a::Float64) = begin
+    b::Float64 = exp(a)
+    score(x::Float64)::Float64 = begin
+        total::Float64 = sin(a) + typed(x, 1.0)
+        @recipe total::Float64 = sin(log(b)) + typed(x, 1.0)
+        return total
+    end
+end
+
 @testset "additive projections preserve data and parameter guards" begin
     full = prepare(parts.score; have = (:a, :x), want = :score)
     k = prepare(parts.kernel; have = (:a, :x), want = :kernel)
@@ -46,7 +66,8 @@ end
 end
 
 @testset "alternative recipes and explicit returns" begin
-    for (spec, offset) in ((routes, log(1.5)), (different, 0.0))
+    # `two_types` has no fixed term in common (row 0711l8p).
+    for (spec, offset) in ((routes, log(1.5)), (different, 0.0), (two_types, 0.0), (one_type, 3.0))
         z = prepare(spec.offset; have = (:x,), want = :offset)
         @test z(1.5) == offset
         for (name, value) in ((:a, 0.7), (:b, exp(0.7)))
