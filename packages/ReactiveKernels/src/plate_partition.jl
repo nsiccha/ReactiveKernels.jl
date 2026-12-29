@@ -966,6 +966,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
              get!(() -> Dict{Int,Vector{Tuple{Symbol,Any}}}(), reads, cid), group),
         _footprint_guarded(guard, kind, expr))
     readers(cid) = haskey(reads, cid) ? sort!(collect(keys(reads[cid]))) : Int[]
+    ports = Set(cidof(v) for v in p.have)
     entries_for(cid, group) = Expr(:tuple,
         (_footprint_entry(k, e) for (k, e) in reads[cid][group])...)
     # A view's reads are mapped at its binding: only a view whose value and
@@ -1055,6 +1056,12 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                     constant = positions
                 end
                 record(group, cid, constant === nothing ? :whole : :positions, constant)
+                # Bound indices are linear positions of `X[q]`, but rows of `X[q, :]`.
+                if constant !== nothing && cid != selected_cid && _footprint_reads_rows(r.op, s)
+                    rows = cid in ports ? Expr(:call, GlobalRef(@__MODULE__, :_cell_existing_positions),
+                        Expr(:call, GlobalRef(Base, :axes1), names[cid]), constant) : constant
+                    record(group, cid, :gathered_rows, rows)
+                end
             end
         end
     end
@@ -1170,6 +1177,32 @@ function _footprint_constant(r::Recipe, f::_CellForm, s::Int, producers, cidof,
     end
     nothing
 end
+
+# Whether the body of plate `op` reads its shared argument `s` with later
+# indices, `v[q, j...]`: then `q` is a row. Nested bodies count (`_cell_capture_reader`).
+_footprint_reads_rows(op, s::Int) = false
+_footprint_reads_rows(op::_AuthoredPlateOp, s::Int) =
+    _footprint_reads_rows(op.kernel.plan, op.kernel.plan.have[s])
+function _footprint_reads_rows(inner::Plan, source::Value)
+    cid = canon_id(inner.graph, source.id)
+    _any_of(inner.recipes) do r
+        slots = findall(_input_list(v -> canon_id(inner.graph, v.id) == cid, r.inputs))
+        isempty(slots) && return false
+        nested = _cell_capture_body(r.op, length(r.inputs))
+        if nested !== nothing
+            child, pairs, _ = nested
+            return _any_of(((j, s),) -> s in slots && _footprint_reads_rows(child, child.have[j]), pairs)
+        end
+        analyzed = r.op isa _KernelSourceOp ? _cell_capture_native(r; branches = true) : nothing
+        analyzed === nothing && return true
+        native, params, _ = analyzed
+        _footprint_reads_rows(native, Set{Symbol}(params[slots]))
+    end
+end
+_footprint_reads_rows(ex, names::Set{Symbol}) = ex isa Expr &&
+    (ex.head === :ref && length(ex.args) > 2 && ex.args[1] in names ||
+     _any_of(a -> _footprint_reads_rows(a, names), ex.args))
+
 # The positions gathers by bound integer indices read: each index's entries in
 # linear order, one after another.
 function _footprint_bound_positions(indices::AbstractArray{<:Integer}...)

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.440
+## 0.2.441
 
 - **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
   `log1p(-(1 / (1 + exp(k))))` were wrong, without an error, for an unsigned `k` and for the smallest number of a
@@ -40,6 +40,15 @@ are recorded in the git history only.
   `log1p.(-(1 ./ (1 .+ exp.(u))))` where it cannot tell before the run what `u` is, as after `u, v = f(x)`.
 - `log.(1 ./ (1 + exp(-A)))` with a matrix `A` throws an error, as Julia does, where a number is added to a matrix.
   It gave numbers before.
+
+## 0.2.440
+
+- **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a
+  matrix that a value depends on. Where a plate is computed whole, as when a
+  `cumsum` reads it, and bound data name the rows it reads, `sum(X[r, :])` and
+  `X[r, 2]` listed entries of the first column only. They now list the whole rows
+  `r`, as other cells do. A caller that recomputes only when a listed entry
+  changes could keep an old value. Values and gradients were right.
 
 ## 0.2.439
 
