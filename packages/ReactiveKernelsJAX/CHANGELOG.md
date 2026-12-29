@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.22
+
+- `jax_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "`.<` is not
+  defined in module `Main`". Needs ReactiveKernels 0.2.451.
+
 ## 0.1.21
 
 - **Fixed:** `jax_source` translates `div`, `fld` and `cld` of a float and an

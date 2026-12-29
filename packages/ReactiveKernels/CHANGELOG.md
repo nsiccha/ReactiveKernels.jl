@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.451
+
+- `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
+  It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
+  `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
+  ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.19, ReactiveKernelsDerivatives
+  0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
+  already ran these chains and do not change.
+
 ## 0.2.450
 
 - `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped
