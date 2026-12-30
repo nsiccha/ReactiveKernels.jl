@@ -30,19 +30,26 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
 
     # Stan's O(K) pivot-coordinate transform, inlined because it is new to this
     # example. It maps K - 1 free coordinates to K effects with zero sum.
-    # Subtracting a prefix from the total can lose a small suffix after a
-    # large first weight. Accumulate each suffix directly, finishing effect
-    # i + 1 at each step. The first effect gets the sum of all the weights.
+    # Each weight shifts the preceding effects by w and its own effect by
+    # -i*w. Work backwards so a large prefix cannot hide a small suffix.
     effects_s2z::AbstractVector{Float64} = let
         nfree = length(effects_free)
         constrained = zeros(nfree + 1)
         running = 0.0
+        correction = 0.0
         for i in nfree:-1:1
             w = effects_free[i] / sqrt(i * (i + 1))
-            running += w
-            constrained[i + 1] = running - (i + 1) * w
+            constrained[i + 1] = (running - i * w) + correction
+
+            # TwoSum recovers the rounding error when adding this weight.
+            # Keep it separate until after the next subtraction, where two
+            # large terms can cancel and leave just the correction.
+            total = running + w
+            increment = total - running
+            correction += (running - (total - increment)) + (w - increment)
+            running = total
         end
-        constrained[1] = running
+        constrained[1] = running + correction
         constrained
     end
 

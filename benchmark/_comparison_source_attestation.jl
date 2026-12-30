@@ -24,7 +24,7 @@ const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
     "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe. The packed W is made from a copied slice, since W is declared a Matrix and a reshaped view is none."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
-    "The pivot loop keeps its running sum in a scalar and writes the first effect after the loop. The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
+    "The pivot loop accumulates a compensated suffix sum and writes each effect once. The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
     "The model uses artifact-backed real data, scalar-indexed packed extraction, the model_only evaluator/init path, automatic tuple-unpack edges and Stan's lower-bound half-Cauchy kernel (bare Cauchy, no proper-half normalization). " * _SCALE_RECIPE_DELTA
 const _DOCS_BASELINE_MARKERS = (
@@ -421,19 +421,26 @@ function sum_to_zero_model_source_preserves_published_authority(current, publish
         # The published loop stored each partial sum before overwriting it
         # on the next pass. Keep the measurements tied to that exact source.
         (
-            "    # Subtracting a prefix from the total can lose a small suffix after a\n" *
-            "    # large first weight. Accumulate each suffix directly, finishing effect\n" *
-            "    # i + 1 at each step. The first effect gets the sum of all the weights.\n" *
+            "    # Each weight shifts the preceding effects by w and its own effect by\n" *
+            "    # -i*w. Work backwards so a large prefix cannot hide a small suffix.\n" *
             "    effects_s2z::AbstractVector{Float64} = let\n" *
             "        nfree = length(effects_free)\n" *
             "        constrained = zeros(nfree + 1)\n" *
             "        running = 0.0\n" *
+            "        correction = 0.0\n" *
             "        for i in nfree:-1:1\n" *
             "            w = effects_free[i] / sqrt(i * (i + 1))\n" *
-            "            running += w\n" *
-            "            constrained[i + 1] = running - (i + 1) * w\n" *
+            "            constrained[i + 1] = (running - i * w) + correction\n" *
+            "\n" *
+            "            # TwoSum recovers the rounding error when adding this weight.\n" *
+            "            # Keep it separate until after the next subtraction, where two\n" *
+            "            # large terms can cancel and leave just the correction.\n" *
+            "            total = running + w\n" *
+            "            increment = total - running\n" *
+            "            correction += (running - (total - increment)) + (w - increment)\n" *
+            "            running = total\n" *
             "        end\n" *
-            "        constrained[1] = running\n" *
+            "        constrained[1] = running + correction\n" *
             "        constrained\n" *
             "    end\n" *
             "\n",

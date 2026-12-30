@@ -201,7 +201,7 @@ _sum_to_zero_reference_cauchy(x, location, scale) =
         end
     end
 
-    @testset "small suffix after a large first weight" begin
+    @testset "small effects beside large weights" begin
         # With weights [2^56, 1, 1], the total and the second prefix round
         # to the same number. Check the small effects on their own scale.
         mixed = [α_s2z, log_τ, ldexp(sqrt(2.0), 56), sqrt(6.0), sqrt(12.0)]
@@ -213,5 +213,20 @@ _sum_to_zero_reference_cauchy(x, location, scale) =
             @test f(-mixed)[3:4] ≈ [1.0, 3.0]
         end
         @test pivot([α_s2z, log_τ]) == [0.0]
+
+        # sqrt(24 * 25) == 10 * sqrt(2 * 3) in real arithmetic. The chosen
+        # coordinates also give exactly opposite or doubled Float64 weights.
+        packed = [α_s2z, log_τ, zeros(25)...]
+        free = view(packed, 3:length(packed))
+        free[2] = ldexp(3.0, 56)
+        free[25] = sqrt(650.0)
+        buffered = prepare_nonallocating(model, packed;
+            have = :unconstrained, want = :effects_s2z)
+        for f in (pivot, buffered)
+            free[24] = -10 * free[2]
+            @test f(packed)[1] ≈ 1.0  # w[2] + w[24] + w[25]
+            free[24] = 20 * free[2]
+            @test f(packed)[3] ≈ 1.0  # w[24] - 2w[2] + w[25]
+        end
     end
 end
