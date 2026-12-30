@@ -65,6 +65,25 @@ _is_special_argument(@nospecialize(T)) = T <: ProceduresDevice.Unstored ? _is_sp
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
+# Where an earlier write rules out starting again, decide before the first
+# step. A dotted operation makes a fresh vector. A comprehension that names
+# an existing one, a plate of vectors or a replacement in a list may need
+# Julia's arrays to keep sharing. The plate can already be a loop in k.ast.
+function _may_keep_vectors(@nospecialize(k::PreparedKernel))
+    _found_at(_collects_vectors, k) !== nothing && return true
+    _found_at((ex, _) -> Meta.isexpr(ex, :vect), k) !== nothing &&
+        _found_at(_replaces_vector, k) !== nothing && return true
+    any(r -> r.op isa _AuthoredPlateOp && any(_may_be_list, r.outputs), k.plan.recipes)
+end
+_may_be_list(v::Value) = typeintersect(valtype(v), AbstractVector{<:AbstractVector}) !== Union{}
+function _collects_vectors(ex, value)
+    Meta.isexpr(ex, :comprehension) || Meta.isexpr(ex, :call, 2) && value(ex.args[1]) === collect || return false
+    g = last(ex.args)
+    Meta.isexpr(g, :generator) && !_rw_is_dotted(first(g.args))
+end
+_replaces_vector(ex, value) = Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :ref) ||
+    Meta.isexpr(ex, :call) && value(ex.args[1]) === setindex!
+
 # The package's functions that make a vector from an index. In a slot they take the
 # arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
 const _Fill = Union{typeof(random_uniforms),typeof(random_normals),typeof(random_gammas)}
@@ -814,7 +833,8 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_OwnResults, arguments...) =
     _copied_results(ProceduresDevice.called(arena, k.kernel, arguments...))
 @inline _copied_results(x) = x
-@inline _copied_results(x::Union{ProceduresDevice.ArenaArray,ProceduresDevice.ArrayList}) = copy(x)
+@inline _copied_results(x::ProceduresDevice.ArenaArray) = copy(x)
+@inline _copied_results(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =

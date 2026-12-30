@@ -183,7 +183,9 @@ In a kernel, a question for a type, as `x isa Vector`, has Julia's answer. The m
 - asks for a text about an array, as `summary(x)`, or for the type of an array of `Bool`, which can be a `Vector` or a `BitVector`;
 - asks for a type beside a list of views or bound data such as a `Symmetric`, in a `try` with a function in it, or in a function that it calls with keywords or through a value.
 
-A list written as `[a, b]` allocates only itself, and a comprehension nothing. Call the method once and show it: `SingleMethod(step), which allocates Julia's own arrays: …` says why.
+For a vector of numbers in the method's storage, `list = [q, q]` keeps two names for the same vector. A write to `list[1][1]` also reaches `q[1]` and `list[2][1]`. The list, `sum(map(sum, [q, q]))` and a comprehension of new vectors such as `[k .* q for k in 1:n]` use the method's storage.
+
+A comprehension such as `[q for k in 1:n]` or a `plate` can keep a vector that already has another name. Where packing the vectors together would lose that sharing, the method can use Julia's own arrays. This allocates, as does replacing a whole vector in the list. Call the method once and show it to see why it allocates.
 
 These questions can also occur in a plain function or in a kernel called through a tuple. For example, with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, a view `x` of a vector gives `kind(x) == 2` and `kind(2 .* x) == 1`. The method may use Julia's own arrays for these calls. A reduction such as `x -> sum(abs2, x)` still runs in the item's storage.
 
