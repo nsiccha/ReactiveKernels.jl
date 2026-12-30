@@ -5,6 +5,8 @@
 - The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
   Asking for the slope alone still gives an `ArgumentError` on empty input.
   With this smaller program Julia can inline the call with reusable storage.
+  Portable C++ export of this gradient needs ReactiveKernelsCpp 0.1.28
+  or later to translate the helper that throws the error.
 
 ## 0.1.13
 
