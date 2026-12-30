@@ -34,7 +34,14 @@ end
     end
     total::Float64 = sum(v)
 end
-@kernel normal_log_density(a, b::Float64, s::Float64, y::V, x::V) = begin
+@kernel normal_log_density(a::Float64, b::Float64, s::Float64, y::V, x::V) = begin
+    mu = a .+ b .* x
+    v = plate(y, mu, s) do y, m, s
+        -0.9189385332046727 - log(s) - 0.5 * ((y - m) / s)^2
+    end
+    total::Float64 = sum(v)
+end
+@kernel real_intercept(a::Real, b::Float64, s::Float64, y::V, x::V) = begin
     mu = a .+ b .* x
     v = plate(y, mu, s) do y, m, s
         -0.9189385332046727 - log(s) - 0.5 * ((y - m) / s)^2
@@ -132,8 +139,8 @@ end
 @testset "a call refused on entry keeps the ordinary summed loop" begin
     n = 256
     bound = (; y = sin.(0.031 .* (1:n)), x = Float64.(1:n) ./ n)
-    f = prepare(normal_log_density; bound)
-    rows = prepare(normal_log_density; bound, bound_statistics = false)
+    f = prepare(real_intercept; bound)
+    rows = prepare(real_intercept; bound, bound_statistics = false)
     w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
     guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
     region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
@@ -149,7 +156,7 @@ end
     @test gradient(f) === gradient(rows)
 end
 
-@kernel normal_cell(a, b::Float64, s::Float64, y::V, x::V) = begin
+@kernel normal_cell(a::Real, b::Float64, s::Float64, y::V, x::V) = begin
     mu = a .+ b .* x
     v = plate(y, mu, s) do y, m, s
         normal(m, s).logpdf(y)
@@ -293,7 +300,28 @@ end
     @test grad[2] ≈ 256 - 2W * a^2 rtol = 2.0^-40
 end
 
-@kernel with_mean(a, b::Float64, s::Float64, y::V, x::V, w::V) = begin
+@kernel with_mean(a::Float64, b::Float64, s::Float64, y::V, x::V, w::V) = begin
+    scales = w .* s
+    mu = a .+ b .* x
+    v = plate(y, scales, mu) do y, s, m
+        5.764607523034235e17 - 0.5 * ((y - m) / s)^2
+    end
+    total::Float64 = sum(v)
+    return total, mu
+end
+
+@testset "the total beside another result" begin
+    bound = (; data(256)..., w = ones(256))
+    f = prepare(with_mean; bound)
+    @test length(only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion).fast.want) == 2
+    for s in (1.0, 2.0^-30)
+        total, mu = f(1.0, 0.0, s)
+        @test mu == ones(256)
+        @test total == 256 * (2.0^59 - 0.5 * (1.0 / s)^2)
+    end
+end
+
+@kernel real_with_mean(a::Real, b::Float64, s::Float64, y::V, x::V, w::V) = begin
     scales = w .* s
     mu = a .+ b .* x
     v = plate(y, scales, mu) do y, s, m
@@ -308,9 +336,9 @@ function mean_bytes(f, a, s)
     @allocated f(a, 0.0, s)
 end
 
-@testset "the total beside another result" begin
+@testset "returning the mean in both row arms without allocating" begin
     bound = (; data(256)..., w = ones(256))
-    f = prepare(with_mean; bound)
+    f = prepare(real_with_mean; bound)
     @test length(only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion).fast.want) == 2
     for (a, s) in ((1.0, 1.0), (1, 1.0), (1.0, 2.0^-30))
         h = prepare_nonallocating(f, a, 0.0, s)
