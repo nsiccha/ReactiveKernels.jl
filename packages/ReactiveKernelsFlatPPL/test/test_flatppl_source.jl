@@ -5707,10 +5707,19 @@ import ReactiveKernels as RK
 import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate, scan
 
+# With inference off, Julia can record only `Any` for `ctx` even if its type
+# changes. Observe the actual argument while translating each scan step.
+const context_types = Set{DataType}()
+observe(x) = x
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(observe), args)
+    push!(context_types, typeof(ctx))
+    only(args)
+end
+
 @kernel cells(a, z) = begin
     y = plate(a) do u
         scan(z; init=u) do s, x
-            h = s + x
+            h = observe(s + x)
             (h, h)
         end
     end
@@ -5718,34 +5727,36 @@ end
 @kernel lags(z, w) = begin
     n = length(w)
     y = scan(z, eachindex(z); init=0.0, history=w) do s, x, t, earlier
-        h = earlier[n + t - 1] + x
+        h = observe(earlier[n + t - 1] + x)
         (s + h, h)
     end
 end
 
-# The emitter compiles once, not again for a plate's cell or a history scan:
-# every method that passes the context on takes the same type. When the whole
-# file runs, this covers what the other modules emit too.
-@testset "The emitter is compiled for one type of context" begin
+@testset "The emitter uses one context type across plate cells and history scans" begin
     F = ReactiveKernelsFlatPPL._FlatPPL
-    RK.flatppl_source(cells, (a=[1.0, 2.0], z=[0.5, 0.25]))
-    RK.flatppl_source(lags, (z=[0.5, 0.25], w=[1.0, 2.0]))
-    # The methods that are compiled for each type of context.
-    compiled = Dict{Any,Set{String}}()
+    for (kernel, inputs) in ((cells, (a=[1.0, 2.0], z=[0.5, 0.25])),
+                             (lags, (z=[0.5, 0.25], w=[1.0, 2.0])))
+        empty!(context_types)
+        RK.flatppl_source(kernel, inputs)
+        @test context_types == Set([F.Context])
+    end
+    # Also catch extra concrete specializations from earlier emissions in
+    # this file. `gather` can run without a context.
+    unexpected = Dict{DataType,Set{String}}()
     for name in names(F; all=true)
         isdefined(F, name) && getfield(F, name) isa Function || continue
-        for m in methods(getfield(F, name)), mi in Base.specializations(m)
+        for m in methods(getfield(F, name))
             i = findfirst(==(:ctx), Base.method_argnames(m))
-            (i === nothing || mi === nothing) && continue
-            T = Base.unwrap_unionall(mi.specTypes).parameters[i]
-            # A call compiles its method for the concrete types it passes. An
-            # abstract type here is a caller's inference, which Julia 1.10 keeps.
-            isconcretetype(T) && push!(get!(Set{String}, compiled, T), "$name:$(m.line)")
+            i === nothing && continue
+            for mi in Base.specializations(m)
+                mi === nothing && continue
+                T = Base.unwrap_unionall(mi.specTypes).parameters[i]
+                isconcretetype(T) && T ∉ (F.Context, Nothing) &&
+                    push!(get!(Set{String}, unexpected, T), "$name:$(m.line)")
+            end
         end
     end
-    @test haskey(compiled, F.Context)
-    # `gather` also works without a context.
-    @test isempty(filter(((T, _),) -> !(T in (F.Context, Nothing)), compiled))
+    @test isempty(unexpected)
 end
 end
 
