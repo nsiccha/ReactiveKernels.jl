@@ -2495,8 +2495,8 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     condition = _fold_left((a, c) -> Expr(:&&, a, c), checks)
     hot = _embedded_statements(fast_ast, [args; lanes], result, 0;
         source_ids = fast_ids, value_ids)
-    rows() = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
-        source_ids = literal_ids, value_ids)
+    rows(tag) = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
+        source_ids = literal_ids, value_ids, inline_tag = tag)
     # A weighted total may refuse its result after evaluating the fit. Run
     # that arm once, only after the entry checks, then test just its total:
     # other producers in the region can have outputs of their own.
@@ -2509,12 +2509,15 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
         # Only a refused total needs the original cell arithmetic. A call
         # refused on entry can still take shared factors out of the sum.
-        # Embed each arm separately: plate extraction keys blocks by identity.
+        # Both copies read the same operation table. Tag both sets of inline
+        # locals so even an authored name ending in "#refused" stays distinct.
+        # Plate extraction would treat a shared local as an output of the loop.
         refused = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isfinite), value))
         _ls_region_block(Any[hot...,
-            Expr(:if, refused, _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows()]), Expr(:block))])
+            Expr(:if, refused, _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows("#refused")]), Expr(:block))])
     end
-    body = Expr(:if, condition, kept, _ls_arm_block(rows()))
+    entry = rows(weighted === nothing ? "" : "#entry")
+    body = Expr(:if, condition, kept, _ls_arm_block(entry))
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
         Expr(:block, body, Expr(:return, result)))

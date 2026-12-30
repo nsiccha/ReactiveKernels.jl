@@ -3,6 +3,8 @@ using ReactiveKernels, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 import Enzyme, MutatingFunctions, ReactiveKernelsJS
 include("prepared_structure.jl")
+include("type_stability_audit.jl")
+using .TypeStabilityAudit: findings
 const RK = ReactiveKernels
 const V = Vector{Float64}
 
@@ -177,10 +179,25 @@ end
     bound = (; y = 1.0 .+ r .* (-1.0) .^ (1:n), x = Float64.(1:n) ./ n)
     f = prepare(normal_cell; bound)
     rows = prepare(normal_cell; bound, bound_statistics = false)
+    @test isempty(findings(f, (Float64, Float64, Float64)))
     w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
     guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
     region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
     total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
+    # The arms return the same result and share the same recipes. All other
+    # bindings, including the locals of the inlined normal density, are private.
+    ast = first(RK._ls_region_program(region.fast, region.literal, region.statistics,
+        region.guarded; native_passes = false, plate_programs = true, inline_sources = true))
+    arms = Set{Symbol}[]
+    RK._index_run_visit(ast) do ex
+        RK._is_ls_arm_block(ex) && push!(arms, RK._program_bound!(Set{Symbol}(), ex))
+    end
+    @test length(arms) == 2
+    result = only(last(ast.args[2].args).args)
+    @test intersect(arms...) == Set([result])
+    slots(names) = sort!(filter(!isnothing, RK._inline_local_index.(collect(names))))
+    @test !isempty(slots(first(arms)))
+    @test slots(first(arms)) == slots(last(arms))
     for (a, s) in ((1.125, 1.0), (1, 1.0), (1.0, scale))
         @test guard(w, s, a, 0.0) == (a isa Float64)
         if a isa Float64
