@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.459
+## 0.2.460
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
   `X[i, 1] * b1 + X[i, 2] * b2`, no longer calls a function for each entry.
@@ -35,6 +35,12 @@ are recorded in the git history only.
   both columns were differentiated. With matrix inputs we saw the error for both live and bound
   data on Julia 1.10.12 with Enzyme 0.13.235 and on Julia 1.10.14 with Enzyme 0.13.239.
   The development build of Enzyme at `ec4822d26` gave the expected gradients on Julia 1.10.12.
+
+## 0.2.459
+
+- Restore source lookup for FourierTools' `plan_czt` and `czt`. Since 0.2.455,
+  reading a keyword signature could raise `UndefVarError` when exporting
+  a uniform Fourier sum to JAX or C++.
 
 ## 0.2.458
 

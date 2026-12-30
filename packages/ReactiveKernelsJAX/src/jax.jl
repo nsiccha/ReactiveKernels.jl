@@ -5201,14 +5201,17 @@ _jax_keeps_types(ctx::_JaxContext) = haskey(ctx.mod.helper_names, :keeps_types)
 function _jax_typed_origin(ctx::_JaxContext, v::_PyVal, origin = _jax_handed_origin(v))
     _jax_keeps_types(ctx) && _jax_authored_has_types(v) || return origin
     v.origin isa _JaxRecordLayout ||
-        return (; v.origin.authored_type_alternatives, previous = origin, authored_direct_branch = false)
+        return (; v.origin.authored_type_alternatives, previous = origin, authored_direct_branch = false,
+                float_choice = _jax_float_choice(v))
     fields = _vector(_PyVal, v.origin.fields) do f
         _PyVal("", f.T, false, "", "", f.padded, _jax_typed_origin(ctx, f), f.field_extents)
     end
     _JaxRecordLayout(fields, v.origin.axis_extent, v.origin.padded_axes)
 end
-# Whether each type that `a` can have is known of `b`.
+# Whether each type that `a` can have is known of `b`. A step can compute
+# on a promoted value without adding a type, losing the exact float choice.
 function _jax_types_within(a::_PyVal, b::_PyVal)
+    _jax_float_choice(b) && !_jax_float_arm(a) && return false
     known = _jax_value_types(b)
     every = Union{(T for T in known if T isa Type)...}
     _all_of(T -> T in known || T isa Type && T <: every, _jax_value_types(a))
@@ -5248,7 +5251,7 @@ end
 function _jax_settled_carry(translate, ctx::_JaxContext, body)
     ctx.host === nothing || return translate()
     outer, entered = ctx.scope, Dict{Symbol,_PyVal}()
-    # Each retry widens a type or carries one more length, so there is a last one.
+    # Each retry widens a type, loses a float choice or carries one more length.
     while true
         locals, unbound, used = copy(ctx.locals), copy(ctx.unbound), copy(outer.used)
         emitted, effects = length(outer.lines), _jax_effects_mark()
@@ -6194,8 +6197,14 @@ function _jax_without_choice(v::_PyVal)
     v.origin isa _JaxRecordLayout && _jax_authored_has_types(v) && return _jax_with_origin(v,
         _JaxRecordLayout(_vector(_jax_without_choice, _PyVal, v.origin.fields), v.origin.axis_extent, v.origin.padded_axes))
     v.origin isa NamedTuple && haskey(v.origin, :authored_choice) || return v
-    _jax_with_origin(v, (; v.origin.authored_type_alternatives, v.origin.previous, v.origin.authored_direct_branch))
+    _jax_with_origin(v, (; v.origin.authored_type_alternatives, v.origin.previous,
+                          v.origin.authored_direct_branch, v.origin.float_choice))
 end
+# A join can widen Float32 exactly. A call on a mixed value can already
+# have rounded differently in Float64, even if another branch encloses it.
+_jax_float_choice(v::_PyVal) = v.origin isa NamedTuple && get(v.origin, :float_choice, false)
+_jax_float_arm(v::_PyVal) = !_jax_authored_has_types(v) || _jax_float_choice(v)
+
 # A literal and a view can have identical storage. In particular a carried
 # local cannot keep the literal's concrete type just because it had it on entry.
 function _jax_array_join(value, a, b)
@@ -6227,8 +6236,10 @@ function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal, conditi
     # outside both arms, and the types possible on each side are needed.
     authored_choice = condition === nothing ? nothing :
         (; condition.code, condition.static, yes = _jax_type_bounds(a), no = _jax_type_bounds(b))
+    float_choice = _all_of(T -> T === Float32 || T === Float64, types) &&
+        _jax_float_arm(a) && _jax_float_arm(b)
     _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
-                              authored_direct_branch = true, authored_choice))
+                              authored_direct_branch = true, authored_choice, float_choice))
 end
 
 # The integer `v` an arm leaves, its value or bound in names from outside: a
@@ -6673,16 +6684,19 @@ function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
     S = _jax_argument_type(x)
     alternatives = _jax_authored_type_alternatives(x)
     if length(alternatives) > 1 && !_all_of(A -> A <: T, alternatives)
-        if S === T && get(x.origin, :authored_direct_branch, false) &&
-                (T <: AbstractFloat || T <: Array && eltype(T) <: AbstractFloat)
-            # The representation's promotion is exactly this authored float
-            # conversion. Its result now has one source type as well.
-            x = _PyVal(x.code, x.T, x.static, x.extent, x.limit, x.padded,
-                       x.origin.previous, x.field_extents)
-        else
+        # Promotion either did the requested conversion, or widened only
+        # Float32 to Float64 exactly. In the latter case the cast below
+        # rounds the Float64 arm once and recovers the Float32 arm unchanged.
+        promoted = S === T && (T <: AbstractFloat || T <: Array && eltype(T) <: AbstractFloat)
+        narrow = S === Float64 && T === Float32 && _jax_float_choice(x)
+        if !get(x.origin, :authored_direct_branch, false) || !(promoted || narrow)
             _jax_error("authored local conversion to ", T, " depends on branch types ",
                        alternatives, " erased by JAX promotion", _jax_where(ctx))
         end
+        # A loop may have widened an arm before the first translation
+        # saw its types. Check that choice again with the loop types kept.
+        narrow && !_jax_keeps_types(ctx) && (_jax_type_checks().compared += 1)
+        x = _jax_with_origin(x, narrow ? nothing : x.origin.previous)
     end
     S isa Type && S <: T && return _jax_rounded(x)
     if S isa Type && _jax_return_type(convert, Any[Type{T}, S]) === Union{}

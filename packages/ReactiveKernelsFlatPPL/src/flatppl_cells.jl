@@ -319,6 +319,12 @@ function read_index(ctx, x, i)
     elseif is_cell_column(x)
         return select_cells!(ctx, x, i)
     elseif i isa Term && is_cell_vector(x)
+        if ctx.columns && ctx.row_scans && is_real_cell_vector(x) &&
+           scalar_index(i) && literal(i) && i.bounds !== nothing
+            lengths = cell_lengths(ctx, x)
+            all(n -> 1 <= first(i.bounds) <= n, lengths) || unsupported("index outside a scan cell")
+            return mapped(cell_reads(ctx, x, "indicesof($(cell_axis(x)))", i.code, length(lengths)), true)
+        end
         unsupported("a position in a vector of each cell. Read it in an inner plate, as in plate(1:1) do e; v[e]; end")
     elseif x isa CellInput{Tuple{}}
         x.mapped && unsupported("scalar field of a cell shape")
@@ -330,10 +336,18 @@ function read_index(ctx, x, i)
         return BlockShapes(first.(x.data[ids]))
     elseif x isa Term && i isa CellInput{Vector{Int}}
         # A shared vector has a single index space across all cells.
-        !x.mapped && x.element === Float64 && x.n !== nothing && i.mapped ||
+        !x.mapped && x.element in (Int, Float64) && x.n !== nothing && i.mapped ||
             unsupported("expected a shared real vector and cell indices")
         all(group -> all(j -> 1 <= j <= x.n, group), i.data) ||
             unsupported("index outside shared vector")
+        if x.element === Int
+            index_layout(i)
+            raw = bound_indices(ctx, x)
+            take = once!(ctx, :takeindices) do id
+                "$id(x, i) = record(values = x[i.values], starts = i.starts, ends = i.ends, cells = i.cells)"
+            end
+            return CellInput("$take($x, $i)", [raw[group] for group in i.data], i.n, true)
+        end
         return CellValues("$x[$i.values]", index_layout(i))
     elseif i isa CellPositions && (is_real_cell_vector(x) ||
                                    x isa Term && !x.mapped && x.element === Float64 && x.n !== nothing)
@@ -574,6 +588,7 @@ end
 # Apply a pointwise operation to scalars and to vectors within each cell.
 function cell_broadcast!(ctx, f, args)
     layout = common_layout(ctx, args)
+    any(>(0), layout.lengths) || unsupported("operation on a column of empty cells")
     parts = map(args) do a
         # A number that all cells share, also an integer, as in `1 .- v`.
         a isa Term && a.element in (Float64, Int) && a.n === nothing && return a
@@ -726,6 +741,7 @@ function cell_call!(ctx, f, args, broadcast)
                 x.n == last(last(sel.blocks.ranges)) || unsupported("packed block length")
             return BlockViews(x, sel, sel.index.n, true)
         end
+        takes_columns(f, args) && return helper!(ctx, f, args)
     elseif any(x -> x isa BlockColumn, args) && all(is_block_operand, args)
         return block_map(f, args)
     elseif any(is_cell_vector, args)

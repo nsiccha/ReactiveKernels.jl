@@ -17,11 +17,11 @@ def load(name):
     return module
 
 
-cases = load("expected").CASES
+fixtures = load("expected")
 for x64 in (False, True):
     # Importing Float64 modules enables x64; reset it after loading each case
     # to exercise Float32 both alone and beside a Float64 consumer.
-    for name, precision, xs, expected in cases:
+    for name, precision, xs, expected in fixtures.CASES:
         if not x64 and precision == "Float64":
             continue
         module = load(name + "_" + precision)
@@ -51,6 +51,26 @@ for x64 in (False, True):
     for precision, dtype in (("Float32", np.float32), ("Float64", np.float64)):
         if not x64 and precision == "Float64":
             continue
+        choose = load("narrowed_" + precision).kernel
+        scale = load("scale_" + precision).kernel
+        jax.config.update("jax_enable_x64", x64)
+        compiled = jax.jit(choose)
+        grad = jax.jit(jax.grad(lambda x, y, b: sum(choose(x, y, b)[:2]), argnums=(0, 1)))
+        for x, y, b, expected, at_floor in fixtures.CHOICES:
+            for call in (choose, compiled):
+                u, v, hit, single = call(dtype(x), y, b)
+                assert u.dtype == v.dtype == np.float32 and single
+                assert u == v == expected and hit == at_floor
+            dx, dy = grad(dtype(x), y, b)
+            assert (dx, dy) == ((2, 0) if b else (0, 2))
+            assert dx.dtype == dtype and dy.dtype == np.float32
+
+        evaluate = jax.jit(jax.value_and_grad(scale))
+        for n in (0, 1, 2, 19):
+            value, dy = evaluate(np.float32(-148), np.ones(n, dtype=dtype))
+            assert value.dtype == dy.dtype == np.float32
+            assert value == max(-148 - n, -150) and dy == float(n < 2)
+
         module = load("ragged_" + precision)
         jax.config.update("jax_enable_x64", x64)
         equation_counts = []

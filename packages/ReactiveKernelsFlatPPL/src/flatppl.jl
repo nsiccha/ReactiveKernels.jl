@@ -397,8 +397,12 @@ function helper_source(f, types)
         # Lowered code has no expression for a body with an early return or an
         # `if` that assigns. An owner may have recorded such a body.
         source isa Union{String,Nothing} || return source
-        recorded = RK._traceable_source(typeof(f), types...)
-        if recorded !== nothing && !recorded[6]
+        # A broader recorded method must not replace the plain method Julia
+        # selected just because the latter has control flow we cannot read.
+        recorded = RK.Emission.has_recorded_source(f, types) === true ?
+            RK._traceable_source(typeof(f), types...) : nothing
+        # A recorded keyword method can also accept a positional call.
+        if recorded !== nothing && !recorded[6] && recorded[4] == which(f, Tuple{types...}).sig
             return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
         # A body that builds a closure has only its lowered code to read.
@@ -597,6 +601,12 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     broadcast && any(x -> x isa Shared, args) && return shared_call!(ctx, f, args)
     f === identity && return only(args)
     if !broadcast
+        # The exception is a Julia value. Only a checked operation can use it
+        # to declare a failed trial, and its message is never FlatPPL text.
+        if f === RK.FactorizationFailure && length(args) == 1 &&
+           only(args) isa Constant && only(args).value isa String
+            return Constant(RK.FactorizationFailure(only(args).value))
+        end
         value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
         value === nothing || return value
         args = from_the_left((g, xs) -> call!(ctx, g, xs), f, args)
@@ -661,6 +671,11 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
        !(only(args) isa Union{BlockColumn,CellPositions}) && is_cell_vector(only(args))
         return cell_positions(ctx, cell_layout(ctx, only(args)), 1, Base.OneTo{Int})
     end
+    if ctx.columns && ctx.row_scans && !broadcast && f in (getindex, RK._readonly_gather) &&
+       length(args) == 2 && is_real_cell_vector(args[1]) &&
+       (args[2] isa CellPositions || scalar_index(args[2]) && literal(args[2]))
+        return read_index(ctx, args...)
+    end
     ctx.columns && (reads_as_array(f, args, broadcast) || any(x -> x isa CellPositions, args)) && throw(NeedsWholeCell())
     broadcast && dots_vectors(f, args) && return dotted_cells!(ctx, f, args)
     if !broadcast && length(args) == 1
@@ -683,6 +698,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     end
     (f === eachrow || f === eachcol) && !broadcast && return slices!(ctx, f, args)
     f === size && !broadcast && length(args) == 1 && return axis_lengths(ctx, only(args))
+    if !broadcast && f === reduce && length(args) == 2 && first(args) === hcat
+        return stack_plate_columns(ctx, last(args))
+    end
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
     end
@@ -728,6 +746,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         !broadcast && length(args) == 2 && first(args) isa Tuple &&
             f in (getindex, RK._readonly_gather) && return gather(args...)
         !broadcast && takes_values(f) || unsupported("tuple operation $f")
+        return helper!(ctx, f, args)
+    end
+    if !broadcast && f !== RK._native_vcat && takes_columns(f, args)
         return helper!(ctx, f, args)
     end
     if any(x -> x isa SelectedRows, args)
@@ -790,8 +811,15 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
             length(args) == 2 || unsupported("matrix product arity")
             return matrix_product(args...)
         end
-        f === RK.rk_cholesky_lower && unsupported("rk_cholesky_lower throws where a matrix has no " *
-            "factor, and FlatPPL has no exceptions. rk_try_cholesky_lower returns a flag instead")
+        if f isa RK._RowDots
+            # The data split kept one entry per distinct (row, group)
+            # pair. Apply the original rowwise product to just those pairs.
+            a, w, rows, groups = args
+            right = matrix_index(w, groups, (:))
+            left = matrix_index(a, rows, (:))
+            return row_sums(matrix_broadcast!(ctx, *, (left, right)))
+        end
+        f === RK.rk_cholesky_lower && return checked_cholesky!(ctx, args)
         f === RK.rk_try_cholesky_lower && return try_cholesky!(ctx, args)
         f === RK.rk_try_triangular_solve && return try_solve!(ctx, args)
         f === LinearAlgebra.diag && return diagonal(args)
@@ -852,6 +880,8 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         # Each cell has a range of its own, such as 2:length(x) for its vector x.
         if ctx.columns && any(x -> x.mapped, args)
             range = cell_range!(ctx, args...)
+            range === nothing || return range
+            range = counted_range(ctx, args...)
             range === nothing || return range
             ctx.positions[] = true
             unsupported(CELL_RANGE)
@@ -1635,7 +1665,7 @@ function expr!(ctx, ex, env, mod, captures)
             x = lower(ex.args[3])
             x isa CellSeries && x.fields === nothing || unsupported("expected real vectors of one length")
             kw.args[2] === 1 && return MatrixTerm("rowstack($x)", x.n, x.width, Matrix{Float64}, nothing)
-            return MatrixTerm("colstack($x)", x.width, x.n, Matrix{Float64}, nothing)
+            return stack_plate_columns(ctx, x)
         end
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
@@ -1649,7 +1679,7 @@ function expr!(ctx, ex, env, mod, captures)
                 values = Term("(transpose($x) * ones(sizeof($x)[1]))", Float64, x.cols)
                 return stack_columns(ctx, values, Term("1", Int, nothing, (1, 1)), 1, x.cols, Matrix{Float64})
             end
-            values = Term("($x * ones(sizeof($x)[2]))", Float64, x.rows)
+            values = row_sums(x)
             rows = Term("sizeof($x)[1]", Int, nothing, (x.rows, x.rows))
             return stack_columns(ctx, values, rows, x.rows, 1, Matrix{Float64})
         end
@@ -1729,7 +1759,7 @@ end
 
 # Reused formal names in different helpers must not share bounds evidence.
 local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx.offsets),
-                                   values=empty(ctx.values), locals=nothing))
+                                   values=empty(ctx.values), locals=nothing, trial_checks=nothing))
 function formal_arg(ctx, inner, x, name)
     param = rename(x, name)
     haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
@@ -1910,7 +1940,9 @@ struct CellSeries <: CellOperand
     n::Int
     width::Int
     fields::Union{Nothing,Tuple}
+    julia_type::Type
 end
+CellSeries(code, n, width, fields) = CellSeries(code, n, width, fields, Vector{Float64})
 
 # A dotted call such as vcat.(a) gives one real vector per row. When vcat
 # joins columns, give those rows the same boundaries as other equal blocks.
@@ -1941,7 +1973,7 @@ struct MatrixSlices <: CellOperand
 end
 const Series = Union{CellSeries,IndexSeries,MatrixSlices}
 Base.print(io::IO, x::Series) = print(io, x.code)
-rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
+rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields, x.julia_type)
 rename(x::IndexSeries, code) = IndexSeries(code, x.n, x.width, x.bounds)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
@@ -1970,14 +2002,53 @@ copied_entry(f, x) = unsupported("expected an array for $f")
 
 # A bound column of equal-length vectors can travel on the same axis
 # as the trajectories. Check original lengths before any empty-cell padding.
-function uniform_blocks(values, ends, lengths)
-    lengths !== nothing && allequal(lengths) && first(lengths) > 0 ||
-        unsupported("scan plate needs equal nonempty cell lengths")
+function uniform_blocks(values, ends, lengths; operation="scan plate")
+    lengths !== nothing && !isempty(lengths) && allequal(lengths) && first(lengths) > 0 ||
+        unsupported("$operation needs equal nonempty cell lengths")
     width = "div(lengthof($values), lengthof($ends))"
     "splitblocks($values, $width)", first(lengths)
 end
-uniform_blocks(x, lengths) = uniform_blocks("$x.values", "$x.ends", lengths)
-uniform_blocks(x::CellValues) = uniform_blocks(x.code, "$(x.layout.record).ends", x.layout.lengths)
+uniform_blocks(x, lengths; kw...) = uniform_blocks("$x.values", "$x.ends", lengths; kw...)
+uniform_blocks(x::CellValues; kw...) =
+    uniform_blocks(x.code, "$(x.layout.record).ends", x.layout.lengths; kw...)
+
+# A completed plate is one argument. Do not select a method for one of
+# its vectors, or pair a shared column with the scalars of an outer cell.
+vector_plate(x) = x isa Union{Term,CellSeries,CellValues,BlockColumn} && is_cell_column(x)
+vector_plate(x::SelectedRows) = !x.mapped
+takes_columns(f, args) = any(vector_plate, args) && takes_values(f) && !any(in_cell, args) &&
+    all(x -> !(x isa CellOperand) || vector_plate(x), args)
+
+plate_vector_type(x::CellSeries) = x.julia_type
+plate_vector_type(x::BlockViews) = Base.promote_op(view, x.source.julia_type, UnitRange{Int})
+plate_vector_type(::Union{CellValues,SelectedRows}) = Vector{Float64}
+plate_vector_type(x::BlockMap) = Vector{Base.promote_op(x.f, map(block_element, x.args)...)}
+block_element(x::Term) = x.element
+block_element(x::BlockColumn) = eltype(plate_vector_type(x))
+function argument_type(x::Union{CellSeries,CellValues,BlockColumn,SelectedRows})
+    vector_plate(x) || unsupported("expected a completed plate of real vectors")
+    T = plate_vector_type(x)
+    isconcretetype(T) && T <: AbstractVector{Float64} || unsupported("unknown plate vector type")
+    Vector{T}
+end
+
+# reduce(hcat, columns) always gives a matrix, even for one column. A
+# segmented column must have one positive width before it can be split:
+# the packed length alone includes padding for empty vectors.
+function stack_plate_columns(ctx, x)
+    vector_plate(x) || unsupported("reduce(hcat, ...) requires a completed plate of real vectors")
+    x isa SelectedRows && return MatrixTerm("transpose($x)", x.cols, x.rows, Matrix{Float64}, nothing)
+    operation = "reduce(hcat, ...)"
+    blocks, width = if x isa CellSeries
+        x, x.width
+    elseif x isa Term
+        uniform_blocks(x, get(ctx.lengths, x, nothing); operation)
+    else
+        values = x isa BlockColumn ? cell_values!(ctx, x, equal_layout(ctx, x)) : x
+        uniform_blocks(values; operation)
+    end
+    MatrixTerm("colstack($blocks)", width, x.n, Matrix{Float64}, nothing)
+end
 
 function read_index(ctx, x::Series, i)
     if i isa Term && i.element === Int && i.n === nothing && i.bounds !== nothing
@@ -1990,7 +2061,7 @@ function read_index(ctx, x::Series, i)
 end
 
 function series_arg(x::CellSeries, name)
-    x.fields === nothing && return Term(name, Float64, x.width)
+    x.fields === nothing && return Term(name, Float64, x.width, nothing, false, x.julia_type)
     positions = NamedTuple{x.fields}(ntuple(identity, length(x.fields)))
     ScanRows(name, positions, x.width, nothing)
 end
@@ -2092,7 +2163,7 @@ function whole_cells!(cell_value, ctx, args, shared)
     n === nothing && unsupported("scan plate needs a cell axis")
     actual = String[]
     cell = PlateCell(ctx, IdDict{Term,Term}(), actual, IdDict{Term,Tuple{Int,Term}}(), String[])
-    inner = merge(local_context(ctx), (; cell, columns=false))
+    inner = merge(local_context(ctx), (; cell, columns=false, trial_checks=String[]))
     # Every cell gets the fields of a shared record that its function reads, and
     # the index vector of a matrix if it reads that too.
     optional = Int[]
@@ -2110,12 +2181,20 @@ function whole_cells!(cell_value, ctx, args, shared)
         unsupported("a cell must return a real number or a vector of them")
     value = y isa ScanRows ? project_rows!(ctx, y) : y.code
     name = "$(ctx.name)_cell$(length(ctx.definitions)+1)"
-    kept = filter(j -> !(j in optional) || reads((value,), "arg$j"), eachindex(actual))
+    kept = filter(j -> !(j in optional) || reads((value, inner.trial_checks...), "arg$j"), eachindex(actual))
     formals = join(("arg$j" for j in kept), ", ")
     push!(ctx.definitions, "$name($formals) = $value")
-    code = "broadcast($name, $(join(actual[kept], ", ")))"
+    passed = join(actual[kept], ", ")
+    if !isempty(inner.trial_checks)
+        # A plate evaluates every cell, even when the caller uses only
+        # one of them. A failed trial must survive that selection.
+        push!(ctx.definitions, "$(name)_ok($formals) = $(join(inner.trial_checks, " && "))")
+        trial_check!(ctx, "lall(broadcast($(name)_ok, $passed))")
+    end
+    code = "broadcast($name, $passed)"
     y.n === nothing && return Term(code, Float64, n)
-    CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+    y isa ScanRows && return CellSeries(code, n, y.n, keys(y.positions))
+    CellSeries(code, n, y.n, nothing, y.julia_type)
 end
 
 # A dotted call of small vectors, such as sum.(rows), or one that returns them,
@@ -2243,20 +2322,23 @@ function recipe!(ctx, @nospecialize(r), @nospecialize(args))
         # just like a kernel called outside the plate.
         body = expressible(RK.plate_body(r))
         scans = any(reads_whole_cell, body.recipes)
-        if any(x -> x isa Series, args) || scans && !any(x -> x isa Term && x.element === Vector{Float64}, args)
+        if any(x -> x isa Series, args) || scans && !any(x -> x isa CellValues ||
+                x isa Term && x.element === Vector{Float64}, args) &&
+                !any(j -> args[j] isa Term && haskey(ctx.indices, args[j]), shared)
             return scan_plate!(ctx, body, args, shared)
         end
         # Most cells are one expression over the columns of all cells. A cell that
         # needs its values as one array becomes a function of them instead.
         saved = saved_state(ctx)
-        positions = Ref(false)
+        positions, counted = Ref(false), Ref(false)
         reason = try
-            inner = merge(ctx, (; columns=true, positions, row_scans=scans))
+            inner = merge(ctx, (; columns=true, positions, counted, row_scans=scans))
             return column_plate!(inner, r, args, shared, body)
         catch e
             # A range such as 1:length(v) differs in length between the cells. If the
             # columns cannot express its use, a function can for cells of one length.
             e isa NeedsWholeCell || is_refusal(e) && (scans || positions[]) || rethrow()
+            counted[] && is_refusal(e) && rethrow()
             restore!(ctx, saved)
             e
         end
@@ -2277,7 +2359,7 @@ end
 # Only Julia's authored-argument checks test a type alone. A mapped
 # column represents one scalar in this call, including at a plate of
 # length one. Package shape checks still require the original input.
-contract_type(x::Union{Term,MatrixTerm,DiscreteMatrix,Static}) = argument_type(x)
+contract_type(x::Union{Term,MatrixTerm,DiscreteMatrix,Static,CellSeries,BlockColumn,SelectedRows}) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
 contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
@@ -2292,6 +2374,7 @@ function keeps_value(S, T)
     Array{eltype(S),ndims(S)} <: T || eltype(S) <: Integer && Array{Float64,ndims(S)} <: T
 end
 has_contract_type(x::Term) = x.mapped || isconcretetype(x.julia_type)
+has_contract_type(x::Union{CellSeries,CellValues,BlockColumn,SelectedRows}) = vector_plate(x)
 has_contract_type(::Union{MatrixTerm,DiscreteMatrix,BlockRanges,Static}) = true
 has_contract_type(x::Tuple) = all(has_contract_type, x)
 has_contract_type(x) = false
@@ -2444,6 +2527,10 @@ Base.@kwdef struct Context
     offsets::IdDict{Term,Tuple{Function,Term,Term}} = IdDict{Term,Tuple{Function,Term,Term}}()
     values::IdDict{Term,Any} = IdDict{Term,Any}()
     emitted::Dict{Symbol,String} = Dict{Symbol,String}()
+    # Checks use the names of the scope in which the operation runs. Only
+    # scopes that pass their checks to the caller can translate a rejection.
+    trial_checks::Union{Nothing,Vector{String}} = String[]
+    trial_ports::Set{String} = Set{String}()
     layouts::IdDict{Term,CellLayout} = IdDict{Term,CellLayout}()
     literals::Bool = false
     # Whether a scan in a plate may need the rows of each cell's matrix.
@@ -2452,6 +2539,8 @@ Base.@kwdef struct Context
     columns::Bool = false
     # There, whether a cell's range of positions stopped that.
     positions::Union{Nothing,Base.RefValue{Bool}} = nothing
+    # A counted recurrence needs to keep the cell boundaries in the plate.
+    counted::Union{Nothing,Base.RefValue{Bool}} = nothing
     # Where the text is written: in a cell of a plate, in a scan's step, in a history scan
     # (`history_scan!`) or in its step (`history_step!`).
     cell::Union{Nothing,PlateCell{Context}} = nothing
@@ -2516,6 +2605,12 @@ function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     # FlatPPL has value bindings instead of zero-argument functions.
     formals = ["port$j" for j in eachindex(names)]
     lhs = isempty(formals) ? name : "$name($(join(formals, ", ")))"
+    if !isempty(ctx.trial_checks)
+        (result isa Term && result.element !== Float64 || result isa DiscreteMatrix) &&
+            unsupported("a rejected trial needs a real result")
+        select = isempty(dims) ? "ifelse" : "ifelse."
+        result = "$select($(join(ctx.trial_checks, " && ")), $result, $NOT_A_NUMBER)"
+    end
     push!(ctx.definitions, "$lhs = $result")
     text = join(Iterators.flatmap(share_parts, ctx.definitions), "\n")
     # An arm that the source rules out can leave a constant that nothing reads.
@@ -2619,6 +2714,10 @@ A plate can run a scan per cell with scalar seeds and a common nonempty
 step axis. A later plate can read each cell's trajectory. When the result
 is a vector of real paths, FlatPPL concatenates them in cell order.
 Shared scalar and vector captures stay available to each step.
+For a real scalar carry returned at each step, a plate over the cells
+in order can use `2:counts[i]` with a bound integer vector. Load the
+counts as data. Each cell starts with its own seed and may take zero
+steps. Emit again for changed counts to check each cell's reads.
 A standalone scan with `history=past` accepts a nonempty `Float64` vector
 prefix, a scalar carry and one real output. Use a one-based step index
 and a lag within the prefix, or sum weighted lags over available outputs.
@@ -2652,7 +2751,11 @@ A derivative rule translates as the calculation it differentiates. With
 SpecialFunctions loaded, so do `erf`, `erfc`, `erfcx`, `logerfc`, and
 `loggamma` and `logbeta`, which answer NaN for a negative argument.
 `rk_try_cholesky_lower` and `rk_try_triangular_solve` translate with their flag.
-`rk_cholesky_lower` throws and is refused.
+For a covariance that depends on a trial value, including in a plate,
+`rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`
+reads the lower triangle. Failure in any cell makes the entire real result
+NaN. The one-argument form, other exceptions and a fixed covariance are
+refused.
 A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
 the types of the bound inputs select. It can take any number of arguments,
 define a function that captures numbers and constants, and share one of them
@@ -2671,7 +2774,8 @@ with `translate_call` is refused in an arm, unless the package also
 defines `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`. The
 translation then receives 1 for every number where the arm is not selected, so
 its value and its derivatives must be finite there. The parameter check above
-and `logsumexp` are declared so. An empty scan is refused anywhere.
+and `logsumexp` are declared so. Scans other than the counted cell
+scans above require a nonempty sequence.
 The caller supplies data, distributions and queries.
 """
 flatppl_source

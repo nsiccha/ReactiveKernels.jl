@@ -89,6 +89,11 @@ function bind_input!(ctx, code, x, y=_flatppl_input(x); fixed=false)
     y isa Matrix{Int} && (ctx.indices[param.values] = vec(y))
     y isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, y)
     y isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(y))
+    # Record fields have their own names. Reading a record's integer
+    # need not read a trial value held elsewhere in the same record.
+    if !fixed && y isa Union{Float64,VecOrMat{Float64},Vector{Vector{Float64}}}
+        push!(ctx.trial_ports, code)
+    end
     fixed && y isa Union{Float64,Vector{Float64}} && know!(ctx, param, y)
     param
 end
