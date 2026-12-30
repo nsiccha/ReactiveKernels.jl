@@ -65,6 +65,46 @@ using Test
     @test k([0.5, 2.0], [1.0, -1.0, 3.0]) == sum(abs2, 0.5 .+ 2.0 .* [1.0, -1.0, 3.0])
 end
 
+@testset "statement file names count bytes, including rk:" begin
+    RK = ReactiveKernels
+    file(name) = String(RK._source_scope(name).args[2])
+    limit = RK._SOURCE_SCOPE_BYTES
+    fits = "a"^(limit - ncodeunits("rk:"))
+    @test file(fits) == "rk:" * fits
+    @test ncodeunits(file(fits * "b")) <= limit
+
+    # Fewer characters than the limit, but more bytes. A cut through a λ
+    # must leave valid UTF-8, and distinct statements must keep distinct names.
+    prefix = "λ"^140
+    label = file(prefix * "a")
+    @test startswith(label, "rk:λ") && occursin("…", label)
+    @test isvalid(label) && ncodeunits(label) <= limit <= 255
+    @test label == file(prefix * "a")
+    @test label != file(prefix * "b")
+end
+
+_profile_components(x) = (x^2, 2x, 3x, 4x, 5x, 6x, 7x, 8x)
+
+@testset "reverse gradient with a long statement label" begin
+    # The eight names and their separators exceed 255 bytes together.
+    spec = @kernel long_statement(x) = begin
+        (first_component_before_scaling, second_component_before_scaling,
+         third_component_before_scaling, fourth_component_before_scaling,
+         fifth_component_before_scaling, sixth_component_before_scaling,
+         seventh_component_before_scaling, eighth_component_before_scaling) =
+            _profile_components(x)
+        total = first_component_before_scaling + second_component_before_scaling +
+                third_component_before_scaling + fourth_component_before_scaling +
+                fifth_component_before_scaling + sixth_component_before_scaling +
+                seventh_component_before_scaling + eighth_component_before_scaling
+    end
+    k = prepare(spec; have = (:x,), want = :total)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), 2.0; active = :x)
+    for x in (2.0, -1.0)
+        @test ad_value_and_gradient(ad, x) == (x^2 + 35x, 2x + 35)
+    end
+end
+
 @testset "sampling budget counts running observations of the calling thread" begin
     # Each retry appends whole blocks so that their stack frames can be read
     # once. A sleeping stack and a running stack on another thread count zero.

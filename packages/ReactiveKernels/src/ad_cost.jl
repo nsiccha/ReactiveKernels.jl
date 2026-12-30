@@ -47,8 +47,21 @@
 # the scopes: displays, the JAX emitter and the AD slot analysis see what they
 # saw before the scopes existed.
 
-_source_scope(name::AbstractString) =
+# Julia stores the scope name as a file name. Tools such as GPUCompiler call
+# isfile on it, which can throw ENAMETOOLONG above 255 bytes per component.
+# Leave room for the prefix and cut only at a UTF-8 character boundary.
+const _SOURCE_SCOPE_BYTES = 240
+function _source_scope(name::AbstractString)
+    budget = _SOURCE_SCOPE_BYTES - ncodeunits(_SOURCE_MARKER_PREFIX)
+    if ncodeunits(name) > budget
+        # Profiles group samples by name. Distinguish long labels that start alike.
+        suffix = "…#" * bytes2hex(SHA.sha256(name)[1:8])
+        stop = thisind(name, budget - ncodeunits(suffix) + 1)
+        name = SubString(name, 1, prevind(name, stop)) * suffix
+    end
     Expr(:meta, :push_loc, Symbol(_SOURCE_MARKER_PREFIX, name))
+end
+
 const _SOURCE_SCOPE_END = Expr(:meta, :pop_loc)
 # The line node after a scope's `push_loc` and after its `pop_loc` (see above).
 const _SOURCE_SCOPE_LINE_NODE = LineNumberNode(_SOURCE_SCOPE_LINE, nothing)
@@ -272,7 +285,9 @@ _has_source_markers(ex::Expr) = _is_source_scope(ex) ||
 One row of an [`ADCostProfile`](@ref): a statement of the profiled program, or
 the time spent outside RK's generated code. `name` is the statement's assigned
 value (`mu`, `_ppl_lik_y_resp`, `plate_heavy` for the statement `heavy` of a
-plate cell); statements of one name are counted together. Names in
+plate cell). Statements of one name are counted together. Long source labels
+end in `…#` and a fingerprint of the full label. See [`code_expr`](@ref) for
+the complete assignment. Names in
 parentheses group the other samples: `(other statements)` (code of an RK
 program between its assigning statements: loop control, branch conditions,
 calls whose result is not assigned; code of a program RK compiled for a

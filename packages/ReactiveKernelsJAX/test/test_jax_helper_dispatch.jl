@@ -1,5 +1,6 @@
 module JAXHelperDispatchTests
 using ReactiveKernels, Test
+using LinearAlgebra: Transpose
 include("jax_python.jl")
 
 @traceable probe(v) = v[1]
@@ -39,6 +40,43 @@ end
 twice(x::Float64) = 2x
 @kernel dotted(v::Vector{Float64}) = begin
     y = sum(twice.(v))
+end
+
+plain(x) = x
+plain(x::Transpose{<:Any,<:AbstractVector}) = vec(x)
+rates(a, b) = plain([-a b; a -b])
+@kernel own_methods(a::Float64, b::Float64) = begin
+    G = rates(a, b)
+    total = G[1, 1] + 2 * G[1, 2] + 3 * G[2, 1]
+end
+@kernel prepared_matrix(x::Float64, a::Float64, b::Float64) = begin
+    G = rates(a, b)
+    total = x * G[1, 2]
+end
+@kernel scaled_columns(x::Float64, v::Vector{Float64}) = begin
+    A = hcat(v, v)
+    total = sum(plain(x * A + A))
+end
+@kernel joined_rows(A::AbstractMatrix{Float64}) = begin
+    total = size(plain(hcat(A, A)), 1)
+end
+
+@testset "Julia dispatch on a computed matrix" begin
+    @test jax_source(own_methods; have = (:a, :b), want = :total) isa JAXSource
+    # hcat can return a transposed vector. The same input shape can select
+    # either method, and JAX cannot distinguish the two representations.
+    row = transpose([1.0, 2.0])
+    @test plain(hcat(row, row)) isa Vector
+    @test plain(hcat(Matrix(row), Matrix(row))) isa Matrix
+    @test_throws "which method of `plain`" jax_source(joined_rows; have = (:A,), want = :total)
+    rk_jax_test_cases([
+        (; name = "literal in a plain helper", kernel = own_methods, args = (2.0, -3.0),
+           have = (:a, :b), data = (), want = :total, grad = 2.0),
+        (; name = "prepared literal", kernel = prepared_matrix, args = (1.5, 2.0, -3.0),
+           have = (:x, :a, :b), data = (:a, :b), want = :total, grad = -3.0),
+        [(; name = "computed columns of length $n", kernel = scaled_columns, args = (1.5, ones(n)),
+            have = (:x, :v), data = (), want = :total, grad = 2.0 * n) for n in (0, 3, 64)]...,
+    ])
 end
 
 @testset "caller-supplied array types on unannotated ports" begin

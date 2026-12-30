@@ -69,7 +69,14 @@ end
 @testset "rules: no entry and one, $(M.T)" for M in (In64, In32)
     for name in (:softplus_of_all, :softplus_nonpositive_of_all, :by_function)
         slope = prepare(gradient_kernel(getglobal(M, name); active = :q))
-        @test slope(M.T[], M.T[]) == (0, M.T[])
+        if name === :by_function
+            # Julia has no empty sum for sum(rk_log1pexp, q). Only the dotted forms below give zero.
+            @test_throws "reducing over an empty collection" prepare(M.by_function)(M.T[], M.T[])
+            @test_throws "reducing over an empty collection" slope(M.T[], M.T[])
+            @test_throws ArgumentError slope(M.T[], M.T[])
+        else
+            @test slope(M.T[], M.T[]) == (0, M.T[])
+        end
         compare(getglobal(M, name), M.T[0.5], M.T[0.75])
     end
     @test last(prepare(slope_of(M.by_index, [1]))(M.T[0.5, 1.0], Int[])) == M.T[0, 0]

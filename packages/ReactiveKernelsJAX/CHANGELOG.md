@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.50
+## 0.1.51
 
 - `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
   `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
@@ -14,6 +14,25 @@
   "`whole_...` is not defined".
 - **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
   export with "Tuple field type cannot be Union{}".
+
+## 0.1.50
+
+- **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
+  `(Float64, x)` is `Tuple{DataType,Float64}` in Julia, and the module used the method for
+  `Tuple{Type{Float64},Any}`. The same held for `p isa Tuple{Type{Float64},Any}`. Regenerate
+  modules of programs that put a type into a tuple.
+- **Fixed:** `p[1]`, `first(p)`, `last(p)`, `length(p)`, `p...` and `p[1](x)` of a tuple `p` that
+  holds a type or a function export. So do `fieldtype(typeof(p), 1) === DataType` and
+  `typeof(Float64) === DataType`.
+
+## 0.1.49
+
+- **Fixed:** in a plain Julia function, `jax_source` can now pass a numeric
+  literal such as `[a b; c d]` to a helper with a separate method for
+  transposed vectors. Concatenation and arithmetic also keep the concrete
+  array type when Julia can infer it from the possible argument types.
+  Export still stops if a matrix and a transposed vector could select
+  different methods.
 
 ## 0.1.48
 

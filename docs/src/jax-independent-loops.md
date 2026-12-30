@@ -57,7 +57,7 @@ running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
 through an index vector, and an array that a caller passes in.
 
 A loop that only adds to one entry in each step, `out[group[i]] += x[i]`, may add
-to an entry more than once. From ReactiveKernelsJAX 0.1.50 a GPU adds all terms
+to an entry more than once. From ReactiveKernelsJAX 0.1.51 a GPU adds all terms
 in one operation, so the last digits of a sum can differ there. A CPU adds them
 in order, which is as fast there or faster.
 
