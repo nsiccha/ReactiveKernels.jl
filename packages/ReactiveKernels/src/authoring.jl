@@ -3345,6 +3345,16 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             push!(locals, endpoint_port)
             child = endpoint_port
         end
+        # Only the outer graph body of a plate is a straight block. Put
+        # each child's arguments and call behind the preceding cell locals.
+        # Prepending them to the block can schedule a later independent
+        # call in the child before its first read of a cell local.
+        if straight && ex.head === :block && !isempty(materialized)
+            for (name, T, rhs) in materialized
+                push!(rewritten, Expr(:(=), Expr(:(::), name, T), rhs))
+            end
+            empty!(materialized)
+        end
         push!(rewritten, child)
         push!(child_types, child_type)
     end
@@ -4515,10 +4525,9 @@ end
 # `[a; b]`, `[a b; c d]`), call the per-operand companions in core.jl
 # (`_native_hcat`, `_native_vcat`, `_native_hvcat`).  They return Base's
 # result and send every operand combination they do not specialize back to
-# Base; they exist for native Enzyme reverse, which cannot differentiate
-# Base's dense methods when constant and active operands meet, and keep
-# scalar and mixed literals off the generic methods SparseArrays substitutes
-# for Base's (core.jl).  Base's `*` likewise calls `_native_mul`, which
+# Base. They copy dense columns in blocks and keep scalar and mixed literals
+# off the generic methods SparseArrays substitutes for Base's (core.jl).
+# Base's `*` likewise calls `_native_mul`, which
 # computes a matrix product BLAS cannot take with a typed loop instead of
 # LinearAlgebra's generic `mul!` (core.jl). LogExpFunctions' `softmax` calls
 # a dense column companion that retains other arrays and dimensions through
@@ -5887,11 +5896,9 @@ end
 # into a fresh module per build). A closure whose source, up to
 # generated names, the owners of its qualified globals (`_canonical_globals`)
 # and the provenance of the source operations a composed call spliced into it
-# (`_canonical_embedded`), equals an earlier closure's, from a module that
-# binds every unqualified name the source mentions to the same value, takes
-# that closure's type,
-# holding its own captured values: the two lower to the same method and read
-# the same bindings. A package image records its closures, so a build after
+# (`_canonical_embedded`), equals an earlier closure's takes that closure's
+# type only when the two read the same globals. It holds its own captured
+# values. A package image records its closures, so a build after
 # loading the image takes the image's types and runs the code it compiled.
 const _SHARED_CLOSURES = Dict{Any,Vector{Any}}()
 const _SHARED_CLOSURES_LOCK = ReentrantLock()
@@ -5900,17 +5907,21 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     T = typeof(f)
     T isa DataType || return f
     home = parentmodule(T)
-    names = _kernel_mentioned_names!(Set{Symbol}(), source)
+    globals, scope = _kernel_closure_scope(f, home, source)
     numbered = Dict{Symbol,Symbol}()
-    canonical = _canonical_locals(_canonical_globals(source), numbered)
-    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(_canonical_embedded(
-        Expr(:block, canonical, _kernel_told_names(source, home, numbered)...))))
-    S = _image_shared_closure(key, home, names, T)
+    # This is a key, not executable code. Number even a local method's
+    # parameters here. The labels its callers use are recorded separately.
+    canonical = _canonical_embedded(_canonical_locals(_canonical_globals(source), numbered;
+                                                      preserve_labels = false))
+    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
+        Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
+    _kernel_closure_literals!(scope, canonical, home)
+    S = _image_shared_closure(key, scope, T)
     if S === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
-            index = findfirst(e -> _kernel_same_scope(first(e), home, names), entries)
-            index === nothing ? (push!(entries, (home, T.name.wrapper)); last(entries)) :
+            index = findfirst(e -> _kernel_same_scope(first(e), scope), entries)
+            index === nothing ? (push!(entries, (scope, T.name.wrapper)); last(entries)) :
                 entries[index]
         end
         target = _image_target_module()
@@ -5936,14 +5947,13 @@ end
 
 # The generated names of `source` that say what it computes, each with its number: a macro may give
 # the author's function such a name, or a keyword. The others are names of the source's own
-# variables. A name that both stands for a variable and is read from `home`, as in `let f = f`,
-# is told by its binding.
-function _kernel_told_names(source::Expr, home::Module, numbered::Dict{Symbol,Symbol})
+# variables. A name can be both a variable and a global read, as in `let f = f`.
+function _kernel_told_names(source::Expr, globals::Set{Symbol}, numbered::Dict{Symbol,Symbol})
     own, labels = Set{Symbol}(), Set{Symbol}()
     _kernel_source_binds!(own, labels, source)
     told = Tuple{String,Symbol}[]
     for (name, number) in numbered
-        name in own && !(name in labels) && _global_value(home, name) === nothing && continue
+        name in own && !(name in labels) && !(name in globals) && continue
         push!(told, (String(number), name))
     end
     Any[Expr(:(=), Symbol(number), name) for (number, name) in sort!(told)]
@@ -6024,16 +6034,82 @@ function _kernel_target_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex, list::
     nothing
 end
 
-# Whether `names` denote the same values in both modules. `names` holds every
-# name the source mentions, its own parameters and locals too, so reading them
-# must bind none (`_global_value`).
-function _kernel_same_scope(a::Module, b::Module, names::Set{Symbol})
-    a === b && return true
-    for name in names
-        _global_value(a, name) === _global_value(b, name) || return false
+# Julia has already resolved lexical scopes, including those of defaults,
+# generators and nested methods. Read their code without expanding macros
+# again. A macro can read a global that the author never wrote. Ignore
+# only Julia's own names for the types of the functions we just read.
+Base.@nospecializeinfer function _kernel_closure_scope(@nospecialize(f), home::Module, source::Expr)
+    reads = _NameReads()
+    _read_closure_names!(reads, f)
+    nested = Set{Symbol}(nameof(T) for T in reads.closures if parentmodule(T) === home)
+    globals = Set{Symbol}()
+    scope = Any[]
+    for (m, name) in Iterators.flatten((reads.read, reads.settled))
+        # Julia can lower Lib.f directly to a reference to f in Lib.
+        if m === home
+            name in nested || push!(globals, name)
+        else
+            push!(scope, GlobalRef(m, name))
+        end
     end
-    true
+    annotations = Set{Symbol}()
+    _kernel_annotation_names!(annotations, source)
+    for name in annotations
+        _global_value(home, name) === nothing || push!(globals, name)
+    end
+    for name in sort!(collect(globals))
+        _kernel_closure_binding!(scope, home, name)
+    end
+    globals, scope
 end
+
+# An annotation can have been evaluated already, when Julia defined a
+# nested method. Its type name need not occur in that method's body.
+function _kernel_annotation_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    if ex.head === :(::)
+        _kernel_mentioned_names!(names, last(ex.args))
+    elseif ex.head === :where
+        foreach(bound -> _kernel_mentioned_names!(names, bound), ex.args[2:end])
+    end
+    foreach(arg -> _kernel_annotation_names!(names, arg), ex.args)
+end
+
+# Snapshot the binding when the closure is made. Looking both values up
+# later misses a replaced module, even when both closures come from Main.
+# Only defined constants can be shared by value across modules. An unbound
+# or mutable name must keep the module that will supply its value.
+function _kernel_closure_binding!(scope, home, name)
+    value = _global_value(home, name)
+    if value !== nothing && _global_isconst(home, name)
+        push!(scope, (name, value))
+    else
+        push!(scope, GlobalRef(home, name))
+        # A non-constant type alias may change between method definitions.
+        value !== nothing && something(value) isa Type && push!(scope, value)
+    end
+    nothing
+end
+
+# The content id names a module by path. Keep the actual objects in source
+# order too: two `Module(:Lib)`s can supply different functions at that path.
+function _kernel_closure_literals!(scope, @nospecialize(x), home)
+    if x isa Expr
+        if x.head === :macrocall
+            macro_function = _kernel_resolve_binding(home, x.args[1])
+            push!(scope, macro_function === var"@__MODULE__" ? home : macro_function)
+        end
+        foreach(arg -> _kernel_closure_literals!(scope, arg, home), x.args)
+    elseif x isa QuoteNode
+        _kernel_closure_literals!(scope, x.value, home)
+    elseif x isa Union{GlobalRef,Module,Function,Type}
+        push!(scope, x)
+    end
+    nothing
+end
+
+_kernel_same_scope(a::Vector{Any}, b::Vector{Any}) =
+    length(a) == length(b) && all(i -> a[i] === b[i], eachindex(a))
 
 function _kernel_source_native_scope(ex)
     ex isa Expr || return false
@@ -6936,18 +7012,28 @@ function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = fal
 end
 
 # `ex` with other names, or values, for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
-function _kernel_rename_reads(ex, names::Dict{Symbol}, label::Bool = false)
-    ex isa Symbol && return get(names, ex, ex)
+_kernel_rename_reads(ex, names::Dict{Symbol}) =
+    _rename_variables(s -> get(names, s, s), ex, true)
+
+function _rename_variables(rename::F, ex, preserve_labels::Bool, label::Bool = false) where {F}
+    ex isa Symbol && return rename(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
-    renamed(a, inside = false) = _kernel_rename_reads(a, names, inside)
-    if ex.head === :kw || ex.head === :(=) && label
+    renamed(a, inside = false) = _rename_variables(rename, a, preserve_labels, inside)
+    if preserve_labels && (ex.head === :kw || ex.head === :(=) && label)
         return Expr(ex.head, ex.args[1], renamed(ex.args[2]))
-    elseif Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
+    elseif preserve_labels && Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
         return Expr(:., renamed(ex.args[1]), ex.args[2])
-    elseif ex.head === :parameters
-        return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : renamed(a, true) for a in ex.args]...)
+    elseif preserve_labels && ex.head === :parameters
+        args = Any[]
+        for arg in ex.args
+            value = renamed(arg, true)
+            push!(args, arg isa Symbol && value !== arg ? Expr(:kw, arg, value) : value)
+        end
+        return Expr(:parameters, args...)
     end
+    # Collect into Any directly. Widening a mapped array for each different
+    # embedded plate call took a fifth of a large program's preparation.
     Expr(ex.head, Any[renamed(a, ex.head === :tuple) for a in ex.args]...)
 end
 

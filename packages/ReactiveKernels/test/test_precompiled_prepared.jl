@@ -98,6 +98,10 @@ using ReactiveKernels, Test
                 const SAVED = make()
                 offset(delta) = RK._kernel_shared_closure(x -> x + delta, :(x -> x + delta))
                 const OFFSET = offset(3)
+                const STEP = ($op)
+                adjust(delta) = RK._kernel_shared_closure(x -> STEP(x, delta),
+                                                           :(x -> STEP(x, delta)))
+                const ADJUST = adjust(3)
                 function times(factor)
                     f = x -> x * factor
                     $(op === :- ? "factor += 1" : "")
@@ -152,6 +156,10 @@ using ReactiveKernels, Test
                     op = A.offset(7)
                     @test typeof(op) === typeof(B.OFFSET)
                     @test op(1) == 8 && B.OFFSET(1) == 4
+                    # The same source reads a different global in each package.
+                    local_step = A.adjust(5)
+                    @test typeof(local_step) === typeof(A.ADJUST)
+                    @test local_step(10) == (A === Increase ? 15 : 5)
                     # A program only the common dependency holds still resolves.
                     C = A.PrecompiledPreparedConsumer
                     batch = RK.prepare_batched(C.trajectory; have=C.HAVE,

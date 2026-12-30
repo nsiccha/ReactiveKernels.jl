@@ -22,13 +22,67 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.466
+## 0.2.470
 
 - When several packages precompile the same inner function, use
   `ReactiveKernels.with_image_programs(MyPackage) do … end` around a build to
   look first in Julia's cache for `MyPackage`. This lets an outer function
   reuse the inner function it was compiled with. Builds outside the block
   still search packages in load order.
+
+## 0.2.469
+
+- On Julia 1.11 and later, native `hcat`, `vcat` and block literals now copy
+  dense arrays of the result's element type in contiguous blocks, as on Julia
+  1.10. Views and operands that need conversion still copy element by element.
+
+## 0.2.468
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type could discard
+  compiled code of ReactiveKernels, which Julia then compiled again. A method for `similar` like the one
+  in CategoricalArrays discarded 28 functions of the package image. After a first `jax_source`, methods
+  like those of JSON for `foreach`, DataStructures for the keys of a dictionary, NLopt for `isequal` and
+  CategoricalArrays for `similar` discarded 48, 11, 12 and 208 functions. After a first `cpp_source`,
+  the first two discarded 45 and 11. None of these methods discards any now; for `jax_source` this
+  also needs ReactiveKernelsJAX 0.1.37. Values and generated code are unchanged.
+
+## 0.2.467
+
+- Two kernels with the same text in different modules could silently call the
+  first module's function or read its data. Each now uses its own bindings,
+  even when the function is defined later, a macro introduces the name, or
+  a module is loaded again after an edit.
+- A generated keyword or named tuple field keeps its name when the kernel is
+  compiled. Renaming it could cause a missing field, a rejected keyword, or
+  a wrong result when a function read the keyword's name.
+
+## 0.2.466
+
+- `prepare_reactive` and `prepare_reactive_nonallocating` now keep a copy when
+  another call in the same state can overwrite an array that a valid slot
+  still needs. After `set!`, `mutate!` or `touch!`, a dependent could read
+  the later call's array. This also affected arrays in records, plate entries
+  and results of `map(g, (w,))`. The nonallocating state can refill a private
+  copy of a dense numeric array with a concrete declared type. If you give
+  the state one of its earlier results as an input, the next refill leaves
+  that input alone, including a view held by a different input.
+- In `prepare` and `prepare_nonallocating`, splitting out a shared `log(a)` in
+  a scan step now leaves the read of `v[1]` before the call in
+  `log(a) + v[1] + sum(g(v))`. A kernel called in a plate cell also reads
+  `u` in `e = exp.(u)` before a later `c = g(w)`, whether `w` is shared or
+  varies by cell. In both cases the later call could overwrite the array
+  before the read or raise an exception first.
+  Wrong results remain possible when a caller passes a borrowed array to a
+  kernel that calls its producer again, when a package method for `*`,
+  `getindex` or another Julia function returns such an array, or when a
+  `plate` runs over a list of generators without a declared type.
+- The stable form of `log(logistic(x))` now reaches a finished plate result
+  and a plate over two vector results of calls without local type annotations.
+  For `x = -800.0`, the result could be `-Inf` and is now `-800.0`.
+  With `p = logistic.(w)` for a dense `Float32` or `Float64` vector, it
+  also reaches `log(p[i])` and `log.(p[ix])` for ordinary integer positions,
+  including repeated indices. These changes apply to native `prepare` and
+  `prepare_nonallocating` with simplification enabled.
 
 ## 0.2.465
 
