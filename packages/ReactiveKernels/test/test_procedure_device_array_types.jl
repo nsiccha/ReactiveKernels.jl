@@ -14,7 +14,7 @@ const columns = [(collect(q),) for q in eachcol(Q)]
 @noinline bytes(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 @noinline launch_bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 
-function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage = false)
+function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage = false, on_julias = false)
     first_item = first(items)
     names = ntuple(i -> Symbol(:arg, i), length(first_item))
     callee = KernelCallee(k; want, bound)
@@ -25,6 +25,7 @@ function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage =
     for (item, value) in zip(items, expected)
         @test one(item...) ≈ value
     end
+    on_julias && @test occursin("Julia's own arrays", string(one))
     if in_storage
         bytes(one, first_item)
         @test bytes(one, first_item) == 0
@@ -33,6 +34,7 @@ function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage =
     many = prepare_device(p, n; storage = storage_needed(p, first_item...))
     numbers, results = fill(-1, n), (fill(NaN, n),)
     launch!(many, numbers, results, batch)
+    on_julias && @test !isempty(ProceduresDevice._whys(many.callees, many.later))
     @test all(iszero, numbers)
     @test only(results) ≈ expected
     if in_storage
@@ -40,6 +42,38 @@ function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage =
         @test launch_bytes(many, numbers, results, batch) == 0
     end
     expected
+end
+
+function ordered(v::V)
+    s = 0.0
+    for e in v
+        s = 2s + e
+    end
+    s
+end
+ordered(v::AbstractVector) = -sum(v)
+inspects(v::V) = typeof(v) === V ? sum(v) : -1.0
+inspects(v::AbstractVector) = -sum(v)
+low_rank(v) = v isa AbstractVecOrMat ? 1.0 : -1.0
+@kernel specialized(q) = begin
+    given::Float64 = ordered(q)
+    made::Float64 = ordered(2 .* q)
+    inspected::Float64 = inspects(q)
+    rank::Float64 = low_rank(q)
+end
+
+@testset "A concrete method sees the array Julia would pass" begin
+    @test check(specialized, :given; in_storage = true) == [6, 9, 12]
+    @test check(specialized, :made; in_storage = true) == [12, 18, 24]
+    @test check(specialized, :inspected; on_julias = true) == [5, 7, 9]
+    v = view(Q, :, 1)
+    for batch in (fill(v, 3), Shared(v)), want in (:given, :inspected)
+        @test check(specialized, want, fill((v,), 3), (batch,)) == fill(-5, 3)
+    end
+    for a in (Q[:, 1], Q, reshape(Q, 2, 1, 3))
+        @test check(specialized, :rank, fill((a,), 3), (Shared(a),); in_storage = true) ==
+            fill(ndims(a) == 3 ? -1 : 1, 3)
+    end
 end
 
 isvec(x) = typeof(x) == Vector{Float64}
@@ -214,14 +248,15 @@ end
             @test only(results) == [10, 14, 18]
         end
     end
-    for (k, want) in ((calls, :plain), (indirect, :caught), (indirect, :marked)), before in (true, false)
+    for (k, want) in ((calls, :plain), (indirect, :caught), (indirect, :marked),
+            (specialized, :given), (specialized, :inspected)), before in (true, false)
         count = Ref(0)
         tick = FunctionCallee(:tick, x -> (count[] += 1; x + count[]))
         steps = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(k; want), (:q,))]
         p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value),
             types = (; n = Float64, value = Float64), body = before ? steps : reverse(steps))
         q = Q[:, 1]
-        expected = want === :plain ? ones(3) : [5.0, 7.0, 9.0]
+        expected = want === :plain ? ones(3) : want === :given ? [6.0, 9.0, 12.0] : [5.0, 7.0, 9.0]
         one = prepare_nonallocating(p)
         count[] = 0
         for i in 1:2

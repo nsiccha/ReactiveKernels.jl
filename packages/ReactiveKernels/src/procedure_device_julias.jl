@@ -319,7 +319,8 @@ function _lowered_names(m::Method)
                 T = _value_named(t, nothing)
                 # Numbers and an abstract array keep their type tests. In
                 # f(x::T) where T the test x isa T always holds as well.
-                T isa Type && (T <: Number || T === AbstractArray || T === AbstractVector || T === AbstractMatrix) && return look(y)
+                T isa Type && (T <: Number || T === AbstractArray || T === AbstractVector ||
+                    T === AbstractMatrix || T === AbstractVecOrMat) && return look(y)
                 y isa Core.SlotNumber && y.id <= m.nargs && Meta.isexpr(t, :static_parameter, 1) &&
                     Base.unwrap_unionall(m.sig).parameters[y.id] === variables[t.args[1]] && return
             elseif f === eltype && length(x.args) == 2 && Meta.isexpr(x.args[2], :static_parameter, 1)
