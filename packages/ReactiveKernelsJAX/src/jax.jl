@@ -4586,6 +4586,8 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped = @something(_jax_mapped_rows(ctx, var, body, lo, hi),
                             _jax_recurring_rows(ctx, var, body, lo, hi), Some(nothing))
         mapped === nothing || return mapped
+        added = _jax_added_entries(ctx, var, body, lo, hi)
+        added === nothing || return added
     end
     _jax_sequential_range(ctx, var, body, lo, hi; running)
 end
@@ -16604,7 +16606,7 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
-    _jax_names_operation(f, recipe) &&
+    _jax_names_operation(op, recipe) &&
         return _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
@@ -16628,14 +16630,14 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     _jax_split_outputs(ctx, recipe, v)
 end
 
-# Whether the source of a recipe only calls its operation, by a name that no module has: a kernel
+# Whether the source of a recipe only calls its operation, by a name that nothing defines: a kernel
 # made from another (`gradient_kernel`) calls the operations of that one.
-Base.@nospecializeinfer function _jax_names_operation(@nospecialize(f), recipe::Recipe)
+Base.@nospecializeinfer function _jax_names_operation(@nospecialize(op::_KernelSourceOp), recipe::Recipe)
     source = recipe.source
-    Meta.isexpr(source, :call) && source.args[1] isa Symbol &&
-        source.args[2:end] == Any[_recipe_source_names(recipe)...] || return false
-    _, body, _ = _translation_op_body(f, _NO_KERNEL_SOURCE)
-    !_kernel_mentions(body, source.args[1])
+    Meta.isexpr(source, :call) && source.args[1] isa Symbol || return false
+    name, captures = source.args[1]::Symbol, _jax_source_captures(op)
+    !(name in _recipe_source_names(recipe)) && !(captures isa NamedTuple && haskey(captures, name)) &&
+        !isdefined(_jax_source_module(op), name)
 end
 
 Base.@nospecializeinfer _jax_source_module(@nospecialize(op::_KernelSourceOp)) =

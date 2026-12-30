@@ -34,6 +34,7 @@ using Test
     include("plain_julia.jl")
     include("behind_loops.jl")
     include("beta_ends.jl")
+    include("entries_in_jax.jl")
     include("own_writes.jl")
     include("writes_among_operands.jl")
     include("bare_lines.jl")

@@ -11,8 +11,9 @@ kernel. It can be prepared, called from another kernel, used as a step of a
 method and printed for the other targets. A printer that has no form for one of its
 steps refuses it with an error that names the step. `cpp_source` needs
 `runtime = :portable` for most gradients, and has no form yet for the slope of
-`effect[group]` or of a whole column. `jax_source` has none for a slope that is added into
-an entry of an array, such as that of `q[1]`.
+`effect[group]` or of a whole column. `jax_source` needs ReactiveKernelsJAX 0.1.50 for a
+slope that is added into an entry of an array, such as that of `q[1]`, and has no form for
+that of `maximum` and `minimum`.
 
 ```jldoctest
 julia> using ReactiveKernels, ReactiveKernelsDerivatives
