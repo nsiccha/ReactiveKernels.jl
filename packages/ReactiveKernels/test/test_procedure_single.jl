@@ -3,6 +3,7 @@ module ProcedureSingleTests
 # A method for one item in storage it keeps: the results and the exceptions of
 # `interpret`, no allocation once the storage is there, one preparation for every size.
 
+using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using Test
@@ -16,6 +17,54 @@ same(r, e) = e isa Reserved || (size(r) == size(e) && r ≈ e)
 same(r::NamedTuple, e::NamedTuple) = keys(r) == keys(e) && all(map(same, values(r), values(e)))
 thrown(f) = try f(); nothing catch e; e end
 @noinline bytes(m::M, inputs::I) where {M,I} = @allocated m(inputs...)
+
+@kernel add_row(row::Vector{Float64}, x::Vector{Float64}) = begin
+    result = row .+ x
+end
+@testset "a loop that reads only slices of an input" begin
+    p = Procedure(:rows; inputs = [:a => Matrix{Float64}, :x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
+            Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])
+    m = prepare_nonallocating(update_in_place(p))
+    for (n, width) in ((6, 10), (100, 10), (0, 3), (3, 0), (4, 321))
+        a = reshape(collect(1.0:n*width), n, width)
+        x = collect(1.0:width)
+        before = copy(a), copy(x)
+        # A longer source needs no more space when the slices stay the same size.
+        space = map(length, m.buffers)
+        for k in (min(3, n), 0, n, 0)
+            expected = interpret(p, a, x, k)
+            got = m(a, x, k)
+            @test got == expected && got !== x
+            @test bytes(m, (a, x, k)) == 0
+        end
+        n == 100 && @test map(length, m.buffers) == space
+        for k in (-1, n + 1)
+            @test thrown(() -> m(a, x, k)) == thrown(() -> interpret(p, a, x, k))
+        end
+        @test m(a, x, 0) == x
+        @test (a, x) == before
+    end
+    # A zero trip never reaches the broadcast. A singleton input can grow.
+    a = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test m(a, zeros(2), 0) == zeros(2)
+    @test_throws DimensionMismatch m(a, zeros(2), 1)
+    @test m(a, [1.0], 2) == interpret(p, a, [1.0], 2)
+
+    # Both inputs may share storage, even with the result of the previous call.
+    x = m(zeros(0, 4), [2.0, 3.0, 5.0, 7.0], 0)
+    a = reshape(x, 1, :)
+    expected = interpret(p, a, x, 1)
+    @test m(a, x, 1) == expected
+
+    q = Procedure(:plane; inputs = [:a => Array{Float64,3}, :i => Int], outputs = :plane,
+        body = [ReadSlice(:plane, :a, :i; dimension = 1, origin = 0)])
+    plane = prepare_single(q)
+    a = reshape(collect(1.0:24), 2, 3, 4)
+    @test plane(a, 1) == a[2, :, :]
+    @test plane(Shared(a), 0) == a[1, :, :]
+    @test_throws ArgumentError plane(a, 2)
+end
 
 @testset "the shared cases for one item" begin
     for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))

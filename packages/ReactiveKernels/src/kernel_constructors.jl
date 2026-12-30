@@ -1148,19 +1148,13 @@ _build_memo_kept(@nospecialize(value)) = nothing
 _build_memo_kept(op::_AuthoredPlateOp) =
     getfield(op, :kernel) isa PreparedKernel ? _build_memo_copy(op) : nothing
 
-# A graph with containers of its own over the same values and recipes, as
-# `_plate_cell_plan` copies one. A build may prepare or edit it.
-_build_memo_graph(g::Graph) = Graph(copy(g.values), copy(g.recipes),
-    Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-    copy(g.aliases), g.version, nothing, copy(g.checks))
-
 # A build's own instance of a kept prepared kernel. Like a freshly prepared
 # one, it plans over a graph of its own. It shares the values, recipes,
 # operations and compiled program, as graphs that `merge`, `compose` and
 # `rename` derive share their recipes' operations: no build changes those.
 Base.@nospecializeinfer function _build_memo_kernel(@nospecialize(k::PreparedKernel))
     p = getfield(k, :plan)
-    plan = Plan(_build_memo_graph(p.graph), copy(p.have), copy(p.want), copy(p.recipes),
+    plan = Plan(_graph_copy(p.graph; own_producers = true), copy(p.have), copy(p.want), copy(p.recipes),
                 copy(p.producer), p.cost, copy(p.candidates), copy(p.checks))
     _executed_prepared_kernel(getfield(k, :f), getfield(k, :constants),
         getfield(k, :callables), getfield(k, :inputs), getfield(k, :outputs), plan,

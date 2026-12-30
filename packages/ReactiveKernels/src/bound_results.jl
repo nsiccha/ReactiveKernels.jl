@@ -45,12 +45,10 @@ function _bound_result_plan(p::Plan, @nospecialize(data::Tuple))
 
     # An ordinary constant slot so rebinding replaces the table as well as
     # the arrays. Only the private copy of the value registry grows.
-    g = p.graph
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    copied = _graph_copy(p.graph)
     v = value!(copied, :bound_storage, _BoundStorage)
-    id = minimum((r.id for r in p.recipes); init = 0) - 1
-    extra = Recipe(id, (), (v,), _BoundConstant(storage), 0.0, nothing, false)
+    extra = Recipe(_first_fresh_id(p.recipes), (), (v,), _BoundConstant(storage), 0.0,
+                   nothing, false)
     _partial_subplan(copied, p.have, p.want, vcat(p.recipes, extra))
 end
 

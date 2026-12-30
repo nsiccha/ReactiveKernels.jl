@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.44
+
+- `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
+  `inv`, as `sum(plate(y) do yi; scaled(yi) end)` in a method of a kernel object. ReactiveKernels
+  0.2.477 accepts such methods.
+
 ## 0.1.43
 
 - On Julia 1.14, `jax_source` now evaluates `Float64 isa DataType` as

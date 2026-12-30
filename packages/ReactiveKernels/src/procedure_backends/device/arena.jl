@@ -709,10 +709,17 @@ end
 @inline read_slice(a::DeviceArray{T,1}, position::Int, ::Val{1}) where {T} = a[position]
 @inline function read_slice(a::DeviceArray{T,N}, position::Int, ::Val{D}) where {T,N,D}
     out = allocate(a.arena, T, _without(size(a), Val(D)))
+    1 <= position <= size(a, D) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(T)))
     if D == N
         # Along the last axis a slice is one block of neighbours.
-        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(T)))
         return _store_each!(out, Stretch(a, (position - 1) * length(out)))
+    elseif D == 1
+        # Along the first axis the stride is the first extent at every rank.
+        # The checked position and the length of the fresh output bound every read.
+        for i in 1:length(out)
+            _write!(out, _read(a, position + (i - 1) * size(a, 1)), i)
+        end
+        return out
     end
     i = 0
     for index in CartesianIndices(out.dims)

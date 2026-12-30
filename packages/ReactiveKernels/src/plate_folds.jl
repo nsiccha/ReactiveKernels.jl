@@ -209,7 +209,7 @@ function _weighted_plate_fold(p, r)
         T in (Float32, Float64) || continue
         # Folding the weight into this cell changes its stored value. A
         # separately requested or read pointwise output keeps the original.
-        _any_of(v -> canon_id(p.graph, v.id) == id, p.want) && continue
+        _any_of(v -> canon_id(p.graph, v.id) == id, _wanted_and_checked(p)) && continue
         _any_of(q -> q !== r && _any_of(v -> canon_id(p.graph, v.id) == id, q.inputs),
             p.recipes) && continue
         # Dense, one-based axes match reshape's linear traversal. Array
@@ -305,13 +305,12 @@ function _normalize_plate_folds(p::Plan)
     end
     isempty(replacements) && return _share_plate_totals(p)
     old = p.graph
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_copy(old)
     recipes = Recipe[]
     # A weight may be produced after its plate. Emit that plate at the
     # reduction, where both operands are available and no earlier reader
     # needs its cells (`weighted`).
-    fresh = minimum(r.id for r in p.recipes) - 1
+    fresh = _FreshIds(p.recipes)
     for (i, r) in pairs(p.recipes)
         r.id in weighted && continue
         fold = get(replacements, i, nothing)
@@ -325,24 +324,22 @@ function _normalize_plate_folds(p::Plan)
         domain = _fold_domain(plate)
         if haskey(fold, :weight)
             lanes = value!(g, Symbol(input.name, :_weights), Any)
-            push!(recipes, Recipe(fresh, (fold.weight, domain...), (lanes,),
+            push!(recipes, Recipe(fresh(), (fold.weight, domain...), (lanes,),
                 _PlateFoldWeights{fold.weights_first}(), 0.0, nothing, false))
-            fresh -= 1
             op = _weighted_cell_kernel(plate.op, :cell_weight, eltype(fold.W), *, fold.T)
             input = value!(g, Symbol(input.name, :_weighted), Any)
             push!(recipes, Recipe(plate.id, (plate.inputs..., lanes), (input,), op,
                 plate.cost, nothing, false, plate.source))
         end
         total = fold.counted ? value!(g, Symbol(output.name, :_sum), fold.T) : output
-        push!(recipes, Recipe(fold.counted ? fresh : r.id, (input,), (total,), sum,
+        push!(recipes, Recipe(fold.counted ? fresh() : r.id, (input,), (total,), sum,
             r.cost, nothing, false, Expr(:call, :sum, input.name)))
         if fold.counted
             count = value!(g, Symbol(output.name, :_count), Int)
             f = length(domain) == 1 ? length : _plate_fold_count
-            push!(recipes, Recipe(fresh-1, domain, (count,), f, 0.0, nothing, false))
+            push!(recipes, Recipe(fresh(), domain, (count,), f, 0.0, nothing, false))
             push!(recipes, Recipe(r.id, (total, count), (output,), /, 0.0, nothing, false,
                 Expr(:call, :/, total.name, count.name)))
-            fresh -= 2
         end
     end
     template = Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
@@ -375,10 +372,9 @@ function _share_plate_totals(p)
     filter!(entry -> length(last(entry)) > 1, readers)
     isempty(readers) && return p
     g = p.graph
-    g = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-              g.version, nothing, copy(g.checks))
+    g = _graph_copy(g)
     replacements = Dict{Int,Vector{Recipe}}()
-    fresh = minimum(r.id for r in p.recipes) - 1
+    fresh = _FreshIds(p.recipes)
     for group in sort!(collect(values(readers)); by = g -> first(first(g)))
         folds = _tuple(unique(Any[last(x) for x in group]))
         input = only(p.recipes[first(first(group))].inputs)
@@ -390,8 +386,7 @@ function _share_plate_totals(p)
             replacements[i] = [Recipe(r.id, (shared,), r.outputs, select, r.cost, nothing, false)]
         end
         pushfirst!(replacements[first(first(group))],
-            Recipe(fresh, (input,), (shared,), op, 0.0, nothing, false))
-        fresh -= 1
+            Recipe(fresh(), (input,), (shared,), op, 0.0, nothing, false))
     end
     recipes = Recipe[]
     for (i, r) in pairs(p.recipes)
