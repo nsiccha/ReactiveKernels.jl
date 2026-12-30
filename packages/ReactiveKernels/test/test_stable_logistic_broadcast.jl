@@ -546,6 +546,87 @@ end
     @test check(scope, [decl, store], :(sum(log.((p[1] = 0.25; p))))) === nothing
 end
 
+@kernel plain_plate(x::Vector{Float64}) = begin
+    p::Vector{Float64} = logistic.(x)
+    z = plate(p) do v
+        log(v)
+    end
+    return z
+end
+@kernel widened_plate(x::Vector{Float32}) = begin
+    p::Vector{Float64} = logistic.(x)
+    z = plate(p) do v
+        log(v)
+    end
+    return z
+end
+@kernel visible_input(x::Vector{Float64}) = begin
+    p::Vector{Float64} = logistic.(x)
+    z = plate(p) do v
+        log(v)
+    end
+    return (z, x)
+end
+@kernel owned_plate(x::Own{:absolute}) = begin
+    p::Vector{Float64} = logistic.(x)
+    z = plate(p) do v
+        log(v)
+    end
+    return z
+end
+function Base.similar(p::HalvedCell, ::Type{T}, ax::Tuple{Base.OneTo{Int}}) where {T}
+    push!(calls, :similar)
+    similar(p.data, T, ax)
+end
+@kernel converted_plate(x::Vector{Float64}) = begin
+    p::HalvedCell = logistic.(x)
+    z = plate(p) do v
+        log(v)
+    end
+    return z
+end
+
+@testset "pointwise log keeps the stored probability as its marker" begin
+    for mode in (:fresh, :reuse)
+        build(k, x; kw...) = mode === :fresh ? prepare(k; kw...) :
+            prepare_nonallocating(k, x; kw...)
+        @testset "pointwise log ($mode)" begin
+            v = [-800.0, -2.0]
+            f = build(plain_plate, v)
+            for x in (v, Float64[], [-800.0], [-4.0, 1.0], v)
+                expected = loglogistic.(x)
+                y = f(x)
+                @test y isa Vector{Float64}
+                @test axes(y) == axes(x)
+                @test y ≈ expected
+            end
+            borrowed = f(v)
+            expected = loglogistic.(copy(borrowed))
+            @test f(borrowed) ≈ expected
+            z, original = build(visible_input, v)(v)
+            @test z ≈ loglogistic.(v)
+            @test original == v == [-800.0, -2.0]
+            literal = build(plain_plate, v; simplify = false)
+            @test literal(v) == log.(logistic.(v))
+            @test first(literal(v)) === -Inf
+            for simplify in (true, false)
+                wide = build(widened_plate, Float32[0, 0]; simplify)
+                for x in (Float32[0, 0], Float32[-2, 1])
+                    result = wide(x)
+                    @test result isa Vector{Float64}
+                    @test result == log.(convert(Vector{Float64}, logistic.(x)))
+                end
+                own = Own{:absolute}([-2.0])
+                @test build(owned_plate, own; simplify)(own) == [log(2.0)]
+                converted = build(converted_plate, [0.0]; simplify)
+                empty!(calls)
+                @test converted([0.0]) == [log(0.25)]
+                @test calls == [:halve, :similar, :index]
+            end
+        end
+    end
+end
+
 function reused_bytes(k::K, x) where {K}
     k(x)
     k(x)

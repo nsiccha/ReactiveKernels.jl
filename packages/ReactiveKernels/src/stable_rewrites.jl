@@ -2927,17 +2927,128 @@ function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
     ast === program.ast ? program : _PlateProgram(ast, program.axes, program.always_inline)
 end
 
+# A pointwise plate keeps its marker p for similar(p, ...). It cannot turn
+# p into a lazy cell array. For an ordinary dense probability with no other
+# readers the scalar log can still read the original argument at this index.
+function _rw_plate_probability(p::Symbol, ctx, env)
+    get(ctx.program.reads, p, 0) == 2 || return nothing
+    declared = false
+    for (name, slot) in ctx.program.declared
+        name === p || continue
+        !declared && Meta.isexpr(slot, :(::), 2) && slot.args[2] === Vector{Float64} ||
+            return nothing
+        declared = true
+    end
+    declared || return nothing
+    rhs = get(env, p, nothing)
+    # A cached step, or the name the stable pass gave the unconverted RHS.
+    if rhs isa Symbol
+        any(d -> first(d) === rhs, ctx.program.declared) && return nothing
+        get(ctx.program.reads, rhs, 1) == 1 || return nothing
+        rhs = get(env, rhs, nothing)
+    end
+    rhs isa Expr || return nothing
+    if Meta.isexpr(rhs, :let, 2)
+        rhs = _rw_peel_let(rhs, y -> y isa Symbol && y in ctx.params)
+        _index_run_call(rhs, _rw_helper(:_native_broadcast_materialize), 1) || return nothing
+        bc = rhs.args[2]
+        _index_run_call(bc, _rw_helper(:_native_broadcasted), 2) || return nothing
+    else
+        _rw_materialize_step(rhs, ctx) &&
+            _nonalloc_step_index(rhs, length(ctx.recipes)) !== nothing || return nothing
+        bc = rhs.args[4]
+        _index_run_call(bc, GlobalRef(Base.Broadcast, :broadcasted), 2) || return nothing
+    end
+    f, x = bc.args[2], bc.args[3]
+    f isa GlobalRef && _rw_resolve(f, @__MODULE__) === LogExpFunctions.logistic &&
+        x isa Symbol && x in ctx.params && !haskey(env, x) &&
+        get(_rw_origins(ctx).types, x, nothing) === Vector{Float64} || return nothing
+    x
+end
+
+# Passing a borrowed output back as x can give the read and the store the
+# same array. Each cell reads its entry first. Protect other overlapping
+# storage once, before the loop writes its first entry.
+@inline _rw_plate_log_source(x, z) = x !== z && _shares_storage(x, z) ? copy(x) : x
+
+# Recognize the marked native loop while its allocation and finishing call
+# are still adjacent. The surrounding walk has already applied the write
+# barriers to env. Leave reductions, other uses of the marker, and other
+# functions of a materialized value alone.
+function _rw_pointwise_log(block, before, after, ctx, env)
+    length(block.args) == 2 && Meta.isexpr(block.args[2], :for, 2) || return block
+    loop = _rw_plate_loop(block.args[2])
+    loop === nothing && return block
+    alloc, finish = _rw_assignment(before), _rw_assignment(after)
+    alloc !== nothing && finish !== nothing || return block
+    z, call = alloc
+    z === finish[1] && !(z in ctx.params) && loop.axes isa Symbol || return block
+    reuse = _index_run_call(call, _rw_helper(:_lane_acquire), 7)
+    if reuse
+        call.args[2] isa Symbol && call.args[3] === call.args[7] &&
+            call.args[4] === loop.axes && call.args[5] == _rw_helper(:_plate_similar_output) ||
+            return block
+    else
+        _index_run_call(call, _rw_helper(:_plate_similar_output), 3) || return block
+    end
+    marker = call.args[end-2]
+    marker isa Symbol && get(ctx.program.reads, marker, 0) == 2 && last(call.args) === loop.axes &&
+        finish[2] == Expr(:call, _rw_helper(:_plate_finish_output), marker, z) || return block
+    p = get(env, marker, nothing)
+    p isa Symbol || return block
+    body = only(loop.bodies)
+    Meta.isexpr(body, :block, 2) && Meta.isexpr(body.args[1], :(=), 2) || return block
+    store = _rw_assignment(body.args[1])
+    store === nothing && return block
+    value, logged = store
+    index = loop.index
+    body.args[2] == _inbounds_expr(Expr(:(=), Expr(:ref, z, index), value)) || return block
+    Meta.isexpr(logged, :call, 2) || return block
+    k = _callable_slot(logged.args[1])
+    k !== nothing && 1 <= k <= length(ctx.recipes) || return block
+    recipe = ctx.recipes[k]
+    recipe isa Recipe && _recipe_table_entry(recipe) === log && length(recipe.inputs) == 1 ||
+        return block
+    parts = _rw_read_parts(logged.args[2])
+    parts !== nothing && _index_run_call(parts[2], _rw_helper(:_plate_read), 2) || return block
+    arg = parts[2].args[2]
+    arg isa Symbol && get(ctx.program.reads, arg, 0) == 3 && parts[2].args[3] === index &&
+        get(env, arg, nothing) == Expr(:call, GlobalRef(Base, :broadcastable), p) || return block
+    for (name, slot) in ctx.program.declared
+        name in (arg, marker, z, value, index) && slot isa Expr && return block
+    end
+    shape = Expr(:call, _rw_helper(:_plate_require_axes), _plate_combined_axes_expr((arg,)))
+    get(env, loop.axes, nothing) == shape || return block
+    x = _rw_plate_probability(p, ctx, env)
+    x === nothing && return block
+    source = reuse ? Symbol("#stable_plate_input#", ctx.reads[] += 1) : x
+    entry = Expr(:call, _rw_helper(:_plate_read), source, index)
+    read = Expr(:block, Expr(:inbounds, true), Expr(:local, Expr(:(=), parts[1], entry)),
+                Expr(:inbounds, :pop), parts[1])
+    stable = Expr(:call, _rw_helper(:_rk_log_of), _rw_ref(LogExpFunctions.logistic), _rw_fresh(ctx, read))
+    cell = Expr(:block, Expr(:(=), value, stable), body.args[2])
+    out = Expr(:block, block.args[1])
+    reuse && push!(out.args, Expr(:(=), source, Expr(:call, _rw_helper(:_rw_plate_log_source), x, z)))
+    push!(out.args, loop.replace(Any[cell]))
+    out
+end
+
 # A block's statements in order, each after the definitions before it.
 function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     mark = _rw_mark(scope)
     env = scope.defs
     out = Expr(:block)
     reads = _rw_read_parts(ex) !== nothing
-    for st in ex.args
+    native = ctx.parts && ctx.vectorize_cells && ctx.program.asks === true &&
+        !ctx.hoisted && ex === _rw_origins(ctx).body && !_rw_origins(ctx).inner
+    for (i, st) in pairs(ex.args)
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
         _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st))
         new = _rw_expr(st, ctx, scope)
+        if native && _is_plate_block(new) && 1 < i < length(ex.args)
+            new = _rw_pointwise_log(new, ex.args[i-1], ex.args[i+1], ctx, env)
+        end
         parts = _rw_name_operands(new, ctx, env)
         for part in (parts isa Tuple ? parts : copy(parts))
             kept = reads ? nothing : _rw_keep_operands(part, parts, ctx, env)
