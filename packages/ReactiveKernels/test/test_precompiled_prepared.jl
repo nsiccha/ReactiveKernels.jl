@@ -115,13 +115,8 @@ using ReactiveKernels, Test
         # Keep the suite's active project untouched. This process builds the
         # consumer images; the next processes only load and execute them.
         setup = """
-            using Pkg
-            include($(repr(joinpath(root, "..", "..", "deps", "source_dependencies.jl"))))
-            # A fresh environment needs explicit source dependencies on Julia
-            # 1.10, which does not read the core package's [sources] table.
-            Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((root, consumer, derived, peers...)))]; rk_source_dependencies()])
-            Pkg.precompile()
+            include($(repr(joinpath(@__DIR__, "precompile_consumer.jl"))))
+            precompile_consumer($(repr((root, consumer, derived, peers...))))
             """
         julia = Base.julia_cmd()
         setup_ok = success(pipeline(`$julia --startup-file=no --threads=1 --project=$env -e $setup`;
