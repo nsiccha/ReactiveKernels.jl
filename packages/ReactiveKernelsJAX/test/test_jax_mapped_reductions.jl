@@ -50,6 +50,19 @@ end
 @kernel whole(x::Float64, v::Vector{Float64}) = begin
     total = sum(a -> sqrt(x * a), v)
 end
+@kernel map_whole(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    kept = v[v .> 0.0]
+    total = sum(map((a, c) -> sqrt(x * a * c), kept, w))
+end
+@kernel paired_rows(x::Float64, b::Rows, w::Vector{Int}) = begin
+    total = map((y, c) -> count(y .> x) + c, b, w)
+end
+@kernel map_vector(x::Float64, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, Ref(w)) do y, u
+        sum(sum.(map(p -> sqrt.(x .* p .* u), y)))
+    end
+    total = sum(z)
+end
 @kernel whole_matrix(x::Float64, m::Matrix{Float64}) = begin
     total = sum(a -> sqrt(x * a), m)
 end
@@ -220,6 +233,20 @@ for (n, t) in ((0, 0.1), (1, 0.4), (2, 0.6), (3, 2.0))
 end
 add(whole, "whole", (; v = [1.0, 2.0]))
 add(whole, "whole, empty", (; v = Float64[]))
+# The negative operand is outside the common prefix in the first case, inside it in the last.
+for (name, v, w) in (("shorter selection", [2.0, -1.0, 3.0], [1.0, 4.0, -5.0]),
+                     ("shorter second vector", [2.0, 1.0, 3.0], [1.0]),
+                     ("nothing selected", [-1.0], [-1.0]),
+                     ("empty second vector", [1.0], Float64[]),
+                     ("negative product", [2.0, 3.0], [1.0, -5.0, 4.0]))
+    add(map_whole, name, (; v, w))
+end
+add(paired_rows, "shorten both rows and lengths", (; b = [[1.0, 2.0], Float64[], [3.0]], w = [4, 5]); grad = false)
+for (name, b, w) in (("ragged", [[1.0, 2.0, 3.0], [2.0], Float64[]], [1.0, 4.0]),
+                     ("empty result vectors", [[1.0], Float64[]], Float64[]),
+                     ("no rows", Rows(), [1.0, 4.0]))
+    add(map_vector, name, (; b, w))
+end
 add(whole_matrix, "whole_matrix", (; m = [1.0 2.0; 3.0 4.0]))
 add(whole_matrix, "whole_matrix, no rows", (; m = zeros(0, 2)))
 add(whole_matrix, "whole_matrix, no columns", (; m = zeros(2, 0)))
@@ -246,7 +273,8 @@ end
             expected = try f(j.args.x) catch e; e end
             if expected isa Exception
                 errors += 1
-                message = expected isa DimensionMismatch ? "DimensionMismatch" : "reducing over an empty collection"
+                message = expected isa DimensionMismatch ? "DimensionMismatch" :
+                          expected isa DomainError ? "DomainError" : "reducing over an empty collection"
                 @test occursin(message, sprint(showerror, expected))
                 @test haskey(g, :error) && occursin(message, string(g.error))
             elseif !j.grad
@@ -257,7 +285,7 @@ end
                 @test haskey(g, :grad) && isapprox(only(g.grad), only(rk_fd_gradient(v -> f(v[1]), [j.args.x])); rtol = 1e-5, atol = 1e-6)
             end
         end
-        @test errors == 3 * (8 + 8 + 2)
+        @test errors == 3 * (8 + 8 + 2 + 1)
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
     end
