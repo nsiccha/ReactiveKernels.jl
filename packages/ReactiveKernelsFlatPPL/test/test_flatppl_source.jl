@@ -6214,6 +6214,7 @@ Base.sqrt(a::Slope) = Slope(sqrt(a.value), a.slope / (2 * sqrt(a.value)))
 Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
 Base.:<(a::Slope, b::Slope) = a.value < b.value
 Base.:<=(a::Slope, b::Slope) = a.value <= b.value
+Base.iszero(a::Slope) = iszero(a.value)
 Base.isfinite(a::Slope) = isfinite(a.value)
 Base.ifelse(c::Bool, a::Slope, b::Slope) = Slope(ifelse(c, a.value, b.value), c * a.slope + !c * b.slope)
 Base.ifelse(c::Bool, a::Slope, b::Real) = ifelse(c, a, Slope(b))
@@ -6223,6 +6224,68 @@ function LogExpFunctions.logsumexp(x::AbstractVector{Slope})
     total = logsumexp(values)
     share = isfinite(total) ? exp.(values .- total) : zero(values)
     Slope(total, sum(share .* [a.slope for a in x]))
+end
+end
+
+module FlatPPLXlogyTests
+using Test
+using ReactiveKernels: @kernel, plate, flatppl_source, flatppl_segments, prepare
+import ReactiveKernelsFlatPPL
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+using LogExpFunctions: xlogy
+using ..FlatPPLValues: target
+using ..FlatPPLSlopes: Slope
+
+@kernel product(x, y) = z = xlogy(x, y)
+@kernel separate(x, y) = z = plate(x, y) do a, b
+    a >= 0 ? xlogy(a, b) : a
+end
+@kernel shared(x, a, b) = z = plate(x) do v
+    v > 0 ? xlogy(a, b) : v
+end
+@kernel grouped(x, y) = z = plate(x, y) do row, b
+    a = sum(row)
+    a >= 0 ? xlogy(a, b) : a
+end
+
+@testset "The zero multiplier keeps the slope of xlogy" begin
+    f = target(flatppl_source(product, (; x=1.0, y=2.0)))
+    for x in (0.0, -0.0), y in (0.0, 0.25, 1.0, 2.0, Inf)
+        z = f((; x=Slope(x, 1.0), y))
+        @test isequal(z.value, xlogy(x, y))
+        @test z.slope == log(y)
+    end
+    @test isnan(f((; x=0.0, y=NaN)))
+    @test isequal(f((; x=-1.0, y=1.0)), xlogy(-1.0, 1.0))
+    for x in (-1.0, 1.0)
+        @test f((; x, y=0.0)) == xlogy(x, 0.0)
+    end
+end
+
+@testset "A beta shape of one at either end of the interval" begin
+    for pars in ((; a=1.0, b=2.0), (; a=3.0, b=1.0), (; logit_mu=0.0, precision=2.0))
+        d = (; x=0.0, pars...)
+        have = keys(d)
+        f = target(flatppl_source(Laws.beta.logpdf, d; have, want=:logpdf))
+        ref = prepare(Laws.beta.logpdf; have, want=:logpdf)
+        for x in (0.0, 0.4, 1.0)
+            @test f((; x, pars...)) ≈ ref(x, pars...) atol=1e-12
+        end
+    end
+end
+
+@testset "A plate guards both operands of xlogy" begin
+    d = (; x=[0.0, -1.0, 2.0], y=[0.0, -2.0, 0.5])
+    src = flatppl_source(separate, d)
+    @test target(src)(d) == [0.0, -1.0, 2.0 * log(0.5)]
+    @test src.text == flatppl_source(separate, (; x=ones(301), y=ones(301))).text
+    g = target(flatppl_source(shared, (; x=d.x, a=0.0, b=0.0)))
+    @test g((; x=d.x, a=0.0, b=0.0)) == [0.0, -1.0, 0.0]
+    unused = g((; x=[0.0, -1.0, -2.0], a=Slope(0.0, 1.0), b=0.0))
+    @test all(z -> iszero(z.slope), unused)
+    rows = [Float64[], [-1.0], [1.5, 0.5]]
+    cells = target(flatppl_source(grouped, (; x=rows, y=d.y)))
+    @test cells((; x=flatppl_segments(rows), y=d.y)) == prepare(grouped)(rows, d.y)
 end
 end
 

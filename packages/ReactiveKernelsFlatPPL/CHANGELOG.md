@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.31
+
+- FlatPPL translates `LogExpFunctions.xlogy` in a conditional, including
+  the endpoint terms of a beta log density. At `xlogy(0.0, 0.0)` the
+  value is zero and the slope in the first argument is `-Inf`.
+
 ## 0.1.30
 
 - `flatppl_source` translates a helper that fills a fresh real matrix
