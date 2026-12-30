@@ -57,7 +57,7 @@ end
 @inline @generated _entries_type(z::Iterators.Zip{Is}) where {Is<:Tuple} =
     Expr(:curly, GlobalRef(Core, :Tuple), (:(_entries_type(getfield(z.is, $k))) for k in 1:fieldcount(Is))...)
 # A comprehension over values of known number, `[f(x) for x in xs]`, in the arena.
-# What one entry takes is given back before the next. Others are Julia's own: those
+# What one entry takes goes back unless the record keeps arrays. Others are Julia's own: those
 # whose number only a run tells, and those of entries that the arena has no room for.
 @inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, _entries_type(g.iter)), g)
 # The same where the code asks for types. A view would become an array of the arena, as if it
@@ -81,7 +81,8 @@ function made_as_told end
     for x in g.iter
         top = mark(arena)
         value = convert(T, g.f(x))
-        compact(arena, top, ())
+        # A record may still name arrays made in this iteration.
+        can_move(out) && compact(arena, top, ())
         _write!(out, value, i += 1)
     end
     out
