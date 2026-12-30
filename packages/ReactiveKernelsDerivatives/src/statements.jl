@@ -235,6 +235,15 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    # On Julia 1.10 promote_op can give Any for sum(D) even when Julia infers a concrete
+    # result for that very call. Ask for its code, keeping the sum on the diagonal.
+    if T === Any && moves && !dotted && f === sum && length(types) == 1 && only(types) <: Diagonal
+        bodies = Base.code_typed_by_type(Tuple{typeof(sum),only(types)}; optimize = false)
+        if length(bodies) == 1
+            code, result = only(bodies)
+            code isa Core.CodeInfo && isconcretetype(result) && (T = result)
+        end
+    end
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
     N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
     N isa DataType && isempty(N.parameters) && pure_nothrow(g, over) && return type_name(N)
