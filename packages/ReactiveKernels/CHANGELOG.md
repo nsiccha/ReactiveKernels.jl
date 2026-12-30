@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.473
+
+- With bounds checks forced on, a plate that sums over dense matrices with matching
+  axes can now use the same vector loop as a handwritten sum over `eachindex(A, B)`.
+  The last digits can change when the compiler groups the terms differently.
+
 ## 0.2.472
 
 - Recompute results of methods that inspect an array type in a plain function or

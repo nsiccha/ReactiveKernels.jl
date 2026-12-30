@@ -572,6 +572,15 @@ end
 @inline _plate_spans_axis(output_axes, arg::AbstractArray) = axes(arg) == output_axes
 @inline _plate_spans_axis(output_axes, arg) = false
 
+# A dense array stores its length separately from its dimensions. With bounds
+# checks enabled, LLVM needs their equality to see that every linear read is
+# in bounds. Check it once per array before entering the direct loop.
+@inline function _plate_spans_axis(output_axes::NTuple{N,Base.OneTo{Int}},
+                                   arg::Array{T,N}) where {T,N}
+    axes(arg) == output_axes || return false
+    N < 2 || length(arg) == length(only(_plate_linear_axes(output_axes)))
+end
+
 # A cell's read of such an array: its entry at the cell's own coordinate.
 # Base's `_broadcast_getindex` of an array is `A[newindex(A, I)]`, which still
 # tests every axis for length one at each read, so it is not this read.
