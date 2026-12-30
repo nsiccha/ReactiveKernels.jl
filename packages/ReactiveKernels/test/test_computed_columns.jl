@@ -52,15 +52,15 @@ end
 
 @kernel two_numbers(b::Real, a::Float64, t::Float64, q::V, s::Float64, y::V,
                     x::V, g::Vector{Int}, d::Int8, e::Int8) = begin
-    mu = q[g] .+ ((b + d + a) * e) .+ t .* x
+    mu = q[g] .+ ((b + d + a / 2) * e) .+ t .* x
     total::Float64 = sum(plate(y, mu, s) do yi, m, si
         normal(m, si).logpdf(yi)
     end)
 end
 
 @kernel small_offset(b::Float64, t::Float64, q::V, s::Float64, y::V, x::V,
-                     g::Vector{Int}, f::V) = begin
-    mu = q[g] .+ (b .+ f) ./ 2 .+ t .* x
+                     g::Vector{Int}, f::V, u::V) = begin
+    mu = q[g] .* u .+ (b .+ f) ./ 2 .+ t .* x
     total::Float64 = sum(plate(y, mu, s) do yi, m, si
         normal(m, si).logpdf(yi)
     end)
@@ -152,6 +152,14 @@ end
     end
 end
 
+@testset "an integer guard leaves the same column" begin
+    x = (:data, 1)
+    guarded = (:live_product, 1.0, x)
+    design(a, b) = ((), 0, ((a, 1, 0), (b, 2, 0)), ())
+    @test RK._ls_never_independent(design(x, guarded))
+    @test RK._ls_never_independent(design((:live_product, x, 2.0), (:live_product, guarded, 2.0)))
+end
+
 @testset "a live number can itself be an integer" begin
     n = 448
     g, j = mod1.(1:n, 4), cld.(1:n, 4)
@@ -169,7 +177,7 @@ end
         @test rows(b, 0.0, q, 1.0) ≈ expected
         @test fit(b, 0.0, q, 1.0) ≈ expected
         # A floating term after b + d cannot prevent a wrap in that sum.
-        args = (b, 0.25, 0.0, fill(-((b + d + 0.25) * e), 4), 1.0)
+        args = (b, 0.5, 0.0, fill(-((b + d + 0.25) * e), 4), 1.0)
         @test literal(args...) ≈ expected
         @test mixed(args...) ≈ expected
     end
@@ -180,7 +188,7 @@ end
     g, j = mod1.(1:n, 4), cld.(1:n, 4)
     y, x = [1., -1., -1., 1.][mod1.(j, 4)], Float64.(j)
     # A tiny offset is never multiplied by a live number.
-    bound = (; y, x, g, f = fill(exp(-450.0), n))
+    bound = (; y, x, g, f = fill(exp(-450.0), n), u = ones(n))
     fit = prepare(small_offset; bound)
     rows = prepare(small_offset; bound, bound_statistics = false)
     q = fill(-0.5, 4)

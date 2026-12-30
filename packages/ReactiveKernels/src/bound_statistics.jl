@@ -762,8 +762,16 @@ _ls_constant_coefficient(c) = false
 # ordinary plate. A term read through a data matrix, and columns that only
 # some data make dependent, are decided by the binding as before.
 function _ls_never_independent(S)
-    direct = Any[coefficient for (coefficient, _, matrix) in _ls_terms(S) if matrix == 0]
+    direct = Any[_ls_rank_coefficient(c) for (c, _, matrix) in _ls_terms(S) if matrix == 0]
     any(i -> any(j -> _ls_proportional(direct[i], direct[j]), 1:i-1), eachindex(direct))
+end
+# A guard for a possible integer argument cannot make two otherwise
+# identical columns independent. It can sit inside a later product.
+_ls_rank_coefficient(c) = c
+function _ls_rank_coefficient(c::Tuple)
+    first(c) === :live_product && c[2] === 1.0 && return _ls_rank_coefficient(c[3])
+    first(c) in (:*, :live_product) || return c
+    (first(c), (_ls_rank_coefficient(x) for x in Base.tail(c))...)
 end
 _ls_proportional(a, b) =
     (_ls_constant_coefficient(a) && _ls_constant_coefficient(b)) || a == b
