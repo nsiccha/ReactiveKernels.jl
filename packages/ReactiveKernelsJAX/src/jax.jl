@@ -16636,8 +16636,6 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
-    _jax_names_operation(op, recipe) &&
-        return _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
     length(inputs) == 1 && _jax_is_array(only(inputs).T) &&
@@ -16646,6 +16644,8 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
+    stable === nothing && _jax_names_operation(op, recipe) &&
+        return _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
     # A recipe's whole source is bound to its one output's name.
     target = length(recipe.outputs) == 1 ? (out = only(recipe.outputs);
         get(ctx.scope.hints, canon_id(p.graph, out.id), out.name)) : nothing
@@ -16666,7 +16666,7 @@ Base.@nospecializeinfer function _jax_names_operation(@nospecialize(op::_KernelS
     source = recipe.source
     Meta.isexpr(source, :call) && source.args[1] isa Symbol || return false
     name, captures = source.args[1]::Symbol, _jax_source_captures(op)
-    !(name in _recipe_source_names(recipe)) && !(captures isa NamedTuple && haskey(captures, name)) &&
+    !Base.isoperator(name) && !(name in _recipe_source_names(recipe)) && !(captures isa NamedTuple && haskey(captures, name)) &&
         !isdefined(_jax_source_module(op), name)
 end
 
