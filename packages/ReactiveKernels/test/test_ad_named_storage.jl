@@ -95,6 +95,9 @@ end
     return total
 end
 
+# A function of its own: in a testset the type of `g` is not known, and Julia 1.10 then returns the result of the call in a box.
+gradient_bytes(g, dest, b, s) = @allocated ad_value_and_gradient!(g, dest, b, s)
+
 @testset "a gradient whose stored values all have one type" begin
     n = 40
     x = [Float64.(mod.(1:n, j + 1)) for j in 1:3]
@@ -113,7 +116,8 @@ end
         @test total ≈ -sum(abs2, z) / 2 rtol = 1e-12
         @test dest[1] ≈ slopes rtol = 1e-12
         @test dest[2][] ≈ sum(abs2, z) / s rtol = 1e-12
-        bytes = @allocated ad_value_and_gradient!(g, dest, b, s)
+        gradient_bytes(g, dest, b, s)
+        bytes = gradient_bytes(g, dest, b, s)
         if isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:make_zero_tuple_points)
             @test bytes == 0
         end
