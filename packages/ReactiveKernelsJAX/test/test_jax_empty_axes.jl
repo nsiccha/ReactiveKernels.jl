@@ -418,6 +418,162 @@ end
     end
 end
 
+# A gather with an index array, and the largest and smallest entry and their
+# positions: JAX cannot trace those of an array without entries either. The
+# index check reports such a gather where it runs, and an index array without
+# entries reads nothing. Each output alone, for a caller's `jax.lax.cond`, and
+# behind a choice of the kernel's own.
+@kernel jax_empty_reductions(x::Vector{Float64}, ids::Vector{Int}) = begin
+    gathered = sum(x[ids])
+    squares = sum(x[ids] .* x[ids])
+    top = maximum(x)
+    bottom = minimum(x)
+    spread = maximum(2 .* x .- 1.0) - minimum(abs, x)
+    top_gathered = maximum(x[ids])
+    at_top = 1.0 * argmax(x)
+    at_bottom = 1.0 * argmin(x)
+    found = x[argmax(x)] + findmin(x)[1] + findmax(x)[2]
+    size_top = maximum(abs, x)
+    return (; gathered, squares, top, bottom, spread, top_gathered, at_top, at_bottom, found, size_top)
+end
+@kernel jax_empty_choices(x::Vector{Float64}, ids::Vector{Int}, use::Bool) = begin
+    gathered = use ? sum(x[ids]) : -1.0
+    squares = use ? sum(x[ids] .* x[ids]) : -1.0
+    top = use ? maximum(x) : -1.0
+    bottom = use ? minimum(x) : -1.0
+    spread = use ? maximum(2 .* x .- 1.0) - minimum(abs, x) : -1.0
+    top_gathered = use ? maximum(x[ids]) : -1.0
+    at_top = use ? 1.0 * argmax(x) : -1.0
+    at_bottom = use ? 1.0 * argmin(x) : -1.0
+    found = use ? x[argmax(x)] + findmin(x)[1] + findmax(x)[2] : -1.0
+    size_top = use ? maximum(abs, x) : -1.0
+    return (; gathered, squares, top, bottom, spread, top_gathered, at_top, at_bottom, found, size_top)
+end
+# Gathers from each axis of a matrix.
+@kernel jax_empty_matrix_gathers(x::Matrix{Float64}, ids::Vector{Int}) = begin
+    column = sum(x[ids, 1])
+    rows = sum(x[ids, :])
+    columns = sum(x[:, ids])
+    pairs = sum(x[ids, ids])
+    top = maximum(x)
+    return (; column, rows, columns, pairs, top)
+end
+# Every function of a module with each pair of arrays, skipped and taken:
+# `module.f` in an arm of the caller's `jax.lax.cond`, or with the choice as its
+# last argument. A failure is the name of its error.
+const REDUCTION_DRIVER = raw"""
+import importlib.util, sys
+import numpy as np
+spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+import jax, jax.numpy as jnp
+exec(open(sys.argv[2]).read())
+own = sys.argv[3] == "own"
+def floats(x):
+    return "Float64[" + ", ".join(repr(float(v)) for v in np.asarray(x).reshape(-1)) + "]"
+def failure(e):
+    text = str(e)
+    return "BoundsError" if "BoundsError" in text else "empty" if "empty" in text else "other"
+for name in sys.argv[4:]:
+    f = getattr(module, name)
+    choose = f if own else lambda x, ids, use, f=f: jax.lax.cond(use, lambda: f(x, ids), lambda: -1.0)
+    compiled = jax.jit(jax.value_and_grad(choose))
+    for x, ids in ARGS:
+        ids = jnp.asarray(ids, dtype=jnp.int64)
+        for use in (False, True):
+            try:
+                value, grad = jax.block_until_ready(compiled(x, ids, use))
+                eager = float(choose(jnp.asarray(x), ids, use))
+                jax.effects_barrier()
+                print("(value = %r, eager = %r, grad = %s)" % (float(value), eager, floats(grad)))
+            except Exception as e:
+                print('(failure = "%s",)' % failure(e))
+        # How often the program that JAX traces for entries negates a condition.
+        if x.size:
+            print("(negations = %d,)" % str(jax.make_jaxpr(choose)(x, ids, True)).count(" not "))
+"""
+function run_reductions(src, names, pairs, form)
+    dir = mktempdir()
+    write(joinpath(dir, "rk_module.py"), src)
+    write(joinpath(dir, "args.py"), "ARGS = [" * join(map(_rk_py_input, pairs), ", ") * "]\n")
+    write(joinpath(dir, "driver.py"), REDUCTION_DRIVER)
+    files = (joinpath(dir, "driver.py"), joinpath(dir, "rk_module.py"), joinpath(dir, "args.py"))
+    lines = readlines(`$RK_JAX_PYTHON $files $form $(collect(String.(names)))`)
+    Iterators.Stateful(Base.eval(Module(), Meta.parse("Any[" * join(lines, ", ") * "]")))
+end
+
+@testset "gathers and extrema of arrays without entries: $form" for (form, spec, pairs) in (
+        # Ties, negative numbers and a repeated index, no indices, and an index past the end.
+        (:caller, jax_empty_reductions, ((Float64[], [2, 1]), (Float64[], Int[]),
+            ([-3.0, 2.5, 2.5, -7.0], [3, 1, 3]), ([-3.0, 2.5], Int[]), ([-3.0, 2.5], [3]))),
+        (:own, jax_empty_choices, ((Float64[], [2, 1]), (Float64[], Int[]),
+            ([-3.0, 2.5, 2.5, -7.0], [3, 1, 3]), ([-3.0, 2.5], Int[]), ([-3.0, 2.5], [3]))),
+        (:caller, jax_empty_matrix_gathers, ((zeros(0, 2), [2, 1]), (zeros(2, 0), [2, 1]), (zeros(0, 2), Int[]),
+            ([-3.0 2.0; 2.0 -7.0], [2, 1, 2]))))
+    names = spec === jax_empty_matrix_gathers ? (:column, :rows, :columns, :pairs, :top) :
+        (:gathered, :squares, :top, :bottom, :spread, :top_gathered, :at_top, :at_bottom, :found, :size_top)
+    have = form === :own ? (:x, :ids, :use) : (:x, :ids)
+    src = jax_source(spec; have, functions = NamedTuple{names}(names))
+    rk_jax_available() || (@test_skip false; continue)
+    results = run_reductions(src, names, pairs, form)
+    for name in names
+        native = prepare(spec; have, want = name)
+        f = form === :own ? (x, ids) -> native(x, ids, true) : native
+        for (x, ids) in pairs
+            @testset "$name of $(size(x)) at $ids" begin
+                skipped, taken = popfirst!(results), popfirst!(results)
+                @test skipped == (value = -1.0, eager = -1.0, grad = zeros(length(x)))
+                expected = try f(x, ids) catch e; e end
+                if expected isa Exception
+                    @test taken == (failure = expected isa BoundsError ? "BoundsError" : "empty",)
+                else
+                    @test taken.value ≈ expected && taken.eager ≈ expected
+                    # JAX shares the slope of a tie, so compare where there is none.
+                    if name in (:gathered, :squares, :top_gathered, :column, :rows, :columns, :pairs)
+                        grad = reshape(taken.grad, reverse(size(x)))
+                        fd = map(eachindex(x)) do i
+                            h = 1e-6 .* (LinearIndices(x) .== i)
+                            (f(x .+ h, ids) - f(x .- h, ids)) / 2e-6
+                        end
+                        @test (ndims(x) == 1 ? grad : vec(permutedims(grad))) ≈ fd atol = 1e-6
+                    end
+                end
+                # An index check reads whether the arm runs. A reduction of
+                # entries reads nothing for the arrays without any.
+                negations = isempty(x) ? 0 : popfirst!(results).negations
+                name in (:top, :bottom, :spread, :size_top, :at_top, :at_bottom) && @test negations == 0
+            end
+        end
+    end
+end
+
+# Where a function reports its checks together, a reduction without entries
+# takes its place among them. Alone it changes no other module.
+@kernel jax_empty_reduction_order(x::Vector{Float64}, y::Vector{Float64}, i::Int, j::Int) = begin
+    a = y[i]
+    top = maximum(x)
+    b = y[j]
+    value = a * top + b
+    return value
+end
+@testset "the first failure beside a reduction without entries" begin
+    have = (:x, :y, :i, :j)
+    src = jax_source(jax_empty_reduction_order; have, want = :value)
+    @test occursin("(False) if not (x.size != 0) else None", string(src))
+    alone = jax_source(jax_empty_reductions; have = (:x, :ids), want = :top)
+    @test occursin("jnp.max(x) if x.size != 0 else _rk_empty_reduction(", string(alone))
+    if rk_jax_available()
+        y = [2.0, 5.0]
+        @test rk_jax_evaluate(src, :kernel, ([-1.0, 3.0], y, 1, 2)).value == 11.0
+        @test_throws "reducing over an empty collection" rk_jax_evaluate(src, :kernel, (Float64[], y, 1, 2))
+        @test_throws "BoundsError" rk_jax_evaluate(src, :kernel, (Float64[], y, 3, 2))
+        @test_throws "reducing over an empty collection" rk_jax_evaluate(src, :kernel, (Float64[], y, 1, 3))
+    else
+        @test_skip false
+    end
+end
+
 # Rows of a ragged table that are all empty (snag emit-the-jax-mod-ccef7164,
 # an EpiNow2 model where no record has breakpoints). A table the program
 # computes is then stored without columns, so each cell's row has no entries

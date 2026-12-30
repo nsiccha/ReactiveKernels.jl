@@ -131,8 +131,8 @@ Export such a module with
 check of any of its functions is then a
 [`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
 check of the program that calls it, and JAX drops the checks of a branch a
-chain does not take. Such a branch may read `x[1]` of an empty `x`
-(ReactiveKernelsJAX 0.1.41).
+chain does not take. There `x[1]`, `x[ids]` and `maximum(x)` may read an
+empty `x` (ReactiveKernelsJAX 0.1.43).
 
 `jax_has_checks(source)` is `false` for a module without any check. Its
 functions need none of this, and both arms of a branch may run.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.43
+
+- **Fixed:** a branch that is not taken may read an empty array with a list of
+  indices, `x[ids]`, or take its `maximum`, `minimum`, `argmax`, `argmin`,
+  `findmax` or `findmin`, in the kernel or in your own `jax.lax.cond` around a
+  module function. JAX stopped there while tracing, for example with
+  `zero-size array to reduction operation max which has no identity`. If the
+  code does run, the module raises as Julia does: `BoundsError` for the
+  indices, and the error of an empty reduction for the others. Nonempty arrays
+  give the same JAX program as before with `runtime_checks = :raise` and
+  `:debug_check`. With `:nan` and `:checkify`, a module that had no check and
+  takes such an extremum now has one, and so needs our JAX fork as other
+  modules with checks do there. Re-export affected modules with `jax_source`.
+
 ## 0.1.42
 
 - **Fixed:** `cld`, and `div` and `rem` with `RoundUp` or `RoundNearest`, could give another whole

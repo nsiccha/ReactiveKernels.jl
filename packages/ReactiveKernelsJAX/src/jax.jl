@@ -2603,7 +2603,8 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target,
                            access = _jax_empty_axis_reports(access))
     target && return _jax_empty_axis_target(v, access)
-    kept == 0 || return _jax_empty_axis_read(ctx, x, parts, v, access)
+    kept == 0 || return access === nothing ? _jax_empty_gather_read(ctx, x, parts, values, keeps_dims, v) :
+        _jax_empty_axis_read(ctx, x, parts, v, access)
     hoisted = _jax_entry_before_branch(ctx, x, parts, v, access)
     v = hoisted === v ? _jax_empty_axis_read(ctx, x, parts, v, access) : hoisted
     # An entry of a prepared integer array keeps where it comes from, so a
@@ -5024,21 +5025,22 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
     deleteat!(out, dropped)
 end
 # A statement without the checks of its accesses in their empty-axis form
-# (`_jax_empty_axis_select`), and those checks: the shape test under which an
+# (`_jax_empty_axis_select`) and of its reductions in theirs
+# (`_jax_empty_reduction!`), and those checks: the shape test under which an
 # access has entries, where its check holds, and its message. None where the
 # statement decides anything but such shapes in Python, as an access may then
 # not run.
 function _jax_empty_access_checks(line::String)
     checks = NTuple{3,String}[]
-    (!occursin(_PY_EMPTY_ACCESS, line) || count(r"\bif\b", line) != count(_PY_SHAPE_TEST, line) ||
+    (!occursin(_PY_EMPTY_FORM, line) || count(r"\bif\b", line) != count(_PY_SHAPE_TEST, line) ||
      occursin(r"\b(?:lambda|for)\b", line)) && return line, checks
     bare = line
-    while (m = match(_PY_EMPTY_ACCESS, bare)) !== nothing
+    while (m = match(_PY_EMPTY_FORM, bare)) !== nothing
         from = m.offset + ncodeunits(m.match)
         arguments, stop = _py_call_arguments(bare, from, 3)
         length(arguments) == 3 && bare[stop] == ')' || return line, empty!(checks)
         push!(checks, (m[1], arguments[2], arguments[3]))
-        bare = bare[1:prevind(bare, from - ncodeunits("_rk_empty_access("))] * arguments[1] *
+        bare = bare[1:prevind(bare, from - ncodeunits(m[2]))] * arguments[1] *
                bare[nextind(bare, stop):end]
     end
     bare, checks
@@ -5119,16 +5121,19 @@ end
 function _jax_gather_checks!(mod, bodies::Vector{String}, functions)
     _jax_runtime_checks() === :raise && !_jax_checkified(mod) || return nothing
     haskey(mod.helper_names, (:helper, "_rk_check")) || return nothing
-    reporting = _jax_reporting_names(mod.helpers)
+    # The check of a reduction without entries is in no other trace.
+    empties = rstrip(_JAX_EMPTY_REDUCTION)
+    helpers = String[text == empties ? "" : text for text in mod.helpers]
+    reporting = _jax_reporting_names(helpers)
     # One check site has only one possible message. Count before gathering,
     # since a helper with several messages may itself run more than once.
-    code = Iterators.filter(!=(rstrip(_JAX_CHECK)), Iterators.flatten((mod.helpers, bodies)))
+    code = Iterators.filter(!=(rstrip(_JAX_CHECK)), Iterators.flatten((helpers, bodies)))
     ordered = any(t -> occursin("jax.vmap(", t), code) &&
         sum(t -> count(_PY_CHECK_CALL, t), code) > 1
     # A loop with a dynamic bound ends a run of checks even in a helper
     # that checks nothing. Threading the caller's flag through such a
     # helper would capture a tracer in its cached jax.checkpoint graph.
-    checking = ordered ? _jax_checking_helpers(mod.helpers) : nothing
+    checking = ordered ? _jax_checking_helpers(helpers) : nothing
     gathered = false
     for texts in (mod.helpers, bodies), i in eachindex(texts)
         texts[i] == rstrip(_JAX_CHECK) && continue
@@ -11113,10 +11118,6 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(argmax), args::Vector{_Py
     length(args) == 1 && _jax_rank(args[1].T) == 1 && eltype(args[1].T) <: _JaxBranchReal ||
         return _jax_traceable_or_lowered(ctx, argmax, args)
     x = _jax_bind!(ctx, :values, only(args))
-    n = _jax_function_call(ctx, length, [x])
-    _jax_call(ctx, _runtime_check, [_jax_call(ctx, >, [n, _jax_literal(0)]),
-        _PyVal(repr("argmax of an empty vector is undefined"), ArgumentError)])
-
     # Padding follows the valid prefix. Repeating its first value cannot
     # change the first maximum, even when every valid value is -Inf or NaN.
     keys = _jax_padded_reduced(ctx, argmax, x, x.code * "[0]")
@@ -11124,11 +11125,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(argmax), args::Vector{_Py
         helper = _jax_known(ctx, x) ? _host_helper! : _jax_helper!
         keys = helper(ctx, "_rk_order_key", _JAX_ORDER_KEY) * "(" * keys * ")"
     end
-    # JAX traces inactive arms too. Avoid staging argmax on a zero-width
-    # buffer there; the check above raises if the empty reduction is taken.
-    index = "jnp.argmax(" * keys * ") + 1"
-    ctx.traced_branches > 0 && (index = _py_conditional(index, "len(" * x.code * ")", "1"))
-    _jax_typed_result(Int, [x], index)
+    _jax_typed_result(Int, [x], _jax_extreme_position(ctx, x, "jnp.argmax(" * keys * ")",
+                                                      "argmax of an empty vector is undefined"))
 end
 # Use the integer width JAX actually gives the operand. iinfo returns a
 # Python int, so type the bound too: an unsigned maximum can exceed the
@@ -11198,7 +11196,8 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
         end
         $f === prod || _jax_nonempty_check!(ctx, x, "reducing over an empty collection is not allowed",
                                             ArgumentError)
-        isempty(x.extent) && return _jax_result($f, args, $name * "(" * _jax_collection_code(x) * ")")
+        isempty(x.extent) && return _jax_result($f, args, $f === prod ?
+            $name * "(" * _jax_collection_code(x) * ")" : _jax_extremum(ctx, x, $name, _jax_collection_code(x)))
         operand = _jax_padded_reduced(ctx, $f, x, _jax_reduction_identity($f, x, $neutral))
         if $f === minimum && ctx.traced_branches > 0
             # JAX traces an untaken arm even when the storage has no entries.
