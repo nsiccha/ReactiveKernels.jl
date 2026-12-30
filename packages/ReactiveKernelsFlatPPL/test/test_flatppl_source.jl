@@ -8164,6 +8164,44 @@ end
     @test_throws "4:2 stops before 3" emit(one_end, (; x, first=[1, 4], last=2))
 end
 
+@eval function from_lowest(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in $(typemin(Int)):last[i]
+            s = s + x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel lowest_start(x, last) = y = from_lowest(x, last)
+function positions(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.5
+        for t in first[i]:last[i]
+            s = s + (t > 0 ? 2.0 : 3.0) * x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel signs(x, first, last) = y = positions(x, first, last)
+# One step at either end of Int. No number next to it may wrap around.
+@testset "A range at the ends of Int" begin
+    d = (; x=[1.5], last=[typemin(Int)])
+    @test evaluate(emit(lowest_start, d), d) == from_lowest(values(d)...) == [2.0]
+    for last in ([-1], [typemax(Int)], [typemin(Int), typemin(Int)])
+        @test_throws OverflowError emit(lowest_start, (; x=ones(length(last)), last))
+    end
+    for (first, last) in (([typemax(Int)], [typemax(Int)]), ([typemin(Int)], [typemin(Int)]),
+                          ([typemax(Int) - 1], [typemax(Int)]))
+        d = (; x=[1.5], first, last)
+        @test evaluate(emit(signs, d), d) == positions(values(d)...)
+    end
+end
+
 function repeated(x, first, last)
     y = Vector{Float64}(undef, length(first))
     for i in 1:length(first)

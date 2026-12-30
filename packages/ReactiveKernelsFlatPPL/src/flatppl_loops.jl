@@ -254,8 +254,8 @@ function interval_fold!(ctx, start, fold, env, mod, captures, active)
     lo, hi = (startswith(x.code, "-") ? rename(x, "($x)") : x for x in (lo, hi))
     # Check each sum that the text takes, before anything is as long as it.
     checked_sum(xs) = foldl(Base.checked_add, xs; init=0)
-    skip = literal(lo) ? first(los) - 1 : -1
-    if skip >= 0
+    if literal(lo) && first(los) > 0
+        skip = first(los) - 1
         # Only the passes that take a step count.
         checked_sum(b for b in his if b > skip)
         widths = [b > skip ? b - skip : 0 for b in his]
