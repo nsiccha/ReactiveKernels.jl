@@ -233,6 +233,8 @@ end
     reader = prepare(indexed_shared_values)
     @test reader(events,p) ≈ sum(sum(p[j,1] + (e[j] ? log(p[j,1]) :
         log1p(-p[j,1])) for j in eachindex(e)) for e in events)
+    # Enough reads to build both tables if the guard were to allow these events.
+    events = repeat(events, 7)
     actual_p, expected_p = copy(p), copy(p)
     actual_reads, expected_reads = Ref(0), Ref(0)
     custom = [MutatingEvent(e,actual_p,actual_reads) for e in events]
@@ -428,18 +430,34 @@ end
 end
 # The number of table entries that a call fills, counted on the program itself:
 # each table is made by a call of `_indexed_map` with the part it covers.
-const FILLED = Ref(0)
-count_map(formula, array) = (FILLED[] += length(array); ReactiveKernels._indexed_map(formula, array))
-function filled_entries(k, args...)
+const FILLS = Int[]
+count_map(formula, array) = (push!(FILLS, length(array)); ReactiveKernels._indexed_map(formula, array))
+function table_fills(k, args...)
     replaced(x) = x == GlobalRef(ReactiveKernels, :_indexed_map) ? count_map :
         x isa Expr ? Expr(x.head, map(replaced, x.args)...) :
         x isa ReactiveKernels._PlateProgram ?
             ReactiveKernels._PlateProgram(replaced(x.ast), x.axes, x.always_inline) : x
     f = ReactiveKernels._compile(replaced(k.ast), ReactiveKernels,
         GlobalRef(ReactiveKernels, Symbol("@_native_context")))
-    FILLED[] = 0
+    empty!(FILLS)
     value = f(k.constants, k.callables, args...)
-    value, FILLED[]
+    value, copy(FILLS)
+end
+function filled_entries(k, args...)
+    value, fills = table_fills(k, args...)
+    value, sum(fills)
+end
+
+# Declaring the total rules out an array result, so only the row order is needed.
+@kernel typed_column_choices(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total::Float64 = sum(event_terms)
 end
 
 @testset "a table covers the column that is read, and is made from a number of possible reads on" begin
@@ -465,6 +483,29 @@ end
     @test filled_entries(all_columns, events_of(5), wide)[2] == 0
 
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    @testset "only distinct bound rows count towards the two tables" begin
+        p = [0.1 + 0.8 * abs(sin(j + 5c)) for j in 1:5, c in 1:2]
+        for spec in (one_column_choices, typed_column_choices), n in (19, 20, 25)
+            # Three copies of each row. At 20 distinct rows the two logarithms
+            # reach their joint threshold of 100 reads of the second column.
+            events = [Bool[isodd(mod(i, n) >> j) for j in 0:4] for i in 0:3n-1]
+            bound = prepare(spec; bound = (; events))
+            @test any(x -> x isa ReactiveKernels._CellRowOrder, bound.constants)
+            @test any(x -> x isa ReactiveKernels._BoundStorage, bound.constants) ==
+                (spec === one_column_choices)
+            custom = ObservedReads(p, Ref(0))
+            @test !ReactiveKernels._indexed_data_safe((bound.constants, custom))
+            @test !ReactiveKernels._indexed_data_safe(((bound.constants..., custom), p))
+            value = bound(p)
+            @test value ≈ plain(events, p)
+            @test table_fills(bound, p) == (value, n < 20 ? Int[] : [5, 5])
+            if n == 20
+                ad = prepare_ad(bound, backend, p; active = :p)
+                @test ad_gradient(ad, p) ≈ slopes(events, p)
+            end
+        end
+    end
+
     for reader in (k, prepare_nonallocating(one_column_choices)), m in (0, 1, 2, 40)
         events = events_of(m)
         for p in (wide, wide[:, 1:2])
