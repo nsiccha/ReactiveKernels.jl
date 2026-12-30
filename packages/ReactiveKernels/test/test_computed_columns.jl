@@ -43,7 +43,7 @@ end
 end
 
 @kernel open_number(b::Real, t::Float64, q::V, s::Float64, y::V, x::V,
-                    g::Vector{Int}, d::Int8, e::Int8) = begin
+                    g::Vector{Int}, d::Integer, e::Integer) = begin
     mu = q[g] .+ ((b + d) * e) .+ t .* x
     total::Float64 = sum(plate(y, mu, s) do yi, m, si
         normal(m, si).logpdf(yi)
@@ -63,6 +63,29 @@ end
 @kernel group_term(q::AbstractVector{<:Real}, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
     mu = q[g] .* x
     total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel column_term(b::Real, q::V, s::Float64, y::V, g::Vector{Int}, u::Vector{Int8}) = begin
+    mu = q[g] .+ b .* u
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel two_terms(a::Real, b::Real, q::V, s::Float64, y::V, g::Vector{Int}, u::Vector{Int8}, w::V) = begin
+    z = a .+ b .* u
+    mu = q[g] .* w .+ z
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel weighted_integer(b::Int8, t::Float64, q::V, s::Float64, y::V, x::V,
+                         g::Vector{Int}, d::Int8, e::Int8, w::V) = begin
+    mu = q[g] .+ ((b + d) * e) .+ t .* x
+    total::Float64 = sum(plate(y, mu, s .* w) do yi, m, si
         normal(m, si).logpdf(yi)
     end)
 end
@@ -94,10 +117,10 @@ nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
 nodes(x::RK._PlateProgram) = nodes(x.ast)
 nodes(x::RK._PlateCall) = nodes(RK._program_expression(x.program))
 
-function eligible(fit, b, q, n)
+function eligible(fit, b, q, n; admitted = RK._ls_product_argument(b))
     stats = only(c for c in fit.constants if c isa RK._LSMixedStatistics)
     rss = RK._ls_rss_mixed(stats, q, (b, 0.0))
-    @test stats.usable && RK._ls_product_argument(b)
+    @test stats.usable && admitted
     @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)
     @test rss ≈ n rtol = 1e-12
 end
@@ -169,12 +192,87 @@ end
     end
 end
 
-@testset "an integer guard leaves the same column" begin
-    x = (:data, 1)
-    guarded = (:live_product, 1.0, x)
-    design(a, b) = ((), 0, ((a, 1, 0), (b, 2, 0)), ())
-    @test RK._ls_never_independent(design(x, guarded))
-    @test RK._ls_never_independent(design((:live_product, x, 2.0), (:live_product, guarded, 2.0)))
+# Inspect the actual guard installed by preparation. A comparison of
+# densities alone would pass if all calls were sent to the rows.
+function integer_check(fit)
+    call = only(op for op in RK._kernel_ops(fit) if op isa RK._LSLocationCall)
+    _, tree, _ = only(RK._ls_integer_checks(first(typeof(call).parameters)))
+    @test occursin("_ls_integer_safe", string(RK.code_expr(fit)))
+    Val(tree)
+end
+
+@testset "one integer in the written order of operations" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    y, x = [1., -1., -1., 1.][mod1.(j, 4)], Float64.(j)
+    expected = -n * (log(2pi) + 1) / 2
+    cache = RK.PreparationCache()
+    function verify(d, e, inputs, safe)
+        bound = (; y, x, g, d, e)
+        fit = RK.prepare!(cache, open_number; bound)
+        rows = prepare(open_number; bound, bound_statistics = false)
+        check = integer_check(fit)
+        for b in inputs
+            admitted = RK._ls_integer_safe(check, b, (d, e))
+            @test admitted == (b in safe)
+            q = fill(-Float64((b + d) * e), 4)
+            args = (b, 0.0, q, 1.0)
+            @test rows(args...) ≈ expected
+            @test fit(args...) ≈ expected
+            admitted && eligible(fit, b, q, n; admitted)
+        end
+        fit
+    end
+    # Julia adds in the promoted type of b and d, then multiplies by e.
+    # Run every input, including -68, -67, 60 and 61.
+    firstfit = verify(Int8(3), Int8(2), typemin(Int8):typemax(Int8), -67:60)
+    check = integer_check(firstfit)
+    for b in (1.5, 1.5f0, 2.0^-600)
+        q = fill(-Float64((b + Int8(3)) * Int8(2)), 4)
+        eligible(firstfit, b, q, n; admitted = RK._ls_integer_safe(check, b, (Int8(3), Int8(2))))
+        @test firstfit(b, 0.0, q, 1.0) ≈ expected
+    end
+    # The same program with a different binding changes which b is safe.
+    nextfit = verify(Int8(100), Int8(2), Int8[-128, -37, -36, 1, 100], -128:-37)
+    @test nextfit.f === firstfit.f
+    @test firstfit(Int8(1), 0.0, fill(-8., 4), 1.0) ≈ expected
+    verify(Int16(3), Int16(2), Int16[-16388, -16387, 16380, 16381], -16387:16380)
+    verify(UInt8(3), UInt8(2), typemin(UInt8):typemax(UInt8), 0:124)
+    # A negative Int8 already changes on conversion to UInt8. Checking
+    # only the overflow flag on the converted operands misses this.
+    verify(UInt8(3), UInt8(2), typemin(Int8):typemax(Int8), 0:124)
+    verify(Int8(3), Int16(2), Int8[124, 125], -128:124)
+end
+
+@testset "a scalar times a bound integer column" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    y = [1., -1., -1., 1.][mod1.(j, 4)]
+    q = fill(0.25, 4)
+    cache = RK.PreparationCache()
+    function bind(u)
+        bound = (; y, g, u)
+        fit = RK.prepare!(cache, column_term; bound)
+        rows = prepare(column_term; bound, bound_statistics = false)
+        check = integer_check(fit)
+        @test any(c -> c isa RK._LSMixedStatistics && c.usable, fit.constants)
+        for b in (1.5, Int8(1), Int8(40), Int8(-64), Int8(100))
+            @test RK._ls_integer_safe(check, b, extrema(u)) ==
+                all(v -> b*v == Float64(b)*v, u)
+            @test fit(b, q, 1.0) ≈ rows(b, q, 1.0)
+        end
+        fit
+    end
+    u = Int8.(mod.(j, 2))
+    small = bind(u)
+    large = bind(Int8.(mod.(j, 5) .- 2))
+    @test small.f === large.f
+    # Each product fits, while the sum of the two live terms wraps.
+    bound = (; y, g, u, w = ones(n))
+    fit = prepare(two_terms; bound)
+    rows = prepare(two_terms; bound, bound_statistics = false)
+    @test any(c -> c isa RK._LSMixedStatistics && c.usable, fit.constants)
+    @test fit(Int8(100), Int8(40), q, 1.0) ≈ rows(Int8(100), Int8(40), q, 1.0)
 end
 
 @testset "a live number can itself be an integer" begin
@@ -187,6 +285,10 @@ end
     mixed = prepare(two_numbers; bound)
     literal = prepare(two_numbers; bound, bound_statistics = false)
     @test any(c -> c isa RK._LSMixedStatistics && c.usable, mixed.constants)
+    @test !RK._ls_integer_safe(integer_check(mixed), Int8(1), ())
+    scaled = (; bound..., w = ones(n))
+    weighted = prepare(weighted_integer; bound = scaled)
+    @test weighted(Int8(100), 0.0, zeros(4), 1.0) ≈ rows(Int8(100), 0.0, zeros(4), 1.0)
     for b in (1.5, Int8(100))
         q = fill(-Float64((b + d) * e), 4)
         b isa Float64 && eligible(fit, b, q, n)
@@ -223,6 +325,8 @@ end
     @test any(c -> c isa RK._LSStatistics && c.usable, fit.constants)
     q = fill(1.5, 4)
     @test fit(q, 1.0) ≈ rows(q, 1.0)
+    @test !RK._ls_integer_safe(integer_check(fit), fill(Int8(1), 4), ())
+    @test fit(fill(Int8(100), 4), 1.0) ≈ rows(fill(Int8(100), 4), 1.0)
 end
 
 @testset "floating offsets and designs retain their fits" begin

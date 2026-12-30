@@ -524,7 +524,7 @@ end
 _LSPendingStatistics(guard, fast, output, factor) =
     _LSPendingStatistics(guard, fast, output, factor, Value[])
 # A marker no binding closed computes nothing the program reads.
-(::_LSPendingStatistics)(stats, live) = false
+(::_LSPendingStatistics)(stats, rest...) = false
 
 function _ls_weighted_recipes(g, w, id)
     output = only(w.total.outputs)
@@ -577,7 +577,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
         _ls_location_type(datavalues, livevalues))
     flag = value!(g, Symbol(stem, :_least_squares_pending), Bool)
     a = Recipe(id, (response, datavalues...), (stats,), _LSStatisticsOp{S}(), 0.0, nothing, false)
-    read = Recipe(id-2, (stats, response, datavalues..., livevalues...), (loc,),
+    recipes = Recipe[a]
+    bounds = _ls_integer_bounds!(recipes, g, stem, S, datavalues, id-3)
+    read = Recipe(id-2, (stats, response, datavalues..., livevalues..., bounds...), (loc,),
         _LSLocationCall(S, length(data), length(live), ()), 0.0, nothing, false)
     inputs = collect(Value, r.inputs)
     inputs[position] = loc
@@ -585,8 +587,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
     guarded = Value[livevalues[i] for i in products]
     pending = _LSPendingStatistics(nothing, Recipe[read, plate, total],
         canon_id(g, only(total.outputs).id), 1, guarded)
-    b = Recipe(id-1, (stats, first(livevalues)), (flag,), pending, 0.0, nothing, false)
-    (; first = first(selected), recipes = (a, b))
+    b = Recipe(id-1, (stats, bounds..., first(livevalues)), (flag,), pending, 0.0, nothing, false)
+    push!(recipes, b)
+    (; first = first(selected), recipes)
 end
 
 # --- one binding's choice -----------------------------------------------------
@@ -774,7 +777,9 @@ function _ls_pending_abandon!(g::Graph, recipes::Vector{Recipe}, pending::Vector
                               want, marker::Recipe)
     at = findfirst(r -> r === marker, recipes)
     at === nothing || deleteat!(recipes, at)
-    stale = Set{ValueId}((canon_id(g, first(marker.inputs).id),))
+    # The marker reads the bound fit, any column endpoints and one
+    # live input. Keep the latter and drop unread binding data.
+    stale = Set{ValueId}(canon_id(g, v.id) for v in Base.front(marker.inputs))
     _cell_group_drop_unread!(g, recipes, pending, want, stale)
     :rows
 end

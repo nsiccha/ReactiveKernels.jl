@@ -31,8 +31,10 @@ are recorded in the git history only.
   product and the initial sum in `d + e + b`. In `(b + d) * e` and
   `muladd(d, e, b)` with `b::Float64`, binding now multiplies in
   floating point even when both `d` and `e` are integers.
-  If a live integer can wrap in a sum, difference or product with
-  bound integers, the call can use the original rows instead.
+  For a single live integer in `(b + d) * e`, each call checks the
+  sum and product in their promoted types. A call that would wrap
+  uses the original rows. Gathered integers and expressions with
+  several live operands can use the rows even for small values.
 
 ## 0.2.483
 

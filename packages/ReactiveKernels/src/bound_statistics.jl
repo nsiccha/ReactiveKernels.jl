@@ -716,7 +716,7 @@ end
 # a live value times a coefficient of bound data, plus bound offsets. Its
 # structure `S` records the operations and argument positions:
 #
-#     S = (gathered_slots, index::Int, terms, offsets)
+#     S = (gathered_slots, index::Int, terms, offsets[, integer_checks])
 #     term = (coefficient, live slot or (slot, literal index), matrix::Int)
 #     coefficient = literal | (:data, position) | (operation, coefficients...)
 #
@@ -762,16 +762,8 @@ _ls_constant_coefficient(c) = false
 # ordinary plate. A term read through a data matrix, and columns that only
 # some data make dependent, are decided by the binding as before.
 function _ls_never_independent(S)
-    direct = Any[_ls_rank_coefficient(c) for (c, _, matrix) in _ls_terms(S) if matrix == 0]
+    direct = Any[coefficient for (coefficient, _, matrix) in _ls_terms(S) if matrix == 0]
     any(i -> any(j -> _ls_proportional(direct[i], direct[j]), 1:i-1), eachindex(direct))
-end
-# A guard for a possible integer argument cannot make two otherwise
-# identical columns independent. It can sit inside a later product.
-_ls_rank_coefficient(c) = c
-function _ls_rank_coefficient(c::Tuple)
-    first(c) === :live_product && c[2] === 1.0 && return _ls_rank_coefficient(c[3])
-    first(c) in (:*, :live_product) || return c
-    (first(c), (_ls_rank_coefficient(x) for x in Base.tail(c))...)
 end
 _ls_proportional(a, b) =
     (_ls_constant_coefficient(a) && _ls_constant_coefficient(b)) || a == b
@@ -1190,8 +1182,7 @@ _ls_index_data(x, n) = false
 # form a location had before derived coefficients such as `x .- xbar` were read.
 _ls_product_coefficient(x::Real) = true
 _ls_product_coefficient(x::Tuple) = first(x) === :data ||
-    (first(x) === :* && all(_ls_product_coefficient, Base.tail(x))) ||
-    (first(x) === :live_product && x[2] === 1.0 && _ls_product_coefficient(x[3]))
+    (first(x) === :* && all(_ls_product_coefficient, Base.tail(x)))
 
 # The generator for _ls_bind calls this predicate while choosing how to
 # multiply a design matrix, so both methods must be defined before it.
@@ -1458,16 +1449,20 @@ _ls_read_owner((id, _)) = id
 struct _LSLinearForm
     terms::Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
     offsets::Vector{_LSCoefficient}
-    _LSLinearForm(terms, offsets) =
+    # For each possible live integer, the operations that precede promotion
+    # to floating point. These do not change the design or its rank.
+    checks::Vector{Tuple{ValueId,Tuple}}
+    _LSLinearForm(terms, offsets, checks = Tuple{ValueId,Tuple}[]) =
         new(_field(Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}, terms),
-            _field(Vector{_LSCoefficient}, offsets))
+            _field(Vector{_LSCoefficient}, offsets), _field(Vector{Tuple{ValueId,Tuple}}, checks))
 end
 # A location linear in live values whose terms no binding's blocks hold
 # (`_ls_consistent`): no later sum or multiple of it has usable terms either,
 # so it keeps none. A chain of definitions that each read the one before twice
 # (`a2 = a1 .+ 0.5 .* a1`) would otherwise carry 2^n terms to their refusal.
 struct _LSInconsistentForm end
-_ls_bounded(x::_LSLinearForm) = all(t -> _ls_bounded(first(t)), x.terms) && all(_ls_bounded, x.offsets)
+_ls_bounded(x::_LSLinearForm) = all(t -> _ls_bounded(first(t)), x.terms) && all(_ls_bounded, x.offsets) &&
+    all(t -> _ls_operand_count(last(t)) <= _LS_MAX_OPERANDS, x.checks)
 _ls_scale(c::_LSCoefficient, d::_LSCoefficient) = c.tree == 1 ? d : d.tree == 1 ? c :
     _LSCoefficient((:*, c.tree, d.tree))
 # Combining successive multipliers of a live value changes their evaluation
@@ -1502,12 +1497,13 @@ _ls_scale_offset(c, d) = c.tree == 1 ? d : d.tree == 1 ? c :
     _LSCoefficient((:*, 1.0, c.tree, d.tree))
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
     _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms),
-    _runtime_collect(_ls_scale_offset(c, d) for c in x.offsets))
+    _runtime_collect(_ls_scale_offset(c, d) for c in x.offsets), x.checks)
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
     x = _LSLinearForm(_runtime_call(reduce, vcat, _runtime_collect(x.terms for x in forms)),
-        _runtime_call(reduce, vcat, _runtime_collect(x.offsets for x in forms)))
+        _runtime_call(reduce, vcat, _runtime_collect(x.offsets for x in forms)),
+        _runtime_call(reduce, vcat, _runtime_collect(x.checks for x in forms)))
     _ls_consistent(x) ? x : _LSInconsistentForm()
 end
 
@@ -1701,23 +1697,48 @@ _ls_may_wrap(p, x::Tuple) = first(x) in (:+, :-, :*, :muladd) &&
     all(a -> _ls_may_wrap(p, a), Base.tail(x))
 _ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
 
-# An integer sum or product with a live integer can wrap. Use the same
-# call-time check as for two successive multipliers. Multiplication by
-# 1.0 marks the term without changing the cost test for grouped columns.
-_ls_guard_integer_product(p, x::_LSInconsistentForm) = x
-function _ls_guard_integer_product(p, x::_LSLinearForm)
-    function guard(c, l)
-        _ls_has_live_product(c.tree) && return c
-        T = _ls_entry_type(_ls_live_type(p, _ls_read_owner(l)))
-        typeintersect(T, Integer) === Union{} && return c
-        _LSCoefficient((:live_product, 1.0, c.tree))
+# Retain the written operation, before distributing products and converting
+# offsets. A data-only subtree is evaluated in Julia's arithmetic (including
+# any wrap). Only the steps involving the live input need overflow checks.
+_ls_integer_form(p, x::_LSInconsistentForm, op, operands) = x
+function _ls_integer_form(p, x::_LSLinearForm, op, operands)
+    possible(l) = typeintersect(_ls_entry_type(_ls_live_type(p, _ls_read_owner(l))), Integer) !== Union{}
+    if !(op === :- && length(operands) == 1) &&
+            !_any_of(o -> o isa _LSCoefficient && _ls_may_wrap(p, o), operands)
+        # In a + b*d the product may fit but the sum can still wrap.
+        # An enclosing sum with only floating terms beside b*d keeps
+        # the check of the product alone.
+        isempty(x.checks) && return x
+        op in (:+, :-) && count(t -> possible(t[2]), x.terms) >= 2 || return x
     end
-    _LSLinearForm(_runtime_collect((guard(c, l), l, m, i) for (c, l, m, i) in x.terms), x.offsets)
+    checks = Tuple{ValueId,Tuple}[]
+    for (c, l, m, i) in x.terms
+        id = _ls_read_owner(l)
+        possible(l) || continue
+        # A rearranged product already requires a Float64 argument.
+        _ls_has_live_product(c.tree) && continue
+        if length(x.terms) != 1 || m !== nothing || i !== nothing || l isa Tuple
+            push!(checks, (id, (:rows,)))
+            continue
+        end
+        prior = isempty(x.checks) ? (:live,) : last(only(x.checks))
+        args = _tuple(o isa _LSCoefficient ? (:bound, o.tree) : prior for o in operands)
+        # One operation with one integer column is monotone in that
+        # column. Its two endpoints suffice, including for negative b.
+        tree = first(prior) in (:column, :rows) ? (:rows,) : (op, args...)
+        if length(args) == 2 && prior == (:live,)
+            for o in operands
+                o isa _LSCoefficient && o.tree isa ValueId || continue
+                D = valtype(p.graph.values[o.tree])
+                if D <: Vector{<:Base.BitInteger} && isconcretetype(D)
+                    tree = (:column, tree)
+                end
+            end
+        end
+        push!(checks, (id, tree))
+    end
+    _LSLinearForm(x.terms, x.offsets, checks)
 end
-
-_ls_sum(p, forms, operands) =
-    _any_of(o -> o isa _LSCoefficient && _ls_may_wrap(p, o), operands) ?
-        _ls_guard_integer_product(p, _ls_add(forms)) : _ls_add(forms)
 
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
 # element of its batched arguments.
@@ -1797,7 +1818,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
         _any_of(isnothing, forms) && return nothing
-        return _ls_sum(p, forms, operands)
+        return _ls_integer_form(p, _ls_add(forms), :+, operands)
     elseif f === Base.:- && length(operands) in (1, 2)
         if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:-, (o.tree for o in operands)...))
@@ -1805,9 +1826,9 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         x = _ls_affine_of(last(operands), p)
         x === nothing && return nothing
         negative = _ls_scale(x, _LSCoefficient(-1.0))
-        length(operands) == 1 && return negative
+        length(operands) == 1 && return _ls_integer_form(p, negative, :-, operands)
         firstform = _ls_affine_of(first(operands), p)
-        return firstform === nothing ? nothing : _ls_sum(p, Any[firstform, negative], operands)
+        return firstform === nothing ? nothing : _ls_integer_form(p, _ls_add(Any[firstform, negative]), :-, operands)
     elseif f === Base.:* && length(operands) >= 2
         return _fold_left((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
@@ -1818,13 +1839,13 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
             c isa _LSCoefficient && return _LSCoefficient((:muladd, a.tree, b.tree, c.tree))
             addend = _ls_affine_of(c, p)
             addend === nothing && return nothing
-            addend = _ls_guard_integer_product(p, addend)
-            product = _ls_affine_of(_ls_scale_live(_ls_fit_literal(a), _ls_fit_literal(b)), p)
+            product = _ls_affine_of(_ls_scale_offset(_ls_fit_literal(a), _ls_fit_literal(b)), p)
         else
-            product = _ls_affine_of(_ls_product(a, b, p, true), p)
+            product = _ls_affine_of(_ls_product(a, b, p, true; check = false), p)
             addend = _ls_affine_of(c, p)
         end
-        return product === nothing || addend === nothing ? nothing : _ls_add(Any[product, addend])
+        (product === nothing || addend === nothing) && return nothing
+        return _ls_integer_form(p, _ls_add(Any[product, addend]), :muladd, operands)
     elseif f === Base.:/ && length(operands) == 2 && operands[2] isa _LSCoefficient
         a, b = operands
         (dotted || (b.tree isa Real ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
@@ -1846,7 +1867,7 @@ end
 _ls_scalar_coefficient(p::Plan, x::Tuple) =
     first(x) !== :data && all(a -> _ls_scalar_coefficient(p, a), Base.tail(x))
 
-function _ls_product(a, b, p, dotted)
+function _ls_product(a, b, p, dotted; check = true)
     (a === nothing || b === nothing) && return nothing
     if !dotted && a isa _LSCoefficient && a.tree isa ValueId && b isa _LSLive &&
             !(valtype(b.value) <: Number)
@@ -1867,7 +1888,7 @@ function _ls_product(a, b, p, dotted)
     x = _ls_affine_of(other, p)
     x === nothing && return nothing
     product = _ls_scale(x, _ls_fit_literal(c))
-    _ls_may_wrap(p, c) ? _ls_guard_integer_product(p, product) : product
+    check ? _ls_integer_form(p, product, :*, (a, b)) : product
 end
 
 _ls_slots(x::Real, data) = x
@@ -1885,7 +1906,97 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     slot((id, i)) = (slot(id), i)
     terms = _tuple((coef(c), slot(l),
                    m === nothing ? 0 : findfirst(==(m), data)) for (c, l, m, _) in x.terms)
-    (_tuple(local_terms), index, terms, _tuple(coef(c) for c in x.offsets))
+    design = (_tuple(local_terms), index, terms, _tuple(coef(c) for c in x.offsets))
+    isempty(x.checks) && return design
+    function check(id, tree)
+        ids = unique!(_ls_data_ids!(ValueId[], tree))
+        slots = _tuple(something(findfirst(==(i), data)) for i in ids)
+        (slot(id), _ls_slots(tree, ids), slots)
+    end
+    (design..., _tuple(check(id, tree) for (id, tree) in x.checks))
+end
+
+_ls_integer_checks(S) = length(S) == 5 ? S[5] : ()
+
+# A single +, - or * with a column need only be checked at its endpoints.
+# Read those once per binding, never in the loop over groups or per call.
+_ls_integer_columns(S) = Int[only(slots)
+    for (_, tree, slots) in _ls_integer_checks(S) if first(tree) === :column]
+_ls_endpoints(x) = isempty(x) ? (zero(eltype(x)), zero(eltype(x))) : extrema(x)
+_ls_column_bounds(xs...) = map(_ls_endpoints, xs)
+function _ls_integer_bounds!(recipes, g, stem, S, data, fresh)
+    slots = _ls_integer_columns(S)
+    isempty(slots) && return ()
+    xs = _tuple(data[i] for i in slots)
+    types = _tuple(NTuple{2,eltype(valtype(v))} for v in xs)
+    bounds = value!(g, Symbol(stem, :_integer_bounds), Tuple{types...})
+    push!(recipes, Recipe(fresh, xs, (bounds,), _ls_column_bounds, 0.0, nothing, false))
+    (bounds,)
+end
+
+# Each step returns its value and whether the written integer arithmetic
+# still agrees with arithmetic without wrap. Conversion to a promoted
+# unsigned type can already change a negative operand before the operation.
+@inline function _ls_checked_integer(f, (a, ok), (b, valid))
+    T = promote_type(typeof(a), typeof(b))
+    # After a floating literal no later integer operand can wrap.
+    T <: AbstractFloat && return (zero(T), ok && valid)
+    x, y = a % T, b % T
+    z, wrapped = f(x, y)
+    (z, ok && valid && x == a && y == b && !wrapped)
+end
+@inline _ls_checked_minus(x) = _ls_checked_integer(Base.Checked.sub_with_overflow, (zero(first(x)), true), x)
+@inline function _ls_checked_muladd((a, ok), (b, valid), (c, kept))
+    T = promote_type(typeof(a), typeof(b), typeof(c))
+    T <: AbstractFloat && return (zero(T), ok && valid && kept)
+    x, y, z = a % T, b % T, c % T
+    prod, mul = Base.Checked.mul_with_overflow(x, y)
+    sum, add = Base.Checked.add_with_overflow(prod, z)
+    (sum, ok && valid && kept && x == a && y == b && z == c && !mul && !add)
+end
+
+function _ls_integer_expr(tree)
+    op = first(tree)
+    op === :live && return :((b, true))
+    op === :bound && return :(($(_ls_coefficient_expr(tree[2])), true))
+    args = map(_ls_integer_expr, Base.tail(tree))
+    op === :muladd && return :(_ls_checked_muladd($(args...)))
+    if op === :- && length(args) == 1
+        return :(_ls_checked_minus($(only(args))))
+    end
+    f = op === :+ ? :add_with_overflow : op === :- ? :sub_with_overflow : :mul_with_overflow
+    foldl((x, y) -> :(_ls_checked_integer($(GlobalRef(Base.Checked, f)), $x, $y)), args)
+end
+
+# No integer arithmetic, and no data reads, for a floating-point input.
+@inline _ls_integer_safe(::Val, b, data) = b isa AbstractFloat || b isa AbstractVector{<:AbstractFloat}
+@inline @generated function _ls_integer_safe(::Val{tree}, b::Base.BitInteger, data::Tuple) where {tree}
+    first(tree) === :rows && return false
+    if first(tree) === :column
+        return :(_ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[1],)) &&
+                 _ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[2],)))
+    end
+    data <: Tuple{Vararg{Base.BitInteger}} || return false
+    quote
+        i = 1
+        last($(_ls_integer_expr(tree)))
+    end
+end
+
+function _ls_check_integers!(checks, r, S, nd, nlive, names, g)
+    name(i) = names[canon_id(g, r.inputs[i].id)]
+    column = 0
+    for (slot, tree, slots) in _ls_integer_checks(S)
+        args = if first(tree) === :column
+            column += 1
+            bounds = name(2 + nd + nlive + 1)
+            Expr(:call, GlobalRef(Core, :getfield), bounds, column)
+        else
+            Expr(:tuple, (name(2 + k) for k in slots)...)
+        end
+        push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_integer_safe),
+            QuoteNode(Val(tree)), name(2 + nd + slot), args))
+    end
 end
 
 # One bound index supplies the disjoint blocks of the gathered columns, and no
@@ -2092,8 +2203,8 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     recipes = Recipe[]
     fresh = _first_fresh_id(p.recipes)
     # A binding-chosen candidate keeps its recipes; its fit and marker precede
-    # the first of them (`_LSPendingStatistics`). Three ids each: the fit, the
-    # marker, and one recipe of the statistics arm.
+    # the first of them (`_LSPendingStatistics`). Reserve ids for the fit,
+    # marker, statistics arm and any integer column bounds.
     starts = Dict{Int,Any}()
     for r in candidates
         if haskey(weighted, r.id)
@@ -2106,7 +2217,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         else
             continue
         end
-        fresh -= 3
+        fresh -= 4
     end
     for r in p.recipes
         append!(recipes, get(starts, r.id, ()))
@@ -2126,9 +2237,10 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
             _ls_location_type(datavalues, livevalues))
         push!(recipes, Recipe(fresh, (response, datavalues...), (stats,),
             _LSStatisticsOp{S}(), 0.0, nothing, false))
-        push!(recipes, Recipe(fresh - 1, (stats, response, datavalues..., livevalues..., location),
+        bounds = _ls_integer_bounds!(recipes, copied, stem, S, datavalues, fresh - 2)
+        push!(recipes, Recipe(fresh - 1, (stats, response, datavalues..., livevalues..., bounds..., location),
             (loc,), _LSLocationCall(S, length(data), length(live), drop), 0.0, nothing, false))
-        fresh -= 2
+        fresh -= 2 + length(bounds)
         inputs = collect(Value, r.inputs)
         inputs[position] = loc
         push!(recipes, Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key,
@@ -2176,6 +2288,9 @@ function _ls_inputs(x)
     end
     for c in x.offsets
         _ls_data_ids!(data, c.tree)
+    end
+    for (_, tree) in x.checks
+        _ls_data_ids!(data, tree)
     end
     unique!(data)
     live = unique!(ValueId[_ls_read_owner(l) for (_, l, _, _) in x.terms])
@@ -2335,12 +2450,12 @@ function _ls_regions(p::Plan, residual::Vector{Recipe})
     checked = Set(canon_id(g, a.id) for c in p.checks for a in c.args if a isa Value)
     any(region -> any(r -> any(v -> canon_id(g, v.id) in checked, r.outputs),
                       residual[region]), merged) && return nothing
-    # Every live value whose rearranged product must be magnitude-checked at
-    # region entry must already be available in front of the region.
+    # A live value checked for magnitude or integer overflow at region
+    # entry must already be available in front of the region.
     for region in merged
         produced = _output_ids(g, residual[region])
         any(r -> r.op isa _LSLocationCall &&
-            any(v -> canon_id(g, v.id) in produced, _ls_location_product_values(r)),
+            any(v -> canon_id(g, v.id) in produced, _ls_location_checked_values(r)),
             residual[region]) && return nothing
     end
     merged
@@ -2358,6 +2473,15 @@ end
 function _ls_location_product_values(r::Recipe)
     S, ND = typeof(r.op).parameters[1], typeof(r.op).parameters[2]
     Value[r.inputs[2 + ND + slot] for slot in _ls_product_slots(S)]
+end
+
+function _ls_location_checked_values(r::Recipe)
+    S, nd = typeof(r.op).parameters
+    checked = _ls_location_product_values(r)
+    for (slot, _, _) in _ls_integer_checks(S)
+        push!(checked, r.inputs[2 + nd + slot])
+    end
+    checked
 end
 
 function _ls_class_residual(p::Plan, residual::Vector{Recipe})
@@ -2540,6 +2664,7 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         # either: its guard takes Float64 live values only (`_LSScaleGuard`),
         # or its cells are proven to be Float64.
         nlive = typeof(r.op).parameters[3]
+        _ls_check_integers!(checks, r, S, nd, nlive, names, g)
         parts = r.inputs[offset - nd + 1:offset + nlive]
         if _ls_rows_narrower(parts) === nothing
             known, arriving, unproven = Union{}, Any[], false
