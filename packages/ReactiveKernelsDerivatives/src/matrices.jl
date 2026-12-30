@@ -353,13 +353,19 @@ append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, sol
 "The step for a call that is written in another way than its author wrote it, or `nothing`."
 matrix_call!(b::Builder, f, args) = nothing
 
-# These read a triangle as the plain matrix with its entries, which gets a buffer.
+# A triangle and a plain matrix with the same entries can sum in a different order. Keep the sum Julia wrote.
 function matrix_call!(b::Builder, ::typeof(sum), args)
     length(args) == 1 && is_active(b, only(args)) || return nothing
     x = only(args)
-    keeps_zeros(atom_type(b, x)) && return write_instead!(b, sum, write!(b, dense, x))
+    T = atom_type(b, x)
+    # LinearAlgebra sums the stored vector for sum(D), but walks the matrix for sum(identity, D).
+    if T <: Diagonal
+        V = fieldtype(T, :diag)
+        runs_an_own_method(b, sum, Any[V]) && refuse("`sum` of a diagonal runs a method of yours for its vector")
+        refuse_an_own_way(b, sum, typeof(identity), Any[V])
+    end
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
-    row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
+    row = T <: RowVector ? get(b.definitions, x, nothing) : nothing
     row isa Statement && row.f in (adjoint, transpose) ? write_instead!(b, sum, only(row.args)) : nothing
 end
 function matrix_call!(b::Builder, M::Type{<:Matrix}, args)

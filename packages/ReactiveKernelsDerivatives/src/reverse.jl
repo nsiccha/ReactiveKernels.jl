@@ -668,8 +668,11 @@ end
 array_rule!(w::Sweep, f, s::Statement, c) = refuse("no reverse is written for ", show_call(s.ref, false),
     " of ", join((atom_type(w.b, a) for a in s.args), ", "))
 
-array_rule!(w::Sweep, ::typeof(sum), s::Statement, c) =
-    length(s.args) == 1 ? give!(w, s.args[1], c) : refuse("`sum` over some axes")
+function array_rule!(w::Sweep, ::typeof(sum), s::Statement, c)
+    length(s.args) == 1 || length(s.args) == 2 && atom_type(w.b, first(s.args)) === typeof(identity) ||
+        refuse("`sum` over some axes")
+    give!(w, last(s.args), c)
+end
 array_rule!(w::Sweep, ::Union{typeof(copy),typeof(identity),typeof(collect)}, s::Statement, c) = give!(w, s.args[1], c)
 array_rule!(w::Sweep, ::typeof(convert), s::Statement, c) = give!(w, s.args[2], c)
 array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.args[1], c)

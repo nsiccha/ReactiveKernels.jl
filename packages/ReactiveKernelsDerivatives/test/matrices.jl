@@ -8,6 +8,8 @@ import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
+include("triangle_sums.jl")
+
 module Matrices
 using ReactiveKernels, LinearAlgebra
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -1134,7 +1136,8 @@ module OtherForms
         :(LinearAlgebra.cholesky(X::Symmetric{Float64,M}) = cholesky(Hermitian(Matrix(X) + 5.0I))) => (String[], ["logdet(cholesky(A)) * q[1]", "sum(cholesky(A) \\ q)"]),
         :(LinearAlgebra.Symmetric(X::M) = Symmetric(X + 5.0I, :U)) => (String[], ["logdet(cholesky(A)) * q[1]"]),
         # The logarithms of the diagonal are added up by a `sum`: 1.42 for -0.84.
-        :(Base.sum(v::V) = 5.0 * v[1]) => (["logdet(cholesky(Diagonal(exp.(q))))"], ["logdet(cholesky(Diagonal(y))) * q[1]"]),
+        :(Base.sum(v::V) = 5.0 * v[1]) => (["logdet(cholesky(Diagonal(exp.(q))))", "sum(Diagonal(q))"],
+            ["logdet(cholesky(Diagonal(y))) * q[1]", "sum(Diagonal(y)) * q[1]", "sum(identity, Diagonal(q))"]),
         # `sum(S; dims = 1)` is written as that of `Matrix(S)`, and `sum(f, S; dims = 1)` as that of `f.(S)`.
         :(Base.maximum(X::M; dims = :) = 2 .* X[1:1, :]) => (["sum(maximum($WHOLE; dims = 1) * y)"], ["sum(maximum($S; dims = 1) * q)", "sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"]),
         :(Base.mapreduce(f, op, X::M; dims = :) = 9 .* X[1:1, :]) => (["sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"], ["sum(sum($S; dims = 1) * q)", "sum(maximum($S; dims = 1) * q)", "sum(sum(LowerTriangular(A); dims = 1) * q)", "dot(vec(sum(LowerTriangular(A); dims = 2)), q)"]),
