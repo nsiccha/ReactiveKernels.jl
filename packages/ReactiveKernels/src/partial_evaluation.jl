@@ -680,8 +680,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
     dataonly = copy(bound)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         reads = Bool[canon_id(g, v.id) in dataonly for v in r.inputs]
         if !(r.id in excluded) && all(reads)
@@ -699,8 +698,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         _partial_emit_split!(recipes, readable, copied, r, parts, nodedata, fresh;
                              gather_maps = true, nested)
     end
@@ -1009,8 +1007,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
     dataonly = copy(bound)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         reads = Bool[canon_id(g, v.id) in dataonly for v in r.inputs]
         if !(r.id in excluded) && all(reads)
@@ -1030,8 +1027,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         values = Value[]
         for node in rebuilt.nodes
             # A destructured branch has several outputs; the first names its parts.
@@ -1419,8 +1415,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
                         guards = ()))
         held[q.id] = (; branch, slot)
     end
-    copied = Graph(copy(ag.values), copy(ag.recipes), copy(ag.producers),
-                   copy(ag.aliases), ag.version, nothing, copy(ag.checks))
+    copied = _graph_copy(ag)
     renamed = Dict(canon_id(ag, v.id) => value!(copied,
         names[available[canon_id(ag, v.id)]], valtype(v)) for v in frontier)
     flags = Dict(id => value!(copied, names[h.slot], Bool) for (id, h) in held)
@@ -1645,8 +1640,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
     dataonly, types = copy(bound), copy(bound_types)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init=0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         if !(r.id in excluded) && all(v -> canon_id(g, v.id) in dataonly, r.inputs)
             cid = canon_id(g, only(r.outputs).id)
@@ -1660,8 +1654,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         ng = nested.inner.graph
         available = _dict_from(Dict{ValueId,Value}, (canon_id(ng, v.id) => input
             for (v, input) in zip(nested.inner.have, r.inputs)))
@@ -2372,11 +2365,9 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         if !isempty(records)
             leaves = Value[]
             rebuilds = Recipe[]
-            next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-            fresh = () -> (id = next_id[]; next_id[] -= 1; id)
+            fresh = _FreshIds(inner.recipes)
             ig = inner.graph
-            ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
-                       copy(ig.aliases), ig.version, nothing, copy(ig.checks))
+            ig = _graph_copy(ig)
             for v in frontier
                 index = findfirst(r -> first(r) == v, records)
                 if index === nothing
@@ -3170,12 +3161,10 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
     g = p.graph
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    copied = _graph_copy(g)
     known = Dict{ValueId,Any}(known)
     recipes = Recipe[]
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(p.recipes)
     changed = false
     whole = false
     signature = Any[]
@@ -3346,7 +3335,7 @@ function _partial_fold_bound(p::Plan)
     all(r -> isempty(r.inputs), boundary.prefix) && return p
     hoisted = _partial_hoisted(p, boundary, ())
     # Fresh ids below every id in the plan, as the inner-plate pass assigns.
-    base = minimum((r.id for r in p.recipes); init = 0) - 1
+    base = _first_fresh_id(p.recipes)
     # A loop, not a comprehension: `hoisted` is untyped
     # (`construction_iteration.jl`).
     recipes = Recipe[]
@@ -3621,8 +3610,7 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     isempty(updates) && return p
     replace(r) = get(updates,r.id,r)
     old = p.graph
-    g = Graph(copy(old.values), map(replace,old.recipes), copy(old.producers),
-        copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_copy(old; recipes = map(replace, old.recipes))
     producer = Dict(id => replace(r) for (id,r) in p.producer)
     Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
 end

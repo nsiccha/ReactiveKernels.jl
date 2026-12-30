@@ -3041,6 +3041,33 @@ Graph(values, recipes, producers, aliases, version, preparations) =
 Graph() = Graph(Dict{ValueId,Value}(), Recipe[], Dict{ValueId,Vector{Int}}(),
                 Dict{ValueId,ValueId}(), 0)
 
+# A copy of `g` that a pass may change: its values, recipes, aliases, checks and
+# record of definitions are its own, and it keeps no preparations. Its lists of
+# producers are those of `g`, read-only, unless `own_producers`: a caller that adds
+# recipes to the copy (`_add_recipe!`) changes them.
+function _graph_copy(g::Graph; recipes = copy(g.recipes), checks = copy(g.checks),
+                     own_producers::Bool = false)
+    producers = own_producers ?
+        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers) :
+        copy(g.producers)
+    Graph(copy(g.values), recipes, producers, copy(g.aliases), g.version, nothing,
+          checks, copy(g.definitions))
+end
+# The values of `g` with their aliases and checks, for a caller that adds the
+# recipes. What its recipes recorded about definitions goes with them.
+_graph_without_recipes(g::Graph; checks = copy(g.checks)) =
+    Graph(copy(g.values), Recipe[], Dict{ValueId,Vector{Int}}(), copy(g.aliases),
+          g.version, nothing, checks)
+
+# The ids of the recipes a pass adds to those of a plan, one at each call: below
+# every id in the plan, so that none is the position of a recipe in the graph.
+mutable struct _FreshIds
+    next::Int
+end
+_FreshIds(recipes::Vector{Recipe}) = _FreshIds(_first_fresh_id(recipes))
+_first_fresh_id(recipes) = minimum((r.id for r in recipes); init = 0) - 1
+(ids::_FreshIds)() = (id = ids.next; ids.next -= 1; id)
+
 # One method for every value type: a cached plate rewrite registers its cache
 # values, whatever their types, at every rebinding (`_partial_plate_recipe`).
 _register!(g::Graph, @nospecialize(v::Value)) = (g.values[v.id] = v; v)

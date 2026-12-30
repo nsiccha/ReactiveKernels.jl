@@ -723,9 +723,7 @@ function plate_partition(spec::KernelSpec, plates; by,
     graph = spec.graph
     haskey(spec.ports, name) && throw(ArgumentError(
         "plate_partition: the kernel already has a port :$name"))
-    copied = Graph(copy(graph.values), copy(graph.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in graph.producers),
-        copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph; own_producers = true)
     ports = copy(spec.ports)
     order = copy(spec.port_order)
     have_names = copy(spec.have_names)
@@ -1125,8 +1123,7 @@ function _footprint_outputs_return(p::Plan, groups, reads, names, cidof, recipes
         push!(layout.needs[group], needed)
     end
     op = _BoundConstant(layout)
-    id = minimum(r -> r.id, recipes; init = 0) - 1
-    push!(recipes, Recipe(id, (), (Value(:footprint_layout, _FootprintLayout),), op,
+    push!(recipes, Recipe(_first_fresh_id(recipes), (), (Value(:footprint_layout, _FootprintLayout),), op,
                           0.0, nothing, false))
     push!(ops, op)
     ports = QuoteNode(Tuple(port.name for port in p.have))

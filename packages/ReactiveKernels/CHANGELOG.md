@@ -35,6 +35,9 @@ are recorded in the git history only.
   reachable from WANT, as documented. Those that the planner ruled out before it compared
   costs were missing, and now carry the note `not searched`. `Plan.candidates` and the
   selected recipes are unchanged.
+- **Fixed:** `merge` refuses two kernels that compute one name differently also where one of them comes
+  from `plate_cell` or `plate_partition`. The kernel these two return had lost the record of the
+  names it assigns, so `merge` kept one of the two computations without a message.
 
 ## 0.2.476
 

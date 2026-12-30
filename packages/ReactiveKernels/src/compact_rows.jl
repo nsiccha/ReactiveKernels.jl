@@ -398,7 +398,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
                 _row_array(W) && W <: Matrix{<:AbstractFloat} || continue
         end
         if g === nothing
-            g = _emission_graph_copy(p.graph)
+            g = _graph_copy(p.graph)
         end
         before = length(g.recipes)
         table, index = get!(tables, id) do

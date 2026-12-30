@@ -4071,9 +4071,7 @@ end
 function _plate_cell_plan(p::Plan)
     any(r -> length(r.outputs) > 1, p.recipes) || return p
     g = p.graph
-    graph = Graph(copy(g.values), copy(g.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-        copy(g.aliases), g.version, nothing, copy(g.checks))
+    graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
         if length(r.outputs) == 1

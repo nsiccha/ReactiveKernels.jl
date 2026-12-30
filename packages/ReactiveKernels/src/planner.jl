@@ -1018,8 +1018,7 @@ end
 function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     any(vs -> length(vs) > 1, values(groups)) || return p
     old = p.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, InputCheck[])
+    g = _graph_without_recipes(old; checks = InputCheck[])
     boundary = Dict{ValueId,Value}()
     representatives = Dict{ValueId,Value}()
     joined = Set{ValueId}()

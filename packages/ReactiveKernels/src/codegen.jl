@@ -3196,8 +3196,7 @@ function _graph_without_check_arguments(g::Graph, dropped::Set{ValueId})
         changed = true
     end
     changed || return g
-    Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-          g.version, nothing, checks)
+    _graph_copy(g; checks)
 end
 
 # Whether a plate several cells read (`consumers`, cell recipes) is left for the
@@ -4753,10 +4752,8 @@ Base.@nospecializeinfer function _plate_type_selected_variant(inner::Plan, argum
             Any[get(types, canon_id(g, v.id), Any) for v in r.inputs])
     end
     all(isnothing, selections) && return nothing
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(inner.recipes)
     recipes = Recipe[]
     for (r, selected) in zip(inner.recipes, selections)
         if selected === nothing
@@ -5725,10 +5722,8 @@ Base.@nospecializeinfer function _plate_branch_arm_kernel(
     g = inner.graph
     # A shallow structural copy keeps the cell's values and operations; only its
     # registry gains the arm's values.
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(inner.recipes)
     replacement = if spec === nothing
         token, form = kernel_sourceop_token(r.op), kernel_sourceop_form(r.op)
         arm_op = _KernelSourceOp(Val(Symbol(token, :_, side)), Val(form),

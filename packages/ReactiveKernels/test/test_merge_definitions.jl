@@ -83,6 +83,15 @@ message(f) = try f(); "" catch e; e isa ArgumentError ? e.msg : rethrow() end
     end
     @test_throws ArgumentError merge(RK.rename(model, :y => :v), other)
     @test_throws ArgumentError merge(RK.record_input(model, :data => (:x,)), linear)
+    # So do those of a kernel that `plate_cell` or `plate_partition` derives.
+    @kernel cells(x::Float64, v::Vector{Float64}) = begin
+        y::Float64 = exp(x)
+        p = plate(v) do vi
+            vi * y
+        end
+    end
+    @test_throws ArgumentError merge(cells, linear)
+    @test_throws ArgumentError merge(plate_cell(cells, :p), linear)
     # The same text means something else in another module.
     @kernel written(x::Float64) = begin
         y::Float64 = scale(x) + 1

@@ -306,8 +306,7 @@ end
 function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
                               added::Vector{Value}, total)
     g = p.graph
-    g = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-              g.version, nothing, copy(g.checks))
+    g = _graph_copy(g)
     for v in added
         haskey(g.values, v.id) || (_register!(g, v); g.version += 1)
     end

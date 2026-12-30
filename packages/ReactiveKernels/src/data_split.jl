@@ -401,7 +401,7 @@ function _sorted_partitions(spec::KernelSpec)
     any(r -> r.op isa _PartitionTable, g.recipes) || return spec
     recipes = Recipe[r.op isa _PartitionTable ? Recipe(r.id, r.inputs, r.outputs, _PartitionOrder(), r.cost,
         r.cse_key, r.effectful, r.source) : r for r in g.recipes]
-    h = Graph(copy(g.values), recipes, copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks))
+    h = _graph_copy(g; recipes)
     KernelSpec(h, getfield(spec, :ports), getfield(spec, :port_order), getfield(spec, :have_names),
                getfield(spec, :want_names), nothing)
 end
