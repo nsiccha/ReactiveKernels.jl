@@ -576,7 +576,6 @@ end
 end
 @inline _shadow_disjoint(dx, x::Base.RefValue{T}) where {T} =
     T !== Any && dx !== x && (!isassigned(x) || _shadow_disjoint(dx, x[]))
-@inline _shadow_disjoint(dx, x::NamedTuple) = _shadow_disjoint(dx, values(x))
 @inline _shadow_disjoint(dx, x::ReactiveKernels._PlateTapeSlot) =
     _shadow_disjoint(dx, x.tape) && _shadow_disjoint(dx, x.empty)
 @inline _shadow_disjoint(dx, x::Tuple{}) = true
@@ -586,7 +585,16 @@ function _shadow_disjoint(dx, x::NTuple{N,T}) where {N,T}
     end
     true
 end
-@generated function _shadow_disjoint(dx, x::T) where {T<:Tuple}
+# Read named fields in place. Converting a long named tuple to values
+# can box each field in the check before every gradient call.
+# When every field has the same type, keep the loop even for many names.
+function _shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T}
+    for i in 1:N
+        _shadow_disjoint(dx, getfield(x, i)) || return false
+    end
+    true
+end
+@generated function _shadow_disjoint(dx, x::T) where {T<:Union{Tuple,NamedTuple}}
     checks = [:(_shadow_disjoint(dx, getfield(x, $i)) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
@@ -651,15 +659,19 @@ function _push_shadow_interval!(work, x::NTuple{N,T}, kind) where {N,T}
     end
     true
 end
+function _push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T}
+    for i in 1:N
+        _push_shadow_interval!(work, getfield(x, i), kind) || return false
+    end
+    true
+end
 # Heterogeneous fields follow the prepared boundary's structural types;
 # homogeneous tuples above retain a runtime loop without copying tuple tails.
-@generated function _push_shadow_interval!(work, x::T, kind) where {T<:Tuple}
+@generated function _push_shadow_interval!(work, x::T, kind) where {T<:Union{Tuple,NamedTuple}}
     checks = [:(_push_shadow_interval!(work, getfield(x, $i), kind) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
-@inline _push_shadow_interval!(work, x::NamedTuple, kind) =
-    _push_shadow_interval!(work, values(x), kind)
 @inline _push_shadow_interval!(work, x, kind) = isbitstype(typeof(x))
 
 # In-place heapsort keeps worst-case O(m log m) work without a sorting buffer.
