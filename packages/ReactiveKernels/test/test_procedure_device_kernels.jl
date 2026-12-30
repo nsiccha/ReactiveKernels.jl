@@ -194,6 +194,16 @@ bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
         @test count(x -> x isa Array, bound_in(k)) == count(x -> x isa UnitRange, bound_in(there)) == 2
         @test nameof(typeof(there)) === nameof(typeof(k))
     end
+    # What an ordinary return needs to copy a stored array is no plain data, and stays behind.
+    @kernel stored_and_live(q::V, y0::V) = begin; w = exp.(y0); x = q .* w; total = sum(x); end
+    y0, q = [0.5, 1.5], [1.0 2.0; 3.0 4.0]
+    for want in ((:x, :w), (:w,), (:total,))
+        callee = KernelCallee(stored_and_live; have = (:q,), want, bound = (; y0))
+        there = KernelAbstractions.Adapt.adapt(Elsewhere(), ReactiveKernels._device_binding(callee))
+        @test isbits(bound_in(there))
+    end
+    callee = KernelCallee(stored_and_live; have = (:q,), want = (:x, :w), bound = (; y0))
+    check(Procedure(:both; inputs = [:q => V], outputs = (:x, :w), types = (; x = V, w = V), body = [Call((:x, :w), callee, :q)]), 2, (q,))
 end
 
 @testset "a division by an exponential" begin

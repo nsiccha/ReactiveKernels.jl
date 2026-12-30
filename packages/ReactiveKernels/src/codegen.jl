@@ -14276,8 +14276,9 @@ Registered allocating operations such as `copy` normally seed fresh
 kernel-retained storage, but aliasing operations may retain caller-owned
 inputs, and a no-recipe plan returns its `have` value directly. Treat mutable
 results as borrowed values that may alias inputs or be overwritten by later
-calls. A kernel instance is therefore neither reentrant nor safe for concurrent
-calls; prepare one instance per independent caller.
+calls. Writing into one can also change the data a later call reads. Copy
+it first. A kernel instance is neither reentrant nor safe for concurrent
+calls. Prepare one instance per independent caller.
 
 A kernel prepared from exemplar arguments (`prepare_nonallocating(spec,
 args...)`) is typed for exactly those argument types (`S`, a `Tuple` type);
@@ -14537,10 +14538,21 @@ remaining HAVE ports positionally (in their original relative order); the
 hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
+When an ordinary native call returns a stored array computed from bound
+data, you get a copy. Outputs that use one stored array share its copy
+within one call. A matrix and a view of it that a function returned while
+binding are stored as separate arrays.
+Returning a view can copy its entire parent. A returned input or a view
+of one can still share your storage.
+This covers arrays returned directly, through views, in lists and
+immutable records, and inside a `Ref` cell. Other mutable objects can
+still expose the arrays they hold.
+
 Preparing a `Graph` (or an authored `KernelSpec`) with a non-empty `bound`
 reuses the plan and the compiled data-only prefix from earlier bindings of the
 same graph version, HAVE/WANT boundary, bound port set and passes, and the
-compiled residual of an earlier binding that gave it values of the same types,
+compiled residual of an earlier binding with the same types and the same
+distinction between supplied and computed arrays in the returned values,
 exactly as [`prepare!`](@ref) does with a [`PreparationCache`](@ref), which also
 names the residuals that are lowered at every binding. Otherwise a binding of
 new values costs the prefix's execution, not a fresh planning, lowering and
@@ -14799,6 +14811,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
+    _own_bound_return!(native_ast, recipes)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)
@@ -14916,8 +14929,10 @@ guarantee.
 Every selected recipe must have exactly one output. A no-recipe plan returns
 its input directly, and a directly called operation's result may alias an
 input. Treat mutable results as borrowed values that may alias inputs or be
-overwritten by the next call; a prepared instance is not reentrant or
-thread-safe.
+overwritten by the next call. Writing into a borrowed array or view can
+change a value computed once from bound data, affecting every later call.
+Use `copy(result)` for a writable array of numbers. A prepared instance
+is neither reentrant nor thread-safe.
 
 Preparation checks the non-allocating program as [`prepare`](@ref) checks its
 own, with the same `type_stability` and `type_stability_level` keywords and
