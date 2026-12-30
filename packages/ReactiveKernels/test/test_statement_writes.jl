@@ -116,6 +116,26 @@ end
     @test x == [1.0, 2.0]
 end
 
+@testset "a conversion in a loop keeps the same possible alias across passes" begin
+    for f in (:float, :(Base.float))
+        def = :(k(x::T) = begin
+            z = begin
+                b = copy(x)
+                for i in 1:2
+                    b = $f(x)
+                end
+                b[1] = 0.5
+                sum(b)
+            end
+        end)
+        @test_throws "writes into `x`" KernelSpec(def; mod = @__MODULE__, bindings = (; T = V))
+        fresh = KernelSpec(def; mod = @__MODULE__, bindings = (; T = Vector{Int}))
+        counts = [1, 2]
+        @test prepare(fresh; want = :z)(counts) == 2.5
+        @test counts == [1, 2]
+    end
+end
+
 @testset "a name local to the statement hides the outer function" begin
     for body in (
         :(let copy = identity; b = copy(x); b[1] = v; sum(x) end),

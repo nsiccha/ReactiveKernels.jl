@@ -25,7 +25,22 @@ struct _PossibleAlias
     operation::Symbol
     callee::Union{Symbol,GlobalRef}
 end
-const _AliasMarks = Dict{Symbol,_PossibleAlias}
+struct _AliasMarks
+    names::Dict{_PossibleAlias,Symbol}
+    sources::Dict{Symbol,_PossibleAlias}
+end
+_AliasMarks() = _AliasMarks(Dict{_PossibleAlias,Symbol}(), Dict{Symbol,_PossibleAlias}())
+
+# A loop settles when another pass adds no names. Give the same possible
+# alias the same name on every pass, including after a break or continue.
+function _alias_mark!(marks::_AliasMarks, alias::_PossibleAlias)
+    get!(marks.names, alias) do
+        name = gensym(:alias)
+        marks.sources[name] = alias
+        name
+    end
+end
+
 const _ARRAY_CONVERSIONS = (float, real, conj, complex, permutedims, Base.broadcastable, Base.materialize, values)
 
 function _shares_declared_array(operation, @nospecialize(T))
@@ -63,7 +78,7 @@ function _check_statement_writes(statement, mod, values, holder;
             "a later argument only, call it in a function whose name has no `!`.") : "")
     marks = aliases === nothing ? nothing : aliases.marks
     for name in _written_values(body, mod, values, counters; marks)
-        alias = marks === nothing ? nothing : get(marks, name, nothing)
+        alias = marks === nothing ? nothing : get(marks.sources, name, nothing)
         alias === nothing && throw(ArgumentError(message(name)))
         _symbol_in(alias.callee, names) || get!(aliases.written, alias, message(alias.port))
     end
@@ -786,9 +801,8 @@ function _follow_call!(found, call, block, mod, values, scope)
         arg = call.args[2]
         _symbol_in(arg, values) && !haskey(scope.arrays, arg) || return Symbol[]
         op = _nameof(f)
-        mark = gensym(:alias)
-        scope.marks[mark] = _PossibleAlias(arg, op, callee isa Symbol ? callee : GlobalRef(Base, op))
-        return Symbol[mark]
+        alias = _PossibleAlias(arg, op, callee isa Symbol ? callee : GlobalRef(Base, op))
+        return Symbol[_alias_mark!(scope.marks, alias)]
     end
     # The array follows a type in `reinterpret(T, a)`.
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
