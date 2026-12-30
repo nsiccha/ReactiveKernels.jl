@@ -29,6 +29,44 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether it asks for the type of an array.
     asks::Bool
 end
+
+# Inspect the program the slot runs. With ordinary floating-point arrays,
+# input checks come first, and a broadcast of Base arithmetic checks its
+# shape and storage in the arena. Only local names can supply its operands.
+function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return false
+    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
+    args, body = _program_expression(k.native).args
+    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+end
+function _status_arithmetic(ex, arena, names)
+    ex isa Symbol && return ex in names
+    ex isa LineNumberNode && return true
+    ex isa Expr || return false
+    a = ex.args
+    ex.head === :meta && return length(a) == 1 && a[1] === :inline
+    ex.head in (:block, :return) && return all(x -> _status_arithmetic(x, arena, names), a)
+    if ex.head === :let
+        inner = copy(names)
+        return all(x -> _status_arithmetic(x, arena, inner), a)
+    end
+    if Meta.isexpr(ex, :(=), 2) && a[1] isa Symbol && _status_arithmetic(a[2], arena, names)
+        push!(names, a[1])
+        return true
+    end
+    local_name(x) = x isa Symbol && x in names
+    Meta.isexpr(ex, :call, 3) && a[1] === GlobalRef(@__MODULE__, :_input_check) &&
+        return a[2] isa QuoteNode && a[2].value isa _AuthoredInputCheck && local_name(a[3])
+    Meta.isexpr(ex, :call, 4) && a[1] === GlobalRef(ProceduresDevice, :made) && a[2] === arena &&
+        a[3] === GlobalRef(@__MODULE__, :_native_broadcast_materialize) || return false
+    bc = a[4]
+    Meta.isexpr(bc, :call, 4) && bc.args[1] === GlobalRef(@__MODULE__, :_native_broadcasted) || return false
+    op = bc.args[2]
+    op isa GlobalRef && op.mod === Base && op.name in (:+, :-, :*, :/, :min, :max) &&
+        local_name(bc.args[3]) && local_name(bc.args[4])
+end
+
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)

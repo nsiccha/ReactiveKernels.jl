@@ -8,7 +8,7 @@ A procedure that runs for one item in storage it keeps, made by
 [`prepare_single`](@ref). Called with the procedure's inputs it returns the
 output, or a named tuple of several.
 """
-struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I}
     f::F
     callees::C
     buffers::B
@@ -17,6 +17,7 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     sites::Vector{ErrorSite}
     name::Symbol
     later::OnJuliasLater
+    status_inputs::Type{I}
 end
 function Base.show(io::IO, m::SingleMethod)
     print(io, "SingleMethod(", m.name, ")")
@@ -65,7 +66,23 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
     f = compiled(_device_function(p, _slice_sources(p)))
-    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals),
+        _status_inputs(p, called))
+end
+
+# Entering a catch and passing the arena across it costs as much as several
+# short vector operations. The steps below check storage and indices before
+# continuing. A callee must also use only operations that report failure in
+# the arena, including when a temporary got no storage. A successful call
+# alone says nothing about a later one.
+_uses_status(f) = false
+function _status_inputs(p, called)
+    plain(T) = isconcretetype(T) && T <: Union{Int,Bool,Float32,Float64,Array{Float32},Array{Float64}}
+    eligible(s) = s isa Union{ReadSlice,Assign,Copy} ||
+        s isa Repeat && all(eligible, s.body) ||
+        s isa Call && all(n -> type_of(p, n) <: Array && ndims(type_of(p, n)) > 0, s.inputs)
+    all(v -> plain(v.type), p.variables) && all(eligible, p.body) && all(_uses_status, called) || return Union{}
+    Tuple{map(n -> type_of(p, n), p.inputs)...}
 end
 
 # ReadSlice makes its own copy. If nothing else sees the source, it can stay
@@ -148,10 +165,19 @@ end
 
 # Keep a function given as an input concrete, too. Julia can specialize on
 # the tuple even where it would take a vararg entry as just Function.
-@inline (m::SingleMethod)(inputs::Vararg{Any,N}) where {N} = _run_single(m, inputs)
-function _run_single(m::SingleMethod, inputs::I) where {I<:Tuple}
+@inline function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+    # A previous call with other input types can have selected Julia's arrays.
+    # Decide before making the counters so they never have to cross a call
+    # to the fallback on the path that uses only status.
+    if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
+        return _run_single(m, inputs, Val(true))
+    end
+    _run_single(m, inputs, Val(false))
+end
+function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
+    runner = ByStatus ? m : _or_on_julias(m)
     while true
-        number, state = _run_single!(m, inputs)
+        number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
         if state == OUT_OF_STORAGE
             _grow!(m)
         elseif number == 0
@@ -161,8 +187,8 @@ function _run_single(m::SingleMethod, inputs::I) where {I<:Tuple}
         end
     end
 end
-@inline _run_single!(m::SingleMethod, inputs) =
-    _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+@inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
+    _run_slot!(f, m.callees, arena, results, inputs, taken)
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
