@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.467
+
+- Two kernels with the same text in different modules could silently call the
+  first module's function or read its data. Each now uses its own bindings,
+  even when the function is defined later, a macro introduces the name, or
+  a module is loaded again after an edit.
+- A generated keyword or named tuple field keeps its name when the kernel is
+  compiled. Renaming it could cause a missing field, a rejected keyword, or
+  a wrong result when a function read the keyword's name.
+
 ## 0.2.466
 
 - `prepare_reactive` and `prepare_reactive_nonallocating` now keep a copy when

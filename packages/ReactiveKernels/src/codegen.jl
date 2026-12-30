@@ -12402,23 +12402,17 @@ end
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}();
+                           preserve_labels::Bool = true)
     function canonical(s::Symbol)
+        _lowering_gensym(s) || return s
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
         end
     end
-    function walk(node)
-        node isa Symbol && return _lowering_gensym(node) ? canonical(node) : node
-        node isa Expr || return node
-        node.head === :quote && return node
-        # `Any[...]`, not `map`: `map` collects into an array of the first
-        # argument's type and widens it at each argument of another, which
-        # over a body's embedded plate calls (`_PlateCall`) took a fifth of a
-        # large program's preparation.
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    # A generated keyword or field name is data, even when the value on
+    # its right reads a local with the very same spelling.
+    _rename_variables(canonical, ast, preserve_labels)
 end
 
 # A body embeds objects: a composed call splices the source operations of the
@@ -12924,7 +12918,7 @@ Base.@nospecializeinfer function _record_image_program!(target::Module,
 end
 
 # Record, in the image being generated, a closure type `_kernel_shared_closure`
-# shares, and find the one a loaded image recorded for a closure of `home`.
+# shares, and find the one a loaded image recorded for the same scope.
 Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospecialize(key),
                                                         @nospecialize(entry))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
@@ -12937,11 +12931,10 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home::Module,
-                                                       names::Set{Symbol})
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any})
     tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), home, names) && return entry
+        _kernel_same_scope(first(entry), scope) && return entry
     end
     nothing
 end
