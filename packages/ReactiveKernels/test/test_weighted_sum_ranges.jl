@@ -1,5 +1,6 @@
 module WeightedSumRangesTests
 using ReactiveKernels, Test
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 import Enzyme, MutatingFunctions, ReactiveKernelsJS
 include("prepared_structure.jl")
 const RK = ReactiveKernels
@@ -33,7 +34,7 @@ end
     end
     total::Float64 = sum(v)
 end
-@kernel normal_log_density(a::Float64, b::Float64, s::Float64, y::V, x::V) = begin
+@kernel normal_log_density(a, b::Float64, s::Float64, y::V, x::V) = begin
     mu = a .+ b .* x
     v = plate(y, mu, s) do y, m, s
         -0.9189385332046727 - log(s) - 0.5 * ((y - m) / s)^2
@@ -128,6 +129,66 @@ end
     end
 end
 
+@testset "a call refused on entry keeps the ordinary summed loop" begin
+    n = 256
+    bound = (; y = sin.(0.031 .* (1:n)), x = Float64.(1:n) ./ n)
+    f = prepare(normal_log_density; bound)
+    rows = prepare(normal_log_density; bound, bound_statistics = false)
+    w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
+    region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
+    ast = first(RK._ls_region_program(region.fast, region.literal, region.statistics,
+        region.guarded; plate_programs = true))
+    @test RK._program_plate_count(ast) == 1
+    b, s = 0.25, 1.125
+    @test guard(w, s, 1.0, b)
+    @test !guard(w, s, 1, b)
+    @test f(1, b, s) === rows(1, b, s)
+    gradient(k) = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
+        Enzyme.Const(1), Enzyme.Active(b), Enzyme.Active(s))
+    @test gradient(f) === gradient(rows)
+end
+
+@kernel normal_cell(a, b::Float64, s::Float64, y::V, x::V) = begin
+    mu = a .+ b .* x
+    v = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(v)
+end
+
+function normal_gradient(f, a, b, s)
+    intercept = a isa Int ? Enzyme.Const(a) : Enzyme.Active(a)
+    Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
+        intercept, Enzyme.Active(b), Enzyme.Active(s))
+end
+
+@testset "inline normal cell in both row arms" begin
+    n = 256
+    scale = 0.242
+    r = scale * sqrt(-2 * (0.9189385332046727 + log(scale)))
+    bound = (; y = 1.0 .+ r .* (-1.0) .^ (1:n), x = Float64.(1:n) ./ n)
+    f = prepare(normal_cell; bound)
+    rows = prepare(normal_cell; bound, bound_statistics = false)
+    w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
+    region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
+    total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
+    for (a, s) in ((1.125, 1.0), (1, 1.0), (1.0, scale))
+        @test guard(w, s, a, 0.0) == (a isa Float64)
+        if a isa Float64
+            @test isfinite(total(w, s, bound.y, bound.x, a, 0.0)) == (s == 1.0)
+        end
+        grad, value = normal_gradient(f, a, 0.0, s)
+        ref, expected = normal_gradient(rows, a, 0.0, s)
+        @test f(a, 0.0, s) ≈ rows(a, 0.0, s) atol = 2.0^-38 rtol = 2.0^-40
+        @test value ≈ expected atol = 2.0^-38 rtol = 2.0^-40
+        for i in (a isa Int ? 2 : 1):3
+            @test grad[i] ≈ ref[i] atol = 2.0^-36 rtol = 2.0^-40
+        end
+    end
+end
+
 @testset "ordinary normal density near zero keeps its fit" begin
     n = 1000
     s = 0.242
@@ -168,9 +229,10 @@ end
     end
     total::Float64 = sum(cells)
 end
-@kernel mixed(q::V, s::Float64, b::Float64, g::Vector{Int}, y::V, x::V) = begin
+@kernel mixed(q::V, s::Float64, b::Float64, g::Vector{Int}, y::V, w::V, x::V) = begin
     mu = q[g] .+ b .* x
-    cells = plate(y, mu, s) do y, m, s
+    scales = s .* w
+    cells = plate(y, mu, scales) do y, m, s
         ((y - m) / s)^2
     end
     total::Float64 = sum(cells)
@@ -178,15 +240,18 @@ end
 
 @testset "grouped and mixed fits" begin
     n = 1024
-    levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n))
-    # Distinct scales keep the grouped rows from collapsing to four cells.
-    for (spec, bound, shared) in ((grouped, (; levels..., w = collect(1 .+ (1:n) ./ n)), ()),
+    # Distinct scales keep the grouped rows from collapsing to four cells
+    # and make the mixed fit use the weighted reduction too.
+    levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n), w = collect(1 .+ (1:n) ./ n))
+    weights = inv.(levels.w).^2
+    by_level = [sum(weights[j:4:end]) for j in 1:4]
+    W = sum(weights)
+    for (spec, bound, shared) in ((grouped, levels, ()),
             (mixed, (; levels..., x = Float64.(1:n)), (Enzyme.Active(0.0),)))
         f = prepare(spec; bound)
-        @test only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit.usable
-        weights = spec === grouped ? inv.(bound.w).^2 : ones(n)
-        by_level = [sum(weights[j:4:end]) for j in 1:4]
-        W = sum(weights)
+        fit = only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit
+        @test fit.usable
+        @test fit isa (spec === grouped ? RK._LSStatistics : RK._LSMixedStatistics)
         for (a, s) in ((2.0^-550, 2.0^-500), (0.25, 1.0), (0.0, 1.0))
             q = fill(a, 4)
             dq = zero(q)
@@ -197,7 +262,7 @@ end
             @test dq ≈ by_level .* (2z / s) rtol = 2.0^-40
             @test grad[2] ≈ -W * 2z^2 / s rtol = 2.0^-40
             if spec === mixed
-                @test grad[3] ≈ sum(1:n) * 2z / s rtol = 2.0^-40
+                @test grad[3] ≈ sum(bound.x .* weights) * 2z / s rtol = 2.0^-40
             end
         end
     end
@@ -228,7 +293,7 @@ end
     @test grad[2] ≈ 256 - 2W * a^2 rtol = 2.0^-40
 end
 
-@kernel with_mean(a::Float64, b::Float64, s::Float64, y::V, x::V, w::V) = begin
+@kernel with_mean(a, b::Float64, s::Float64, y::V, x::V, w::V) = begin
     scales = w .* s
     mu = a .+ b .* x
     v = plate(y, scales, mu) do y, s, m
@@ -238,14 +303,23 @@ end
     return total, mu
 end
 
+function mean_bytes(f, a, s)
+    f(a, 0.0, s)
+    @allocated f(a, 0.0, s)
+end
+
 @testset "the total beside another result" begin
     bound = (; data(256)..., w = ones(256))
     f = prepare(with_mean; bound)
     @test length(only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion).fast.want) == 2
-    for s in (1.0, 2.0^-30)
-        total, mu = f(1.0, 0.0, s)
-        @test mu == ones(256)
-        @test total == 256 * (2.0^59 - 0.5 * (1.0 / s)^2)
+    for (a, s) in ((1.0, 1.0), (1, 1.0), (1.0, 2.0^-30))
+        h = prepare_nonallocating(f, a, 0.0, s)
+        for k in (f, h)
+            total, mu = k(a, 0.0, s)
+            @test mu == ones(256)
+            @test total == 256 * (2.0^59 - 0.5 * (1.0 / s)^2)
+        end
+        @test mean_bytes(h, a, s) == 0
     end
 end
 end

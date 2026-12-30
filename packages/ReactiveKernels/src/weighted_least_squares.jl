@@ -363,8 +363,8 @@ _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
-    logs = log.(scales)
-    _LSWeightedStatistics(fit, sum(logs), sum(abs, logs), lo, hi, _ls_factor_bound(fit), centre)
+    _LSWeightedStatistics(fit, sum(log, scales), sum(abs ∘ log, scales),
+                          lo, hi, _ls_factor_bound(fit), centre)
 end
 
 _ls_magnitude(x) = Inf

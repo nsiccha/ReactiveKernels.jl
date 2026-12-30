@@ -2495,26 +2495,26 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     condition = _fold_left((a, c) -> Expr(:&&, a, c), checks)
     hot = _embedded_statements(fast_ast, [args; lanes], result, 0;
         source_ids = fast_ids, value_ids)
-    rows = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
+    rows() = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
         source_ids = literal_ids, value_ids)
     # A weighted total may refuse its result after evaluating the fit. Run
     # that arm once, only after the entry checks, then test just its total:
     # other producers in the region can have outputs of their own.
     weighted = findfirst(r -> r.op isa _LSWeightedTotal, fast.recipes)
-    body = if weighted === nothing
-        Expr(:if, condition, Expr(:block, hot...), _ls_arm_block(rows))
+    kept = if weighted === nothing
+        Expr(:block, hot...)
     else
         id = canon_id(g, only(fast.recipes[weighted].outputs).id)
         i = findfirst(v -> canon_id(g, v.id) == id, fast.want)::Int
         value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
-        accepted = gensym(:kept)
-        push!(hot, Expr(:(=), accepted, Expr(:call, GlobalRef(Base, :isfinite), value)))
-        # The row program is an alternative to the fit for plate counting,
-        # as in _ls_refusable. The accepted arm already assigned the result.
-        _ls_region_block(Any[Expr(:(=), accepted, false), Expr(:if, condition, Expr(:block, hot...)),
-            Expr(:if, Expr(:call, GlobalRef(Base, :!), accepted),
-                _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows]), Expr(:block))])
+        # Only a refused total needs the original cell arithmetic. A call
+        # refused on entry can still take shared factors out of the sum.
+        # Embed each arm separately: plate extraction keys blocks by identity.
+        refused = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isfinite), value))
+        _ls_region_block(Any[hot...,
+            Expr(:if, refused, _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows()]), Expr(:block))])
     end
+    body = Expr(:if, condition, kept, _ls_arm_block(rows()))
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
         Expr(:block, body, Expr(:return, result)))
