@@ -217,15 +217,17 @@ end
 # The item gives one number, and a function of pairs both parts of one.
 _returned(numbers) = length(numbers) == 2 ? _op(_PAIR, numbers...) : only(numbers)
 
-# Julia 1.14 can give the binding as it was when the item was inferred.
-# Read the constant there. A mutable binding has no value known to the shader.
+# A shader cannot see changes to a Julia global after it was printed.
+_changing_global() = _refuse("a global whose value is not constant. Pass its value as an input")
 _operand(@nospecialize(x)) = x
 _operand(x::QuoteNode) = x.value
-_operand(x::GlobalRef) = getglobal(x.mod, x.name)
+_operand(x::GlobalRef) = isconst(x.mod, x.name) ? getglobal(x.mod, x.name) : _changing_global()
+# Julia 1.14 can give the binding as it was when the item was inferred.
+# Read the constant there, including a constant whose value is `nothing`.
 @static if isdefined(CC, :partition_rt)
     function _operand(x::Core.BindingPartition)
         value = CC.partition_rt(x)
-        value isa Core.Const || _refuse("a global whose value is not constant")
+        value isa Core.Const || _changing_global()
         value.val
     end
 end
