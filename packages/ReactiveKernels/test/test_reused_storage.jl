@@ -553,6 +553,18 @@ end
     set!(state, rs_state_plate.theta, x)
     @test get!(state, rs_state_plate.y) ≈ sum(x .* fresh(w)) + sum(fresh(x .+ 1))
     @test only(get!(state, rs_state_plate.a)) == fresh(w)
+
+    # Multiple indexed writes use the same cell kernel. Each stored entry
+    # must survive the other writes, including a repeated index.
+    state = p([0.1, 0.2], fill([1., 2.], 3))
+    get!(state, rs_state_plate.y)
+    rows = [[0.7, 0.8], [1., 2.], [1.2, 0.9]]
+    mutate!(state, rs_state_plate.w, [3, 1, 3]) do v
+        v[3], v[1] = rows[3], rows[1]
+    end
+    set!(state, rs_state_plate.theta, x)
+    get!(state, rs_state_plate.y)
+    @test get!(state, rs_state_plate.a) == fresh.(rows)
 end
 
 # The first call supplies the destination of every later update. Even a
@@ -595,6 +607,27 @@ end
         @test get!(state, source) == saved
         @test updated !== get!(state, source)
         @test updated == (op === copy ? identity : fresh)(get!(state, h))
+    end
+end
+
+@testset "a HAVE can hold another slot's destination through a view" begin
+    graph = Graph()
+    h, a = value!(graph, :h, V), value!(graph, :a, V)
+    w, b = value!(graph, :w, Any), value!(graph, :b, Any)
+    add!(graph, h => a, reverse)
+    add!(graph, w => b, identity)
+    p = prepare_reactive_nonallocating(graph; have = (h, w), want = (a, b))
+    for wrap in (identity, x -> view(x, 2:2), x -> (; payload = (view(x, 1:1),)))
+        state = p([1.0, 2.0], nothing)
+        prior = get!(state, a)
+        set!(state, w, wrap(prior))
+        set!(state, h, [3.0, 4.0])
+        @test get!(state, a) == [4.0, 3.0]
+        @test prior == [2.0, 1.0]
+        next = get!(state, a)
+        set!(state, h, [5.0, 6.0])
+        @test get!(state, a) === next
+        @test get!(state, a) == [6.0, 5.0]
     end
 end
 

@@ -1017,6 +1017,19 @@ end
     end
 end
 
+@kernel stable_log_signed(w::Vector{Float32}, ix::Vector{Int}) = begin
+    p = logistic.(w)
+    y = log.(p[ix])
+end
+@kernel stable_log_first_error(w::Vector{Float32}, ix::Vector{Int}) = begin
+    y = plate(ix) do i
+        p = logistic.(w)
+        l = log(p[i])
+        z = log(w[1])
+        l + z
+    end
+end
+
 # Replacing p[ix] by w[ix] would call a different method here.
 struct _LogInput <: AbstractVector{Float64}
     data::Vector{Float64}
@@ -1063,6 +1076,15 @@ end
         end
         @test _close(prep(stable_log_custom)(_LogInput(x), ix), sum(_log_sigmoid, x[ix]))
         @test _close(prep(stable_log_saved)(w, x, ix), sum(logs[ix]) + sum(_log_sigmoid, x[ix]))
+        signed = Float32[-800, -1, -0.0, 0.0, 3, 110]
+        indices = [2, 5, 4, 3, 6, 1, 1]
+        logs32 = prep(stable_log_signed)(signed, indices)
+        @test logs32 ≈ -log1pexp.(-signed[indices])
+        @test isequal(logs32[5], -0.0f0)
+        first_error = prep(stable_log_first_error)
+        @test isempty(first_error(signed, Int[]))
+        @test_throws BoundsError first_error(signed, [0])
+        @test_throws DomainError first_error(signed, [1, 0])
         @test prep(stable_log_plate; simplify = false)(w) == -Inf
     end
 end
