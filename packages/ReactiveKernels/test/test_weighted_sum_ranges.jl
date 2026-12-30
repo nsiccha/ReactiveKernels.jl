@@ -180,7 +180,7 @@ end
     n = 1024
     levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n))
     # Distinct scales keep the grouped rows from collapsing to four cells.
-    for (spec, bound, shared) in ((grouped, (; levels..., w = 1 .+ (1:n) ./ n), ()),
+    for (spec, bound, shared) in ((grouped, (; levels..., w = collect(1 .+ (1:n) ./ n)), ()),
             (mixed, (; levels..., x = Float64.(1:n)), (Enzyme.Active(0.0),)))
         f = prepare(spec; bound)
         @test only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit.usable
