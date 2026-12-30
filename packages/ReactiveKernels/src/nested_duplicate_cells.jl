@@ -537,9 +537,9 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     # The rewrite follows from the plate structure and the key, never from the
     # data, so later bindings that group alike share it.
     leaf_types = Type[Vector{eltype(first(leaves[k]))} for k in eachindex(traced)]
-    ordered = !isconcretetype(_fold_cell_type(enclosing, plate))
+    ordered = !_cell_weight_proven(v -> _fold_port_type(enclosing, v), plate)
     push!(leaf_types, Vector{Int})
-    ordered && push!(leaf_types, Vector{Int})
+    ordered && push!(leaf_types, _CellRowOrder)
     key = (:nested_cell_groups, recipe.id, objectid(recipe.op), _tuple(path),
            _tuple((t.index, t.position, _tuple(t.atomic)) for t in traced),
            _tuple(dropped), _tuple(exempt), _tuple(keyed), _tuple(leaf_types))
@@ -608,9 +608,9 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         groups[index_of[p]].counts
     end)
     if ordered
-        push!(new_data, _nested_group_build(Vector{Int}, keyed, lengths) do p
+        push!(new_data, _nested_group_build(_CellRowOrder, keyed, lengths) do p
             i = index_of[p]
-            _row_inverse(groups[i], length(first(leaves)[i]))
+            _cell_row_order(groups[i], length(first(leaves)[i]))
         end)
     end
     updated = Recipe(recipe.id, (recipe.inputs..., top...), recipe.outputs,

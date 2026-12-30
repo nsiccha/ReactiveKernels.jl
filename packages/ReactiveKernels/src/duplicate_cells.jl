@@ -251,6 +251,42 @@ end
 _cell_representatives(data, lanes) =
     _runtime_call(collect, eltype(data), (data[i] for i in lanes))::Vector
 
+# A helper can be redefined after preparation. Inference on today's method
+# cannot justify discarding the row order permanently. Besides an explicit
+# result contract, trust only scalar arithmetic on built-in numeric inputs.
+_cell_arithmetic(f) = any(op -> f === op, _KERNEL_FOLD_ARITHMETIC) ||
+    f === (^) || f === LogExpFunctions.log1pexp || f === rk_log1pexp
+
+function _cell_arithmetic_expr(x, op, names)
+    x isa _NativeBroadcastReal && return true
+    x isa Symbol && return x in names
+    Meta.isexpr(x, :call) || return false
+    _cell_arithmetic(_plate_fold_binding(op, first(x.args), names)) &&
+        all(arg -> _cell_arithmetic_expr(arg, op, names), @view x.args[2:end])
+end
+
+function _cell_weight_proven(type_of, plate)
+    cell = plate.op.kernel.plan
+    isconcretetype(valtype(only(cell.want))) && return true
+    atomic = _plate_atomic(plate.op)
+    for (i, v) in pairs(plate.inputs)
+        T = type_of(v)
+        if !(i in atomic) && T <: Union{Array,BitArray}
+            T = eltype(T)
+        end
+        isconcretetype(T) && T <: _NativeBroadcastReal || return false
+    end
+    for r in cell.recipes
+        if r.op isa _KernelSourceOp
+            _cell_arithmetic_expr(r.source, r.op, _recipe_source_names(r)) || return false
+        else
+            _cell_arithmetic(r.op) || return false
+        end
+    end
+    # Even built-in arithmetic (e.g. ifelse) can return a union.
+    isconcretetype(_fold_cell_type(type_of, plate))
+end
+
 # The weighted cell's last step: the row count times the cell's value.
 @inline _cell_multiplicity_weighted(count, value) = count * value
 # sum widens unsigned entries narrower than a machine word to UInt.
@@ -260,16 +296,25 @@ function _cell_multiplicity_type(T)
     isconcretetype(T) ? Base.promote_op(_cell_multiplicity_weighted, Int, T) : T
 end
 
+# The inverse belongs to the whole reduction. Keep it distinct from the
+# compacted columns whose lengths measure grouped work (_ls_plate_rows).
+struct _CellRowOrder
+    inverse::Vector{Int}
+end
+_cell_row_order(groups, n) = _CellRowOrder(_row_inverse(groups, n))
+
 # If the cell type is still unknown at binding, keep the cell and its
 # multiplicity together. The prepared loop often knows more (for example
 # from an undeclared live argument). In that case it still streams products.
-struct _RepeatedCell{T}
-    count::Int
-    value::T
-    rows::Vector{Int}
-end
-@inline _cell_multiplicity_weighted(count, value, rows) = _RepeatedCell(count, value, rows)
-@inline _weighted_value(x::_RepeatedCell) = _cell_multiplicity_weighted(x.count, x.value)
+const _CountedCell{T} = NamedTuple{(:count, :value, :rows),Tuple{Int,T,Vector{Int}}}
+@inline _cell_multiplicity_weighted(count, value, rows::_CellRowOrder) =
+    (; count, value, rows = rows.inverse)
+@inline _weighted_value(x::_CountedCell) = _cell_multiplicity_weighted(x.count, x.value)
+
+# A backend that materializes a homogeneous plate can map its numeric
+# products directly over these records, without inspecting runtime types.
+_plate_repeated_sum(cells::AbstractVector{_CountedCell{T}}) where {T} =
+    sum(_weighted_value, cells)
 
 # Multiplying even by one widens a small integer before Julia can add it
 # to a different type. Sum the original values over a linear index vector:
@@ -287,15 +332,15 @@ _ordered_sum_recipe(total, output) =
     Recipe(total.id, (output,), total.outputs, _plate_repeated_sum, total.cost, nothing, false)
 
 _plate_fold_ref(::typeof(_plate_repeated_sum)) = GlobalRef(@__MODULE__, :_plate_repeated_sum)
-@inline _plate_total_seed(::typeof(_plate_repeated_sum), ::Type{_RepeatedCell{T}}, marker) where {T} =
+@inline _plate_total_seed(::typeof(_plate_repeated_sum), ::Type{_CountedCell{T}}, marker) where {T} =
     _plate_total_seed(_cell_multiplicity_type(T), marker)
 @inline _plate_total_add(::typeof(_plate_repeated_sum), total, x) =
     _plate_total_add(total, _weighted_value(x))
 @inline _plate_total_seed(::typeof(_plate_repeated_sum), ::Type, marker) =
-    _PlateCells{_RepeatedCell,_plate_fallback_eltype(marker)}(_RepeatedCell[])
-@inline _plate_total_add(::typeof(_plate_repeated_sum), total::_PlateCells{_RepeatedCell}, x) =
+    _PlateCells{_CountedCell,_plate_fallback_eltype(marker)}(_CountedCell[])
+@inline _plate_total_add(::typeof(_plate_repeated_sum), total::_PlateCells{_CountedCell}, x) =
     _plate_total_add(total, x)
-@inline _plate_total_value(total::_PlateCells{_RepeatedCell,F}) where {F} =
+@inline _plate_total_value(total::_PlateCells{_CountedCell,F}) where {F} =
     isempty(total.cells) ? _plate_empty_total(F) : _plate_repeated_sum(total.cells)
 
 # Append the row count and, when weighting is deferred, one atomic inverse
@@ -316,12 +361,12 @@ Base.@nospecializeinfer function _weighted_cell_kernel(@nospecialize(op::_Author
                copy(ig.aliases), ig.version, nothing, copy(ig.checks))
     value = only(inner.want)
     weight = value!(ig, name, weight_type)
-    weighted = value!(ig, Symbol(value.name, :_weighted), ordered ? _RepeatedCell : result_type)
+    weighted = value!(ig, Symbol(value.name, :_weighted), ordered ? _CountedCell : result_type)
     id = minimum((r.id for r in inner.recipes); init = 0) - 1
     inputs = ports === nothing ? copy(inner.have) : inner.have[ports]
     push!(inputs, weight)
     if ordered
-        rows = value!(ig, :cell_rows, Vector{Int})
+        rows = value!(ig, :cell_rows, _CellRowOrder)
         push!(inputs, rows)
         atomic = (atomic..., length(inputs))
         step = Recipe(id, (weight, value, rows), (weighted,), weight_cell, 0.0, nothing, false)
@@ -623,7 +668,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # A joint total needs one count action for each of its accumulators.
     fold.multiplicity === :separate && return nothing
     log_mass = fold.multiplicity === :mass
-    cell_type() = _fold_cell_type(recipe) do v
+    function port_type(v)
         id = canon_id(g, v.id)
         haskey(known, id) ? typeof(known[id]) : valtype(v)
     end
@@ -631,7 +676,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         # The grouped reducer uses the real floating-point peak and mass
         # accumulator. Use the cell's return contract, or its inferred type
         # for these actual bound operands and declared live arguments.
-        cell_type() in (Float32, Float64) || return nothing
+        _fold_cell_type(port_type, recipe) in (Float32, Float64) || return nothing
     end
 
     # Collect bound columns and gather indices. Trace remaining live operands
@@ -735,7 +780,17 @@ Base.@nospecializeinfer function _cell_group_recipe(
     indices(q) = view(index_data(q), lanes)
     # A run partial adds cells before the total sees them. Neither a
     # log-sum-exp nor a sum that needs the original row order can use it.
-    ordered = !log_mass && !isconcretetype(cell_type())
+    ordered = !log_mass && !_cell_weight_proven(recipe) do v
+        # A plain dense gather reads one element of its parent. A view or
+        # custom array can have its own indexing and broadcast behavior.
+        for (i, q) in gathers
+            recipe.inputs[i].id == v.id || continue
+            parent = port_type(first(q.inputs))
+            return parent <: Vector && index_data(q) isa Vector{<:Base.BitInteger} ?
+                parent : Any
+        end
+        port_type(v)
+    end
     schedule = log_mass || ordered ? nothing : _cell_gather_schedule(gathers, indices, length(lanes))
     selected = schedule === nothing ? () : schedule.positions
 
@@ -778,7 +833,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
             compact[canon_id(g, v.id)] = value!(g, Symbol(:grouped_, v.name), valtype(v))
         end
         multiplicity = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
-        rows = ordered ? value!(g, Symbol(pointwise.name, :_rows), Vector{Int}) : nothing
+        rows = ordered ? value!(g, Symbol(pointwise.name, :_rows), _CellRowOrder) : nothing
         runs = isempty(selected) ? nothing : value!(g, Symbol(pointwise.name, :_index_runs), _IndexRunData)
         output = linear_axes === nothing ? pointwise : value!(g, Symbol(pointwise.name, :_linear), Any)
         rewrite = (; replacement, compact, gathered, multiplicity, rows, runs, output)
@@ -846,7 +901,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # also binds the inverse, which can differ even for identical counts.
     add_constant!(multiplicity, counts)
     if ordered
-        add_constant!(rows, _row_inverse(groups, n))
+        add_constant!(rows, _cell_row_order(groups, n))
         at = findfirst(q -> q === total, pending)
         pending[at] = _ordered_sum_recipe(total, output)
         push!(arguments, multiplicity, rows)

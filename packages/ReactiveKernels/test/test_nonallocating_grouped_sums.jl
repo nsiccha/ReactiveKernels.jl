@@ -106,6 +106,22 @@ end
     return sum(q)
 end
 
+@kernel residual(w::Vector{Float64}, ids, x::Vector{Float64}) = begin
+    values = ReactiveKernels._readonly_gather(w, ids)
+    q = plate(x, values) do a, z
+        -0.5 * (a - z)^2
+    end
+    return sum(q)
+end
+
+@kernel residual_view(w, ids, x::Vector{Float64}) = begin
+    values = ReactiveKernels._readonly_gather(w, ids)
+    q = plate(x, values) do a, z
+        -0.5 * (a - z)^2
+    end
+    return sum(q)
+end
+
 @kernel offset(w, x, addend) = begin
     total = sum(getindex.(Ref(w), x)) + addend
     cells = plate(x, Ref(w)) do i, z
@@ -124,6 +140,31 @@ end
 end
 
 @testset "Gather runs, optional offset and counted log mass" begin
+    # Three runs of nine representatives. The gather's result port has no
+    # declaration, but the dense parent and indices determine its elements.
+    keys = repeat(Int32[1, 3, 4]; inner = 27)
+    data = repeat(Float64.(1:9); inner = 3, outer = 3)
+    weights = [1.0, 2.0, 3.0, 4.0]
+    grouped = prepare(residual; bound = (x = data, ids = keys))
+    @test !any(c -> c isa RK._CellRowOrder, grouped.constants)
+    for k in (grouped, prepare_nonallocating(grouped, weights))
+        @test k(weights) == -0.5 * sum(abs2, data .- weights[keys])
+        @test occursin("run_partial", string(k.ast))
+    end
+    wview = view(weights, :)
+    @test_throws MethodError grouped(wview)
+    dynamic = prepare(residual_view; bound = (x = data, ids = keys))
+    for k in (dynamic, prepare_nonallocating(dynamic, wview))
+        @test k(wview) == grouped(weights)
+        @test !occursin("run_partial", string(k.ast))
+    end
+    # The statistics cost model should see 27 representative cells.
+    p = dynamic.plan
+    known = Dict(RK.canon_id(p.graph, only(r.outputs).id) => r.op.value
+                 for r in p.recipes if r.op isa RK._BoundConstant)
+    plate = only(r for r in p.recipes if r.op isa RK._AuthoredPlateOp)
+    @test RK._ls_plate_rows(p.graph, plate, known) == 27
+
     # Eight distinct rows at a single index would normally earn a run partial.
     x = repeat(Any[0xff, Int8(1), Int8(0), Int8(2), Int8(3), Int8(4), Int8(5), Int8(6)], 8)
     ids = ones(Int, length(x))
@@ -145,6 +186,31 @@ end
         k = prepare_sum(mass, (x = values,), (2.0,), reuse)
         @test k(2.0) ≈ logsumexp(2 .* values)
         @test any(r -> r.op === RK._plate_repeated_logsumexp, k.plan.recipes)
+    end
+end
+
+# A method's inferred return type can change while the prepared kernel and
+# the types of its arguments stay the same. Call it in both worlds.
+entry(i, w) = Int8(i + w)
+@kernel revised(w::Int, x::Vector{Int}) = begin
+    q = plate(x, w) do i, z
+        entry(i, z)
+    end
+    return sum(q)
+end
+const rows = [1, 2, 3, 3, 3, 3, 3, 3]
+const cache = PreparationCache()
+const held = prepare!(cache, revised; bound = (x = rows,))
+const held_reuse = prepare_nonallocating(held, 0)
+const before = (held(0), held_reuse(0))
+
+entry(i, w) = i == 1 ? 0xff : Int8(i == 2 ? 1 : w)
+@testset "A later method can change the cell types" begin
+    @test before === (sum(rows), sum(rows))
+    expected = sum(Any[entry(i, 0) for i in rows])
+    rebound = prepare!(cache, revised; bound = (x = rows,))
+    for k in (held, held_reuse, rebound, prepare_nonallocating(rebound, 0))
+        @test k(0) === expected
     end
 end
 
