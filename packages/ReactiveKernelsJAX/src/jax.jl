@@ -8095,7 +8095,8 @@ _jax_function_text(@nospecialize(f)) = f isa Union{_JaxClosure,_JaxLambda} ? "a 
 # user or a package defines can give different ones, and the promoted type selects one of them.
 Base.@nospecializeinfer function _jax_refuse_methods(ctx::_JaxContext, @nospecialize(f), choices)
     f isa Union{_JaxClosure,_JaxLambda} && return nothing
-    methods = _unique(m.method for ts in choices for m in _runtime_call(_jax_selected_methods, f, ts))
+    methods = _unique(m.method for ts in choices for m in _runtime_call(_jax_selected_methods, f, ts)
+                      if !_jax_loses_entries(m.spec_types, Base.signature_type(f, Tuple{ts...})))
     length(methods) > 1 && !_all_of(m -> _record_library_module(m.module), methods) &&
         _jax_error("which method of ", _jax_function_text(f), " a value selects depends on its Julia type",
                    _jax_where(ctx))
@@ -11455,6 +11456,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal
     _jax_result(rem, args, code)
 end
 
+# `round(x, mode)` of a floating-point number is one too. Base has an LLVM instruction for each of
+# these modes, and from Julia 1.13 on it divides two `Float32`s with it (`div(x, y, mode)`).
+const _JAX_ROUNDING_MODES = Base.IdDict{Any,String}(
+    RoundingMode{:ToZero} => "jnp.trunc", RoundingMode{:Down} => "jnp.floor",
+    RoundingMode{:Up} => "jnp.ceil", RoundingMode{:Nearest} => "jnp.round")
+function _jax_rounded(ctx::_JaxContext, args::Vector{_PyVal})
+    name = length(args) == 2 && args[1].T isa Type && args[1].T <: Union{Float32,Float64} ?
+        get(_JAX_ROUNDING_MODES, args[2].T, nothing) : nothing
+    name === nothing ? _jax_traceable_or_lowered(ctx, round, args) :
+        _jax_result(round, args, name * "(" * args[1].code * ")")
+end
 # Rounding to an integer type, `floor(Int, x)`: Julia rounds, then converts, and
 # raises an `InexactError` for a value the type does not hold. An integer is
 # converted as it is, since a float does not hold every `Int64`.
@@ -11463,7 +11475,7 @@ for (f, name) in ((trunc, "jnp.trunc"), (floor, "jnp.floor"), (ceil, "jnp.ceil")
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
         T = length(args) == 2 ? _jax_type_of_value(args[1]) : nothing
         T isa Type && T <: Integer ||
-            return _jax_traceable_or_lowered(ctx, $f, args)
+            return $(f === round ? :(_jax_rounded(ctx, args)) : :(_jax_traceable_or_lowered(ctx, $f, args)))
         x = args[2]
         result = _jax_is_array(x.T) ? Array{T,ndims(x.T)} : T
         E = _jax_is_array(x.T) ? eltype(x.T) : x.T
@@ -11623,7 +11635,7 @@ function _jax_same_type(@nospecialize(S), @nospecialize(T))
     S, T = _jax_any_array(S), _jax_any_array(T)
     exact(X) = isconcretetype(X) || X === Union{}
     exact(S) && exact(T) && return S === T
-    typeintersect(S, T) === Union{} ? false : nothing
+    _jax_no_common_value(S, T) ? false : nothing
 end
 # `T` without what is not known of an array: a view, a range, a `BitVector` and a `Vector` are
 # all one array in JAX, and `T` can name another of them than Julia has.
@@ -11637,6 +11649,38 @@ function _jax_any_array(@nospecialize(T))
     end
     _any_of(P -> P isa Type && _jax_any_array(P) !== P, T.parameters) || return T
     T <: Tuple ? Tuple{map(_jax_any_array, T.parameters)...} : Base.typename(T).wrapper
+end
+# Whether no value of the type `S`, which is known of a value, is a `T`. The `<:` of an array type that
+# `_jax_any_array` widened also takes entries of type `Union{}`: Julia intersects
+# `AbstractVector{<:AbstractVector{Float64}}` and `AbstractVector{<:AbstractVector{Int}}` to
+# `AbstractVector{Union{}}`. The entries of the value have a type, so it is no such array.
+_jax_no_common_value(@nospecialize(S), @nospecialize(T)) =
+    (common = typeintersect(S, T)) === Union{} || _jax_loses_entries(common, S)
+# Whether `T`, a part of the type `S`, has entries of type `Union{}` where `S` has others. Where `S`
+# says nothing of its entries (`Any`), they can have that type.
+function _jax_loses_entries(@nospecialize(T), @nospecialize(S))
+    T isa Type && S isa Type && T !== S || return false
+    T === Union{} && return S !== Any
+    T isa Union && return _all_of(P -> _jax_loses_entries(P, S), Base.uniontypes(T))
+    S isa Union && return _all_of(P -> _jax_no_common_value(P, T), Base.uniontypes(S))
+    # The parameters of `Union{Vector{E},Matrix{E}} where E` are not one type's.
+    Base.unwrap_unionall(T) isa DataType && Base.unwrap_unionall(S) isa DataType || return false
+    T <: AbstractArray && S <: AbstractArray &&
+        return _jax_loses_entries(_jax_parameter_bound(T, AbstractArray, 1), _jax_parameter_bound(S, AbstractArray, 1))
+    T <: Tuple && S <: Tuple || return false
+    n = length(Base.unwrap_unionall(T).parameters)
+    n == length(Base.unwrap_unionall(S).parameters) &&
+        _any_of(i -> _jax_loses_entries(_jax_parameter_bound(T, Tuple, i), _jax_parameter_bound(S, Tuple, i)), 1:n)
+end
+# The parameter `i` that `T` gives its supertype `A`, or the bound of one that `T` leaves open.
+# (`eltype(AbstractVector{<:Real})` is `Any`.)
+function _jax_parameter_bound(@nospecialize(T), @nospecialize(A), i)
+    D = Base.unwrap_unionall(T)::DataType
+    while D.name !== Base.typename(A)
+        D = supertype(D)
+    end
+    P = D.parameters[i]
+    Base.rewrap_unionall(P isa TypeVar ? P.ub : P, T)
 end
 function _jax_held_function(v::_PyVal)
     f = v.T isa _JaxCallable ? v.T.f :
@@ -12712,7 +12756,7 @@ end
 function _jax_isa_answer(@nospecialize(S), @nospecialize(T))
     S isa Type && T isa Type || return nothing
     S <: T && return true
-    typeintersect(S, T) === Union{} && return false
+    _jax_no_common_value(S, T) && return false
     nothing
 end
 function _jax_test_target(ctx, target, operation)

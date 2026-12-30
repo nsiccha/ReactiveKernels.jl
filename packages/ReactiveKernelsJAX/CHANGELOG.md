@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.30
+
+- Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
+  test on an array of arrays when only one answer was possible. For an array
+  of arrays of vectors, a method for `AbstractArray{<:AbstractArray{<:Number}}`
+  counted as a second candidate. Methods that differ between a view and a
+  `Vector` are still refused.
+- `jax_source` translates `round(x, mode)` of a `Float64` or `Float32` for
+  `RoundToZero`, `RoundDown`, `RoundUp` and `RoundNearest`. On Julia 1.13,
+  this is needed to export `div`, `fld` and `cld` computed in `Float32`, such
+  as `div(7.5f0, 2)`.
+
 ## 0.1.29
 
 - `jax_source` now emits `convert(Float32, flag ? x64 : x32)` for a choice

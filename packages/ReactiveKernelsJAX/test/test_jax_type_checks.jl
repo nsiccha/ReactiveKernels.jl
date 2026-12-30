@@ -326,12 +326,40 @@ end
 # them, and the module held `if (<type> is <type>):`, which Python cannot read.
 module JAXTypeIdentity
 using ReactiveKernels
+# An array of arrays of vectors has no entries that are arrays of numbers.
+@traceable nested_kind(v::AbstractArray{<:AbstractArray{<:Number}}, s) = -s
+@traceable nested_kind(v::AbstractArray{<:AbstractArray}, s) = s^3
+@traceable nested_test(v, s) = v isa AbstractArray{<:AbstractArray{<:Number}} ? -s : s^3
+# A view and a `Vector` are one array in JAX, and Julia's method depends on which it is.
+@traceable nested_storage(v::AbstractArray{<:AbstractArray}, s) = -s
+@traceable nested_storage(v::AbstractArray{<:AbstractArray{<:Vector}}, s) = s^3
+for f in (:nested_kind, :nested_test, :nested_storage)
+    @eval @kernel $(Symbol(:of_, f))(x::Float64, indices::Vector{Int}, y::Vector{Float64}) = begin
+        records = plate(indices, x, Ref(y)) do i, s, ys
+            [ys .* (s + i), ys .* (s - i)]
+        end
+        r = $f(records, x)
+    end
+end
 @kernel divided(c::Float64, d::Int64) = begin r = div(c, d) end
 @kernel divided_by_float(c::Int64, d::Float64) = begin r = div(c, d) end
 @kernel divided_single(c::Float32, d::Int64) = begin r = div(c, d) end
 @kernel floored(c::Float64, d::Int64) = begin r = fld(c, d) end
 @kernel raised(c::Float64, d::Int64) = begin r = cld(c, d) end
 @kernel rounded_down(c::Float64, d::Int64) = begin r = div(c, d, RoundDown) end
+# From Julia 1.13 on, Base divides two `Float32`s as `Float64`s and rounds with `round(x, mode)`.
+for (name, C, D, x, y) in ((:i64, Float32, Int64, :c, :d), (:i32, Float32, Int64, :c, :(Int32(d))),
+                           (:f32, Float32, Float32, :c, :d), (:of_i32, Int64, Float32, :(Int32(c)), :d)),
+    mode in (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
+    @eval @kernel $(Symbol(:single_, name, :_, mode))(c::$C, d::$D) = begin r = div($x, $y, $mode) end
+end
+for T in (Float64, Float32), mode in (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
+    @eval @kernel $(Symbol(:rounded_, T, :_, mode))(c::$T) = begin r = c * round(c, $mode) end
+end
+@kernel prepared_division(a::Float64, c::Float32, d::Int64) = begin
+    b = div(c, d)
+    r = a * b
+end
 @kernel same_types(c::Float64, d::Float64) = begin r = typeof(c) === typeof(d) ? c + d : c - d end
 @kernel other_types(c::Float64, d::Int64) = begin r = typeof(c) === typeof(d) ? c + d : c - d end
 @kernel not_same_types(c::Float64, d::Int64) = begin r = typeof(c) !== typeof(d) ? c + d : c - d end
@@ -830,4 +858,48 @@ const REFUSED = Dict(
         @test_skip false
     end
 end
+end
+
+@testset "jax_source: arrays whose entries have a known type" begin
+    J = ReactiveKernelsJAX
+    known(T) = J._jax_any_array(T)
+    flat, deep = known(Vector{Vector{Float64}}), known(Vector{Vector{Vector{Float64}}})
+    A = AbstractArray
+    for (S, T, disjoint) in ((deep, A{<:A{<:Number}}, true), (deep, A{<:A{<:Vector}}, false),
+                             (flat, A{<:A{<:Integer}}, true), (flat, A{<:A{<:Number}}, false),
+                             (Tuple{deep,Int}, Tuple{A{<:A{<:Number}},Int}, true),
+                             (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector{<:Integer}}, true),
+                             (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector}, false),
+                             (Union{flat,Int}, A{<:A{<:Integer}}, true), (Union{flat,Int}, Int, false),
+                             # Nothing is known of the entries, or they have no type.
+                             (AbstractVector, Vector{Union{}}, false),
+                             (flat, Union{A{E,1},A{E,2}} where {E<:AbstractVector}, false),
+                             (Vector{Union{}}, AbstractVector{Union{}}, false))
+        @test J._jax_no_common_value(S, T) == disjoint
+    end
+    K, have = JAXTypeIdentity, (:x, :indices, :y)
+    for data in ((:indices, :y), ())
+        for k in (K.of_nested_kind, K.of_nested_test)
+            rk_jax_test_cases([(; name = "$(length(indices)) cells of $(length(y))", kernel = k,
+                                 args = (0.4, indices, y), have, data, want = :r, grad = true)
+                                for (indices, y) in (([1, 2, 3], [0.1, 0.2]), (Int[], [0.3]), ([2], Float64[]))])
+        end
+        @test_throws "which method of `nested_storage`" jax_source(K.of_nested_storage; have, data, want = :r)
+    end
+end
+
+@testset "jax_source: division and rounding in each mode" begin
+    K, modes = JAXTypeIdentity, (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
+    case(k, args; have = (:c, :d), data = (), grad = false) =
+        (; name = "$args", kernel = k, args, have, data, want = :r, grad)
+    rk_jax_test_cases([[case(getfield(K, Symbol(:single_, name, :_, mode)), args) for mode in modes
+                        for (name, all) in ((:i64, ((7.5f0, 2), (-7.5f0, 2), (7.5f0, -2), (0.0f0, 3), (1.0f20, 4), (Inf32, 2), (7.5f0, 0))),
+                                            (:i32, ((7.5f0, 2), (-7.5f0, 2))),
+                                            (:f32, ((7.5f0, 2.0f0), (-7.5f0, 2.5f0))),
+                                            (:of_i32, ((-7, 2.5f0),))) for args in all];
+                       # The rounded factor has no slope.
+                       [case(getfield(K, Symbol(:rounded_, T, :_, mode)), (T(x),); have = (:c,),
+                             grad = Float64(round(T(x), getfield(Base, mode))))
+                        for mode in modes for T in (Float64, Float32) for x in (2.75, -2.75, 2.5, -0.25)];
+                       case(K.prepared_division, (1.5, -7.5f0, 2); have = (:a, :c, :d), data = (:c, :d), grad = -3.0)])
 end
