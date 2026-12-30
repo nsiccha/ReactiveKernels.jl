@@ -229,8 +229,10 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
     # `2^-1` is a `Float64`, since Julia calls `literal_pow` for it, for which the author can have a method too.
     g, over = by_julia(f, args, types)
+    # Infer the actual property with its literal name. For example, a Cholesky computes `.L` and `.U` from the same fields.
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(g), over...) :
-        f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
+        f === getproperty && length(args) == 2 && args[2] isa QuoteNode && args[2].value isa Symbol ?
+            Base.promote_op(ReadBy{args[2].value}(), typeof(getproperty), types[1]) :
         Base.promote_op(g, over...)
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
