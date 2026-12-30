@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.32
+## 0.1.36
 
 - `jax_source` maps the independent steps of a loop with `jax.vmap` again when
   another method of a function that a step calls writes its argument. With
@@ -11,6 +11,47 @@
   arguments, or no function where the call passes `v -> ...`.
 - A loop can call a helper that writes its argument with a `do` block, as in
   `scale_first!(w) do v ... end`. Export used to refuse this loop.
+
+## 0.1.35
+
+- Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.
+  Floating-point inputs used only by the branch condition could dilute the
+  sensitivity error estimate and change the step count and saved states.
+  RK45 now excludes arguments and captures unused by the right-hand side.
+
+## 0.1.34
+
+- **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
+  `fld` and `cld` on the device and in `prepare_data`. Earlier versions could raise an
+  internal `MethodError` or name an unrelated Base function. When Julia's `widemul`
+  result needs 128 bits, the export error names the call and both operand types.
+
+## 0.1.33
+
+- `jax_source` now translates `count(mask)` for Boolean arrays, including a
+  computed mask such as `kept .> x`. An empty row contributes zero.
+- `map(f, v, w)` now stops at the shorter vector when the lengths are fixed
+  by the data. Previously JAX could report a size mismatch. If either vector
+  is empty, the result is empty.
+
+## 0.1.32
+
+- **Fixed:** When a mask selects no rows of `m`, a NaN in the first row
+  could make the gradient of `sum(m[mask, :] * [x, 1.0])` NaN. The product
+  now contributes zero to the gradient. Empty broadcasts skip the element
+  function even with several operands or a matrix with a zero dimension.
+- A scan over ragged rows can start a floating-point state at an integer
+  or a `Float32` literal. With `plate_layout = :chains`, `diff(h)`,
+  `argmax(h)`, `argmin(h)` and slices such as `h[2:end]` now work on its
+  history. An untaken `minimum` no longer fails when every row is empty.
+- With `plate_layout = :chains`, `length(sqrt.(y .* x))` checks the domain
+  even though it only uses the length. Gradients of checked broadcasts work
+  with `runtime_checks = :nan` and `:checkify`. Computed rows can cross
+  branches and loops, supply array assignments and broadcast as adjoints.
+  Summing the adjoint of an empty row raises as in Julia.
+- `vcat(4.0, y)` promotes a `Float32` row to `Float64` in a 64-bit module.
+  Packed products of a `Float64` scalar and a `Float32` row also keep double
+  precision. Regenerate the module and its prepared data to use these fixes.
 
 ## 0.1.31
 

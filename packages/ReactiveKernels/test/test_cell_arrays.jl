@@ -558,6 +558,15 @@ end
         @test table[I...] == full[I...]
     end
     @test_throws BoundsError table[[1, 5], 1]
+    # Base handles mixed Cartesian indices, including the trailing index in
+    # _mapreducedim! that used to invalidate the lowering (test_image_lowering.jl).
+    for I in ((2, CartesianIndex()), (CartesianIndex(2), 1), (:, CartesianIndex(2)),
+              (CartesianIndex(3, 2), CartesianIndex()))
+        @test table[I...] == full[I...]
+    end
+    @test composed[2, CartesianIndex()] === dense[2]
+    @test_throws BoundsError table[5, CartesianIndex(1)]
+    @test which(getindex, Tuple{ReactiveKernels._CellArray,Int,CartesianIndex{0}}).module === Base
 end
 
 @testset "a composed value gathered by each group's rows computes those rows" begin

@@ -22,6 +22,39 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.465
+
+- On Julia 1.12 and later, loading ReactiveKernels from source could stop
+  device broadcasts such as `sum(2 .* x)` or a `plate` calling `evalpoly`
+  with an undefined `Positions` or `DeviceVector`. These types are now
+  available when Julia generates the device code.
+
+## 0.2.464
+
+- Require EnzymeCore 0.8.13 or later in the 0.8 series. Earlier versions lack
+  the `within_autodiff()` method that nonallocating kernels call when Enzyme
+  is absent, including during precompilation of the MutatingFunctions extension.
+
+## 0.2.463
+
+- **Faster on Julia 1.12.** A new process reuses the compiled lowering from the
+  package image. Julia used to discard it when loading the package. In an
+  earlier test on Julia 1.12.7, the first `prepare` of a small kernel took
+  6.8 s before the fix and 2.8 s with it (one run each).
+
+## 0.2.462
+
+- **Breaking:** a child kernel can now raise `MethodError` for an argument
+  of the wrong type that previously slipped through. This includes calls
+  inside a kernel passed as an input and calls whose plate rows are bound.
+  Supply the declared type or widen the argument declaration. Empty plates
+  still make no child calls.
+- Two calls can share a computation while checking their own arguments.
+  Asking for just one result no longer requires the other call's arguments.
+- A typed local keeps its conversion when a kernel is inlined or when
+  `merge(...; replace = :mu)` replaces a different name for the same
+  computation. An untyped local keeps the original value.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as

@@ -2,18 +2,6 @@
 # entries of all vectors one after the other, and where each vector ends. The arena
 # has no array of arrays, and a GPU no pointer to one.
 
-"""
-    Row{T}
-
-One vector of an [`ArrayList`](@ref): `dims` entries of `whole` after the first
-`before`. It is read where it stands. `copy` gives an array of its own.
-"""
-struct Row{T,N,X<:Union{ArenaArray{T,N},SharedArray{T,N}},A<:Arena} <: AbstractArray{T,N}
-    arena::A
-    whole::X
-    before::Int
-    dims::NTuple{N,Int}
-end
 Base.size(r::Row) = r.dims
 Base.IndexStyle(::Type{<:Row}) = IndexLinear()
 @inline _read(r::Row, i::Int) = _read(r.whole, r.before + i)
