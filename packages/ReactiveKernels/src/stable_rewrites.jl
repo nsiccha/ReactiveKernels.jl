@@ -1457,13 +1457,20 @@ end
 # backend keeps a known tuple as written. Where the type is unknown it keeps
 # the written quotient, but still simplifies direct calls such as
 # `log1p.(-logistic.(g(x)))` so they retain their digits in the tails.
-function _rw_undotted_minus(ctx::_RwContext, u, f = nothing)
+function _rw_undotted_minus(ctx::_RwContext, u, f = nothing, source = nothing)
     asks = ctx.program.asks
     T = asks isa _RwTypes ? _rw_type(u, asks) : nothing
+    # A native program can also rule out a tuple from an unmodified
+    # parameter's declaration. In particular, keep the two logarithms of
+    # p = logistic.(x::Vector) in one broadcast without materializing p.
+    if asks === true && source isa Symbol && u isa Symbol && u in ctx.params
+        T = get(_rw_origins(ctx).types, u, nothing)
+    end
     T !== nothing && typeintersect(T, _RwNoMinus) === Union{} && return u
     if ctx.parts
         check = Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
         f === nothing || push!(check.args, _rw_ref(f))
+        source isa Symbol && push!(check.args, source)
         return check
     end
     asks isa _RwTypes || return u
@@ -1476,10 +1483,11 @@ _rw_negatable(u::_RwNoMinus) = throw(MethodError(-, (Broadcast.materialize(u),))
 # Compute the entries before negating the tuple. An entry can itself
 # throw, and the argument of the MethodError is the transformed tuple.
 @inline _rw_negatable(u, f) = u
-function _rw_negatable(u::_RwNoMinus, f)
-    p = f.(u)
-    _RwTupleMinus(p, -p)
-end
+_rw_negatable(u::_RwNoMinus, f) = _rw_negatable(u, f, f.(u))
+# A named broadcast has already run. Its constructor can return a
+# different value on another call.
+@inline _rw_negatable(u, f, p) = u
+_rw_negatable(u::_RwNoMinus, f, p) = _RwTupleMinus(p, -p)
 # A custom broadcast or unary minus can make this call succeed. Use its
 # result literally, without applying the inner function again.
 struct _RwTupleMinus{P,N}
@@ -1498,7 +1506,7 @@ function _rw_negated_unary(neg, ctx, env, outer, pred, def = false)
     hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
     inner, x = hit
     inner.broadcast && !neg.broadcast || return hit
-    u = _rw_undotted_minus(ctx, x, inner.f)
+    u = _rw_undotted_minus(ctx, x, inner.f, only(neg.args))
     u === nothing ? nothing : (inner, u)
 end
 

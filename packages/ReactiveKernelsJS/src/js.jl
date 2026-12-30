@@ -2557,8 +2557,8 @@ function _js_broadcasted_with_keywords(ir, args, T)
     _JsBroadcast(_js_settle!(ir, _JsStruct(C, Any[f, keywords], C), "k"), Any[args[4:end]...], T)
 end
 
-# The first argument is the operand. The optional function is needed
-# only for Julia's error on a tuple, which the printer refuses here.
+# The first argument is the operand. The other arguments serve the
+# tuple path, which the printer refuses here.
 function _js_function_call(ir::_JsIR, ::typeof(_rw_negatable), args, T)
     S = _js_type(first(args))
     S isa Type && S !== Nothing || return nothing

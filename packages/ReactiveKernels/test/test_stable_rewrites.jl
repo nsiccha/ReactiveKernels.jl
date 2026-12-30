@@ -1417,6 +1417,11 @@ function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
     x.calls += 1
     Base.Broadcast.broadcasted(logistic, Real[0.0])
 end
+function Base.Broadcast.broadcasted(::typeof(logistic), t::Tuple{CountedLogistic})
+    x = only(t)
+    x.calls += 1
+    [x.calls == 1 ? 0.25 : 0.75]
+end
 # A tuple operand whose broadcast produces a vector with a unary minus.
 struct VectorResult <: Function end
 Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
@@ -1449,7 +1454,11 @@ Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
         @test_throws DimensionMismatch p(exponential_matrix_minus)((only(m),))
         @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
         @test p(logistic_minus)(x) ≈ collect(expected)
-        @test p(logistic_odds_minus)(x) ≈ x
+        odds = p(logistic_odds_minus)
+        @test odds(x) ≈ x
+        counted_entry = CountedLogistic(0)
+        @test only(odds((counted_entry,))) ≈ log(0.25) - log1p(-0.25)
+        @test counted_entry.calls == 1
         unread = p(unread_logistic)
         @test method_error(unread, m, x).f === logistic
         @test unread(Matrix{Float64}[], x) ≈ sum(x)
