@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- **Fixed:** `prepare` and `prepare_nonallocating` could give a wrong value
+  for `log.(logistic.(x))` on an array with its own `Base.broadcasted` method
+  for `logistic` or the outer `log`. They now use the calls those methods return.
+  Recompute affected results.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as

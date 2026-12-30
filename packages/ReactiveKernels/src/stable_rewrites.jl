@@ -115,6 +115,21 @@ _cell_array_plain_operand(::_RwFn) = true
 @_record_source @inline _rk_log_of(::typeof(LogExpFunctions.logistic), x::Real) =
     LogExpFunctions.loglogistic(x)
 
+# A dotted logistic may return another function, or the same function on
+# different operands. The outer log can have its own method too. Ask both
+# before fusing and read the operand from the call they actually returned.
+@inline _rw_default_unary(bc, f) =
+    bc isa Broadcast.Broadcasted{<:Union{Broadcast.DefaultArrayStyle,Broadcast.Style{Tuple}},Nothing} &&
+    bc.f === f && length(bc.args) == 1
+@inline function _native_broadcasted(helper::typeof(_rk_log_of),
+                                    f::_RwFn{typeof(LogExpFunctions.logistic)}, x)
+    outer = Base.broadcasted(log, Base.broadcasted(f[], x))
+    _rw_default_unary(outer, log) || return outer
+    inner = only(outer.args)
+    _rw_default_unary(inner, f[]) || return outer
+    Broadcast.Broadcasted(outer.style, helper, (f, only(inner.args)), nothing)
+end
+
 # `log(c * f(x))` with `c` a literal one: RKPPL's `Float64` port of a law's
 # argument (`_float64_port`, `1.0 * s` for `s = exp(a)`), which converts the
 # value without changing it. The stable methods convert as the product would.
