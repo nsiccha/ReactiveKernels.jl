@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.483
+
+- Enzyme can compile a gradient when one statement assigns many names or
+  a long name. The compiler used the whole statement label as a file name
+  and could fail with `ENAMETOOLONG`. Long labels in stack traces and
+  `ad_cost_profile` now end in `…#` and a fingerprint of the full label.
+  `code_expr` still shows the complete assignment.
+
 ## 0.2.482
 
 - On Julia 1.14, the Gaussian process sampler could stop with `failed to
