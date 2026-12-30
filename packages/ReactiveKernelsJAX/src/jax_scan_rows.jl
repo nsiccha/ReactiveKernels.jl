@@ -487,7 +487,8 @@ function _jax_fixed_work!(ctx, p::Plan, fixed::_JaxFixedWork)
         for r in p.recipes
             (r.effectful || isempty(r.inputs) || length(r.outputs) != 1) && continue
             all(v -> id(v) in known, r.inputs) || continue
-            _jax_plan_recipe!(ctx, p, r)
+            # The step checks a call that also takes a value of the step.
+            _jax_plan_recipe!(ctx, p, r, known)
             push!(known, id(only(r.outputs)))
             push!(done, r.id)
         end

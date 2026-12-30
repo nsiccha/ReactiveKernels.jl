@@ -58,6 +58,19 @@ end
     total = sum(path)
     return total
 end
+# The check of a call's argument types names `x`, which each step has its own of.
+@kernel scaled_sum(b::V, x::Float64) = begin
+    s = sum(b)
+    r = s * x
+end
+@kernel called(b::V, xs::V) = begin
+    path = scan(xs; init = 0.0) do carry, x
+        next = 0.5 * carry + scaled_sum(b, x)
+        (next, next)
+    end
+    total = sum(path)
+    return total
+end
 @kernel in_a_plate(b::V, starts::V, steps::I) = begin
     ends = plate(starts, Ref(steps), Ref(b)) do s, ts, b
         path = scan(ts; init = s) do carry, t
@@ -103,6 +116,8 @@ end
 case("two results", two_results, (B, [1, 2, 3]); have = (:b, :steps), data = (:steps,))
 case("a history", remembered, (B, [1, 2, 3, 1], [0.3, 0.6]); have = (:b, :steps, :seeds), data = (:steps, :seeds))
 case("a history, no steps", remembered, (B, Int[], [0.3, 0.6]); have = (:b, :steps, :seeds), data = (:steps, :seeds))
+case("a called kernel", called, (B, [1.5, -0.5, 2.0]); have = (:b, :xs), data = (:xs,))
+case("a called kernel, no steps", called, (B, Float64[]); have = (:b, :xs), data = (:xs,))
 case("in a plate", in_a_plate, (B, [0.5, 1.0], [2, 1, 3]); have = (:b, :starts, :steps), data = (:starts, :steps))
 case("by subject", by_subject, (B, [[1, 2], [3], [2, 3, 1]]); have = (:b, :subjects), data = (:subjects,))
 # A subject without steps takes no root of zero, whose derivative is infinite.
@@ -122,7 +137,8 @@ end
 @testset "fixed work of a scan stands before its step" begin
     for (k, have, data, code) in ((gathered, (:z, :rows, :steps, :phi), (:rows, :steps, :phi), "rows"),
                                   (product, (:b, :X, :steps), (:X, :steps), "X @ b"),
-                                  (remembered, (:b, :steps, :seeds), (:steps, :seeds), "jnp.exp(b)"))
+                                  (remembered, (:b, :steps, :seeds), (:steps, :seeds), "jnp.exp(b)"),
+                                  (called, (:b, :xs), (:xs,), "jnp.sum("))
         step, before = step_code(k, have, data)
         @test !occursin(code, step)
         @test occursin(code, before)

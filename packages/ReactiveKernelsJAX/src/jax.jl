@@ -16643,13 +16643,17 @@ _jax_check_ready(ctx::_JaxContext, g::Graph, c::InputCheck) =
 # Each emitted recipe is on `ctx.mod.path` while it is emitted; an emission
 # error records the path where it was raised, innermost recipe last, so the
 # caller can tell a plate cell's recipe from its plate (`_jax_cell_failure`).
-function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe)
+#
+# `known` are the values that the recipe's place can read, if the scope also holds others
+# (`_jax_fixed_work!`).
+function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe, known = nothing)
     # Region emission may select recipes individually instead of walking
     # `_jax_plan!`; invocation checks still precede their child body.
     for c in p.checks
         c.f isa _AuthoredCallCheck || continue
         _any_of(v -> _any_of(o -> canon_id(p.graph, o.id) == canon_id(p.graph, v.id), recipe.outputs), c.f.body) || continue
-        _jax_check_ready(ctx, p.graph, c) && _jax_input_check!(ctx, p.graph, c)
+        ready = known === nothing ? _jax_check_ready(ctx, p.graph, c) : _check_given(p.graph, c, known)
+        ready && _jax_input_check!(ctx, p.graph, c)
     end
     path = ctx.mod.path
     push!(path, (p, recipe))
