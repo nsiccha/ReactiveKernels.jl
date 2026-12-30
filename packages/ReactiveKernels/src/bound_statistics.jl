@@ -1826,6 +1826,20 @@ end
 # the factored residuals (summed_plate_factors.jl) runs.
 _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
+# A plate that did not qualify for a fit can still have a fused
+# reduction. In p, q, sum(p), sum(q), a region from q to sum(q)
+# would take sum(p) inside and force p to materialize outside.
+function _ls_plate_folds(p::Plan, at)
+    folds = Tuple{Int,Int}[]
+    for (i, r) in enumerate(p.recipes)
+        r.op isa _AuthoredPlateOp || continue
+        total = _authored_plate_total_recipe(p, r)
+        total === nothing || push!(folds, (i, at[total.id]))
+    end
+    folds
+end
+_ls_splits_fold(span, folds) = any((i in span) != (j in span) for (i, j) in folds)
+
 # A batched argument as the vector a usable binding passes: a bound response
 # narrowed to its class, or the location the statistics compute, an
 # `_LSLocation` (`_ls_location_eltype`). Its rows are the element type a
