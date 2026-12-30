@@ -289,6 +289,9 @@ end
 @kernel pair_of_sines(x, m, n) = begin; a = sine_with(x, m); b = sine_with(x, n); return (a, b); end
 @kernel around_pair(x, m, n) = begin; (o1, o2) = pair_of_sines(x, m, n); end
 
+@kernel same_pair(x, m) = begin; (a, b) = pair_of_sines(x, m, m); return a + b; end
+@kernel around_same_pair(x, m) = begin; r = same_pair(x, m); return r; end
+
 @testset "two calls with equal results are both checked" begin
     @test prepare(around_sines)(1.0, 2, 3) == 2sin(1.0) + 3
     @test_throws MethodError prepare(around_sines)(1.0, 2, 3.5)
@@ -297,16 +300,23 @@ end
     @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2, 3.5)
     @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2.5, 3)
     @test prepare(around_norms)(2.0, 1.5, 2.5) == 12.0
-    # Two laws with one result between them: neither is checked.
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0im, 1.5, 2.5))
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0, 1, 2.5))
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0, 1.5, "a"))
-    # The call that a cut leaves out asks for nothing. It still does, for `n`.
-    @test_broken prepare(around_pair; want = :o1)(1.0, 2, 3.5) == sin(1.0)
-    @test_throws MethodError prepare(around_pair; want = :o1)(1.0, 2, 3.5)
-    @test_broken prepare(around_pair; want = :o1, have = (:x, :m))(1.0, 2) == sin(1.0)
-    @test_throws PlanningError prepare(around_pair; want = :o1, have = (:x, :m))
+    @test_throws MethodError prepare(around_norms)(2.0im, 1.5, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1.5, "a")
+    # A cut asks only for the arguments of the call it makes.
+    @test prepare(around_pair; want = :o1)(1.0, 2, 3.5) == sin(1.0)
+    @test prepare(around_pair; want = :o1, have = (:x, :m))(1.0, 2) == sin(1.0)
+    @test prepare(around_pair; want = :o2)(1.0, 3.5, 2) == sin(1.0)
+    @test_throws MethodError prepare(around_pair; want = :o2)(1.0, 2, 3.5)
     @test_throws MethodError prepare(around_pair)(1.0, 2, 3.5)
+    # Share the sine even across distinct checks. With the same actual
+    # arguments after a splice one check suffices as well.
+    @test count(r -> ReactiveKernels._kernel_operation_identity(r) === sin,
+                prepare(around_pair).plan.recipes) == 1
+    same = prepare(around_same_pair)
+    @test length(same.plan.checks) == 1
+    @test same(1.0, 2) == 2sin(1.0)
+    @test_throws MethodError same(1.0, 2.0)
 end
 
 # Calls whose bodies compute again what the code around them computed for another call.
