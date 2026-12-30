@@ -6,12 +6,12 @@ Base.size(r::Row) = r.dims
 Base.IndexStyle(::Type{<:Row}) = IndexLinear()
 @inline _read(r::Row, i::Int) = _read(r.whole, r.before + i)
 Base.@propagate_inbounds function Base.getindex(r::Row{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (fail!(r.arena, OUT_OF_RANGE); return zero(T))
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return zero(T))
     _read(r, i)
 end
 # As in Julia, what is written to a vector of a list is in the list.
 Base.@propagate_inbounds function Base.setindex!(r::Row{T,1,<:ArenaArray}, value, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (fail!(r.arena, OUT_OF_RANGE); return r)
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return r)
     _write!(r.whole, value, r.before + i)
     r
 end
@@ -31,7 +31,8 @@ A list of vectors in an [`Arena`](@ref) or in arrays that all slots read.
 how many the first `g` vectors have together. The list is the `dims` vectors after
 the first `before` ones of these, so one pair of arrays can hold a list for every
 slot. `list[k]` is a [`Row`](@ref), an [`Unstored`](@ref) array of `Unstored` ones,
-or another `ArrayList` for a nested input.
+or another `ArrayList` for a nested input. A literal can instead hold a tuple
+of vectors, and a list of parts can hold their common source and intervals.
 """
 struct ArrayList{V<:AbstractVector,E,P,A<:Arena} <: AbstractVector{V}
     arena::A
@@ -49,21 +50,58 @@ end
 @inline _row(l::ArrayList, before::Int, n::Int) = typeof(l)(l.arena, l.entries, l.ends, l.before + before, (n,))
 Base.size(l::ArrayList) = l.dims
 Base.IndexStyle(::Type{<:ArrayList}) = IndexLinear()
+@inline Base.similar(l::ArrayList, ::Type{T}, dims::Dims{N}) where {T,N} = _like(l.arena, T, dims)
 @inline _arena(l::ArrayList) = l.arena
 @inline _entry_type(::ArrayList{V}) where {V} = eltype(V)
 # How many entries the vectors before the `k`-th one have together, and up to it.
 @inline _end_of(l::ArrayList, k::Int) = (g = l.before + k; g == 0 ? 0 : _read(l.ends, g))
 @inline _read(l::ArrayList, k::Int) = (from = _end_of(l, k - 1); _row(l.entries, from, _end_of(l, k) - from))
 Base.@propagate_inbounds function Base.getindex(l::ArrayList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (fail!(l.arena, OUT_OF_RANGE); return _row(l.entries, 0, 0))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _row(l.entries, 0, 0))
     _read(l, k)
 end
 # The entries of all its vectors, as one vector.
 @inline _all_entries(l::ArrayList) = (from = _end_of(l, 0); _row(l.entries, from, _end_of(l, length(l)) - from))
 
+# A literal [x, y] has a fixed number of names. Keep the arrays themselves,
+# including repeated names. Each is then visible to compact like any other local.
+const LiteralList = ArrayList{<:AbstractVector,<:Tuple}
+@inline function ArrayList(rows::NTuple{N,V}, tag, before::Int = 0, n::Int = N) where {N,V}
+    arena = first(rows).arena
+    ArrayList{V,typeof(rows),typeof(tag),typeof(arena)}(arena, rows, tag, before, (n,))
+end
+@inline _read(l::LiteralList, k::Int) = @inbounds l.entries[l.before + k]
+Base.@propagate_inbounds function Base.getindex(l::LiteralList, k::Int)
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return first(l.entries))
+    _read(l, k)
+end
+@inline _all_entries(l::LiteralList) = _joined(l.arena, _entry_type(l), l.entries)
+@inline unstored(l::LiteralList) = ArrayList(map(unstored, l.entries), unstored(l.ends), l.before, length(l))
+
+# Rows and views of one vector can overlap or repeat. Keep that vector visible
+# to compact, and record each interval in it, without copying its contents.
+const PartsList = ArrayList{<:AbstractVector,<:NamedTuple}
+@inline _part(source, ::Val{:row}, before, n) = _row(source, before, n)
+@inline _part(source, ::Val{:view}, before, n) = @inbounds view(source, before+1:before+n)
+@inline function ArrayList(parts::NamedTuple, ends, before::Int, n::Int)
+    source = parts.source
+    V = typeof(_part(source, parts.kind, 0, 0))
+    ArrayList{V,typeof(parts),typeof(ends),typeof(source.arena)}(source.arena, parts, ends, before, (n,))
+end
+@inline function _read(l::PartsList, k::Int)
+    at = 2 * (l.before + k)
+    _part(l.entries.source, l.entries.kind, _read(l.ends, at - 1), _read(l.ends, at))
+end
+Base.@propagate_inbounds function Base.getindex(l::PartsList, k::Int)
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _part(l.entries.source, l.entries.kind, 0, 0))
+    _read(l, k)
+end
+@inline _all_entries(l::PartsList) = _stored_list(l.arena, _entry_type(l), l).entries
+@inline unstored(l::PartsList) = ArrayList((source = unstored(l.entries.source), kind = l.entries.kind), unstored(l.ends), l.before, length(l))
+
 @inline unstored(l::ArrayList) = ArrayList(unstored(l.entries), unstored(l.ends), l.before, length(l))
 @inline _reserved(l::ArrayList) = _reserved(l.entries)
-@inline own_copy(l::ArrayList) = _reserved(l) ? l : copy(l)
+@inline own_copy(l::ArrayList) = _reserved(l) ? l : _stored_list(l.arena, _entry_type(l), l)
 # A list in the arena, its entries converted to `T`.
 @inline function _stored_list(arena::Arena, ::Type{T}, l) where {T}
     n = length(l)
@@ -85,10 +123,12 @@ end
 end
 @inline _vector_of(l::ArrayList, k::Int) = _read(l, k)
 @inline _vector_of(l::AbstractVector, k::Int) = @inbounds l[k]
-@inline Base.copy(l::ArrayList) = _stored_list(l.arena, _entry_type(l), l)
+# Julia's copy of the list has its own identity and still names the same vectors.
+@inline Base.copy(l::ArrayList) = ArrayList(l.entries, copy(l.ends), l.before, length(l))
+@inline Base.setindex!(l::ArrayList, value, k::Int) = _needs_julias("a kernel replaces a vector in a list")
 # A list and a vector of one that are the slot's own, for a name that holds either.
 @inline owned(r::Row) = copy(r)
-@inline owned(l::ArrayList) = l.entries isa ArenaArray ? l : copy(l)
+@inline owned(l::ArrayList) = l.entries isa ArenaArray ? l : _stored_list(l.arena, _entry_type(l), l)
 @inline read_slice(l::ArrayList, k::Int, ::Val{1}) = l[k]
 # One that is written before it is read.
 @inline no_entries(arena::Arena, ::Type{Vector{T}}, ::Val{1}) where {T<:Number} =
@@ -119,8 +159,10 @@ end
 @inline function Base.reduce(::typeof(vcat), l::ArrayList; init = nothing)
     init === nothing || return _joined(l.arena, promote_type(eltype(init), _entry_type(l)), (init, _all_entries(l)))
     length(l) == 0 && fail!(l.arena, EMPTY)
-    copy(_all_entries(l))
+    _new_entries(l)
 end
+@inline _new_entries(l::ArrayList) = copy(_all_entries(l))
+@inline _new_entries(l::Union{PartsList,LiteralList}) = _all_entries(l)
 # The same where nobody writes to the result: the entries stand in it already.
 @inline joined(f, op, x) = f(op, x)
 @inline joined(::typeof(reduce), ::typeof(vcat), l::ArrayList) = (length(l) == 0 && fail!(l.arena, EMPTY); _in_place(l.entries, l))
@@ -185,7 +227,7 @@ end
 
 # `[f(x) for x in xs]` whose values are vectors. Each vector goes right after the one
 # before, and what else a value took is given back.
-@inline function _collected_list(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
+@inline function _collected_list(arena::Arena, ::Type{T}, g::Base.Generator, ::Type{V}) where {T,V}
     ends = allocate(arena, Int, (length(g.iter),))
     start, k = used(arena, T), 0
     status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), ends, 0, 0)
@@ -194,15 +236,40 @@ end
     next = iterate(g.iter)
     while next !== nothing
         x, state = next
-        # One that is not new stays where it is and is copied.
+        # A vector from before this iteration can still have another name.
+        # Packing a copy would hide later writes through either name.
         value = _compact(arena, top, _in_arena(g.f(x)), _move_each!)
-        top[_place(T, arena.buffers)] <= value.before || (value = copy(value))
         status(arena) == 0 || break
+        top[_place(T, arena.buffers)] <= value.before || _needs_julias("a comprehension keeps an existing vector")
         _write!(ends, used(arena, T) - start, k += 1)
         top = mark(arena)
         next = iterate(g.iter, state)
     end
     ArrayList(ArenaArray{T}(arena, start, (status(arena) == 0 ? used(arena, T) - start : 0,)), ends, 0, status(arena) == 0 ? length(ends) : 0)
+end
+const _PartVector{T} = Union{Row{T,1,<:ArenaArray},SubArray{T,1,<:ArenaArray{T,1},Tuple{UnitRange{Int}}}}
+@inline _interval(r::Row) = (r.whole, r.before)
+@inline _interval(v::SubArray) = (parent(v), first(only(parentindices(v))) - 1)
+@inline function _collected_list(arena::Arena, ::Type{T}, g::Base.Generator, ::Type{V}) where {T,V<:_PartVector{T}}
+    isconcretetype(V) || _needs_julias("a comprehension mixes rows and views")
+    n = length(g.iter)
+    places = allocate(arena, Int, (2n,))
+    source, k = ArenaArray{T}(arena, 0, (0,)), 0
+    if status(arena) == 0
+        top = mark(arena)
+        for x in g.iter
+            value = _compact(arena, top, g.f(x), _move_each!)
+            status(arena) == 0 || break
+            whole, before = _interval(value)
+            k == 0 || whole === source || _needs_julias("a comprehension keeps parts of different vectors")
+            source = whole
+            _write!(places, before, k += 1)
+            _write!(places, length(value), k += 1)
+            top = mark(arena)
+        end
+    end
+    parts = (; source, kind = V <: Row ? Val(:row) : Val(:view))
+    ArrayList(parts, places, 0, status(arena) == 0 ? n : 0)
 end
 # Whether an iterator keeps arrays of the arena between two values. They would be lost. What
 # it keeps can be of another type after the second value than after the first. One that goes
@@ -219,7 +286,9 @@ end
     Union{(V <: Tuple{Any,Any} && isconcretetype(V) ? fieldtype(V, 2) : Any for V in Base.uniontypes(R) if !(V <: Nothing))...}
 @generated _may_keep(::Type{S}) where {S} = S !== Union{} && any(V -> !isconcretetype(V) || _has_arena(V), Base.uniontypes(S))
 @inline _in_arena(x::ArenaArray) = x
-@inline _in_arena(x::AbstractVector) = copy(x)
+@inline _in_arena(x::Unstored) = copy(x)
+@inline _in_arena(x::SharedArray) = _needs_julias("a comprehension keeps a shared vector")
+@inline _in_arena(x::AbstractVector) = _needs_julias("a comprehension keeps a wrapper of an array")
 
 # --- a list from a plate ---------------------------------------------------------------
 
@@ -230,23 +299,47 @@ end
 
 # A plate stores its cells one by one into something that it makes before the first. For
 # vectors that is a list whose entries are nowhere yet: `ends` has for each of them the
-# place where it ends, and after these, where it begins. `packed` makes the list of it.
+# place where it ends, and after these, where it begins. Two final places
+# describe the source of rows handed through unchanged, if any.
 @inline function cell_list(arena::Arena, ::Type{T}, n::Int) where {T}
-    places = allocate(arena, Int, (2n,))
+    places = allocate(arena, Int, (2n + 2,))
+    status(arena) == 0 && _write!(places, -1, 2n + 1)
     ArrayList(ArenaArray{T}(arena, used(arena, T), (0,)), places, 0, status(arena) == 0 ? n : 0)
 end
 @inline write_in!(l::ArrayList, value, at::CartesianIndex{1}) = write_in!(l, value, at[1])
 @inline function write_in!(l::ArrayList{<:Any,<:ArenaArray{T}}, value, at::Int) where {T}
     1 <= at <= length(l) || return value
-    # An array from before the plate is copied: the list is new, as in Julia.
+    # The list is new, but a vector held by more than one cell need not be.
     v = _cell_vector(l, value)
     status(l.arena) == 0 || return value
     _write!(l.ends, v.before + length(v), at)
     _write!(l.ends, v.before, length(l) + at)
     value
 end
-@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::ArenaArray{T,1}) where {T} =
-    value.before >= l.entries.before ? value : copy(value)
+@inline function _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::ArenaArray{T,1}) where {T}
+    status(l.arena) == 0 && value.before < l.entries.before && _needs_julias("a plate keeps an existing vector")
+    value
+end
+@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::SharedArray{T,1}) where {T} =
+    _needs_julias("a plate keeps a shared vector")
+@inline function _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, r::Row{T,1,<:ArenaArray}) where {T}
+    # A plate that hands through the rows of one list already has its
+    # entries. Keep the whole vector so the rows still have their identity.
+    whole, at = r.whole, 2 * length(l) + 1
+    whole.before >= l.entries.before && return copy(r)
+    if status(l.arena) == 0
+        from = _read(l.ends, at)
+        if from == -1
+            _write!(l.ends, whole.before, at)
+            _write!(l.ends, length(whole), at + 1)
+        elseif from != whole.before || _read(l.ends, at + 1) != length(whole)
+            _needs_julias("a plate keeps rows of different lists")
+        end
+    end
+    ArenaArray{T}(l.arena, whole.before + r.before, r.dims)
+end
+@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::SubArray{T,1,<:ArenaArray}) where {T} =
+    _needs_julias("a plate keeps a view of an array")
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::AbstractVector) where {T} =
     store_all!(allocate(l.arena, T, size(value)), value)
 # The vector that stands at a place of such a list, and the same at its new place, for
@@ -275,6 +368,9 @@ end
         together &= first_entry == from + total
         total += _read(l.ends, k) - first_entry
     end
+    source = _read(l.ends, 2n + 1)
+    source == -1 || together && source == from && total == _read(l.ends, 2n + 2) ||
+        _needs_julias("a plate repeats or rearranges rows of a list")
     entries = together ? ArenaArray{T}(arena, from, (total,)) : allocate(arena, T, (total,))
     together || status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     done = 0

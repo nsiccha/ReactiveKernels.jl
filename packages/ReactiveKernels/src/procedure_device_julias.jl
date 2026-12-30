@@ -3,7 +3,8 @@
 # what Julia has in its place (`ProceduresDevice.julias_type`): `typeof(x)` is
 # `Vector{Float64}` there, wherever the code takes it from there on. Where the code of a step
 # stays as Julia has it and compares such a type, the kernel runs with Julia's own arrays
-# (`ProceduresDevice.OnJulias`). A function that the kernel calls is not read.
+# (`ProceduresDevice.OnJulias`). For a function without a recorded source we can still
+# read the calls and type parameters in Julia's lowered code.
 
 # A type that takes an `Array` and no array of the arena, also `DenseVector`, or that holds
 # one, as a tuple. What a broadcast of tests gives is a `BitArray` in Julia.
@@ -304,15 +305,105 @@ function _default_asks(@nospecialize(f), known = nothing, has = _has_julias)
     _any_of(x -> _is_firm(x) || x === sizeof || known !== nothing && _asks_by_name(x, known, 2), named) ||
         _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && has(x), named)
 end
-function _named_in_default(@nospecialize(f))
+# The names in one method, including the code Julia makes for a default argument. A
+# `catch` in code we cannot rewrite could take the signal to start again as its own.
+function _lowered_names(m::Method)
     named = Any[]
-    look(x) = x isa GlobalRef ? (isdefined(x.mod, x.name) && push!(named, getglobal(x.mod, x.name))) : x isa QuoteNode ? push!(named, x.value) :
-        x isa Union{Function,Type} ? push!(named, x) : x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) :
-        x isa Core.ReturnNode ? isdefined(x, :val) && look(x.val) : nothing
-    for m in methods(f)
-        foreach(look, Base.uncompressed_ir(m).code)
+    bound = _type_variables!(Any[], m.sig)
+    variables = _all_variables(m.sig)
+    function look(x)
+        if Meta.isexpr(x, :call)
+            f = _value_named(x.args[1], nothing)
+            if f === isa && length(x.args) == 3
+                y, t = x.args[2], x.args[3]
+                T = _value_named(t, nothing)
+                # Numbers and an abstract array keep their type tests. In
+                # f(x::T) where T the test x isa T always holds as well.
+                T isa Type && (T <: Number || T === AbstractArray || T === AbstractVector ||
+                    T === AbstractMatrix || T === AbstractVecOrMat) && return look(y)
+                y isa Core.SlotNumber && y.id <= m.nargs && Meta.isexpr(t, :static_parameter, 1) &&
+                    Base.unwrap_unionall(m.sig).parameters[y.id] === variables[t.args[1]] && return
+            elseif f === eltype && length(x.args) == 2 && Meta.isexpr(x.args[2], :static_parameter, 1)
+                return push!(named, f)
+            elseif length(x.args) == 3 && any(g -> g === f, (===, !==, ==, !=))
+                # Comparing a type parameter with a number type needs no
+                # guard, including when this function runs on each entry.
+                for (a, b) in ((2, 3), (3, 2))
+                    Meta.isexpr(x.args[a], :static_parameter, 1) || continue
+                    T = _value_named(x.args[b], nothing)
+                    T isa Type && T <: Number && return
+                end
+            end
+        end
+        if _lowered_handler(x) || Meta.isexpr(x, :static_parameter, 1) && variables[x.args[1]] in bound
+            push!(named, x)
+        elseif x isa Expr
+            foreach(look, x.args)
+        elseif x isa Core.GotoIfNot
+            look(x.cond)
+        elseif x isa Core.ReturnNode
+            isdefined(x, :val) && look(x.val)
+        else
+            v = _value_named(x, nothing)
+            v === nothing || push!(named, v)
+        end
     end
+    Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing || foreach(look, Base.uncompressed_ir(m).code)
     named
+end
+_named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
+
+# Follow calls outside Julia and this package, including positional defaults and the
+# bodies of keyword functions. Only finished searches are cached: a recursive call
+# can lead back to a question that has not been visited yet.
+_user_function(@nospecialize(f)) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f))
+_specific_array(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && U.name !== Base.typename(AbstractArray), T)
+_lowered_asks(@nospecialize(f), known) = _held_question(f, known) !== nothing
+_type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :static_parameter) || _is_firm(x) || x === sizeof || x === isa, named)
+# A write to a global or a captured value is visible even if the slot
+# abandons its own arrays. In particular a counter can be a Ref in a closure.
+_writes_state(named, T) = any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
+    (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
+function _in_methods(test, @nospecialize(F), known)
+    answers = get!(() -> IdDict{Any,Bool}(), known, test)
+    get!(answers, F) do
+        seen, open = Base.IdSet{Any}(), Any[F]
+        while !isempty(open)
+            T = pop!(open)
+            T in seen && continue
+            push!(seen, T)
+            get(answers, T, false) && return true
+            haskey(answers, T) && continue
+            # A procedure input can name a closure's type without an instance.
+            matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+            matches isa Vector || continue
+            if test === _type_question && length(matches) > 1
+                _different_methods(Any[m.method.sig for m in matches], _specific_array) && return true
+            end
+            for match in matches
+                named = _lowered_names(match.method)
+                test(named, T) && return true
+                for x in named
+                    _user_function(x) && push!(open, typeof(x))
+                end
+            end
+        end
+        foreach(T -> answers[T] = false, seen)
+        false
+    end
+end
+# A function can be bound under a field name. Follow records and captures, including
+# fields declared as Any, without reading entries of the data or calling getproperty.
+function _held_question(@nospecialize(x), known, seen = nothing)
+    x isa Union{ProceduresDevice._HoldsNone,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
+    T = typeof(x)
+    _user_function(x) && _in_methods(_type_question, T, known) && return x
+    isstructtype(T) && fieldcount(T) > 0 || return nothing
+    x isa Union{Tuple,NamedTuple,Ref,Core.Box} || !_ours_or_julias(parentmodule(T)) || return nothing
+    seen === nothing && (seen = Base.IdSet{Any}())
+    x in seen && return nothing
+    push!(seen, x)
+    _first_found(i -> isdefined(x, i) ? _held_question(getfield(x, i), known, seen) : nothing, 1:fieldcount(T))
 end
 # Such a function in a slot. With `Lists` it calls one that asks for the type of the entries of an
 # array, which only a list shows as another one.
@@ -333,7 +424,16 @@ _calls_unread(ex, value) = !Meta.isexpr(ex, (:call, :block)) && _is_unread(ex is
 _compares(x) = _found_at(_compares_types, x)
 _asks_for_types(x) = _found_at(_tells_a_type, x) !== nothing
 # With what a function within the code is declared for, which decides whether Julia calls it.
-_steps_ask(callables, recipes) = _first_found(((f, r),) -> _found_in_step((ex, value) -> _tells_a_type(ex, value) || _is_for_julias(ex, value), f, r), zip(callables, recipes)) !== nothing
+_asking_child(@nospecialize(x)) = x isa PreparedKernel && x.asks
+_asking_child(x::Union{Tuple,NamedTuple}) = any(_asking_child, x)
+_asking_child(x::Base.RefValue) = isassigned(x) && x[] isa PreparedKernel && x[].asks
+function _steps_ask(callables, recipes)
+    known = IdDict{Any,Any}()
+    asks(ex, value) = _tells_a_type(ex, value) || _is_for_julias(ex, value) ||
+        Meta.isexpr(ex, :macrocall) && _user_function(value(ex.args[1])) ||
+        !Meta.isexpr(ex, (:call, :block)) && (x = ex isa Function ? ex : value(ex); _asking_child(x) || _lowered_asks(x, known))
+    _first_found(((f, r),) -> r.op isa _BoundConstant ? _held_question(r.op.value, known) : _found_in_step(asks, f, r), zip(callables, recipes)) !== nothing
+end
 
 # --- a kernel that asks -----------------------------------------------------------------
 
