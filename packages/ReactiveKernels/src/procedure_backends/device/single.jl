@@ -66,9 +66,14 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
-    f = compiled(_device_function(p, _slice_sources(p)))
+    sliced = _slice_sources(p)
+    f = compiled(_device_function(p, sliced))
     inputs = _status_inputs(p, called)
-    direct = inputs === Union{} ? nothing : (; empty = _empty_repeat(p), calls = _reuse_operands(p, called))
+    direct = if inputs !== Union{}
+        calls = _reuse_operands(p, called)
+        rows = calls === called ? nothing : _read_only_rows(p, sliced)
+        (; empty = _empty_repeat(p), calls, rows)
+    end
     SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
 
@@ -157,6 +162,48 @@ end
 @inline load_sliced(arena, w::Whole{<:Array{T}}) where {T<:Number} =
     isbitstype(T) ? SharedArray(arena, w.array) : load_input(arena, w)
 
+# With only private broadcast destinations, a row that is never itself a
+# destination or result can stay in a read-only input. Keep at most one
+# such input so the slot has just two possible sets of argument types.
+function _read_only_rows(p, sliced)
+    candidates = filter(n -> n in sliced && type_of(p, n) <: Matrix, p.inputs)
+    length(candidates) == 1 || return nothing
+    source = only(candidates)
+    rows, other = Set{Symbol}(), Set(p.outputs)
+    function visit(s)
+        if s isa ReadSlice && s.array === source
+            s.dimension == 1 || return false
+            push!(rows, s.destination)
+        else
+            union!(other, writes(s))
+        end
+        s isa Repeat ? all(visit, s.body) : true
+    end
+    all(visit, p.body) && isdisjoint(rows, other) || return nothing
+    Val(findfirst(==(source), p.inputs))
+end
+struct ReadOnlyRows{A}
+    source::A
+end
+@inline load_sliced(arena, r::ReadOnlyRows) = ReadOnlyRows(SharedArray(arena, r.source))
+Base.size(r::ReadOnlyRows, d::Int) = size(r.source, d)
+@inline read_slice(r::ReadOnlyRows, k::Int, ::Val{1}) =
+    SharedArray(r.source.arena, view(r.source.array, k, :))
+
+@inline _run_checked(m, inputs, ::Nothing) = _run_single(m, inputs, Val(true))
+@inline function _run_checked(m, inputs, ::Val{I}) where {I}
+    a = inputs[I]
+    # Packing can help vectorization when a row is hot. Estimate the
+    # other entries fetched with it, at most one 64-byte line per column.
+    # When those alone exceed 32 KiB, avoid another trip through scratch.
+    bytes = sizeof(eltype(a))
+    extra = min(size(a, 1), 64 ÷ bytes) - 1
+    if extra * size(a, 2) > (32 * 1024) ÷ bytes
+        return _run_single(m, Base.setindex(inputs, ReadOnlyRows(a), I), Val(true))
+    end
+    _run_single(m, inputs, Val(true))
+end
+
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
@@ -218,7 +265,7 @@ end
     # to the fallback on the path that uses only status.
     if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
         _pass_through!(m.by_status.empty, first(m.results), inputs) && return _result(m.results)
-        return _run_single(m, inputs, Val(true))
+        return _run_checked(m, inputs, m.by_status.rows)
     end
     _run_single(m, inputs, Val(false))
 end

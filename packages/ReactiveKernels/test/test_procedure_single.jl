@@ -28,6 +28,7 @@ end
     m = prepare_nonallocating(update_in_place(p))
     @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
     @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
+    @test m.by_status.rows === Val(1)
     # No pass needs working storage, even if the input is larger than it.
     space = map(length, m.buffers)
     original = collect(1.0:1024)
@@ -70,6 +71,25 @@ end
     expected = interpret(p, a, x, 1)
     @test m(a, x, 1) == expected
 
+    # The running vector fits the existing space. A second vector for the
+    # row would require more. Exercise both choices with the same method.
+    space = map(length, m.buffers)
+    a = reshape(collect(1.0:6144), 6, :)
+    x = ones(1024)
+    before = copy(a)
+    @test (@inferred m(a, x, 3)) == interpret(p, a, x, 3)
+    @test bytes(m, (a, x, 3)) == 0
+    @test map(length, m.buffers) == space
+    @test_throws DimensionMismatch m(a, zeros(2), 7)
+    @test_throws ArgumentError m(a, x, 7)
+    @test m(a, [1.0], 3) == interpret(p, a, [1.0], 3)
+    @test a == before && x == ones(1024)
+    previous = m(a, collect(1.0:6144), 0)
+    overlap = reshape(previous, 6, :)
+    expected = interpret(p, overlap, x, 3)
+    @test m(overlap, x, 3) == expected
+    @test m(ones(2, 10), ones(10), 2) == fill(3.0, 10)
+
     q = Procedure(:plane; inputs = [:a => Array{Float64,3}, :i => Int], outputs = :plane,
         body = [ReadSlice(:plane, :a, :i; dimension = 1, origin = 0)])
     plane = prepare_single(q)
@@ -77,6 +97,19 @@ end
     @test plane(a, 1) == a[2, :, :]
     @test plane(Shared(a), 0) == a[1, :, :]
     @test_throws ArgumentError plane(a, 2)
+end
+
+@testset "a returned or overwritten row needs its own storage" begin
+    a, x = ones(6, 1024), fill(2.0, 1024)
+    for (out, result) in ((:row, :row), (:row, :x), (:x, :row))
+        p = Procedure(:keep_row; inputs = [:x => V, :a => Matrix{Float64}, :i => Int],
+            outputs = result, body = [ReadSlice(:row, :a, :i; dimension = 1),
+                Call(out, KernelCallee(add_row), (:row, :x))])
+        m = prepare_single(p)
+        @test m.by_status.rows === nothing
+        @test m(x, a, 1) == interpret(p, x, a, 1)
+        @test a == ones(6, 1024) && x == fill(2.0, 1024)
+    end
 end
 
 @testset "only a private argument can hold a broadcast result" begin
