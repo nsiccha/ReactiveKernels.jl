@@ -167,8 +167,7 @@ _loop_refusal(parts...) = throw(Procedures.ProcedureError(string("plate_partitio
 function _partition_loops(p::Plan)
     any(r -> r.op isa _AuthoredPlateCellOp && r.op.rows, p.recipes) || return p
     q, cells = _lowering_cell_rewrites(p, Tuple(Any[valtype(v) for v in p.have]); folds = false, pushdowns = true, outline = true)
-    g = Graph(copy(q.graph.values), copy(q.graph.recipes), copy(q.graph.producers), copy(q.graph.aliases),
-              q.graph.version, nothing, copy(q.graph.checks))
+    g = _graph_copy(q.graph)
     cid(v) = canon_id(g, v.id)
     producer = Dict(id => r for (id, r) in q.producer)
     recipes = map(q.recipes) do r

@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.1.49
+
+- **Fixed:** in a plain Julia function, `jax_source` can now pass a numeric
+  literal such as `[a b; c d]` to a helper with a separate method for
+  transposed vectors. Concatenation and arithmetic also keep the concrete
+  array type when Julia can infer it from the possible argument types.
+  Export still stops if a matrix and a transposed vector could select
+  different methods.
+
+## 0.1.48
+
+- **Fixed:** When Julia could not infer that a helper `g` returned a number,
+  `jax_source` could lose the stable form of `x ./ exp(g(s))`, its sum,
+  `log.(exp(g(s)))`, `log.(exp(g(s)) .+ exp.(y))` and `log1p.(exp(g(s)))`.
+  Regenerate affected modules. When translating `g` identifies a scalar,
+  a `Float64` numerator of `1e-300` at `g(s) = -800` now gives about
+  `2.726e47` in the quotient.
+  For a matrix, `exp` still computes the matrix exponential before broadcasting.
+
+## 0.1.47
+
+- **Fixed:** an array inside of a tuple, a named tuple or a record could select the wrong method.
+  Where one method takes a `Vector` and another one any array, the module used the first also for
+  a view. `jax_source` now stops with "which method of `f` a value selects depends on its Julia
+  type", as it does for an array on its own. Declare the input as `Vector{Float64}`, or as a tuple
+  or record type that names it, such as `Tuple{Vector{Float64},Float64}`.
+- **Fixed:** the same held for the type of such an array: `typeof(v)`, `eltype(rows)` and the `V` of
+  `f(v::V) where V` counted as `Vector{Float64}` also for a view, in the choice of a method, in
+  `V <: Vector` and in `x isa V`. `jax_source` now stops where the answer depends on it. A type that
+  is written in the program, such as `f(Vector{Float64}, x)`, is exact.
+- **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
+  `prepare_data` can select a method for `Vector`. The export was refused.
+
+## 0.1.46
+
+- **Fixed:** in 0.1.45 every call of `jax_driver` failed with
+  `MethodError: no method matching ReactiveKernelsJAX.ProceduresJAX.Printer`.
+
+## 0.1.45
+
+- **Fixed:** a branch that is not taken may read an empty array with a list of
+  indices, `x[ids]`, or take its `maximum`, `minimum`, `argmax`, `argmin`,
+  `findmax` or `findmin`, in the kernel or in your own `jax.lax.cond` around a
+  module function. JAX stopped there while tracing, for example with
+  `zero-size array to reduction operation max which has no identity`. If the
+  code does run, the module raises as Julia does: `BoundsError` for the
+  indices, and the error of an empty reduction for the others. One case still
+  stops: with `runtime_checks = :nan` or `:checkify`, such an extremum in a
+  module without any other check. A check would make that module need our JAX
+  fork. With `:raise` and `:debug_check` it has one now, and `jax_has_checks`
+  says so. A method that selects between truth values of such kernels branches
+  where an array has no entries. Nonempty arrays give the same JAX program as
+  before. Re-export affected modules with `jax_source`.
+
+## 0.1.44
+
+- `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
+  `inv`, as `sum(plate(y) do yi; scaled(yi) end)` in a method of a kernel object. ReactiveKernels
+  0.2.477 accepts such methods.
+
+## 0.1.43
+
+- On Julia 1.14, `jax_source` now evaluates `Float64 isa DataType` as
+  `true`, as Julia does. Export used to stop at the test because the
+  bound `Type{Float64}` alone no longer implies `DataType`.
+- On older Julia versions, `type_value` now keeps the original type object
+  when two equal types give different answers to `isa`.
+
+## 0.1.42
+
+- **Fixed:** `cld`, and `div` and `rem` with `RoundUp` or `RoundNearest`, could give another whole
+  number than Julia for floats: `cld(3, 0.3)` was 10 instead of 11. Export modules that use them
+  again. With an infinite divisor, `mod`, `fld` and these functions now give what the Julia version
+  that exports gives, such as `cld(1.0, Inf) == 0` from Julia 1.13 on.
+- **Fixed:** the module of an input declared `AbstractVector{<:AbstractVector{Float64}}`, or with
+  another bound that is an array type, rejected valid calls unless only `prepare_data` read the
+  input. Export it again. Where the input reaches the compiled function, a bound that leaves the
+  number of dimensions open, such as `<:AbstractArray{Float64}`, is refused at export.
+
 ## 0.1.41
 
 - **Fixed:** you can put a module function in an arm of your own
@@ -9,8 +88,13 @@
   size 0` while JAX traced it, also where the arm is not taken. If the
   function does run, the access now raises Julia's `BoundsError` like any
   failed runtime check. `first` and `last` in an `if` inside the kernel are
-  fixed too. Nonempty arrays give the same JAX program as before. Re-export
-  affected modules with `jax_source`.
+  fixed too. Re-export affected modules with `jax_source`.
+- Nonempty arrays give the same JAX program as before in a module that already
+  had a check. A module that has none but that of `first(x)` or `last(x)` of a
+  vector, or of a row it computes, such as `rows[1]` after `rows = map(f, x)`,
+  had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
+  `runtime_checks = :nan` or `:checkify` it needs our JAX fork and runs through
+  `checkify`, and a method branches on its truth values with `jax.lax.cond`.
 
 ## 0.1.40
 

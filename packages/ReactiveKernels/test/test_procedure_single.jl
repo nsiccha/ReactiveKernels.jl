@@ -3,6 +3,7 @@ module ProcedureSingleTests
 # A method for one item in storage it keeps: the results and the exceptions of
 # `interpret`, no allocation once the storage is there, one preparation for every size.
 
+using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using Test
@@ -16,6 +17,136 @@ same(r, e) = e isa Reserved || (size(r) == size(e) && r ≈ e)
 same(r::NamedTuple, e::NamedTuple) = keys(r) == keys(e) && all(map(same, values(r), values(e)))
 thrown(f) = try f(); nothing catch e; e end
 @noinline bytes(m::M, inputs::I) where {M,I} = @allocated m(inputs...)
+
+@kernel add_row(row::Vector{Float64}, x::Vector{Float64}) = begin
+    result = row .+ x
+end
+@testset "a loop that reads only slices of an input" begin
+    p = Procedure(:rows; inputs = [:a => Matrix{Float64}, :x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
+            Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])
+    m = prepare_nonallocating(update_in_place(p))
+    @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
+    # No pass needs working storage, even if the input is larger than it.
+    space = map(length, m.buffers)
+    original = collect(1.0:1024)
+    result = m(zeros(0, 0), original, 0)
+    @test result == original && result !== original
+    @test m(zeros(0, 0), result, 0) === result && result == original
+    @test map(length, m.buffers) == space
+    for (n, width) in ((6, 10), (100, 10), (0, 3), (3, 0), (4, 321))
+        a = reshape(collect(1.0:n*width), n, width)
+        x = collect(1.0:width)
+        before = copy(a), copy(x)
+        # A longer source needs no more space when the slices stay the same size.
+        space = map(length, m.buffers)
+        for k in (min(3, n), 0, n, 0)
+            expected = interpret(p, a, x, k)
+            got = m(a, x, k)
+            @test got == expected && got !== x
+            @test bytes(m, (a, x, k)) == 0
+        end
+        n == 100 && @test map(length, m.buffers) == space
+        width == 321 && @test map(length, m.buffers) != space
+        for k in (-1, n + 1)
+            @test thrown(() -> m(a, x, k)) == thrown(() -> interpret(p, a, x, k))
+        end
+        @test m(a, x, 0) == x
+        @test (a, x) == before
+    end
+    # A zero trip never reaches the broadcast. A singleton input can grow.
+    a = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test m(a, zeros(2), 0) == zeros(2)
+    @test_throws DimensionMismatch m(a, zeros(2), 1)
+    @test_throws DimensionMismatch m(a, zeros(2), 3)
+    @test_throws ArgumentError m(zeros(0, 3), zeros(2), 1)
+    @test m(a, [1.0], 2) == interpret(p, a, [1.0], 2)
+    @test m(Shared(a), ones(3), 2) == interpret(p, a, ones(3), 2)
+
+    # Both inputs may share storage, even with the result of the previous call.
+    x = m(zeros(0, 4), [2.0, 3.0, 5.0, 7.0], 0)
+    a = reshape(x, 1, :)
+    expected = interpret(p, a, x, 1)
+    @test m(a, x, 1) == expected
+
+    q = Procedure(:plane; inputs = [:a => Array{Float64,3}, :i => Int], outputs = :plane,
+        body = [ReadSlice(:plane, :a, :i; dimension = 1, origin = 0)])
+    plane = prepare_single(q)
+    a = reshape(collect(1.0:24), 2, 3, 4)
+    @test plane(a, 1) == a[2, :, :]
+    @test plane(Shared(a), 0) == a[1, :, :]
+    @test_throws ArgumentError plane(a, 2)
+end
+
+@testset "only a private argument can hold a broadcast result" begin
+    c = KernelCallee(add_row)
+    inputs = [:x => V, :y => V]
+    x = collect(1.0:100)
+    before = copy(x)
+    p = Procedure(:twice; inputs, outputs = (:x, :y),
+        body = [Call(:x, c, (:x, :x))])
+    m = prepare_single(p)
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{1}
+    @test m(x, x) == (x = 2 .* before, y = before)
+    @test x == before
+
+    p = Procedure(:shared; inputs, outputs = (:x, :y),
+        body = [Assign(:y, :x), Call(:x, c, (:x, :y))])
+    m = prepare_single(p)
+    @test m.by_status.calls === m.callees
+    @test m(x, zeros(1)) == (x = 2 .* before, y = before)
+
+    p = Procedure(:different; inputs, outputs = (:x, :y),
+        body = [Call(:x, c, (:x, :y)), Call(:y, c, (:x, :y))])
+    m = prepare_single(p)
+    @test m.by_status.calls === m.callees
+    @test m(x, x) == (x = 2 .* before, y = 3 .* before)
+    @test x == before
+
+    p = Procedure(:required; inputs = [:x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [Call(:x, c, (:x, :x))]; at_least_once = true)])
+    m = prepare_single(p)
+    @test_throws ArgumentError m(x, 0)
+    @test m(x, 2) == 4 .* before
+end
+
+@kernel two_steps(a::Vector{Float32}, b::Vector{Float32}) = begin
+    c = a .* b
+    result = c .- a
+end
+@testset "a temporary runs out of storage before a second broadcast" begin
+    p = Procedure(:two_steps; inputs = [:a => Vector{Float32}, :b => Vector{Float32}], outputs = :x,
+        body = [Call(:x, KernelCallee(two_steps), (:a, :b))])
+    m = prepare_single(p)
+    @test m.status_inputs === Tuple{Vector{Float32},Vector{Float32}}
+    # The inputs fit, but the product does not. Its empty stand-in must
+    # not turn the storage failure into a shape error at the subtraction.
+    a, b = collect(1f0:100f0), fill(3f0, 100)
+    space = map(length, m.buffers)
+    @test m(a, b) == interpret(p, a, b)
+    @test map(length, m.buffers) != space
+    @test bytes(m, (a, b)) == 0
+    @test_throws DimensionMismatch m(a, b[1:end-1])
+    @test m(a, b) == interpret(p, a, b)
+end
+
+only_arrays(v::Vector{Float64}) = sum(v)
+@kernel later_array(v::Vector{Float64}) = begin
+    result = v[1] < 0 ? only_arrays(v) : sum(v)
+end
+@testset "a later branch needs Julia's arrays" begin
+    p = Procedure(:on_branch; inputs = [:a => V], outputs = :result,
+        body = [Call(:result, KernelCallee(later_array), :a)])
+    m = prepare_single(p)
+    x = [1.0, 2.0, 3.0]
+    @test m.status_inputs === Union{}
+    @test m(x) == sum(x)
+    @test !occursin("Julia's own arrays", string(m))
+    @test m(-x) == sum(-x)
+    @test occursin("only_arrays", string(m))
+    @test m(x) == sum(x)
+end
 
 @testset "the shared cases for one item" begin
     for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))

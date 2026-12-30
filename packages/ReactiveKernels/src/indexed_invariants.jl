@@ -30,6 +30,11 @@ _indexed_passive_type(::Type{SubArray{T,N,P,I,L}}) where {T,N,P<:Array,I,L} =
 _indexed_passive_type(::Type{Base.ReshapedArray{T,N,P,MI}}) where {T,N,P<:Array,MI} =
     _indexed_passive_type(P) && _indexed_passive_type(MI)
 _indexed_passive_type(::Type{Base.RefValue{T}}) where T = _indexed_passive_type(T)
+# Grouping adds an ordinary vector of row indices. The ownership table is
+# read only at return (_own_bound_return!), never to obtain a plate operand.
+# The arrays the plate does read are checked in their own slots.
+_indexed_passive_type(::Type{_CellRowOrder}) = true
+_indexed_passive_type(::Type{_BoundStorage}) = true
 function _indexed_passive_type(::Type{T}) where {T<:Union{Tuple,NamedTuple}}
     isconcretetype(T) && all(_indexed_passive_type, fieldtypes(T))
 end

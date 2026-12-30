@@ -398,13 +398,13 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
                 _row_array(W) && W <: Matrix{<:AbstractFloat} || continue
         end
         if g === nothing
-            g = _emission_graph_copy(p.graph)
+            g = _graph_copy(p.graph)
         end
         before = length(g.recipes)
         table, index = get!(tables, id) do
             pair = _make_row_table!(g, definition.form, a.name)
             for c in definition.checks
-                push!(g.checks, InputCheck(first(pair).id, c.f, c.args))
+                push!(g.checks, InputCheck(first(pair).id, c.f, c.args, c.owed))
             end
             pair
         end

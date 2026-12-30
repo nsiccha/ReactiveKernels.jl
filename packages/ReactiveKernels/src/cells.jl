@@ -67,9 +67,7 @@ function plate_cell(spec::KernelSpec, plate::Symbol; index::Symbol = :cell,
     recipe = only(producers)
     haskey(spec.ports, name) && throw(ArgumentError(
         "plate_cell: the kernel already has a port :$name"))
-    copied = Graph(copy(graph.values), copy(graph.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in graph.producers),
-        copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph; own_producers = true)
     ports = copy(spec.ports)
     order = copy(spec.port_order)
     have_names = copy(spec.have_names)

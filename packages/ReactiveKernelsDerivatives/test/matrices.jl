@@ -1041,7 +1041,9 @@ end
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
     # The shader has no storage for the factorization. The diagnostic names the failing call.
     numbers = map(x -> Float32.(x), args)
-    needs_factor() = any(r -> occursin("`Cholesky{Float32, Matrix{Float32}}`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
+    # Julia qualifies the type name when only this module imports LinearAlgebra.
+    factor = Cholesky{Float32, Matrix{Float32}}
+    needs_factor() = any(r -> occursin("`$factor`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
     source = shader_unless(e -> e isa ReactiveKernelsWGSL.WGSLEmissionError &&
         occursin(r"`add_inverse!` takes no others, and is called with arguments of the types .*Cholesky", e.message) &&
         needs_factor(), g, numbers...)

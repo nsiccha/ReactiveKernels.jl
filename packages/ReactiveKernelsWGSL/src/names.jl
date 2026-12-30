@@ -32,22 +32,9 @@ struct Origin
     file::String
     line::Int
 end
-_method_name(m) = string(m isa Core.MethodInstance ? _method_name(m.def) : m isa Method ? m.name : m)
-_origin(m, file, line) = Origin(lstrip(_method_name(m), '#'), string(file), Int(line))
-@static if VERSION < v"1.12"
-    function _origins(code::Core.CodeInfo, i::Int)
-        out, at = Origin[], i == 0 ? 0 : Int(code.codelocs[i])
-        while at != 0
-            node = code.linetable[at]::Core.LineInfoNode
-            push!(out, _origin(node.method, node.file, node.line))
-            at = Int(node.inlined_at)
-        end
-        out
-    end
-else
-    _origins(code::Core.CodeInfo, i::Int) = i == 0 ? Origin[] :
-        Origin[_origin(n.method, n.file, n.line) for n in reverse!(Base.IRShow.buildLineInfoNode(code.debuginfo, :item, i))]
-end
+# Keep the inlined calls even when a generated frame has no line number.
+_origins(code::Core.CodeInfo, i::Int) = i == 0 ? Origin[] :
+    Origin[Origin(lstrip(string(f.name), '#'), string(f.file), f.line) for f in ReactiveKernels._code_frames(code, i)]
 _origins(names::Names, x::Symbol) = _origins(names.item.code, get(names.item.from, x, 0))
 
 # The kernel's value whose code a statement is part of. A generated kernel has it

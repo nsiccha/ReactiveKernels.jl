@@ -8,7 +8,7 @@ A procedure that runs for one item in storage it keeps, made by
 [`prepare_single`](@ref). Called with the procedure's inputs it returns the
 output, or a named tuple of several.
 """
-struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P}
     f::F
     callees::C
     buffers::B
@@ -17,6 +17,8 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     sites::Vector{ErrorSite}
     name::Symbol
     later::OnJuliasLater
+    status_inputs::Type{I}
+    by_status::P
 end
 function Base.show(io::IO, m::SingleMethod)
     print(io, "SingleMethod(", m.name, ")")
@@ -40,8 +42,9 @@ That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
 An array in the result belongs to the method, and the next call writes over
 it: copy what must survive. Give each thread a method of its own, and one of its
 own to every function in `externals` that keeps storage. An array
-input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
-then not be an array the method returned.
+input is copied in. For a dense numeric array used only by `ReadSlice`, the
+method can copy just the slices it reads. [`Shared`](@ref) leaves a large input
+where it is, which must then not be an array the method returned.
 
 A kernel that puts its arrays into something for an `Array`, such as a
 `Vector{Vector{Float64}}`, or asks whether they are one, as `x isa Vector`, gets Julia's
@@ -63,8 +66,97 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
-    SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+    f = compiled(_device_function(p, _slice_sources(p)))
+    inputs = _status_inputs(p, called)
+    direct = inputs === Union{} ? nothing : (; empty = _empty_repeat(p), calls = _reuse_operands(p, called))
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
+
+# Entering a catch and passing the arena across it costs as much as several
+# short vector operations. The steps below check storage and indices before
+# continuing. A callee must also use only operations that report failure in
+# the arena, including when a temporary got no storage. A successful call
+# alone says nothing about a later one.
+_uses_status(f) = false
+function _status_inputs(p, called)
+    plain(T) = isconcretetype(T) && T <: Union{Int,Bool,Float32,Float64,Array{Float32},Array{Float64}}
+    eligible(s) = s isa Union{ReadSlice,Assign,Copy} ||
+        s isa Repeat && all(eligible, s.body) ||
+        s isa Call && all(n -> type_of(p, n) <: Array && ndims(type_of(p, n)) > 0, s.inputs)
+    all(v -> plain(v.type), p.variables) && all(eligible, p.body) && all(_uses_status, called) || return Union{}
+    Tuple{map(n -> type_of(p, n), p.inputs)...}
+end
+
+# If the whole procedure is a counted loop, zero passes can leave its sole
+# result at an input. Copy once, straight into the result. The source can
+# itself be the previous result, including under another array header.
+function _empty_repeat(p)
+    length(p.body) == length(p.outputs) == 1 || return nothing
+    loop, output = only(p.body), only(p.outputs)
+    loop isa Repeat && loop.first === 1 && !loop.at_least_once && loop.next === nothing || return nothing
+    output in p.inputs && type_of(p, output) <: Array || return nothing
+    Val((findfirst(==(loop.count), p.inputs), findfirst(==(output), p.inputs)))
+end
+@inline _pass_through!(::Nothing, result, inputs) = false
+@inline function _pass_through!(::Val{positions}, result, inputs) where {positions}
+    iszero(inputs[positions[1]]) || return false
+    source = inputs[positions[2]]
+    size(result.value) == size(source) || (result.value = similar(source))
+    copyto!(result.value, source)
+    true
+end
+
+# The slot copies each writable input separately, even when two inputs
+# overlap. ReadSlice and Copy make fresh arrays. If every call also makes
+# a fresh array and no Assign shares one, the old value of a destination
+# is private. All uses of a callee must agree on which argument that is.
+_one_broadcast(f) = false
+struct IntoOperand{I,F}
+    kernel::F
+end
+function _reuse_operands(p, called)
+    isempty(called) && return called
+    all(_one_broadcast, called) || return called
+    positions = IdDict{Callee,Int}()
+    function eligible(s)
+        s isa Repeat && return all(eligible, s.body)
+        s isa Call || return s isa Union{ReadSlice,Copy}
+        length(s.outputs) == 1 || return false
+        out = only(s.outputs)
+        i = findfirst(==(out), s.inputs)
+        i === nothing && return false
+        all(n -> type_of(p, n) === type_of(p, out), s.inputs) || return false
+        get!(positions, s.callee, i) == i
+    end
+    all(eligible, p.body) || return called
+    map((k, c) -> IntoOperand{positions[c],typeof(k)}(k), called, Tuple(callees(p)))
+end
+
+# ReadSlice makes its own copy. If nothing else sees the source, it can stay
+# where it is even when it overlaps a previous result: delivery follows the
+# last read. A write, a whole-array use or a returned input rules this out.
+function _slice_sources(p::Procedure)
+    sources = Set{Symbol}()
+    other = Set{Symbol}(p.outputs)
+    function visit(steps)
+        for s in steps
+            if s isa ReadSlice
+                push!(sources, s.array)
+                push!(other, s.index)
+            else
+                union!(other, reads(s))
+            end
+            union!(other, writes(s))
+            foreach(visit, blocks(s))
+        end
+    end
+    visit(p.body)
+    setdiff!(sources, other)
+end
+@inline load_sliced(arena, x) = load_input(arena, x)
+@inline load_sliced(arena, w::Whole{<:Array{T}}) where {T<:Number} =
+    isbitstype(T) ? SharedArray(arena, w.array) : load_input(arena, w)
+
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
@@ -118,9 +210,22 @@ end
 @inline _value(r::OwnResult) = r.value
 @inline _value(r::Several) = _entries((_, y) -> _value(y), nothing, r)
 
-function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+# Keep a function given as an input concrete, too. Julia can specialize on
+# the tuple even where it would take a vararg entry as just Function.
+@inline function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+    # A previous call with other input types can have selected Julia's arrays.
+    # Decide before making the counters so they never have to cross a call
+    # to the fallback on the path that uses only status.
+    if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
+        _pass_through!(m.by_status.empty, first(m.results), inputs) && return _result(m.results)
+        return _run_single(m, inputs, Val(true))
+    end
+    _run_single(m, inputs, Val(false))
+end
+function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
+    runner = ByStatus ? m : _or_on_julias(m)
     while true
-        number, state = _run_single!(m, inputs)
+        number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
         if state == OUT_OF_STORAGE
             _grow!(m)
         elseif number == 0
@@ -130,8 +235,8 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         end
     end
 end
-@inline _run_single!(m::SingleMethod, inputs) =
-    _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+@inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
+    _run_slot!(f, m.by_status.calls, arena, results, inputs, taken)
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))

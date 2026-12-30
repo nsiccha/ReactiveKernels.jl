@@ -10,7 +10,8 @@ const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,Procedure
 @inline (check::_AuthoredInputCheck{T})(value::Array) where {T} = value isa T || _takes_device(T, typeof(value)) ? nothing : _refuses_list(check, value)
 @noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
     any(k -> isassigned(value, k) && _in_storage(typeof(value[k])), eachindex(value)) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
-_stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
+_stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stands_for(eltype(D)),ndims(D)} :
+    D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
@@ -28,9 +29,86 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether it asks for the type of an array.
     asks::Bool
 end
+
+# Inspect the program the slot runs. With ordinary floating-point arrays,
+# input checks come first, and a broadcast of Base arithmetic checks its
+# shape and storage in the arena. Only local names can supply its operands.
+function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return false
+    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
+    args, body = _program_expression(k.native).args
+    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+end
+function _status_arithmetic(ex, arena, names)
+    ex isa Symbol && return ex in names
+    ex isa LineNumberNode && return true
+    ex isa Expr || return false
+    a = ex.args
+    ex.head === :meta && return length(a) == 1 && a[1] === :inline
+    ex.head in (:block, :return) && return all(x -> _status_arithmetic(x, arena, names), a)
+    if ex.head === :let
+        inner = copy(names)
+        return all(x -> _status_arithmetic(x, arena, inner), a)
+    end
+    if Meta.isexpr(ex, :(=), 2) && a[1] isa Symbol && _status_arithmetic(a[2], arena, names)
+        push!(names, a[1])
+        return true
+    end
+    local_name(x) = x isa Symbol && x in names
+    Meta.isexpr(ex, :call, 3) && a[1] === GlobalRef(@__MODULE__, :_input_check) &&
+        return a[2] isa QuoteNode && a[2].value isa _AuthoredInputCheck && local_name(a[3])
+    Meta.isexpr(ex, :call, 4) && a[1] === GlobalRef(ProceduresDevice, :made) && a[2] === arena &&
+        a[3] === GlobalRef(@__MODULE__, :_native_broadcast_materialize) || return false
+    bc = a[4]
+    Meta.isexpr(bc, :call, 4) && bc.args[1] === GlobalRef(@__MODULE__, :_native_broadcasted) || return false
+    op = bc.args[2]
+    op isa GlobalRef && op.mod === Base && op.name in (:+, :-, :*, :/, :min, :max) &&
+        local_name(bc.args[3]) && local_name(bc.args[4])
+end
+
+# A stricter case of _uses_status: the only use of the arena is the
+# materialization of the returned broadcast. Keep the kernel's own argument
+# checks and arithmetic, giving that materialization a possible destination.
+function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
+    body = _program_expression(k.native).args[2]
+    while Meta.isexpr(body, :block)
+        lines = filter(x -> !(x isa LineNumberNode || Meta.isexpr(x, :meta)), body.args)
+        if length(lines) == 1
+            body = only(lines)
+            continue
+        end
+        length(lines) >= 2 && all(_into_type_check, @view lines[1:end-2]) || return false
+        store, ret = lines[end-1:end]
+        Meta.isexpr(store, :(=), 2) && Meta.isexpr(ret, :return, 1) && only(ret.args) === store.args[1] || return false
+        rhs = store.args[2]
+        while Meta.isexpr(rhs, :let, 2) || Meta.isexpr(rhs, :block, 1)
+            if rhs.head === :let
+                all(b -> Meta.isexpr(b, :(=), 2) && b.args[2] isa Symbol, _scope_let_bindings(rhs)) || return false
+            end
+            rhs = last(rhs.args)
+        end
+        return Meta.isexpr(rhs, :call, 4) && rhs.args[1] === GlobalRef(ProceduresDevice, :made)
+    end
+    false
+end
+@inline function ProceduresDevice.called(::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
+                                         args::Vararg{Any,N}) where {I,N}
+    k = into.kernel
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, args...)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.SingleArray, f::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # Direct entry-by-entry access is safe even for x .* x. A singleton
+    # can grow, and different shapes can fail, so keep the ordinary path.
+    ProceduresDevice._all_fit(bc, size(out)) || return ProceduresDevice.made(out.arena, f, bc)
+    ProceduresDevice._evaluate!(out, bc)
+end
+
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)
+    _leave!(known, _held_question(k.constants, known))
     known[:asks] = _asks_for_types(k)
     # Whether an answer that depends on the kind of an array can come from what the kernel is bound to.
     known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _tells_kind(ex, value) ||
@@ -64,6 +142,25 @@ _is_special_argument(@nospecialize(T)) = T <: ProceduresDevice.Unstored ? _is_sp
     ProceduresDevice._on_processor_only(T.parameters[4]) ? !_is_ordinary(D) : D <: AbstractArray && _module_root(parentmodule(D)) in (Base, LinearAlgebra))
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
+
+# Where an earlier write rules out starting again, decide before the first
+# step. A dotted operation makes a fresh vector. A comprehension that names
+# an existing one, a plate of vectors or a replacement in a list may need
+# Julia's arrays to keep sharing. The plate can already be a loop in k.ast.
+function _may_keep_vectors(@nospecialize(k::PreparedKernel))
+    _found_at(_collects_vectors, k) !== nothing && return true
+    _found_at((ex, _) -> Meta.isexpr(ex, :vect), k) !== nothing &&
+        _found_at(_replaces_vector, k) !== nothing && return true
+    any(r -> r.op isa _AuthoredPlateOp && any(_may_be_list, r.outputs), k.plan.recipes)
+end
+_may_be_list(v::Value) = typeintersect(valtype(v), AbstractVector{<:AbstractVector}) !== Union{}
+function _collects_vectors(ex, value)
+    Meta.isexpr(ex, :comprehension) || Meta.isexpr(ex, :call, 2) && value(ex.args[1]) === collect || return false
+    g = last(ex.args)
+    Meta.isexpr(g, :generator) && !_rw_is_dotted(first(g.args))
+end
+_replaces_vector(ex, value) = Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :ref) ||
+    Meta.isexpr(ex, :call) && value(ex.args[1]) === setindex!
 
 # The package's functions that make a vector from an index. In a slot they take the
 # arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
@@ -192,6 +289,7 @@ _nothing_nested(ex) = _found_in(e -> any(a -> a isa QuoteNode && !(a.value isa U
 # only Julia itself can build that. `held` are the arguments that are types.
 function _in_arena(f, source, names, mod, captured, known, held)
     given = source
+    source = _record_types(source, mod)
     get(known, :asks, false) && (source = _with_answers(source, mod, Set{Symbol}((names..., keys(captured)...))))
     makes = source !== given
     makes && (source = _functions_as_values(source))
@@ -562,6 +660,14 @@ function _with_arena_locals(ex, types, around)
         types, around = _declared_within(types, ex, around.mod), _within(around, ex)
     end
     go(a) = _with_arena_locals(a, types, around)
+    if ex.head === :try && ex.args[3] !== false
+        # Only the try body is protected by this catch. Restore the outer
+        # handlers before catch, else or finally, also on an early return.
+        handlers(change) = Expr(:call, GlobalRef(ProceduresDevice, :_handlers!), _ARENA, change)
+        body = Expr(:block, handlers(1), go(ex.args[1]))
+        protected = Expr(:try, body, false, false, Expr(:block, handlers(-1)))
+        return Expr(:try, protected, ex.args[2], map(go, ex.args[3:end])...)
+    end
     declares(d) = Meta.isexpr(d, :(::), 2) && d.args[1] isa Symbol && haskey(types, d.args[1])
     # `local (y::Vector{Float64}, s) = p`
     ex.head === :local && any(d -> Meta.isexpr(d, :(=)) && Meta.isexpr(d.args[1], :tuple), ex.args) &&
@@ -679,7 +785,8 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     _takes_device(D, typeof(value)) ? _as_declared_for(D, value) : convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = _as_declared_for(Array{T,N}, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
-@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} = _new_local(Array{T,N}, value)
+@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} =
+    value isa ProceduresDevice.RecordArray && _takes_device(Array{T,N}, typeof(value)) ? value : _new_local(Array{T,N}, value)
 # `reshape(x, m, n)` and `vec(x)` of an array are an array at the same place in Julia: what the
 # code writes into one of the two, the other has too.
 @inline _arena_local(::Type{Array{T,N}}, value::Base.ReshapedArray{T,N,<:ProceduresDevice.StoredArray{T}}) where {T,N} =
@@ -699,8 +806,15 @@ end
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
     ProceduresDevice._stored_list(value.arena, T, value)
+@inline _record_local(T, value) = _arena_local(T, value)
+@inline function _record_local(T, value::Union{ProceduresDevice.ArenaArray{Bool},ProceduresDevice.Unstored{Bool}})
+    ProceduresDevice._check_record_array(value.arena, Bool)
+    _arena_local(T, value)
+end
 @generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
-    parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
+    # Positional reads are valid only when the field names match in order.
+    D <: NamedTuple && !(value <: NamedTuple{fieldnames(D)}) && return :(convert(D, value))
+    parts = Expr(:tuple, (:(_record_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 # `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
@@ -744,14 +858,59 @@ function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), k, known)
+    _kernel_binding(k, k, known, !_may_write_state(k))
 end
-function _device_binding(c::KernelCallee, known = IdDict{Any,Any}())
-    k = _device_prepared(c)
-    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), c.prepared, known)
+function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_may_write_state(c.prepared))
+    _kernel_binding(_device_prepared(c), c.prepared, known, retry)
+end
+# A retry would repeat a write, even one in a helper of this kernel.
+# Decide before running the first step, using the original kernel for Julia.
+function _kernel_binding(k, original, known, retry)
+    if !retry
+        original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
+        _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
+    end
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), original, known)
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
+ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
+ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
+function _may_write_state(k)
+    known = IdDict{Any,Any}()
+    function writes(ex, value)
+        f = ex isa Function ? ex : value(ex)
+        _user_function(f) && _in_methods(_writes_state, typeof(f), known)
+    end
+    _found_at(writes, k) !== nothing
+end
+# A function given to the procedure itself is not a named call in the kernel.
+# Its declared type may identify it, as for a named function or a closed lambda.
+function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry)
+    known = IdDict{Any,Any}()
+    for types in calls, T in types
+        _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
+    end
+    _device_binding(c, known, retry)
+end
+function _input_function_asks(@nospecialize(T), known, captured = false)
+    if T <: Function
+        isconcretetype(T) || return true
+        !_ours_or_julias(parentmodule(T)) && _in_methods(_type_question, T, known) && return true
+    elseif captured
+        # A reassigned variable or an Any field can hold an asking function
+        # whose identity the declaration of this input does not reveal.
+        T <: Union{ProceduresDevice._HoldsNone,AbstractArray} && return false
+        isconcretetype(T) || return true
+    elseif !(T <: Union{Tuple,NamedTuple})
+        return false
+    end
+    isconcretetype(T) && isstructtype(T) && fieldcount(T) > 0 || return false
+    seen = get!(() -> Base.IdSet{Any}(), known, _input_function_asks)
+    T in seen && return false
+    push!(seen, T)
+    any(S -> _input_function_asks(S, known, captured || T <: Function), fieldtypes(T))
+end
 # A kernel whose joined lists are copied, for a step that writes to its results.
 struct _OwnResults{K}
     kernel::K
@@ -760,7 +919,8 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_OwnResults, arguments...) =
     _copied_results(ProceduresDevice.called(arena, k.kernel, arguments...))
 @inline _copied_results(x) = x
-@inline _copied_results(x::Union{ProceduresDevice.ArenaArray,ProceduresDevice.ArrayList}) = copy(x)
+@inline _copied_results(x::ProceduresDevice.ArenaArray) = copy(x)
+@inline _copied_results(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =

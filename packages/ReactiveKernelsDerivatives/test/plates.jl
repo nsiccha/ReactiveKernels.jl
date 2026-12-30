@@ -243,6 +243,29 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# Both plates use the same reciprocal. They can have different lengths.
+@kernel two_plates(q::V, x::V, y::V) = begin
+    w = 1 / q[2]
+    first = plate(x) do xi
+        (xi - q[1]) * w
+    end
+    second = plate(y) do yi
+        (yi + q[1]) * w
+    end
+    lp::Float64 = sum(first) + sum(second)
+end
+@kernel subtract_sums(q::V, x::V, y::V) = begin
+    w = 1 / q[2]
+    lp::Float64 = sum((x .- q[1]) .* w) - sum((y .+ q[1]) .* w)
+end
+@kernel also_outside(q::V, x::V, y::V) = begin
+    w = 1 / q[2]
+    lp::Float64 = sum((x .- q[1]) .* w) + sum((y .+ q[1]) .* w) + w
+end
+@kernel scalar_sums(q::V, x::V, y::V) = begin
+    w = 1 / q[2]
+    lp::Float64 = w * sum(x) + w * sum(y)
+end
 # One array of a single entry next to one of five.
 @kernel one_beside_many(q::V, y::V, x::V) = begin
     cells = plate(y, x) do yi, xi
@@ -540,6 +563,43 @@ end
 check_webgpu("normal", Plates.Single.normal, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
     [1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))
+
+@testset "two sums sharing a reciprocal" begin
+    z, a, b = Float64[], [0.3, 0.0], [0.5, 2.0]
+    function both_modes(kernel)
+        g = gradient(kernel)
+        args = (b, [1.0, 3.0], [1.0])
+        fixed = prepare_nonallocating(g, args...)
+        fixed(args...)
+        bytes_of(fixed, args)
+        @test bytes_of(fixed, args) == 0
+        prepare(g), fixed
+    end
+    for f in both_modes(Plates.two_plates)
+        @test f(a, z, z) == (0.0, [0.0, 0.0])
+        @test f(b, [1.0, 3.0], [1.0]) == (2.25, [-0.5, -1.125])
+        @test f(b, [1.0], z) == (0.25, [-0.5, -0.125])
+        @test f(b, z, [1.0]) == (0.75, [0.5, -0.375])
+        @test f(a, [1.0], z) == (Inf, [-Inf, -Inf])
+        @test f(a, z, [1.0]) == (Inf, [Inf, -Inf])
+        # The residuals cancel. This zero comes from two entries.
+        value, slopes = f([0.5, 0.0], [-0.5], [0.5])
+        @test isnan(value) && all(isnan, slopes)
+        @test f(a, z, z) == (0.0, [0.0, 0.0])
+    end
+    for f in both_modes(Plates.subtract_sums)
+        @test f(a, z, z) == (0.0, [0.0, 0.0])
+        @test f(b, [1.0, 3.0], [1.0]) == (0.75, [-1.5, -0.375])
+    end
+    for f in both_modes(Plates.also_outside)
+        @test f(a, z, z) == (Inf, [0.0, -Inf])
+    end
+    for f in both_modes(Plates.scalar_sums)
+        # Here the author multiplies the reciprocal by two scalar zeros.
+        value, slopes = f(a, z, z)
+        @test isnan(value) && isnan(slopes[2])
+    end
+end
 
 @testset "plates at the edges" begin
     call(kernel, args...; kw...) = prepare(gradient(kernel; kw...))(args...)
