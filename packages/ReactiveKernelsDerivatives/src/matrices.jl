@@ -359,11 +359,8 @@ function matrix_call!(b::Builder, ::typeof(sum), args)
     x = only(args)
     T = atom_type(b, x)
     # LinearAlgebra sums the stored vector for sum(D), but walks the matrix for sum(identity, D).
-    if T <: Diagonal
-        V = fieldtype(T, :diag)
-        runs_an_own_method(b, sum, Any[V]) && refuse("`sum` of a diagonal runs a method of yours for its vector")
-        refuse_an_own_way(b, sum, typeof(identity), Any[V])
-    end
+    T <: Diagonal && runs_an_own_reduction(b, sum, fieldtype(T, :diag)) &&
+        refuse("`sum` of a diagonal runs a method of yours for its vector")
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
     row = T <: RowVector ? get(b.definitions, x, nothing) : nothing
     row isa Statement && row.f in (adjoint, transpose) ? write_instead!(b, sum, only(row.args)) : nothing
