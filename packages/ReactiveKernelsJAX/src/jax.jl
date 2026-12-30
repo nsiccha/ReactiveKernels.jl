@@ -10283,6 +10283,9 @@ function _jax_padded_matmul(ctx, args)
         code = _jax_matmul_code(ctx, a, b, left, right)
     end
     v = _jax_result(*, args, code)
+    # A selection of no rows or columns can have NaN in its storage.
+    # A reduction's mask would still differentiate the product there.
+    (row || col) && (v = _jax_of_entries(ctx, args, v))
     # A single extent can describe both axes only when they share it.
     # Otherwise carry the two output lengths through subsequent plates.
     row && col && a.extent != b.extent && return _jax_pack_matrix(ctx, v, a.extent, b.extent)
@@ -10857,6 +10860,12 @@ function _jax_reduction_entries(ctx, f, x)
 end
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
+    # Julia sums the adjoints (or transposes) of the entries. Unlike the
+    # sum of a numeric vector, this mapped sum has no empty identity.
+    if length(args) == 1 && _jax_adjoint_vector(args[1].T)
+        _jax_nonempty_check!(ctx, args[1], "MethodError: reducing over an empty collection is not allowed",
+                             MethodError)
+    end
     prepared = length(args) == 1 ? _jax_prepared_integer_reduction(ctx, sum, args[1]) : nothing
     prepared === nothing || return prepared
     if length(args) == 1 && _jax_rank(args[1].T) == 1 && _jax_ragged(args[1].T)
@@ -13412,22 +13421,23 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
     end
     E === Union{} && _jax_error("the broadcast of `", f, "` has no known result type for ", eltypes, _jax_where(ctx))
-    before = ctx.mod.trace_raises
+    before, effects = ctx.mod.trace_raises, _JAX_EFFECTS[]
     name = _jax_scalar_function!(ctx, f, eltypes)
     # NumPy's `vectorize` needs the result type for empty arrays.
     ctx.host === nothing || return _PyVal("np.vectorize(" * name * ", otypes=[" *
         _host_dtype(E) * "])(" * _jax_args([_host_broadcast_operand(ctx, a) for a in padded]) * ")", T)
-    _PyVal(_jax_vectorized_call(ctx, name, padded, E, before), T, false,
+    _PyVal(_jax_vectorized_call(ctx, name, padded, E, before, effects), T, false,
            R == 0 ? "" : _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
 end
 
 # jnp.vectorize traces the scalar function even for an empty broadcast.
-# Only a function that can raise while tracing needs a Python branch. Test
+# A checked read can fail while tracing even if its check runs on device. Test
 # the combined shape so a singleton repeats zero times, incompatible sizes
 # still fail, and an empty matrix keeps its other dimension.
-function _jax_vectorized_call(ctx, name, operands, E, before)
+function _jax_vectorized_call(ctx, name, operands, E, before, effects)
     call(args) = "jnp.vectorize(" * name * ")(" * _jax_args(args) * ")"
-    ctx.mod.trace_raises != before && E isa Type && isconcretetype(E) && E <: Number ||
+    (ctx.mod.trace_raises != before || _JAX_EFFECTS[] != effects) &&
+        E isa Type && isconcretetype(E) && E <: Number ||
         return call(operands)
     args = [_jax_bind!(ctx, :operand, a) for a in operands]
     shapes = ["jnp.shape(" * a.code * ")" for a in args if _jax_is_array(a.T)]
@@ -13470,11 +13480,7 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
         vectorize = "np.vectorize(" * name * ", otypes=[" * _host_dtype(T) * "])"
         return vectorize * "(" * _jax_args([_host_broadcast_operand(ctx, a) for a in operands]) * ")", T
     end
-    call = _jax_vectorized_call(ctx, name, operands, T, raises)
-    # A check that runs on the device keeps the call from an array without entries too.
-    ctx.mod.trace_raises == raises && length(operands) == 1 && _JAX_EFFECTS[] != effects &&
-        (call = _jax_unless_no_entry(ctx, call, T, only(operands)))
-    call, T
+    _jax_vectorized_call(ctx, name, operands, T, raises, effects), T
 end
 # `f` of `scalars` as a function defined here, whose parameters are those not `excluded`:
 # its name, and the type of its value.

@@ -251,13 +251,16 @@ def _rk_repeated_row(row):
     return _rk_vcat_tail(row)[at] if row.gather is None else row.gather(at)
 
 
-def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
+def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False, checkified=False):
     packed = any(isinstance(x, _RKChainRow) for x in args)
     # An array can have storage and no entry, such as a selection of none: `fn` then runs for none.
     counts = [count for count in lengths if count is not None and not isinstance(count, int)]
     def entries_only(run):
         return _rk_if_nonempty(jnp.all(jnp.stack(counts) > 0), run) if counts else run()
     capacities = [x.shape[0] for x, count in zip(args, lengths) if count is not None]
+    # A singleton broadcasts zero times. Even tracing read(0) can fail here.
+    if 0 in capacities:
+        return jnp.empty(0, dtype=dtype)
     if not packed and not scalar_fn:
         if len(set(capacities) - {1}) <= 1:
             # Rows of different lengths: one entry fills the other's length. Its array can hold
@@ -269,8 +272,6 @@ def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
             return entries_only(lambda: fn(*rows))
         # Incompatible physical widths cannot be combined by a dense
         # operation at trace time. Leave their logical checks in cell order.
-        if 0 in capacities:
-            return jnp.empty(0, dtype=dtype)
     n = 1
     for count in lengths:
         if count is not None:
@@ -280,10 +281,14 @@ def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
                     for x, count in zip(args, lengths)))
     width = max(capacities)
     if scalar_fn:
+        if packed and checkified:
+            # checkify cannot carry checks through the checkpointed loop's
+            # backward pass. Keep them inside a scan over valid positions.
+            def entry(i):
+                return jax.lax.cond(i < n, lambda: read(i), lambda: jnp.zeros((), dtype=dtype))
+            return _RKChainRow.from_array(jax.lax.map(entry, jnp.arange(width)), 0, n, width)
         if packed:
             return _rk_local_scan(lambda _, xs: (None, read(xs[0])), None, (jnp.arange(width),), n, dtype)
-        if not width:
-            return jnp.empty(0, dtype=dtype)
         return entries_only(lambda: jax.lax.map(read, jnp.arange(width)))
     if not packed:
         # A valid broadcast reads only logical entries. While a failed check
