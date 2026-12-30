@@ -67,6 +67,21 @@ function _own_bound_return!(ast::Expr, @nospecialize(recipes::Tuple))
     end
 end
 
+# For a device, the program without that copy and the constants without the
+# table, which is no plain data. Its slots only read the stored arrays, and a
+# launch copies the results out.
+function _lent_bound_return(ast::Expr)
+    body = ast.args[2]
+    ret = last(body.args)
+    Meta.isexpr(ret, :return, 1) && Meta.isexpr(ret.args[1], :call, 3) &&
+        ret.args[1].args[1] == GlobalRef(@__MODULE__, :_own_bound_result) || return ast
+    Expr(ast.head, ast.args[1],
+         Expr(:block, body.args[1:end-1]..., Expr(:return, ret.args[1].args[2])))
+end
+_without_bound_storage(constants::Tuple) =
+    _any_of(c -> c isa _BoundStorage, constants) ?
+        _tuple(Any[c isa _BoundStorage ? nothing : c for c in constants]) : constants
+
 # Most results have at most one array field and need no table. If there can
 # be several arrays, remember copies by storage so two views, or a matrix
 # and its vec, see the same writes. Keep the original rank for identity
