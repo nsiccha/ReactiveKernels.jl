@@ -18,6 +18,131 @@ catch e
     e isa ArgumentError ? e.msg : rethrow()
 end
 
+# CONTRIBUTING.md, “Pure kernels and generated writes”. Each of the first
+# three statements writes v into x in Julia.
+@testset "which array a statement writes into" begin
+    written(ex) = statement_writes(ex, @__MODULE__, (:x,))
+    for ex in (
+        :(begin b = copy(x); (b[1], b) = (v, x) end),
+        :(begin p = (x, v); fill!(p...) end),
+        :(begin b = copy(x); f() = (b = x; v); b[1] = f() end),
+        # A call on the right delays the assignment to b until after the store.
+        :(begin b = x; (b[1], b) = (v, copy(x)) end),
+        :(begin b = copy(x); (b, b[1]) = (x, v) end),
+        :(begin p = (abs, x, copy(x)); map!(p...) end),
+        :(begin p = (x, v); q = p; fill!(q...) end),
+        :(begin p = (copy(x), v); p = (x, v); fill!(p...) end),
+        :(begin f() = (b = x; v); b = copy(x); b[1] = f() end),
+        :(begin b = copy(x); f(a) = (b = a; v); b[1] = f(x) end),
+        :(begin b = copy(x); f = () -> (b = x; v); g = f; b[1] = g() end),
+        :(begin b = copy(x); f() = (b = x); f(); b[1] = v end),
+    )
+        @test written(ex) == [:x]
+        k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+        @test occursin("writes into `x`, an input of the kernel", refusal(k))
+    end
+    for ex in (
+        :(begin b = copy(x); (b[1], b) = (v, identity(x)) end),
+        :(begin b = copy(x); (b[1], b, c) = (v, x, b) end),
+        :(begin b = copy(x); (b, b[1]) = (copy(x), v) end),
+        :(begin p = (copy(x), v); fill!(p...) end),
+        :(begin p = (copy(x), x); copyto!(p...) end),
+        :(begin p = (x, v); p = (copy(x), v); fill!(p...) end),
+        :(begin b = copy(x); f() = (b = x); b[1] = v end),
+        :(begin b = copy(x); f(b) = (b = x; v); b[1] = f(x) end),
+        :(begin b = copy(x); f() = (local b = x; v); b[1] = f() end),
+        :(begin b = copy(x); f(a) = (b = a; v); b[1] = f(copy(x)) end),
+    )
+        @test isempty(written(ex))
+        k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+        @test macroexpand(@__MODULE__, k) isa Expr
+    end
+end
+
+@testset "Julia functions that can return or share their argument" begin
+    for f in (:(float(a)), :(real(a)), :(conj(a)), :(complex(a)), :(+a), :(*(reshape(a, 1, :))),
+              :(Base.broadcastable(a)), :(Base.materialize(a)), :(values(a)),
+              :(dropdims(reshape(a, 1, :); dims = 1)), :(permutedims(a)))
+        for (src, expected) in ((:x, [:x]), (:(copy(x)), Symbol[]))
+            ex = :(begin a = $src; b = $f; b[1] = v end)
+            @test statement_writes(ex, @__MODULE__, (:x,)) == expected
+            k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+            if isempty(expected)
+                @test macroexpand(@__MODULE__, k) isa Expr
+            else
+                @test occursin("writes into `x`", refusal(k))
+            end
+        end
+    end
+    @test isempty(statement_writes(:(begin b = x + x; b[1] = v end), @__MODULE__, (:x,)))
+    @test isempty(statement_writes(:(begin b = g(x); b[1] = v end), @__MODULE__, (:x,)))
+end
+
+function captured_copy(copy)
+    @kernel k(x::V) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+function captured_similar(similar)
+    @kernel k(x::V) = begin
+        z = begin b = similar(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+function rebound_copy(copy)
+    k = @kernel begin
+        x::V
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end
+    copy = identity
+    k
+end
+function captured_default(copy)
+    @kernel k(x::V, s = begin b = copy(x); b[1] = 7.0; sum(x) end) = begin
+        z = sum(x) + s
+    end
+    k
+end
+function captured_cell(copy)
+    @kernel k(xs::Vector{V}) = begin
+        ys = plate(xs) do x
+            z = begin b = copy(x); b[1] = 7.0; sum(x) end
+            z
+        end
+    end
+    k
+end
+function explicit_copy(copy)
+    @kernel k(x::V) = begin
+        z = begin b = Base.copy(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+@testset "the captured function is checked when the kernel is built" begin
+    for make in (captured_copy, captured_similar)
+        @test_throws "writes into `x`, an input of the kernel" make(identity)
+        @test_throws "writes into `x`, an input of the kernel" make(_ -> error("called the argument"))
+    end
+    @test_throws "writes into `x`, an input of the kernel" rebound_copy(copy)
+    @test_throws "writes into `x`, an argument of the kernel" captured_default(identity)
+    @test_throws "writes into `x`, an argument of a plate cell" captured_cell(identity)
+    definition = :(k(x::V) = begin z = begin b = copy(x); b[1] = 7.0; sum(x) end end)
+    before = RK._construction_evaluations()
+    built = KernelSpec(definition; mod = @__MODULE__, bindings = (; copy))
+    @test_throws "writes into `x`" KernelSpec(definition; mod = @__MODULE__, bindings = (; copy = identity))
+    constructor = RK._stage_build(@__MODULE__, definition, 0)
+    staged = RK._replay_build(constructor, @__MODULE__, [])
+    @test RK._construction_evaluations() == before
+    for k in (captured_copy(copy), captured_similar(similar), explicit_copy(identity), built, staged)
+        x = [2.0]
+        @test prepare(k; want = :z)(x) == 2.0
+        @test x == [2.0]
+        @test prepare(k; want = :z, bound = (; x))() == 2.0
+        @test x == [2.0]
+    end
+end
+
 @testset "refused: $(name)" for (name, written, whose, definition) in (
     ("a write between two reads", :buf, "another statement makes", :(@kernel k(w::V) = begin
         buf = exp.(w)

@@ -68,6 +68,14 @@ can still give a wrong number. The check also refuses some correct statements,
 above all a call `f!(x, a)` that only reads `x`. Put that call into a function
 whose name has no `!`.
 
+The check follows tuple assignments, arguments passed with `...` and names
+reassigned by a local function. A write through a call such as `float(x)` or
+`permutedims(x)` counts as a write into `x` when the call can share storage.
+For example, `permutedims` of a vector shares its entries with the vector.
+If the write is safe only because `copy` or `similar` makes a new array, a
+surrounding function must bind that name to Julia's function and keep it
+fixed. The kernel checks the binding when it is defined.
+
 A draw from one of Julia's random generators, such as `randn()`, is refused for
 the same reason: all cells of a plate, or all calls with bound data, could get
 the same number. Use a key and a counter instead ([random draws](random.md)). The

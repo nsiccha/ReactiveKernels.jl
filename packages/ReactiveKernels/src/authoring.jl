@@ -7399,16 +7399,19 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                         branch_arm_specs = nothing, authored_declarations = nothing,
-                        converted_argument = nothing, authored_order::Bool = false)
+                        converted_argument = nothing, authored_order::Bool = false,
+                        copy_checks = nothing)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
     if authored_order
+        copy_checks === nothing && (copy_checks = Dict{Symbol,String}())
         given = Set{Symbol}(first(f) for f in signature_inputs)
-        _kernel_check_cell_bodies(block, mod, given)
-        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod, authored_declarations)
+        _kernel_check_cell_bodies(block, mod, given, copy_checks)
+        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block],
+                             mod, authored_declarations, copy_checks)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -7710,6 +7713,16 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # authored order. Repeated annotations are checked by `_kernel_declare!` so
     # incompatible declarations fail during construction with their real types.
     prelude = Any[]
+    if copy_checks !== nothing
+        for (f, msg) in copy_checks
+            # Runtime construction has explicit bindings instead of lexical variables.
+            scope = _runtime_expansion()
+            reader = scope === nothing ? Expr(:->, Expr(:tuple), f) : nothing
+            owner = scope !== nothing && haskey(scope.bindings, f) ? nothing : mod
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_copy_binding))(
+                $f, $(QuoteNode(f)), $reader, $(QuoteNode(owner)), $msg)))
+        end
+    end
     for name in port_order
         type_exprs = isempty(annotations[name]) ? Any[GlobalRef(Core, :Any)] :
                      annotations[name]
@@ -8195,7 +8208,8 @@ end
 
 function _kernel_stateless_definition(ex, definition, mod)
     name, inputs, call_signature, positional_names, signature, block = definition
-    _check_default_arguments(signature, mod)
+    copy_checks = Dict{Symbol,String}()
+    _check_default_arguments(signature, mod, copy_checks)
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))
@@ -8214,7 +8228,7 @@ function _kernel_stateless_definition(ex, definition, mod)
         call_signature = _kernel_source_functions(call_signature, mod)
     end
     _kernel_expand(stateless_body, inputs, call_signature, mod;
-                   authored_declarations, authored_order = true)
+                   authored_declarations, authored_order = true, copy_checks)
 end
 
 """

@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.477
+
+- **Breaking:** `@kernel` now refuses more writes into inputs and shared
+  values. It follows tuple assignments, splatted arguments, names reassigned
+  by local functions and calls such as `float(x)` that can return `x` itself.
+  `statement_writes` reports these writes too. Make a separate array in the
+  statement that writes into it. If this relies on an unqualified `copy` or
+  `similar`, the kernel checks at definition that the name is bound to
+  Julia's function and cannot be reassigned. Use `Base.copy` or `Base.similar`
+  to select it explicitly.
+
 ## 0.2.476
 
 - **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying

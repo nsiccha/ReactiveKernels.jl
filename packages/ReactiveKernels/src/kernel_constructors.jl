@@ -433,9 +433,19 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
     splice = mode !== :stage && _constructor_graph_call(x)
     type_slot = mode !== :stage && x.head === :call ? _constructor_type_slot(first(x.args)) : 0
+    # A build frame has explicit operands and globals, no lexical boxes.
+    # Keep the actual function in this build's frame. Compiling a closure
+    # just to inspect its fields would need Julia evaluation during replay.
+    binding_check = Meta.isexpr(x, :call, 6) &&
+        first(x.args) === GlobalRef(@__MODULE__, :_kernel_check_copy_binding) &&
+        _symbol_in(x.args[2], (:copy, :similar)) && x.args[3] isa QuoteNode && x.args[3].value === x.args[2] &&
+        Meta.isexpr(x.args[4], :->, 2) && Meta.isexpr(x.args[4].args[1], :tuple, 0) &&
+        x.args[4].args[2] === x.args[2] && x.args[5] isa QuoteNode && x.args[6] isa String
     form = Expr(x.head)
     sizehint!(form.args, length(x.args))
     for (i, a) in enumerate(x.args)
+        binding_check && i == 4 && (a = nothing)
+        binding_check && i == 5 && haskey(captures, x.args[2]) && (a = nothing)
         child = if splice && i == 5
             :graph_call
         elseif i == type_slot || (context === :port_type && x.head === :curly)
