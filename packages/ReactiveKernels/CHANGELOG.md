@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- Recompute results of methods that inspect an array type in a plain function or
+  an indirectly called kernel. For example, a view could pass as an `Array` and
+  a newly made vector could fail `isa Vector`. The CPU can now use Julia arrays
+  for those calls, which can allocate.
+- **Breaking:** if a branch or loop reassigns an input and the required copy
+  would change a type the kernel inspects, preparation now names the input
+  in an error. Give the reassigned array its own name or pass an ordinary array.
+- A list such as `[q, q]` keeps both references to the same vector. A write
+  through one reaches the other. Recompute results that depend on this sharing,
+  including in comprehensions and plates. Keeping a vector in several places or
+  replacing a vector can require Julia arrays.
+- On the CPU without a backend, a kernel's `catch` can now handle a
+  `BoundsError` at a read or write in the item's storage, including in a helper.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
