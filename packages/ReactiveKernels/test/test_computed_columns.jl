@@ -319,14 +319,19 @@ end
             fast = region.fast
             r = only(r for r in fast.recipes if r.op isa RK._LSLocationCall)
             S, nd, nlive = typeof(r.op).parameters
-            checks = Any[]
-            RK._ls_check_integers!(checks, r, S, nd, nlive, RK._varnames(fast), fast, nothing, nothing)
-            @test all(c -> c !== false, checks)
+            function proved(proof)
+                checks = Any[]
+                RK._ls_check_integers!(checks, r, S, nd, nlive, RK._varnames(fast), fast, proof, nothing)
+                only(checks)
+            end
+            @test proved(nothing) === true
+            @test proved(Dict{RK.ValueId,Any}()) === false
         end
         for input in inputs
             b = spec === local_number ? exp(input) : input
             if spec === open_column
                 @test RK._ls_integer_safe(integer_check(fit), b, (x,))
+                @test RK._ls_integer_safe(integer_check(fit), b, (Float64[],))
             end
             rss = RK._ls_rss_mixed(stats, q, (b,))
             @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)

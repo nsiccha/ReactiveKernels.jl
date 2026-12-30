@@ -1955,11 +1955,18 @@ end
     (sum, ok && valid && kept && x == a && y == b && z == c && !mul && !add)
 end
 
-function _ls_integer_expr(tree)
+# Only the type of a floating operand matters to an overflow check.
+# Do not read a row of a floating column, which can even be empty.
+_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
+function _ls_integer_expr(tree, D)
     op = first(tree)
     op === :live && return :((b, true))
-    op === :bound && return :(($(_ls_coefficient_expr(tree[2])), true))
-    args = map(_ls_integer_expr, Base.tail(tree))
+    if op === :bound
+        slots = _ls_coefficient_slots!(Int[], tree)
+        any(k -> _ls_floating(fieldtype(D, k)), slots) && return :((0.0, true))
+        return :(($(_ls_coefficient_expr(tree[2])), true))
+    end
+    args = map(arg -> _ls_integer_expr(arg, D), Base.tail(tree))
     op === :muladd && return :(_ls_checked_muladd($(args...)))
     if op === :- && length(args) == 1
         return :(_ls_checked_minus($(only(args))))
@@ -1968,13 +1975,7 @@ function _ls_integer_expr(tree)
     foldl((x, y) -> :(_ls_checked_integer($(GlobalRef(Base.Checked, f)), $x, $y)), args)
 end
 
-# When an open data port supplies a floating column only its type
-# matters. No integer operation after it can wrap, even on an empty column.
-@inline _ls_integer_operand(x) = x
-@inline _ls_integer_operand(::AbstractVector{<:AbstractFloat}) = 0.0
-
 # No integer arithmetic, and no data reads, for a floating-point input.
-_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
 @inline _ls_integer_safe(::Val, b, data) = _ls_floating(typeof(b))
 @inline @generated function _ls_integer_safe(::Val{tree}, b::Base.BitInteger, data::Tuple) where {tree}
     first(tree) === :rows && return false
@@ -1984,9 +1985,8 @@ _ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:Abs
     end
     all(T -> T <: Union{Base.BitInteger,Bool} || _ls_floating(T), fieldtypes(data)) || return false
     quote
-        data = map(_ls_integer_operand, data)
         i = 1
-        last($(_ls_integer_expr(tree)))
+        last($(_ls_integer_expr(tree, data)))
     end
 end
 
