@@ -336,7 +336,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
             declaration = "def " * name * "(\n    " * join(signature, ",\n    ") * ",\n) -> dict:"
         end
         push!(ctx.mod.helpers, join([String[declaration,
-            _jax_docstring(region.doc, "    ")]; scope.lines], "\n"))
+            _jax_docstring(region.doc, "    ")]; _jax_closed_lines(scope, scope.lines)], "\n"))
     end
     output_demand = Dict(key => demand[p.producer[canon_id(g, v.id)].id]
                         for (v, key) in _zip(want, keys))
