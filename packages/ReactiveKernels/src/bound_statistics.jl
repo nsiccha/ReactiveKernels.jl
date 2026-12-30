@@ -1963,11 +1963,10 @@ function _ls_outline_products(p, candidates, bound)
     q, last(_partial_split(q, bound))
 end
 
-# Native lowering streams a plate's unique sum at the plate, including
-# when its cells are wanted. Opening a marker between them would hide the
-# sum from that lowering. Make the same order explicit before the split.
-# The sum reads just the plate. No other statement changes its position
-# relative to another, and a plate with competing reductions stays put.
+# Native lowering streams a plate's unique reduction at the plate, even
+# when its cells are wanted. A marker can hide the reduction at either
+# edge of a region. Make the lowering's order explicit before the split.
+# The reduction reads just the plate. Competing reductions stay put.
 function _ls_before_regions(p::Plan, starts)
     recipes = p.recipes
     isempty(starts) && return recipes
@@ -1982,8 +1981,8 @@ function _ls_before_regions(p::Plan, starts)
         stop === nothing && continue
         for fold in folds
             i, j = fold
-            i < start && _ls_splits_fold(start:stop, (fold,)) || continue
-            _plain_sum_recipe(recipes[j]) || continue
+            # The opening plate already has its own reduction in the region.
+            i != start && _ls_splits_fold(start:stop, (fold,)) || continue
             after[i] = j
         end
     end

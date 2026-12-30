@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.460
+
+- Keep a plate and its `sum` or `logsumexp` in one loop when a neighbouring
+  plate uses a stored fit. With both totals written at the end, preparing
+  the fit could otherwise force the other plate into a temporary array.
+
 ## 0.2.459
 
 - Restore source lookup for FourierTools' `plan_czt` and `czt`. Since 0.2.455,

@@ -19,6 +19,36 @@ const RK = ReactiveKernels
     return (total, neighbour)
 end
 
+@kernel log_first(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                  a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = logsumexp(p)
+    neighbour = sum(q)
+    return (total, neighbour)
+end
+
+@kernel log_last(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                  a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    neighbour = sum(q)
+    total = logsumexp(p)
+    return (neighbour, total)
+end
+
 @kernel three_last(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
                    a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
     m = a .+ b .* x
@@ -133,6 +163,28 @@ const args = (0.0, 0.0, 0.0, 1.0)
         end
         bound.other[1] = NaN
         @test last(k(args...)) === -5000.0
+    end
+end
+
+function call_bytes(k, args)
+    k(args...)
+    @allocated k(args...)
+end
+
+@testset "logsumexp across either edge of a fitted region" begin
+    for (spec, index) in ((log_first, 2), (log_last, 1))
+        bound = data()
+        k = prepare(spec; bound)
+        rows = prepare(spec; bound, bound_statistics = false)
+        reference = rows(args...)
+        @test k(args...) === reference
+        @test reference[index] === -5000.0
+        @test reference[3-index] ≈ logsumexp(abs.(bound.y))
+        @test !occursin("_plate_similar_output", string(code_expr(k)))
+        @test call_bytes(k, args) == call_bytes(rows, args)
+        bound.other[1] = NaN
+        @test isnan(rows(args...)[index])
+        @test k(args...)[index] === -5000.0
     end
 end
 
