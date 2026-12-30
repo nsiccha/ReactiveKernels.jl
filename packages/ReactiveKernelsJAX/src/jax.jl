@@ -8108,7 +8108,7 @@ Base.@nospecializeinfer function _jax_watch_dispatch!(ctx, @nospecialize(f), arg
         _jax_type_checks().compared += 1
     elseif !dotted && _any_of(v -> _jax_is_array(v.T), args)
         # A view and its dense representation can select different methods.
-        _jax_refuse_methods(ctx, f, (map(_jax_isa_type, args),))
+        _jax_refuse_methods(ctx, f, (map(_jax_isa_type, args),), map(_jax_unwidened_type, args))
     end
 end
 Base.@nospecializeinfer _jax_overloaded(@nospecialize(f), n) =
@@ -8181,10 +8181,12 @@ end
 _jax_function_text(@nospecialize(f)) = f isa Union{_JaxClosure,_JaxLambda} ? "a local function" : string("`", f, "`")
 # Julia's own methods of a function give the same number for each type of an argument. Those that a
 # user or a package defines can give different ones, and the promoted type selects one of them.
-Base.@nospecializeinfer function _jax_refuse_methods(ctx::_JaxContext, @nospecialize(f), choices)
+# `given` are the types of the arguments before `_jax_type_bounds` widened them to those of `choices`.
+Base.@nospecializeinfer function _jax_refuse_methods(ctx::_JaxContext, @nospecialize(f), choices, given = nothing)
     f isa Union{_JaxClosure,_JaxLambda} && return nothing
     methods = _unique(m.method for ts in choices for m in _runtime_call(_jax_selected_methods, f, ts)
-                      if !_jax_loses_entries(m.spec_types, Base.signature_type(f, Tuple{ts...})))
+                      if !_jax_loses_entries(m.spec_types, Base.signature_type(f, Tuple{ts...}),
+                                             Base.signature_type(f, Tuple{something(given, ts)...})))
     length(methods) > 1 && !_all_of(m -> _record_library_module(m.module), methods) &&
         _jax_error("which method of ", _jax_function_text(f), " a value selects depends on its Julia type",
                    _jax_where(ctx))
@@ -11751,10 +11753,10 @@ end
 # A type that is not concrete can be only what is known of a value's type, which
 # is then some subtype of it.
 function _jax_same_type(@nospecialize(S), @nospecialize(T))
-    S, T = _jax_any_array(S), _jax_any_array(T)
+    A, B = _jax_any_array(S), _jax_any_array(T)
     exact(X) = isconcretetype(X) || X === Union{}
-    exact(S) && exact(T) && return S === T
-    _jax_no_common_value(S, T) ? false : nothing
+    exact(A) && exact(B) && return A === B
+    _jax_no_common_value(A, B, S) || _jax_no_common_value(B, A, T) ? false : nothing
 end
 # `T` without what is not known of an array: a view, a range, a `BitVector` and a `Vector` are
 # all one array in JAX, and `T` can name another of them than Julia has.
@@ -11769,37 +11771,62 @@ function _jax_any_array(@nospecialize(T))
     _any_of(P -> P isa Type && _jax_any_array(P) !== P, T.parameters) || return T
     T <: Tuple ? Tuple{map(_jax_any_array, T.parameters)...} : Base.typename(T).wrapper
 end
-# Whether no value of the type `S`, which is known of a value, is a `T`. The `<:` of an array type that
-# `_jax_any_array` widened also takes entries of type `Union{}`: Julia intersects
+# Whether no value of the type `S`, which is known of a value, is a `T`. `S` can be wider than the
+# type `given` that the value has but for its storage (`_jax_any_array`). Julia intersects
 # `AbstractVector{<:AbstractVector{Float64}}` and `AbstractVector{<:AbstractVector{Int}}` to
-# `AbstractVector{Union{}}`. The entries of the value have a type, so it is no such array.
-_jax_no_common_value(@nospecialize(S), @nospecialize(T)) =
-    (common = typeintersect(S, T)) === Union{} || _jax_loses_entries(common, S)
-# Whether `T`, a part of the type `S`, has entries of type `Union{}` where `S` has others. Where `S`
-# says nothing of its entries (`Any`), they can have that type.
-function _jax_loses_entries(@nospecialize(T), @nospecialize(S))
+# `AbstractVector{Union{}}`, and `Union{}[]` is both. Where all that is known is such a bound, the
+# value can be that array. One of the type `Vector{Vector{Float64}}` has entries of another type.
+_jax_no_common_value(@nospecialize(S), @nospecialize(T), @nospecialize(given)) =
+    (common = typeintersect(S, T)) === Union{} || _jax_loses_entries(common, S, given)
+# Whether `T`, a part of the type `S`, has entries of type `Union{}` where `given` states others.
+# Where `S` says nothing of its entries (`Any`), they can have that type.
+function _jax_loses_entries(@nospecialize(T), @nospecialize(S), @nospecialize(given))
     T isa Type && S isa Type && T !== S || return false
     T === Union{} && return S !== Any
-    T isa Union && return _all_of(P -> _jax_loses_entries(P, S), Base.uniontypes(T))
-    S isa Union && return _all_of(P -> _jax_no_common_value(P, T), Base.uniontypes(S))
+    T isa Union && return _all_of(P -> _jax_loses_entries(P, S, given), Base.uniontypes(T))
+    S isa Union && return _jax_states_entries(given) &&
+        _all_of(P -> _jax_no_common_value(P, T, given), Base.uniontypes(S))
     # The parameters of `Union{Vector{E},Matrix{E}} where E` are not one type's.
-    Base.unwrap_unionall(T) isa DataType && Base.unwrap_unionall(S) isa DataType || return false
-    T <: AbstractArray && S <: AbstractArray &&
-        return _jax_loses_entries(_jax_parameter_bound(T, AbstractArray, 1), _jax_parameter_bound(S, AbstractArray, 1))
-    T <: Tuple && S <: Tuple || return false
-    n = length(Base.unwrap_unionall(T).parameters)
-    n == length(Base.unwrap_unionall(S).parameters) &&
-        _any_of(i -> _jax_loses_entries(_jax_parameter_bound(T, Tuple, i), _jax_parameter_bound(S, Tuple, i)), 1:n)
+    D, E = Base.unwrap_unionall(T), Base.unwrap_unionall(S)
+    D isa DataType && E isa DataType || return false
+    T <: AbstractArray && S <: AbstractArray && return _jax_states_entries(given) &&
+        _jax_loses_entries(_jax_parameter_bound(T, AbstractArray, 1), _jax_parameter_bound(S, AbstractArray, 1), given)
+    n = length(D.parameters)
+    T <: Tuple && S <: Tuple && n == length(E.parameters) || return false
+    # One field can have entries that another leaves open.
+    fields = given isa DataType && given <: Tuple && length(given.parameters) == n
+    _any_of(i -> _jax_loses_entries(_jax_parameter_bound(T, Tuple, i), _jax_parameter_bound(S, Tuple, i),
+                                    fields ? given.parameters[i] : given), 1:n)
+end
+# Whether `T` states the type of the entries of each array in a value of that type.
+# `Vector{Vector{Float64}}` and `AbstractVector{Float64}` do, `AbstractVector{<:Real}` and `Any` do not.
+function _jax_states_entries(@nospecialize(T), inside = Base.IdSet{Any}())
+    T isa Union && return _all_of(P -> _jax_states_entries(P, inside), Base.uniontypes(T))
+    T isa Type || return false
+    T <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing} && return true
+    if T <: AbstractArray
+        E = Base.unwrap_unionall(T) isa DataType ? _jax_parameter(T, AbstractArray, 1) : nothing
+        return E isa Type && !Base.has_free_typevars(E) && _jax_states_entries(E, inside)
+    end
+    T <: Tuple && T isa DataType && return _all_of(P -> _jax_states_entries(P, inside), T.parameters)
+    isconcretetype(T) || return false
+    # A struct can hold another of its own type.
+    T in inside && return true
+    push!(inside, T)
+    _all_of(P -> _jax_states_entries(P, inside), fieldtypes(T))
 end
 # The parameter `i` that `T` gives its supertype `A`, or the bound of one that `T` leaves open.
 # (`eltype(AbstractVector{<:Real})` is `Any`.)
 function _jax_parameter_bound(@nospecialize(T), @nospecialize(A), i)
+    P = _jax_parameter(T, A, i)
+    Base.rewrap_unionall(P isa TypeVar ? P.ub : P, T)
+end
+function _jax_parameter(@nospecialize(T), @nospecialize(A), i)
     D = Base.unwrap_unionall(T)::DataType
     while D.name !== Base.typename(A)
         D = supertype(D)
     end
-    P = D.parameters[i]
-    Base.rewrap_unionall(P isa TypeVar ? P.ub : P, T)
+    D.parameters[i]
 end
 function _jax_held_function(v::_PyVal)
     f = v.T isa _JaxCallable ? v.T.f :
@@ -12896,12 +12923,17 @@ function _jax_isa_type(x, code = nothing, take = true)
     types = choice !== nothing && choice.code == code ? (take ? choice.yes : choice.no) : _jax_type_bounds(x)
     length(types) == 1 ? only(types) : Union{types...}
 end
+# The type of `x` that `_jax_isa_type` widens.
+function _jax_unwidened_type(x)
+    types = _jax_value_types(x)
+    length(types) == 1 ? only(types) : Union{types...}
+end
 # An abstract annotation is an upper bound. Only disjoint types prove
 # false. Every possible source type must give the same answer to fold it.
-function _jax_isa_answer(@nospecialize(S), @nospecialize(T))
+function _jax_isa_answer(@nospecialize(S), @nospecialize(T), @nospecialize(given))
     S isa Type && T isa Type || return nothing
     S <: T && return true
-    _jax_no_common_value(S, T) && return false
+    _jax_no_common_value(S, T, given) && return false
     nothing
 end
 function _jax_test_target(ctx, target, operation)
@@ -12922,12 +12954,13 @@ function _jax_test_type(ctx::_JaxContext, x::_PyVal, @nospecialize(T), operation
     # Integer and floating-point promotion stays inside Real. A test of
     # that whole family needs no extra probes of unrelated expressions.
     invariant = S isa Type && T isa Type && S <: Real && Real <: T
-    answer = _jax_note_type!(_jax_isa_answer(S, T), !invariant)
+    given = _jax_unwidened_type(x)
+    answer = _jax_note_type!(_jax_isa_answer(S, T, given), !invariant)
     answer === nothing || return _jax_literal(answer)
     choice = _jax_isa_choice(x)
     if choice !== nothing
-        yes = _jax_isa_answer(_jax_isa_type(x, choice.code, true), T)
-        no = _jax_isa_answer(_jax_isa_type(x, choice.code, false), T)
+        yes = _jax_isa_answer(_jax_isa_type(x, choice.code, true), T, given)
+        no = _jax_isa_answer(_jax_isa_type(x, choice.code, false), T, given)
         if yes !== nothing && no !== nothing
             yes == no && return _jax_literal(yes)
             test = _PyVal(choice.code, Bool, choice.static)
@@ -18013,6 +18046,9 @@ in HAVE order. Omitted ports use their declarations. For example, an
 the element type and rank, so the module uses dense storage by default.
 Julia can still receive a view. Export stops if that distinction would
 change a type test or select a different user method.
+A type given in `types` also settles the entries: with `types = (v = Vector{Float64},)`,
+the module reads a declared `v::AbstractVector{<:Real}` as numbers of type `Float64`,
+also where `v` is empty.
 One module serves every size of the same program.
 A tuple HAVE is passed as a Python tuple. A named-tuple HAVE is passed as a
 `dict` by field name, `{"scale": 0.7, "w": w}` in any order, or as a tuple in

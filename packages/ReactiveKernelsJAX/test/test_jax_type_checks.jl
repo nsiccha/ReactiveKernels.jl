@@ -341,6 +341,25 @@ for f in (:nested_kind, :nested_test, :nested_storage)
         r = $f(records, x)
     end
 end
+@traceable entries_kind(v::AbstractVector{<:AbstractVector{Int}}, s) = 2s
+@traceable entries_kind(v::AbstractVector, s) = 3s
+@traceable entries_test(v, s) = v isa AbstractVector{<:AbstractVector{Int}} ? 2s : 3s
+@traceable entries_same(v, s) = typeof(v) === Vector{Union{}} ? 2s : 3s
+for f in (:entries_kind, :entries_test, :entries_same), (from, v) in ((:rows, :rows), (:copied, :(copy(rows))))
+    @eval @kernel $(Symbol(f, :_of_, from))(x::Float64, rows::Vector{Vector{Float64}}) = begin r = $f($v, x) end
+end
+@kernel entries_same_of_declared(x::Float64, rows::AbstractVector{<:Real}) = begin r = entries_same(rows, x) end
+@traceable entries_storage(v::Vector, s) = 2s
+@traceable entries_storage(v::AbstractVector, s) = 3s
+@kernel entries_storage_of_declared(x::Float64, rows::AbstractVector{<:Real}) = begin r = entries_storage(rows, x) end
+@traceable entries_pair(p::Tuple{AbstractVector{<:AbstractVector{Int}},Any}, s) = 2s
+@traceable entries_pair(p::Tuple, s) = s^2
+@kernel entries_beside_open(x::Float64, rows::Vector{Vector{Float64}}, w::AbstractVector{<:Real}, v::AbstractVector{Float64}) = begin
+    a = entries_kind(rows, x) * sum(w)
+    b = entries_test(rows, x) + sum(v)
+    c = entries_pair((rows, w), x)
+    r = a + b + c
+end
 @kernel divided(c::Float64, d::Int64) = begin r = div(c, d) end
 @kernel divided_by_float(c::Int64, d::Float64) = begin r = div(c, d) end
 @kernel divided_single(c::Float32, d::Int64) = begin r = div(c, d) end
@@ -862,20 +881,50 @@ end
 
 @testset "jax_source: arrays whose entries have a known type" begin
     J = ReactiveKernelsJAX
-    known(T) = J._jax_any_array(T)
-    flat, deep = known(Vector{Vector{Float64}}), known(Vector{Vector{Vector{Float64}}})
-    A = AbstractArray
-    for (S, T, disjoint) in ((deep, A{<:A{<:Number}}, true), (deep, A{<:A{<:Vector}}, false),
-                             (flat, A{<:A{<:Integer}}, true), (flat, A{<:A{<:Number}}, false),
-                             (Tuple{deep,Int}, Tuple{A{<:A{<:Number}},Int}, true),
-                             (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector{<:Integer}}, true),
-                             (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector}, false),
-                             (Union{flat,Int}, A{<:A{<:Integer}}, true), (Union{flat,Int}, Int, false),
-                             # Nothing is known of the entries, or they have no type.
-                             (AbstractVector, Vector{Union{}}, false),
-                             (flat, Union{A{E,1},A{E,2}} where {E<:AbstractVector}, false),
-                             (Vector{Union{}}, AbstractVector{Union{}}, false))
-        @test J._jax_no_common_value(S, T) == disjoint
+    A, F = AbstractArray, Float64
+    flat, deep = Vector{Vector{F}}, Vector{Vector{Vector{F}}}
+    for (given, T, disjoint) in ((deep, A{<:A{<:Number}}, true), (deep, A{<:A{<:Vector}}, false),
+                                 (flat, A{<:A{<:Integer}}, true), (flat, A{<:A{<:Number}}, false),
+                                 (Tuple{deep,Int}, Tuple{A{<:A{<:Number}},Int}, true),
+                                 (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector{<:Integer}}, true),
+                                 (Tuple{flat,flat}, Tuple{A{T},A{T}} where {T<:AbstractVector}, false),
+                                 (Union{flat,Int}, A{<:A{<:Integer}}, true), (Union{flat,Int}, Int, false),
+                                 # Nothing is known of the entries, or they have no type.
+                                 (AbstractVector, Vector{Union{}}, false),
+                                 (flat, Union{A{E,1},A{E,2}} where {E<:AbstractVector}, false),
+                                 (Vector{Union{}}, AbstractVector{Union{}}, false),
+                                 # Another field leaves its entries open, or this one does.
+                                 (Tuple{AbstractVector{<:Real},flat}, Tuple{Any,A{<:A{<:Integer}}}, true),
+                                 (Tuple{AbstractVector{<:AbstractVector{F}},flat}, Tuple{A{<:A{<:Integer}},Any}, false),
+                                 (Tuple{Tuple{deep,Int},F}, Tuple{Tuple{A{<:A{<:Number}},Int},F}, true),
+                                 (Tuple{Tuple{AbstractVector{<:AbstractVector{F}},Int},F}, Tuple{Tuple{A{<:A{<:Integer}},Int},F}, false))
+        S = J._jax_any_array(given)
+        @test J._jax_no_common_value(S, T, given) == disjoint
+        # Where the bound is all that is known, the value can be `Union{}[]`.
+        @test !J._jax_no_common_value(S, T, S)
+    end
+    for (T, stated) in ((Vector{Vector{Float64}}, true), (AbstractVector{Float64}, true), (AbstractArray{Float64}, true),
+                        (AbstractVecOrMat{Float64}, true), (Tuple{Vector{Float64},Int}, true), (Float64, true), (Real, true),
+                        (@NamedTuple{a::Vector{Float64}}, true), (Vector{Union{}}, true),
+                        (AbstractVector{<:Real}, false), (Vector{<:AbstractVector{Float64}}, false), (AbstractVector, false),
+                        (Vector{AbstractVector{<:Real}}, false), (Vector{Any}, false), (Any, false), (nothing, false),
+                        (Tuple{AbstractVector{<:Real},Int}, false), (Union{Vector{Float64},AbstractVector{<:Real}}, false),
+                        (@NamedTuple{a::AbstractVector{<:Real}}, false))
+        @test J._jax_states_entries(T) == stated
+    end
+    ctx = J.Context(J._JaxModule(), J._JaxScope(), nothing, @__MODULE__, Dict{Symbol,J.Operand}(), nothing)
+    tested(S, T) = J.call(ctx, isa, [J.Operand("x", S), J.type_value(T)])
+    identical(S, T) = J.call(ctx, ===, [J.call(ctx, typeof, [J.Operand("x", S)]), J.type_value(T)])
+    for (declared, given, T) in ((AbstractVector{<:AbstractVector{Float64}}, Vector{Vector{Float64}}, AbstractVector{<:AbstractVector{Int}}),
+                                 (AbstractVector{<:AbstractVector{Float64}}, Vector{Vector{Float64}}, Vector{Union{}}),
+                                 (AbstractVector{<:AbstractVector{<:Number}}, Vector{Vector{Int}}, Vector{Union{}}),
+                                 (AbstractVector{<:Real}, Vector{Int}, Vector{Union{}}))
+        @test Union{}[] isa declared && Union{}[] isa T
+        @test_throws "`isa` cannot be decided" tested(declared, T)
+        @test tested(given, T).code == "False"
+        isconcretetype(T) || continue
+        @test_throws "cannot be decided" identical(declared, T)
+        @test identical(given, T).code == "False"
     end
     K, have = JAXTypeIdentity, (:x, :indices, :y)
     for data in ((:indices, :y), ())
@@ -886,6 +935,35 @@ end
         end
         @test_throws "which method of `nested_storage`" jax_source(K.of_nested_storage; have, data, want = :r)
     end
+    # A value of a branch has the type of one of its arms.
+    arms(types...) = J._jax_with_origin(J.Operand("x", first(types)),
+        (; authored_type_alternatives = types, previous = nothing, authored_direct_branch = false))
+    whole = J.type_value(AbstractVector{<:AbstractVector{Int}})
+    @test J.call(ctx, isa, [arms(flat, Vector{Vector{Float32}}), whole]).code == "False"
+    @test_throws "`isa` cannot be decided" J.call(ctx, isa, [arms(flat, AbstractVector{<:AbstractVector{Float32}}), whole])
+    # `types` settles the entries of an input whose declaration leaves them open, as `eltype` reads
+    # them. Whether the input is a view or a `Vector` stays open.
+    function check(k, args, have, types, grad)
+        native = prepare(k; have, want = :r)(args...)
+        sources = [jax_source(k; have, want = :r, types), jax_source(k; have, want = :r, types, data = have[2:end])]
+        rk_jax_available() || return @test_skip false
+        for got in rk_jax_evaluate_cases([(; src, args, grad = true, prepare = src === sources[2]) for src in sources])
+            @test got.value ≈ native rtol = 1e-14
+            @test got.grad ≈ grad rtol = 1e-14
+        end
+    end
+    have, dense = (:x, :rows), (; rows = Vector{Float64})
+    for f in (:kind, :test, :same), from in (:rows, :copied), rows in ([[1.0, 2.0], [3.0]], Vector{Float64}[])
+        check(getfield(K, Symbol(:entries_, f, :_of_, from)), (0.4, rows), have, nothing, 3)
+    end
+    native = prepare(K.entries_same_of_declared; have, want = :r)
+    @test (native(0.4, Union{}[]), native(0.4, Float64[])) == (0.8, 3 * 0.4)
+    @test_throws "pass a concrete type with `types`" jax_source(K.entries_same_of_declared; have, want = :r)
+    check(K.entries_same_of_declared, (0.4, Float64[]), have, dense, 3)
+    @test_throws "which method of `entries_storage`" jax_source(K.entries_storage_of_declared; have, want = :r, types = dense)
+    # An input with open entries leaves what is known of the others as it is.
+    check(K.entries_beside_open, (0.4, [[1.0], [2.0, 3.0]], [0.5], [2.0]), (:x, :rows, :w, :v), (; w = Vector{Float64}),
+          3 * 0.5 + 3 + 2 * 0.4)
 end
 
 @testset "jax_source: division and rounding in each mode" begin
