@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.32
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, or `isequal` with a `Symbol`, as NLopt does, no longer discards the compiled
+  code of `jax_source`. With ReactiveKernels 0.2.462 this also holds for the code that `jax_source` uses
+  from there. The generated modules are unchanged.
+
 ## 0.1.31
 
 - `jax_source` now recognizes the `Array` returned by `zeros` and `ones`

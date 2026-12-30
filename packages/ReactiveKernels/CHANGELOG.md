@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type could discard
+  compiled code of ReactiveKernels, which Julia then compiled again. A method for `similar` like the one
+  in CategoricalArrays discarded 28 functions of the package image. After a first `jax_source`, methods
+  like those of JSON for `foreach`, DataStructures for the keys of a dictionary, NLopt for `isequal` and
+  CategoricalArrays for `similar` discarded 48, 11, 12 and 208 functions. After a first `cpp_source`,
+  the first two discarded 45 and 11. None of these methods discards any now; for `jax_source` this
+  also needs ReactiveKernelsJAX 0.1.32. Values and generated code are unchanged.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as

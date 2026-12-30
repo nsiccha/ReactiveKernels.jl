@@ -1307,7 +1307,7 @@ function _rw_type(x, types::Dict{Symbol,Any})
         return _rw_type(last(x.args), types)
     elseif x.head === :call
         # A name of the program is a value, not a function of the core's module.
-        x.args[1] isa Symbol && haskey(types, x.args[1]) && return nothing
+        _symbol_haskey(types, x.args[1]) && return nothing
         f, inputs = _rw_resolve(x.args[1], @__MODULE__), Any[_rw_type(a, types) for a in x.args[2:end]]
     elseif x.head === :ref
         f, inputs = getindex, Any[_rw_type(a, types) for a in x.args]
@@ -1382,7 +1382,7 @@ function _rw_plain_writes!(writes, ex, label::Bool = false)
         foreach(a -> Meta.isexpr(a, :(::)) && a.args[1] isa Symbol && push!(writes, a.args[1] => a), ex.args)
     end
     ex.head === :(=) && !label && ex.args[1] isa Symbol && push!(writes, ex.args[1] => ex.args[2])
-    foreach(a -> _rw_plain_writes!(writes, a, ex.head in (:tuple, :parameters)), ex.args)
+    foreach(a -> _rw_plain_writes!(writes, a, _symbol_in(ex.head, (:tuple, :parameters))), ex.args)
     writes
 end
 
@@ -1720,8 +1720,8 @@ function _rw_shared_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol, p
     if types isa _RwTypes && !number
         f, (first, again) = operands[end - 1], _rw_twice(ctx, x)
         terms = _rw_asked(:_rw_term_function, :_rw_term_operand, f, (first, again))
-        once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn), Expr(:call, _rw_helper(part), operands[1:end - 1]..., again))
-        return _rw_emit(ctx, outer, helper, outer.args[1], operands[1:end - 2]..., terms..., once)
+        once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn), Expr(:call, _rw_helper(part), _slice(operands, 1:length(operands) - 1)..., again))
+        return _rw_emit(ctx, outer, helper, outer.args[1], _slice(operands, 1:length(operands) - 2)..., terms..., once)
     end
     number || _rw_site_operand(x) ||
         return Expr(:call, GlobalRef(@__MODULE__, :_rw_shared), _rw_helper(helper), _rw_helper(part),
@@ -2401,7 +2401,7 @@ end
 function _rw_count_written!(counts, writes, ex)
     ex isa Expr && !(ex.head in _RW_OPAQUE) || return
     foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_written_names(writes.found, ex))
-    foreach(a -> _rw_count_written!(counts, writes, a), ex.args)
+    _each(a -> _rw_count_written!(counts, writes, a), ex.args)
 end
 
 function _rw_count_name!(counts, writes, name::Symbol, n)
@@ -2664,7 +2664,7 @@ function _rw_number_arms(ex::Expr, ctx::_RwContext, scope::_RwScope)
     end
     for few in sets
         rewritten = form(few)
-        test = foldr((a, b) -> Expr(:&&, a, b), unique!(reduce(vcat, [tests[name] for name in few])))
+        test = foldr((a, b) -> Expr(:&&, a, b), _unique!(identity, reduce(vcat, [tests[name] for name in few])))
         push!(arms, (test, _rw_expr(rewritten, ctx, scope)))
     end
     empty!(ctx.loops)
