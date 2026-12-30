@@ -30,7 +30,11 @@ _cell_row_method(::typeof(_stack_rows)) =
 # rows only instead of the whole recipe at every read. Like the scalar reads,
 # the selection stays inlined, keeping the recipe visible to scalar
 # replacement (below).
-@inline function Base.getindex(a::_CellArray, I...)
+#
+# Leave mixed Cartesian indices to Base. Its _mapreducedim! reads vectors as
+# A[i, CartesianIndex()]. A catch-all here makes Julia 1.12 invalidate those
+# reductions and their callers, including the lowering, on image load.
+@inline function Base.getindex(a::_CellArray, I::Vararg{Union{Integer,AbstractArray,Colon}})
     J = to_indices(a, I)
     @boundscheck checkbounds(a, J...)
     _cell_array_select(a, J)
