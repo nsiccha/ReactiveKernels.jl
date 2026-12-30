@@ -13246,6 +13246,10 @@ function _inline_generated_call(f, args)
     call
 end
 
+# What an `@inline @generated` function returns. An explicit `return` hands Julia this
+# Expr alone, without the function's own `@inline`, so the mark goes into the Expr.
+_inline_body(ex) = Expr(:block, Expr(:meta, :inline), ex)
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
@@ -13341,7 +13345,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
     # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
-    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    return _inline_body(_native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...]))
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -14198,7 +14202,7 @@ end
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
     # As in _native_array_body_call, keep the generated call's location.
-    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    return _inline_body(_native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...]))
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(
