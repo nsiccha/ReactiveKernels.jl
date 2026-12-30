@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.11
+
+- `wgsl_source` could report failure −9 for an item that Julia evaluates
+  successfully when only one branch calls a helper that requires a `Vector`.
+  The printer now translates supported calls and names the helper and argument
+  types if dispatch still needs Julia's array. Regenerate affected shaders and
+  recompute items previously discarded for this failure.
+  Requires ReactiveKernels 0.2.483.
+
 ## 0.1.10
 
 - `wgsl_source` recognizes constants in Julia 1.14's compiled code. An integer

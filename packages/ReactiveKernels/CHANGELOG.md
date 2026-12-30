@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.483
+
+- When preparing a WebGPU shader, the source reader can translate a positional
+  method that takes a Julia array, such as `twice(x::Vector{Float64}) = 2 .* x`,
+  including calls through another helper. It uses the method Julia selects for
+  the original argument types.
+
 ## 0.2.482
 
 - On Julia 1.14, the Gaussian process sampler could stop with `failed to

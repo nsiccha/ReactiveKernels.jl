@@ -466,13 +466,11 @@ function _device_source(names, body, mod, signature, given, more, result, call =
     (; names, body, mod, signature, given, more, result, read, call)
 end
 
-# Only a source emitter asks providers. Resolve them before building the arena
-# code: a provider needs the types at a call, which the declaration of even a
-# single-method function such as f(x) need not say. The generated dispatch
+# Only a source emitter asks providers or reads a method's lowered code.
+# Resolve both before building the arena code, with the types at a call,
+# which even a single method such as f(x) need not declare. The generated dispatch
 # below then reads only this preparation's code, never the mutable registry.
 function _device_source_callees(p, externals)
-    empty = Base.@lock _SOURCE_PROVIDERS_LOCK isempty(_SOURCE_PROVIDERS)
-    empty && return ProceduresDevice.device_callees(p; externals)
     ProceduresDevice._device_callees((c, calls) -> _device_source_callee(c, calls, externals), p)
 end
 function _device_source_callee(c::Procedures.Mapped, calls, externals)
@@ -483,17 +481,23 @@ function _device_source_callee(c, calls, externals)
     f = c isa KernelCallee ? c : Procedures.callable(c, externals)
     f isa KernelSpec && (f = KernelCallee(f))
     f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals)
-    known, seen = IdDict{Any,Any}(), Set{Type}()
+    known = IdDict{Any,Any}()
+    seen = (calls = Set{Type}(), lowered = Set{Type}(), plain = Set{Type}(), active = Base.IdSet{Any}())
     if f isa Function
         for types in calls
             _device_source_call!(known, seen, typeof(f), types)
         end
+        _left(known) === nothing || return ProceduresDevice.OnJulias(f, _left(known))
     else
         _device_source_kernel!(known, seen, _device_prepared(f), calls)
     end
     _device_binding(f, known)
 end
 function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
+    # Most kernels call only Julia and ReactiveKernels. No method of the
+    # author's can need a different array signature in that case.
+    no_providers = Base.@lock _SOURCE_PROVIDERS_LOCK isempty(_SOURCE_PROVIDERS)
+    no_providers && _found_at(_names_helper, k) === nothing && return
     # The type of a call names a derivative rule, but not the plan of its loops.
     foreach(f -> f isa _MathRule && (_rules_by_type(known)[typeof(f)] = f), k.callables)
     native = _native_generated_function(_compile_as_written(_device_ast(k)))
@@ -503,16 +507,22 @@ function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
         _device_source_calls!(known, seen, signature)
     end
 end
+function _names_helper(ex, value)
+    Meta.isexpr(ex, (:call, :block)) && return false
+    f = ex isa Function ? ex : value(ex)
+    f isa Function && !_ours_or_julias(_module_of(f))
+end
 _rules_by_type(known) = get!(() -> IdDict{Any,Any}(), known, _rules_by_type)
 
 # Read the calls before Julia inlines them. In particular a loop body is
-# visible even when the example input is empty. Follow only code that the
-# arena translator itself can rewrite.
-function _device_source_calls!(known, seen, signature; supplied = false)
+# visible even when the example input is empty. In a method the translator
+# cannot rewrite, check dispatch without requesting any sources.
+function _device_source_calls!(known, seen, signature; supplied = false, plain = false)
     entries = _code_typed_by_type(signature; optimize = false)
-    length(entries) == 1 || return
+    length(entries) == 1 || return false
     code = first(only(entries))
-    code isa Core.CodeInfo || return
+    code isa Core.CodeInfo || return false
+    lowered = false
     for (i, stmt) in pairs(code.code)
         ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
         Meta.isexpr(ex, :call) || continue
@@ -520,18 +530,70 @@ function _device_source_calls!(known, seen, signature; supplied = false)
         callee = _pr_ir_value(code, first(ex.args))
         F = Core.Compiler.widenconst(callee)
         if F isa DataType && F <: _MathRule
+            plain && continue
             rule = callee isa Core.Const ? callee.val : get(_rules_by_type(known), F, nothing)
             types = Any[inferred(x) for x in @view ex.args[2:end]]
             known_types = all(T -> T isa Type && isconcretetype(T), types)
-            if rule !== nothing && known_types && !(Tuple{F,types...} in seen)
-                push!(seen, Tuple{F,types...})
+            if rule !== nothing && known_types && !(Tuple{F,types...} in seen.calls)
+                push!(seen.calls, Tuple{F,types...})
                 _device_source_kernel!(known, seen, _rule_kernel(rule, known), (types,))
             end
             continue
         end
         F isa DataType && F <: Function && (F <: _KernelSource || !_ours_or_julias(parentmodule(F))) || continue
         makes = supplied && inferred(Core.SSAValue(i)) <: Array
-        _device_source_call!(known, seen, F, Any[inferred(x) for x in @view ex.args[2:end]], makes)
+        types = Any[inferred(x) for x in @view ex.args[2:end]]
+        all(T -> T isa Type && isconcretetype(T), types) || continue
+        if plain
+            _check_plain_call!(known, seen, F, types)
+            continue
+        end
+        _device_source_call!(known, seen, F, types, makes)
+        # A different call of the same function may still use ordinary dispatch.
+        lowered |= Tuple{F,types...} in seen.lowered
+    end
+    lowered
+end
+# If a caller stays as written, so do all its calls. A broader overload
+# can then give a number of its own. No missing method remains in the
+# shader's code to diagnose. Check this call with the original types.
+function _check_plain_call!(known, seen, F, types)
+    Base.issingletontype(F) && any(T -> T <: AbstractArray, types) || return
+    call = Tuple{F,types...}
+    call in seen.plain && return
+    push!(seen.plain, call)
+    selected = Base._which(call; raise = false)
+    selected === nothing && return
+    f = F.instance
+    if _only_julias(selected.method.sig) && _another_in_storage(f, types, selected.method)
+        return _leave!(known, string("the call to `", nameof(f), "` with ", join(types, ", "),
+            " could reach a different method with an item's arrays"))
+    end
+    _follow_device_calls!(known, seen, f, call; plain = true)
+    nothing
+end
+# A union can name a Vector in one arm and take the item's array in the
+# other. Test the signatures with the types that stand for these arrays.
+function _another_in_storage(f, types, selected)
+    function stored(T)
+        T <: AbstractArray && _has_julias(T) || return T
+        E, N = eltype(T), ndims(T)
+        T <: Union{Array,BitArray} && return ProceduresDevice._AsArray{E,N}
+        # A view of an Array in Julia can have an arena array for its parent.
+        T <: SubArray && return SubArray{E,N,<:ProceduresDevice.DeviceArray}
+        T <: Union{Base.ReshapedArray,PermutedDimsArray} && return ProceduresDevice._Viewed{E,N}
+        AbstractArray{E,N}
+    end
+    in_storage = Tuple{typeof(f),map(stored, types)...}
+    !(in_storage <: selected.sig) && any(m -> m !== selected && typeintersect(in_storage, m.sig) !== Union{}, methods(f))
+end
+function _follow_device_calls!(known, seen, f, call; plain = false)
+    f in seen.active && return false
+    push!(seen.active, f)
+    try
+        _device_source_calls!(known, seen, call; plain)
+    finally
+        delete!(seen.active, f)
     end
 end
 # A package may spell an allocation in its supplied body through a dispatcher,
@@ -549,15 +611,37 @@ function _forwarded_allocation(f, types)
     all(a -> a isa Number || a isa Symbol && a in names, args) || return nothing
     (names, Expr(:call, GlobalRef(Base, nameof(maker)), args...), mod)
 end
+# A positional call can select a method for an Array that an array of the
+# arena would miss. Read that method, and the functions through which it
+# was called, with Julia's original argument types. An ordinary helper
+# that reaches no such call keeps its original code.
+function _device_lowered_method!(known, seen, f, types, signature, call)
+    any(T -> T <: AbstractArray, types) || return nothing
+    plain() = _check_plain_call!(known, seen, typeof(f), types)
+    # An arena array of Bool can stand for either a BitArray or an Array.
+    any(T -> T <: Array, types) || return plain()
+    any(T -> T <: AbstractArray && eltype(T) === Bool, types) && return plain()
+    f in seen.active && return plain()
+    source = _lowered_source(f, types)
+    source isa Tuple || return plain()
+    names, body, mod, trailing = source
+    trailing === nothing && length(names) == length(types) || return plain()
+    m = _device_source(names, body, mod, signature, Symbol[], false, nothing, call)
+    needed = _only_julias(signature)
+    isempty(_called_by(m)) || (needed |= _follow_device_calls!(known, seen, f, call))
+    needed || return nothing
+    push!(seen.lowered, call)
+    m
+end
 function _device_source_call!(known, seen, F, types, makes = false)
     all(T -> T isa Type && isconcretetype(T), types) || return
     call = Tuple{F,types...}
-    call in seen && return
-    push!(seen, call)
+    call in seen.calls && return
+    push!(seen.calls, call)
     F <: _KernelSource && return _device_source_calls!(known, seen, call)
     Base.issingletontype(F) && !_ours_or_julias(parentmodule(F)) || return
     f = F.instance
-    selected = Base._which(call)
+    selected = Base._which(call; raise = false)
     selected === nothing && return
     signature = selected.method.sig
     sources = _sources_of(f, known)
@@ -565,12 +649,18 @@ function _device_source_call!(known, seen, F, types, makes = false)
     if recorded === nothing
         source = _provided_source(f, types)
         source === nothing && makes && (source = _forwarded_allocation(f, types))
-        # A source with keyword formals needs a keyword sorter, which the
-        # arena translator does not build.
-        source !== nothing && length(source) == 3 || return
-        m = _device_source(source..., signature, Symbol[], false, nothing, call)
+        if source === nothing
+            m = _device_lowered_method!(known, seen, f, types, signature, call)
+            m === nothing && return
+        else
+            # A source with keyword formals needs a keyword sorter, which the
+            # arena translator does not build.
+            length(source) == 3 || return _check_plain_call!(known, seen, F, types)
+            m = _device_source(source..., signature, Symbol[], false, nothing, call)
+        end
         isempty(sources.signatures) && append!(sources.signatures, (method.sig for method in methods(f)))
         push!(sources.methods, m)
+        source === nothing && return  # already followed its native calls
     else
         m = sources.methods[recorded]
     end
