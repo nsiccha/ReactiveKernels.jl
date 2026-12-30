@@ -5652,15 +5652,17 @@ Base.@nospecializeinfer _jax_written_position(@nospecialize(f)) = f === filter! 
 Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::Dict{Tuple{Any,Int},Bool};
                                                  perhaps = false, returned = nothing, call = nothing)
     k == _jax_written_position(f) && return true
-    sources = _jax_recorded_sources(f)
-    selected = call === nothing ? sources : filter(s -> _jax_may_select(s, call), sources)
-    key = (length(selected) == length(sources) ? typeof(f) : call, perhaps ? -k : k)
+    # What no method writes, this call does not.
+    call === nothing || _jax_may_write(f, k, memo; perhaps, returned) || return false
+    key = (call === nothing ? typeof(f) : call, perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
+    sources = _jax_recorded_sources(f)
+    call === nothing || (sources = filter(s -> _jax_may_select(s, call), sources))
     # A caller's other callees can reach this same function. Their analysis
     # needs the same summaries of its returned aliases and stores.
     returned = returned === nothing ? _AnyTable() : _jax_function_facts(returned)
-    written = any(selected) do (names, body, mod, vararg, captures)
+    written = any(sources) do (names, body, mod, vararg, captures)
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
