@@ -78,8 +78,10 @@ Copy an array before writing to it or passing it back as an input.
   its arguments: ReactiveKernels does not look into it. The same goes for a C
   function, and for a function that arrives in an input whose type does not name
   it, such as an entry of a `Vector{Function}`.
-- A helper can **return** an input or a view of it without writing anything.
-  For `g(x) = x`, the check can miss the write in `b = g(x); b[1] = v`.
+- If ReactiveKernels cannot inspect a helper, you are also responsible for
+  writes through its result. A helper can **return** an input or a view of
+  it without writing anything. For `g(x) = x`, the check can miss that
+  `b = g(x); b[1] = v` writes into `x`.
   Even `copy` of a broadcast with no dimensions returns the scalar result,
   which can itself be the input array. With `w = Base.broadcasted(identity, Ref(x))`,
   `b = copy(w)` gives `b === x`, so `b[1] = 7` changes `x`.
