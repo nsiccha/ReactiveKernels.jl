@@ -13181,14 +13181,16 @@ end
 # The `_PlateCall` methods, one per operand count and program type. Each
 # operand's type is a parameter of its own: Julia does not otherwise specialize
 # a method on a `Function` it only passes on, and a plate program receives its
-# callables as operands.
+# callables as operands. Evaluate the Expr directly here and for literal bodies.
+# on 1.14, @eval gives the @inline call its own location, hiding the program's.
 for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local arguments = Any[Symbol("argument", index) for index in 1:count]
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} =
-            $(_native_body_call_expr(F, :(getfield(call, :program)), arguments))
+        local body = _native_body_call_expr(F, :(getfield(call, :program)), arguments)
+        Core.eval(@__MODULE__,
+            :(@noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} = $body))
     end
 end
 
@@ -13219,8 +13221,9 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} =
-            $(_native_body_call_expr(F, :f, arguments; boundary = false))
+        local body = _native_body_call_expr(F, :f, arguments; boundary = false)
+        Core.eval(@__MODULE__,
+            :(@noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} = $body))
     end
 end
 @noinline _literal_body_call(f::G, args::Vararg{Any,N}) where {G,N} = f(args...)
@@ -14388,7 +14391,7 @@ _native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args) where {F} =
     primal = _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
     differentiated = _differentiated_body_call_expr(F, :(k.f),
         Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
-    :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
+    return :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
 
 # A plate lane: the kernel-owned buffer of a plate computed inside another
