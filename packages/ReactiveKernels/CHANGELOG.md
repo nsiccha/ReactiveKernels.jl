@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.474
+
+- When several child calls can produce the same result, planning now
+  considers the work needed for their argument checks. A call whose
+  argument is unavailable or depends on its own result can give way to
+  another call. The selected call still checks its declared arguments.
+- Wrapping a kernel with a typed result keeps the conversion on the
+  recipe that produces it and avoids a redundant identity step.
+  **Breaking:** supplying that result through an internal alias in
+  `have` can now raise `MethodError` where a wrapper lost the type
+  check. Supply a value of the declared type, such as `4.0` for
+  `Float64`, or let the recipe compute it.
+
 ## 0.2.473
 
 - With bounds checks forced on, a plate that sums over dense matrices with matching
