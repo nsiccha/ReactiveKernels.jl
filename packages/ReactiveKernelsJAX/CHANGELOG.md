@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.29
+## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
   a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
@@ -70,6 +70,12 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.29
+
+- `jax_source` now emits `convert(Float32, flag ? x64 : x32)` for a choice
+  between `Float64` and `Float32`, including a choice returned by a helper.
+  The result has type `Float32` on either branch.
 
 ## 0.1.28
 

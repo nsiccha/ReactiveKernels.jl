@@ -182,9 +182,9 @@ are recorded in the git history only.
   Loading DataStructures can still make Julia recompile some expression rewrites.
 - `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
   `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
-  ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.29 and ReactiveKernelsJS 0.1.13.
+  ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.30 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
-  ReactiveKernelsJAX, under 0.1.29.
+  ReactiveKernelsJAX, under 0.1.30.
 
 ## 0.2.459
 
