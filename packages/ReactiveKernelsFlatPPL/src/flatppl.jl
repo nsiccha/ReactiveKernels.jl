@@ -845,7 +845,7 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
             return cell_length(ctx, items(only(args)).column)
         (f === vcat || f === RK._native_vcat) && !broadcast &&
             return any(is_cell_column, args) ? join_columns!(ctx, args) : cell_vcat!(ctx, args)
-        broadcast && any(is_cell_vector, args) || unsupported("operation $f on ragged cells")
+        broadcast && any(is_cell_vector, args) || return unhandled_cell_call(ctx, f, args, broadcast)
         if length(args) == 2 && all(is_cell_vector, args) &&
            (f === (*) || f === RK._native_mul || f === (+) || f === (-))
             a, b = items.(args)
@@ -2128,7 +2128,11 @@ end
 # Blocks of one length, as one vector for each cell.
 function scan_argument!(ctx, inner, x::BlockColumn, name, whole)
     x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
-    scan_argument!(ctx, inner, map_cells(cell_values!(ctx, x, equal_layout(ctx, x)), false), name, whole)
+    blocks, width = uniform_blocks(cell_values!(ctx, x, equal_layout(ctx, x)))
+    # A packed view and an elementwise calculation on it have different
+    # Julia types even though the target passes both as split blocks.
+    T = x isa BlockViews ? Base.promote_op(view, x.source.julia_type, UnitRange{Int}) : Vector{Float64}
+    scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing, T), name, whole)
 end
 
 @noinline function scan_argument!(ctx, inner, x::Term, name, whole)

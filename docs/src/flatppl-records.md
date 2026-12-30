@@ -175,6 +175,20 @@ src = flatppl_source(smooth, (x=[0.1, 0.3, 0.5], a=0.8))
 print(src)
 ```
 
+To start the recurrence anew for each series, call the helper inside a
+plate. The series must have the same positive length. The result contains
+the first series followed by the second, in cell order.
+
+```@example flatpplrecords
+@kernel smooth_each(series, a) = begin
+    y = plate(series) do x
+        smooth_series(x, a)
+    end
+end
+series = [[0.1, 0.3], [0.5, -0.2]]
+print(flatppl_source(smooth_each, (; series, a=0.8)))
+```
+
 Before the loop, a helper can call a function that checks input sizes and
 returns `nothing` on success. For example, StanBlocks checks that two
 `vector[n]` arguments have the same length. RK checks the bound inputs
