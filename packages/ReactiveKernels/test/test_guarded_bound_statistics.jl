@@ -310,7 +310,9 @@ end
             @test first(result) ≈ native_rows(X, y, s .* z, sigma)
             reference = reverse_coefficients(rows, s, z, sigma)
             for (a, b) in zip(result, reference)
-                @test usable ? isapprox(a, b; rtol = 1e-10, atol = 1e-12) : isequal(a, b)
+                # Without the statistics both run the same loops, whose sums the compiler may
+                # still add in another order.
+                @test isapprox(a, b; rtol = usable ? 1e-10 : 1e-13, atol = 1e-12)
             end
         end
         @test isequal(inline(ones(k), ones(k), 0.0), rows(ones(k), ones(k), 0.0))
@@ -327,7 +329,9 @@ end
     q = prepare!(cache, inline_coefficients; bound = (; X, y))
     rows = prepare(inline_coefficients; bound = (; X, y), bound_statistics = false)
     for (a, b) in ((0.8, 1.3), (ones(4, 2), ones(4, 2)))
-        @test isequal(q(a, b, 1.0), rows(a, b, 1.0))
+        # Both run the same statements, but the sum is a `@simd` loop, which the compiler may
+        # add in another order in each of two functions.
+        @test q(a, b, 1.0) ≈ rows(a, b, 1.0) rtol = 1e-14
     end
 
     X = CountingMatrix(randn(rng, 24, 4), Ref(0))
@@ -356,8 +360,18 @@ end
                    (Float32.(beta), sigma), ([1, 2], sigma), ([Inf, 1.0], sigma))
         expected = literal(v, s)
         X.products[] = 0
-        @test isequal(k(v, s), expected)
+        actual = k(v, s)
         @test X.products[] == 1
+        if eltype(v) in (Float32, Int)
+            # The two fallback loops can add the 40 negative terms in different
+            # orders. Compare each to a high-precision sum of the same rows.
+            reference = native_rows(X.design, big.(y), v, big(s))
+            @test isfinite(reference)
+            @test actual ≈ reference rtol = n * eps(Float64)
+            @test expected ≈ reference rtol = n * eps(Float64)
+        else
+            @test isequal(actual, expected)
+        end
     end
     for f in (literal, k)
         X.products[] = 0

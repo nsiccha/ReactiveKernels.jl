@@ -60,6 +60,19 @@ end
     end
     return cells
 end
+# The same with an assignment that names no type, so that its value is checked.
+@kernel checked_twin_ports(rate::Float64) = begin
+    log_rate::Float64 = log(rate)
+    @recipe rate = exp(log_rate)
+    logpdf(y::Float64)::Float64 = y * log_rate - rate
+end
+@kernel checked_twin_rows(xs::Vector{Float64}, shift::Float64) = begin
+    cells = plate(xs) do x
+        linked = x + shift
+        checked_twin_ports(; log_rate = linked).logpdf(x)
+    end
+    return cells
+end
 @kernel twin_throwing_rows(xs::Vector{Float64}) = begin
     cells = plate(xs) do x
         argument = throwing_argument(x)
@@ -295,22 +308,24 @@ end
     @test RK._plate_contract_value_types(p)[y.id] === Number
 end
 
-# A formal the called kernel computes itself is checked inside the call. It is
+# A formal the called kernel computes itself is checked inside the call, unless its
+# assignment names a type and so converts the value. It is
 # no argument of the call, so it does not keep the checked loop: the call's
 # own check orders the recipe that produces it behind the call's arguments.
 @testset "a formal its own kernel computes leaves the argument order to the call" begin
-    inner = cell(twin_rows)
-    produced = [c for c in inner.checks if c.f isa RK._AuthoredInputCheck &&
-        !(RK.canon_id(inner.graph, c.input) in Set(RK.canon_id(inner.graph, v.id) for v in inner.have))]
-    # The plan does check the formal it computes.
-    @test !isempty(produced)
-    @test RK._plate_guards_ordered(inner)
-    @test RK._plate_guards_proven(inner, [Float64 for _ in inner.have])
-    k = prepare(twin_rows)
-    @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
-    xs = [-0.5, 0.0, 0.75]
-    @test k(xs, 0.25) ≈ [x * (x + 0.25) - exp(x + 0.25) for x in xs] rtol = 1e-15
-    @test isempty(k(Float64[], 0.25))
+    for (rows, checked) in ((twin_rows, false), (checked_twin_rows, true))
+        inner = cell(rows)
+        produced = [c for c in inner.checks if c.f isa RK._AuthoredInputCheck &&
+            !(RK.canon_id(inner.graph, c.input) in Set(RK.canon_id(inner.graph, v.id) for v in inner.have))]
+        @test isempty(produced) == !checked
+        @test RK._plate_guards_ordered(inner)
+        @test RK._plate_guards_proven(inner, [Float64 for _ in inner.have])
+        k = prepare(rows)
+        @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
+        xs = [-0.5, 0.0, 0.75]
+        @test k(xs, 0.25) ≈ [x * (x + 0.25) - exp(x + 0.25) for x in xs] rtol = 1e-15
+        @test isempty(k(Float64[], 0.25))
+    end
 
     # A call argument that can throw still comes before the body: every
     # statement of the body reads it, the assignment of the formal among them.

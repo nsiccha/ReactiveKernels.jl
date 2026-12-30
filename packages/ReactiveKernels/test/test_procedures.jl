@@ -384,13 +384,26 @@ end
     # A view has no copy of its own type; what is computed from it is copied.
     @test Copy(:tmp, :tmp) in q.body && !(:view in copied(q))
 
-    # Another name for the array, read after a write: one copy cannot separate
-    # the two, so the array keeps its copy per write, and the reason is given.
-    renamed = program((:buf, :other), start, Assign(:other, :buf), repeat_i(fill...))
-    q, _ = check(renamed)
-    @test isempty(in_place(q)) && isempty(copied(q))
-    @test slice_copies(renamed) == slice_copies(q) ==
-        [:buf => "`other` is another name for it (`other = buf`) and is read after a write"]
+    # Another name for the array, read after a write, is copied where it is assigned,
+    # as `previous = copy(x)` before a loop that writes `x`.
+    q, cost = check(program((:buf, :other), start, Assign(:other, :buf), repeat_i(fill...)))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf, :other] && linear(cost)
+    kept = Procedure(:sweeps; inputs = [:col => Vector{Float64}, :n => Int], outputs = (:buf, :other, :total),
+        body = [start, sum_buf, Call(:other, zero_cols, (:col, :n)), Literal(:sweeps, 2),
+            Repeat(:sweeps, [Assign(:other, :buf), repeat_i(fill...), Call(:total, total, :other)])])
+    q, cost = check(kept)
+    @test isempty(slice_copies(kept)) && in_place(q) == Set([:buf]) && copied(q) == [:buf, :other] && linear(cost)
+    # An assignment that runs more often than the writes would copy more than
+    # they do. The array then keeps its copy per write, and the reason is given.
+    for (often, write) in ((repeat_i(Assign(:other, :buf)), write_column(:buf, :n, :col)),
+                           (repeat_i(Assign(:other, :buf), Call(:last, FunctionCallee(:is_last, ==), (:i, :n)),
+                                If(:last, [write_column(:buf, :i, :col)])), sum_buf))
+        renamed = program((:buf, :other), start, Assign(:other, :buf), often, write)
+        q, _ = check(renamed)
+        @test isempty(in_place(q)) && isempty(copied(q))
+        @test only(slice_copies(renamed)) == only(slice_copies(q)) == (:buf =>
+            "`other` is another name for it (`other = buf`), is read after a write, and is assigned more often than the array is written")
+    end
     # Read before the next write, the second name changes nothing.
     q, cost = check(program((:buf, :total), start, repeat_i(fill...), Assign(:other, :buf), Call(:total, total, :other)))
     @test in_place(q) == Set([:buf]) && linear(cost)
@@ -399,9 +412,12 @@ end
         ReplaceSlice(:other, :buf, :n, :col; dimension = 2), write_column(:other, :n, :tmp),
         write_column(:buf, :n, :tmp)))
     @test in_place(q) == Set([:buf, :other]) && copied(q) == [:buf]
-    # An array assigned by a plain assignment keeps its copies.
-    assigned = program(:buf, start, Assign(:kept, :buf), Assign(:buf, :kept), repeat_i(fill...))
-    @test slice_copies(assigned) == [:buf => "`buf = kept` assigns it without a copy"]
+    # An array that an assignment gives a value, as `x = previous` after a rejected
+    # step, is copied there; it keeps its copies where that would be more often.
+    q, cost = check(program(:buf, start, Assign(:kept, :buf), Assign(:buf, :kept), repeat_i(fill...)))
+    @test in_place(q) == Set([:buf]) && copied(q) == [:buf, :buf] && linear(cost)
+    assigned = program(:buf, start, Assign(:kept, :buf), repeat_i(Assign(:buf, :kept)), write_column(:buf, :n, :col))
+    @test slice_copies(assigned) == [:buf => "`buf = kept` assigns it without a copy, more often than it is written"]
     @test isempty(in_place(first(check(assigned))))
 
     # An input that is updated is copied once, on entry; in a `while` and in a

@@ -1135,34 +1135,77 @@ function _spf_factor_steps!(statements::Vector{Pair{Symbol,Any}}, made::Vector{P
     end
     value = c
     if c.head === :call
-        f = _rw_resolve(c.args[1], @__MODULE__)
-        sign = (f === Base.:- || f === Base.abs) && length(c.args) == 2
-        operands = f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
-            f === Base.:^ || f === Base.abs2 || sign ? (2:2) : (1:0)
+        operands = _spf_step_operands(c)
         value = Expr(:call, Any[k in operands ? _spf_factor_steps!(statements, made, a, prefix) : a
                                 for (k, a) in enumerate(c.args)]...)
-        sign && return value
+        f = _rw_resolve(c.args[1], @__MODULE__)
+        (f === Base.:- || f === Base.abs) && length(c.args) == 2 && return value
     end
     name = Symbol(prefix, "_step_", length(statements) + 1)
     push!(statements, name => value)
     push!(made, c => name)
     name
 end
-# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. Each step
-# is checked before the next one reads it: what is computed and then discarded is
-# still differentiated, with a zero adjoint, and zero times an infinite step is NaN.
+# The arguments of the call `c` that are steps of their own: none of a call of the author's.
+function _spf_step_operands(c::Expr)
+    f = _rw_resolve(c.args[1], @__MODULE__)
+    f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
+        f === Base.:^ || f === Base.abs2 || f === Base.inv ||
+        (f === Base.:- || f === Base.abs) && length(c.args) == 2 ? (2:2) : (1:0)
+end
+# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. What is
+# computed and then discarded is still differentiated, with a zero adjoint, and zero times an
+# infinite slope is NaN: the slope of `r^2` is `2r`, that of `inv(b)` is `inv(b)^2`. So the sizes of the values
+# decide (`_plate_step`), before any step is computed, and the steps are computed from values that are 1 where the
+# factor cannot be used (`_plate_safe_operand`). A call of the author's is evaluated once.
 function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     statements = Pair{Symbol,Any}[]
     value = _spf_factor_steps!(statements, Pair{Any,Symbol}[], c, prefix)
     # The last step is the factor.
     !isempty(statements) && first(statements[end]) === value && (value = last(pop!(statements)))
-    usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
-    admitted = Expr(:block, Expr(:(=), name, value), usable(:_plate_factor_usable, name))
-    for (step, computed) in reverse(statements)
-        admitted = Expr(:block, (step === computed ? () : (Expr(:(=), step, computed),))...,
-                        usable(:_plate_step_usable, step), Expr(:if, fast, admitted))
+    known(x) = Meta.isexpr(x, :call) && !isempty(_spf_step_operands(x::Expr))
+    through(f, x::Expr) = (operands = _spf_step_operands(x);
+        Expr(:call, Any[k in operands ? f(a) : a for (k, a) in enumerate(x.args)]...))
+    # The operand of an `inv` stays as it is where it can, so that `inv(s)` with `s = exp(u)` is still `exp(-u)`.
+    whole(a) = a isa Symbol && !(a in own) || a isa Expr && !known(a) ? a : using_(a)
+    function keeping(x::Expr)
+        _rw_resolve(x.args[1], @__MODULE__) === Base.inv || return through(using_, x)
+        a = whole(x.args[2])
+        Expr(:if, fast, Expr(:call, x.args[1], a), Expr(:call, GlobalRef(@__MODULE__, :_plate_unused), a))
     end
-    Expr(:if, fast, admitted)
+    usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
+    safe(x) = Expr(:call, GlobalRef(@__MODULE__, :_plate_safe_operand), fast, x)
+    calls, kept = Any[], Any[]
+    own = Set{Symbol}(step for (step, computed) in statements if known(computed))
+    tried, used = Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}()
+    for (step, computed) in statements
+        known(computed) ? (tried[step] = Symbol(step, "_tried")) :
+            step === computed || push!(calls, Expr(:(=), step, computed))
+        # A shared value has the name of this factor too: another plate can be divided by the same one.
+        # It can be called `step_2` itself.
+        used[step] = step === computed ? Symbol(prefix, "_shared_", step, "_used") : Symbol(step, "_used")
+    end
+    # `-` and `abs` have no name of their own, stand around the name of a step, and change no size.
+    signed(x) = length(x.args) == 2 && _rw_resolve(x.args[1], @__MODULE__) in (Base.:-, Base.abs)
+    sized(a) = known(a) && signed(a) ? sized(a.args[2]) :
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_size), a isa Symbol ? get(tried, a, a) : a)
+    try_call(x) = signed(x) ? sized(x) : Expr(:call, GlobalRef(@__MODULE__, :_plate_step), through(sized, x).args...)
+    using_(a) = a isa Symbol ? used[a] : known(a) ? keeping(a) : safe(a)
+    decided = if known(value)
+        usable(:_plate_factor_usable, try_call(value))
+    else
+        push!(calls, Expr(:(=), name, value))
+        usable(:_plate_factor_usable, name)
+    end
+    for (step, computed) in reverse(statements)
+        decided = Expr(:block, (known(computed) ? (Expr(:(=), tried[step], try_call(computed)),) : ())...,
+                       usable(:_plate_step_usable, get(tried, step, step)), Expr(:if, fast, decided))
+    end
+    for (step, computed) in statements
+        push!(kept, Expr(:(=), used[step], known(computed) ? keeping(computed) : safe(step)))
+    end
+    known(value) && push!(kept, Expr(:(=), name, keeping(value)))
+    Expr(:if, fast, Expr(:block, calls..., decided, kept...))
 end
 # Whether the pass formed `c`, or it reads a value. A literal and its negative stay in the cell as they are.
 _spf_formed_factor(c) = _spf_reads_value(c) || c isa Expr && !(_spf_negated(c) && !(c.args[2] isa Expr))
@@ -1401,6 +1444,65 @@ end
 # A step on the way to a factor. An array is one only in a product that the cell has as written.
 @inline _plate_step_usable(c::AbstractFloat) = _plate_factor_usable(c)
 @inline _plate_step_usable(c) = !(c isa Number) || isfinite(c)
+# The sizes decide whether each step is a normal number: the powers of two at or below and above a value, and what
+# a step gives for those. They are the same for all values nearby, so they have no slope, and no step is computed
+# for a factor that is not used. Next to the smallest and the largest numbers a factor is refused that could be used.
+struct _PlateSize{T<:Real}
+    low::T
+    high::T
+end
+# What is no number, as `w'` in `w' * x`, and what a step of it and a size gives, which can have any.
+struct _PlateWhole{T}
+    value::T
+end
+struct _PlateUnsized end
+@inline _plate_size(x::Base.IEEEFloat) = (low = _plate_power_below(x); _PlateSize(low, low + low))
+@inline _plate_size(x::Union{AbstractFloat,Integer,Rational,Complex}) = (size = abs(x); _PlateSize(size, size))
+# A number type of a package need not have `abs`: its value stands for its size, with its sign.
+@inline _plate_size(x::Real) = _PlateSize(x, x)
+@inline _plate_size(x::Union{_PlateSize,_PlateUnsized}) = x
+@inline _plate_size(x) = _PlateWhole(x)
+# 0 for a number below the normal ones, and `Inf` for one that is not finite. A shader keeps a `Float64` in 32 bits and
+# has a method of its own.
+@inline _plate_power_below(x::T) where {T<:Base.IEEEFloat} =
+    reinterpret(T, reinterpret(Base.uinttype(T), x) & Base.exponent_mask(T))
+# The size of `f(args...)`, a product, a power or an inverse of sizes, which grows with all of them, or falls with the only
+# one of an inverse or a negative power; and its value where no argument has a size.
+@inline function _plate_step(f::F, args::Vararg{Any,N}) where {F,N}
+    _plate_has_size(args...) || return f(map(_plate_whole, args)...)
+    _plate_has_whole(args...) && return _PlateUnsized()
+    low, high = f(map(_plate_low, args)...), f(map(_plate_high, args)...)
+    _plate_falls(f, args...) ? _plate_between(high, low) : _plate_between(low, high)
+end
+@inline _plate_falls(f, args::Vararg{Any,N}) where {N} = false
+@inline _plate_falls(::typeof(inv), x) = true
+@inline _plate_falls(::typeof(^), x, power::Real) = power < 0
+@inline _plate_falls(::typeof(Base.literal_pow), ::typeof(^), x, ::Val{P}) where {P} = P isa Real && P < 0
+@inline _plate_has_size() = false
+@inline _plate_has_size(x, rest::Vararg{Any,N}) where {N} = _plate_has_size(rest...)
+@inline _plate_has_size(::Union{_PlateSize,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
+@inline _plate_has_whole() = false
+@inline _plate_has_whole(x, rest::Vararg{Any,N}) where {N} = _plate_has_whole(rest...)
+@inline _plate_has_whole(::Union{_PlateWhole,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
+@inline _plate_between(low::Real, high::Real) = _PlateSize(low, high)
+@inline _plate_between(low, high) = _PlateUnsized()
+@inline _plate_low(x) = x
+@inline _plate_low(x::_PlateSize) = x.low
+@inline _plate_high(x) = x
+@inline _plate_high(x::_PlateSize) = x.high
+@inline _plate_whole(x) = x
+@inline _plate_whole(x::_PlateWhole) = x.value
+@inline _plate_factor_usable(size::_PlateSize{<:AbstractFloat}) = size.low >= floatmin(size.low) && isfinite(size.high)
+@inline _plate_factor_usable(size::_PlateSize) = isfinite(size.high)
+@inline _plate_factor_usable(::_PlateUnsized) = false
+@inline _plate_step_usable(size::Union{_PlateSize,_PlateUnsized}) = _plate_factor_usable(size)
+# A value that a factor is computed from: 1 where the factor is not used.
+@inline _plate_safe_operand(usable::Bool, x::AbstractFloat) = ifelse(usable, x, one(x))
+@inline _plate_safe_operand(usable::Bool, x) = x
+# What stands for `inv(x)` where it is not used. That is a branch and no choice of an operand: LLVM turns the
+# `inv` of a choice into a choice of `inv(x)`, whose slope is infinite where `x` is 0.
+@inline _plate_unused(x::Number) = inv(one(x))
+@inline _plate_unused(x) = x
 
 # A block this pass produced: one of its statements binds the count. The name
 # carries a further suffix where the plate stands in a cell that was embedded in

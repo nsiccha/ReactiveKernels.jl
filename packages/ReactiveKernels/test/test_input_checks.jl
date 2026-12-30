@@ -243,6 +243,13 @@ end
 @kernel _input_check_runs_turned(x, z) = begin; (; u, v) = _input_check_body_turned(x, z); r = u + v; end
 @kernel _input_check_runs_one(x, z) = begin; r = _input_check_body_one(x, z); end
 @kernel _input_check_runs_array(x, z) = begin; (; u, v) = _input_check_body_array(x, z); r = u + v; end
+# Adding the check of `a` must preserve the intermediate values copied at preparation.
+@kernel _input_check_scaled(a::InputCheckVector, b::Float64) = begin
+    mapped = input_check_same.(a)
+    total = sum(mapped)
+    return total * b
+end
+@kernel _input_check_kept(x, z) = begin; r = _input_check_scaled(x, z); end
 # Neither result reads `c`.
 @kernel _input_check_third(a::Float64, b::Float64, c::Float64) = begin
     u = a + 1.0
@@ -337,7 +344,8 @@ end
     # Preparation refuses the bound argument before the called body reads it.
     for (spec, right, wrong, expected) in ((_input_check_runs, 1.0, 1, 6.0), (_input_check_runs_turned, 1.0, 1, 6.0),
             (_input_check_runs_one, 1.0, 1, 4.0),
-            (_input_check_runs_array, [1.0, 2.0], InputCheckWrapped([1.0, 2.0]), 13.0))
+            (_input_check_runs_array, [1.0, 2.0], InputCheckWrapped([1.0, 2.0]), 13.0),
+            (_input_check_kept, [1.0, 2.0], InputCheckWrapped([1.0, 2.0]), 6.0))
         call = prepare(spec; want = :r, bound = (; x = right))
         @test call(2.0) == expected
         @test refuses(() -> call(2))

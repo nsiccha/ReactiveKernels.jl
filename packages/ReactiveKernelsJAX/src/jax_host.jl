@@ -79,6 +79,7 @@ mutable struct _HostState
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
     given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
+    bound::Set{Symbol}   # the names that the source only ever gives another name, `alias = v`
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
@@ -86,7 +87,7 @@ _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}(), Set{Symbol}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -184,13 +185,16 @@ function _host_grows!(ctx::_JaxContext, ex, code::AbstractString,
             given in ctx.host.params && !(given in ctx.host.lists) && (_host_copying!(ctx.host, given, :list); continue)
         end
         _jax_error("changing the length of `", ex, "`, a vector that ", haskey(ctx.locals, name) ?
-                   string("`", name, "` has too") : "has another name", " and that is read there afterwards, has no host ",
+                   string("`", name, "` names too") : "has another name", " and that is read there afterwards, has no host ",
                    "translation: Julia changes the one vector of both, and the host has a copy of it there ",
                    "(put a `copy` there)", _jax_where(ctx))
     end
 end
+# Whether the names that `a` joins have one Python list. A name that the source only gives the list
+# further down, `alias = v`, gets this very list there.
 function _host_one_list(ctx::_JaxContext, a::_JaxAddedStore)
-    all(((l, _),) -> l.kind === :same && haskey(ctx.locals, l.part) && haskey(ctx.locals, l.whole), a.missed.steps) &&
+    known(n) = haskey(ctx.locals, n) || n in ctx.host.bound
+    all(((l, _),) -> l.kind === :same && known(l.part) && known(l.whole), a.missed.steps) &&
         all(_host_joined_names(ctx, a)) do (x, y)
             p, q = ctx.locals[x].code, ctx.locals[y].code
             p == q || (p, q) in ctx.host.shares
@@ -491,6 +495,9 @@ end
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
     _host_note_spelled!(ctx.host.spelled, source)
+    others = Set{Symbol}()
+    _host_note_bound!(ctx.host.bound, others, source)
+    setdiff!(ctx.host.bound, others)
     # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
     # each store into one that it may read.
     records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
@@ -817,7 +824,13 @@ function _host_named_arguments(source, names, callee, memo)
         given(a) = made(a) && (any(w -> w === a, written) || any(n -> _jax_reads_name(a, n), read))
         some = false
         isempty(written) || _host_operands(a -> (some |= given(a); a), ex)
-        needed(a) = some && (any(w -> w === a, written) || !isempty(_jax_all_symbols!(Set{Symbol}(), a)))
+        # A store in `init` can make a private copy on the host. Name the
+        # store in order with the iterator inputs, before constructing a
+        # Python iterator (such as zip) that holds the writable array.
+        generator = length(positional) == 1 && Meta.isexpr(only(positional), :generator) &&
+            haskey(_JAX_GENERATOR_REDUCTIONS, callee(f))
+        needed(a) = generator && a !== only(positional) && effects(a) ||
+            some && (any(w -> w === a, written) || !isempty(_jax_all_symbols!(Set{Symbol}(), a)))
         # `push!(v, h(x))` changes `v` after the call.
         longer = !isempty(positional) && any(g -> g === callee(f), _HOST_LENGTH_CHANGES) ? positional[1:1] : ()
         ordered(ex, needed; kept = Tuple(a for a in (written..., longer...) if a isa Symbol))
@@ -1134,8 +1147,8 @@ const _HOST_LENGTH_CHANGES = (push!, append!, pushfirst!, prepend!, insert!, pop
                               filter!, unique!, keepat!)
 const _HOST_OPERANDS = (:tuple, :vect, :ref, :vcat, :hcat, :typed_vcat, :typed_hcat, :hvcat, :string)
 # `ex` with what `f` gives for each operand, which it is called with in the order in which Julia
-# evaluates them: a keyword comes after the arguments. `fused`: with those of the dotted calls in it.
-function _host_operands(f, ex; fused = false)
+# evaluates them (`_host_operand_places`). `fused`: with those of the dotted calls in it.
+function _host_operands(f, ex; fused = false, dotted = false)
     keyword(a) = Meta.isexpr(a, ex.head === :tuple ? (:kw, :(=)) : :kw, 2)
     function operand(a)
         keyword(a) && return Expr(a.head, a.args[1], operand(a.args[2]))
@@ -1149,16 +1162,30 @@ function _host_operands(f, ex; fused = false)
         fused && _host_dot_call(a) ? _host_operands(f, a; fused) : f(a)
     end
     if ex.head === :. && fused
-        inner = _host_operands(f, Expr(:call, ex.args[1], ex.args[2].args...); fused)
+        inner = _host_operands(f, Expr(:call, ex.args[1], ex.args[2].args...); fused, dotted = true)
         return Expr(:., ex.args[1], Expr(:tuple, inner.args[2:end]...))
     end
     args = Any[ex.args...]
-    places = (ex.head === :call ? 2 : 1):length(args)
-    rank(a) = Meta.isexpr(a, :parameters) ? 2 : keyword(a) && ex.head === :call ? 1 : 0
-    for r in 0:2, k in places
-        rank(ex.args[k]) == r && (args[k] = operand(ex.args[k]))
-    end
+    _each(k -> args[k] = operand(ex.args[k]), _host_operand_places(ex; dotted))
     Expr(ex.head, args...)
+end
+# The places in `ex.args` of its operands, in the order in which Julia evaluates them. With a
+# keyword a call reads last the arguments that are only names (`Emission.call_order`); of these a
+# dotted call reads a field `p.a` with the others, and it takes its keywords after those.
+function _host_operand_places(ex; dotted = false)
+    places = collect(Int, (ex.head === :call ? 2 : 1):length(ex.args))
+    of(test) = filter(k -> test(ex.args[k])::Bool, places)
+    parameters = of(a -> Meta.isexpr(a, :parameters))
+    ex.head === :call || return Int[of(a -> !Meta.isexpr(a, :parameters)); parameters]
+    keywords, positional = of(a -> Meta.isexpr(a, :kw)), of(a -> !Meta.isexpr(a, (:kw, :parameters)))
+    isempty(keywords) && isempty(parameters) && return positional
+    if dotted
+        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) || Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
+        return Int[filter(k -> !name(ex.args[k]), positional); keywords; parameters; filter(k -> name(ex.args[k]), positional)]
+    end
+    listed = Int[positional; keywords]
+    _each(k -> append!(listed, fill(k, length(ex.args[k].args))), parameters)
+    unique(listed[Emission.call_order(ex.args[2:end])])
 end
 # `f.(a, b)` and `a .+ b`.
 _host_dot_call(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) ||
@@ -1599,6 +1626,13 @@ function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
     _jax_is_scalar(v.T) ? _PyVal(_host_convert(ctx, v.code, S, E), E, true) : _jax_stored(ctx, E, v)
 end
 
+# The entries `indexed` of `target`, whose code is `name`, take `v`, which has as many.
+function _host_store!(ctx::_JaxContext, target::_PyVal, name::AbstractString, lhs, indexed::_PyVal, v::_PyVal)
+    position, stored = _jax_assigned(ctx, target, indexed.code[ncodeunits(name)+1:end], lhs, indexed,
+                                     _host_held(ctx, target, v))
+    _jax_emit!(ctx, name * position * " = " * stored.code)
+end
+
 # `A[i] = v`, `d[k] = v`: written in place.
 function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     s = lhs.args[1]::Symbol
@@ -1614,7 +1648,7 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
+    _host_store!(ctx, target, target.code, lhs, indexed, v)
     # An array of rows takes a copy of the row, a list the row itself.
     isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
         _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
@@ -1864,6 +1898,25 @@ function _host_note_spelled!(spelled, ex)
     spelled
 end
 
+# The names that `ex` gives another name, `alias = v`, and the `others` that it gives anything else:
+# NumPy may copy what Julia shares, as in `alias = float(v)`.
+_host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, @nospecialize(ex)) = nothing
+function _host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, ex::Expr)
+    ex.head in (:quote, :inert, :->, :function) && return
+    if ex.head === :for || ex.head === :generator
+        for a in (ex.head === :for ? ex.args[1:1] : ex.args[2:end]), s in (Meta.isexpr(a, :block) ? a.args : Any[a])
+            Meta.isexpr(s, :(=), 2) && _jax_write_target!(others, others, s.args[1])
+        end
+        return _host_note_bound!(bound, others, ex.args[ex.head === :for ? 2 : 1])
+    end
+    if ex.head === :(=) && length(ex.args) == 2 || haskey(_JAX_UPDATING, ex.head)
+        name, value = ex.args[1], ex.args[2]
+        ex.head === :(=) && name isa Symbol && value isa Symbol && return (push!(bound, name); nothing)
+        _jax_write_target!(others, others, name)
+    end
+    _each(a -> _host_note_bound!(bound, others, a), ex.args)
+end
+
 # The pairs of locals that lead from the array a store wrote to the name that misses it.
 function _host_joined_names(ctx::_JaxContext, a::_JaxAddedStore)
     a.call === nothing || return Tuple{Symbol,Symbol}[(l.part, l.whole) for (l, _) in a.missed.steps
@@ -1917,8 +1970,7 @@ function _host_nested_write!(ctx::_JaxContext, lhs::Expr, root::Symbol, v::_PyVa
     indexed = _jax_index(ctx, inner, lhs.args[2:end])
     startswith(indexed.code, _py_atom(inner.code) * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, inner, v).code)
-    nothing
+    _host_store!(ctx, inner, _py_atom(inner.code), lhs, indexed, v)
 end
 
 # The locals `exs` assign, the arrays they write by index or whole
@@ -2395,23 +2447,31 @@ end
 
 # --- loops ----------------------------------------------------------------------------
 
-# The header of one iteration specification (`i = 1:n`, `(i, v) = enumerate(x)`),
-# with its targets bound as locals.
-function _host_iteration!(ctx::_JaxContext, spec)
+# A generator can take the iterable before any iteration targets are bound.
+function _host_iteration_source(ctx::_JaxContext, spec; capture = false)
     spec isa Expr && spec.head in (:(=), :in) && length(spec.args) == 2 ||
         _jax_error("the iteration `", spec, "` has no host translation", _jax_where(ctx))
-    lhs, iter = spec.args
-    iterable, E = _host_iterable(ctx, iter)
+    iterable, E = _host_iterable(ctx, spec.args[2])
     written = ctx.host !== nothing && _host_reads_written(ctx.host, iterable)
-    targets = _host_targets!(ctx, lhs, E; written)
+    if capture
+        name = _jax_fresh(ctx, :iterable)
+        _jax_emit!(ctx, name * " = " * iterable)
+        iterable = name
+    end
+    iterable, E, written
+end
+# The header of one iteration specification (`i = 1:n`, `(i, v) = enumerate(x)`),
+# with its targets bound as locals.
+function _host_iteration!(ctx::_JaxContext, spec, source = _host_iteration_source(ctx, spec))
+    iterable, E, written = source
+    targets = _host_targets!(ctx, spec.args[1], E; written)
     "for " * targets * " in " * iterable
 end
 
 # The Python iterable of `iter` and its element type.
 function _host_iterable(ctx::_JaxContext, iter)
     if iter isa Expr && iter.head === :call
-        f = iter.args[1] isa Symbol && _jax_has_local(ctx, iter.args[1]) ? nothing :
-            _jax_resolve(ctx, iter.args[1])
+        f = _jax_iterator_callee(ctx, iter)
         args = iter.args[2:end]
         if f === Colon() && length(args) == 2
             lo, hi = _jax_expr(ctx, args[1]), _jax_expr(ctx, args[2])
@@ -2826,7 +2886,8 @@ end
 
 # The clauses of a generator (`for i in r if c`), its element's Python
 # expression and type. Iterables after the first must be expressions.
-function _host_generator(ctx::_JaxContext, gen::Expr; column_major::Bool = false)
+function _host_generator(ctx::_JaxContext, gen::Expr; column_major::Bool = false,
+                         before_body = nothing, capture = false)
     gen.head === :flatten && return _host_flat_generator(ctx, gen)
     body = gen.args[1]
     specs = Any[gen.args[2:end]...]
@@ -2835,19 +2896,26 @@ function _host_generator(ctx::_JaxContext, gen::Expr; column_major::Bool = false
         condition = specs[1].args[1]
         specs = Any[specs[1].args[2:end]...]
     end
+    # Save the iterables before binding any targets. An assignment in
+    # `init` can replace a name, while a store still changes the same array.
+    sources = capture ? _vector(s -> _host_iteration_source(ctx, s; capture = true), Tuple{String,Any,Bool}, specs) :
+        nothing
+    before_body === nothing || before_body()
     before = copy(ctx.locals)
     clauses = String[]
     bound = Symbol[]
     try
         for (k, spec) in enumerate(specs)
-            header, lines = _host_capture(() -> _host_iteration!(ctx, spec), ctx)
+            header, lines = _host_capture(ctx) do
+                sources === nothing ? _host_iteration!(ctx, spec) : _host_iteration!(ctx, spec, sources[k])
+            end
             k == 1 ? _host_emit_lines!(ctx, lines) : isempty(lines) ||
                 _jax_error("a generator whose inner range needs statements has no host ",
                            "translation", _jax_where(ctx))
             push!(clauses, header)
             append!(bound, _host_target_symbols(spec.args[1]))
         end
-        if column_major && length(specs) > 1
+        if (column_major || capture) && length(specs) > 1
             # Julia's product iterator varies its first index fastest. Python
             # product varies the last; reverse both inputs and yielded tuples.
             # Each input is evaluated once, in authored order.
@@ -3058,41 +3126,21 @@ def _rk_some_entries(entries):
 """
 const _HOST_REDUCTIONS = Dict{Any,String}(sum => "sum", maximum => "max", minimum => "min",
                                           any => "any", all => "all")
-function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
-    # The generator captures its iterator first, but reads its body
-    # after evaluating init. Rebinding a captured local there can change
-    # the type of the arithmetic on every element.
-    initial() = _symbol_dict(_PyVal, ((k, _jax_expr(ctx, v)::_PyVal) for (k, v) in kwargs if k === :init))
-    starts = nothing
-    for (k, v) in kwargs
-        k === :init || continue
-        rebound = _jax_rebound_names(v)
-        any(n -> _jax_reads_name(gen, n), rebound) || continue
-        # With one unchanged local as iterator, reading it needs no
-        # statements. Bind init before translating the generator body.
-        spec = Meta.isexpr(gen, :generator, 2) ? gen.args[2] : nothing
-        Meta.isexpr(spec, :(=), 2) && _symbol_haskey(ctx.locals, spec.args[2]) &&
-            !_symbol_in(spec.args[2], rebound) ||
-            _jax_error("`init` reassigns a name the generator uses. Compute the initial value before the reduction",
-                       _jax_where(ctx))
-        starts = initial()
-    end
-    element, clauses, E, _ = _host_generator(ctx, gen)
+function _host_generator_reduce(ctx::_JaxContext, f, element, clauses, E, init)
     R = f in (any, all) ? Bool : _jax_reduced_type(f, E)
     # Julia adds a `Bool` or a narrow integer as the wider integer it sums to;
     # Python's `sum` of NumPy's narrow integers would wrap around.
     f === sum && R !== E && (element = "int(" * element * ")")
     # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
-    starts === nothing && (starts = initial())
-    f in (sum, prod) && haskey(starts, :init) && _jax_check_generator_init(ctx, starts[:init], E)
-    _jax_float_type() === Float64 && E === Float32 && _any_of(v -> v.T === Float64, values(starts)) &&
+    f in (sum, prod) && init !== nothing && _jax_check_generator_init(ctx, init, E)
+    _jax_float_type() === Float64 && E === Float32 && init !== nothing && init.T === Float64 &&
         (element = "np.float64(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
-    if f in (maximum, minimum) && length(kwargs) == 1 && haskey(starts, :init)
-        return _jax_generator_extremum(ctx, f, entries, String[], E, starts[:init])
+    if f in (maximum, minimum) && init !== nothing
+        return _jax_generator_extremum(ctx, f, entries, String[], E, init)
     end
     # Julia has no value for `sum` and `prod` of nothing; Python gives 0 and 1.
-    some = f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
+    some = f in (sum, prod) && init === nothing
     some && (entries = _jax_helper!(ctx, "_rk_some_entries", _HOST_SOME_ENTRIES) * "(" * entries * ")")
     # Python's `max` and `min` skip a NaN that is not their first entry.
     code = f === prod ? "np.prod(" * entries * ")" :
@@ -3101,10 +3149,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
         some ? "sum(" * entries * ")" :
         _HOST_REDUCTIONS[f] * "(" * element * " " * clauses * ")"
     result = _PyVal(code, R, true)
-    for (k, v) in kwargs
-        k === :init && f in (sum, prod) ||
-            _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
-        init = starts[:init]
+    if init !== nothing
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
                         promote_type(_jax_typeof(init), R), true)
     end
@@ -4858,8 +4903,9 @@ def _rk_subject_scan_schedule(lengths, tags, schedule):
     owners = np.abs(tags) - 1
     local = np.arange(len(tags)) - offsets[owners]
     width = int(lengths.max(initial=0))
-    columns = np.arange(width)
-    where = np.where(columns < lengths[:, None], offsets[:, None] + columns, len(tags))
+    # Padding repeats the last entry of each nonempty row.
+    columns = np.minimum(np.arange(width), np.maximum(lengths[:, None] - 1, 0))
+    where = np.where(lengths[:, None] > 0, offsets[:, None] + columns, len(tags))
     return (tuple((owners[p], local[p], sends) for p, sends in phases),
             np.append(restore, len(tags))[where])
 """),

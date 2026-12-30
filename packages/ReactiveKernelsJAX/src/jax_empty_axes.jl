@@ -214,7 +214,7 @@ end
 # empty-axis access where it has one, for `_jax_empty_axis_write`.
 _jax_empty_axis_target(v::_PyVal, ::Nothing) = v
 _jax_empty_axis_target(v::_PyVal, access::_JaxEmptyAxisAccess) =
-    _PyVal(v.code, v.T, false, "", "", 0, access)
+    _PyVal(v.code, v.T, false, v.extent, "", v.padded, access)
 
 # The update `update` of `target` (`A.at[...].set(v)`) at the position
 # `indexed`, in its empty-axis form where the position carries one.

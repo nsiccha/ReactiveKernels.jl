@@ -86,7 +86,7 @@ function call_bindings(spec::KernelSpec, call::Expr)
     Meta.isexpr(call, :call) && !isempty(call.args) ||
         throw(ArgumentError("call_bindings expects a call expression such as `:(f(x))`"))
     getfield(spec, :call_signature) isa _KernelEndpointCallSignature && return nothing
-    bound, complete = _kernel_bind_call(call, spec, call, true)
+    bound, complete = _kernel_bind_call(call, spec, call, true; for_inspection = true)
     complete || return nothing
     formals = _kernel_call_formals(spec)
     names = [formals.positional; formals.keywords]

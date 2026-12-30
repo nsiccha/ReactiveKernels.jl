@@ -86,7 +86,8 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     names = ["x" * string(i) for i in eachindex(args)]
     scalars = [_PyVal(n, _jax_eltype(a.T)) for (n, a) in _zip(names, args)]
     E = _jax_return_type(f, Any[v.T for v in scalars])
-    E isa Type && E <: Number || return nothing
+    # Of a wrapped local function (`count(p -> x * p > 1.0, y)`) Julia infers no result.
+    E isa Type && E <: Number && E !== Union{} || return nothing
     scalar_fn = false
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
     effects_mark = _jax_effects_mark()
@@ -102,8 +103,7 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
         v
     elseif f isa Function
         scalar_fn = true
-        name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])
-        _PyVal(name * "(" * join(names, ", ") * ")", E)
+        nothing
     else
         return nothing
     end
@@ -115,10 +115,9 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
         _jax_restore_effects!(effects_mark)
         f isa Function || return nothing
         scalar_fn = true
-        name = _jax_scalar_function!(ctx, f, Any[v.T for v in scalars])
-        expr = _PyVal(name * "(" * join(names, ", ") * ")", E)
     end
     _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+    _jax_helper!(ctx, "_rk_if_nonempty", _JAX_IF_NONEMPTY)
     lengths = [a.T <: Number ? "None" : isempty(a.extent) ? _py_atom(a.code) * ".shape[0]" :
                a.extent for a in args]
     counts = unique(filter(!=("None"), lengths))
@@ -126,10 +125,29 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     if length(counts) > 1 && !(broadcast && _jax_prefix_axes_guard!(ctx, extent))
         _jax_chain_check_axes!(ctx, counts, extent; broadcast)
     end
-    call = "_rk_row_broadcast(lambda " * join(names, ", ") * ": " * expr.code * ", " *
-           _jax_chain_tuple([a.code for a in args]) * ", " * _jax_chain_tuple(lengths) *
-           ", " * _jax_dtype(E) * (scalar_fn ? ", scalar_fn=True)" : ")")
+    fn = scalar_fn ? _jax_row_function!(ctx, f, scalars, extent) :
+        "lambda " * join(names, ", ") * ": " * expr.code
+    call = "_rk_row_broadcast(" * fn * ", " * _jax_chain_tuple([a.code for a in args]) * ", " *
+           _jax_chain_tuple(lengths) * ", " * _jax_dtype(E) * (scalar_fn ? ", scalar_fn=True)" : ")")
     _PyVal(call, Vector{E}, false, extent)
+end
+
+# The function of one entry of a row, `scalars`, that has statements of its own. One that
+# checks its argument is defined in the cell: its checks hold where the call does not run,
+# or where the row has no entry. The helper that the module shares can read neither.
+function _jax_row_function!(ctx, f, scalars, extent)
+    types = Any[v.T for v in scalars]
+    guards = copy(_JAX_GUARDS)
+    empty!(_JAX_GUARDS)
+    checks = try
+        _jax_scalar_checks(ctx, f, types)
+    finally
+        append!(_JAX_GUARDS, guards)
+    end
+    checks || return _jax_scalar_function!(ctx, f, types)
+    define() = first(_jax_elementwise_function!(ctx, f, scalars, falses(length(scalars))))
+    occursin(r"^\d+$|\.shape\[0\]$", extent) ? define() :
+        _jax_with_data_reach(() -> _jax_with_guard(define, ctx.scope, "(" * extent * " > 0)"))
 end
 
 # Derived packed arrays can get their counts from a prepared map layout.
