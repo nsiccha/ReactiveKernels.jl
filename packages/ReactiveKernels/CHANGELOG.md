@@ -27,7 +27,8 @@ are recorded in the git history only.
 - **Fixed:** `prepare` and `prepare_nonallocating` could give a wrong value
   for `log.(logistic.(x))` on an array with its own `Base.broadcasted` method
   for `logistic` or the outer `log`. They now use the calls those methods return.
-  Recompute affected results.
+  With `p = logistic.(x)` followed by `log.(p)`, the custom array’s constructor
+  runs once and the log reads the stored result. Recompute affected results.
 
 ## 0.2.461
 

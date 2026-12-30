@@ -118,8 +118,9 @@ _cell_array_plain_operand(::_RwFn) = true
 # A dotted logistic may return another function, or the same function on
 # different operands. The outer log can have its own method too. Ask both
 # before fusing and read the operand from the call they actually returned.
-@inline _rw_default_unary(bc, f) =
-    bc isa Broadcast.Broadcasted{<:Union{Broadcast.DefaultArrayStyle,Broadcast.Style{Tuple}},Nothing} &&
+const _RwUnaryStyle = Union{Broadcast.DefaultArrayStyle,Broadcast.Style{Tuple}}
+@inline _rw_default_unary(bc, f) = false
+@inline _rw_default_unary(bc::Broadcast.Broadcasted{S,Nothing}, f) where {S<:_RwUnaryStyle} =
     bc.f === f && length(bc.args) == 1
 @inline function _native_broadcasted(helper::typeof(_rk_log_of),
                                     f::_RwFn{typeof(LogExpFunctions.logistic)}, x)
@@ -128,6 +129,38 @@ _cell_array_plain_operand(::_RwFn) = true
     inner = only(outer.args)
     _rw_default_unary(inner, f[]) || return outer
     Broadcast.Broadcasted(outer.style, helper, (f, only(inner.args)), nothing)
+end
+
+# After p = logistic.(x), log sees the materialized p. A method for the
+# lazy logistic belongs only to a nested call. Ordinary inputs still use
+# x directly, even where p has underflowed to zero.
+struct _RwStoredLogistic{X,P}
+    x::X
+    p::P
+end
+# Stable evaluation is useful even for a range whose materialization
+# was kept. The check for dropping that materialization is stricter.
+@inline _rw_log_input(x) = _rw_plain_entries(x)
+@inline _rw_log_input(::Union{BitArray,Base.OneTo{<:Base.BitInteger},
+    UnitRange{<:_NativeBroadcastReal},StepRange{<:_NativeBroadcastReal,<:_NativeBroadcastReal},
+    Base.StepRangeLen{<:_NativeBroadcastReal},LinRange{<:_NativeBroadcastReal}}) = true
+@inline _rw_log_input(x::Union{Transpose,Adjoint}) = _rw_log_input(parent(x))
+# The operands of a sum or product have fixed positions in the call,
+# as in _native_broadcast_operands. Only their types matter here.
+@inline @generated function _rw_log_arguments(args::Tuple)
+    foldr((i, rest) -> :(_rw_log_input(getfield(args, $i)) && $rest),
+          1:fieldcount(args); init=true)
+end
+@inline function _rw_log_input(b::Broadcast.Broadcasted)
+    a = b.args
+    valid = b.f === (+) || b.f === (*) || b.f === _native_mul ||
+            length(a) == 1 && _rw_never_throws(b.f, a[1]) ||
+            length(a) == 2 && _rw_never_throws(b.f, a[1], a[2])
+    valid && _rw_log_arguments(a)
+end
+@inline function _native_broadcasted(helper::typeof(_rk_log_of),
+                                    f::_RwFn{typeof(LogExpFunctions.logistic)}, a::_RwStoredLogistic)
+    _rw_log_input(a.x) ? Base.broadcasted(helper, f, a.x) : Base.broadcasted(log, a.p)
 end
 
 # `log(c * f(x))` with `c` a literal one: RKPPL's `Float64` port of a law's
@@ -1567,6 +1600,17 @@ function _rw_rule_log(outer::_RwView, ctx, env)
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing
+        if ctx.parts && outer.broadcast && inner.broadcast && inner.f === LogExpFunctions.logistic &&
+           (def || !_rw_fused(a))
+            # An inlined reader can bind an argument to a name (`let q = p`).
+            # Use its live source so that the last read walk sees all uses of p.
+            _rw_site_operand(x) || return nothing
+            p = a
+            while p isa Symbol && get(env, p, nothing) isa Symbol
+                p = env[p]
+            end
+            x = Expr(:call, _rw_helper(:_RwStoredLogistic), _rw_fresh(ctx, x), p)
+        end
         return _rw_emit_of(ctx, outer, inner, :_rk_log_of, (), x, ())
     end
     nothing
@@ -3284,11 +3328,25 @@ function _rw_lift_definition(st, ctx::_RwContext, env)
     group.statements
 end
 
+# A stored logistic can use a dotted operation whose constructor has an
+# effect of its own. Keep the actual argument at the assignment. A nested
+# logistic stays in the broadcast it is part of.
+function _rw_logistic_argument(ex, ctx::_RwContext)
+    ctx.parts && Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    bc = last(ex.args)
+    _rw_dotted_inner(bc) && _rw_resolve(bc.args[2], @__MODULE__) === LogExpFunctions.logistic &&
+        !_rw_site_operand(bc.args[3]) || return nothing
+    _rw_materialize_step(ex, ctx) && return bc
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
+end
+
 # Whether `ex` holds an undotted call of one of the rules' inner functions over
 # an operand that is neither a literal nor a name.
 function _rw_hides_operand(ex, ctx::_RwContext)
     ex isa Expr || return false
     (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
+    _rw_logistic_argument(ex, ctx) !== nothing && return true
     if ex.head === :call && length(ex.args) == 2
         _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__)) &&
             !(ex.args[2] isa Union{Number,Symbol}) && return true
@@ -3412,6 +3470,11 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
 function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     _rw_hides_operand(ex, ctx) || return ex
     _rw_plain_call(ex) || return nothing
+    bc = _rw_logistic_argument(ex, ctx)
+    if bc !== nothing
+        x = _rw_name!(group, bc.args[3], ctx)
+        return Expr(:call, ex.args[1:end-1]..., Expr(:call, bc.args[1], bc.args[2], x))
+    end
     # A step that fills a reused array keeps its places in the program's tables:
     # by them the rules know it (`_rw_materialize_step`).
     if _rw_materialize_step(ex, ctx)
@@ -3503,22 +3566,28 @@ end
 # --- removing what nothing reads ---------------------------------------------------
 
 # Reads of each name in `ex`: every occurrence but an assignment's target and a
-# declaration.
-function _rw_reads!(reads::Dict{Symbol,Int}, ex)
+# declaration. On the final pass count the reads that only need a stored
+# probability for a custom array separately, in `stored`.
+function _rw_reads!(reads::Dict{Symbol,Int}, ex, stored = nothing)
     if ex isa Symbol
         reads[ex] = get(reads, ex, 0) + 1
     elseif ex isa Expr
         ex.head in (:quote, :inert, :meta) && return reads
         if ex.head === :(=) && ex.args[1] isa Symbol
-            _rw_reads!(reads, ex.args[2])
+            _rw_reads!(reads, ex.args[2], stored)
         elseif ex.head === :local
             for a in ex.args
                 a isa Symbol && continue
                 a isa Expr && a.head === :(::) && a.args[1] isa Symbol && continue
-                _rw_reads!(reads, a)
+                _rw_reads!(reads, a, stored)
             end
         else
-            foreach(a -> _rw_reads!(reads, a), ex.args)
+            if stored !== nothing && Meta.isexpr(ex, :call, 3) &&
+               ex.args[1] isa GlobalRef && ex.args[1] == _rw_helper(:_RwStoredLogistic) && ex.args[3] isa Symbol
+                p = ex.args[3]
+                stored[p] = get(stored, p, 0) + 1
+            end
+            foreach(a -> _rw_reads!(reads, a, stored), ex.args)
         end
     end
     reads
@@ -3580,16 +3649,28 @@ function _rw_pure(rhs, ctx::_RwContext)
     end
     _rw_exp_or_logistic(f) && all(simple, rhs.args[2:end])
 end
-# What stands in place of `p = 1 ./ (1 .+ exp.(w))`, the logistic function written out with
-# dots, where nothing reads `p` any more: the right side, computed only where the types do
-# not say that no entry can throw. `nothing` for any other statement. `w` has sums,
-# differences and products of names and literals.
-function _rw_unread_sigmoid(rhs, ctx::_RwContext)
+# Where the only uses of p are the fallback reads above, keep its constructor
+# at the assignment, even if a branch skips every read. A custom constructor
+# can return an ordinary descriptor, so check the source operand too.
+@inline _rw_skip_logistic(x, bc) = _rw_plain_entries(x) &&
+    _rw_default_unary(bc, LogExpFunctions.logistic) && (axes(bc); true)
+function _rw_stored_logistic(rhs::Expr, ctx::_RwContext)
+    bc = last(rhs.args)
+    _rw_dotted_inner(bc) && _rw_resolve(bc.args[2], @__MODULE__) === LogExpFunctions.logistic || return nothing
+    x, arg = _rw_twice(ctx, bc.args[3])
+    value, again = _rw_twice(ctx, Expr(:call, bc.args[1], bc.args[2], arg))
+    materialize = Expr(:call, rhs.args[1:end-1]..., again)
+    Expr(:if, Expr(:call, _rw_helper(:_rw_skip_logistic), x, value), nothing, materialize)
+end
+
+# The right side of a logistic assignment when only the fallback needs
+# its value, or a written sigmoid when nothing reads its value any more.
+function _rw_unread_sigmoid(rhs, ctx::_RwContext, stored::Bool = false)
     ctx.parts && rhs isa Expr || return nothing
     if rhs.head === :let && length(rhs.args) == 2
         inner = Meta.isexpr(rhs.args[2], :block) ? Any[s for s in rhs.args[2].args if !(s isa LineNumberNode)] : Any[rhs.args[2]]
         length(inner) == 1 || return nothing
-        unread = _rw_unread_sigmoid(only(inner), ctx)
+        unread = _rw_unread_sigmoid(only(inner), ctx, stored)
         return unread === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, unread))
     end
     rhs.head === :call || return nothing
@@ -3597,6 +3678,7 @@ function _rw_unread_sigmoid(rhs, ctx::_RwContext)
         f = _rw_resolve(rhs.args[1], @__MODULE__)
         (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) && length(rhs.args) == 2 || return nothing
     end
+    stored && return _rw_stored_logistic(rhs, ctx)
     exponent = _rw_written_exponent(last(rhs.args))
     exponent !== nothing && _rw_dotted_arithmetic(exponent) ?
         Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), last(rhs.args)), nothing, rhs) : nothing
@@ -3636,7 +3718,7 @@ _rw_dotted_call(ex) = _rw_fused(ex) && length(ex.args) >= 2 ? (_rw_resolve(ex.ar
 # `used` says whether the value of `ex` is read: the value of a block is that of
 # its last statement, so an assignment that goes from the end of a block whose
 # value is read leaves its right side (`y = begin t = x end`).
-function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool = true)
+function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool = true, stored = nothing)
     ex isa Expr || return false
     (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
     changed = false
@@ -3676,9 +3758,12 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
                 end
                 continue
             end
-            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0
-                unread = _rw_unread_sigmoid(a[2], ctx)
-                unread === nothing || (changed = true; st = unread)
+            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1
+                n = _symbol_get(reads, a[1], 0)
+                if n == 0 || (stored !== nothing && n == _symbol_get(stored, a[1], 0))
+                    rhs = _rw_unread_sigmoid(a[2], ctx, n > 0)
+                    rhs === nothing || (changed = true; st = n == 0 ? rhs : Expr(:(=), a[1], rhs))
+                end
             end
             push!(keep, st)
             i == last && (kept_last = length(keep))
@@ -3697,7 +3782,7 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
                 head === :let ? i == 2 && used :
                 head === :while ? i == 1 :
                 head === :for ? false : true
-        _rw_drop_dead!(ex.args[i], ctx, reads, inner) && (changed = true)
+        _rw_drop_dead!(ex.args[i], ctx, reads, inner, stored) && (changed = true)
     end
     changed
 end
@@ -3767,7 +3852,13 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     for group in ctx.named, name in (group::_RwNamed).names
         counts[name] = 1
     end
-    while _rw_drop_dead!(body, ctx, _rw_reads!(Dict{Symbol,Int}(), body))
+    stored = Dict{Symbol,Int}()
+    while true
+        reads = _rw_reads!(Dict{Symbol,Int}(), body, empty!(stored))
+        for (name, declaration) in declared
+            declaration isa Expr && delete!(stored, name)
+        end
+        _rw_drop_dead!(body, ctx, reads, true, stored) || break
     end
     Expr(ast.head, ast.args[1], body)
 end
