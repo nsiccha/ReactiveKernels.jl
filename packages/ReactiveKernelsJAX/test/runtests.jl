@@ -167,6 +167,7 @@ const FILES = [
     "test_jax_independent_steps.jl",
     "test_jax_recurring_steps.jl",
     "test_jax_matrix_entries.jl",
+    "test_jax_storage_in_records.jl",
     "test_jax_tuple_splats.jl",
     "test_jax_optional.jl",
     "test_jax_polynomial.jl",

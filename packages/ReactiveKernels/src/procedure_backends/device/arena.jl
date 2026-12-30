@@ -204,7 +204,7 @@ Base.IndexStyle(::Type{<:StoredArray}) = IndexLinear()
     (unsafe_store!(p, value, 1, Val(Base.datatype_alignment(T))); nothing)
 
 Base.@propagate_inbounds function Base.getindex(a::StoredArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))
     _read(a, i)
 end
 Base.@propagate_inbounds function Base.setindex!(a::StoredArray{T}, value, i::Int) where {T}
@@ -251,7 +251,7 @@ end
 Base.size(a::SharedArray) = size(a.array)
 Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))
     _get(a.array, i)
 end
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]
@@ -635,8 +635,8 @@ end
     end
     _fold(f, op, a, f(_first(a)), 2)
 end
-@inline _first(a::DeviceArray) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[1]
-@inline _first(a::Wrapped) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[first(eachindex(a))]
+@inline _first(a::DeviceArray) = length(a) == 0 ? _blank(a.arena, eltype(a)) : @inbounds a[1]
+@inline _first(a::Wrapped) = length(a) == 0 ? _blank(_arena(a), eltype(a)) : @inbounds a[first(eachindex(a))]
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
 @inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
     @simd for i in from:length(a)
@@ -709,10 +709,17 @@ end
 @inline read_slice(a::DeviceArray{T,1}, position::Int, ::Val{1}) where {T} = a[position]
 @inline function read_slice(a::DeviceArray{T,N}, position::Int, ::Val{D}) where {T,N,D}
     out = allocate(a.arena, T, _without(size(a), Val(D)))
+    1 <= position <= size(a, D) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(a.arena, T)))
     if D == N
         # Along the last axis a slice is one block of neighbours.
-        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(T)))
         return _store_each!(out, Stretch(a, (position - 1) * length(out)))
+    elseif D == 1
+        # Along the first axis the stride is the first extent at every rank.
+        # The checked position and the length of the fresh output bound every read.
+        for i in 1:length(out)
+            _write!(out, _read(a, position + (i - 1) * size(a, 1)), i)
+        end
+        return out
     end
     i = 0
     for index in CartesianIndices(out.dims)
@@ -770,7 +777,8 @@ arrays of `values` made since then move down to the mark, in their order, and
 the returned tuple names them where they are now; two names of one array stay
 two names of one array.
 """
-@inline compact(arena::Arena, marks::Tuple, values) = _compact(arena, marks, values, _move_down!)
+# A position stored in a record can still name an array that _placed cannot see.
+@inline compact(arena::Arena, marks::Tuple, values) = can_move(values) ? _compact(arena, marks, values, _move_down!) : values
 @generated function _compact(arena::Arena{B}, marks::Tuple, values, move!) where {B}
     # The new positions are worked out as plain numbers, and only entries move.
     # Array values that move through a loop would go through the stack.
@@ -828,11 +836,13 @@ end
     ArenaArray{T}(arena, -1, ntuple(_ -> 0, rank))
 
 # Whether an array of type `A` has no array of an arena in it.
-_keeps_no_array(@nospecialize(A)) = A <: StoredArray || A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+_keeps_no_array(@nospecialize(A)) = A <: StoredArray ? !_array_record(eltype(A)) :
+    A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
 # Whether a value of type `T` may hold an array that its type does not show, as a
 # `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
 # value says how many arrays there are.
 function _may_hide(@nospecialize(T), above = ())
+    T <: RecordArray && return _array_record(eltype(T))
     T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
     T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
@@ -934,6 +944,7 @@ end
 # Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
 # of arrays on Julia's heap, or a value with one of them in it.
 function _takes_arrays(@nospecialize(T), above = ())
+    T <: RecordArray && return _array_record(eltype(T))
     T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) || return false

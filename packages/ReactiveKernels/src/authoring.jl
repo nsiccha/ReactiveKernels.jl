@@ -166,12 +166,14 @@ reading entries would hide those reads. `f` is a function bound to a global
 name, which the generated code calls (it prints in `code_expr`).
 
 A cut computes the values `args` name even when nothing it returns needs them,
-when it can compute them from its boundary. A split plan (bound data, a
-partition's prefix and residual, `vectorize`'s shared work) runs the check on
-the side that reads the input. A graph derived from this one (a query's cell
-or partition graph, `compose`, `rename`, a call of this kernel inside another)
-keeps the check on the same value, and runs it in each cut that takes that
-value as an input.
+when it can compute them from its boundary. Where `input` is bound, the check runs
+once when the data is bound, or at each call if one of its other arguments is
+given there. Another split plan (a partition's prefix and residual,
+`vectorize`'s shared work, [`data_split`](@ref)) runs the check on the side that
+reads the input, or on the other side if only that one has all arguments. A graph
+derived from this one (a query's cell or partition graph, `compose`, `rename`, a
+call of this kernel inside another) keeps the check on the same value, and runs it
+in each cut that takes that value as an input.
 
 ReactiveKernelsPPL checks that a model's packed point holds its binding's
 packed total: `input_check!(spec, :unconstrained, _ppl_check_packed,
@@ -920,9 +922,12 @@ Base.@nospecializeinfer function _kernel_add!(
                          for (actual, result) in zip(outs, child_outputs)
                          if guarded || !_kernel_assignment_identity(child_graph, actual, result))
     cloned = Dict{ValueId,Value}()
+    # An input recovered by an inverse can have a check of its own.
+    formals = Set{ValueId}()
     for id in sort!(collect(keys(child_graph.values)))
         value = child_graph.values[id]
         class = canon_id(child_graph, id)
+        value.declaration !== nothing && value.declaration.role === :input && push!(formals, class)
         name = scope === nothing ? value.name :
             class in apart && (value.name === _KERNEL_RETURN_PORT ||
                                !_generated_value_name(value.name)) ||
@@ -938,15 +943,20 @@ Base.@nospecializeinfer function _kernel_add!(
     # chains remain valid if a later boundary attachment reparents their final
     # canonical representative.
     for id in sort!(collect(keys(child_graph.aliases)))
+        root = canon_id(child_graph, id)
         # A converted value and its input are one value in the child already.
-        _input_assignment(child_graph.values[id]) &&
-            _kernel_join!(graph, cloned[id], cloned[canon_id(child_graph, id)])
-        _kernel_inline_alias!(
-            graph,
-            cloned[id],
-            cloned[canon_id(child_graph, id)],
-            "internal alias",
-        )
+        # A typed local can likewise be the sole producer of an unannotated
+        # result. The copied recipe still assigns to that local. Rebuilding
+        # the alias as an assignment in the other direction would create
+        # another conversion and a reverse identity for reading the result.
+        if _input_assignment(child_graph.values[id]) ||
+                (_converts(cloned[id].declaration) && cloned[root].declaration === nothing &&
+                 valtype(cloned[id]) === valtype(cloned[root]) && !(root in formals) &&
+                 _sole_assignment(child_graph, root, id))
+            _kernel_join!(graph, cloned[id], cloned[root])
+        else
+            _kernel_inline_alias!(graph, cloned[id], cloned[root], "internal alias")
+        end
     end
     for (actual, formal) in zip(call_inputs, child_inputs)
         _kernel_inline_alias!(graph, cloned[formal.id], actual, "input")
@@ -1037,6 +1047,13 @@ Base.@nospecializeinfer function _kernel_add!(
     # The splice added aliases and recipes only, so the producer index is stale
     # only where an alias moved a class that already had producers.
     _reindex_rerooted_producers!(graph)
+end
+
+function _sole_assignment(g::Graph, root::ValueId, id::ValueId)
+    producers = producers_of(g, root)
+    length(producers) == 1 || return false
+    r = g.recipes[only(producers)]
+    length(r.outputs) == 1 && only(r.outputs).id == id
 end
 
 # A SINGLE-DEFINITION bare-identity recipe `b = a` (RHS a bare port, not a call) makes `b` a
@@ -4056,9 +4073,7 @@ end
 function _plate_cell_plan(p::Plan)
     any(r -> length(r.outputs) > 1, p.recipes) || return p
     g = p.graph
-    graph = Graph(copy(g.values), copy(g.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-        copy(g.aliases), g.version, nothing, copy(g.checks))
+    graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
         if length(r.outputs) == 1
@@ -5916,8 +5931,8 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
         Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
     _kernel_closure_literals!(scope, canonical, home)
-    entry = _image_shared_closure(key, scope)
-    if entry === nothing
+    S = _image_shared_closure(key, scope, T)
+    if S === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
             index = findfirst(e -> _kernel_same_scope(first(e), scope), entries)
@@ -5926,16 +5941,23 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
         end
         target = _image_target_module()
         target === nothing || _record_image_closure!(target, key, entry)
+        S = _kernel_closure_type(T, last(entry))
     end
-    wrapper = last(entry)
-    wrapper === T.name.wrapper && return f
+    (S === nothing || S === T) && return f
+    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+end
+
+# Can this closure wrapper hold the caller's captures, in the same fields?
+Base.@nospecializeinfer function _kernel_closure_type(@nospecialize(T::DataType),
+                                                      @nospecialize(wrapper))
+    wrapper === T.name.wrapper && return T
     # A captured variable that Julia keeps in a box, because it is assigned more than once, has
     # no parameter in the closure's type: one source can give types with more of them or fewer.
-    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return f
+    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return nothing
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
-        return f
-    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+        return nothing
+    S
 end
 
 # The generated names of `source` that say what it computes, each with its number: a macro may give
@@ -9108,7 +9130,7 @@ function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source
         f = c.f isa _AuthoredCallCheck ?
             typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
-            map(a -> a isa Value ? mapped[a.id] : a, c.args)))
+            map(a -> a isa Value ? mapped[a.id] : a, c.args), c.owed))
     end
     graph
 end

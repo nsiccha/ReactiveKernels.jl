@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
+  such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
+  observations and weights. It used to report that the helper wrote into its input.
+
+## 0.1.14
+
+- The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
+  Asking for the slope alone still gives an `ArgumentError` on empty input.
+  With this smaller program Julia can inline the call with reusable storage.
+  Portable C++ export of this gradient needs ReactiveKernelsCpp 0.1.28
+  or later to translate the helper that throws the error.
+
 ## 0.1.13
 
 - When two empty sums share a factor, `gradient_kernel` now keeps their

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.474
+## 0.2.483
 
 - In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
   can compute terms such as `log(y[i])` once and keep them in an array.
@@ -34,6 +34,101 @@ are recorded in the git history only.
   read the old numbers and throws `DimensionMismatch` if its range no
   longer matches the stored array. The change does not extend to
   `data_split` or exported JAX, C++ and JavaScript programs.
+
+## 0.2.482
+
+- On Julia 1.14, the Gaussian process sampler could stop with `failed to
+  infer source` while checking whether a sum of squares could run as vector
+  code. The check now uses the exact argument type Julia sees at run time,
+  so preparation can proceed to the gradient step.
+
+## 0.2.481
+
+- On the CPU without a backend, a kernel or `@traceable` helper can keep
+  locals declared with `Base.@NamedTuple` in item storage. Records can share
+  a vector. Remeasure with `storage_needed` to include the arrays they retain
+  and two extra `Int` entries per vector field per record. Empty arrays and
+  Boolean masks in records can still require Julia arrays and allocate.
+
+## 0.2.480
+
+- **Fixed** a crash (signal 11) on Julia 1.12 and later when a program of
+  `prepare_nonallocating` is an argument of a kernel prepared with
+  `vectorize(...; reuse = true)`. Before RK fills an array again, it asks
+  whether an argument still holds it. That search went from the globals named
+  in the program's source on into the tables of Julia's compiler. It now looks
+  at the value of such a global and stops there.
+
+## 0.2.479
+
+- `wgsl_source` again exports comprehensions and plates that make a new vector
+  for each entry. If packing the vectors would lose a shared reference, the
+  shader reports -9 for that item. Code that requires Julia arrays regardless
+  of the input is still refused.
+
+## 0.2.478
+
+- On Julia 1.14, generated kernels again name statements in diagnostics
+  and in profiles where Julia can resolve the stack frames. Within a nested
+  assignment the innermost name is visible. The enclosing name resumes
+  when that assignment ends. AD splitting can again count the inlined
+  operations in each statement.
+
+## 0.2.477
+
+- **Fixed:** in a method of a kernel object, the cell of a `plate` can call a sibling
+  method, a bound child or `inv` with a name of the cell:
+  `total(y) = sum(plate(y) do yi; standard.logpdf((yi - m) / s) end)`. The call was
+  computed ahead of the plate, where `yi` does not exist, so the method was refused.
+  A cell variable with the name of an owner port gave a wrong value without a message:
+  the call read the port. It is now refused when the callee is given that port; rename
+  the cell's variable.
+- `explain(plan)` and `visualize(plan; alternatives = true)` name every alternative that is
+  reachable from WANT, as documented. Those that the planner ruled out before it compared
+  costs were missing, and now carry the note `not searched`. `Plan.candidates` and the
+  selected recipes are unchanged.
+- **Fixed:** the check of an input (`input_check!`) also runs where that input is bound. With
+  `X` bound in `y = X * b`, a check of the rows of `X` against `n` was dropped without a message,
+  and the kernel computed with a matrix of the wrong size. `prepare(…; bound = …)` now refuses data
+  that fail a check of bound values alone. If the check also reads a value given at the call,
+  as with `n` live, it runs at each call. `vectorize(kernel; batched = :n)` had dropped the same
+  check, also with `X` given at the call, and now runs it for each lane. The functions of a
+  `data_split` or `cpp_data_split` run it too where the prepared values hold all that reads `X`.
+- **Fixed:** the check of an input can read every value of its kernel. It failed with `UndefVarError`
+  where that value is a `plate` or `scan` whose result only one other statement reads, such as `r` in
+  `sum(r)`.
+- **Fixed:** `merge` refuses two kernels that compute one name differently also where one of them comes
+  from `plate_cell` or `plate_partition`. The kernel these two return had lost the record of the
+  names it assigns, so `merge` kept one of the two computations without a message.
+
+## 0.2.476
+
+- **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying
+  small integers by their counts could change the value or type of a mixed
+  sum. Both `prepare` and `prepare_nonallocating` now sum mixed cell values
+  in the original row order, including inside nested plates. Grouping still
+  evaluates the cell once per distinct row.
+
+## 0.2.475
+
+- When several packages precompile the same inner function, use
+  `ReactiveKernels.with_image_programs(MyPackage) do … end` around a build to
+  look first in Julia's cache for `MyPackage`. This lets an outer function
+  reuse the inner function it was compiled with. Builds outside the block
+  still search packages in load order.
+
+## 0.2.474
+
+- When several child calls can produce the same result, planning now
+  considers the work needed for their argument checks. A call whose
+  argument is unavailable or depends on its own result can give way to
+  another call. The selected call still checks its declared arguments.
+- Wrapping a kernel with a typed result keeps the conversion on the
+  recipe that produces it and avoids a redundant identity step.
+  **Breaking:** supplying that result through an internal alias in
+  `have` can now raise `MethodError` where a wrapper lost the type
+  check. Supply a value of the declared type, such as `4.0` for
+  `Float64`, or let the recipe compute it.
 
 ## 0.2.473
 

@@ -10,7 +10,8 @@ const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,Procedure
 @inline (check::_AuthoredInputCheck{T})(value::Array) where {T} = value isa T || _takes_device(T, typeof(value)) ? nothing : _refuses_list(check, value)
 @noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
     any(k -> isassigned(value, k) && _in_storage(typeof(value[k])), eachindex(value)) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
-_stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
+_stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stands_for(eltype(D)),ndims(D)} :
+    D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
@@ -28,6 +29,82 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether it asks for the type of an array.
     asks::Bool
 end
+
+# Inspect the program the slot runs. With ordinary floating-point arrays,
+# input checks come first, and a broadcast of Base arithmetic checks its
+# shape and storage in the arena. Only local names can supply its operands.
+function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return false
+    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
+    args, body = _program_expression(k.native).args
+    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+end
+function _status_arithmetic(ex, arena, names)
+    ex isa Symbol && return ex in names
+    ex isa LineNumberNode && return true
+    ex isa Expr || return false
+    a = ex.args
+    ex.head === :meta && return length(a) == 1 && a[1] === :inline
+    ex.head in (:block, :return) && return all(x -> _status_arithmetic(x, arena, names), a)
+    if ex.head === :let
+        inner = copy(names)
+        return all(x -> _status_arithmetic(x, arena, inner), a)
+    end
+    if Meta.isexpr(ex, :(=), 2) && a[1] isa Symbol && _status_arithmetic(a[2], arena, names)
+        push!(names, a[1])
+        return true
+    end
+    local_name(x) = x isa Symbol && x in names
+    Meta.isexpr(ex, :call, 3) && a[1] === GlobalRef(@__MODULE__, :_input_check) &&
+        return a[2] isa QuoteNode && a[2].value isa _AuthoredInputCheck && local_name(a[3])
+    Meta.isexpr(ex, :call, 4) && a[1] === GlobalRef(ProceduresDevice, :made) && a[2] === arena &&
+        a[3] === GlobalRef(@__MODULE__, :_native_broadcast_materialize) || return false
+    bc = a[4]
+    Meta.isexpr(bc, :call, 4) && bc.args[1] === GlobalRef(@__MODULE__, :_native_broadcasted) || return false
+    op = bc.args[2]
+    op isa GlobalRef && op.mod === Base && op.name in (:+, :-, :*, :/, :min, :max) &&
+        local_name(bc.args[3]) && local_name(bc.args[4])
+end
+
+# A stricter case of _uses_status: the only use of the arena is the
+# materialization of the returned broadcast. Keep the kernel's own argument
+# checks and arithmetic, giving that materialization a possible destination.
+function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
+    body = _program_expression(k.native).args[2]
+    while Meta.isexpr(body, :block)
+        lines = filter(x -> !(x isa LineNumberNode || Meta.isexpr(x, :meta)), body.args)
+        if length(lines) == 1
+            body = only(lines)
+            continue
+        end
+        length(lines) >= 2 && all(_into_type_check, @view lines[1:end-2]) || return false
+        store, ret = lines[end-1:end]
+        Meta.isexpr(store, :(=), 2) && Meta.isexpr(ret, :return, 1) && only(ret.args) === store.args[1] || return false
+        rhs = store.args[2]
+        while Meta.isexpr(rhs, :let, 2) || Meta.isexpr(rhs, :block, 1)
+            if rhs.head === :let
+                all(b -> Meta.isexpr(b, :(=), 2) && b.args[2] isa Symbol, _scope_let_bindings(rhs)) || return false
+            end
+            rhs = last(rhs.args)
+        end
+        return Meta.isexpr(rhs, :call, 4) && rhs.args[1] === GlobalRef(ProceduresDevice, :made)
+    end
+    false
+end
+@inline function ProceduresDevice.called(::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
+                                         args::Vararg{Any,N}) where {I,N}
+    k = into.kernel
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, args...)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.SingleArray, f::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # Direct entry-by-entry access is safe even for x .* x. A singleton
+    # can grow, and different shapes can fail, so keep the ordinary path.
+    ProceduresDevice._all_fit(bc, size(out)) || return ProceduresDevice.made(out.arena, f, bc)
+    ProceduresDevice._evaluate!(out, bc)
+end
+
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)
@@ -212,6 +289,7 @@ _nothing_nested(ex) = _found_in(e -> any(a -> a isa QuoteNode && !(a.value isa U
 # only Julia itself can build that. `held` are the arguments that are types.
 function _in_arena(f, source, names, mod, captured, known, held)
     given = source
+    source = _record_types(source, mod)
     get(known, :asks, false) && (source = _with_answers(source, mod, Set{Symbol}((names..., keys(captured)...))))
     makes = source !== given
     makes && (source = _functions_as_values(source))
@@ -707,7 +785,8 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     _takes_device(D, typeof(value)) ? _as_declared_for(D, value) : convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = _as_declared_for(Array{T,N}, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
-@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} = _new_local(Array{T,N}, value)
+@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} =
+    value isa ProceduresDevice.RecordArray && _takes_device(Array{T,N}, typeof(value)) ? value : _new_local(Array{T,N}, value)
 # `reshape(x, m, n)` and `vec(x)` of an array are an array at the same place in Julia: what the
 # code writes into one of the two, the other has too.
 @inline _arena_local(::Type{Array{T,N}}, value::Base.ReshapedArray{T,N,<:ProceduresDevice.StoredArray{T}}) where {T,N} =
@@ -727,8 +806,15 @@ end
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
     ProceduresDevice._stored_list(value.arena, T, value)
+@inline _record_local(T, value) = _arena_local(T, value)
+@inline function _record_local(T, value::Union{ProceduresDevice.ArenaArray{Bool},ProceduresDevice.Unstored{Bool}})
+    ProceduresDevice._check_record_array(value.arena, Bool)
+    _arena_local(T, value)
+end
 @generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
-    parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
+    # Positional reads are valid only when the field names match in order.
+    D <: NamedTuple && !(value <: NamedTuple{fieldnames(D)}) && return :(convert(D, value))
+    parts = Expr(:tuple, (:(_record_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 # `generated_callfunc` and not `k.native(…)`: the method's own code is a generated

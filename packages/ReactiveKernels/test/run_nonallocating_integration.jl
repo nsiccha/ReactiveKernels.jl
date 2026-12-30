@@ -38,6 +38,7 @@ const FILES = [
     "test_nonallocating_plate_lanes.jl",
     "test_nonallocating_shared_plate_programs.jl",
     "test_nonallocating_gathered_row_sums.jl",
+    "test_nonallocating_grouped_sums.jl",
     "test_nonallocating_single_element.jl",
     "test_nonallocating_vec.jl",
     "test_nonallocating_reshaped_columns.jl",

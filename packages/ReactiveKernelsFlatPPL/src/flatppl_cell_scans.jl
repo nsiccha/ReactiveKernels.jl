@@ -37,31 +37,42 @@ end
 # Repeated boundaries are significant. Scatter-add one for every subject
 # starting at a position, then a prefix sum gives the subject of each step.
 # The extra boundary after the last step can receive trailing empty cells.
-# Filter that boundary out before calling the user's step, also for zero steps.
-function counted_axis!(ctx, positions)
+# Leave that boundary out before calling the user's step, also for zero steps.
+# `slots` has one entry per step and one for the boundary. The text uses only
+# the lengths of the filtered positions and of `slots`: FlatPPL Rust knows a
+# length for up to 65536 entries, but the entries themselves only up to 4096.
+function step_axis!(ctx)
     ends = running_ends!(ctx)
     ids = once!(id -> "$id(i) = i > 1", ctx, :stepids)
     cells = once!(ctx, :stepcells) do id
-        "$id(before, total) = $ends(scatter(indicesof(before) .* 0 .+ 1, total + 1, before .+ 1))" *
-        "[filter($ids, indicesof(zeros(total + 1))) .- 1]"
+        "$id(before, slots) = $ends(scatter(indicesof(before) .* 0 .+ 1, lengthof(slots), before .+ 1))" *
+        "[indicesof(filter($ids, indicesof(slots)))]"
     end
     axis = once!(ctx, :stepaxis) do id
         "$id(cells, before, widths) = record(cells = cells, values = indicesof(cells) .- before[cells], " *
         "before = before, widths = widths, ends = before .+ widths)"
     end
     steps = once!(ctx, :stepbounds) do id
-        "$id(before, widths, total) = $axis($cells(before, total), before, widths)"
+        "$id(before, widths, total) = $axis($cells(before, zeros(total + 1)), before, widths)"
     end
-    bounds = once!(ctx, :stepwidths) do id
+    once!(ctx, :stepwidths) do id
         "$id(widths, total) = $steps(cat([0], $ends(widths))[indicesof(widths)], widths, total)"
     end
-    skip = positions.first - 1
+end
+# The number of steps of all ranges skip+1:n. A reduction of a filtered integer
+# input is a load-time size. Its value inside the broadcast cell would not be a
+# size in FlatPPL.
+function step_total!(ctx, skip)
     keep = once!(id -> "$id(n) = n > $skip", ctx, Symbol(:keepstep, skip))
-    # A reduction of a filtered integer input is a load-time size. Its
-    # value inside the broadcast cell would not be a size in FlatPPL.
     total = once!(ctx, Symbol(:steptotal, skip)) do id
         "$id(n) = sum(filter($keep, n)) - $skip * lengthof(filter($keep, n))"
     end
+    total, keep
+end
+function counted_axis!(ctx, positions)
+    bounds = step_axis!(ctx)
+    skip = positions.first - 1
+    total, keep = step_total!(ctx, skip)
     n = positions.counts
     axis = "$bounds(max.($(positions.selected), $skip) .- $skip, $total($n))"
     # Derive the size of the result from the same input. A zero-length

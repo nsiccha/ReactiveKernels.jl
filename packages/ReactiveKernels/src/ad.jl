@@ -256,7 +256,8 @@ _ad_restore_cotangent(point, cotangent) = cotangent
     # Pass the original operands directly to the existing generated model body,
     # as externalized bound arrays do, without a warm wrapper's image-build
     # dispatch (`_differentiated_body_call_expr`).
-    _differentiated_body_call_expr(F, :(getfield(call, :native)),
+    # Return the Expr explicitly to keep the program frame on Julia 1.14.
+    return _differentiated_body_call_expr(F, :(getfield(call, :native)),
         Any[:(getfield(getfield(call, :tables), :constants)),
             :(getfield(getfield(call, :tables), :callables)), positional...])
 end
@@ -2448,7 +2449,7 @@ end
     # wrapper's one-tuple splat stays a dynamic `Core._apply_iterate`, and
     # native Reverse rejects the constant HAVE arrays stored there beside the
     # shadowed caches (`_native_body_call_expr`).
-    _differentiated_body_call_expr(F, :(call.f),
+    return _differentiated_body_call_expr(F, :(call.f),
         Any[:(call.constants), :(call.callables), :(getfield(contexts, $N)),
             :(call.cache_apply), arguments...])
 end

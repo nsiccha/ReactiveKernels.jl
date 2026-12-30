@@ -155,6 +155,80 @@ end
     @test ad_value_and_gradient(ad, 1.0, 2.0, 0.5) == (-Inf, 0.0)
 end
 
+# A call in the cell of a method's `plate` that reads a name of the cell. It was
+# computed ahead of the plate, where that name does not exist, so the method was
+# refused; a cell variable named as an owner port gave the port's value instead.
+@kernel cell_square() = begin
+    logpdf(z::Float64)::Float64 = -0.5 * z^2
+end
+@kernel cell_calls(standard, m::Float64, s::Float64) = begin
+    scaled(x::Float64)::Float64 = (x - m) / s
+    inv(scaled, z::Float64)::Float64 = m + s * z
+    child(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        standard.logpdf((yi - m) / s)
+    end)
+    sibling(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        scaled(yi)
+    end)
+    inverse(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        inv(scaled, yi)
+    end)
+    # A name the cell assigns, an arm of the cell, and a call of outer names alone.
+    assigned(y::Vector{Float64}, w::Float64)::Float64 = sum(plate(y) do yi
+        z = yi + 1.0
+        z > 0 ? scaled(z) * scaled(w) : 0.0
+    end)
+    nested(y::Vector{Float64}, u::Vector{Float64})::Float64 = sum(plate(y) do yi
+        sum(plate(u) do ui
+            scaled(yi * ui)
+        end)
+    end)
+end
+@kernel cell_calls_square = cell_calls(cell_square)
+
+@testset "endpoint calls that read a name of a method's plate cell" begin
+    m, s, w, u = 0.5, 2.0, 1.5, [1.0, -2.0, 0.25]
+    z(x) = (x - m) / s
+    cases = (
+        (cell_calls_square.child, (), y -> sum(yi -> -0.5 * z(yi)^2, y; init = 0.0), yi -> -z(yi) / s),
+        (cell_calls_square.sibling, (), y -> sum(z, y; init = 0.0), yi -> 1 / s),
+        (cell_calls_square.inverse, (), y -> sum(yi -> m + s * yi, y; init = 0.0), yi -> s),
+        (cell_calls_square.assigned, (w,), y -> sum(yi -> yi + 1 > 0 ? z(yi + 1) * z(w) : 0.0, y; init = 0.0),
+         yi -> yi + 1 > 0 ? z(w) / s : 0.0),
+        (cell_calls_square.nested, (u,), y -> sum(yi -> sum(ui -> z(yi * ui), u), y; init = 0.0), yi -> sum(u) / s))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    count_loops(ex) = ex isa ReactiveKernels._PlateProgram ? count_loops(ex.ast) :
+        ex isa Expr ? (ex.head in (:for, :while)) + sum(count_loops, ex.args; init = 0) : 0
+    for (method, rest, value, slope) in cases
+        kernel = prepare(method; type_stability = :error)
+        kept = prepare_nonallocating(method)
+        for y in (Float64[], [0.5], [0.5, -3.0, 2.0], collect(-2.0:0.5:7.0))
+            @test kernel(m, s, y, rest...) ≈ value(y)
+            @test kept(m, s, y, rest...) ≈ value(y)
+            isempty(y) && continue
+            ad = prepare_ad(kernel, backend, m, s, y, rest...; active = :y)
+            lp, gradient = ad_value_and_gradient(ad, m, s, y, rest...)
+            @test lp ≈ value(y)
+            @test gradient ≈ slope.(y)
+        end
+        # The cell stays a loop, and its text does not grow with the bound data.
+        texts = map((2, 19)) do n
+            y = collect(range(-2.0, 3.0; length = n))
+            bound = prepare(method; bound = (; y))
+            @test bound(m, s, rest...) ≈ value(y)
+            count_loops(code_expr(bound))
+        end
+        @test allequal(texts)
+    end
+    # The method receives its owner's ports by name, which this cell hides.
+    @test_throws "rename the `let` binding or the cell's name" @eval @kernel hidden_port(s::Float64, m::Float64) = begin
+        scaled(x::Float64)::Float64 = s * x^2
+        total(y::Vector{Float64})::Float64 = sum(plate(y) do m
+            scaled(m)
+        end)
+    end
+end
+
 @testset "recovered plate arms preserve bound endpoint captures" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     function regions(ex, counts = Dict(:for => 0, :while => 0, :if => 0, :expr => 0))
