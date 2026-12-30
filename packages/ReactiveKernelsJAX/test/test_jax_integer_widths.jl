@@ -108,6 +108,25 @@ end
 @kernel member(n::UInt64) = n in (2^60, 5)
 @kernel paired(x::Vector{UInt64}, y::Vector{Int64}) = dot(x, y)
 @kernel multiplied(a::Matrix{UInt64}, y::Vector{Int64}) = a * y
+# --- calls that Julia computes through `signed` and `unsigned`
+@kernel as_signed(m::UInt8) = signed(m)
+@kernel as_unsigned(n::Int32) = unsigned(n)
+@kernel signed_flag(b::Bool) = signed(b)
+@kernel converted_signed(m::UInt8) = convert(Signed, m) + 1
+@kernel converted_unsigned(n::Int32) = convert(Unsigned, n)
+@kernel wide_product(n::Int32, m::UInt8) = widemul(n, m)
+@kernel wide_square(n::Int32) = widemul(n, n)
+@kernel floored(n::Int32, m::UInt8) = fld(n, m)
+@kernel floored_unsigned(m::UInt8, n::Int32) = fld(m, n)
+@kernel floored_long(n::UInt64, k::Int64) = fld(n, k)
+@kernel floored_widths(n::Int32, k::Int64) = fld(n, k)
+@kernel ceiled(m::UInt8) = cld(m, 2)
+@kernel ceiled_signed(n::Int32, m::UInt8) = cld(n, m)
+@kernel ceiled_unsigned(m::UInt8, n::Int32) = cld(m, n)
+@kernel floored_entries(x::Vector{Int32}, y::Vector{UInt8}) = fld.(x, y)
+@traceable rounded_product(n, m) = cld(widemul(n, m), m)
+@kernel guarded(n::Int32, m::UInt8) = m == 0 ? Int64(0) : rounded_product(n, m)
+@kernel wide_too_wide(n::Int64, k::Int64) = widemul(n, k) > 0
 # --- sizes, indices and loops
 @kernel plus_length(n::UInt8, x::Vector{Float64}) = n + length(x)
 @kernel below_length(n::UInt8, x::Vector{Float64}) = n < length(x)
@@ -172,6 +191,20 @@ const CASES = (
     (:paired, paired, [(UInt64[2^60 + 1, 3], [1, -1])]),
     (:multiplied, multiplied, [(UInt64[2^60+1 6; 5 6], [3, -1])]),
     (:cumulative, cumulative, [(Int32[LARGE, LARGE],)]), (:cumulative_bytes, cumulative_bytes, [(BYTES,)]),
+    (:as_signed, as_signed, [(UInt8(200),), (UInt8(3),)]), (:as_unsigned, as_unsigned, [(Int32(-7),), (LARGE,)]),
+    (:signed_flag, signed_flag, [(true,)]), (:converted_signed, converted_signed, [(UInt8(100),), (UInt8(200),)]),
+    (:converted_unsigned, converted_unsigned, [(Int32(7),), (Int32(-1),)]),
+    (:wide_product, wide_product, [(LARGE, UInt8(200)), (Int32(-7), UInt8(3))]),
+    (:wide_square, wide_square, [(LARGE,), (typemin(Int32),)]),
+    (:floored, floored, [(Int32(7), UInt8(2)), (Int32(-7), UInt8(2)), (Int32(-8), UInt8(2)), (typemin(Int32), UInt8(3))]),
+    (:floored_unsigned, floored_unsigned, [(UInt8(7), Int32(2)), (UInt8(7), Int32(-2)), (UInt8(8), Int32(-2))]),
+    (:floored_long, floored_long, [(UInt64(2)^60 + 1, 3), (UInt64(2)^63 + 9, 7), (UInt64(2)^60 + 1, -3)]),
+    (:floored_widths, floored_widths, [(Int32(-7), 2), (Int32(7), -2)]),
+    (:ceiled, ceiled, [(UInt8(7),), (UInt8(8),), (UInt8(255),)]),
+    (:ceiled_signed, ceiled_signed, [(Int32(7), UInt8(2)), (Int32(-7), UInt8(2))]),
+    (:ceiled_unsigned, ceiled_unsigned, [(UInt8(7), Int32(2)), (UInt8(7), Int32(-2))]),
+    (:floored_entries, floored_entries, [(Int32[7, -7, -8], UInt8[2, 2, 2]), (Int32[], UInt8[])]),
+    (:guarded, guarded, [(Int32(-7), UInt8(0)), (LARGE, UInt8(201))]),
     (:plus_length, plus_length, [(UInt8(200), LONG)]), (:below_length, below_length, [(UInt8(200), LONG)]),
     (:read_at, read_at, [(UInt8(200), LONG)]), (:read_after, read_after, [(UInt8(200), LONG)]),
     (:read_or, read_or, [(Int8(100), LONG), (Int8(-3), LONG)]),
@@ -192,6 +225,20 @@ const CASES = (
     prepared = x * a + b + c + d + e + f + g
 end
 const PREPARED = (k = Int32(2_000_000_000), u = UInt8(40), v = BYTES)
+# Keep each prepared result separate. A floating-point sum can hide a one-unit
+# rounding error next to a UInt64 quotient.
+@kernel prepared_calls(n::Int32, m::UInt8, l::UInt64, x::Float64) = begin
+    a = signed(m)
+    b = unsigned(n)
+    c = widemul(n, m)
+    d = fld(n, m)
+    e = fld(m, n)
+    f = cld(m, 2)
+    g = cld(n, m)
+    h = fld(l, n)
+    prepared_calls = (a, b, c, d, e, f, g, h, x * a)
+end
+const PREPARED_CALLS = (n = Int32(-7), m = UInt8(201), l = UInt64(2)^63 + 9)
 # A prepared integer that sets a shape is a Python integer while JAX traces, and stays one.
 @kernel sized(n::UInt8, x::Vector{Float64}) = sum(x[1:(n + 60)])
 
@@ -222,9 +269,13 @@ answer(native, args) = try native(args...) catch e; e isa InexactError ? e : ret
             end
             println(io, "]\nDATA = dict(", join(("$name=" * typed(v) for (name, v) in pairs(PREPARED)), ", "), ")")
             println(io, "PREPARED = ", typed(prepare(prepared; want = :prepared)(PREPARED..., 1.5)))
+            println(io, "CALLS = dict(", join(("$name=" * typed(v) for (name, v) in pairs(PREPARED_CALLS)), ", "), ")")
+            expected = prepare(prepared_calls; want = :prepared_calls)(PREPARED_CALLS..., 1.5)
+            println(io, "PREPARED_CALLS = (", join(typed.(expected), ", "), ")")
             println(io, "LONG = ", typed(LONG), "\nSIZED = ", typed(prepare(sized; want = :sized)(UInt8(200), LONG)))
         end
         write(joinpath(dir, "w_prepared.py"), jax_source(prepared; want = :prepared, data = keys(PREPARED)))
+        write(joinpath(dir, "w_prepared_calls.py"), jax_source(prepared_calls; want = :prepared_calls, data = keys(PREPARED_CALLS)))
         write(joinpath(dir, "w_sized.py"), jax_source(sized; want = :sized, data = (:n,)))
         write(joinpath(dir, "w_narrow.py"), jax_source(below; want = :below, float_type = Float32))
         write(joinpath(dir, "check.py"), raw"""
@@ -240,7 +291,7 @@ sys.path.insert(0, sys.argv[1])
 narrow = importlib.import_module("w_narrow").kernel
 assert int(jax.jit(narrow)(np.uint8(200))) == -199
 
-from cases import CASES, DATA, LONG, PREPARED, SIZED
+from cases import CALLS, CASES, DATA, LONG, PREPARED, PREPARED_CALLS, SIZED
 
 failures = []
 def check(label, call, want):
@@ -264,6 +315,13 @@ for name, args, want in CASES:
     check((name, "eager"), lambda: kernel(*args), want)
 module = importlib.import_module("w_prepared")
 check("prepared", lambda: jax.jit(module.kernel)(1.5, **module.prepare_data(**DATA)), PREPARED)
+module = importlib.import_module("w_prepared_calls")
+prepared = module.prepare_data(**CALLS)
+results = jax.jit(module.kernel)(1.5, **prepared)
+assert len(results) == len(PREPARED_CALLS)
+for i, want in enumerate(PREPARED_CALLS):
+    check(("prepared calls", i), lambda: results[i], want)
+assert jax.grad(lambda x: module.kernel(x, **prepared)[-1])(1.5) == PREPARED_CALLS[0]
 module = importlib.import_module("w_sized")
 check("sized", lambda: jax.jit(module.kernel)(LONG, **module.prepare_data(n=np.uint8(200))), SIZED)
 for failure in failures:
@@ -284,6 +342,20 @@ end
     @test occursin("n * m", text(same_type, :same_type))
     # The literal 100 is a `uint8` too.
     @test occursin("n < 100", text(fits, :fits))
+end
+
+@testset "a product that needs 128 bits is refused by name" begin
+    # Neither the device nor the NumPy preparation path has an Int128 dtype.
+    for data in (nothing, (:n, :k))
+        refused = try
+            jax_source(wide_too_wide; want = :wide_too_wide, data)
+            nothing
+        catch e
+            e
+        end
+        @test refused isa JAXEmissionError
+        @test occursin("`widemul` of `Int64` and `Int64`", sprint(showerror, refused))
+    end
 end
 
 end

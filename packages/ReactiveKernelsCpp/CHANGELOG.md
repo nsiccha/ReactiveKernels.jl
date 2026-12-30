@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.30
+
+- **Fixed:** a NaN constant with another sign or payload than `NaN` keeps its bits in the C++ from
+  `cpp_source`. Such a value can be spliced into a kernel with `@eval` and `$`. It was
+  written as the usual NaN, so `x === $value` gave `false` in C++ where Julia gives `true`, without
+  an error. `ProceduresCpp.cpp_function` does the same; its text needs the current `cpp_prelude()`.
+
+## 0.1.29
+
+- With the default runtime, the C++ from `cpp_source` for `vec(A)` of a matrix or
+  three-dimensional array computed in the kernel, and for `permutedims(v)` of a vector,
+  works when clang compiles it, so also on macOS. It threw `std::invalid_argument`
+  ("RK reshape dimensions") for every array that is not empty: one call moved the array
+  and read its length, and clang moves first. GCC was not affected. Print the C++ again
+  with `cpp_source` to get the repair.
+
+## 0.1.28
+
+- Portable C++ export now handles a call to a helper that always throws, such
+  as the size check in a generated gradient. The printer tried to inspect the
+  fields of a result the helper never returns.
+
 ## 0.1.27
 
 - `cpp_source` keeps a check that returns `nothing` without declaring a C++ variable

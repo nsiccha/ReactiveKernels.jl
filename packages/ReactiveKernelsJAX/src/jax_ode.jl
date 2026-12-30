@@ -549,12 +549,20 @@ def _rk_field_with_sensitivities(field, y, params, dy, dp, control_only=True):
 def _rk_coupled_system(rhs, t0, y0, args):
     # Lift captures into args as well: the controller must see the same basis
     # for a value and for every subset of inputs selected by an AD caller.
+    from jax.interpreters.partial_eval import dce_jaxpr_consts
+
     leaves, tree = jax.tree.flatten(args)
     closed = jax.make_jaxpr(lambda t, y, *ls: rhs(t, y, jax.tree.unflatten(tree, ls)))(
         t0, y0, *leaves)
-    narg = len(leaves)
-    values = tuple(jnp.asarray(v) for v in (*leaves, *closed.consts))
-    graph = closed.jaxpr
+    # A helper can receive the enclosing branch's guard without reading it.
+    # Its unused captures would add zero columns to the sensitivity RMS.
+    # Keep t and y in the calling convention even for an autonomous field.
+    required = [False] * len(closed.consts) + [True, True] + [False] * len(leaves)
+    graph, used_consts, used_inputs = dce_jaxpr_consts(closed.jaxpr, [True], instantiate=required)
+    params = [v for v, used in zip(leaves, used_inputs[2:]) if used]
+    captures = [v for v, used in zip(closed.consts, used_consts) if used]
+    narg = len(params)
+    values = tuple(jnp.asarray(v) for v in (*params, *captures))
 
     def flat_rhs(t, y, values):
         return jax.core.eval_jaxpr(graph, values[narg:], t, y, *values[:narg])[0]

@@ -1032,11 +1032,14 @@ template<class T> matrix<T> copy(const matrix<T>& a) { return a; }
 inline bool reshape_fits(int64_t n, int64_t rows, int64_t cols) {
   return rows >= 0 && cols >= 0 && (rows == 0 || cols <= INT64_MAX / rows) && rows * cols == n;
 }
-template<class T> std::vector<T> reshaped(std::vector<T> data, int64_t n) {
+// The array comes by reference: a caller may read an extent from the array it
+// moves here, and C++ leaves open which argument is evaluated first. Taken by
+// value, the array would be empty before clang reads its length.
+template<class T> std::vector<T> reshaped(std::vector<T>&& data, int64_t n) {
   if (!reshape_fits(length(data), n, 1)) throw std::invalid_argument("RK reshape dimensions");
-  return data;
+  return std::move(data);
 }
-template<class T> matrix<T> reshaped_matrix(std::vector<T> data, int64_t rows, int64_t cols) {
+template<class T> matrix<T> reshaped_matrix(std::vector<T>&& data, int64_t rows, int64_t cols) {
   if (!reshape_fits(length(data), rows, cols)) throw std::invalid_argument("RK reshape dimensions");
   return {std::move(data), rows, cols};
 }

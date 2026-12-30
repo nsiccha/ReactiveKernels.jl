@@ -533,6 +533,53 @@ end
 const _JAX_ODE_PALLAS = _JAX_ODE_PYTHON &&
     success(`$RK_JAX_PYTHON -c "from jax.experimental import pallas"`)
 
+# The two solves have the same initial state and rate. Only the branch reads
+# signs, so changing its length must not dilute the sensitivity error.
+@kernel jax_ode_branch_inputs(q::Vector{Float64}, signs::Vector{Float64},
+                              ts::Vector{Float64}, tol::Float64) = begin
+    plain = rk_ode_rk45_tol(_jax_ode_elimination, [q[1]], 0.0, ts, tol, tol, 10000, q[2])
+    branch = sum(signs) > 0 ?
+        rk_ode_rk45_tol(_jax_ode_elimination, [q[1]], 0.0, ts, tol, tol, 10000, q[2]) :
+        zeros(length(ts), 1)
+    return plain, branch
+end
+
+@testset "branch inputs leave RK45 steps and states unchanged" begin
+    if _JAX_ODE_PALLAS
+        mktempdir() do dir
+            source = jax_source(jax_ode_branch_inputs; have = (:q, :signs, :ts, :tol),
+                                functions = (plain = :plain, branch = :branch))
+            write(joinpath(dir, "model.py"), source)
+            program = """
+                import sys
+                sys.path.insert(0, $(_rk_py(dir)))
+                import jax, jax.numpy as jnp, numpy as np
+                import model
+                steps = model._RK_LANE_DEBUG = []
+                q, ts = jnp.array([1., np.exp(.7)]), jnp.array([1., 2., 30.])
+                plain, branch = jax.jit(model.plain), jax.jit(model.branch)
+                def solve(f, signs):
+                    states = f(q, signs, ts, 1e-10)
+                    jax.effects_barrier()
+                    assert len(steps) == 1, (f, signs.size, steps)
+                    return int(steps.pop()), states
+                count, states = solve(plain, jnp.ones(1))
+                np.testing.assert_allclose(states[:, 0], np.exp(-q[1] * ts), rtol=1e-10, atol=1e-10)
+                for n in (1, 10, 100):
+                    attempts, saved = solve(branch, jnp.ones(n))
+                    assert attempts == count, (n, attempts, count)
+                    np.testing.assert_array_equal(saved, states)
+                # The invalid tolerance in the inactive solve must not raise.
+                np.testing.assert_array_equal(branch(q, -jnp.ones(10), ts, 0.), np.zeros_like(states))
+                """
+            cmd = addenv(`$RK_JAX_PYTHON -B -c $program`, "RK_JAX_ODE_KERNEL" => "interpret")
+            @test success(pipeline(cmd; stdout, stderr))
+        end
+    else
+        @test_skip false
+    end
+end
+
 # A Float32 RK45 solve takes the per-lane path on CPU too, in Pallas'
 # interpreter: Diffrax holds the time in one float and fails where error control
 # asks for a step shorter than float32's spacing there. The answers are closed

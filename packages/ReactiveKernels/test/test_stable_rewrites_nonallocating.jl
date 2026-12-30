@@ -10,6 +10,7 @@ include("run_files.jl")
     RunFiles.load(@__MODULE__, only(RunFiles.choose(
         ["test_stable_rewrites.jl:log(exp(u)) across statements",
          "test_stable_rewrites.jl:plate outputs and inline predictors",
+         "test_stable_rewrites.jl:log of logistic through plates, calls and indices",
          "test_stable_rewrites.jl:the written logistic with dots",
          "test_stable_rewrites.jl:the written logistic of a whole number",
          "test_stable_rewrites.jl:a whole-number exponent beside a literal of 32 bits",

@@ -553,7 +553,9 @@ end
 # Inspect only data reachable by the call. Numerical arrays take a single
 # storage check. Containers can be recursive or partly initialized.
 @inline _into_aliases(dst, value, seen = nothing) = Base.@inline _into_fields_alias(dst, value, seen)
-_into_aliases(dst, value::Union{Module,Type,Symbol,String}, seen) = false
+_into_aliases(dst, value::_CodeObject, seen) = false
+_into_aliases(dst, ref::GlobalRef, seen) = isdefined(ref.mod, ref.name) &&
+    _into_aliases(dst, getglobal(ref.mod, ref.name), seen)::Bool
 _into_aliases(dst, k::PreparedKernel, seen) = _into_aliases(dst, (k.constants, k.callables), seen)
 
 # What the walk has seen, in a table that it allocates: an object that can hold itself
@@ -569,7 +571,7 @@ end
 # `Vector{Vector{Float64}}` need no table.
 function _walk_bounded(@nospecialize(T), inside)
     T isa Union && return _walk_bounded(T.a, inside) && _walk_bounded(T.b, inside)
-    T <: Union{Module,Type,Symbol,String} && return true
+    T <: _CodeObject && return true
     # A field of an abstract type may hold anything.
     T isa DataType && isconcretetype(T) || return false
     isbitstype(T) && return true

@@ -63,7 +63,8 @@ const CASES = [
     (:ordered_generator,  :(sum(v * 0.0 + 1.0 for v in x; init = 1e16) - 1e16),             T, T),
     # NaN wins, and the zeros are ordered.
     (:nan_init,           :((maximum(x; init = NaN) === NaN) * 1.0 + 2.0 * (minimum(v for v in x; init = NaN) === NaN)), T, T),
-    (:nan_entry,          :((maximum(v / 0.0 * 0.0 for v in x; init = 1.0) === NaN) * 1.0 +
+    # The sign of a NaN from arithmetic is not fixed: Julia 1.14 gives another one with `-O0` than with `-O2`.
+    (:nan_entry,          :(r = maximum(v / 0.0 * 0.0 for v in x; init = 1.0); (r isa Float64 && isnan(r)) * 1.0 +
                             2.0 * isnan(minimum(v -> v / 0.0 * 0.0, x; init = 1.0))),       T, T),
     (:zeros,              :(z = x .* 0.0; 1 / maximum(-abs.(z); init = 0.0) == Inf ? 1 / minimum(abs(v) for v in z; init = -0.0) : 0.0), T, T),
     # The result has the type that `init` and the entries give together.

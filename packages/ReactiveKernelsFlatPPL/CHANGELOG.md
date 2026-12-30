@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.32
+
+- A helper that fills a vector can sum over a range of its own for each
+  entry, as in `for t in first[i]:last[i]`. Both ends must be bound integer
+  vectors or shared numbers. The ranges can overlap, repeat or be empty.
+- An inner loop of such a helper can hold another loop with its own sum,
+  and an `if` without an `else` can guard an update.
+- FlatPPL Rust now compiles the per-cell scans over `2:counts[i]` from 0.1.28
+  for up to 65535 steps in total. Above 4095 it used to refuse the text.
+
+## 0.1.31
+
+- FlatPPL translates `LogExpFunctions.xlogy` in a conditional, including
+  the endpoint terms of a beta log density. At `xlogy(0.0, 0.0)` the
+  value is zero and the slope in the first argument is `-Inf`.
+
+## 0.1.30
+
+- `flatppl_source` translates a helper that fills a fresh real matrix
+  with `y[i, j] = x[rows[i], j]` in two full loops. A single row selection
+  preserves the order of the indices and any repeats.
+
 ## 0.1.29
 
 - A plate can call a Julia helper on each cell's real vector when the

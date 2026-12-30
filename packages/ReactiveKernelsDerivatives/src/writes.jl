@@ -222,6 +222,16 @@ holds, or `Any` where it may call it with something else too. The function of a
 generator and the one of a filter are called with the entries of what they run over.
 """
 function called_with(F, f, types, k)
+    # In `w .* g.(x)` the outer dots hold `g`. It sees the entries of `x`, even when
+    # the result of `g` has another type. An explicit style shifts the callable
+    # to the next argument. Only infer the operand for the ordinary signature.
+    T = types[k]
+    if f === Base.broadcasted && k > 2 && typeintersect(types[2], Base.Broadcast.BroadcastStyle) === Union{} &&
+            isconcretetype(T) &&
+            T <: Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle,Nothing,F,<:Tuple{Any}}
+        args = T.parameters[4]
+        isconcretetype(args) && !(F in held_in(args)) && return entry_type(fieldtype(args, 1))
+    end
     F === types[k] || return (found = Any[]; entries_for!(found, F, types[k]); length(found) == 1 ? only(found) : Any)
     f === ntuple && k == 2 && return Int
     # Keywords stand behind, but `map(f, xs, ys)` takes a named tuple as `ys`.

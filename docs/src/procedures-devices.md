@@ -1,6 +1,6 @@
 # Methods for many items at once
 
-`ReactiveKernels.ProceduresDevice` runs a [method](procedures.md) for many items, such as the chains of a sampler, in storage that is set aside first. A run allocates nothing and throws nothing, which is what a GPU kernel needs. It is optional: ordinary Julia stays the default.
+`ReactiveKernels.ProceduresDevice` runs a [method](procedures.md) for many items, such as the chains of a sampler, in storage set aside first. The device path for GPU kernels avoids heap allocations and reports failures through status codes. Ordinary Julia stays the default.
 
 ## Set the storage aside, then launch
 
@@ -38,17 +38,23 @@ launch!(many, failures, results, (qs, energies, Shared(target), keys, 0.1, [5, 1
 results[1]
 ```
 
-- An array holds one item per column: its last axis is the items. A vector of numbers holds one number per item, and each item here takes its own number of steps.
-- A plain number is the same for all items, and so is an array marked `Shared`. It is read where it is, also where the method passes it on inside a tuple. An item gets a copy only if a branch or a loop gives the array's name another value, or a step writes into it.
-- A value that is a tuple is given as a tuple of such arrays, and a named tuple by its names.
+- An array's last axis indexes items. Here each column holds a position and each item has its own step count.
+- All items share plain numbers and arrays marked `Shared`, even inside tuples. An item copies a shared array only if a branch or loop reassigns its name or a step writes to it.
+- Pass tuples as tuples of arrays, preserving any field names.
 
-`failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
+`failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 
-An error that the item's code throws, such as `x[r]` with a position outside of `x`, ends only that item on a graphics card. Its number is -9, and the other items give their results. -9 can also mean that the storage ran out first and that the code then read an entry that is not there. Do not use the results of an item with any number but 0. CUDA also prints a line for such an error. Which functions throw depends on the device: `sqrt(-1.0)` does on an NVIDIA card, and gives `NaN` on `CPU()` with KernelAbstractions 0.10. On ordinary arrays without a backend, an error ends `launch!` instead, unless the item had failed before.
+On a graphics card, an exception ends only that item with -9. CUDA also prints the error. This can happen when `x[r]` is out of range, even if storage ran out first. Use results only for items with 0. Which functions throw depends on the device. For example, `sqrt(-1.0)` throws on an NVIDIA card and gives `NaN` on `CPU()` with KernelAbstractions 0.10. Without a backend, an uncaught error ends `launch!` unless the item already failed.
 
 ## Arrays inside a kernel
 
-A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.
+Kernels use item storage for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
+
+Array failure codes include -2 for an out-of-range index or probability, -3 for incompatible shapes, -4 for a median or quantile of empty data and -8 for a quantile with a NaN entry.
+
+On the CPU without a backend, `rows::Vector{@NamedTuple{a::Float64, b::Vector{Float64}}}` can use item storage. Records can share a vector. Remeasure with `storage_needed` on the largest input. Besides the arrays themselves, each array field per record takes one `Int` for its position and one per dimension. Empty arrays and Boolean masks in records may allocate Julia arrays to preserve identity and conversions.
+
+On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
 
 ## How much storage
 
@@ -85,7 +91,9 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. To choose the backend yourself, name it first: `launch!(CPU(), many, failures, results, inputs)` runs the items on the threads of the CPU, with ordinary arrays. That is the kernel a GPU runs, so it is a test of one on a machine without a GPU.
+Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `prepare_device` and give `launch!` device arrays.
+
+With ordinary arrays, `launch!(CPU(), many, failures, results, inputs)` runs Julia on KernelAbstractions 0.9. On 0.10 it compiles an OpenCL kernel and runs it on the CPU with PoCL. Check GPU support separately.
 
 If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
 
@@ -117,11 +125,17 @@ climbed
 
 An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient that a function calls, one with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
 
-`DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
+`DeviceGradient(density, data...)` supplies the value and gradient of a function or kernel to an open call. All items share the arrays in `data`. In `slope(q, step, control)`, Enzyme differentiates only `q`. Other arguments (numbers, arrays and plain or named tuples) can vary by item or be shared, as with `Shared(array)`. A density that writes to them is refused.
 
-Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
+Elementwise expressions are computed where they are read. Saving intermediate arrays for the reverse pass can be expensive. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
 
-With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin`, a matrix product or a branch over bound data does not compile there. Test such a density on ordinary arrays or on the GPU.
+On the PoCL CPU, `launch!(CPU(), …)` matched ordinary `DeviceGradient` values and gradients through `exp.(control)`, `sin(q[1])`, `exp(q[1])`, a matrix product and joined branches over bound data in a plate.
+
+Both package load orders passed on patched Julia 1.10.12-kb32 with KernelAbstractions 0.10.10, GPUCompiler 2.33.3 and [Enzyme `dogfood` at `91706e56`](https://github.com/nsiccha/Enzyme.jl/blob/91706e56ceb72961391eb76c8c5816cfba0b1c19/deps/dogfood-libenzyme/README.md#consumer-setup), its EnzymeCore and matching libEnzyme.
+
+On Julia 1.10.12-kb30, loading Enzyme first failed at `GPUCompiler.runtime_module`. With KernelAbstractions first, registered Enzyme 0.13.242 rejected the product during storage measurement and the other four during OpenCL compilation.
+
+When an OpenCL derivative saves values, Enzyme `dogfood` reserves 16 KiB by default per differentiated call on each work-item's stack. If they do not fit, the call fails. Increasing Enzyme's `opencl_tape_bytes` preference can reduce the number of work-items allowed per group.
 
 ## Gradients between the kernels
 

@@ -64,9 +64,7 @@ end
 # plate's. A cell outside the plate's domain throws `BoundsError`.
 function _reactive_cell_kernel(plan::Plan, r::Recipe)
     graph = plan.graph
-    copied = Graph(copy(graph.values), copy(graph.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in graph.producers),
-        copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph; own_producers = true)
     position = value!(copied, Symbol("#reactive_cell_position"), Int)
     cell = value!(copied, Symbol("#reactive_cell"), valtype(only(r.op.kernel.plan.want)))
     recipe = _add_recipe!(copied, (position, r.inputs...), (cell,),
@@ -75,7 +73,11 @@ function _reactive_cell_kernel(plan::Plan, r::Recipe)
     one = Plan(copied, Value[position, r.inputs...], Value[cell], Recipe[recipe],
                Dict{ValueId,Recipe}(canon_id(copied, cell.id) => recipe), r.cost,
                Recipe[recipe], InputCheck[])
-    _prepare_plan(one)
+    kernel = _prepare_plan(one)
+    # An indexed update stores the cell directly, bypassing the whole
+    # plate's getter. Keep the entry before any later call can overwrite it.
+    i = findfirst(q -> q.id == r.id, plan.recipes)
+    haskey(_reused_recipes(plan), i) ? _KeptOperation(kernel) : kernel
 end
 
 _is_reactive_sum(op) = op === sum

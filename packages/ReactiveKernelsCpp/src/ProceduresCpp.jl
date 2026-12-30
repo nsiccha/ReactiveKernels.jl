@@ -29,7 +29,7 @@ module ProceduresCpp
 
 using ReactiveKernels.Procedures
 import ..ReactiveKernels: _each, _zip
-import ..ReactiveKernelsCpp: _cpp_is_word
+import ..ReactiveKernelsCpp: _cpp_is_word, _cpp_is_other_nan, _cpp_float_of_bits, _cpp_float_bits_runtime
 import ReactiveKernels.Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
@@ -146,6 +146,7 @@ literal(::CppTarget, value::Integer) = value == typemin(Int64) ? "INT64_MIN" : s
 literal(::CppTarget, value::Unsigned) = string(value, "u")
 function literal(::CppTarget, value::AbstractFloat)
     type = cpp_type(typeof(value))
+    _cpp_is_other_nan(value) && return _cpp_float_of_bits(value)
     isnan(value) && return "std::numeric_limits<$type>::quiet_NaN()"
     isinf(value) && return (value < 0 ? "-" : "") * "std::numeric_limits<$type>::infinity()"
     string(Float64(value), value isa Float32 ? "f" : "")
@@ -347,13 +348,13 @@ end
     cpp_prelude() -> String
 
 The C++ functions on the rows and columns of a matrix, and on the planes of an
-array with three axes, that printed functions call and the portable runtime
-does not have. It goes after the
+array with three axes, and the one that makes a number from its bits, that
+printed functions call and the portable runtime does not have. It goes after the
 runtime and before the first printed function, any number of times.
 """
 cpp_prelude() = PRELUDE
 
-const PRELUDE = """
+const PRELUDE = _cpp_float_bits_runtime() * """
 #ifndef RK_PROCEDURE_SLICES_HPP
 #define RK_PROCEDURE_SLICES_HPP
 // Rows and columns of a column-major matrix, at a position the caller has

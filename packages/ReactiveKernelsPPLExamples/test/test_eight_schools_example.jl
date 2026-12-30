@@ -1,6 +1,9 @@
 using ReactiveKernelsPPLExamples.EightSchoolsExample
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauchy
 
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures",
+                 "open_plate_programs.jl"))
+
 _eight_schools_likelihood_call(kernel, effects, observations, scales) =
     kernel(effects, observations, scales)
 
@@ -37,9 +40,7 @@ function _eight_schools_loops(code)
         end
         foreach(decide!, ex.args)
     end
-    # A plate's loops stand in a program of its own within the kernel's code.
-    opened(ex) = ex isa ReactiveKernels._PlateProgram ? opened(ex.ast) : ex isa Expr ? Expr(ex.head, map(opened, ex.args)...) : ex
-    code = opened(code)
+    code = _open_plate_programs(code)
     decide!(code)
     map(0:2^length(conditions)-1) do way
         holds(c) = negated(c) ? !holds(c.args[2]) :

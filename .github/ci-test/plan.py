@@ -51,22 +51,80 @@ def runner(commit, name):
     return next((r for r in runners if re.search(rf'["/]{re.escape(file)}\.jl"', commit.text(r))), None) or \
         next((r for r in (f"packages/{p}/test/runtests.jl" for p in sorted(commit.packages() - {package})) if f'"../../{package}/test/{file}.jl"' in commit.text(r) and "run_files.jl" in commit.text(r)), None)
 
-def texts_of(commit, name):
+# Match character literals such as '#' and '"', leaving the adjoint in A' alone.
+CHAR = r"""(?<![\w)\]}'"])'(?:\\.|[^'\\\n])'"""
+CODE = re.compile(r'''#=|#[^\n]*|"""|"|```|`|[()]|''' + CHAR)
+BLOCK = re.compile(r"#=|=#")
+
+def without_comments(text):
+    """Keep strings and commands, since a test can run the Julia code in them."""
+    parts, stack = [], [CODE]
+    start = pos = 0
+    while match := stack[-1].search(text, pos):
+        token, pos = match[0], match.end()
+        if stack[-1] is not CODE:
+            # Inside a literal, only escapes, interpolation and its delimiter matter.
+            if token == "$(": stack.append(CODE)
+            elif token[0] != "\\": stack.pop()
+        elif token.startswith("#"):
+            parts.append(text[start:match.start()])
+            if token == "#=":
+                depth = 1
+                for mark in BLOCK.finditer(text, pos):
+                    depth += 1 if mark[0] == "#=" else -1
+                    if not depth:
+                        pos = mark.end()
+                        break
+                else:
+                    return text  # In doubt, keep all possible dependencies.
+            start = pos
+        elif token[0] in '"`':
+            # Only ordinary Julia strings interpolate expressions.
+            prefix = match.start() and re.match(r"\w", text[match.start() - 1])
+            interpolate = r"|\$\(" if token[0] == '"' and not prefix else ""
+            stack.append(re.compile(r"\\.|" + token + interpolate))
+        elif len(stack) > 1:  # Parentheses within $(...).
+            if token == "(": stack.append(CODE)
+            if token == ")": stack.pop()
+    parts.append(text[start:])
+    return " ".join(parts) if len(stack) == 1 else text
+
+def test_path(name):
+    package, file = name.split("/")
+    return f"packages/{package}/test/{file}.jl"
+
+def texts_of(commit, name, *, comments=True):
     "The text of a test file and of every file of its folder that it names."
-    package, file = name.split("/"); tests = f"packages/{package}/test"; todo, seen, found = [f"{tests}/{file}.jl"], set(), ""
+    path = test_path(name); tests = os.path.dirname(path); todo, seen, found = [path], set(), ""
     while todo:
         path = todo.pop()
         if path in seen: continue
-        seen.add(path); found += commit.text(path)
-        todo += [p for n in re.findall(r'"([\w./-]+\.jl)"', commit.text(path)) if (p := os.path.normpath(f"{tests}/{n}")) in commit.paths and os.path.basename(p) != "runtests.jl"]
+        seen.add(path)
+        text = commit.text(path)
+        if not comments: text = without_comments(text) + "\n"
+        found += text
+        todo += [p for n in re.findall(r'"([\w./-]+\.jl)"', text) if (p := os.path.normpath(f"{tests}/{n}")) in commit.paths and os.path.basename(p) != "runtests.jl"]
     return found
+
+# The core runner's _loads looks at using/import lists, including continued
+# lines. A package name in a path or after a colon does not trigger its setup.
+CORE_IMPORT = re.compile(r"^[ \t]*(?:using|import)\s(?:[^\n#:]*,[ \t]*\n)*[^\n#:]*\bReactiveKernels\w+", re.M)
 
 def needed(commit, names, more):
     "The packages of the repository that these test files load, with those that they need themselves."
-    # A package whose runner runs one of the files brings what its own tests load.
-    tested = {n.split("/")[0] for n in names} | {r.split("/")[1] for n in names if "/" in (r := runner(commit, n) or "")}
-    here = commit.packages(); todo = tested | set(more) | {CORE}; found = set()
-    for n in names: todo |= set(re.findall(r"\bReactiveKernels[A-Z]\w*", texts_of(commit, n))) & (here | {"ReactiveKernelsPPL"})
+    here = commit.packages(); todo = set(more) | {CORE}; found = set()
+    tested = {n.split("/")[0] for n in names}
+    for name in names:
+        # A package whose runner runs one of the files brings what its own tests load.
+        run = runner(commit, name) or ""
+        if "/" in run: tested.add(run.split("/")[1])
+        text = texts_of(commit, name, comments=False)
+        loads = set(re.findall(r"\bReactiveKernels[A-Z]\w*", text))
+        # Prepare what runtests.jl would otherwise develop while other files run.
+        if run == f"packages/{CORE}/test/runtests.jl" and CORE_IMPORT.search(text):
+            loads.add("ReactiveKernelsDistributionKernels")
+        todo |= loads & (here | {"ReactiveKernelsPPL"})
+    todo |= tested
     while todo:
         p = todo.pop(); found.add(p)
         project = tomllib.loads(commit.text(f"packages/{p}/Project.toml"))
@@ -122,7 +180,7 @@ def plan(request, fetch=False):
                 if unknown: left.append(f"`{given}` leaves out what no runner and no test file names: {', '.join(unknown)}")
                 if not found: no(f"{key}: no test file fits `{given}`")
                 out += [f"{package}/{f}" for f in found if f"{package}/{f}" not in out]; continue
-            if f"{tests}{file}.jl" not in change.paths:
+            if test_path(name) not in change.paths:
                 near = [p[len(tests):-3] for p in sorted(change.paths) if p.startswith(tests + "test_") and file.removeprefix("test_")[:12] in p][:5]
                 no(f"{key}: {change.sha[:12]} has no {tests}{file}.jl" + (f"; it has {', '.join(near)}" if near else "")); continue
             if not runner(change, name): no(f"{key}: no runner of {package} knows {file}.jl; add it to its list"); continue
@@ -136,10 +194,18 @@ def plan(request, fetch=False):
     for p in r["packages"]:
         if p not in change.packages(): no(f"packages: there is no package {p}")
     if wrong: raise Refused("\n".join(wrong))
-    packages = needed(change, together + alone, r["packages"])
+    selected = together + alone
+    packages = needed(change, selected, r["packages"])
+    new = set()
     if main:
-        for path in ["packages/Project.toml"] + [f"packages/{p}/Project.toml" for p in packages if p in change.packages()]:
-            if path not in main.paths: no(f"{path} is new. One environment serves both commits, so test this one without compare_with")
+        # Even in red mode any file with a runner on both sides may run on both.
+        shared = [f for f in selected if test_path(f) in main.paths and runner(main, f)]
+        new = set(selected).difference(shared)
+        packages = sorted(set(packages).union(needed(main, shared, [])))
+        local = change.packages() | main.packages()
+        for path in ["packages/Project.toml"] + [f"packages/{p}/Project.toml" for p in packages if p in local]:
+            if path not in change.paths: no(f"{path} is missing on the change. One environment serves both commits, so test this one without compare_with")
+            elif path not in main.paths: no(f"{path} is new. One environment serves both commits, so test this one without compare_with")
             elif (a := declared(change, path)) != (b := declared(main, path)):
                 no(f"{path} declares other packages on the two commits ({', '.join(sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k)))}). One environment serves both, so test this one without compare_with")
     if wrong: raise Refused("\n".join(wrong))
@@ -149,7 +215,7 @@ def plan(request, fetch=False):
             a, b = together[k::r["jobs"]], alone[(k - len(together)) % r["jobs"]::r["jobs"]]
             both = a + b; what = f"{len(both)} files" if len(both) > 1 else both[0]
             tests.append(dict(name=f"{what}{f', part {k + 1} of ' + str(r['jobs']) if r['jobs'] > 1 else ''}, Julia {julia}", id=f"{julia}-{k + 1}", julia=julia, files=a, alone=b, extra=-1,
-                new=[f for f in both if main and not runner(main, f)], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
+                new=[f for f in both if f in new], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
     tests += [dict(name=f"{e['name']}, Julia {r['julia'][0]}", id=f"extra-{i + 1}", julia=r["julia"][0], files=[], alone=[], extra=i, new=[], jax="ReactiveKernelsJAX" in packages) for i, e in enumerate(r["extra"])]
     return dict(change=change.sha, main=main.sha if main else "", packages=" ".join(packages), environments=[dict(julia=v) for v in r["julia"]],
         tests=[t | dict(at_once=r["at_once"], minutes=r["minutes"]) for t in tests], compare=r["compare"] if main else ""), left

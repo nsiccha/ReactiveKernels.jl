@@ -968,6 +968,24 @@ takes_values(f) = !RK._julia_own_module(parentmodule(typeof(f))) &&
 _flatppl_elementwise(ctx, f) = nothing
 const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
+# At x = 0 the value of xlogy is zero but its slope in x is log(y).
+# At y = 0 or +Inf the product would be NaN and a constant zero would
+# lose the infinite slope. The signed square root has the same value and
+# vertical tangent there. Give both the unused root and log a regular input.
+function _flatppl_elementwise(ctx, ::typeof(LogExpFunctions.xlogy))
+    once!(ctx, :xlogy) do id
+        # log(1 + z) maps both zeros to +0 with unit slope. We need +0
+        # both under sqrt (for the sign of its slope) and in Julia's result.
+        # XLA can remove an addition of 0.0 and leave a negative zero.
+        push!(ctx.definitions,
+            "$(id)_zero(z, reset) = ifelse(reset, log(1.0 + ifelse(reset, z, 0.0)), z)",
+            "$(id)_value(x, y, corner) = ifelse(corner, " *
+            "ifelse(iszero(y), -1.0, 1.0) * sqrt(log(1.0 + ifelse(corner, x, 1.0))), " *
+            "x * log(ifelse(corner, 1.0, y)))")
+        "$id(x, y) = $(id)_zero($(id)_value(x, y, iszero(x) && (iszero(y) || (inf <= y))), iszero(x))"
+    end
+end
+
 function scalar!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     y = scalar_call!(ctx, f, args; broadcast)
     keeps_nonnegative(ctx, f, args) ? nonnegative!(ctx, y) : y
@@ -2551,6 +2569,8 @@ Base.@kwdef struct Context
     step::Union{Nothing,ScanStep{Context}} = nothing
     history::Union{Nothing,HistoryWindow} = nothing
     locals::Union{Nothing,Vector{Pair{Term,Term}}} = nothing
+    # The dimensions of the known values: the lanes, then one per enclosing fold.
+    depth::Int = 1
 end
 Base.haskey(ctx::Context, place::Symbol) = getfield(ctx, place) !== nothing
 Base.merge(ctx::Context, changes::NamedTuple) = Context(; by_name(ctx)..., changes...)
