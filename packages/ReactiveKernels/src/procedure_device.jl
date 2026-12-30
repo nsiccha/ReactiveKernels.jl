@@ -562,6 +562,14 @@ function _with_arena_locals(ex, types, around)
         types, around = _declared_within(types, ex, around.mod), _within(around, ex)
     end
     go(a) = _with_arena_locals(a, types, around)
+    if ex.head === :try && ex.args[3] !== false
+        # Only the try body is protected by this catch. Restore the outer
+        # handlers before catch, else or finally, also on an early return.
+        handlers(change) = Expr(:call, GlobalRef(ProceduresDevice, :_handlers!), _ARENA, change)
+        body = Expr(:block, handlers(1), go(ex.args[1]))
+        protected = Expr(:try, body, false, false, Expr(:block, handlers(-1)))
+        return Expr(:try, protected, ex.args[2], map(go, ex.args[3:end])...)
+    end
     declares(d) = Meta.isexpr(d, :(::), 2) && d.args[1] isa Symbol && haskey(types, d.args[1])
     # `local (y::Vector{Float64}, s) = p`
     ex.head === :local && any(d -> Meta.isexpr(d, :(=)) && Meta.isexpr(d.args[1], :tuple), ex.args) &&

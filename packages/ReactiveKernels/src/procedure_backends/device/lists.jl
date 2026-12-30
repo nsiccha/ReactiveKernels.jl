@@ -18,12 +18,12 @@ Base.size(r::Row) = r.dims
 Base.IndexStyle(::Type{<:Row}) = IndexLinear()
 @inline _read(r::Row, i::Int) = _read(r.whole, r.before + i)
 Base.@propagate_inbounds function Base.getindex(r::Row{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (fail!(r.arena, OUT_OF_RANGE); return zero(T))
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return zero(T))
     _read(r, i)
 end
 # As in Julia, what is written to a vector of a list is in the list.
 Base.@propagate_inbounds function Base.setindex!(r::Row{T,1,<:ArenaArray}, value, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (fail!(r.arena, OUT_OF_RANGE); return r)
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return r)
     _write!(r.whole, value, r.before + i)
     r
 end
@@ -67,7 +67,7 @@ Base.IndexStyle(::Type{<:ArrayList}) = IndexLinear()
 @inline _end_of(l::ArrayList, k::Int) = (g = l.before + k; g == 0 ? 0 : _read(l.ends, g))
 @inline _read(l::ArrayList, k::Int) = (from = _end_of(l, k - 1); _row(l.entries, from, _end_of(l, k) - from))
 Base.@propagate_inbounds function Base.getindex(l::ArrayList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (fail!(l.arena, OUT_OF_RANGE); return _row(l.entries, 0, 0))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _row(l.entries, 0, 0))
     _read(l, k)
 end
 # The entries of all its vectors, as one vector.

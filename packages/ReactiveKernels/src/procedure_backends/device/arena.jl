@@ -103,6 +103,27 @@ _own_numbers(n::Int) = 4n
 end
 
 @inline status(a::Arena) = _count(a, 1)
+
+# The slot's first counter holds a negative failure or, on a processor, the
+# number of enclosing try bodies with a catch. All arrays of this slot see
+# that counter, including those passed to another function. A failure wins:
+# running out of storage can itself leave an array with no entries.
+const _ProcessorArena = Arena{<:Tuple{Vararg{Array}},<:OwnCounters}
+@inline status(a::_ProcessorArena) = min(0, _count(a, 1))
+@inline _handlers!(::Arena, change) = nothing
+@inline function _handlers!(a::_ProcessorArena, change)
+    depth = _count(a, 1)
+    depth >= 0 && _count!(a, 1, depth + change)
+    nothing
+end
+@inline _catching(::Arena) = false
+@inline _catching(a::_ProcessorArena) = _count(a, 1) > 0
+@inline function _bad_index(a, index)
+    arena = _arena(a)
+    _catching(arena) && Base.throw_boundserror(a, index)
+    fail!(arena, OUT_OF_RANGE)
+end
+
 @inline function fail!(a::Arena, code::Int)
     status(a) == 0 && _count!(a, 1, code)
     nothing
@@ -183,11 +204,11 @@ Base.IndexStyle(::Type{<:StoredArray}) = IndexLinear()
     (unsafe_store!(p, value, 1, Val(Base.datatype_alignment(T))); nothing)
 
 Base.@propagate_inbounds function Base.getindex(a::StoredArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(T))
     _read(a, i)
 end
 Base.@propagate_inbounds function Base.setindex!(a::StoredArray{T}, value, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return a)
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return a)
     _write!(a, value, i)
     a
 end
@@ -202,9 +223,16 @@ Base.@propagate_inbounds write_in!(a, value, at) = (a[at] = value)
     rest = _linear(Base.tail(dims), Base.tail(index))
     1 <= first(index) <= first(dims) && rest > 0 ? first(index) + first(dims) * (rest - 1) : 0
 end
-Base.@propagate_inbounds Base.getindex(a::StoredArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
+# An invalid cartesian index becomes 0 for the linear access. The handler
+# needs the original indices.
+Base.@propagate_inbounds function _linear_index(a, index)
+    i = _linear(size(a), index)
+    @boundscheck i == 0 && _catching(_arena(a)) && Base.throw_boundserror(a, index)
+    i
+end
+Base.@propagate_inbounds Base.getindex(a::StoredArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]
 Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,N}, value, index::Vararg{Int,N}) where {T,N} =
-    a[_linear(a.dims, index)] = value
+    a[_linear_index(a, index)] = value
 # One index into a vector is both of the above.
 Base.@propagate_inbounds Base.getindex(a::StoredArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{StoredArray{T},Int}, a, i)
 Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,1}, value, i::Int) where {T} =
@@ -223,10 +251,10 @@ end
 Base.size(a::SharedArray) = size(a.array)
 Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(T))
     _get(a.array, i)
 end
-Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(size(a), index)]
+Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
 @inline _read(a::SharedArray, i::Int) = _get(a.array, i)
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
