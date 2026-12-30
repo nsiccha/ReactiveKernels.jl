@@ -72,7 +72,8 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     direct = if inputs !== Union{}
         calls = _reuse_operands(p, called)
         rows = calls === called ? nothing : _read_only_rows(p, sliced)
-        (; empty = _empty_repeat(p), calls, rows)
+        empty = _empty_repeat(p)
+        (; empty, calls, rows, accumulate = _row_accumulator(p, rows, empty))
     end
     SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
@@ -190,15 +191,54 @@ Base.size(r::ReadOnlyRows, d::Int) = size(r.source, d)
 @inline read_slice(r::ReadOnlyRows, k::Int, ::Val{1}) =
     SharedArray(r.source.arena, view(r.source.array, k, :))
 
+# One checked broadcast updates the sole result after each row read. With
+# a simple traversal we can check every index and shape before writing it.
+# Other loops must finish in private storage: a later step can still fail.
+_row_accumulator(p, rows, empty) = nothing
+function _row_accumulator(p, ::Val{A}, ::Val{positions}) where {A,positions}
+    loop, output = only(p.body), only(p.outputs)
+    loop.until === nothing && length(loop.body) == 2 || return nothing
+    row, update = loop.body
+    row isa ReadSlice && row.array === p.inputs[A] && row.index === loop.index && row.origin == 1 || return nothing
+    update isa Call && only(update.outputs) === output || return nothing
+    Tuple(update.inputs) in ((row.destination, output), (output, row.destination)) || return nothing
+    Val((A, positions...))
+end
+
+# The first pass reads the input. Each subsequent pass reads the result
+# of the preceding one. Both vectors have the same type.
+struct RunningResult{V}
+    source::V
+    dest::V
+end
+@inline load_own(::Arena, r::RunningResult) = r
+@inline _broadcast_args(arena, args, index, out) = args
+@inline _broadcast_args(arena, args, index, out::RunningResult) =
+    Base.setindex(args, SharedArray(arena, out.source), index)
+
+@inline _run_repeat(m, inputs, ::Nothing) = _run_checked(m, inputs, m.by_status.rows)
+@inline function _run_repeat(m, inputs, ::Val{positions}) where {positions}
+    a, n, x = inputs[positions[1]], inputs[positions[2]], inputs[positions[3]]
+    r = first(m.results).value
+    if 0 < n <= size(a, 1) && size(a, 2) == length(x) == length(r) &&
+            !_shares_storage(r, x) && !_shares_storage(r, a)
+        work = Base.setindex(inputs, RunningResult(x, r), positions[3])
+        return _run_checked(m, work, m.by_status.rows, true)
+    end
+    _run_checked(m, inputs, m.by_status.rows)
+end
+
 @inline _run_checked(m, inputs, ::Nothing) = _run_single(m, inputs, Val(true))
-@inline function _run_checked(m, inputs, ::Val{I}) where {I}
+@inline function _run_checked(m, inputs, ::Val{I}, in_result = false) where {I}
     a = inputs[I]
     # Packing can help vectorization when a row is hot. Estimate the
     # other entries fetched with it, at most one 64-byte line per column.
-    # When those alone exceed 32 KiB, avoid another trip through scratch.
+    # Direct accumulation frees one vector of scratch, so packing tends
+    # to help for another row's worth of entries near the 32 KiB cutoff.
     bytes = sizeof(eltype(a))
     extra = min(size(a, 1), 64 ÷ bytes) - 1
-    if extra * size(a, 2) > (32 * 1024) ÷ bytes
+    width, cache = size(a, 2), (32 * 1024) ÷ bytes
+    if in_result ? (extra - 1) * width >= cache : extra * width > cache
         return _run_single(m, Base.setindex(inputs, ReadOnlyRows(a), I), Val(true))
     end
     _run_single(m, inputs, Val(true))
@@ -231,12 +271,15 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
 @inline deliver!(::Arena, r::OwnResult, value) = _keep!(r, value)
+@inline deliver!(::Arena, ::OwnResult, ::RunningResult) = nothing
 @inline _keep!(r::OwnResult, value) = (r.value = _as_julias(value); nothing)
 @inline function _keep!(r::OwnResult{Array{T,N}}, value::AbstractArray{T,N}) where {T,N}
     size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
-    into = r.value
-    @simd ivdep for i in 1:length(value)
-        @inbounds into[i] = _read(value, i)
+    _fill_result!(_read, r.value, value)
+end
+@inline function _fill_result!(read::F, into, value) where {F}
+    @simd ivdep for i in 1:length(into)
+        @inbounds into[i] = read(value, i)
     end
 end
 # The vectors of a list are kept as well, each until its length changes.
@@ -265,7 +308,7 @@ end
     # to the fallback on the path that uses only status.
     if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
         _pass_through!(m.by_status.empty, first(m.results), inputs) && return _result(m.results)
-        return _run_checked(m, inputs, m.by_status.rows)
+        return _run_repeat(m, inputs, m.by_status.accumulate)
     end
     _run_single(m, inputs, Val(false))
 end
