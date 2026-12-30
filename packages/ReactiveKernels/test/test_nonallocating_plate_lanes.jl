@@ -761,8 +761,12 @@ end
         saved = deepcopy(args)
         value, _ = ad_value_and_gradient!(ad, g, args...)
         refvalue, _ = ad_value_and_gradient!(plain, refg, args...)
-        # The value returned beside the gradient is the primal's.
-        @test value === k(args...) === pl_selection(args...)
+        primal = k(args...)
+        @test primal === pl_selection(args...)
+        # Reverse compiles sum(abs2, readings) separately. Its SIMD loop can
+        # add the same squares in a different order.
+        @test value isa typeof(primal)
+        @test value ≈ primal rtol = 1e-14
         @test refvalue ≈ value
         # Repeated positions accumulate; clamped entries contribute nothing.
         @test g ≈ refg
