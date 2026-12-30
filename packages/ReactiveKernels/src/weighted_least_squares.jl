@@ -429,32 +429,32 @@ end
     isfinite(total) && abs(total) >= largest * 2.0^-20
 
 # Test the sum before either division. A square rounded to zero can stand
-# for a large answer after scaling. Only the decision and the unscaled sum
-# leave this check. Reverse follows the divisions only in the accepted arm.
+# for a large answer after scaling. Share the log term, whose derivative is
+# finite under the entry guard. Keep the divisions in the accepted arm so
+# reverse never multiplies a zero seed by a discarded overflowing quotient.
 @inline function _ls_weighted_square(f, w, sigma, loc)
     n = w.fit.rows
     rss = _ls_rss(loc)
     # A proven zero at the centre is exact. The authored mean can itself
     # round away a term there, which a small sigma would magnify.
     exact = iszero(rss) && _ls_proven(w.fit) && iszero(_ls_farthest(loc))
-    exact || _plate_square_sum_usable(rss, n) || return false, rss
+    exact || _plate_square_sum_usable(rss, n) || return false, rss, 0.0
     scaled = rss / sigma / sigma
-    exact || _plate_square_sum_usable(scaled, n) || return false, rss
+    exact || _plate_square_sum_usable(scaled, n) || return false, rss, 0.0
     constant = f.constant * n
     logs = n * log(sigma)
     quadratic = f.square * scaled
     total = constant + f.logscale * (logs + w.logsum) + quadratic
     # Opposite row logs can cancel even before the shared scale enters.
     largest = max(abs(constant), abs(f.logscale) * max(abs(logs), w.logsize), abs(quadratic))
-    _ls_weighted_retains(total, largest), rss
+    _ls_weighted_retains(total, largest), rss, logs
 end
 @inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
                                              args::Vararg{Any,N}) where {S,ND,N}
     loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
-    usable, rss = _ls_weighted_square(f, w, sigma, loc)
+    usable, rss, logs = _ls_weighted_square(f, w, sigma, loc)
     usable || return NaN   # the region takes the authored cells
-    f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
-        f.square * (rss / sigma / sigma)
+    f.constant * w.fit.rows + f.logscale * (logs + w.logsum) + f.square * (rss / sigma / sigma)
 end
 
 function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)
