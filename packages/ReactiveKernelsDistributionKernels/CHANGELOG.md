@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.58
+## 0.1.59
 
 - **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
   `x = 1` for all shapes. For finite shapes it is now the limit from inside the
@@ -42,6 +42,12 @@
 - **Changed:** the slopes of `beta(; logit_mu, precision).logpdf(x)` at 0 and 1 were
   0 too. They are not promised yet: at `x = 0` and `logit_mu = 0` the one by
   `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested.
+
+## 0.1.58
+
+- `cpp_source` can now emit the scalar `HalfNormal` and `HalfCauchy` log
+  densities used by ReactiveKernelsPPL. They use the same prepared Normal
+  and Cauchy kernels as Julia, including the Cauchy tail correction.
 
 ## 0.1.57
 
