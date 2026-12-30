@@ -1457,17 +1457,26 @@ end
 # backend keeps a known tuple as written. Where the type is unknown it keeps
 # the written quotient, but still simplifies direct calls such as
 # `log1p.(-logistic.(g(x)))` so they retain their digits in the tails.
-function _rw_undotted_minus(ctx::_RwContext, u; unknown = nothing)
+function _rw_undotted_minus(ctx::_RwContext, u, f = nothing)
     asks = ctx.program.asks
     T = asks isa _RwTypes ? _rw_type(u, asks) : nothing
     T !== nothing && typeintersect(T, _RwNoMinus) === Union{} && return u
-    ctx.parts && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
+    if ctx.parts
+        check = Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
+        f === nothing || push!(check.args, _rw_ref(f))
+        return check
+    end
     asks isa _RwTypes || return u
-    T !== nothing && T <: _RwNoMinus ? nothing : unknown
+    f === nothing && return nothing
+    T !== nothing && T <: _RwNoMinus ? nothing : u
 end
 const _RwNoMinus = Union{Tuple,Broadcast.Broadcasted{<:Broadcast.Style{Tuple}}}
 @inline _rw_negatable(u) = u
 _rw_negatable(u::_RwNoMinus) = throw(MethodError(-, (Broadcast.materialize(u),)))
+# Compute the entries before negating the tuple. An entry can itself
+# throw, and the argument of the MethodError is the transformed tuple.
+@inline _rw_negatable(u, f) = u
+_rw_negatable(u::_RwNoMinus, f) = -f.(u)
 
 # Both the complement and the whole log odds can consume the minus in
 # `log1p.(-p)`. Only an undotted minus acts on the result of the broadcast.
@@ -1476,7 +1485,7 @@ function _rw_negated_unary(neg, ctx, env, outer, pred, def = false)
     hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
     inner, x = hit
     inner.broadcast && !neg.broadcast || return hit
-    u = _rw_undotted_minus(ctx, x; unknown = x)
+    u = _rw_undotted_minus(ctx, x, inner.f)
     u === nothing ? nothing : (inner, u)
 end
 
@@ -3597,8 +3606,12 @@ function _rw_unread_broadcast(rhs, ctx::_RwContext)
     called === nothing && return nothing
     exponent = length(called[2]) == 1 && _rw_exp_or_logistic(called[1]) ?
         only(called[2]) : _rw_written_exponent(bc)
-    exponent !== nothing && _rw_dotted_arithmetic(exponent) ?
-        Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), bc), nothing, rhs) : nothing
+    exponent !== nothing && _rw_dotted_arithmetic(exponent) || return nothing
+    # A custom broadcast constructor must run just once, including when
+    # its result still needs materializing.
+    value, again = _rw_twice(ctx, bc)
+    materialize = Expr(:call, rhs.args[1:end-1]..., again)
+    Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), value), nothing, materialize)
 end
 function _rw_dotted_arithmetic(ex)
     (ex isa Symbol || ex isa Number || _rw_read_parts(ex) !== nothing) && return true

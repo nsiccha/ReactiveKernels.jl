@@ -1383,6 +1383,9 @@ end
 @kernel exponential_minus(x::Tuple{Float64,Float64}) = begin
     out = log1p.(-exp.(-2 .* x))
 end
+@kernel exponential_matrix_minus(x::Tuple{Matrix{Float64}}) = begin
+    out = log1p.(-exp.(x))
+end
 @kernel logistic_dotted_minus(x::Tuple{Float64,Float64}) = begin
     out = log1p.(.-logistic.(x))
 end
@@ -1406,13 +1409,22 @@ end
     end
 end
 
+# The abstract element type forces materialization of the unread broadcast.
+mutable struct CountedLogistic
+    calls::Int
+end
+function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
+    x.calls += 1
+    Base.Broadcast.broadcasted(logistic, Real[0.0])
+end
+
 @testset "errors in dotted logarithms" begin
-    failing_method(f, args...) = try
+    method_error(f, args...) = try
         f(args...)
         nothing
     catch e
         e isa MethodError || rethrow()
-        e.f
+        e
     end
     # Julia negates an array as a whole, but a tuple only entry by entry.
     t = (1.0, 40.0)
@@ -1425,14 +1437,18 @@ end
     @test_throws MethodError logistic.(m)
     @test_throws DimensionMismatch exp.(m)
     for p in _STABLE_REWRITE_PREPARERS
-        for kernel in (logistic_minus, exponential_minus, logistic_odds_minus)
-            @test failing_method(p(kernel), t) === (-)
+        for (kernel, operand) in ((logistic_minus, logistic.(t)), (exponential_minus, exp.(-2 .* t)),
+                                  (logistic_odds_minus, logistic.(t)))
+            err = method_error(p(kernel), t)
+            @test err isa MethodError && err.f === (-) && err.args == (operand,)
         end
+        @test method_error(p(logistic_minus), (only(m),)).f === logistic
+        @test_throws DimensionMismatch p(exponential_matrix_minus)((only(m),))
         @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
         @test p(logistic_minus)(x) ≈ collect(expected)
         @test p(logistic_odds_minus)(x) ≈ x
         unread = p(unread_logistic)
-        @test failing_method(unread, m, x) === logistic
+        @test method_error(unread, m, x).f === logistic
         @test unread(Matrix{Float64}[], x) ≈ sum(x)
         k = p(unread_exponential)
         @test k(m, x, false) ≈ sum(x)
@@ -1452,6 +1468,14 @@ end
     rewritten(T) = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => T))
     @test_throws MethodError Base.invokelatest(eval(rewritten(typeof(t))), t)
     @test Base.invokelatest(eval(rewritten(Any)), x) ≈ collect(expected)
+
+    counted = :((x,) -> begin
+        p = $mat($bc($lg, x))
+        log(exp(1.0))
+    end)
+    counter = CountedLogistic(0)
+    @test Base.invokelatest(eval(RK._stable_rewrites(counted, ())), counter) ≈ 1.0
+    @test counter.calls == 1
 end
 
 # The spellings of a location the samplers' programs give it (snag
