@@ -11,6 +11,8 @@
   `f(v::V) where V` counted as `Vector{Float64}` also for a view, in the choice of a method, in
   `V <: Vector` and in `x isa V`. `jax_source` now stops where the answer depends on it. A type that
   is written in the program, such as `f(Vector{Float64}, x)`, is exact.
+- **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
+  `prepare_data` can select a method for `Vector`. The export was refused.
 
 ## 0.1.42
 
