@@ -305,6 +305,26 @@ end
     @test_throws MethodError same(1.0, 2.0)
 end
 
+# The same sine has different checks when its arguments trade places.
+@kernel with_pair(x, i::Int, j::Real) = begin; z = sin(x); return z; end
+@kernel flipped(x, m, n) = begin
+    p = plus_one(m)
+    q = plus_one(n)
+    a = with_pair(x, p, q)
+    b = with_pair(x, q, p)
+    return (a, b)
+end
+@kernel apart(x, m, n) = begin; (u, v) = flipped(x, m, n); end
+@kernel coincide(x, m) = begin; (u, v) = flipped(x, m, m); end
+
+@testset "the order of arguments follows aliases in the caller" begin
+    @test prepare(apart; want = :u)(1.0, 2, 3.0) == sin(1.0)
+    @test prepare(apart; want = :v)(1.0, 2.0, 3) == sin(1.0)
+    @test_throws MethodError prepare(apart; want = :u)(1.0, 2.0, 3)
+    @test_throws MethodError prepare(apart; want = :v)(1.0, 2, 3.0)
+    @test length(prepare(coincide).plan.checks) == 1
+end
+
 # Calls whose bodies compute again what the code around them computed for another call.
 @kernel given_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; s = q + p; return (r, s); end
 @kernel given_q(x, q::Float64) = begin; p::Float64 = plus_one(x); r = q - p; s = q / p; return (r, s); end

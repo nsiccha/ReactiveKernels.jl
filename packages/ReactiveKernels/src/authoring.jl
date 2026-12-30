@@ -669,8 +669,27 @@ end
 # a plan could not tell which of them it makes, and whose arguments are checked.
 _call_boundary_key(role::Symbol, output::Value, calls = nothing) =
     (:authored_call_boundary, role, (valtype(output),), calls)
-_call_identity(graph::Graph, @nospecialize(check), arguments) =
-    Any[check; Any[a isa Value ? canon_id(graph, a.id) : a for a in arguments]]
+
+# Aliases can still join after a recipe is filed. Index the check by its
+# signature alone and compare its operands in the current graph, just as
+# _cse_recipe compares the ordinary inputs to a recipe.
+struct _CallIdentity
+    check::DataType
+    args::Vector{ValueId}
+end
+Base.hash(c::_CallIdentity, h::UInt) = hash(c.check, h)
+function _same_call(g::Graph, a::_CallIdentity, b::_CallIdentity)
+    a.check === b.check && length(a.args) == length(b.args) &&
+        all(i -> canon_id(g, a.args[i]) == canon_id(g, b.args[i]), eachindex(a.args))
+end
+const _CheckedEntryKey = Tuple{Symbol,Symbol,Tuple,Vector{_CallIdentity}}
+Base.@nospecializeinfer function _same_recipe_key(g::Graph, @nospecialize(a), @nospecialize(b))
+    a isa _CheckedEntryKey && b isa _CheckedEntryKey || return isequal(a, b)
+    a[1] === b[1] && a[2] === b[2] && a[3] === b[3] || return false
+    left, right = a[4], b[4]
+    length(left) == length(right) && all(i -> _same_call(g, left[i], right[i]), eachindex(left))
+end
+
 # The keys that a clone of `source`'s recipes into `graph` gets, `mapped` being its values
 # there: provenance keys, where an `:entry` names its call as `graph` knows it.
 struct _SpliceKeys
@@ -690,10 +709,10 @@ function (keys::_SpliceKeys)(recipe::Recipe)
     key = _kernel_provenance_key(recipe)
     _kernel_call_boundary(recipe) && key[2] === :entry || return key
     output = only(recipe.outputs)
-    calls = Any[]
+    calls = _CallIdentity[]
     for c in get(keys.calls, canon_id(keys.source, output.id), ())
-        call = _call_identity(keys.graph, typeof(c.f), Any[a isa Value ? keys.mapped[a.id] : a for a in c.args])
-        call in calls || push!(calls, call)
+        call = _CallIdentity(typeof(c.f), ValueId[keys.mapped[a.id].id for a in c.args])
+        any(other -> _same_call(keys.graph, other, call), calls) || push!(calls, call)
     end
     _call_boundary_key(:entry, output, calls)
 end
@@ -955,9 +974,9 @@ Base.@nospecializeinfer function _kernel_add!(
                 # the process built before it.
                 boundary = value!(graph, _kernel_scoped_port(actual.name, :checked_call),
                                   valtype(result))
+                call = _CallIdentity(check_type, ValueId[a.id for a in call_inputs])
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
-                             _call_boundary_key(:entry, boundary,
-                                                Any[_call_identity(graph, check_type, call_inputs)]), false,
+                             _call_boundary_key(:entry, boundary, [call]), false,
                              Expr(:call, GlobalRef(Base, :identity), result.name))
                 push!(guard_anchors, boundary)
                 result = boundary

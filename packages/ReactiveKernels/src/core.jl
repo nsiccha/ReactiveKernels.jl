@@ -3375,7 +3375,7 @@ Base.@nospecializeinfer function _cse_recipe(g::Graph, @nospecialize(cse_key),
         r = recipes[index]
         r.effectful && continue
         r.cse_key === nothing && continue
-        isequal(r.cse_key, cse_key) || continue
+        _same_recipe_key(g, r.cse_key, cse_key) || continue
         length(r.outputs) == nfields(outs) || continue
         _canonical_ids_equal(g, r.inputs, canon_ins) || continue
         _authored_key(cse_key) || _assigned_alike(r.outputs, outs) || continue
