@@ -28,10 +28,11 @@ worst = maximum(r -> r.relative, report.results)
 @assert 1e-4 < worst < 1e-2
 ```
 
-On Julia 1.14.0-rc2, a step can lose the name of the kernel value it
-computes. For example, the report shows `ka - ke` without naming `curve`.
-It can also expand `total - fast` into the arithmetic that produced those
-values, or show `(base + …) - base` for `(base + curve[…]) - base`.
+On Julia 1.14.0-rc2, use ReactiveKernels 0.2.477 or later with
+ReactiveKernelsWGSL 0.1.10 to see which value a step computes.
+For example, the report names `curve` beside `ka - ke`. With older
+versions of ReactiveKernels the name can be missing, and a difference
+such as `total - fast` can expand into the arithmetic behind each value.
 For each `r` in `report.results`, use `r.name`, `r.relative_at.item` and
 `r.relative` to find the affected output, the worst item and its error.
 
