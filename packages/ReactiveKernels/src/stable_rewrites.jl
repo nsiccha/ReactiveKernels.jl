@@ -1476,7 +1476,20 @@ _rw_negatable(u::_RwNoMinus) = throw(MethodError(-, (Broadcast.materialize(u),))
 # Compute the entries before negating the tuple. An entry can itself
 # throw, and the argument of the MethodError is the transformed tuple.
 @inline _rw_negatable(u, f) = u
-_rw_negatable(u::_RwNoMinus, f) = -f.(u)
+function _rw_negatable(u::_RwNoMinus, f)
+    p = f.(u)
+    _RwTupleMinus(p, -p)
+end
+# A custom broadcast or unary minus can make this call succeed. Use its
+# result literally, without applying the inner function again.
+struct _RwTupleMinus{P,N}
+    p::P
+    negative::N
+end
+@inline _native_broadcasted(::typeof(_rk_log1p_neg_of), ::_RwFn, x::_RwTupleMinus) =
+    _native_broadcasted(log1p, x.negative)
+@inline _native_broadcasted(::typeof(_rk_log_odds_of), ::_RwFn, x::_RwTupleMinus) =
+    _native_broadcasted(-, _native_broadcasted(log, x.p), _native_broadcasted(log1p, x.negative))
 
 # Both the complement and the whole log odds can consume the minus in
 # `log1p.(-p)`. Only an undotted minus acts on the result of the broadcast.

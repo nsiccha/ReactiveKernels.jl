@@ -1417,6 +1417,9 @@ function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
     x.calls += 1
     Base.Broadcast.broadcasted(logistic, Real[0.0])
 end
+# A tuple operand whose broadcast produces a vector with a unary minus.
+struct VectorResult <: Function end
+Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
 
 @testset "errors in dotted logarithms" begin
     method_error(f, args...) = try
@@ -1476,6 +1479,13 @@ end
     counter = CountedLogistic(0)
     @test Base.invokelatest(eval(RK._stable_rewrites(counted, ())), counter) ≈ 1.0
     @test counter.calls == 1
+
+    probabilities = (0.25, 0.75)
+    arg = RK._rw_negatable(probabilities, VectorResult())
+    literal(h) = Base.materialize(RK._native_broadcasted(h, RK._RwFn(VectorResult()), arg))
+    v = collect(probabilities)
+    @test literal(RK._rk_log1p_neg_of) == log1p.(-v)
+    @test literal(RK._rk_log_odds_of) == log.(v) .- log1p.(-v)
 end
 
 # The spellings of a location the samplers' programs give it (snag
