@@ -17,6 +17,19 @@ const NEW_ARRAY_REPAIRED = isdefined(Enzyme, :has_dogfood_repair) &&
 # including in forward mode. The same call in ordinary Julia still works.
 const NEW_ARRAY_REFUSED = VERSION.major == 1 && VERSION.minor == 12 && !NEW_ARRAY_REPAIRED
 
+# On a changed input, recognize only a stop for the expected broadcast.
+# Check the repair independently so a wrong package flag cannot hide a failure.
+# Enzyme report registered-enzym-f927f683, repro_enzyme_new_or_filled_array.jl.
+function mark_changed_axes(err, name, stored, needed)
+    NEW_ARRAY_REFUSED && ReactiveKernels._AD_NEW_ARRAY_LOST[] || return false
+    err isa ReactiveKernels.NewArrayGradientError || return false
+    stored != needed && (err.stored, err.needed, err.reason) == (stored, needed, :axes) || return false
+    println("registered-enzym-f927f683 ", name, " Julia ", VERSION, " Enzyme ", pkgversion(Enzyme),
+            " missing noinline_replaced_calls, NewArrayGradientError stored ", stored, " needed ", needed, " reason axes")
+    @test_broken false
+    true
+end
+
 # Check the actual call, including both sizes. Preparation warnings alone
 # do not establish that the affected derivative stopped.
 function check_new_array_refusal(f, stored, needed, reason = :axes)

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.459
+## 0.2.460
 
 - A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
   now reads each coefficient once. For eight coefficients this takes eight reads
@@ -32,6 +32,12 @@ are recorded in the git history only.
   `float_stack_slot` repair when a dense fit reorders 64 or more distances of
   one type. Without it the derivative raises an error because slopes can silently
   become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.459
+
+- Restore source lookup for FourierTools' `plan_czt` and `czt`. Since 0.2.455,
+  reading a keyword signature could raise `UndefVarError` when exporting
+  a uniform Fourier sum to JAX or C++.
 
 ## 0.2.458
 

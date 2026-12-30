@@ -1,4 +1,4 @@
-# What the package records for the core about its functions named with `!`: which argument each of them writes. The core
+# What the package records for the core about its functions: which argument each writes, if any. The core
 # gives a call no copy of the others, so a record that is wrong would be a wrong result without an error.
 using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import MutatingFunctions
@@ -12,6 +12,8 @@ m(rows, columns) = [cos(i + 2j) for i in 1:rows, j in 1:columns]
 spd(n) = [i == j ? n + 1.0 : 1 / (i + j) for i in 1:n, j in 1:n]
 "Arguments for each recorded function: at least one call of each of its methods."
 const CALLS = Dict{Symbol,Vector{Tuple}}(
+    # Keep the argument types distinct. Both BigInts are mutable.
+    :of_kind => Tuple[(1.0f0, 0.125), (1.0, -0.0f0), (big(7), big(-3))],
     :add_at! => [(v(4), 2.0, 3), (m(3, 4), 2.0, 2, 3), (v(4), v(3), [1, 1, 4]), (v(4), v(2), 2:3), (v(4), 2.0, [1, 1, 3]),
         (m(3, 4), m(2, 2), [1, 3], 2:3), (m(3, 4), v(3), :, 2), (m(3, 4), v(4), 2, :), (m(3, 4), m(3, 4), :, :), (zeros(3, 4, 2), v(3), :, 2, 1)],
     :add_if! => [(v(4), true, 2.0, 3), (m(3, 4), true, 2.0, 2, 3)],
@@ -101,10 +103,11 @@ const RECORDED = let found = Pair{Function,Any}[]
     end
     filter(((f, _),) -> parentmodule(f) === ReactiveKernelsDerivatives, found)
 end
-"The position of the argument that a record says is written."
+"The position of the argument written, or `nothing` for the number returned by a `gives_number!` record."
 function recorded_position((names, body, _))
+    body === 0 && return nothing
     store = body.args[findfirst(x -> Meta.isexpr(x, :(=)), body.args)]
-    findfirst(==(store.args[1].args[1]), names)
+    something(findfirst(==(store.args[1].args[1]), names))
 end
 @testset "what each function writes is what is recorded" begin
     @test length(RECORDED) >= 35
@@ -116,6 +119,16 @@ end
     for args in calls
         given = deepcopy(args)
         result = f(given...)
+        if at === nothing
+            @test result isa Number
+            @test all(k -> isequal(given[k], args[k]), eachindex(args))
+            if f === ReactiveKernelsDerivatives.of_kind
+                @test typeof(result) === typeof(first(args))
+                # Each example is exactly representable in the target type.
+                @test isequal(result, last(args))
+            end
+            continue
+        end
         # `add_all!` stands as a statement and gives nothing.
         @test result === given[at] || result === nothing
         @test !Written.same(given[at], args[at])

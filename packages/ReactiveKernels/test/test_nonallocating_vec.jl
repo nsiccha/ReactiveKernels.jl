@@ -1,6 +1,7 @@
 module NonallocatingVecTests
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
 import Enzyme
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 nodes(x, f) = x isa Expr ? f(x) + sum(y -> nodes(y, f), x.args; init = 0) : 0
 columns(k) = nodes(code_expr(k), x -> Meta.isexpr(x, :call) &&
@@ -34,7 +35,18 @@ grad_bytes(r, g, x, ids) = (ad_value_and_gradient!(r, g, x, ids);
         @test k(a, ii) == sum(abs2, totals)
         k(a .+ 1, ii)
         g = similar(a)
-        value, _ = ad_value_and_gradient!(r, g, a, ii)
+        result = try
+            ad_value_and_gradient!(r, g, a, ii)
+        catch err
+            # The first broadcast squares a. The other shifts one total per row.
+            if size(a) != size(x)
+                mark_changed_axes(err, "gathered_totals squares", size(x), size(a)) || rethrow()
+            else
+                mark_changed_axes(err, "gathered_totals totals", (size(ids, 1),), (size(ii, 1),)) || rethrow()
+            end
+            continue
+        end
+        value, _ = result
         @test value == sum(abs2, totals)
         @test g == ref
         if size(a) == size(x) && size(ii) == size(ids)
@@ -157,12 +169,20 @@ function discard_gradient!(r::R, g::G, args::A) where {R,G,A}
     ad_value_and_gradient!(r, g, args...)
     nothing
 end
-function check_gradient(k, r, args, value, derivative)
+function check_gradient(k, r, args, value, derivative; row_weight_size = nothing)
     saved = deepcopy(args)
     @test k(args...) ≈ value atol=1e-12
     g = fill(NaN, size(first(args)))
     for _ in 1:3
-        v, result = ad_value_and_gradient!(r, g, args...)
+        pair = try
+            ad_value_and_gradient!(r, g, args...)
+        catch err
+            row_weight_size !== nothing &&
+                mark_changed_axes(err, "row_weight", row_weight_size, size(first(args))) || rethrow()
+            @test args == saved
+            return
+        end
+        v, result = pair
         @test v ≈ value atol=1e-12
         @test result === g
         @test g ≈ derivative
@@ -298,7 +318,7 @@ end
     for (a, b, j) in ((x, w, ids), (x .+ 0.5, -w, [1, 2, 1, 1]),
                        (ones(3), ones(1, 4), [4, 1, 4]), (Float64[], w, Int[]), (x, w, ids))
         weights = b[1, j]
-        check_gradient(k, r, (a, b, j), sum(a .* weights), weights)
+        check_gradient(k, r, (a, b, j), sum(a .* weights), weights; row_weight_size = size(x))
     end
     check_gradient(k, r, (x, w, [2]), sum(x .* w[1, 2]), fill(w[1, 2], length(x)))
     # Change the contents of the same inactive arguments used to prepare r.
