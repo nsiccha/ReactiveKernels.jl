@@ -590,28 +590,32 @@ end
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
-# Named fields of one type: a loop, which compiles once for any number of fields.
-# It must stay a function of its own. Inlined beside a number in a context,
-# `getfield(x, i)` boxes all of `x` at each step on Julia 1.12.
-_shadow_disjoint(dx, x::NamedTuple{(),Tuple{}}) = true
-@noinline function _shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T}
-    for i in 1:N
+# A few named fields are checked as the tuple of their values. `values(x)` can
+# allocate beyond 32 fields, so more fields are read from `x` itself:
+# - Fields of one type by a loop, whose code does not grow with their number. It
+#   must stay a function of its own: inlined beside a number in a context,
+#   `getfield(x, i)` boxes all of `x` at each step on Julia 1.12.
+# - Fields of several types each by its own number. The code for many of them is
+#   long, so it is not inlined for each destination and calls each field's check.
+const _FEW_NAMED_FIELDS = 8
+const _INLINED_NAMED_FIELDS = 64
+function _named_fields(few, loop, field, T)
+    n = fieldcount(T)
+    n <= _FEW_NAMED_FIELDS && return Expr(:block, Expr(:meta, :inline), few)
+    allequal(fieldtypes(T)) && return Expr(:block, Expr(:meta, :inline), loop)
+    short = n <= _INLINED_NAMED_FIELDS
+    fields = [short ? field(i) : :(Base.@noinline $(field(i))) for i in 1:n]
+    Expr(:block, Expr(:meta, short ? :inline : :noinline), [:($check || return false) for check in fields]..., true)
+end
+@generated _shadow_disjoint(dx, x::T) where {T<:NamedTuple} =
+    _named_fields(:(_shadow_disjoint(dx, values(x))), :(_like_fields_disjoint(dx, x)),
+                  i -> :(_shadow_disjoint(dx, getfield(x, $i))), T)
+@noinline function _like_fields_disjoint(dx, x)
+    for i in 1:nfields(x)
         _shadow_disjoint(dx, getfield(x, i)) || return false
     end
     true
 end
-# Named fields of several types: each is read by its own number, because
-# `values(x)` can allocate beyond 32 fields. Code for many fields is long. It is
-# compiled once, not inlined for each destination, and calls each field's check.
-const _INLINED_NAMED_FIELDS = 64
-function _each_named_field(check, T)
-    n = fieldcount(T)
-    short = n <= _INLINED_NAMED_FIELDS
-    fields = [short ? check(i) : :(Base.@noinline $(check(i))) for i in 1:n]
-    Expr(:block, Expr(:meta, short ? :inline : :noinline), [:($field || return false) for field in fields]..., true)
-end
-@generated _shadow_disjoint(dx, x::T) where {T<:NamedTuple} =
-    _each_named_field(i -> :(_shadow_disjoint(dx, getfield(x, $i))), T)
 
 # This direct check is used only for up to four active ports. Context tuple
 # traversal stays linear; larger selectors use the sorted interval sweep.
@@ -679,15 +683,15 @@ end
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
-_push_shadow_interval!(work, x::NamedTuple{(),Tuple{}}, kind) = true
-@noinline function _push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T}
-    for i in 1:N
+@generated _push_shadow_interval!(work, x::T, kind) where {T<:NamedTuple} =
+    _named_fields(:(_push_shadow_interval!(work, values(x), kind)), :(_push_like_fields!(work, x, kind)),
+                  i -> :(_push_shadow_interval!(work, getfield(x, $i), kind)), T)
+@noinline function _push_like_fields!(work, x, kind)
+    for i in 1:nfields(x)
         _push_shadow_interval!(work, getfield(x, i), kind) || return false
     end
     true
 end
-@generated _push_shadow_interval!(work, x::T, kind) where {T<:NamedTuple} =
-    _each_named_field(i -> :(_push_shadow_interval!(work, getfield(x, $i), kind)), T)
 @inline _push_shadow_interval!(work, x, kind) = isbitstype(typeof(x))
 
 # In-place heapsort keeps worst-case O(m log m) work without a sorting buffer.
