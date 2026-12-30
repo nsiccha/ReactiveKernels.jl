@@ -1497,6 +1497,60 @@ Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
     @test literal(RK._rk_log_odds_of) == log.(v) .- log1p.(-v)
 end
 
+# Both a user-defined scale and a local conversion can produce an array
+# whose entries have a throwing matrix exponential.
+struct MatrixEntries <: AbstractVector{Matrix{Float64}}
+    data::Vector{Float64}
+end
+Base.size(x::MatrixEntries) = size(x.data)
+Base.getindex(x::MatrixEntries, i::Int) = fill(x.data[i], 2, 3)
+Base.convert(::Type{MatrixEntries}, x::Vector{Float64}) = MatrixEntries(x)
+struct MatrixScale <: Number end
+Base.Broadcast.broadcasted(::typeof(*), ::MatrixScale, x::Vector{Float64}) = MatrixEntries(x)
+
+@testset "when an unread exponential needs no broadcast" begin
+    bc = GlobalRef(RK, :_native_broadcasted)
+    mat = GlobalRef(RK, :_native_broadcast_materialize)
+    times = GlobalRef(Base, :*)
+    exponential = GlobalRef(Base, :exp)
+    # Use the same expression object at different sites.
+    ex = :($mat($bc($exponential, x)))
+    scale(c) = :($mat($bc($times, $c, q)))
+    program(T, statements...) = RK._stable_rewrites(:((q::$T, m) -> begin
+        $(statements...)
+        e = $ex
+        log(exp(1.0))
+    end), ())
+    q = [1.0]
+    m = MatrixScale() .* q
+    @test_throws DimensionMismatch exp.(m)
+    for T in (Vector{Float32}, Vector{Float64})
+        dense = program(T, :(x = $(scale(2))), :(y = x), :(y[1] = 3.0))
+        @test _calls_to(RK._native_broadcasted, dense) == 1
+        @test Base.invokelatest(eval(dense), T(q), m) ≈ 1.0
+    end
+    for guarded in (program(typeof(q), :(x = $(scale(QuoteNode(MatrixScale()))))),
+                    program(typeof(q), :(local x::$MatrixEntries), :(x = $(scale(2)))),
+                    program(typeof(q), :(x = $(scale(2))), :(x = m)),
+                    program(typeof(q), :(x = $(scale(2))), :(let; x = m; end)))
+        @test_throws DimensionMismatch Base.invokelatest(eval(guarded), q, m)
+    end
+    separate = :((q::$(typeof(q)), m) -> begin
+        a = let x = q
+            first_exp = $ex
+            1.0
+        end
+        b = let x = m
+            second_exp = $ex
+            2.0
+        end
+        log(exp(a + b))
+    end)
+    both = RK._stable_rewrites(separate, ())
+    @test _calls_to(RK._native_broadcasted, both) == 1
+    @test_throws DimensionMismatch Base.invokelatest(eval(both), q, m)
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one
