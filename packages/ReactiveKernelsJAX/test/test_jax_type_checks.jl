@@ -927,6 +927,11 @@ end
         @test identical(given, T).code == "False"
     end
     K, have = JAXTypeIdentity, (:x, :indices, :y)
+    # The module that keeps the types of its values also checks which method they select.
+    ctx.mod.helper_names[:keeps_types] = true
+    selected(S) = J.call(ctx, K.entries_kind, [J.Operand("x", S), J.Operand("s", Float64)])
+    @test selected(flat) isa J.Operand
+    @test_throws "which method of `entries_kind`" selected(AbstractVector{<:AbstractVector{Float64}})
     for data in ((:indices, :y), ())
         for k in (K.of_nested_kind, K.of_nested_test)
             rk_jax_test_cases([(; name = "$(length(indices)) cells of $(length(y))", kernel = k,
