@@ -511,6 +511,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     alias === nothing || return alias
     if !_cpp_is_portable(ctx)
         for v in escaping
+            # A throwing arm has no result whose storage can escape.
+            _cpp_is_bottom(v) && continue
             _cpp_owns_array(v) || continue
             # A local of an enclosing conditional's arms may live in storage
             # declared outside this body; that is known once the source is.
@@ -4670,10 +4672,16 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
             append!(ctx.lines, work.lines)
             value = computed
         end
-        if _cpp_unstored(value) && length(recipe.outputs) == 1
-            # A function or a transposed array is known while translating, so
-            # no C++ local holds it: the recipes that read it translate it
-            # there, from a local that holds the transposed array's parent.
+        if length(recipe.outputs) == 1 && (_cpp_unstored(value) || _cpp_is_nothing(value))
+            # Keep the binding for later recipes without declaring a C++ local.
+            # A check returning `nothing` runs for its effects, usually already
+            # emitted by `_cpp_called`. A transpose needs only its parent.
+            if _cpp_is_nothing(value) && !isempty(value.code)
+                # The expression can also be a forwarded input name. Discard
+                # it explicitly so it never stands alone as a useless read.
+                _cpp_line!(ctx, "static_cast<void>(" * value.code * ");")
+                value = _CppValue("", Nothing)
+            end
             value isa _CppTransposed && (value = _cpp_held_transposed(ctx, value))
             values[canon_id(plan.graph, only(recipe.outputs).id)] = value
             pop!(ctx.stack)
