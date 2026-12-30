@@ -15,11 +15,11 @@
 # compute, and its call names the array it fills (`_shared_names`).
 # Julia keeps scopes through inlining, so the frames of a sample in a plate
 # loop, a cell kernel or an inlined record name the statement the sample ran.
-# Enzyme keeps the debug locations of the instructions it differentiates, so
-# the frames of a sample in the reverse pass name the same statement, which is
-# what lets `ad_cost_profile` split the actual (fused) gradient by statement.
+# When the profiler resolves Enzyme's reverse code to those locations,
+# `ad_cost_profile` can split the fused gradient by statement.
 #
-# Every scope has line 1 (`_SOURCE_SCOPE_LINE`): a line node without a file
+# Every scope opens at line 1 (`_SOURCE_SCOPE_LINE`). Through Julia 1.13
+# this uses a fileless line node
 # right after `push_loc`, which Julia's lowering reads as the line of the scope
 # itself ("(line n) after push_loc just updates the line for the new file",
 # `julia-syntax.scm`), and the same node right after `pop_loc`, which gives the
@@ -362,12 +362,10 @@ It first times warm calls of both and reports the ratio of the gradient's time
 to the value's. With `threshold`, it stops there unless the ratio exceeds
 `threshold` (`4.0` is a usual bound for a reverse gradient), so a benchmark
 can call it on every program. Otherwise it runs each function for `seconds`
-under Julia's sampling profiler and attributes every sample of the calling
-thread to the RK statement it ran: every program RK compiles runs each
-statement that assigns a value in a source scope with its name, as Julia does
-for a macro expansion. Native Enzyme keeps those scopes in the reverse pass,
-so a statement's gradient time includes its reverse code inside the one fused
-derivative, and the parts add up to the whole. With
+under Julia's sampling profiler. RK gives each assigning statement a source
+scope named after its value. When Julia resolves a sample to that scope,
+the statement gets the time, including time inside the fused reverse pass.
+The parts add up to the whole. With
 `allocations`, a few further calls run under `Profile.Allocs` to attribute
 the Julia heap bytes of a warm call the same way.
 
@@ -400,18 +398,14 @@ instead of on the statement whose allocation happened to start it, which
 varies from run to run and host to host. The display's first lines give both
 shares for the whole value and gradient.
 
-`(outside generated code)` is the code around the program: the driver of RK
-and DifferentiationInterface, Enzyme's thunk and the caller. On Linux that is
-a few microseconds of dispatch per call, and the driver allocates a few
-hundred bytes whatever the program's size. Its `mostly in` column names the
-function its samples ran in. The part also holds every sample whose stack the
-profiler resolved to no frame of the program or its derivative, so a large
-part there, or a mostly-`memory` one, is time the profiler could not place
-rather than a measured cost of the driver. Profiles of one gradient on two
-hosts have differed by a factor of almost a hundred in this part, mostly in
-memory management, while the whole gradient took about as long on both:
-compare the statements' `memory` shares between such profiles before reading
-the part as the driver's cost.
+`(outside generated code)` includes the caller, the RK and
+DifferentiationInterface drivers and Enzyme's call into the derivative.
+It also includes samples for which Julia could identify no frame in the
+program or its derivative. For example, if the only frames inside
+`enzyme_call` are unnamed native frames, `mostly in` can show `enzyme_call`
+even while the derivative runs. The profile cannot tell which statement
+ran then. Compare total times and the statements' `memory` shares before
+attributing a large outside share to the driver.
 
 Statements in a function Julia does not inline and RK did not compile (a
 package function a recipe calls) count towards the RK statement that calls it,
