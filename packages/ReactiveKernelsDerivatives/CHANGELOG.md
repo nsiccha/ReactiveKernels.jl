@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-- `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
-  triangle or diagonal matrix. Summing a plain matrix with the same entries could
-  change a cancellation, select the other branch and give a different slope.
-
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+
+## 0.1.15
+
+- `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
+  triangle or diagonal matrix. Summing a plain matrix with the same entries could
+  change a cancellation, select the other branch and give a different slope.
 
 ## 0.1.14
 
