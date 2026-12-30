@@ -12,6 +12,8 @@
   which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
 - **Fixed:** a kernel made by `gradient_kernel` from one with a plate over grouped rows was refused with
   "`whole_...` is not defined".
+- **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
+  export with "Tuple field type cannot be Union{}".
 
 ## 0.1.48
 

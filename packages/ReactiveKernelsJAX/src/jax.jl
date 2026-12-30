@@ -16044,6 +16044,8 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(tuple), args::Vector{_P
     # through `_jax_call`; a prepared scalar in one (a shape `(n,)`, a range
     # end) is needed while tracing.
     args = _jax_static_scalars!(ctx, args)
+    # `(throw(e), x)` never has a value.
+    _any_of(a -> a.T === Union{}, args) && return _PyVal("None", Union{}, true)
     T = Tuple{(_jax_argument_type(a) for a in args)...}
     any(_jax_translation_only, args) &&
         return _PyVal("<tuple>", _JaxAggregate(T, args), all(a -> a.static, args))

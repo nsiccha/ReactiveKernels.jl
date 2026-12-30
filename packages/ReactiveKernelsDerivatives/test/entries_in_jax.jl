@@ -30,12 +30,16 @@ end
     end
     lp::Float64 = sum(l) - q[1]^2
 end
+@kernel entry_or_failure(q::Vector{Float64}, y::Vector{Float64}) = begin
+    s = q[1] > 0 ? q[1] : throw(DomainError(q[1], "negative"))
+    lp::Float64 = s * y[1] + q[2]
+end
 @kernel entries_of_a_matrix(A::Matrix{Float64}, y::Vector{Float64}) = begin lp::Float64 = -sum(abs2, y[1:2] .- A[:, 1]) + A[2, 2] * A[1, 2] - sum(abs2, A[1, :]) end
 
 const Q, Y, GROUP = [0.3, -0.2, 0.7, 1.1], [0.5, 1.5, -1.0, 2.0, 0.1], [3, 1, 3, 2, 3]
 const CASES = ((one_entry, :q, (Q, Y)), (two_entries, :q, (Q, Y)), (branch_of_entries, :q, (Q, Y)), (branch_of_entries, :q, (-Q, Y)), (range_of_entries, :q, (Q, Y)),
     (groups, :q, (Q, Y, GROUP)), (gathered, :q, (Q, Float64[], Int[])), (gathered, :q, (Q, Y, GROUP)), (guarded_cells, :q, (Q, Y, GROUP)),
-    (entries_of_a_matrix, :A, ([0.5 -0.3; 1.2 0.8], Y)))
+    (entry_or_failure, :q, (Q, Y)), (entries_of_a_matrix, :A, ([0.5 -0.3; 1.2 0.8], Y)))
 
 # A matrix comes back from Python as a list of its rows.
 row_by_row(x) = x isa Number ? [x] : reduce(vcat, map(row_by_row, x); init = Float64[])
@@ -47,6 +51,8 @@ row_by_row(x) = x isa Number ? [x] : reduce(vcat, map(row_by_row, x); init = Flo
     @test all(source -> !isempty(string(source)), sources)
     if rk_jax_available()
         there = rk_jax_evaluate_cases([(; src, args, grad = false, prepare = false) for (src, (_, _, args)) in zip(sources, CASES)])
+        failing = sources[findfirst(c -> c[1] === entry_or_failure, CASES)]
+        @test occursin("negative", rk_jax_evaluate_cases([(; src = failing, args = (-Q, Y), grad = false, prepare = false)])[1].error)
         @testset "case $i, `$(want[2])`" for (i, (g, want, (_, _, args), answer)) in enumerate(zip(gradients, wants, CASES, there))
             lp, slope = prepare(g; want)(args...)
             @test answer.value[1] ≈ lp rtol = 1e-12
