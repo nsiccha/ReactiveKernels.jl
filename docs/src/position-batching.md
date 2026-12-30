@@ -166,7 +166,36 @@ batch sizes reuses the compiled worker for the same input types.
 or `nothing` when there is none. Its `.worker` field holds the generated
 expression that evaluates each chunk.
 
-## Warming scheduled reads in a package image
+## Reusing code compiled by a package
+
+Julia saves compiled code for a package in a cache called a *package image*.
+Loading the package makes that code available to later builds, including
+builds with new input data.
+
+Suppose two packages precompile different readers that both use the same
+calculation inside a loop. By default, ReactiveKernels takes the first
+usable copy of each function in package load order. Picking the inner
+function from the first package can make Julia compile the second reader
+again because each package's copy has a different Julia type.
+
+If `MyPackage` precompiled the reader you want, pass the loaded package
+module to `ReactiveKernels.with_image_programs`. For example, if
+`MyPackage.build_graph(data)` constructs the graph, include that call in
+the block so it also finds the package's functions.
+
+```julia
+reader = ReactiveKernels.with_image_programs(MyPackage) do
+    graph = MyPackage.build_graph(data)
+    vectorize(graph; batched = :position)
+end
+```
+
+The preference applies to the current Julia task. Use a block in each task
+that builds a reader. A nested block replaces the outer preference until it
+returns or throws. When a package has no matching compiled function, the
+usual search continues. You can call the reader outside the block.
+
+### Warming scheduled reads in a package image
 
 Call the scheduled reader with representative inputs in the consuming package's
 precompile workload. For example, a read with two positions and

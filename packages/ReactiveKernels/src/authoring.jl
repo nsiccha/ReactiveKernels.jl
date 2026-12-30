@@ -5905,8 +5905,8 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     canonical = _canonical_locals(_canonical_globals(source), numbered)
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(_canonical_embedded(
         Expr(:block, canonical, _kernel_told_names(source, home, numbered)...))))
-    entry = _image_shared_closure(key, home, names)
-    if entry === nothing
+    S = _image_shared_closure(key, home, names, T)
+    if S === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
             index = findfirst(e -> _kernel_same_scope(first(e), home, names), entries)
@@ -5915,16 +5915,23 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
         end
         target = _image_target_module()
         target === nothing || _record_image_closure!(target, key, entry)
+        S = _kernel_closure_type(T, last(entry))
     end
-    wrapper = last(entry)
-    wrapper === T.name.wrapper && return f
+    (S === nothing || S === T) && return f
+    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+end
+
+# Can this closure wrapper hold the caller's captures, in the same fields?
+Base.@nospecializeinfer function _kernel_closure_type(@nospecialize(T::DataType),
+                                                      @nospecialize(wrapper))
+    wrapper === T.name.wrapper && return T
     # A captured variable that Julia keeps in a box, because it is assigned more than once, has
     # no parameter in the closure's type: one source can give types with more of them or fewer.
-    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return f
+    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return nothing
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
-        return f
-    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+        return nothing
+    S
 end
 
 # The generated names of `source` that say what it computes, each with its number: a macro may give
