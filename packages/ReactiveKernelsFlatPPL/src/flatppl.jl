@@ -974,13 +974,15 @@ const NOT_A_NUMBER = "divide(0.0, 0.0)"
 # vertical tangent there. Give both the unused root and log a regular input.
 function _flatppl_elementwise(ctx, ::typeof(LogExpFunctions.xlogy))
     once!(ctx, :xlogy) do id
-        # Julia returns positive zero for a zero multiplier, even at y < 1.
-        push!(ctx.definitions, "$(id)_zero(x, z) = ifelse(iszero(x), 0.0 + z, z)")
+        # log(1 + z) maps both zeros to +0 with unit slope. We need +0
+        # both under sqrt (for the sign of its slope) and in Julia's result.
+        # XLA can remove an addition of 0.0 and leave a negative zero.
         push!(ctx.definitions,
+            "$(id)_zero(z, reset) = ifelse(reset, log(1.0 + ifelse(reset, z, 0.0)), z)",
             "$(id)_value(x, y, corner) = ifelse(corner, " *
-            "ifelse(iszero(y), -1.0, 1.0) * sqrt(ifelse(corner, 0.0 + x, 1.0)), " *
+            "ifelse(iszero(y), -1.0, 1.0) * sqrt(log(1.0 + ifelse(corner, x, 1.0))), " *
             "x * log(ifelse(corner, 1.0, y)))")
-        "$id(x, y) = $(id)_zero(x, $(id)_value(x, y, iszero(x) && (iszero(y) || (inf <= y))))"
+        "$id(x, y) = $(id)_zero($(id)_value(x, y, iszero(x) && (iszero(y) || (inf <= y))), iszero(x))"
     end
 end
 
