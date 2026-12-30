@@ -597,7 +597,7 @@ end
 #   `getfield(x, i)` boxes all of `x` at each step on Julia 1.12.
 # - Fields of several types each by its own number. The code for many of them is
 #   long, so it is not inlined for each destination and calls each field's check.
-const _FEW_NAMED_FIELDS = 8
+const _FEW_NAMED_FIELDS = 7
 const _INLINED_NAMED_FIELDS = 64
 function _named_fields(few, loop, field, T)
     n = fieldcount(T)
