@@ -408,6 +408,17 @@ function _js_iter_call(ir::_JsIR, f, args, T)
     elseif f in (sum, maximum, minimum) && n == 1 && (_js_isiterstruct(args[1]) || _js_isiterstatic(args[1]) ||
                                                       _js_isrange(args[1])) && _js_iterchain(args[1]) !== nothing
         return _js_reduce_iter!(ir, f, args[1], T)
+    elseif f === sum && n == 1 && _js_type(args[1]) <: Union{Tuple,NamedTuple}
+        S = _js_type(args[1])
+        isconcretetype(S) && fieldcount(S) > 0 && all(t -> t <: _JsNumber, fieldtypes(S)) || return nothing
+        # A child call in a branch can return a named tuple. Evaluate it
+        # once in that arm, then fold its fields in declaration order.
+        _js_flush!(ir)
+        t = _js_settle!(ir, args[1], "t")
+        fields = t isa _JsTuple ? t.items :
+            Any[_js_function_call(ir, Core.getfield, Any[t, _js_static(k)], fieldtype(S, k))
+                for k in 1:fieldcount(S)]
+        return _js_function_call(ir, Base.afoldl, Any[_js_static(Base.add_sum), fields...], T)
     elseif f in (count, any, all) && n in (1, 2) && _js_istuple(args[n]) && !(_js_type(args[n]) <: NamedTuple)
         return _js_tuple_count!(ir, f, n == 1 ? nothing : args[1], args[n])
     elseif f in (count, any, all) && n in (1, 2) && _js_iterchain(args[n]) !== nothing

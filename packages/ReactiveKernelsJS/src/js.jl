@@ -4352,6 +4352,8 @@ kernel `k` whose WANT is `(; a, b)`), read, indexed, iterated and projected
 (`[r.a for r in records]`) like other vectors but never an input; `cumsum`/`cumprod` of numeric
 vectors, contiguous vector views or tuples; tuples and named tuples
 (objects) built, read and destructured, `all`/`any`/`count` of a tuple,
+`sum` of a nonempty tuple or named tuple of `Float64` and `Int64` values
+(including a child kernel's results in a branch),
 keyword calls, and `rk_ode_rk45_tol`, integrated by the vendored `@reside-ic/dopri`
 Dormand–Prince 5(4) method with the native bridge's arguments, step budget
 and `ODESolveFailure`s (values agree with native to the solvers' accuracy).

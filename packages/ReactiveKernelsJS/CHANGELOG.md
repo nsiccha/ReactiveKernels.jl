@@ -5,6 +5,9 @@
 - `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.
   This lets both `categorical_logit` and `categorical_logit_ref` export their
   log probabilities. Export previously stopped at the reduction inside `logsumexp`.
+- `sum` of a nonempty tuple or named tuple of `Float64` and `Int64` values
+  now translates. In `condition ? sum(child(x)) : 0.0`, the child and its
+  default arguments run only when the condition is true.
 
 ## 0.1.13
 
