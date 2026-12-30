@@ -121,4 +121,50 @@ end
         end
     end
 end
+
+@kernel guarded_low(x::Float64, b::Rows) = begin
+    z = plate(b) do y; x < 1.0 ? minimum(y .* x) : x; end
+    total = sum(z)
+end
+@kernel plain_low(x::Float64, b::Rows) = begin
+    z = plate(b) do y; minimum(y .* x); end
+    total = sum(z)
+end
+@testset "A skipped minimum has no effect on values, ties or errors" begin
+    jobs, expected = NamedTuple[], Any[]
+    rows = [[1.0, 3.0], [4.0]]
+    for kernel in (guarded_low, plain_low)
+        f = prepare(kernel; have = (:x, :b), want = :total)
+        # At x = 0 the first row ties. Its two slopes average to 2.
+        @test f(0.0, rows) == 0.0
+        @test only(rk_fd_gradient(v -> f(v[1], rows), [0.0])) ≈ 6.0
+        if kernel === guarded_low
+            @test_throws "reducing over an empty collection" f(0.5, empty_rows)
+            @test f(2.0, empty_rows) == 4.0
+        end
+        for layout in (:chains, :padded, :groups)
+            src = jax_source(kernel; have = (:x, :b), data = (:b,), want = :total, plate_layout = layout)
+            for x in (0.0, 0.5)
+                push!(jobs, (; src, args = Any[x, rows], grad = true, prepare = true))
+                push!(expected, (f(x, rows), only(rk_fd_gradient(v -> f(v[1], rows), [x]))))
+            end
+            if kernel === guarded_low
+                for x in (0.5, 2.0)
+                    push!(jobs, (; src, args = Any[x, empty_rows], grad = true, prepare = true))
+                    push!(expected, x < 1.0 ? nothing : (4.0, 2.0))
+                end
+            end
+        end
+    end
+    if rk_jax_available()
+        for (result, reference) in zip(rk_jax_evaluate_cases(jobs), expected)
+            if reference === nothing
+                @test haskey(result, :error) && occursin("reducing over an empty collection", result.error)
+            else
+                @test haskey(result, :value) && result.value ≈ first(reference)
+                @test haskey(result, :grad) && only(result.grad) ≈ last(reference)
+            end
+        end
+    end
+end
 end

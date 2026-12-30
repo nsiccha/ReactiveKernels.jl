@@ -175,7 +175,8 @@ end
 @kernel adjoint_products(x::Float64, b::Rows) = begin
     z = plate(b) do y
         m = (y .* x) * y'
-        sum(m .* y') + sum(sqrt.(x .* (y .* x)')) + sum(log.(y' .* x))
+        r = x .* (y .* x)'
+        sum(m .* y') + sum(sqrt.(r)) + sum(log.(y' .* x)) + 10 * size(r, 1) + size(r, 2)
     end
     total = sum(z)
 end
@@ -243,9 +244,13 @@ end
     end
     layouts = (:chains, :padded, :groups)
     compare(selected_product, (; t = 0.1, m = [NaN 2.0; 3.0 4.0]); layouts)
+    compare(selected_product, (; t = 0.8, m = [NaN 2.0; 3.0 4.0]); layouts)
     compare(checked_length, (; b = [[1.0], [-2.5, 1.0], Float64[]]); failure = DomainError)
     compare(checked_roots, (; b = gaps); rejecting = (:kernel,), runtime_checks = :nan)
     compare(two_rows, (; b = [[1.0], [2.0]], c = none))
+    compare(two_rows, (; b = none, c = [[1.0], [2.0]]))
+    compare(two_rows, (; b = [[1.0], [2.0, 3.0]], c = [[1.0], [1.0, 2.0, 3.0]]);
+            failure = DimensionMismatch)
     compare(shared_empty, (; b = [[2.0], [3.0], Float64[]], w = Float64[]))
     compare(empty_vectors, (; v = Float64[], w = Float64[]); layouts)
     for m in (zeros(0, 2), zeros(2, 0))
@@ -269,6 +274,60 @@ end
                 @test haskey(result, :value) && isapprox(result.value, value; rtol = 1e-12, atol = 1e-12)
                 @test haskey(result, :grad) && isapprox(only(result.grad), slope; rtol = 1e-5, atol = 1e-6)
             end
+        end
+    end
+end
+
+@testset "Only requested indices and active checked entries run" begin
+    checked = jax_source(checked_roots; have = (:x, :b), data = (:b,), want = :total,
+                         plate_layout = :chains, runtime_checks = :checkify)
+    marked = jax_source(checked_roots; have = (:x, :b), data = (:b,), want = :total,
+                        plate_layout = :chains, runtime_checks = :nan, rejecting = (:kernel,))
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "checked_rows.py"), checked)
+            write(joinpath(dir, "nan_rows.py"), marked)
+            write(joinpath(dir, "checkrows.py"), raw"""
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.experimental import checkify
+import checked_rows as checked
+import nan_rows as marked
+
+# A computed row should evaluate just the requested entries, including
+# when the source has entries but the index vector is empty.
+def gather(x, i):
+    def read(k):
+        checkify.check(k == 1, "read unrelated entry")
+        return (k + 1) * x
+    row = checked._RKChainRow(3, 3, jnp.float64, read)
+    return jnp.sum(row[i])
+
+call = jax.jit(checkify.checkify(jax.value_and_grad(gather)))
+for index, expected in ((1, (4., 2.)), ([], (0., 0.)), ([1, 1], (8., 4.))):
+    error, actual = call(2., jnp.array(index, dtype=int))
+    error.throw()
+    np.testing.assert_allclose(actual, expected)
+error, _ = call(2., jnp.array([0]))
+assert "read unrelated entry" in error.get()
+
+rows = [np.array([1., 4.]), np.array([]), np.array([9.])]
+def score(module):
+    data = module.prepare_data(b=rows)
+    return jax.value_and_grad(lambda x: module.kernel(x, **data))
+
+run = jax.jit(checkify.checkify(score(checked)))
+error, result = run(1.)
+error.throw()
+np.testing.assert_allclose(result, (6., 3.))
+error, _ = run(-1.)
+assert "DomainError" in error.get()
+run = jax.jit(score(marked))
+np.testing.assert_allclose(run(1.), (6., 3.))
+assert np.isnan(run(-1.)[0])
+""")
+            @test rk_jax_passes(`$RK_JAX_PYTHON $(joinpath(dir, "checkrows.py"))`)
         end
     end
 end

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.31
+
+- **Fixed:** When a mask selects no rows of `m`, a NaN in the first row
+  could make the gradient of `sum(m[mask, :] * [x, 1.0])` NaN. The product
+  now contributes zero to the gradient. Empty broadcasts skip the element
+  function even with several operands or a matrix with a zero dimension.
+- A scan over ragged rows can start a floating-point state at an integer
+  or a `Float32` literal. With `plate_layout = :chains`, `diff(h)`,
+  `argmax(h)`, `argmin(h)` and slices such as `h[2:end]` now work on its
+  history. An untaken `minimum` no longer fails when every row is empty.
+- With `plate_layout = :chains`, `length(sqrt.(y .* x))` checks the domain
+  even though it only uses the length. Gradients of checked broadcasts work
+  with `runtime_checks = :nan` and `:checkify`. Computed rows can cross
+  branches and loops, supply array assignments and broadcast as adjoints.
+  Summing the adjoint of an empty row raises as in Julia.
+- `vcat(4.0, y)` promotes a `Float32` row to `Float64` in a 64-bit module.
+  Packed products of a `Float64` scalar and a `Float32` row also keep double
+  precision. Regenerate the module and its prepared data to use these fixes.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned

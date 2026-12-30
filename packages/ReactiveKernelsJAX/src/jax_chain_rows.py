@@ -54,10 +54,20 @@ class _RKChainRow:
         return cls(length, capacity, values.dtype, lambda i: values[start + i], gather)
 
     def __getitem__(self, i):
+        if self.gather is not None:
+            return _rk_repeated_row(self)[i] if isinstance(i, slice) else self.read(i)
         # A computed entry can branch on its scalar position (e.g. _rk_prepend).
-        if isinstance(i, slice) or (self.gather is None and np.ndim(i)):
-            return _rk_repeated_row(self)[i]
-        return self.read(i)
+        # Read only requested positions. Even tracing a read can fail.
+        if isinstance(i, slice):
+            i = jnp.arange(self.shape[0])[i]
+        if not np.ndim(i):
+            return self.read(i)
+        indices = jnp.asarray(i)
+        if not indices.size:
+            return jnp.empty(indices.shape, dtype=self.dtype)
+        return jax.lax.cond(self.length > 0,
+                            lambda: jax.lax.map(self.read, indices.ravel()).reshape(indices.shape),
+                            lambda: jnp.zeros(indices.shape, dtype=self.dtype))
 
 
 def _rk_pack_rows(rows, dtype=None, rank=1):
