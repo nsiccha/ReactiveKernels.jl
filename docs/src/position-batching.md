@@ -178,18 +178,25 @@ usable copy of each function in package load order. Picking the inner
 function from the first package can make Julia compile the second reader
 again because each package's copy has a different Julia type.
 
-If `MyPackage` precompiled the reader you want, pass the loaded package
-module to `ReactiveKernels.with_image_programs`. For example, if
-`MyPackage.build_graph(data)` constructs the graph, include that call in
-the block so it also finds the package's functions.
+If `MyPackage` defines `response` and precompiled the reader you want,
+call `build_reader(MyPackage)` below with the loaded package module.
+Here `response` belongs to this page's module, which has no saved code.
+The same build then falls back to the usual search.
 
-```julia
-reader = ReactiveKernels.with_image_programs(MyPackage) do
-    graph = MyPackage.build_graph(data)
-    vectorize(graph; batched = :position)
+```@example batching
+function build_reader(mod)
+    ReactiveKernels.with_image_programs(mod) do
+        vectorize(mod.response; batched=:position)
+    end
 end
+
+reader = build_reader(@__MODULE__)
+@assert reader(positions, schedule, 0.5) == result
+reader(positions, schedule, 0.5).total
 ```
 
+If a function builds the graph, call it inside the block too, so it
+finds the package's functions before `prepare` or `vectorize` runs.
 The preference applies to the current Julia task. Use a block in each task
 that builds a reader. A nested block replaces the outer preference until it
 returns or throws. When a package has no matching compiled function, the

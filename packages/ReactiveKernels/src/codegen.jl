@@ -12886,6 +12886,7 @@ end
 
 """
     ReactiveKernels.with_image_programs(f, mod::Module)
+    ReactiveKernels.with_image_programs(MyPackage) do ... end
 
 Run `f()` in the current task, looking first for compiled functions and
 closures saved by package `mod`. Pass the loaded package's root module.
@@ -12897,14 +12898,10 @@ different outer function with its own copy. Wrap the whole build so the
 inner functions already come from the preferred package when the outer
 function is looked up.
 
-```julia
-reader = ReactiveKernels.with_image_programs(MyPackage) do
-    prepare(MyPackage.build_graph(data))
-end
-```
-
-Calling the resulting reader needs no preference. A nested call temporarily
-replaces the preference, which is restored even if the build throws.
+For example, include both `graph = MyPackage.build_graph(data)` and
+`prepare(graph)` in the block. Calling the resulting reader needs no
+preference. A nested call temporarily replaces the preference, which is
+restored even if the build throws.
 """
 function with_image_programs(f, mod::Module)
     order = _ImageProgramOrder(mod, _ImagePrograms[], _ImagePrograms[], false)
