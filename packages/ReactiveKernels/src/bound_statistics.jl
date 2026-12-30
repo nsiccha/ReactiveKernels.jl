@@ -660,6 +660,16 @@ end
     second = Core.ifelse(@inbounds(s.perm[1, 2]) == 1, a, b)
     _ls_rows_written_out(s, (first, second))
 end
+# With four distances a dynamic tuple index can store the whole tuple
+# on the stack and reload each entry. Select from two pairs instead.
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{4,Number})
+    d1, d2, d3, d4 = d
+    sorted = ntuple(Val(4)) do j
+        p = @inbounds s.perm[1, j]
+        Core.ifelse(p <= 2, Core.ifelse(p == 1, d1, d2), Core.ifelse(p == 3, d3, d4))
+    end
+    _ls_rows_written_out(s, sorted)
+end
 @inline @generated function _ls_rows_written_out(s::_LSStatistics, d::NTuple{K,Any}) where {K}
     row(r) = foldl((u, c) -> :($u + @inbounds(s.factor[1, $r, $c]) * d[$c]), r:K; init = 0.0)
     Expr(:tuple, (row(r) for r in 1:K)...)
