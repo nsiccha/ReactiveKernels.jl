@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.46
+
+- **Fixed:** in 0.1.45 every call of `jax_driver` failed with
+  `MethodError: no method matching ReactiveKernelsJAX.ProceduresJAX.Printer`.
+
 ## 0.1.45
 
 - **Fixed:** a branch that is not taken may read an empty array with a list of
