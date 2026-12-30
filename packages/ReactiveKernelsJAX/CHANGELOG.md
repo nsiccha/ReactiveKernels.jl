@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.47
+
+- **Fixed:** an array inside of a tuple, a named tuple or a record could select the wrong method.
+  Where one method takes a `Vector` and another one any array, the module used the first also for
+  a view. `jax_source` now stops with "which method of `f` a value selects depends on its Julia
+  type", as it does for an array on its own. Declare the input as `Vector{Float64}`, or as a tuple
+  or record type that names it, such as `Tuple{Vector{Float64},Float64}`.
+- **Fixed:** the same held for the type of such an array: `typeof(v)`, `eltype(rows)` and the `V` of
+  `f(v::V) where V` counted as `Vector{Float64}` also for a view, in the choice of a method, in
+  `V <: Vector` and in `x isa V`. `jax_source` now stops where the answer depends on it. A type that
+  is written in the program, such as `f(Vector{Float64}, x)`, is exact.
+- **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
+  `prepare_data` can select a method for `Vector`. The export was refused.
+
 ## 0.1.46
 
 - **Fixed:** in 0.1.45 every call of `jax_driver` failed with
