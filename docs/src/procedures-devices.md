@@ -85,7 +85,9 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. To choose the backend yourself, name it first: `launch!(CPU(), many, failures, results, inputs)` runs the items on the threads of the CPU, with ordinary arrays. That is the kernel a GPU runs, so it is a test of one on a machine without a GPU.
+Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `prepare_device` and give `launch!` device arrays.
+
+With ordinary arrays, `launch!(CPU(), many, failures, results, inputs)` runs Julia on KernelAbstractions 0.9. On 0.10 it compiles an OpenCL kernel and runs it on the CPU with PoCL. Check GPU support separately.
 
 If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
 
@@ -117,11 +119,15 @@ climbed
 
 An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient that a function calls, one with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
 
-`DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
+`DeviceGradient(density, data...)` supplies an open call with the value and gradient of a function or kernel. In `slope(q, step, control)`, Enzyme differentiates only `q`. The remaining arguments can be numbers, arrays or tuples of them, named or plain, and can vary by item. A density that writes to them is refused.
 
-Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
+Elementwise expressions are computed where they are read. Saving intermediate arrays for the reverse pass can be expensive. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
 
-With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin`, a matrix product or a branch over bound data does not compile there. Test such a density on ordinary arrays or on the GPU.
+On the PoCL CPU, `launch!(CPU(), …)` matched ordinary `DeviceGradient` values and gradients through `exp.(control)`, `sin(q[1])`, `exp(q[1])`, a matrix product and joined branches over bound data in a plate.
+
+The test used Julia 1.10.12, KernelAbstractions 0.10.10, GPUCompiler 2.33.3 and [Enzyme `dogfood` at `91706e56`](https://github.com/nsiccha/Enzyme.jl/blob/91706e56ceb72961391eb76c8c5816cfba0b1c19/deps/dogfood-libenzyme/README.md#consumer-setup) with its EnzymeCore and matching libEnzyme. KernelAbstractions loaded first. Loading Enzyme first failed at `GPUCompiler.runtime_module`. Registered Enzyme 0.13.242 rejected the product during storage measurement and the other four during OpenCL compilation.
+
+When an OpenCL derivative needs storage for saved values, Enzyme's `dogfood` branch reserves 16 KiB by default on each work-item's stack per differentiated call. If the values do not fit, the call fails. Increasing Enzyme's `opencl_tape_bytes` preference can reduce the number of work-items allowed per group.
 
 ## Gradients between the kernels
 
