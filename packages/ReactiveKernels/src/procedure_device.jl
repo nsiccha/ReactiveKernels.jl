@@ -135,8 +135,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
     end
     stored = _without_bound_storage(k.constants)
-    known[:holder] = k
-    constants = _slot_constant(stored, known)
+    constants = _bound_in_slot(stored, k, known)
     code, callables = _arena_code(k, constants, callables, known, constants === stored ? Returns(false) : f -> !(f isa Function))
     _DeviceKernel(code, constants, callables, lends, known[:asked])
 end

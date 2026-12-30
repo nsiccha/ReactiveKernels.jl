@@ -173,29 +173,84 @@ function _with_julias!(around, form)
     get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
     form
 end
-# Replacing a prepared kernel by a callable changes dispatch if a helper or
-# a derivative takes it as data. Check the current constants, also after
-# rebinding, and require a direct call such as f.a(q) at every use of f.
+# Only a bound constant has a slot whose uses we can check. A name or
+# literal in the same code can denote the very same child as data. It must
+# still go through _form_in, without reusing the decision for the binding.
+_bound_in_slot(x, parent, known) = _slot_constant(x, known)
+function _bound_in_slot(k::PreparedKernel, parent, known)
+    k.asks || return _slot_constant(k, known)
+    form = get!(() -> _kernel_form(k, false, known, parent), known, (:bound, k))
+    form === nothing ? k : form
+end
+function _bound_in_slot(x::Union{Tuple,NamedTuple}, parent, known)
+    parts = ntuple(i -> _bound_in_slot(getfield(x, i), parent, known), nfields(x))
+    all(i -> getfield(parts, i) === getfield(x, i), 1:nfields(x)) && return x
+    x isa Tuple ? parts : NamedTuple{fieldnames(typeof(x))}(parts)
+end
+
+# The holder has different field types after the child is bound to an
+# arena. Require the Base projection for the whole family of field types.
+# Never try a user's getproperty or getindex to find out what it returns.
+function _plain_projection(x, f, key)
+    family = x isa NamedTuple ? NamedTuple{fieldnames(typeof(x))} : NTuple{nfields(x),Any}
+    matches = Base._methods_by_ftype(Tuple{typeof(f),family,typeof(key)}, 1, _task_world())
+    matches !== nothing && length(matches) == 1 && only(matches).fully_covers && only(matches).method.module === Base
+end
+function _held_projection(ex, name, holder)
+    ex === name && return holder
+    Meta.isexpr(ex, (:., :ref), 2) || return nothing
+    x = _held_projection(ex.args[1], name, holder)
+    key = ex.args[2]
+    if ex.head === :.
+        x isa NamedTuple && key isa QuoteNode && key.value isa Symbol && isdefined(x, key.value) || return nothing
+        return _plain_projection(x, getproperty, key.value) ? getfield(x, key.value) : nothing
+    end
+    x isa Union{Tuple,NamedTuple} && key isa Int && 1 <= key <= nfields(x) || return nothing
+    _plain_projection(x, getindex, key) ? getfield(x, key) : nothing
+end
+
+# Inspect the emitted body, including inlined sources. The only use of
+# the holder in the let must bind the local that selects the callee.
+function _calls_held_child(stmt, name, holder, child)
+    Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol && stmt.args[1] !== name || return false
+    rhs = stmt.args[2]
+    Meta.isexpr(rhs, :let, 2) && _mention_count(rhs, name) == 1 || return false
+    bindings = filter(b -> Meta.isexpr(b, :(=), 2) && b.args[2] === name, _scope_let_bindings(rhs))
+    length(bindings) == 1 || return false
+    localname, call = only(bindings).args[1], rhs.args[2]
+    localname isa Symbol && Meta.isexpr(call, :call) && _mention_count(rhs, localname) == 2 || return false
+    _held_projection(first(call.args), localname, holder) === child
+end
 _holds_child(x, k) = x === k
-_holds_child(x::Union{Tuple,NamedTuple}, k) = any(y -> _holds_child(y, k), x)
+_holds_child(x::Union{Tuple,NamedTuple}, k) = any(i -> _holds_child(getfield(x, i), k), 1:nfields(x))
+# Only literal reads of other table entries can be ignored. A splice in
+# quoted code could also use the holder, hidden from _mention_count.
+function _other_constants(ex, i)
+    Meta.isexpr(ex, :$) && return false
+    slot = _constant_slot(ex)
+    slot === nothing || return slot != i
+    ex !== _CONSTANTS_ARG && (!(ex isa Expr) || all(a -> _other_constants(a, i), ex.args))
+end
+# Check every occurrence in the current constants. Rebinding can change
+# the child without changing the source or the original recipe value.
 function _only_calls_child(parent, child)
     parent isa PreparedKernel || return false
+    body = parent.ast.args[2]
+    Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, 1) || return false
     called = false
-    for (x, binding) in zip(parent.constants, parent.lowered_recipes)
+    for i in 1:nfields(parent.constants)
+        x = getfield(parent.constants, i)
         _holds_child(x, child) || continue
-        binding.op isa _BoundConstant && length(binding.outputs) == 1 || return false
-        held = only(binding.outputs)
-        held in outputs(parent) && return false
-        for r in parent.lowered_recipes, (i, input) in pairs(r.inputs)
-            input == held || continue
-            ex = r.source
-            r.op isa _KernelSourceOp && Meta.isexpr(ex, :call) || return false
-            name, callee = _recipe_source_names(r)[i], first(ex.args)
-            while (Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode) ||
-                    (Meta.isexpr(callee, :ref, 2) && callee.args[2] isa Int)
-                callee = first(callee.args)
-            end
-            callee === name && !any(a -> name in _source_symbols!(Set{Symbol}(), a), ex.args[2:end]) || return false
+        i <= nfields(parent.lowered_recipes) && getfield(parent.lowered_recipes, i).op isa _BoundConstant || return false
+        at = findfirst(s -> Meta.isexpr(s, :(=), 2) && _constant_slot(s.args[2]) === i, body.args)
+        at === nothing && return false
+        name = body.args[at].args[1]
+        name isa Symbol || return false
+        for (j, stmt) in pairs(body.args)
+            j == at && continue
+            _other_constants(stmt, i) || return false
+            _mentions_symbol(stmt, name) || continue
+            j > at && _calls_held_child(stmt, name, x, child) || return false
             called = true
         end
     end
@@ -214,7 +269,7 @@ function _guarded_helper(known)
 end
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
-function _kernel_form(k::PreparedKernel, called, around)
+function _kernel_form(k::PreparedKernel, called, around, parent = nothing)
     known = _known_within(around)
     form = _DeviceKernel(k, known)
     _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
@@ -222,7 +277,7 @@ function _kernel_form(k::PreparedKernel, called, around)
         _left(known) === nothing || return _leave!(around, _left(known))
         if !called
             k.asks || return nothing
-            _only_calls_child(get(around, :holder, nothing), k) ||
+            _only_calls_child(parent, k) ||
                 return _leave!(around, "a helper can see the type of a prepared kernel passed as data")
             question = _guarded_helper(known)
             question === nothing && (question = _found_at(_calls_unread, k))
