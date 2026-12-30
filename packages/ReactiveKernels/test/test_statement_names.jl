@@ -2,6 +2,32 @@ module StatementNamesTests
 
 using ReactiveKernels, Test
 
+const expansions = Ref(0)
+macro tick(x)
+    expansions[] += 1
+    esc(x)
+end
+
+@testset "looking for assignments expands an executable macro once" begin
+    f = :(x -> @tick x)
+    original = copy(f)
+    expansions[] = 0
+    plain = macroexpand(@__MODULE__, f)
+    @test expansions[] == 1
+    expansions[] = 0
+    closure = ReactiveKernels._statement_locals(f, @__MODULE__)
+    @test macroexpand(@__MODULE__, closure) == plain
+    @test expansions[] == 1
+    @test f == original
+
+    expansions[] = 0
+    spec = Core.eval(@__MODULE__, :(@kernel defaulted(x = @tick(2.0)) = begin
+        out::Float64 = x + 1
+    end))
+    @test expansions[] == 1
+    @test Base.invokelatest(prepare(spec)) == 3.0
+end
+
 # Yield after the write so that three calls of the *same* closure overlap even
 # on one thread. In the broken expansion all three read the last value written.
 function make_kernel(scale)

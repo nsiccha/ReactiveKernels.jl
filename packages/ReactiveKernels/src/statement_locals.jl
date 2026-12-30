@@ -45,7 +45,9 @@ function _statement_locals(f::Expr, mod)
         _statement_declare!(scope.site, scope.index, sort!(collect(scope.assigned)))
         changed = true
     end
-    changed ? tree : f
+    # Even a macro that introduces no assignments has already run. Returning
+    # the original call would expand it a second time in the caller.
+    changed ? tree : source
 end
 
 _statement_has_writes(x) = x isa Expr && (x.head in (:(=), :function, :for, :try, :macrocall, :...) ||

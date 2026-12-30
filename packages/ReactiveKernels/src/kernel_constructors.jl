@@ -379,7 +379,8 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
         f, source, quoted_scope = x.args[2], x.args[3], x.args[4]
         if Meta.isexpr(f, :->, 2) && source isa QuoteNode && Meta.isexpr(source.value, :->, 2) &&
                 quoted_scope isa QuoteNode && quoted_scope.value === mod &&
-                (_exact_equal(f, source.value) || _exact_equal(f, _statement_locals(source.value, mod)))
+                (_exact_equal(f, source.value) ||
+                 (!_has_macrocall(source.value) && _exact_equal(f, _statement_locals(source.value, mod))))
             # The explicit locals protect the closure at the definition site.
             # Build the same companion as an ordinary call, from authored source.
             f = source.value
