@@ -67,6 +67,44 @@ function _status_arithmetic(ex, arena, names)
         local_name(bc.args[3]) && local_name(bc.args[4])
 end
 
+# A stricter case of _uses_status: the only use of the arena is the
+# materialization of the returned broadcast. Keep the kernel's own argument
+# checks and arithmetic, giving that materialization a possible destination.
+function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
+    body = _program_expression(k.native).args[2]
+    while Meta.isexpr(body, :block)
+        lines = filter(x -> !(x isa LineNumberNode || Meta.isexpr(x, :meta)), body.args)
+        if length(lines) == 1
+            body = only(lines)
+            continue
+        end
+        length(lines) >= 2 && all(_into_type_check, @view lines[1:end-2]) || return false
+        store, ret = lines[end-1:end]
+        Meta.isexpr(store, :(=), 2) && Meta.isexpr(ret, :return, 1) && only(ret.args) === store.args[1] || return false
+        rhs = store.args[2]
+        while Meta.isexpr(rhs, :let, 2) || Meta.isexpr(rhs, :block, 1)
+            if rhs.head === :let
+                all(b -> Meta.isexpr(b, :(=), 2) && b.args[2] isa Symbol, _scope_let_bindings(rhs)) || return false
+            end
+            rhs = last(rhs.args)
+        end
+        return Meta.isexpr(rhs, :call, 4) && rhs.args[1] === GlobalRef(ProceduresDevice, :made)
+    end
+    false
+end
+@inline function ProceduresDevice.called(::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
+                                         args::Vararg{Any,N}) where {I,N}
+    k = into.kernel
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, args...)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.SingleArray, f::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # Direct entry-by-entry access is safe even for x .* x. A singleton
+    # can grow, and different shapes can fail, so keep the ordinary path.
+    ProceduresDevice._all_fit(bc, size(out)) || return ProceduresDevice.made(out.arena, f, bc)
+    ProceduresDevice._evaluate!(out, bc)
+end
+
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)
