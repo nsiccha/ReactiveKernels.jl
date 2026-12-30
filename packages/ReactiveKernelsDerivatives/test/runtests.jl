@@ -46,9 +46,19 @@ const FILES = [
     "julias_names.jl",
 ]
 
-# Each file has a module of its own. Several of them define a helper of the same name, such as `bytes`,
-# and in one module a file would call the method of another one.
-let options = RunFiles.options(ARGS), chosen = RunFiles.shard(RunFiles.choose(ARGS, FILES; dir = @__DIR__), options.shard)
-    RunFiles.report("queued", chosen)
-    RunFiles.run("ReactiveKernelsDerivatives", chosen; into = RunFiles.own_module, options.stop)
+let here = "--here" in ARGS, args = filter(!=("--here"), ARGS)
+    options = RunFiles.options(args)
+    chosen = RunFiles.shard(RunFiles.choose(args, FILES; dir = @__DIR__), options.shard)
+    here || RunFiles.report("queued", chosen)
+    if options.shard[2] > 1
+        # A compiler crash in a nightly shard must fail the job without losing
+        # the later files. Each child gets just the remaining names, already sharded.
+        bad = RunFiles.failures(chosen; options.stop) do arguments
+            `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(@__FILE__) --here $arguments`
+        end
+        isempty(bad) || error("ReactiveKernelsDerivatives tests, failed files: " * join(bad, ", "))
+    else
+        # Several files define helpers such as `bytes` with different signatures.
+        RunFiles.run("ReactiveKernelsDerivatives", chosen; into = RunFiles.own_module, options.stop)
+    end
 end
