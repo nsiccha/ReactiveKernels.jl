@@ -35,14 +35,20 @@ function _check_statement_writes(statement, mod, values, holder; counters = (), 
     for name in _written_values(body, mod, values, counters)
         throw(ArgumentError(message(name)))
     end
-    if checks !== nothing
-        for f in (:copy, :similar)
-            _calls_unqualified(body, f) || continue
-            writes = _written_values(body, mod, values, counters; shadow = f)
-            isempty(writes) && continue
-            # If the call returns its input, this is the write to report.
-            msg = message(first(writes))
-            f in names && throw(ArgumentError(msg))
+    for f in (:copy, :similar)
+        _calls_unqualified(body, f) || continue
+        writes = _written_values(body, mod, values, counters; shadow = f)
+        isempty(writes) && continue
+        # If the call returns its input, this is the write to report.
+        msg = message(first(writes))
+        f in names && throw(ArgumentError(msg))
+        if checks === nothing
+            # Defaults and methods of an object have a top-level owner or
+            # explicit bindings. No surrounding local scope to inspect.
+            bindings = _kernel_expansion_bindings(mod)
+            owner = bindings !== nothing && haskey(bindings, f) ? nothing : mod
+            _kernel_check_copy_binding(_kernel_name_value(mod, f), f, nothing, owner, msg)
+        else
             get!(checks, f, msg)
         end
     end
@@ -187,6 +193,17 @@ _inner_scope(s::_StatementScope; repeated = s.repeated, left = s.left) =
     _StatementScope(copy(s.arrays), copy(s.functions), s.splats, s.shadow, copy(s.counters), s.dotted, s.views, repeated, left)
 _named_arrays(scope::_StatementScope, values::Set{Symbol}, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
 
+# Array lists are read-only after binding. Distinct empty lists mark a local
+# `copy = Base.copy` or `similar = Base.similar`. Reassignment or a join
+# gives the name a different list and drops the proof.
+const _LOCAL_ALLOCATORS = (copy = Symbol[], similar = Symbol[])
+function _base_allocator(value, name, mod, values, scope)
+    expected = getglobal(Base, name)
+    value === expected || value === GlobalRef(Base, name) ||
+        Meta.isexpr(value, :., 2) && value.args[1] === :Base &&
+        !haskey(scope.arrays, :Base) && !(:Base in values) && _written_callee(mod, value) === expected
+end
+
 # After `parts` of which one has run, or `perhaps` none: a name stands for what any
 # of them left it.
 function _join_scopes!(scope::_StatementScope, values::Set{Symbol}, parts::_StatementScope...; perhaps::Bool)
@@ -270,6 +287,9 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
         return Symbol[]
     elseif head === :(=)
         arrays, one = follow(args[2]), _is_one_index(args[2], scope.counters)
+        if _symbol_in(place, (:copy, :similar)) && _base_allocator(value, place, mod, values, scope)
+            arrays = getfield(_LOCAL_ALLOCATORS, place)
+        end
         _assign_array!(found, args[1], arrays, mod, values, scope)
         one && place isa Symbol && push!(scope.counters, place)
         return arrays
@@ -596,7 +616,9 @@ function _follow_function!(found, ex, mod, values, scope, ranges = Any[])
     changes = _Rebinding[]
     for (key, after) in inner.arrays
         key in private && continue
-        (isempty(after) || after === get(scope.arrays, key, nothing)) && continue
+        after === get(scope.arrays, key, nothing) && continue
+        # Rebinding a local copy or similar can lose the proof of its identity.
+        isempty(after) && !(key in (:copy, :similar)) && continue
         push!(changes, (key, setdiff(after, marks), Int[k for (k, mark) in enumerate(marks) if mark in after]))
     end
     effect = _StatementFunction(positions, changes)
@@ -639,6 +661,8 @@ function _follow_call!(found, call, block, mod, values, scope)
     # A literal function's body runs only after the arguments are evaluated.
     literal = _is_function_expression(callee)
     callee isa Expr && !literal && _follow_writes!(found, callee, mod, values, scope)
+    binding = _symbol_get(scope.arrays, callee, nothing)
+    effect = _symbol_get(scope.functions, callee, nothing)
     f = _called_function(callee, mod, values, scope)
     passed = block === nothing ? nothing :
         _follow_function!(found, block, mod, values, scope, _entry_ranges(f, call, block))
@@ -691,9 +715,13 @@ function _follow_call!(found, call, block, mod, values, scope)
     if literal
         apply!(_follow_function!(found, callee, mod, values, scope))
         return Symbol[]
-    elseif _symbol_haskey(scope.arrays, callee)
-        effect = _symbol_get(scope.functions, callee, nothing)
+    elseif binding !== nothing
         effect === nothing || apply!(effect)
+        # A local binding inside the statement hides the one the kernel's
+        # construction can see. Only its assignment can justify the write.
+        if _symbol_in(callee, (:copy, :similar)) && binding !== getfield(_LOCAL_ALLOCATORS, callee)
+            return argument(1)
+        end
         return Symbol[]
     elseif isempty(arrays)
         return Symbol[]
@@ -714,8 +742,8 @@ function _follow_call!(found, call, block, mod, values, scope)
         return arrays[2]
     elseif f === something || f === coalesce
         return union(Symbol[], arrays...)
-    elseif length(arrays) == 1 && (f === (+) || f === (*) || f === permutedims)
-        # Unary +, unary * of a matrix, and permutedims of a vector.
+    elseif length(arrays) == 1 && (f === (*) || f === permutedims)
+        # Unary * of a matrix and permutedims of a vector.
         return arrays[1]
     end
     # The array follows a type in `reinterpret(T, a)`.

@@ -60,13 +60,14 @@ end
 end
 
 @testset "Julia functions that can return or share their argument" begin
-    for f in (:(float(a)), :(real(a)), :(conj(a)), :(complex(a)), :(+a), :(*(reshape(a, 1, :))),
+    for f in (:(float(a)), :(real(a)), :(conj(a)), :(complex(a)), :(*(reshape(a, 1, :))),
               :(Base.broadcastable(a)), :(Base.materialize(a)), :(values(a)),
               :(dropdims(reshape(a, 1, :); dims = 1)), :(permutedims(a)))
         for (src, expected) in ((:x, [:x]), (:(copy(x)), Symbol[]))
             ex = :(begin a = $src; b = $f; b[1] = v end)
             @test statement_writes(ex, @__MODULE__, (:x,)) == expected
-            k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+            T = f == :(complex(a)) ? Vector{ComplexF64} : V
+            k = :(@kernel k(x::$T, v::Float64) = begin z = begin $ex; sum(x) end end)
             if isempty(expected)
                 @test macroexpand(@__MODULE__, k) isa Expr
             else
@@ -74,8 +75,55 @@ end
             end
         end
     end
+    @test isempty(statement_writes(:(begin b = +x; b[1] = v end), @__MODULE__, (:x,)))
     @test isempty(statement_writes(:(begin b = x + x; b[1] = v end), @__MODULE__, (:x,)))
     @test isempty(statement_writes(:(begin b = g(x); b[1] = v end), @__MODULE__, (:x,)))
+end
+
+@testset "a name local to the statement hides the outer function" begin
+    for body in (
+        :(let copy = identity; b = copy(x); b[1] = v; sum(x) end),
+        :(let similar = identity; b = similar(x); b[1] = v; sum(x) end),
+        :(let copy = Base.copy; copy = identity; b = copy(x); b[1] = v; sum(x) end),
+        :(let copy = Base.copy; f() = (copy = identity); f(); b = copy(x); b[1] = v; sum(x) end),
+    )
+        @test statement_writes(body, @__MODULE__, (:x,)) == [:x]
+        k = :(@kernel k(x::V, v::Float64) = begin z = $body end)
+        @test occursin("writes into `x`, an input of the kernel", refusal(k))
+    end
+    for body in (
+        :(let copy = Base.copy; b = copy(x); b[1] = v; sum(x) end),
+        :(let similar = Base.similar; b = similar(x); b[1] = v; sum(x) end),
+        :(let copy = identity; b = Base.copy(x); b[1] = v; sum(x) end),
+        :(let g = identity; b = g(x); b[1] = v; sum(x) end),
+    )
+        @test isempty(statement_writes(body, @__MODULE__, (:x,)))
+        k = :(@kernel k(x::V, v::Float64) = begin z = $body end)
+        @test macroexpand(@__MODULE__, k) isa Expr
+    end
+end
+
+module ObjectBindings
+using ReactiveKernels
+const copy = identity
+end
+@testset "copy in a kernel object's defaults and methods" begin
+    for definition in (
+        :(object(x::Vector{Float64}, s = begin b = copy(x); b[1] = 7.0; sum(x) end) = begin
+            total(t::Float64)::Float64 = sum(x) + t + s
+        end),
+        :(object(x::Vector{Float64}) = begin
+            total(t::Float64)::Float64 = begin
+                s = begin b = copy(x); b[1] = t; sum(x) end
+                return s
+            end
+        end),
+    )
+        k = :(@kernel $definition)
+        @test macroexpand(@__MODULE__, k) isa Expr
+        @test_throws "writes into `x`" macroexpand(ObjectBindings, k)
+        @test_throws "writes into `x`" kernel_from_expr(definition; mod = @__MODULE__, bindings = (; copy = identity))
+    end
 end
 
 function captured_copy(copy)
