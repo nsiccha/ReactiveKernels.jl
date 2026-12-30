@@ -4525,10 +4525,9 @@ end
 # `[a; b]`, `[a b; c d]`), call the per-operand companions in core.jl
 # (`_native_hcat`, `_native_vcat`, `_native_hvcat`).  They return Base's
 # result and send every operand combination they do not specialize back to
-# Base; they exist for native Enzyme reverse, which cannot differentiate
-# Base's dense methods when constant and active operands meet, and keep
-# scalar and mixed literals off the generic methods SparseArrays substitutes
-# for Base's (core.jl).  Base's `*` likewise calls `_native_mul`, which
+# Base. They copy dense columns in blocks and keep scalar and mixed literals
+# off the generic methods SparseArrays substitutes for Base's (core.jl).
+# Base's `*` likewise calls `_native_mul`, which
 # computes a matrix product BLAS cannot take with a typed loop instead of
 # LinearAlgebra's generic `mul!` (core.jl). LogExpFunctions' `softmax` calls
 # a dense column companion that retains other arrays and dimensions through
