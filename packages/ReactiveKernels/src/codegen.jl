@@ -9896,9 +9896,16 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
+            # A cell can read only some of the varying arguments in one
+            # recipe (p = logistic(ai)), then all of them in the next
+            # (bi * log(p)). Use the contract's vector evidence here too:
+            # the first recipe then runs at every index and its definition
+            # reaches the second, just as when the author declared a vector.
             if _plate_checks_authored(r.op.kernel.plan) ||
                     (length(r.op.kernel.plan.recipes) > 1 &&
-                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs) ||
+                         (length(r.inputs) > 1 &&
+                          _static_plate_axis_class(valtype(_plate_argument(r.inputs, j))) === :ambiguous),
                          eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
