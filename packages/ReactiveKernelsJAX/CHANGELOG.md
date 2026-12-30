@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.31
+
+- **Fixed:** With default runtime checks, a scalar gradient after a batched
+  gradient could raise `UnexpectedTracerError` when a branch computed a matrix
+  exponential. Regenerate affected Python modules with `jax_source`.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned

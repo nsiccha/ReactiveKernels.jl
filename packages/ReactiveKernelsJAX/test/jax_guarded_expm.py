@@ -19,6 +19,7 @@ batch = jax.jit(jax.vmap(scalar, in_axes=(0, None, None)))
 
 def check(ds):
     values, gradients = batch(ds, A, B)
+    assert values.shape == ds.shape[:1] and gradients.shape == ds.shape
     for row, value, gradient in zip(ds, values, gradients):
         ref_value, ref_gradient = scalar(row, A, B)
         np.testing.assert_allclose(value, ref_value, rtol=1e-12)
@@ -28,11 +29,26 @@ def check(ds):
             ref = (0.5 + d / 3 + d**2 / 8 if abs(d) < 1e-5 else
                    (d * np.exp(d) - np.expm1(d)) / d**2)
             np.testing.assert_allclose(g, ref, rtol=1e-12)
-    return values
+    return values, gradients
 
 
 mixed = jnp.array([[-0.25, 0., 1e-7, 0.5], [0.25, 0.5, 0.75, 1.]])
-np.testing.assert_allclose(check(mixed)[0], float(sys.argv[2]), rtol=1e-12)
+# Trace the checkpoint first in a batch, then reuse it in a scalar call.
+# A captured check flag from the batch used to escape into the scalar gradient.
+expected, derivatives = check(mixed)
+np.testing.assert_allclose(expected[0], float(sys.argv[2]), rtol=1e-12)
+values, gradients = check(mixed[::-1])
+np.testing.assert_allclose(values, expected[::-1], rtol=1e-12)
+np.testing.assert_allclose(gradients, derivatives[::-1], rtol=1e-12)
+
+# Start fresh in the opposite order, keeping the cache between calls.
+jax.clear_caches()
+value, gradient = scalar(mixed[0], A, B)
+np.testing.assert_allclose(value, expected[0], rtol=1e-12)
+np.testing.assert_allclose(gradient, derivatives[0], rtol=1e-12)
+values, gradients = check(mixed)
+np.testing.assert_allclose(values, expected, rtol=1e-12)
+np.testing.assert_allclose(gradients, derivatives, rtol=1e-12)
 check(jnp.zeros((3, 5)))
 check(jnp.ones((2, 0)))
 check(jnp.ones((0, 3)))
