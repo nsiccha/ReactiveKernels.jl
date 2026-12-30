@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.30
+
+- `jax_source` now recognizes the `Array` returned by `zeros` and `ones`
+  when the dimensions come from data. This lets `prepare_data` select the
+  vector method of `plan_czt` even when the vector length varies.
+
 ## 0.1.29
 
 - `jax_source` now emits `convert(Float32, flag ? x64 : x32)` for a choice
