@@ -217,14 +217,27 @@ end
     catch e
         e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
     end
+    in_literal::Float64 = try
+        rows = [q, q]
+        rows[2][Int(q[1])]
+    catch e
+        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
+    end
+    in_parts::Float64 = try
+        rows = [view(q, 1:k) for k in 1:2]
+        rows[2][Int(q[1])]
+    catch e
+        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
+    end
 end
-@testset "caught list indices" for want in (:literal, :parts)
+@testset "caught list indices" for want in (:literal, :parts, :in_literal, :in_parts)
     p = method(list_bounds, (:q,), want)
     q = [3.0 2.0 0.0; 4.0 5.0 6.0]
     m = prepare_device(p, 3; storage = storage_needed(p, q[:, 2]))
     numbers, out = fill(-1, 3), zeros(3)
     launch!(m, numbers, (out,), (q,))
-    @test all(iszero, numbers) && out == [-1.0, 2.0, -1.0]
+    middle = want in (:literal, :parts) ? 2.0 : 5.0
+    @test all(iszero, numbers) && out == [-1.0, middle, -1.0]
     one = prepare_nonallocating(p)
     for i in 1:3
         @test one(q[:, i]) == interpret(p, q[:, i])

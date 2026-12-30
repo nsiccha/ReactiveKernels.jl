@@ -181,7 +181,7 @@ An array type can decide which method runs, even in a plain function or a kernel
 
 To give Julia's answer, the method can allocate Julia arrays. Examples include storing a vector in a field declared as a `Vector`, calling `summary(x)` and testing `x isa BitVector`. If a branch or loop reassigns an input and the required copy would change a type the kernel inspects, the method stops and names the input.
 
-For a vector of numbers, `list = [q, q]` keeps two names for the same vector. A write to `list[1][1]` also reaches `q[1]` and `list[2][1]`. The list, `sum(map(sum, [q, q]))` and `[k .* q for k in 1:n]` use the method's storage.
+For a vector of numbers in the method's storage, `list = [q, q]` keeps two names for the same vector. A write to `list[1][1]` also reaches `q[1]` and `list[2][1]`. The list, `sum(map(sum, [q, q]))` and `[k .* q for k in 1:n]` use that storage.
 
 A comprehension such as `[q for k in 1:n]` or a `plate` can need Julia arrays to preserve sharing. Replacing a vector in the list can allocate too. Call the method once and show it to see why it allocates.
 
