@@ -179,6 +179,28 @@ end
     @test RK._sample_label(second_frames) == "second_frames"
 end
 
+@testset "leaving a nested assignment restores the enclosing statement" begin
+    RK = ReactiveKernels
+    ast = :((a, b) -> begin
+        outer = let x = a - b
+            inner = $traced_frames(x)
+            (inner, $traced_frames(x + b))
+        end
+        adjacent = $traced_frames(a * b)
+        (outer..., adjacent, $traced_frames(b))
+    end)
+    # Keep the original line nodes, including the ones between assignments.
+    marked = RK._generated_scope_lines(RK._source_markers(ast))
+    @test RK._strip_source_markers(marked) == ast
+    f = RK._compile_as_written(ast)
+    @test RK._program_expression(f) == RK._strip_source_markers(RK._stored_expression(f))
+    @test !RK._has_source_markers(RK._program_expression(f))
+    results = f(3.0, 2.0)
+    @test last.(results) == (1.0, 3.0, 6.0, 2.0)
+    @test map(r -> RK._sample_label(first(r)), results) ==
+          ("inner", "outer", "adjacent", "(other statements)")
+end
+
 @testset "samples spent managing memory, collecting and in called functions" begin
     RK = ReactiveKernels
     frame(func, file; c = false) =

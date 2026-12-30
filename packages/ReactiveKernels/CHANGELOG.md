@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.472
+
+- On Julia 1.14, generated kernels again name statements in profiles and
+  diagnostics. A nested assignment names its own value. Code after it
+  resumes the enclosing statement. Julia 1.14 keeps only the innermost
+  name within a generated body. The AD split pass can again count the
+  inlined operations belonging to each statement.
+
 ## 0.2.471
 
 - **Fixed** ordinary native `prepare` returning its stored array when a
