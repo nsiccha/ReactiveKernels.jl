@@ -177,10 +177,11 @@ for (name, methods, forms) in ((:plain, :(), (under_a_dot = :(sum(p .* q)), besi
     for x in (PAIR, methods, :(beside(p, y) = sum(p .* y); minus(p, y) = sum(y - p); part(p, y) = sum(y[p]); weighted(t, y) = t * y[2])), s in (Meta.isexpr(x, (:block, :toplevel)) ? x.args : Any[x])
         Meta.isexpr(s, :tuple) || s isa Expr && Core.eval(m, s)
     end
+    pair_type = Base.invokelatest(getglobal, m, :Pair2)
     for (form, a) in pairs(forms)
         CASES[Symbol(name, :_, form)] = (Core.eval(m, :(@kernel kernel(q::V, y::V, p::Pair2) = begin
             lp = $a + sum(abs2, q)
-        end)), Base.invokelatest(getglobal(m, :Pair2), 1.0, 2.0))
+        end)), Base.invokelatest(pair_type, 1.0, 2.0))
     end
 end
 # A plate takes the entries one by one. The gradient writes its calls with a dot, for which
@@ -201,7 +202,7 @@ for (name, own, methods, a) in ((:reads, PAIR, :(), :(si * q[1] * yi)), (:own_st
         lp = sum(plate(s, y) do si, yi
             $a
         end) + sum(abs2, q)
-    end)), getglobal(m, T))
+    end)), Base.invokelatest(getglobal, m, T))
 end
 # A type without references can still hold the address of an array.
 struct Seen <: AbstractVector{Float64}
