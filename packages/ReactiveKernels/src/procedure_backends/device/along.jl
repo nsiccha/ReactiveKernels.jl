@@ -175,18 +175,6 @@ end
     out
 end
 
-"""
-    Positions{N}
-
-The positions `argmin(a; dims)` gives, a `CartesianIndex{N}` each. Only the place
-along the reduced axis is stored. The other numbers of a position follow from
-where it stands.
-"""
-struct Positions{N,M,A<:DeviceArray{Int,M}} <: AbstractArray{CartesianIndex{N},M}
-    places::A
-    dims::NTuple{N,Int}
-    axis::Int
-end
 Base.size(p::Positions) = size(p.places)
 Base.IndexStyle(::Type{<:Positions}) = IndexLinear()
 @inline _arena(p::Positions) = p.places.arena
