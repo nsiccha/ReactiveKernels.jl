@@ -297,11 +297,11 @@ import nan_rows as marked
 
 # A computed row should evaluate just the requested entries, including
 # when the source has entries but the index vector is empty.
-def gather(x, i):
+def gather(x, i, length=3):
     def read(k):
         checkify.check(k == 1, "read unrelated entry")
         return (k + 1) * x
-    row = checked._RKChainRow(3, 3, jnp.float64, read)
+    row = checked._RKChainRow(length, 3, jnp.float64, read)
     return jnp.sum(row[i])
 
 call = jax.jit(checkify.checkify(jax.value_and_grad(gather)))
@@ -311,6 +311,11 @@ for index, expected in ((1, (4., 2.)), ([], (0., 0.)), ([1, 1], (8., 4.))):
     np.testing.assert_allclose(actual, expected)
 error, _ = call(2., jnp.array([0]))
 assert "read unrelated entry" in error.get()
+# Empty logical row with space for three entries. The traced read must
+# contribute neither an error nor a gradient for the padding.
+error, actual = call(2., jnp.array([0, 1, 2]), 0)
+error.throw()
+np.testing.assert_allclose(actual, (0., 0.))
 
 rows = [np.array([1., 4.]), np.array([]), np.array([9.])]
 def score(module):
@@ -327,7 +332,7 @@ run = jax.jit(score(marked))
 np.testing.assert_allclose(run(1.), (6., 3.))
 assert np.isnan(run(-1.)[0])
 """)
-            @test rk_jax_passes(`$RK_JAX_PYTHON $(joinpath(dir, "checkrows.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "checkrows.py"))`)
         end
     end
 end
