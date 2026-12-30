@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.43
+
+- On Julia 1.14, `jax_source` now evaluates `Float64 isa DataType` as
+  `true`, as Julia does. Export used to stop at the test because the
+  bound `Type{Float64}` alone no longer implies `DataType`.
+- On older Julia versions, `type_value` now keeps the original type object
+  when two equal types give different answers to `isa`.
+
 ## 0.1.42
 
 - **Fixed:** `cld`, and `div` and `rem` with `RoundUp` or `RoundNearest`, could give another whole
