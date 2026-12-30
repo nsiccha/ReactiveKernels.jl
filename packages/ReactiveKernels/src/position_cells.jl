@@ -53,10 +53,8 @@ function _replicated_shared_cells(p::Plan, shared::Set{ValueId}, kept_cells = Se
         foreach(v -> push!(read_by_cells, canon_id(g, v.id)), r.inputs)
     end
     kept = _shared_kept_values(p)
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(p.recipes)
     recipes = Recipe[]
     changed = false
     # Plates that read data alone share their cells' calls, and a plate reading
@@ -137,10 +135,8 @@ Base.@nospecializeinfer function _replicated_split_plate(
     isempty(frontier) && return nothing
 
     # Several values travel as one tuple per cell, read back by entry.
-    cg = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
-               copy(ig.aliases), ig.version, nothing, copy(ig.checks))
-    inner_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
-    inner_fresh() = (id = inner_id[]; inner_id[] -= 1; id)
+    cg = _graph_copy(ig)
+    inner_fresh = _FreshIds(inner.recipes)
     selected = _partial_frontier_prefix(inner, prefix, frontier)
     if length(frontier) == 1
         cells = only(frontier)

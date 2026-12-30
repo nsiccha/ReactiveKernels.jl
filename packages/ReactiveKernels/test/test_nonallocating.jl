@@ -2204,9 +2204,17 @@ end
         y = [sum(x[l] for l in 1:i) for i in 0:n] end); have = (:x, :n), want = :y)
     buffered = prepare_nonallocating(unseeded, [1.0, 2.0], 2)
     @test collected(buffered) == 1
-    @test_throws MethodError unseeded([1.0, 2.0], 2)
-    @test_throws MethodError buffered([1.0, 2.0], 2)
-    @test_throws MethodError let x = [1.0, 2.0]; sum(x[l] for l in 1:0) end
+    base_error = try
+        let x = [1.0, 2.0]; sum(x[l] for l in 1:0) end
+    catch err
+        err
+    end
+    @test base_error isa Union{MethodError, ArgumentError}
+    # Julia 1.10 throws a `MethodError` that holds the summed function, so only
+    # its type is compared. An `ArgumentError` has to have the same message.
+    expected = base_error isa ArgumentError ? base_error : typeof(base_error)
+    @test_throws expected unseeded([1.0, 2.0], 2)
+    @test_throws expected buffered([1.0, 2.0], 2)
     # Other comprehensions keep Julia's own: a filter, dependent iterators, and
     # entries of several types.
     others = (
@@ -2480,6 +2488,15 @@ ReactiveKernels.input_check!(_nonallocating_checked, :x, nonallocating_input_len
     @test reused(x3) == 33.0
     @test_throws "packed length" reused([x3; 4.0])
     @test_throws "packed length" reused(x3[1:2])
+    # The input is bound, and the check's other argument is given at the call.
+    cut = prepare(_nonallocating_checked; have = (:x, :n), want = :total, bound = (; x = x3))
+    reused = prepare_nonallocating(cut, 2)
+    @test reused(2) == 33.0
+    @test_throws "packed length" reused(1)
+end
+include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
+@testset "a non-allocating kernel's check can read any value" begin
+    InputCheckAnywhere.input_check_everywhere(prepare_nonallocating)
 end
 
 function materialize_allocations(cache, bc)

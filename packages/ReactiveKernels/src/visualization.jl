@@ -43,7 +43,8 @@ nodes, with edges `value → recipe → value`, so multi-input and multi-output
 recipes remain unambiguous.
 
 For a `Plan`, the default shows only selected recipes. Set `alternatives=true`
-to add backward-reachable but unselected candidates as muted dashed nodes.
+to add backward-reachable but unselected recipes as muted dashed nodes. One marked
+`not searched` was ruled out before the planner compared costs (see `explain`).
 `orientation` may be `:horizontal` (left to right) or `:vertical` (top to
 bottom).
 
@@ -116,8 +117,9 @@ end
 function _viz_model(v::DAGVisualization)
     subject = v.subject
     g = subject isa Plan ? subject.graph : subject
-    recipes = subject isa Plan ?
-        (v.alternatives ? subject.candidates : subject.recipes) : g.recipes
+    alternatives, unsearched = subject isa Plan && v.alternatives ?
+        _plan_alternatives(subject) : (Recipe[], Set{Int}())
+    recipes = subject isa Plan ? Recipe[subject.recipes; alternatives] : g.recipes
     selected = subject isa Plan ? Set(r.id for r in subject.recipes) : Set{Int}()
     have = subject isa Plan ? Set(canon_id(g, x.id) for x in subject.have) : Set{ValueId}()
     want = subject isa Plan ? Set(canon_id(g, x.id) for x in subject.want) : Set{ValueId}()
@@ -153,7 +155,8 @@ function _viz_model(v::DAGVisualization)
         state = r.effectful ? :effectful :
                 subject isa Graph ? :recipe :
                 !(r.id in selected) ? :alternative : :selected
-        status = state === :alternative ? "not selected · " :
+        status = state === :alternative ?
+                 (r.id in unsearched ? "not selected · not searched · " : "not selected · ") :
                  state === :effectful ? "effectful · " :
                  subject isa Plan ? "selected · " : ""
         plate_detail = if r.op isa _AuthoredPlateOp

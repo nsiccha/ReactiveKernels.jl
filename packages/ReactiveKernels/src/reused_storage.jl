@@ -290,7 +290,7 @@ function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{V
     g = p isa Plan ? p.graph : p
     private = Ref(g)
     graph() = (private[] === g && (private[] = _with_private_values(g)); private[])
-    id = Ref(minimum((q.id for q in recipes); init = 0))
+    fresh = _FreshIds(recipes)
     # A plate that only its total reads is no array.
     wanted, folded = Set{ValueId}(canon_id(g, v.id) for v in want), Set{ValueId}()
     for r in recipes
@@ -304,7 +304,7 @@ function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{V
             push!(kept, r)
         else
             form = forms === nothing ? _kept_form(r) : get(forms, i, false)
-            _push_kept!(kept, r, graph, () -> id[] -= 1; form)
+            _push_kept!(kept, r, graph, fresh; form)
         end
     end
     _partial_subplan(private[], have, want, kept)

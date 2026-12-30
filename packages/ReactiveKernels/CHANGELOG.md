@@ -22,6 +22,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.477
+
+- **Fixed:** in a method of a kernel object, the cell of a `plate` can call a sibling
+  method, a bound child or `inv` with a name of the cell:
+  `total(y) = sum(plate(y) do yi; standard.logpdf((yi - m) / s) end)`. The call was
+  computed ahead of the plate, where `yi` does not exist, so the method was refused.
+  A cell variable with the name of an owner port gave a wrong value without a message:
+  the call read the port. It is now refused when the callee is given that port; rename
+  the cell's variable.
+- `explain(plan)` and `visualize(plan; alternatives = true)` name every alternative that is
+  reachable from WANT, as documented. Those that the planner ruled out before it compared
+  costs were missing, and now carry the note `not searched`. `Plan.candidates` and the
+  selected recipes are unchanged.
+- **Fixed:** the check of an input (`input_check!`) also runs where that input is bound. With
+  `X` bound in `y = X * b`, a check of the rows of `X` against `n` was dropped without a message,
+  and the kernel computed with a matrix of the wrong size. `prepare(…; bound = …)` now refuses data
+  that fail a check of bound values alone. If the check also reads a value given at the call,
+  as with `n` live, it runs at each call. `vectorize(kernel; batched = :n)` had dropped the same
+  check, also with `X` given at the call, and now runs it for each lane. The functions of a
+  `data_split` or `cpp_data_split` run it too where the prepared values hold all that reads `X`.
+- **Fixed:** the check of an input can read every value of its kernel. It failed with `UndefVarError`
+  where that value is a `plate` or `scan` whose result only one other statement reads, such as `r` in
+  `sum(r)`.
+- **Fixed:** `merge` refuses two kernels that compute one name differently also where one of them comes
+  from `plate_cell` or `plate_partition`. The kernel these two return had lost the record of the
+  names it assigns, so `merge` kept one of the two computations without a message.
+
 ## 0.2.476
 
 - **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying

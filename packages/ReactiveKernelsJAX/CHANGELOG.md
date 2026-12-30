@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.44
+## 0.1.45
 
 - **Fixed:** a branch that is not taken may read an empty array with a list of
   indices, `x[ids]`, or take its `maximum`, `minimum`, `argmax`, `argmin`,
@@ -15,6 +15,12 @@
   says so. A method that selects between truth values of such kernels branches
   where an array has no entries. Nonempty arrays give the same JAX program as
   before. Re-export affected modules with `jax_source`.
+
+## 0.1.44
+
+- `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
+  `inv`, as `sum(plate(y) do yi; scaled(yi) end)` in a method of a kernel object. ReactiveKernels
+  0.2.477 accepts such methods.
 
 ## 0.1.43
 

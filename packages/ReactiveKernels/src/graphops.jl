@@ -1,8 +1,7 @@
 # Graph composition and preparation caching (gist §13, §17).
 
-# A copy for emission passes that replace recipes. Producer lists stay read-only.
-_emission_graph_copy(g::Graph) = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-                                       g.version, nothing, copy(g.checks))
+# The name under which released versions of the exporter packages call it.
+_emission_graph_copy(g::Graph) = _graph_copy(g)
 
 # Composition joins equivalence classes, not directed alias dictionaries:
 # two valid fragments can choose opposite representatives of the same class.
@@ -546,6 +545,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         end
         break
     end
+    _check_bound_inputs(entry.plan, entry.boundary, hoisted)
     classes = _partial_plate_classes(entry.boundary, hoisted)
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes,
                                                 _binding_context(_data_cache))
