@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.478
+
+- On Julia 1.14, generated kernels again name statements in diagnostics
+  and in profiles where Julia can resolve the stack frames. Within a nested
+  assignment the innermost name is visible. The enclosing name resumes
+  when that assignment ends. AD splitting can again count the inlined
+  operations in each statement.
+
 ## 0.2.477
 
 - **Fixed:** in a method of a kernel object, the cell of a `plate` can call a sibling

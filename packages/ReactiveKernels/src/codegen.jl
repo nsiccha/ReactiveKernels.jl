@@ -12158,6 +12158,14 @@ function _program_expression(@nospecialize(f))
     Expr(ex.head, ex.args[1], body.args[2])
 end
 
+# The program's own source location. The calls of plate programs below are
+# generated before the statement marker code in ad_cost.jl is loaded.
+const _SOURCE_MARKER_PREFIX = "rk:"
+const _SOURCE_MARKER_PROGRAM = "(other statements)"
+const _SOURCE_SCOPE_LINE = 1
+const _SOURCE_PROGRAM_LINE = LineNumberNode(_SOURCE_SCOPE_LINE,
+    Symbol(_SOURCE_MARKER_PREFIX, _SOURCE_MARKER_PROGRAM))
+
 # `compile` with the body's global names resolved in `context` instead of RK.
 # `native_context` names a macro defined in `context` that returns its argument
 # unchanged, as `@_native_context` below does: its hygiene qualifies the globals.
@@ -12171,7 +12179,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     ast = _compilable(ast, context, native_context; vector_tails)
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
-    ast = _single_loop_iterations(_source_markers(ast))
+    ast = _generated_scope_lines(_single_loop_iterations(_source_markers(ast)))
     f = RuntimeGeneratedFunction(context, context, ast)
     image = _image_program(f)
     image === nothing || return image
@@ -13219,23 +13227,39 @@ function _literal_marked(ex)
     false
 end
 
+# Julia 1.14 keeps one source file per generated operation. The statement
+# owns that file in the body, and the program owns the call into the body.
+# Give the existing @inline call its source without adding a call boundary.
+function _inline_generated_call(f, args)
+    call = :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc($f, $(args...)))
+    VERSION >= v"1.14-" && (call.args[2] = _SOURCE_PROGRAM_LINE)
+    call
+end
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
         return :($(GlobalRef(@__MODULE__, :_literal_body_call))($f, $(args...)))
     if F <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction
-        return :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-            $f, $(args...)))
+        return _inline_generated_call(f, args)
     elseif F <: _PrecompileWarmFunction
         # Enter the wrapped generated body directly wherever its context
         # method is visible (`_warm_visible`, folded by inference), and
         # cross to the latest world only where it is not yet.
-        direct = :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-            getfield($f, :f), $(args...)))
+        direct = _inline_generated_call(:(getfield($f, :f)), args)
         return :($(GlobalRef(@__MODULE__, :_warm_visible))(getfield($f, :f), $(args...)) ?
                  $direct : $f($(args...)))
     end
     :($f($(args...)))
+end
+
+# Set the location on the whole definition as well as the @inline call.
+# On 1.14, @eval masks the call's file. With only the call marked, a method
+# frame at line zero can lose the first statement in a live backtrace and
+# leave the last one attributed to the preceding statement.
+function _define_body_call(method::Expr)
+    VERSION >= v"1.14-" && (method = Expr(:block, _SOURCE_PROGRAM_LINE, method))
+    Core.eval(@__MODULE__, method)
 end
 
 # The `_PlateCall` methods, one per operand count and program type. Each
@@ -13247,8 +13271,9 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} =
-            $(_native_body_call_expr(F, :(getfield(call, :program)), arguments))
+        local body = _native_body_call_expr(F, :(getfield(call, :program)), arguments)
+        _define_body_call(
+            :(@noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} = $body))
     end
 end
 
@@ -13279,8 +13304,9 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} =
-            $(_native_body_call_expr(F, :f, arguments; boundary = false))
+        local body = _native_body_call_expr(F, :f, arguments; boundary = false)
+        _define_body_call(
+            :(@noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} = $body))
     end
 end
 @noinline _literal_body_call(f::G, args::Vararg{Any,N}) where {G,N} = f(args...)
@@ -13296,8 +13322,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(@nospecialize(F::Type), f
     _native_body_call_expr(F, f, args)
 Base.@nospecializeinfer _differentiated_body_call_expr(
         @nospecialize(F::Type{<:_PrecompileWarmFunction}), f, args) =
-    :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-        getfield($f, :f), $(args...)))
+    _inline_generated_call(:(getfield($f, :f)), args)
 
 # Enter the existing generated body with positional operands. Together with
 # the inline prepared call, this keeps captured readonly operations out of a
@@ -13305,7 +13330,8 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
 @inline @generated function _native_array_body_call(f::F, constants, callables,
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
-    _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
+    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -13334,7 +13360,7 @@ end
     end
     public_args = Any[
         :(getfield(args, $index)) for index in 1:public_count]
-    _native_body_call_expr(
+    return _native_body_call_expr(
         F, :(getfield(call, :f)),
         Any[Expr(:tuple, constants...), :(getfield(call, :callables)), public_args...])
 end
@@ -14161,7 +14187,8 @@ end
 @inline @generated function _prepared_call(
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
-    _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    # As in _native_array_body_call, keep the generated call's location.
+    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(
@@ -14447,7 +14474,7 @@ _native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args) where {F} =
     primal = _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
     differentiated = _differentiated_body_call_expr(F, :(k.f),
         Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
-    :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
+    return :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
 
 # A plate lane: the kernel-owned buffer of a plate computed inside another

@@ -283,7 +283,8 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
         startswith(String(name), "#") &&
             (spelled[name] = Symbol("rk_split_local_", length(spelled) + 1))
     end
-    probe = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _substitute_symbols(body, spelled))
+    probe = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__,
+                                     _generated_scope_lines(_substitute_symbols(body, spelled)))
     tt = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
                              (typeof(probe), types...))
     # Only `probe` itself keeps its source: once it is collected, its type has

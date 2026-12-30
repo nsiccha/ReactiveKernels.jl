@@ -7,19 +7,19 @@
 # `plate_heavy` for a plate cell's `heavy`). A scope is the lowered form Julia
 # gives a macro expansion: `Expr(:meta, :push_loc, file)` before the statement
 # and `Expr(:meta, :pop_loc)` after it. It is debug information only, so the
-# compiled code is the same. (A bare `LineNumberNode` cannot carry the name:
-# lowering keeps only line nodes of the method's own file.) The whole body runs
+# compiled code is the same. Julia 1.14 reads the name from the generated
+# line node instead (see `_generated_scope_lines` below). The whole body runs
 # in a scope `rk:(other statements)`, so code between statements (loop control,
 # branch conditions, calls whose result is not assigned) has a name too.
 # A plate loop compiled as a function of its own names the values its cells
 # compute, and its call names the array it fills (`_shared_names`).
 # Julia keeps scopes through inlining, so the frames of a sample in a plate
 # loop, a cell kernel or an inlined record name the statement the sample ran.
-# Enzyme keeps the debug locations of the instructions it differentiates, so
-# the frames of a sample in the reverse pass name the same statement, which is
-# what lets `ad_cost_profile` split the actual (fused) gradient by statement.
+# When the profiler resolves Enzyme's reverse code to those locations,
+# `ad_cost_profile` can split the fused gradient by statement.
 #
-# Every scope has line 1 (`_SOURCE_SCOPE_LINE`): a line node without a file
+# Every scope opens at line 1 (`_SOURCE_SCOPE_LINE`). Through Julia 1.13
+# this uses a fileless line node
 # right after `push_loc`, which Julia's lowering reads as the line of the scope
 # itself ("(line n) after push_loc just updates the line for the new file",
 # `julia-syntax.scm`), and the same node right after `pop_loc`, which gives the
@@ -47,10 +47,6 @@
 # the scopes: displays, the JAX emitter and the AD slot analysis see what they
 # saw before the scopes existed.
 
-const _SOURCE_MARKER_PREFIX = "rk:"
-const _SOURCE_MARKER_PROGRAM = "(other statements)"
-const _SOURCE_SCOPE_LINE = 1
-
 _source_scope(name::AbstractString) =
     Expr(:meta, :push_loc, Symbol(_SOURCE_MARKER_PREFIX, name))
 const _SOURCE_SCOPE_END = Expr(:meta, :pop_loc)
@@ -60,7 +56,9 @@ const _SOURCE_SCOPE_LINE_NODE = LineNumberNode(_SOURCE_SCOPE_LINE, nothing)
 _is_source_scope(x) = x isa Expr && x.head === :meta && length(x.args) == 2 &&
     x.args[1] === :push_loc && x.args[2] isa Symbol &&
     startswith(String(x.args[2]), _SOURCE_MARKER_PREFIX)
-_is_scope_line(x) = x == _SOURCE_SCOPE_LINE_NODE
+_is_named_scope_line(x) = VERSION >= v"1.14-" && x isa LineNumberNode && x.line == _SOURCE_SCOPE_LINE &&
+    x.file isa Symbol && startswith(String(x.file), _SOURCE_MARKER_PREFIX)
+_is_scope_line(x) = x == _SOURCE_SCOPE_LINE_NODE || _is_named_scope_line(x)
 _is_scope_end(x) = x isa Expr && x.head === :meta && length(x.args) == 1 &&
     x.args[1] === :pop_loc
 
@@ -185,6 +183,47 @@ function _insert_source_markers(ex::Expr, value::Bool = true)
     Expr(head, Any[mark(arg) for arg in ex.args]...)
 end
 
+# JuliaLowering ignores push_loc and pop_loc on 1.14. In the Expr returned by
+# RuntimeGeneratedFunctions, a line node with a file names the operation.
+# Render the scopes while they still surround their exact statement. Keep
+# the metas too: the generated function cache ignores line nodes when hashing
+# a body, and _strip_source_markers needs the boundaries to recover the source.
+@static if VERSION < v"1.14-"
+    _generated_scope_lines(ast) = ast
+else
+    function _generated_scope_lines(ex, enclosing = _SOURCE_PROGRAM_LINE)
+        ex isa Expr && !(ex.head in (:quote, :inert, :meta, :line)) || return ex
+        if ex.head !== :block
+            # Leave binding lists, iteration specifications and signatures alone.
+            if ex.head in (:let, :for, :function, :->) && length(ex.args) == 2
+                return Expr(ex.head, ex.args[1], _generated_scope_lines(ex.args[2], enclosing))
+            end
+            return Expr(ex.head, Any[_generated_scope_lines(a, enclosing) for a in ex.args]...)
+        end
+        args = Any[]
+        index = 1
+        while index <= length(ex.args)
+            node = ex.args[index]
+            scoped = _scoped_statement(ex.args, index)
+            if scoped === nothing
+                push!(args, _generated_scope_lines(node, enclosing))
+                # Preserve an original source line for readers. Resume the
+                # enclosing scope for e.g. loop control and the block value.
+                node isa LineNumberNode && push!(args, enclosing)
+                index += 1
+            else
+                location = LineNumberNode(_SOURCE_SCOPE_LINE, node.args[2])
+                push!(args, node, location, _generated_scope_lines(first(scoped), location),
+                      _SOURCE_SCOPE_END)
+                # Only the program's outer return has no following line.
+                _is_scope_line(ex.args[last(scoped) - 1]) && push!(args, enclosing)
+                index = last(scoped)
+            end
+        end
+        Expr(:block, args...)
+    end
+end
+
 _strip_source_markers(x) = x
 function _strip_source_markers(ex::Expr)
     ex.head === :quote && return ex
@@ -207,6 +246,10 @@ function _strip_source_markers(ex::Expr)
             scoped = _scoped_statement(ex.args, index)
             if scoped === nothing
                 push!(args, _strip_source_markers(ex.args[index]))
+                if ex.args[index] isa LineNumberNode && index < length(ex.args) &&
+                        _is_named_scope_line(ex.args[index + 1])
+                    index += 1
+                end
                 index += 1
             else
                 push!(args, _strip_source_markers(first(scoped)))
@@ -217,7 +260,7 @@ function _strip_source_markers(ex::Expr)
     end
     Expr(ex.head, Any[_strip_source_markers(arg) for arg in ex.args]...)
 end
-_has_source_markers(x) = _is_source_scope(x)
+_has_source_markers(x) = _is_named_scope_line(x)
 _has_source_markers(ex::Expr) = _is_source_scope(ex) ||
     (ex.head !== :quote && any(_has_source_markers, ex.args))
 
@@ -319,12 +362,10 @@ It first times warm calls of both and reports the ratio of the gradient's time
 to the value's. With `threshold`, it stops there unless the ratio exceeds
 `threshold` (`4.0` is a usual bound for a reverse gradient), so a benchmark
 can call it on every program. Otherwise it runs each function for `seconds`
-under Julia's sampling profiler and attributes every sample of the calling
-thread to the RK statement it ran: every program RK compiles runs each
-statement that assigns a value in a source scope with its name, as Julia does
-for a macro expansion. Native Enzyme keeps those scopes in the reverse pass,
-so a statement's gradient time includes its reverse code inside the one fused
-derivative, and the parts add up to the whole. With
+under Julia's sampling profiler. RK gives each assigning statement a source
+scope named after its value. When Julia resolves a sample to that scope,
+the statement gets the time, including time inside the fused reverse pass.
+The parts add up to the whole. With
 `allocations`, a few further calls run under `Profile.Allocs` to attribute
 the Julia heap bytes of a warm call the same way.
 
@@ -357,18 +398,14 @@ instead of on the statement whose allocation happened to start it, which
 varies from run to run and host to host. The display's first lines give both
 shares for the whole value and gradient.
 
-`(outside generated code)` is the code around the program: the driver of RK
-and DifferentiationInterface, Enzyme's thunk and the caller. On Linux that is
-a few microseconds of dispatch per call, and the driver allocates a few
-hundred bytes whatever the program's size. Its `mostly in` column names the
-function its samples ran in. The part also holds every sample whose stack the
-profiler resolved to no frame of the program or its derivative, so a large
-part there, or a mostly-`memory` one, is time the profiler could not place
-rather than a measured cost of the driver. Profiles of one gradient on two
-hosts have differed by a factor of almost a hundred in this part, mostly in
-memory management, while the whole gradient took about as long on both:
-compare the statements' `memory` shares between such profiles before reading
-the part as the driver's cost.
+`(outside generated code)` includes the caller, the RK and
+DifferentiationInterface drivers and Enzyme's call into the derivative.
+It also includes samples for which Julia could identify no frame in the
+program or its derivative. For example, if the only frames inside
+`enzyme_call` are unnamed native frames, `mostly in` can show `enzyme_call`
+even while the derivative runs. The profile cannot tell which statement
+ran then. Compare total times and the statements' `memory` shares before
+attributing a large outside share to the driver.
 
 Statements in a function Julia does not inline and RK did not compile (a
 package function a recipe calls) count towards the RK statement that calls it,
@@ -588,6 +625,10 @@ function _sample_callee(frames, marker::Int)
         (isempty(name) || name == "macro expansion") && continue
         file = String(frame.file)
         _language_file(file) && continue
+        # A child program's unassigned work belongs to the calling statement.
+        # On Julia 1.14 the generated entry between them has its own absolute
+        # filename. Keep looking for the function the child actually called.
+        frame.func === :generated_callfunc && file == pathof(RuntimeGeneratedFunctions) && continue
         return string(name, " (", basename(file), ")")
     end
     nothing

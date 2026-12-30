@@ -179,6 +179,46 @@ end
     @test RK._sample_label(second_frames) == "second_frames"
 end
 
+@testset "leaving a nested assignment restores the enclosing statement" begin
+    RK = ReactiveKernels
+    ast = :((a, b) -> begin
+        outer = let x = a - b
+            inner = $traced_frames(x)
+            (inner, $traced_frames(x + b))
+        end
+        adjacent = $traced_frames(a * b)
+        (outer..., adjacent, $traced_frames(b))
+    end)
+    # Keep the original line nodes, including the ones between assignments.
+    marked = RK._generated_scope_lines(RK._source_markers(ast))
+    @test RK._strip_source_markers(marked) == ast
+    f = RK._compile_as_written(ast)
+    @test RK._program_expression(f) == RK._strip_source_markers(RK._stored_expression(f))
+    @test !RK._has_source_markers(RK._program_expression(f))
+    results = f(3.0, 2.0)
+    @test last.(results) == (1.0, 3.0, 6.0, 2.0)
+    @test map(r -> RK._sample_label(first(r)), results) ==
+          ("inner", "outer", "adjacent", "(other statements)")
+end
+
+@testset "plate and literal calls keep the first and last live locations" begin
+    RK = ReactiveKernels
+    f = RK._compile_as_written(:(a -> begin
+        one = $traced_frames(a)
+        two = $traced_frames(a + 1)
+        (one, two, $traced_frames(a + 2))
+    end))
+    for results in (RK._PlateCall(f)(3.0), RK._literal_body_call(f, 3.0))
+        @test last.(results) == (3.0, 4.0, 5.0)
+        @test map(r -> RK._sample_label(first(r)), results) ==
+              ("one", "two", "(other statements)")
+        for (r, name) in zip(results, ("one", "two"))
+            @test [(RK._marker_label(fr), fr.line) for fr in first(r)
+                   if RK._marker_label(fr) !== nothing] == [(name, 1), ("(other statements)", 1)]
+        end
+    end
+end
+
 @testset "samples spent managing memory, collecting and in called functions" begin
     RK = ReactiveKernels
     frame(func, file; c = false) =
@@ -219,6 +259,15 @@ end
                            frame("cache_fill!", joinpath(dirname(RK._RK_SOURCE), "ext",
                                                          "ReactiveKernelsMutatingFunctionsExt.jl")),
                            marker("step")]) == ("step", false, "model_helper (model.jl)")
+    # An unassigned child call can cross two program frames on Julia 1.14.
+    # Only the generated entry of RuntimeGeneratedFunctions is transparent.
+    @test RK._sample_info([frame("model_helper", "/pkg/Model/src/model.jl"),
+                           marker("(other statements)"),
+                           frame("generated_callfunc", pathof(RK.RuntimeGeneratedFunctions)),
+                           marker("(other statements)"), marker("child")]) ==
+        ("child", false, "model_helper (model.jl)")
+    @test RK._sample_info([frame("generated_callfunc", "/pkg/Model/src/model.jl"),
+                           marker("child")]) == ("child", false, "generated_callfunc (model.jl)")
     # The display names a callee only when it holds at least half of the part.
     callee(name, g) = (; name, primal_seconds = 0.0, gradient_seconds = g)
     part(callees) = RK.ADCostPart("p", 1.0, 1.0, 1, 1, 0.0, 0.0, 0.0, 0.0, callees)
