@@ -3615,16 +3615,24 @@ const _RwPlainIndex = Union{Base.BitInteger,Base.OneTo{Int},Base.Slice{Base.OneT
 # The function and the operands of a dotted call that is part of a broadcast, or `nothing`.
 _rw_dotted_call(ex) = _rw_fused(ex) && length(ex.args) >= 2 ? (_rw_resolve(ex.args[2], @__MODULE__), ex.args[3:end]) : nothing
 
-# Removes, in the blocks the walk rebuilt, the statements of pure inner calls
-# whose names nothing reads. Opaque nodes and closures are the input's own
-# objects (`_rw_expr` returns them unchanged), so they are never entered.
+# Remove pure statements whose names nothing reads. The outer block is fresh,
+# but the walk can reuse an assignment target, loop header or callee from the
+# input, including blocks inside them such as the index in `y[(p = logistic(v); 1)]`.
+function _rw_drop_dead!(body::Expr, ctx::_RwContext, reads::Dict{Symbol,Int})
+    args = _rw_kept_args(body, ctx, reads, true)
+    args === body.args && return false
+    body.args = args
+    true
+end
+
+# Rebuild only the paths to removed statements. Returning the original
+# argument vector signals that the entire subtree is unchanged.
 # `used` says whether the value of `ex` is read: the value of a block is that of
 # its last statement, so an assignment that goes from the end of a block whose
 # value is read leaves its right side (`y = begin t = x end`).
-function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool = true)
-    ex isa Expr || return false
-    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
-    changed = false
+function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool)
+    args = ex.args
+    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return args
     # An inlined source's binding of a name its body no longer reads (the
     # rewritten call reads the definition's operand instead) goes too, so the
     # name it bound can become unread.
@@ -3636,14 +3644,14 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
              _rw_read_parts(b.args[2]) !== nothing)
         if bindings isa Expr && bindings.head === :block
             keep = Any[b for b in bindings.args if !unread(b)]
-            length(keep) < length(bindings.args) && (bindings.args = keep; changed = true)
+            length(keep) < length(bindings.args) && (args = Any[Expr(:block, keep...), ex.args[2]])
         elseif unread(bindings)
-            ex.args[1] = Expr(:block)
-            changed = true
+            args = Any[Expr(:block), ex.args[2]]
         end
     end
     last = 0
     if ex.head === :block
+        changed = false
         for i in eachindex(ex.args)
             ex.args[i] isa LineNumberNode || (last = i)
         end
@@ -3668,10 +3676,12 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
             push!(keep, st)
             i == last && (kept_last = length(keep))
         end
-        changed && (ex.args = keep)
+        changed && (args = keep)
         last = kept_last
     end
-    for i in eachindex(ex.args)
+    for i in eachindex(args)
+        child = args[i]
+        child isa Expr || continue
         # What is read of a statement: the last one of a block whose value is read,
         # the arms of a conditional and the body of a `let` that are read themselves,
         # and the condition of a loop. The bindings of a `let`, the ranges of a `for`
@@ -3682,9 +3692,14 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
                 head === :let ? i == 2 && used :
                 head === :while ? i == 1 :
                 head === :for ? false : true
-        _rw_drop_dead!(ex.args[i], ctx, reads, inner) && (changed = true)
+        kept = _rw_kept_args(child, ctx, reads, inner)
+        kept === child.args && continue
+        args === ex.args && (args = copy(args))
+        replacement = Expr(child.head)
+        replacement.args = kept
+        args[i] = replacement
     end
-    changed
+    args
 end
 
 # --- the pass -------------------------------------------------------------------
