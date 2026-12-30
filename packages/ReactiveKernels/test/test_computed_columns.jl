@@ -50,6 +50,23 @@ end
     end)
 end
 
+for (name, term) in ((:times, :(b * d)), (:plus, :(b + d)), (:minus, :(b - d)))
+    @eval @kernel $name(b::Real, t::Float64, q::V, s::Float64, y::V, x::V,
+                       g::Vector{Int}, d::Int8, w::V) = begin
+        mu = q[g] .* w .+ $term .+ t .* x
+        total::Float64 = sum(plate(y, mu, s) do yi, m, si
+            normal(m, si).logpdf(yi)
+        end)
+    end
+end
+
+@kernel group_term(q::AbstractVector{<:Real}, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
+    mu = q[g] .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
 @kernel two_numbers(b::Real, a::Float64, t::Float64, q::V, s::Float64, y::V,
                     x::V, g::Vector{Int}, d::Int8, e::Int8) = begin
     mu = q[g] .+ ((b + d + a / 2) * e) .+ t .* x
@@ -181,6 +198,31 @@ end
         @test literal(args...) ≈ expected
         @test mixed(args...) ≈ expected
     end
+end
+
+@testset "one integer operation with an open live term" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    d = Int8(100)
+    y, x = [1., -1., -1., 1.][mod1.(j, 4)], Float64.(j)
+    bound = (; y, x, g, d, w = ones(n))
+    for (spec, op) in ((times, *), (plus, +), (minus, -))
+        fit = prepare(spec; bound)
+        rows = prepare(spec; bound, bound_statistics = false)
+        for b in (1.5, op === (-) ? Int8(-100) : Int8(100))
+            q = fill(-Float64(op(b, d)), 4)
+            b isa Float64 && eligible(fit, b, q, n)
+            @test fit(b, 0.0, q, 1.0) ≈ rows(b, 0.0, q, 1.0)
+        end
+    end
+    # Four rows per group suffice for a simple product, even with its guard.
+    g = repeat(1:4, 4)
+    bound = (; y = Float64.(1:16), g, x = Int8.(1:16))
+    fit = prepare(group_term; bound)
+    rows = prepare(group_term; bound, bound_statistics = false)
+    @test any(c -> c isa RK._LSStatistics && c.usable, fit.constants)
+    q = fill(1.5, 4)
+    @test fit(q, 1.0) ≈ rows(q, 1.0)
 end
 
 @testset "floating offsets and designs retain their fits" begin

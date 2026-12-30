@@ -1190,7 +1190,8 @@ _ls_index_data(x, n) = false
 # form a location had before derived coefficients such as `x .- xbar` were read.
 _ls_product_coefficient(x::Real) = true
 _ls_product_coefficient(x::Tuple) = first(x) === :data ||
-    (first(x) === :* && all(_ls_product_coefficient, Base.tail(x)))
+    (first(x) === :* && all(_ls_product_coefficient, Base.tail(x))) ||
+    (first(x) === :live_product && x[2] === 1.0 && _ls_product_coefficient(x[3]))
 
 # The generator for _ls_bind calls this predicate while choosing how to
 # multiply a design matrix, so both methods must be defined before it.
@@ -1700,9 +1701,9 @@ _ls_may_wrap(p, x::Tuple) = first(x) in (:+, :-, :*, :muladd) &&
     all(a -> _ls_may_wrap(p, a), Base.tail(x))
 _ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
 
-# A single multiplier normally needs no product guard. Distributing an
-# integer product can also change the arithmetic of an open live argument.
-# Use the same call-time check as for a pair of successive multipliers.
+# An integer sum or product with a live integer can wrap. Use the same
+# call-time check as for two successive multipliers. Multiplication by
+# 1.0 marks the term without changing the cost test for grouped columns.
 _ls_guard_integer_product(p, x::_LSInconsistentForm) = x
 function _ls_guard_integer_product(p, x::_LSLinearForm)
     function guard(c, l)
@@ -1713,6 +1714,10 @@ function _ls_guard_integer_product(p, x::_LSLinearForm)
     end
     _LSLinearForm(_runtime_collect((guard(c, l), l, m, i) for (c, l, m, i) in x.terms), x.offsets)
 end
+
+_ls_sum(p, forms, operands) =
+    _any_of(o -> o isa _LSCoefficient && _ls_may_wrap(p, o), operands) ?
+        _ls_guard_integer_product(p, _ls_add(forms)) : _ls_add(forms)
 
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
 # element of its batched arguments.
@@ -1792,7 +1797,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
         _any_of(isnothing, forms) && return nothing
-        return _ls_add(forms)
+        return _ls_sum(p, forms, operands)
     elseif f === Base.:- && length(operands) in (1, 2)
         if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:-, (o.tree for o in operands)...))
@@ -1802,7 +1807,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         negative = _ls_scale(x, _LSCoefficient(-1.0))
         length(operands) == 1 && return negative
         firstform = _ls_affine_of(first(operands), p)
-        return firstform === nothing ? nothing : _ls_add(Any[firstform, negative])
+        return firstform === nothing ? nothing : _ls_sum(p, Any[firstform, negative], operands)
     elseif f === Base.:* && length(operands) >= 2
         return _fold_left((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
@@ -1862,11 +1867,7 @@ function _ls_product(a, b, p, dotted)
     x = _ls_affine_of(other, p)
     x === nothing && return nothing
     product = _ls_scale(x, _ls_fit_literal(c))
-    if x isa _LSLinearForm && !isempty(x.offsets) && _ls_may_wrap(p, c) &&
-            any(o -> _ls_may_wrap(p, o), x.offsets)
-        return _ls_guard_integer_product(p, product)
-    end
-    product
+    _ls_may_wrap(p, c) ? _ls_guard_integer_product(p, product) : product
 end
 
 _ls_slots(x::Real, data) = x
