@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.14
+
+- `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.
+  This lets both `categorical_logit` and `categorical_logit_ref` export their
+  log probabilities. Export previously stopped at the reduction inside `logsumexp`.
+
 ## 0.1.13
 
 - `js_source` translates a dotted call with keywords, `f.(x; k = v)`. As in Julia, only `x` broadcasts,

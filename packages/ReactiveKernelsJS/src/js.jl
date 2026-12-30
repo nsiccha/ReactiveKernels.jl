@@ -4335,6 +4335,9 @@ functions with Julia's domain errors, checked 1-based indexing (of a matrix:
 `m[i, j]`, `m[k]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), `get(A, i, default)`
 and `checkbounds(Bool, A, i...)` with integer indices, vector literals and
 matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
+`LogExpFunctions.logsumexp(x)` for a `Vector{Float64}` (including an empty
+vector, which gives `-Inf`), as used by the `categorical_logit` and
+`categorical_logit_ref` laws in ReactiveKernelsDistributionKernels,
 `Vector{T}(x)` with `T` and source elements in `Float64`/`Int64`/`Bool`
 (vectors, their supported views, and `Int64` ranges): a runtime loop
 converts every element into fresh storage, even for matching element types;
