@@ -67,6 +67,14 @@ end
     end)
 end
 
+@kernel gathered_term(q::AbstractVector{<:Real}, t::Float64, s::Float64,
+                      y::V, g::Vector{Int}, u::Vector{Int8}, x::V) = begin
+    mu = q[g] .* u .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
 @kernel column_term(b::Real, q::V, s::Float64, y::V, g::Vector{Int}, u::Vector{Int8}) = begin
     mu = q[g] .+ b .* u
     total::Float64 = sum(plate(y, mu, s) do yi, m, si
@@ -429,7 +437,38 @@ end
     q = fill(1.5, 4)
     @test fit(q, 1.0) ≈ rows(q, 1.0)
     @test !RK._ls_integer_safe(integer_check(fit), fill(Int8(1), 4), ())
-    @test fit(fill(Int8(100), 4), 1.0) ≈ rows(fill(Int8(100), 4), 1.0)
+    # normal requires a Float64 location. The integer product alone
+    # must reach that same input check with and without the fit.
+    @test_throws MethodError rows(fill(Int8(100), 4), 1.0)
+    @test_throws MethodError fit(fill(Int8(100), 4), 1.0)
+end
+
+@testset "a gathered product before a floating term" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    u, x = Int8.(j), Float64.(j).^2 ./ 16
+    y = [1., -1., -1., 1.][mod1.(j, 4)]
+    bound = (; y, g, u, x)
+    fit = prepare(gathered_term; bound)
+    rows = prepare(gathered_term; bound, bound_statistics = false)
+    check = integer_check(fit)
+    stats = only(c for c in fit.constants if c isa RK._LSMixedStatistics)
+    @test stats.usable
+    t = 0.125
+    for b in (1.5, Int8(1), Int8(100))
+        q = fill(b, 4)
+        # Julia multiplies in the type of q and u before adding t*x.
+        rss = sum(i -> abs2(y[i] - (q[g[i]] * u[i] + t * x[i])), 1:n)
+        expected = -(n * log(2pi) + rss) / 2
+        @test RK._ls_integer_safe(check, q, ()) == (b isa Float64)
+        if b isa Float64
+            fitted = RK._ls_rss_mixed(stats, q, (t,))
+            @test fitted ≈ rss
+            @test RK._plate_square_sum_usable(fitted, n, -log(2pi)/2, -0.5)
+        end
+        @test rows(q, t, 1.0) ≈ expected
+        @test fit(q, t, 1.0) ≈ expected
+    end
 end
 
 @testset "floating offsets and designs retain their fits" begin
