@@ -1272,6 +1272,9 @@ end
     check = RK.InputCheck(only(q.have).id, x -> error("requires the actual data"), (only(q.want),))
     push!(q.checks, check)
     @test_throws "check on intermediate" RK.flatppl_source(q, (a=[0.2,0.3],))
+    # Nor one that reads its entries: it is refused, not left out.
+    q.checks[end] = RK.InputCheck(only(q.have).id, x -> (x[1] < 5 || error("too large"); nothing), (only(q.want),))
+    @test_throws "check on intermediate" RK.flatppl_source(q, (a=[0.2,0.3],))
 end
 
 @testset "Concatenation preserves the coefficient order" begin

@@ -2459,8 +2459,15 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
             # The array that a called kernel checks can be an intermediate. Its size is known
             # here, though not its entries: the check is translated, as one in a cell is.
             known(x) = x isa Union{Int,Float64,Bool} ? expr!(ctx, x, Dict{Symbol,Any}(), RK, (;)) : Constant(x)
-            call!(ctx, check.f, Any[!(a isa RK.Value) ? known(a) : haskey(values, key(a)) ? values[key(a)] :
-                                    known(inputs[key(a)]) for a in check.args])
+            given = Any[!(a isa RK.Value) ? known(a) : haskey(values, key(a)) ? values[key(a)] :
+                        known(inputs[key(a)]) for a in check.args]
+            try
+                call!(ctx, check.f, given)
+            catch e
+                e isa ArgumentError && startswith(e.msg, REFUSAL) || rethrow()
+                name = check.args[findfirst(isnothing, actual)].name
+                unsupported("check on intermediate $name: $(chopprefix(e.msg, REFUSAL))")
+            end
         end
     end
     [values[key(v)] for v in plan.want]
