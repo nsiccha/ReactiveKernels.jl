@@ -56,8 +56,9 @@ Recursion remains unsupported. A [scan over a bound count](flatppl-cells.md#One-
 can take zero steps in a cell.
 
 An arm can also call `logaddexp`, `logsumexp` and `LogExpFunctions.xlogy`.
-At either endpoint of a beta density, `xlogy(shape - 1, 0.0)`
-is zero for shape one. Its slope in that shape is `-Inf`.
+For negative `y`, `xlogy(x, y)` gives NaN where Julia throws.
+At either beta endpoint, `xlogy(shape - 1, 0.0)` is zero for shape one.
+Its slope in that shape is `-Inf`.
 
 A function that your package translates itself, with a method of
 `ReactiveKernelsFlatPPL.translate_call`, is refused in an arm until you
