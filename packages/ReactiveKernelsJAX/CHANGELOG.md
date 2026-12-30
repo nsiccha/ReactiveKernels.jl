@@ -12,8 +12,9 @@
   stops: with `runtime_checks = :nan` or `:checkify`, such an extremum in a
   module without any other check. A check would make that module need our JAX
   fork. With `:raise` and `:debug_check` it has one now, and `jax_has_checks`
-  says so. Nonempty arrays give the same JAX program as before. Re-export
-  affected modules with `jax_source`.
+  says so. A method that selects between truth values of such kernels branches
+  where an array has no entries. Nonempty arrays give the same JAX program as
+  before. Re-export affected modules with `jax_source`.
 
 ## 0.1.42
 
@@ -35,8 +36,12 @@
   size 0` while JAX traced it, also where the arm is not taken. If the
   function does run, the access now raises Julia's `BoundsError` like any
   failed runtime check. `first` and `last` in an `if` inside the kernel are
-  fixed too. Nonempty arrays give the same JAX program as before. Re-export
-  affected modules with `jax_source`.
+  fixed too. Re-export affected modules with `jax_source`.
+- Nonempty arrays give the same JAX program as before in a module that already
+  had a check. A module that has none but that of `first(x)` or `last(x)` of a
+  vector had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
+  `runtime_checks = :nan` or `:checkify` it needs our JAX fork and runs through
+  `checkify`, and a method branches on its truth values with `jax.lax.cond`.
 
 ## 0.1.40
 

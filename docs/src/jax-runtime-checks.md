@@ -141,7 +141,7 @@ functions need none of this, and both arms of a branch may run.
 1. Write the program for one chain, here `step(state)`.
 2. Map the checked program:
    `run = jax.jit(jax.vmap(checkify.checkify(step)))`. `checkify` goes
-   inside `jax.vmap`, or the false errors come back.
+   inside `jax.vmap`, or false errors return.
 3. Call `error, states = run(states)`, then `error.throw()` on the host for
    the first failed check.
    `error.has_error()` gives one Boolean per chain.
@@ -177,11 +177,11 @@ checks inside the gradient.
 
 ## Runtime requirements
 
-When device checks are present, `:nan` and `:checkify` use
+When device checks are present, also that of `first(x)`, `:nan` and `:checkify` use
 `jax.experimental.checkify` inside each function. They need
 [our JAX fork](jax-install.md), with `Error.has_error` and the differentiation
-fixes described in the `jax_source` docstring.
-A `:nan` module with no device checks still defines `explain`,
+fixes listed in `jax_source`'s docstring.
+A `:nan` module without device checks still defines `explain`,
 `checked_value_and_grad` and `raise_failed`. Its status is always zero.
 
 Other callbacks are independent of this setting. Diffrax uses Equinox
