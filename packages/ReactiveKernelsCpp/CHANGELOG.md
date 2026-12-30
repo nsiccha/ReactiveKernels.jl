@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.26
+
+- Portable C++ export now handles a call to a helper that always throws, such
+  as the size check in a generated gradient. The printer tried to inspect the
+  fields of a result the helper never returns.
+
 ## 0.1.25
 
 - `cpp_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
