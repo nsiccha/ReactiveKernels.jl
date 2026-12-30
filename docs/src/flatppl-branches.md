@@ -52,7 +52,8 @@ print(guarded)
 ```
 
 RK checks the called kernel's argument types for either selection.
-Recursion and empty scans remain unsupported.
+Recursion remains unsupported. A [scan over a bound count](flatppl-cells.md#one-count-per-cell)
+can take zero steps in a cell.
 
 An arm can also call `logaddexp` and `logsumexp`. A function that your
 package translates itself, with a method of

@@ -5257,6 +5257,78 @@ end
         sum(path)
     end
 end
+@kernel ordered_steps(y, counts, order) = begin
+    out = plate(order, y) do i, v
+        path = scan(2:counts[i]; init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@kernel counted_path(y, counts, seeds, indices, rows) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:counts[i]; init=seeds[i], include_init=true) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path[indices[rows[i]]])
+    end
+end
+@kernel two_clocks(y, counts, seeds, indices, rows) = begin
+    out = plate(eachindex(seeds)) do i
+        v = y[i]
+        path = scan(2:counts[i]; init=seeds[i], include_init=true) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        x = path[indices[rows[i]]]
+        n = length(x)
+        delta = x[2:n] .- x[1:(n - 1)]
+        state = scan(2:n; init=x[1], include_init=true) do carry, j
+            next = carry * seeds[i] + delta[j - 1]
+            (next, next)
+        end
+        sum(state)
+    end
+end
+@testset "Each scan takes its own bound count" begin
+    y = [[1., 2.], [10., 20.], [100., 200.]]
+    text = check(counted_steps, (; y, counts=[2, 2, 2])).text
+    @test occursin("filter(", text)
+    for counts in ([1, 3, 2], [3, 1, 2], [3, 3, 3], [1, 1, 1], [0, -1, 3])
+        @test check(counted_steps, (; y, counts)).text == text
+    end
+    for d in ((; y=[[1.], [10., 20.], Float64[]], counts=[2, 3, 1]),
+              (; y=[Float64[]], counts=[1]),
+              (; y=[ones(i) for i in 1:32], counts=collect(2:33)))
+        @test check(counted_steps, d).text == text
+    end
+    # The same total as the first binding would read subject 3's
+    # first value as subject 2's third if we checked only the flat index.
+    @test_throws "index outside a scan cell" emit(counted_steps, (; y, counts=[1, 4, 1]))
+    @test_throws "index outside" emit(counted_steps, (; y, counts=[2, 2]))
+    @test_throws "index outside" emit(counted_steps, (; y, counts=[1, 10^9, 1]))
+    @test_throws ArgumentError emit(counted_steps, (; y, counts=[2.0, 2.0, 2.0]))
+
+    by_id = (; y, counts=[1, 3, 2], order=[1, 2, 3])
+    ordered = check(ordered_steps, by_id).text
+    @test check(ordered_steps, (; by_id..., order=[3, 1, 2])).text == ordered
+    @test_throws ArgumentError emit(ordered_steps, (; by_id..., order=[2, 2, 3]))
+
+    d = (; y, counts=[1, 3, 2], seeds=[0.1, 0.2, 0.3],
+         indices=[1, 3, 1, 2, 1], rows=[[1], [2, 3], [4, 5]])
+    seeded = check(counted_path, d).text
+    @test check(counted_path, (; d..., counts=[1, 1, 1], indices=ones(Int, 5))).text == seeded
+    @test_throws "index outside" emit(counted_path, (; d..., counts=[3, 1, 2]))
+    @test_throws "index outside" emit(counted_path, (; d..., rows=[[1], [2, 3], [4, 6]]))
+
+    # Each observation chooses an event. A second scan restarts on
+    # observation boundaries, independent of the number of events.
+    daily = (; d..., rows=[[1, 1], [2, 3, 2], [4, 5]])
+    clock = check(two_clocks, daily).text
+    @test check(two_clocks, (; daily..., counts=[1, 1, 1], indices=ones(Int, 5))).text == clock
+end
 @testset "A range can use the size of a shared vector selected by a scan cell" begin
     for (k, extra) in ((sized_steps, 1), (sized_prefix, 0))
         data(n, m) = (; y=[collect(1.0:m) .+ i for i in 1:n], column=[zeros(m + extra) for _ in 1:n])
@@ -5267,8 +5339,6 @@ end
         end
     end
     y = [[0.1, 0.2], [0.3, 0.4]]
-    # Equal counts in one binding do not prove a common size for the compiler.
-    @test_throws "a range whose ends" emit(counted_steps, (; y, counts=[3, 3]))
     @test_throws "equal nonempty" emit(sized_steps, (; y, column=[zeros(2), zeros(3)]))
     @test_throws "empty scan" emit(sized_steps, (; y, column=[zeros(1), zeros(1)]))
     @test_throws "index outside" emit(sized_steps, (; y, column=[zeros(4), zeros(4)]))

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.28
+
+- `flatppl_source` accepts per-cell scans such as `2:counts[i]` with a
+  bound integer vector and a real scalar carry. Counts can differ and a
+  cell can take no steps. Emit again to check the reads for changed data.
+
 ## 0.1.27
 
 - `rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`

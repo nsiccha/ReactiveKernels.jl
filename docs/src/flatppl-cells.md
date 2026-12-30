@@ -107,9 +107,8 @@ sum it or combine it with other vectors of its length.
 
 ## Form a matrix in each cell
 
-A cell can form a matrix from its own values, or from a shared matrix and a
-number of its own, and use it as a kernel does outside a plate. Here each cell
-turns a row of distances into a correlation matrix and factors it:
+A cell can use a local matrix or combine a shared matrix with a local
+value. Here each cell factors a correlation matrix built from one row of distances.
 
 ```@example flatppl_cells
 using LinearAlgebra: diag
@@ -130,16 +129,13 @@ blocks = ReactiveKernels.flatppl_source(local_fields, fields)
 print(blocks)
 ```
 
-The cell is a FlatPPL function of its own, broadcast over the cells, so the text
-is the same for every number of cells. A matrix that has no factor sets the flag
-of its own cell only.
+FlatPPL broadcasts one function over any number of cells. A failed
+factorization affects only that cell's flag. Scalar results or vectors
+join in cell order.
 
-All cells need matrices of one size. Pad smaller ones, for example with the rows
-of an identity matrix. Take the size from an array, a literal or an integer that
-the cells share, because FlatPPL fixes array sizes when it compiles. A single
-number that the plate iterates, as in `plate(axes(Y, 1), len)`, is shared too. A cell
-returns a number or a vector, and the vectors are joined in cell order. Matrices supplied as a vector of matrices
-are not translated, so supply their entries as the rows of one matrix.
+Supply matrices as rows of one matrix. Pad smaller matrices with identity
+rows. FlatPPL fixes their common size at compile time from an array, a
+literal or a shared integer. A scalar in `plate(axes(Y, 1), len)` is shared.
 
 A cell can also read a matrix of flags or integers that the kernel computes once,
 such as `same = rows .== transpose(rows)` in `sum(ifelse.(same, 1.0, exp.(-s .* D)))`.
@@ -165,11 +161,9 @@ positions = ReactiveKernels.flatppl_source(first_errors, groups)
 print(positions)
 ```
 
-The inner plate iterates a range that all cells share, or vectors of its cell,
-such as a vector of positions. RK checks each position against the length of its
-cell's vector. In `e > 1 ? c[e-1] : 0.0` it checks only the positions that the
-condition selects. Cells need one length if the inner plate uses a whole vector,
-as in `sum(c)`.
+Iterate a shared range or local vectors. RK checks each read within its
+cell, only where selected in `e > 1 ? c[e-1] : 0.0`. Using a whole
+vector, as in `sum(c)`, requires equal lengths.
 
 ## Step through each cell's vector
 
@@ -219,9 +213,31 @@ The index selects a vector whose length fixes the step count for all cells.
 Using positions as an array, as in `v .* (1:length(v))`, also requires
 equal lengths.
 
-A scalar `m = counts[i]` cannot set the range `1:m`, even if the counts
-agree in one data set. Iterate the whole vector and use
-`t <= m ? v[t] : 0.0`.
+### One count per cell
+
+Load integer endpoints in cell order as data. Start at a positive integer
+literal and return the new `Float64` carry at each step.
+
+```@example flatppl_cells
+@kernel event_totals(y, counts) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:counts[i]; init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+events = (; y=[Float64[], [10.0, 20.0], [100.0]], counts=[1, 3, 2])
+src = ReactiveKernels.flatppl_source(event_totals, events; want=:out)
+@assert src.dims == (3,)
+src((y="bound.y", counts="bound.counts"))
+```
+
+Pack only `y` with `flatppl_segments`. The sums are `[0.0, 40.0, 100.0]`.
+With `include_init=true` each path includes its seed, even with no steps.
+Emit and load again to check changed counts. RK rejects `[2, 2, 2]`
+here because it would read the empty first vector.
 
 ## Reorder and join vectors of vectors
 
