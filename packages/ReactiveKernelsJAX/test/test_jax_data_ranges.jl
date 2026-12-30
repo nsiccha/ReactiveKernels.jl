@@ -393,7 +393,7 @@ end
                                data = (; n, K)))
     # The prefix slice uses x's physical width and the row's logical length.
     # The other ranges use the prepared extremes.
-    @test occursin(r"prefix_stop\w* = 2 \* n\[r - 1\]", scaled)
+    @test occursin(r"prefix_stop\w* = 2 \* n\[r - 1\]", plain_reads(scaled))
     @test occursin("max(2 * _rk_max_n + 1 - 1 + 1, 0)", scaled)
     @test occursin("-2 * _rk_max_n", scaled)
     @test occursin("max(K * _rk_max_n, K * _rk_min_n)", scaled)

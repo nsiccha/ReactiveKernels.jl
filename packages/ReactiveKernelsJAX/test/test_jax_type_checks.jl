@@ -317,7 +317,7 @@ end
                            have = (:s, :x, :M), data = (:x, :M), want = :total, grad = true)
                         for f in JAXTypeConditions.PROGRAMS]])
     # Only the arm that Julia runs is translated.
-    source = string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total))
+    source = plain_reads(string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total)))
     @test occursin("r = B[0, :]", source) && !occursin("[0, :, :]", source)
 end
 

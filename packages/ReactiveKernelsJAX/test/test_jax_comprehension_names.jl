@@ -30,7 +30,7 @@ const MIX = (have = (:w, :trans, :b), want = :total,
              types = (; w = Vector{Float64}, trans = Matrix{Float64}, b = Vector{Float64}))
 
 @testset "jax_source: a comprehension binds its target" begin
-    mix = string(jax_source(jax_comprehension_mix; MIX...))
+    mix = plain_reads(string(jax_source(jax_comprehension_mix; MIX...)))
     # `K = length(b)` bounds neither `w` nor `trans`, so the inner sum's
     # element checks its indices (since `4e7188a10`) and has statements: `c`'s
     # element is the function `c_element`, and the inner generator's, which
@@ -53,7 +53,7 @@ const MIX = (have = (:w, :trans, :b), want = :total,
     generated = r"(?m)^    (?:def element(_\d+)?\(|(element|indices|values)(_\d+)? = )"
     @test !occursin(generated, mix)
     @test !occursin(r"(?m)^\s*c = values", mix)
-    block = string(jax_source(jax_comprehension_block; have = (:w, :b), want = :total))
+    block = plain_reads(string(jax_source(jax_comprehension_block; have = (:w, :b), want = :total)))
     # `w[k]^2` is Julia's `literal_pow(^, x, Val(2))`, which is `x * x`
     # (RK 0.1.443 lowers literal powers as Julia does). `eachindex(b)` does
     # not bound `w`, so the check of `w[k]` may come first.

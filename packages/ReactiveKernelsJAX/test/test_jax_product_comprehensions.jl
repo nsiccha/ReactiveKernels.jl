@@ -70,14 +70,14 @@ product_matrix_value(rows, m, n) =
     m == 0 || n == 0 ? zeros(m, n) : permutedims(reduce(hcat, [Float64.(r) for r in rows]))
 
 @testset "jax_source: a comprehension over several iterators" begin
-    vectors = string(jax_source(jax_product_vectors; VECTORS..., want = :M))
+    vectors = plain_reads(string(jax_source(jax_product_vectors; VECTORS..., want = :M)))
     @test occursin("return jax.vmap(jax.vmap(lambda b, j: u[b - 1] + v[j - 1], in_axes=(None, 0)), " *
                    "in_axes=(0, None))(jnp.arange(1, u.size + 1), jnp.arange(1, v.size + 1))",
                    vectors)
     # No elements along either axis: zeros of the product's shape.
     @test occursin("jnp.zeros((max(u.size, 0), max(v.size, 0)), dtype=jnp.float64)", vectors)
-    matrix = string(jax_source(jax_product_matrix; have = (:A, :v), want = :M,
-                               types = (; A = Matrix{Float64}, v = Vector{Float64})))
+    matrix = plain_reads(string(jax_source(jax_product_matrix; have = (:A, :v), want = :M,
+                                           types = (; A = Matrix{Float64}, v = Vector{Float64}))))
     # `j in 1:size(A, 2)` does not bound `v`, so the element checks `v[j]`
     # (since `4e7188a10`) and is a function rather than a `lambda`.
     @test occursin("        return A[b - 1, j - 1] * v[j - 1]\n", matrix)

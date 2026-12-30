@@ -783,6 +783,9 @@ mutable struct _JaxScope
     # The argument and broadcast checks this scope has emitted, with the position
     # and text of their lines (`_jax_check_once!`).
     checked::Dict{String,Tuple{Int,Vector{String}}}
+    # The accesses of its function that take another form once the function is
+    # complete, by their code (`_jax_note_access!`).
+    noted_accesses::Dict{String,@NamedTuple{source::String, pieces::Vector{String}}}
 end
 _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
     _JaxScope(String[], 1, parent === nothing ? Set{String}() : copy(parent.used),
@@ -798,7 +801,9 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               "", Tuple{String,String}[],
               same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
               @NamedTuple{call::String, guards::Vector{String}, name::String}[],
-              Dict{String,Tuple{Int,Vector{String}}}())
+              Dict{String,Tuple{Int,Vector{String}}}(),
+              parent === nothing ? Dict{String,@NamedTuple{source::String, pieces::Vector{String}}}() :
+                                   parent.noted_accesses)
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
 # fixes (`vcat(a, b)` of scalars), or matrices of a fixed shape. Every stored
@@ -2590,8 +2595,8 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         end
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
-    # A scalar index into an axis that may be empty, in code that may never
-    # run (`_jax_empty_axis_access`).
+    # A scalar index into an axis that may be empty, in code that JAX may
+    # trace and never run (`_jax_empty_axis_access`).
     access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target,
                            access = _jax_empty_axis_reports(access))
@@ -2620,6 +2625,7 @@ function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
                                   access = nothing)
     scope = ctx.scope
     (ctx.host === nothing && scope.conditional_arm && !x.static) || return v
+    access !== nothing && access.noted && (access = nothing)
     source = x.code
     occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", source) && _all_of(p -> occursin(r"^\d+$", p), parts) ||
         return v
@@ -5007,12 +5013,12 @@ end
 # A statement without the checks of its accesses in their empty-axis form
 # (`_jax_empty_axis_select`), and those checks: the shape test under which an
 # access has entries, where its check holds, and its message. None where the
-# statement decides anything else in Python, as an access may then not run.
+# statement decides anything but such shapes in Python, as an access may then
+# not run.
 function _jax_empty_access_checks(line::String)
     checks = NTuple{3,String}[]
-    tests = count(r"\bif\b", line)
-    (tests == 0 || tests != count(_PY_EMPTY_ACCESS, line) || occursin(r"\b(?:lambda|for)\b", line)) &&
-        return line, checks
+    (!occursin(_PY_EMPTY_ACCESS, line) || count(r"\bif\b", line) != count(_PY_SHAPE_TEST, line) ||
+     occursin(r"\b(?:lambda|for)\b", line)) && return line, checks
     bare = line
     while (m = match(_PY_EMPTY_ACCESS, bare)) !== nothing
         from = m.offset + ncodeunits(m.match)
@@ -13538,6 +13544,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
     lines = String["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
     push!(lines, "    return " * v.code)
+    lines = _jax_closed_lines(scope, lines)
     push!(ctx.mod.helpers, host ? _host_helper_text(ctx, join(lines, "\n")) : join(lines, "\n"))
     ctx.mod.helper_names[key] = (name, ctx.mod.trace_raises != raises_before)
     _jax_shared_guard_check(ctx, name)
@@ -13743,7 +13750,7 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     lines = ["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
     push!(lines, "    return " * (pack ? first(_jax_port_pack(inner, result)) : result.code))
-    join(lines, "\n"), result
+    join(_jax_closed_lines(scope, lines), "\n"), result
 end
 
 # A rule's helpers are shared by its call sites and translated with traced
@@ -15039,7 +15046,7 @@ Base.@nospecializeinfer function _jax_named_function!(ctx, @nospecialize(f), nam
         if contextual
             _each(line -> _jax_emit!(ctx, line), lines)
         else
-            push!(ctx.mod.helpers, join(lines, "\n"))
+            push!(ctx.mod.helpers, join(_jax_closed_lines(scope, lines), "\n"))
         end
         cached = (name, result, bounds, effects, flat, identity, written, laned,
                   ctx.mod.trace_raises != raises_before)
@@ -15874,9 +15881,8 @@ for (f, position) in ((first, 1), (last, 0))
                              " entry of an empty vector", BoundsError)
         # A padded vector's last entry is the one at its length.
         isempty(x.extent) || $position == 1 ||
-            return _PyVal(_py_atom(x.code) * "[" * _py_infix("-", [x.extent, "1"]) * "]",
-                          eltype(x.T))
-        _PyVal(_py_atom(x.code) * ($position == 1 ? "[0]" : "[-1]"), eltype(x.T))
+            return _jax_end_entry(ctx, x, _py_infix("-", [x.extent, "1"]))
+        _jax_end_entry(ctx, x, $position == 1 ? "0" : "-1")
     end
 end
 
@@ -17937,6 +17943,12 @@ call. JAX refuses to compile a call without `checkify`; an eager call raises.
 The functions `rejecting` names still answer `-inf` at a numerical failure.
 `bind_gradient` wraps each chain itself and raises.
 
+In every mode, a module function in an arm of your own `jax.lax.cond` that is
+not taken may read or write an entry of an empty array, as `x[1]` and `last(x)`
+do. JAX traces both arms, so the module gives such an access a value of the
+right shape and a check that fails where the function runs. `maximum(x)` and
+`x[ids]` still stop the trace of an empty `x`.
+
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
 `checkify.debug_check`: `jax.jit` and `jax.vmap` of a module function compile
@@ -19486,7 +19498,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
     end
     append!(lines, scope.lines)
     returned === nothing || push!(lines, "    return " * returned)
-    lines, JAXFunction(name, inputs,
+    _jax_closed_lines(scope, lines), JAXFunction(name, inputs,
                        Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(p.want, wants)])
 end
 

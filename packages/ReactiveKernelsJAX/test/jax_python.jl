@@ -486,3 +486,15 @@ function rk_test_python_docstring(src, expected)
         @test chomp(doc) == expected
     end
 end
+
+# The text of a module with every read of an array that may be empty,
+# `(x[i - 1] if len(x) != 0 else jnp.zeros((), dtype=x.dtype))`, as `x[i - 1]`
+# (test_jax_empty_axes.jl), for a test of another part of the text.
+const _READ_OR_ZERO = r"""(?x)
+    \( (?<read> [\w.]+ (?<index> \[ (?: [^\[\]] | (?&index) )* \] )+ )
+    [ ]if[ ] (?: len\([^()]*\) | [\w.]+(?&index)? ) [ ]!=[ ]0
+    [ ]else[ ]jnp\.zeros\( (?: \([^()]*\) | [^(),]+ ) ,[ ]dtype=[^()]* \) (?&index)? \)"""
+function plain_reads(text::AbstractString)
+    plain = replace(text, _READ_OR_ZERO => s"\g<read>")
+    plain == text ? plain : plain_reads(plain)
+end
