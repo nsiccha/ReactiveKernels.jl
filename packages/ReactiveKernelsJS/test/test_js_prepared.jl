@@ -51,6 +51,7 @@ end
 @kernel js_dot_log_unit(x::Vector{Float64}) = begin y = log.(1.0 .* exp.(x)) end
 @kernel js_dot_log1p(x::Vector{Float64}) = begin y = log1p.(exp.(x)) end
 @kernel js_dot_log1p_neg(x::Vector{Float64}) = begin y = log1p.(.-logistic.(x)) end
+@kernel js_dot_log1p_minus(x::Vector{Float64}) = begin y = log1p.(-logistic.(x)) end
 @kernel js_dot_log_one_minus(x::Vector{Float64}) = begin y = log.(1 .- logistic.(x)) end
 @kernel js_dot_log_one_plus(x::Vector{Float64}) = begin y = log.(1 .+ exp.(x)) end
 @kernel js_dot_log_add(x::Vector{Float64}) = begin y = log.(exp.(x) .+ exp.(2.0 .* x)) end
@@ -85,6 +86,12 @@ end
     y = begin
         q = (a, b)
         sum(log1p.(-(1 ./ (1 .+ exp.(q)))))
+    end
+end
+@kernel js_logistic_minus_tuple(a::Float64, b::Float64) = begin
+    y = begin
+        q = (a, b)
+        sum(log1p.(-logistic.(q)))
     end
 end
 # The other routes a broadcast takes: a matrix, a reduction, and plate cells
@@ -128,6 +135,7 @@ const DOTTED = [
     (:js_dot_log_unit, "_rk_log_unit_of", [(DOTTED_X,)]),
     (:js_dot_log1p, "_rk_log1p_of", [(DOTTED_X,)]),
     (:js_dot_log1p_neg, "_rk_log1p_neg_of", [(DOTTED_X,)]),
+    (:js_dot_log1p_minus, "_rk_log1p_neg_of", [(DOTTED_X,)]),
     (:js_dot_softplus_sum, "_rk_log_of", [(DOTTED_X,)]),
     (:js_dot_written_sum, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
     (:js_dot_written, "_rk_log_sigmoid", [(DOTTED_X,)]),
@@ -315,8 +323,10 @@ end
         source = ReactiveKernels.js_source(js_dot_written_minus_unknown; name = :kernel, want = :y)
         NODE ? check_against(native, source, :kernel, [(DOTTED_X,), ([-20.0],)]) : @test_skip "no node on the PATH"
         # Julia has no minus for a tuple, and the module does not get one.
-        @test_throws MethodError prepare(js_written_minus_tuple; want = :y)(0.5, 1.0)
-        @test_throws "no `-` of a tuple" ReactiveKernels.js_source(js_written_minus_tuple; want = :y)
+        for kernel in (js_written_minus_tuple, js_logistic_minus_tuple)
+            @test_throws MethodError prepare(kernel; want = :y)(0.5, 1.0)
+            @test_throws "no `-` of a tuple" ReactiveKernels.js_source(kernel; want = :y)
+        end
     end
 
     @testset "a prepared kernel's module holds its bound data" begin
