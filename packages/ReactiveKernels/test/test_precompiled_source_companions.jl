@@ -11,6 +11,7 @@ using ReactiveKernels, Test
 @testset "image-built source companions run without a dynamic call" begin
     root = dirname(dirname(pathof(ReactiveKernels)))
     audit = joinpath(@__DIR__, "type_stability_audit.jl")
+    device = joinpath(@__DIR__, "fixtures", "device_generators.jl")
     mktempdir() do env
         consumer = joinpath(env, "WarmSourceConsumer")
         mkpath(joinpath(consumer, "src"))
@@ -140,6 +141,7 @@ using ReactiveKernels, Test
             using Test, ReactiveKernels
             $matrix_probe
             $loop_probe
+            include($(repr(device)))
             @kernel affine(x::Float64) = begin
                 y = 2 * x + 1
                 return y
@@ -181,6 +183,7 @@ using ReactiveKernels, Test
             using Test, ReactiveKernels, WarmSourceConsumer
             $matrix_probe
             $loop_probe
+            include($(repr(device)))
             include($(repr(audit)))
             using .TypeStabilityAudit: findings, rk_or_generated
             const RK = ReactiveKernels
