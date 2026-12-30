@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.36
+
+- Re-export JAX modules using `plate_layout = :chains` to reduce memory
+  for gradients of sums over packed rows. Reverse mode rebuilds the gather
+  indices for each row. The sums still use the longest row's width.
+
 ## 0.1.35
 
 - Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.

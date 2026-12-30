@@ -17985,6 +17985,8 @@ their docstrings; the others state what they compute. Module functions
 annotate their parameters (`ArrayLike`) and results.
 
 Choose `plate_layout = :chains` to run plate cells sequentially within an evaluation.
+When a cell sums a stored packed row, reverse mode recomputes the gather
+indices one row at a time. Each sum still works at the longest row's width.
 Choose `plate_layout = :rounds` to batch independent subjects at the same recurrence round.
 With bound data, `prepare_data` packs variable-length vector rows by offset.
 A scan directly consumed by a supported subject reduction can walk all real
