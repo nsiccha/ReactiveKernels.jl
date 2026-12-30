@@ -416,6 +416,47 @@ end
                 shared.plan.recipes) == 1
 end
 
+# A consumer can narrow the type recorded for an untyped result. Asking
+# for the result itself still gives the value before any conversion.
+const increments = Ref(0)
+incremented(x) = (increments[] += 1; x + 1)
+@kernel raw_increment(x) = begin; b = incremented(x); t = twice(b); end
+@kernel float_increment(x) = begin; a::Float64 = incremented(x); end
+@testset "a common expression retains both assignments" begin
+    for k in (merge(raw_increment, float_increment), merge(float_increment, raw_increment))
+        for (want, expected) in (((:a, :b), (2.0, 2)), ((:b, :a), (2, 2.0)))
+            p = prepare(k; want)
+            increments[] = 0
+            @test p(1) === expected
+            @test increments[] == 1
+        end
+        @test prepare(k; want = :a, have = (:x, :b))(1, 70) === 2.0
+        @test prepare(k; want = :b, have = (:x, :a))(1, 70.0) === 2
+        @test_throws MethodError prepare(k; want = (:a, :t))(1)
+    end
+end
+
+# Two equal calls to a function that reuses its result storage, with
+# another call in between. Each sum must read the preceding result.
+const scratch = zeros(2)
+buffered(x) = (scratch .= x; scratch)
+@kernel read_buffer(y::V) = begin; t = sum(y); end
+@kernel raw_sum(x) = begin; b = buffered(x); t = read_buffer(b); return t; end
+@kernel typed_sum(x) = begin; b::V = buffered(x); t = sum(b); return t; end
+@kernel sum_twice(x, y) = begin
+    s = typed_sum(x)
+    c = buffered(y)
+    t = sum(c)
+    z = raw_sum(x)
+    return (s, t, z)
+end
+@testset "a shared buffer can change between calls" begin
+    for mode in (prepare, prepare_nonallocating)
+        p = mode(sum_twice)
+        @test p([1.0, 2.0], [5.0, 7.0]) == (3.0, 12.0, 3.0)
+    end
+end
+
 # Two calls that make one value and differ only in what they are given.
 const logs = Ref(0)
 log_of(x) = (logs[] += 1; log(x))
@@ -634,6 +675,31 @@ end
     @test refuses(() -> prepare(cells_open; bound = (; ks = [1]))([1]), Vector{Int})
     @test refuses(() -> prepare(checked_logs; bound = (; ks = [-1.0]))([1]), Vector{Int})
     @test_throws DomainError prepare(checked_logs; bound = (; ks = [-1.0]))(u)
+end
+
+@kernel grouped_logs(groups, u, z) = begin
+    out = plate(groups, Ref(u), Ref(z)) do g, w, z
+        rows = plate(g, Ref(w), Ref(z)) do k, w, z
+            log_beside(w, k) * z
+        end
+        sum(rows)
+    end
+end
+@testset "a cached inner result keeps its check in the inner domain" begin
+    cache = PreparationCache()
+    for groups in ([[1.0], [2.0, 3.0]], [Float64[], Float64[]],
+                   Vector{Float64}[], [Float64[], [3.0]])
+        p = prepare!(cache, grouped_logs; bound = (; groups))
+        @test p(u, 2.0) ≈ [sum(2log(k) for k in g; init = 0.0) for g in groups]
+        if all(isempty, groups)
+            @test p([1], 2.0) == zeros(length(groups))
+        else
+            @test refuses(() -> p([1], 2.0), Vector{Int})
+        end
+    end
+    bad = prepare(grouped_logs; bound = (; groups = [[-1.0]]))
+    @test refuses(() -> bad([1], 2.0), Vector{Int})
+    @test_throws DomainError bad(u, 2.0)
 end
 
 told(f) = try f(); "" catch e; sprint(showerror, e) end

@@ -1748,6 +1748,15 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
         nested_refused; bound_guards=true)
     merge!(speculative, nested_speculative)
+    # A lifted recipe runs as a map over just its operands. It cannot
+    # check the other arguments of a call or tell whether the inner
+    # domain is empty. Leave the call marker in that domain, even when
+    # its result can be cached.
+    for c in inner.checks
+        c.f isa _AuthoredCallCheck || continue
+        mark = get(inner.producer, canon_id(inner.graph, c.input), nothing)
+        mark === nothing || push!(excluded, mark.id)
+    end
     prefix, residual, owned = _partial_split(inner, bound, excluded)
     canon_id(inner.graph, only(inner.want).id) in owned && return nothing
     frontier = filter(v -> !(canon_id(inner.graph, v.id) in bound),
