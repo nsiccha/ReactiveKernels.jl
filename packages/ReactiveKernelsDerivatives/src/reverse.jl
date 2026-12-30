@@ -591,6 +591,19 @@ function entries_behind(b::Builder, c, p)
     s !== nothing && s.f === unless_empty ? Tuple(s.args) : (c, counted_by(b, c))
 end
 
+# Multiplication or division by a finite nonzero number preserves a zero sum.
+# The seed of a mapped sum is still one after its check. Keep the check in
+# the product so that asking for just the slope still throws on an empty input.
+known_factor(b::Builder, x::Number) = isfinite(x) && !iszero(x)
+function known_factor(b::Builder, x)
+    s = made_by(b, x)
+    s !== nothing && !s.dotted && s.f === after || return false
+    seed, check = s.args
+    seed isa Union{Float32,Float64} && isone(seed) || return false
+    t = get(b.definitions, check, nothing)
+    t isa Statement && !t.dotted && t.f === has_entries
+end
+
 # The number of entries that `c` is a sum over, times numbers in the source.
 function counted_by(b::Builder, c)
     s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
@@ -600,9 +613,8 @@ function counted_by(b::Builder, c)
     s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
     s.f === unless_zero && return counted_by(b, first(s.args))
     s.f in (*, /) && length(s.args) == 2 || return nothing
-    known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
-    known(y) ? counted_by(b, x) : s.f === (*) && known(x) ? counted_by(b, y) : nothing
+    known_factor(b, y) ? counted_by(b, x) : s.f === (*) && known_factor(b, x) ? counted_by(b, y) : nothing
 end
 
 # What `count` is the length of; another number, such as `size(A, 1)`, stands for itself.
@@ -622,9 +634,8 @@ function zero_without_entries(b::Builder, c, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f === unless_zero && return zero_without_entries(b, first(s.args), count)
     s.f in (*, /) && length(s.args) == 2 || return false
-    known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
-    known(y) && zero_without_entries(b, x, count) || s.f === (*) && known(x) && zero_without_entries(b, y, count)
+    known_factor(b, y) && zero_without_entries(b, x, count) || s.f === (*) && known_factor(b, x) && zero_without_entries(b, y, count)
 end
 # The array that gives `x` its size. The elementwise steps of the reverse run over
 # arrays of one size, so any operand of theirs will do.

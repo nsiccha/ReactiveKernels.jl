@@ -681,6 +681,12 @@ end
 module SumsOfNone
 using ReactiveKernels
 const V = Vector{Float64}
+@kernel of_exp32(q::Vector{Float32}, y::Vector{Float32}) = begin
+    lp::Float32 = sum(exp, y .* q[1])
+end
+@kernel weighted_exp(q::V, y::V) = begin
+    lp::Float64 = q[2] * sum(exp, y .* q[1])
+end
 half(v) = v / 2
 @kernel of_exp(q::V, y::V) = begin
     lp::Float64 = sum(exp, y .* q[1])
@@ -762,6 +768,33 @@ end
         @test !occursin("has_entries", source_of(g))
         @test prepare(g)([0.3], none) == (prepare(k)([0.3], none), [0.0]) == (0.0, [0.0])
     end
+end
+
+@testset "the slope of a mapped sum keeps its empty check" begin
+    for (T, k) in ((Float32, SumsOfNone.of_exp32), (Float64, SumsOfNone.of_exp))
+        g = gradient_kernel(k; active = :q, want = :lp)
+        # One check serves the value and the slope. Multiplying the sum
+        # of the slopes by a checked one needs no second test for zero.
+        @test occursin("has_entries", source_of(g))
+        @test !occursin("unless_empty", source_of(g))
+        q, y = T[0.3], T[0.5, 2]
+        slope = prepare(extract(g; want = :q_bar))
+        @test_throws ArgumentError slope(q, T[])
+        @test slope(q, y) ≈ T[sum(y .* exp.(y .* q[1]))]
+        @test_throws ArgumentError slope(q, T[])
+    end
+    # A factor from the caller need not be finite.
+    g = gradient_kernel(SumsOfNone.weighted_exp; active = :q, want = :lp)
+    @test occursin("unless_empty", source_of(g))
+    slope = prepare(extract(g; want = :q_bar))
+    y = [0.5, 2.0]
+    z = exp.(y .* 0.3)
+    @test slope([0.3, -2.0], y) ≈ [-2 * sum(y .* z), sum(z)]
+    @test_throws ArgumentError slope([0.3, Inf], Float64[])
+    branch = gradient_kernel(SumsOfNone.in_an_arm; active = :q, want = :lp)
+    slope = prepare(extract(branch; want = :q_bar))
+    @test slope([-0.3, 0.4], Float64[]) == [-0.6, 0.0]
+    @test_throws ArgumentError slope([0.3, 0.4], Float64[])
 end
 
 @testset "a sum of `f` over no entries, in JavaScript and in the form that runs on a GPU" begin
