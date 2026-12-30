@@ -1,10 +1,9 @@
 # WebGPU shaders
 
-`wgsl_source` prints a kernel as a WebGPU compute shader, so that a browser runs it on the viewer's graphics card for many subjects, draws or settings at once. You write the kernel as usual. ReactiveKernels generates the shader, in WGSL, and the JavaScript that runs it.
+`wgsl_source` turns a Julia kernel into a WebGPU compute shader in WGSL and the JavaScript that runs it. The shader takes arrays and returns arrays, like a CUDA kernel. A browser can simulate many subjects, draws or settings at once on the viewer's graphics card.
 
-The word *shader* is older than this use. A WebGPU *compute shader* draws nothing: it takes arrays and returns arrays, like a CUDA kernel. It is how a web page calculates on the graphics card.
-
-Use it to simulate many items at once in a browser. It has only 32-bit numbers. For a gradient, print what `ReactiveKernelsDerivatives` writes: `wgsl_source(gradient_kernel(density; active = :q), q, data)`. For 64 bits in a browser, or for a few items, generate [WebAssembly](cpp-bindings.md) instead. On your own machine use [JAX](jax.md) or the [device form](procedures.md), which run on a graphics card with 64 bits.
+WebGPU uses 32-bit numbers. For 64 bits in a browser, or for a few items, use [WebAssembly](cpp-bindings.md). On your own GPU, [JAX](jax.md) and the [device form](procedures.md) support 64 bits.
+To export a gradient from `ReactiveKernelsDerivatives`, use `wgsl_source(gradient_kernel(density; active = :q), q, data)`.
 
 ## A kernel
 
@@ -25,12 +24,12 @@ write(joinpath(mktempdir(), "concentration.mjs"), string(source))
 println(first(split(source.shader, "@group")))
 ```
 
-The arguments are the inputs of one item, here one subject. They give the types, and they measure the memory that an item needs, so take the largest sizes you will use. No number of the example becomes part of the shader. `shared` names the inputs that are the same for all items.
+Give one subject's inputs at the largest sizes you expect. They set the types
+and memory per subject. Their values stay out of the shader.
 
-Pass a value that may change as an input, even when every item uses the same value.
-For example, use `shared = (:v,)` for a volume that changes between runs.
-A shader cannot read a Julia global after export. If the compiled code still
-reads a global that is not `const`, `wgsl_source` refuses it.
+`shared` names inputs common to all subjects. Volume `v` can still change
+between runs. Pass changing values as inputs because a shader cannot read
+Julia globals after export. `wgsl_source` refuses reads of nonconstant globals.
 
 A method in the [structured form](procedures.md) goes in the same way: `wgsl_source(procedure, inputs...)`.
 
@@ -108,7 +107,7 @@ Loading SparseArrays can change the Julia method that joins two dense matrices
 with `vcat`. The shader still treats the arrays in its own storage as dense.
 This does not add support for sparse matrix inputs.
 
-`wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
+`wgsl_source` stops at the first refusal. With the same inputs, `wgsl_refusals` lists all refused steps.
 
 ```@example webgpu
 @kernel labelled(x::Vector{Float64}) = begin
@@ -121,4 +120,6 @@ end
 wgsl_refusals(labelled, [0.3, 0.1])
 ```
 
-It runs the kernel in Julia and tries each step with the values that it gets there. So a step is tried also when one before it is refused, as `total` is here. A step that reads a view is tried together with the step that makes it. A `plate` or a `scan` is one step, and its message names the first thing in it that a shader cannot do.
+It uses values from a Julia run to check even steps like `total` that depend
+on a refused step. It checks a view together with its reader. Each `plate`
+or `scan` counts as one step and reports its first unsupported operation.
