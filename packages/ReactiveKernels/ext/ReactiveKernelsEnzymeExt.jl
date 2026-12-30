@@ -585,19 +585,23 @@ function _shadow_disjoint(dx, x::NTuple{N,T}) where {N,T}
     end
     true
 end
-# The fields of a named tuple, each read by its own number. `values(x)` can
-# allocate once there are more than 32, and `getfield(x, i)` with a running `i`
-# can box all of `x` at each step (Julia 1.12, `x` beside a number in a context).
-@generated _named_fields(x::NamedTuple) = Expr(:block, Expr(:meta, :inline),
-    Expr(:tuple, [:(getfield(x, $i)) for i in 1:fieldcount(x)]...))
-# When every field has the same type, keep the loop even for many names.
-_shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T} =
-    _shadow_disjoint(dx, _named_fields(x))
-@generated function _shadow_disjoint(dx, x::T) where {T<:Union{Tuple,NamedTuple}}
+@generated function _shadow_disjoint(dx, x::T) where {T<:Tuple}
     checks = [:(_shadow_disjoint(dx, getfield(x, $i)) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
+# Read each named field by its own number, also when all have one type.
+# `values(x)` can allocate beyond 32 fields, and a loop over `getfield(x, i)` can
+# box all of `x` at each step (Julia 1.12, `x` beside a number in a context).
+# Long named tuples call the check of each field, so that they compile faster.
+const _INLINED_NAMED_FIELDS = 64
+function _each_named_field(check, T)
+    n = fieldcount(T)
+    fields = [n <= _INLINED_NAMED_FIELDS ? check(i) : :(Base.@noinline $(check(i))) for i in 1:n]
+    Expr(:block, Expr(:meta, :inline), [:($field || return false) for field in fields]..., true)
+end
+@generated _shadow_disjoint(dx, x::T) where {T<:NamedTuple} =
+    _each_named_field(i -> :(_shadow_disjoint(dx, getfield(x, $i))), T)
 
 # This direct check is used only for up to four active ports. Context tuple
 # traversal stays linear; larger selectors use the sorted interval sweep.
@@ -658,15 +662,15 @@ function _push_shadow_interval!(work, x::NTuple{N,T}, kind) where {N,T}
     end
     true
 end
-_push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T} =
-    _push_shadow_interval!(work, _named_fields(x), kind)
 # Heterogeneous fields follow the prepared boundary's structural types;
 # homogeneous tuples above retain a runtime loop without copying tuple tails.
-@generated function _push_shadow_interval!(work, x::T, kind) where {T<:Union{Tuple,NamedTuple}}
+@generated function _push_shadow_interval!(work, x::T, kind) where {T<:Tuple}
     checks = [:(_push_shadow_interval!(work, getfield(x, $i), kind) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
+@generated _push_shadow_interval!(work, x::T, kind) where {T<:NamedTuple} =
+    _each_named_field(i -> :(_push_shadow_interval!(work, getfield(x, $i), kind)), T)
 @inline _push_shadow_interval!(work, x, kind) = isbitstype(typeof(x))
 
 # In-place heapsort keeps worst-case O(m log m) work without a sorting buffer.

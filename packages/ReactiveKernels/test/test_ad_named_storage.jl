@@ -71,8 +71,9 @@ end
     check_context(work, point, dest, merge(head, (; tail = ones(3))), true)
     check_context(work, point, dest, merge(head, (; tail = dest[1])), false)
     # Fields of one type, alone and beside a number. A loop over the names boxed
-    # them all at each step on Julia 1.12 in the second form only.
-    for n in (2, 18, 32, 33, 45, 200)
+    # them all at each step on Julia 1.12 in the second form only. Beyond 64
+    # fields each check is a call.
+    for n in (2, 18, 32, 33, 45, 64, 65, 200)
         fields = NamedTuple(Symbol(:v, i) => ones(3) for i in 1:(n - 1))
         apart, shared = merge(fields, (; tail = ones(3))), merge(fields, (; tail = dest[1]))
         for beside in (identity, x -> (x, 2.5))
