@@ -1966,7 +1966,8 @@ end
 # Native lowering streams a plate's unique reduction at the plate, even
 # when its cells are wanted. A marker can hide the reduction at either
 # edge of a region. Make the lowering's order explicit before the split.
-# The reduction reads just the plate. Competing reductions stay put.
+# The reduction reads just the plate. Several sums of one plate arrive
+# here as one reduction (`_share_plate_totals`).
 function _ls_before_regions(p::Plan, starts)
     recipes = p.recipes
     isempty(starts) && return recipes

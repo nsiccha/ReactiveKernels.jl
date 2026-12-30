@@ -24,9 +24,9 @@ are recorded in the git history only.
 
 ## 0.2.462
 
-- Keep a plate and its `sum` or `logsumexp` in one loop when a neighbouring
-  plate uses a stored fit. With both totals written at the end, preparing
-  the fit could otherwise force the other plate into a temporary array.
+- Keep a plate and its `sum` or `logsumexp`, or both, in one loop when a
+  neighbouring plate uses a stored fit. With the totals written at the end,
+  preparing the fit could otherwise force the other plate into a temporary array.
 
 ## 0.2.461
 

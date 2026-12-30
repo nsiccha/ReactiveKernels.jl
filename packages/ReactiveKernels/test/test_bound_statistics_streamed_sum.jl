@@ -68,7 +68,7 @@ end
     return (total, second, neighbour)
 end
 
-# Two different reductions of p leave no unique sum to stream.
+# Two different reductions of p become one loop that returns both, and it streams as well.
 @kernel competing(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
                   a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
     m = a .+ b .* x
@@ -138,37 +138,38 @@ data() = let x = Float64.(1:1000), y = repeat([1.,-1.,-1.,1.,2.,-2.,-2.,2.],125)
 end
 const args = (0.0, 0.0, 0.0, 1.0)
 
+function call_bytes(k, args)
+    k(args...)
+    @allocated k(args...)
+end
+
 @testset "sums ahead of the second plate's fitted region" begin
-    for (spec, want) in ((both_last, (:total,:neighbour)),
-                         (both_last, (:p,:total,:neighbour)),
-                         (three_last, (:total,:second,:neighbour)),
-                         (competing, (:total,:second,:neighbour)))
+    @testset "$name wants $(join(want, ", "))" for (name, want) in (
+            (:both_last, (:total,:neighbour)),
+            (:both_last, (:p,:total,:neighbour)),
+            (:three_last, (:total,:second,:neighbour)),
+            (:competing, (:total,:second,:neighbour)))
+        spec = getfield(@__MODULE__, name)
         bound = data()
         k = prepare(spec; want, bound)
-        expected = spec === three_last ? (1500., 500500., -5000.) :
-                   spec === competing ? (1500., logsumexp(abs.(bound.y)), -5000.) :
+        rows = prepare(spec; want, bound, bound_statistics = false)
+        expected = name === :three_last ? (1500., 500500., -5000.) :
+                   name === :competing ? (1500., logsumexp(abs.(bound.y)), -5000.) :
                    (:p in want) ? (abs.(bound.y), 1500., -5000.) : (1500., -5000.)
         @test k(args...) == expected
         @test count(r -> r.op isa RK._LSRegion, k.plan.recipes) == 1
         array = occursin("_plate_similar_output", string(code_expr(k)))
-        @test array == (:p in want || spec === competing)
-        # When the reduction is streamed, the outer plan owns its total
-        # immediately after the plate. A competing sum stays in the region.
+        @test array == (:p in want)
+        # Only a wanted p takes memory, as without the fit.
+        @test call_bytes(k, args) == call_bytes(rows, args)
+        # The outer plan owns the streamed reduction immediately after its plate.
+        # The region then only reads the two results of `competing`.
         at(name) = findfirst(r -> any(v -> v.name === name, r.outputs), k.plan.recipes)
-        if spec === competing
-            @test k.plan.recipes[at(:total)].op isa RK._LSRegion
-        else
-            @test at(:total) == at(:p) + 1
-            spec === three_last && @test at(:second) == at(:r) + 1
-        end
+        @test at(name === :competing ? :p_totals : :total) == at(:p) + 1
+        name === :three_last && @test at(:second) == at(:r) + 1
         bound.other[1] = NaN
         @test last(k(args...)) === -5000.0
     end
-end
-
-function call_bytes(k, args)
-    k(args...)
-    @allocated k(args...)
 end
 
 @testset "logsumexp across either edge of a fitted region" begin
