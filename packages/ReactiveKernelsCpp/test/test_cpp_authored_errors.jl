@@ -249,6 +249,25 @@ end
     end
 end
 
+@testset "A portable call to a helper that always throws stays in its arm" begin
+    native = prepare(helper_guard; want = :result)
+    source = cpp_source(helper_guard; want = :result, name = :square_or_fail, runtime = :portable)
+    Libdl.dlopen(cpp_library(source)) do handle
+        entry = Libdl.dlsym(handle, :square_or_fail)
+        out = Ref(-99.0)
+        for (x, n) in ((2.0, typemin(Int64)), (2.0, Int64(0)), (-3.0, Int64(-1)), (-3.0, typemax(Int64)))
+            before = out[]
+            status = ccall(entry, Cint, (Cdouble, Int64, Ref{Cdouble}), x, n, out)
+            if n < 0
+                @test_throws ArgumentError native(x, n)
+                @test (status, out[]) == (1, before)
+            else
+                @test (status, out[]) == (0, native(x, n))
+            end
+        end
+    end
+end
+
 @testset "Authored failures preserve lazy C++ control flow" begin
     specs = (checked_repeat, helper_guard, short_guard, saved_exception,
              loop_error, first_error, generic_error, domain_error,
