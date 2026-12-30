@@ -9145,7 +9145,12 @@ Base.@nospecializeinfer function _kernel_merge(
     olds = Dict{ValueId,Value}[Dict{ValueId,Value}() for _ in specs]
     for position in eachindex(specs), id in sort!(collect(cuts[position]))
         v = getfield(specs[position]::KernelSpec, :graph).values[id]
-        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v))
+        # Another name can still share this result. Keep its conversion, including
+        # the distinction between typed and untyped recipes of inputs, but leave
+        # the input's own check on the public port.
+        declaration = _converts(v.declaration) ? v.declaration : nothing
+        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v);
+                                     declaration)
     end
     # Boundary/internal aliases must be established before recipe insertion so
     # provenance CSE sees the final canonical inputs.
