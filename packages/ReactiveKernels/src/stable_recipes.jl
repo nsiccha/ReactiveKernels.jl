@@ -208,8 +208,16 @@ function _stable_droppable(r::Recipe)
     _stable_renames(r) && return true
     view = _stable_view(r)
     view === nothing && return false
+    rhs = _stable_lazy(view)
+    # This decision precedes translation. Only a checked formal establishes
+    # the operand type here. A local may convert even to a Float64 array.
+    if length(r.inputs) == 1 && _assigned_type(r, only(r.outputs)) === Any &&
+            _rw_dense_unary(_rw_dense_broadcast(rhs)) === only(view.names)
+        d = only(r.inputs).declaration
+        return d !== nothing && d.role === :input && _rw_dense_float_vector(d.type)
+    end
     ctx = _RwContext((), Dict{Symbol,Int}(), Set{Symbol}(), Ref(0), false, _RwLoop[], false, false, Any[], nothing)
-    _rw_pure(_stable_lazy(view), ctx)
+    _rw_pure(rhs, ctx)
 end
 # Whether the typed local that recipe `r` assigns can hold another value than
 # `r` computes from `values` (`_rounding_local`), so that it defines nothing.

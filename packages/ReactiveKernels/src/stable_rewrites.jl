@@ -2811,7 +2811,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
                 foreach(st -> _rw_set!(scope, st.args[1], _RwOuter()), kept.copies)
             end
             push!(out.args, part)
-            dense === nothing || _rw_note_dense_exp!(dense.inputs, part, dense)
+            dense === nothing || _rw_note_dense!(dense.inputs, part, dense)
             a = _rw_assignment(part)
             a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 || continue
             T = part.head === :(=) ? _rw_rounding_type(ctx, a[1]) : nothing
@@ -3571,21 +3571,48 @@ function _rw_declared!(declared::Vector{Pair{Symbol,Any}}, ex, dense = nothing)
     declared
 end
 
-# A unary exp on a dense float vector needs neither an entry check nor a
-# size check. Follow only straight-line native assignments and an inlined
-# source's parameter binding. A declaration can convert even an assignment
-# that does not itself spell the type.
-function _rw_dense_inputs(origins::_RwOrigins, params)
+# Standard Base broadcasting of exp or LogExpFunctions.logistic on one
+# dense float vector has no size mismatch or throwing entry. Require the
+# actual builtin operation, not a function with the same stable identity.
+_rw_dense_float_vector(T) = T === Vector{Float32} || T === Vector{Float64}
+function _rw_dense_broadcast(rhs)
+    Meta.isexpr(rhs, :call, 2) && rhs.args[1] isa GlobalRef &&
+        rhs.args[1] == _rw_helper(:_native_broadcast_materialize) || return nothing
+    bc = rhs.args[2]
+    Meta.isexpr(bc, :call) && length(bc.args) in (3, 4) &&
+        bc.args[1] isa GlobalRef && bc.args[1] == _rw_helper(:_native_broadcasted) &&
+        bc.args[2] isa GlobalRef && last(bc.args) isa Symbol ? bc : nothing
+end
+function _rw_dense_unary(bc)
+    bc !== nothing && length(bc.args) == 3 || return nothing
+    f = _rw_resolve(bc.args[2], @__MODULE__)
+    f === exp || f === LogExpFunctions.logistic ? bc.args[3] : nothing
+end
+
+# Native formals carry their types in the signature. A source backend
+# supplies translated types for its bare formals. In particular do not
+# rely on a reactive recipe's inferred metadata as an input declaration.
+function _rw_dense_inputs(types, params)
     inputs = Set{Symbol}()
-    for (name, T) in origins.types
-        (T === Vector{Float32} || T === Vector{Float64}) && name in params &&
-            push!(inputs, name)
+    for (name, T) in types
+        _rw_dense_float_vector(T) && name in params && push!(inputs, name)
     end
     isempty(inputs) ? nothing : (; inputs, typed = Set{Symbol}(), pure = IdDict{Expr,Nothing}())
 end
-function _rw_note_dense_exp!(dense::Set{Symbol}, st, proof)
+function _rw_note_dense_block!(dense, body, proof)
+    for st in body.args
+        _rw_note_dense!(dense, st, proof)
+        isempty(dense) && break
+    end
+end
+function _rw_note_dense!(dense::Set{Symbol}, st, proof)
     isempty(dense) && return
     st isa LineNumberNode && return
+    # _stable_body wraps the recipe's own block in the program block.
+    if Meta.isexpr(st, :block)
+        _rw_note_dense_block!(dense, st, proof)
+        return empty!(dense)
+    end
     if Meta.isexpr(st, :local) && all(a -> a isa Symbol ||
             (Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol && a.args[2] isa Type), st.args)
         return
@@ -3594,38 +3621,42 @@ function _rw_note_dense_exp!(dense::Set{Symbol}, st, proof)
             st.args[2] isa QuoteNode && st.args[3] isa Symbol
         return
     end
-    Meta.isexpr(st, :(=), 2) || return empty!(dense)
-    name, rhs = st.args
+    if Meta.isexpr(st, :(=), 2)
+        name, rhs = st.args
+    elseif Meta.isexpr(st, :let, 2)
+        name, rhs = nothing, st
+    else
+        return empty!(dense)
+    end
     # Writing an entry, also through another name, cannot rebind the vector.
     Meta.isexpr(name, :ref) && !isempty(name.args) && name.args[1] isa Symbol &&
         all(i -> i isa Int, @view name.args[2:end]) && rhs isa Union{Int,Float32,Float64} && return
-    name isa Symbol && !(name in dense) || return empty!(dense)
+    name === nothing || name isa Symbol && !(name in dense) || return empty!(dense)
     if Meta.isexpr(rhs, :let, 2)
         binding, body = rhs.args
         Meta.isexpr(binding, :block, 1) && (binding = only(binding.args))
         if Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol &&
                 !(binding.args[1] in dense) && !(binding.args[1] in proof.typed) &&
-                binding.args[2] isa Symbol && binding.args[2] in dense && Meta.isexpr(body, :block)
-            inner = Set{Symbol}((binding.args[1],))
-            for part in body.args
-                _rw_note_dense_exp!(inner, part, proof)
-                isempty(inner) && break
+                binding.args[2] isa Symbol && binding.args[2] in dense
+            # A separate recipe can be just `p = let u = x; logistic.(u) end`.
+            value = _kernel_branch_unwrap(body)
+            if name isa Symbol && !(name in proof.typed) &&
+                    _rw_dense_unary(_rw_dense_broadcast(value)) === binding.args[1]
+                proof.pure[rhs] = nothing
+            elseif Meta.isexpr(body, :block)
+                _rw_note_dense_block!(Set{Symbol}((binding.args[1],)), body, proof)
             end
         end
         return empty!(dense)
     end
     name in proof.typed && return empty!(dense)
     rhs isa Symbol && rhs in dense && return
-    Meta.isexpr(rhs, :call, 2) && rhs.args[1] isa GlobalRef &&
-        rhs.args[1] == _rw_helper(:_native_broadcast_materialize) || return empty!(dense)
-    bc = rhs.args[2]
-    Meta.isexpr(bc, :call) && length(bc.args) in (3, 4) &&
-        bc.args[1] isa GlobalRef && bc.args[1] == _rw_helper(:_native_broadcasted) && bc.args[2] isa GlobalRef &&
-        last(bc.args) isa Symbol && last(bc.args) in dense || return empty!(dense)
-    f = _rw_resolve(bc.args[2], @__MODULE__)
-    if length(bc.args) == 4 && f === (*) && bc.args[3] isa Union{Int,Float32,Float64}
+    bc = _rw_dense_broadcast(rhs)
+    bc !== nothing && last(bc.args) in dense || return empty!(dense)
+    if length(bc.args) == 4 && _rw_resolve(bc.args[2], @__MODULE__) === (*) &&
+            bc.args[3] isa Union{Int,Float32,Float64}
         push!(dense, name)
-    elseif length(bc.args) == 3 && f === exp
+    elseif _rw_dense_unary(bc) !== nothing
         # _rw_call_expr builds a fresh call at each occurrence. Restoring a
         # named operand can replace that call, in which case the proof lapses.
         proof.pure[rhs] = nothing
@@ -3847,7 +3878,8 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
     origins = _RwOrigins(ast.args[1], ast.args[2])
-    dense = parts && asks === true ? _rw_dense_inputs(origins, params) : nothing
+    dense = parts && asks === true ? _rw_dense_inputs(origins.types, params) :
+        !parts && asks isa Dict{Symbol,Any} ? _rw_dense_inputs(asks, params) : nothing
     declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2], dense)
     if asks isa Dict{Symbol,Any}
         # A parameter without a type is unknown, also where the body assigns it.
@@ -3873,7 +3905,14 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     for group in ctx.named, name in (group::_RwNamed).names
         counts[name] = 1
     end
-    while _rw_drop_dead!(body, ctx, _rw_reads!(Dict{Symbol,Int}(), body))
+    while true
+        reads = _rw_reads!(Dict{Symbol,Int}(), body)
+        # A declaration on a separate line still converts at assignment.
+        # Neither dropping the RHS nor checking only its axes performs it.
+        for (name, declaration) in declared
+            Meta.isexpr(declaration, :(::), 2) && (reads[name] = get(reads, name, 0) + 1)
+        end
+        _rw_drop_dead!(body, ctx, reads) || break
     end
     Expr(ast.head, ast.args[1], body)
 end
