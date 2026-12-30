@@ -900,7 +900,7 @@ end
 # A body's translation, the types of its names and the name of its result, or
 # `nothing` for a body outside the grammar.
 Base.@nospecializeinfer function _body_code(
-        ctx::_FusedDecomposition, statements, result, @nospecialize(statics), fused::Bool)
+        ctx::_FusedDecomposition, statements, result, @nospecialize(statics), fused::Bool = false)
     guards = ctx.guards !== nothing ? copy(ctx.guards) : Tuple{Any,Any}[]
     scope, env = Dict{Symbol,Any}(), Dict{Symbol,Any}()
     for (name, value) in pairs(statics)
