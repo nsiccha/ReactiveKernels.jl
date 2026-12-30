@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.31
+
+- `jax_source` now translates `count(mask)` for Boolean arrays, including a
+  computed mask such as `kept .> x`. An empty row contributes zero.
+- `map(f, v, w)` now stops at the shorter vector when the lengths are fixed
+  by the data. Previously JAX could report a size mismatch. If either vector
+  is empty, the result is empty.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
