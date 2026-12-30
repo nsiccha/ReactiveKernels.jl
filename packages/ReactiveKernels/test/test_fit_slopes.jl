@@ -98,7 +98,7 @@ end
 
 # With reversed columns and ones in the upper triangle, row r adds the first
 # k+1-r numbers. Coefficient j contributes to every prefix of length at least j.
-@testset "permuted distances, $k coefficients" for k in (18, 33, 40, 41, 44, 48, 63, 64, 79, 80, 101)
+@testset "permuted distances, $k coefficients" for k in (18, 33, 40:48..., 63, 64, 79, 80, 101)
     R = [Float64(r <= c) for _ in 1:1, r in 1:k, c in 1:k]
     p = reshape(collect(k:-1:1), 1, k)
     s = RK._LSStatistics(k, 1, R, p, zeros(1, k), zeros(1, k), Int[], 0.0, 4096, true)
