@@ -6702,6 +6702,15 @@ function _jax_integer_dtype_test(code, T)
     end
     code * " == " * _jax_dtype(T)
 end
+# The type that the array type `T` declares for its entries. `eltype` gives `Any` where `T` leaves
+# it open. A bound that is an array type, as in `AbstractVector{<:AbstractVector{Float64}}`, still
+# states the dimensions of the entries.
+function _jax_declared_eltype(@nospecialize(T))
+    E = eltype(T)
+    E === Any && Base.unwrap_unionall(T) isa DataType || return E
+    bound = _jax_parameter_bound(T, AbstractArray, 1)
+    bound isa Type && bound <: AbstractArray ? bound : E
+end
 function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     S = _jax_argument_type(x)
     alternatives = _jax_authored_type_alternatives(x)
@@ -6727,8 +6736,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         rank = try ndims(E) catch; nothing end
         rank === nothing && _jax_error("checking authored array rank for ", T)
         R += rank
-        E = eltype(E)
+        E = _jax_declared_eltype(E)
     end
+    ragged = _stored_array(T) && _stored_array(_jax_declared_eltype(T))
     api = ctx.host === nothing ? "jnp" : "np"
     # A static scalar of a function may be a prepared `StaticInt`, an `int`
     # that converts to the default integer: one of a `Bool` or a sized integer
@@ -6749,12 +6759,12 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         R -= 1
     end
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
-    if ctx.host !== nothing && _jax_ragged(T)
+    if ctx.host !== nothing && ragged
         row = "np.asarray(_rk_item)"
         dtype = _jax_authored_dtype_test(ctx, row * ".dtype", E)
         valid = "all(" * row * ".ndim == " * string(R - 1) * " and (" * dtype *
                 ") for _rk_item in " * x.code * ")"
-    elseif ctx.mod.layout === :chains && _jax_ragged(T)
+    elseif ctx.mod.layout === :chains && ragged
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         packed = "jnp.asarray(" * x.code * ".values)"
         packed_dtype = _jax_authored_dtype_test(ctx, packed * ".dtype", E)
