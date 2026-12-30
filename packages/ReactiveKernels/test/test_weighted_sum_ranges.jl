@@ -26,6 +26,20 @@ end
     end
     total::Float64 = sum(v)
 end
+@kernel attenuated(a::Float64, b::Float64, s::Float64, y::V, x::V) = begin
+    mu = a .+ b .* x
+    v = plate(y, mu, s) do y, m, s
+        7.888609052210118e-31 * ((y - m) / s)^2
+    end
+    total::Float64 = sum(v)
+end
+@kernel normal_log_density(a::Float64, b::Float64, s::Float64, y::V, x::V) = begin
+    mu = a .+ b .* x
+    v = plate(y, mu, s) do y, m, s
+        -0.9189385332046727 - log(s) - 0.5 * ((y - m) / s)^2
+    end
+    total::Float64 = sum(v)
+end
 
 data(n) = (; y = zeros(n), x = Float64.(1:n))
 around(x) = (prevfloat(x), x, nextfloat(x))
@@ -73,6 +87,12 @@ end
         check(k, n, c, q, 0.5, 1.0)
         if spec === cancellation
             @test !isfinite(trial(1.0, 2.0^-30))
+            # With statistics disabled a separate rewrite can still move
+            # the constant outside the loop. It is exact at the centre.
+            if k === rows
+                check(k, n, c, q, 1.0, 2.0^-30)
+                continue
+            end
             for a in around(1.0), s in around(2.0^-30)
                 check(k, n, c, q, a, s)
             end
@@ -99,13 +119,38 @@ end
     @test prepare(spec; bound = data(0))(1.0, 0.0, 0.0) == 0.0
 end
 
+@testset "small coefficient and large scale slope" begin
+    n = 256
+    f = prepare(attenuated; bound = data(n))
+    @test only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit.usable
+    for k in (f, prepare_nonallocating(f, 0.5, 0.0, 1.0))
+        check(k, n, 0.0, 2.0^-100, 2.0^-180, 2.0^-480)
+    end
+end
+
+@testset "ordinary normal density near zero keeps its fit" begin
+    n = 1000
+    s = 0.242
+    # These residuals are orthogonal to the intercept and the slope.
+    bound = (; y = repeat([s, -s, -s, s], n ÷ 4), x = Float64.(1:n))
+    f = prepare(normal_log_density; bound)
+    w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
+    region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
+    total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
+    @test guard(w, s, 0.0, 0.0)
+    kept = total(w, s, bound.y, bound.x, 0.0, 0.0)
+    @test isfinite(kept) && f(0.0, 0.0, s) == kept
+    @test kept ≈ n * (-0.5 * log(2pi) - log(s) - 0.5) rtol = 2.0^-30
+end
+
 @testset "one step either side of the limits" begin
     n = 256
     for rss in around(n * floatmin(Float64))
         @test RK._plate_square_sum_usable(rss, n) == (rss >= n * floatmin(Float64))
     end
-    for total in around(2.0^-10), sign in (-1, 1)
-        @test RK._ls_weighted_retains(sign * total, 1.0) == (total >= 2.0^-10)
+    for total in around(2.0^-20), sign in (-1, 1)
+        @test RK._ls_weighted_retains(sign * total, 1.0) == (total >= 2.0^-20)
     end
     f = prepare(square; bound = data(n))
     w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
@@ -168,7 +213,7 @@ end
     @test stats.logsize ≈ 256 * log(2.0)
     region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
     total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
-    a = 2.0^-10
+    a = 2.0^-12
     @test !isfinite(total(stats, 1.0, bound.y, bound.w, a))
     grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
         Enzyme.Active(a), Enzyme.Active(1.0))

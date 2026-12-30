@@ -2509,9 +2509,11 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
         accepted = gensym(:kept)
         push!(hot, Expr(:(=), accepted, Expr(:call, GlobalRef(Base, :isfinite), value)))
-        Expr(:block, Expr(:(=), accepted, false), Expr(:if, condition, Expr(:block, hot...)),
+        # The row program is an alternative to the fit for plate counting,
+        # as in _ls_refusable. The accepted arm already assigned the result.
+        _ls_region_block(Any[Expr(:(=), accepted, false), Expr(:if, condition, Expr(:block, hot...)),
             Expr(:if, Expr(:call, GlobalRef(Base, :!), accepted),
-                _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows])))
+                _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows]), Expr(:block))])
     end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),

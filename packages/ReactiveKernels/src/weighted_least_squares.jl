@@ -420,11 +420,13 @@ struct _LSWeightedTotal{S,ND}
     logscale::Float64
     square::Float64
 end
-# A perturbation of at most eps(Float64) times the magnitude of each of
-# the four parts below then costs at most 4 * eps(Float64) * 2^10 = 2^-40
-# of the total. This limits amplification, not the error of the fit.
+# Normal log densities can be close to zero throughout the neighbourhood
+# of a fit (e.g. at residual scale 0.242). Keep those calls. At this limit
+# perturbing each of the four parts by eps(Float64) times its magnitude
+# costs at most 4 * eps(Float64) * 2^20 = 2^-30 of the total. This limits
+# amplification, not the error of the fit.
 @inline _ls_weighted_retains(total, largest) =
-    isfinite(total) && abs(total) >= largest * 2.0^-10
+    isfinite(total) && abs(total) >= largest * 2.0^-20
 
 # Test the sum before either division. A square rounded to zero can stand
 # for a large answer after scaling. Only the decision and the unscaled sum
