@@ -376,6 +376,23 @@ const wrapped_law = wrap_law(standard_law)
     @test prepare(wrapped_law.inc)(1.0, 1) === 2.0
 end
 
+# The lifted result is already the typed local of the inner endpoint.
+@kernel scoring_law() = begin
+    score(x)::Float64 = plus_one(x)
+end
+@kernel shift_score(child, offset) = begin
+    score(x) = begin; z = child.score(x); return z + offset; end
+end
+const shifted_score = shift_score(scoring_law)
+@kernel use_score(x, offset) = begin; y = shifted_score(offset).score(x); return y; end
+
+@testset "a copied endpoint keeps its conversion on the producing recipe" begin
+    p = prepare(use_score)
+    @test p(1, 1) === 3.0
+    @test_throws InexactError p(1 + im, 1)
+    @test length(p.plan.recipes) == 2  # plus_one and the shift
+end
+
 # A typed local converts the result of plus_one. The other call must
 # receive the unconverted value unless its caller also declares the local.
 @kernel takes_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; return r; end
@@ -547,24 +564,44 @@ end
 end
 @kernel around_law_and_dear_norm(y, l) = begin; (n, lp) = law_and_dear_norm(y, l); return (n, lp); end
 
+@kernel norm_with_feedback(y, mu, log_mu) = begin
+    n = norm_given_mean(y, mu)
+    @recipe mu = n + 1.0
+    @recipe n = norm_given_log(y, log_mu)
+    return (n, mu)
+end
+
 @testset "a plan without the call around it takes the other call" begin
     for kernel in (law_and_norm, around_law_and_norm)
-        # The cheaper call is chosen before its missing argument is asked for. Before its check
-        # ran, the kernel around it answered 6.0 without it.
-        @test_broken prepare(kernel; want = :n, have = (:y, :log_mu))(2.0, 0.5) == 6.0
-        @test_throws PlanningError prepare(kernel; want = :n, have = (:y, :log_mu))
+        by_log = prepare(kernel; want = :n, have = (:y, :log_mu))
+        @test by_log(2.0, 0.5) == 6.0
+        @test_throws MethodError by_log(2.0, 1)
+        @test_throws PlanningError prepare(kernel; want = :n, have = (:y,))
         @test prepare(kernel; want = :n, have = (:y, :mu))(2.0, 0.5) == 6.0
         @test_throws MethodError prepare(kernel; want = :n, have = (:y, :mu))(2.0, 1)
         @test prepare(kernel)(2.0, 0.5, 0.1) == (-5.0, 6.0)
         @test_throws MethodError prepare(kernel)(2.0, 1, 0.1)
     end
     for kernel in (law_and_dear_norm, around_law_and_dear_norm)
-        # `dear("x")` raises: `mu` is computed for the check of the cheaper call. The
-        # kernel around it answered 6.0 as well.
-        @test_broken prepare(kernel; want = :n)(2.0, "x") == 6.0
-        @test_throws MethodError prepare(kernel; want = :n)(2.0, "x")
+        # With only n requested, the three steps that make mu would serve
+        # just the check. The alternative checks y as its second argument.
+        by_log = prepare(kernel; want = :n)
+        @test by_log.plan.cost == 3
+        @test by_log(2.0, "x") == 6.0
+        @test_throws MethodError by_log(2, "x")
         @test prepare(kernel)(2.0, 0.5) == (6.0, 994.0)
     end
+end
+
+@testset "a checked call cannot supply its own argument" begin
+    have = (:y, :log_mu)
+    for (want, expected) in ((:n, 6.0), (:mu, 7.0), ((:mu, :n), (7.0, 6.0)))
+        p = prepare(norm_with_feedback; have, want)
+        @test p(2.0, 0.5) == expected
+        @test_throws MethodError p(2.0, 1)
+    end
+    @test_throws PlanningError prepare(norm_with_feedback; have = (:y,), want = :n)
+    @test prepare(norm_with_feedback; have = (:y, :mu), want = :n)(2.0, 0.5) == 6.0
 end
 
 

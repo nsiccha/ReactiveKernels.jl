@@ -301,6 +301,20 @@ Dependencies shared by several requested values are computed once. Declared
 alternative producers are selected by cost; a cost describes planning
 preference, not a timing measurement.
 
+Suppose two calls can produce the same result. One takes a mean and the
+other takes its logarithm. Even if the first call uses the mean only in an
+argument check, that call still needs the mean. When only the logarithm is
+available, the planner can take the second call and check the logarithm.
+Supplying the result itself bypasses both calls.
+
+The planner first minimizes the cost of the recipes that produce the
+requested values. If argument checks need extra inputs, it estimates the
+cost of reaching each call through those inputs and tries an alternative
+plan. It compares the costs of the complete plans, counting shared work
+once. Several calls can share the same check arguments. The planner does
+not try every combination of those calls, so a cheaper combination can
+remain undiscovered.
+
 ### Choose the inputs for a smaller cut
 
 The calibration's `scaled` value needs only `x` and `slope`. To discover these
