@@ -39,7 +39,8 @@
   fixed too. Re-export affected modules with `jax_source`.
 - Nonempty arrays give the same JAX program as before in a module that already
   had a check. A module that has none but that of `first(x)` or `last(x)` of a
-  vector had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
+  vector, or of a row it computes, such as `rows[1]` after `rows = map(f, x)`,
+  had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
   `runtime_checks = :nan` or `:checkify` it needs our JAX fork and runs through
   `checkify`, and a method branches on its truth values with `jax.lax.cond`.
 

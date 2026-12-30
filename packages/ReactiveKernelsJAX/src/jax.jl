@@ -18198,7 +18198,8 @@ right shape and a check that fails where the function runs. The same holds for
 `findmax(x)` and `findmin(x)`. One case still stops the trace of an empty `x`:
 such an extremum in a module with `runtime_checks = :nan` or `:checkify` that
 has no other check, as a check would make it need the JAX fork named below.
-`first(x)` and `last(x)` do bring a check, so there they need that fork.
+`first(x)`, `last(x)` and `rows[1]` of rows the kernel computes do bring a
+check, so there they need that fork.
 
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
