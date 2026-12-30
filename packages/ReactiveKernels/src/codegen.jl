@@ -14476,7 +14476,9 @@ hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
 When an ordinary native call returns a stored array computed from bound
-data, you get a copy. Related outputs share that copy within one call.
+data, you get a copy. Outputs that use one stored array share its copy
+within one call. A matrix and a view of it that a function returned while
+binding are stored as separate arrays.
 Returning a view can copy its entire parent. A returned input or a view
 of one can still share your storage.
 This covers arrays returned directly, through views, in lists and

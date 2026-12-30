@@ -58,6 +58,10 @@ values. Returning the view alone can also copy the whole matrix to preserve
 its parent and indices. A call returning only `A * q` can read the stored
 matrix in place.
 
+If a function that the kernel calls on bound inputs returns both a matrix and
+a view of it, the two come back as separate arrays. Writing to one does not
+change the other.
+
 The same protection applies to arrays in lists, tuples, immutable records
 and `Ref` cells. A list such as `Any[A, A]` still has two references to one
 array. Lists with abstract element types need a run-time search for shared
