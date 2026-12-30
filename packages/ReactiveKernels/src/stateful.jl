@@ -185,7 +185,7 @@ end
 # `prepare_reactive` program. For a slot in the set, the store site is routed through the
 # injected `__cache_apply__` helper (see `_ReactiveGetterInPlace`).
 function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
-                      mutating_slots::Set{Int} = Set{Int}())
+                      mutating_slots::Set{Int} = Set{Int}(), ops = nothing)
     graph = plan.graph
     slot_index = index[id]
     recipe = get(plan.producer, id, nothing)
@@ -256,7 +256,15 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
         # RGF/type is reused. `k` is unique per recipe (recipe_index is a bijection),
         # and each getter has its own function scope, including the getters for
         # different outputs of one recipe.
-        call = :(__callables__[$k]($(args...)))
+        # With untyped slots Julia otherwise boxes the operation together
+        # with its source at every call. Ask about the operands separately
+        # after running the original operation.
+        call = if ops !== nothing && ops[k] isa _AskedOperation
+            keep = GlobalRef(@__MODULE__, :_owned_copy_beside)
+            :($keep(getfield(__callables__[$k], :f)($(args...)), $(args...)))
+        else
+            :(__callables__[$k]($(args...)))
+        end
         multiple = length(recipe.outputs) != 1
         results = if multiple
             names = [Symbol("__recipe_result_", k, "_", position)
@@ -290,11 +298,11 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
 end
 
 function _getter_ast(plan::Plan, index, recipe_index, id::ValueId;
-                     in_place::Bool = false,
+                     in_place::Bool = false, ops = nothing,
                      mutating_slots::Set{Int} = Set{Int}())
     slot_index = index[id]
     body = Expr(:block)
-    push!(body.args, _ensure_expr(plan, index, recipe_index, id, mutating_slots))
+    push!(body.args, _ensure_expr(plan, index, recipe_index, id, mutating_slots, ops))
     push!(body.args, :(return __slots__[$slot_index][]))
     signature = in_place ?
         Expr(:tuple, :__callables__, :__cache_apply__, :__getters__, :__slots__, :__valid__) :
@@ -308,7 +316,7 @@ function _prepare_getter(plan::Plan, index, recipe_index, id::ValueId;
                          ops::Tuple = Tuple(recipe.op for recipe in plan.recipes))
     in_place = cache_apply !== nothing
     ast = _getter_ast(plan, index, recipe_index, id;
-                      in_place = in_place, mutating_slots = mutating_slots)
+                      in_place = in_place, mutating_slots = mutating_slots, ops = ops)
     in_place ?
         _ReactiveGetterInPlace(compile(ast), ops, cache_apply, ast) :
         _ReactiveGetter(compile(ast), ops, ast)
