@@ -24,9 +24,10 @@ are recorded in the git history only.
 
 ## 0.2.485
 
-- `prepare_nonallocating` now reuses the result of `hcat` on dense numeric
-  matrices when native lowering inlines the call, including joins of matrix
-  slices read by a scan. The value and its gradient each own their storage.
+- `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
+  dense numeric matrices and vectors, including joins with numbers,
+  transposed matrices and reshaped parameter blocks. The value and its
+  gradient each own their storage.
 
 ## 0.2.484
 

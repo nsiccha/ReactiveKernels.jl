@@ -1,6 +1,7 @@
 module NonallocatingMatrixHcatTests
 using ReactiveKernels, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
+using LinearAlgebra: Transpose
 import Enzyme
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 
@@ -38,6 +39,58 @@ const native_join = RK._ConcatenateStep(RK._native_hcat)
     result = MutatingFunctions.apply!!(a, native_join, zeros(2, 0), alias)
     @test result == a == [1.0 2.0; 3.0 4.0]
     @test !Base.mightalias(result, a)
+end
+
+@kernel joined_columns(x::Matrix{Float64}, w) = begin
+    n = size(x, 1)
+    shifted::Matrix{Float64} = x .- 0.125
+    joined = hcat(shifted[2:n, :], x[2:n, 1], transpose(w))
+    squares = sum(abs2, joined)
+end
+
+function column_bytes(k::K, ad::A, g, x, w) where {K,A}
+    k(x, w)
+    ad_value_and_gradient!(ad, g, x, w)
+    (@allocated k(x, w)), (@allocated ad_value_and_gradient!(ad, g, x, w))
+end
+
+@testset "native hcat reads a matrix, a vector and a transpose" begin
+    x = [0.25i - 0.5j for i in 1:5, j in 1:3]
+    w = [0.5i + 0.25j for i in 1:2, j in 1:4]
+    k = prepare_nonallocating(joined_columns, x, w; have = (:x, :w), want = :squares)
+    @test native_join in called_ops(k)
+    ad = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), x, w; active = :x)
+    for (a, b) in ((x, w), (-x, 2 .* w), (x, w))
+        tail = a[2:end, :] .- 0.125
+        expected = sum(abs2, tail) + sum(abs2, a[2:end, 1]) + sum(abs2, b)
+        ref = zero(a)
+        ref[2:end, :] .= 2 .* tail
+        ref[2:end, 1] .+= 2 .* a[2:end, 1]
+        @test k(a, b) == expected
+        g = fill(NaN, size(a))
+        value, dest = ad_value_and_gradient!(ad, g, a, b)
+        @test value == expected && dest === g && g == ref
+        @test column_bytes(k, ad, g, a, b) == (0, 0)
+        @test g == ref
+    end
+end
+
+# The transpose takes the native operation to hcat. Its method can give a
+# dense matrix with precisely the shape and element type of a stored join.
+struct Offset <: Number
+    value::Float64
+end
+Base.hcat(a::Matrix{Float64}, b::Vector{Float64}, w::Transpose{Offset,Matrix{Offset}}) =
+    fill(a[1] + b[1] + parent(w)[1].value, size(a, 1), size(a, 2) + 1 + size(w, 2))
+
+@testset "a transpose with its own hcat retains its method" begin
+    x = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    w = fill(Offset(10.0), 1, 2)
+    k = prepare_nonallocating(joined_columns, x, w; have = (:x, :w), want = :squares)
+    @test native_join ∉ called_ops(k)
+    for a in (x, -x, x)
+        @test k(a, w) == 8 * (2 * a[2, 1] - 0.125 + 10)^2
+    end
 end
 
 # The slices read a dotted computation and its input. Inlining the reader
