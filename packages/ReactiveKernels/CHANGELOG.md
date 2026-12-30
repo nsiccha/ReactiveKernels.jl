@@ -22,13 +22,65 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.472
+## 0.2.477
 
 - **Fixed** wrong results from concurrent calls to the same prepared
   kernel. When a function defined a kernel, a statement or argument
   default could overwrite a variable of that function with the same
   name. Each call now has its own locals. A statement that only reads
   the surrounding variable still sees its current value.
+
+## 0.2.476
+
+- **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying
+  small integers by their counts could change the value or type of a mixed
+  sum. Both `prepare` and `prepare_nonallocating` now sum mixed cell values
+  in the original row order, including inside nested plates. Grouping still
+  evaluates the cell once per distinct row.
+
+## 0.2.475
+
+- When several packages precompile the same inner function, use
+  `ReactiveKernels.with_image_programs(MyPackage) do … end` around a build to
+  look first in Julia's cache for `MyPackage`. This lets an outer function
+  reuse the inner function it was compiled with. Builds outside the block
+  still search packages in load order.
+
+## 0.2.474
+
+- When several child calls can produce the same result, planning now
+  considers the work needed for their argument checks. A call whose
+  argument is unavailable or depends on its own result can give way to
+  another call. The selected call still checks its declared arguments.
+- Wrapping a kernel with a typed result keeps the conversion on the
+  recipe that produces it and avoids a redundant identity step.
+  **Breaking:** supplying that result through an internal alias in
+  `have` can now raise `MethodError` where a wrapper lost the type
+  check. Supply a value of the declared type, such as `4.0` for
+  `Float64`, or let the recipe compute it.
+
+## 0.2.473
+
+- With bounds checks forced on, a plate that sums over dense matrices with matching
+  axes can now use the same vector loop as a handwritten sum over `eachindex(A, B)`.
+  The last digits can change when the compiler groups the terms differently.
+
+## 0.2.472
+
+- Recompute results of methods that inspect an array type in a plain function or
+  an indirectly called kernel. For example, a view could pass as an `Array` and
+  a newly made vector could fail `isa Vector`. The CPU can now use Julia arrays
+  for those calls, which can allocate.
+- **Breaking:** if a branch or loop requires a copy that would change an
+  input type the kernel inspects, the error now names the input. With explicit
+  storage, `launch!` can report it before the first step runs. Give the
+  reassigned array its own name or pass an ordinary array.
+- A list such as `[q, q]` keeps both references to the same vector. A write
+  through one reaches the other. Recompute results that depend on this sharing,
+  including in comprehensions and plates. Keeping a vector in several places or
+  replacing a vector can require Julia arrays.
+- On the CPU without a backend, a kernel's `catch` can now handle a
+  `BoundsError` at a read or write in the item's storage, including in a helper.
 
 ## 0.2.471
 

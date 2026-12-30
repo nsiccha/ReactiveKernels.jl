@@ -73,7 +73,7 @@ function made_as_told end
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)
     entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
-        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g)
+        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g, T)
     _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
     out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
     status(arena) == 0 || return out
@@ -130,6 +130,12 @@ end
 @inline made(::Arena, f::F, arguments...) where {F} = f(arguments...)
 @inline made(arena::Arena, ::typeof(Base.vect), a::Number, others::Vararg{Number,N}) where {N} =
     _made_of(arena, Base.promote_typeof(a, others...), (N + 1,), (a, others...))
+@inline function made(arena::Arena, ::typeof(Base.vect), a::V, others::Vararg{V,N}) where {V<:ArenaArray{<:Number,1},N}
+    # One place distinguishes two lists of the same vectors, also for ===.
+    tag = allocate(arena, Int, (1,))
+    status(arena) == 0 && _write!(tag, N + 1, 1)
+    ArrayList((a, others...), tag)
+end
 @inline made(arena::Arena, ::typeof(getindex), ::Type{T}, entries::Vararg{Number,N}) where {T<:Number,N} =
     _made_of(arena, T, (N,), entries)
 # `order` gives the position in `entries` of the entry stored at `k`.

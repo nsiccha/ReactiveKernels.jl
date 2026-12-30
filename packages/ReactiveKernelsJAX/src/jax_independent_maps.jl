@@ -1069,9 +1069,11 @@ end
 
 const _PY_CHECK_CALL = r"\b_rk_(?:check|reject)\("
 const _PY_CHECK_STATEMENT = r"^( *)(?:if (.*): )?(_rk_check|_rk_reject)\((.*), (\"(?:[^\"\\]|\\.)*\")\)$"
-# An access in its empty-axis form (`_jax_empty_axis_select`): the sizes it
-# reads, and its check's message.
-const _PY_EMPTY_ACCESS = r" if ((?:[\w.]+(?:\[\d+\])? != 0(?: and )?)+) else _rk_empty_access\("
+# An access in a form for an empty axis (`_jax_empty_axis_select`,
+# `_jax_note_read!`): the sizes it reads. One with its own check, and that
+# check's message.
+const _PY_SHAPE_TEST = r" if ((?:(?:len\([\w.\[\]]+\)|[\w.]+(?:\[\d+\])?) != 0(?: and )?)+) else "
+const _PY_EMPTY_ACCESS = Regex(_PY_SHAPE_TEST.pattern * raw"_rk_empty_access\(")
 const _PY_EMPTY_MESSAGE = r"\"BoundsError: attempt to access an empty axis of (?:[^\"\\]|\\.)*\""
 const _JAX_HOLDS = "<holds>"
 

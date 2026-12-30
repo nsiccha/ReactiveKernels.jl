@@ -3,6 +3,8 @@ using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 module NativeTypeQueryFixtures
 using ReactiveKernels
 
+include("fixtures/open_plate_programs.jl")
+
 # Each structural stage reads both preceding values. The mathematical graph
 # has O(depth) recipes, but recursively substituted result-type expressions
 # used to contain O(2^depth) calls. Depth is authored structure, never data.
@@ -94,9 +96,12 @@ end
         reader = prepare(spec)
         @test typeof(reader.f) === typeof(prepare(spec).f)
         ast = deepcopy(code_expr(reader))
-        push!(counts, F.count_query(ast))
+        # A change in depth can move both loops and their queries between
+        # the caller and separate plate programs. Count them together.
+        full = F._open_plate_programs(ast)
+        push!(counts, F.count_query(full))
         push!(sizes, sizeof(sprint(Base.show_unquoted, ast)))
-        @test F.count_head(ast, :for) == 2
+        @test F.count_head(full, :for) == 2
         for n in (0, 3, 17), gain in (0.7, 1.3)
             groups = [sin.(1.0:n), Float64[], cos.(1.0:(n ÷ 2))]
             original = deepcopy(groups)
@@ -105,7 +110,7 @@ end
             derivative = sum(xs -> sum(x -> F.plate_derivative(x, gain, depth), xs;
                                        init=0.0), groups; init=0.0)
             bound = prepare(spec; bound=(; groups))
-            @test F.count_head(code_expr(bound), :for) == 2
+            @test F.count_head(F._open_plate_programs(code_expr(bound)), :for) == 2
             @test reader(groups, gain) ≈ expected
             @test bound(gain) ≈ expected
             for (k, args) in ((reader, (groups, gain)), (bound, (gain,)))

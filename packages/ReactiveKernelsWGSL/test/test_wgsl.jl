@@ -179,6 +179,11 @@ function wgsl_twice(x, n)
     end
     s + a
 end
+# A shader with the present scale in its text would silently keep that value
+# after the author changed it. Only a constant can stand in for an input.
+global wgsl_scale::Float64 = 2.5
+wgsl_using_scale(x) = wgsl_scale * x
+const wgsl_no_scale = nothing
 # An input that is also a result, and one with the name that the codes of the items have.
 @kernel wgsl_through(x::Float64, failures::Float64) = begin
     z = x / 2 + failures
@@ -195,6 +200,8 @@ wgsl_numbers(x, y, n) = (sin(x), cos(x), tan(x), atan(x), atan(x, y), asin(x / 4
     of(name, f, types, example...; outputs = Float64) = wgsl_source(Procedure(name; inputs = [Symbol(:x, k) => T for (k, T) in enumerate(types)],
         outputs = (:r,), types = (; r = outputs), body = [Call(:r, FunctionCallee(name, f), Tuple(Symbol(:x, k) for k in eachindex(types)))]), example...)
     twice = of(:twice, wgsl_twice, (Float64, Int), 1.0, 3)
+    @test_throws "a global whose value is not constant" of(:scale, wgsl_using_scale, (Float64,), 1.0)
+    @test ReactiveKernelsWGSL._operand(GlobalRef(@__MODULE__, :wgsl_no_scale)) === nothing
     errors = of(:errors, wgsl_errors, (Int, Int, Float64), 1, 1, 1.0)
     K = length(wgsl_numbers(1.0, 1.0, 1))
     numbers = of(:numbers, wgsl_numbers, (Float64, Float64, Int), 1.0, 1.0, 1; outputs = NTuple{K,Float64})
@@ -1911,7 +1918,7 @@ end
 # largest entry so far and a sum beside it, which the storage holds in two arrays.
 using ReactiveKernels.LogExpFunctions: logsumexp
 @traceable wgsl_less(U) = U .- logsumexp(U; dims = 1)
-# A set of simplexes, one in each column, as ReactiveKernelsPPL makes them.
+# Apply the PPL simplex transform to each column and return log probabilities.
 @traceable function wgsl_log_simplexes(U)
     j = 1:size(U, 1)
     w = U ./ sqrt.(j .* (j .+ one(eltype(U))))
@@ -1932,7 +1939,10 @@ end
 @kernel wgsl_logsumexp32(q::Vector{Float32}, X::Matrix{Float32}) = begin
     lp::Float32 = sum(logsumexp(X .* q[1]; dims = 1))
 end
+# Exercise the issparse check that SparseArrays adds to vcat in wgsl_log_simplexes.
+import SparseArrays
 @testset "wgsl_source: logsumexp along an axis" begin
+    @test Base.get_extension(ReactiveKernelsWGSL, :ReactiveKernelsWGSLSparseArraysExt) !== nothing
     want = (:columns, :rows, :both, :whole, :given, :part, :turned, :less, :simplexes)
     X = [1.0 2.0 -3.0; 3.0 4.0 0.5]
     source = wgsl_source(wgsl_logsumexp, 0.3, X; want)

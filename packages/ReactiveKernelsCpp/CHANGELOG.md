@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.30
+
+- **Fixed:** a NaN constant with another sign or payload than `NaN` keeps its bits in the C++ from
+  `cpp_source`. Such a value can be spliced into a kernel with `@eval` and `$`. It was
+  written as the usual NaN, so `x === $value` gave `false` in C++ where Julia gives `true`, without
+  an error. `ProceduresCpp.cpp_function` does the same; its text needs the current `cpp_prelude()`.
+
 ## 0.1.29
 
 - With the default runtime, the C++ from `cpp_source` for `vec(A)` of a matrix or

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.42
+
+- **Fixed:** `cld`, and `div` and `rem` with `RoundUp` or `RoundNearest`, could give another whole
+  number than Julia for floats: `cld(3, 0.3)` was 10 instead of 11. Export modules that use them
+  again. With an infinite divisor, `mod`, `fld` and these functions now give what the Julia version
+  that exports gives, such as `cld(1.0, Inf) == 0` from Julia 1.13 on.
+- **Fixed:** the module of an input declared `AbstractVector{<:AbstractVector{Float64}}`, or with
+  another bound that is an array type, rejected valid calls unless only `prepare_data` read the
+  input. Export it again. Where the input reaches the compiled function, a bound that leaves the
+  number of dimensions open, such as `<:AbstractArray{Float64}`, is refused at export.
+
+## 0.1.41
+
+- **Fixed:** you can put a module function in an arm of your own
+  `jax.lax.cond` when an array it reads is empty. A read such as `x[1]`,
+  `x[length(y)]`, `first(x)` or `X[1, :]`, or a write `x[1] = v`, stopped the
+  whole program with `IndexError: index is out of bounds for axis 0 with
+  size 0` while JAX traced it, also where the arm is not taken. If the
+  function does run, the access now raises Julia's `BoundsError` like any
+  failed runtime check. `first` and `last` in an `if` inside the kernel are
+  fixed too. Nonempty arrays give the same JAX program as before. Re-export
+  affected modules with `jax_source`.
+
 ## 0.1.40
 
 - `jax_source` maps the independent steps of a loop with `jax.vmap` again when

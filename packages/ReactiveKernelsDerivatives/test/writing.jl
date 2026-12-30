@@ -431,9 +431,13 @@ struct Weighted
     w::Vector{Float64}
 end
 into_weights(d::Weighted, a) = (d.w[1] = 7.0; a)
+change_on_vector(x::Float64) = x
+change_on_vector(x::Numbers) = (x[1] = 7.0; x[1])
 const WRITES_UNDER_A_DOT = [(x, v) -> sum(twice.(Changes(x))), (x, v) -> sum(broadcast(twice, Changes(x))), (x, v) -> sum((a -> 2.0).(Changes(x))), (x, v) -> (y = zeros(2); y .= twice.(Changes(x)); sum(y)),
     (x, v) -> sum(twice.(Changes(x)) .+ 1.0), (x, v) -> maximum(twice.(Changes(x))), (x, v) -> sum(one_of.([1.0, 2.0], Changes(x))), (x, v) -> sum(twice.(Steps(x))), (x, v) -> sum(one_of.(Lazy(x), [1.0, 2.0])),
-    (x, v) -> sum(scaled.(Changes(x); by = v)), (x, v) -> sum(into_weights.(Ref(Weighted(x)), [1.0, 2.0]))]
+    (x, v) -> sum(scaled.(Changes(x); by = v)), (x, v) -> sum(into_weights.(Ref(Weighted(x)), [1.0, 2.0])),
+    (x, v) -> (d = Weighted(x); f = a -> into_weights(d, a); sum(x .* f.([v, v]))),
+    (x, v) -> sum(change_on_vector.([v]) .+ change_on_vector.([x]))]
 # In a package of its own: a method of `+` that writes would count for all that is open here.
 const OF_LAWS = Core.eval(Base.__toplevel__, :(module OfLaws
     using LinearAlgebra

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.10
+
+- `wgsl_source` recognizes constants in Julia 1.14's compiled code. An integer
+  addition in a loop could stop the export at `Base.add_int`. A read of a
+  changing global is refused on earlier Julia versions too. Pass its value as
+  an input so the shader can see changes.
+- On Julia 1.13, loading SparseArrays could prevent export of a dense `vcat`,
+  including a matrix passed to `logsumexp` along an axis.
+- `wgsl_precision` keeps the kernel's names and the calls in an expression
+  even when an inlined function has no line number. This applies to both
+  ordinary precision and `pairs = true`.
+
 ## 0.1.9
 
 - `wgsl_source` supports the new check for a shared scale in a summed `plate`.
