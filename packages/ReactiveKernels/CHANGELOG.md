@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.474
+
+- **Fixed** a crash (signal 11) on Julia 1.12 and later when a program of
+  `prepare_nonallocating` is an argument of a kernel prepared with
+  `vectorize(...; reuse = true)`. Before RK fills an array again, it asks
+  whether an argument still holds it. That search went from the globals named
+  in the program's source on into the tables of Julia's compiler. It now looks
+  at the value of such a global and stops there.
+
 ## 0.2.473
 
 - With bounds checks forced on, a plate that sums over dense matrices with matching
