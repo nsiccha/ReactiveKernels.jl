@@ -598,6 +598,7 @@ end
 end
 const METHOD_DRIVER = raw"""
 import importlib.util, sys
+from pathlib import Path
 import jax, jax.numpy as jnp
 from jax.experimental import checkify
 wrapped = sys.argv[1] == "debug_check"
@@ -616,7 +617,7 @@ for k, path in enumerate(sys.argv[2:]):
     spec = importlib.util.spec_from_file_location("rk_module_%d" % k, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    f = getattr(module, path.rsplit("/", 1)[1][:-3])
+    f = getattr(module, Path(path).stem)
     f = checkify.checkify(f) if wrapped else f
     y = jnp.array([0.5, 1.0])  # float64 once a module is loaded
     for x in ([], [3.0, -1.0]) if k else ([], [3.0], [3.0, -1.0], [-4.0, 7.0, 7.0]):
