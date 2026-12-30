@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- **Breaking:** a child kernel can now raise `MethodError` for an argument
+  of the wrong type that previously slipped through. This includes calls
+  inside a kernel passed as an input and calls whose plate rows are bound.
+  Supply the declared type or widen the argument declaration. Empty plates
+  still make no child calls.
+- Two calls can share a computation while checking their own arguments.
+  Asking for just one result no longer requires the other call's arguments.
+- A typed local keeps its conversion when a kernel is inlined or when
+  `merge(...; replace = :mu)` replaces a different name for the same
+  computation. An untyped local keeps the original value.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
