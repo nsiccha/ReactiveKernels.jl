@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.14
+
+- The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
+  Asking for the slope alone still gives an `ArgumentError` on empty input.
+  With this smaller program Julia can inline the call with reusable storage.
+
 ## 0.1.13
 
 - When two empty sums share a factor, `gradient_kernel` now keeps their
