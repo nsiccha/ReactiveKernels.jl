@@ -237,6 +237,17 @@ end
     @test interpret(p, v, w, false) == -5.0
     @test_throws "input `q`" prepare_nonallocating(p)(v, w, false)
     @test_throws "input `q`" storage_needed(p, v, w, false)
+    # This time the question is about a separate array.
+    separate = Procedure(:separate; inputs = [:q => typeof(v), :other => typeof(w), :r => V, :on => Bool],
+        outputs = (:total, :out), types = (; total = Float64, out = Float64),
+        body = [If(:on, [Assign(:q, :other)]), Call(:total, KernelCallee(direct; want = :total), (:q,)),
+            Call(:out, KernelCallee(direct; want = :child), (:r,))])
+    one = prepare_nonallocating(separate)
+    for on in (false, true)
+        args = (v, w, Q[:, 1], on)
+        @test one(args...) == interpret(separate, args...)
+        @test bytes(one, args) == 0
+    end
 end
 
 end

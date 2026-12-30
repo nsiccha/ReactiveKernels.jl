@@ -165,16 +165,16 @@ function device_function(p::Procedure)
     union!(t.own, (names[n] for n in own))
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
-    asks = any(_asks_input, callees(p)) || any(n -> type_of(p, n) <: Function, p.inputs)
+    observed = _observed_inputs(p)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
-        if asks && (n in own || n in updated)
+        if n in observed && (n in own || n in updated)
             entry = Expr(:call, _own(:_check_copy), entry, QuoteNode(n))
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
-            Expr(:call, _own(n in own ? :load_own : asks ? :load_as_given : :load_input), :arena, entry)
+            Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -608,6 +608,40 @@ end
 # just as for one array shared by several slots.
 _asks_input(c) = false
 _asks_input(c::Mapped) = _asks_input(c.callee)
+# A question in a separate call does not constrain a joined input. Follow
+# names that can refer to the same array, including parallel assignments and
+# loop-carried names. A call may return any one of its arguments.
+function _observed_inputs(p)
+    observed = Set{Symbol}()
+    functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
+    isempty(functions) && !any(_asks_input, callees(p)) && return observed
+    sources = Dict{Symbol,Vector{Symbol}}()
+    function visit(steps)
+        for s in steps
+            if s isa Call
+                if _asks_input(s.callee) || any(in(functions), s.inputs)
+                    union!(observed, s.inputs)
+                end
+                for n in s.outputs
+                    append!(get!(Vector{Symbol}, sources, n), s.inputs)
+                end
+            elseif s isa Assign
+                for (n, src) in zip(s.destinations, s.sources)
+                    push!(get!(Vector{Symbol}, sources, n), src)
+                end
+            end
+            foreach(visit, Procedures.blocks(s))
+        end
+    end
+    visit(p.body)
+    pending = collect(observed)
+    while !isempty(pending)
+        for n in get(sources, pop!(pending), ())
+            n in observed || (push!(observed, n); push!(pending, n))
+        end
+    end
+    observed
+end
 # A loop or branch that joins this name requires a single owned representation.
 # Refuse a copy that would change the answer before the first step runs.
 @inline _check_copy(x, name) = x
