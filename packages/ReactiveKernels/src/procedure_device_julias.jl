@@ -357,7 +357,7 @@ _named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m i
 # can lead back to a question that has not been visited yet.
 _user_function(@nospecialize(f)) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f))
 _specific_array(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && U.name !== Base.typename(AbstractArray), T)
-_lowered_asks(@nospecialize(f), known) = _user_function(f) && _in_methods(_type_question, typeof(f), known)
+_lowered_asks(@nospecialize(f), known) = _held_question(f, known) !== nothing
 _type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :static_parameter) || _is_firm(x) || x === sizeof || x === isa, named)
 # A write to a global or a captured value is visible even if the slot
 # abandons its own arrays. In particular a counter can be a Ref in a closure.
@@ -393,12 +393,14 @@ function _in_methods(test, @nospecialize(F), known)
 end
 # A function can be bound under a field name. Follow records and captures, including
 # fields declared as Any, without reading entries of the data or calling getproperty.
-function _held_question(@nospecialize(x), known, seen = Base.IdSet{Any}())
+function _held_question(@nospecialize(x), known, seen = nothing)
     x isa Union{ProceduresDevice._HoldsNone,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
-    _lowered_asks(x, known) && return x
     T = typeof(x)
-    isstructtype(T) && !(x in seen) || return nothing
+    _user_function(x) && _in_methods(_type_question, T, known) && return x
+    isstructtype(T) && fieldcount(T) > 0 || return nothing
     x isa Union{Tuple,NamedTuple,Ref,Core.Box} || !_ours_or_julias(parentmodule(T)) || return nothing
+    seen === nothing && (seen = Base.IdSet{Any}())
+    x in seen && return nothing
     push!(seen, x)
     _first_found(i -> isdefined(x, i) ? _held_question(getfield(x, i), known, seen) : nothing, 1:fieldcount(T))
 end

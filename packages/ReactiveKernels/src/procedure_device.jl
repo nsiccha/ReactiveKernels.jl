@@ -780,16 +780,23 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
     end
     _device_binding(c, known, retry)
 end
-function _input_function_asks(@nospecialize(T), known)
+function _input_function_asks(@nospecialize(T), known, captured = false)
     if T <: Function
         isconcretetype(T) || return true
         !_ours_or_julias(parentmodule(T)) && _in_methods(_type_question, T, known) && return true
+    elseif captured
+        # A reassigned variable or an Any field can hold an asking function
+        # whose identity the declaration of this input does not reveal.
+        T <: Union{ProceduresDevice._HoldsNone,AbstractArray} && return false
+        isconcretetype(T) || return true
+    elseif !(T <: Union{Tuple,NamedTuple})
+        return false
     end
-    T <: Union{Function,Tuple,NamedTuple} && isconcretetype(T) || return false
+    isconcretetype(T) && isstructtype(T) && fieldcount(T) > 0 || return false
     seen = get!(() -> Base.IdSet{Any}(), known, _input_function_asks)
     T in seen && return false
     push!(seen, T)
-    any(S -> _input_function_asks(S, known), fieldtypes(T))
+    any(S -> _input_function_asks(S, known, captured || T <: Function), fieldtypes(T))
 end
 # A kernel whose joined lists are copied, for a step that writes to its results.
 struct _OwnResults{K}

@@ -614,7 +614,7 @@ end
 _names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) &&
     (Meta.isexpr(ex, :macrocall) && _user_function(value(ex.args[1])) || _asks_by_name(ex isa Function ? ex : value(ex), known, level))
 _asks_by_name(x::Union{Tuple,NamedTuple}, known, level) = any(f -> _asks_by_name(f, known, level), x)
-_asks_by_name(@nospecialize(f), known, level) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) && _level_of(f, known) >= level
+_asks_by_name(@nospecialize(f), known, level) = f isa Function ? _user_function(f) && _level_of(f, known) >= level : _lowered_asks(f, known)
 # Whether this names a marked function that tells another kind of array from an `Array`, or that
 # calls one that does: a question only beside data of such a kind.
 _names_telling_kind(known) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _tells_kind_by_name(ex isa Function ? ex : value(ex), known)

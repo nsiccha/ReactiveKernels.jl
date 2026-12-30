@@ -89,6 +89,23 @@ end
 struct Holder
     field::Any
 end
+const held = Holder(isvec)
+const closed = let f = isvec; x -> f(x) end
+const reassigned = let
+    f = nothing
+    call = x -> f(x)
+    f = isvec
+    call
+end
+const closed_field = let data = held; x -> data.field(x) end
+const closed_sum = let f = x -> sum(abs2, x); x -> f(x) end
+@kernel captured_function(q::V) = begin
+    field::Float64 = held.field(q) ? 1.0 : -1.0
+    captured::Float64 = closed(q) ? 1.0 : -1.0
+    boxed::Float64 = reassigned(q) ? 1.0 : -1.0
+    record::Float64 = closed_field(q) ? 1.0 : -1.0
+    total::Float64 = closed_sum(q)
+end
 @kernel with_function(q::V, f) = begin; out::Float64 = f(q) ? 1.0 : -1.0; end
 @kernel with_field(q::V, f) = begin; out::Float64 = f.field(q) ? 1.0 : -1.0; end
 @kernel reduction(q::V, f) = begin; out::Float64 = f(q); end
@@ -100,6 +117,12 @@ end
     data = [0.5, 1.5]
     for want in compares.want_names
         check(compares, want, [(q, data) for (q,) in columns], (Q, Shared(data)); in_storage = want === :parameters)
+    end
+    for want in captured_function.want_names
+        check(captured_function, want; in_storage = want === :total)
+    end
+    for f in (reassigned, closed_field)
+        check(with_function, :out, [(q, f) for (q,) in columns], (Q, f))
     end
     for f in (isvec, x -> typeof(x) == Vector{Float64}, let T = V; x -> typeof(x) == T end)
         check(with_function, :out; bound = (; f))
