@@ -160,9 +160,10 @@ end
     @test !guard(w, nextfloat(edge), 1.0, 0.0)
 end
 
-@kernel grouped(q::V, s::Float64, g::Vector{Int}, y::V) = begin
+@kernel grouped(q::V, s::Float64, g::Vector{Int}, y::V, w::V) = begin
     mu = q[g]
-    cells = plate(y, mu, s) do y, m, s
+    scales = s .* w
+    cells = plate(y, mu, scales) do y, m, s
         ((y - m) / s)^2
     end
     total::Float64 = sum(cells)
@@ -178,19 +179,23 @@ end
 @testset "grouped and mixed fits" begin
     n = 1024
     levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n))
-    for (spec, bound, shared) in ((grouped, levels, ()),
+    # Distinct scales keep the grouped rows from collapsing to four cells.
+    for (spec, bound, shared) in ((grouped, (; levels..., w = 1 .+ (1:n) ./ n), ()),
             (mixed, (; levels..., x = Float64.(1:n)), (Enzyme.Active(0.0),)))
         f = prepare(spec; bound)
         @test only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit.usable
+        weights = spec === grouped ? inv.(bound.w).^2 : ones(n)
+        by_level = [sum(weights[j:4:end]) for j in 1:4]
+        W = sum(weights)
         for (a, s) in ((2.0^-550, 2.0^-500), (0.25, 1.0), (0.0, 1.0))
             q = fill(a, 4)
             dq = zero(q)
             grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
                 Enzyme.Duplicated(q, dq), Enzyme.Active(s), shared...)
             z = a / s
-            @test value ≈ n * z^2 rtol = 2.0^-40
-            @test dq ≈ fill((n ÷ 4) * 2z / s, 4) rtol = 2.0^-40
-            @test grad[2] ≈ -n * 2z^2 / s rtol = 2.0^-40
+            @test value ≈ W * z^2 rtol = 2.0^-40
+            @test dq ≈ by_level .* (2z / s) rtol = 2.0^-40
+            @test grad[2] ≈ -W * 2z^2 / s rtol = 2.0^-40
             if spec === mixed
                 @test grad[3] ≈ sum(1:n) * 2z / s rtol = 2.0^-40
             end
@@ -207,19 +212,20 @@ end
 end
 
 @testset "opposite row logs" begin
-    bound = (; y = zeros(256), w = repeat([0.5, 2.0], 128))
+    bound = (; y = zeros(256), w = exp2.([-128:-1; 1:128] ./ 256))
     f = prepare(log_weights; bound)
     stats = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
-    @test stats.logsize ≈ 256 * log(2.0)
+    @test stats.logsize ≈ 2 * sum(1:128) * log(2.0) / 256
     region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
     total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
-    a = 2.0^-12
+    a = 2.0^-14
     @test !isfinite(total(stats, 1.0, bound.y, bound.w, a))
     grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
         Enzyme.Active(a), Enzyme.Active(1.0))
-    @test value ≈ 128 * 4.25 * a^2 atol = 2.0^-40
-    @test grad[1] ≈ 2 * 128 * 4.25 * a rtol = 2.0^-40
-    @test grad[2] ≈ 256 - 2 * 128 * 4.25 * a^2 rtol = 2.0^-40
+    W = sum(inv.(bound.w).^2)
+    @test value ≈ sum(log, bound.w) + W * a^2 atol = 2.0^-40
+    @test grad[1] ≈ 2W * a rtol = 2.0^-40
+    @test grad[2] ≈ 256 - 2W * a^2 rtol = 2.0^-40
 end
 
 @kernel with_mean(a::Float64, b::Float64, s::Float64, y::V, x::V, w::V) = begin
