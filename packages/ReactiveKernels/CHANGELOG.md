@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.472
+
+- **Fixed** wrong results from concurrent calls to the same prepared
+  kernel. When a function defined a kernel, a statement or argument
+  default could overwrite a variable of that function with the same
+  name. Each call now has its own locals. A statement that only reads
+  the surrounding variable still sees its current value.
+
 ## 0.2.471
 
 - **Fixed** ordinary native `prepare` returning its stored array when a

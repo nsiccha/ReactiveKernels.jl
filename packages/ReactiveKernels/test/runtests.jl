@@ -87,6 +87,7 @@ const _MATRIX_CORE_TESTS = (
     "test_gaussian_projection.jl",
     "test_authoring.jl",
     "test_captured_names.jl",
+    "test_statement_names.jl",
     "test_slurped_names.jl",
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
