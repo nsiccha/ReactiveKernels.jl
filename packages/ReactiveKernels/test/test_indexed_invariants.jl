@@ -613,4 +613,92 @@ end
     end
 end
 
+# Check the number actually read by the threshold comparison, including in
+# the body of a retained plate. An unused constant would not suffice.
+function bound_counts!(counts, constants, x)
+    x isa ReactiveKernels._PlateProgram && return bound_counts!(counts, constants, x.ast)
+    x isa Expr && !(x.head in (:quote, :inert)) || return counts
+    if Meta.isexpr(x, :call, 3) && first(x.args) == GlobalRef(Base, :>=)
+        slot = ReactiveKernels._constant_slot(x.args[2])
+        slot === nothing || push!(counts, constants[slot])
+    end
+    foreach(a -> bound_counts!(counts, constants, a), x.args)
+    counts
+end
+bound_counts(k) = bound_counts!(Any[], k.constants, k.ast)
+counts_rows(k) = occursin("indexed_reads#", sprint(show, code_expr(k; cells=true)))
+
+@kernel cheap_column(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? value : -value
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+
+@testset "A fixed column counts the bound rows once per binding" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    cache = PreparationCache()
+    bind(events) = prepare!(cache, one_column_choices; bound=(; events))
+    # Keep both the types and the number of distinct rows fixed. Only the
+    # length of the last row moves us across the cutoff of 20 * 5 reads.
+    full(m) = [Bool[isodd(i >> j) for j in 0:4] for i in 1:m]
+    rows(n) = push!(full(19), Bool[false, false], Bool[j == 1 for j in 1:n])
+    a, b = rows(2), rows(3)
+    first = bind(a)
+    kept = prepare_nonallocating(first, p)
+    for (events, total) in ((a, 99), (b, 100), (a, 99), (rows(4), 101))
+        k = bind(events)
+        reused = prepare_nonallocating(k, p)
+        @test k.f === first.f
+        @test reused.f === kept.f
+        expected, slope = reference_gradient(p[:, 2:2], events, false)
+        for reader in (k, reused)
+            @test bound_counts(reader) == [total]
+            @test !counts_rows(reader)
+            @test ReactiveKernels._indexed_data_safe((reader.constants, p))
+            @test table_depths!(Int[], reader.ast) == [0, 0]
+            @test reader(p) ≈ expected
+        end
+        @test filled_entries(k, p)[2] == (total >= 100 ? 10 : 0)
+        @test filled_entries(k, vcat(p, p[1:1, :]))[2] == 0
+        ad = prepare_ad(k, backend, p; active=:p)
+        actual, gradient = ad_value_and_gradient(ad, p)
+        @test actual ≈ expected
+        @test gradient ≈ hcat(zero(slope), slope)
+        @test bound_counts(first) == bound_counts(kept) == [99]
+        @test first(p) ≈ reference(p[:, 2:2], a, false)
+        @test kept(p) ≈ first(p)
+    end
+    @test nodes(first.ast) == nodes(bind(full(25)).ast)
+    @test_throws BoundsError bind(b)(p[:, 1:1])
+    bad = copy(p)
+    bad[1, 2] = -1.0
+    @test_throws DomainError bind(b)(bad)
+    for data in (Vector{Bool}[], [Bool[]])
+        @test filled_entries(bind(data), p[:, 1:1]) == (0.0, 0)
+    end
+    @test ReactiveKernels._indexed_row_total(Vector{Vector{Bool}}(undef, 2)) === nothing
+
+    # A live column extent or an unbound outer domain keeps the original
+    # counter and adds no bound value. The same holds for a live weight row.
+    both = prepare(indexed_log_choices; bound=(; events=b))
+    weighted = prepare(weighted_column; bound=(; events=b))
+    for reader in (prepare(one_column_choices), both, prepare_nonallocating(both, p), weighted)
+        @test counts_rows(reader)
+        @test isempty(bound_counts(reader))
+        @test !any(r -> r.source isa ReactiveKernels._IndexedRowTotal, reader.plan.recipes)
+    end
+    @test filled_entries(both, p)[2] == 2length(p)
+    cheap = prepare(cheap_column; bound=(; events=b))
+    @test !any(r -> r.source isa ReactiveKernels._IndexedRowTotal, cheap.plan.recipes)
+    @test isempty(table_depths!(Int[], cheap.ast))
+    weights = [ones(length(row)) for row in b]
+    pop!(weights[end])
+    @test_throws DimensionMismatch weighted(weights, p)
+end
+
 end

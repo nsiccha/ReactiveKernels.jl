@@ -436,6 +436,160 @@ _indexed_break_even(formula) = formula === :input ? 10 :
     min(first(formula) in (:rk_log1pexp, :rk_log1pexp_nonpositive, :log1pexp) ? 4 :
         first(formula) === :exp ? 5 : 10, _indexed_break_even(last(formula)))
 
+# Source of a bound Int, independent of recipe numbering. The other columns
+# of the outer domain can include row multiplicities. They constrain its
+# axes but do not multiply the number of reads of a representative.
+struct _IndexedRowTotal
+    domain::Tuple{Vararg{ValueId}}
+    column::Int
+end
+
+# Check the authored expression before reading a plate's kernel. Reading
+# that field of an unspecialized operation boxes a copy, even on a miss.
+_indexed_column_read(x) = Meta.isexpr(x, :ref, 3) && x.args[3] isa Int
+function _indexed_has_column(x)
+    x isa Expr && !(x.head in (:quote, :inert)) || return false
+    _indexed_column_read(x) || any(_indexed_has_column, x.args)
+end
+
+# A column read alone does not justify walking the rows. Require a use
+# in a scalar expression recognized by the same reader as the lowering.
+function _indexed_formula_use(x, name)
+    x isa Expr && !(x.head in (:quote, :inert)) || return false
+    _indexed_worthwhile(_indexed_formula(x, name)) ||
+        any(a -> _indexed_formula_use(a, name), x.args)
+end
+function _indexed_column_formula(inner::Plan)
+    for read in inner.recipes
+        _indexed_column_read(read.source) && length(read.outputs) == 1 || continue
+        v = only(read.outputs)
+        for r in inner.recipes
+            any(a -> a.id == v.id, r.inputs) || continue
+            source = _cell_array_source(r, Any[a.name for a in r.inputs])
+            _indexed_formula_use(source, v.name) && return true
+        end
+    end
+    false
+end
+
+# A plate over live columns between the outer rows and the gather does
+# not qualify. The final check uses the lowered gather and its actual loops.
+function _indexed_fixed_column(outer::Recipe)
+    cell = _plate_cell_kernel(outer.op).plan::Plan
+    length(cell.have) == length(outer.inputs) || return nothing
+    for plate in cell.recipes
+        plate.op isa _AuthoredPlateOp || continue
+        domain = _fold_domain(plate)
+        length(domain) == 1 || continue
+        indices = get(cell.producer, canon_id(cell.graph, only(domain).id), nothing)
+        indices === nothing && continue
+        _kernel_operation_identity(indices) === eachindex && length(indices.inputs) == 1 ||
+            continue
+        pos = _nested_group_have(cell, only(indices.inputs))
+        pos === nothing && continue
+        _indexed_column_formula(_plate_cell_kernel(plate.op).plan) && return pos
+    end
+    nothing
+end
+
+# Never force an undefined row or wrap a count the early exit might have
+# stopped before reaching. Only dense vectors enter this walk.
+function _indexed_row_total(rows::Vector{<:Union{Vector,BitVector}})
+    total = 0
+    for i in eachindex(rows)
+        isassigned(rows, i) || return nothing
+        n = length(rows[i])
+        n <= typemax(Int) - total || return nothing
+        total += n
+    end
+    total
+end
+
+function _bind_indexed_reads!(g, recipes, known, signature, fresh)
+    original = length(recipes)
+    for i in 1:original
+        r = recipes[i]
+        r.op isa _AuthoredPlateOp && _indexed_has_column(r.source) || continue
+        any(q -> q.effectful, recipes) && return false
+        pos = _indexed_fixed_column(r)
+        pos === nothing && continue
+        pos in _plate_atomic_positions(r.op) && continue
+        id = canon_id(g, r.inputs[pos].id)
+        rows = get(known, id, nothing)
+        rows isa Vector{<:Union{Vector,BitVector}} && _indexed_passive_type(typeof(rows)) ||
+            continue
+        domain = _tuple(canon_id(g, v.id) for v in _fold_domain(r))
+        # A live or broadcast operand can change how often a row is read.
+        aligned = all(domain) do cid
+            x = get(known, cid, nothing)
+            x isa Vector && length(x) == length(rows)
+        end
+        aligned || continue
+        column = findfirst(==(id), domain)
+        column === nothing && continue
+        source = _IndexedRowTotal(domain, column)
+        any(j -> recipes[j].source === source, original+1:length(recipes)) && continue
+        total = _indexed_row_total(rows)
+        total === nothing && continue
+        value = value!(g, :indexed_row_total, Int)
+        push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(total), 0.0, nothing,
+                              false, source))
+        known[value.id] = total
+        push!(signature, (:indexed_row_total, i, column))
+    end
+    length(recipes) != original
+end
+
+_indexed_unary(x, f) = Meta.isexpr(x, :call, 2) &&
+    _cell_array_function(first(x.args)) === f ? x.args[2] : nothing
+
+# The rows counted by length(plate_cells(...)) must be exactly the bound
+# outer rows, with one loop over eachindex(row). Reject extra factors,
+# alternate domains and any name without a unique definition.
+function _indexed_stored_reads(loop, reads, definitions, recipes)
+    index, domain = loop.args[1].args
+    cells = _indexed_unary(reads, length)
+    shape = _indexed_unary(cells, _plate_simd_cells)
+    shape === nothing && (shape = _indexed_unary(_indexed_unary(cells, _plate_cells),
+                                                CartesianIndices))
+    shapes = _indexed_unary(_indexed_unary(shape, _plate_require_axes), _indexed_combined_shape)
+    Meta.isexpr(shapes, :tuple, 1) || return nothing
+    indices = _indexed_unary(_indexed_unary(only(shapes.args), axes), Base.broadcastable)
+    read = _indexed_unary(indices, eachindex)
+    _index_run_read(read) && read.args[3] === index || return nothing
+    definition(x) = x isa Symbol ? get(definitions, x, nothing) : x
+    raw = read.args[2]
+    prepared = definition(raw)
+    if _index_run_call(prepared, GlobalRef(Base.Broadcast, :preprocess), 2)
+        prepared.args[2] === nothing || return nothing
+        raw = prepared.args[3]
+    end
+    raw isa Symbol || return nothing
+    axis = _indexed_unary(_indexed_unary(domain, _plate_cells), CartesianIndices)
+    outer = _indexed_unary(_indexed_unary(definition(axis), _plate_require_axes),
+                           _plate_broadcast_shape)
+    Meta.isexpr(outer, :tuple) || return nothing
+    ids = ValueId[]
+    column = nothing
+    for arg in outer.args
+        data = _indexed_unary(arg, axes)
+        input = _indexed_unary(definition(data), Base.broadcastable)
+        slot = _constant_slot(definition(input))
+        slot === nothing && return nothing
+        r = recipes[slot]
+        r.op isa _BoundConstant && length(r.outputs) == 1 || return nothing
+        push!(ids, only(r.outputs).id)
+        data === raw && (column = length(ids))
+    end
+    column === nothing && return nothing
+    source = _IndexedRowTotal(Tuple(ids), column)
+    slot = findfirst(r -> r.source === source && r.op isa _BoundConstant{Int}, recipes)
+    slot === nothing ? nothing : Expr(:ref, _CONSTANTS_ARG, slot)
+end
+
+_indexed_needed(entries, break_even) = Expr(:call, GlobalRef(Base, :*), break_even,
+    Expr(:call, GlobalRef(Base, :length), entries))
+
 # Whether the cells read a table's entries often enough to pay for it. The count
 # stops once it suffices, so for a table that pays it looks at a part of the
 # cells only.
@@ -445,8 +599,7 @@ function _indexed_enough(loop, reads, entries, break_even)
     outer, domain = loop.args[1].args
     enough = Expr(:call, GlobalRef(Base, :>=), seen, needed)
     Expr(:let, Expr(:block, Expr(:(=), seen, 0),
-            Expr(:(=), needed, Expr(:call, GlobalRef(Base, :*), break_even,
-                Expr(:call, GlobalRef(Base, :length), entries)))),
+            Expr(:(=), needed, _indexed_needed(entries, break_even))),
         Expr(:block,
             Expr(:for, Expr(:(=), outer, domain), Expr(:block,
                 Expr(:(=), seen, Expr(:call, GlobalRef(Base, :+), seen, reads)),
@@ -621,7 +774,16 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
                      for a in used.arguments::Vector{Symbol}]
         reads = _any_of(isnothing, counts) ? nothing :
             foldl((a, b) -> Expr(:call, GlobalRef(Base, :+), a, b), counts)
-        enough = _indexed_enough(loop, reads, used.part, sum(_indexed_break_even, used.formulas))
+        threshold = sum(_indexed_break_even, used.formulas)
+        stored = nothing
+        if used.fixed && length(used.arguments) == 1
+            gather = definitions[only(used.arguments)]
+            if _indexed_column_read(gather)
+                stored = _indexed_stored_reads(loop, reads, definitions, recipes)
+            end
+        end
+        enough = stored === nothing ? _indexed_enough(loop, reads, used.part, threshold) :
+            Expr(:call, GlobalRef(Base, :>=), stored, _indexed_needed(used.part, threshold))
         enough === true || push!(before, enough)
     end
     guard = foldl((a,b) -> Expr(:&&, a,b), Any[before; tests])

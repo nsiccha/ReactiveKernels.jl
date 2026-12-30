@@ -3393,6 +3393,9 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # A marker whose total never reached the top level keeps its rows.
     marker === nothing || _ls_pending_settle!(copied, p, recipes, pending, known, signature,
         marker, marker_signature, nothing, fresh, false)
+    # Grouping has settled the rows the native table guard will count. Even
+    # an otherwise unchanged plate can have a fixed number of reads.
+    whole || (changed |= _bind_indexed_reads!(copied, recipes, known, signature, fresh))
     changed || return p, ()
     template = Plan(copied, p.have, p.want, p.recipes, p.producer,
                     p.cost, p.candidates)
