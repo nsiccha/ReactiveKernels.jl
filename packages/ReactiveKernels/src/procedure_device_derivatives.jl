@@ -219,6 +219,10 @@ function _calls_held_child(stmt, name, holder, child)
     length(bindings) == 1 || return false
     localname, call = only(bindings).args[1], rhs.args[2]
     localname isa Symbol && Meta.isexpr(call, :call) && _mention_count(rhs, localname) == 2 || return false
+    # The slot enters the generated body directly, past the arity check
+    # in PreparedKernel. Only a fixed positional call proves its arity.
+    length(call.args) == nfields(inputs(child)) + 1 || return false
+    any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), @view call.args[2:end]) && return false
     _held_projection(first(call.args), localname, holder) === child
 end
 _holds_child(x, k) = x === k
@@ -277,8 +281,12 @@ function _kernel_form(k::PreparedKernel, called, around, parent = nothing)
         _left(known) === nothing || return _leave!(around, _left(known))
         if !called
             k.asks || return nothing
+            # The body can ignore an input whose exact type the ordinary
+            # entry still checks. A slot array cannot prove that type.
+            _exact_signature(k) === Nothing ||
+                return _leave!(around, "a bound kernel checks the exact types of its exemplar arguments")
             _only_calls_child(parent, k) ||
-                return _leave!(around, "a helper can see the type of a prepared kernel passed as data")
+                return _leave!(around, "a bound kernel needs its ordinary Julia call to preserve dispatch or argument checks")
             question = _guarded_helper(known)
             question === nothing && (question = _found_at(_calls_unread, k))
             question === nothing || return _leave!(around, question)
