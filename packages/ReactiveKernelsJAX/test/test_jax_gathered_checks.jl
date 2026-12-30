@@ -50,6 +50,12 @@ end
     total = v[i] > 1 ? (w[i] > 1 ? w[i + 1] * v[i + 1] : 0.0) : 0.0
     return total
 end
+# `first` and `last` bring the check that `w[i]` and `v[i]` have beside them.
+@kernel ends(v::Vector{Float64}, w::Vector{Float64}, i::Int) = begin
+    a = first(v) * w[i]
+    total = a + last(w) * log(v[i])
+    return total
+end
 # The functions of a module return from `if` blocks at the end of the shared code.
 @kernel entries(x::Float64, y::Float64) = begin
     double = x > 0 ? 2x : throw(ArgumentError("x is not positive"))
@@ -199,6 +205,8 @@ end
     # One in the kernel and one in each branch.
     guarded_source = jax_source(guarded; have = (:v, :w, :i), want = :total)
     @test reports(body(guarded_source, "kernel")) == 3
+    ends_source = jax_source(ends; have = (:v, :w, :i), want = :total)
+    @test reports(body(ends_source, "kernel")) == 1
     # Both checks are reported before the first function returns.
     entries_source = jax_source(entries; have = (:x, :y), functions = (scaled = :scaled, more = :more))
     text = string(entries_source)

@@ -16,9 +16,9 @@ another predicate is refused because Julia stops at the first entry that
 decides the value. `signbit` and `isequal` of numbers translate
 (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true), as do `eps(x)` of
 a float, `copysign(x, y)` of a signed integer `x` (a float `x` keeps its
-lowered translation) and `for j in a, i in b`, Julia's loop nest. XLA flushes
-subnormal floats to zero, so `eps` and the bits of a subnormal value can
-differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
+lowered translation) and `for j in a, i in b`, Julia's loop nest. XLA can
+flush [subnormals](jax.md#Subnormal-numbers-on-CPU) to zero, changing `eps`
+or the bits of a result. `A .= x` and `A .op= x` of a local array of static
 shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
 functionally, as `A[i] = v` does, with entries converted to its element type
 and a vector stored into a matrix as a column. From 0.2.261 the same forms

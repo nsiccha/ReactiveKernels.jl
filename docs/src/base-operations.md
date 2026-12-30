@@ -74,7 +74,7 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - `maximum` and `minimum` on numerical vectors, matrices and unit ranges
   fold `max` or `min` in order, optionally mapping a function first. They
   propagate NaNs and order `-0.0` below `0.0`. Empty inputs raise an error
-  (portable status 10, Julia 1.10 `MethodError`, 1.13 `ArgumentError`), except
+  (portable status 10, Julia 1.10 `MethodError`, 1.11+ `ArgumentError`), except
   that `maximum` of `abs` or `abs2` gives zero. A real `init` (0.1.654+)
   starts the fold and determines the
   result type together with the mapped element type. For example,

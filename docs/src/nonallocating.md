@@ -25,9 +25,13 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array.
-A result that only reads an input or field can alias caller-owned storage.
-Copy a result if it must survive another call, including when that call takes it as input.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned
+array. A result can also be an input, a field of an input or a view into it.
+If the kernel computed `A = exp.(S)` once from bound data, writing into the
+returned `A` or a view of it can change every later call that reads `A`.
+Use `copy(borrowed)` for a writable array of numbers, to keep it across calls,
+or to pass it back as an input. For nested arrays, copy the inner arrays you
+intend to change as well.
 
 When a kernel calls a program that reuses its output, it can save a copy for
 work shared across plate cells, scan steps or batch positions. Some cases

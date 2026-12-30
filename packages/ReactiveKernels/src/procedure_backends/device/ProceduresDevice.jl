@@ -165,12 +165,16 @@ function device_function(p::Procedure)
     union!(t.own, (names[n] for n in own))
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
+    observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
+        if n in copied
+            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
+        end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
-            Expr(:call, _own(n in own ? :load_own : :load_input), :arena, entry)
+            Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -276,6 +280,7 @@ end
     out
 end
 @inline load(arena::Arena, value::Number) = value
+@inline load(arena::Arena, f::F) where {F<:Function} = f
 @inline load(arena::Arena, values::Several) = _entries(load, arena, values)
 
 """
@@ -405,8 +410,15 @@ storage_types(p::Procedure) = (unique(Any[reduce(vcat, (_eltypes(v.type) for v i
 What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
-device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    _device_callees((c, calls) -> device_callee(c, externals), p)
+function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
+    # A retry starts the item again. A Julia function or an open call may
+    # keep state, and a write to kept storage may already be visible.
+    retry = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+    _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
+end
+_may_keep_state(c) = c isa Union{External,FunctionCallee}
+_may_keep_state(c::Mapped) = _may_keep_state(c.callee)
+device_callee(c, externals, calls, retry) = device_callee(c, externals)
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -591,6 +603,72 @@ end
 @inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
 @inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
     eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
+# A copy into the arena stands for an Array. When a kernel can tell the
+# difference, keep a read-only input such as a view in its original form,
+# just as for one array shared by several slots.
+_asks_input(c) = false
+_asks_input(c::Mapped) = _asks_input(c.callee)
+# A question in a separate call does not constrain a joined input. Follow
+# names that can refer to the same array, including parallel assignments and
+# loop-carried names. A call may return any one of its arguments.
+function _observed_inputs(p, own, updated)
+    observed = Set{Symbol}()
+    functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
+    isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
+    sources = Dict{Symbol,Vector{Symbol}}()
+    function visit(steps)
+        for s in steps
+            if s isa Call
+                if _asks_input(s.callee) || any(in(functions), s.inputs)
+                    union!(observed, s.inputs)
+                end
+                for n in s.outputs
+                    append!(get!(Vector{Symbol}, sources, n), s.inputs)
+                end
+            elseif s isa Assign
+                for (n, src) in zip(s.destinations, s.sources)
+                    push!(get!(Vector{Symbol}, sources, n), src)
+                end
+            end
+            foreach(visit, Procedures.blocks(s))
+        end
+    end
+    visit(p.body)
+    _follow_sources!(p, observed, sources)
+    # Assigning a shared array to an owned name also copies it (assign!).
+    # A call can return that same array only if the two names have its type.
+    copied = intersect(observed, union(own, updated))
+    _follow_sources!(p, copied, sources; same_type = true)
+    observed, copied
+end
+function _follow_sources!(p, names, sources; same_type = false)
+    pending = collect(names)
+    while !isempty(pending)
+        dest = pop!(pending)
+        for n in get(sources, dest, ())
+            same_type && type_of(p, dest) !== type_of(p, n) && continue
+            n in names || (push!(names, n); push!(pending, n))
+        end
+    end
+end
+# A loop or branch that joins this name requires a single owned representation.
+# Refuse a copy that would change the answer before the first step runs.
+@inline _check_copy(arena, x, name) = x
+@inline _check_copy(arena, x::Several, name) = (_entries((a, y) -> _check_copy(a, y, name), arena, x); x)
+@inline _check_copy(arena::_ProcessorArena, w::Shared, name) =
+    w.array isa FlatLists ? w : (_check_copy(arena, Whole(w.array), name); w)
+@inline _check_copy(arena, w::Whole, name) = w.array isa Array ? w : throw(ProcedureError(
+    "the method needs its own copy of input `", name, "`, which would change the array type a kernel can see"))
+@inline _as_given(x) = x
+@inline _as_given(x::Several) = map(_as_given, x)
+@inline _as_given(w::Whole) = w.array isa Array ? w : Shared{typeof(w.array)}(w.array)
+@inline load_as_given(arena, x) = load_input(arena, x)
+@inline load_as_given(arena, x::Several) = _entries(load_as_given, arena, x)
+@inline function load_as_given(arena, w::Whole)
+    # A launch with stacked inputs will need space for its copy of each item.
+    !(w.array isa Array) && arena.counters isa OwnCounters{true} && allocate(arena, eltype(w.array), size(w.array))
+    load(arena, _as_given(w))
+end
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x

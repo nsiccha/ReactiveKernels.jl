@@ -94,6 +94,11 @@ Expose preprocessing as graph values when it is part of the model. That makes
 its dependencies inspectable and lets the planner select it without copying
 the preprocessing code into another function.
 
+With ordinary native `prepare`, you can edit the returned `centered` array
+without changing later calls. The original `x` remains bound. See
+[arrays returned to the caller](inputs.md#Arrays-returned-to-the-caller)
+for views and borrowed results.
+
 ## Gaussian observation plates
 
 A summed plate of Gaussian observations over a bound response adds

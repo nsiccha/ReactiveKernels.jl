@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.470
+## 0.2.474
 
 - In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
   can compute terms such as `log(y[i])` once and keep them in an array.
@@ -34,6 +34,46 @@ are recorded in the git history only.
   read the old numbers and throws `DimensionMismatch` if its range no
   longer matches the stored array. The change does not extend to
   `data_split` or exported JAX, C++ and JavaScript programs.
+
+## 0.2.473
+
+- With bounds checks forced on, a plate that sums over dense matrices with matching
+  axes can now use the same vector loop as a handwritten sum over `eachindex(A, B)`.
+  The last digits can change when the compiler groups the terms differently.
+
+## 0.2.472
+
+- Recompute results of methods that inspect an array type in a plain function or
+  an indirectly called kernel. For example, a view could pass as an `Array` and
+  a newly made vector could fail `isa Vector`. The CPU can now use Julia arrays
+  for those calls, which can allocate.
+- **Breaking:** if a branch or loop requires a copy that would change an
+  input type the kernel inspects, the error now names the input. With explicit
+  storage, `launch!` can report it before the first step runs. Give the
+  reassigned array its own name or pass an ordinary array.
+- A list such as `[q, q]` keeps both references to the same vector. A write
+  through one reaches the other. Recompute results that depend on this sharing,
+  including in comprehensions and plates. Keeping a vector in several places or
+  replacing a vector can require Julia arrays.
+- On the CPU without a backend, a kernel's `catch` can now handle a
+  `BoundsError` at a read or write in the item's storage, including in a helper.
+
+## 0.2.471
+
+- **Fixed** ordinary native `prepare` returning its stored array when a
+  result was computed from bound data. Writing to that result or a view
+  of it could silently change later calls. Results sharing that array now
+  share a copy within the call. A view can therefore cost a copy of the
+  whole parent. Inputs passed through still belong to the caller.
+  `prepare_nonallocating` still lends its results. Copy a borrowed array
+  before writing into it.
+
+## 0.2.470
+
+- **Fixed:** on Julia 1.10, a method for `foreach` like the one in JSON still discarded two compiled
+  functions, which read the type names in the source of a function. They were new in 0.2.467, so the
+  entry for 0.2.468 was wrong to say that no such method discards any. Values and generated code are
+  unchanged.
 
 ## 0.2.469
 
