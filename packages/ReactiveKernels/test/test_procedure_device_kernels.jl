@@ -1997,8 +1997,22 @@ end
         @test (want => got) == (want => (value, value, value, value))
         # Of no entries as well, where Julia has no value for the sum of a function's.
         if want in (:views, :summed, :multiplied)
-            @test_throws MethodError prepare(k; want)(Float64[], A)
-            @test_throws MethodError values_of(k, (Float64[], A), want)
+            empty_q = Float64[]
+            base_error = try
+                if want === :views
+                    sum(c -> c isa Vector ? 1.0 : 2.0, [view(empty_q, 1:2) for _ in empty_q])
+                else
+                    reduce_with = want === :summed ? sum : prod
+                    reduce_with(x -> (empty_q .> 1.5) isa BitVector ? x : -x, empty_q)
+                end
+            catch err
+                err
+            end
+            @test base_error isa Union{MethodError,ArgumentError}
+            # Match the message too on Julia 1.11+. The MethodError on 1.10 contains the mapper itself.
+            expected = base_error isa ArgumentError ? base_error : typeof(base_error)
+            @test_throws expected prepare(k; want)(empty_q, A)
+            @test_throws expected values_of(k, (empty_q, A), want)
         elseif k === asks_elsewhere
             @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
         end
