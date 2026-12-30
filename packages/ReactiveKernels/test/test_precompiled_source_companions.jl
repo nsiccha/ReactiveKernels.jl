@@ -80,14 +80,9 @@ using ReactiveKernels, Test
             end
             """)
         setup = """
-            using Pkg
-            include($(repr(joinpath(root, "..", "..", "deps", "source_dependencies.jl"))))
-            # Julia 1.10 does not read the core package's [sources] table.
-            Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((root, consumer)))]; rk_source_dependencies()])
+            include($(repr(joinpath(@__DIR__, "precompile_consumer.jl"))))
             # The typed-IR audit imports it; ReactiveKernels already depends on it.
-            Pkg.add("DifferentiationInterface")
-            Pkg.precompile()
+            precompile_consumer($(repr((root, consumer))); extra = "DifferentiationInterface")
             """
         julia = Base.julia_cmd()
         output = IOBuffer()
