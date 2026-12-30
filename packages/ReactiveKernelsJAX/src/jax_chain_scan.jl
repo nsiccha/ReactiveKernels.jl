@@ -94,7 +94,8 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     # `x .^ 2` keeps the type of `x`.
     mixed = _jax_mixed_integers(scalars) && !(f === (^) && _jax_int_literal(args[2]))
     expr = if (f === (*) || f === (^)) && !mixed
-        _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
+        operands = _jax_double_beside_single(ctx, f, scalars)
+        _PyVal(_py_infix(f === (*) ? "*" : "**", [a.code for a in operands]), E)
     elseif f isa Type && f <: Number && length(args) == 1
         _PyVal("jnp.asarray(" * only(names) * ", dtype=" * _jax_dtype(f) * ")", E)
     elseif f === (*) || f === (^) || haskey(_JAX_INFIX, f) || _jax_elementwise_name(ctx, f, scalars) !== nothing

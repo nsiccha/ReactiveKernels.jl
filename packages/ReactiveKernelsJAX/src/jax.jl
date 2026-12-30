@@ -1720,6 +1720,7 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
     stored = _jax_broadcast_stored(ctx, target, v, ex)
+    target = _jax_bound_row(ctx, target)
     name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * _py_atom(target.code) * ".at[...].set(" * stored.code * ")")
     _PyVal(name, target.T, false, target.extent, target.limit, target.padded, _jax_carried_origin(target))
@@ -1741,7 +1742,7 @@ function _jax_broadcast_stored(ctx, target, v, ex)
     s = _jax_rank(v.T)
     s <= r || _jax_error("`", ex, "` stores an array of ", s, " dimensions into one of ", r,
                          _jax_where(ctx))
-    stored = _jax_stored(ctx, _jax_eltype(target.T), v)
+    stored = _jax_row_array(ctx, _jax_stored(ctx, _jax_eltype(target.T), v))
     1 <= s < r || return stored
     code = _py_atom(stored.code) * "[" * join(fill(":", s), ", ") * repeat(", None", r - s) * "]"
     _PyVal(code, target.T, false, target.extent, target.limit, target.padded, nothing)
@@ -1862,6 +1863,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
             target.origin isa _JaxRowShape &&
             (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
             _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
+        target = _jax_bound_row(ctx, target)
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
         position = _jax_store_position(ctx, target, lhs, indexed)
         if _jax_group_rows(target) && target.T <: AbstractVector{<:AbstractVector{<:Number}} &&
@@ -1890,7 +1892,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
                 repr("a store cannot replace a row by one of another length in JAX"))
         end
         name = _jax_fresh(ctx, array)
-        stored = _jax_stored(ctx, _jax_eltype(target.T), v)
+        stored = _jax_row_array(ctx, _jax_stored(ctx, _jax_eltype(target.T), v))
         dense = target.origin isa _JaxDenseRows
         if dense && _jax_is_array(v.T) && !_jax_ragged(v.T)
             isempty(v.extent) || _jax_error("`", lhs, " = ...` stores a row with a length of its own ",
@@ -5409,7 +5411,7 @@ function _jax_carry_value(ctx::_JaxContext, v::_PyVal)
         _jax_error("carrying a callable or type across a loop has no JAX translation", _jax_where(ctx))
     _jax_moving(v) && return _jax_moving_entry(ctx, v)
     _jax_optional_payload(v.T) === nothing || return v
-    _jax_is_array(v.T) && return v
+    _jax_is_array(v.T) && return _jax_row_array(ctx, v)
     if _jax_is_tuple(v.T)
         t = _jax_bind!(ctx, :carried, v).code
         parts = _vector(_PyVal, 1:(fieldcount(v.T)::Int)) do k
@@ -11922,7 +11924,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
         # Each argument is read for its entries and its stored length.
         args = [isempty(a.extent) ? a : _jax_bind!(ctx, :row, a) for a in args]
     end
-    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")"
+    # A Python float is weakly typed. Joining 4.0 to a Float32 row must
+    # promote the row to Float64, even if the scalar is a literal.
+    scalar(a) = ctx.host === nothing && a.T isa Type && a.T <: AbstractFloat ?
+        _jax_cast_code(ctx, a, a.T) : a.code
+    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * scalar(a) * ")"
                    for a in _jax_joined_integers(ctx, args)]
     joined = "jnp.concatenate([" * join(parts, ", ") * "])"
     isempty(padded) && return _jax_result(vcat, args, joined)
@@ -13227,6 +13233,9 @@ function _jax_broadcast_untyped(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     rows === nothing || return rows
     ctx.host === nothing && any(a -> _jax_record_rows(a.T) || _jax_ragged(a.T), args) &&
         return _jax_broadcast_rows(ctx, f, args)
+    if ctx.host === nothing && ctx.mod.layout === :chains && any(a -> _jax_adjoint_vector(a.T), args)
+        args = _PyVal[_jax_adjoint_vector(a.T) ? _jax_bound_row(ctx, a) : a for a in args]
+    end
     single_row = _jax_only_adjoint_vectors(args)
     single_row && (args = _jax_row_matrices(args))
     # A packed row computes each element only when a consumer visits it.
