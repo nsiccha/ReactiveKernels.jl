@@ -1295,6 +1295,41 @@ function with_cpp(f, compiler, source)
     end
 end
 
+@testset "a mapped sum's empty check stays in the C++ slope" begin
+    g = gradient_kernel(SumsOfNone.of_exp; active = :q, want = :lp)
+    cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
+    # The check returns nothing. A C++ local for it had no initializer.
+    @test !occursin(r"=\s*;", string(cpp))
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "running the slope requires a C++ compiler"
+    else
+        with_cpp(compiler, cpp) do library
+            symbol(name) = Libc.Libdl.dlsym(library, name)
+            ws = ccall(symbol(:slope_workspace_new), Ptr{Cvoid}, ())
+            @test ws != C_NULL
+            q = [0.3, 0.4]
+            try
+                for y in (Float64[], [0.5, 2.0], Float64[], [-0.25, 1.5])
+                    slopes, taken = fill(-9.0, length(q)), Ref(Int64(-1))
+                    status = ccall(symbol(:slope_ws), Cint,
+                        (Ptr{Cvoid}, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Int64}),
+                        ws, q, length(q), y, length(y), slopes, length(slopes), taken)
+                    if isempty(y)
+                        @test status == 1
+                        @test taken[] == -1 && slopes == [-9.0, -9.0]
+                    else
+                        @test status == 0 && taken[] == length(q)
+                        @test slopes ≈ [sum(y .* exp.(q[1] .* y)), 0.0]
+                    end
+                end
+            finally
+                ccall(symbol(:slope_workspace_free), Cvoid, (Ptr{Cvoid},), ws)
+            end
+        end
+    end
+end
+
 # The core reads the code of another package's functions by itself, but not that of its own
 # packages, which it knows by their UUIDs. So this says something only where this package is
 # loaded as itself, and not included into a module, where every function of it would print.
