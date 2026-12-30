@@ -8511,7 +8511,9 @@ each named HAVE port is fixed to the supplied value, the data-only subgraph
 reachable from only those ports executes once here, and the returned kernel is
 positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
-unbound default-boundary preparations.
+unbound default-boundary preparations. Do not change a bound array afterwards:
+the kernel may keep what it computed from the old values. Bind the new values
+with another `prepare`.
 
 Names that alias one graph value may all be bound when their supplied values
 have the same type and are `isequal`; the value is bound once. Conflicting

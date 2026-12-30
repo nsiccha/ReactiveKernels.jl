@@ -28,11 +28,31 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
+A `for` loop is split the same way. Here the logarithms of `y` are computed
+during preparation, and each call reads them from an array.
+
+```@example binding
+@kernel lognormal_loop(y::Vector{Float64}, m::Float64) = begin
+    lp::Float64 = begin
+        total = 0.0
+        for i in eachindex(y)
+            total -= (log(y[i]) - m)^2 / 2
+        end
+        total
+    end
+end
+fixed_loop = prepare(lognormal_loop; bound=(; y=x), want=:lp)
+fixed_loop(0.5) == prepare(lognormal_loop; want=:lp)(x, 0.5)
+```
+
 ## Rebinding
 
 Treat bound data as read-only for the lifetime of the prepared object.
 Construct another preparation for changed data instead of mutating a captured
-array and expecting folded results to update.
+array and expecting folded results to update. After such a change a prepared
+kernel may return the number for the old data, in a `for` loop as in dotted
+code. A loop that reads a stored array checks its row count before entering the
+loop, and throws a `DimensionMismatch` if that has changed.
 
 ```@example binding
 new_x = [2.0, 3.0, 8.0]
