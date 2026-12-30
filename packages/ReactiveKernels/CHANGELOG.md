@@ -24,10 +24,10 @@ are recorded in the git history only.
 
 ## 0.2.476
 
-- On Julia 1.14, preparing a sampler could stop with `failed to infer
-  source` while checking whether a summed plate could run as vector code.
-  The check now asks Julia for the exact argument type it uses at run time.
-  This fixes preparation for the Gaussian process example with a squared term.
+- On Julia 1.14, the Gaussian process sampler could stop with `failed to
+  infer source` while checking whether a sum of squares could run as vector
+  code. The check now uses the exact argument type Julia sees at run time,
+  so preparation can proceed to the gradient step.
 
 ## 0.2.474
 
