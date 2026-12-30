@@ -44,23 +44,25 @@ end
 
 # Constructors can appear directly or as the entire source of a call
 # supplied by a registered provider. Read that source with the actual types.
-function fill_length(ctx, ex, env, mod; provider=true)
+function fill_shape(ctx, ex, env, mod, rank; provider=true)
     if Meta.isexpr(ex, :block)
         lines = statements(ex)
         length(lines) == 1 && (ex = only(lines))
     end
-    Meta.isexpr(ex, :call) || unsupported("expected a fresh real vector, got $ex")
+    array = Array{Float64,rank}
+    Meta.isexpr(ex, :call) || unsupported("expected a fresh $array, got $ex")
     lower(x) = expr!(ctx, x, env, mod, (;))
     head = first(ex.args)
     T = julia_type(head, env, mod, (;))
-    if T === Array{Float64} || T === Vector{Float64}
-        length(ex.args) == 3 && lower(ex.args[2]) === Constant(undef) ||
-            unsupported("expected a vector made with undef in $ex")
-        n = lower(ex.args[3])
-        n isa Tuple && length(n) == 1 && (n = only(n))
-        n isa Term && n.element === Int && n.n === nothing && n.bounds !== nothing &&
-            first(n.bounds) == last(n.bounds) > 0 || unsupported("expected one positive length in $ex")
-        return n
+    if T === Array{Float64} || T === array
+        length(ex.args) >= 3 && lower(ex.args[2]) === Constant(undef) ||
+            unsupported("expected $array made with undef in $ex")
+        dims = Tuple(lower(x) for x in ex.args[3:end])
+        length(dims) == 1 && only(dims) isa Tuple && (dims = only(dims))
+        length(dims) == rank && all(n -> n isa Term && n.element === Int && n.n === nothing &&
+            n.bounds !== nothing && first(n.bounds) == last(n.bounds) > 0, dims) ||
+            unsupported("expected $rank positive dimensions in $ex")
+        return dims
     end
     if provider && T === nothing
         f = lower(head)
@@ -68,10 +70,10 @@ function fill_length(ctx, ex, env, mod; provider=true)
         source = RK._provided_source(f, Tuple(argument_type(x) for x in args))
         if source !== nothing && length(source) == 3
             names, body, owner = source
-            return fill_length(ctx, body, Dict{Symbol,Any}(zip(names, args)), owner; provider=false)
+            return fill_shape(ctx, body, Dict{Symbol,Any}(zip(names, args)), owner, rank; provider=false)
         end
     end
-    unsupported("expected a fresh real vector in $ex")
+    unsupported("expected a fresh $array in $ex")
 end
 
 function fill_control(loop)
@@ -224,6 +226,41 @@ function fill_entries!(ctx, value, env, mod, output, index, ids)
     Term(code, Float64, ids.n)
 end
 
+# The two loops must do nothing but copy a complete row at each step.
+# Compare the translated sizes themselves. Equal numbers in this binding
+# cannot prove that the loops cover the same axes on another input.
+function copied_rows!(ctx, loop, write, output, dims, env, lower)
+    row, rows = fill_control(loop)
+    inner = statements(loop.args[2])
+    length(inner) == 1 || unsupported("expected only a column loop")
+    col, cols = fill_control(only(inner))
+    col !== row && col !== output && !haskey(env, col) || unsupported("shadowed column index $col")
+    reserved = Set([output, row, col])
+    for (domain, n) in zip((rows, cols), dims)
+        fill_expression(domain)
+        !RK._kernel_mentions_any(domain, reserved) &&
+            Meta.isexpr(domain, :call, 3) && lower(domain.args[1]) === (:) &&
+            domain.args[2] === 1 && lower(domain.args[3]) === n ||
+            unsupported("range $domain does not cover the allocation")
+    end
+    lhs, rhs = write.args
+    lhs == Expr(:ref, output, row, col) && Meta.isexpr(rhs, :ref, 3) &&
+        rhs.args[1] isa Symbol && rhs.args[3] === col ||
+        unsupported("expected a row copy into $output[$row, $col]")
+    position = rhs.args[2]
+    Meta.isexpr(position, :ref, 2) && position.args[1] isa Symbol && position.args[2] === row ||
+        unsupported("expected a row index from a vector at $row")
+    x = get(env, rhs.args[1], nothing)
+    indices = get(env, position.args[1], nothing)
+    x isa MatrixTerm && is_vector(indices) && indices.element === Int ||
+        unsupported("expected a real matrix and an integer index vector")
+    m, n = dims
+    (m === call!(ctx, length, (indices,)) || m === call!(ctx, size, (indices, literal_index(1)))) &&
+        n === call!(ctx, size, (x, literal_index(2))) ||
+        unsupported("matrix dimensions must match the index count and source width")
+    matrix_index(x, indices, (:))
+end
+
 function fill_loop!(ctx, f, lines, env, mod, read)
     k = findfirst(x -> Meta.isexpr(x, :for), lines)
     loop = lines[k]
@@ -236,14 +273,20 @@ function fill_loop!(ctx, f, lines, env, mod, read)
             isempty(parts) && unsupported("empty loop")
             lastline = lastline.head === :block ? last(parts) : last(lastline.args)
         end
-        Meta.isexpr(lastline, :(=), 2) && Meta.isexpr(first(lastline.args), :ref, 2) &&
+        matrix = Meta.isexpr(lastline, :for, 2)
+        if matrix
+            body = statements(lastline.args[2])
+            length(body) == 1 || unsupported("expected one matrix write")
+            lastline = only(body)
+        end
+        Meta.isexpr(lastline, :(=), 2) && Meta.isexpr(first(lastline.args), :ref, matrix ? 3 : 2) &&
             first(lastline.args).args[1] isa Symbol || refuse_loop(loop)
         output = first(lastline.args).args[1]
         haskey(env, output) && unsupported("write to input $output")
         ctx.columns && throw(NeedsWholeCell())
         any(x -> x isa Term && x.mapped, values(env)) && unsupported("a vector in each mapped lane")
-        value = fill_value(loop.args[2], output, index)
-        width = seed = nothing
+        value = matrix ? nothing : fill_value(loop.args[2], output, index)
+        dims = seed = nothing
         lower(x) = expr!(ctx, x, env, mod, (;))
         prefix = lines[1:k-1]
         locals = RK._kernel_scope_assignments!(Set{Symbol}(), Expr(:block, prefix...))
@@ -260,10 +303,10 @@ function fill_loop!(ctx, f, lines, env, mod, read)
                 continue
             end
             name = first(line.args)
-            if name === output && width === nothing
-                width = fill_length(ctx, rhs, env, mod)
-            elseif Meta.isexpr(name, :ref, 2) && name.args[1] === output && name.args[2] === 1 &&
-                   width !== nothing && seed === nothing
+            if name === output && dims === nothing
+                dims = fill_shape(ctx, rhs, env, mod, matrix ? 2 : 1)
+            elseif !matrix && Meta.isexpr(name, :ref, 2) && name.args[1] === output && name.args[2] === 1 &&
+                   dims !== nothing && seed === nothing
                 # The initializer runs before the loop binds its index.
                 seed = gensym(:initial)
                 initial = lower(rhs)
@@ -275,8 +318,13 @@ function fill_loop!(ctx, f, lines, env, mod, read)
                 env[name] = lower(rhs)
             end
         end
-        width !== nothing || unsupported("no allocation of $output")
+        dims !== nothing || unsupported("no allocation of $output")
         index !== output && !haskey(env, index) || unsupported("shadowed loop index $index")
+        if matrix
+            k + 1 == length(lines) && last(lines) === output || unsupported("expected result $output")
+            return copied_rows!(ctx, loop, lastline, output, dims, env, lower)
+        end
+        width = only(dims)
         fill_expression(domain)
         # Only eachindex(output) can name the unfinished vector here.
         # Its name already shadows any global when Julia takes the range.

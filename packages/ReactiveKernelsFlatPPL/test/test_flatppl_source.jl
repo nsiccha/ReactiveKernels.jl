@@ -7687,6 +7687,185 @@ end
 
 end
 
+module FlatPPLRowCopyTests
+using Test
+using ..FlatPPLValues: evaluate
+using ..FlatPPLSlopes: Slope
+using ReactiveKernels: @kernel, @traceable, plate, prepare, flatppl_source
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+
+function copy_rows(x, rows)
+    dest = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            dest[i, j] = x[rows[i], j]
+        end
+    end
+    dest
+end
+@kernel selected(x, rows) = out = copy_rows(x, rows)
+
+# A source provider can supply the allocation, with sizes as a tuple.
+storage(dims) = Array{Float64}(undef, dims)
+function storage_source(f, types)
+    f === storage && types === Tuple{Tuple{Int,Int}} || return nothing
+    RK.TraceableSource((:dims,), :(Array{Float64}(undef, dims)), @__MODULE__)
+end
+RK.register_source_provider!(storage_source)
+@traceable function reorder(a::Matrix, order)
+    m = size(order, 1)
+    n = size(a, 2)
+    b = storage((m, n))
+    for t in 1:m
+        for k in 1:n
+            b[t, k] = a[order[t], k]
+        end
+    end
+    b
+end
+@traceable reorder(columns::AbstractVector, order) = reorder(reduce(hcat, columns), order)
+@kernel assembled(x, rows) = begin
+    columns = plate(axes(x, 2)) do j
+        x[:, j]
+    end
+    out = reorder(columns, rows)
+end
+
+emit(k, d) = flatppl_source(k, d; want=:out)
+@testset "Nested loops copy complete rows into a fresh matrix" begin
+    for k in (selected, assembled)
+        texts = String[]
+        for (m, n, rows) in ((3, 2, [3, 1, 3, 2]), (3, 1, [2]), (1, 4, [1, 1]),
+                             (1, 1, [1]), (3, 9, [2, 1]), (7, 2, repeat([7, 1, 3], 8)))
+            x = Float64[10i+j for i in 1:m, j in 1:n]
+            d = (; x, rows)
+            expected = x[rows, :]
+            @test copy_rows(x, rows) == expected
+            @test prepare(k; want=:out)(x, rows) == expected
+            src = emit(k, d)
+            push!(texts, src.text)
+            @test src.dims == size(expected)
+            @test evaluate(src, d) == expected
+            @test evaluate(src, (; x, rows=reverse(rows))) == reverse(expected; dims=1)
+        end
+        @test allequal(texts)
+
+        # Every occurrence of a row contributes to the derivative of a
+        # weighted sum. The middle row is never selected.
+        x = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+        rows = [3, 1, 3]
+        weights = [2.0 3.0; 5.0 7.0; 11.0 13.0]
+        src = emit(k, (; x, rows))
+        gradient = map(CartesianIndices(x)) do ij
+            dx = zeros(size(x))
+            dx[ij] = 1.0
+            y = evaluate(src, (; x=Slope.(x, dx), rows))
+            sum(weights .* getfield.(y, :slope))
+        end
+        @test gradient == [5.0 7.0; 0.0 0.0; 13.0 16.0]
+        for invalid in ([0], [-1, 2], [1, 4])
+            @test_throws BoundsError copy_rows(x, invalid)
+            @test_throws "row index outside" emit(k, (; x, rows=invalid))
+        end
+        @test_throws "empty input" emit(k, (; x, rows=Int[]))
+        @test_throws "empty input" emit(k, (; x=zeros(3, 0), rows))
+    end
+end
+
+@traceable function partial(x, rows, n)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:n
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function other_width(x, rows, n)
+    y = Matrix{Float64}(undef, length(rows), n)
+    for i in 1:length(rows)
+        for j in 1:n
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function other_height(x, rows, n)
+    y = Matrix{Float64}(undef, n, size(x, 2))
+    for i in 1:n
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function extra_read(x, rows, n)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        x[0, i]
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function alias(x, rows, n)
+    y = x
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function escaped(x, rows, n)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    z = y
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[i, j] = z[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function narrower(x, rows, n)
+    y = Matrix{Float32}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@traceable function transposed_write(x, rows, n)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[j, i] = x[rows[i], j]
+        end
+    end
+    y
+end
+@kernel attempt(f, x, rows, n) = out = f(x, rows, n)
+@testset "A square example cannot prove full coverage or ownership" begin
+    x = [1.0 2.0; 3.0 4.0]
+    rows = [2, 1]
+    for n in (1, 2, 3)
+        @test_throws "cover the allocation" emit(attempt, (; f=partial, x, rows, n))
+        @test_throws "matrix dimensions" emit(attempt, (; f=other_width, x, rows, n))
+        @test_throws "matrix dimensions" emit(attempt, (; f=other_height, x, rows, n))
+    end
+    @test_throws BoundsError other_width(x, rows, 3)
+    @test_throws BoundsError other_height(x, rows, 3)
+    @test_throws BoundsError extra_read(x, rows, 2)
+    for f in (alias, escaped, narrower, transposed_write, extra_read)
+        @test_throws Regex("$f.*for i") emit(attempt, (; f, x, rows, n=2))
+    end
+    @test x == [1.0 2.0; 3.0 4.0]
+end
+end
+
 module FlatPPLColumnTests
 using Test
 using ..FlatPPLValues: evaluate
