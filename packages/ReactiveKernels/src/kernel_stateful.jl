@@ -697,18 +697,19 @@ end
 # A straight endpoint call (a sibling, a bound child or an `inv`) is lifted
 # into its own recipe ahead of the statement that spells it, where it splices
 # as graph recipes. A call in a lazy branch arm, or one reading a name a
-# surrounding `let` binds, cannot leave its position: lifting the first would
-# evaluate it when the arm is not taken, and the second would read an
-# unrelated port of the same name. Such a call stays in place and applies the
-# endpoint's graph prepared once by the object's builder
+# surrounding `let` or `plate` cell binds, cannot leave its position: lifting
+# the first would evaluate it when the arm is not taken, and the second would
+# read an unrelated port of the same name, or none. Such a call stays in place
+# and applies the endpoint's graph prepared once by the object's builder
 # (`_kernel_endpoint_in_place_call!`). `scoped` holds the names a surrounding
-# `let` binds; they shadow endpoint and owner names. `lazy` marks a position
-# Julia evaluates only on one branch.
+# `let` or cell binds; they shadow endpoint and owner names. `lazy` marks a
+# position Julia evaluates only on one branch.
 function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector{Any},
                                 scoped::Set{Symbol} = Set{Symbol}(), lazy::Bool = false)
     x isa Expr || return x
     x.head in (:quote, :inert) && return x
     x.head === :let && return _kernel_endpoint_lift_let!(st, x, lifted, scoped, lazy)
+    x.head === :do && return _kernel_endpoint_lift_cell!(st, x, lifted, scoped, lazy)
     if x.head === :call && !isempty(x.args)
         callee = x.args[1]
         args = Any[_kernel_endpoint_lift!(st, a, lifted, scoped, lazy) for a in x.args[2:end]]
@@ -804,9 +805,9 @@ function _kernel_endpoint_in_place_call!(st::_KernelEndpointBuildState, key, nam
                                          scoped::Set{Symbol})
     for owner in st.residual_owner_names
         owner in scoped && throw(ArgumentError(
-            "pure endpoint :$(st.current_method) calls :$name inside a `let` that " *
-            "binds :$owner, but :$name reads the owner port :$owner; rename the " *
-            "`let` binding"))
+            "pure endpoint :$(st.current_method) calls :$name inside a `let` or a " *
+            "`plate` cell that binds :$owner, but :$name is given the owner port " *
+            ":$owner; rename the `let` binding or the cell's name"))
     end
     child = get!(st.arm_children, _untyped(key)) do
         (Symbol("prepared:", name), spec_expr(), length(actuals), name)
@@ -836,6 +837,19 @@ function _kernel_endpoint_lift_let!(st::_KernelEndpointBuildState, x, lifted::Ve
     _kernel_endpoint_let_assigned!(inner, x.args[2])
     Expr(:let, Meta.isexpr(bindings, :block) ? Expr(:block, rebuilt...) : only(rebuilt),
          _kernel_endpoint_lift!(st, x.args[2], lifted, inner, lazy))
+end
+
+# The cell of a `plate(...) do`, the one `do` block a pure endpoint may hold
+# (`_kernel_endpoint_has_nonstraight`). Its parameters and the names it assigns
+# are local to the cell, and the plate's arguments are read outside it.
+function _kernel_endpoint_lift_cell!(st::_KernelEndpointBuildState, x, lifted::Vector{Any},
+                                     scoped::Set{Symbol}, lazy::Bool)
+    call, lambda = x.args
+    parameters, body = lambda.args
+    inner = _kernel_bound_names!(copy(scoped), parameters)
+    _kernel_endpoint_let_assigned!(inner, body)
+    Expr(:do, _kernel_endpoint_lift!(st, call, lifted, scoped, lazy),
+         Expr(:->, parameters, _kernel_endpoint_lift!(st, body, lifted, inner, lazy)))
 end
 
 function _kernel_endpoint_let_assigned!(names::Set{Symbol}, x)

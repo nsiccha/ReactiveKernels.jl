@@ -15434,7 +15434,9 @@ _authored_names(text) = replace(text, r"var\"#+([^#\"]+)#\d+\"" => s"\1", r"##+(
 
 Human-readable account of the plan: the have/want boundary, the selected
 recipes with costs, the total cost, and the backward-reachable alternatives
-that were not selected (gist §16).
+that were not selected (gist §16). An alternative marked `not searched` is one the
+planner ruled out before it compared costs, because it can never be better than
+another recipe for the same value.
 """
 function explain(p::Plan)
     io = IOBuffer()
@@ -15452,12 +15454,12 @@ function explain(p::Plan)
             println(io, "  ", rpad(l, w + 2), "cost ", r.cost)
         end
     end
-    selected = Set(r.id for r in p.recipes)
-    unused = [r for r in p.candidates if !(r.id in selected)]
+    unused, unsearched = _plan_alternatives(p)
     if !isempty(unused)
         println(io, "Alternatives not selected:")
         for r in unused
-            println(io, "  ", rpad(_recipe_line(r), 0), "  (cost ", r.cost, ")")
+            println(io, "  ", _recipe_line(r), "  (cost ", r.cost,
+                    r.id in unsearched ? ", not searched)" : ")")
         end
     end
     print(io, "Total graph cost: ", p.cost)

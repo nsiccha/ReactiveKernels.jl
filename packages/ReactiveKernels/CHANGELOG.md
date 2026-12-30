@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.477
+
+- **Fixed:** in a method of a kernel object, the cell of a `plate` can call a sibling
+  method, a bound child or `inv` with a name of the cell:
+  `total(y) = sum(plate(y) do yi; standard.logpdf((yi - m) / s) end)`. The call was
+  computed ahead of the plate, where `yi` does not exist, so the method was refused.
+  A cell variable with the name of an owner port gave a wrong value without a message:
+  the call read the port. It is now refused when the callee is given that port; rename
+  the cell's variable.
+- `explain(plan)` and `visualize(plan; alternatives = true)` name every alternative that is
+  reachable from WANT, as documented. Those that the planner ruled out before it compared
+  costs were missing, and now carry the note `not searched`. `Plan.candidates` and the
+  selected recipes are unchanged.
+
 ## 0.2.476
 
 - **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying
