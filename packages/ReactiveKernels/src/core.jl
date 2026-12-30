@@ -3392,13 +3392,13 @@ Base.@nospecializeinfer function _authored_key(@nospecialize(key))
     kind = getfield(key, 1)
     !(kind === :kernel_lowered_call || kind === :kernel_plain_op || kind === :authored_call_boundary)
 end
-# A recipe with a type converts what it gives an input. Without one the value is checked, so
-# the two stay apart. A typed local converts too and shares the call.
+# Sharing a call also shares its assignments. A typed local can share a
+# conversion with a typed recipe of an input, but an untyped expression
+# must still give its original value to any later argument check.
 Base.@nospecializeinfer function _assigned_alike(@nospecialize(a::Tuple), @nospecialize(b::Tuple))
     for i in 1:nfields(a)
         x, y = getfield(a, i)::Value, getfield(b, i)::Value
-        _input_assignment(x) && !_converts(y.declaration) && return false
-        _input_assignment(y) && !_converts(x.declaration) && return false
+        _assigned_type(x) === _assigned_type(y) || return false
     end
     true
 end

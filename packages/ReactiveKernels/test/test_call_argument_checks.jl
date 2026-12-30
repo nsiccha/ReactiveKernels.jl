@@ -339,6 +339,46 @@ end
     end
 end
 
+# A typed local converts the result of plus_one. The other call must
+# receive the unconverted value unless its caller also declares the local.
+@kernel takes_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; return r; end
+@kernel makes_p(x, q::Float64) = begin; p::Float64 = plus_one(x); r = q - p; return r; end
+@kernel typed_first(x) = begin
+    q = 1.0 * x
+    b = makes_p(x, q)
+    p = plus_one(x)
+    a = takes_p(x, p)
+    return a + b
+end
+@kernel typed_last(x) = begin
+    q = 1.0 * x
+    p = plus_one(x)
+    a = takes_p(x, p)
+    b = makes_p(x, q)
+    return a + b
+end
+@kernel typed_both(x) = begin
+    q = 1.0 * x
+    b = makes_p(x, q)
+    p::Float64 = plus_one(x)
+    a = takes_p(x, p)
+    return a + b
+end
+@kernel around_first(x) = begin; r = typed_first(x); return r; end
+@kernel around_last(x) = begin; r = typed_last(x); return r; end
+@kernel around_both(x) = begin; r = typed_both(x); return r; end
+
+@testset "only matching assignments share a converted value" begin
+    for kernel in (typed_first, typed_last, around_first, around_last)
+        @test_throws MethodError prepare(kernel)(1)
+        @test prepare(kernel)(1.0) == 5.0
+    end
+    shared = prepare(around_both)
+    @test shared(1) == 5.0
+    @test count(r -> ReactiveKernels._kernel_operation_identity(r) === plus_one,
+                shared.plan.recipes) == 1
+end
+
 # Two calls that make one value and differ only in what they are given.
 const logs = Ref(0)
 log_of(x) = (logs[] += 1; log(x))
