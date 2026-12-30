@@ -4,6 +4,11 @@ using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernels.ProceduresDev
 using Test
 
 @traceable read_at(q, i) = q[i]
+const visits = zeros(Int, 2)
+@noinline function counted_index(i, slot)
+    visits[Int(slot)] += 1
+    Int(i)
+end
 @kernel reads(q::Vector{Float64}) = begin
     out = try
         q[Int(q[1])]
@@ -19,6 +24,11 @@ using Test
         end
     catch e
         e isa BoundsError ? -2.0 : rethrow()
+    end
+    counted::Float64 = try
+        read_at(q, counted_index(q[1], q[2]))
+    catch e
+        e isa BoundsError && e.a === q && e.i === (Int(q[1]),) ? -1.0 : rethrow()
     end
     row::Float64 = try
         list = [k .* q for k in 1:2]
@@ -44,6 +54,18 @@ using Test
         q[0]
     catch
         q[Int(q[1])]
+    end
+    before::Float64 = begin
+        v = q[Int(q[1])]
+        try
+            try
+                q[0]
+            catch
+                q[0]
+            end
+        catch
+            v
+        end
     end
     plain = q[Int(q[1])]
 end
@@ -80,8 +102,9 @@ method(want) = Procedure(:read_at; inputs = [:q => Vector{Float64}], outputs = (
             @test one(Float64[]) == -1.0
         end
     end
-    # Neither a finished try nor its own catch can handle this read.
-    for want in (:plain, :after, :in_handler)
+    # A previous failure survives both nested handlers. A finished try
+    # cannot protect a later read or one in its own catch.
+    for want in (:plain, :before, :after, :in_handler)
         p = method(want)
         one = prepare_nonallocating(p)
         @test_throws "an index is out of range in procedure" one(inputs[2])
@@ -91,6 +114,24 @@ method(want) = Procedure(:read_at; inputs = [:q => Vector{Float64}], outputs = (
         @test numbers == [0, 1, 1, 0]
         @test out[[1, 4]] == [7.0, 1.0]
     end
+end
+
+@testset "a call before a caught read runs once per item" begin
+    p = method(:counted)
+    qs = [2.0 3.0; 1.0 2.0]
+    one = prepare_nonallocating(p)
+    m = prepare_device(p, 2; storage = storage_needed(p, qs[:, 1]))
+    numbers, out = zeros(Int, 2), zeros(2)
+    for pass in 1:2
+        fill!(visits, 0)
+        launch!(m, fill!(numbers, -1), (fill!(out, NaN),), (qs,))
+        @test all(iszero, numbers) && out == [1.0, -1.0]
+        @test visits == [1, 1]
+        fill!(visits, 0)
+        @test one(qs[:, 2]) == -1.0
+        @test visits == [0, 1]
+    end
+    @test isempty(m.later.why)
 end
 
 @testset "the handler sees the array and original indices" begin
