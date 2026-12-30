@@ -352,6 +352,8 @@ end
 @traceable entries_storage(v::Vector, s) = 2s
 @traceable entries_storage(v::AbstractVector, s) = 3s
 @kernel entries_storage_of_declared(x::Float64, rows::AbstractVector{<:Real}) = begin r = entries_storage(rows, x) end
+@kernel entries_storage_of_nested(x::Float64, rows::AbstractVector{<:AbstractVector{Float64}}) = begin r = entries_storage(rows, x) end
+@kernel entries_kind_of_nested(x::Float64, rows::AbstractVector{<:AbstractVector{Float64}}) = begin r = entries_kind(rows, x) end
 @traceable entries_pair(p::Tuple{AbstractVector{<:AbstractVector{Int}},Any}, s) = 2s
 @traceable entries_pair(p::Tuple, s) = s^2
 @kernel entries_beside_open(x::Float64, rows::Vector{Vector{Float64}}, w::AbstractVector{<:Real}, v::AbstractVector{Float64}) = begin
@@ -965,7 +967,13 @@ end
     @test (native(0.4, Union{}[]), native(0.4, Float64[])) == (0.8, 3 * 0.4)
     @test_throws "pass a concrete type with `types`" jax_source(K.entries_same_of_declared; have, want = :r)
     check(K.entries_same_of_declared, (0.4, Float64[]), have, dense, 3)
-    @test_throws "which method of `entries_storage`" jax_source(K.entries_storage_of_declared; have, want = :r, types = dense)
+    nested = (; rows = flat)
+    @test_throws "pass a concrete type with `types`" jax_source(K.entries_kind_of_nested; have, want = :r)
+    for data in ((;), (; data = (:rows,)))
+        @test_throws "which method of `entries_storage`" jax_source(K.entries_storage_of_declared; have, want = :r, types = dense, data...)
+        @test_throws "which method of `entries_storage`" jax_source(K.entries_storage_of_nested; have, want = :r, types = nested, data...)
+        @test jax_source(K.entries_kind_of_nested; have, want = :r, types = nested, data...) isa JAXSource
+    end
     # An input with open entries leaves what is known of the others as it is.
     check(K.entries_beside_open, (0.4, [[1.0], [2.0, 3.0]], [0.5], [2.0]), (:x, :rows, :w, :v), (; w = Vector{Float64}),
           3 * 0.5 + 3 + 2 * 0.4)
