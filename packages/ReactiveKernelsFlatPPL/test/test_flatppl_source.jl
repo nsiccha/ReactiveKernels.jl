@@ -170,6 +170,20 @@ RK.input_check!(same_width, :x, check_width, :x, :width)
     @test_throws "empty input" RK.flatppl_source(indexed, (x=Float64[], i=1))
 end
 
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures", "called_input_checks.jl"))
+@testset "Called kernels check their inputs" begin
+    data = CalledInputChecks.data
+    for (name, (spec, expected)) in pairs(CalledInputChecks.kernels)
+        name === :branch && continue    # FlatPPL refuses a check that one arm alone runs.
+        source(data) = RK.flatppl_source(spec, data; want=:y)
+        @testset "$name" begin
+            @test evaluate(source(data), data) ≈ expected
+            @test_throws r"X must have n entries" source(merge(data, (; n=9)))
+            @test_throws r"X must have n entries" source(merge(data, (; X=[1.0, 2.0, 3.0, 4.0])))
+        end
+    end
+end
+
 end
 
 module FlatPPLMoreTests

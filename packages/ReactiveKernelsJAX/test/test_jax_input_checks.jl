@@ -142,11 +142,12 @@ for path, name, args, data in eval(open(sys.argv[1]).read()):
         # A failed check reaches the caller once its callback has run.
         value = jax.block_until_ready(getattr(module, name)(*args, **prepared))
         jax.effects_barrier()
-        print("value", float(value))
+        print("value", float(np.sum(value)))
     except Exception as e:
         print("error", " ".join(str(e).split()))
 """
-# What each call `(src, entry, args, data)` gives: its value, or its error's message.
+# What each call `(src, entry, args, data)` gives: its value, summed if it is a vector, or
+# its error's message.
 # `data` are the arguments of the module's `prepare_data` by name, if it has one.
 function jax_input_calls(calls)
     dir = mktempdir()
@@ -351,6 +352,39 @@ end
         @test (above, double) == (3.0, 4.0)
         @test jax_input_agrees("BoundsError: index outside array axis 1", outside_above)
         @test jax_input_agrees("BoundsError: index outside array axis 1", outside_double)
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    end
+end
+
+# A called kernel checks what each call gives it, in the cells of a plate or the steps of
+# a scan too, and `prepare_data` runs the check if it has all that the check reads.
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures", "called_input_checks.jl"))
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context, ::typeof(CalledInputChecks.called_length), args::Vector{ReactiveKernelsJAX.Operand})
+    X, n = args
+    same = ReactiveKernelsJAX.call(ctx, ==, [ReactiveKernelsJAX.call(ctx, length, [X]), n])
+    ReactiveKernelsJAX.call(ctx, RK._runtime_check, [same, ReactiveKernelsJAX.Operand(repr("X must have n entries"), DimensionMismatch)])
+end
+@testset "jax_source: every call of a kernel runs its input checks" begin
+    (; X, n, ts) = CalledInputChecks.data
+    calls, expected = Any[], Pair{String,Any}[]
+    refused = "X must have n entries"
+    for (name, (spec, y)) in pairs(CalledInputChecks.kernels), data in (nothing, (:X,), (:X, :n))
+        data === nothing || name in (:straight, :cells, :cell_value, :carried) || continue
+        src = jax_source(spec; functions = (; y = :y), data)
+        inputs = Any[(X, n, ts) => sum(y), (X, n + 6, ts) => refused, ([X; 4.0], n, ts) => refused]
+        name in keys(CalledInputChecks.in_cells) && push!(inputs, (X, n + 6, Float64[]) => 0.0)
+        for (values, result) in inputs
+            given = NamedTuple{(:X, :n, :ts)}(values)
+            live = data === nothing ? values : Tuple(given[k] for k in keys(given) if !(k in data))
+            push!(calls, (src, :y, live, data === nothing ? nothing : given[data]))
+            push!(expected, "$name, data $data, $(length(values[1])) entries, size $(values[2]), $(length(values[3])) cells" => result)
+        end
+    end
+    if rk_jax_available()
+        @testset "$name" for ((name, result), actual) in zip(expected, jax_input_calls(calls))
+            @test jax_input_agrees(result, actual)
+        end
     else
         @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end

@@ -2676,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args, check.owed))
+        push!(copied, _moved_check(check, input.id, f, args))
     end
     append!(graph.checks, copied)
     true
@@ -3550,7 +3550,8 @@ end
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
          _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
-             GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
+             _function_name(check.f), (a isa Function ? _function_name(a) : a for a in args)...)
+_function_name(f::Function) = GlobalRef(parentmodule(f), nameof(f))
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
@@ -4723,7 +4724,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
+_plate_arm_plan(spec) = _checked_cell_values(_owned_inputs(plan(spec); once = false))
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
