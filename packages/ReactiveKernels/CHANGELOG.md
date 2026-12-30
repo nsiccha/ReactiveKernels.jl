@@ -40,7 +40,11 @@ are recorded in the git history only.
   and the kernel computed with a matrix of the wrong size. `prepare(…; bound = …)` now refuses data
   that fail a check of bound values alone. If the check also reads a value given at the call,
   as with `n` live, it runs at each call. `vectorize(kernel; batched = :n)` had dropped the same
-  check, also with `X` given at the call, and now runs it for each lane.
+  check, also with `X` given at the call, and now runs it for each lane. The functions of a
+  `data_split` or `cpp_data_split` run it too where the prepared values hold all that reads `X`.
+- **Fixed:** the check of an input can read every value of its kernel. It failed with `UndefVarError`
+  where that value is a `plate` or `scan` whose result only one other statement reads, such as `r` in
+  `sum(r)`.
 - **Fixed:** `merge` refuses two kernels that compute one name differently also where one of them comes
   from `plate_cell` or `plate_partition`. The kernel these two return had lost the record of the
   names it assigns, so `merge` kept one of the two computations without a message.

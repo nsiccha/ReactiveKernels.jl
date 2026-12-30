@@ -453,6 +453,15 @@ function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want,
                               getfield(spec, :have_names), getfield(spec, :want_names), nothing)
         end
     end
+    # The prepared values can hold all that reads a data input. The functions then run its
+    # check if it needs a varying input too (`InputCheck.owed`).
+    checked = plan(g; have = haves, want = wants)
+    owing = _owe_checks(checked, bound)
+    if owing !== checked
+        g = owing.graph
+        spec = KernelSpec(g, getfield(spec, :ports), getfield(spec, :port_order),
+                          getfield(spec, :have_names), getfield(spec, :want_names), nothing)
+    end
     bind!(found) = (union!(bound, found); _each(id -> Emission.split_bind!(judge, id), found))
     ids = ValueId[]
     if !isempty(kept)

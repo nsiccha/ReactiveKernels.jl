@@ -209,7 +209,7 @@ function _weighted_plate_fold(p, r)
         T in (Float32, Float64) || continue
         # Folding the weight into this cell changes its stored value. A
         # separately requested or read pointwise output keeps the original.
-        _any_of(v -> canon_id(p.graph, v.id) == id, p.want) && continue
+        _any_of(v -> canon_id(p.graph, v.id) == id, _wanted_and_checked(p)) && continue
         _any_of(q -> q !== r && _any_of(v -> canon_id(p.graph, v.id) == id, q.inputs),
             p.recipes) && continue
         # Dense, one-based axes match reshape's linear traversal. Array

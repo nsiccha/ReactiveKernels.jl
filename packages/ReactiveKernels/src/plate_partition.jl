@@ -156,7 +156,7 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         end
     end
     have = Set(cidof(v) for v in p.have)
-    wants = Set(cidof(v) for v in p.want)
+    wants = Set(cidof(v) for v in _wanted_and_checked(p))
     producer(cid) = let candidates = get(producers, cid, Recipe[])
         length(candidates) == 1 ? only(candidates) : nothing
     end
@@ -1379,7 +1379,6 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
                  if haskey(rules, v.name) && !all(ismissing, rules[v.name]))
     shared = Set(cidof(v) for v in p.have
                  if !haskey(mixed, cidof(v)) && !(v.name in varying))
-    p = _owe_checks(p, shared)
     # Only data already bound into the plan may be duplicated as constant
     # recipes on both sides. Other shared HAVE values still vary with theta.
     static, _, static_owned = _partial_split(p, Set{ValueId}())
@@ -1395,6 +1394,7 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
                  _partition_shared_read(r, slot, mixed[cid], p.producer, cidof))
         end
     end
+    p = _owe_checks(p, shared, owned)
     have_ids = Set(cidof(v) for v in p.have)
     frontier = Value[v for v in _partial_constants(p, owned, residual)
                      if !(cidof(v) in static_owned) && !(cidof(v) in have_ids)]
@@ -1423,16 +1423,22 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
         authoritative[r.id] = outputs
     end
     needed = Set(cidof(v) for v in frontier)
-    # The prefix also computes what only the check of a shared input reads.
-    for c in p.checks, a in c.args
-        _authored_check(c.f) || !(cidof(p.graph.values[c.input]) in shared) ||
-            !_check_given(p.graph, c, owned) || !(a isa Value) || push!(needed, cidof(a))
-    end
-    selected = Recipe[]
-    for r in Iterators.reverse(prefix)
-        any(cid -> cid in needed, authoritative[r.id]) || continue
-        push!(selected, r)
-        union!(needed, (cidof(v) for v in r.inputs))
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        canon_id(p.graph, c.input) in shared && _check_given(p.graph, c, owned)]
+    local selected
+    while true
+        selected = Recipe[]
+        for r in Iterators.reverse(prefix)
+            any(cid -> cid in needed, authoritative[r.id]) || continue
+            push!(selected, r)
+            union!(needed, (cidof(v) for v in r.inputs))
+        end
+        # The prefix also computes what only the checks of the inputs it reads need.
+        read = _SelectionReads(p.graph, selected).read
+        running = filter(c -> canon_id(p.graph, c.input) in read, checks)
+        isempty(running) && break
+        setdiff!(checks, running)
+        union!(needed, (cidof(a) for c in running for a in c.args if a isa Value))
     end
     reverse!(selected)
     prefix_have = Value[v for v in p.have if cidof(v) in needed]
@@ -1865,7 +1871,7 @@ function _footprint_compose_views(p::Plan)
     for (i, r) in enumerate(p.recipes), cid in Set(cidof(v) for v in r.inputs)
         push!(get!(() -> Int[], readers, cid), i)
     end
-    wanted = Set(cidof(v) for v in p.want)
+    wanted = Set(cidof(v) for v in _wanted_and_checked(p))
     types = Ref{Any}(nothing)
     value_types() = types[] === nothing ?
         (types[] = _plate_contract_value_types(p; checked = true)) : types[]

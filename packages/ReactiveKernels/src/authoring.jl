@@ -169,11 +169,11 @@ A cut computes the values `args` name even when nothing it returns needs them,
 when it can compute them from its boundary. Where `input` is bound, the check runs
 once when the data is bound, or at each call if one of its other arguments is
 given there. Another split plan (a partition's prefix and residual,
-`vectorize`'s shared work) runs the check on the side that reads the input, or
-on the other side if only that one has all arguments. A graph derived from this
-one (a query's cell or partition graph, `compose`, `rename`, a call of this
-kernel inside another) keeps the check on the same value, and runs it in each cut
-that takes that value as an input.
+`vectorize`'s shared work, [`data_split`](@ref)) runs the check on the side that
+reads the input, or on the other side if only that one has all arguments. A graph
+derived from this one (a query's cell or partition graph, `compose`, `rename`, a
+call of this kernel inside another) keeps the check on the same value, and runs it
+in each cut that takes that value as an input.
 
 ReactiveKernelsPPL checks that a model's packed point holds its binding's
 packed total: `input_check!(spec, :unconstrained, _ppl_check_packed,

@@ -2486,6 +2486,10 @@ ReactiveKernels.input_check!(_nonallocating_checked, :x, nonallocating_input_len
     @test reused(2) == 33.0
     @test_throws "packed length" reused(1)
 end
+include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
+@testset "a non-allocating kernel's check can read any value" begin
+    InputCheckAnywhere.input_check_everywhere(prepare_nonallocating)
+end
 
 function materialize_allocations(cache, bc)
     MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)

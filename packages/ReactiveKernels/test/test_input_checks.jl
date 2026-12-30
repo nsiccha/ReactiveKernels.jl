@@ -293,6 +293,82 @@ end
     end
 end
 
+# Only the values computed from `X` alone read it.
+@kernel _input_check_gram(X::Matrix{Float64}, n::Int, b::Vector{Float64}) = begin
+    s = X' * X
+    y = sum(s * b)
+end
+RK.input_check!(_input_check_gram, :X, input_check_rows, :X, :n)
+
+@testset "the functions of a data split check the size they are given" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    for data in ((:X,), (:X, :n))
+        split = RK.data_split(_input_check_gram; data, want = :y)
+        @test !isempty(split.prepared)
+        run(n) = prepare(split.varying)(X, n, b, prepare(split.data)((; X, n)[data]...))
+        @test run(3) ≈ sum(X' * X * b)
+        @test_throws DimensionMismatch run(9)
+    end
+end
+
+@testset "a second binding settles the check" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    for kernel in (_input_check_product, _input_check_gram)
+        first_cut = prepare(kernel; have = (:X, :n, :b), want = :y, bound = (; X)).plan
+        n = only(v for v in first_cut.have if v.name === :n)
+        @test occursin("input_check_rows", string(code_expr(prepare(first_cut))))
+        both = prepare(first_cut; bound = (n => 3,))
+        @test !occursin("input_check_rows", string(code_expr(both)))
+        @test both(b) ≈ prepare(kernel; have = (:X, :n, :b), want = :y)(X, 3, b)
+        @test_throws DimensionMismatch prepare(first_cut; bound = (n => 9,))
+        # Binding another input leaves the check to the calls.
+        other = prepare(first_cut; bound = (only(v for v in first_cut.have if v.name === :b) => b,))
+        @test other(3) ≈ both(b)
+        @test_throws DimensionMismatch other(9)
+    end
+end
+
+# The check's size is computed from rows that the residual keeps, and a shared value
+# that the prefix does not read.
+@kernel _input_check_rowwise(X::Matrix{Float64}, theta::Vector{Float64}, y::Vector{Float64}) = begin
+    s = sum(X)
+    u = exp.(theta)
+    density = plate(u, y) do ui, obs
+        s * ui - obs
+    end
+end
+RK.input_check!(_input_check_rowwise, :X, input_check_same, :X, :u)
+@kernel _input_check_late(X::Matrix{Float64}, n::Int, b::Vector{Float64}, c::Vector{Float64}) = begin
+    s = sum(c)
+    y = s * sum(X * b)
+end
+RK.input_check!(_input_check_late, :X, input_check_rows, :X, :n)
+
+@testset "a partition marks the checks of its own split" begin
+    X, y = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [0.5, 1.0, 1.5]
+    cell = plate_cell(_input_check_rowwise, :density; index = :i)
+    cut = prepare(cell; have = (:X, :theta, :y, :i), want = :density_cell)
+    split = RK._partition_shared_parts(cut.plan, (); varying = (:i,), preserve_rows = true)
+    function run(theta)
+        values = (; X, theta, y, i = 2)
+        shared = prepare(split.prefix)((values[v.name] for v in split.prefix.have)...)
+        known = Dict(zip((v.id for v in split.frontier), length(split.frontier) == 1 ? (shared,) : shared))
+        prepare(split.residual)((get(() -> values[v.name], known, v.id) for v in split.residual.have)...)
+    end
+    @test run([0.1, 0.2, 0.3]) ≈ sum(X) * exp(0.2) - 1.0
+    @test_throws DimensionMismatch run([0.1, 0.2, 0.3, 0.4])
+    # The prefix takes only what it reads.
+    split = RK._partition_shared_parts(prepare(_input_check_late; want = :y).plan, (); varying = (:b,))
+    @test [v.name for v in split.prefix.have] == [:c]
+end
+
+# A check may read any value of the kernel. `test_nonallocating.jl` does the same with
+# `prepare_nonallocating`.
+include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
+@testset "a check can read any value of the kernel" begin
+    InputCheckAnywhere.input_check_everywhere(prepare)
+end
+
 # A binding does not check a value that the kernel computes, bound or live.
 @kernel _input_check_inside(v::Vector{Float64}) = begin
     X = reshape(v, 1, :)

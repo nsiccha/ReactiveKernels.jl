@@ -69,7 +69,7 @@ end
 # no WANT.
 function _nested_group_sole_reader(p::Plan, v::Value, reader::Recipe)
     cid = canon_id(p.graph, v.id)
-    any(w -> canon_id(p.graph, w.id) == cid, p.want) && return false
+    any(w -> canon_id(p.graph, w.id) == cid, _wanted_and_checked(p)) && return false
     count = 0
     for r in p.recipes, input in r.inputs
         canon_id(p.graph, input.id) == cid || continue
@@ -87,7 +87,7 @@ _nested_group_atomic(op) = typeof(op).parameters[2]
 
 # The values of cell plan `p` that its WANT reads, transitively.
 function _nested_group_read(p::Plan)
-    read = Set{ValueId}(canon_id(p.graph, v.id) for v in p.want)
+    read = Set{ValueId}(canon_id(p.graph, v.id) for v in _wanted_and_checked(p))
     for r in Iterators.reverse(p.recipes)
         any(v -> canon_id(p.graph, v.id) in read, r.outputs) &&
             union!(read, _operand_ids(p.graph, r.inputs))
@@ -312,7 +312,7 @@ function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
     end
     recipes = Recipe[q === r ? replacement : q for q in p.recipes]
     total === nothing || (recipes[findfirst(q -> q.id == total.id, recipes)] = total)
-    read = Set{ValueId}(canon_id(g, v.id) for v in p.want)
+    read = Set{ValueId}(canon_id(g, v.id) for v in _wanted_and_checked(p))
     kept = Recipe[]
     for q in Iterators.reverse(recipes)
         if q.effectful || any(v -> canon_id(g, v.id) in read, q.outputs)

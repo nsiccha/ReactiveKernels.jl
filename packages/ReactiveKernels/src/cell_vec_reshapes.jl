@@ -105,7 +105,7 @@ function _cell_vec_reshapes(p::Plan; argument_types = nothing, outlined = Set{In
                                 r.cost, nothing, false, r.source))
     end
     # A reshape read only by the `vec`s rewritten above is no longer computed.
-    wanted = Set(cidof(v) for v in p.want)
+    wanted = Set(cidof(v) for v in _wanted_and_checked(p))
     read = Set(cidof(v) for r in rewritten for v in r.inputs)
     recipes = Recipe[r for r in rewritten if !(any(t -> t[1] === r, values(found)) &&
         all(o -> !(cidof(o) in read) && !(cidof(o) in wanted), r.outputs))]

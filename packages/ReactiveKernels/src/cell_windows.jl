@@ -2679,7 +2679,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     branch_read = _cell_bound_capture_check(p, producers, static_type, known, outlined)
     # An input-backed view's output is read like a HAVE port: at rows as a view.
     views = _cell_input_views(p; types)
-    fixed = Set(cidof(v) for v in Iterators.flatten((p.have, p.want)))
+    fixed = Set(cidof(v) for v in Iterators.flatten((p.have, _wanted_and_checked(p))))
     union!(fixed, views)
     forms = Dict{Int,_CellForm}()
     # What an index program of a body with captured functions may read: `k` is an
@@ -3302,7 +3302,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     complete && length(partitions) == 1 && return p
     cells = _cell_pushdowns(p; argument_types, outlined, captured)
     types = cells.types
-    boundary = Set{ValueId}(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set{ValueId}(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     # Checks read scalar arguments at their authored call boundary. Keep those
     # arguments scalar; their checks cannot consume the lifted one-row arrays.
     checked = Set(cid(a) for c in p.checks for a in c.args if a isa Value)
@@ -3438,7 +3438,7 @@ end
 # The outputs of the plates read only by several cells, other than `pushed`.
 function _cell_shared_producers(p::Plan, pushed)
     g = p.graph
-    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
+    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, _wanted_and_checked(p)))
     readers = Dict{ValueId,Vector{Recipe}}()
     for r in p.recipes, cid in _runtime_call(unique, _operand_ids(g, r.inputs))::Vector
         push!(get!(readers, cid, Recipe[]), r)
@@ -3469,7 +3469,7 @@ end
 function _cell_split_tuple_plates(p::Plan)
     old = p.graph
     cid(v) = canon_id(old, v.id)
-    boundary = Set(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     splits = Dict{Int,Any}()
     positions = _recipe_readers_if_plates(old, p.recipes)
     for producer in p.recipes
@@ -3837,7 +3837,7 @@ function _cell_partition_regions(p::Plan, cells, groups)
     sets = Dict{Int,Vector{Int}}()
     cells === nothing && return Dict{Int,Int}(), sets
     cid(v) = canon_id(p.graph, v.id)
-    boundary = Set(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     readers = Dict{ValueId,Vector{Int}}()
     for r in p.recipes, v in r.inputs
         push!(get!(readers, cid(v), Int[]), r.id)
