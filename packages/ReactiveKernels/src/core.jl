@@ -10,6 +10,15 @@
 const _ElementStorage = @static isdefined(Core, :GenericMemory) ?
     Union{Array,Core.GenericMemory} : Array
 
+# Names, and what Julia keeps about code. A walk over the objects that a value holds
+# stops here: none of these stores an array of a call. From Julia 1.12 on, the binding
+# of a global lists the compiled code that reads it. That leads into the tables of the
+# compiler, where a field can hold what is no Julia object, and a walk that reads it
+# crashes. A `GlobalRef`, as in the source of a program, stands for the value of the
+# global: a walk goes on there, and not through the binding.
+const _CodeObject = Union{Module,Type,Symbol,String,Method,Core.MethodInstance,
+                          Core.CodeInstance,Core.MethodTable,Core.TypeName,Core.Binding}
+
 # Every `Value` has an identity independent of its name or of any particular
 # graph. Identity must not depend solely on the name (gist §5), so two values
 # may share a name yet remain distinct.
