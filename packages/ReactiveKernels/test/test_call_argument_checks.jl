@@ -83,14 +83,6 @@ end
 
 const u = [1.0, 2.0, 3.0, 4.0]
 
-raises_method_error(f) =
-    try
-        f()
-        false
-    catch err
-        err isa MethodError
-    end
-
 @testset "a kernel with two results checks its argument for any of them" begin
     for ready in (prepare, prepare_nonallocating)
         for want in (:t, :k, (:t, :k))
@@ -141,9 +133,7 @@ end
         @test_throws MethodError prepare(kernel; bound = (; ks = [2^62, 1]))(u)
         @test prepare(kernel; bound = (; ks = [1.5, 2.0]))(u) == [3.0, 4.0]
     end
-    # Where the check still reads an open argument and preparation computes the cells, it does
-    # not run yet (todo `0gyg370`).
-    @test_broken raises_method_error(() -> prepare(cells_open; bound = (; ks = [2^62, 1]))(u))
+    @test_throws MethodError prepare(cells_open; bound = (; ks = [2^62, 1]))(u)
     # The argument that nothing reads is checked itself.
     for kernel in (cells_view, cells_summed)
         @test_throws MethodError prepare(kernel)(u, [1.5, 2.0])
@@ -210,14 +200,8 @@ end
         @test ways(kernel, w, [[2.0], [3.0]])[way]() == [2.0, 3.0]
         @test isempty(ways(kernel, w, NoCopy[])[way]())
         xs = [NoCopy([2.0])]
-        if kernel === sums_beside_open && way == 3
-            # The check still reads `u`, and preparation computes the cells (todo `0gyg370`).
-            @test_broken refused(ways(kernel, w, xs)[way])
-            @test_broken xs[1].x == [2.0]
-        else
-            @test refused(ways(kernel, w, xs)[way])
-            @test xs[1].x == [2.0]
-        end
+        @test refused(ways(kernel, w, xs)[way])
+        @test xs[1].x == [2.0]
     end
     # An empty plate makes no cell call. The enclosing kernel still checks its declared inputs.
     @test refused(() -> prepare(sums_beside)([1], NoCopy[]))
@@ -589,6 +573,49 @@ refuses(f, T) = try
 catch e
     e isa MethodError && e.f isa ReactiveKernels._AuthoredInputCheck && typeof(only(e.args)) === T
 end
+# When the body depends only on the rows it should still run once per
+# binding. A live argument check survives both a whole and a split plate.
+const visits = Ref(0)
+counted_twice(k) = (visits[] += 1; k + k)
+@kernel count_beside(u::V, k::Float64) = begin; x = counted_twice(k); end
+@kernel all_cached(ks, u) = begin
+    out = plate(ks, Ref(u)) do k, w; count_beside(w, k); end
+    total = sum(out)
+end
+@kernel some_cached(ks, u, z) = begin
+    out = plate(ks, Ref(u), Ref(z)) do k, w, z; count_beside(w, k) * z; end
+end
+@kernel weighted_twice(ks, z) = begin
+    out = plate(ks, Ref(z)) do k, z; twice(k) * z; end
+end
+@kernel log_beside(u::V, k::Float64) = begin; x = log(k); end
+@kernel checked_logs(ks, u) = begin
+    out = plate(ks, Ref(u)) do k, w; log_beside(w, k); end
+end
+
+@testset "a bound cell checks its live argument and keeps its cached work" begin
+    for (kernel, want, args, expected) in ((all_cached, :out, (), [2.0, 4.0]),
+                                           (all_cached, :total, (), 6.0),
+                                           (some_cached, :out, (2.0,), [4.0, 8.0]))
+        cache = PreparationCache()
+        visits[] = 0
+        f = prepare!(cache, kernel; want, bound = (; ks = [1.0, 2.0]))
+        @test visits[] == 2
+        @test f(u, args...) == expected
+        @test refuses(() -> f([1], args...), Vector{Int})
+        @test visits[] == 2
+        empty = prepare!(cache, kernel; want, bound = (; ks = Float64[]))
+        @test empty([1], args...) == (want === :total ? 0.0 : Float64[])
+        @test typeof(empty) === typeof(f)
+        @test refuses(() -> prepare!(cache, kernel; want, bound = (; ks = [1]))(u, args...), Int)
+        @test visits[] == 2
+    end
+    @test refuses(() -> prepare(weighted_twice; bound = (; ks = [1]))(2.0), Int)
+    @test refuses(() -> prepare(cells_open; bound = (; ks = [1]))([1]), Vector{Int})
+    @test refuses(() -> prepare(checked_logs; bound = (; ks = [-1.0]))([1]), Vector{Int})
+    @test_throws DomainError prepare(checked_logs; bound = (; ks = [-1.0]))(u)
+end
+
 told(f) = try f(); "" catch e; sprint(showerror, e) end
 const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32[0.5, 1.5]
 @testset "one question per call for an array that a step makes: $name" for (name, kernel, value, w, ks, T) in (
