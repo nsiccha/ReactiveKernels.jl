@@ -173,6 +173,45 @@ function _with_julias!(around, form)
     get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
     form
 end
+# Replacing a prepared kernel by a callable changes dispatch if a helper or
+# a derivative takes it as data. Check the current constants, also after
+# rebinding, and require a direct call such as f.a(q) at every use of f.
+_holds_child(x, k) = x === k
+_holds_child(x::Union{Tuple,NamedTuple}, k) = any(y -> _holds_child(y, k), x)
+function _only_calls_child(parent, child)
+    parent isa PreparedKernel || return false
+    called = false
+    for (x, binding) in zip(parent.constants, parent.lowered_recipes)
+        _holds_child(x, child) || continue
+        binding.op isa _BoundConstant && length(binding.outputs) == 1 || return false
+        held = only(binding.outputs)
+        held in outputs(parent) && return false
+        for r in parent.lowered_recipes, (i, input) in pairs(r.inputs)
+            input == held || continue
+            ex = r.source
+            r.op isa _KernelSourceOp && Meta.isexpr(ex, :call) || return false
+            name, callee = _recipe_source_names(r)[i], first(ex.args)
+            while (Meta.isexpr(callee, :., 2) && callee.args[2] isa QuoteNode) ||
+                    (Meta.isexpr(callee, :ref, 2) && callee.args[2] isa Int)
+                callee = first(callee.args)
+            end
+            callee === name && !any(a -> name in _source_symbols!(Set{Symbol}(), a), ex.args[2:end]) || return false
+            called = true
+        end
+    end
+    called
+end
+
+# A traced method may itself be a guard that would ask to restart the
+# procedure on the first array. Decide that here, before any kept write.
+function _guarded_helper(known)
+    for (f, state) in known
+        f isa Function && state isa NamedTuple && haskey(state, :taken) || continue
+        t = state.taken
+        t isa _TracedFunction && any(m -> m.code isa _AsksFor, t.methods) && return f
+    end
+    nothing
+end
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
@@ -180,8 +219,16 @@ function _kernel_form(k::PreparedKernel, called, around)
     form = _DeviceKernel(k, known)
     _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
     if !_asks_for_types(k)
-        _leave!(around, _left(known))
-        return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
+        _left(known) === nothing || return _leave!(around, _left(known))
+        if !called
+            k.asks || return nothing
+            _only_calls_child(get(around, :holder, nothing), k) ||
+                return _leave!(around, "a helper can see the type of a prepared kernel passed as data")
+            question = _guarded_helper(known)
+            question === nothing && (question = _found_at(_calls_unread, k))
+            question === nothing || return _leave!(around, question)
+        end
+        return ProceduresDevice._with_own_results(form, true)
     end
     # The kernel around runs with Julia's own arrays where this one has a question left.
     asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
