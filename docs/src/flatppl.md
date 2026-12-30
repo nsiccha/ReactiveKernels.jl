@@ -159,17 +159,16 @@ RK checks for zero divisors and overflow.
 
 For a shared integer vector `n = [2, 3, 4]`, `prod(n[1:j-1])`
 over `1:length(n)` gives `[1, 2, 6]`.
-Stack equal-length real vectors from a plate with `stack(v; dims=1)`
+Stack real vectors of equal positive length with `stack(v; dims=1)`
 for rows or `stack(v; dims=2)` for columns.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
 `sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
 
-A plate can read `m[:, b]` over `axes(m, 2)` or iterate `eachrow(m)` or `eachcol(m)`. Matrices and
-vectors take `transpose`, `adjoint` and `permutedims`. A matrix combines with
-integers as in `1 .- m`, and `i .== transpose(i)` marks its diagonal. An index
-vector can be reshaped to a row, which gives a plate over `eachindex(x)` and
-`reshape(eachindex(x), 1, :)` both indices of an entry.
+A plate can read `m[:, b]` over `axes(m, 2)` or iterate `eachrow(m)` or `eachcol(m)`.
+Matrices and vectors take `transpose`, `adjoint` and `permutedims`.
+Matrices accept integers in `1 .- m`. `i .== transpose(i)` marks the diagonal.
+A plate over `eachindex(x)` and `reshape(eachindex(x), 1, :)` gets both indices.
 
 FlatPPL has no local names, so RK writes a Julia local at each use. In a long
 kernel it writes a repeated part once, as an argument of a further function
@@ -232,6 +231,7 @@ Both limits select `z`. Steps capture scalars or vectors. Each plate cell
 can have its own seed.
 
 ```@example flatppl
+as_columns(paths::AbstractVector{<:AbstractVector}) = reduce(hcat, paths)
 @kernel paths(starts, increments) = begin
     y = plate(starts) do a
         scan(increments; init=a) do s, x
@@ -239,15 +239,19 @@ can have its own seed.
             (h, h)
         end
     end
+    matrix = as_columns(y)
 end
 data = (starts=[1.0, 3.0], increments=[0.5, 1.0])
 paths_src = ReactiveKernels.flatppl_source(paths, data; want=:y)
 @assert paths_src.dims == (4,)
-print(paths_src)
+matrix_src = ReactiveKernels.flatppl_source(paths, data; want=:matrix)
+@assert matrix_src.dims == (2, 2)
+print(matrix_src)
 ```
 
+Here `y` gives `[1.5, 2.5, 3.5, 4.5]`. The helper takes the whole
+plate and returns `[1.5 3.5; 2.5 4.5]`, one column per path.
 A later plate can select columns or call `last` per path.
-FlatPPL concatenates paths in cell order, here `[1.5, 2.5, 3.5, 4.5]`.
 Companion `flatppl_segments` columns require equal nonempty cells.
 
 Typed calls check even unused arguments. Mapped columns supply elements.
