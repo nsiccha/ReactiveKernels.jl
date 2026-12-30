@@ -1963,6 +1963,41 @@ function _ls_outline_products(p, candidates, bound)
     q, last(_partial_split(q, bound))
 end
 
+# Native lowering streams a plate's unique sum at the plate, including
+# when its cells are wanted. Opening a marker between them would hide the
+# sum from that lowering. Make the same order explicit before the split.
+# The sum reads just the plate. No other statement changes its position
+# relative to another, and a plate with competing reductions stays put.
+function _ls_before_regions(p::Plan, starts)
+    recipes = p.recipes
+    isempty(starts) && return recipes
+    count(r -> r.op isa _AuthoredPlateOp, recipes) > 1 || return recipes
+    at = Dict(r.id => i for (i, r) in enumerate(recipes))
+    folds = _ls_plate_folds(p, at)
+    after = Dict{Int,Int}()
+    for (id, prefix) in starts
+        marker = last(prefix)
+        start = at[id]
+        stop = findnext(r -> _ls_pending_closes(p.graph, marker, r), recipes, start)
+        stop === nothing && continue
+        for fold in folds
+            i, j = fold
+            i < start && _ls_splits_fold(start:stop, (fold,)) || continue
+            _plain_sum_recipe(recipes[j]) || continue
+            after[i] = j
+        end
+    end
+    isempty(after) && return recipes
+    moved = Set(values(after))
+    ordered = Recipe[]
+    for (i, r) in enumerate(recipes)
+        i in moved && continue
+        push!(ordered, r)
+        haskey(after, i) && push!(ordered, recipes[after[i]])
+    end
+    ordered
+end
+
 function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     isempty(bound_values) && return p
     _ls_enabled() || return p
@@ -2045,7 +2080,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         end
         fresh -= 3
     end
-    for r in p.recipes
+    for r in _ls_before_regions(p, starts)
         append!(recipes, get(starts, r.id, ()))
         rewrite = get(rewrites, r.id, nothing)
         if rewrite === nothing

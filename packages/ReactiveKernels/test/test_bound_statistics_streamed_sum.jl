@@ -1,0 +1,163 @@
+module BoundStatisticsStreamedSumTests
+
+using ReactiveKernels, Test
+using ReactiveKernels.LogExpFunctions: logsumexp
+const RK = ReactiveKernels
+
+@kernel both_last(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                  a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(p)
+    neighbour = sum(q)
+    return (total, neighbour)
+end
+
+@kernel three_last(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                   a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    r = plate(x, m) do xi, mi
+        abs(xi + mi)
+    end
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(p)
+    second = sum(r)
+    neighbour = sum(q)
+    return (total, second, neighbour)
+end
+
+# Two different reductions of p leave no unique sum to stream.
+@kernel competing(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                  a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(p)
+    second = logsumexp(p)
+    neighbour = sum(q)
+    return (total, second, neighbour)
+end
+
+# The trace makes the reduction itself observable, independently of
+# when the first plate computes its cells.
+const trace = Symbol[]
+struct Recorded <: Real
+    x::Float64
+end
+Base.zero(::Type{Recorded}) = Recorded(0.0)
+function Base.:+(x::Recorded, y::Recorded)
+    push!(trace, :add)
+    Recorded(x.x + y.x)
+end
+function record(t)
+    push!(trace, :write)
+    t
+end
+function check(t)
+    push!(trace, :check)
+    t < 0 && throw(ArgumentError("between plate and sum"))
+    t
+end
+
+@kernel between(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                a::Float64, b::Float64, t::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    p = plate(y, m) do yi, mi
+        Recorded(abs(yi - mi))
+    end
+    wrote = record(t)
+    checked = check(wrote)
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(p)
+    neighbour = sum(q)
+    return (total, checked, neighbour)
+end
+
+function observe(k, t)
+    empty!(trace)
+    result = try
+        k(0.0, 0.0, t, 1.0)
+    catch e
+        e isa ArgumentError || rethrow()
+        e.msg
+    end
+    (result, copy(trace))
+end
+
+data() = let x = Float64.(1:1000), y = repeat([1.,-1.,-1.,1.,2.,-2.,-2.,2.],125)
+    (; x, y, other = 2 .* y)
+end
+const args = (0.0, 0.0, 0.0, 1.0)
+
+@testset "sums ahead of the second plate's fitted region" begin
+    for (spec, want) in ((both_last, (:total,:neighbour)),
+                         (both_last, (:p,:total,:neighbour)),
+                         (three_last, (:total,:second,:neighbour)),
+                         (competing, (:total,:second,:neighbour)))
+        bound = data()
+        k = prepare(spec; want, bound)
+        expected = spec === three_last ? (1500., 500500., -5000.) :
+                   spec === competing ? (1500., logsumexp(abs.(bound.y)), -5000.) :
+                   (:p in want) ? (abs.(bound.y), 1500., -5000.) : (1500., -5000.)
+        @test k(args...) == expected
+        @test count(r -> r.op isa RK._LSRegion, k.plan.recipes) == 1
+        array = occursin("_plate_similar_output", string(code_expr(k)))
+        @test array == (:p in want || spec === competing)
+        # When the reduction is streamed, the outer plan owns its total
+        # immediately after the plate. A competing sum stays in the region.
+        at(name) = findfirst(r -> any(v -> v.name === name, r.outputs), k.plan.recipes)
+        if spec === competing
+            @test k.plan.recipes[at(:total)].op isa RK._LSRegion
+        else
+            @test at(:total) == at(:p) + 1
+            spec === three_last && @test at(:second) == at(:r) + 1
+        end
+        bound.other[1] = NaN
+        @test last(k(args...)) === -5000.0
+    end
+end
+
+@testset "a write and an exception keep the order of the streamed sum" begin
+    bound = data()
+    rows = prepare(between; bound, bound_statistics = false)
+    k = prepare(between; bound)
+    @test any(r -> r.op isa RK._LSRegion, k.plan.recipes)
+    for t in (1.0, -1.0)
+        reference = observe(rows, t)
+        observed = observe(k, t)
+        @test last(observed) == last(reference)
+        @test t > 0 ? first(observed) === first(reference) : first(observed) == first(reference)
+        value, events = reference
+        if t > 0
+            @test value === (Recorded(1500.), t, -5000.)
+        else
+            @test value == "between plate and sum"
+        end
+        @test length(events) > 2
+        @test events[end-1:end] == [:write, :check]
+        @test all(==(:add), events[1:end-2])
+    end
+    bound.other[1] = NaN
+    @test last(first(observe(k, 1.0))) === -5000.0
+end
+
+end
