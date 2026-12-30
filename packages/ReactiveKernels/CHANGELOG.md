@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- On Julia 1.12 and later, loading ReactiveKernels from source could stop
+  device broadcasts such as `sum(2 .* x)` or a `plate` calling `evalpoly`
+  with an undefined `Positions` or `DeviceVector`. These types are now
+  available when Julia generates the device code.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
