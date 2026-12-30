@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.33
+## 0.1.36
 
 - Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
   test on an array of arrays when only one answer was possible. For an array
@@ -11,6 +11,28 @@
   `RoundToZero`, `RoundDown`, `RoundUp` and `RoundNearest`. On Julia 1.13,
   this is needed to export `div`, `fld` and `cld` computed in `Float32`, such
   as `div(7.5f0, 2)`.
+
+## 0.1.35
+
+- Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.
+  Floating-point inputs used only by the branch condition could dilute the
+  sensitivity error estimate and change the step count and saved states.
+  RK45 now excludes arguments and captures unused by the right-hand side.
+
+## 0.1.34
+
+- **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
+  `fld` and `cld` on the device and in `prepare_data`. Earlier versions could raise an
+  internal `MethodError` or name an unrelated Base function. When Julia's `widemul`
+  result needs 128 bits, the export error names the call and both operand types.
+
+## 0.1.33
+
+- `jax_source` now translates `count(mask)` for Boolean arrays, including a
+  computed mask such as `kept .> x`. An empty row contributes zero.
+- `map(f, v, w)` now stops at the shorter vector when the lengths are fixed
+  by the data. Previously JAX could report a size mismatch. If either vector
+  is empty, the result is empty.
 
 ## 0.1.32
 

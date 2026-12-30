@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.29
+
+- With the default runtime, the C++ from `cpp_source` for `vec(A)` of a matrix or
+  three-dimensional array computed in the kernel, and for `permutedims(v)` of a vector,
+  works when clang compiles it, so also on macOS. It threw `std::invalid_argument`
+  ("RK reshape dimensions") for every array that is not empty: one call moved the array
+  and read its length, and clang moves first. GCC was not affected. Print the C++ again
+  with `cpp_source` to get the repair.
+
 ## 0.1.28
 
 - Portable C++ export now handles a call to a helper that always throws, such
