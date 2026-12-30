@@ -1748,6 +1748,15 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
         nested_refused; bound_guards=true)
     merge!(speculative, nested_speculative)
+    # A lifted recipe runs as a map over just its operands. It cannot
+    # check the other arguments of a call or tell whether the inner
+    # domain is empty. Leave the call marker in that domain, even when
+    # its result can be cached.
+    for c in inner.checks
+        c.f isa _AuthoredCallCheck || continue
+        mark = get(inner.producer, canon_id(inner.graph, c.input), nothing)
+        mark === nothing || push!(excluded, mark.id)
+    end
     prefix, residual, owned = _partial_split(inner, bound, excluded)
     canon_id(inner.graph, only(inner.want).id) in owned && return nothing
     frontier = filter(v -> !(canon_id(inner.graph, v.id) in bound),
@@ -1826,6 +1835,9 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     # What the step of a scan in the cell computes from bound data.
     inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
+    fixed = length(recipe.outputs) == 1 && _all_of(!isempty, op.axis_checks) &&
+        _all_of(index -> index in atomic_inputs || index in key.inputs,
+                eachindex(recipe.inputs))
     retry_speculation = false
     recomputed = Set{Int}()
     local residual, frontier, selected, cell_types, want_id
@@ -1837,6 +1849,12 @@ Base.@nospecializeinfer function _partial_plate_analysis(
             residual = filter(r -> r.id in residual_ids, inner.recipes)
             setdiff!(owned, (canon_id(inner.graph, only(r.outputs).id)
                             for r in residual))
+        end
+        # In a split cell keep the marker of a call with a live argument,
+        # just as at the top level. A whole cached plate checks its live
+        # atomic arguments once, outside the cell, instead.
+        if !(fixed && isempty(residual)) && !isempty(inner.checks)
+            _partial_call_marks!(inner, prefix, residual, owned)
         end
         frontier = filter(_partial_constants(inner, owned, residual)) do v
             !(canon_id(inner.graph, v.id) in have_ids)
@@ -1925,10 +1943,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     # authored cell, its runtime domain check and a result allocated per
     # evaluation.
     want_cached = _any_of(v -> canon_id(inner.graph, v.id) == want_id, frontier)
-    whole = want_cached && isempty(residual) && length(recipe.outputs) == 1 &&
-        _all_of(!isempty, op.axis_checks) &&
-        _all_of(index -> index in atomic_inputs || index in key.inputs,
-            eachindex(recipe.inputs))
+    whole = want_cached && isempty(residual) && fixed
     want_cached && !whole && cell_types[want_id] <: AbstractArray && return nothing
     field_reads = Set{Int}(r.id for r in selected if _shared_field_read(_unguarded_recipe(r)))
     package_calls = Set{Int}(r.id for r in selected if _shared_package_call(_unguarded_recipe(r)))
@@ -2050,6 +2065,58 @@ function _partial_cell_recipe(g, recipe, known, rewrites, one_object::Set{ValueI
                                        op, r.cost, nothing, r.effectful, r.source))
 end
 
+# A cached plate has no cell loop left in which to check a live argument.
+# Its only live inputs are atomic. The result gives the domain, including
+# on a later binding of the same program with a different number of rows.
+function _check_nonempty_plate(arg, result, check)
+    isempty(result) || check(arg)
+    nothing
+end
+
+# The broadcast of a data-only recipe does not run the cell's checks.
+# Prove the bound arguments of any call it enters before evaluating even
+# the first recipe of the body. An uncertain read keeps the checked cell
+# (including its argument order and its empty-domain behavior).
+function _partial_plate_checks(analysis, arguments, recipe, atomic)
+    inner = analysis.inner
+    outside = InputCheck[]
+    isempty(inner.checks) && return (; outside, pending = false)
+    g = inner.graph
+    positions = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(inner.have))
+    selected = Set(canon_id(g, only(r.outputs).id) for r in analysis.selected)
+    pending = false
+    for c in inner.checks
+        c.f isa _AuthoredCallCheck || continue
+        any(v -> canon_id(g, v.id) in selected, c.f.body) || continue
+        types = _call_check_types(c)
+        types === nothing && return nothing
+        for (i, arg) in enumerate(c.args)
+            T = types[i]
+            T === Any && continue
+            arg isa Value || return nothing
+            cid = canon_id(g, arg.id)
+            if haskey(arguments, cid)
+                data = arguments[cid]
+                actual = positions[cid] in atomic ? typeof(data[]) :
+                    _plate_contract_argument_type(typeof(data), false)
+                _check_type_proven(actual, T) || return nothing
+            elseif cid in selected
+                _check_type_proven(analysis.cell_types[cid], T) || return nothing
+            else
+                pending = true
+                analysis.whole || continue
+                pos = get(positions, cid, nothing)
+                pos in atomic || return nothing
+                input = recipe.inputs[pos]
+                check = _authored_argument_checks(c.f)[i]
+                push!(outside, InputCheck(input.id, _check_nonempty_plate,
+                                          (input, only(recipe.outputs), check)))
+            end
+        end
+    end
+    (; outside, pending)
+end
+
 # Generated inner-kernel types are data to this structural pass. Specializing
 # on them recompiles the entire partial evaluator once per authored plate.
 Base.@nospecializeinfer function _partial_plate_recipe(
@@ -2130,7 +2197,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # them; each attempt splits without them. The nodes in `guarded` failed
     # only so far: their guards decide in which cells they run at all.
     refused, guarded = Set{Any}(), Set{Any}()
-    local analysis
+    local analysis, live_checks
     while true
     analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, _field(Set{Any}, refused))
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
@@ -2141,6 +2208,9 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # output, so such a cell stays as it is.
     one_cell && analysis.whole && analysis.cell_types[analysis.want_id] <: AbstractArray &&
         return nothing
+    live_checks = _partial_plate_checks(analysis, original_arguments, recipe, atomic_inputs)
+    live_checks === nothing && return nothing
+    one_cell && !isempty(live_checks.outside) && return nothing
     refused = copy(analysis.refused)
     arguments = copy(original_arguments)
     inner = analysis.inner
@@ -2229,6 +2299,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         # values would otherwise serve every cell it does visit, since they
         # vary only along bound axes. A rank-fixed domain visits exactly
         # these cells, and the exception surfaces here as before.
+        # A live argument check can fail before the cached body does.
+        live_checks.pending && return nothing
         fixed_domain && rethrow()
         return nothing
     end
@@ -2339,6 +2411,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
             _plate_require_axes(Base.Broadcast.combine_axes(
                 (args[p] for p in group)...))
         end
+        append!(g.checks, live_checks.outside)
         return (; recipe = nothing, cache_values = Value[only(recipe.outputs)],
                 cache_data = Any[replacement(args...)], key)
     end

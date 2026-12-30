@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.462
+## 0.2.463
 
 - In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
   can compute terms such as `log(y[i])` once and keep them in an array.
@@ -34,6 +34,19 @@ are recorded in the git history only.
   read the old numbers and throws `DimensionMismatch` if its range no
   longer matches the stored array. The change does not extend to
   `data_split` or exported JAX, C++ and JavaScript programs.
+
+## 0.2.462
+
+- **Breaking:** a child kernel can now raise `MethodError` for an argument
+  of the wrong type that previously slipped through. This includes calls
+  inside a kernel passed as an input and calls whose plate rows are bound.
+  Supply the declared type or widen the argument declaration. Empty plates
+  still make no child calls.
+- Two calls can share a computation while checking their own arguments.
+  Asking for just one result no longer requires the other call's arguments.
+- A typed local keeps its conversion when a kernel is inlined or when
+  `merge(...; replace = :mu)` replaces a different name for the same
+  computation. An untyped local keeps the original value.
 
 ## 0.2.461
 

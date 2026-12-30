@@ -316,6 +316,43 @@ end
     @test occursin("none of the merged kernels", message(() -> merge(model, linear; replace = :nope)))
 end
 
+increment(x) = x + 1
+
+@testset "replace keeps the conversion of a shared call" begin
+    @kernel by_local(x) = begin
+        mu::Float64 = increment(x)
+        t = 2mu
+    end
+    @kernel by_recipe(x, mu::Float64) = begin
+        @recipe mu::Float64 = increment(x)
+        t = 2mu
+    end
+    @kernel other(x) = begin
+        b::Float64 = increment(x)
+        raw = increment(x)
+        q = 3b
+    end
+    @kernel replacement(x) = begin
+        mu::Float64 = 10x
+    end
+    for original in (by_local, by_recipe)
+        k = merge(merge(original, other), replacement; replace = :mu)
+        @test value(k, (:b, :raw, :q, :t), 1; have = :x) === (2.0, 2, 6.0, 20.0)
+    end
+
+    # An untyped recipe for a declared input still checks the result.
+    @kernel checked(x, mu::Float64) = begin
+        @recipe mu = increment(x)
+        t = 2mu
+    end
+    second = RK.rename(checked, :mu => :c, :t => :u)
+    for shared in (merge(checked, second), compose(by_recipe, other, second))
+        k = merge(shared, replacement; replace = :mu)
+        @test value(k, :u, 1.0; have = :x) === 4.0
+        @test_throws MethodError value(k, :u, 1; have = :x)
+    end
+end
+
 @testset "replace follows assignments in their direction" begin
     @kernel forward(x::Float64) = begin
         y::Float64 = exp(x)

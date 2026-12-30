@@ -73,6 +73,20 @@ const adapter_cdouble = derivative_rule(adapter_cdouble_graph; primal = :y, cove
     lp = sum(abs2.(adapter_cdouble(Complex.(q, 0.5 .* q))))
 end
 
+# Keep the computed scalar first. In split mode, before Enzyme's
+# custom_rule_local_shadow repair, the augmented pass could see it as
+# constant. With the scalar second the gradient happened to be right.
+@kernel adapter_scale_graph(s::Float64, x::Vector{Float64}, ybar::Vector{Float64}) = begin
+    y::Vector{Float64} = s .* x
+    s_bar::Float64 = sum(x .* ybar)
+    x_bar::Vector{Float64} = s .* ybar
+end
+const adapter_scale = derivative_rule(adapter_scale_graph; primal = :y, covector = :ybar,
+    cotangents = (s = :s_bar, x = :x_bar), name = :adapter_scale)
+@kernel adapter_scale_model(q::Vector{Float64}, w::Vector{Float64}) = begin
+    lp = sum(adapter_scale(q[1] * q[2], w) .* w) + q[2]
+end
+
 # A forward-only rule is refused by name.
 
 @kernel adapter_forward_graph(x::Float64, x_dot::Float64) = begin
@@ -478,6 +492,43 @@ end
             program = cpp_program(sources[2] * "\n" * portable_driver; dir)
             @test occursin(Regex("call [^\n]*" * only(cpp_registered_rules(sources[2])) * "_reverse"), cpp_enzyme_ir(dir))
             @test parse.(Float64, split(readchomp(`$program`))) ≈ expected[1:3]
+        end
+    end
+end
+
+@testset "a computed scalar first in a vector rule" begin
+    if any(isnothing, cpp_library_tools())
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+    else
+        source = cpp_source(adapter_scale_model; want = :lp, name = :scale_loss, runtime = :portable)
+        # Reading the value after checking the status triggers split mode.
+        # The generated gradient entry alone also passed with the old plugin.
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_dup, enzyme_const; void __enzyme_autodiff(void*, ...); }
+        static double loss(const double* q, const double* w) {
+          double value = 0;
+          if (scale_loss(q, 2, w, 2, &value)) return 1e300;
+          return value;
+        }
+        int main() {
+          double q[2] = {2.0, 5.0}, w[2] = {1.0, 2.0}, dq[2] = {};
+          __enzyme_autodiff((void*)loss, enzyme_dup, q, dq, enzyme_const, w);
+          std::printf("%.17g %.17g %.17g\\n", loss(q, w), dq[0], dq[1]);
+        }
+        """
+        mktempdir() do dir
+            program = cpp_program(source * "\n" * driver; dir)
+            # The undefined pointer used to reach Enzyme's fixaugment wrapper.
+            rule = only(cpp_registered_rules(source))
+            calls = filter(split(cpp_enzyme_ir(dir), '\n')) do line
+                occursin("call ", line) && occursin("augment", line) &&
+                    occursin(rule, line) && !occursin("$(rule)_emit", line)
+            end
+            @test !isempty(calls)
+            @test !any(contains("ptr undef"), calls)
+            # lp = q[1] * q[2] * sum(abs2, w) + q[2]
+            @test parse.(Float64, split(readchomp(`$program`))) == [55.0, 25.0, 11.0]
         end
     end
 end
