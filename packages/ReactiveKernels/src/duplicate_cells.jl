@@ -550,9 +550,9 @@ function _cell_group_broadcast_inputs(r, ctx)
 end
 
 # A row computed pointwise from bound columns and shared values has the same
-# value and partials whenever its source rows agree. Keep the producer as a
-# separate recipe, evaluated over the compact columns. Whole-array readers
-# elsewhere still consume the original recipe and binding.
+# value and partials whenever its source rows agree. Trace all the way to
+# the bound inputs even when the plate will read an existing full vector:
+# those inputs decide which rows can share a cell.
 function _cell_group_sources(g, have, recipes, recipe, positions, known)
     leaves = Value[]
     steps = Pair{Recipe,Vector{Int}}[]
@@ -608,6 +608,40 @@ function _cell_group_sources(g, have, recipes, recipe, positions, known)
         result && push!(roots, i)
     end
     (; leaves, steps, roots)
+end
+
+# A requested broadcast is computed over every row anyway. Read its
+# representatives in the plate instead of repeating it on compact columns.
+# Only replace a direct plate input: a view in another broadcast could
+# change dispatch. Keep any producer that another compact step still needs.
+function _cell_group_program(g, recipe, sources, want)
+    retained = Value[]
+    if !_any_of(i -> _any_of(w -> canon_id(g, w.id) == canon_id(g, recipe.inputs[i].id), want),
+                sources.roots)
+        return (; sources.leaves, sources.steps, retained)
+    end
+    roots = Set{ValueId}(canon_id(g, recipe.inputs[i].id) for i in sources.roots)
+    needed = Set{ValueId}()
+    steps = empty(sources.steps)
+    for (r, changed) in Iterators.reverse(sources.steps)
+        v = only(r.outputs)
+        id = canon_id(g, v.id)
+        id in roots || id in needed || continue
+        if !(id in needed) && !(r.op isa _AuthoredPlateOp) && !(r.source isa Symbol) &&
+                _any_of(w -> canon_id(g, w.id) == id, want)
+            D = _assigned_type(r, v)
+            if D === Any || D <: Vector
+                push!(retained, v)
+                continue
+            end
+        end
+        push!(steps, r => changed)
+        for i in changed
+            push!(needed, canon_id(g, r.inputs[i].id))
+        end
+    end
+    leaves = Value[v for v in sources.leaves if canon_id(g, v.id) in needed]
+    (; leaves, steps = reverse!(steps), retained)
 end
 
 # Drop the recipes of `recipes` that produce one of `stale` and that nothing
@@ -792,6 +826,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     end
     schedule = log_mass || ordered ? nothing : _cell_gather_schedule(gathers, indices, length(lanes))
     selected = schedule === nothing ? () : schedule.positions
+    program = _cell_group_program(g, recipe, sources, want)
 
     # The rewrite follows from the plate's operation and which operands are
     # vectors and gathers, never from the data, so later bindings that group
@@ -799,8 +834,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
     key = (:cell_groups, recipe.id, objectid(op), reducer, ordered, linear_axes !== nothing,
            _tuple(first.(columns)), _tuple(first.(gathers)), selected,
            _tuple(eltype(last(c)) for c in columns), _tuple(eltype(index_data(q)) for (_, q) in gathers),
-           _tuple((v.id, eltype(bound_data(v))) for v in sources.leaves),
-           _tuple((r.id, _tuple(used)) for (r, used) in sources.steps))
+           _tuple((v.id, eltype(bound_data(v))) for v in program.leaves),
+           _tuple((r.id, _tuple(used)) for (r, used) in program.steps),
+           _tuple(v.id for v in program.retained))
     rewrite = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if rewrite === nothing
         replacement = log_mass ? op : _cell_group_kernel(op, ordered)
@@ -822,24 +858,29 @@ Base.@nospecializeinfer function _cell_group_recipe(
                 value!(g, Symbol(:grouped_, outer.name), valtype(outer))
             end
         end
-        for v in sources.leaves
+        for v in program.leaves
             get!(compact, canon_id(g, v.id)) do
                 value!(g, Symbol(:grouped_, v.name), Vector{eltype(bound_data(v))})
             end
         end
-        for (r, _) in sources.steps
+        for (r, _) in program.steps
             v = only(r.outputs)
             compact[canon_id(g, v.id)] = value!(g, Symbol(:grouped_, v.name), valtype(v))
         end
+        for v in program.retained
+            compact[canon_id(g, v.id)] = value!(g, Symbol(:grouped_, v.name), Any)
+        end
+        representatives = isempty(program.retained) ? nothing :
+            value!(g, Symbol(pointwise.name, :_representatives), Vector{Int})
         multiplicity = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
         rows = ordered ? value!(g, Symbol(pointwise.name, :_rows), _CellRowOrder) : nothing
         runs = isempty(selected) ? nothing : value!(g, Symbol(pointwise.name, :_index_runs), _IndexRunData)
         output = linear_axes === nothing ? pointwise : value!(g, Symbol(pointwise.name, :_linear), Any)
-        rewrite = (; replacement, compact, gathered, multiplicity, rows, runs, output)
+        rewrite = (; replacement, compact, gathered, representatives, multiplicity, rows, runs, output)
         rewrites === nothing || (rewrite = _plate_rewrite!(rewrites, key, rewrite))
     end
-    (; replacement, compact, gathered, multiplicity, rows, runs, output) = rewrite
-    for value in (values(compact)..., values(gathered)..., multiplicity, rows, runs, output)
+    (; replacement, compact, gathered, representatives, multiplicity, rows, runs, output) = rewrite
+    for value in (values(compact)..., values(gathered)..., representatives, multiplicity, rows, runs, output)
         value === nothing && continue
         haskey(g.values, value.id) || (_register!(g, value); g.version += 1)
     end
@@ -884,10 +925,18 @@ Base.@nospecializeinfer function _cell_group_recipe(
         end
         arguments[index] = v
     end
-    for v in sources.leaves
+    if representatives !== nothing
+        add_constant!(representatives, lanes)
+        for v in program.retained
+            grouped = compact[canon_id(g, v.id)]
+            push!(expansion, Recipe(fresh(), (v, representatives), (grouped,),
+                                    _readonly_gather, 0.0, nothing, false))
+        end
+    end
+    for v in program.leaves
         constant!(v, bound_data(v))
     end
-    for (r, used) in sources.steps
+    for (r, used) in program.steps
         args = _tuple(j in used ? compact[canon_id(g, v.id)] : v for (j, v) in enumerate(r.inputs))
         id = canon_id(g, only(r.outputs).id)
         push!(expansion, Recipe(fresh(), args, (compact[id],), r.op, r.cost, nothing, false, r.source))
