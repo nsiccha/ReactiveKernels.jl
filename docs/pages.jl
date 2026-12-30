@@ -13,6 +13,7 @@ const SITE_PAGES = [
         "Faults of registered Enzyme" => "registered-enzyme.md",
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
+        "Reactive state" => "reactive-state.md",
         "Methods as structured forms" => "procedures.md",
         "Cut methods and batches" => "procedure-drivers.md",
         "Methods for many items at once" => "procedures-devices.md",
