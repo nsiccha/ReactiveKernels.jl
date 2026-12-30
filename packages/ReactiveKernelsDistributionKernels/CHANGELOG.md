@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.1.59
+
+- **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
+  `x = 1` for all shapes. For finite shapes it is now the limit from inside the
+  interval: finite where the shape on that side is 1, so `beta(1, b)` has
+  `log(b)` at 0, and `Inf` where that shape is below 1. With finite parameters
+  in the law's domain, the density at every other `x` is what it was. Between
+  the ends it is still wrong (`Inf` or `NaN`) for two shapes as large as
+  2.555e305 or 1e306, where `logbeta` of SpecialFunctions 2.9.2 overflows. At the
+  ends a formula of our own stands in for it.
+  On the CPU tested, JAX 0.12.2.dev20261226 treated an `x` closer to 0 than
+  2.2250738585072014e-308 as zero, on either side of it, so it returns the
+  density of the end there. For such a negative `x` it returned `-Inf` before,
+  which is right.
+- **Faster with default bounds checks.** For a `plate` over observations bound
+  with `prepare(...; bound)`, the Beta density takes `log(x)` and `log1p(-x)`
+  at binding. The prepared program puts the shared normalization before
+  the loop. With `--check-bounds=yes`, the loop over the bound Boolean mask
+  still reads the stored logarithms but sets the normalization inside the
+  loop. Previously the normalization was inside the loop in both modes,
+  as were both logarithms for the form by log odds.
+  This applies to observations from 2.2250738585072014e-308
+  up to below 1 and both shapes from 1e-290 to 1e290. In the form by log odds it also
+  needs a finite positive precision, finite log odds and `exp(-abs(logit_mu))` of at
+  least 1e-290. Any other row computes its own logarithms, its own normalization or both.
+  The gradient of `gradient_kernel` still takes the logarithms in every row.
+- **Fixed:** `beta(; logit_mu, precision).logpdf(x)` was `NaN` inside the
+  interval for `logit_mu = NaN`, and for infinite log odds with infinite
+  precision. It is `-Inf`, as for shapes that are `NaN`.
+- **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
+  `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
+- **Fixed:** all slopes of `beta(a, b).logpdf(x)` at 0 and 1 were 0. For finite
+  shapes they are now the limits of the slopes inside the interval, by `x`, `a`
+  and `b`, as the docstring states. Rounding can turn a very small slope by a
+  shape into 0 or give it the wrong sign, as the docstring shows.
+- **Enzyme 0.13.235 on Julia 1.10.12** gave the right slope by `x` at both
+  ends for all eight ordinary pairs tested. For the five pairs of shapes above
+  2.5e305 it gave `Inf` instead of `-Inf` by `x` at `x = 1` and `NaN` by both
+  shapes at both ends.
+- **Changed:** the slopes of `beta(; logit_mu, precision).logpdf(x)` at 0 and 1 were
+  0 too. They are not promised yet: at `x = 0` and `logit_mu = 0` the one by
+  `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested.
+
 ## 0.1.58
 
 - `cpp_source` can now emit the scalar `HalfNormal` and `HalfCauchy` log

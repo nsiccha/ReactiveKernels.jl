@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.27
+
+- `cpp_source` keeps a check that returns `nothing` without declaring a C++ variable
+  for its result. An empty initializer prevented compilation, for example when
+  exporting the slope by `q` of `sum(exp, y .* q[1])`.
+- With `runtime = :exceptions`, a check such as `x >= -2 || throw(ArgumentError("x is below -2"))`
+  could stop translation when the printer looked for array fields in the result of
+  `throw`. A throwing branch returns no value.
+
 ## 0.1.26
 
 - **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
