@@ -190,19 +190,30 @@ function _statement_flatten!(ex)
         generator = generator.args[1].args[1]
     end
     Meta.isexpr(generator, :generator) || return
-    for spec in generator.args[2:end], b in _statement_ranges(spec)
-        _slurping_binding(b) || continue
-        i = 1
+    for spec in generator.args[2:end]
+        bindings = filter(_slurping_binding, _statement_ranges(spec))
+        isempty(bindings) && continue
         names = _kernel_mentioned_names!(Set{Symbol}(), generator)
-        while Symbol("##iteration#", i) in names
+        i = 1
+        patterns = [b.args[1] for b in bindings]
+        items = Symbol[]
+        for b in bindings
+            while Symbol("##iteration#", i) in names
+                i += 1
+            end
+            b.args[1] = Symbol("##iteration#", i)
+            push!(items, b.args[1])
             i += 1
         end
-        item = Symbol("##iteration#", i)
-        pattern = b.args[1]
-        b.args[1] = item
-        bind(x) = Expr(:let, Expr(:(=), copy(pattern), item), Expr(:let, Expr(:block), x))
-        generator.args[1] = bind(generator.args[1])
-        Meta.isexpr(spec, :filter) && (spec.args[1] = bind(spec.args[1]))
+        # A filter destructures all its arguments in the predicate's own
+        # scope. A `local` there applies to the rest assignment, whereas
+        # a `local` in the term shadows the already assigned rest.
+        group(xs) = length(xs) == 1 ? only(xs) : Expr(:tuple, xs...)
+        binding = Expr(:(=), group(patterns), group(items))
+        generator.args[1] = Expr(:let, binding, Expr(:let, Expr(:block), generator.args[1]))
+        if Meta.isexpr(spec, :filter)
+            spec.args[1] = Expr(:let, copy(binding), spec.args[1])
+        end
     end
 end
 

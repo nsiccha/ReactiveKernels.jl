@@ -195,6 +195,17 @@ end
     for (body, expected) in (
             (:(sum(t -> t(), [() -> sum(u) for z in 1:2 for (t,u...) in x])), 24),
             (:(sum(sum(u) for z in 1:2 for (t,u...) in x if sum(u) > 5)), 14),
+            # The predicate's local u gets the rest. The term's pattern
+            # updates an existing statement variable, never the caller's u.
+            (:(begin
+                s = [t for z in 1:2 for (t,u...) in x if (local u; sum(u) > 5)]
+                (s, (() -> u)())
+            end), ([2, 2], 99)),
+            (:(begin
+                u = 98
+                s = [t for z in 1:2 for (t,u...) in x if (local u; sum(u) < 6)]
+                (s, u)
+            end), ([1, 1], (2, 3))),
             (:(sum(Int[sum(u) for z in 1:2, (t,u...) in x])), 24),
             (:(let (t,u...) = first(x), y; sum(u) end), 5),
             (:(let t = 0, u = (t += 1; t); u + t end), 2),
