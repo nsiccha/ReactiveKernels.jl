@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.460
+## 0.2.462
 
 - A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
   now reads each coefficient once. For eight coefficients this takes eight reads
@@ -32,6 +32,184 @@ are recorded in the git history only.
   `float_stack_slot` repair when a dense fit reorders 64 or more distances of
   one type. Without it the derivative raises an error because slopes can silently
   become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.461
+
+- **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
+  `X[i, 1] * b1 + X[i, 2] * b2`, no longer calls a function for each entry.
+  The last digits of a sum can change when the compiler adds terms in a different order.
+- A WebGPU shader can now read a column of joined numbers or integer ranges, as in
+  `table = hcat(1:n, 3:(n + 2))` followed by `table[i, j]`. The printer used to refuse the call.
+- **Breaking for gradients with released Enzyme:** where the column is chosen at run time, as in
+  `X[i, columns[i]]`, and one of the joined columns is a constant of the derivative, released Enzyme
+  can now refuse with an `EnzymeRuntimeActivityError`. In our tests it gave the right gradient when
+  both columns were differentiated. With matrix inputs we saw the error for both live and bound
+  data on Julia 1.10.12 with Enzyme 0.13.235 and on Julia 1.10.14 with Enzyme 0.13.239.
+  The development build of Enzyme at `ec4822d26` gave the expected gradients on Julia 1.10.12.
+
+## 0.2.460
+
+- The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
+  output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
+  vector. Small integers now widen as in Julia's `sum`, also for a declared output type.
+- A kernel that calls a function which writes over its last result, as every program of
+  `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
+  values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls
+  without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
+  or step on, or at every call with bound data, without an error. The same holds for a call in one arm
+  of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`,
+  also where it is no `Function` but an object that can be called, as such a program is, and where
+  the kernel is given it as an input or makes it.
+  The kept array is now a copy, made once and not in every pass. `prepare_nonallocating` reuses its
+  storage where the kernel calls the function itself. Where the function comes in as an input and is
+  passed on, as in `map(g, (w,))`, the copy is allocated at every call.
+  Nothing is copied where the kernel calls Julia's own functions with numbers, text and arrays of them. A
+  struct of a package counts as a function, since it can be one.
+  A form that keeps all digits read such an array after a later call, also without a loop, as `log.(e)`
+  did in `u = g(q); e = exp.(u); c = g(w); y = sum(log.(e)) + sum(c)`. It now reads a copy, for which
+  `prepare_nonallocating` allocates at every call.
+  Kernels that `vectorize` evaluates at many positions had the same fault, also with `reuse = true`: what does
+  not depend on the position is computed ahead for all cells, or once for all positions where no cell computes
+  it, and cells with equal arguments share a call, also one that reads such an array. So had the total and the
+  entries of a `plate` that gives such arrays, as `sum(p)` and `p[1]` with one cell, and the entry of a
+  `scan` that a cell reads, as `p[end]`.
+  Not covered, and wrong as before: a kernel that the caller gives such an array itself and that calls the
+  function, a method of a package for `*`, `getindex` or another function of Julia that gives such an
+  array, a `plate` over a list of generators without a declared type, a kernel that is called in the
+  cell of a `plate` with such an array and calls the function itself, and a scan step that calls the
+  function twice in one statement after another shared value (`log(a) + v[1] + sum(f(v))`). Nor are
+  the states of `prepare_reactive`: a value that such a function gave is kept between updates without a copy.
+- With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
+  a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
+  (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in
+  every pass and at every call: 100 passes with a bound 100×100 matrix took 3.0 ms and now take
+  0.3 ms, as with the matrix bound in the `KernelCallee` and as in plain Julia. Work stays in the
+  loop where the loop may write into its value, where it throws for the bound data (a loop without a pass
+  still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
+  local function or a `try`.
+- With bound data, `prepare` computes also what each step of a `scan` computes from that data alone
+  once, as `cholesky(Symmetric(S))` in `scan(1:n; init = q) do r, i … end` or `sum(exp.(S))` in
+  `tanh(r + q[1] * sum(exp.(S)))`. It was computed again at every call. In the cell of a `plate`, where
+  a scan computed it again in every cell, what is the same in every cell is computed once, and what
+  reads the cell's own bound data once for each cell. A step that throws for the bound data still
+  throws only when a call reaches a step. What a step itself gives is computed at every call, so that
+  the arrays that a call returns are the caller's own. A step that holds a `plate`, a `scan` or a kernel
+  is as before.
+- `prepare_nonallocating` keeps the arrays of a loop also where they are made in a `let … end` block or
+  by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
+  A block that is written with `begin` had this already. Ten passes that call three kernels allocated
+  26 kB at every call and now allocate nothing after the first. A `let` that assigns a name from outside
+  it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before, and so does
+  `x[i:j] .+= …` with a `let` that writes into an array.
+- `prepare_nonallocating` keeps the arrays of a loop also where the loop writes with `x .= …`, `x .+= …`
+  or `x[:, k] .= …`, and runs the broadcast into `x` itself. One such line made every array of every
+  pass anew: ten passes of `s = 0.5 .* r; r .= s .+ 1.0` over 50 entries allocated 5 kB at every call
+  and now allocate nothing after the first.
+- **Fixed:** loading FillArrays, and with it Distributions, discarded 418 compiled functions of
+  `prepare_nonallocating`, which Julia then compiled again, and 15 of the kept least-squares fits.
+  NLopt discarded 153 functions and CategoricalArrays 87 that kernels with bound data and
+  `jax_source` use. No value was wrong.
+- **Fixed:** the gradient of a summed `plate` was `NaN` in a shared factor, as the `t` of
+  `-0.5 * ((y - m) * exp(-t))^2 - t`, where a power of the factor overflows although the sum does not:
+  for a square from about `t = -709.1` down, for a cube from about `t = -355` down.
+  For WebGPU, ReactiveKernelsWGSL 0.1.9 translates the new check of the shared factor.
+- `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
+  a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
+- `@kernel` computes `g(x)` before `h(x)` in `f(k = g(x), h(x))` and after it in `f(h(x); k = g(x))`,
+  as in Julia. It used to compute `h(x)` first in both calls, which could change the result or the
+  first exception.
+- `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
+  matrix `Y` and a vector `u`. Since 0.2.436 it threw
+  `MethodError: no method matching exp(::Vector{Float64})`, and with a unit, as in
+  `Y ./ (1.0 .* exp.(u))`, a `BoundsError`. `prepare` was not affected.
+- `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value
+  of it by an assignment, as `previous = x` before a loop that writes `x`, or gives it one back, as
+  `x = previous`. The assignment then copies the array. Before, such an assignment made every write
+  copy the whole array, in the whole method: ten sweeps over 10,000 entries took 0.9 s and 8 GB, and
+  now take 0.2 ms. An array that is assigned more often than it is written keeps its copy per
+  write, and `slice_copies` names it.
+- **Fixed:** a plate or scan that builds an array of a shared type, as `sum(T[v, 2.0])` with
+  `T = eltype(x)`, is type stable, as the same loop in Julia is. `prepare` used to warn of it, a call
+  allocated more than it had to, `wgsl_source` refused it (in the loop of a derivative rule only since
+  0.2.416), and `sum` of such a scan stopped with `no method matching zero(::Type{Any})` for an
+  empty sequence. It holds where the type comes from `eltype`, `promote_type`, `float` and the like,
+  is a type's name, or is an input declared as `T::Type`.
+- **Fixed:** a kernel could call a function of another kernel, without an error.
+  Of two kernels whose texts differ only in the generated name of a function
+  (`gensym`, as macros make them), the second called the function of the first
+  where a statement or a scan's step holds a local function, a `try` or a
+  closure. With other argument types it threw a `MethodError`. The same held for
+  a generated keyword in such a statement. It can still happen where the source
+  also has a variable of the function's name and the function is defined only
+  after its kernel, and in two modules that hold the same kernel and define its
+  function after both.
+- **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
+  converts its value where `W` is an input of the kernel too, as any typed assignment does. The
+  kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or
+  from a recipe without a type, is checked as before. Such a recipe shares an equal call with a
+  typed local, and no longer with a name without a type, which is not converted.
+- `prepare_nonallocating` keeps one buffer for the `Array` that a typed local or recipe makes of
+  a view, a reshaped view, a transpose or a range where the assignment calls the function itself,
+  as in `W::Matrix{Float64} = reshape(view(u, r), m, n)`. It used to make a new array at every call.
+  Such a result is filled again by the next call: `copy` it to keep it. A typed local that is
+  assigned a name or a conditional, or that stands in a plate's cell or a scan's step, still makes
+  a new array.
+- **Fixed:** a method for many items (`prepare_device`) or without allocations
+  (`prepare_nonallocating`) gave a wrong number, without an error, where a kernel asks for the type
+  of an array and got that of the method's own storage. The code now gets the type that Julia has,
+  as `Vector{Float64}`, wherever it takes it: `typeof(q) == typeof(w)`, a type in a variable, a
+  tuple, a list or a dictionary, its name, `f(x::T) where {T}`, a function that gets a type, a child
+  kernel however the code reaches it, the default of a keyword, as in `child(x; T = typeof(x))`, and a
+  `@traceable` function. A view, a `reshape` of one and bound data that are no `Array` count as what
+  they are, also in a density with a gradient. `sizeof(x)`, `ismutable(x)`, `summary(x)`, `nfields(x)`,
+  `propertynames(x)`, `repr(MIME"text/plain"(), x)` and the text of a matrix without entries give
+  Julia's answers too.
+- In such a method, a kernel that compares the type of an array, as `q isa Vector ? a : b`, no
+  longer allocates for that, and a graphics card takes it. The method still runs with Julia's own
+  arrays where a type can be another one in Julia (an array of `Bool` can be a `BitArray`), where
+  the code asks for a text about an array, where
+  the code that asks also makes a list of views, is bound to data such as a `Symmetric` or a sparse
+  matrix, or has both a `try` and a function in it, and where
+  a kernel or function that asks is reached through a value, called with keywords, or called beside a
+  `push!`. The same holds where a function has one method for `Vector` and another for
+  `AbstractVector`. It then allocates, and a graphics card refuses it. Two wrong answers are left: a
+  function without `@traceable` is not read, so what it asks itself is about the storage; and an
+  array that the method itself is given counts as an `Array`, also where it is a view or a
+  `Symmetric`. An array that all items share, as `Shared(view(x, 1:2))`, counts as what it is.
+- **Fixed:** in such a method, `y::Matrix{Float64} = reshape(x, m, n)` and `y::Vector{Float64} = vec(x)`
+  are the same entries as `x`, as in Julia: what the code writes through one name, the other has.
+  The two were separate arrays, which gave a wrong number without an error. In the same way,
+  `y::Vector{Float64} = data` with shared data that are a view or a `BitArray` is an array of its
+  own, whose type is that of an `Array`.
+- In such a method, a local with a declared array type allocates nothing in more places: as a value
+  that only the kernel itself uses, `y::Vector{Float64} = 2 .* x`, in a step of several lines, in an
+  arm of a conditional and in a loop.
+- **Fixed:** in such a method, a sum or another reduction along an axis stopped with
+  `cannot construct a value of type Union{}` where the function that it calls has a value only with
+  Julia's own arrays, as `(q .> 1.5) isa BitVector ? x : -x`. The method now runs with those.
+- **Fixed:** in such a method, a `try` with a `catch` in a kernel or in a `@traceable` function could take an error
+  that only the storage gives, as that of `f(v::Vector)`, `svd(A)`, `pointer(x)` or `push!(copy(x), 1.0)`, and go on with the value of
+  its `catch`. It gave another number than Julia, without an error. The method now runs again with Julia's own arrays.
+  Where nothing needs them, a `try` allocates nothing in itself.
+- **Fixed:** where a child kernel that runs with Julia's own arrays gives back an array that it was given, a later write through one of
+  the two names shows in the other, as in Julia. In such a method the two were separate arrays.
+- **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in
+  `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`. It stopped with a
+  `TypeError`.
+- One `@traceable` method of a function of Julia's own, as `Base.size` for a type of yours, no longer
+  makes such a method allocate wherever it asks `size(A, 1)` of a plain matrix. A graphics card
+  refused that method. The values were right.
+- Preparing a summed plate or collecting the input types of a scan used to depend on
+  `similar` for unrelated element types. Loading another package could then make Julia
+  recompile that code. These steps now give their lists explicit types.
+- When preparing a kernel with repeated data rows, ReactiveKernels now collects the
+  columns each row reads without depending on the iteration methods of DataStructures.
+  Loading DataStructures can still make Julia recompile some expression rewrites.
+- `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
+  `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
+  ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.30 and ReactiveKernelsJS 0.1.13.
+- The repairs of `jax_source` that were made together with this version are in the changelog of
+  ReactiveKernelsJAX, under 0.1.30.
 
 ## 0.2.459
 

@@ -535,11 +535,13 @@ end
 # unless it is in `one_object` and the call is an expression of Base's functions
 # alone (`_shared_package_call`). With `package_calls_only`, such an expression is
 # shared only if all its varying arguments are in `one_object`. `readable` maps each
-# rewritten recipe's id to the rewritten recipe.
+# rewritten recipe's id to the rewritten recipe. The caller keeps the keys
+# that the table compares, together with any values read by later positions.
 function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{ValueId},
                             readable, one_object::Set{ValueId};
                             package_calls_only::Bool = false)
     rewritten = Recipe[]
+    compared = Set{ValueId}()
     for q in recipes
         if _shared_call_op(q.op) && !q.effectful && length(q.outputs) == 1
             ids = ValueId[canon_id(g, v.id) for v in q.inputs]
@@ -552,11 +554,12 @@ function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{Valu
                     held = all(id -> !(id in varying) || id in one_object, ids)
                     if !package_calls_only || held || package
                         by_value = Tuple(id in varying && (package || !(id in one_object)) for id in ids)
-                        shared = Recipe(q.id, q.inputs, q.outputs, _SharedCall{by_value}(q.op),
+                        shared = Recipe(q.id, q.inputs, q.outputs, _SharedCall{by_value}(_kept_call(q)),
                                         q.cost, nothing, false)
                         readable[q.id] = shared
                         push!(one_object, output)
                         push!(rewritten, shared)
+                        union!(compared, (id for id in ids if id in varying))
                         continue
                     end
                 end
@@ -564,7 +567,7 @@ function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{Valu
         end
         push!(rewritten, q)
     end
-    rewritten
+    rewritten, compared
 end
 
 # Whether the cell of plate `recipe` has one output per recipe and one
@@ -617,14 +620,15 @@ Base.@nospecializeinfer function _shared_data_plate(
     end
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
                                           zip(inner.recipes, kernel.lowered_recipes)))
-    rewritten = _shared_cell_calls(ig, inner.recipes, varying, readable, same;
-                                   package_calls_only = true)
+    rewritten, compared = _shared_cell_calls(ig, inner.recipes, varying, readable, same;
+                                             package_calls_only = true)
     canon_id(ig, only(inner.want).id) in same &&
         push!(one_object, canon_id(g, only(recipe.outputs).id))
     any(q -> q.op isa _SharedCall, rewritten) || return recipe
-    template = Plan(ig, inner.have, inner.want, inner.recipes, inner.producer,
-                    inner.cost, inner.candidates)
-    shared = _position_cell_kernel(_partial_subplan(template, inner.have, inner.want, rewritten),
+    id = Ref(minimum((q.id for q in rewritten); init = 0))
+    private = _with_private_values(ig)
+    rewritten = _kept_cell_recipes(private, rewritten, compared, readable, () -> id[] -= 1)
+    shared = _position_cell_kernel(_partial_subplan(private, inner.have, inner.want, rewritten),
                                    readable)
     Recipe(recipe.id, recipe.inputs, recipe.outputs,
            _authored_plate_op(shared, atomic, op.axis_checks),

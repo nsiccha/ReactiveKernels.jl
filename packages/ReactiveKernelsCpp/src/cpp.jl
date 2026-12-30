@@ -511,6 +511,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     alias === nothing || return alias
     if !_cpp_is_portable(ctx)
         for v in escaping
+            # A throwing arm has no result whose storage can escape.
+            _cpp_is_bottom(v) && continue
             _cpp_owns_array(v) || continue
             # A local of an enclosing conditional's arms may live in storage
             # declared outside this body; that is known once the source is.
@@ -2535,12 +2537,17 @@ function _cpp_expr(ctx, ex; final = false)
             return _cpp_call(ctx, f, Any[_cpp_expr(ctx, x) for x in ex.args[2:end]])
         end
         args = Any[]
-        # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are evaluated
-        # after the positional ones and bound to the callee's keyword formals.
-        # With any, Julia reads a positional argument that is a name last.
+        # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are bound to the
+        # callee's keyword formals. Where an argument assigns a name, a call with
+        # keywords computes all of them in Julia's order (`Emission.call_order`).
         keywords = _cpp_call_keywords(ctx, @view ex.args[2:end])
-        order = _cpp_call_order(filter(!_cpp_is_keyword, ex.args[2:end]), keywords)
-        place, last_read = 0, Int[]
+        positional = filter(!_cpp_is_keyword, ex.args[2:end])
+        if !isempty(keywords) && any(_cpp_assigns, Any[positional; last.(keywords)])
+            values = _cpp_values_in_order!(ctx, positional, keywords, Emission.call_order(@view ex.args[2:end]))
+            return values isa _CppValue ? _cpp_bottom!(ctx, values) : _cpp_keyword_call(ctx, f, values...)
+        end
+        order = _cpp_operand_order(positional)
+        place = 0
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`). A
         # function's recorded source does too, but only the call's translation
@@ -2571,14 +2578,10 @@ function _cpp_expr(ctx, ex; final = false)
                 push!(args, value)
                 continue
             end
-            if !isempty(keywords) && order !== nothing && x isa Symbol && any(o -> _cpp_rebinds(o, x), order.operands)
-                push!(args, x)
-                push!(last_read, length(args))
-                continue
-            elseif Meta.isexpr(x, :..., 1)
+            if Meta.isexpr(x, :..., 1)
                 spread = _cpp_splat!(ctx, x)
                 spread isa Vector || return _cpp_bottom!(ctx, spread)
-                append!(args, spread)
+                append!(args, Any[_cpp_keep!(ctx, value, order, place) for value in spread])
                 continue
             end
             # A literal message is part of its exception (`_CppConstantException`).
@@ -2627,32 +2630,11 @@ function _cpp_expr(ctx, ex; final = false)
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place += 1), takes)
+            value = _cpp_bind_argument!(ctx, x, takes)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
         end
-        _each(i -> args[i] = _cpp_bind_argument!(ctx, args[i], false), last_read)
-        if order !== nothing
-            _cpp_check_kept(ctx, order)
-            map!(a -> _cpp_current(ctx, a), args, args)
-        end
-        result = f === stack ? _cpp_stack(ctx, args, kw) :
-            f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
-            f === cumsum ? _cpp_cumsum(ctx, args, kw) :
-            f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
-            f in (maximum, minimum) && any(k -> first(k) === :dims, kw) ? _cpp_dims_extremum(ctx, f, args, kw) :
-            f in (argmin, argmax, findmin, findmax) ? _cpp_dims_extreme(ctx, f, args, kw) :
-            f in (any, all) ? _cpp_dims_truth(ctx, f, args, kw) :
-            f in (sum, prod, maximum, minimum) && !isempty(args) && last(args) isa _CppValue &&
-                last(args).T <: Union{Tuple,NamedTuple,Number} ? _cpp_tuple_reduction(ctx, f, args, kw) :
-            f in (maximum, minimum) || first.(kw) == [:init] ? _cpp_init_reduction(ctx, f, args, kw) :
-            _cpp_dims_reduction(ctx, f, args, kw)
-        result === nothing || return result
-        result = _cpp_source_call(ctx, f, args, kw)
-        result === nothing || return result
-        return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
-                          " and keywords ", join(first.(kw), ", "),
-                          " has no C++ translation or captured source yet")
+        return _cpp_keyword_call(ctx, f, args, kw)
     elseif ex.head === :block || ex.head === :let
         if ex.head === :let
             bindings = ex.args[1] isa Expr && ex.args[1].head === :block ?
@@ -3815,6 +3797,26 @@ end
 # a reference (`_cpp_returned_alias!`) refer to existing storage.
 _cpp_computes_array(code) = startswith(code, "([&]()") && !startswith(code, "([&]() RK_CPP_INLINE_LAMBDA -> auto& ") ||
     startswith(code, "rk_cpp::") && !startswith(code, "rk_cpp::at(")
+# The call of `f` with keywords, whose arguments are translated.
+function _cpp_keyword_call(ctx, f, args, kw)
+    result = f === stack ? _cpp_stack(ctx, args, kw) :
+        f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
+        f === cumsum ? _cpp_cumsum(ctx, args, kw) :
+        f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
+        f in (maximum, minimum) && any(k -> first(k) === :dims, kw) ? _cpp_dims_extremum(ctx, f, args, kw) :
+        f in (argmin, argmax, findmin, findmax) ? _cpp_dims_extreme(ctx, f, args, kw) :
+        f in (any, all) ? _cpp_dims_truth(ctx, f, args, kw) :
+        f in (sum, prod, maximum, minimum) && !isempty(args) && last(args) isa _CppValue &&
+            last(args).T <: Union{Tuple,NamedTuple,Number} ? _cpp_tuple_reduction(ctx, f, args, kw) :
+        f in (maximum, minimum) || first.(kw) == [:init] ? _cpp_init_reduction(ctx, f, args, kw) :
+        _cpp_dims_reduction(ctx, f, args, kw)
+    result === nothing || return result
+    result = _cpp_source_call(ctx, f, args, kw)
+    result === nothing || return result
+    return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
+                      " and keywords ", join(first.(kw), ", "),
+                      " has no C++ translation or captured source yet")
+end
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.
 # `fields`, where the callee reads only those fields of a record argument
@@ -4670,10 +4672,16 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
             append!(ctx.lines, work.lines)
             value = computed
         end
-        if _cpp_unstored(value) && length(recipe.outputs) == 1
-            # A function or a transposed array is known while translating, so
-            # no C++ local holds it: the recipes that read it translate it
-            # there, from a local that holds the transposed array's parent.
+        if length(recipe.outputs) == 1 && (_cpp_unstored(value) || _cpp_is_nothing(value))
+            # Keep the binding for later recipes without declaring a C++ local.
+            # A check returning `nothing` runs for its effects, usually already
+            # emitted by `_cpp_called`. A transpose needs only its parent.
+            if _cpp_is_nothing(value) && !isempty(value.code)
+                # The expression can also be a forwarded input name. Discard
+                # it explicitly so it never stands alone as a useless read.
+                _cpp_line!(ctx, "static_cast<void>(" * value.code * ");")
+                value = _CppValue("", Nothing)
+            end
             value isa _CppTransposed && (value = _cpp_held_transposed(ctx, value))
             values[canon_id(plan.graph, only(recipe.outputs).id)] = value
             pop!(ctx.stack)
@@ -5326,6 +5334,12 @@ throw C++ exceptions, which an embedding wrapper must catch before crossing its
 foreign-function boundary. This emitter contains no AD implementation: compile
 its numerical function with the target's ordinary Enzyme integration.
 
+`types` gives the inputs' types, by name or in HAVE order, where the kernel does
+not declare them. An input declared `AbstractVector{Float64}` is taken as
+`Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, unless
+`types` says otherwise. Any other abstract type, such as `Real` or a bare
+`AbstractVector`, is refused.
+
 This initial coverage includes captured numerical source, recorded `@traceable`
 helpers, methods whose source a provider registered with
 [`register_source_provider!`](@ref ReactiveKernels.register_source_provider!) supplies, loops, lazy branches, scalar
@@ -5470,8 +5484,8 @@ function _cpp_translated(p::Plan, types, name, runtime, gradient; entry)
     ctx.locals[_CPP_MODE_KEY] = runtime
     push!(ctx.taken, "rk_context")
     union!(ctx.taken, _cpp_rule_slot.(_CPP_RULE_SCALAR))
-    input_types = types === nothing ? Any[valtype(v) for v in p.have] :
-        types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
+    input_types = types === nothing ? Any[_export_type(v) for v in p.have] :
+        types isa NamedTuple ? Any[get(types, v.name, _export_type(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     # A call that writes into an array of another statement gets a copy, as in
     # Julia. A write into an input is refused where it is translated.

@@ -12,7 +12,7 @@ plan, its recipes and operations); those are not declared.
   [`written_generators`](@ref), [`translates_whole_branch`](@ref),
   [`captured_values`](@ref), [`record_module`](@ref), [`has_recorded_source`](@ref).
 - Data represented by fields: [`is_record_type`](@ref).
-- Reading expressions: [`desugar_do`](@ref), [`dotted_keywords`](@ref),
+- Reading expressions: [`desugar_do`](@ref), [`call_order`](@ref), [`dotted_keywords`](@ref),
   [`written_comparisons`](@ref), [`without_line_numbers`](@ref),
   [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
 - Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
@@ -39,11 +39,12 @@ import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _Kernel
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
     _broadcast_operator_callee, _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
-    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
+    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip, _only_reads_a_name
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
     is_record_type, has_recorded_source,
-    desugar_do, dotted_keywords, written_comparisons, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
+    desugar_do, call_order, dotted_keywords, written_comparisons, without_line_numbers,
+    splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
     SplitJudge, split_input!, split_read!, split_prepares, split_bind!, split_type,
@@ -557,6 +558,44 @@ function desugar_do(call::Expr, lambda::Expr)
     callee, rest = call.args[1], Any[call.args[2:end]...]
     kw = !isempty(rest) && Meta.isexpr(rest[1], :parameters) ? Any[popfirst!(rest)] : Any[]
     Expr(:call, callee, kw..., lambda, rest...)
+end
+
+"""
+    call_order(arguments) -> Vector{Int}
+
+The order in which Julia computes the arguments of the call `f(arguments...)`, as
+positions in the list of its positional arguments followed by its keywords, those
+before the `;` first. It shows where one argument assigns a name that another reads.
+
+Without a keyword that is the order as written. With one, Julia computes
+
+1. the positional arguments and the keywords before the `;`, as written, but not
+   those that only read a name: `k`, a field `p.a` of one, or a splat `t...` or
+   `p.a...` of these;
+2. the keywords before the `;` that only read a name;
+3. the keywords after the `;`;
+4. the positional arguments that only read a name.
+
+So `f(k; by = (k = 2.0; 1.0))` passes 2.0, and `f(2k; by = (k = 2.0; 1.0))` twice the
+earlier `k`. In a dotted call a field `p.a` is not read last (`dotted_keywords`).
+"""
+function call_order(arguments)
+    positional = count(a -> !Meta.isexpr(a, (:kw, :parameters)), arguments)
+    computed, named, after, read = Int[], Int[], Int[], Int[]
+    place, key = 0, positional
+    for a in arguments
+        if Meta.isexpr(a, :kw)
+            key += 1
+            push!(_only_reads_a_name(a.args[2]) ? named : computed, key)
+        elseif !Meta.isexpr(a, :parameters)
+            place += 1
+            push!(_only_reads_a_name(a) ? read : computed, place)
+        end
+    end
+    for a in arguments
+        Meta.isexpr(a, :parameters) && append!(after, key+1:key+length(a.args))
+    end
+    isempty(named) && isempty(after) && key == positional ? collect(1:positional) : Int[computed; named; after; read]
 end
 
 """

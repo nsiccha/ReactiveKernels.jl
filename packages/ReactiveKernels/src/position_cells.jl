@@ -42,7 +42,7 @@ _opname(::_PositionSharedEntry{Index}) where {Index} = "shared_entry($Index)"
 # its position-invariant cell values and a position plate reading them, or `p`
 # itself when no plate splits. `shared` are the non-batched HAVE ports. The
 # returned plan lives in a shallow copy of the graph; `p.graph` is unchanged.
-function _replicated_shared_cells(p::Plan, shared::Set{ValueId})
+function _replicated_shared_cells(p::Plan, shared::Set{ValueId}, kept_cells = Set{Int}())
     any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p
     g = p.graph
     _, residual, owned = _partial_split(p, shared)
@@ -68,6 +68,8 @@ function _replicated_shared_cells(p::Plan, shared::Set{ValueId})
                 split = _replicated_split_plate(copied, r, owned, fresh, r.op, one_object)
                 if split !== nothing
                     push!(recipes, split.prefix, split.position)
+                    # The prefix cell already kept each value as it was computed.
+                    push!(kept_cells, split.prefix.id)
                     changed = true
                     continue
                 end
@@ -169,12 +171,14 @@ Base.@nospecializeinfer function _replicated_split_plate(
     # values (shared_cell_calls.jl).
     same = Set{ValueId}(canon_id(ig, inner.have[j].id) for j in positions
                         if !(j in atomic) && canon_id(g, recipe.inputs[j].id) in one_object)
-    selected = _shared_cell_calls(cg, selected, varying, readable, same)
+    selected, stored = _shared_cell_calls(cg, selected, varying, readable, same)
+    # A position reads these values after the calls of every cell.
+    union!(stored, (canon_id(ig, v.id) for v in frontier))
+    kept = _kept_cell_recipes(cg, selected, stored, readable, inner_fresh)
 
     template = Plan(cg, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    prefix_plan = _partial_subplan(template, inner.have[positions], Value[cells],
-                                   selected)
+    prefix_plan = _partial_subplan(template, inner.have[positions], Value[cells], kept)
     position_plan = _partial_subplan(template, push!(_vector(Value, inner.have), cells),
                                      inner.want, keep)
     prefix_kernel = _position_cell_kernel(prefix_plan, readable)

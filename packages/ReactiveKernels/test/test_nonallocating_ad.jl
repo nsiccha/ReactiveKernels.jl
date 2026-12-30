@@ -50,6 +50,41 @@ end
     end
 end
 
+# The array that a typed local or recipe makes of a view is a buffer of the
+# kernel (`_ConvertStep`), and its derivative reaches the view's parent.
+@kernel _ad_converted_local(u::Vector{Float64}, x::Vector{Float64}) = begin
+    n::Int = length(x)
+    W::Matrix{Float64} = reshape(view(u, 1:(2n)), 2, n)
+    total::Float64 = sum(abs2, W * x)
+end
+@kernel _ad_converted_recipe(u::Vector{Float64}, W::Matrix{Float64}, x::Vector{Float64}) = begin
+    n::Int = length(x)
+    @recipe W::Matrix{Float64} = reshape(view(u, 1:(2n)), 2, n)
+    @recipe u::Vector{Float64} = vec(W)
+    total::Float64 = sum(abs2, W * x)
+end
+@testset "a converted view keeps its derivative in the non-allocating reverse" begin
+    points(n) = (sin.(1:2n), cos.(1:n))
+    bytes(p::P, g, args::Vararg{Any,N}) where {P,N} = @allocated ad_value_and_gradient!(p, g, args...)
+    for spec in (_ad_converted_local, _ad_converted_recipe)
+        kernel = prepare_nonallocating(spec; have = (:u, :x), want = :total)
+        reverse = prepare_ad(kernel, NA_AD_BACKEND, points(3)...; active = :u)
+        for n in (3, 40, 3), scale in (1.0, 2.0)
+            u, x = scale .* first(points(n)), last(points(n))
+            product = reshape(u, 2, n) * x
+            gradient = fill(NaN, 2n)
+            value, _ = ad_value_and_gradient!(reverse, gradient, u, x)
+            @test value ≈ sum(abs2, product)
+            @test gradient ≈ vec(2 .* product * x')
+        end
+        u, x = points(40)
+        gradient = similar(u)
+        ad_value_and_gradient!(reverse, gradient, u, x)
+        bytes(reverse, gradient, u, x)
+        @test bytes(reverse, gradient, u, x) == 0
+    end
+end
+
 # A vector's running sum or product is one destination step in both spellings,
 # so its derivative allocates no array. `cumprod` allocates nothing at all.
 # `cumsum` costs what Base's `cumsum!` costs under Enzyme, whichever spelling.

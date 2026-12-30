@@ -155,12 +155,60 @@ end
 module AuthoringKeywordFixture
 using ReactiveKernels
 @traceable weighed(a; k, l = 0.0) = a + 10k + 100l
+@kernel child(a; k, l = 0.0) = result = a + 10k + 100l
 const REST = (; l = 3.0)
 # One statement as a kernel's and as Julia's own.
 as_kernel(statement) = prepare(@eval @kernel $(gensym(:joined))(a, b, c) = begin
     r = $(deepcopy(statement))
 end)
 as_julia(statement) = @eval (a, b, c) -> $statement
+end
+
+@testset "keyword argument evaluation order" begin
+    as_kernel, as_julia = AuthoringKeywordFixture.as_kernel, AuthoringKeywordFixture.as_julia
+    # A comma puts init before the generator's iterator. A semicolon puts it
+    # after. The array and its alias belong to this statement.
+    for call in (:(sum(init = (v[1] = a; 1.0), (3x for x in 2 .* u))),
+                 :(sum((3x for x in 2 .* u); init = (v[1] = a; 1.0))))
+        body = :(begin v = [1.0, 2.0]; u = v; $call + v[1] end)
+        kernel, plain = as_kernel(body), as_julia(body)
+        for x in (2.0, -0.5)
+            @test Base.invokelatest(kernel, x, 0.0, 0.0) == Base.invokelatest(plain, x, 0.0, 0.0)
+        end
+    end
+    for (call, error) in ((:(sum(init = sqrt(a), (x for x in b[1:3]))), DomainError),
+                          (:(sum((x for x in b[1:3]); init = sqrt(a))), BoundsError))
+        for f in (as_julia(call), as_kernel(call))
+            @test_throws error Base.invokelatest(f, -0.5, [1.0], 0.0)
+        end
+    end
+    # A bare name can be read later than a computation. Keep assignments in
+    # the caller's scope, including through splats and a local default.
+    for call in (:(weighed(k = (v = b; a), 2v; l = v)),
+                 :(weighed(k = v, 2v, l = (v = b; c))),
+                 :(weighed(k = v, l = (v += b; c), a)),
+                 :(weighed(k = v, l = (let t = b; v = t; end; c), a)),
+                 :(weighed(k = (v = b; a), (2v,)...; REST...)),
+                 :(weighed((v,)..., k = (v = b; a), ()...; l = v)),
+                 :(weighed(l = (v = b; a), 2v; k = v, REST...)),
+                 :(weighed(k = (v = b; a), v)),
+                 :(sum(init = (v = b; a), [2v]) do x; 3x; end),
+                 :(begin g(p = 2v; k, l = p) = p + 10k + 100l; g(k = (v = b; a), 2v) end))
+        body = :(begin v = a; result = $call; (result, v) end)
+        @test Base.invokelatest(as_kernel(body), 1.0, 2.0, 3.0) ==
+              Base.invokelatest(as_julia(body), 1.0, 2.0, 3.0)
+    end
+    # The assignment hides an input. Passing arguments to a child kernel as
+    # separate recipes would lose the assignment between arguments.
+    for call in (:(weighed(2a; k = (a = b; c))), :(weighed(k = (a = b; c), 2a)),
+                 :(weighed(k = (a = b; c), a)), :(weighed((a = b; c); k = a)),
+                 :(weighed(k = (a += b; c), a)), :(weighed(k = (let t = b; a = t; end; c), a)))
+        plain = Base.invokelatest(as_julia(call), 1.0, 2.0, 3.0)
+        for name in (:weighed, :child)
+            kernel = as_kernel(Expr(:call, name, call.args[2:end]...))
+            @test Base.invokelatest(kernel, 1.0, 2.0, 3.0) == plain
+        end
+    end
 end
 
 function _authoring_chunk_capture_expr(recipe_count)

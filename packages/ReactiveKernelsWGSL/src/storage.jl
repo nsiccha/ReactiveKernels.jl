@@ -158,6 +158,7 @@ end
 # as a whole number, against those of the smallest normal number. Here both have 32 bits.
 @on_gpu @inline _plate_key(x::Float64) = reinterpret(UInt32, Float32(x))
 @on_gpu @inline _plate_full_key() = typemax(UInt32)
+@on_gpu @inline _plate_power_below(x::Float64) = Float64(reinterpret(Float32, reinterpret(UInt32, Float32(x)) & 0x7f800000))
 @in_singles Base.exp(x::T) where {T<:_Real32} = Builtin{:exp}()(x)
 @in_singles Base.exp2(x::T) where {T<:_Real32} = Builtin{:exp2}()(x)
 @in_singles Base.exp10(x::T) where {T<:_Real32} = Builtin{:pow}()(T(10), x)

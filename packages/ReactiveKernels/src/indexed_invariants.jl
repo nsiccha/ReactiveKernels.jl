@@ -496,7 +496,8 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
         used = get!(() -> (; part, fixed, root, positions, formulas = Set{Any}(), arguments = Symbol[]),
                     parts, _untyped((root, written)))
         push!(used.formulas, formula)
-        argument in used.arguments || push!(used.arguments, argument)
+        arguments = used.arguments::Vector{Symbol}
+        argument in arguments || push!(arguments, argument)
         table = get!(caches, _untyped((root, written, formula))) do
             table = gensym(:indexed_invariant)
             tag = Expr(:call, GlobalRef(Base, :Val), QuoteNode(formula))
@@ -610,7 +611,9 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     for used in values(parts)
         used.fixed && push!(before,
             Expr(:call, GlobalRef(@__MODULE__, :_indexed_part_exists), used.root, used.positions...))
-        counts = Any[_indexed_reads(loop, statements[a], definitions, available) for a in used.arguments]
+        # Names known to be Symbols: NLopt extends the `==` that looks up any other key.
+        counts = Any[_indexed_reads(loop, statements[a], definitions, available)
+                     for a in used.arguments::Vector{Symbol}]
         reads = _any_of(isnothing, counts) ? nothing :
             foldl((a, b) -> Expr(:call, GlobalRef(Base, :+), a, b), counts)
         enough = _indexed_enough(loop, reads, used.part, sum(_indexed_break_even, used.formulas))

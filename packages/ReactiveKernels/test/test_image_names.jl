@@ -53,7 +53,8 @@ using ReactiveKernels, Test
                 end
                 c == n
             end
-            signatures(m) = Set(n for n in names(m; all = true)
+            # Since Julia 1.12 code that runs does not see a name defined after it started.
+            signatures(m) = Set(n for n in Base.invokelatest(names, m; all = true)
                                 if occursin("traceable_signature", String(n)))
             tokens(spec) = Symbol[RK._kernel_source_token(r.op)
                                   for r in kernel_graph(spec).recipes
@@ -84,9 +85,10 @@ using ReactiveKernels, Test
                         Core.eval(C, :($RK.@traceable $f(x) = x + $(100i)))
                         added = setdiff(signatures(C), before)
                         @test number(only(added)) == number(name)
-                        @test Base.invokelatest(getglobal(C, f), 1) == 1 + 100i
-                        source = RK._traceable_source(typeof(getglobal(C, f)), Int)
-                        @test source[4] == Tuple{typeof(getglobal(C, f)), Any}
+                        shift = Base.invokelatest(getglobal, C, f)
+                        @test Base.invokelatest(shift, 1) == 1 + 100i
+                        source = Base.invokelatest(RK._traceable_source, typeof(shift), Int)
+                        @test source[4] == Tuple{typeof(shift), Any}
                         drawn = counter()
                     end
                     @test hits == 3

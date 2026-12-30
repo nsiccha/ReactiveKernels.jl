@@ -81,7 +81,7 @@ piracy check with `julia --project=packages packages/test_piracies.jl`.
 Passing package names to `packages/test.jl` restricts the package tests to them and
 skips the two checks after them. `--exclude=<name>` leaves out one package and keeps
 the checks.
-After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`,
+After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`, `ReactiveKernelsWGSL`,
 `ReactiveKernelsDistributionKernels` or `ReactiveKernelsPPLExamples`, test files choose what runs, for example
 `packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl`.
 See `packages/ReactiveKernels/test/run_files.jl` for the forms accepted by

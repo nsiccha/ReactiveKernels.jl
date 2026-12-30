@@ -129,6 +129,7 @@ end
 @inline function _partition_loop(at, op::Union{_PartitionLoop{D},_SlotLoop{D}}, rows, (order, keys), label, cells, shared) where {D}
     plate = _placed(at, rows, shared)
     T = _sum_type(D, plate)
+    T === Union{} && _no_cell_ends(at)
     _axes_of(plate) == 1 || (_not_a_vector(at, _axes_of(plate)); return zero(T))
     plate.n == cells || (_wrong_key(at, op, cells, plate.n); return zero(T))
     first, last = searchsortedfirst(keys, label), searchsortedlast(keys, label)
@@ -143,6 +144,11 @@ end
 _wrong_key(::Nothing, op, cells, n) = _partition_cells_error(cells, n, op.key)
 _not_once(::Nothing, op, label, n) = _partition_lane_error(op.key, label, n)
 _not_a_vector(::Nothing, n) = _partition_domain_error(n)
+
+# No cell gives a value. In a slot that can come from its array, as where the cell asks for
+# the type of one; the cells then run on Julia's own arrays.
+_no_cell_ends(at) = nothing
+@noinline _no_cell_ends(::ProceduresDevice.Arena) = ProceduresDevice._needs_julias("no cell of a plate gives a value for an array in an item's storage")
 
 # The label, where some table holds it.
 struct _PartitionKnownLabel end
@@ -249,6 +255,21 @@ _arena_rows(m::_MadeAtRow{F,A,L}) where {F,A,L} = _MadeAtRow(_arena_row_callable
 _arena_rows(b::_BlockOf) = _BlockOf(_arena_rows(b.array), b.first, b.last)
 _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
+# What the code of its cells asks and has no answer for.
+_note_rows!(known, n) = nothing
+_note_rows!(known, b::_BlockOf) = _note_rows!(known, b.array)
+function _note_rows!(known, m::_MadeAtRow)
+    if m.f isa PreparedKernel
+        own = IdDict{Any,Any}(:asked => get(known, :asked, false))
+        _DeviceKernel(m.f, own)
+        _leave!(known, _found_at(_calls_unread, m.f) === nothing ? _left(own) : something(_compares(m.f), Some(_left(own))))
+    end
+    foreach(operand -> _note_rows!(known, operand), m.operands)
+end
+_found_at(asks, f::_PartitionLoop, n = nothing) = _found_in_rows(asks, f.rows)
+_found_in_rows(asks, n) = nothing
+_found_in_rows(asks, b::_BlockOf) = _found_in_rows(asks, b.array)
+_found_in_rows(asks, m::_MadeAtRow) = something(_found_at(asks, m.f), Some(_first_found(operand -> _found_in_rows(asks, operand), m.operands)))
 @inline _outside(arena::ProceduresDevice.Arena, x, i) = ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
 @inline _uneven(arena::ProceduresDevice.Arena, n, m) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
 @inline _not_a_vector(arena::ProceduresDevice.Arena, n) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
@@ -258,7 +279,10 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-_arena_callable(f::_PartitionLoop{T}, recipe, known) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
+function _arena_callable(f::_PartitionLoop{T}, recipe, known) where {T}
+    _note_rows!(known, f.rows)
+    _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
+end
 struct _LabelInArena end
 _arena_callable(::_PartitionKnownLabel, recipe, known) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)

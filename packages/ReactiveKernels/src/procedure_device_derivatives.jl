@@ -23,7 +23,7 @@ function _without_slot_arrays(@nospecialize(T), code)
     held === false && return code
     if held === true && T <: AbstractArray && (T <: Array || !ProceduresDevice._on_heap(T))
         own = T <: Union{Array,ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList} ?
-            GlobalRef(ProceduresDevice, :_as_julias) : Array
+            GlobalRef(ProceduresDevice, :_given_to_julia) : Array
         # Its entries can hold one in a value of another type.
         return :(ProceduresDevice._without_one_of_a_slot($own($code)))
     end
@@ -52,7 +52,8 @@ function _slot_derivative(g::ADValueAndGradientKernel)
     kernel = KernelCallee(g.spec; have = (active..., filter(!in(active), names)...), want = g.want)
     # Its key is an argument here, and the rows of each label are found once, with bound data.
     any(r -> r.op isa _PartitionTable, plan(kernel.spec).recipes) && return _JuliaDerivative(g)
-    # One that asks for the type of an array is `OnJulias`.
+    # Enzyme does not go through a comparison with the type of an array.
+    _compares(kernel.prepared) === nothing || return _JuliaDerivative(g)
     density = _device_binding(kernel, _for_a_derivative())
     density isa _DeviceKernel && !_calls_derivative(density) || return _JuliaDerivative(g)
     _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
@@ -69,13 +70,32 @@ _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
 const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel}) = _BoundToArena(f, arena)
 @inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
-@inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_arena(arena, child.target), child.signature)
+@inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_of_all_slots(arena, child.target), child.signature)
 # A method of its own for each kind: Julia would take such a call inside another one for
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
-@inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
-    ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
+@inline function (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N}
+    given = map(_for_a_question, arguments)
+    value = b.f.f(given...)
+    _still(given, arguments) || ProceduresDevice._needs_julias("a function that a kernel calls writes into an array that the kernel was given")
+    _given_back(ProceduresDevice._stored_in(b.arena, value), value, given, arguments)
+end
+# Whether the call has left the arrays that it was given as they were.
+@inline _still(given, argument) = true
+@inline _still(given::Array, argument::Union{ProceduresDevice.ArenaArray,ProceduresDevice.Wrapped}) = all(k -> isequal(given[k], argument[k]), 1:length(given))
+@inline _still(given::Union{Tuple,NamedTuple}, argument::Union{Tuple,NamedTuple}) = all(map(_still, Tuple(given), Tuple(argument)))
+# A kernel can give back an array that it was given. The code around then has one array by
+# two names, which a write into it shows, and not a copy.
+@inline _given_back(stored, value, given, arguments) = stored
+@inline _given_back(stored::Union{Tuple,NamedTuple}, value::Union{Tuple,NamedTuple}, given, arguments) =
+    map((s, v) -> _given_back(s, v, given, arguments), stored, value)
+@inline _given_back(stored::ProceduresDevice.ArenaArray, value::Array, given, arguments) = something(_one_given(typeof(stored), value, given, arguments), stored)
+@inline _one_given(S, value, given, argument) = nothing
+@inline _one_given(::Type{S}, value, given::Array, argument) where {S} = given === value && argument isa S ? argument : nothing
+@inline _one_given(::Type{S}, value, given::NamedTuple, argument::NamedTuple) where {S} = _one_given(S, value, Tuple(given), Tuple(argument))
+@inline _one_given(::Type{S}, value, given::Tuple, argument::Tuple) where {S} = isempty(given) ? nothing :
+    something(_one_given(S, value, first(given), first(argument)), _one_given(S, value, Base.tail(given), Base.tail(argument)), Some(nothing))
 # A kernel calls a child kernel or a rule through these methods, and that one its own. It is
 # no endless recursion (`_mark_source_call_recursion!`): each has code of its own. Taken for
 # one, the first such kernel of a process would allocate, or fail.
@@ -100,38 +120,65 @@ end
 # that stays as it is.
 _slot_form(x, known) = nothing
 _slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
-_slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _form_in(y, nothing, known) !== nothing, x) ? map(y -> _slot_constant(y, known), x) : nothing
+_slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _slot_constant(y, known) !== y, x) ? map(y -> _slot_constant(y, known), x) : nothing
 # A child that a kernel calls has code for the arena, as the kernel around it has. A kernel that
-# is given as a value has it only where it calls a derivative: it can go to a derivative kernel,
-# whose density has an arena of its own.
-_slot_form(child::_KernelPreparedChild, known) = _kernel_form(child.kernel, true, _for_a_child(known))
-_slot_form(k::PreparedKernel, known) = _kernel_form(k, false, _for_a_child(known))
-# One that asks for the type of an array gets Julia's own: alone where it calls a derivative,
-# and else with the kernel around it (`_child_asks`). The code around may write into the
-# entries of a list that another gives back.
-function _kernel_form(k::PreparedKernel, called, known)
+# is given as a value has it only where it calls a derivative or asks for a type: it can go to a
+# derivative kernel, whose density has an arena of its own.
+_slot_form(child::_KernelPreparedChild, known) = _kernel_form(child.kernel, true, known)
+_slot_form(k::PreparedKernel, known) = _kernel_form(k, false, known)
+# What a child finds out for its own code starts with this from the kernel around it: the
+# sources of the functions, also those that a provider gave, the kernels of the rules, and
+# whether it stands in the density of a gradient. What it asks is its own, but it knows that
+# a kernel around it asks: the answer can come from what the child is bound to.
+function _known_within(around)
+    known = IdDict{Any,Any}(:told => get(around, :told, false), :asked => get(around, :asked, false))
+    for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule)
+        haskey(around, key) && (known[key] = around[key])
+    end
+    known
+end
+# A child that runs with Julia's own arrays hands its results over as arrays of the slot, also a
+# `Symmetric`. Where the kernel around asks for a type, that one runs with Julia's arrays as well.
+function _with_julias!(around, form)
+    get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
+    form
+end
+# One that asks for the type of an array gets Julia's own. The code around may write into
+# the entries of a list that another gives back.
+function _kernel_form(k::PreparedKernel, called, around)
+    known = _known_within(around)
     form = _DeviceKernel(k, known)
-    _calls_derivative(form) || called && _asks_for_a_type(k) === nothing || return nothing
-    _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), known)
+    _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
+    if !_asks_for_types(k)
+        _leave!(around, _left(known))
+        return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
+    end
+    # The kernel around runs with Julia's own arrays where this one has a question left.
+    asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
+    asks === nothing ? ProceduresDevice._with_own_results(form, true) : _leave!(around, asks)
 end
-# One with keywords or defaults binds them as in Julia. An array of the slot is none of the
-# type that a keyword declares, so the child's kernel alone checks that type.
+# One with keywords or defaults binds them as in Julia, which a default that asks for a type leaves to it.
+# One that tells a type, as `T = eltype(x)`, gives the one that Julia has.
 function _slot_form(child::_KernelSignatureCallable, known)
-    form = _form_in(child.target, nothing, known)
-    form === nothing ? nothing : _KernelSignatureCallable(form, _without_types(child.signature))
+    _leave!(known, _first_found(f -> _default_asks(f, known) ? f : nothing, child.signature.defaults))
+    form, signature = _form_in(child.target, nothing, known), _signature_in_slot(child.signature, known)
+    form === nothing && signature === child.signature ? nothing : _KernelSignatureCallable(something(form, child.target), signature)
 end
-_without_types(signature) = signature
-_without_types(signature::_KernelCallSignature{P,K,M}) where {P,K,M} =
-    _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, NTuple{length(P) + length(K),Any})
+function _signature_in_slot(signature::_KernelCallSignature{P,K,M,Types}, known) where {P,K,M,Types}
+    defaults = map(f -> _default_in_slot(f, known), signature.defaults)
+    defaults === signature.defaults ? signature : _kernel_call_signature(Val(P), Val(K), Val(M), defaults, Types)
+end
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
+    if get(known, :asks, false)
+        answer = _answer_to(op.f)
+        answer === nothing || return getglobal(answer.mod, answer.name)
+        _is_unread(op.f) && return _Unread(op.f)
+    end
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
-    derivative = _calls_derivative(f)
-    derivative || _is_in_arena(f) || return nothing
-    asks = _question_in(op, n, known)
-    asks === nothing ? f : derivative ? ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`")) : nothing
+    _calls_derivative(f) || _is_in_arena(f) || get(known, :asks, false) && !(f === op.f) ? f : nothing
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
 # value (`_joined_last`): the code around may write into it.
@@ -140,12 +187,14 @@ _own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(
     _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing ? x : form)
+# `typeof` as a value, which the code can call by another name.
+_slot_constant(f::Function, known) = (answer = _answer_to(f)) === nothing ? something(_form_in(f, nothing, known), Some(f)) : getglobal(answer.mod, answer.name)
 # The form in a slot of what the code names, or calls with `n` arguments. A child has it from
 # its own children, so each is made once for the kernel that `known` belongs to.
 _form_in(@nospecialize(x), n, known) = _slot_form(x, known)
 _form_in(x::Union{ADDerivativeKernel,PreparedKernel,_KernelPreparedChild}, n, known) = get!(() -> _slot_form(x, known), known, (x,))
-_form_in(op::_KernelSourceOp, n, known) = n === nothing ? nothing : get!(() -> _slot_form(op, n, known), known, (op, n))
-@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
+_form_in(op::_KernelSourceOp, n, known) = n === nothing ? get(known, (op, nothing), nothing) : get!(() -> _slot_form(op, n, known), known, (op, n))
+@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_PlainBranch,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
 ProceduresDevice.within(f::_InArena) = (f.derivatives..., f.f)
@@ -165,7 +214,7 @@ _with_moved(move, f::_InArena) = _InArena(_with_moved(move, f.f), _with_moved(mo
 _with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
 _with_moved(move, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_moved(move, child.target), child.signature)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
-ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena,_KernelSignatureCallable}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
+ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena,_PlainBranch,_KernelSignatureCallable}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 
 # --- the code that names one ------------------------------------------------------------
 

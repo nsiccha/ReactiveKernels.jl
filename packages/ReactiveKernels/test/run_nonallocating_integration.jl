@@ -60,6 +60,8 @@ const FILES = [
     "test_nonallocating_kept_values.jl",
     "test_nonallocating_loop_order.jl",
     "test_nonallocating_loop_sizes.jl",
+    "test_nonallocating_let_blocks.jl",
+    "test_nonallocating_dotted_stores.jl",
     "test_nonallocating_marked_loops.jl",
     "test_nonallocating_plate_steps.jl",
     "test_nonallocating_shared_cells.jl",
@@ -131,6 +133,8 @@ function install()
                                 "ReactiveKernelsDistributionKernels"))
     # test_kernel_transform_table.jl prints C++.
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsCpp"))
+    # test_nonallocating_nested_products.jl writes a JAX module.
+    Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsJAX"))
     Pkg.develop([rk_ppl_dependency()])
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples"))
     Pkg.instantiate()

@@ -8,7 +8,8 @@ Base operations that an `@traceable` helper writes in plain Julia, as
 ## Reductions, tests and stores
 
 In `jax_source` device code, `maximum(f, x)`, `minimum(f, x)` and
-`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. `all(p, x)` and
+`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. Over no entries
+all four raise Julia's errors; `init` avoids them. `all(p, x)` and
 `any(p, x)` test every entry for a predicate that is total and pure over
 numbers, `iszero`, `isfinite`, `isnan`, `isinf`, `signbit` or `!` of one;
 another predicate is refused because Julia stops at the first entry that
@@ -22,8 +23,7 @@ shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
 functionally, as `A[i] = v` does, with entries converted to its element type
 and a vector stored into a matrix as a column. From 0.2.261 the same forms
 write indexed entries, such as `A[:, j] .+= x`, and a dotted store in a loop, a
-branch or a helper reaches the array after it: before, `jax_source` lost it
-there without an error. A store into an expression that may share the memory
+branch or a helper reaches the array after it: before, `jax_source` lost it. A store into an expression that may share the memory
 of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. From
 0.2.262 a store through a second name, `v = view(A, :, j); v .= x` or
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
@@ -33,8 +33,7 @@ refused. So is one of an array that a local function (`f = w -> …`) wrote into
 From ReactiveKernelsJAX 0.1.4 `v = fill!(out, x)` names `out` too.
 `rows[1] = y` puts another array into a list: a name that was read before, by
 `a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
-store (from 0.2.350; before, `a` got the new values without an error). From
-0.2.316 the same holds for one array given to a `@traceable` function for two of its
+store (from 0.2.350). From 0.2.316 the same holds for one array given to a `@traceable` function for two of its
 arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
 array that a local function returns (`b = f(A); b .+= 1`), and for loops over
 `zip(A, B)` and `pairs(A)` whose bodies write into `A`. A local function that is

@@ -114,18 +114,12 @@ end
 Base.size(a::_CellHcat) = (a.rows, a.columns)
 @inline _cell_array_materialize(a::_CellHcat) =
     _native_hcat(map(_cell_array_materialize, a.arguments)...)
-# Keep the selected operand's load inside its call. Otherwise LLVM can merge
-# same-typed active and constant array pointers before the load, losing the
-# separate operand activity that ordinary reverse differentiation needs.
-@noinline _cell_array_entry(a, i, j) = a[i, j]
-@noinline _cell_array_entry(a, I::CartesianIndex) = a[I]
-# Recipes stay visible to scalar replacement. Passing an entire recipe to a
-# non-inlined call would instead package active scalars with borrowed constant
-# arrays. Only the dense operand load needs a call boundary.
-@inline _cell_array_entry(a::_CellArray, i, j) = a[i, j]
-@inline _cell_array_entry(a::_CellArray, I::CartesianIndex) = a[I]
+# The entry is read where the column is found, without a call for each entry.
+# LLVM can then join the reads of two arrays into one. Where the column is chosen
+# at run time and one of the arrays is constant, released Enzyme can refuse that
+# with an `EnzymeRuntimeActivityError` (`benchmark/enzyme_chosen_array_load.jl`).
 @inline _cell_hcat_entry(args::Tuple, i, j) =
-    j <= size(first(args), 2) ? _cell_array_entry(first(args), i, j) :
+    j <= size(first(args), 2) ? first(args)[i, j] :
     _cell_hcat_entry(Base.tail(args), i, j - size(first(args), 2))
 @inline _cell_hcat_entry(::Tuple{}, i, j) = throw(BoundsError())
 @inline function Base.getindex(a::_CellHcat{T}, i::Int, j::Int) where {T}
