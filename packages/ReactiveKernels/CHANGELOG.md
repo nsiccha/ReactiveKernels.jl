@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.476
+
+- On Julia 1.14, preparing a sampler could stop with `failed to infer
+  source` while checking whether a summed plate could run as vector code.
+  The check now asks Julia for the exact argument type it uses at run time.
+  This fixes preparation for the Gaussian process example with a squared term.
+
 ## 0.2.474
 
 - When several child calls can produce the same result, planning now
