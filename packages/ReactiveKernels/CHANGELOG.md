@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.482
+
+- On Julia 1.14, the Gaussian process sampler could stop with `failed to
+  infer source` while checking whether a sum of squares could run as vector
+  code. The check now uses the exact argument type Julia sees at run time,
+  so preparation can proceed to the gradient step.
+
+## 0.2.481
+
+- On the CPU without a backend, a kernel or `@traceable` helper can keep
+  locals declared with `Base.@NamedTuple` in item storage. Records can share
+  a vector. Remeasure with `storage_needed` to include the arrays they retain
+  and two extra `Int` entries per vector field per record. Empty arrays and
+  Boolean masks in records can still require Julia arrays and allocate.
+
 ## 0.2.480
 
 - **Fixed** a crash (signal 11) on Julia 1.12 and later when a program of

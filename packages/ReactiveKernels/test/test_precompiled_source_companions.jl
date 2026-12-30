@@ -159,7 +159,9 @@ using ReactiveKernels, Test
             data = [1.0, 2.0, 3.0]
             q = [1.0, 2.0, 3.0]
             bound = prepare(bound_dot; bound = (; data))
-            op = last(bound.plan.recipes).op
+            # Binding can append storage metadata after the recipe for total.
+            p = bound.plan
+            op = p.producer[canon_id(p.graph, only(p.want).id)].op
             @test bound(q) == 28.0
             @test (@inferred op(2 .* data, q)) === 28.0
             @test isempty(ReactiveKernels._uninferred_values(bound, (typeof(q),)))
