@@ -79,12 +79,9 @@ Julia's `reshape` and `vec` share the storage of their argument:
   `vec` of inputs and of temporaries such as `x .* 2`. For a named array that
   the kernel itself computed it raises `CppEmissionError`.
 
-Both C++ runtimes make a fresh matrix for `permutedims(A)` of a matrix and
-for `permutedims(v)` of a vector. In Julia the matrix case also makes a copy,
-but the one-row matrix for a vector shares its entries with the vector.
-The [kernel's write check](inputs.md) applies before export. It refuses a
-write through `permutedims(v)` for a declared `Vector` input. A write through
-`permutedims(reshape(v, m, n))` changes only the new matrix.
+Both C++ runtimes copy vectors and matrices for `permutedims`. Julia copies
+matrices but shares vector storage. Before export, [`@kernel`](inputs.md)
+refuses writes through `permutedims(v)` for a declared `Vector` input.
 
 These raise `CppEmissionError`: four or more dimensions, `permutedims` with a
 permutation, and `reshape` of `transpose(A)` (use
