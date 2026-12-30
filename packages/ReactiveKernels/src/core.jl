@@ -2868,12 +2868,18 @@ packed parameter vector whose length is not its binding's packed total
 depends on it and no read analysis (footprints, partitions, cells, activity)
 sees it, so it must read its input's shape alone, never its entries. Register
 one with `input_check!`.
+
+A plan divided into parts can leave a check to a later one: `input` is known
+before, but another argument is not. Such a check is `owed`, and every plan that
+has all of its arguments runs it, whether it reads `input` or not (`_owe_checks`).
 """
 struct InputCheck
     input::ValueId
     f::Any
     args::Tuple
+    owed::Bool
 end
+InputCheck(input, f, args) = InputCheck(input, f, args, false)
 
 # Authored argument contracts are distinct from the shape-only public
 # InputCheck API. The planner retains these even for unused selected formals.

@@ -50,7 +50,8 @@ function Plan(g::Graph, have, want, recipes, producer, cost, candidates)
 end
 
 # The graph's input checks a plan runs: those of a HAVE input that one of its
-# recipes reads, each of whose arguments is a HAVE value, a value the plan
+# recipes reads, and those another part of a divided plan left to it
+# (`InputCheck.owed`), each of whose arguments is a HAVE value, a value the plan
 # produces or a literal. A check whose arguments the plan does not compute is
 # left out; `plan` selects them when it can (`_check_arguments`).
 function _plan_checks(g::Graph, have, recipes, producer, want = ())
@@ -233,6 +234,7 @@ function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
         group = alternatives === nothing ? nothing : get(alternatives, input, nothing)
         return group === nothing || _authored_call_selected(g, c, group, reads)
     end
+    c.owed && return true
     input in have_ids && input in reads.read
 end
 
@@ -1047,7 +1049,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     for check in p.checks
         input = get(representatives, canon_id(old, check.input), nothing)
         args = _runtime_map(a -> a isa Value ? replace(a) : a, check.args)
-        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args))
+        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args, check.owed))
     end
     for r in p.recipes
         # A selected multi-output producer may also produce a supplied value.

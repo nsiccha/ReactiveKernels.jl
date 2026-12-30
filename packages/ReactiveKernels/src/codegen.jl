@@ -2676,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args))
+        push!(copied, InputCheck(input.id, f, args, check.owed))
     end
     append!(graph.checks, copied)
     true
@@ -3067,9 +3067,10 @@ end
 # unused formals after their own planning, so they need the same pruning.
 #
 # The plan's input checks (`checks`) read values too. A check of a HAVE input
-# runs wherever the plan reads that input, so the values it names stay; the
-# check of a computed value (a call's result, a produced formal) runs where
-# that value is computed, so its arguments stay with the recipe computing it.
+# runs wherever the plan reads that input, so the values it names stay, as do
+# those of a check left to this plan (`InputCheck.owed`); the check of a computed
+# value (a call's result, a produced formal) runs where that value is computed, so
+# its arguments stay with the recipe computing it.
 # A check whose argument left the plan would leave the plan's checks with it
 # (`_plan_checks`): a bound size read only by `input_check!` (todo `0r7gp8k`).
 # `value_types()`: the types of the plan's values (`_plate_contract_value_types`),
@@ -3093,7 +3094,7 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     end
     for c in checks
         input = canon_id(g, c.input)
-        input in produced ? push!(get!(Vector{InputCheck}, checked, input), c) :
+        input in produced && !c.owed ? push!(get!(Vector{InputCheck}, checked, input), c) :
             read_arguments!(c)
     end
     for index in reverse(eachindex(recipes))
@@ -11088,6 +11089,8 @@ function _replicated_parts(p::Plan, analysis)
     # prefix as plates of their own (`_replicated_shared_cells`).
     kept_cells = Set{Int}()
     p = _replicated_shared_cells(p, shared, kept_cells)
+    p = _owe_checks(p, shared)
+    g = p.graph
     prefix, residual, prefix_owned = _partial_split(p, shared)
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)

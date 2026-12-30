@@ -1379,6 +1379,7 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
                  if haskey(rules, v.name) && !all(ismissing, rules[v.name]))
     shared = Set(cidof(v) for v in p.have
                  if !haskey(mixed, cidof(v)) && !(v.name in varying))
+    p = _owe_checks(p, shared)
     # Only data already bound into the plan may be duplicated as constant
     # recipes on both sides. Other shared HAVE values still vary with theta.
     static, _, static_owned = _partial_split(p, Set{ValueId}())
@@ -1422,6 +1423,11 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
         authoritative[r.id] = outputs
     end
     needed = Set(cidof(v) for v in frontier)
+    # The prefix also computes what only the check of a shared input reads.
+    for c in p.checks, a in c.args
+        _authored_check(c.f) || !(cidof(p.graph.values[c.input]) in shared) ||
+            !_check_given(p.graph, c, owned) || !(a isa Value) || push!(needed, cidof(a))
+    end
     selected = Recipe[]
     for r in Iterators.reverse(prefix)
         any(cid -> cid in needed, authoritative[r.id]) || continue

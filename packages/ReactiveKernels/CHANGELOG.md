@@ -35,6 +35,12 @@ are recorded in the git history only.
   reachable from WANT, as documented. Those that the planner ruled out before it compared
   costs were missing, and now carry the note `not searched`. `Plan.candidates` and the
   selected recipes are unchanged.
+- **Fixed:** the check of an input (`input_check!`) also runs where that input is bound. With
+  `X` bound in `y = X * b`, a check of the rows of `X` against `n` was dropped without a message,
+  and the kernel computed with a matrix of the wrong size. `prepare(…; bound = …)` now refuses data
+  that fail a check of bound values alone. If the check also reads a value given at the call,
+  as with `n` live, it runs at each call. `vectorize(kernel; batched = :n)` had dropped the same
+  check, also with `X` given at the call, and now runs it for each lane.
 - **Fixed:** `merge` refuses two kernels that compute one name differently also where one of them comes
   from `plate_cell` or `plate_partition`. The kernel these two return had lost the record of the
   names it assigns, so `merge` kept one of the two computations without a message.

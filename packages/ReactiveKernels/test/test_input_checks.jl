@@ -125,6 +125,185 @@ RK.input_check!(_input_check_window, :x, input_check_size, :x, :n)
     end
 end
 
+# A check of an input that is bound itself. A plan divided by its bound data ran it only
+# where the bound part read the input and knew every argument: elsewhere it was
+# dropped without a message.
+input_check_rows(X, n) = (size(X, 1) == n ||
+    throw(DimensionMismatch("rows $(size(X, 1)) ≠ $n")); nothing)
+# Only the call reads `X`.
+@kernel _input_check_product(X::Matrix{Float64}, n::Int, b::Vector{Float64}) = begin
+    y = sum(X * b)
+end
+RK.input_check!(_input_check_product, :X, input_check_rows, :X, :n)
+# The binding reads `X`, and the size is computed from data.
+@kernel _input_check_column(X::Matrix{Float64}, m::Int, b::Vector{Float64}) = begin
+    n::Int = m + 1
+    s = sum(X)
+    y = s * b[1]
+end
+RK.input_check!(_input_check_column, :X, input_check_rows, :X, :n)
+# Cells whose branches a binding divides into groups.
+@kernel _input_check_cells(X::Matrix{Float64}, n::Int, b::Vector{Float64}) = begin
+    cells = plate(1:3) do i
+        X[i, 1] > 1.5 ? X[i, 1] * b[1] : X[i, 2] - b[2]
+    end
+    y = sum(cells)
+end
+RK.input_check!(_input_check_cells, :X, input_check_rows, :X, :n)
+
+@testset "the check of a bound input runs, whichever inputs are bound" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    specs = ((_input_check_product, :n, 3, sum(X * b)), (_input_check_column, :m, 2, sum(X) * b[1]),
+             (_input_check_cells, :n, 3, 3.0 + 4.0 + 6.0))
+    tried = 0
+    for (spec, size_name, right, expected) in specs, bits in 0:7, cache in (nothing, PreparationCache())
+        have = (:X, size_name, :b)
+        ports = Tuple(k for (i, k) in enumerate(have) if isodd(bits >> (i - 1)))
+        value(size) = NamedTuple{have}((X, size, b))
+        function run(size)
+            bound = NamedTuple{ports}(value(size))
+            live = Tuple(value(size)[k] for k in have if !(k in ports))
+            kernel = cache === nothing ? prepare(spec; have, want = :y, bound) :
+                prepare!(cache, spec; have, want = :y, bound)
+            () -> kernel(live...)
+        end
+        @test run(right)() ≈ expected
+        # The binding refuses what it can know, and the call the rest. A cached
+        # preparation checks each of its bindings.
+        if :X in ports && size_name in ports
+            @test_throws DimensionMismatch run(right + 6)
+        else
+            @test_throws DimensionMismatch run(right + 6)()
+        end
+        @test run(right)() ≈ expected
+        tried += 1
+    end
+    @test tried == 48
+
+    checks(spec, bound, size_name = :n) = count("input_check_rows", string(code_expr(
+        prepare(spec; have = (:X, size_name, :b), want = :y, bound))))
+    for (spec, size_name, right, _) in specs
+        @test checks(spec, NamedTuple{(:X, size_name)}((X, right)), size_name) == 0
+        @test checks(spec, (; X), size_name) == 1
+    end
+
+    # The derivative and the batched kernel of a residual that runs the check.
+    cut = prepare(_input_check_product; have = (:X, :n, :b), want = :y, bound = (; X))
+    ad = prepare_ad(cut, AutoEnzyme(; mode = Enzyme.Reverse), 3, b; active = :b)
+    value, gradient = ad_value_and_gradient(ad, 3, b)
+    @test value ≈ sum(X * b) && gradient ≈ vec(sum(X; dims = 1))
+    @test_throws DimensionMismatch ad_value_and_gradient(ad, 4, b)
+    lanes = vectorize(cut; batched = :b)
+    @test lanes(3, hcat(b, 2b)) ≈ [sum(X * b), 2sum(X * b)]
+    @test_throws DimensionMismatch lanes(4, hcat(b, 2b))
+end
+
+# Work after the split that removed the check with the last reader of the input, or
+# with the value that only the check reads.
+input_check_same(X, u) = (size(X, 1) == length(u) ||
+    throw(DimensionMismatch("rows $(size(X, 1)) ≠ $(length(u))")); nothing)
+# A sum over rows that repeat runs once for each distinct row.
+@kernel _input_check_repeats(y::Vector{Float64}, n::Int, mu::Float64) = begin
+    cells = plate(y) do yi
+        exp(yi * mu)
+    end
+    total = sum(cells)
+end
+RK.input_check!(_input_check_repeats, :y, input_check_rows, :y, :n)
+# A plate that only another plate and the check read.
+@kernel _input_check_fused(X::Matrix{Float64}, b::Vector{Float64}) = begin
+    s = sum(X)
+    u = plate(b) do bi
+        2.0 * bi
+    end
+    w = plate(u) do ui
+        exp(ui)
+    end
+    y = s * sum(w)
+end
+RK.input_check!(_input_check_fused, :X, input_check_same, :X, :u)
+# A plate whose cells the binding knows if it takes one branch alone, and divides
+# into groups if it takes both.
+@kernel _input_check_folded(X::Matrix{Float64}, d::Vector{Float64}, t::Float64) = begin
+    cells = plate(d) do di
+        di > 0 ? log(di) : di * t
+    end
+    y = sum(X) * t + sum(cells)
+end
+RK.input_check!(_input_check_folded, :X, input_check_same, :X, :cells)
+
+@testset "later rewrites of a divided plan keep the check" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    for y in (repeat([1.0, 2.0], 50), collect(range(-1.0, 1.0; length = 100)))
+        cut = prepare(_input_check_repeats; have = (:y, :n, :mu), want = :total, bound = (; y))
+        @test cut(100, 0.5) ≈ sum(exp.(0.5 .* y))
+        @test_throws DimensionMismatch cut(99, 0.5)
+    end
+    cut = prepare(_input_check_fused; have = (:X, :b), want = :y, bound = (; X))
+    @test cut([0.1, 0.2, 0.3]) ≈ sum(X) * sum(exp.(2 .* [0.1, 0.2, 0.3]))
+    @test_throws DimensionMismatch cut([0.1, 0.2, 0.3, 0.4])
+    for d in ([1.0, 2.0, 3.0], [1.0, -2.0, 3.0])
+        folded(d) = prepare(_input_check_folded; have = (:X, :d, :t), want = :y, bound = (; X, d))(0.5)
+        @test folded(d) ≈ sum(X) * 0.5 + sum(di > 0 ? log(di) : di * 0.5 for di in d)
+        @test_throws DimensionMismatch folded([d; 4.0])
+    end
+end
+
+@testset "lanes over the size check the shared input" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    for bound in ((; X), (;))
+        given = isempty(bound) ? (X,) : ()
+        cut = prepare(_input_check_product; have = (:X, :n, :b), want = :y, bound)
+        lanes = vectorize(cut; batched = :n)
+        @test lanes(given..., [3, 3], b) ≈ fill(sum(X * b), 2)
+        @test_throws DimensionMismatch lanes(given..., [3, 9], b)
+        # The size is computed in each lane, and no lane reads `X`.
+        cut = prepare(_input_check_column; have = (:X, :m, :b), want = :y, bound)
+        lanes = vectorize(cut; batched = (:m, :b))
+        @test lanes(given..., [2, 2], hcat(b, 2b)) ≈ [sum(X) * b[1], 2sum(X) * b[1]]
+        @test_throws DimensionMismatch lanes(given..., [2, 9], hcat(b, 2b))
+    end
+end
+
+@testset "a stored reader of the input does not hide the check" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    function second(m)
+        store = RK._DataValues(RK.kernel_graph(_input_check_column))
+        bound = (; X, m)
+        prepare(_input_check_column; have = (:X, :m, :n, :b), want = :y, bound, _data_cache = store)(3, b)
+        prepare(_input_check_column; have = (:X, :m, :b), want = :y, bound, _data_cache = store)(b)
+    end
+    @test second(2) ≈ sum(X) * b[1]
+    @test_throws DimensionMismatch second(9)
+end
+
+@testset "the parts of a partition check a shared input" begin
+    X, b = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    function parts(m; bound, varying)
+        cut = prepare(_input_check_column; have = (:X, :m, :b), want = :y, bound)
+        split = RK._partition_shared_parts(cut.plan, (); varying)
+        values = (; X, m, b)
+        shared = prepare(split.prefix)((values[v.name] for v in split.prefix.have)...)
+        known = Dict(zip((v.id for v in split.frontier), length(split.frontier) == 1 ? (shared,) : shared))
+        prepare(split.residual)((get(() -> values[v.name], known, v.id) for v in split.residual.have)...)
+    end
+    for (bound, varying) in (((;), (:b,)), ((;), (:b, :m)), ((; X), (:b,)))
+        @test parts(2; bound, varying) ≈ sum(X) * b[1]
+        @test_throws DimensionMismatch parts(9; bound, varying)
+    end
+end
+
+# A binding does not check a value that the kernel computes, bound or live.
+@kernel _input_check_inside(v::Vector{Float64}) = begin
+    X = reshape(v, 1, :)
+    y = _input_check_product(X, 9, v)
+end
+@testset "a check of a computed value stays out of a binding" begin
+    v = [1.0, 2.0]
+    @test prepare(_input_check_inside; want = :y)(v) == 5.0
+    @test prepare(_input_check_inside; want = :y, bound = (; v))() == 5.0
+end
+
 @kernel _input_check_names(x::Vector{Float64}) = begin
     y = 2 .* x
 end

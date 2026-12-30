@@ -2480,6 +2480,11 @@ ReactiveKernels.input_check!(_nonallocating_checked, :x, nonallocating_input_len
     @test reused(x3) == 33.0
     @test_throws "packed length" reused([x3; 4.0])
     @test_throws "packed length" reused(x3[1:2])
+    # The input is bound, and the check's other argument is given at the call.
+    cut = prepare(_nonallocating_checked; have = (:x, :n), want = :total, bound = (; x = x3))
+    reused = prepare_nonallocating(cut, 2)
+    @test reused(2) == 33.0
+    @test_throws "packed length" reused(1)
 end
 
 function materialize_allocations(cache, bc)

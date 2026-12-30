@@ -192,6 +192,14 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
         foreach(need, r.inputs)
     end
     foreach(need, b.constants)
+    # The checks of this data. The program below runs those whose input it reads.
+    # The others' readers are stored, or are not in the prefix (`b.checks`).
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        haskey(known, canon_id(p.graph, c.input)) && !(c in b.checks) &&
+        _check_given(p.graph, c, union(Set(keys(known)), keys(producer)))]
+    for c in checks, a in c.args
+        a isa Value && need(a)
+    end
     recipes = Recipe[r for r in b.prefix if r.id in selected]
     outputs = Value[]
     seen = Set(keys(known))
@@ -213,6 +221,10 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
             cache.values[key(v)] = x
             known[canon_id(p.graph, v.id)] = x
         end
+    end
+    if !isempty(checks)
+        read = _SelectionReads(p.graph, recipes).read
+        _run_checks(p.graph, InputCheck[c for c in checks if !(canon_id(p.graph, c.input) in read)], known)
     end
     _tuple(known[canon_id(p.graph, v.id)] for v in b.constants)
 end
@@ -320,6 +332,32 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     end
     constants
 end
+
+# Whether every argument of check `c` is in `known`.
+_check_given(g::Graph, c::InputCheck, known) =
+    _all_of(a -> !(a isa Value) || canon_id(g, a.id) in known, c.args)
+
+# The plan `p`, about to be divided at its inputs `first` (canonical ids), with
+# each check marked as owed (`InputCheck.owed`) that reads one of them and also a
+# value that they do not determine. The part that computes with `first` alone
+# cannot run such a check, and the other part may not read the input. The marks are
+# in a copy of the graph, from which every later pass builds its plans.
+function _owe_checks(p::Plan, first::Set{ValueId})
+    g = p.graph
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) && !c.owed &&
+                                               canon_id(g, c.input) in first]
+    isempty(checks) && return p
+    known = last(_partial_split(p, first))
+    filter!(c -> !_check_given(g, c, known), checks)
+    isempty(checks) && return p
+    marked = InputCheck[c in checks ? InputCheck(c.input, c.f, c.args, true) : c for c in g.checks]
+    Plan(_graph_copy(g; checks = marked), p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+end
+
+# The values a plan's callers and its checks read, for a pass that replaces values
+# nothing else reads. The declared argument types of calls are not among them.
+_wanted_and_checked(p::Plan) = Value[p.want; Value[a for c in p.checks if !_authored_check(c.f)
+                                                   for a in c.args if a isa Value]]
 
 # Keep the selected producers needed by a cache frontier, in their original
 # order. Replanning could select different producers from the public graph.
@@ -3175,6 +3213,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # again (a nested arm or a further branch in its cell), and a rewritten
     # `sum` consumer replaces the original later in the queue.
     weighted = any(_grouped_sum_choice, p.recipes) ? Set{ValueId}() : nothing
+    wanted = _wanted_and_checked(p)
     pending = copy(p.recipes)
     next_rewrites = rewrites
     # The cell cache of each arm plate a kept multi-arm partition emitted, by
@@ -3279,12 +3318,12 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             r = specialized.recipe
         end
         partitioned = _partition_plate_recipe(copied, r, known, r.op, pending,
-                                              p.want, fresh, lane_lengths, cell_rewrites)
+                                              wanted, fresh, lane_lengths, cell_rewrites)
         if partitioned === nothing
             # A summed plate whose rows repeat runs once per distinct row,
             # weighted by its row count (`duplicate_cells.jl`).
             grouped = _cell_group_recipe(copied, p.have, r, known, r.op, recipes,
-                pending, p.want, fresh, cell_rewrites, marker)
+                pending, wanted, fresh, cell_rewrites, marker)
             if grouped === nothing
                 push!(recipes, r)
             else
@@ -3452,6 +3491,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             q, speculative = _partial_speculate_bound(split, bound_values, refused)
             q = _partial_bound_statistics(q, bound_values)
             q = _partial_index_runs(q, bound_values)
+            q = _owe_checks(q, Set{ValueId}(canon_id(q.graph, v.id) for v in bound_values))
             boundary = _partial_boundary(q, bound_values)
             hoisted = try
                 _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
@@ -3463,6 +3503,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 union!(refused::Set{Any}, failed::Set{Any})
                 continue
             end
+            _check_bound_inputs(q, boundary, hoisted)
             residual = last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
             return _bound_result_plan(residual, value_tuple)
         end
@@ -3491,6 +3532,10 @@ struct _PartialBoundary
     # The prefix plates' outputs whose equal cells are one object
     # (`_shared_data_plate`).
     one_object::Set{ValueId}
+    # The checks of bound inputs that the binding runs on the hoisted values
+    # (`_check_bound_inputs`): every argument is known, and no prefix recipe reads
+    # the input, so the prefix plan does not run them.
+    checks::Vector{InputCheck}
 end
 
 # `p` with each top-level recipe that reads a live value split around its
@@ -3663,8 +3708,20 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value})
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
     prefix = Recipe[_shared_data_plate(g, r, r.op, kept, one_object) for r in prefix]
+    reads = _SelectionReads(g, prefix).read
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        canon_id(g, c.input) in bound_ids && !(canon_id(g, c.input) in reads) &&
+        _check_given(g, c, prefix_owned)]
     _PartialBoundary(bound_values, remaining, prefix, residual, constants,
-                     _partial_plate_slots(g, residual, constants), one_object)
+                     _partial_plate_slots(g, residual, constants), one_object, checks)
+end
+
+# The checks a binding owes its bound inputs beside those of its prefix plan.
+_check_bound_inputs(p::Plan, b::_PartialBoundary, @nospecialize(hoisted)) =
+    isempty(b.checks) ? nothing :
+        _run_checks(p.graph, b.checks, _partial_known_values(p, b, hoisted))
+_run_checks(g::Graph, checks::Vector{InputCheck}, known::Dict{ValueId,Any}) = for c in checks
+    Base.invokelatest(c.f, (a isa Value ? known[canon_id(g, a.id)] : a for a in c.args)...)
 end
 
 function _partial_plate_slots(g::Graph, residual::Vector{Recipe},
@@ -3724,7 +3781,7 @@ _partial_hoisted(p::Plan, b::_PartialBoundary, values::Tuple) =
 # the residual, so allocate below those too, not just below graph recipe ids.
 function _partial_constant_recipes(constants::Vector{Value}, @nospecialize(hoisted),
                                    residual::Vector{Recipe})
-    base = minimum((r.id for r in residual); init = 0)
+    base = _first_fresh_id(residual) + 1
     # A loop, not a comprehension: its closure would be typed by `hoisted` and
     # compiled again for every binding's value types.
     recipes = Vector{Recipe}(undef, length(constants))
@@ -4122,6 +4179,7 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     p, speculative = _partial_speculate_bound(p, bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
+    p = _owe_checks(p, Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values))
     boundary = _partial_boundary(p, bound_values)
     prefix = isempty(boundary.constants) ? nothing :
              _prepare_plan(_partial_prefix_plan(p, boundary))

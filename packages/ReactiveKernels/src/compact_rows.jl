@@ -404,7 +404,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         table, index = get!(tables, id) do
             pair = _make_row_table!(g, definition.form, a.name)
             for c in definition.checks
-                push!(g.checks, InputCheck(first(pair).id, c.f, c.args))
+                push!(g.checks, InputCheck(first(pair).id, c.f, c.args, c.owed))
             end
             pair
         end

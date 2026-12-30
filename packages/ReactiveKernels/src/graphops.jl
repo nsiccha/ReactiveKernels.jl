@@ -545,6 +545,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         end
         break
     end
+    _check_bound_inputs(entry.plan, entry.boundary, hoisted)
     classes = _partial_plate_classes(entry.boundary, hoisted)
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes,
                                                 _binding_context(_data_cache))
