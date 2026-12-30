@@ -1918,7 +1918,7 @@ end
 # largest entry so far and a sum beside it, which the storage holds in two arrays.
 using ReactiveKernels.LogExpFunctions: logsumexp
 @traceable wgsl_less(U) = U .- logsumexp(U; dims = 1)
-# A set of simplexes, one in each column, as ReactiveKernelsPPL makes them.
+# Apply the PPL simplex transform to each column and return log probabilities.
 @traceable function wgsl_log_simplexes(U)
     j = 1:size(U, 1)
     w = U ./ sqrt.(j .* (j .+ one(eltype(U))))
