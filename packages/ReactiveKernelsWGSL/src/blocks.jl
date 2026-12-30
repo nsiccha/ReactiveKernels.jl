@@ -217,6 +217,19 @@ end
 # The item gives one number, and a function of pairs both parts of one.
 _returned(numbers) = length(numbers) == 2 ? _op(_PAIR, numbers...) : only(numbers)
 
+# Julia 1.14 can give the binding as it was when the item was inferred.
+# Read the constant there. A mutable binding has no value known to the shader.
+_operand(@nospecialize(x)) = x
+_operand(x::QuoteNode) = x.value
+_operand(x::GlobalRef) = getglobal(x.mod, x.name)
+@static if isdefined(CC, :partition_rt)
+    function _operand(x::Core.BindingPartition)
+        value = CC.partition_rt(x)
+        value isa Core.Const || _refuse("a global whose value is not constant")
+        value.val
+    end
+end
+
 # Which values have two words: those made of `joined_words`, by way of branches,
 # loops, tuples and choices. `true` for such a number, and for a tuple or a record
 # the list of its parts' answers. `nothing` where there is none at all.
@@ -249,13 +262,12 @@ function _wide_statement(@nospecialize(st), of, type_of_value)
     elseif Meta.isexpr(st, :new)
         return _wide_parts(Any[of(a) for a in st.args[2:end]])
     elseif Meta.isexpr(st, :call)
-        f, a = st.args[1], st.args[2:end]
-        f isa GlobalRef && (f = getglobal(f.mod, f.name))
+        f, a = _operand(st.args[1]), st.args[2:end]
         f === Core.tuple && return _wide_parts(Any[of(x) for x in a])
         f === Core.ifelse && return _either(of(a[2]), of(a[3]))
         f in (typeassert, Core.Intrinsics.bitcast) && return of(a[f === typeassert ? 1 : 2])
         if f === getfield
-            from, k = of(a[1]), a[2] isa QuoteNode ? a[2].value : a[2]
+            from, k = of(a[1]), _operand(a[2])
             from isa Vector || return false
             k isa Symbol && (k = Base.fieldindex(type_of_value(a[1].id), k))
             # At a position that only the item knows, it is any of them.
@@ -269,9 +281,7 @@ function _refuse_needed(statements)
     for st in statements
         f = _invoked(st)
         if f === typeof(ProceduresDevice._needs_julias)
-            why = st.args[3]
-            why isa GlobalRef && (why = getglobal(why.mod, why.name))
-            why isa QuoteNode && (why = why.value)
+            why = _operand(st.args[3])
         elseif f === typeof(convert)
             # Julia keeps a call that always throws as it is.
             _, A, X = _instance(st).specTypes.parameters
@@ -289,19 +299,15 @@ end
 function _without_method(code::Core.CodeInfo, i::Int)
     st = code.code[i]
     Meta.isexpr(st, :call) && CC.widenconst(code.ssavaluetypes[i]) === Union{} || return nothing
-    named(x) = x isa GlobalRef ? getglobal(x.mod, x.name) : x isa QuoteNode ? x.value : x
-    f, arguments = named(st.args[1]), st.args[2:end]
-    isdefined(Core, :throw_methoderror) && f === Core.throw_methoderror && ((f, arguments) = (named(arguments[1]), arguments[2:end]))
+    f, arguments = _operand(st.args[1]), st.args[2:end]
+    isdefined(Core, :throw_methoderror) && f === Core.throw_methoderror && ((f, arguments) = (_operand(arguments[1]), arguments[2:end]))
     f isa Union{Core.Builtin,Core.SSAValue,Core.Argument,Core.SlotNumber,Expr} && return nothing
     types = Any[_type_of(code, x) for x in arguments]
     hasmethod(f, Tuple{types...}) ? nothing : (f, types)
 end
 function _type_of(code::Core.CodeInfo, @nospecialize(x))
-    x isa Core.SSAValue && return CC.widenconst(code.ssavaluetypes[x.id])
-    x isa Core.Argument && return CC.widenconst(code.slottypes[x.n])
     x isa Core.SlotNumber && return CC.widenconst(code.slottypes[x.id])
-    x isa GlobalRef && return Core.Typeof(getglobal(x.mod, x.name))
-    x isa QuoteNode ? Core.Typeof(x.value) : Core.Typeof(x)
+    ReactiveKernels._code_argument_type(code, x)
 end
 # The types of the arguments as Julia's own arrays, and whether the function has a method for
 # them. Tests of a broadcast are a `BitArray` there: that is said where only it has a method.
@@ -387,11 +393,9 @@ function _read_value(@nospecialize(x), values, arguments)
     x isa Core.SSAValue && return values[x.id]
     x isa Core.Argument && return arguments[x.n]
     x isa Core.SlotNumber && return arguments[x.id]
-    x isa QuoteNode && return _known(x.value)
-    x isa GlobalRef && return _known(getglobal(x.mod, x.name))
     x isa Expr && x.head === :boundscheck && return true
     x isa Expr && _refuse("the operand `", x, "`")
-    _known(x)
+    _known(_operand(x))
 end
 
 # The copies on the way from block `from` to block `to`, in a block of their own
