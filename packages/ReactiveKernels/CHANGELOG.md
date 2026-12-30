@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.470
+
+- **Fixed:** on Julia 1.10, a method for `foreach` like the one in JSON still discarded two compiled
+  functions, which read the type names in the source of a function. They were new in 0.2.467, so the
+  entry for 0.2.468 was wrong to say that no such method discards any. Values and generated code are
+  unchanged.
+
 ## 0.2.469
 
 - On Julia 1.11 and later, native `hcat`, `vcat` and block literals now copy
