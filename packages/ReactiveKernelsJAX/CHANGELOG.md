@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.31
+## 0.1.32
 
 - `jax_source` maps the independent steps of a loop with `jax.vmap` again when
   another method of a function that a step calls writes its argument. With
@@ -11,6 +11,12 @@
   arguments, or no function where the call passes `v -> ...`.
 - A loop can call a helper that writes its argument with a `do` block, as in
   `scale_first!(w) do v ... end`. Export used to refuse this loop.
+
+## 0.1.31
+
+- `jax_source` now recognizes the `Array` returned by `zeros` and `ones`
+  when the dimensions come from data. This lets `prepare_data` select the
+  vector method of `plan_czt` even when the vector length varies.
 
 ## 0.1.30
 
