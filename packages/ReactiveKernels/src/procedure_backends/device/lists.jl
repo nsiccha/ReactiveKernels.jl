@@ -225,6 +225,11 @@ function _list_entry(@nospecialize(B), @nospecialize(T))
 end
 @generated _vectors_of(::Arena{B}, ::Type{T}) where {B,T} = _list_entry(B, T)
 
+# Only the item knows whether packing its vectors would lose a shared reference.
+# Throw the same error for the CPU retry. A shader ends this item with THREW,
+# whereas a call to _needs_julias refuses the shader for all items.
+@noinline _cannot_pack(why::String) = throw(NeedsJulias(why))
+
 # `[f(x) for x in xs]` whose values are vectors. Each vector goes right after the one
 # before, and what else a value took is given back.
 @inline function _collected_list(arena::Arena, ::Type{T}, g::Base.Generator, ::Type{V}) where {T,V}
@@ -240,7 +245,7 @@ end
         # Packing a copy would hide later writes through either name.
         value = _compact(arena, top, _in_arena(g.f(x)), _move_each!)
         status(arena) == 0 || break
-        top[_place(T, arena.buffers)] <= value.before || _needs_julias("a comprehension keeps an existing vector")
+        top[_place(T, arena.buffers)] <= value.before || _cannot_pack("a comprehension keeps an existing vector")
         _write!(ends, used(arena, T) - start, k += 1)
         top = mark(arena)
         next = iterate(g.iter, state)
@@ -261,7 +266,7 @@ const _PartVector{T} = Union{Row{T,1,<:ArenaArray},SubArray{T,1,<:ArenaArray{T,1
             value = _compact(arena, top, g.f(x), _move_each!)
             status(arena) == 0 || break
             whole, before = _interval(value)
-            k == 0 || whole === source || _needs_julias("a comprehension keeps parts of different vectors")
+            k == 0 || whole === source || _cannot_pack("a comprehension keeps parts of different vectors")
             source = whole
             _write!(places, before, k += 1)
             _write!(places, length(value), k += 1)
@@ -317,7 +322,7 @@ end
     value
 end
 @inline function _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::ArenaArray{T,1}) where {T}
-    status(l.arena) == 0 && value.before < l.entries.before && _needs_julias("a plate keeps an existing vector")
+    status(l.arena) == 0 && value.before < l.entries.before && _cannot_pack("a plate keeps an existing vector")
     value
 end
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::SharedArray{T,1}) where {T} =
@@ -333,7 +338,7 @@ end
             _write!(l.ends, whole.before, at)
             _write!(l.ends, length(whole), at + 1)
         elseif from != whole.before || _read(l.ends, at + 1) != length(whole)
-            _needs_julias("a plate keeps rows of different lists")
+            _cannot_pack("a plate keeps rows of different lists")
         end
     end
     ArenaArray{T}(l.arena, whole.before + r.before, r.dims)
@@ -370,7 +375,7 @@ end
     end
     source = _read(l.ends, 2n + 1)
     source == -1 || together && source == from && total == _read(l.ends, 2n + 2) ||
-        _needs_julias("a plate repeats or rearranges rows of a list")
+        _cannot_pack("a plate repeats or rearranges rows of a list")
     entries = together ? ArenaArray{T}(arena, from, (total,)) : allocate(arena, T, (total,))
     together || status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     done = 0
