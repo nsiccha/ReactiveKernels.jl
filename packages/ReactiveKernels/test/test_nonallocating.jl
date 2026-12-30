@@ -2204,9 +2204,17 @@ end
         y = [sum(x[l] for l in 1:i) for i in 0:n] end); have = (:x, :n), want = :y)
     buffered = prepare_nonallocating(unseeded, [1.0, 2.0], 2)
     @test collected(buffered) == 1
-    @test_throws MethodError unseeded([1.0, 2.0], 2)
-    @test_throws MethodError buffered([1.0, 2.0], 2)
-    @test_throws MethodError let x = [1.0, 2.0]; sum(x[l] for l in 1:0) end
+    base_error = try
+        let x = [1.0, 2.0]; sum(x[l] for l in 1:0) end
+    catch err
+        err
+    end
+    @test base_error isa Union{MethodError, ArgumentError}
+    # Julia 1.10 throws a `MethodError` that holds the summed function, so only
+    # its type is compared. An `ArgumentError` has to have the same message.
+    expected = base_error isa ArgumentError ? base_error : typeof(base_error)
+    @test_throws expected unseeded([1.0, 2.0], 2)
+    @test_throws expected buffered([1.0, 2.0], 2)
     # Other comprehensions keep Julia's own: a filter, dependent iterators, and
     # entries of several types.
     others = (
