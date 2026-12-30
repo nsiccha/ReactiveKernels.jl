@@ -70,10 +70,52 @@ end
     check_context(work, point, dest, NamedTuple(), true)
     check_context(work, point, dest, merge(head, (; tail = ones(3))), true)
     check_context(work, point, dest, merge(head, (; tail = dest[1])), false)
-    for n in (33, 200)
+    # Fields of one type, alone and beside a number. A loop over the names boxed
+    # them all at each step on Julia 1.12 in the second form only.
+    for n in (2, 18, 32, 33, 45, 200)
         fields = NamedTuple(Symbol(:v, i) => ones(3) for i in 1:(n - 1))
-        check_context(work, point, dest, merge(fields, (; tail = ones(3))), true)
-        check_context(work, point, dest, merge(fields, (; tail = dest[1])), false)
+        apart, shared = merge(fields, (; tail = ones(3))), merge(fields, (; tail = dest[1]))
+        for beside in (identity, x -> (x, 2.5))
+            check_context(work, point, dest, beside(apart), true)
+            check_context(work, point, dest, beside(shared), false)
+        end
+    end
+end
+
+# Without the rewrites every stored value of this model is a vector.
+@kernel vectors_only(x1::Vector{Float64}, x2::Vector{Float64}, x3::Vector{Float64},
+                     y::Vector{Float64}, w::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    ws = w .* s
+    mu = b[1] .* x1 .+ b[2] .* x2 .+ b[3] .* x3
+    p = plate(y, mu, ws) do yi, mi, scale
+        -0.5 * ((yi - mi) / scale)^2
+    end
+    total::Float64 = sum(p)
+    return total
+end
+
+@testset "a gradient whose stored values all have one type" begin
+    n = 40
+    x = [Float64.(mod.(1:n, j + 1)) for j in 1:3]
+    b, s, w = [1.0, -2.0, 0.5], 2.0, repeat([0.5, 1.0], n ÷ 2)
+    z = Float64.(mod.(1:n, 5)) .- 2.0          # (y - mu) / (w * s)
+    y = b[1] .* x[1] .+ b[2] .* x[2] .+ b[3] .* x[3] .+ z .* w .* s
+    bound = (; x1 = x[1], x2 = x[2], x3 = x[3], y, w)
+    slopes = [sum(xj .* z ./ (w .* s)) for xj in x]
+    for simplify in (nothing, false)
+        k = prepare_nonallocating(prepare(vectors_only; bound, simplify), b, s; simplify)
+        g = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), b, s; active = (:b, :s))
+        dest = (fill(NaN, 3), Ref(NaN))
+        ad_value_and_gradient!(g, dest, b, s)
+        total, out = ad_value_and_gradient!(g, dest, b, s)
+        @test out === dest
+        @test total ≈ -sum(abs2, z) / 2 rtol = 1e-12
+        @test dest[1] ≈ slopes rtol = 1e-12
+        @test dest[2][] ≈ sum(abs2, z) / s rtol = 1e-12
+        bytes = @allocated ad_value_and_gradient!(g, dest, b, s)
+        if isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:make_zero_tuple_points)
+            @test bytes == 0
+        end
     end
 end
 

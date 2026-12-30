@@ -585,15 +585,14 @@ function _shadow_disjoint(dx, x::NTuple{N,T}) where {N,T}
     end
     true
 end
-# Read named fields in place. Converting a long named tuple to values
-# can box each field in the check before every gradient call.
+# The fields of a named tuple, each read by its own number. `values(x)` boxes
+# every field beyond 32 of them, and `getfield(x, i)` with a running `i` can box
+# all of `x` at each step (Julia 1.12, `x` beside a number in a context).
+@generated _named_fields(x::NamedTuple) = Expr(:block, Expr(:meta, :inline),
+    Expr(:tuple, [:(getfield(x, $i)) for i in 1:fieldcount(x)]...))
 # When every field has the same type, keep the loop even for many names.
-function _shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T}
-    for i in 1:N
-        _shadow_disjoint(dx, getfield(x, i)) || return false
-    end
-    true
-end
+_shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T} =
+    _shadow_disjoint(dx, _named_fields(x))
 @generated function _shadow_disjoint(dx, x::T) where {T<:Union{Tuple,NamedTuple}}
     checks = [:(_shadow_disjoint(dx, getfield(x, $i)) || return false)
               for i in 1:fieldcount(T)]
@@ -659,12 +658,8 @@ function _push_shadow_interval!(work, x::NTuple{N,T}, kind) where {N,T}
     end
     true
 end
-function _push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T}
-    for i in 1:N
-        _push_shadow_interval!(work, getfield(x, i), kind) || return false
-    end
-    true
-end
+_push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T} =
+    _push_shadow_interval!(work, _named_fields(x), kind)
 # Heterogeneous fields follow the prepared boundary's structural types;
 # homogeneous tuples above retain a runtime loop without copying tuple tails.
 @generated function _push_shadow_interval!(work, x::T, kind) where {T<:Union{Tuple,NamedTuple}}
