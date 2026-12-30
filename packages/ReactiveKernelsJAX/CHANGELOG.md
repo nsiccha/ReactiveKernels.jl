@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.31
+
+- `jax_source` now recognizes the `Array` returned by `zeros` and `ones`
+  when the dimensions come from data. This lets `prepare_data` select the
+  vector method of `plan_czt` even when the vector length varies.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned

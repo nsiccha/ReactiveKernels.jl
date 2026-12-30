@@ -12199,6 +12199,13 @@ function _jax_padded_dims(ctx::_JaxContext, f, dims::Vector{_PyVal})
     shape = "(" * join(first.(sizes), ", ") * (length(sizes) == 1 ? ",)" : ")")
     shape, extent, axes, length(dims)
 end
+# Julia's zeros and ones return an Array even when its dimensions come
+# from data. Keep any literal row shape. The allocation below also serves
+# similar, whose Julia result can depend on the input array.
+function _jax_call_positional(ctx::_JaxContext, f::Union{typeof(zeros),typeof(ones)}, args::Vector{_PyVal})
+    v = _jax_function_call(ctx, f, args)
+    v.origin === nothing ? _jax_with_origin(v, (; known_array = true)) : v
+end
 for (f, name) in ((ones, "jnp.ones"), (zeros, "jnp.zeros"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
         E = isempty(args) ? nothing : _jax_type_of_value(args[1])
