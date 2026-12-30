@@ -51,14 +51,55 @@ def runner(commit, name):
     return next((r for r in runners if re.search(rf'["/]{re.escape(file)}\.jl"', commit.text(r))), None) or \
         next((r for r in (f"packages/{p}/test/runtests.jl" for p in sorted(commit.packages() - {package})) if f'"../../{package}/test/{file}.jl"' in commit.text(r) and "run_files.jl" in commit.text(r)), None)
 
-def texts_of(commit, name):
+# Match character literals such as '#' and '"', leaving the adjoint in A' alone.
+CHAR = r"""(?<![\w)\]}'"])'(?:\\.|[^'\\\n])'"""
+CODE = re.compile(r'''#=|#[^\n]*|"""|"|```|`|[()]|''' + CHAR)
+BLOCK = re.compile(r"#=|=#")
+
+def without_comments(text):
+    """Keep strings and commands, since a test can run the Julia code in them."""
+    parts, stack = [], [CODE]
+    start = pos = 0
+    while match := stack[-1].search(text, pos):
+        token, pos = match[0], match.end()
+        if stack[-1] is not CODE:
+            # Inside a literal, only escapes, interpolation and its delimiter matter.
+            if token == "$(": stack.append(CODE)
+            elif token[0] != "\\": stack.pop()
+        elif token.startswith("#"):
+            parts.append(text[start:match.start()])
+            if token == "#=":
+                depth = 1
+                for mark in BLOCK.finditer(text, pos):
+                    depth += 1 if mark[0] == "#=" else -1
+                    if not depth:
+                        pos = mark.end()
+                        break
+                else:
+                    return text  # In doubt, keep all possible dependencies.
+            start = pos
+        elif token[0] in '"`':
+            # Only ordinary Julia strings interpolate expressions.
+            prefix = match.start() and re.match(r"\w", text[match.start() - 1])
+            interpolate = r"|\$\(" if token[0] == '"' and not prefix else ""
+            stack.append(re.compile(r"\\.|" + token + interpolate))
+        elif len(stack) > 1:  # Parentheses within $(...).
+            if token == "(": stack.append(CODE)
+            if token == ")": stack.pop()
+    parts.append(text[start:])
+    return " ".join(parts) if len(stack) == 1 else text
+
+def texts_of(commit, name, *, comments=True):
     "The text of a test file and of every file of its folder that it names."
     package, file = name.split("/"); tests = f"packages/{package}/test"; todo, seen, found = [f"{tests}/{file}.jl"], set(), ""
     while todo:
         path = todo.pop()
         if path in seen: continue
-        seen.add(path); found += commit.text(path)
-        todo += [p for n in re.findall(r'"([\w./-]+\.jl)"', commit.text(path)) if (p := os.path.normpath(f"{tests}/{n}")) in commit.paths and os.path.basename(p) != "runtests.jl"]
+        seen.add(path)
+        text = commit.text(path)
+        if not comments: text = without_comments(text) + "\n"
+        found += text
+        todo += [p for n in re.findall(r'"([\w./-]+\.jl)"', text) if (p := os.path.normpath(f"{tests}/{n}")) in commit.paths and os.path.basename(p) != "runtests.jl"]
     return found
 
 def needed(commit, names, more):
@@ -66,7 +107,7 @@ def needed(commit, names, more):
     # A package whose runner runs one of the files brings what its own tests load.
     tested = {n.split("/")[0] for n in names} | {r.split("/")[1] for n in names if "/" in (r := runner(commit, n) or "")}
     here = commit.packages(); todo = tested | set(more) | {CORE}; found = set()
-    for n in names: todo |= set(re.findall(r"\bReactiveKernels[A-Z]\w*", texts_of(commit, n))) & (here | {"ReactiveKernelsPPL"})
+    for n in names: todo |= set(re.findall(r"\bReactiveKernels[A-Z]\w*", texts_of(commit, n, comments=False))) & (here | {"ReactiveKernelsPPL"})
     while todo:
         p = todo.pop(); found.add(p)
         project = tomllib.loads(commit.text(f"packages/{p}/Project.toml"))

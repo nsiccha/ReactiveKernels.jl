@@ -58,6 +58,29 @@ with tempfile.TemporaryDirectory() as d:
     put(f"{core}/test/test_inner.jl", ""); put(f"{core}/test/test_a.jl", 'include("test_inner.jl")'); far = commit("a file of another runner")
     code, text, out = planned(f'commit = "{far}"\n' + F("test_far")); check("the runner of another package, with what its tests load", code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsHelp", text + str(out))
     code, text, out = planned(f'commit = "{far}"\n' + F("test_*")); check("a pattern says what it leaves out", code == 0 and "ReactiveKernels/test_far" in out["tests"] and "1 files are not named here" in text and "names: test_unlisted" in text, text)
+    # Only dependency discovery ignores Julia comments, including references to other files.
+    put(f"{core}/test/test_a.jl", '''# using ReactiveKernelsPPL
+x = A'#' ReactiveKernelsHelp
+include("test_inner.jl") # include("unused.jl")
+#= " #= nested =# import ReactiveKernelsHelp
+include("unused.jl") =#''')
+    put(f"{core}/test/test_inner.jl", '#= using ReactiveKernelsPPL =#\n# include("unused.jl")')
+    put(f"{core}/test/unused.jl", "using ReactiveKernelsHelp")
+    put("packages/Extra/Project.toml", '[deps]\nReactiveKernelsHelp = "1"\n')
+    comments = commit("comments in the test and its include")
+    loads = ["ReactiveKernels" + s for s in ("Direct", "Generated", "String", "Command", "Nested")]
+    for p in loads: put(f"packages/{p}/Project.toml", f'name = "{p}"\n')
+    put(f"{core}/test/test_a.jl", r'''s = "\"#="; using ReactiveKernelsDirect # ReactiveKernelsHelp
+@eval using ReactiveKernelsGenerated
+code = raw"""println("#"); using ReactiveKernelsString"""
+run(`julia -e 'println("#="); import ReactiveKernelsCommand'`)
+x = A'; c = '#'; s = "$(repr("#="))"; include("test_inner.jl") # no final newline''')
+    put(f"{core}/test/test_inner.jl", '#= #= nested =# " =# import ReactiveKernelsNested\nusing ReactiveKernelsPPL # ReactiveKernelsHelp')
+    commit("loads in Julia, generated code, subprocesses and an included file")
+    past = f'commit = "{comments}"\n' + F("test_a")
+    code, text, out = planned(past); check("comments add no packages or includes", code == 0 and out["packages"] == "ReactiveKernels", text)
+    code, text, out = planned(past + 'packages = ["Extra"]'); check("explicit packages bring their dependencies", code == 0 and out["packages"] == "Extra ReactiveKernels ReactiveKernelsHelp", text)
+    code, text, out = planned(F("test_a")); check("quoted hashes and comments leave all loads visible", code == 0 and out["packages"].split() == sorted(["ReactiveKernels", "ReactiveKernelsPPL", *loads]), text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):
