@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.36
+
+- **Fixed:** With default runtime checks, a scalar gradient after a batched
+  gradient could raise `UnexpectedTracerError` when a branch computed a matrix
+  exponential. Regenerate affected Python modules with `jax_source`.
+
 ## 0.1.35
 
 - Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.

@@ -4888,11 +4888,6 @@ end
 # and so do the checks of a branch that only checks (`_jax_lift_checks!`).
 # `reporting` names the module's helpers that do one of these.
 function _jax_gathered_checks(text::AbstractString, reporting::Set{String}, ordered)
-    # The nonempty arm calls an argument. Its checks are in the caller's
-    # closure, so the helper alone has no reporting name to match below.
-    if ordered && text == rstrip(_JAX_IF_NONEMPTY)
-        return replace(text, "jax.lax.cond(" => "_rk_cond(")
-    end
     several = count(_PY_CHECK_CALL, text) > 1
     several || ordered && _jax_reports(text, reporting) && occursin(_PY_CHECK_TRANSFORM, text) || return text
     used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
@@ -5124,9 +5119,20 @@ function _jax_gather_checks!(mod, bodies::Vector{String}, functions)
     code = Iterators.filter(!=(rstrip(_JAX_CHECK)), Iterators.flatten((mod.helpers, bodies)))
     ordered = any(t -> occursin("jax.vmap(", t), code) &&
         sum(t -> count(_PY_CHECK_CALL, t), code) > 1
+    # A loop with a dynamic bound ends a run of checks even in a helper
+    # that checks nothing. Threading the caller's flag through such a
+    # helper would capture a tracer in its cached jax.checkpoint graph.
+    checking = ordered ? _jax_checking_helpers(mod.helpers) : nothing
     gathered = false
     for texts in (mod.helpers, bodies), i in eachindex(texts)
         texts[i] == rstrip(_JAX_CHECK) && continue
+        # The nonempty arm calls an argument whose checks live in the
+        # caller's closure, outside the helper graph.
+        if ordered && texts[i] == rstrip(_JAX_IF_NONEMPTY)
+            texts[i] = replace(texts[i], "jax.lax.cond(" => "_rk_cond(")
+            continue
+        end
+        ordered && texts === mod.helpers && !checking[i] && continue
         text = _jax_gathered_checks(texts[i], reporting, ordered)
         text == texts[i] && continue
         texts[i] = text
