@@ -125,9 +125,11 @@ Elementwise expressions are computed where they are read. Saving intermediate ar
 
 On the PoCL CPU, `launch!(CPU(), …)` matched ordinary `DeviceGradient` values and gradients through `exp.(control)`, `sin(q[1])`, `exp(q[1])`, a matrix product and joined branches over bound data in a plate.
 
-The test used Julia 1.10.12, KernelAbstractions 0.10.10, GPUCompiler 2.33.3 and [Enzyme `dogfood` at `91706e56`](https://github.com/nsiccha/Enzyme.jl/blob/91706e56ceb72961391eb76c8c5816cfba0b1c19/deps/dogfood-libenzyme/README.md#consumer-setup) with its EnzymeCore and matching libEnzyme. KernelAbstractions loaded first. Loading Enzyme first failed at `GPUCompiler.runtime_module`. Registered Enzyme 0.13.242 rejected the product during storage measurement and the other four during OpenCL compilation.
+Both package load orders passed on patched Julia 1.10.12-kb32 with KernelAbstractions 0.10.10, GPUCompiler 2.33.3 and [Enzyme `dogfood` at `91706e56`](https://github.com/nsiccha/Enzyme.jl/blob/91706e56ceb72961391eb76c8c5816cfba0b1c19/deps/dogfood-libenzyme/README.md#consumer-setup), its EnzymeCore and matching libEnzyme.
 
-When an OpenCL derivative needs storage for saved values, Enzyme's `dogfood` branch reserves 16 KiB by default on each work-item's stack per differentiated call. If the values do not fit, the call fails. Increasing Enzyme's `opencl_tape_bytes` preference can reduce the number of work-items allowed per group.
+On Julia 1.10.12-kb30, loading Enzyme first failed at `GPUCompiler.runtime_module`. With KernelAbstractions first, registered Enzyme 0.13.242 rejected the product during storage measurement and the other four during OpenCL compilation.
+
+When an OpenCL derivative saves values, Enzyme `dogfood` reserves 16 KiB by default per differentiated call on each work-item's stack. If they do not fit, the call fails. Increasing Enzyme's `opencl_tape_bytes` preference can reduce the number of work-items allowed per group.
 
 ## Gradients between the kernels
 
