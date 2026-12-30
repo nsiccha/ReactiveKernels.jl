@@ -97,6 +97,9 @@ struct Box{A}; a::A; end
 @traceable of_entries(rows, s) = made(eltype(rows), s)
 @traceable known_first(v, s) = through(zeros(3), s) + 10through(v, s)
 @traceable known_last(v, s) = 10through(v, s) + through(zeros(3), s)
+@traceable counts(::Vector{Int}, s) = 2s
+@traceable counts(::AbstractVector, s) = 3s
+@traceable counts_of(n::V, s) where {V} = V <: Vector ? 5s : 7s
 # Its lowered code is translated.
 plain(v::V, s) where {V} = made(V, s)
 
@@ -109,6 +112,8 @@ end
 @kernel declared(x::Float64, v::Vector{Float64}) = begin
     r = made(typeof(v), x) + through(v, x) + plain(v, x) + asks(v, x) + beside(Vector{Float64}, v, x)
 end
+@kernel declared_integers(x::Float64, n::Vector{Int}) = begin r = counts(n, x) + counts_of(n, x) + first(n) * x end
+@kernel declared_pair(x::Float64, p::Tuple{Vector{Int},Vector{Float64}}) = begin r = counts(p[1], x) + through(p[2], x) + sum(p[2]) end
 @kernel any_storage(x::Float64, v::AbstractVector{Float64}) = begin r = decided(v, x) + entries(v, x) + made(eltype(v), x) + sum(v) end
 
 @kernel by_typeof(x::Float64, v::AbstractVector{Float64}) = begin r = made(typeof(v), x) end
@@ -131,6 +136,8 @@ end
         @test_throws JAXEmissionError jax_source(spec; have = (:x, :v), want = :r)
         @test_throws JAXEmissionError jax_source(spec; have = (:x, :v), want = :r, data = (; v), types = (; x = Float64))
     end
-    rk_jax_test_cases([(; name = "$(nameof(typeof(k))) $data", kernel = k, args = (0.5, v), have = (:x, :v), data, want = :r, grad = true)
-                       for k in (K.written, K.built, K.declared, K.any_storage) for data in ((), (:v,))])
+    rk_jax_test_cases([(; name = "$name $data", kernel = getfield(K, name), args = (0.5, v), have = (:x, :v), data, want = :r, grad = true)
+                       for name in (:written, :built, :declared, :any_storage) for data in ((), (:v,))])
+    rk_jax_test_cases([(; name = "$name $data", kernel = k, args = (0.5, value), have = (:x, name), data, want = :r, grad = true)
+                       for (k, name, value) in ((K.declared_integers, :n, [3, 1]), (K.declared_pair, :p, ([3, 1], v))) for data in ((), (name,))])
 end

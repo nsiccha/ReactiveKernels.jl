@@ -95,15 +95,17 @@ _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractStr
 # interleaved reads per entry). Entries of two arrays at one position are
 # entries of one record (`starts[r]:stops[r]`), so their difference is
 # bounded by the arrays' largest difference, which `prepare_data` computes.
+# `known_array` says that the input's declaration states the array's type.
 struct _JaxOrigin
     key::String
     position::Union{Nothing,String}
     offset::String
     path::String
     scale::String
-    _JaxOrigin(key, position, offset, path, scale) =
+    known_array::Bool
+    _JaxOrigin(key, position, offset, path, scale, known_array = false) =
         new(_field(String, key), _field(Union{Nothing,String}, position),
-            _field(String, offset), _field(String, path), _field(String, scale))
+            _field(String, offset), _field(String, path), _field(String, scale), _field(Bool, known_array))
 end
 _JaxOrigin(key::String, position::Union{Nothing,String}, offset::String, path::String = "") =
     _JaxOrigin(key, position, offset, path, "1")
@@ -2126,7 +2128,8 @@ function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T)
     # top-level prepared array retains its key. A mixed record's other fields
     # do not change this field's data provenance.
     _stored_array(T) && T <: AbstractArray{<:Integer} &&
-        return _PyVal(code, T, static, extent, "", 0, _JaxOrigin(o.key * path, nothing, "0"))
+        return _PyVal(code, T, static, extent, "", 0,
+                      _JaxOrigin(o.key * path, nothing, "0", "", "1", o.known_array && _jax_states_storage(T)))
     _jax_is_tuple(T) && _jax_integer_leaves(T) ||
         return _PyVal(code, T, static, extent, "", 0, o.known_array && _jax_states_storage(T) ? (; known_array = true) : nothing)
     _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced, o.known_array))
@@ -3469,7 +3472,7 @@ end
 # extent of records that hold vectors has these vectors' lengths, not the number of rows.
 _jax_reads_rows(c::_PyVal) = _jax_rank(c.T) == 1 && !_jax_adjoint_vector(c.T) &&
     (c.origin isa Union{_JaxRecordLayout,_JaxDenseRows} ||
-     eltype(c.T) <: Number && c.origin isa Union{Nothing,_JaxOrigin,_JaxScanRange} ||
+     eltype(c.T) <: Number && (c.origin isa Union{Nothing,_JaxOrigin,_JaxScanRange} || _jax_known_array(c)) ||
      c.origin === nothing && (_jax_record_rows(c.T) && !_jax_holds_vectors(eltype(c.T)) ||
       _jax_ragged(c.T) && eltype(eltype(c.T)) <: Number && !isempty(_jax_row_lengths(c))))
 # The entries of `c` at the positions `at`, of which `extent` count.
@@ -3482,7 +3485,7 @@ function _jax_rows_at(ctx::_JaxContext, c::_PyVal, at::AbstractString, extent::A
     # A `:chains` cell's row can be a lazy `_RKChainRow`, which reads one position at a time.
     lazy = ctx.mod.layout === :chains && ctx.host === nothing
     lazy && _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-    _PyVal(read(lazy ? "_rk_repeated_row(" * c.code * ")" : c.origin === nothing ? c.code : "jnp.asarray(" * c.code * ")"),
+    _PyVal(read(lazy ? "_rk_repeated_row(" * c.code * ")" : c.origin === nothing || _jax_known_array(c) ? c.code : "jnp.asarray(" * c.code * ")"),
            Vector{eltype(c.T)}, false, extent)
 end
 
@@ -13134,7 +13137,8 @@ function _jax_type_bounds(x)
     fields = Tuple{(Union{_jax_type_bounds(f)...} for f in x.origin.fields)...}
     (x.T <: NamedTuple ? NamedTuple{fieldnames(x.T),<:fields} : fields,)
 end
-_jax_known_storage(x) = _jax_type_of_value(x) isa Type ? _jax_known_type(x) : _jax_known_array(x) || x.T isa Type && x.T <: AbstractRange ||
+_jax_known_storage(x) = _jax_type_of_value(x) isa Type ? _jax_known_type(x) :
+    _jax_known_array(x) || x.origin isa _JaxOrigin && x.origin.known_array || x.T isa Type && x.T <: AbstractRange ||
     x.origin isa _JaxRecordLayout && !_jax_is_array(x.T) && _all_of(_jax_known_storage, x.origin.fields) ||
     x.T isa Type && isconcretetype(x.T) && _jax_any_array(x.T) === x.T
 function _jax_isa_type(x, code = nothing, take = true)
@@ -15434,7 +15438,7 @@ function _jax_map_choice(o::NamedTuple, code; prepared = false)
 end
 _jax_map_origin(o::NamedTuple, code) = _jax_map_choice(o, code)
 _jax_map_origin(o::_JaxOrigin, code) =
-    _JaxOrigin(o.key, o.position, code(o.offset), o.path, code(o.scale))
+    _JaxOrigin(o.key, o.position, code(o.offset), o.path, code(o.scale), o.known_array)
 _jax_map_origin(o::_JaxBetween, code) =
     _JaxBetween(_jax_map_value(o.lo, code), _jax_map_value(o.hi, code))
 function _jax_map_choice(o::_JaxRecordLayout, code; prepared = false)
@@ -19632,7 +19636,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         scalar && push!(mod.dynamic_scalars, key)
         fixed = !host && !keyed && v.name in _jax_static_inputs()
         static = host || fixed || keyed && T isa Type && T <: Integer && !scalar
-        declared = keyed && !_jax_is_tuple(T) ? nothing : _jax_array_declaration(mod, p.graph, v, T)
+        declared = _jax_array_declaration(mod, p.graph, v, T)
         cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
@@ -19710,7 +19714,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         # A prepared record's integer leaves are prepared integers too, each
         # classified by its own uses (`_JaxPreparedRecord`).
         origin = cells !== nothing ? cells :
-            prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
+            prepared ? _JaxOrigin(key, nothing, "0", "", "1", declared !== nothing) : scalar ? _JaxPreparedScalar([key]) :
             !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
             _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars, declared !== nothing) :
             _jax_nested_records(T) ? _jax_element_layout(eltype(T)) :
