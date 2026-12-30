@@ -264,4 +264,30 @@ end
     end
 end
 
+# Declared for any storage, so that a view fits too; the exported program takes a dense array.
+@kernel open_storage(w::AbstractVector{Float64}, X::AbstractMatrix{Float64}) = begin
+    value = sum(X * w) + w[1]
+    return value
+end
+@kernel open_vector(w::AbstractVector{Float64}) = begin value = sum(w) + w[1] end
+@kernel open_number(x::Real) = begin value = 2 * x end
+@kernel open_elements(x::AbstractVector) = begin value = sum(x) end
+@kernel open_real_elements(x::AbstractVector{Real}) = begin value = sum(x) end
+const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
+
+@testset "an input declared for any storage is taken as a dense array" begin
+    for runtime in (:exceptions, :portable)
+        # The plain form takes no matrix.
+        have = runtime === :portable ? (; kernel = open_storage, types = DENSE_STORAGE) :
+            (; kernel = open_vector, types = (; w = Vector{Float64}))
+        @test cpp_source(have.kernel; runtime) == cpp_source(have.kernel; have.types, runtime)
+        # What the caller names counts, also where the kernel does not take it.
+        @test_throws "its C++ operand represents Vector{Float32}" cpp_source(have.kernel; runtime, types = (; w = Vector{Float32}))
+        for kernel in (open_number, open_elements, open_real_elements)
+            @test_throws CppEmissionError cpp_source(kernel; runtime)
+        end
+        @test_throws CppEmissionError cpp_source(have.kernel; runtime, types = (; w = AbstractVector{Float64}))
+    end
+end
+
 end

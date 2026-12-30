@@ -13,9 +13,11 @@
 # the array is written while the loan is out and the borrower is read
 # afterwards. The pass follows the loans through the procedure and finds those
 # reads. Where a copy at the borrower's assignment separates the two, the
-# borrower is copied once, there. Where it cannot (the borrower is another
-# name for the array, or its type holds storage a copy does not reach), the
-# array keeps its copy per write, and `slice_copies` says why.
+# borrower is copied once, there. Where it cannot, because its type holds
+# storage a copy does not reach, the array keeps its copy per write, and
+# `slice_copies` says why. An assignment `b = a` costs nothing by itself, so its
+# copy has to cost no more than those of the writes: it is made where the array
+# is written about as often as the assignment runs (`_written_as_often`).
 
 # The position of a step: its index in the body, then alternately the index of
 # a nested block and of a step in it.
@@ -31,16 +33,57 @@ struct _Loan
     kept::Union{Nothing,String}
 end
 
+# Where a step is: its site, and those of the innermost loop and of the innermost
+# arm of a branch around it, empty without one.
+struct _Place
+    site::Site
+    loop::Site
+    arm::Site
+end
+_inside(site::Site, outer::Site) = length(site) >= length(outer) && all(k -> site[k] == outer[k], eachindex(outer))
+# Whether some write runs at each pass of the loops around the assignment at `place`:
+# it is in those loops, and in one more or in no branch that the assignment is not in.
+_written_as_often(place::_Place, writes::Vector{_Place}) = any(writes) do w
+    _inside(w.site, place.loop) && (length(w.loop) > length(place.loop) || _inside(place.site, w.arm))
+end
+# The places of the writes `a[i] = v` of each array and of the assignments `b = a`.
+struct _Places
+    writes::Dict{Symbol,Vector{_Place}}
+    assignments::Dict{Site,_Place}
+end
+function _Places(p::Procedure)
+    places = _Places(Dict{Symbol,Vector{_Place}}(), Dict{Site,_Place}())
+    function walk(block::Block, path::Site, loop::Site, arm::Site)
+        for (i, s) in enumerate(block)
+            site = _within(path, i)
+            if s isa ReplaceSlice
+                s.destination === s.array && push!(get!(Vector{_Place}, places.writes, s.array), _Place(site, loop, arm))
+            elseif s isa Assign
+                places.assignments[site] = _Place(site, loop, arm)
+            end
+            for (k, b) in enumerate(blocks(s))
+                inner = _within(site, k)
+                s isa Union{If,Switch} ? walk(b, inner, loop, inner) : walk(b, inner, site, arm)
+            end
+        end
+    end
+    walk(p.body, Int[], Int[], Int[])
+    places
+end
+_written_as_often(places::_Places, site::Site, array::Symbol) =
+    _written_as_often(places.assignments[site], get(Vector{_Place}, places.writes, array))
+
 struct _Sharing
     procedure::Procedure
+    places::_Places
     in_place::Set{Symbol}
     loans::Vector{_Loan}
     index::Dict{Site,Vector{Int}}
     copied::Dict{Site,Set{Symbol}}
     barred::Dict{Symbol,String}
 end
-_Sharing(p::Procedure, in_place) =
-    _Sharing(p, in_place, _Loan[], Dict{Site,Vector{Int}}(), Dict{Site,Set{Symbol}}(), Dict{Symbol,String}())
+_Sharing(p::Procedure, places, in_place) =
+    _Sharing(p, places, in_place, _Loan[], Dict{Site,Vector{Int}}(), Dict{Site,Set{Symbol}}(), Dict{Symbol,String}())
 
 # The loans each name may hold, and whether the storage lent has been written
 # since, so that the holder's value is gone.
@@ -71,11 +114,13 @@ function _fresh(x::_Sharing, s::Step)
 end
 _fresh(x::_Sharing, s::Call) = false
 
-function _why_kept(x::_Sharing, s::Step, array, output)
-    s isa Assign && return string("`", output, "` is another name for it (`", _step_label(s),
-        "`) and is read after a write")
+function _why_kept(x::_Sharing, site, s::Step, array, output)
     T = type_of(x.procedure, output)
-    _copies(T) && return nothing
+    if _copies(T)
+        s isa Assign && !_written_as_often(x.places, site, array) || return nothing
+        return string("`", output, "` is another name for it (`", _step_label(s),
+            "`), is read after a write, and is assigned more often than the array is written")
+    end
     string("`", output, "`, which `", _step_label(s), "` assigns, may share its storage, is read after a write, ",
         "and a copy of a ", T, " does not separate them")
 end
@@ -85,7 +130,7 @@ function _loan!(x::_Sharing, array, site, s::Step, output)
     for l in known
         x.loans[l].array === array && x.loans[l].output === output && return l
     end
-    push!(x.loans, _Loan(array, site, output, _why_kept(x, s, array, output)))
+    push!(x.loans, _Loan(array, site, output, _why_kept(x, site, s, array, output)))
     push!(known, length(x.loans))
     last(known)
 end
@@ -109,7 +154,7 @@ end
 # value cannot be copied, as a view cannot, a copy of `output` ends the loan.
 function _passed_on!(x::_Sharing, l, site, s::Step, output)
     loan = x.loans[l]
-    loan.kept === nothing || _why_kept(x, s, loan.array, output) !== nothing ? l : _loan!(x, loan.array, site, s, output)
+    loan.kept === nothing || _why_kept(x, site, s, loan.array, output) !== nothing ? l : _loan!(x, loan.array, site, s, output)
 end
 
 # The loans `output` may hold after the step at `site` computes it from `inputs`.
@@ -192,23 +237,26 @@ end
 
 # The arrays a procedure updates by slices: those it can write in place as far
 # as their own assignments go, and for the others the reason.
-function _slice_updated(p::Procedure)
+function _slice_updated(p::Procedure, places::_Places)
     updated, renamed = Symbol[], Dict{Symbol,String}()
-    walk(block) = for s in block
-        s isa ReplaceSlice && s.destination === s.array && !(s.array in updated) && push!(updated, s.array)
-        if s isa Assign
-            foreach(d -> get!(renamed, d, _step_label(s)), s.destinations)
+    function walk(block::Block, path::Site)
+        for (i, s) in enumerate(block)
+            site = _within(path, i)
+            s isa ReplaceSlice && s.destination === s.array && !(s.array in updated) && push!(updated, s.array)
+            if s isa Assign
+                foreach(d -> _written_as_often(places, site, d) || get!(renamed, d, _step_label(s)), s.destinations)
+            end
+            foreach(((k, b),) -> walk(b, _within(site, k)), enumerate(blocks(s)))
         end
-        foreach(walk, blocks(s))
     end
-    walk(p.body)
+    walk(p.body, Int[])
     candidates, kept = Set{Symbol}(), Dict{Symbol,String}()
     for n in updated
         T = type_of(p, n)
         if haskey(renamed, n)
             # An assignment costs nothing, so the copy that would make its
-            # destination the only holder could cost more than it saves.
-            kept[n] = string("`", renamed[n], "` assigns it without a copy")
+            # destination the only holder could cost more than it saves here.
+            kept[n] = string("`", renamed[n], "` assigns it without a copy, more often than it is written")
         elseif !(T <: Array && isbitstype(eltype(T)))
             kept[n] = string("a ", T, " is not an array of bits values")
         else
@@ -219,9 +267,10 @@ function _slice_updated(p::Procedure)
 end
 
 function _storage(p::Procedure)
-    updated, in_place, kept = _slice_updated(p)
+    places = _Places(p)
+    updated, in_place, kept = _slice_updated(p, places)
     while true
-        x = _Sharing(p, in_place)
+        x = _Sharing(p, places, in_place)
         held = _sharing!(x, _Held(), p.body, Int[])
         foreach(n -> _read!(x, held, n), p.outputs)
         isempty(x.barred) && return (; x, updated, kept)
@@ -257,8 +306,8 @@ end
 
 The procedure with every slice update written in place where that gives the
 same results, and with the copies that make it so: of an input that is
-updated, of such an array where a call assigns it, and of a value that shares
-its storage and is read after a write. Results are unchanged; only what the
+updated, of such an array where a step assigns it, and of a value that shares
+its storage and is read after a write, as `previous` with `previous = x`. Results are unchanged; only what the
 printed code allocates differs.
 
 An array that cannot be written in place keeps its copy per write.

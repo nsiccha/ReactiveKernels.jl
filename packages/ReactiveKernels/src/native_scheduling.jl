@@ -263,7 +263,7 @@ function _position_schedule(@nospecialize(kernel::PreparedKernel), @nospecialize
         "scalar kernel requires the complete-callable replica fallback"))
     analysis = _replicated_dependency_analysis(kernel.plan, batched)
     parts = _replicated_parts(kernel.plan, analysis)
-    prefix = _scheduled_prefix(parts.prefix)
+    prefix = _scheduled_prefix(_kept_shared_part(parts))
     residual = _scheduled_residual(parts.residual, batched)
     graph = kernel.plan.graph
     input_ids = _vector(value -> canon_id(graph, value.id), ValueId, inputs(kernel))

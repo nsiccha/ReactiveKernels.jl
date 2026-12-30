@@ -393,10 +393,13 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
     columns = local_columns isa Tuple ? local_columns : (local_columns,)
     slots = Dict(g => j for (j, g) in enumerate(_ls_mixed_groups(fit)))
     slot = Int[slots[g] for g in index]
-    β, α = _ls_mixed_centre(fit)
+    # A pass has a `β` and an `α` of its own: a name that a local function reads and
+    # the loop assigns again has no known type.
+    centre = _ls_mixed_centre(fit)::_LSMixedCentre
     left = Vector{Float64}(undef, length(b))
     kept = true
     for pass in 0:_LS_REFINEMENTS
+        β, α = centre
         rss0, size2, e2, η2 = _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
         nearest() = _ls_mixed_nearest(fit, β)
         if _ls_centred(nearest, e2, η2, rss0)
@@ -407,10 +410,10 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
         end
         if rss0 <= eps(Float64) * size2
             largest = maximum(abs, b)
-            θβ = [_ls_candidate(first(β[c]), maximum(abs, view(X, :, c)), largest) for c in eachindex(β)]
+            θβ = Float64[_ls_candidate(first(β[c]), maximum(abs, view(X, :, c)), largest) for c in eachindex(β)]
             # Once for all groups: a scan for each would grow with rows times groups.
             entries = [maximum(abs, column) for column in columns]
-            θα = [_ls_candidate(first(α[j, a]), entries[a], largest) for j in axes(α, 1), a in axes(α, 2)]
+            θα = Float64[_ls_candidate(first(α[j, a]), entries[a], largest) for j in axes(α, 1), a in axes(α, 2)]
             meets(i) = _ls_meets_row(Float64(b[i]), Iterators.flatten((
                 ((Float64(X[i, c]), θβ[c]) for c in eachindex(θβ)),
                 ((Float64(columns[a][i]), θα[slot[i], a]) for a in eachindex(columns)))))
@@ -425,10 +428,10 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
         pass == _LS_REFINEMENTS && break
         step = _ls_mixed_fit(index, local_columns, X, left, scales)
         step.usable || break
-        dβ, dα = _ls_mixed_centre(step)
+        dβ, dα = _ls_mixed_centre(step)::_LSMixedCentre
         all(d -> all(isfinite, d), dβ) && all(d -> all(isfinite, d), dα) || break
-        β = map((x, d) -> _ls_dd_add(x..., d...), β, dβ)
-        α = map((x, d) -> _ls_dd_add(x..., d...), α, dα)
+        centre = (map((x, d) -> _ls_dd_add(x..., d...), β, dβ),
+                  map((x, d) -> _ls_dd_add(x..., d...), α, dα))
         kept = false
     end
     _ls_unusable_fit(typeof(fit), length(b))
@@ -437,7 +440,9 @@ end
 _ls_mixed_groups(fit::_LSMixedStatistics) = fit.groups
 _ls_mixed_groups(fit::_LSMixedBlockStatistics) = fit.grouped.groups
 # The centre of the shared coefficients, and of each group's own (group first),
-# as pairs `(hi, lo)`.
+# as pairs `(hi, lo)`. The type is stated because a fit's own may be unknown where
+# this is called: FillArrays extends the broadcasts over what it returns.
+const _LSMixedCentre = Tuple{Vector{NTuple{2,Float64}},Matrix{NTuple{2,Float64}}}
 _ls_mixed_centre(fit::_LSMixedStatistics) =
     (tuple.(vec(fit.shared.hi), vec(fit.shared.lo)), tuple.(reshape(fit.hi, :, 1), reshape(fit.lo, :, 1)))
 _ls_mixed_centre(fit::_LSMixedBlockStatistics) =
@@ -494,7 +499,7 @@ function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; thre
             shared[c] = _ls_plus_product(shared[c], Float64(X[i, c]) / w, r ./ w)
         end
     end
-    sum(rss0), size2, _ls_mixed_span(fit, sum.(own), sum.(shared)), η2
+    sum(rss0), size2, _ls_mixed_span(fit, sum.(own)::Matrix{Float64}, sum.(shared)::Vector{Float64}), η2
 end
 @inline function _ls_less_product((rh, rl), size, x, (hi, lo))
     ph, pl = _ls_two_prod(x, hi)
@@ -508,9 +513,10 @@ end
 # `‖q‖²` from the products `own` of the groups' columns and `shared` of the
 # shared ones with a residual.
 function _ls_mixed_span(fit::_LSMixedStatistics, own, shared)
-    q = [iszero(fit.norms[g]) ? 0.0 : own[g, 1] / fit.norms[g] for g in eachindex(fit.norms)]
+    # The element types are written out: CategoricalArrays extends what finds them.
+    q = Float64[iszero(fit.norms[g]) ? 0.0 : own[g, 1] / fit.norms[g] for g in eachindex(fit.norms)]
     _ls_shared_span(fit,
-        [shared[c] - dot(view(fit.cross, :, c), q) for c in eachindex(shared)]) + sum(abs2, q)
+        Float64[shared[c] - dot(view(fit.cross, :, c), q) for c in eachindex(shared)]) + sum(abs2, q)
 end
 function _ls_mixed_span(fit::_LSMixedBlockStatistics, own, shared)
     (; grouped, cross) = fit

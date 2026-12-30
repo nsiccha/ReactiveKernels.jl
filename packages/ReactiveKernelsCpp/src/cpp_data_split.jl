@@ -180,7 +180,7 @@ data-only part inside one statement that also reads a varying input, such as
 `sum(log.(w))` in `lp = q * sum(log.(w))`, is computed with that statement:
 name it to prepare it.
 
-`types` are the inputs' types, as for [`cpp_entry`](@ref). `split.prepared`
+`types` are the inputs' types, as for [`cpp_source`](@ref). `split.prepared`
 follows from the program and these types, never from a data set's values or
 sizes, so one pair of entries serves every data set. `keep` names ports the
 data determine which `prepared` lists first whether or not they qualify, in
@@ -198,7 +198,7 @@ cpp_data_split
 Emission.emission(::CppTarget, ::typeof(cpp_data_split), spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
                want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, keep = (), compact_rows::Bool = true) =
     Emission.in_latest_world(() -> _data_split(_CppDataScan(), "cpp_data_split", spec, data, have, want,
-                                               types, keep, compact_rows), DataSplit)
+                                               types, keep, compact_rows; declared = _export_type), DataSplit)
 
 # Compare numeric entries by representation. A numerical equality test
 # would merge -0.0 with 0.0, or two NaNs whose payloads the cell can see.

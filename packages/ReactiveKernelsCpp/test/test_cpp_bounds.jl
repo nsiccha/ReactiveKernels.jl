@@ -1,5 +1,6 @@
 module CppBoundsTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
+using ReactiveKernels: @traceable
 
 @kernel bounds_dot(x::Vector{Float64}, lo::Int64, hi::Int64, n::Int64, on::Bool) = y = begin
     s = 0.0
@@ -129,6 +130,14 @@ end
 @kernel bounds_multi_generator(x::Vector{Float64}, lo::Int64, hi::Int64, n::Int64, on::Bool) =
     y = sum(x[i] * x[j] for i in lo:hi, j in 1:n; init = 0.0)
 
+# If both the slice and the square root fail, the first one computed decides the error.
+@traceable slice_first(x, lo, hi) = sum((a for a in x[lo:hi]); init = sqrt(x[1]))
+@traceable init_first(x, lo, hi) = sum(init = sqrt(x[1]), (a for a in x[lo:hi]))
+@kernel bounds_slice_first(x::Vector{Float64}, lo::Int64, hi::Int64, n::Int64, on::Bool) =
+    y = slice_first(x, lo, hi)
+@kernel bounds_init_first(x::Vector{Float64}, lo::Int64, hi::Int64, n::Int64, on::Bool) =
+    y = init_first(x, lo, hi)
+
 const CASES = (
     (:dot, bounds_dot, [([1., 2., 4.], 1, 3, 3, true), (Float64[], 1, 0, 0, true),
                         ([1., 2.], 1, 3, 3, true)]),
@@ -153,6 +162,8 @@ const CASES = (
     (:gather, bounds_gather, [([2., 1.], 1, 2, 0, true), ([3., 1.], 1, 2, 0, true)]),
     (:multi_generator, bounds_multi_generator, [([1., 2., 3.], 1, 3, 2, true),
                                                 (Float64[], 1, 0, 2, true), ([1.], 1, 2, 2, true)]),
+    (:slice_first, bounds_slice_first, [([-0.5, 4.], 1, 3, 2, true), ([1., 4.], 1, 2, 2, true)]),
+    (:init_first, bounds_init_first, [([-0.5, 4.], 1, 3, 2, true), ([1., 4.], 1, 2, 2, true)]),
 )
 
 function native(kernel, args)
