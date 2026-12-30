@@ -601,6 +601,12 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     broadcast && any(x -> x isa Shared, args) && return shared_call!(ctx, f, args)
     f === identity && return only(args)
     if !broadcast
+        # The exception is a Julia value. Only a checked operation can use it
+        # to declare a failed trial, and its message is never FlatPPL text.
+        if f === RK.FactorizationFailure && length(args) == 1 &&
+           only(args) isa Constant && only(args).value isa String
+            return Constant(RK.FactorizationFailure(only(args).value))
+        end
         value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
         value === nothing || return value
         args = from_the_left((g, xs) -> call!(ctx, g, xs), f, args)
@@ -800,8 +806,15 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
             length(args) == 2 || unsupported("matrix product arity")
             return matrix_product(args...)
         end
-        f === RK.rk_cholesky_lower && unsupported("rk_cholesky_lower throws where a matrix has no " *
-            "factor, and FlatPPL has no exceptions. rk_try_cholesky_lower returns a flag instead")
+        if f isa RK._RowDots
+            # The data split kept one entry per distinct (row, group)
+            # pair. Apply the original rowwise product to just those pairs.
+            a, w, rows, groups = args
+            right = matrix_index(w, groups, (:))
+            left = matrix_index(a, rows, (:))
+            return row_sums(matrix_broadcast!(ctx, *, (left, right)))
+        end
+        f === RK.rk_cholesky_lower && return checked_cholesky!(ctx, args)
         f === RK.rk_try_cholesky_lower && return try_cholesky!(ctx, args)
         f === RK.rk_try_triangular_solve && return try_solve!(ctx, args)
         f === LinearAlgebra.diag && return diagonal(args)
@@ -1659,7 +1672,7 @@ function expr!(ctx, ex, env, mod, captures)
                 values = Term("(transpose($x) * ones(sizeof($x)[1]))", Float64, x.cols)
                 return stack_columns(ctx, values, Term("1", Int, nothing, (1, 1)), 1, x.cols, Matrix{Float64})
             end
-            values = Term("($x * ones(sizeof($x)[2]))", Float64, x.rows)
+            values = row_sums(x)
             rows = Term("sizeof($x)[1]", Int, nothing, (x.rows, x.rows))
             return stack_columns(ctx, values, rows, x.rows, 1, Matrix{Float64})
         end
@@ -1739,7 +1752,7 @@ end
 
 # Reused formal names in different helpers must not share bounds evidence.
 local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx.offsets),
-                                   values=empty(ctx.values), locals=nothing))
+                                   values=empty(ctx.values), locals=nothing, trial_checks=nothing))
 function formal_arg(ctx, inner, x, name)
     param = rename(x, name)
     haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
@@ -2143,7 +2156,7 @@ function whole_cells!(cell_value, ctx, args, shared)
     n === nothing && unsupported("scan plate needs a cell axis")
     actual = String[]
     cell = PlateCell(ctx, IdDict{Term,Term}(), actual, IdDict{Term,Tuple{Int,Term}}(), String[])
-    inner = merge(local_context(ctx), (; cell, columns=false))
+    inner = merge(local_context(ctx), (; cell, columns=false, trial_checks=String[]))
     # Every cell gets the fields of a shared record that its function reads, and
     # the index vector of a matrix if it reads that too.
     optional = Int[]
@@ -2161,10 +2174,17 @@ function whole_cells!(cell_value, ctx, args, shared)
         unsupported("a cell must return a real number or a vector of them")
     value = y isa ScanRows ? project_rows!(ctx, y) : y.code
     name = "$(ctx.name)_cell$(length(ctx.definitions)+1)"
-    kept = filter(j -> !(j in optional) || reads((value,), "arg$j"), eachindex(actual))
+    kept = filter(j -> !(j in optional) || reads((value, inner.trial_checks...), "arg$j"), eachindex(actual))
     formals = join(("arg$j" for j in kept), ", ")
     push!(ctx.definitions, "$name($formals) = $value")
-    code = "broadcast($name, $(join(actual[kept], ", ")))"
+    passed = join(actual[kept], ", ")
+    if !isempty(inner.trial_checks)
+        # A plate evaluates every cell, even when the caller uses only
+        # one of them. A failed trial must survive that selection.
+        push!(ctx.definitions, "$(name)_ok($formals) = $(join(inner.trial_checks, " && "))")
+        trial_check!(ctx, "lall(broadcast($(name)_ok, $passed))")
+    end
+    code = "broadcast($name, $passed)"
     y.n === nothing && return Term(code, Float64, n)
     y isa ScanRows && return CellSeries(code, n, y.n, keys(y.positions))
     CellSeries(code, n, y.n, nothing, y.julia_type)
@@ -2497,6 +2517,10 @@ Base.@kwdef struct Context
     offsets::IdDict{Term,Tuple{Function,Term,Term}} = IdDict{Term,Tuple{Function,Term,Term}}()
     values::IdDict{Term,Any} = IdDict{Term,Any}()
     emitted::Dict{Symbol,String} = Dict{Symbol,String}()
+    # Checks use the names of the scope in which the operation runs. Only
+    # scopes that pass their checks to the caller can translate a rejection.
+    trial_checks::Union{Nothing,Vector{String}} = String[]
+    trial_ports::Set{String} = Set{String}()
     layouts::IdDict{Term,CellLayout} = IdDict{Term,CellLayout}()
     literals::Bool = false
     # Whether a scan in a plate may need the rows of each cell's matrix.
@@ -2569,6 +2593,12 @@ function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     # FlatPPL has value bindings instead of zero-argument functions.
     formals = ["port$j" for j in eachindex(names)]
     lhs = isempty(formals) ? name : "$name($(join(formals, ", ")))"
+    if !isempty(ctx.trial_checks)
+        (result isa Term && result.element !== Float64 || result isa DiscreteMatrix) &&
+            unsupported("a rejected trial needs a real result")
+        select = isempty(dims) ? "ifelse" : "ifelse."
+        result = "$select($(join(ctx.trial_checks, " && ")), $result, $NOT_A_NUMBER)"
+    end
     push!(ctx.definitions, "$lhs = $result")
     text = join(Iterators.flatmap(share_parts, ctx.definitions), "\n")
     # An arm that the source rules out can leave a constant that nothing reads.
@@ -2705,7 +2735,11 @@ A derivative rule translates as the calculation it differentiates. With
 SpecialFunctions loaded, so do `erf`, `erfc`, `erfcx`, `logerfc`, and
 `loggamma` and `logbeta`, which answer NaN for a negative argument.
 `rk_try_cholesky_lower` and `rk_try_triangular_solve` translate with their flag.
-`rk_cholesky_lower` throws and is refused.
+For a covariance that depends on a trial value, including in a plate,
+`rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`
+reads the lower triangle. Failure in any cell makes the entire real result
+NaN. The one-argument form, other exceptions and a fixed covariance are
+refused.
 A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
 the types of the bound inputs select. It can take any number of arguments,
 define a function that captures numbers and constants, and share one of them

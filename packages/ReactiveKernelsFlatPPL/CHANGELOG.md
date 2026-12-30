@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.27
+
+- `rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`
+  translates for a covariance that depends on a trial value. Failure in
+  any plate cell makes the whole real result NaN. Ordinary exceptions
+  and this declaration on a fixed covariance still stop translation.
+- A model that groups repeated data rows can now multiply the compact
+  table by the corresponding rows of a weight matrix. Export used to
+  stop at `_RowDots`.
+
 ## 0.1.26
 
 - **New** A helper can take a completed plate of real vectors and call
