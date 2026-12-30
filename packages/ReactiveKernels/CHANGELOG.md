@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.468
+## 0.2.470
 
 - In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
   can compute terms such as `log(y[i])` once and keep them in an array.
@@ -34,6 +34,22 @@ are recorded in the git history only.
   read the old numbers and throws `DimensionMismatch` if its range no
   longer matches the stored array. The change does not extend to
   `data_split` or exported JAX, C++ and JavaScript programs.
+
+## 0.2.469
+
+- On Julia 1.11 and later, native `hcat`, `vcat` and block literals now copy
+  dense arrays of the result's element type in contiguous blocks, as on Julia
+  1.10. Views and operands that need conversion still copy element by element.
+
+## 0.2.468
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type could discard
+  compiled code of ReactiveKernels, which Julia then compiled again. A method for `similar` like the one
+  in CategoricalArrays discarded 28 functions of the package image. After a first `jax_source`, methods
+  like those of JSON for `foreach`, DataStructures for the keys of a dictionary, NLopt for `isequal` and
+  CategoricalArrays for `similar` discarded 48, 11, 12 and 208 functions. After a first `cpp_source`,
+  the first two discarded 45 and 11. None of these methods discards any now; for `jax_source` this
+  also needs ReactiveKernelsJAX 0.1.37. Values and generated code are unchanged.
 
 ## 0.2.467
 

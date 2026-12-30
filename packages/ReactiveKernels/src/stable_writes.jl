@@ -495,7 +495,7 @@ function _rw_note_applied!(n::_RwNotes, ex::Expr, held::Int)
         _rw_note!(n, name, _RW_HELD)
     end
     entries = _rw_new_value(f, operands) ? _RW_NOT_HELD : min(held, _RW_ENTRY_HELD)
-    foreach(a -> _rw_dotted_node(n, a) ? _rw_note_applied!(n, a, entries) : _rw_note!(n, a, entries), operands)
+    _each(a -> _rw_dotted_node(n, a) ? _rw_note_applied!(n, a, entries) : _rw_note!(n, a, entries), operands)
 end
 const _RW_PLAIN_MACROS = (Symbol("@inbounds"), Symbol("@simd"), Symbol("@inline"), Symbol("@noinline"))
 
@@ -792,7 +792,7 @@ function _rw_rebinds(found::IdDict{Expr,Any}, name::Symbol, ex)
     if ex.head === :let && length(ex.args) == 2
         bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
         _any_of(b -> _rw_rebinds(found, name, Meta.isexpr(b, :(=), 2) ? b.args[2] : b), bindings) && return true
-        own = _any_of(b -> Meta.isexpr(b, :(=), 2) && name in _rw_binds!(Symbol[], b.args[1]), bindings)
+        own = _any_of(b -> Meta.isexpr(b, :(=), 2) && _symbol_in(name, _rw_binds!(Symbol[], b.args[1])), bindings)
         return !own && _rw_rebinds(found, name, ex.args[2])
     end
     (ex.head === :(=) || _write_updating(ex.head)) && name in _rw_binds!(Symbol[], ex.args[1]) && return true

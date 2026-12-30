@@ -2211,7 +2211,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         layout = nothing
         if T <: Matrix
             layout = _JaxMatrixCells(3, true)
-            values = map(values) do a
+            values = _vector(_PyVal, values) do a
                 _jax_packed_matrix(a) && return a
                 a = _jax_bind!(ctx, :matrix, a)
                 dim(k) = _jax_function_call(ctx, size, [a, _jax_literal(k)]).code
@@ -8148,7 +8148,7 @@ Base.@nospecializeinfer function _jax_watch_dispatch!(ctx, @nospecialize(f), arg
         _jax_type_checks().compared += 1
     elseif !dotted && _any_of(v -> _jax_is_array(v.T), args)
         # A view and its dense representation can select different methods.
-        _jax_refuse_methods(ctx, f, (map(_jax_isa_type, args),))
+        _jax_refuse_methods(ctx, f, (_vector(_jax_isa_type, Any, args),))
     end
 end
 Base.@nospecializeinfer _jax_overloaded(@nospecialize(f), n) =
@@ -8176,7 +8176,7 @@ Base.@nospecializeinfer function _jax_check_types(ctx::_JaxContext, @nospecializ
     _each(a -> _jax_one_entry_type(ctx, a), values)
     choices = _jax_type_choices(ctx, args)
     # The promoted argument can also select a method of its own.
-    _jax_refuse_methods(ctx, f, Iterators.flatten((choices, (map(_jax_argument_type, args),))))
+    _jax_refuse_methods(ctx, f, Iterators.flatten((choices, (_vector(_jax_argument_type, Any, args),))))
     _any_of(((_, v),) -> _jax_several_types(v), kw) || !_jax_one_method(f, choices) || return nothing
     n = length(args)
     _jax_refuse_compared(ctx, f, values) do probe, given
@@ -9802,7 +9802,7 @@ function _jax_joined_integers(ctx::_JaxContext, args::Vector{_PyVal})
     _jax_mixed_integers(args) || return args
     W = promote_type((_jax_eltype(a.T) for a in args)...)
     _jax_fixed_integer(W) || return args
-    map(args) do a
+    _vector(_PyVal, args) do a
         E = _jax_eltype(a.T)
         _jax_fixed_integer(E) && E !== W || return a
         a = _jax_converted_integer(ctx, a, W)
@@ -18196,7 +18196,7 @@ function _jax_given_data(@nospecialize(data))
 end
 _jax_data_names(data::Dict{Symbol,Any}) = keys(data)
 _jax_data_names(data::Vector{Symbol}) = data
-function _jax_given_type(types, data, v, k, default)
+function _jax_given_type(types, data, v::Value, k, default)
     data isa Dict{Symbol,Any} && haskey(data, v.name) && return typeof(data[v.name])
     types isa Dict{Symbol,Any} && return get(types, v.name, default)
     types isa Vector{Any} && k <= length(types) ? types[k] : default
