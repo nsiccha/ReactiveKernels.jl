@@ -40,8 +40,9 @@ That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
 An array in the result belongs to the method, and the next call writes over
 it: copy what must survive. Give each thread a method of its own, and one of its
 own to every function in `externals` that keeps storage. An array
-input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
-then not be an array the method returned.
+input is copied in. For a dense numeric array used only by `ReadSlice`, the
+method can copy just the slices it reads. [`Shared`](@ref) leaves a large input
+where it is, which must then not be an array the method returned.
 
 A kernel that puts its arrays into something for an `Array`, such as a
 `Vector{Vector{Float64}}`, or asks whether they are one, as `x isa Vector`, gets Julia's
@@ -63,8 +64,35 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
-    SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+    f = compiled(_device_function(p, _slice_sources(p)))
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
 end
+
+# ReadSlice makes its own copy. If nothing else sees the source, it can stay
+# where it is even when it overlaps a previous result: delivery follows the
+# last read. A write, a whole-array use or a returned input rules this out.
+function _slice_sources(p::Procedure)
+    sources = Set{Symbol}()
+    other = Set{Symbol}(p.outputs)
+    function visit(steps)
+        for s in steps
+            if s isa ReadSlice
+                push!(sources, s.array)
+                push!(other, s.index)
+            else
+                union!(other, reads(s))
+            end
+            union!(other, writes(s))
+            foreach(visit, blocks(s))
+        end
+    end
+    visit(p.body)
+    setdiff!(sources, other)
+end
+@inline load_sliced(arena, x) = load_input(arena, x)
+@inline load_sliced(arena, w::Whole{<:Array{T}}) where {T<:Number} =
+    isbitstype(T) ? SharedArray(arena, w.array) : load_input(arena, w)
+
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
