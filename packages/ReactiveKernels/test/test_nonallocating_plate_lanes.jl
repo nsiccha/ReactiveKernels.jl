@@ -763,10 +763,10 @@ end
         refvalue, _ = ad_value_and_gradient!(plain, refg, args...)
         primal = k(args...)
         @test primal === pl_selection(args...)
-        # Reverse compiles sum(abs2, readings) separately. Its SIMD loop can
-        # add the same squares in a different order.
+        # Enzyme can start the SIMD sum with one square where Base uses two.
+        # For these selections the two groupings differ by at most one ulp.
         @test value isa typeof(primal)
-        @test value ≈ primal rtol = 1e-14
+        @test prevfloat(primal) <= value <= nextfloat(primal)
         @test refvalue ≈ value
         # Repeated positions accumulate; clamped entries contribute nothing.
         @test g ≈ refg
