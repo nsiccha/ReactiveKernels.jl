@@ -5,8 +5,8 @@
 - `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
   `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
   was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
-- A plain Julia function with one `for` loop needs no `@traceable` any more when it has a loop over
-  numbers and no branch that leaves it. Functions of Julia's own library are refused as before.
+- A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
+  `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
 - A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
   a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
   which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
