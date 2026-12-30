@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.49
+
+- **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
+  `(Float64, x)` is `Tuple{DataType,Float64}` in Julia, and the module used the method for
+  `Tuple{Type{Float64},Any}`. The same held for `p isa Tuple{Type{Float64},Any}`. Regenerate
+  modules of programs that put a type into a tuple.
+- **Fixed:** `p[1]`, `first(p)`, `last(p)`, `length(p)`, `p...` and `p[1](x)` of a tuple `p` that
+  holds a type or a function export. So do `fieldtype(typeof(p), 1) === DataType` and
+  `typeof(Float64) === DataType`.
+
 ## 0.1.48
 
 - **Fixed:** When Julia could not infer that a helper `g` returned a number,

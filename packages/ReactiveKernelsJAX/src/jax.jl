@@ -271,8 +271,13 @@ Base.@nospecializeinfer _jax_callable_type(@nospecialize(f)) = Core.Typeof(f)
 Base.@nospecializeinfer _jax_callable_type(@nospecialize(f::_JaxClosure)) = f.F
 _jax_argument_type(v::_PyVal) = v.T isa _JaxCallable ? _jax_callable_type(v.T.f) :
     v.T isa _JaxAggregate ? v.T.T : v.T
+# The type of `v` as a field of a tuple or named tuple. Only an argument is a `Type{Float64}`:
+# `typeof((Float64, 1.0))` is `Tuple{DataType,Float64}`.
+_jax_field_type(v::_PyVal) = (T = _jax_type_of_value(v)) isa Type ? typeof(T) : _jax_argument_type(v)
 _jax_translation_only(v::_PyVal) =
     v.T isa Union{_JaxCallable,_JaxAggregate,_JaxCellRows,_JaxPartitionKey,_JaxPartitionRows}
+# A tuple or named tuple that holds a function or a type.
+_jax_held_tuple(v::_PyVal) = v.T isa _JaxAggregate && v.T.T <: Union{Tuple,NamedTuple}
 _PyVal(code::AbstractString, @nospecialize(T)) = _PyVal(String(code), T, false, "", "", 0)
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool) =
     _PyVal(String(code), T, static, "", "", 0)
@@ -2012,14 +2017,14 @@ function _jax_expr(ctx::_JaxContext, ::Val{:tuple}, ex)
     if !isempty(ex.args) && all(a -> a isa Expr && a.head in (:(=), :kw), ex.args)
         names = _tuple(Symbol(a.args[1]) for a in ex.args)
         values = _vector(a -> _jax_expr(ctx, a.args[2]), _PyVal, ex.args)
-        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
+        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_field_type(v) for v in values)...}})
     end
     if length(ex.args) == 1 && ex.args[1] isa Expr && ex.args[1].head === :parameters
         fields = Any[_literal_field(a) for a in ex.args[1].args]
         any(isnothing, fields) && _jax_error("the named tuple `", ex, "` has no JAX translation", _jax_where(ctx))
         names = _tuple(first(field) for field in fields)
         values = _vector(((_, value),) -> _jax_expr(ctx, value), _PyVal, fields)
-        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
+        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_field_type(v) for v in values)...}})
     end
     _jax_call_positional(ctx, tuple, _jax_positional_values(ctx, ex.args))
 end
@@ -2093,7 +2098,8 @@ _jax_tuple_code(values) = "(" * join((v.code for v in values), ", ") *
                           (length(values) == 1 ? ",)" : ")")
 
 function _jax_record_value(values, T)
-    values = _PyVal[values...]
+    # A type has no Python code, so it is held as a function is.
+    values = _PyVal[_jax_is_type_value(v) ? _jax_type_value(_jax_type_of_value(v)) : v for v in values]
     any(_jax_translation_only, values) &&
         return _PyVal("<record>", _JaxAggregate(T, values), all(v -> v.static, values))
     T <: Tuple{Vararg{Symbol}} && all(v -> _jax_symbols(v) !== nothing, values) &&
@@ -2435,9 +2441,9 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         i.T isa Type && i.T <: Integer && i.T !== Bool && return _jax_chain_entry(ctx, x, i)
         indices = [i]
     end
-    if _jax_is_tuple(x.T)
+    if _jax_is_tuple(x.T) || _jax_held_tuple(x)
         length(indices) == 1 || _jax_error("a tuple needs one integer index", _jax_where(ctx))
-        i = _jax_ended_expr(() -> _jax_literal(fieldcount(x.T)), ctx, only(indices))
+        i = _jax_ended_expr(() -> _jax_literal(fieldcount(_jax_argument_type(x))), ctx, only(indices))
         return _jax_tuple_element(ctx, x, i)
     end
     # A number indexed by ones is itself (`s[1, 1, 1]`, as Julia's).
@@ -11651,6 +11657,7 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
     x = only(args)
     x.T isa Type && x.T <: Number && return _jax_literal(1)
+    _jax_held_tuple(x) && return _jax_literal(fieldcount(x.T.T))
     ctx.host === nothing || return _host_length(ctx, x)
     _jax_refuse_listed(ctx, x)
     _jax_group_rows(x) && return _jax_integer_interval(
@@ -11777,7 +11784,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(lastindex), args::Vector{
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(firstindex), args::Vector{_PyVal})
     x = first(args)
-    (length(args) == 1 && (_jax_is_array(x.T) || _jax_is_tuple(x.T))) ||
+    (length(args) == 1 && (_jax_is_array(x.T) || _jax_is_tuple(x.T) || _jax_held_tuple(x))) ||
         return _jax_traceable_or_lowered(ctx, firstindex, args)
     _jax_literal(1)
 end
@@ -13122,13 +13129,21 @@ _jax_mentions(@nospecialize(T), @nospecialize(P)) = T === P ||
     T isa Union && _any_of(S -> _jax_mentions(S, P), Base.uniontypes(T)) ||
     T isa Type && Base.isType(T) && _jax_mentions(_jax_type_parameter(T), P) ||    # no `DataType` from Julia 1.14 on
     T isa DataType && _any_of(S -> S isa Type && _jax_mentions(S, P), T.parameters)
+# The types of the type `v`. That of `typeof(x)` is always a `DataType`. `eltype(rows)` can also be
+# a `UnionAll` or a `Union` where the rows can be views.
+_jax_kinds(v::_PyVal) = v.origin isa _JaxTypeChoices && v.origin.source !== nothing ? (DataType,) :
+    _jax_known_type(v) ? Tuple(_unique(typeof(T) for T in _jax_held_types(v))) : (DataType, UnionAll, Union)
+# The type of a tuple that holds a function or a type, with what `types` says of each other field.
+function _jax_aggregate_type(types, v::_PyVal)
+    fields = Tuple{(Union{(_jax_type_of_value(f) isa Type ? _jax_kinds(f) : types(f))...} for f in v.T.fields)...}
+    v.T.T <: NamedTuple || return fields
+    isconcretetype(fields) ? NamedTuple{fieldnames(v.T.T),fields} : NamedTuple{fieldnames(v.T.T),<:fields}
+end
 _jax_held_types(v::_PyVal) = v.origin isa _JaxTypeChoices ? v.origin.types : (_jax_type_of_value(v),)
 function _jax_value_types(v::_PyVal)
     # A tuple that holds a function or a type.
-    if v.T isa _JaxAggregate && v.T.T <: Union{Tuple,NamedTuple} && _any_of(_jax_several_types, v.T.fields)
-        fields = Tuple{(Union{_jax_value_types(f)...} for f in v.T.fields)...}
-        return (v.T.T <: NamedTuple ? NamedTuple{fieldnames(v.T.T),<:fields} : fields,)
-    end
+    _jax_held_tuple(v) && _any_of(_jax_several_types, v.T.fields) &&
+        return (_jax_aggregate_type(_jax_value_types, v),)
     v.origin isa _JaxRecordLayout && _jax_is_tuple(v.T) &&
         (_jax_authored_has_types(v) || _jax_has_constant(v)) || return _jax_isa_types(v)
     # One type that says of each field what is known of it.
@@ -13144,6 +13159,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_
     _jax_type_value(eltype(_jax_type_of(x)), map(eltype, types); known = _jax_known_storage(x))
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
+    _jax_type_of_value(only(args)) isa Type ? _jax_type_value(_jax_field_type(only(args)), _jax_kinds(only(args))) :
     _jax_type_value(_jax_authored_type(only(args)), _jax_value_types(only(args)), only(args); known = _jax_known_storage(only(args)))
 # A tuple and its fields can share one predicate. Reconstruct the type on
 # either side without enumerating combinations of independent fields.
@@ -13174,6 +13190,7 @@ _jax_known_array(x) = x.origin isa _JaxRowShape || x.origin isa _JaxPreparedReco
 # a BitVector. Array literals and range constructors retain that evidence.
 # So does a tuple or record that is made of them, each field for itself.
 function _jax_type_bounds(x)
+    _jax_held_tuple(x) && return (_jax_aggregate_type(_jax_type_bounds, x),)
     types = _jax_isa_types(x)
     _jax_known_storage(x) && return types
     x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Union{Tuple,NamedTuple} && !_jax_authored_has_types(x) ||
@@ -13182,6 +13199,7 @@ function _jax_type_bounds(x)
     (x.T <: NamedTuple ? NamedTuple{fieldnames(x.T),<:fields} : fields,)
 end
 _jax_known_storage(x) = _jax_type_of_value(x) isa Type ? _jax_known_type(x) :
+    _jax_held_tuple(x) ? _all_of(_jax_known_storage, x.T.fields) :
     _jax_known_array(x) || x.origin isa _JaxOrigin && x.origin.known_array || x.T isa Type && x.T <: AbstractRange ||
     x.origin isa _JaxRecordLayout && !_jax_is_array(x.T) && _all_of(_jax_known_storage, x.origin.fields) ||
     x.T isa Type && isconcretetype(x.T) && _jax_any_array(x.T) === x.T
@@ -13203,6 +13221,8 @@ end
 function _jax_isa_answer(@nospecialize(S), @nospecialize(T), @nospecialize(given))
     S isa Type && T isa Type || return nothing
     S <: T && return true
+    # `Tuple{DataType,Float64}` is the type of a value. It meets `Tuple{Type{Float64},Any}`, which is the type of none.
+    isconcretetype(S) && return false
     _jax_no_common_value(S, T, given) && return false
     nothing
 end
@@ -14525,7 +14545,7 @@ function _jax_kernel_object_value(ctx::_JaxContext, f, names, args::Vector{_PyVa
         _jax_translation_only(a) && _jax_error("the kernel object `", f, "` called with `",
             a.code, "`: a kernel-valued port has no JAX translation", _jax_where(ctx))
     end
-    P = NamedTuple{names,Tuple{(_jax_argument_type(a) for a in args)...}}
+    P = NamedTuple{names,Tuple{(_jax_field_type(a) for a in args)...}}
     T = KernelObjectValue{typeof(f),P}
     _PyVal("<" * string(_kernel_object_name(_kernel_object_skeleton(f))) * ">",
            _JaxAggregate(T, _PyVal[_PyVal("<kernel object>", _JaxCallable(f)); args]),
@@ -14550,12 +14570,11 @@ function _jax_kernel_object_property(ctx::_JaxContext, x::_PyVal, name::Symbol)
 end
 _jax_call_positional(ctx::_JaxContext, e::_JaxKernelObjectEndpoint, args::Vector{_PyVal}) =
     _jax_call_positional(ctx, e.spec, _PyVal[e.parameters; args])
-# A call head read from a local (`d.cdf(x)`), or a function written in place: its
+# A call head read from a local (`d.cdf(x)`, `p[1](x)`), or a function written in place: its
 # value, called.
 _jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex) :
     _jax_function_literal(ex) || Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_REFUSED_FUNCTION ||
-    ex isa Expr && ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
-        _jax_local_rooted(ctx, ex.args[1])
+    (Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode || Meta.isexpr(ex, :ref, 2)) && _jax_local_rooted(ctx, ex.args[1])
 
 # A `@traceable` helper, or a method whose source a registered provider
 # supplies: its authored body over the arguments, as the compiled
@@ -16012,10 +16031,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(tuple), args::Vector{_P
     # through `_jax_call`; a prepared scalar in one (a shape `(n,)`, a range
     # end) is needed while tracing.
     args = _jax_static_scalars!(ctx, args)
-    T = Tuple{(_jax_argument_type(a) for a in args)...}
-    any(_jax_translation_only, args) &&
-        return _PyVal("<tuple>", _JaxAggregate(T, args), all(a -> a.static, args))
-    _jax_record_value(args, T)
+    _jax_record_value(args, Tuple{(_jax_field_type(a) for a in args)...})
 end
 # A shape tuple may carry a padded vector's length through a local or helper.
 # Its bound refers to the padded input shape, not an observed length literal.
@@ -16535,7 +16551,7 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
 # The results of a called kernel as one record (`p = child(x)`).
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelRecord, inputs) =
     _jax_split_outputs(ctx, recipe, _jax_record_value(inputs,
-        NamedTuple{_record_names(op),Tuple{(_jax_argument_type(v) for v in inputs)...}}))
+        NamedTuple{_record_names(op),Tuple{(_jax_field_type(v) for v in inputs)...}}))
 
 # A port `record_input` reads from a record: the field read `record.Name`.
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_RecordField{Name}, inputs) where {Name} =
