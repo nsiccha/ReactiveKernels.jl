@@ -417,17 +417,23 @@ end
 # `y[i]` as work, since it may gather an array; here a read at a name or a number is an
 # input like any other.
 _loop_has_work(ex) = _kernel_split_worthwhile(_loop_inputs(ex))
-# Count a generated row count like length(y). The loop still asks eachindex at every call.
+# Count a length check like length(y) for cost only. For several inputs a generated
+# loop checks each additional length against the preceding count. Keep the whole
+# check in the call, including eachindex and any mismatched-length error.
 function _loop_row_count(ex)
+    if Meta.isexpr(ex, :call, 3) && _loop_callee_name(ex.args[1]) === :common_length
+        return all(a -> a isa Symbol || _loop_row_count(a), @view(ex.args[2:3]))
+    end
     Meta.isexpr(ex, :call, 2) && _loop_callee_name(ex.args[1]) === :length || return false
     indices = ex.args[2]
+    indices isa Symbol && return true
     Meta.isexpr(indices, :call, 2) && _loop_callee_name(indices.args[1]) === :eachindex &&
         indices.args[2] isa Symbol
 end
 function _loop_inputs(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
-    _loop_row_count(ex) && return Expr(:call, :length, ex.args[2].args[2])
+    _loop_row_count(ex) && return :row_count
     inputs = Expr(ex.head, Any[_loop_inputs(arg) for arg in ex.args]...)
     _cell_index_source(inputs) || return inputs
     base, indices = ex.head === :ref ? (inputs.args[1], inputs.args[2:end]) :
@@ -459,8 +465,15 @@ function _loop_outside(step::_LoopStep, items::Vector{_LoopItem}, @nospecialize(
     elseif ex.head in (:if, :elseif)
         condition = ex.args[1]
         data = _loop_reads_data(step, items, at, condition)
+        # A guard in front of a loop can be expensive. Compute it once for the
+        # ranges of all the tables and the branch that reads them. An assignment
+        # in the condition must still reach the statements that follow it.
+        if data && _loop_in(ex) && _loop_has_work(condition) && !_tied_to_block(condition)
+            guard = _loop_term!(step, at, items, condition, [path; 1])
+            guard === nothing || (condition = guard)
+        end
         return each() do i, arg
-            i == 1 && return arg
+            i == 1 && return condition
             above = data ? _LoopItem[items; _loop_guard(condition, i == 2)] : items
             _loop_outside(step, above, arg, [path; i])
         end
@@ -710,7 +723,8 @@ _loop_read_expr(name, at, indexed) = indexed ?
 # number (`_loop_name_value`).
 function _loop_canonical(step, index, body)
     taken = copy(step.spelled)
-    names = Dict{Symbol,Symbol}(index => _kernel_fresh_local!(taken, :loop_index))
+    names = Dict{Symbol,Symbol}()
+    index === nothing || (names[index] = _kernel_fresh_local!(taken, :loop_index))
     function collect!(ex)
         ex isa Expr || return
         ex.head === :(=) && ex.args[1] isa Symbol && get!(names, ex.args[1]) do
@@ -731,5 +745,5 @@ function _loop_canonical(step, index, body)
             arg isa Symbol ? Expr(:kw, arg, rename(arg)) : rename(arg) for arg in ex.args]...)
         Expr(ex.head, Any[rename(arg) for arg in ex.args if !(arg isa LineNumberNode)]...)
     end
-    rename(body), names[index]
+    rename(body), index === nothing ? nothing : names[index]
 end

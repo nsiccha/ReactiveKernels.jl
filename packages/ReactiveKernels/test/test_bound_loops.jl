@@ -71,6 +71,40 @@ end
     @test thrown(bad, 0.7) == (DomainError, -1.0)
 end
 
+# The count used in a gradient over several sequences. A different length of
+# one sequence fails the first check. Resizing all of them fails the table check.
+common_length(n, x) = length(x) == n ? n : throw(DimensionMismatch("different lengths"))
+@kernel several_rows(y::V, x::V, z::V, m::Float64) = begin
+    lp::Float64 = begin
+        n = common_length(common_length(length(y), x), z)
+        t = 0.0
+        for i in 1:n
+            t += m * log(y[i])
+        end
+        t
+    end
+end
+@testset "a nested row count stays in the call" begin
+    y = [0.5, 1.5, 2.5]
+    x, z = copy(y), copy(y)
+    f = prepare(several_rows; want = :lp, bound = (; y, x, z), type_stability = :error)
+    @test kept(f, y, x, z) == [log.(y)]
+    before = f(0.7)
+    @test before ≈ 0.7 * sum(log.(y))
+    for v in (x, z, y)
+        push!(v, 3.5)
+        @test thrown(f, 0.7) == DimensionMismatch("different lengths")
+        pop!(v)
+    end
+    for n in (4, 2)
+        foreach(v -> resize!(v, n), (y, x, z))
+        err = thrown(f, 0.7)
+        @test err isa DimensionMismatch && occursin("when the data was bound", err.msg)
+    end
+    foreach(v -> push!(v, 2.5), (y, x, z))
+    @test f(0.7) === before
+end
+
 @testset "data that the term refuses, and new data after it" begin
     cache = PreparationCache()
     good, bad = [0.5, 1.5], [0.5, -1.5]
@@ -498,6 +532,19 @@ counted_sum(y) = (calls[] += 1; sum(y))
         t
     end
 end
+@kernel nested_front(y::V, m::Float64) = begin
+    lp::Float64 = begin
+        t = 0.0
+        if y[2] > 0
+            if counted_log(y[1]) > 0
+                for i in eachindex(y)
+                    t += m * cos(y[i])
+                end
+            end
+        end
+        t
+    end
+end
 @testset "binding computes nothing twice" begin
     y = [0.5, 1.5, 2.5, 4.0]
     calls[] = 0
@@ -514,11 +561,31 @@ end
     @test thrown(f, 0.7) == (DomainError, -1.0)
     calls[] = 0
     f = prepare(in_front; want = :lp, bound = (; y))
-    @test calls[] <= 2                                     # not once for each row
+    @test calls[] == 1
     @test kept(f, y) == [sin.(log.(y))]
+    @test f(0.7) === f(0.7) && calls[] == 1
     @test f(0.7) === prepare(in_front; want = :lp)(y, 0.7)
     f = prepare(in_front; want = :lp, bound = (; y = [0.5, 0.25]))
     @test f(0.7) === 0.0
+end
+@testset "a guard shared by a loop and its tables respects the outer arm" begin
+    cache = PreparationCache()
+    bind(y) = prepare!(cache, nested_front; want = :lp, bound = (; y))
+    calls[] = 0
+    skipped = bind([-1.0, -2.0])
+    @test skipped(0.7) === skipped(1.3) === 0.0 && calls[] == 0
+    y = [2.5, 1.5]
+    used = bind(y)
+    @test calls[] == 1
+    @test used(0.7) ≈ 0.7 * sum(cos, y)
+    @test used(1.3) ≈ 1.3 * sum(cos, y)
+    @test calls[] == 1
+    refused = bind([-1.0, 2.0])
+    calls[] = 0
+    @test thrown(refused, 0.7) == (DomainError, -1.0)
+    @test thrown(refused, 1.3) == (DomainError, -1.0)
+    @test calls[] == 2
+    @test skipped(0.7) === 0.0 && calls[] == 2
 end
 # Names that nothing reads, also not a term, in the loop and in an arm of a live condition.
 @kernel unread_name(y::V, m::Float64) = begin
