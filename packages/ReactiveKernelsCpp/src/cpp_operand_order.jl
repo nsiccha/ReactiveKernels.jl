@@ -20,11 +20,6 @@ end
 # `nothing` where no operand assigns a name: then none needs a local of its own.
 _cpp_operand_order(operands) = any(_cpp_assigns_name, operands) ?
     _CppOperandOrder(Any[operands...], _CppTakenView[]) : nothing
-# A call evaluates its positional arguments, then its keywords' values, those
-# before the `;` first.
-function _cpp_call_order(positional, keywords)
-    _cpp_operand_order(Any[positional; Any[last(k) for k in keywords]])
-end
 _cpp_is_keyword(x) = Meta.isexpr(x, (:parameters, :kw))
 function _cpp_call_keywords(ctx, arguments)
     keywords = Pair{Symbol,Any}[_cpp_keyword_argument(ctx, x) for x in arguments if Meta.isexpr(x, :kw)]
@@ -37,6 +32,37 @@ end
 _cpp_assigns_name(ex) = ex isa Expr && !(ex.head in (:function, :(->))) &&
     (ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && !Meta.isexpr(ex.args[1], :ref) ||
      any(_cpp_assigns_name, _assignment_children(ex)))
+
+# Whether `ex` may assign a name or write an entry of an array, outside a nested function: by an
+# assignment (`=`, `+=`, `.=`, …) or by a function whose name ends in `!`.
+_cpp_assigns(ex) = ex isa Expr && !(ex.head in (:function, :(->))) &&
+    (endswith(String(ex.head), '=') || Meta.isexpr(ex, :call) && _cpp_writes_by_name(ex.args[1]) ||
+     any(_cpp_assigns, _assignment_children(ex)))
+_cpp_writes_by_name(f) = f isa Symbol ? endswith(String(f), '!') : f isa GlobalRef && _cpp_writes_by_name(f.name)
+
+# The values of a call's arguments, computed in `steps`, positions in `[positional; keywords]`:
+# those of `positional`, and `keywords` with their values. A value that always throws ends it.
+function _cpp_values_in_order!(ctx, positional, keywords, steps)
+    listed = Any[positional; last.(keywords)]
+    order = _cpp_operand_order(listed[steps])
+    given = Vector{Vector{Any}}(undef, length(listed))
+    for (place, step) in enumerate(steps)
+        x = listed[step]
+        if step <= length(positional) && Meta.isexpr(x, :..., 1)
+            values = _cpp_splat!(ctx, x)
+            values isa Vector || return values
+            given[step] = Any[_cpp_keep!(ctx, value, order, place) for value in values]
+        else
+            value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place), false)
+            _cpp_is_bottom(value) && return value
+            given[step] = Any[value]
+        end
+    end
+    # A later argument may write what an earlier one views.
+    _cpp_check_kept(ctx, order)
+    args = Any[_cpp_current(ctx, a) for i in eachindex(positional) for a in given[i]]
+    args, Pair{Symbol,Any}[first(k) => _cpp_current(ctx, only(given[length(positional)+i])) for (i, k) in enumerate(keywords)]
+end
 
 # An operand that is translated already, in an expression that is not.
 struct _CppEvaluated

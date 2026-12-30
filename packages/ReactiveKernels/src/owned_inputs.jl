@@ -2010,6 +2010,34 @@ function _written_arguments(value, names, mod, captures, memo)
     end::Tuple{_StoreReader,_Storage})
     _written_names(w, names, types)
 end
+# The names whose storage the value of `value` may be or hold.
+_shared_names(value, names, types::Vector{Any}, mod, captures, memo) = _names_in(last(_read_loosely(memo.loose, memo) do loose
+    reader = _store_reader(mod, captures, _symbol_dict(_Storage,
+        (n, _parameter_storage(n, _parameter_type(T))) for (n, T) in _zip(names, types)), memo)
+    loose && _loosen!(reader)
+    reader, _used_anywhere!(reader, _read_stores!(reader, value))
+end::Tuple{_StoreReader,_Storage}), names)
+_names_in(s::_Storage, names) = Symbol[n for n in names if _any_of(k -> (n::Symbol, k) in s.own || (n::Symbol, k) in s.held, 0:1)]
+# The same for a recipe: the positions of its inputs.
+function _shared_positions(r::Recipe, memo)
+    all(v -> _holds_no_array(valtype(v)), r.outputs) && return Int[]
+    f = _direct_function(r)
+    if f === nothing
+        r.op isa _KernelSourceOp && r.source isa Union{Expr,Symbol} || return collect(eachindex(r.inputs))
+        names = _recipe_source_names(r)
+        length(names) == length(r.inputs) || return collect(eachindex(r.inputs))
+        found = _shared_names(r.source, names, Any[valtype(v) for v in r.inputs],
+            _kernel_endpoint_source_module(r.op), _operation_captures(r.op), memo)
+    else
+        names = Symbol[Symbol("#", k) for k in eachindex(r.inputs)]
+        found = _names_in(last(_read_loosely(memo.loose, memo) do loose
+            reader = _store_reader(@__MODULE__, (;), _symbol_dict(_Storage, (n, _parameter_storage(n, Any)) for n in names), memo)
+            loose && _loosen!(reader)
+            reader, _read_known_call!(reader, f, _read_arguments!(reader, Any[n for n in names]), _name_of_call(r), _NO_PLACES)
+        end::Tuple{_StoreReader,_Storage}), names)
+    end
+    Int[k for (k, n) in enumerate(names) if n in found]
+end
 # Read as a call in a source is, with the functions among the arguments.
 function _written_positions(@nospecialize(f), types::Vector{Any}, memo, name = nothing)
     names = Symbol[Symbol("#", k) for k in eachindex(types)]
@@ -2040,7 +2068,7 @@ function _owned_cells(op::_AuthoredPlateCellOp, memo)
         _AuthoredPlateCellOp(plate, op.locality, op.rows, op.partitioned, op.plan, op.plan_constant)
 end
 function _owned_cells(op::_AuthoredScanOp{K,A,I,H}, memo) where {K,A,I,H}
-    kernel = _owned_cell_kernel(op.kernel, memo)
+    kernel = _as_inner_program(_owned_cell_kernel, op.kernel, memo)
     kernel === op.kernel ? op : _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 Base.@nospecializeinfer function _owned_cell_kernel(@nospecialize(kernel), memo)
@@ -2243,9 +2271,23 @@ function _owned_by_call(r::Recipe, written::Vector{Int})
                 (k in written ? _owned_argument(n) : n for (k, n) in enumerate(names))...)
     token = r.op isa _KernelSourceOp ? kernel_sourceop_token(r.op) : Symbol(:owned_, r.id)
     op = _partial_source_op(token, :_owned, names, body, @__MODULE__;
-                            captures = named === nothing ? (; owned_operation = r.op) : (;))
+                            captures = named === nothing ? (; owned_operation = _with_source(r.op, r.source)) : (;))
     Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, body)
 end
+# `op` with the source of its recipe, which readers of a recorded source need.
+_with_source(@nospecialize(op), source) = op
+_with_source(@nospecialize(op::_KernelSourceOp), source::Expr) = getfield(op, :source) isa Expr ? op :
+    _KernelSourceOp(Val(op.token), Val(op.form), op.f, op.ignored_throws, op.call_identity, op.mod, source)
+# The operation that the step `r` calls on copies, with the source `r` had before
+# (`_owned_by_call`), or `nothing`.
+function _called_on_copies(@nospecialize(r))
+    Meta.isexpr(r.source, :call) && r.source.args[1] === :owned_operation && r.op isa _KernelSourceOp || return nothing
+    record = _source_record(r.op.f)
+    op = record === nothing ? nothing : get(_source_captures(record), :owned_operation, nothing)
+    op isa _KernelSourceOp && op.source isa Expr && op.mod isa Module ? op : nothing
+end
+_before_copies(r::Recipe, @nospecialize(op::_KernelSourceOp)) =
+    Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, op.source)
 # Recompile only a whole authored call. A split with precomputed operands can
 # still have a source record for its captures, but its arguments have changed.
 function _is_source(@nospecialize(op::_KernelSourceOp))

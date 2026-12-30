@@ -147,6 +147,60 @@ end
     end
 end
 
+@kernel plate_twice(x::Float64) = begin
+    y = 2x
+end
+@kernel plate_product(x, weight) = begin
+    y = x * weight
+end
+
+# Reading an entry reveals more than the array's declared element type.
+struct _PlateReadFloats <: AbstractVector{Any}
+    values::Vector{Float32}
+end
+Base.size(x::_PlateReadFloats) = size(x.values)
+Base.getindex(x::_PlateReadFloats, i::Int) = x.values[i]
+
+_plate_sum_bytes(k, x, weight) = @allocated k(x, weight)
+
+@testset "plate: sum uses the scalar result type without sampling a cell" begin
+    twice = plate(plate_twice; have = (:x,), want = :y, batched = :x)
+    @test @inferred(twice([1.0, 2.0, 3.0])) === 12.0
+    @test @inferred(twice(Float64[])) === 0.0
+
+    ports = (:x, :weight)
+    product = plate(plate_product; have = ports, want = :y, batched = ports)
+    # Equal axes take the direct loop. A row of weights broadcasts over x.
+    for x in (Int8[100, 100], UInt8[200, 200], Bool[true, false], Float32[1, 2]),
+        xs in (x, x[1:1], x[1:0]),
+        w in (ones(eltype(x), length(xs)), ones(eltype(x), 1, 2))
+        @test @inferred(product(xs, w)) === sum(xs .* w)
+        @test _plate_sum_bytes(product, xs, w) == 0
+    end
+    # A dynamically typed result still needs Julia's small integer widening.
+    @test product(Any[Int8(100), Int8(100)], [Int8(1)]) === 200
+    @test @inferred(product(_PlateReadFloats(Float32[]), Float32[2])) === 0f0
+
+    # The log returns Float64 but the cell assigns it to a Float32 local.
+    # Its singleton axis must still run once, and neither call runs on empty axes.
+    g = Graph()
+    x = value!(g, :x, Float32)
+    weight = value!(g, :weight, Float64)
+    scale = value!(g, :scale, Float32)
+    y = value!(g, :y, Any)
+    add!(g, weight => scale, _axis_counted_log)
+    add!(g, (x, scale) => y, _axis_counted_product)
+    p = plan(g; have = (x, weight), want = (y,))
+    k = ReactiveKernels._prepare_batched(p; batched = ports)
+    for (xs, w, logs) in ((Float32[1, 2], [2.0, 3.0], 2),
+                          (Float32[1, 2], [2.0], 1), (Float32[], [2.0], 0))
+        _AXIS_LOG_CALLS[] = _AXIS_PRODUCT_CALLS[] = 0
+        @test @inferred(k(xs, w)) === sum(xs .* Float32.(log.(w)))
+        @test _AXIS_LOG_CALLS[] == logs
+        @test _AXIS_PRODUCT_CALLS[] == length(xs)
+    end
+end
+
 # One scalar per-observation Gaussian log density, authored once.
 @kernel plate_nlogpdf(x::Float64, μ::Float64, logσ::Float64) = begin
     σ::Float64 = exp(logσ)

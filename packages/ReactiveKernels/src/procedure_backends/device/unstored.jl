@@ -31,10 +31,12 @@ end
 
 # What the entries come from: an array, a part of one from `before + 1` on, the
 # entries of one at given positions, a matrix product, or a function of entries.
-struct Part{X<:AbstractVector}
+struct Part{X<:AbstractVector,I}
     array::X
     before::Int
 end
+# With the type `I` of its positions where it is a view in Julia.
+@inline Part(array::X, before::Int, ::Type{I} = Nothing) where {X,I} = Part{X,I}(array, before)
 struct Picked{X<:AbstractVector,I<:AbstractVector{Int}}
     array::X
     at::I
@@ -69,7 +71,10 @@ Base.setindex!(::Unstored, value, ::Vararg{Int}) = _not_written()
     n == 0 || (before >= 0 && last(part) <= length(a)) || (fail!(a.arena, OUT_OF_RANGE); n = 0)
     Unstored{T}(a.arena, (n,), Part(a, before))
 end
-@inline Base.view(a::Unstored{T,1}, part::AbstractUnitRange{Int}) where {T} = a[part]
+@inline function Base.view(a::Unstored{T,1}, part::I) where {T,I<:AbstractUnitRange{Int}}
+    p = a[part]
+    Unstored{T}(p.arena, p.dims, Part(a, p.source.before, I))
+end
 @inline function Base.getindex(a::Unstored{T,1}, at::Unstored{Int,1}) where {T}
     n = length(at)
     for i in 1:n

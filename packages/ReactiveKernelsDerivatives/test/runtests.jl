@@ -33,6 +33,7 @@ using Test
     include("array_rules.jl")
     include("plain_julia.jl")
     include("behind_loops.jl")
+    include("beta_ends.jl")
     include("own_writes.jl")
     include("writes_among_operands.jl")
     include("bare_lines.jl")

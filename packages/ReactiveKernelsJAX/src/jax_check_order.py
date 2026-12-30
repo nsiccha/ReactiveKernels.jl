@@ -76,9 +76,13 @@ def _rk_all_passed_batch(axis_size, in_batched, passed):
 
 
 def _rk_cond(predicate, yes, no, *args):
+    # A vmap over an explicitly sharded predicate also batches the closed
+    # operands of both branches. Give the incoming flag the same mesh.
+    prior = jax.lax.full_like(predicate, _rk_passed(), dtype=jnp.bool_)
     def branch(f):
-        return lambda *xs: _rk_run_checks(f, _rk_passed(), xs, {})
+        return lambda *xs: _rk_run_checks(f, prior, xs, {})
     value, passed = jax.lax.cond(predicate, branch(yes), branch(no), *args)
-    # A mapped predicate selects the branch's flag for each active lane.
-    _rk_record(_rk_all_passed(passed))
+    # An empty mapped predicate reduces to true. It must not re-enable
+    # a later check on a shared input when the outer map has no lanes.
+    _rk_record(jnp.logical_and(prior, _rk_all_passed(passed)))
     return value

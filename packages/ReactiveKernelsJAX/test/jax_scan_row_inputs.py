@@ -201,7 +201,8 @@ def check_table_reads(lengths, size=4):
             rows = (jnp.arange(width), i, j)
             path = model._rk_subject_scan(table_step, 0., rows, (length,), scan_schedule, ((a, b),),
                                           ((1, 0), (2, 0)), lambda f: f)
-            return path.sum()
+            # Past its end, a row's stored output repeats the last one.
+            return jnp.where(rows[0] < length, path, 0.).sum()
         return jax.vmap(subject_loss)(jnp.asarray(lengths), *columns, steps, spans).sum()
 
     def reference(columns):
@@ -293,7 +294,7 @@ def check_subject_scalars(lengths):
             rows = (jnp.arange(width), jnp.arange(1., width + 1))
             args = (length, {"scale": scale, "terms": terms}, 0.5)
             path = model._rk_subject_scan(subject_step, 0., rows, args, schedule, (), (), lambda f: f)
-            return path.sum()
+            return jnp.where(rows[0] < length, path, 0.).sum()
         terms = jnp.ones((n, 2))
         return jax.vmap(subject_loss)(jnp.asarray(lengths), scales, terms).sum()
 

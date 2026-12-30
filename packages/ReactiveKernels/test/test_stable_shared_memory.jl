@@ -144,6 +144,18 @@ end
     lp::Float64 = overwritten_in_a_helper(q)
 end
 
+# A local whose declared type can round what it gets, here a type that the kernel is given as a value.
+after_one(x) = x + one(x)
+@eval @kernel shared_typed_local(q::Vector{Float32}) = begin
+    lp::Float32 = begin
+        local e::$(Vector{Float32})
+        x = [after_one(q[1]), after_one(q[2])]
+        e = exp.(x)
+        x .= 0.0f0
+        sum(log.(e))
+    end
+end
+
 # The non-allocating program is tested where its extension is loaded
 # (test_stable_rewrites_nonallocating.jl).
 const PREPARERS = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
@@ -164,6 +176,7 @@ const PREPARERS = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) =
     for prepared in PREPARERS
         @test prepared(shared_in_a_loop)(copy(Q)) ≈ -2.0 rtol = 1e-14
         @test prepared(shared_in_a_helper)(copy(Q)) ≈ -1.0 rtol = 1e-14
+        @test prepared(shared_typed_local)(Float32[0.3, 0.7]) ≈ 3
         @test prepared(shared_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14
         @test prepared(shared_logistic_complement)(copy(Q)) ≈ log(logistic(-1.0)) + log(logistic(2.0)) rtol = 1e-14
         @test prepared(shared_softplus)(copy(Q)) ≈ log1p(exp(1.0)) + log1p(exp(-2.0)) rtol = 1e-14

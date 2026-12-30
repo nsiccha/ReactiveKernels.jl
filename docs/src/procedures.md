@@ -175,7 +175,17 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. A kernel that needs Julia's own arrays gets them and allocates: one that puts an array into a `Vector{Vector{Float64}}`, a `Dict` or a field declared as a `Vector`, also in a function that it calls, one that calls a function only for a `Vector`, as `f(v::Vector{Float64})`, or one that asks for the type of an array, as `x isa Vector`. A list of arrays written as `[a, b]` or as a comprehension needs none. To find out, call the method once and show it, as the REPL does: `SingleMethod(step), which allocates Julia's own arrays: …` says why. A function that a kernel calls is not read for such questions, and gets an `AbstractVector` that is no `Vector`: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 in such a method and 1 in Julia. Where the two methods give different values, call `kind(collect(2 .* x))`. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size.
+
+In a kernel, a question for a type, as `x isa Vector`, has Julia's answer. The method runs with Julia's own arrays, and allocates, where a kernel
+
+- puts an array into a `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a `Vector`, or calls a function only for a `Vector`, as `f(v::Vector{Float64})`;
+- asks for a text about an array, as `summary(x)`, or for the type of an array of `Bool`, which can be a `Vector` or a `BitVector`;
+- asks for a type beside a list of views or bound data such as a `Symmetric`, in a `try` with a function in it, or in a function that it calls with keywords or through a value.
+
+A list written as `[a, b]` allocates only itself, and a comprehension nothing. Call the method once and show it: `SingleMethod(step), which allocates Julia's own arrays: …` says why.
+
+A function without `@traceable` is not read for such questions: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 here and 1 in Julia. Call `kind(collect(2 .* x))` instead. The method's input counts as an `Array`, also a view. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
@@ -184,7 +194,7 @@ short = repeatedly([1.0, 0.0], [0.0, 0.0], stiffness, 0.1, 5)
 short.energy
 ```
 
-The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`: it gets copies in arrays that the method keeps. A function that takes nothing else, as `f(q::Vector{Float64})`, is treated like that by itself, and the method says so when it is shown. The copies stand in the same arrays at every call: the function has to copy what it remembers of them, and what it writes into them reaches no other step. A function that takes any array and only calls one for a `Vector` needs `OnArrays`, or the whole method gets Julia's own arrays.
+The next call writes over the arrays it returned, so copy what must survive, and give each thread its own method, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`: it gets copies in arrays that the method keeps. A function that takes nothing else, as `f(q::Vector{Float64})`, is treated like that by itself, and the shown method says so. The copies stand in the same arrays at every call: the function has to copy what it remembers, and what it writes into them reaches no other step. A function that takes any array and only calls one for a `Vector` needs `OnArrays`, or the whole method gets Julia's own arrays.
 
 ## Many runs at once, without allocation
 

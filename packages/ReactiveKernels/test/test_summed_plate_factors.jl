@@ -625,7 +625,10 @@ end
             ds = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
                 Enzyme.Duplicated(y, dy), Enzyme.Active(scale))[1][2]
             @test only(dy) ≈ 2 * z / scale
-            @test ds ≈ -2 * z^2 / scale
+            # The registered Enzyme's rule for `a / b` multiplies before it divides, so its slope of `abs2(x / scale)` is `-Inf` for
+            # the largest pair, also in plain Julia code.
+            @test ds ≈ -2 * z^2 / scale || isequal(ds, Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const((v, s) -> abs2(v / s)),
+                Enzyme.Active, Enzyme.Const(x), Enzyme.Active(scale))[1][2])
         end
     end
     for kernel in (squared_abs2, squared_product, squared_product_nary,
@@ -1745,7 +1748,7 @@ end
             # A step that is not finite, times the zero adjoint of what is discarded, was NaN. The last test of this set has the point left out.
             written = slopes(own, args...)
             all(isfinite, (own(args...), written...)) && !(name === :times_twice && c == 1.7e308) &&
-                @test all(isapprox.(slopes(k, args...), written; rtol = 1e-14))
+                @test all(isapprox.(slopes(k, args...), written; rtol = 1e-14, atol = floatmin(Float64)))
         end
     end
     @test prepare(steps_over_twice)([3p(535)], [0.0], 3p(535), p(535)) === prepare(steps_literals)([3p(535)], [0.0], 0.0, p(535)) === 1 / 3
@@ -1756,7 +1759,11 @@ end
     # Every operation of the row is exact here, and `b * b` overflows.
     @test prepare(steps_times_twice)([p(-520)], [0.0], p(520), p(-520)) === 1.0
     @test slopes(prepare(steps_times_twice), [p(-520)], [0.0], p(520), p(-520)) === (p(-519), p(520))
-    @test all(isapprox.(slopes(prepare(steps_over_twice), [3p(535)], [0.0], 3p(535), p(535)), (-2 / 3 / 3p(535), 1 / 3 / p(535)); rtol = 1e-15))
+    # The registered Enzyme's rule for `a / b` overflows here: `NaN` for `y / b / b * c`, also in plain Julia code.
+    for (slope, plain, want) in zip(slopes(prepare(steps_over_twice), [3p(535)], [0.0], 3p(535), p(535)),
+            slopes((y, x, b, c) -> sum(y ./ b ./ b .* c), [3p(535)], [0.0], 3p(535), p(535)), (-2 / 3 / 3p(535), 1 / 3 / p(535)))
+        @test isapprox(slope, want; rtol = 1e-15) || isequal(slope, plain)
+    end
     @test prepare(steps_two_calls)([1.0], [0.0], 2.0, 1.0) === 8.0
     # A shared call of the author's is evaluated once, whatever is checked.
     k = prepare(steps_shared_call)
@@ -1766,7 +1773,33 @@ end
     @test STEP_CALLS[] == 1
     # The value and both slopes are in the range, and `sum(y) * c`, the adjoint of `b * b`, is not.
     @test slopes(prepare(steps_times_twice; simplify = false), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
-    @test_broken slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
+    @test slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
+end
+
+# A power that overflows is not used. Its slope is infinite, and what is discarded has a zero adjoint.
+for n in 2:4
+    @eval @kernel $(Symbol(:log_scale_, n))(y::Vector{Float64}, m::Vector{Float64}, t::Float64) = begin
+        r = exp(-t)
+        rows = plate(y, m) do yi, mi
+            -0.5 * ((yi - mi) * r)^$n - t
+        end
+        total::Float64 = sum(rows)
+        return total
+    end
+end
+@testset "the slope of a discarded power: $n" for n in 2:4
+    k = prepare(getglobal(@__MODULE__, Symbol(:log_scale_, n)))
+    @test _factored(k)
+    slope(y, m, t) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y), Enzyme.Const(m), Enzyme.Active(t))[1][3]
+    value(y, m, t) = sum(-0.5 .* ((y .- m) .* exp(-big(t))) .^ n .- t)
+    exact(y, m, t) = Float64(n * sum(0.5 .* ((y .- m) .* exp(-big(t))) .^ n) - length(y))
+    for t in (-709.7, -709.2, -709.0, -400.0, -360.0, -350.0, -240.0, -100.0, -1.0, 1.0, 100.0, 240.0, 360.0, 400.0, 709.0),
+            (y, m) in (([1.0, 1.0], [1.0, 1.0]), ([1e-300, 0.0], [0.0, 0.0]), ([1.1, 0.7], [1.0, 1.0]))
+        want = exact(y, m, t)
+        isfinite(want) && isfinite(Float64(value(y, m, t))) || continue
+        @test k(y, m, t) ≈ Float64(value(y, m, t)) rtol = 1e-12
+        @test slope(y, m, t) ≈ want rtol = 1e-9
+    end
 end
 
 # `==` takes `1` for `1.0` in two pieces of source, and `g` does not.
@@ -1785,6 +1818,36 @@ for (name, cell) in TYPED_FORMS
         return total
     end
 end
+# Two sums divided by the same value: what the first one keeps of it is not read where its factor cannot be used.
+@kernel two_sums_one_scale(y::Vector{Float64}, x::Vector{Float64}, m::Float64, k::Float64, b::Float64) = begin
+    first_part = plate(y) do yi; ((yi - m) / b)^2; end
+    second_part = plate(x) do xi; -abs(xi - k) / b; end
+    total = sum(first_part) + sum(second_part)
+end
+@testset "two sums divided by the same value" begin
+    y, x = [0.3, -1.2, 2.5], [1.5, 0.25]
+    k = prepare(two_sums_one_scale)
+    direct(m, k, b) = sum(((yi - m) / b)^2 for yi in y) + sum(-abs(xi - k) / b for xi in x)
+    for b in (1.7, -0.6, 1e-160, 1e160, 1e-310)
+        got, want = k(y, x, 0.1, 0.4, b), direct(0.1, 0.4, b)
+        @test isequal(got, want) || isapprox(got, want; rtol = 1e-12)
+    end
+    slopes = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y), Enzyme.Const(x),
+                             Enzyme.Active(0.1), Enzyme.Active(0.4), Enzyme.Active(1.7))[1][3:5]
+    step = big(1e-20)
+    for i in 1:3
+        at(d) = direct((big.((0.1, 0.4, 1.7)) .+ (i == 1, i == 2, i == 3) .* d)...)
+        @test slopes[i] ≈ Float64((at(step) - at(-step)) / 2step) rtol = 1e-10
+    end
+end
+# Inputs with the names of the steps that a factor is computed in.
+@kernel named_step_1(y::Vector{Float64}, step_1::Float64) = begin z = plate(y) do yi; step_1 * (yi / step_1)^2; end; total = sum(z) end
+@kernel named_step_2(y::Vector{Float64}, step_2::Float64) = begin z = plate(y) do yi; step_2 * (yi / step_2)^2; end; total = sum(z) end
+@kernel named_step_3(y::Vector{Float64}, step_3::Float64) = begin z = plate(y) do yi; step_3 * (yi / step_3)^2; end; total = sum(z) end
+@testset "an input with the name of a step" for kernel in (named_step_1, named_step_2, named_step_3)
+    @test prepare(kernel)([0.3, -1.2, 2.5], 1.7) ≈ sum(1.7 .* ([0.3, -1.2, 2.5] ./ 1.7) .^ 2)
+end
+
 @testset "two calls that differ in the type of a literal: $name" for (name, _) in TYPED_FORMS
     cell, spec, y = getglobal(@__MODULE__, Symbol(:typed_cell_, name)), getglobal(@__MODULE__, Symbol(:typed_, name)), [1.0, 3.0]
     for b in (0.7, 2.0)

@@ -711,14 +711,26 @@ _lowered_named(ex) = Meta.isexpr(ex, :tuple) && !isempty(ex.args) &&
     all(x -> Meta.isexpr(x, :(=)) || Meta.isexpr(x, :kw), ex.args)
 _lowered_block(statements) = length(statements) == 1 ? only(statements) : Expr(:block, statements...)
 
+# The type an exporter takes for the input `v` where its caller names none. A
+# declaration such as `AbstractVector{Float64}` leaves only the storage open, and
+# an exported program reads dense arrays: it stands for `Vector{Float64}`. Where
+# the element type or the number of dimensions is open too, the caller must say.
+_export_type(v::Value) = _export_type(valtype(v))
+function _export_type(@nospecialize(T))
+    T isa DataType && T <: AbstractArray && isabstracttype(T) && isconcretetype(eltype(T)) || return T
+    dense = Array{eltype(T),ndims(T)}
+    dense <: T ? dense : T
+end
+
 # The input types a plan is translated for: `types` by name or in order, else
-# the graph's declared ones. Each must be one the target holds (`concrete`).
+# the graph's declared ones (`_export_type`). Each must be one the target holds
+# (`concrete`).
 function _translation_input_types(p::Plan, types, target; concrete = isconcretetype)
     names = [v.name for v in p.have]
     argtypes = if types === nothing
-        Any[valtype(v) for v in p.have]
+        Any[_export_type(v) for v in p.have]
     elseif types isa NamedTuple
-        Any[get(types, v.name, valtype(v)) for v in p.have]
+        Any[get(types, v.name, _export_type(v)) for v in p.have]
     else
         length(types) == length(p.have) || throw(ArgumentError(
             "$target: $(length(types)) types for $(length(p.have)) HAVE values"))
