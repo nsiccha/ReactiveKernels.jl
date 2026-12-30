@@ -659,6 +659,17 @@ end
     end
     out
 end
+# `total` has another method, for other arguments, that writes its second one.
+struct Mark end
+@traceable total(f, x) = sum(f, x)
+@traceable total(::Mark, x, y) = (x[1] += y; y)
+@traceable function two_methods(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = total(v -> a * v * x[i], x)
+    end
+    out
+end
 # The array layout of a sampler's random draws: an outer loop over the last
 # index, an inner loop over the first for each array.
 @traceable function draws(a, x)
@@ -703,6 +714,31 @@ end
     s = 0.0
     for i in 1:length(x)
         s += a * x[i]
+        out[i] = s
+    end
+    out
+end
+# Here the call selects the method that writes `w`.
+struct Mark end
+@traceable total(f, x) = sum(f, x)
+@traceable total(::Mark, x, y) = (x[1] += y; y)
+@traceable function writes_through_method(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        out[i] = total(Mark(), w, a * x[i]) + w[1]
+    end
+    out
+end
+# A `do` block passes its function first, so the helper writes its second argument.
+@traceable scale_first!(f, w) = (w[1] = f(w[1]); w[1])
+@traceable function writes_through_do(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        s = scale_first!(w) do v
+            v + a * x[i]
+        end
         out[i] = s
     end
     out
@@ -788,8 +824,9 @@ end
     work_columns = sum(IndependentSteps.work_columns(a, x))
     whole_columns = sum(IndependentSteps.whole_columns(a, x))
     inner_functions = sum(IndependentSteps.inner_functions(a, x))
+    two_methods = sum(IndependentSteps.two_methods(a, x))
     draws = sum(IndependentSteps.draws(a, x))
-    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, whole_columns, inner_functions, draws
+    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, whole_columns, inner_functions, two_methods, draws
 end
 @kernel function ordered_steps(a::Float64, x::Vector{Float64})
     reads_output = sum(OrderedSteps.reads_output(a, x))
@@ -798,7 +835,9 @@ end
     leaves_early = sum(OrderedSteps.leaves_early(a, x))
     writes_argument = sum(OrderedSteps.writes_argument(a, x))
     two_positions = sum(OrderedSteps.two_positions(a, x))
-    return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions
+    writes_through_method = sum(OrderedSteps.writes_through_method(a, x))
+    writes_through_do = sum(OrderedSteps.writes_through_do(a, x))
+    return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions, writes_through_method, writes_through_do
 end
 @kernel function linear_index_total(a::Float64, x::Vector{Float64})
     total = sum(OrderedSteps.linear_index(a, x))
@@ -814,8 +853,9 @@ end
 
 const STEP_NAMES = (
     independent = (:squares, :some_entries, :numbered_entries, :flags, :halving, :table, :work_columns, :whole_columns,
-                   :inner_functions, :draws),
-    ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions))
+                   :inner_functions, :two_methods, :draws),
+    ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions,
+               :writes_through_method, :writes_through_do))
 const STEP_DATA = (Float64[], [0.7], [0.4, -1.3, 2.5], collect(range(-1.0, 2.6; length = 11)))
 
 # Run `code` in one Python process beside the modules `sources`, and return

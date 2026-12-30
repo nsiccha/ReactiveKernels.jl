@@ -5502,6 +5502,8 @@ end
 function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo, returned = _AnyTable())
     ex isa Expr || return names
     ex.head in (:quote, :inert, :->, :function) && return names
+    # `f(w) do v … end` passes the function first, and `w` second.
+    Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) && (ex = _jax_desugar_do(ex.args...))
     if ex.head === :call && !any(a -> a isa Expr && a.head === :..., ex.args)
         positional = Any[a for a in ex.args[2:end]
                          if !(a isa Expr && a.head in (:parameters, :kw))]
@@ -5509,8 +5511,9 @@ function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo, 
                    if a isa Symbol && !(a in names) && candidate(a)]
         f = isempty(written) ? nothing : callee(ex.args[1])
         if f !== nothing
+            call = _jax_call_bound(f, positional)
             for k in written
-                _jax_may_write(f, k, memo; returned) && push!(names, positional[k])
+                _jax_may_write(f, k, memo; returned, call) && push!(names, positional[k])
             end
         end
     end
@@ -5556,17 +5559,20 @@ Base.@nospecializeinfer _jax_written_position(@nospecialize(f)) = f === filter! 
 # whole (`w .= v`), or by passing it on to a callee that may. `memo` holds each `(typeof(f), k)`
 # decided, `false` while deciding it (a recursive call adds no write).
 # Where only the types of a call can tell, as in `r = rows[k]; r .= 0`, the
-# answer is `perhaps`.
+# answer is `perhaps`. Of a known `call` (`_jax_call_bound`), only the methods
+# that it can select count.
 Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::Dict{Tuple{Any,Int},Bool};
-                                                 perhaps = false, returned = nothing)
+                                                 perhaps = false, returned = nothing, call = nothing)
     k == _jax_written_position(f) && return true
-    key = (typeof(f), perhaps ? -k : k)
+    sources = _jax_recorded_sources(f)
+    selected = call === nothing ? sources : filter(s -> _jax_may_select(s, call), sources)
+    key = (length(selected) == length(sources) ? typeof(f) : call, perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
     # A caller's other callees can reach this same function. Their analysis
     # needs the same summaries of its returned aliases and stores.
     returned = returned === nothing ? _AnyTable() : _jax_function_facts(returned)
-    written = any(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
+    written = any(selected) do (names, body, mod, vararg, captures)
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
@@ -5588,6 +5594,15 @@ Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::
     end
     memo[key] = written
 end
+# What a call's form alone tells of the types it passes: their number, and that
+# `v -> a * v` is a function.
+_jax_call_bound(@nospecialize(f), positional) =
+    Tuple{typeof(f),(Meta.isexpr(a, :->) ? Function : Any for a in positional)...}
+# Whether Julia may select the method of a recorded source for this `call`. A
+# method for other arguments, such as `sum(::Mark, x, y)` for `sum(f, x)`, says
+# nothing about it.
+_jax_may_select(source, @nospecialize(call)) =
+    !(source[8] isa Type) || typeintersect(source[8], call) !== Union{}
 # Whether `f` may write into the array that it is given for the keyword `name`.
 Base.@nospecializeinfer _jax_may_write_keyword(@nospecialize(f), name::Symbol, memo) = false
 Base.@nospecializeinfer function _jax_may_write_keyword(@nospecialize(f::Function), name::Symbol, memo)
@@ -5614,13 +5629,14 @@ _jax_function_facts(returned) = get(returned, :functions, returned)
 
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
-# types select it, as `(names, body, module, vararg, captures)`. Only a
-# record's constant part (its formal names, body and module) is read.
+# types select it, as `(names, body, module, vararg, captures)`, then its
+# keywords, their defaults and its signature. Only a record's constant part
+# (its formal names, body, module and signature) is read.
 # A `compile_helper` function has one source, its own body, whose free names
 # read its captures first.
 function _jax_recorded_sources(f::_CompiledHelper)
     formals, body, captures = _jax_op_body(f.target)
-    ((formals, body, _jax_record_module(f.target), false, captures, Symbol[], Pair{Symbol,Any}[]),)
+    ((formals, body, _jax_record_module(f.target), false, captures, Symbol[], Pair{Symbol,Any}[], nothing),)
 end
 Base.@nospecializeinfer function _jax_recorded_sources(@nospecialize(f))
     f isa Type && return ()
@@ -5635,7 +5651,8 @@ Base.@nospecializeinfer function _jax_recorded_sources(@nospecialize(f))
             end
             keywords = length(source) >= 7 ? Any[d for d in source[7] if Meta.isexpr(d, :kw, 2)] : Any[]
             defaults = Pair{Symbol,Any}[only(_jax_binder_names!(Set{Symbol}(), d.args[1])) => d.args[2] for d in keywords]
-            push!(records, (source[1], source[2], source[3], source[6] === true, (;), sort!(collect(others)), defaults))
+            push!(records, (source[1], source[2], source[3], source[6] === true, (;), sort!(collect(others)), defaults,
+                            source[4]))
         end
     end
     records
