@@ -286,6 +286,28 @@ function _cpp_type(T)
         (F === Nothing ? "std::nullptr_t" : _cpp_type(F) for F in _cpp_record_types(T)), ", ") * ">"
     throw(CppEmissionError("no C++ representation of `$T` yet"))
 end
+# C++ has no literal for a NaN with another sign or payload than `NaN`, and
+# `===` compares both: such a constant is written by its bits.
+_cpp_is_other_nan(x) = x isa Union{Float64,Float32} && isnan(x) && x !== oftype(x, NaN)
+function _cpp_float_of_bits(x::Union{Float64,Float32})
+    bits = reinterpret(x isa Float64 ? UInt64 : UInt32, x)
+    "rk_cpp::from_bits<$(_cpp_type(typeof(x)))>($(_cpp_type(typeof(bits)))(0x$(string(bits; base = 16))))"
+end
+_cpp_float_bits_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_FLOAT_BITS_HPP
+#define REACTIVEKERNELS_CPP_FLOAT_BITS_HPP
+#include <cstring>
+namespace rk_cpp {
+// The floating-point number with these bits.
+template<class T, class U> T from_bits(U bits) {
+  static_assert(sizeof(T) == sizeof(U), "as many bits as the number has");
+  T value;
+  std::memcpy(&value, &bits, sizeof(T));
+  return value;
+}
+}
+#endif
+"""
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
     x isa Char && return _cpp_character(ctx, x)
@@ -296,6 +318,13 @@ function _cpp_literal(ctx, x)
         # unsigned suffix, whatever the width of C++'s `long`.
         digits = x isa Unsigned ? string(x; base = 10) * (x isa UInt64 ? "ULL" : "U") : string(x)
         return _CppValue(_cpp_type(typeof(x)) * "(" * digits * ")", typeof(x), false, x)
+    end
+    if _cpp_is_other_nan(x)
+        get!(ctx.helpers.cache, :float_bits_runtime) do
+            push!(ctx.helpers.definitions, _cpp_float_bits_runtime())
+            true
+        end
+        return _CppValue(_cpp_float_of_bits(x), typeof(x))
     end
     if x isa AbstractFloat
         code = isnan(x) ? "std::numeric_limits<double>::quiet_NaN()" :
