@@ -132,7 +132,7 @@ check of any of its functions is then a
 [`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
 check of the calling program, and JAX drops the checks of a branch a
 chain does not take. Such a branch may read `x[1]` of an empty `x`
-(ReactiveKernelsJAX 0.1.41), and `x[ids]` or `maximum(x)` (0.1.43). A
+(ReactiveKernelsJAX 0.1.41), and `x[ids]` or `maximum(x)` (0.1.44). A
 `:nan` or `:checkify` module without another check cannot trace that maximum.
 
 `jax_has_checks(source)` is `false` for a module without any check. Its

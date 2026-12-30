@@ -51,18 +51,36 @@ end
     ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(),
         ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
         Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    function check_isa(x, T, expected)
+        for t in (ReactiveKernelsJAX.type_value(T),
+                  ReactiveKernelsJAX._jax_value(ctx, T, :T))
+            if expected === nothing
+                @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, isa, [x, t])
+                continue
+            end
+            value = ReactiveKernelsJAX.call(ctx, isa, [x, t])
+            @test value.code == (expected ? "True" : "False")
+            @test value.static
+        end
+    end
+    # On Julia 1.14 the bound Type{Float64} alone no longer proves DataType.
+    datatype = Type{Float64} <: DataType ? true : nothing
     for (S, T, expected) in ((Float64, Real, true), (Float64, Integer, false),
                              (Real, Number, true), (Real, AbstractString, false),
                              (Union{Float64,Int}, Real, true),
                              (Vector{Float64}, AbstractVector, true),
-                             (Type{Float64}, DataType, true),
+                             (Type{Float64}, DataType, datatype),
                              (Type{Vector}, UnionAll, true))
-        x = ReactiveKernelsJAX.Operand("x", S)
-        for t in (ReactiveKernelsJAX.type_value(T),
-                  ReactiveKernelsJAX._jax_value(ctx, T, :T))
-            value = ReactiveKernelsJAX.call(ctx, isa, [x, t])
-            @test value.code == (expected ? "True" : "False")
-            @test value.static
+        check_isa(ReactiveKernelsJAX.Operand("x", S), T, expected)
+    end
+    # Type{X} need not pin down the representation of X. A literal does.
+    for (X, T) in ((Float64, DataType), (Vector, UnionAll), (Union{Int,Float64}, Union),
+                   (Type{Float64}, DataType), (Tuple{Float64}, DataType),
+                   (Tuple{A} where A<:Float64, DataType), (Union{}, DataType), (Float64, Union{}))
+        check_isa(ReactiveKernelsJAX.Operand("x", Core.Typeof(X)), T, X isa T)
+        for x in (ReactiveKernelsJAX._jax_value(ctx, X, :X), ReactiveKernelsJAX.type_value(X))
+            @test ReactiveKernelsJAX._jax_type_of_value(x) === X
+            check_isa(x, T, X isa T)
         end
     end
     for S in (Real, Any, Union{Float64,Int})
@@ -754,10 +772,14 @@ common(x::Real) = x + 3.0
 common(x::String) = length(x)
 array_kind(::AbstractVector) = 1.0
 array_kind(::Vector) = 2.0
+@traceable type_kind(::DataType, x) = 2x
+@traceable type_kind(::UnionAll, x) = 3x
 
 # No type identity comparison anywhere in these programs. Each one is a whole
 # recipe so the preparation cases exercise the same body in prepare_data.
 const PROGRAMS = [
+    :type_literals => :(Float64 isa DataType && Vector isa UnionAll ? c + d : c - d),
+    :type_methods => :(type_kind(Float64, c) + type_kind(Vector, d)),
     :subtype_branch => :(begin x = c > 0 ? 1 : 2.0; typeof(x) <: Integer ? c + d : c - d end),
     :method_branch => :(begin x = c > 0 ? 1 : 2.0; kind(x) * c + d end),
     :method_loop => :(begin x = 1; r = 0.0; for i in 1:3; r += kind(x) * c; x += 0.5; end; r + d end),
