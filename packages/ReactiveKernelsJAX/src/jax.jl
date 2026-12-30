@@ -13092,8 +13092,9 @@ function _jax_known_type(v::_PyVal)
     isempty(_JAX_OPEN_PARAMETERS) || !_any_of(P -> _jax_mentions(T, P), last(_JAX_OPEN_PARAMETERS))
 end
 _jax_mentions(@nospecialize(T), @nospecialize(P)) = T === P ||
-    T isa UnionAll && _jax_mentions(Base.unwrap_unionall(T), P) ||
+    T isa UnionAll && (_jax_mentions(T.var.ub, P) || _jax_mentions(T.body, P)) ||
     T isa Union && _any_of(S -> _jax_mentions(S, P), Base.uniontypes(T)) ||
+    T isa Type && Base.isType(T) && _jax_mentions(_jax_type_parameter(T), P) ||    # no `DataType` from Julia 1.14 on
     T isa DataType && _any_of(S -> S isa Type && _jax_mentions(S, P), T.parameters)
 _jax_held_types(v::_PyVal) = v.origin isa _JaxTypeChoices ? v.origin.types : (_jax_type_of_value(v),)
 function _jax_value_types(v::_PyVal)

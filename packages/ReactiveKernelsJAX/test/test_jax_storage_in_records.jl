@@ -92,6 +92,8 @@ struct Box{A}; a::A; end
 @traceable beside(::Type{T}, v::AbstractVector, s) where {T} = made(T, s) + sum(v)
 @traceable asks(v::V, s) where {V} = V <: Vector ? 2s : 3s
 @traceable same(v::V, w, s) where {V} = w isa V ? 2s : 3s
+@traceable optional(v::V, s) where {V} = Union{V,Nothing} <: Union{Vector{Float64},Nothing} ? 2s : 3s
+@traceable wrapped(v::V, s) where {V} = Type{V} <: Type{Vector{Float64}} ? 2s : 3s
 @traceable decided(v::V, s) where {V} = (V <: AbstractVector ? 2s : 3s) + (V <: Number ? 5s : 7s) + (s isa V ? 11s : 13s)
 @traceable entries(v::AbstractVector{T}, s) where {T} = T <: Float64 ? 2s : 3s
 @traceable of_entries(rows, s) = made(eltype(rows), s)
@@ -110,7 +112,7 @@ end
     r = made(typeof(zeros(3)), x) + through(zeros(3), x) + boxed(Box(zeros(3)), x) + (zeros(3) isa Vector{Float64} ? 2x : 3x) + sum(v)
 end
 @kernel declared(x::Float64, v::Vector{Float64}) = begin
-    r = made(typeof(v), x) + through(v, x) + plain(v, x) + asks(v, x) + beside(Vector{Float64}, v, x)
+    r = made(typeof(v), x) + through(v, x) + plain(v, x) + asks(v, x) + optional(v, x) + wrapped(v, x) + beside(Vector{Float64}, v, x)
 end
 @kernel declared_integers(x::Float64, n::Vector{Int}) = begin r = counts(n, x) + counts_of(n, x) + first(n) * x end
 @kernel declared_pair(x::Float64, p::Tuple{Vector{Int},Vector{Float64}}) = begin r = counts(p[1], x) + through(p[2], x) + sum(p[2]) end
@@ -122,6 +124,8 @@ end
 @kernel by_record(x::Float64, v::AbstractVector{Float64}) = begin r = boxed(Box(v), x) end
 @kernel by_subtype(x::Float64, v::AbstractVector{Float64}) = begin r = asks(v, x) end
 @kernel by_isa(x::Float64, v::AbstractVector{Float64}) = begin r = same(v, zeros(3), x) end
+@kernel by_union(x::Float64, v::AbstractVector{Float64}) = begin r = optional(v, x) end
+@kernel by_type_of_type(x::Float64, v::AbstractVector{Float64}) = begin r = wrapped(v, x) end
 @kernel by_eltype(x::Float64, v::AbstractVector{Float64}) = begin r = of_entries((v, v), x) end
 @kernel after_known(x::Float64, v::AbstractVector{Float64}) = begin r = known_first(v, x) end
 @kernel before_known(x::Float64, v::AbstractVector{Float64}) = begin r = known_last(v, x) end
@@ -129,7 +133,7 @@ end
 
 @testset "jax_source: a type read from an array that can be a view" begin
     K, v = JAXTypesOfArrays, [1.0, 2.0]
-    @testset "$name" for name in (:by_typeof, :by_parameter, :by_lowered, :by_record, :by_subtype, :by_isa, :by_eltype, :after_known, :before_known)
+    @testset "$name" for name in (:by_typeof, :by_parameter, :by_lowered, :by_record, :by_subtype, :by_isa, :by_union, :by_type_of_type, :by_eltype, :after_known, :before_known)
         spec = getfield(K, name)
         native = prepare(spec; have = (:x, :v), want = :r)
         @test native(1.0, v) != native(1.0, view(v, 1:2))
