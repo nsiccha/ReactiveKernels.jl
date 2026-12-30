@@ -385,6 +385,14 @@ _traced(@nospecialize(f), known::IdDict{Any,Any}) = _looked_at(f, known).taken
 function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
     haskey(known, f) && return known[f]
     methods = _sources_of(f, known).methods
+    # A plain function can be called both on a whole array and on numbers, for
+    # example by `map`. Check the actual arguments before asking for Julia's arrays.
+    if isempty(methods) && _lowered_asks(f, known)
+        plain = collect(Base.methods(f))
+        signatures = Any[m.sig for m in plain]
+        guarded = Tuple(_plain_array_method(f, m, known) for m in plain)
+        return known[f] = (; julias = false, marked = Any[], taken = _TracedFunction(f, guarded, signatures))
+    end
     state(g, julias, code = ()) = (; julias, marked = Any[m.signature for m in _sources_of(g, known).methods], taken = _with_code(g, julias, code, _sources_of(g, known).signatures))
     circle = isempty(methods) ? Any[] : _circle(f, known)
     if !isempty(circle)
@@ -403,6 +411,24 @@ function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
     known[f] = state(f, !isempty(methods))
     found = Any[_traced_method(m, known) for m in methods]
     known[f] = state(f, any(m -> m === :julias, found), Tuple(filter(m -> m isa _TracedMethod, found)))
+end
+# A more specific method can do arithmetic on a Vector where the general
+# method does something else. Keep its loop and run it for that exact call.
+# Leave questions about the representation and further user calls to Julia.
+function _plain_array_method(@nospecialize(f), method, known)
+    S = method.sig
+    guard = _TracedMethod{S,0}(_AsksFor{false}())
+    Base.issingletontype(typeof(f)) && isconcretetype(S) && !Base.hasgenerator(method) || return guard
+    types = Base.tail(fieldtypes(S))
+    any(T -> T <: Array, types) && all(T -> T <: Union{Number,Array{<:Number}}, types) || return guard
+    named = _lowered_names(method)
+    (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return guard
+    source = _lowered_source(f, types; loops = true)
+    source isa Tuple && last(source) === nothing || return guard
+    names, body, mod, _ = source
+    m = _device_source(names, body, mod, S, Symbol[], false, nothing, S)
+    traced = _traced_method(m, known)
+    traced isa _TracedMethod ? traced : guard
 end
 # Without code, a function that takes a `Vector` only is here for the message that a kernel
 # gets which gives it another array (`_method_called`).
@@ -589,7 +615,9 @@ _own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(A
 # call with an array of the arena reaches in place of the first.
 function _takes_both(@nospecialize(f), has = _has_julias)
     f isa Function && !_ours_or_julias(_module_of(f)) || return false
-    signatures = Any[m.sig for m in methods(f)]
+    _different_methods(Any[m.sig for m in methods(f)], has)
+end
+function _different_methods(signatures, has)
     any(S -> _only_julias(S, has) && any(O -> !_only_julias(O, has) && typeintersect(S, O) !== Union{}, signatures), signatures)
 end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
@@ -597,14 +625,15 @@ _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_j
 function _level_of(@nospecialize(f), known)
     levels = get!(() -> IdDict{Any,Int}(), known, _own_level)
     get!(levels, f) do
-        maximum(g -> maximum(_own_level, _all_methods(g, known); init = 0), push!(_reached(f, known, _all_methods), f))
+        _lowered_asks(f, known) ? 2 : maximum(g -> maximum(_own_level, _all_methods(g, known); init = 0), push!(_reached(f, known, _all_methods), f))
     end
 end
 # Whether this names a marked function that asks for a type, or that calls one that does. That
 # of the entries of an array (level 1) is the same in a slot, unless the array is a list.
-_names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _asks_by_name(ex isa Function ? ex : value(ex), known, level)
+_names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) &&
+    (Meta.isexpr(ex, :macrocall) && _user_function(value(ex.args[1])) || _asks_by_name(ex isa Function ? ex : value(ex), known, level))
 _asks_by_name(x::Union{Tuple,NamedTuple}, known, level) = any(f -> _asks_by_name(f, known, level), x)
-_asks_by_name(@nospecialize(f), known, level) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) && _level_of(f, known) >= level
+_asks_by_name(@nospecialize(f), known, level) = f isa Function ? _user_function(f) && _level_of(f, known) >= level : _lowered_asks(f, known)
 # Whether this names a marked function that tells another kind of array from an `Array`, or that
 # calls one that does: a question only beside data of such a kind.
 _names_telling_kind(known) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _tells_kind_by_name(ex isa Function ? ex : value(ex), known)
@@ -727,6 +756,11 @@ _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without
     called = Tuple{F,map(_stands_for, arguments)...}
     S = _signature_called(fieldtypes(A), called)
     k = findfirst(m -> m.parameters[1] == S && m.parameters[4] in (nothing, called), fieldtypes(M))
+    # A shared view can satisfy a declaration as an array, but cannot select
+    # a method specialized for an Array. Check what Julia would actually see.
+    if k !== nothing && fieldtype(M, k).parameters[4] === called
+        any(T -> _stands_for(T) !== ProceduresDevice._one_in_julia(T), arguments) && return :(_asks_in_storage())
+    end
     k === nothing || return :(getfield(t.methods, $k))
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
     (reached == S || reached !== nothing && isempty(fieldtypes(M)) || _both_julias(Added, S, reached)) && return nothing

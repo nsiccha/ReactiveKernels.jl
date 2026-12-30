@@ -250,9 +250,138 @@ end
     end
 end
 
-# Code that runs wherever the module does keeps its plain accesses: a loop
-# over a range whose ends are shapes (skipped while tracing when empty) and
-# straight-line code.
+# A caller's own `jax.lax.cond` may skip a whole module function, and JAX
+# traces the arm it skips (snag use-an-exported-278bc873: ReactiveKernelMethods
+# composes the kernels of a method so). An access that runs wherever its
+# function does is then traced for an empty axis too. The index check beside it
+# covers that axis, so it raises where the function runs.
+@kernel jax_empty_axes_last(x::Vector{Float64}, y::Vector{Float64}) = begin
+    result = x[length(y)]
+    return result
+end
+@kernel jax_empty_axes_sum(x::Vector{Float64}, y::Vector{Float64}) = begin
+    result = x[1] * x[end] + sum(y)
+    return result
+end
+@traceable function jax_empty_axes_store(x, y)
+    w = zeros(Float64, length(x))
+    w[1] = 2.0
+    sum(w .* x) + sum(y)
+end
+@kernel jax_empty_axes_stores(x::Vector{Float64}, y::Vector{Float64}) = begin
+    result = jax_empty_axes_store(x, y)
+    return result
+end
+@kernel jax_empty_axes_ends(x::Vector{Float64}, y::Vector{Float64}) = begin
+    result = first(x) * last(x) + sum(y)
+    return result
+end
+@kernel jax_empty_axes_entry(x::Matrix{Float64}, y::Vector{Float64}) = begin
+    result = x[1, length(y)]
+    return result
+end
+@kernel jax_empty_axes_row(x::Matrix{Float64}, y::Vector{Float64}) = begin
+    result = sum(x[1, :]) + sum(y)
+    return result
+end
+@kernel jax_empty_axes_column(x::Matrix{Float64}, y::Vector{Float64}) = begin
+    result = sum(x[:, 1]) + sum(y)
+    return result
+end
+# A computed row per entry of `x`, and a read that every cell of a plate shares.
+@kernel jax_empty_axes_computed(x::Vector{Float64}, y::Vector{Float64}) = begin
+    rows = map(v -> v .* y, x)
+    result = sum(rows[1]) + sum(last(rows))
+    return result
+end
+@kernel jax_empty_axes_cells(x::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(y) do v
+        v * x[1]
+    end
+    result = sum(cells)
+    return result
+end
+
+# `module.kernel` as an arm of the caller's `jax.lax.cond`, for each pair of
+# arrays and each choice, with one compiled function per shape.
+const CALLER_DRIVER = raw"""
+import importlib.util, sys
+import numpy as np
+spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+import jax
+exec(open(sys.argv[2]).read())
+def choose(x, y, use):
+    return jax.lax.cond(use, lambda: module.kernel(x, y), lambda: -1.0)
+def floats(x):
+    return "Float64[" + ", ".join(repr(float(v)) for v in np.asarray(x).reshape(-1)) + "]"
+f = jax.jit(jax.value_and_grad(choose))
+out = []
+for x, y in ARGS:
+    for use in (False, True):
+        try:
+            value, grad = jax.block_until_ready(f(x, y, use))
+            jax.effects_barrier()
+            out.append("(value = %r, grad = %s)" % (float(value), floats(grad)))
+        except Exception as e:
+            out.append("(bounds = %s,)" % ("true" if "BoundsError" in str(e) else "false"))
+print("[" + ", ".join(out) + "]")
+"""
+function run_caller(src, pairs)
+    dir = mktempdir()
+    write(joinpath(dir, "rk_module.py"), src)
+    write(joinpath(dir, "args.py"), "ARGS = [" * join(map(_rk_py_input, pairs), ", ") * "]\n")
+    write(joinpath(dir, "driver.py"), CALLER_DRIVER)
+    files = (joinpath(dir, "driver.py"), joinpath(dir, "rk_module.py"), joinpath(dir, "args.py"))
+    Base.eval(Module(), Meta.parse(read(`$RK_JAX_PYTHON $files`, String)))
+end
+
+@testset "a function that its caller's jax.lax.cond skips" begin
+    y, X = [0.5, 0.25], [1.0 2.0; 3.0 4.0]
+    vectors = ((Float64[], y), ([3.0, 5.0], y))
+    cases = (
+        # The reported kernel, also with a nonempty vector that is too short.
+        (jax_empty_axes_last, (vectors..., ([3.0], y))),
+        (jax_empty_axes_sum, vectors),
+        (jax_empty_axes_stores, vectors),
+        (jax_empty_axes_ends, vectors),
+        (jax_empty_axes_computed, vectors),
+        (jax_empty_axes_cells, vectors),
+        (jax_empty_axes_entry, ((zeros(0, 2), y), (zeros(2, 0), y), (X, y))),
+        (jax_empty_axes_row, ((zeros(0, 2), y), (X, y))),
+        (jax_empty_axes_column, ((zeros(2, 0), y), (X, y))),
+    )
+    for (spec, pairs) in cases
+        have = (:x, :y)
+        src = jax_source(spec; have, want = :result)
+        # The index check beside the access reports the empty axis. `first` and
+        # `last` have none, nor has a computed row, and bring their own.
+        @test occursin("_rk_empty_access", string(src)) ==
+            (spec === jax_empty_axes_ends || spec === jax_empty_axes_computed)
+        f = prepare(spec; have, want = :result)
+        rk_jax_available() || (@test_skip false; continue)
+        results = run_caller(src, pairs)
+        for (k, (x, y)) in enumerate(pairs)
+            skipped, taken = results[2k-1], results[2k]
+            @test skipped.value == -1.0
+            @test skipped.grad == zeros(length(x))
+            expected = try f(x, y) catch e; e end
+            if expected isa BoundsError
+                @test raised_bounds(taken)
+            else
+                @test taken.value == expected
+                # Python flattens a matrix by rows.
+                @test taken.grad ≈ vec(permutedims(reshape(
+                    [(f(x .+ h, y) - f(x .- h, y)) / 2e-6 for h in
+                     (1e-6 .* (LinearIndices(x) .== i) for i in eachindex(x))], size(x, 1), :))) atol = 1e-6
+            end
+        end
+    end
+end
+
+# A loop over a shape takes no step where the array is empty, and the module
+# around it is an ordinary caller of the read beside it.
 @traceable function jax_empty_axes_static(x)
     y = zeros(Float64, length(x))
     for i in 1:length(x)
@@ -260,15 +389,33 @@ end
     end
     y
 end
-@kernel jax_empty_axes_statics(u::Vector{Float64}) = begin
-    y = jax_empty_axes_static(u)
-    value = sum(y) + u[1]
+@kernel jax_empty_axes_statics(x::Vector{Float64}, y::Vector{Float64}) = begin
+    z = jax_empty_axes_static(x)
+    result = sum(z) + y[1]
+    return result
+end
+# `first` and `last` in an arm of the kernel's own.
+@kernel jax_empty_axes_arm_ends(u::Vector{Float64}, k::Int) = begin
+    value = k > 0 ? first(u) + 2 * last(u) : 0.0
     return value
 end
-@testset "code reached wherever it runs keeps its plain accesses" begin
-    text = string(jax_source(jax_empty_axes_statics; have = (:u,), want = :value))
-    @test !occursin("_rk_empty_access", text)
-    @test !occursin(".size != 0", text)
+@testset "loops over a shape, and first and last in an arm" begin
+    src = jax_source(jax_empty_axes_statics; have = (:x, :y), want = :result)
+    @test !occursin("_rk_empty_access", string(src))
+    arm = jax_source(jax_empty_axes_arm_ends; have = HAVE, want = :value)
+    f = prepare(jax_empty_axes_arm_ends; have = HAVE, want = :value)
+    @test f(Float64[], 0) == 0.0
+    @test_throws BoundsError f(Float64[], 1)
+    if rk_jax_available()
+        skipped, taken = run_caller(src, ((Float64[], [0.5]),))
+        @test skipped == (value = -1.0, grad = Float64[])
+        @test taken == (value = 0.5, grad = Float64[])
+        @test run_device(arm, (Float64[], 0)) == (value = 0.0, grad = Float64[])
+        @test run_device(arm, ([3.0, 5.0], 1)) == (value = 13.0, grad = [1.0, 2.0])
+        @test raised_bounds(run_device(arm, (Float64[], 1)))
+    else
+        @test_skip false
+    end
 end
 
 # Rows of a ragged table that are all empty (snag emit-the-jax-mod-ccef7164,

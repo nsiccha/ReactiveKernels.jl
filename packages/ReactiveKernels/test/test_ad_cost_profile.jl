@@ -411,10 +411,15 @@ end
     @test sum(part.gradient_seconds for part in p.parts) ≈ p.gradient_seconds
     @test sum(part.primal_seconds for part in p.parts) ≈ p.primal_seconds
     @test sum(part.gradient_samples for part in p.parts) == p.gradient_samples
-    # Five transcendental calls per cell dominate both passes.
-    @test first(p.parts).name == "plate_heavy"
+    @test sum(part.primal_samples for part in p.parts) == p.primal_samples
+    # Even garbage collection can come first. A part's share of the time
+    # should match its share of the samples in each pass.
+    @test all(part -> part.primal_seconds / p.primal_seconds ≈
+                      part.primal_samples / p.primal_samples, p.parts)
+    @test all(part -> part.gradient_seconds / p.gradient_seconds ≈
+                      part.gradient_samples / p.gradient_samples, p.parts)
     heavy = only(filter(part -> part.name == "plate_heavy", p.parts))
-    @test heavy.primal_seconds > 0.3 * p.primal_seconds
+    @test heavy.primal_samples > 0 && heavy.gradient_samples > 0
     @test all(part -> part.gradient_bytes >= 0 && part.primal_bytes >= 0, p.parts)
     @test occursin("plate_heavy", sprint(show, MIME"text/plain"(), p))
     # Profiling does not change the program.

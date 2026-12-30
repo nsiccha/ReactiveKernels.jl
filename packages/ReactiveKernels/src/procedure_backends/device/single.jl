@@ -118,7 +118,10 @@ end
 @inline _value(r::OwnResult) = r.value
 @inline _value(r::Several) = _entries((_, y) -> _value(y), nothing, r)
 
-function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+# Keep a function given as an input concrete, too. Julia can specialize on
+# the tuple even where it would take a vararg entry as just Function.
+@inline (m::SingleMethod)(inputs::Vararg{Any,N}) where {N} = _run_single(m, inputs)
+function _run_single(m::SingleMethod, inputs::I) where {I<:Tuple}
     while true
         number, state = _run_single!(m, inputs)
         if state == OUT_OF_STORAGE

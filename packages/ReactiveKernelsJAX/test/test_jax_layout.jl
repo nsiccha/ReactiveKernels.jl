@@ -115,7 +115,7 @@ end
     # rows the units select.
     @test occursin("GROUPED_PLATES = {\"sums_cell\": ((\"xs_lengths\", \"units\"),)}",
                    string(index))
-    @test occursin(r"rows\w*\[i - 1\]\[:row_widths\[0\]\]", string(index))
+    @test occursin(r"rows\w*\[i - 1\]\[:row_widths\[0\]\]", plain_reads(string(index)))
     @test !occursin("row_widths", string(jax_source(jax_layout_index; have = (:a, :units, :xs),
                                                     want = :total, data = (:units, :xs), plate_layout = :padded)))
     @test_throws ArgumentError jax_source(jax_layout_walk; have, want = :total, plate_layout = :groups)

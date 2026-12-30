@@ -131,7 +131,8 @@ Export such a module with
 check of any of its functions is then a
 [`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
 check of the program that calls it, and JAX drops the checks of a branch a
-chain does not take.
+chain does not take. Such a branch may read `x[1]` of an empty `x`
+(ReactiveKernelsJAX 0.1.41).
 
 `jax_has_checks(source)` is `false` for a module without any check. Its
 functions need none of this, and both arms of a branch may run.
@@ -142,7 +143,7 @@ functions need none of this, and both arms of a branch may run.
    `run = jax.jit(jax.vmap(checkify.checkify(step)))`. `checkify` goes
    inside `jax.vmap`. Around it, the false errors come back.
 3. Call `error, states = run(states)`, then `error.throw()` on the host. It
-   raises the first failed check and does nothing if all passed.
+   raises the first failed check, if any.
    `error.has_error()` gives one Boolean per chain.
 
 A failed chain keeps computing until the compiled call returns, so discard
@@ -150,7 +151,7 @@ its results. A `jax.vmap` inside `step` whose lanes branch needs its own
 wrapper: `error, y = jax.vmap(checkify.checkify(g))(x)`, then
 `checkify.check_error(error)` to pass the failure outward.
 
-If you leave the wrapper out, JAX refuses to compile the program. Without
+Without the wrapper, JAX refuses to compile the program. Without
 `jax.jit`, a module function raises directly. The module's `bind_gradient`
 compiles the density itself, so it wraps each chain and raises for you.
 
