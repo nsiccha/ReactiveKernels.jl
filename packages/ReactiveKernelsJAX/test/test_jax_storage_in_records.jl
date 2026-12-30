@@ -79,3 +79,58 @@ end
         @test (got.value, got.grad) == (prepare(K.of_record; want = :r)(0.5, record), 4.0)
     end
 end
+
+# The type of an array says as little of its storage: `V` in `f(v::V) where V` is `Vector{Float64}`
+# in the translation, and Julia can have the type of a view. A type written in the program is exact.
+module JAXTypesOfArrays
+using ReactiveKernels
+struct Box{A}; a::A; end
+@traceable made(::Type{Vector{Float64}}, s) = 2s
+@traceable made(::Type{T}, s) where {T} = 3s
+@traceable through(v::V, s) where {V} = made(V, s)
+@traceable boxed(b::Box{A}, s) where {A} = made(A, s)
+@traceable beside(::Type{T}, v::AbstractVector, s) where {T} = made(T, s) + sum(v)
+@traceable asks(v::V, s) where {V} = V <: Vector ? 2s : 3s
+@traceable same(v::V, w, s) where {V} = w isa V ? 2s : 3s
+@traceable decided(v::V, s) where {V} = (V <: AbstractVector ? 2s : 3s) + (V <: Number ? 5s : 7s) + (s isa V ? 11s : 13s)
+@traceable entries(v::AbstractVector{T}, s) where {T} = T <: Float64 ? 2s : 3s
+@traceable of_entries(rows, s) = made(eltype(rows), s)
+@traceable known_first(v, s) = through(zeros(3), s) + 10through(v, s)
+@traceable known_last(v, s) = 10through(v, s) + through(zeros(3), s)
+# Its lowered code is translated.
+plain(v::V, s) where {V} = made(V, s)
+
+@kernel written(x::Float64, v::AbstractVector{Float64}) = begin
+    r = made(Vector{Float64}, x) + made(Matrix{Float64}, x) + made(Float64, x) + beside(Vector{Float64}, v, x)
+end
+@kernel built(x::Float64, v::AbstractVector{Float64}) = begin
+    r = made(typeof(zeros(3)), x) + through(zeros(3), x) + boxed(Box(zeros(3)), x) + (zeros(3) isa Vector{Float64} ? 2x : 3x) + sum(v)
+end
+@kernel declared(x::Float64, v::Vector{Float64}) = begin
+    r = made(typeof(v), x) + through(v, x) + plain(v, x) + asks(v, x) + beside(Vector{Float64}, v, x)
+end
+@kernel any_storage(x::Float64, v::AbstractVector{Float64}) = begin r = decided(v, x) + entries(v, x) + made(eltype(v), x) + sum(v) end
+
+@kernel by_typeof(x::Float64, v::AbstractVector{Float64}) = begin r = made(typeof(v), x) end
+@kernel by_parameter(x::Float64, v::AbstractVector{Float64}) = begin r = through(v, x) end
+@kernel by_lowered(x::Float64, v::AbstractVector{Float64}) = begin r = plain(v, x) end
+@kernel by_record(x::Float64, v::AbstractVector{Float64}) = begin r = boxed(Box(v), x) end
+@kernel by_subtype(x::Float64, v::AbstractVector{Float64}) = begin r = asks(v, x) end
+@kernel by_isa(x::Float64, v::AbstractVector{Float64}) = begin r = same(v, zeros(3), x) end
+@kernel by_eltype(x::Float64, v::AbstractVector{Float64}) = begin r = of_entries((v, v), x) end
+@kernel after_known(x::Float64, v::AbstractVector{Float64}) = begin r = known_first(v, x) end
+@kernel before_known(x::Float64, v::AbstractVector{Float64}) = begin r = known_last(v, x) end
+end
+
+@testset "jax_source: a type read from an array that can be a view" begin
+    K, v = JAXTypesOfArrays, [1.0, 2.0]
+    @testset "$name" for name in (:by_typeof, :by_parameter, :by_lowered, :by_record, :by_subtype, :by_isa, :by_eltype, :after_known, :before_known)
+        spec = getfield(K, name)
+        native = prepare(spec; have = (:x, :v), want = :r)
+        @test native(1.0, v) != native(1.0, view(v, 1:2))
+        @test_throws JAXEmissionError jax_source(spec; have = (:x, :v), want = :r)
+        @test_throws JAXEmissionError jax_source(spec; have = (:x, :v), want = :r, data = (; v), types = (; x = Float64))
+    end
+    rk_jax_test_cases([(; name = "$(nameof(typeof(k))) $data", kernel = k, args = (0.5, v), have = (:x, :v), data, want = :r, grad = true)
+                       for k in (K.written, K.built, K.declared, K.any_storage) for data in ((), (:v,))])
+end

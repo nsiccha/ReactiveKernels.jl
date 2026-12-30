@@ -1483,10 +1483,18 @@ function _jax_subtype(ctx::_JaxContext, a::_PyVal, b::_PyVal)
     if a.origin isa _JaxTypeChoices && a.origin.source !== nothing
         return _jax_test_type(ctx, a.origin.source, T, "<:")
     end
-    answers = _unique(s <: T for s in _jax_held_types(a))
-    length(answers) == 1 || _jax_error("the use of ", _jax_object_text(a), " in `<:` with ",
-                                      _jax_object_text(b), " depends on the data", _jax_where(ctx))
+    answers = _unique(_jax_subtype_answer(s, _jax_known_type(a), T, _jax_known_type(b)) for s in _jax_held_types(a))
+    length(answers) == 1 && only(answers) !== nothing ||
+        _jax_error("the use of ", _jax_object_text(a), " in `<:` with ", _jax_object_text(b), " depends on ",
+                   _any_of(isnothing, answers) ? "the concrete Julia array type" : "the data", _jax_where(ctx))
     _jax_literal(_jax_note_type!(only(answers)))
+end
+# Whether `S <: T`, or `nothing` where that needs the storage of an array, which is not known.
+function _jax_subtype_answer(@nospecialize(S), known_S::Bool, @nospecialize(T), known_T::Bool)
+    known_S && known_T && return S <: T
+    A, B = known_S ? S : _jax_any_array(S), known_T ? T : _jax_any_array(T)
+    known_T && A <: T && return true
+    _jax_no_common_value(A, B, S) ? false : nothing
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(<:), args::Vector{_PyVal}) = _jax_subtype(ctx, args...)
 function _jax_type_operand(ctx::_JaxContext, ex)
@@ -13042,12 +13050,31 @@ end
 _jax_type_value(T) = _PyVal("<type>", _JaxCallable(T), true)
 # The types that a type read from a value can be, where that is not `T` alone:
 # the branches of `x = c ? 1 : 2.0` give two, and `pi` is no `Float64`.
+# `known` is false where it was read from an array of unknown storage: `typeof(v)` is
+# `Vector{Float64}` here, and Julia can have the type of a view.
 struct _JaxTypeChoices
     types::Tuple
     source::Union{Nothing,_PyVal}
+    known::Bool
 end
-_jax_type_value(T, types::Tuple, source = nothing) = source === nothing && types === (T,) ? _jax_type_value(T) :
-    _PyVal("<type>", _JaxCallable(T), true, "", "", 0, _JaxTypeChoices(types, source))
+_jax_type_value(T, types::Tuple, source = nothing; known = true) =
+    source === nothing && types === (T,) && (known || !_jax_names_storage(T)) ? _jax_type_value(T) :
+    _PyVal("<type>", _JaxCallable(T), true, "", "", 0, _JaxTypeChoices(types, source, known))
+# A type that is computed from others.
+_jax_type_value_from(T, args) = _jax_type_value(T, (T,); known = _all_of(_jax_known_storage, args))
+_jax_names_storage(@nospecialize(T)) = T isa Type && _jax_any_array(T) !== T
+# Whether `v`, a type as a value, is the one Julia has: it is written in the program, or
+# computed from such types or from values of known storage.
+function _jax_known_type(v::_PyVal)
+    T = _jax_type_of_value(v)
+    _jax_names_storage(T) || return true
+    v.origin isa _JaxTypeChoices && return v.origin.known
+    isempty(_JAX_OPEN_PARAMETERS) || !_any_of(P -> _jax_mentions(T, P), last(_JAX_OPEN_PARAMETERS))
+end
+_jax_mentions(@nospecialize(T), @nospecialize(P)) = T === P ||
+    T isa UnionAll && _jax_mentions(Base.unwrap_unionall(T), P) ||
+    T isa Union && _any_of(S -> _jax_mentions(S, P), Base.uniontypes(T)) ||
+    T isa DataType && _any_of(S -> S isa Type && _jax_mentions(S, P), T.parameters)
 _jax_held_types(v::_PyVal) = v.origin isa _JaxTypeChoices ? v.origin.types : (_jax_type_of_value(v),)
 function _jax_value_types(v::_PyVal)
     # A tuple that holds a function or a type.
@@ -13067,10 +13094,10 @@ _jax_type_of(v::_PyVal) = v.T isa _JaxCallable ? v.T.f : something(_jax_type_of_
 function _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_PyVal})
     x = only(args)
     types = _jax_type_of_value(x) isa Type ? _jax_held_types(x) : _jax_value_types(x)
-    _jax_type_value(eltype(_jax_type_of(x)), map(eltype, types))
+    _jax_type_value(eltype(_jax_type_of(x)), map(eltype, types); known = _jax_known_storage(x))
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
-    _jax_type_value(_jax_authored_type(only(args)), _jax_value_types(only(args)), only(args))
+    _jax_type_value(_jax_authored_type(only(args)), _jax_value_types(only(args)), only(args); known = _jax_known_storage(only(args)))
 # A tuple and its fields can share one predicate. Reconstruct the type on
 # either side without enumerating combinations of independent fields.
 function _jax_isa_choice(x)
@@ -13107,7 +13134,7 @@ function _jax_type_bounds(x)
     fields = Tuple{(Union{_jax_type_bounds(f)...} for f in x.origin.fields)...}
     (x.T <: NamedTuple ? NamedTuple{fieldnames(x.T),<:fields} : fields,)
 end
-_jax_known_storage(x) = _jax_known_array(x) || x.T isa Type && x.T <: AbstractRange ||
+_jax_known_storage(x) = _jax_type_of_value(x) isa Type ? _jax_known_type(x) : _jax_known_array(x) || x.T isa Type && x.T <: AbstractRange ||
     x.origin isa _JaxRecordLayout && !_jax_is_array(x.T) && _all_of(_jax_known_storage, x.origin.fields) ||
     x.T isa Type && isconcretetype(x.T) && _jax_any_array(x.T) === x.T
 function _jax_isa_type(x, code = nothing, take = true)
@@ -13142,7 +13169,10 @@ end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyVal})
     x, target = args
     _jax_test_target(ctx, target, "isa")
-    _jax_test_type(ctx, x, _jax_type_of_value(target), "isa")
+    T = _jax_type_of_value(target)
+    _jax_known_type(target) || _jax_no_common_value(_jax_isa_type(x), _jax_any_array(T), _jax_unwidened_type(x)) ||
+        _jax_error("the target of `isa` depends on the concrete Julia array type", _jax_where(ctx))
+    _jax_test_type(ctx, x, T, "isa")
 end
 function _jax_test_type(ctx::_JaxContext, x::_PyVal, @nospecialize(T), operation)
     S = _jax_isa_type(x)
@@ -13171,13 +13201,13 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(fieldtype), args::Vecto
     length(args) == 2 || _jax_error("`fieldtype` takes a type and a field", _jax_where(ctx))
     T = _jax_type_of_value(args[1])
     T isa DataType || _jax_error("`fieldtype` of a type not known while emitting", _jax_where(ctx))
-    _jax_type_value(fieldtype(T, _jax_static_parameter(ctx, args[2])))
+    _jax_type_value_from(fieldtype(T, _jax_static_parameter(ctx, args[2])), args[1:1])
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal})
     types = map(_jax_type_of_value, args)
     all(T -> T isa Type, types) ||
         _jax_error("`promote_type` requires type arguments", _jax_where(ctx))
-    _jax_type_value(_jax_type_call(ctx, promote_type, types...))
+    _jax_type_value_from(_jax_type_call(ctx, promote_type, types...), args)
 end
 # `Base.nonmissingtype(eltype(labels))`, a column's element type without
 # `Missing`. Its own code splits the `Union` with `<:` on type values, which
@@ -13187,7 +13217,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Base.nonmissingtype),
     T = length(args) == 1 ? _jax_type_of_value(only(args)) : nothing
     T isa Type || _jax_error("`nonmissingtype` of `", join((a.T for a in args), ", "),
                              "`, which is not one type", _jax_where(ctx))
-    _jax_type_value(Base.nonmissingtype(T))
+    _jax_type_value_from(Base.nonmissingtype(T), args)
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(floatmax), args::Vector{_PyVal})
     # `floatmax(T)` of a type, or `floatmax(x)` of a value's type.
@@ -14489,7 +14519,7 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
     names, body, mod, inputs = source
     # A closure over the callee would be of a type of its own for each.
     held = Ref{Any}(callee)
-    _jax_inside_call(ctx, callee, Any[_jax_argument_type(a) for a in args]) do
+    _jax_inside_call(ctx, callee, args, Any[_jax_argument_type(a) for a in args]) do
         f = held[]
         ctx.host === nothing ||
             return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
@@ -14508,20 +14538,34 @@ end
 
 # `translate()`, the code of a call of `f`, unless the call belongs to a
 # recursion without an end (`_translation_endless`).
-Base.@nospecializeinfer function _jax_inside_call(translate, ctx::_JaxContext, @nospecialize(f), types)
+Base.@nospecializeinfer function _jax_inside_call(translate, ctx::_JaxContext, @nospecialize(f), args, types)
     signature = Tuple{Core.Typeof(f),types...}
     endless = _translation_endless(_JAX_SOURCE_CALLS, signature)
     endless === nothing || _jax_error("the function `", f, "` ", first(endless), ". Its translation follows every ",
         "call, so it has no end. Use a loop", _jax_where(ctx))
+    push!(_JAX_OPEN_PARAMETERS, _jax_open_parameters(f, args, types))
     push!(_JAX_SOURCE_CALLS, signature)
     try
         return translate()
     finally
         pop!(_JAX_SOURCE_CALLS)
+        pop!(_JAX_OPEN_PARAMETERS)
     end
 end
 # The calls of helpers being translated, outermost first, by signature.
 const _JAX_SOURCE_CALLS = Any[]
+# For each of these calls, the types in `where V` that an array of unknown storage gives: `V` is
+# `Vector{Float64}` in the translation of `f(v::V) where V`, and a view gives Julia another `V`.
+const _JAX_OPEN_PARAMETERS = Vector{Any}[]
+Base.@nospecializeinfer function _jax_open_parameters(@nospecialize(f), args, types)
+    bounds = Any[(S = _jax_isa_type(a)) == _jax_unwidened_type(a) ? T : S for (a, T) in _zip(args, types)]
+    _all_of(((S, T),) -> S === T, _zip(bounds, types)) && return Any[]
+    found = _jax_selected_methods(f, types)
+    length(found) == 1 || return Any[]
+    sig = (only(found)::Core.MethodMatch).method.sig
+    parameters(given) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), Tuple{_jax_callable_type(f),given...}, sig)[2]
+    Any[P for (P, S) in _zip(parameters(types), parameters(bounds)) if P isa Type && P !== S]
+end
 
 # Each registry sees only some methods of `f`. A positional call can select
 # either kind of record, or a more specific method with no record at all.
@@ -15559,7 +15603,7 @@ Base.@nospecializeinfer function _jax_lowered_call(ctx::_JaxContext, @nospeciali
     push!(_JAX_LOWERING_STACK, key)
     try
         held = Ref{Any}(f)
-        return _jax_inside_call(() -> _jax_lowered_call_body(ctx, held[], args, types), ctx, f, types)
+        return _jax_inside_call(() -> _jax_lowered_call_body(ctx, held[], args, types), ctx, f, args, types)
     finally
         pop!(_JAX_LOWERING_STACK)
     end
@@ -16153,7 +16197,7 @@ for (f, position) in ((first, 1), (last, 0))
 end
 
 function _jax_call_positional(ctx::_JaxContext, ::typeof(Core.apply_type), args::Vector{_PyVal})
-    _jax_type_value(_jax_type_call(ctx, Core.apply_type, map(a -> _jax_static_parameter(ctx, a), args)...))
+    _jax_type_value_from(_jax_type_call(ctx, Core.apply_type, map(a -> _jax_static_parameter(ctx, a), args)...), args)
 end
 # `x isa AbstractVector{<:Real}` lowers to `TypeVar(:T, Real)`, an
 # `apply_type` over it and a `UnionAll`: types built while emitting from
