@@ -625,9 +625,9 @@ Base.@nospecializeinfer function _shared_data_plate(
     canon_id(ig, only(inner.want).id) in same &&
         push!(one_object, canon_id(g, only(recipe.outputs).id))
     any(q -> q.op isa _SharedCall, rewritten) || return recipe
-    id = Ref(minimum((q.id for q in rewritten); init = 0))
+    fresh = _FreshIds(rewritten)
     private = _with_private_values(ig)
-    rewritten = _kept_cell_recipes(private, rewritten, compared, readable, () -> id[] -= 1)
+    rewritten = _kept_cell_recipes(private, rewritten, compared, readable, fresh)
     shared = _position_cell_kernel(_partial_subplan(private, inner.have, inner.want, rewritten),
                                    readable)
     Recipe(recipe.id, recipe.inputs, recipe.outputs,

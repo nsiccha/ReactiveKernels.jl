@@ -166,12 +166,14 @@ reading entries would hide those reads. `f` is a function bound to a global
 name, which the generated code calls (it prints in `code_expr`).
 
 A cut computes the values `args` name even when nothing it returns needs them,
-when it can compute them from its boundary. A split plan (bound data, a
-partition's prefix and residual, `vectorize`'s shared work) runs the check on
-the side that reads the input. A graph derived from this one (a query's cell
-or partition graph, `compose`, `rename`, a call of this kernel inside another)
-keeps the check on the same value, and runs it in each cut that takes that
-value as an input.
+when it can compute them from its boundary. Where `input` is bound, the check runs
+once when the data is bound, or at each call if one of its other arguments is
+given there. Another split plan (a partition's prefix and residual,
+`vectorize`'s shared work, [`data_split`](@ref)) runs the check on the side that
+reads the input, or on the other side if only that one has all arguments. A graph
+derived from this one (a query's cell or partition graph, `compose`, `rename`, a
+call of this kernel inside another) keeps the check on the same value, and runs it
+in each cut that takes that value as an input.
 
 ReactiveKernelsPPL checks that a model's packed point holds its binding's
 packed total: `input_check!(spec, :unconstrained, _ppl_check_packed,
@@ -4071,9 +4073,7 @@ end
 function _plate_cell_plan(p::Plan)
     any(r -> length(r.outputs) > 1, p.recipes) || return p
     g = p.graph
-    graph = Graph(copy(g.values), copy(g.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-        copy(g.aliases), g.version, nothing, copy(g.checks))
+    graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
         if length(r.outputs) == 1
@@ -9128,7 +9128,7 @@ function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source
         f = c.f isa _AuthoredCallCheck ?
             typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
-            map(a -> a isa Value ? mapped[a.id] : a, c.args)))
+            map(a -> a isa Value ? mapped[a.id] : a, c.args), c.owed))
     end
     graph
 end

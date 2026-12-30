@@ -357,12 +357,11 @@ Base.@nospecializeinfer function _weighted_cell_kernel(@nospecialize(op::_Author
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
                           zip(inner.recipes, cell.lowered_recipes)))
     ig = inner.graph
-    ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
-               copy(ig.aliases), ig.version, nothing, copy(ig.checks))
+    ig = _graph_copy(ig)
     value = only(inner.want)
     weight = value!(ig, name, weight_type)
     weighted = value!(ig, Symbol(value.name, :_weighted), ordered ? _CountedCell : result_type)
-    id = minimum((r.id for r in inner.recipes); init = 0) - 1
+    id = _first_fresh_id(inner.recipes)
     inputs = ports === nothing ? copy(inner.have) : inner.have[ports]
     push!(inputs, weight)
     if ordered
@@ -967,12 +966,11 @@ function _grouped_sum_candidates(p::Plan, bound::Vector{Value})
         push!(claimed, rows)
     end
     isempty(by_result) && return p
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    copied = _graph_copy(g)
     available = copy(have)
     dataonly = Set(cid(v) for v in bound)
     recipes = Recipe[]
-    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    fresh = _FreshIds(p.recipes)
     for r in p.recipes
         choice = length(r.outputs) == 1 ? get(by_result, cid(only(r.outputs)), nothing) : nothing
         if choice !== nothing
@@ -994,12 +992,10 @@ function _grouped_sum_candidates(p::Plan, bound::Vector{Value})
                 if length(alt.inputs) == 2
                     offset = last(alt.inputs)
                     total = value!(copied, Symbol(result.name, :_offset_sum), valtype(result))
-                    push!(recipes, Recipe(next_id, (subtotal, offset), (total,), +, 0.0,
+                    push!(recipes, Recipe(fresh(), (subtotal, offset), (total,), +, 0.0,
                         nothing, false, Expr(:call, :+, subtotal.name, offset.name)))
-                    next_id -= 1
                 end
-                r = Recipe(next_id, (direct, total, subtotal), r.outputs, _grouped_sum_default, 0.0, nothing, false)
-                next_id -= 1
+                r = Recipe(fresh(), (direct, total, subtotal), r.outputs, _grouped_sum_default, 0.0, nothing, false)
             end
         end
         push!(recipes, r)
