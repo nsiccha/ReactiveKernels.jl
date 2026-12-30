@@ -3,10 +3,10 @@
 # of later calls. The gradient reuses one shadow per cache slot across calls
 # (DifferentiationInterface's `Cache` context), so a matrix product's buffer
 # needs Enzyme's reverse BLAS rules to clear the shadow of the output they
-# overwrite. The Enzyme dogfood line has that repair
-# (`blas_overwritten_output`); registered Enzyme keeps the `NaN` in the
-# shadow (Enzyme snag `reverse-blas-rul-f21de298`, ReactiveKernels snag
-# `rkppl-samplerque-d71bddde`). Runs through
+# overwrite. Enzyme's `blas_overwritten_output` repair clears that shadow
+# (Enzyme snag `reverse-blas-rul-f21de298`, ReactiveKernels snag
+# `rkppl-samplerque-d71bddde`). A build without the marker can also
+# recover in this test. Runs through
 # `test/run_nonallocating_integration.jl`.
 using ReactiveKernels
 using MutatingFunctions
@@ -54,16 +54,16 @@ end
 same_bits(a, b) = a[1] === b[1] && all(map(===, a[2], b[2]))
 
 @testset "a non-finite adjoint does not reach later non-allocating gradients" begin
-    # gemv: registered Enzyme keeps the `NaN` with OpenBLAS 0.3.29 and later
-    # and not with 0.3.23, so without the repair the outcome depends on the
-    # Julia build and is not asserted. gemm keeps it with every build.
+    # Without the repair, gemv kept the `NaN` with OpenBLAS 0.3.29 and
+    # later but recovered with 0.3.23. Keep its check tied to the marker.
+    # The gemm case must recover bit for bit on every build.
     cases = (("matrix-vector product", nf_vector_spec, :u,
               (; X = NF_X, y = [0.2, 0.7, 0.5]),
               [0.3, -0.2], [900.0, 0.0], false),
              ("matrix-matrix product", nf_matrix_spec, :B,
               (; X = NF_X, Y = [0.2 0.6; 0.7 0.1; 0.5 0.4]),
               [0.3 0.1; -0.2 0.4], [900.0 0.0; 0.0 0.0], true))
-    for (label, spec, active, bound, good, bad, every_build) in cases
+    for (label, spec, active, bound, good, bad, is_gemm) in cases
         @testset "$label" begin
             initial, nonfinite, again = nf_gradients(spec, active, bound, good, bad;
                                                      nonallocating = true)
@@ -71,10 +71,8 @@ same_bits(a, b) = a[1] === b[1] && all(map(===, a[2], b[2]))
             @test isnan(nonfinite[1])
             @test !all(isfinite, nonfinite[2])
             @test isfinite(initial[1]) && all(isfinite, initial[2])
-            if NF_BLAS_REPAIRED
+            if is_gemm || NF_BLAS_REPAIRED
                 @test same_bits(again, initial)
-            elseif every_build
-                @test_broken same_bits(again, initial)
             end
             # The ordinary kernel writes a fresh product on every call.
             ordinary = nf_gradients(spec, active, bound, good, bad;

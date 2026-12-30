@@ -920,9 +920,12 @@ Base.@nospecializeinfer function _kernel_add!(
                          for (actual, result) in zip(outs, child_outputs)
                          if guarded || !_kernel_assignment_identity(child_graph, actual, result))
     cloned = Dict{ValueId,Value}()
+    # An input recovered by an inverse can have a check of its own.
+    formals = Set{ValueId}()
     for id in sort!(collect(keys(child_graph.values)))
         value = child_graph.values[id]
         class = canon_id(child_graph, id)
+        value.declaration !== nothing && value.declaration.role === :input && push!(formals, class)
         name = scope === nothing ? value.name :
             class in apart && (value.name === _KERNEL_RETURN_PORT ||
                                !_generated_value_name(value.name)) ||
@@ -938,15 +941,20 @@ Base.@nospecializeinfer function _kernel_add!(
     # chains remain valid if a later boundary attachment reparents their final
     # canonical representative.
     for id in sort!(collect(keys(child_graph.aliases)))
+        root = canon_id(child_graph, id)
         # A converted value and its input are one value in the child already.
-        _input_assignment(child_graph.values[id]) &&
-            _kernel_join!(graph, cloned[id], cloned[canon_id(child_graph, id)])
-        _kernel_inline_alias!(
-            graph,
-            cloned[id],
-            cloned[canon_id(child_graph, id)],
-            "internal alias",
-        )
+        # A typed local can likewise be the sole producer of an unannotated
+        # result. The copied recipe still assigns to that local. Rebuilding
+        # the alias as an assignment in the other direction would create
+        # another conversion and a reverse identity for reading the result.
+        if _input_assignment(child_graph.values[id]) ||
+                (_converts(cloned[id].declaration) && cloned[root].declaration === nothing &&
+                 valtype(cloned[id]) === valtype(cloned[root]) && !(root in formals) &&
+                 _sole_assignment(child_graph, root, id))
+            _kernel_join!(graph, cloned[id], cloned[root])
+        else
+            _kernel_inline_alias!(graph, cloned[id], cloned[root], "internal alias")
+        end
     end
     for (actual, formal) in zip(call_inputs, child_inputs)
         _kernel_inline_alias!(graph, cloned[formal.id], actual, "input")
@@ -1037,6 +1045,13 @@ Base.@nospecializeinfer function _kernel_add!(
     # The splice added aliases and recipes only, so the producer index is stale
     # only where an alias moved a class that already had producers.
     _reindex_rerooted_producers!(graph)
+end
+
+function _sole_assignment(g::Graph, root::ValueId, id::ValueId)
+    producers = producers_of(g, root)
+    length(producers) == 1 || return false
+    r = g.recipes[only(producers)]
+    length(r.outputs) == 1 && only(r.outputs).id == id
 end
 
 # A SINGLE-DEFINITION bare-identity recipe `b = a` (RHS a bare port, not a call) makes `b` a
@@ -5916,8 +5931,8 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
         Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
     _kernel_closure_literals!(scope, canonical, home)
-    entry = _image_shared_closure(key, scope)
-    if entry === nothing
+    S = _image_shared_closure(key, scope, T)
+    if S === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
             index = findfirst(e -> _kernel_same_scope(first(e), scope), entries)
@@ -5926,16 +5941,23 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
         end
         target = _image_target_module()
         target === nothing || _record_image_closure!(target, key, entry)
+        S = _kernel_closure_type(T, last(entry))
     end
-    wrapper = last(entry)
-    wrapper === T.name.wrapper && return f
+    (S === nothing || S === T) && return f
+    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+end
+
+# Can this closure wrapper hold the caller's captures, in the same fields?
+Base.@nospecializeinfer function _kernel_closure_type(@nospecialize(T::DataType),
+                                                      @nospecialize(wrapper))
+    wrapper === T.name.wrapper && return T
     # A captured variable that Julia keeps in a box, because it is assigned more than once, has
     # no parameter in the closure's type: one source can give types with more of them or fewer.
-    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return f
+    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return nothing
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
-        return f
-    _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+        return nothing
+    S
 end
 
 # The generated names of `source` that say what it computes, each with its number: a macro may give

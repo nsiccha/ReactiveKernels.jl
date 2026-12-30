@@ -42,13 +42,15 @@ results[1]
 - A plain number is the same for all items, and so is an array marked `Shared`. It is read where it is, also where the method passes it on inside a tuple. An item gets a copy only if a branch or a loop gives the array's name another value, or a step writes into it.
 - A value that is a tuple is given as a tuple of such arrays, and a named tuple by its names.
 
-`failures` holds 0 for an item that succeeded, a position in `error_sites(walk)` for a failure the method states, and a negative number when an array operation failed. -1 means that the storage ran out. Where that happens in a call that has a position in `error_sites`, the item reports the position.
+`failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 
-An error that the item's code throws, such as `x[r]` with a position outside of `x`, ends only that item on a graphics card. Its number is -9, and the other items give their results. -9 can also mean that the storage ran out first and that the code then read an entry that is not there. Do not use the results of an item with any number but 0. CUDA also prints a line for such an error. Which functions throw depends on the device: `sqrt(-1.0)` does on an NVIDIA card, and gives `NaN` on `CPU()` with KernelAbstractions 0.10. On ordinary arrays without a backend, an error ends `launch!` instead, unless the item had failed before.
+On a graphics card, an exception ends only that item with -9. CUDA also prints the error. This can happen when `x[r]` is out of range, even if storage ran out first. Use results only for items with 0. Which functions throw depends on the device. For example, `sqrt(-1.0)` throws on an NVIDIA card and gives `NaN` on `CPU()` with KernelAbstractions 0.10. Without a backend, an uncaught error ends `launch!` unless the item already failed.
 
 ## Arrays inside a kernel
 
 A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.
+
+On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
 
 ## How much storage
 

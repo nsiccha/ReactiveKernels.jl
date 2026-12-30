@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
+  such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
+  observations and weights. It used to report that the helper wrote into its input.
+
+## 0.1.13
+
+- When two empty sums share a factor, `gradient_kernel` now keeps their
+  contribution to its slope at zero. With `w = 1 / q[2]` at `q[2] == 0`,
+  two empty plates using `w` could give a slope of `NaN` in `q[2]`.
+  A use of `w` outside the sums still contributes its own slope.
+
 ## 0.1.12
 
 - `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,

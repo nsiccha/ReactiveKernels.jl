@@ -783,6 +783,9 @@ mutable struct _JaxScope
     # The argument and broadcast checks this scope has emitted, with the position
     # and text of their lines (`_jax_check_once!`).
     checked::Dict{String,Tuple{Int,Vector{String}}}
+    # The accesses of its function that take another form once the function is
+    # complete, by their code (`_jax_note_access!`).
+    noted_accesses::Dict{String,@NamedTuple{source::String, pieces::Vector{String}}}
 end
 _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
     _JaxScope(String[], 1, parent === nothing ? Set{String}() : copy(parent.used),
@@ -798,7 +801,9 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               "", Tuple{String,String}[],
               same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
               @NamedTuple{call::String, guards::Vector{String}, name::String}[],
-              Dict{String,Tuple{Int,Vector{String}}}())
+              Dict{String,Tuple{Int,Vector{String}}}(),
+              parent === nothing ? Dict{String,@NamedTuple{source::String, pieces::Vector{String}}}() :
+                                   parent.noted_accesses)
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
 # fixes (`vcat(a, b)` of scalars), or matrices of a fixed shape. Every stored
@@ -2592,8 +2597,8 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         end
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
-    # A scalar index into an axis that may be empty, in code that may never
-    # run (`_jax_empty_axis_access`).
+    # A scalar index into an axis that may be empty, in code that JAX may
+    # trace and never run (`_jax_empty_axis_access`).
     access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target,
                            access = _jax_empty_axis_reports(access))
@@ -2622,6 +2627,7 @@ function _jax_entry_before_branch(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
                                   access = nothing)
     scope = ctx.scope
     (ctx.host === nothing && scope.conditional_arm && !x.static) || return v
+    access !== nothing && access.noted && (access = nothing)
     source = x.code
     occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", source) && _all_of(p -> occursin(r"^\d+$", p), parts) ||
         return v
@@ -5020,12 +5026,12 @@ end
 # A statement without the checks of its accesses in their empty-axis form
 # (`_jax_empty_axis_select`), and those checks: the shape test under which an
 # access has entries, where its check holds, and its message. None where the
-# statement decides anything else in Python, as an access may then not run.
+# statement decides anything but such shapes in Python, as an access may then
+# not run.
 function _jax_empty_access_checks(line::String)
     checks = NTuple{3,String}[]
-    tests = count(r"\bif\b", line)
-    (tests == 0 || tests != count(_PY_EMPTY_ACCESS, line) || occursin(r"\b(?:lambda|for)\b", line)) &&
-        return line, checks
+    (!occursin(_PY_EMPTY_ACCESS, line) || count(r"\bif\b", line) != count(_PY_SHAPE_TEST, line) ||
+     occursin(r"\b(?:lambda|for)\b", line)) && return line, checks
     bare = line
     while (m = match(_PY_EMPTY_ACCESS, bare)) !== nothing
         from = m.offset + ncodeunits(m.match)
@@ -6702,6 +6708,15 @@ function _jax_integer_dtype_test(code, T)
     end
     code * " == " * _jax_dtype(T)
 end
+# The type that the array type `T` declares for its entries. `eltype` gives `Any` where `T` leaves
+# it open. A bound that is an array type, as in `AbstractVector{<:AbstractVector{Float64}}`, still
+# states the dimensions of the entries.
+function _jax_declared_eltype(@nospecialize(T))
+    E = eltype(T)
+    E === Any && Base.unwrap_unionall(T) isa DataType || return E
+    bound = _jax_parameter_bound(T, AbstractArray, 1)
+    bound isa Type && bound <: AbstractArray ? bound : E
+end
 function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     S = _jax_argument_type(x)
     alternatives = _jax_authored_type_alternatives(x)
@@ -6727,8 +6742,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         rank = try ndims(E) catch; nothing end
         rank === nothing && _jax_error("checking authored array rank for ", T)
         R += rank
-        E = eltype(E)
+        E = _jax_declared_eltype(E)
     end
+    ragged = _stored_array(T) && _stored_array(_jax_declared_eltype(T))
     api = ctx.host === nothing ? "jnp" : "np"
     # A static scalar of a function may be a prepared `StaticInt`, an `int`
     # that converts to the default integer: one of a `Bool` or a sized integer
@@ -6749,12 +6765,12 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         R -= 1
     end
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
-    if ctx.host !== nothing && _jax_ragged(T)
+    if ctx.host !== nothing && ragged
         row = "np.asarray(_rk_item)"
         dtype = _jax_authored_dtype_test(ctx, row * ".dtype", E)
         valid = "all(" * row * ".ndim == " * string(R - 1) * " and (" * dtype *
                 ") for _rk_item in " * x.code * ")"
-    elseif ctx.mod.layout === :chains && _jax_ragged(T)
+    elseif ctx.mod.layout === :chains && ragged
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         packed = "jnp.asarray(" * x.code * ".values)"
         packed_dtype = _jax_authored_dtype_test(ctx, packed * ".dtype", E)
@@ -9922,11 +9938,43 @@ function _jax_signed_division(ctx::_JaxContext, f, x::_PyVal, y::_PyVal, @nospec
     dtype = known ? _host_dtype(R) : _jax_dtype(R)
     helper * "(" * join((x.code, y.code, repr(string(f)), dtype), ", ") * ")"
 end
+# From Julia 1.13 on, `mod` of a finite number by an infinite one is that number. Before, and in
+# `jnp.mod`, it is infinite where the two have opposite signs.
+const _JAX_MOD_KEEPS_FINITE = mod(-1.0, Inf) == -1.0
+const _JAX_MOD = raw"""
+def _rk_mod(x, y):
+    # Julia's `mod`: a finite number is its own remainder by an infinite one.
+    return jnp.where(jnp.isinf(y) & jnp.isfinite(x), x, jnp.mod(x, y))
+"""
+_jax_finite_literal(v::_PyVal) = isfinite(something(tryparse(Float64, v.code), Inf))
+# `rem(x, y, RoundNearest)` as Base computes it, from the exact `rem(x, 2y)`. A quotient `x / y`
+# rounded first can lie on the other side of a half.
+const _JAX_REM_NEAREST = raw"""
+def _rk_rem_nearest(x, y):
+    # Julia's `rem(x, y, RoundNearest)`: `x - n * y`, without rounding, for the whole number
+    # `n` nearest to `x / y`, the even one of two.
+    r, p = jnp.fmod(x, 2 * y), jnp.where(y < 0, -y, y)
+    r = jnp.where(x < 0, -r, r)
+    r = jnp.where(2 * r > p, jnp.where(2 * (r - p) >= p, r - p - p, r - p), r)
+    return jnp.where(x < 0, -r, r)
+"""
+# A remainder of floats by the helper `name`. That of values known while tracing stays known: NumPy
+# computes it.
+function _jax_float_remainder(ctx::_JaxContext, name, text, x::_PyVal, y::_PyVal)
+    known = _jax_known(ctx, x) && _jax_known(ctx, y)
+    helper = (known ? _host_helper! : _jax_helper!)(ctx, name, text)
+    code = helper * "(" * _jax_args(_PyVal[x, y]) * ")"
+    known || return code
+    E = _jax_return_type(rem, Any[_jax_eltype(x.T), _jax_eltype(y.T)])
+    _host_float_value(code, _jax_is_array(x.T) || _jax_is_array(y.T) ? Vector{E} : E)
+end
 # `rem(x, y)` and `mod(x, y)`. Of integers of two types both have the value that
 # `Int64`s give, in a type of their own (`mod(n, 7)` of an `Int32` n is an `Int64`).
 function _jax_remainder_code(ctx::_JaxContext, f, x::_PyVal, y::_PyVal; broadcast = nothing)
-    call(x, y) = _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
     X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
+    keeps_finite = f === mod && _JAX_MOD_KEEPS_FINITE && Y isa Type && Y <: AbstractFloat && !_jax_finite_literal(y)
+    call(x, y) = keeps_finite ? _jax_float_remainder(ctx, "_rk_mod", _JAX_MOD, x, y) :
+        _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
     mixed = _jax_mixed_integers((x, y))
     R = mixed ? _jax_return_type(f, Any[X, Y]) : nothing
     if mixed && _jax_fixed_integer(R)
@@ -11685,20 +11733,14 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(only), args::Vector{_PyVa
         return _jax_traceable_or_lowered(ctx, only, args)
     _jax_traceable_call(ctx, _only_indexed, args)
 end
-# `rem(x, y, mode)`: the remainder of the division rounded by `mode`.
+# `rem(x, y, mode)`: the remainder of the division rounded by `mode`. Base states the other modes
+# through `rem(x, y)` and `mod`.
 function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal})
     length(args) == 2 && return _jax_result(rem, args, "jnp.fmod(" * _jax_args(args) * ")")
-    length(args) == 3 && args[3].T isa Type && args[3].T <: RoundingMode ||
+    length(args) == 3 && args[3].T === RoundingMode{:Nearest} && args[1].T === args[2].T &&
+        args[1].T isa Type && args[1].T <: Union{Float32,Float64} ||
         return _jax_traceable_or_lowered(ctx, rem, args)
-    x, y = args[1].code, args[2].code
-    code = args[3].T === RoundingMode{:Down} ? "jnp.mod(" * x * ", " * y * ")" :
-        args[3].T === RoundingMode{:ToZero} ? "jnp.fmod(" * x * ", " * y * ")" :
-        args[3].T === RoundingMode{:Up} ? _py_infix("-", [x, _py_infix("*", [y, "jnp.ceil(" *
-            _py_infix("/", [x, y]) * ")"])]) :
-        args[3].T === RoundingMode{:Nearest} ? _py_infix("-", [x, _py_infix("*", [y, "jnp.round(" *
-            _py_infix("/", [x, y]) * ")"])]) :
-        _jax_error("`rem` with the rounding mode `", args[3].T, "`", _jax_where(ctx))
-    _jax_result(rem, args, code)
+    _jax_result(rem, args, _jax_float_remainder(ctx, "_rk_rem_nearest", _JAX_REM_NEAREST, args[1], args[2]))
 end
 
 # `round(x, mode)` of a floating-point number is one too. Base has an LLVM instruction for each of
@@ -13744,6 +13786,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
     lines = String["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
     push!(lines, "    return " * v.code)
+    lines = _jax_closed_lines(scope, lines)
     push!(ctx.mod.helpers, host ? _host_helper_text(ctx, join(lines, "\n")) : join(lines, "\n"))
     ctx.mod.helper_names[key] = (name, ctx.mod.trace_raises != raises_before)
     _jax_shared_guard_check(ctx, name)
@@ -13949,7 +13992,7 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     lines = ["def " * name * "(" * join(params, ", ") * "):"]
     append!(lines, scope.lines)
     push!(lines, "    return " * (pack ? first(_jax_port_pack(inner, result)) : result.code))
-    join(lines, "\n"), result
+    join(_jax_closed_lines(scope, lines), "\n"), result
 end
 
 # A rule's helpers are shared by its call sites and translated with traced
@@ -15245,7 +15288,7 @@ Base.@nospecializeinfer function _jax_named_function!(ctx, @nospecialize(f), nam
         if contextual
             _each(line -> _jax_emit!(ctx, line), lines)
         else
-            push!(ctx.mod.helpers, join(lines, "\n"))
+            push!(ctx.mod.helpers, join(_jax_closed_lines(scope, lines), "\n"))
         end
         cached = (name, result, bounds, effects, flat, identity, written, laned,
                   ctx.mod.trace_raises != raises_before)
@@ -16080,9 +16123,8 @@ for (f, position) in ((first, 1), (last, 0))
                              " entry of an empty vector", BoundsError)
         # A padded vector's last entry is the one at its length.
         isempty(x.extent) || $position == 1 ||
-            return _PyVal(_py_atom(x.code) * "[" * _py_infix("-", [x.extent, "1"]) * "]",
-                          eltype(x.T))
-        _PyVal(_py_atom(x.code) * ($position == 1 ? "[0]" : "[-1]"), eltype(x.T))
+            return _jax_end_entry(ctx, x, _py_infix("-", [x.extent, "1"]))
+        _jax_end_entry(ctx, x, $position == 1 ? "0" : "-1")
     end
 end
 
@@ -18149,6 +18191,12 @@ call. JAX refuses to compile a call without `checkify`; an eager call raises.
 The functions `rejecting` names still answer `-inf` at a numerical failure.
 `bind_gradient` wraps each chain itself and raises.
 
+In every mode, a module function in an arm of your own `jax.lax.cond` that is
+not taken may read or write an entry of an empty array, as `x[1]` and `last(x)`
+do. JAX traces both arms, so the module gives such an access a value of the
+right shape and a check that fails where the function runs. `maximum(x)` and
+`x[ids]` still stop the trace of an empty `x`.
+
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
 `checkify.debug_check`: `jax.jit` and `jax.vmap` of a module function compile
@@ -19703,7 +19751,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
     end
     append!(lines, scope.lines)
     returned === nothing || push!(lines, "    return " * returned)
-    lines, JAXFunction(name, inputs,
+    _jax_closed_lines(scope, lines), JAXFunction(name, inputs,
                        Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(p.want, wants)])
 end
 

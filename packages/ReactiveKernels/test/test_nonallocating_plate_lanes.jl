@@ -761,8 +761,12 @@ end
         saved = deepcopy(args)
         value, _ = ad_value_and_gradient!(ad, g, args...)
         refvalue, _ = ad_value_and_gradient!(plain, refg, args...)
-        # The value returned beside the gradient is the primal's.
-        @test value === k(args...) === pl_selection(args...)
+        primal = k(args...)
+        @test primal === pl_selection(args...)
+        # Enzyme can start the SIMD sum with one square where Base uses two.
+        # For these selections the two groupings differ by at most one ulp.
+        @test value isa typeof(primal)
+        @test prevfloat(primal) <= value <= nextfloat(primal)
         @test refvalue ≈ value
         # Repeated positions accumulate; clamped entries contribute nothing.
         @test g ≈ refg
