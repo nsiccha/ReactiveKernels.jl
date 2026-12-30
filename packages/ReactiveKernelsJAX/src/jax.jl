@@ -1709,8 +1709,18 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
     f isa Union{Symbol,GlobalRef,QuoteNode} || Meta.isexpr(f, (:., :curly)) || return false
     f = _jax_resolve(ctx, f)
     f isa Type && return f <: Array
-    any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) ||
-        length(arguments) > 1 && any(g -> g === f, (+, -, *, /))
+    any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) && return true
+    length(arguments) > 1 && any(g -> g === f, (+, -, *, /)) && return true
+    k = _jax_gives_back(f, arguments)
+    k != 0 && _jax_fresh_array(ctx, arguments[k])
+end
+# Which argument a call of `f` writes alone and gives back, or 0: 1 for `add!(add!(zeros(2), a), b)`.
+function _jax_gives_back(@nospecialize(f), arguments)
+    f isa Function && !isempty(arguments) && !_any_of(a -> Meta.isexpr(a, (:kw, :parameters, :...)), arguments) || return 0
+    effect = _call_effect(f, Any[Any for _ in arguments], 0, (), _StoreMemo())
+    (effect.loose || !isempty(effect.maybe) || isempty(effect.own)) && return 0
+    k = first(first(effect.own))
+    _all_of(p -> p === (k, 0), effect.own) && _all_of(p -> p === (k, 0), effect.written) ? k : 0
 end
 # The type of a local, or of a field of one; `nothing` where source does not tell.
 function _jax_source_type(ctx::_JaxContext, ex)
@@ -5700,6 +5710,7 @@ end
 # The global a call's head names in module `mod`: `nothing` for a name in
 # `shadowed` (a local of the source) or one the module does not define.
 function _jax_static_callee(mod::Module, head, shadowed)
+    head isa Function && return head    # in a body read back from lowered code
     head isa QuoteNode && return head.value
     head isa GlobalRef && return isdefined(head.mod, head.name) ? getglobal(head.mod, head.name) : nothing
     head isa Symbol && return head in shadowed || !isdefined(mod, head) ? nothing : getglobal(mod, head)
@@ -5723,6 +5734,9 @@ Base.@nospecializeinfer _jax_written_position(@nospecialize(f)) = f === filter! 
 Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::Dict{Tuple{Any,Int},Bool};
                                                  perhaps = false, returned = nothing, call = nothing)
     k == _jax_written_position(f) && return true
+    # What a package says of all methods of its function (`_traceable_form` with `Val{:writes}`).
+    said = _rw_said(f, 1:k)
+    said === nothing || return _any_of(p -> first(p) == k, said.written)
     # What no method writes, this call does not.
     call === nothing || _jax_may_write(f, k, memo; perhaps, returned) || return false
     key = (call === nothing ? typeof(f) : call, perhaps ? -k : k)
@@ -14637,6 +14651,21 @@ Base.@nospecializeinfer function _jax_recorded_source(@nospecialize(f), types, k
     nothing
 end
 
+# The source of a plain function with a `for` loop, read back from its lowered code, or `nothing`.
+# `_jax_lowered_call` translates one without a loop, statement by statement.
+Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
+    f isa Function && Base.issingletontype(typeof(f)) && !_record_library_module(_parentmodule(f)) || return nothing
+    infos = try _jax_lowered_code(f, types) catch; return nothing end
+    length(infos) == 1 && _lowered_control(only(infos)).cyclic_or_exceptional || return nothing
+    source = _lowered_source(f, types; loops = true)
+    source isa Tuple && last(source) === nothing || return nothing
+    names, body, mod = source
+    names, _jax_spelled_ranges(body), mod
+end
+# `1:n`, which lowered code has as a call of the object `:`.
+_jax_spelled_ranges(ex) = ex isa Expr ? Expr(ex.head, Any[ex.head === :call && i == 1 && a === (:) ? :(:) :
+    _jax_spelled_ranges(a) for (i, a) in enumerate(ex.args)]...) : ex
+
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
 Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal},
@@ -14652,6 +14681,7 @@ Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecia
     # that declares keyword formals binds the call's keywords. Without them
     # the call keeps its translation from lowered code.
     source === nothing && (source = _provided_source(f, types))
+    source === nothing && isempty(kw) && (source = _jax_loop_source(f, types))
     source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
@@ -16574,6 +16604,8 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
+    _jax_names_operation(f, recipe) &&
+        return _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
     length(inputs) == 1 && _jax_is_array(only(inputs).T) &&
@@ -16594,6 +16626,16 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
         _jax_source_expr(ctx, stable.expr, stable.names, stable.values, stable.mod,
                          _jax_source_captures(op))
     _jax_split_outputs(ctx, recipe, v)
+end
+
+# Whether the source of a recipe only calls its operation, by a name that no module has: a kernel
+# made from another (`gradient_kernel`) calls the operations of that one.
+Base.@nospecializeinfer function _jax_names_operation(@nospecialize(f), recipe::Recipe)
+    source = recipe.source
+    Meta.isexpr(source, :call) && source.args[1] isa Symbol &&
+        source.args[2:end] == Any[_recipe_source_names(recipe)...] || return false
+    _, body, _ = _translation_op_body(f, _NO_KERNEL_SOURCE)
+    !_kernel_mentions(body, source.args[1])
 end
 
 Base.@nospecializeinfer _jax_source_module(@nospecialize(op::_KernelSourceOp)) =
