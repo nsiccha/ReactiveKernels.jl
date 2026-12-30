@@ -3292,6 +3292,16 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             push!(locals, endpoint_port)
             child = endpoint_port
         end
+        # Only the outer graph body of a plate is a straight block. Put
+        # each child's arguments and call behind the preceding cell locals.
+        # Prepending them to the block can schedule a later independent
+        # call in the child before its first read of a cell local.
+        if straight && ex.head === :block && !isempty(materialized)
+            for (name, T, rhs) in materialized
+                push!(rewritten, Expr(:(=), Expr(:(::), name, T), rhs))
+            end
+            empty!(materialized)
+        end
         push!(rewritten, child)
         push!(child_types, child_type)
     end

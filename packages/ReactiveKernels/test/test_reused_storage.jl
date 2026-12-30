@@ -362,6 +362,60 @@ end
     @test_throws BoundsError step(q, w, 1, fail_second)
 end
 
+@kernel rs_part(u::V, w::V) = begin
+    e = exp.(u)
+    c = buffered(w)
+    r = sum(log.(e)) + sum(c)
+end
+@kernel rs_called(q::V, w::V, n::Int) = begin
+    y = plate(1:n) do i
+        u = buffered(q .* i)
+        rs_part(u, w)
+    end
+end
+@kernel rs_half(u::V, w::V, g) = begin
+    e = exp.(u)
+    c = g(w)
+    r = sum(e) / sum(c)
+end
+@kernel rs_called_varying(q::V, w::V, n::Int, g) = begin
+    y = plate(1:n) do i
+        u = g(q .* i)
+        rs_half(u, w .* i, g)
+    end
+end
+@testset "a child reads the cell's array before the next call" for prep in (prepare, prepare_nonallocating)
+    called, varying, direct = prep(rs_called), prep(rs_called_varying), prep(rs_half)
+    q, w = [0.4, 0.3], [0.7, 0.4]
+    for n in (0, 1, 3)
+        @test called(q, w, n) ≈ Float64[sum(fresh(q .* i)) + sum(fresh(w)) for i in 1:n]
+        for g in (buffered, PROGRAM)
+            expected = Float64[sum(exp.(fresh(q .* i))) / sum(fresh(w .* i)) for i in 1:n]
+            @test Float64[direct(g(q .* i), w .* i, g) for i in 1:n] ≈ expected
+            @test varying(q, w, n, g) ≈ expected
+        end
+    end
+end
+
+@kernel rs_before(u::V, w::V, g) = begin
+    e = log.(u)
+    c = g(w)
+    r = sum(e) + sum(c)
+end
+@kernel rs_cell_order(q::V, w, n::Int, g) = begin
+    y = plate(1:n) do i
+        u = q .* i
+        rs_before(u, w, g)
+    end
+end
+@testset "the first error in a plate child" for prep in (prepare, prepare_nonallocating)
+    ordered = prep(rs_cell_order)
+    fail(x) = error("later call")
+    @test isempty(ordered([-1.0], [1.0], 0, fail))
+    @test_throws DomainError ordered([-1.0], [1.0], 1, fail)
+    @test_throws ErrorException ordered([1.0], [1.0], 1, fail)
+end
+
 # What does not read the position is computed once for all positions, in a loop of its own, and cells with
 # equal arguments share a call: each position reads the arrays after the calls of every cell.
 @kernel rs_position_two(theta, t) = begin
