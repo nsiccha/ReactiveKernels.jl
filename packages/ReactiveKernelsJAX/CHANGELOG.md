@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.49
+
+- **Fixed:** in a plain Julia function, `jax_source` can now pass a numeric
+  literal such as `[a b; c d]` to a helper with a separate method for
+  transposed vectors. Concatenation and arithmetic also keep the concrete
+  array type when Julia can infer it from the possible argument types.
+  Export still stops if a matrix and a transposed vector could select
+  different methods.
+
 ## 0.1.48
 
 - **Fixed:** When Julia could not infer that a helper `g` returned a number,

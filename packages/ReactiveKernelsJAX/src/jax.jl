@@ -8435,7 +8435,19 @@ Base.@nospecializeinfer function _jax_call_unnoted(ctx::_JaxContext, @nospeciali
         isempty(kw) || _jax_error("keyword calls on a reference-element buffer", _jax_where(ctx))
         return _jax_traceable_or_lowered(ctx, f, args)
     end
-    _jax_row_alias(f, args, _jax_call_keywords(ctx, f, args, kw))
+    result = _jax_row_alias(f, args, _jax_call_keywords(ctx, f, args, kw))
+    isempty(kw) ? _jax_computed_array(f, args, result) : result
+end
+# Infer from the same Julia types as dispatch. The translation can turn
+# rows into matrices, but hcat of transposed vectors can itself return a
+# transposed vector. A dense JAX result alone cannot prove it was an Array.
+Base.@nospecializeinfer function _jax_computed_array(@nospecialize(f), args, result)
+    result isa _PyVal && result.origin === nothing && result.T isa DataType &&
+        result.T <: Array{<:Number} && isconcretetype(result.T) || return result
+    _jax_one_of(f, (hvcat, hcat, vcat, +, -, *, /, _native_hvcat, _native_hcat, _native_vcat, _native_mul)) ||
+        return result
+    _jax_return_type(f, _vector(_jax_isa_type, Any, args)) === result.T ?
+        _jax_with_origin(result, (; known_array = true)) : result
 end
 Base.@nospecializeinfer function _jax_call_keywords(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal}, kw)
     if !isempty(kw)
