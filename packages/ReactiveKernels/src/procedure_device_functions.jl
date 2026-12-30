@@ -385,6 +385,13 @@ _traced(@nospecialize(f), known::IdDict{Any,Any}) = _looked_at(f, known).taken
 function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
     haskey(known, f) && return known[f]
     methods = _sources_of(f, known).methods
+    # A plain function can be called both on a whole array and on numbers, for
+    # example by `map`. Check the actual arguments before asking for Julia's arrays.
+    if isempty(methods) && _lowered_asks(f, known)
+        signatures = Any[m.sig for m in Base.methods(f)]
+        guarded = Tuple(_TracedMethod{S,0}(_AsksFor{false}()) for S in signatures)
+        return known[f] = (; julias = false, marked = Any[], taken = _TracedFunction(f, guarded, signatures))
+    end
     state(g, julias, code = ()) = (; julias, marked = Any[m.signature for m in _sources_of(g, known).methods], taken = _with_code(g, julias, code, _sources_of(g, known).signatures))
     circle = isempty(methods) ? Any[] : _circle(f, known)
     if !isempty(circle)
@@ -589,7 +596,9 @@ _own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(A
 # call with an array of the arena reaches in place of the first.
 function _takes_both(@nospecialize(f), has = _has_julias)
     f isa Function && !_ours_or_julias(_module_of(f)) || return false
-    signatures = Any[m.sig for m in methods(f)]
+    _different_methods(Any[m.sig for m in methods(f)], has)
+end
+function _different_methods(signatures, has)
     any(S -> _only_julias(S, has) && any(O -> !_only_julias(O, has) && typeintersect(S, O) !== Union{}, signatures), signatures)
 end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
@@ -597,12 +606,13 @@ _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_j
 function _level_of(@nospecialize(f), known)
     levels = get!(() -> IdDict{Any,Int}(), known, _own_level)
     get!(levels, f) do
-        maximum(g -> maximum(_own_level, _all_methods(g, known); init = 0), push!(_reached(f, known, _all_methods), f))
+        _lowered_asks(f, known) ? 2 : maximum(g -> maximum(_own_level, _all_methods(g, known); init = 0), push!(_reached(f, known, _all_methods), f))
     end
 end
 # Whether this names a marked function that asks for a type, or that calls one that does. That
 # of the entries of an array (level 1) is the same in a slot, unless the array is a list.
-_names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _asks_by_name(ex isa Function ? ex : value(ex), known, level)
+_names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) &&
+    (Meta.isexpr(ex, :macrocall) && _user_function(value(ex.args[1])) || _asks_by_name(ex isa Function ? ex : value(ex), known, level))
 _asks_by_name(x::Union{Tuple,NamedTuple}, known, level) = any(f -> _asks_by_name(f, known, level), x)
 _asks_by_name(@nospecialize(f), known, level) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) && _level_of(f, known) >= level
 # Whether this names a marked function that tells another kind of array from an `Array`, or that

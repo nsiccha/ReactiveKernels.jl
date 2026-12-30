@@ -31,6 +31,7 @@ end
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)
+    _leave!(known, _held_question(k.constants, known))
     known[:asks] = _asks_for_types(k)
     # Whether an answer that depends on the kind of an array can come from what the kernel is bound to.
     known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _tells_kind(ex, value) ||
@@ -743,14 +744,53 @@ function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), k, known)
+    _kernel_binding(k, k, known, !_may_write_state(k))
 end
-function _device_binding(c::KernelCallee, known = IdDict{Any,Any}())
-    k = _device_prepared(c)
-    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), c.prepared, known)
+function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_may_write_state(c.prepared))
+    _kernel_binding(_device_prepared(c), c.prepared, known, retry)
+end
+# A retry would repeat a write, even one in a helper of this kernel.
+# Decide before running the first step, using the original kernel for Julia.
+_may_keep_vectors(k) = false
+function _kernel_binding(k, original, known, retry)
+    if !retry
+        original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
+        _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
+    end
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), original, known)
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
+ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
+ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
+function _may_write_state(k)
+    known = IdDict{Any,Any}()
+    function writes(ex, value)
+        f = ex isa Function ? ex : value(ex)
+        _user_function(f) && _in_methods(_writes_state, typeof(f), known)
+    end
+    _found_at(writes, k) !== nothing
+end
+# A function given to the procedure itself is not a named call in the kernel.
+# Its declared type may identify it, as for a named function or a closed lambda.
+function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry)
+    known = IdDict{Any,Any}()
+    for types in calls, T in types
+        _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
+    end
+    _device_binding(c, known, retry)
+end
+function _input_function_asks(@nospecialize(T), known)
+    if T <: Function
+        isconcretetype(T) || return true
+        !_ours_or_julias(parentmodule(T)) && _in_methods(_type_question, T, known) && return true
+    end
+    T <: Union{Function,Tuple,NamedTuple} && isconcretetype(T) || return false
+    seen = get!(() -> Base.IdSet{Any}(), known, _input_function_asks)
+    T in seen && return false
+    push!(seen, T)
+    any(S -> _input_function_asks(S, known), fieldtypes(T))
+end
 # A kernel whose joined lists are copied, for a step that writes to its results.
 struct _OwnResults{K}
     kernel::K

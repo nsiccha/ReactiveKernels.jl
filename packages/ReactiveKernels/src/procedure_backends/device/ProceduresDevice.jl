@@ -165,12 +165,13 @@ function device_function(p::Procedure)
     union!(t.own, (names[n] for n in own))
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
+    asks = any(_asks_input, callees(p)) || any(n -> type_of(p, n) <: Function, p.inputs)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
-            Expr(:call, _own(n in own ? :load_own : :load_input), :arena, entry)
+            Expr(:call, _own(n in own ? :load_own : asks ? :load_as_given : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -276,6 +277,7 @@ end
     out
 end
 @inline load(arena::Arena, value::Number) = value
+@inline load(arena::Arena, f::F) where {F<:Function} = f
 @inline load(arena::Arena, values::Several) = _entries(load, arena, values)
 
 """
@@ -405,8 +407,15 @@ storage_types(p::Procedure) = (unique(Any[reduce(vcat, (_eltypes(v.type) for v i
 What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
-device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    _device_callees((c, calls) -> device_callee(c, externals), p)
+function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
+    # A retry starts the item again. A Julia function or an open call may
+    # keep state, and a write to kept storage may already be visible.
+    retry = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+    _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
+end
+_may_keep_state(c) = c isa Union{External,FunctionCallee}
+_may_keep_state(c::Mapped) = _may_keep_state(c.callee)
+device_callee(c, externals, calls, retry) = device_callee(c, externals)
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -591,6 +600,21 @@ end
 @inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
 @inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
     eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
+# A copy into the arena stands for an Array. When a kernel can tell the
+# difference, keep a read-only input such as a view in its original form,
+# just as for one array shared by several slots.
+_asks_input(c) = false
+_asks_input(c::Mapped) = _asks_input(c.callee)
+@inline _as_given(x) = x
+@inline _as_given(x::Several) = map(_as_given, x)
+@inline _as_given(w::Whole) = w.array isa Array ? w : Shared{typeof(w.array)}(w.array)
+@inline load_as_given(arena, x) = load_input(arena, x)
+@inline load_as_given(arena, x::Several) = _entries(load_as_given, arena, x)
+@inline function load_as_given(arena, w::Whole)
+    # A launch with stacked inputs will need space for its copy of each item.
+    !(w.array isa Array) && arena.counters isa OwnCounters{true} && allocate(arena, eltype(w.array), size(w.array))
+    load(arena, _as_given(w))
+end
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x
