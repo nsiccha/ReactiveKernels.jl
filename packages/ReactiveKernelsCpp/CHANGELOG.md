@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.28
+
+- Portable C++ export now handles a call to a helper that always throws, such
+  as the size check in a generated gradient. The printer tried to inspect the
+  fields of a result the helper never returns.
+
 ## 0.1.27
 
 - `cpp_source` keeps a check that returns `nothing` without declaring a C++ variable

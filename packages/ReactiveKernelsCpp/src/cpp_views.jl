@@ -940,7 +940,8 @@ function _cpp_check_written_arguments(ctx, called, parameters)
     nothing
 end
 function _cpp_note_called!(ctx, called, parameters, code)
-    if _cpp_holds_array(called.T)
+    # A helper that always throws has no result to borrow storage, but it can write before failing.
+    if called.T !== Union{} && _cpp_holds_array(called.T)
         held = _cpp_either_held(_CppHeld[_cpp_trace(ctx, p.code) for p in parameters if p.T isa Type && _cpp_holds_array(p.T)])
         ctx.ownership.views.known[code] = _cpp_named(held, held.names; view = nothing)
         isempty(called.copies) || _cpp_took_view!(ctx, (code,),
