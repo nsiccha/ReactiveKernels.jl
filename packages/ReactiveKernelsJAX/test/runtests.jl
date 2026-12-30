@@ -34,6 +34,7 @@ const FILES = [
     "test_jax_mapped_entries.jl",
     "test_jax_mapped_reductions.jl",
     "test_jax_no_entries.jl",
+    "test_jax_short_rows.jl",
     "test_jax_named_ranges.jl",
     "test_jax_prepared_masks.jl",
     "test_jax_prepared_scalars.jl",

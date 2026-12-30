@@ -94,7 +94,8 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     # `x .^ 2` keeps the type of `x`.
     mixed = _jax_mixed_integers(scalars) && !(f === (^) && _jax_int_literal(args[2]))
     expr = if (f === (*) || f === (^)) && !mixed
-        _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
+        operands = _jax_double_beside_single(ctx, f, scalars)
+        _PyVal(_py_infix(f === (*) ? "*" : "**", [a.code for a in operands]), E)
     elseif f isa Type && f <: Number && length(args) == 1
         _PyVal("jnp.asarray(" * only(names) * ", dtype=" * _jax_dtype(f) * ")", E)
     elseif f === (*) || f === (^) || haskey(_JAX_INFIX, f) || _jax_elementwise_name(ctx, f, scalars) !== nothing
@@ -127,9 +128,14 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     end
     fn = scalar_fn ? _jax_row_function!(ctx, f, scalars, extent) :
         "lambda " * join(names, ", ") * ": " * expr.code
+    checked = scalar_fn && _JAX_EFFECTS[] != effects
+    checkified = checked && _jax_runtime_checks() in (:nan, :checkify)
     call = "_rk_row_broadcast(" * fn * ", " * _jax_chain_tuple([a.code for a in args]) * ", " *
-           _jax_chain_tuple(lengths) * ", " * _jax_dtype(E) * (scalar_fn ? ", scalar_fn=True)" : ")")
-    _PyVal(call, Vector{E}, false, extent)
+           _jax_chain_tuple(lengths) * ", " * _jax_dtype(E) * (scalar_fn ? ", scalar_fn=True" : "") *
+           (checkified ? ", checkified=True)" : ")")
+    # A consumer such as length needs no entries, but Julia still runs the checks.
+    row = _PyVal(call, Vector{E}, false, extent)
+    checked ? _jax_bind!(ctx, :row_values, row) : row
 end
 
 # The function of one entry of a row, `scalars`, that has statements of its own. One that
