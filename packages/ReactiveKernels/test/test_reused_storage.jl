@@ -340,6 +340,82 @@ end
         @test grown < 100 * (8 + 16)    # a number of the result, and less than one allocation, per step
     end
 end
+
+@kernel rs_split(q::V, w::V, n::Int, g) = begin
+    y = scan(1:n; init = 0.0) do r, i
+        a = sum(w)
+        v = g(q .* i)
+        t = log(a) + v[1] + sum(g(v))
+        (t, t)
+    end
+end
+@testset "a read before a call in a split step" for prep in (prepare, prepare_nonallocating)
+    step = prep(rs_split)
+    q, w = [0.4, 0.3], [0.7, 0.4]
+    for g in (buffered, PROGRAM), n in (0, 1, 3)
+        expected = Float64[(v = fresh(q .* i); log(sum(w)) + v[1] + sum(fresh(v))) for i in 1:n]
+        @test step(q, w, n, g) ≈ expected
+    end
+    # v[1] throws before g(v) can throw, and neither runs without a step.
+    fail_second(x) = isempty(x) ? error("later call") : ()
+    @test isempty(step(q, w, 0, fail_second))
+    @test_throws BoundsError step(q, w, 1, fail_second)
+end
+
+@kernel rs_part(u::V, w::V) = begin
+    e = exp.(u)
+    c = buffered(w)
+    r = sum(log.(e)) + sum(c)
+end
+@kernel rs_called(q::V, w::V, n::Int) = begin
+    y = plate(1:n) do i
+        u = buffered(q .* i)
+        rs_part(u, w)
+    end
+end
+@kernel rs_half(u::V, w::V, g) = begin
+    e = exp.(u)
+    c = g(w)
+    r = sum(e) / sum(c)
+end
+@kernel rs_called_varying(q::V, w::V, n::Int, g) = begin
+    y = plate(1:n) do i
+        u = g(q .* i)
+        rs_half(u, w .* i, g)
+    end
+end
+@testset "a child reads the cell's array before the next call" for prep in (prepare, prepare_nonallocating)
+    called, varying, direct = prep(rs_called), prep(rs_called_varying), prep(rs_half)
+    q, w = [0.4, 0.3], [0.7, 0.4]
+    for n in (0, 1, 3)
+        @test called(q, w, n) ≈ Float64[sum(fresh(q .* i)) + sum(fresh(w)) for i in 1:n]
+        for g in (buffered, PROGRAM)
+            expected = Float64[sum(exp.(fresh(q .* i))) / sum(fresh(w .* i)) for i in 1:n]
+            @test Float64[direct(g(q .* i), w .* i, g) for i in 1:n] ≈ expected
+            @test varying(q, w, n, g) ≈ expected
+        end
+    end
+end
+
+@kernel rs_before(u::V, w::V, g) = begin
+    e = log.(u)
+    c = g(w)
+    r = sum(e) + sum(c)
+end
+@kernel rs_cell_order(q::V, w, n::Int, g) = begin
+    y = plate(1:n) do i
+        u = q .* i
+        rs_before(u, w, g)
+    end
+end
+@testset "the first error in a plate child" for prep in (prepare, prepare_nonallocating)
+    ordered = prep(rs_cell_order)
+    fail(x) = error("later call")
+    @test isempty(ordered([-1.0], [1.0], 0, fail))
+    @test_throws DomainError ordered([-1.0], [1.0], 1, fail)
+    @test_throws ErrorException ordered([1.0], [1.0], 1, fail)
+end
+
 # What does not read the position is computed once for all positions, in a loop of its own, and cells with
 # equal arguments share a call: each position reads the arrays after the calls of every cell.
 @kernel rs_position_two(theta, t) = begin
@@ -414,6 +490,147 @@ end
     end
     @test vectorize(prepare(kernel; bound = (; w)); batched = :theta)(thetas) ≈ want
 end
+
+# A valid slot can be read again after another call has overwritten its result.
+const STATE_BUFFER = zeros(2)
+state_buffered(x) = (STATE_BUFFER .= 2 .* x .+ 0.25; STATE_BUFFER)
+@kernel rs_state(theta, w) = begin
+    a = state_buffered(w)
+    s = sum(theta .* a)
+    b = state_buffered(theta .+ 1)
+    y = s + sum(b)
+end
+@kernel rs_state_map(theta, w, g) = begin
+    a = map(g, (w,))
+    s = sum(theta .* a[1])
+    y = s + sum(g(theta .+ 1))
+end
+@testset "reactive slots across calls" for prep in (prepare_reactive, prepare_reactive_nonallocating)
+    for (spec, args, offset) in ((rs_state, (), 0.25), (rs_shared_record, (), 0.1),
+                                (rs_shared_entry, (), 0.1), (rs_shared_pair, (), 0.1),
+                                (rs_state_map, (buffered,), 0.1), (rs_state_map, (PROGRAM,), 0.1))
+        p = prep(spec; want = :y)
+        x, w = [0.4, 0.5], [1.0, 2.0]
+        reference(t) = sum(t .* (2 .* w .+ offset)) + sum(2 .* (t .+ 1) .+ offset)
+        for edit in (:set, :mutate, :touch)
+            theta = [0.1, 0.2]
+            state = p(theta, w, args...)
+            @test get!(state, spec.y) ≈ reference(theta)
+            if edit === :set
+                set!(state, spec.theta, x)
+            elseif edit === :mutate
+                mutate!(t -> copyto!(t, x), state, spec.theta)
+            else
+                copyto!(theta, x)
+                touch!(state, spec.theta)
+            end
+            @test get!(state, spec.y) ≈ reference(x)
+            @test get!(state, spec.s) ≈ sum(x .* (2 .* w .+ offset))
+            if spec === rs_state
+                @test get!(state, spec.a) == [2.25, 4.25]
+                @test get!(state, spec.b) == 2 .* (x .+ 1) .+ offset
+                set!(state, spec.w, [2.0, 3.0])
+                @test get!(state, spec.y) ≈ sum(x .* [4.25, 6.25]) + sum(2 .* (x .+ 1) .+ offset)
+            end
+        end
+    end
+end
+@kernel rs_state_plate(theta, w) = begin
+    a = plate(w) do x
+        buffered(x)
+    end
+    s = sum(theta .* a[1])
+    b = buffered(theta .+ 1)
+    y = s + sum(b)
+end
+@testset "an indexed update also keeps the cell" for prep in (prepare_reactive, prepare_reactive_nonallocating)
+    p = prep(rs_state_plate)
+    state = p([0.1, 0.2], [[1.0, 2.0]])
+    get!(state, rs_state_plate.y)
+    w, x = [0.7, 0.8], [0.4, 0.5]
+    mutate!(v -> (v[1] = w), state, rs_state_plate.w, 1)
+    @test get!(state, rs_state_plate.b) == fresh([1.1, 1.2])
+    set!(state, rs_state_plate.theta, x)
+    @test get!(state, rs_state_plate.y) ≈ sum(x .* fresh(w)) + sum(fresh(x .+ 1))
+    @test only(get!(state, rs_state_plate.a)) == fresh(w)
+
+    # Multiple indexed writes use the same cell kernel. Each stored entry
+    # must survive the other writes, including a repeated index.
+    state = p([0.1, 0.2], fill([1., 2.], 3))
+    get!(state, rs_state_plate.y)
+    rows = [[0.7, 0.8], [1., 2.], [1.2, 0.9]]
+    mutate!(state, rs_state_plate.w, [3, 1, 3]) do v
+        v[3], v[1] = rows[3], rows[1]
+    end
+    set!(state, rs_state_plate.theta, x)
+    get!(state, rs_state_plate.y)
+    @test get!(state, rs_state_plate.a) == fresh.(rows)
+end
+
+# The first call supplies the destination of every later update. Even a
+# registered destination method must never be handed the function's buffer.
+state_registered(x) = buffered(x)
+MutatingFunctions.apply!!(dest::V, ::typeof(state_registered), x::V) = (dest .= 2 .* x .+ 0.1; dest)
+function rs_update!(state, h, x, a)
+    set!(state, h, x)
+    get!(state, a)
+end
+function rs_check_slots(state, h, a, b, expected)
+    x = [0.4, 0.5]
+    first = get!(state, a)
+    last = get!(state, b)
+    @test first == expected([1.0, 2.0])
+    @test first !== last
+    @test first !== BUFFER && last !== BUFFER
+    @test rs_update!(state, h, x, a) === first
+    @test (@allocated rs_update!(state, h, x, a)) == 0
+    @test first == expected(x)
+    @test last == expected([3.0, 4.0])
+end
+@testset "typed reactive destinations" for op in (copy, buffered, state_registered)
+    graph = Graph()
+    h, w, a, b = (value!(graph, k, V) for k in (:h, :w, :a, :b))
+    add!(graph, h => a, op)
+    add!(graph, w => b, op)
+    p = prepare_reactive_nonallocating(graph; have = (h, w), want = (a, b))
+    rs_check_slots(p([1.0, 2.0], [3.0, 4.0]), statevalue(p, h), statevalue(p, a), statevalue(p, b),
+                   op === copy ? identity : fresh)
+    # A previous destination can itself become a source, even one the
+    # recipe about to refill the destination does not read.
+    for source in (h, w)
+        state = p([1.0, 2.0], [3.0, 4.0])
+        prior = get!(state, a)
+        saved = copy(prior)
+        set!(state, source, prior)
+        source === h || set!(state, h, [0.4, 0.5])
+        updated = get!(state, a)
+        @test get!(state, source) == saved
+        @test updated !== get!(state, source)
+        @test updated == (op === copy ? identity : fresh)(get!(state, h))
+    end
+end
+
+@testset "a HAVE can hold another slot's destination through a view" begin
+    graph = Graph()
+    h, a = value!(graph, :h, V), value!(graph, :a, V)
+    w, b = value!(graph, :w, Any), value!(graph, :b, Any)
+    add!(graph, h => a, reverse)
+    add!(graph, w => b, identity)
+    p = prepare_reactive_nonallocating(graph; have = (h, w), want = (a, b))
+    for wrap in (identity, x -> view(x, 2:2), x -> (; payload = (view(x, 1:1),)))
+        state = p([1.0, 2.0], nothing)
+        prior = get!(state, a)
+        set!(state, w, wrap(prior))
+        set!(state, h, [3.0, 4.0])
+        @test get!(state, a) == [4.0, 3.0]
+        @test prior == [2.0, 1.0]
+        next = get!(state, a)
+        set!(state, h, [5.0, 6.0])
+        @test get!(state, a) === next
+        @test get!(state, a) == [6.0, 5.0]
+    end
+end
+
 @kernel rs_batched_number(x::Float64, w::V) = begin a = buffered(w); s = x * a[1]; b = buffered(w .* x); y = s + b[2] end
 @testset "batched numbers" begin
     xs = [0.1, 0.5, 0.9]

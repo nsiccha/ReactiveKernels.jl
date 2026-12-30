@@ -502,17 +502,18 @@ function _partial_split_parts(r::Recipe; factors::Bool = false)
 end
 
 # Splitting out cached operands must not materialize a live dotted child of
-# another broadcast. Reinsert only those children into the residual source;
-# data-only children remain cache boundaries and ordinary calls remain eager.
+# another broadcast. In a scan step, keep the other live operands in the
+# expression too. Pulling `sum(g(v))` out of `log(a) + v[1] + sum(g(v))`
+# would call `g` before reading `v[1]`. Only `log(a)` is shared.
 # As for gather-map interchange, closure-owned source keeps its original path.
 #
 # One method instance for every split: `op` and the split metadata `native`
 # (whose type holds every source of the split expression) are new types for
 # each split recipe of each model, and a closure is typed by its captures, so
 # `native` is read through a `Ref{Any}` cell (todo 181xtys).
-Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @nospecialize(op),
-                                                         @nospecialize(native), nodes, dataonly,
-                                                         holds, ports)
+Base.@nospecializeinfer function _partial_fuse_live(@nospecialize(part), @nospecialize(op),
+                                                  @nospecialize(native), nodes, dataonly,
+                                                  holds, ports, nested)
     record = getfield(op, :f)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return part, op
@@ -520,9 +521,9 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     changed = Ref(false)
     source = Ref{Any}(native)
     function fuse(ex, operand = false)
-        if operand && ex isa Symbol && haskey(indices, ex)
+        if (nested || operand) && ex isa Symbol && haskey(indices, ex)
             k = indices[ex]
-            if !dataonly[k] && _cell_dotted(nodes[k].expr)
+            if !dataonly[k] && (nested || _cell_dotted(nodes[k].expr))
                 child = getfield(source[], holds[k] ? :splits : :wholes)[k]
                 child isa _KernelSource && _source_native(child) === nothing &&
                     isempty(_source_captures(child)) || return ex
@@ -548,7 +549,7 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     spelled = _kernel_collect_symbols!(Set{Symbol}(), body)
     kids = Int[k for k in eachindex(nodes) if _kernel_split_placeholder(k) in spelled]
     params = vcat(ports[direct], Symbol[_kernel_split_placeholder(k) for k in kids])
-    fused = _partial_source_op(kernel_sourceop_token(op), :_broadcast, params, body,
+    fused = _partial_source_op(kernel_sourceop_token(op), nested ? :_step : :_broadcast, params, body,
                                _kernel_endpoint_source_module(op);
                                form = kernel_sourceop_form(op))
     fused === nothing && return part, op
@@ -583,7 +584,7 @@ end
 # their readable recipes in `readable`. `dataonly[i]` is whether node `i`
 # reads bound data only. With `nested`, a part keeps its own nested nodes.
 #
-# Like `_partial_fuse_broadcasts`, this compiles once for every split: the
+# Like `_partial_fuse_live`, this compiles once for every split: the
 # closures below read the split metadata through a `Ref{Any}` cell.
 Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
                               r::Recipe, @nospecialize(parts), dataonly::Vector{Bool}, fresh;
@@ -631,7 +632,7 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
         else
             op = operation(Symbol(:_split, i), :fused, getfield(source[], :splits)[i],
                            twins === nothing ? nothing : getfield(twins, :splits)[i])
-            node, op = _partial_fuse_broadcasts(node, op, source[], nodes, dataonly, holds, ports)
+            node, op = _partial_fuse_live(node, op, source[], nodes, dataonly, holds, ports, nested)
             kids = Value[emit!(k) for k in node.kids]
             maps!(Recipe(fresh(), (Tuple(r.inputs[p] for p in node.direct)..., kids...),
                          (value,),
@@ -646,7 +647,13 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
     root_twin = getfield(native, :ignored)
     rootop = operation(:_root, kernel_sourceop_form(r.op), getfield(native, :root),
                        root_twin === nothing ? nothing : getfield(root_twin, :root))
-    top, rootop = _partial_fuse_broadcasts(split.root, rootop, native, nodes, dataonly, holds, ports)
+    top, rootop = _partial_fuse_live(split.root, rootop, native, nodes, dataonly, holds, ports, nested)
+    if nested && _any_of(k -> !dataonly[k], top.kids)
+        # A closure whose scope Julia owns cannot be rebuilt as source.
+        # Leave this statement whole instead of moving a live call.
+        push!(recipes, r)
+        return recipes
+    end
     kids = Value[emit!(k) for k in top.kids]
     root = Recipe(r.id, (Tuple(r.inputs[p] for p in top.direct)..., kids...),
                   r.outputs,

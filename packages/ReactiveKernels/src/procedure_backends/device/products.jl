@@ -7,7 +7,6 @@ const _Square = Union{DeviceArray{<:Number,2}, _OtherMatrix}
 const _Lower = Union{LinearAlgebra.LowerTriangular{<:Number,<:_Square}, LinearAlgebra.UnitLowerTriangular{<:Number,<:_Square}}
 const _Upper = Union{LinearAlgebra.UpperTriangular{<:Number,<:_Square}, LinearAlgebra.UnitUpperTriangular{<:Number,<:_Square}}
 const _Triangle = Union{_Lower, _Upper}
-const DeviceVector{T} = Union{DeviceArray{T,1}, _Viewed{T,1}}
 @inline _arena(t::_Triangle) = _arena(parent(t))
 
 # The entry in row `i` and column `j` of a matrix, or `i` of a vector. All are in range.

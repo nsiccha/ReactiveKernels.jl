@@ -16,8 +16,7 @@ include("../../ReactiveKernelsJAX/test/jax_python.jl")
 @traceable g_repeat(n) = sum(repeat(1:n, 2) .* (1:(2n)))
 @traceable g_collect(n) = sum(collect(1:n) .* 3) + sum(collect([1.5, 2.5]))
 @traceable g_maximum(v) = maximum(abs, v) + 10 * minimum(v) + 100 * maximum(v)
-# Julia's maximum of `abs` or `abs2` over no entries is zero; of `identity`
-# or another function it is an ArgumentError.
+# Julia's maximum of `abs` or `abs2` over no entries is zero.
 @traceable g_maxabs(v) = maximum(abs, v) + maximum(abs2, v)
 @traceable function g_sumdims(n)
     A = [i + 10.0 * j for i in 1:n, j in 1:3]
@@ -61,8 +60,7 @@ end
 # no vector, `0.0` is in `[-0.0]`, and an integer is in a vector of floats.
 @traceable g_in(v) = (2.0 in v ? 1.0 : 0.0) + (0.0 in v ? 2.0 : 0.0) + (NaN in v ? 4.0 : 0.0) +
                      (3 ∉ v ? 8.0 : 0.0) + (Inf in v ? 16.0 : 0.0) + (-0.0 ∈ v ? 32.0 : 0.0)
-# The first `n` of four words, none for `n = 0`: Julia's `sum` and `prod` of a
-# function over no words are the MethodError of an empty reduction.
+# At n = 0 the mapped sum over the empty word list raises an error.
 @traceable function g_text(n)
     words = ["a", "bb", "", "ccc"]
     some = [words[i] for i in 1:min(n, 4)]
@@ -210,11 +208,13 @@ same(a, b) = a === b || (a isa Float64 && b isa Float64 &&
                         if runtime === :portable
                             status = @eval ccall($entry, Cint, ($(T...), Ref{Float64}), $(args...), $result)
                             if expected isa Exception
-                                # An ArgumentError is status 1, a BoundsError 3, a
-                                # DomainError 4; an ErrorException, or the
-                                # MethodError of an empty `maximum`, status 10.
-                                code = expected isa ArgumentError ? 1 : expected isa BoundsError ? 3 :
-                                       expected isa DomainError ? 4 : 10
+                                # An empty reduction raises MethodError on Julia 1.10
+                                # and ArgumentError on 1.12. Its portable status is 10.
+                                code = if expected isa ArgumentError
+                                    expected.msg == ReactiveKernelsCpp._CPP_EMPTY_REDUCTION ? 10 : 1
+                                else
+                                    expected isa BoundsError ? 3 : expected isa DomainError ? 4 : 10
+                                end
                                 @test (k, repr(a), status) == (k, repr(a), code)
                             else
                                 @test (k, repr(a), status) == (k, repr(a), 0)

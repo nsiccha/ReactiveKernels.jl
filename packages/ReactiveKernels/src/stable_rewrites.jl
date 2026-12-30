@@ -43,9 +43,10 @@
 # A matched composition becomes a call of one of the `_rk_*_of` helpers below,
 # whose methods decide by dispatch: the stable form for `Real` operands, the
 # literal composition for every other type (a matrix exponential, a custom
-# number), so the pass needs no type information. A statement of a pure inner
-# call that nothing reads any more is removed: kept, its reverse could still
-# form `0 * Inf`. Dotted calls (`log.(exp.(u))`) are rewritten elementwise.
+# number). Reading through an index also needs evidence that the two arrays
+# index alike (`_rw_log_index`). A statement of a pure inner call that nothing
+# reads any more is removed: kept, its reverse could still form `0 * Inf`.
+# Dotted calls (`log.(exp.(u))`) are rewritten elementwise.
 #
 # Scope. This covers the programs `prepare` and `prepare_nonallocating` compile
 # (and so `prepare_ad`, the RKPPL queries and samplers), inside plate cells
@@ -714,8 +715,11 @@ end
 
 # An inlined source, `let <param> = <arg>, … ; <call> end`, as the call over the
 # arguments, when every argument is available here and the body is one call.
+# A plate assigns its output twice (buffer, then finished result). As for the
+# same call without a let, the binding can read that name while the definition
+# is live. A later assignment to it invalidates the definition.
 _rw_peel_let(ex::Expr, ctx::_RwContext, env) =
-    _rw_peel_let(ex, x -> _rw_available(x, ctx, env))
+    _rw_peel_let(ex, x -> _rw_readable(x, ctx, env))
 function _rw_peel_let(ex::Expr, available)
     length(ex.args) == 2 || return nothing
     bindings, body = ex.args
@@ -999,8 +1003,9 @@ end
 # the definition read.
 _rw_movable(x, from_definition::Bool, ctx, env) =
     !from_definition || _rw_movable_operand(x, ctx, env)
-_rw_movable_operand(x, ctx, env) = _rw_available(x, ctx, env) ||
-    (x isa Symbol && get(ctx.counts, x, 0) >= 2) || _rw_movable_arithmetic(x, ctx, env)
+_rw_readable(x, ctx, env) = _rw_available(x, ctx, env) ||
+    (x isa Symbol && get(ctx.counts, x, 0) >= 2)
+_rw_movable_operand(x, ctx, env) = _rw_readable(x, ctx, env) || _rw_movable_arithmetic(x, ctx, env)
 
 # An operand a definition computes inline from such names and literals with
 # sums, differences and products (a linear predictor `a .+ b .* x`, read as
@@ -1478,10 +1483,78 @@ _rw_logistic(f) = f === LogExpFunctions.logistic ||
     _runtime_call(_metadata_function, f) === LogExpFunctions.logistic
 _rw_exp_or_logistic(f) = _rw_is_exp(f) || _rw_logistic(f)
 
+# The type of a parameter, an alias, or a call over parameters and literals.
+# Follow just these live definitions: a cell's indices may be broadcastable(1:n),
+# and a saved operand is a copy of the value a helper returned. The copy's
+# source supplies type evidence only. The reader still uses the saved name.
+function _rw_index_type(x, ctx::_RwContext, env)
+    origins = _rw_origins(ctx)
+    for _ in 1:64
+        x isa Symbol || break
+        x in ctx.params && return get(origins.types, x, nothing)
+        value = get(env, x, nothing)
+        if value isa _RwOuter && _rw_is_operand_name(x)
+            values = get(origins.values, x, nothing)
+            values !== nothing && length(values) == 1 || return nothing
+            x = _rw_copied(only(values), ctx)
+        elseif Meta.isexpr(value, :call, 2) &&
+               _rw_resolve(value.args[1], @__MODULE__) === Base.broadcastable
+            x = value.args[2]
+        else
+            x = value
+        end
+    end
+    x isa Int && return Int
+    Meta.isexpr(x, :call) && !isempty(x.args) && !(x.args[1] isa Symbol) || return nothing
+    view = _rw_view(x, ctx, env)
+    view !== nothing && !view.broadcast && view.f isa Function &&
+        _all_of(a -> a isa Number || (a isa Symbol && a in ctx.params), view.args) || return nothing
+    _rw_type(Expr(:call, view.f, view.args...), origins.types)
+end
+
+# log(p[i]) or log.(p[I]) where p = logistic.(x). Keep the index, including
+# the native gather's bounds check, at the reader and use the same live
+# operand as log.(p). Only ordinary dense vectors and integer indices are
+# interchangeable here: a custom getindex or broadcast can change the values.
+function _rw_log_index(outer::_RwView, a::Expr, ctx::_RwContext, env)
+    if Meta.isexpr(a, :call, 3)
+        a.args[1] isa Symbol && return nothing
+        f = _rw_resolve(a.args[1], @__MODULE__)
+        f === getindex || f === _IndexGather || f === _lane_gathered || return nothing
+    elseif !Meta.isexpr(a, :ref, 2)
+        return nothing
+    end
+    base, index = a.args[end-1], a.args[end]
+    base isa Symbol || return nothing
+    inner, def = _rw_operand(base, ctx, env)
+    inner !== nothing && inner.broadcast && inner.f === LogExpFunctions.logistic &&
+        length(inner.args) == 1 || return nothing
+    x = only(inner.args)
+    x isa Symbol && _rw_movable(x, def, ctx, env) || return nothing
+    _rw_index_type(x, ctx, env) in (Vector{Float64}, Vector{Float32}) || return nothing
+    parts = _rw_read_parts(index)
+    if parts === nothing
+        index isa Union{Int,Symbol} || return nothing
+        T = _rw_index_type(index, ctx, env)
+        T === Int || (outer.broadcast && T in (Vector{Int}, UnitRange{Int})) || return nothing
+    else
+        # A generated cell read gives one entry of the plate argument.
+        call = parts[2]
+        _rw_pure_read(index, ctx, env) && length(call.args) == 3 &&
+            _rw_index_type(call.args[2], ctx, env) in (Vector{Int}, UnitRange{Int}) || return nothing
+    end
+    read = a.head === :ref ? Expr(:ref, x, index) : Expr(:call, a.args[1], x, index)
+    _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), read)
+end
+
 # `log(…)`.
 function _rw_rule_log(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     a = only(outer.args)
+    if a isa Expr && ctx.program.asks === true
+        indexed = _rw_log_index(outer, a, ctx, env)
+        indexed === nothing || return indexed
+    end
     # log(sum(exp.(x)))
     if !outer.broadcast
         inner, def = _rw_operand(a, ctx, env)
@@ -3292,6 +3365,9 @@ _rw_dotted_inner(ex) = Meta.isexpr(ex, :call, 3) &&
 # again as it is (`_rw_movable_arithmetic`): an undotted call, as the matrix
 # product in `logistic.(a .+ X * b)`.
 function _rw_hides_call(x)
+    # Indexing is an undotted call too. Keep its result where it was read,
+    # including any checks or user-defined getindex, just as for f(x).
+    Meta.isexpr(x, :ref) && return true
     x isa Expr && x.head === :call && length(x.args) >= 2 || return false
     f = _rw_resolve(x.args[1], @__MODULE__)
     _rw_is_broadcasted(f) && return _any_of(_rw_hides_call, x.args[3:end])
