@@ -31,6 +31,13 @@ array without converting it. Use `::Real` or `::AbstractVector{Float64}` when
 the input should accept a wider family of values, including views in the
 latter case. Bound inputs obey the same declaration.
 
+A call checks every declared argument even when the requested result uses
+only some of them. Two calls can compute the same result from different
+arguments. A cut checks the calls it makes. This also applies inside a
+kernel passed as an input. In a plate, binding the rows can cache the
+result, but a live argument still has to match its declaration if there
+is a cell. An empty plate makes no child call.
+
 A typed assignment such as `y::Float64 = x` converts at the assignment,
 also where `y` is an input that a recipe can compute. Supplying that named
 value through a selected `have` boundary instead checks its declared type.
