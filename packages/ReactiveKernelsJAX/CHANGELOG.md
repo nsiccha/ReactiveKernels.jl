@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.31
+
+- **Fixed:** When Julia could not infer that a helper `g` returned a number,
+  `jax_source` could lose the stable form of `x ./ exp(g(s))`, its sum,
+  `log.(exp(g(s)))`, `log.(exp(g(s)) .+ exp.(y))` and `log1p.(exp(g(s)))`.
+  Regenerate affected modules. When translating `g` identifies a scalar,
+  a `Float64` numerator of `1e-300` at `g(s) = -800` now gives about
+  `2.726e47` in the quotient.
+  For a matrix, `exp` still computes the matrix exponential before broadcasting.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
