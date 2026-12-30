@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.464
+
+- Require EnzymeCore 0.8.13 or later in the 0.8 series. Earlier versions lack
+  the `within_autodiff()` method that nonallocating kernels call when Enzyme
+  is absent, including during precompilation of the MutatingFunctions extension.
+
 ## 0.2.463
 
 - **Faster on Julia 1.12.** A new process reuses the compiled lowering from the
