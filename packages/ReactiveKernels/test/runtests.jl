@@ -50,6 +50,7 @@ const _MATRIX_CORE_TESTS = (
     "test_statistics_never_independent.jl",
     "test_deficient_group_statistics.jl",
     "test_exact_fit_statistics.jl",
+    "test_weighted_sum_ranges.jl",
     "test_least_squares_row_arm.jl",
     "test_inner_plate_partial_evaluation.jl",
     "test_nested_plate_partial_evaluation.jl",

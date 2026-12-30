@@ -414,11 +414,32 @@ struct _LSWeightedTotal{S,ND}
     logscale::Float64
     square::Float64
 end
+# A nonfinite result sends the region back to the authored cells. Check the
+# square before either division: a sum rounded to zero can stand for a large
+# answer after scaling. Reverse traverses the two divisions with seed
+# `square`, not 1 as in the scale guard. That seed too must survive both.
 @inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
                                              args::Vararg{Any,N}) where {S,ND,N}
     loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
-    f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
-        f.square * (_ls_rss(loc) / sigma / sigma)
+    n = w.fit.rows
+    rss = _ls_rss(loc)
+    # A proven zero at the centre is exact. The authored mean can itself
+    # round away a term there, which a small sigma would magnify.
+    exact = iszero(rss) && _ls_proven(w.fit) && iszero(_ls_farthest(loc))
+    exact || _plate_square_sum_usable(rss, n) || return NaN
+    _plate_factor_usable(f.square / sigma / sigma) || return NaN
+    scaled = rss / sigma / sigma
+    exact || _plate_square_sum_usable(scaled, n) || return NaN
+    constant = f.constant * n
+    logs = n * log(sigma)
+    quadratic = f.square * scaled
+    total = constant + f.logscale * (logs + w.logsum) + quadratic
+    # The row constants can cancel the squares before they are summed.
+    # Limit amplification of errors in these parts to 64: at most 2^-40
+    # of the total for a perturbation of 2^-46 of their summed magnitudes.
+    # This checks cancellation, not the accuracy of the fit itself.
+    size = abs(constant) + abs(f.logscale) * (abs(logs) + abs(w.logsum)) + abs(quadratic)
+    abs(total) >= size * 2.0^-6 ? total : NaN
 end
 
 function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)

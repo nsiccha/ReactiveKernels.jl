@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.472
+
+- **Fixed** a wrong sum from a weighted least-squares fit with bound data.
+  Squaring a residual before dividing by a small scale could lose the whole
+  sum. A large constant that cancels the square in each cell could leave a
+  spurious remainder. These calls now evaluate the rows, as do calls where
+  the multiplier for the reverse pass goes out of range. Recompute affected
+  values and gradients with the new version.
+
 ## 0.2.471
 
 - **Fixed** ordinary native `prepare` returning its stored array when a

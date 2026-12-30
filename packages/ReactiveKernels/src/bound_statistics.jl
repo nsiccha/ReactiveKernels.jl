@@ -1345,7 +1345,10 @@ end
         columns = ($(columns...),)
         given = _LSGiven{$(QuoteNode(S))}(response, data, b, columns)
         fit = $result
-        scales === nothing && _ls_meets_columns(fit) && given() ?
+        # A weighted block also tests an exact solution against the original
+        # columns and response, before division by its row scales. Its reach
+        # bounds the unscaled rows. A weighted call uses only the exact centre.
+        _ls_meets_columns(fit) && given() ?
             _ls_with_proof(fit, _ls_reach(columns)) : fit
     end
 end
@@ -2490,13 +2493,26 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         push!(checks, _ls_product_guard(fast, r, names))
     end
     condition = _fold_left((a, c) -> Expr(:&&, a, c), checks)
+    hot = _embedded_statements(fast_ast, [args; lanes], result, 0;
+        source_ids = fast_ids, value_ids)
+    rows = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
+        source_ids = literal_ids, value_ids)
+    # A weighted total may refuse its result after evaluating the fit. Run
+    # that arm once, only after the entry checks, then test just its total:
+    # other producers in the region can have outputs of their own.
+    for r in fast.recipes
+        r.op isa _LSWeightedTotal || continue
+        id = canon_id(g, only(r.outputs).id)
+        i = findfirst(v -> canon_id(g, v.id) == id, fast.want)::Int
+        value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
+        push!(hot, Expr(:call, GlobalRef(Base, :isfinite), value))
+        condition = Expr(:&&, condition, Expr(:block, hot...))
+        hot = Any[]
+        pushfirst!(rows, _LS_WEIGHTED_ROWS)
+    end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
-        Expr(:block, Expr(:if, condition,
-            Expr(:block, _embedded_statements(fast_ast, [args; lanes], result, 0;
-                source_ids = fast_ids, value_ids)...),
-            _ls_arm_block(_embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
-                source_ids = literal_ids, value_ids))),
+        Expr(:block, Expr(:if, condition, Expr(:block, hot...), _ls_arm_block(rows)),
             Expr(:return, result)))
     constants, ops = (fast_constants..., literal_constants...), (fast_ops..., literal_ops...)
     recipes = (fast_recipes..., literal_recipes...)
