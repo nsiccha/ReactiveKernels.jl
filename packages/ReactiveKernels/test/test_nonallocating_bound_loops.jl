@@ -47,6 +47,25 @@ function outcome(f, x...)
     end
 end
 bytes(f::F, x::Vararg{Any,N}) where {F,N} = @allocated f(x...)
+
+# A prepared loop passes each table separately. Splatting a tuple in the measured
+# call would test the caller's splat as well as the check of the table lengths.
+@noinline @generated function checked_rows(tables::NTuple{N,V}) where {N}
+    args = [:(getfield(tables, $i)) for i in 1:N]
+    :(ReactiveKernels._loop_rows(Base.OneTo(7), $(args...)))
+end
+row_bytes(tables::T) where {T} = @allocated checked_rows(tables)
+@testset "a loop with $n tables checks even the last one without allocating" for n in (18, 40)
+    tables = ntuple(_ -> ones(7), n)
+    @test checked_rows(tables) === Base.OneTo(7)
+    @test row_bytes(tables) == 0
+    pop!(last(tables))
+    @test_throws DimensionMismatch checked_rows(tables)
+    push!(last(tables), 1.0)
+    @test checked_rows(tables) === Base.OneTo(7)
+    @test row_bytes(tables) == 0
+end
+
 # The arrays that a kernel keeps beside the data themselves.
 kept(f, data...) = filter(c -> c isa AbstractArray && !any(d -> d === c, data), collect(Any, f.constants))
 const G = [1, 2, 1, 2]

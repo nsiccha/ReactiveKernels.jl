@@ -91,11 +91,20 @@ _opname(::Union{_LoopTerm,_LoopFirst}) = "loop_term"
 # The loop asks once, before its first row, that its arrays have an entry for each index,
 # as binding did: the caller may have changed the bound data since. A plate refuses another
 # number of rows too.
-@inline _loop_rows(range) = range
-@inline function _loop_rows(range, table::Vector, tables...)
+@inline function _loop_check_rows(range, table::Vector)
     range isa AbstractUnitRange{Int} && first(range) == 1 && length(range) == length(table) ||
         _loop_other_rows(range, table)
-    _loop_rows(range, tables...)
+    nothing
+end
+# The number of terms is fixed by the expression. Check each table directly to avoid
+# splatting the remaining tables on every call. The number of rows stays dynamic.
+@inline @generated function _loop_rows(range, tables::Vararg{Vector,N}) where {N}
+    body = Expr(:block)
+    for i in 1:N
+        push!(body.args, :(_loop_check_rows(range, getfield(tables, $i))))
+    end
+    push!(body.args, :range)
+    body
 end
 @noinline _loop_other_rows(range, table) = throw(DimensionMismatch(
     "a loop over bound data runs over $range, and it had $(length(table)) rows when the data was bound"))
