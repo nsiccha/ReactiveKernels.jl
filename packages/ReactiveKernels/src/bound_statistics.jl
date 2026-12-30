@@ -1487,8 +1487,13 @@ function _ls_bound_product(a, b)
     # remain representable when multiplied by any admitted live value.
     _ls_product_range(x) && _ls_product_range(y) && _ls_product_range(xy) ? xy : NaN
 end
+# In (b + c) * d with floating b, the distributed offset c * d must
+# multiply in floating point. No live factor remains to check for range.
+_ls_scale_offset(c, d) = c.tree == 1 ? d : d.tree == 1 ? c :
+    _LSCoefficient((:*, 1.0, c.tree, d.tree))
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
-    _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms), _runtime_collect(_ls_scale_live(c, d) for c in x.offsets))
+    _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms),
+    _runtime_collect(_ls_scale_offset(c, d) for c in x.offsets))
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
@@ -1648,14 +1653,15 @@ _ls_affine_of(x::Union{_LSLinearForm,_LSInconsistentForm}, p) = x
 # Distributing 4 over (a .+ d) must not introduce an integer d * 4.
 _ls_fit_literal(c::_LSCoefficient) = c.tree isa Base.BitInteger ? _LSCoefficient(Float64(c.tree)) : c
 _ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [_ls_fit_literal(x)])
+function _ls_live_type(p, id, v = p.graph.values[id])
+    T = valtype(v)
+    T === Any || return T
+    r = get(p.producer, id, nothing)
+    r === nothing ? Any : _promote_op(r.op, map(valtype, r.inputs)...)
+end
 # A live value read whole: a live number; anything else has no known reading.
 function _ls_affine_of(x::_LSLive, p)
-    T = valtype(x.value)
-    if T === Any
-        r = get(p.producer, x.id, nothing)
-        r === nothing && return nothing
-        T = _promote_op(r.op, map(valtype, r.inputs)...)
-    end
+    T = _ls_live_type(p, x.id, x.value)
     T !== Union{} && T <: Number || return nothing
     _LSLinearForm([(_ls_one(), x.id, nothing, nothing)], _LSCoefficient[])
 end
@@ -1691,9 +1697,13 @@ _ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
 # Use the same call-time check as for a pair of successive multipliers.
 _ls_guard_integer_product(p, x::_LSInconsistentForm) = x
 function _ls_guard_integer_product(p, x::_LSLinearForm)
-    all(t -> _ls_may_wrap(p, _ls_read_owner(t[2])), x.terms) || return x
-    guard(c) = _ls_has_live_product(c.tree) ? c : _LSCoefficient((:live_product, 1.0, c.tree))
-    _LSLinearForm(_runtime_collect((guard(c), l, m, i) for (c, l, m, i) in x.terms), x.offsets)
+    function guard(c, l)
+        _ls_has_live_product(c.tree) && return c
+        T = _ls_entry_type(_ls_live_type(p, _ls_read_owner(l)))
+        typeintersect(T, Integer) === Union{} && return c
+        _LSCoefficient((:live_product, 1.0, c.tree))
+    end
+    _LSLinearForm(_runtime_collect((guard(c, l), l, m, i) for (c, l, m, i) in x.terms), x.offsets)
 end
 
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
@@ -1832,8 +1842,10 @@ function _ls_product(a, b, p, dotted)
     a isa _LSCoefficient || b isa _LSCoefficient || return nothing
     c, other = a isa _LSCoefficient ? (a, b) : (b, a)
     if other isa _LSCoefficient
-        # Multiply as written, even by one. In (d * 1) * e the first
-        # product can widen d before the second multiplication.
+        # Keep a design matrix visible in (1.0 * X) * beta. With integer
+        # inputs, (d * 1) * e can widen d before the second product.
+        c.tree == 1 && !_ls_may_wrap(p, other) && return other
+        other.tree == 1 && !_ls_may_wrap(p, c) && return c
         return dotted || _ls_scalar_coefficient(p, c.tree) || _ls_scalar_coefficient(p, other.tree) ?
             _LSCoefficient((:*, c.tree, other.tree)) : nothing
     end

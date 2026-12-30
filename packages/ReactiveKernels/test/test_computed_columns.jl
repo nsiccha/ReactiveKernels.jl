@@ -50,6 +50,29 @@ end
     end)
 end
 
+@kernel two_numbers(b::Real, a::Float64, t::Float64, q::V, s::Float64, y::V,
+                    x::V, g::Vector{Int}, d::Int8, e::Int8) = begin
+    mu = q[g] .+ ((b + d + a) * e) .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel small_offset(b::Float64, t::Float64, q::V, s::Float64, y::V, x::V,
+                     g::Vector{Int}, f::V) = begin
+    mu = q[g] .+ (b .+ f) ./ 2 .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel scaled_design(beta::V, s::Float64, y::V, X::Matrix{Float64}) = begin
+    mu = (1.0 * X) * beta
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
 nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
 nodes(x::RK._PlateProgram) = nodes(x.ast)
 nodes(x::RK._PlateCall) = nodes(RK._program_expression(x.program))
@@ -136,12 +159,38 @@ end
     bound = (; y = [1., -1., -1., 1.][mod1.(j, 4)], x = Float64.(j), g, d, e)
     fit = prepare(open_number; bound)
     rows = prepare(open_number; bound, bound_statistics = false)
+    mixed = prepare(two_numbers; bound)
+    literal = prepare(two_numbers; bound, bound_statistics = false)
+    @test any(c -> c isa RK._LSMixedStatistics && c.usable, mixed.constants)
     for b in (1.5, Int8(100))
         q = fill(-Float64((b + d) * e), 4)
         b isa Float64 && eligible(fit, b, q, n)
         expected = -n * (log(2pi) + 1) / 2
         @test rows(b, 0.0, q, 1.0) ≈ expected
         @test fit(b, 0.0, q, 1.0) ≈ expected
+        # A floating term after b + d cannot prevent a wrap in that sum.
+        args = (b, 0.25, 0.0, fill(-((b + d + 0.25) * e), 4), 1.0)
+        @test literal(args...) ≈ expected
+        @test mixed(args...) ≈ expected
+    end
+end
+
+@testset "floating offsets and designs retain their fits" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    y, x = [1., -1., -1., 1.][mod1.(j, 4)], Float64.(j)
+    # A tiny offset is never multiplied by a live number.
+    bound = (; y, x, g, f = fill(exp(-450.0), n))
+    fit = prepare(small_offset; bound)
+    rows = prepare(small_offset; bound, bound_statistics = false)
+    q = fill(-0.5, 4)
+    eligible(fit, 1.0, q, n)
+    @test fit(1.0, 0.0, q, 1.0) ≈ rows(1.0, 0.0, q, 1.0)
+    let bound = (; y, X = reshape(x, n, 1))
+        fit = prepare(scaled_design; bound)
+        rows = prepare(scaled_design; bound, bound_statistics = false)
+        @test any(c -> c isa RK._LSStatistics && c.usable, fit.constants)
+        @test fit([0.25], 1.0) ≈ rows([0.25], 1.0)
     end
 end
 end
