@@ -2898,7 +2898,8 @@ function _host_generator(ctx::_JaxContext, gen::Expr; column_major::Bool = false
     end
     # Save the iterables before binding any targets. An assignment in
     # `init` can replace a name, while a store still changes the same array.
-    sources = capture ? map(s -> _host_iteration_source(ctx, s; capture = true), specs) : nothing
+    sources = capture ? _vector(s -> _host_iteration_source(ctx, s; capture = true), Tuple{String,Any,Bool}, specs) :
+        nothing
     before_body === nothing || before_body()
     before = copy(ctx.locals)
     clauses = String[]
