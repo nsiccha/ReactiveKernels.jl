@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.472
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+
 ## 0.2.471
 
 - **Fixed** ordinary native `prepare` returning its stored array when a

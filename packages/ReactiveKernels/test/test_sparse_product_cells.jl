@@ -174,9 +174,50 @@ end
     cache = PreparationCache()
     kernels = [ready(cache, spec, eta; have = (:eta, :L, :cell, :y, :i), want = :terms_cell,
                      bound = (; L, cell, y)) for L in factors]
+    for k in (2, 3, 5)
+        @test kernels[k].ast === first(kernels).ast
+        @test kernels[k].f === first(kernels).f
+    end
+    # Neither the dimensions nor the stored pattern belong to the program.
+    wide = sparse([1, 6, 8], [2, 1, 7], [1.0, 3.0, 2.0], 8, 7)
+    x = vcat(eta, ones(1, 4))
+    changed = ready(cache, spec, x; have = (:eta, :L, :cell, :y, :i), want = :terms_cell,
+                    bound = (; L = wide, cell, y))
+    @test changed.ast === first(kernels).ast
+    for i in eachindex(cell)
+        @test changed(x, i) ≈ -((wide * x)[cell[i]] - y[i])^2 / 2
+    end
     for (L, kernel) in zip(factors, kernels), i in eachindex(cell)
         @test kernel(eta, i) ≈ -((L * eta)[cell[i]] - y[i])^2 / 2
     end
+    if first(kernels) isa PreparedKernel
+        for j in (1, 2, 3, 5)
+            kernel = kernels[j]
+            row = only(r for r in kernel.lowered_recipes if
+                       r.op isa ReactiveKernels._BoundConstant &&
+                       r.op.value isa ReactiveKernels._CellSparseRows)
+            @test row.op.value.matrix === factors[j]
+            @test any(v -> v === row.op.value, kernel.constants)
+        end
+        @test partition_footprint(changed, x, 1).eta == [2, 9, 16, 23]
+    end
+end
+
+@testset "a derived constant needs its own binding computation" begin
+    RK = ReactiveKernels
+    matrix = sparse(blocks(4))
+    rows = RK._cell_sparse_rows(matrix)
+    input = RK.Recipe(-1, (), (RK.value(:L, typeof(matrix)),), RK._BoundConstant(matrix),
+                      0.0, nothing, false)
+    output = RK.value(:rows, typeof(rows))
+    # The old lowering left the first binding's rows in both tables.
+    stale = RK.Recipe(-2, (), (output,), RK._BoundConstant(rows), 0.0, nothing, false, rows)
+    @test RK._bound_tables((stale,), (rows,), [input]) === nothing
+    derived = RK._derived_constant(-2, output, input, RK._cell_sparse_rows, rows)
+    @test RK._bound_tables((derived,), (rows,), RK.Recipe[]) === nothing
+    kept = RK._bound_tables((derived,), (rows,), [input])
+    @test kept.values.fixed == [nothing]
+    @test kept.lowered.fixed == [nothing]
 end
 
 @testset "a sparse product's operand and its edge cases" begin

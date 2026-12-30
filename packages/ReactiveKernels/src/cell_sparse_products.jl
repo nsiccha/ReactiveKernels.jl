@@ -100,14 +100,15 @@ end
 function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set{Int}())
     old = p.graph
     cidof(v) = canon_id(old, v.id)
-    factors = Dict{ValueId,Any}()
+    factors = Dict{ValueId,Recipe}()
     for r in p.recipes
         r.op isa _BoundConstant && length(r.outputs) == 1 &&
             _runtime_call(_cell_sparse_type, typeof(r.op.value))::Bool &&
-            (factors[cidof(only(r.outputs))] = r.op.value)
+            (factors[cidof(only(r.outputs))] = r)
     end
     isempty(factors) && return p
     types = _cell_value_types(p; argument_types, outlined)
+    indexed = Dict{ValueId,Any}()
     # The factor's input slot and the operand, when `r` is such a product.
     function product(r)
         length(r.inputs) == 2 && length(r.outputs) == 1 && !r.effectful || return nothing
@@ -117,14 +118,18 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
         j !== nothing && j != f.operand && haskey(factors, cidof(r.inputs[j])) || return nothing
         T = get(types, cidof(r.inputs[f.operand]), Any)
         T <: AbstractVecOrMat && !(_runtime_call(_cell_sparse_type, T)::Bool) || return nothing
-        _runtime_call(_cell_sparse_rows, factors[cidof(r.inputs[j])]) === nothing && return nothing
-        (j, r.inputs[f.operand])
+        factor = cidof(r.inputs[j])
+        rows = get!(indexed, factor) do
+            _runtime_call(_cell_sparse_rows, factors[factor].op.value)
+        end
+        rows === nothing && return nothing
+        (factor, r.inputs[f.operand])
     end
     any(r -> product(r) !== nothing, p.recipes) || return p
     g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
               copy(old.aliases), old.version, nothing, copy(old.checks))
     next_id = minimum((r.id for r in p.recipes); init = 0) - 1
-    indexed = Dict{ValueId,Any}()
+    indices = Dict{ValueId,Value}()
     recipes = Recipe[]
     for r in p.recipes
         found = product(r)
@@ -132,12 +137,14 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
             push!(recipes, r)
             continue
         end
-        j, operand = found
-        factor = cidof(r.inputs[j])
-        rows = get!(() -> _runtime_call(_cell_sparse_rows, factors[factor]), indexed, factor)
-        i = value!(g, Symbol(r.inputs[j].name, :_stored_rows), typeof(rows))
-        push!(recipes, Recipe(next_id, (), (i,), _BoundConstant(rows), 0.0, nothing, false, rows))
-        next_id -= 1
+        factor, operand = found
+        i = get!(indices, factor) do
+            input, rows = factors[factor], indexed[factor]
+            v = value!(g, Symbol(only(input.outputs).name, :_stored_rows), typeof(rows))
+            push!(recipes, _derived_constant(next_id, v, input, _cell_sparse_rows, rows))
+            next_id -= 1
+            v
+        end
         push!(recipes, Recipe(r.id, (i, operand), r.outputs, _CellSparseProduct(), r.cost,
                               nothing, false, r.source))
     end
