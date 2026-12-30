@@ -81,6 +81,12 @@ end
             check_context(work, point, dest, beside(shared), false)
         end
     end
+    # Fields of several types, on both sides of 32 and of 64 fields.
+    for n in (8, 32, 33, 64, 65)
+        fields = NamedTuple(Symbol(:v, i) => (isodd(i) ? ones(3) : i) for i in 1:(n - 1))
+        check_context(work, point, dest, merge(fields, (; tail = ones(3))), true)
+        check_context(work, point, dest, merge(fields, (; tail = dest[1])), false)
+    end
 end
 
 # Without the rewrites every stored value of this model is a vector.

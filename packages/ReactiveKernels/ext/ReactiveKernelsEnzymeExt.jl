@@ -593,16 +593,20 @@ end
 # A few named fields are checked as the tuple of their values. `values(x)` can
 # allocate beyond 32 fields, so more fields are read from `x` itself:
 # - Fields of one type by a loop, whose code does not grow with their number. It
-#   must stay a function of its own: inlined beside a number in a context,
-#   `getfield(x, i)` boxes all of `x` at each step on Julia 1.12.
-# - Fields of several types each by its own number. The code for many of them is
-#   long, so it is not inlined for each destination and calls each field's check.
-const _FEW_NAMED_FIELDS = 7
+#   is used from 8 fields on. It must stay a function of its own: inlined beside
+#   a number in a context, `getfield(x, i)` boxes all of `x` at each step on
+#   Julia 1.12.
+# - More than 32 fields of several types each by its own number. The code for many
+#   of them is long, so it is not inlined for each destination and calls each
+#   field's check.
+const _FEW_NAMED_FIELDS_OF_ONE_TYPE = 7
+const _FEW_NAMED_FIELDS_OF_SEVERAL_TYPES = 32
 const _INLINED_NAMED_FIELDS = 64
 function _named_fields(few, loop, field, T)
-    n = fieldcount(T)
-    n <= _FEW_NAMED_FIELDS && return Expr(:block, Expr(:meta, :inline), few)
-    allequal(fieldtypes(T)) && return Expr(:block, Expr(:meta, :inline), loop)
+    n, alike = fieldcount(T), allequal(fieldtypes(T))
+    n <= (alike ? _FEW_NAMED_FIELDS_OF_ONE_TYPE : _FEW_NAMED_FIELDS_OF_SEVERAL_TYPES) &&
+        return Expr(:block, Expr(:meta, :inline), few)
+    alike && return Expr(:block, Expr(:meta, :inline), loop)
     short = n <= _INLINED_NAMED_FIELDS
     fields = [short ? field(i) : :(Base.@noinline $(field(i))) for i in 1:n]
     Expr(:block, Expr(:meta, short ? :inline : :noinline), [:($check || return false) for check in fields]..., true)
