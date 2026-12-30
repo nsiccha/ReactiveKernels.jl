@@ -1,6 +1,6 @@
 module WeightedSumRangesTests
 using ReactiveKernels, Test
-import Enzyme, MutatingFunctions
+import Enzyme, MutatingFunctions, ReactiveKernelsJS
 include("prepared_structure.jl")
 const RK = ReactiveKernels
 const V = Vector{Float64}
@@ -52,8 +52,12 @@ end
     n = 256
     bound = data(n)
     f = prepare(spec; bound, type_stability = :error)
+    rows = prepare(spec; bound, bound_statistics = false)
     large = prepare(spec; bound = data(4096))
     @test prepared_structure(f.ast) == prepared_structure(large.ast)
+    if spec === square
+        @test !isempty(RK.js_source(f))
+    end
     region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
     total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
     guard = only(r.op for r in f.plan.recipes if r.op isa RK._LSScaleGuard)
@@ -65,7 +69,7 @@ end
     @test isfinite(trial(0.5, 1.0)) && f(0.5, 0.0, 1.0) == trial(0.5, 1.0)
     @test trial(0.0, 1.0) == n * c
     h = prepare_nonallocating(f, 0.5, 0.0, 1.0)
-    for k in (f, h)
+    for k in (f, h, rows)
         check(k, n, c, q, 0.5, 1.0)
         if spec === cancellation
             @test !isfinite(trial(1.0, 2.0^-30))
@@ -76,7 +80,7 @@ end
             @test !isfinite(trial(2.0^-550, 2.0^-500))
             # The lost square, the smallest nonzero total and the
             # boundary at which the mean square is normal.
-            for exponent in (-550, -541, -511), a in around(2.0^exponent),
+            for exponent in (-550, -541, -540, -520, -511), a in around(2.0^exponent),
                     s in around(2.0^(exponent + 50))
                 check(k, n, c, q, a, s)
             end
@@ -86,12 +90,91 @@ end
                 # The sum and its scaled value are normal but the
                 # reverse seed 2^100 / s / s overflows at 2^-462.
                 for s in around(2.0^-462)
-                    check(k, n, c, q, 2.0^-510, s)
+                    @test guard(w, s, 2.0^-462, 0.0) == (s > 2.0^-462)
+                    check(k, n, c, q, 2.0^-462, s)
                 end
             end
         end
     end
     @test prepare(spec; bound = data(0))(1.0, 0.0, 0.0) == 0.0
+end
+
+@testset "one step either side of the limits" begin
+    n = 256
+    for rss in around(n * floatmin(Float64))
+        @test RK._plate_square_sum_usable(rss, n) == (rss >= n * floatmin(Float64))
+    end
+    for total in around(2.0^-10), sign in (-1, 1)
+        @test RK._ls_weighted_retains(sign * total, 1.0) == (total >= 2.0^-10)
+    end
+    f = prepare(square; bound = data(n))
+    w = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    guard = RK._LSScaleGuard{(),(),false}(Inf, Inf, 0.375)
+    edge = sqrt(0.375 / floatmin(Float64))
+    @test guard(w, prevfloat(edge), 1.0, 0.0)
+    @test !guard(w, nextfloat(edge), 1.0, 0.0)
+end
+
+@kernel grouped(q::V, s::Float64, g::Vector{Int}, y::V) = begin
+    mu = q[g]
+    cells = plate(y, mu, s) do y, m, s
+        ((y - m) / s)^2
+    end
+    total::Float64 = sum(cells)
+end
+@kernel mixed(q::V, s::Float64, b::Float64, g::Vector{Int}, y::V, x::V) = begin
+    mu = q[g] .+ b .* x
+    cells = plate(y, mu, s) do y, m, s
+        ((y - m) / s)^2
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "grouped and mixed fits" begin
+    n = 1024
+    levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n))
+    for (spec, bound, shared) in ((grouped, levels, ()),
+            (mixed, (; levels..., x = Float64.(1:n)), (Enzyme.Active(0.0),)))
+        f = prepare(spec; bound)
+        @test only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit.usable
+        for (a, s) in ((2.0^-550, 2.0^-500), (0.25, 1.0), (0.0, 1.0))
+            q = fill(a, 4)
+            dq = zero(q)
+            grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
+                Enzyme.Duplicated(q, dq), Enzyme.Active(s), shared...)
+            z = a / s
+            @test value ≈ n * z^2 rtol = 2.0^-40
+            @test dq ≈ fill((n ÷ 4) * 2z / s, 4) rtol = 2.0^-40
+            @test grad[2] ≈ -n * 2z^2 / s rtol = 2.0^-40
+            if spec === mixed
+                @test grad[3] ≈ sum(1:n) * 2z / s rtol = 2.0^-40
+            end
+        end
+    end
+end
+
+@kernel log_weights(a::Float64, s::Float64, y::V, w::V) = begin
+    scales = s .* w
+    v = plate(y, a, scales) do y, m, s
+        log(s) + ((y - m) / s)^2
+    end
+    total::Float64 = sum(v)
+end
+
+@testset "opposite row logs" begin
+    bound = (; y = zeros(256), w = repeat([0.5, 2.0], 128))
+    f = prepare(log_weights; bound)
+    stats = only(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    @test stats.logsize ≈ 256 * log(2.0)
+    region = only(r.op for r in f.plan.recipes if r.op isa RK._LSRegion)
+    total = only(r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal)
+    a = 2.0^-10
+    @test !isfinite(total(stats, 1.0, bound.y, bound.w, a))
+    grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
+        Enzyme.Active(a), Enzyme.Active(1.0))
+    @test value ≈ 128 * 4.25 * a^2 atol = 2.0^-40
+    @test grad[1] ≈ 2 * 128 * 4.25 * a rtol = 2.0^-40
+    @test grad[2] ≈ 256 - 2 * 128 * 4.25 * a^2 rtol = 2.0^-40
 end
 
 @kernel with_mean(a::Float64, b::Float64, s::Float64, y::V, x::V, w::V) = begin

@@ -315,6 +315,7 @@ end
 struct _LSWeightedStatistics{F}
     fit::F
     logsum::Float64
+    logsize::Float64
     smallest::Float64
     largest::Float64
     # Conservative bounds for the triangular product and its squared norm.
@@ -330,11 +331,11 @@ struct _LSWeightedBind{S,W,R} end
         data = args
         n = response isa AbstractVector ? length(response) : 0
         if $R && !_ls_runtime_cells(response, data)
-            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
+            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN, NaN)
         end
         scales = $(_ls_column_expr(W))
         if scales === nothing || isempty(scales) || !all(_ls_positive_scale, scales)
-            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
+            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN, NaN)
         end
         fit = _ls_bind(Val($(QuoteNode(S))), response, data, scales)
         _ls_weighted_statistics(fit, scales)
@@ -362,7 +363,8 @@ _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
-    _LSWeightedStatistics(fit, sum(log, scales), lo, hi, _ls_factor_bound(fit), centre)
+    logs = log.(scales)
+    _LSWeightedStatistics(fit, sum(logs), sum(abs, logs), lo, hi, _ls_factor_bound(fit), centre)
 end
 
 _ls_magnitude(x) = Inf
@@ -393,6 +395,7 @@ end
 struct _LSScaleGuard{I,P,R}
     maxnorm::Float64
     maxrows::Float64
+    square::Float64
 end
 # Inlined: as a call, ordinary reverse paid for the guard's active arguments on
 # every evaluation (about 5 ns of a 40 ns gradient), although it returns a Bool.
@@ -403,6 +406,9 @@ end
     w.fit.rows <= guard.maxrows || return false
     small, large = sigma*w.smallest, sigma*w.largest
     floatmin(Float64) <= small && isfinite(large) || return false
+    # Reverse traverses the divisions with the coefficient as its seed.
+    # Even where inv(sigma)^2 is normal, this multiplier can overflow.
+    _plate_factor_usable(guard.square / sigma / sigma) || return false
     m = _ls_magnitude(live)
     radius = w.factor_norm * (m + w.centre) + sqrt(_ls_rss0(w.fit))
     isfinite(radius * w.largest) && radius < sqrt(floatmax(Float64)) &&
@@ -414,32 +420,39 @@ struct _LSWeightedTotal{S,ND}
     logscale::Float64
     square::Float64
 end
-# A nonfinite result sends the region back to the authored cells. Check the
-# square before either division: a sum rounded to zero can stand for a large
-# answer after scaling. Reverse traverses the two divisions with seed
-# `square`, not 1 as in the scale guard. That seed too must survive both.
-@inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
-                                             args::Vararg{Any,N}) where {S,ND,N}
-    loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
+# A perturbation of at most eps(Float64) times the magnitude of each of
+# the four parts below then costs at most 4 * eps(Float64) * 2^10 = 2^-40
+# of the total. This limits amplification, not the error of the fit.
+@inline _ls_weighted_retains(total, largest) =
+    isfinite(total) && abs(total) >= largest * 2.0^-10
+
+# Test the sum before either division. A square rounded to zero can stand
+# for a large answer after scaling. Only the decision and the unscaled sum
+# leave this check. Reverse follows the divisions only in the accepted arm.
+@inline function _ls_weighted_square(f, w, sigma, loc)
     n = w.fit.rows
     rss = _ls_rss(loc)
     # A proven zero at the centre is exact. The authored mean can itself
     # round away a term there, which a small sigma would magnify.
     exact = iszero(rss) && _ls_proven(w.fit) && iszero(_ls_farthest(loc))
-    exact || _plate_square_sum_usable(rss, n) || return NaN
-    _plate_factor_usable(f.square / sigma / sigma) || return NaN
+    exact || _plate_square_sum_usable(rss, n) || return false, rss
     scaled = rss / sigma / sigma
-    exact || _plate_square_sum_usable(scaled, n) || return NaN
+    exact || _plate_square_sum_usable(scaled, n) || return false, rss
     constant = f.constant * n
     logs = n * log(sigma)
     quadratic = f.square * scaled
     total = constant + f.logscale * (logs + w.logsum) + quadratic
-    # The row constants can cancel the squares before they are summed.
-    # Limit amplification of errors in these parts to 64: at most 2^-40
-    # of the total for a perturbation of 2^-46 of their summed magnitudes.
-    # This checks cancellation, not the accuracy of the fit itself.
-    size = abs(constant) + abs(f.logscale) * (abs(logs) + abs(w.logsum)) + abs(quadratic)
-    abs(total) >= size * 2.0^-6 ? total : NaN
+    # Opposite row logs can cancel even before the shared scale enters.
+    largest = max(abs(constant), abs(f.logscale) * max(abs(logs), w.logsize), abs(quadratic))
+    _ls_weighted_retains(total, largest), rss
+end
+@inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
+                                             args::Vararg{Any,N}) where {S,ND,N}
+    loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
+    usable, rss = _ls_weighted_square(f, w, sigma, loc)
+    usable || return NaN   # the region takes the authored cells
+    f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
+        f.square * (rss / sigma / sigma)
 end
 
 function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)
@@ -558,7 +571,7 @@ function _ls_weighted_recipes(g, w, id)
     # |log(s)| is at most about 745 on positive finite Float64 scales,
     # including subnormals. Budget this much log-scale contribution per row.
     guard = _LSScaleGuard{w.scalars,w.products,w.runtime}(sqrt(headroom / max(1.0, abs(w.law.square))),
-        headroom / max(1.0, abs(w.law.constant), 750 * abs(w.law.logscale)))
+        headroom / max(1.0, abs(w.law.constant), 750 * abs(w.law.logscale)), w.law.square)
     check = Recipe(id-1, (stats, w.sigma, live...), (usable,), guard, 0.0, nothing, false)
     fast = Recipe(id-2, (stats, w.sigma, w.response, data..., live...), (output,),
         _LSWeightedTotal{w.S,length(data)}(w.law...), 0.0, nothing, false)

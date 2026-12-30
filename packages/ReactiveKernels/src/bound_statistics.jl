@@ -2500,20 +2500,22 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     # A weighted total may refuse its result after evaluating the fit. Run
     # that arm once, only after the entry checks, then test just its total:
     # other producers in the region can have outputs of their own.
-    for r in fast.recipes
-        r.op isa _LSWeightedTotal || continue
-        id = canon_id(g, only(r.outputs).id)
+    weighted = findfirst(r -> r.op isa _LSWeightedTotal, fast.recipes)
+    body = if weighted === nothing
+        Expr(:if, condition, Expr(:block, hot...), _ls_arm_block(rows))
+    else
+        id = canon_id(g, only(fast.recipes[weighted].outputs).id)
         i = findfirst(v -> canon_id(g, v.id) == id, fast.want)::Int
         value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
-        push!(hot, Expr(:call, GlobalRef(Base, :isfinite), value))
-        condition = Expr(:&&, condition, Expr(:block, hot...))
-        hot = Any[]
-        pushfirst!(rows, _LS_WEIGHTED_ROWS)
+        accepted = gensym(:kept)
+        push!(hot, Expr(:(=), accepted, Expr(:call, GlobalRef(Base, :isfinite), value)))
+        Expr(:block, Expr(:(=), accepted, false), Expr(:if, condition, Expr(:block, hot...)),
+            Expr(:if, Expr(:call, GlobalRef(Base, :!), accepted),
+                _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows])))
     end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
-        Expr(:block, Expr(:if, condition, Expr(:block, hot...), _ls_arm_block(rows)),
-            Expr(:return, result)))
+        Expr(:block, body, Expr(:return, result)))
     constants, ops = (fast_constants..., literal_constants...), (fast_ops..., literal_ops...)
     recipes = (fast_recipes..., literal_recipes...)
     # Over both arms: the statistics' arm can leave for the row arm
