@@ -2569,6 +2569,8 @@ Base.@kwdef struct Context
     step::Union{Nothing,ScanStep{Context}} = nothing
     history::Union{Nothing,HistoryWindow} = nothing
     locals::Union{Nothing,Vector{Pair{Term,Term}}} = nothing
+    # The dimensions of the known values: the lanes, then one per enclosing fold.
+    depth::Int = 1
 end
 Base.haskey(ctx::Context, place::Symbol) = getfield(ctx, place) !== nothing
 Base.merge(ctx::Context, changes::NamedTuple) = Context(; by_name(ctx)..., changes...)

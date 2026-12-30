@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.476
+
+- **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying
+  small integers by their counts could change the value or type of a mixed
+  sum. Both `prepare` and `prepare_nonallocating` now sum mixed cell values
+  in the original row order, including inside nested plates. Grouping still
+  evaluates the cell once per distinct row.
+
+## 0.2.475
+
+- When several packages precompile the same inner function, use
+  `ReactiveKernels.with_image_programs(MyPackage) do … end` around a build to
+  look first in Julia's cache for `MyPackage`. This lets an outer function
+  reuse the inner function it was compiled with. Builds outside the block
+  still search packages in load order.
+
 ## 0.2.474
 
 - When several child calls can produce the same result, planning now

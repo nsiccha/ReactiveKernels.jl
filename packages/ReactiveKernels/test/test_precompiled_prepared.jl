@@ -72,6 +72,46 @@ using ReactiveKernels, Test
             end
             """)
 
+        # Neither peer depends on the other. Both compile the same generator
+        # element and captured operation, but different enclosing functions.
+        peers = String[]
+        for (name, id, op) in (("Increase", "67f41e8b-b2c9-4133-a94b-21a922afa01c", :+),
+                               ("Decrease", "63299bc7-0560-476d-9ec8-e1628552ac64", :-))
+            path = joinpath(env, name)
+            push!(peers, path)
+            mkpath(joinpath(path, "src"))
+            write(joinpath(path, "Project.toml"), """
+                name = "$name"
+                uuid = "$id"
+                version = "0.1.0"
+                [deps]
+                ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+                PrecompiledPreparedConsumer = "3cab329d-6ec4-4c05-9ae4-533c6802a85a"
+                """)
+            write(joinpath(path, "src", "$name.jl"), """
+                module $name
+                import ReactiveKernels as RK
+                import PrecompiledPreparedConsumer
+                # Let the first generated method become visible before building.
+                const UNIT = RK.compile(:(() -> 1))
+                make() = RK.compile(:((x,) -> sum(abs2(i) for i in x) $op 1))
+                const SAVED = make()
+                offset(delta) = RK._kernel_shared_closure(x -> x + delta, :(x -> x + delta))
+                const OFFSET = offset(3)
+                const STEP = ($op)
+                adjust(delta) = RK._kernel_shared_closure(x -> STEP(x, delta),
+                                                           :(x -> STEP(x, delta)))
+                const ADJUST = adjust(3)
+                function times(factor)
+                    f = x -> x * factor
+                    $(op === :- ? "factor += 1" : "")
+                    RK._kernel_shared_closure(f, :(x -> x * factor))
+                end
+                const TIMES = times(2)
+                end
+                """)
+        end
+
         # Keep the suite's active project untouched. This process builds the
         # consumer images; the next processes only load and execute them.
         setup = """
@@ -80,7 +120,7 @@ using ReactiveKernels, Test
             # A fresh environment needs explicit source dependencies on Julia
             # 1.10, which does not read the core package's [sources] table.
             Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((root, consumer, derived)))]; rk_source_dependencies()])
+                $(repr((root, consumer, derived, peers...)))]; rk_source_dependencies()])
             Pkg.precompile()
             """
         julia = Base.julia_cmd()
@@ -88,6 +128,60 @@ using ReactiveKernels, Test
                                     stdout = stdout, stderr = stderr))
         @test setup_ok
         setup_ok || return
+        for (a, b) in ((:Increase, :Decrease), (:Decrease, :Increase))
+            order = """
+                using Test, ReactiveKernels
+                import $a
+                import $b
+                const RK = ReactiveKernels
+                const A, B = $a, $b
+                native(f) = RK._native_generated_function(f)
+                owner(f) = parentmodule(typeof(native(f)).parameters[2])
+                times(factor) = RK._kernel_shared_closure(x -> x * factor, :(x -> x * factor))
+                check_default() = owner(A.make()) === A && owner(B.make()) === RK &&
+                                  typeof(B.offset(5)) === typeof(A.OFFSET)
+                @test check_default()
+                # Decrease boxes its capture. A fresh closure from this third
+                # module can take the layout of Increase, even with Decrease first.
+                product = RK.with_image_programs(Decrease) do
+                    times(7)
+                end
+                @test typeof(product) === typeof(Increase.TIMES)
+                @test product(3) == 21 && Decrease.TIMES(3) == 9
+                result = RK.with_image_programs(B) do
+                    f = B.make()
+                    @test typeof(f) === typeof(native(B.SAVED))
+                    @test f([1., 2.]) == B.SAVED([1., 2.])
+                    # The same operation type takes this build's captures.
+                    op = A.offset(7)
+                    @test typeof(op) === typeof(B.OFFSET)
+                    @test op(1) == 8 && B.OFFSET(1) == 4
+                    # The same source reads a different global in each package.
+                    local_step = A.adjust(5)
+                    @test typeof(local_step) === typeof(A.ADJUST)
+                    @test local_step(10) == (A === Increase ? 15 : 5)
+                    # A program only the common dependency holds still resolves.
+                    C = A.PrecompiledPreparedConsumer
+                    batch = RK.prepare_batched(C.trajectory; have=C.HAVE,
+                                                batched=:position, want=C.WANT)
+                    @test typeof(batch.native) === typeof(native(C.BATCH.native))
+                    @test owner(RK.compile(:(x -> x + 347))) === RK
+                    @test fetch(@async check_default())
+                    @test_throws ErrorException RK.with_image_programs(A) do
+                        @test check_default()
+                        error("interrupted build")
+                    end
+                    @test RK.with_image_programs(check_default, Main)
+                    B.make()
+                end
+                @test typeof(result) === typeof(native(B.SAVED))
+                @test result([2., 3., 4.]) == (B === Increase ? 30 : 28)
+                @test check_default()
+                """
+            @test success(pipeline(
+                `$julia --startup-file=no --project=$env -e $order`;
+                stdout = stdout, stderr = stderr))
+        end
         # Small and large stages call the same worker after load. A new
         # input type is a positive control for the trace.
         if Base.JLOptions().use_pkgimages != 0 && Base.JLOptions().code_coverage == 0
@@ -333,6 +427,7 @@ using ReactiveKernels, Test
             @test registered() == 0
             unregistered = fresh()
             @test owner(unregistered.native) === RK
+            @test owner(RK.with_image_programs(fresh, C).native) === RK
             RK._register_loaded_image_programs()
             @test registered() == 1
             # Registering again, or from a package callback, adds no copy.
