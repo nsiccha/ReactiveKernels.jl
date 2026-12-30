@@ -253,6 +253,7 @@ const _MATRIX_CORE_TESTS = (
     "test_factorization_failure.jl",
     "test_cpp_fft.jl",
     "test_czt_compiler_records.jl",
+    "test_fourier_sources.jl",
     "test_exported_structs.jl",
     "test_cpp_base_operations.jl",
     "test_only_source.jl",

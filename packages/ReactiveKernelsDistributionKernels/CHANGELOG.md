@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.58
+
+- `cpp_source` can now emit the scalar `HalfNormal` and `HalfCauchy` log
+  densities used by ReactiveKernelsPPL. They use the same prepared Normal
+  and Cauchy kernels as Julia, including the Cauchy tail correction.
+
 ## 0.1.57
 
 - **Fixed:** `dirichlet(alpha).logpdf(x)` takes any `AbstractVector{Float64}`

@@ -5,7 +5,7 @@
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
   a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
   doubled value. In `f(2k; by = (k = 2.0 * k; k))`, it computes `2k` before the assignment.
-  The module now follows Julia's order. Requires ReactiveKernels 0.2.459.
+  The module now follows Julia's order. Requires ReactiveKernels 0.2.460.
 - **Fixed:** A reduction could use the wrong vector when `init` reassigned a name.
   With `v = [1, 2]`, `sum(init = (v = [2, 3]; 1), (a for a in v))` gives 6.
   Starting from the same `v`, `sum((a for a in v); init = (v = [2, 3]; 1))` gives 4.

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.459
+## 0.2.460
 
 - The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
   output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
@@ -185,6 +185,12 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.29 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.29.
+
+## 0.2.459
+
+- Restore source lookup for FourierTools' `plan_czt` and `czt`. Since 0.2.455,
+  reading a keyword signature could raise `UndefVarError` when exporting
+  a uniform Fourier sum to JAX or C++.
 
 ## 0.2.458
 

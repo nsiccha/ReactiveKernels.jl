@@ -9,23 +9,19 @@ const FT = FourierTools
 # These are the expressions that defined FourierTools' native methods. Only
 # source metadata is registered here; no numerical method is redefined and
 # no transform mathematics or derivative is duplicated in this extension.
-function _register_czt_sources!()
-  for (name, definition) in FT._CZT_SOURCES
-    signature, body = definition.args
-    records = RK._traceable_source_method(GlobalRef(FT, name), signature.args[2:end], Any[],
-        RK._traceable_tail_body(body, signature), FT)
-    for i in 1:2:length(records)
-        # Hold the signature type in the metadata expression itself. A source
-        # registry added by an extension need not create global bindings in
-        # the dependency or depend on a generated constant's module scope.
-        signature_type = Core.eval(@__MODULE__, records[i].args[1].args[2])
-        record = records[i + 1]
-        record.args[2].args[4] = QuoteNode(signature_type)
-        Core.eval(@__MODULE__, record)
+macro _register_czt_sources()
+    definitions = Expr(:block)
+    for (name, definition) in FT._CZT_SOURCES
+        signature, body = definition.args
+        # Install the signature constant and the methods that read it together
+        # in this extension. The recorded bodies still resolve globals in FT.
+        append!(definitions.args, RK._traceable_source_method(
+            GlobalRef(FT, name), signature.args[2:end], Any[],
+            RK._traceable_tail_body(body, signature), FT))
     end
-  end
+    esc(definitions)
 end
-_register_czt_sources!()
+@_register_czt_sources
 
 # Plan multiplication calls precisely the dependency's application body.
 function RK._traceable_source(::Type{typeof(*)}, ::Type{P}, ::Type{X}) where
