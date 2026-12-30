@@ -128,14 +128,17 @@ end
 # `static_scalars`, a `StaticInt` of the record `prepare_data` returns
 # (`_host_static_record`). `static` and `traced` are the module's
 # `static_scalars` and `dynamic_scalars`: a leaf read traced joins the latter,
-# for the error-path fallback (`_jax_static_scalars_needed`).
+# for the error-path fallback (`_jax_static_scalars_needed`). `known_array` says
+# that the record's type states that of each array in it (`_jax_array_declaration`).
 struct _JaxPreparedRecord
     key::String
     path::String
     static::Set{String}
     traced::Set{String}
-    _JaxPreparedRecord(key, path, static, traced) =
-        new(_field(String, key), _field(String, path), _field(Set{String}, static), _field(Set{String}, traced))
+    known_array::Bool
+    _JaxPreparedRecord(key, path, static, traced, known_array) =
+        new(_field(String, key), _field(String, path), _field(Set{String}, static), _field(Set{String}, traced),
+            _field(Bool, known_array))
 end
 # An integer array, including a ragged array of integer arrays. Bounds are
 # computed over its prepared representation, not over a Julia exemplar.
@@ -2091,7 +2094,8 @@ function _jax_record_field(x::_PyVal, k::Integer)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     extent = _jax_field_extent(x, k, T)
     x.origin isa _JaxPreparedRecord && return _jax_prepared_field(x.origin, k, T, code, x.static, extent)
-    x.origin isa _JaxRecordLayout || return _jax_read_by_layout(_PyVal(code, T, x.static, extent))
+    x.origin isa _JaxRecordLayout || return _jax_read_by_layout(_PyVal(code, T, x.static, extent, "", 0,
+        _jax_known_array(x) && _jax_states_storage(T) ? x.origin : nothing))
     field = x.origin.fields[k]
     # Field extents in the original cell use that cell's local names. Project
     # the returned lengths tree instead when the record has crossed a scope.
@@ -2115,8 +2119,9 @@ function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T)
     # do not change this field's data provenance.
     _stored_array(T) && T <: AbstractArray{<:Integer} &&
         return _PyVal(code, T, static, extent, "", 0, _JaxOrigin(o.key * path, nothing, "0"))
-    _jax_is_tuple(T) && _jax_integer_leaves(T) || return _PyVal(code, T, static, extent)
-    _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced))
+    _jax_is_tuple(T) && _jax_integer_leaves(T) ||
+        return _PyVal(code, T, static, extent, "", 0, o.known_array && _jax_states_storage(T) ? (; known_array = true) : nothing)
+    _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced, o.known_array))
 end
 # Whether the prepared integer `key` of type `T` is a `StaticInt`: a use
 # needed it while tracing (`static_scalars`), or JAX cannot trace its width
@@ -8181,8 +8186,8 @@ Base.@nospecializeinfer function _jax_watch_dispatch!(ctx, @nospecialize(f), arg
     _runtime_call(_jax_overloaded, f, length(args)) || return
     if !_jax_keeps_types(ctx)
         _jax_type_checks().compared += 1
-    elseif !dotted && _any_of(v -> _jax_is_array(v.T), args)
-        # A view and its dense representation can select different methods.
+    elseif !dotted && _any_of(v -> _jax_is_array(v.T) || _jax_isa_type(v) != _jax_unwidened_type(v), args)
+        # A view and its dense representation can select different methods, also in a tuple or record.
         _jax_refuse_methods(ctx, f, (_vector(_jax_isa_type, Any, args),), _vector(_jax_unwidened_type, Any, args))
     end
 end
@@ -13071,21 +13076,31 @@ end
 # For an unannotated input the caller can supply its Julia type. An authored
 # AbstractVector still admits views, even with dense transport. Attach the
 # evidence to the value so aliases keep it and a rebinding loses it.
+# A tuple or record of a concrete type states the type of each array in it.
 function _jax_array_declaration(mod, g, v, @nospecialize(T))
-    v isa Value && T isa Type && T <: Array{<:Number} || return nothing
+    v isa Value && _jax_states_storage(T) || return nothing
     declarations = _authored_boundary_declarations(g, v)
     known = isempty(declarations) ? get(mod.helper_names, (:given_array_type, v.id), nothing) === T :
-        any(d -> T <: d.type && d.type <: Array, declarations)
+        any(d -> T <: d.type && (d.type <: Array || T === d.type), declarations)
     known ? (; known_array = true) : nothing
 end
-_jax_known_array(x) = x.origin isa _JaxRowShape || x.origin isa NamedTuple && haskey(x.origin, :known_array)
+_jax_states_storage(@nospecialize(T)) = T isa Type &&
+    (T <: Array{<:Number} || _jax_is_tuple(T) && isconcretetype(T) && _jax_any_array(T) !== T)
+_jax_known_array(x) = x.origin isa _JaxRowShape || x.origin isa _JaxPreparedRecord && x.origin.known_array || x.origin isa NamedTuple && haskey(x.origin, :known_array)
 # Dense storage alone cannot distinguish a Julia vector from a view or
 # a BitVector. Array literals and range constructors retain that evidence.
+# So does a tuple or record that is made of them, each field for itself.
 function _jax_type_bounds(x)
     types = _jax_isa_types(x)
-    _jax_known_array(x) || x.T isa Type && x.T <: AbstractRange ?
-        types : map(_jax_any_array, types)
+    _jax_known_storage(x) && return types
+    x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Union{Tuple,NamedTuple} && !_jax_authored_has_types(x) ||
+        return map(_jax_any_array, types)
+    fields = Tuple{(Union{_jax_type_bounds(f)...} for f in x.origin.fields)...}
+    (x.T <: NamedTuple ? NamedTuple{fieldnames(x.T),<:fields} : fields,)
 end
+_jax_known_storage(x) = _jax_known_array(x) || x.T isa Type && x.T <: AbstractRange ||
+    x.origin isa _JaxRecordLayout && !_jax_is_array(x.T) && _all_of(_jax_known_storage, x.origin.fields) ||
+    x.T isa Type && isconcretetype(x.T) && _jax_any_array(x.T) === x.T
 function _jax_isa_type(x, code = nothing, take = true)
     if x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Tuple && _jax_authored_has_types(x)
         return Tuple{(_jax_isa_type(f, code, take) for f in x.origin.fields)...}
@@ -18863,7 +18878,7 @@ Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), c
     data = prepare === nothing ? nothing : prepare.data
     for (k, v) in enumerate(first(plans).second[1].have)
         T = _jax_given_type(types, data, v, k, nothing)
-        T isa Type && T <: Array{<:Number} && (mod.helper_names[(:given_array_type, v.id)] = T)
+        _jax_states_storage(T) && (mod.helper_names[(:given_array_type, v.id)] = T)
     end
     common_columns === nothing || (mod.helper_names[:common_matrix_columns] = common_columns)
     keeps_types && (mod.helper_names[:keeps_types] = true)
@@ -19564,7 +19579,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         scalar && push!(mod.dynamic_scalars, key)
         fixed = !host && !keyed && v.name in _jax_static_inputs()
         static = host || fixed || keyed && T isa Type && T <: Integer && !scalar
-        declared = keyed ? nothing : _jax_array_declaration(mod, p.graph, v, T)
+        declared = keyed && !_jax_is_tuple(T) ? nothing : _jax_array_declaration(mod, p.graph, v, T)
         cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
@@ -19644,7 +19659,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         origin = cells !== nothing ? cells :
             prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
             !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
-            _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) :
+            _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars, declared !== nothing) :
             _jax_nested_records(T) ? _jax_element_layout(eltype(T)) :
             !host && keyed && _jax_listed_rows(T) ? _JaxListedRows() : declared
         if keyed && haskey(mod.helper_names, (:prepared_branch, key))
