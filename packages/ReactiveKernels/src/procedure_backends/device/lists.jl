@@ -84,7 +84,7 @@ const LiteralList = ArrayList{<:AbstractVector,<:Tuple}
 end
 @inline _read(l::LiteralList, k::Int) = @inbounds l.entries[l.before + k]
 Base.@propagate_inbounds function Base.getindex(l::LiteralList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (fail!(l.arena, OUT_OF_RANGE); return first(l.entries))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return first(l.entries))
     _read(l, k)
 end
 @inline _all_entries(l::LiteralList) = _joined(l.arena, _entry_type(l), l.entries)
@@ -105,7 +105,7 @@ end
     _part(l.entries.source, l.entries.kind, _read(l.ends, at - 1), _read(l.ends, at))
 end
 Base.@propagate_inbounds function Base.getindex(l::PartsList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (fail!(l.arena, OUT_OF_RANGE); return _part(l.entries.source, l.entries.kind, 0, 0))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _part(l.entries.source, l.entries.kind, 0, 0))
     _read(l, k)
 end
 @inline _all_entries(l::PartsList) = _stored_list(l.arena, _entry_type(l), l).entries
@@ -311,9 +311,11 @@ end
 
 # A plate stores its cells one by one into something that it makes before the first. For
 # vectors that is a list whose entries are nowhere yet: `ends` has for each of them the
-# place where it ends, and after these, where it begins. `packed` makes the list of it.
+# place where it ends, and after these, where it begins. Two final places
+# describe the source of rows handed through unchanged, if any.
 @inline function cell_list(arena::Arena, ::Type{T}, n::Int) where {T}
-    places = allocate(arena, Int, (2n,))
+    places = allocate(arena, Int, (2n + 2,))
+    status(arena) == 0 && _write!(places, -1, 2n + 1)
     ArrayList(ArenaArray{T}(arena, used(arena, T), (0,)), places, 0, status(arena) == 0 ? n : 0)
 end
 @inline write_in!(l::ArrayList, value, at::CartesianIndex{1}) = write_in!(l, value, at[1])
@@ -332,6 +334,24 @@ end
 end
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::SharedArray{T,1}) where {T} =
     _needs_julias("a plate keeps a shared vector")
+@inline function _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, r::Row{T,1,<:ArenaArray}) where {T}
+    # A plate that hands through the rows of one list already has its
+    # entries. Keep the whole vector so the rows still have their identity.
+    whole, at = r.whole, 2 * length(l) + 1
+    whole.before >= l.entries.before && return copy(r)
+    if status(l.arena) == 0
+        from = _read(l.ends, at)
+        if from == -1
+            _write!(l.ends, whole.before, at)
+            _write!(l.ends, length(whole), at + 1)
+        elseif from != whole.before || _read(l.ends, at + 1) != length(whole)
+            _needs_julias("a plate keeps rows of different lists")
+        end
+    end
+    ArenaArray{T}(l.arena, whole.before + r.before, r.dims)
+end
+@inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::SubArray{T,1,<:ArenaArray}) where {T} =
+    _needs_julias("a plate keeps a view of an array")
 @inline _cell_vector(l::ArrayList{<:Any,<:ArenaArray{T}}, value::AbstractVector) where {T} =
     store_all!(allocate(l.arena, T, size(value)), value)
 # The vector that stands at a place of such a list, and the same at its new place, for
@@ -360,6 +380,9 @@ end
         together &= first_entry == from + total
         total += _read(l.ends, k) - first_entry
     end
+    source = _read(l.ends, 2n + 1)
+    source == -1 || together && source == from && total == _read(l.ends, 2n + 2) ||
+        _needs_julias("a plate repeats or rearranges rows of a list")
     entries = together ? ArenaArray{T}(arena, from, (total,)) : allocate(arena, T, (total,))
     together || status(arena) == 0 || return ArrayList(ArenaArray{T}(arena, 0, (0,)), l.ends, 0, 0)
     done = 0

@@ -154,6 +154,15 @@ end
         xs = [q for k in 1:3]
         xs[1] === xs[2] && xs[2] === q ? 1.0 : -1.0
     end
+    source::Vector{Vector{Float64}} = [i .* q for i in 1:2]
+    repeated::Vector{Vector{Float64}} = plate(1:3) do i
+        source[1]
+    end
+    repeated_row::Float64 = repeated[1] === repeated[2] && repeated[2] === source[1] ? 1.0 : -1.0
+    passed::Vector{Vector{Float64}} = plate(source) do r
+        r
+    end
+    same_row::Float64 = passed[1] === source[1] ? 1.0 : -1.0
 end
 
 method(k, names, want) = Procedure(:evaluate; inputs = [n => V for n in names], outputs = (want,),
@@ -182,7 +191,7 @@ method(k, names, want) = Procedure(:evaluate; inputs = [n => V for n in names], 
     end
 end
 
-@testset "keeping the same vector in every cell" for want in (:identical, :kept)
+@testset "keeping a vector in a plate or comprehension" for want in (:identical, :kept, :repeated_row, :same_row)
     p = method(by_cell, (:q,), want)
     q = [1.0 2.0; 3.0 4.0]
     @test prepare_nonallocating(p)(q[:, 1]) == interpret(p, q[:, 1]) == 1.0
@@ -193,6 +202,33 @@ end
     shared = prepare_device(p, 2; storage = storage_needed(p, q[:, 1]))
     launch!(shared, fill!(numbers, -1), (fill!(out, NaN),), (Shared(q[:, 1]),))
     @test all(iszero, numbers) && out == [1.0, 1.0]
+end
+
+@kernel list_bounds(q::V) = begin
+    literal::Float64 = try
+        rows = [q, q]
+        rows[Int(q[1])][1]
+    catch e
+        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
+    end
+    parts::Float64 = try
+        rows = [view(q, 1:k) for k in 1:2]
+        rows[Int(q[1])][1]
+    catch e
+        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
+    end
+end
+@testset "caught list indices" for want in (:literal, :parts)
+    p = method(list_bounds, (:q,), want)
+    q = [3.0 2.0 0.0; 4.0 5.0 6.0]
+    m = prepare_device(p, 3; storage = storage_needed(p, q[:, 2]))
+    numbers, out = fill(-1, 3), zeros(3)
+    launch!(m, numbers, (out,), (q,))
+    @test all(iszero, numbers) && out == [-1.0, 2.0, -1.0]
+    one = prepare_nonallocating(p)
+    for i in 1:3
+        @test one(q[:, i]) == interpret(p, q[:, i])
+    end
 end
 
 # These children use Julia arrays even when the kernel around them runs
@@ -281,6 +317,7 @@ plain(x) = x[1]
 end
 bytes(m, q) = (m(q); m(q); @allocated m(q))
 @testset "lists of vectors in reused storage" begin
+    @test bytes(prepare_nonallocating(method(by_cell, (:q,), :same_row)), [3.0, 6.0]) == 0
     @testset "$want" for want in lists.want_names
         p = method(lists, (:q,), want)
         m = prepare_nonallocating(p)
