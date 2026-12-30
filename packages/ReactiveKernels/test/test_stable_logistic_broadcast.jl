@@ -65,6 +65,25 @@ function Base.broadcasted(::typeof(*), n::Int, x::Own{:multiply})
     n .* x.data
 end
 
+# The descriptor's style can own the next constructor even though its
+# operands are a number and a plain vector.
+struct OwnStyle{Mode} <: Base.Broadcast.AbstractArrayStyle{1} end
+Base.similar(b::Broadcasted{OwnStyle{M}}, ::Type{T}) where {M,T} =
+    similar(Vector{T}, axes(b))
+function Base.broadcasted(::typeof(*), n::Int, x::Union{Own{:style_abs},Own{:style_shift}})
+    push!(calls, :multiply)
+    style = x isa Own{:style_abs} ? OwnStyle{:abs}() : OwnStyle{:shift}()
+    Broadcasted(style, *, (n, x.data))
+end
+function Base.broadcasted(::typeof(logistic), b::Broadcasted{OwnStyle{:abs}})
+    push!(calls, :abs)
+    Base.broadcasted(abs, b.args[2])
+end
+function Base.broadcasted(::typeof(logistic), b::Broadcasted{OwnStyle{:shift}})
+    push!(calls, :shift)
+    Base.broadcasted(logistic, b.args[2] .+ 1)
+end
+
 @kernel stored(x) = begin
     p = logistic.(x)
     y = log.(p)
@@ -180,7 +199,10 @@ end
         @test prep(stored, v)(v) ≈ loglogistic.(v)
         @test prep(twice, v)(v) ≈ 2 .* loglogistic.(v)
         @test prep(aliased, v)(v) ≈ sum(loglogistic, v)
-        @test prep(declared, v)(v) ≈ sum(loglogistic, v)
+        mode = prep === prepare_nonallocating ? :reuse : :fresh
+        @testset "declared ($mode)" begin
+            @test prep(declared, v)(v) ≈ sum(loglogistic, v)
+        end
         p, y = prep(retained, v)(v)
         @test p ≈ logistic.(v)
         @test y ≈ loglogistic.(v)
@@ -205,8 +227,241 @@ end
         empty!(calls)
         @test f(m) ≈ loglogistic.(2 .* v)
         @test calls == [:multiply]
+        for (u, event, expected) in ((Own{:style_abs}([-2.0]), :abs, log(2.0)),
+                                     (Own{:style_shift}([-2.0]), :shift, log(logistic(-1.0))))
+            empty!(calls)
+            p = logistic.(2 .* u)
+            @test log.(p) ≈ [expected]
+            @test calls == [:multiply, event]
+            run_scaled = prep(scaled, u)
+            empty!(calls)
+            @test run_scaled(u) ≈ [expected]
+            @test calls == [:multiply, event]
+        end
         w = [3.0, 5.0]
         @test prep(saved_input, v, w)(v, w) ≈ sum(loglogistic, 2 .* v) + sum(w)
+    end
+end
+
+# A conversion can preserve every Float64 entry and change which method
+# implements log.(p).
+struct BoxedProbability <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::BoxedProbability) = size(p.data)
+Base.getindex(p::BoxedProbability, i::Int) = p.data[i]
+function Base.convert(::Type{BoxedProbability}, x::Vector{Float64})
+    push!(calls, :convert)
+    BoxedProbability(x)
+end
+function Base.broadcasted(::typeof(log), p::BoxedProbability)
+    push!(calls, :log)
+    Base.broadcasted(identity, p.data)
+end
+
+@kernel converted(x) = begin
+    p::BoxedProbability = logistic.(x)
+    y = log.(p)
+    return (p, y)
+end
+@kernel typed_alias(x) = begin
+    p = logistic.(x)
+    q::BoxedProbability = p
+    y = log.(q)
+    return (q, y)
+end
+@kernel after_conversion(x) = begin
+    p::BoxedProbability = logistic.(x)
+    q = p
+    y = log.(q)
+    return (q, y)
+end
+@kernel converted_only(x) = begin
+    p::BoxedProbability = logistic.(x)
+    y = log.(p)
+end
+@kernel converted_identity(x) = begin
+    p::BoxedProbability = logistic.(x)
+    y = log.(identity(p))
+end
+@kernel widened(x) = begin
+    p::Vector{Float64} = logistic.(x)
+    y = log.(p)
+end
+@kernel widened_alias(x) = begin
+    p = logistic.(x)
+    q::Vector{Float64} = p
+    y = log.(q)
+end
+
+const halved_types = DataType[]
+const halved_inputs = Dict{Symbol,Vector{DataType}}()
+struct HalvedProbability <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::HalvedProbability) = size(p.data)
+function Base.getindex(p::HalvedProbability, i::Int)
+    push!(calls, :index)
+    p.data[i]
+end
+function Base.convert(::Type{HalvedProbability}, x::Vector{Float64})
+    push!(halved_types, typeof(x))
+    push!(calls, :halve)
+    HalvedProbability(x ./ 2)
+end
+# A lowered cell conversion can receive a lazy array. Keep the concrete
+# Vector method above for the separate, materialized declaration.
+struct HalvedCell <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::HalvedCell) = size(p.data)
+function Base.getindex(p::HalvedCell, i::Int)
+    push!(calls, :index)
+    p.data[i]
+end
+Base.convert(::Type{HalvedCell}, x::HalvedCell) = x
+function Base.convert(::Type{HalvedCell}, x::AbstractVector{Float64})
+    push!(halved_types, typeof(x))
+    push!(calls, :halve)
+    HalvedCell(x ./ 2)
+end
+@kernel converted_index(x::Vector{Float64}) = begin
+    p::HalvedCell = logistic.(x)
+    y = log(p[1])
+end
+@kernel widened_index(x::Vector{Float32}) = begin
+    p::Vector{Float64} = logistic.(x)
+    y = log(p[1])
+end
+@kernel plain_index(x::Vector{Float64}) = begin
+    p::Vector{Float64} = logistic.(x)
+    y = log(p[1])
+end
+
+# The public graph can already have joined two names. Exercise the
+# separate declaration and each alias directly in the rewrite as well.
+function converted_body(T, source, reader; form = :stored)
+    bc = GlobalRef(ReactiveKernels, :_native_broadcasted)
+    mat = GlobalRef(ReactiveKernels, :_native_broadcast_materialize)
+    inner = GlobalRef(@__MODULE__, :logistic)
+    outer = GlobalRef(Base, :log)
+    body = Expr(:block, :(local $source::$T), :(p = $mat($bc($inner, x))))
+    reader === :q && push!(body.args, :(q = p))
+    if form === :index
+        push!(body.args, :($outer($reader[1])))
+        return Expr(:->, Expr(:tuple, :(x::$(Vector{Float64}))), body)
+    end
+    operand = form === :identity ? :($(GlobalRef(Base, :identity))($reader)) : reader
+    push!(body.args, :(y = $mat($bc($outer, $operand))), form === :stored ? :(($reader, y)) : :y)
+    Expr(:->, Expr(:tuple, :x), body)
+end
+
+# After cell lowering the declaration is plain and the RHS converts.
+function cell_index_body(X, T, named)
+    bc = GlobalRef(ReactiveKernels, :_native_broadcasted)
+    lazy = GlobalRef(ReactiveKernels, :_cell_array_broadcast)
+    convert_cell = GlobalRef(ReactiveKernels, :_cell_array_as)
+    inner = GlobalRef(@__MODULE__, :logistic)
+    value = :($lazy($bc($inner, x)))
+    body = Expr(:block, :(local p))
+    if named
+        push!(body.args, :(u = $value))
+        value = :u
+    end
+    push!(body.args, :(p = $convert_cell($T, $value)), :($(GlobalRef(Base, :log))(p[1])))
+    Expr(:->, Expr(:tuple, :(x::$X)), body)
+end
+function wrapped_index_body(copy_value)
+    body = converted_body(HalvedProbability, :p, :p; form = :index)
+    source = copy_value ? :($(GlobalRef(ReactiveKernels, :_owned_copy))(p)) :
+        :($(GlobalRef(ReactiveKernels, :_cell_array_as))($(AbstractVector), p))
+    statements = body.args[2].args
+    pop!(statements)
+    push!(statements, :(q = $source), :($(GlobalRef(Base, :log))(q[1])))
+    body
+end
+@testset "log sees the converted probability" begin
+    x = [0.0]
+    for (source, reader) in ((:p, :p), (:q, :q), (:p, :q))
+        body = converted_body(BoxedProbability, source, reader)
+        for ast in (body, ReactiveKernels._stable_rewrites(body, ()))
+            empty!(calls)
+            p, y = Base.invokelatest(eval(ast), x)
+            @test p isa BoxedProbability
+            @test p.data == y == [0.5]
+            @test calls == [:convert, :log]
+        end
+        plain = ReactiveKernels._stable_rewrites(converted_body(Vector{Float64}, source, reader), ())
+        @test last(Base.invokelatest(eval(plain), [-800.0])) == [-800.0]
+        p, y = Base.invokelatest(eval(plain), Float32[0])
+        @test eltype(p) === eltype(y) === Float64
+        @test y == [-log(2.0)]
+    end
+    for form in (:only, :identity)
+        body = converted_body(BoxedProbability, :p, :p; form)
+        f = eval(ReactiveKernels._stable_rewrites(body, ()))
+        empty!(calls)
+        @test Base.invokelatest(f, x) == [0.5]
+        @test calls == [:convert, :log]
+    end
+    indexed(T) = eval(ReactiveKernels._stable_rewrites(converted_body(T, :p, :p; form = :index), (); asks = true))
+    f = indexed(HalvedProbability)
+    empty!(calls)
+    empty!(halved_types)
+    @test Base.invokelatest(f, x) == log(0.25)
+    halved_inputs[:materialized] = copy(halved_types)
+    @test calls == [:halve, :index]
+    @test Base.invokelatest(indexed(Vector{Float64}), [-800.0]) == -800.0
+    for named in (false, true)
+        cell(X, T) = eval(ReactiveKernels._stable_rewrites(cell_index_body(X, T, named), (); asks = true))
+        halved = cell(Vector{Float64}, HalvedCell)
+        empty!(calls)
+        empty!(halved_types)
+        @test Base.invokelatest(halved, x) == log(0.25)
+        halved_inputs[named ? :named : :inline] = copy(halved_types)
+        @test calls == [:halve, :index]
+        wide = Base.invokelatest(cell(Vector{Float32}, Vector{Float64}), Float32[0])
+        @test wide isa Float64
+        @test wide == log(0.5)
+        @test Base.invokelatest(cell(Vector{Float64}, Vector{Float64}), [-800.0]) == -800.0
+    end
+    for copied in (false, true)
+        wrapped = eval(ReactiveKernels._stable_rewrites(wrapped_index_body(copied), (); asks = true))
+        empty!(calls)
+        @test Base.invokelatest(wrapped, x) == log(0.25)
+        @test calls == [:halve, :index]
+    end
+    for k in (converted, typed_alias, after_conversion), prep in ((k, x) -> prepare(k), prepare_nonallocating)
+        f = prep(k, x)
+        empty!(calls)
+        p, y = f(x)
+        @test p isa BoxedProbability
+        @test p.data == y == [0.5]
+        @test calls == [:convert, :log]
+    end
+    for prep in ((k, x) -> prepare(k), prepare_nonallocating)
+        for k in (converted_only, converted_identity)
+            g = prep(k, x)
+            empty!(calls)
+            @test g(x) == [0.5]
+            @test calls == [:convert, :log]
+        end
+        for k in (widened, widened_alias)
+            y = prep(k, Float32[0])(Float32[0])
+            @test eltype(y) === Float64
+            @test y == [-log(2.0)]
+            @test prep(k, [-800.0])([-800.0]) == [-800.0]
+        end
+        g = prep(converted_index, x)
+        empty!(calls)
+        empty!(halved_types)
+        @test g(x) == log(0.25)
+        halved_inputs[prep === prepare_nonallocating ? :reuse : :fresh] = copy(halved_types)
+        @test calls == [:halve, :index]
+        wide = prep(widened_index, Float32[0])(Float32[0])
+        @test wide isa Float64
+        @test wide == log(0.5)
+        @test prep(plain_index, x)([-800.0]) == -800.0
     end
 end
 
@@ -233,6 +488,11 @@ end
     @test !ordinary(Broadcasted(style, logistic, (x,), axes(x)), logistic)
     @test !ordinary(Broadcasted(nothing, logistic, (x,)), logistic)
     @test !ordinary(x, logistic)
+    own = Broadcasted(OwnStyle{:shift}(), *, (2, x))
+    for b in (own, Broadcasted(style, +, (x, own)))
+        @test !ReactiveKernels._rw_log_input(b)
+        @test !ReactiveKernels._rw_skip_logistic(b, Base.broadcasted(logistic, x))
+    end
     for n in (18, 33), op in (+, *)
         args = ntuple(_ -> x, n)
         @test ReactiveKernels._rw_log_input(Broadcasted(style, op, args))
