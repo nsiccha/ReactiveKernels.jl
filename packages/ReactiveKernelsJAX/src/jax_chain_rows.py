@@ -54,7 +54,10 @@ class _RKChainRow:
         return cls(length, capacity, values.dtype, lambda i: values[start + i], gather)
 
     def __getitem__(self, i):
-        return _rk_repeated_row(self)[i] if isinstance(i, slice) else self.read(i)
+        # A computed entry can branch on its scalar position (e.g. _rk_prepend).
+        if isinstance(i, slice) or (self.gather is None and np.ndim(i)):
+            return _rk_repeated_row(self)[i]
+        return self.read(i)
 
 
 def _rk_pack_rows(rows, dtype=None, rank=1):

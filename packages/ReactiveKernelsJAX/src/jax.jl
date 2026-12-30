@@ -5395,6 +5395,15 @@ end
 # stay float64 through the step's float32 arithmetic.
 _jax_scan_init(ctx::_JaxContext, v::_PyVal) =
     _jax_float_type() === Float64 ? v : _jax_carry_value(ctx, v)
+# An integer seed can enter a floating-point recurrence. Even in a Float64
+# module a Float32 literal needs its own dtype: Python writes it as a float.
+function _jax_scan_init(ctx::_JaxContext, seed::_PyVal, carry::_PyVal)
+    T = _jax_widened_type(seed.T, carry.T)
+    if T isa Type && T <: AbstractFloat && (T !== seed.T || T !== Float64)
+        return _PyVal(_jax_cast_code(ctx, seed, T), T)
+    end
+    _jax_scan_init(ctx, seed)
+end
 function _jax_carry_value(ctx::_JaxContext, v::_PyVal)
     _jax_translation_only(v) &&
         _jax_error("carrying a callable or type across a loop has no JAX translation", _jax_where(ctx))
@@ -10066,7 +10075,8 @@ function _jax_call_positional(ctx::_JaxContext, f::Function, args::Vector{_PyVal
         v === nothing || return _jax_shifted_limit(f, args, f in (*, /) ? _jax_of_entries(ctx, args, v) : v)
     end
     ctx.host === nothing && ctx.mod.layout === :chains &&
-        f in (cumsum, *, LinearAlgebra.dot, norm) && (args = _PyVal[_jax_bound_row(ctx, a) for a in args])
+        f in (cumsum, diff, argmin, argmax, *, LinearAlgebra.dot, norm) &&
+        (args = _PyVal[_jax_bound_row(ctx, a) for a in args])
     result = _jax_function_call(ctx, f, args)
     _jax_history_index_result(f, args, _jax_guard_matrix_exp(ctx, args, result))
 end
@@ -11065,8 +11075,16 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
         $f === prod || _jax_nonempty_check!(ctx, x, "reducing over an empty collection is not allowed",
                                             ArgumentError)
         isempty(x.extent) && return _jax_result($f, args, $name * "(" * _jax_collection_code(x) * ")")
-        _PyVal($name * "(" * _jax_padded_reduced(ctx, $f, x, _jax_reduction_identity($f, x, $neutral)) *
-               ")", _jax_reduced_type($f, eltype(x.T)))
+        operand = _jax_padded_reduced(ctx, $f, x, _jax_reduction_identity($f, x, $neutral))
+        if $f === minimum && ctx.traced_branches > 0
+            # JAX traces an untaken arm even when the storage has no entries.
+            # Keep the logical check above and leave real minima (and ties) alone.
+            values = _jax_bind!(ctx, :entries, _PyVal(operand, x.T)).code
+            code = _py_conditional($name * "(" * values * ")", values * ".size",
+                                   "jnp.zeros((), dtype=" * values * ".dtype)")
+            return _PyVal(code, _jax_reduced_type($f, eltype(x.T)))
+        end
+        _PyVal($name * "(" * operand * ")", _jax_reduced_type($f, eltype(x.T)))
     end
 end
 # `div(a, b)` of integers truncates toward zero, as Julia's does (lowered
@@ -17527,7 +17545,7 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     end
     sequences = "(" * join(seqs, ", ") * (length(seqs) == 1 ? ",)" : ")")
     result = _jax_fresh(ctx, :scan_result)
-    init = _jax_scan_init(ctx, inputs[1]).code
+    init = _jax_scan_init(ctx, inputs[1], wants[1]).code
     # A row without entries repeats the initial value where that is stored before the outputs.
     carries_last && (init = "(" * init * ", " * (I ? "jnp.asarray(" * inputs[1].code * ", dtype=" * _jax_dtype(E) * ")" :
                                                  _jax_empty_record(wants[2], "()")) * ")")
@@ -17559,11 +17577,13 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         _jax_emit_unless_empty!(ctx, result, call, empty, _jax_nonempty("1", steps))
     end
     if I
+        E = _jax_widened_type(E, inputs[1].T)
+        first_value = E <: AbstractFloat ? _jax_cast_code(ctx, inputs[1], E) : inputs[1].code
         if ctx.mod.layout === :chains && !isempty(extent)
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-            _jax_emit!(ctx, result * " = _rk_prepend(" * inputs[1].code * ", " * result * ")")
+            _jax_emit!(ctx, result * " = _rk_prepend(" * first_value * ", " * result * ")")
         else
-            _jax_emit!(ctx, result * " = jnp.concatenate([jnp.atleast_1d(" * inputs[1].code *
+            _jax_emit!(ctx, result * " = jnp.concatenate([jnp.atleast_1d(" * first_value *
                             "), " * result * "])")
         end
         isempty(extent) || (extent = _py_infix("+", [extent, "1"]))
