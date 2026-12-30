@@ -4676,7 +4676,12 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
             # Keep the binding for later recipes without declaring a C++ local.
             # A check returning `nothing` runs for its effects, usually already
             # emitted by `_cpp_called`. A transpose needs only its parent.
-            _cpp_is_nothing(value) && (value = _cpp_effects!(ctx, value))
+            if _cpp_is_nothing(value) && !isempty(value.code)
+                # The expression can also be a forwarded input name. Discard
+                # it explicitly so it never stands alone as a useless read.
+                _cpp_line!(ctx, "static_cast<void>(" * value.code * ");")
+                value = _CppValue("", Nothing)
+            end
             value isa _CppTransposed && (value = _cpp_held_transposed(ctx, value))
             values[canon_id(plan.graph, only(recipe.outputs).id)] = value
             pop!(ctx.stack)

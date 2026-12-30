@@ -139,6 +139,35 @@ function compiled(f, sources, runtime)
     end
 end
 
+@testset "A plan forwards a portable Nothing input" begin
+    g = Graph()
+    n = value!(g, :n, Nothing)
+    forwarded = value!(g, :forwarded, Nothing)
+    y = value!(g, :y, Bool)
+    add!(g, n => forwarded, identity)
+    add!(g, forwarded => y, isnothing)
+    p = plan(g; have = (n,), want = (y,))
+    @test prepare(p)(nothing) === true
+    source = cpp_source(p; name = :forward_nothing, runtime = :portable)
+    # A bare input name as a statement fails with -Werror=unused-value.
+    @test !occursin(r"(?m)^\s*rk_n\s*;", source)
+    if Sys.which("c++") === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted function"
+    else
+        wrapper = """
+        extern "C" int check_forwarded() {
+          forward_nothing_inputs input{};
+          forward_nothing_outputs output{};
+          const int status = forward_nothing(&input, &output);
+          return status == 0 && output.rk_y;
+        }
+        """
+        compiled([source, wrapper], :portable) do handle
+            @test ccall(Libdl.dlsym(handle, :check_forwarded), Cint, ()) == 1
+        end
+    end
+end
+
 # A scalar result: the portable runtime's status and value, or the exception
 # runtime's value (status 0). `ccall` takes its argument types literally.
 function scalar_call(handle, name, runtime, args)
