@@ -28,6 +28,10 @@ are recorded in the git history only.
   dense numeric matrices and vectors, including joins with numbers,
   transposed matrices and reshaped parameter blocks. The value and its
   gradient each own their storage.
+- In a prepared non-allocating kernel, numeric broadcasts in a scan can
+  read a row or column directly from its parent array. Matrix products
+  can also share a reshaped vector. These reads avoid rebuilding array
+  headers in the gradient.
 
 ## 0.2.484
 
