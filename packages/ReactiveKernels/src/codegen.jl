@@ -3329,9 +3329,59 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     Plan(p.graph, p.have, p.want, selected, producer, p.cost, p.candidates)
 end
 
+# When both assignments are selected, the untyped one can provide the
+# original value to a typed local. Only the local converts. Sharing any
+# earlier would let a supplied value of one port bypass the other call.
+function _share_local_calls(p::Plan)
+    eligible(r) = !r.effectful && length(r.outputs) == 1 && r.cse_key !== nothing &&
+        !_authored_key(r.cse_key) && !_kernel_call_boundary(r)
+    typed(r) = eligible(r) && _assigned_type(only(r.outputs)) !== Any
+    any(typed, p.recipes) || return p
+
+    # A raw result behind a check must stay where that check puts it.
+    g = p.graph
+    protected = Set{ValueId}()
+    for c in p.checks
+        if c.f isa _AuthoredCallCheck
+            union!(protected, _operand_ids(g, c.f.body))
+        else
+            push!(protected, canon_id(g, c.input))
+        end
+    end
+    key(r) = (r.cse_key, _operand_ids(g, r.inputs))
+    raw = Dict{Any,Recipe}()
+    for r in p.recipes
+        eligible(r) || continue
+        v = only(r.outputs)
+        v.declaration === nothing && !(canon_id(g, v.id) in protected) && (raw[key(r)] = r)
+    end
+    isempty(raw) && return p
+
+    any(r -> typed(r) && haskey(raw, key(r)), p.recipes) || return p
+    selected = Recipe[]
+    emitted = Set{Int}()
+    for r in p.recipes
+        r.id in emitted && continue
+        source = typed(r) ? get(raw, key(r), nothing) : nothing
+        if source !== nothing
+            # Compute the common expression where it first occurs.
+            if !(source.id in emitted)
+                push!(selected, source)
+                push!(emitted, source.id)
+            end
+            v = only(source.outputs)
+            r = Recipe(r.id, (v,), r.outputs, identity, 0.0, nothing, false,
+                       Expr(:call, GlobalRef(Base, :identity), v.name))
+        end
+        push!(selected, r)
+        push!(emitted, r.id)
+    end
+    Plan(g, p.have, p.want, selected, _producers(g, selected), p.cost, p.candidates, p.checks)
+end
+
 # Both backend products keep plate boundaries until lowering. Shared cell work
 # belongs inside its plate's nonempty-domain guard, not in the enclosing plan.
-_lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
+_lowering_plan(p::Plan) = _fuse_authored_plate_chains(_share_local_calls(p))
 
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
