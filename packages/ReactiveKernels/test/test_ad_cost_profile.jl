@@ -201,6 +201,24 @@ end
           ("inner", "outer", "adjacent", "(other statements)")
 end
 
+@testset "plate and literal calls keep the first and last live locations" begin
+    RK = ReactiveKernels
+    f = RK._compile_as_written(:(a -> begin
+        one = $traced_frames(a)
+        two = $traced_frames(a + 1)
+        (one, two, $traced_frames(a + 2))
+    end))
+    for results in (RK._PlateCall(f)(3.0), RK._literal_body_call(f, 3.0))
+        @test last.(results) == (3.0, 4.0, 5.0)
+        @test map(r -> RK._sample_label(first(r)), results) ==
+              ("one", "two", "(other statements)")
+        for (r, name) in zip(results, ("one", "two"))
+            @test [(RK._marker_label(fr), fr.line) for fr in first(r)
+                   if RK._marker_label(fr) !== nothing] == [(name, 1), ("(other statements)", 1)]
+        end
+    end
+end
+
 @testset "samples spent managing memory, collecting and in called functions" begin
     RK = ReactiveKernels
     frame(func, file; c = false) =

@@ -13178,18 +13178,26 @@ Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), 
     :($f($(args...)))
 end
 
+# Set the location on the whole definition as well as the @inline call.
+# On 1.14, @eval masks the call's file. With only the call marked, a method
+# frame at line zero can lose the first statement in a live backtrace and
+# leave the last one attributed to the preceding statement.
+function _define_body_call(method::Expr)
+    VERSION >= v"1.14-" && (method = Expr(:block, _SOURCE_PROGRAM_LINE, method))
+    Core.eval(@__MODULE__, method)
+end
+
 # The `_PlateCall` methods, one per operand count and program type. Each
 # operand's type is a parameter of its own: Julia does not otherwise specialize
 # a method on a `Function` it only passes on, and a plate program receives its
-# callables as operands. Evaluate the Expr directly here and for literal bodies.
-# on 1.14, @eval gives the @inline call its own location, hiding the program's.
+# callables as operands.
 for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local arguments = Any[Symbol("argument", index) for index in 1:count]
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
         local body = _native_body_call_expr(F, :(getfield(call, :program)), arguments)
-        Core.eval(@__MODULE__,
+        _define_body_call(
             :(@noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} = $body))
     end
 end
@@ -13222,7 +13230,7 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
         local body = _native_body_call_expr(F, :f, arguments; boundary = false)
-        Core.eval(@__MODULE__,
+        _define_body_call(
             :(@noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} = $body))
     end
 end
