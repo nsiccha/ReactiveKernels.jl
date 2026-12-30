@@ -1377,6 +1377,83 @@ end
     @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
 end
 
+@kernel logistic_minus(x) = begin
+    out = log1p.(-logistic.(x))
+end
+@kernel exponential_minus(x::Tuple{Float64,Float64}) = begin
+    out = log1p.(-exp.(-2 .* x))
+end
+@kernel logistic_dotted_minus(x::Tuple{Float64,Float64}) = begin
+    out = log1p.(.-logistic.(x))
+end
+@kernel logistic_odds_minus(x) = begin
+    p = logistic.(x)
+    out = log.(p) .- log1p.(-p)
+    return out
+end
+@kernel unread_logistic(m::Vector{Matrix{Float64}}, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = logistic.(m)
+        sum(log.(exp.(x)))
+    end
+end
+@kernel unread_exponential(m::Vector{Matrix{Float64}}, x::Vector{Float64}, take::Bool) = begin
+    out::Float64 = begin
+        if take
+            e = exp.(m)
+        end
+        sum(log.(exp.(x)))
+    end
+end
+
+@testset "errors in dotted logarithms" begin
+    failing_method(f, args...) = try
+        f(args...)
+        nothing
+    catch e
+        e isa MethodError || rethrow()
+        e.f
+    end
+    # Julia negates an array as a whole, but a tuple only entry by entry.
+    t = (1.0, 40.0)
+    x = collect(t)
+    @test_throws MethodError -logistic.(t)
+    @test_throws MethodError -exp.(-2 .* t)
+    expected = LogExpFunctions.log1mlogistic.(t)
+    # Rewriting the sum must preserve errors in earlier, unread statements.
+    m = [zeros(2, 3)]
+    @test_throws MethodError logistic.(m)
+    @test_throws DimensionMismatch exp.(m)
+    for p in _STABLE_REWRITE_PREPARERS
+        for kernel in (logistic_minus, exponential_minus, logistic_odds_minus)
+            @test failing_method(p(kernel), t) === (-)
+        end
+        @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
+        @test p(logistic_minus)(x) ≈ collect(expected)
+        @test p(logistic_odds_minus)(x) ≈ x
+        unread = p(unread_logistic)
+        @test failing_method(unread, m, x) === logistic
+        @test unread(Matrix{Float64}[], x) ≈ sum(x)
+        k = p(unread_exponential)
+        @test k(m, x, false) ≈ sum(x)
+        @test_throws DimensionMismatch k(m, x, true)
+    end
+    state = prepare_reactive(logistic_minus)
+    @test _reactive_value(state, logistic_minus.out, x) ≈ collect(expected)
+    @test_throws MethodError _reactive_value(state, logistic_minus.out, t)
+    # A source backend can see a tuple, or know too little about the
+    # operand to rule one out. Keep the stable form in the latter case.
+    bc = GlobalRef(Base.Broadcast, :broadcasted)
+    mat = GlobalRef(Base.Broadcast, :materialize)
+    lg = GlobalRef(LogExpFunctions, :logistic)
+    ast = :((x,) -> begin
+        $mat($bc(log1p, -($mat($bc($lg, x)))))
+    end)
+    rewritten(T) = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => T))
+    @test_throws MethodError Base.invokelatest(eval(rewritten(typeof(t))), t)
+    @test Base.invokelatest(eval(rewritten(Any)), x) ≈ collect(expected)
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one

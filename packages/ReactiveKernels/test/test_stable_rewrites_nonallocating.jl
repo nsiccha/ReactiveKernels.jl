@@ -15,6 +15,7 @@ include("run_files.jl")
          "test_stable_rewrites.jl:a whole-number exponent beside a literal of 32 bits",
          "test_stable_rewrites.jl:the written logistic of a rational number",
          "test_stable_rewrites.jl:the written logistic of a tuple",
+         "test_stable_rewrites.jl:errors in dotted logarithms",
          "test_stable_rewrites.jl:a block that ends by assigning a name"],
         ["test_stable_rewrites.jl"]; dir = @__DIR__)))
     # A write that another name for the array may see, between a value and its reader.
