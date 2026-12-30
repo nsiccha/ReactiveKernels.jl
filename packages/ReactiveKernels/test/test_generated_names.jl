@@ -17,6 +17,41 @@ function build(spec)
 end
 runone(p) = Base.invokelatest(p, [1.0])
 
+module SharedMacros
+macro from_f(z)
+    esc(:(f($z)))
+end
+macro from_scale()
+    esc(:scale)
+end
+end
+
+@testset "a shared macro reads globals in the caller's nested method" begin
+    for factors in ((2.0, 3.0), (3.0, 2.0), (2.0, 2.0))
+        same = first(factors) == last(factors)
+        mods = map(factors) do factor
+            m = fresh()
+            Core.eval(m, :(const SharedMacros = $SharedMacros))
+            Core.eval(m, :(using .SharedMacros: @from_f, @from_scale))
+            Core.eval(m, :(const scale = $factor))
+            if same
+                Core.eval(m, :(const f = first))
+            else
+                Core.eval(m, :(@noinline f(v) = $factor * v[1]))
+            end
+            m
+        end
+        calls = map(m -> build(kernel(m, :(begin; h(z) = @from_f(z); h(x); end))), mods)
+        reads = map(m -> build(kernel(m, :(begin; h(z) = @from_scale() * z[1]; h(x); end))), mods)
+        @test map(runone, calls) == (same ? (1.0, 1.0) : factors)
+        @test map(runone, reads) == factors
+        if same
+            @test typeof(calls[1]) === typeof(calls[2])
+            @test typeof(reads[1]) === typeof(reads[2])
+        end
+    end
+end
+
 @testset "same source in different modules" begin
     body = :(begin; h(z) = f(z) + 0.0; h(x); end)
     for order in ((1, 2), (2, 1))
@@ -105,6 +140,28 @@ end
     end
     @test typeof(ps[1]) === typeof(ps[2])
     @test runone.(ps) == [1.0, 1.0]
+end
+
+@testset "a generated keyword default and a local with its name" begin
+    m = fresh()
+    ps = map(1:2) do _
+        a = gensym(:param)
+        build(kernel(m, :(begin
+            h(v; $a = v[1]) = let $a = $a + 1.0; $a; end
+            h(x)
+        end)))
+    end
+    @test runone.(ps) == [2.0, 2.0]
+    @test typeof(ps[1]) === typeof(ps[2])
+    @test map((5.0, 6.0)) do value
+        a = gensym(:param)
+        p = build(kernel(m, :(begin
+            h(v; $a = $a) = let $a = $a + 1.0; $a; end
+            h(x)
+        end)))
+        Core.eval(m, :(const $a = $value))
+        runone(p)
+    end == (6.0, 7.0)
 end
 
 @testset "generated keyword and field names survive compilation" begin

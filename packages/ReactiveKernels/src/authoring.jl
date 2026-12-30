@@ -5967,19 +5967,18 @@ end
 
 # Julia has already resolved lexical scopes, including those of defaults,
 # generators and nested methods. Read their code without expanding macros
-# again. The types Julia minted for nested functions are themselves globals
-# of `home`, but do not occur in the author's text.
+# again. A macro can read a global that the author never wrote. Ignore
+# only Julia's own names for the types of the functions we just read.
 Base.@nospecializeinfer function _kernel_closure_scope(@nospecialize(f), home::Module, source::Expr)
-    mentioned = _kernel_mentioned_names!(Set{Symbol}(), source)
     reads = _NameReads()
     _read_closure_names!(reads, f)
+    nested = Set{Symbol}(nameof(T) for T in reads.closures if parentmodule(T) === home)
     globals = Set{Symbol}()
     scope = Any[]
     for (m, name) in Iterators.flatten((reads.read, reads.settled))
-        name in mentioned || continue
         # Julia can lower Lib.f directly to a reference to f in Lib.
         if m === home
-            push!(globals, name)
+            name in nested || push!(globals, name)
         else
             push!(scope, GlobalRef(m, name))
         end
