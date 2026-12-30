@@ -1317,7 +1317,7 @@ end
 
 # In Julia both operands of `x .* (x .= v)` are the array as it is after the write.
 @testset "vectors: an array that is an operand before it is written into" begin
-    for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
+    @testset "late write $k: $line" for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
             :(x .+= (x .= q[1])), :(let z = x; z; end .* (x .= 1.0)),
             # Julia computes the first operand of these last, with the sum.
             :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end),
