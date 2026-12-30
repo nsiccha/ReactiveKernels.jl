@@ -253,10 +253,11 @@ end
 # Compare each case `(; name, kernel, args, have, data, want, grad)` with Julia, all
 # modules in one Python process. `data` go through `prepare_data`; `grad` compares the
 # gradient over the first argument with Julia's differences, or is that gradient
-# where they do not exist. Where Julia throws, the module must raise.
+# where they do not exist. `types` gives the types of inputs that the kernel leaves open.
+# Where Julia throws, the module must raise.
 function rk_jax_test_cases(cases)
     rk_jax_available() || return @test_skip "JAX is needed (RK_JAX_PYTHON)"
-    source(c) = isempty(c.data) ? jax_source(c.kernel; c.have, c.want) : jax_source(c.kernel; c.have, c.want, c.data)
+    source(c) = jax_source(c.kernel; c.have, c.want, types = get(c, :types, nothing), (isempty(c.data) ? (;) : (; c.data))...)
     close_to(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-10, atol = 1e-12)
     differences(f, u::Number) = first(rk_fd_gradient(v -> f(v[1]), [u]))
     differences(f, u) = rk_fd_gradient(f, u)

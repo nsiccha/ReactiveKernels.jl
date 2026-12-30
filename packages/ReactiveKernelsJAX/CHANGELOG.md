@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.41
+
+- **Fixed:** `cld`, and `div` and `rem` with `RoundUp` or `RoundNearest`, could give another whole
+  number than Julia for floats: `cld(3, 0.3)` was 10 instead of 11. Export modules that use them
+  again. With an infinite divisor, `mod`, `fld` and these functions now give what the Julia version
+  that exports gives, such as `cld(1.0, Inf) == 0` from Julia 1.13 on.
+- **Fixed:** the module of an input declared `AbstractVector{<:AbstractVector{Float64}}`, or with
+  another bound that is an array type, rejected every valid call. Export it again. A bound that
+  leaves the number of dimensions open, such as `<:AbstractArray{Float64}`, is refused at export.
+
 ## 0.1.40
 
 - `jax_source` maps the independent steps of a loop with `jax.vmap` again when
