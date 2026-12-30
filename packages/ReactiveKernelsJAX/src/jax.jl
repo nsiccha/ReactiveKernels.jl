@@ -18159,7 +18159,9 @@ in HAVE order. Omitted ports use their declarations. For example, an
 `AbstractVector{Float64}` or `AbstractMatrix{Float64}` declaration gives
 the element type and rank, so the module uses dense storage by default.
 Julia can still receive a view. Export stops if that distinction would
-change a type test or select a different user method.
+change a type test, or select a different user method for an array that is
+passed as an argument itself. A call with the array inside a tuple is not
+checked: for a view, the module can silently use the method for a `Vector`.
 A type given in `types` also settles the entries: with `types = (v = Vector{Float64},)`,
 the module reads a declared `v::AbstractVector{<:Real}` as numbers of type `Float64`,
 also where `v` is empty.
