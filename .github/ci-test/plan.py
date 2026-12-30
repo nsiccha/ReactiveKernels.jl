@@ -89,9 +89,13 @@ def without_comments(text):
     parts.append(text[start:])
     return " ".join(parts) if len(stack) == 1 else text
 
+def test_path(name):
+    package, file = name.split("/")
+    return f"packages/{package}/test/{file}.jl"
+
 def texts_of(commit, name, *, comments=True):
     "The text of a test file and of every file of its folder that it names."
-    package, file = name.split("/"); tests = f"packages/{package}/test"; todo, seen, found = [f"{tests}/{file}.jl"], set(), ""
+    path = test_path(name); tests = os.path.dirname(path); todo, seen, found = [path], set(), ""
     while todo:
         path = todo.pop()
         if path in seen: continue
@@ -163,7 +167,7 @@ def plan(request, fetch=False):
                 if unknown: left.append(f"`{given}` leaves out what no runner and no test file names: {', '.join(unknown)}")
                 if not found: no(f"{key}: no test file fits `{given}`")
                 out += [f"{package}/{f}" for f in found if f"{package}/{f}" not in out]; continue
-            if f"{tests}{file}.jl" not in change.paths:
+            if test_path(name) not in change.paths:
                 near = [p[len(tests):-3] for p in sorted(change.paths) if p.startswith(tests + "test_") and file.removeprefix("test_")[:12] in p][:5]
                 no(f"{key}: {change.sha[:12]} has no {tests}{file}.jl" + (f"; it has {', '.join(near)}" if near else "")); continue
             if not runner(change, name): no(f"{key}: no runner of {package} knows {file}.jl; add it to its list"); continue
@@ -177,10 +181,18 @@ def plan(request, fetch=False):
     for p in r["packages"]:
         if p not in change.packages(): no(f"packages: there is no package {p}")
     if wrong: raise Refused("\n".join(wrong))
-    packages = needed(change, together + alone, r["packages"])
+    selected = together + alone
+    packages = needed(change, selected, r["packages"])
+    new = set()
     if main:
-        for path in ["packages/Project.toml"] + [f"packages/{p}/Project.toml" for p in packages if p in change.packages()]:
-            if path not in main.paths: no(f"{path} is new. One environment serves both commits, so test this one without compare_with")
+        # Even in red mode any file with a runner on both sides may run on both.
+        shared = [f for f in selected if test_path(f) in main.paths and runner(main, f)]
+        new = set(selected).difference(shared)
+        packages = sorted(set(packages).union(needed(main, shared, [])))
+        local = change.packages() | main.packages()
+        for path in ["packages/Project.toml"] + [f"packages/{p}/Project.toml" for p in packages if p in local]:
+            if path not in change.paths: no(f"{path} is missing on the change. One environment serves both commits, so test this one without compare_with")
+            elif path not in main.paths: no(f"{path} is new. One environment serves both commits, so test this one without compare_with")
             elif (a := declared(change, path)) != (b := declared(main, path)):
                 no(f"{path} declares other packages on the two commits ({', '.join(sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k)))}). One environment serves both, so test this one without compare_with")
     if wrong: raise Refused("\n".join(wrong))
@@ -190,7 +202,7 @@ def plan(request, fetch=False):
             a, b = together[k::r["jobs"]], alone[(k - len(together)) % r["jobs"]::r["jobs"]]
             both = a + b; what = f"{len(both)} files" if len(both) > 1 else both[0]
             tests.append(dict(name=f"{what}{f', part {k + 1} of ' + str(r['jobs']) if r['jobs'] > 1 else ''}, Julia {julia}", id=f"{julia}-{k + 1}", julia=julia, files=a, alone=b, extra=-1,
-                new=[f for f in both if main and not runner(main, f)], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
+                new=[f for f in both if f in new], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
     tests += [dict(name=f"{e['name']}, Julia {r['julia'][0]}", id=f"extra-{i + 1}", julia=r["julia"][0], files=[], alone=[], extra=i, new=[], jax="ReactiveKernelsJAX" in packages) for i, e in enumerate(r["extra"])]
     return dict(change=change.sha, main=main.sha if main else "", packages=" ".join(packages), environments=[dict(julia=v) for v in r["julia"]],
         tests=[t | dict(at_once=r["at_once"], minutes=r["minutes"]) for t in tests], compare=r["compare"] if main else ""), left
