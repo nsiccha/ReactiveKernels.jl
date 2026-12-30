@@ -3260,9 +3260,11 @@ function _jax_expr(ctx::_JaxContext, ::Val{:.}, ex)
         else
             _jax_resolve(ctx, callee)
         end
-        args = [_jax_expr(ctx, a) for a in ex.args[2].args]
-        if _kernel_literal_power(callee, ex.args[2].args)
-            args = _jax_literal_power_operands(ctx, f, args[1], ex.args[2].args[2])
+        operands = ex.args[2].args
+        args = f isa _JaxStableHelper ? _jax_stable_arguments(ctx, operands) :
+            [_jax_expr(ctx, a) for a in operands]
+        if _kernel_literal_power(callee, operands)
+            args = _jax_literal_power_operands(ctx, f, args[1], operands[2])
             f = Base.literal_pow
         end
         return _jax_broadcast(ctx, f, args)
@@ -11371,6 +11373,31 @@ struct _JaxStableForm{H,A<:Tuple} <: Function
     fixed::A
 end
 const _JaxStableHelper = Union{map(typeof, _RK_STABLE_HELPERS)...}
+
+# For an undotted exp(g(s)) whose argument Julia cannot infer, _rw_term
+# keeps (identity, exp(g(s))) so a matrix exponential is computed before
+# broadcasting. Translating g can establish that it returns a number. In
+# that case pass (exp, g(s)) to the same stable method as for a known
+# number. Translate the argument only once, in its original position.
+function _jax_stable_arguments(ctx::_JaxContext, operands)
+    args = _PyVal[]
+    for a in operands
+        if !isempty(args) && last(args).T === typeof(identity) &&
+           Meta.isexpr(a, :call, 2) && a.args[1] === GlobalRef(Base, :exp)
+            x = _jax_expr(ctx, a.args[2])
+            if _jax_is_scalar(x.T)
+                args[end] = _jax_value(ctx, exp, :exp)
+                push!(args, x)
+            else
+                push!(args, _jax_call(ctx, exp, [x]))
+            end
+        else
+            push!(args, _jax_expr(ctx, a))
+        end
+    end
+    args
+end
+
 _jax_dataless(v::_PyVal) = v.T isa Type && v.T <: Union{Function,Val} &&
     Base.issingletontype(v.T)
 # The helper's operands, `open` in the places left open; a fixed one as the
