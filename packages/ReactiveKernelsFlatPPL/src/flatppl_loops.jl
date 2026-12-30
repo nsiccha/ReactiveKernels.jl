@@ -5,10 +5,22 @@
 struct FillFold
     init::Any
     index::Symbol
-    ids::Term
+    ids::Any
     accumulator::Symbol
-    update::Expr
+    update::Any
 end
+# The range lo:hi of an inner loop whose ends depend on the outer pass.
+struct Interval
+    lo::Any
+    hi::Any
+end
+
+# An inner loop can hold another one, so these also look inside a fold.
+mentions(ex, name) = ex === name ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(x -> mentions(x, name), ex.args)
+mentions(x::Interval, name) = mentions(x.lo, name) || mentions(x.hi, name)
+mentions(x::FillFold, name) = any(y -> mentions(y, name), (x.init, x.ids, x.update))
+has_fold(ex) = ex isa FillFold || ex isa Expr && any(has_fold, ex.args)
 
 struct FillHistory
     clock::Term
@@ -112,6 +124,36 @@ function fill_expression(ex)
     foreach(fill_expression, ex.args)
 end
 
+# The next accumulator of one pass. An `if` without an else keeps it.
+function fold_value(ex, acc)
+    if Meta.isexpr(ex, :block)
+        lines = statements(ex)
+        isempty(lines) && unsupported("empty inner loop")
+        return Expr(:block, lines[1:end-1]..., fold_value(last(lines), acc))
+    elseif Meta.isexpr(ex, (:if, :elseif))
+        other = length(ex.args) == 3 ? fold_value(ex.args[3], acc) : acc
+        return Expr(:if, ex.args[1], fold_value(ex.args[2], acc), other)
+    end
+    Meta.isexpr(ex, :(=), 2) && ex.args[1] === acc || unsupported("expected an update of $acc, got $ex")
+    ex.args[2]
+end
+
+# The axis of an inner loop. One that all outer passes share is a range from
+# one. Otherwise keep both ends, to read them where the loop runs.
+function fold_axis!(ctx, domain, env, mod, reserved, axes)
+    fill_expression(domain)
+    if RK._kernel_mentions_any(domain, setdiff(reserved, keys(env)))
+        Meta.isexpr(domain, :call, 3) && expr!(ctx, domain.args[1], env, mod, (;)) === (:) ||
+            unsupported("inner range $domain depends on a loop local")
+        return Interval(domain.args[2:3]...)
+    end
+    ids = expr!(ctx, domain, env, mod, (;))
+    is_vector(ids) && ids.julia_type <: AbstractUnitRange{Int} &&
+        ids.bounds == (1, ids.n) && ids.n > 0 || unsupported("expected a range from one, got $domain")
+    push!(axes, ids)
+    ids
+end
+
 # Reconstruct the inner update as written, including temporaries introduced
 # by Julia for a conditional summand. Its only carry is the initialized local.
 function fill_body(ctx, ex, env, mod, reserved, axes)
@@ -127,26 +169,15 @@ function fill_body(ctx, ex, env, mod, reserved, axes)
     for line in lines[1:end-1]
         if Meta.isexpr(line, :for)
             binding = isempty(out) ? nothing : pop!(out)
-            Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol ||
+            Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol && !has_fold(binding) ||
                 unsupported("expected an initializer before $line")
             acc, init = binding.args
             counter, domain = fill_control(line)
             counter in reserved && unsupported("shadowed index $counter")
-            fill_expression(domain)
-            RK._kernel_mentions_any(domain, setdiff(reserved, keys(env))) &&
-                unsupported("inner range $domain depends on a loop local")
-            ids = expr!(ctx, domain, env, mod, (;))
-            is_vector(ids) && ids.julia_type <: AbstractUnitRange{Int} &&
-                ids.bounds == (1, ids.n) && ids.n > 0 || unsupported("expected a range from one in $line")
-            push!(axes, ids)
-            update = statements(line.args[2])
-            isempty(update) && unsupported("empty inner loop")
-            lastline = pop!(update)
-            Meta.isexpr(lastline, :(=), 2) && lastline.args[1] === acc ||
-                unsupported("expected an update of $acc in $line")
-            update = Expr(:block, update..., lastline.args[2])
-            fill_locals(update, union(reserved, [counter]))
-            check_update(update)
+            ids = fold_axis!(ctx, domain, env, mod, reserved, axes)
+            update = fold_value(line.args[2], acc)
+            names = fill_locals(update, union(reserved, [counter]))
+            update = fill_body(ctx, update, env, mod, names, axes)
             push!(out, Expr(:(=), acc, FillFold(init, counter, ids, acc, update)))
         else
             check_update(line)
@@ -172,9 +203,125 @@ end
 
 function branch!(ctx, fold::FillFold, env, mod, captures, active=nothing)
     start = branch!(ctx, fold.init, env, mod, captures, active)
-    ids = any(x -> x isa FillHistory, values(env)) ? rename(fold.ids, "data.lags") : fold.ids
+    history = any(x -> x isa FillHistory, values(env))
+    if fold.ids isa Interval
+        history && unsupported("a range that changes with the step, beside a read of an earlier entry")
+        return interval_fold!(ctx, start, fold, env, mod, captures, active)
+    end
+    ids = history ? rename(fold.ids, "data.lags") : fold.ids
     ordered_fold!(ctx, ids, start, fold.index, fold.update, env, mod, captures,
                   active, fold.accumulator)
+end
+
+# RK checks the reads of an interval at each of its steps, up to this many.
+# For more steps it knows only their range, so a wide range costs no memory.
+const CHECKED_STEPS = 2^20
+
+# One end of an interval: the integer input it reads at the output index, or
+# `nothing` for an end that all passes share, and its value in each pass.
+function interval_end!(ctx, x, ex, n)
+    x isa Term && x.element === Int && branch_scalar(x) || unsupported("range end $ex is not an integer")
+    plain(y) = !y.mapped && occursin(r"^[\w.]+\z", y.code)
+    if x.mapped
+        source = get(ctx.values, mapped(x, false), nothing)
+        if source isa Deferred && source.f === getindex
+            from, at = source.args
+            raw = get(ctx.indices, from, nothing)
+            raw !== nothing && plain(from) && length(raw) == n && counts_to(at, n) && return from, raw
+        end
+    elseif plain(x) || literal(x) || is_size(ctx, x)
+        value = known(ctx, x)
+        value isa Int && return nothing, fill(value, n)
+    end
+    unsupported("range end $ex must be shared, or read at the output index from an integer input " *
+        "with one entry per output")
+end
+
+# All passes together take one scan over their steps in order. The first step
+# of a pass starts from its initial value. FlatPPL needs the number of steps
+# as a size, and can add up an integer input but not a computed vector.
+function interval_fold!(ctx, start, fold, env, mod, captures, active)
+    active === nothing || unsupported("a range that changes with the output index, in a conditional arm")
+    ctx.depth == 1 || unsupported("a range that changes with an enclosing inner loop")
+    start isa Term && start.element === Float64 && branch_scalar(start) ||
+        unsupported("sum needs a real scalar initializer")
+    lo, hi = (branch!(ctx, ex, env, mod, captures) for ex in (fold.ids.lo, fold.ids.hi))
+    k = findfirst(x -> x isa Term && x.mapped, (lo, hi))
+    k === nothing && unsupported("a range that does not change with the output index")
+    lane = (lo, hi)[k]
+    from, los = interval_end!(ctx, lo, fold.ids.lo, lane.n)
+    to, his = interval_end!(ctx, hi, fold.ids.hi, lane.n)
+    lo, hi = (startswith(x.code, "-") ? rename(x, "($x)") : x for x in (lo, hi))
+    # Check each sum that the text takes, before anything is as long as it.
+    checked_sum(xs) = foldl(Base.checked_add, xs; init=0)
+    if literal(lo) && first(los) > 0
+        skip = first(los) - 1
+        # Only the passes that take a step count.
+        checked_sum(b for b in his if b > skip)
+        widths = [b > skip ? b - skip : 0 for b in his]
+        axis = "max.($hi, $skip) .- $skip, $(first(step_total!(ctx, skip)))($to)"
+    else
+        foreach(checked_sum, (los, his))
+        widths = map((a, b) -> Base.checked_add(Base.checked_sub(b, a), 1), los, his)
+        k = findfirst(<(0), widths)
+        k === nothing || unsupported("the range $(los[k]):$(his[k]) stops before $(los[k] - 1). FlatPPL sizes " *
+            "the scan by the sums of the range ends, so an empty range must end at $(los[k] - 1)")
+        total(x, input) = input === nothing ? "$x * lengthof($lane)" : "sum($input)"
+        axis = "$hi .- $lo .+ 1, $(total(hi, to)) - $(total(lo, from)) + lengthof($lane)"
+    end
+    # The path holds the initial value of each pass and then all steps.
+    count = checked_sum(widths)
+    Base.checked_add(count, lane.n)
+
+    inner = local_context(ctx)
+    (; term, vars, args, localenv, columns) =
+        operands = fold_operands!(ctx, inner, fold.update, env, fold.accumulator, "[cell]")
+    # Without any step no read can fail, whatever its index.
+    run = widths .> 0
+    localenv[fold.index] = Term("i", Int, nothing,
+        count == 0 ? (1, 2) : (minimum(los[run]), maximum(his[run])))
+    localenv[fold.accumulator] = Term("acc", Float64)
+    if count <= CHECKED_STEPS
+        cells = [r for (r, width) in enumerate(widths) for _ in 1:width]
+        know!(inner, localenv[fold.index], [t for (a, b) in zip(los, his) for t in a:b])
+        for (s, a) in zip(vars, args)
+            a isa Term && a.mapped || continue
+            value = known(ctx, a)
+            know!(inner, localenv[s], value isa AbstractVector ? value[cells] : value)
+        end
+    end
+    before = length(ctx.definitions)
+    x = try
+        branch!(inner, term, localenv, mod, captures)
+    catch e
+        count > CHECKED_STEPS && is_refusal(e) || rethrow()
+        throw(ArgumentError("$(e.msg). RK checks single steps only up to $CHECKED_STEPS steps, and there are $count"))
+    end
+    x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
+    append!(columns, read_fields(operands.passed, "data", ["$x"; ctx.definitions[before+1:end]]))
+
+    name = "$(ctx.name)_interval$(length(ctx.definitions)+1)"
+    finish = once!(ctx, :lastsum) do id
+        "$id(axis, init, path) = cat(init, path)[ifelse.(axis.widths .== 0, " *
+        "indicesof(init), lengthof(init) .+ axis.ends)]"
+    end
+    first_step = lo.mapped ? "data.first[cell]" : "data.first"
+    push!(ctx.definitions, "$(name)_add(acc, i, cell, data) = $x")
+    push!(ctx.definitions, "$(name)_at(acc, position, cell, data) = $(name)_add(" *
+          "ifelse(position == 1, data.init[cell], acc), $first_step + position - 1, cell, data)")
+    push!(ctx.definitions, "$(name)_step(acc, item, data) = " *
+          "$(name)_at(acc, data.axis.values[item], data.axis.cells[item], data)")
+    params = join(["axis", "init", "first", ("a$j" for j in eachindex(columns))...], ", ")
+    fields = join(["axis = axis", "init = init", "first = first",
+                   ("$f = a$j" for (j, (f, _)) in enumerate(columns))...], ", ")
+    push!(ctx.definitions, "$name($params) = $finish(axis, init, " *
+          "scan($(name)_step, 0.0, indicesof(axis.cells), record($fields)))")
+    init = start.code
+    if !start.mapped
+        repeated = once!(id -> "$id(value, cell) = value", ctx, :repeated)
+        init = "$repeated.($start, $lane)"
+    end
+    Term("$name($(join(("$(step_axis!(ctx))($axis)", init, lo, last.(columns)...), ", ")))", Float64, lane.n, nothing, true)
 end
 
 function fill_entries!(ctx, value, env, mod, output, index, ids)
@@ -196,6 +343,8 @@ function fill_entries!(ctx, value, env, mod, output, index, ids)
         return filled!(ctx, (y, call!(ctx, length, (ids,))))
     end
 
+    folds(ex) = ex isa FillFold ? has_fold(ex.update) : ex isa Expr && any(folds, ex.args)
+    folds(body) && unsupported("nested inner loops beside a read of $output")
     # A lag k needs one slot per entry of its axis, even at the first
     # step. The slot is zero until a step has written it.
     all(a -> a.code == first(axes).code, axes) || unsupported("different lag axes")
