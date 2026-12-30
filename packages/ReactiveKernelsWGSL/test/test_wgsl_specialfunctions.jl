@@ -11,6 +11,27 @@ end
     distance = (loggamma(x) - reference) / max(1.0, abs(reference))
 end
 
+@kernel wgsl_loggamma_increment_error(a::Float64, m::Float64, reference::Float64) = begin
+    increment = loggamma(a + m) - loggamma(a)
+    distance = (increment - reference) / reference
+end
+
+@testset "WebGPU: a loggamma difference below 256" begin
+    a = [8.0, 8.5, 200.0, 200.0, 200.0, Float64(prevfloat(256f0)), 256.0, 256.5]
+    m = [0.5, -0.5, -0.5, -40.5, 40.5, -0.5, -0.5, -0.5]
+    reference = Float64.(loggamma.(big.(a) .+ m) .- loggamma.(big.(a)))
+    # At 8 the series is accurate in singles but loses digits in pairs.
+    # Measure inside the shader, before its result rounds to Float32.
+    for pairs in (false, true)
+        source = wgsl_source(wgsl_loggamma_increment_error, first(a), first(m), first(reference); pairs)
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; a, m, reference), length(a))
+            @test all(iszero, got["failures"])
+            @test maximum(abs, got["distance"]) < (pairs ? 1e-10 : 4eps(Float32))
+        end
+    end
+end
+
 @kernel wgsl_logbesselix(order::Float64, x::Float64) = begin
     y::Float64 = rk_logbesselix(order, x)
 end

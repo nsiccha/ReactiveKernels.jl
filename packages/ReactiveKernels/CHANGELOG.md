@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.472
+
+- The log rising factorial and its shape derivative use the differenced
+  Stirling series from 8 instead of 256 in `Float32`. Both arguments must
+  reach 8, and a negative count must leave at least half the shape.
+  The product for short whole counts and the `Float64` cutoff are unchanged.
+
 ## 0.2.471
 
 - **Fixed** ordinary native `prepare` returning its stored array when a
