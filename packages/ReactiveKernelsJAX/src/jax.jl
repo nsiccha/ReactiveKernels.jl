@@ -16459,9 +16459,10 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op, inputs) =
     _jax_error("the operation `", typeof(op), "` has no JAX translation", _jax_where(ctx))
 
 # A prepared kernel as a recipe's operation (`a = child(x, s)`, a batched
-# kernel's sum `y = batched(x, c)`): its call, as inside authored source.
+# kernel's sum `y = batched(x, c)`, a plate cell that is one call of a sibling
+# method): its call, as inside authored source.
 Base.@nospecializeinfer _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
-                                    @nospecialize(op::PreparedKernel), inputs) =
+                                    @nospecialize(op::Union{PreparedKernel,_KernelPreparedChild}), inputs) =
     _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
 const _JAX_ALIAS_EQUAL = """

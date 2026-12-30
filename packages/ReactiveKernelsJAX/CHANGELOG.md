@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.44
+## 0.1.45
 
 - **Fixed:** an array inside of a tuple, a named tuple or a record could select the wrong method.
   Where one method takes a `Vector` and another one any array, the module used the first also for
@@ -13,6 +13,12 @@
   is written in the program, such as `f(Vector{Float64}, x)`, is exact.
 - **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
   `prepare_data` can select a method for `Vector`. The export was refused.
+
+## 0.1.44
+
+- `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
+  `inv`, as `sum(plate(y) do yi; scaled(yi) end)` in a method of a kernel object. ReactiveKernels
+  0.2.477 accepts such methods.
 
 ## 0.1.43
 

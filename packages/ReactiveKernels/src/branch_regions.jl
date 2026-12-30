@@ -80,10 +80,8 @@ graph are unchanged. Returns `p` itself when no branch qualifies.
 function _branch_regions(p::Plan)
     any(_branch_region_candidate, p.recipes) || return p
     g = p.graph
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((q.id for q in p.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(p.recipes)
     changed = false
     recipes = Recipe[]
     for r in p.recipes

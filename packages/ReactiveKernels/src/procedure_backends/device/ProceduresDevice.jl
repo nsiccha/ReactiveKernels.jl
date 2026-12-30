@@ -157,7 +157,8 @@ that runs out in a call that has a number there gives that number.
 functions of arrays: their array operations take storage from the arena of
 their arguments.
 """
-function device_function(p::Procedure)
+device_function(p::Procedure) = _device_function(p, ())
+function _device_function(p::Procedure, sliced)
     updated = _updated_inputs(p)
     p = isempty(updated) ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     t, own = DeviceTarget(), _own_names(p)
@@ -174,6 +175,7 @@ function device_function(p::Procedure)
             entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
+            n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
             Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))

@@ -726,6 +726,7 @@ end
     for n in (0, 2, 3)
         @test kept(q, b, n) ≈ plain(q, b, n)
     end
+    @test lo_bytes(kept, q, b, 3) == 0
 end
 
 @testset "a scan's state survives the loop of a helper that makes the next one" begin
