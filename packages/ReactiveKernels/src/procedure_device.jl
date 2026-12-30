@@ -10,7 +10,8 @@ const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,Procedure
 @inline (check::_AuthoredInputCheck{T})(value::Array) where {T} = value isa T || _takes_device(T, typeof(value)) ? nothing : _refuses_list(check, value)
 @noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
     any(k -> isassigned(value, k) && _in_storage(typeof(value[k])), eachindex(value)) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
-_stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
+_stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stands_for(eltype(D)),ndims(D)} :
+    D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
@@ -212,6 +213,7 @@ _nothing_nested(ex) = _found_in(e -> any(a -> a isa QuoteNode && !(a.value isa U
 # only Julia itself can build that. `held` are the arguments that are types.
 function _in_arena(f, source, names, mod, captured, known, held)
     given = source
+    source = _record_types(source, mod)
     get(known, :asks, false) && (source = _with_answers(source, mod, Set{Symbol}((names..., keys(captured)...))))
     makes = source !== given
     makes && (source = _functions_as_values(source))
@@ -707,7 +709,8 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     _takes_device(D, typeof(value)) ? _as_declared_for(D, value) : convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = _as_declared_for(Array{T,N}, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
-@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} = _new_local(Array{T,N}, value)
+@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} =
+    value isa ProceduresDevice.RecordArray && _takes_device(Array{T,N}, typeof(value)) ? value : _new_local(Array{T,N}, value)
 # `reshape(x, m, n)` and `vec(x)` of an array are an array at the same place in Julia: what the
 # code writes into one of the two, the other has too.
 @inline _arena_local(::Type{Array{T,N}}, value::Base.ReshapedArray{T,N,<:ProceduresDevice.StoredArray{T}}) where {T,N} =
@@ -727,8 +730,15 @@ end
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
     ProceduresDevice._stored_list(value.arena, T, value)
+@inline _record_local(T, value) = _arena_local(T, value)
+@inline function _record_local(T, value::Union{ProceduresDevice.ArenaArray{Bool},ProceduresDevice.Unstored{Bool}})
+    ProceduresDevice._check_record_array(value.arena, Bool)
+    _arena_local(T, value)
+end
 @generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
-    parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
+    # Positional reads are valid only when the field names match in order.
+    D <: NamedTuple && !(value <: NamedTuple{fieldnames(D)}) && return :(convert(D, value))
+    parts = Expr(:tuple, (:(_record_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 # `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
