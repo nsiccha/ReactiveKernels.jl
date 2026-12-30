@@ -1,6 +1,6 @@
 module ADNamedStorageTests
 
-using ReactiveKernels, Enzyme, Test
+using ReactiveKernels, MutatingFunctions, Enzyme, Test
 using DifferentiationInterface: AutoEnzyme, Constant
 const Ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsEnzymeExt)
 
