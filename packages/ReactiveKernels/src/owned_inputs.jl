@@ -1474,7 +1474,7 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
         # An array passed by keyword is one to work in.
         return _CallEffect(_Shared([written; _shared(n+1:length(types), 0:0)]), written, everything)
     end
-    own, held = _result_shares(f, types, n)
+    own, held = _result_shares(f, types, n, splat, names)
     scratch = findfirst(name -> name === :scratch, names)
     _CallEffect(scratch === nothing ? _Shared() : _shared((n + scratch,), 0:0), own, held)
 end
@@ -1615,7 +1615,7 @@ end
 # for `_GATHERING`. A result of `_SAME` is an argument or a view of it.
 const _NEW = (:similar, :zeros, :ones, :falses, :trues, :+, :-, :*, :/, :\, :exp, :log, :sqrt, :randn,
               :length, :size, :axes, :eachindex, :ndims, :eltype)
-const _COPYING = (:copy, :collect, :sort, :reverse, :permutedims, :repeat, :filter, :unique, :cumsum,
+const _COPYING = (:copy, :collect, :sort, :reverse, :permutedims, :filter, :unique, :cumsum,
                   :cumprod, :circshift, :triu, :tril)
 const _GATHERING = (:map, :fill, :vcat, :hcat, :cat, :stack, :tuple, :vect)
 const _SAME = (:identity, :vec, :reshape, :view, :parent, :convert, :oftype, :adjoint, :transpose, :float,
@@ -1632,8 +1632,21 @@ const _CHOOSING = (:ifelse, :something, :coalesce, :get, :max, :min, :merge, :re
 # and so does `broadcast` over numbers and `Ref`s.
 _gathers(name::Symbol, types::Vector{Any}) = name === :broadcast ? _any_of(_spreads, types) :
     name === :map ? !_all_of(T -> T isa Type && T <: Number, types[2:end]) : _symbol_in(name, _GATHERING)
+# `repeat(x)` returns x itself. A splat may be empty, and a keyword
+# count may still be `nothing` when the caller supplies it.
+function _repeat_counted(types, n, splat, names)
+    n >= 2 && (splat == 0 || splat > 2) && return true
+    # Options that follow can set the count to `nothing` again.
+    :... in names && return false
+    for (i, name) in pairs(names)
+        name === :inner || name === :outer || continue
+        T = types[n + i]
+        T isa Type && T !== Union{} && !(Nothing <: T) && !_stands_in(T) && return true
+    end
+    false
+end
 # `n` of the arguments are positional.
-function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int)
+function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, names)
     name, each = _nameof(f), 1:length(types)
     same, all = (_shared(each, 0:0), _shared(each, 1:1)), _shared(each)
     # `pointer(x) + 8`.
@@ -1644,7 +1657,8 @@ function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int)
     _symbol_in(name, _NEW) && return _Shared(), _Shared()
     # `permutedims` of a vector is a view of it in the shape of a row.
     name === :permutedims && length(types) == 1 && !(types[1] isa Type && types[1] <: Matrix) && return all, all
-    _symbol_in(name, _COPYING) && return _Shared(), _shared(each, 1:1)
+    f === repeat && !_repeat_counted(types, n, splat, names) && return same
+    (f === repeat || _symbol_in(name, _COPYING)) && return _Shared(), _shared(each, 1:1)
     _gathers(name, types[1:n]) && return _Shared(), all
     # A plain array of numbers, computed from numbers and plain arrays of numbers.
     # `nonzeros` of a sparse matrix is a part of it.
@@ -2195,12 +2209,24 @@ function _makes_new_array(r::Recipe)
         Meta.isexpr(source, :call) || return false
         head = source.args[1]
         f = _named_callee(_kernel_endpoint_source_module(r.op), head)
+        f === repeat && return _repeat_counted(r, source)
         n = length(source.args) - 1
     else
         n = length(r.inputs)
+        f === repeat && return n >= 2
     end
     f isa Function && _julia_function(f) && (_symbol_in(_nameof(f), _NEW) || _symbol_in(_nameof(f), _COPYING)) &&
         (n >= 2 || !(f === (+) || f === (*) || f === permutedims))
+end
+# When repeat makes an intermediate array, check the count before letting its only consumer write in place.
+function _repeat_counted(r::Recipe, source::Expr)
+    args = source.args[2:end]
+    _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), args) || return length(args) >= 2
+    names = _recipe_source_names(r)
+    env = _symbol_dict(_Storage, (n, _unnamed(valtype(v))) for (n, v) in _zip(names, r.inputs))
+    w = _store_reader(_kernel_endpoint_source_module(r.op), _operation_captures(r.op), env, _StoreMemo())
+    a = _read_arguments!(w, args)
+    _repeat_counted(Any[_argument_type(s.type) for s in a.values], _positional(a), a.splat, a.names)
 end
 # The arguments of a dotted call, or `nothing`, and whether one of them is an
 # array by its name or is a dotted call over one.
