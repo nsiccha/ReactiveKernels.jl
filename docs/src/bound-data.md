@@ -129,7 +129,7 @@ factors the remaining shared design. Shared coefficients may also come from
 a matrix product, fixed positions such as `beta[1]` and `beta[2]`, or
 elements of a tuple such as `(beta, -gamma)`. For
 `beta[1] .+ beta[2] .* x .+ beta[3] .* z`, declaring `beta::Vector{Float64}`
-lets the planner use the stored fit, while with `beta::Vector` each call
+lets a call use the statistics, while with `beta::Vector` each call
 reads the rows. A gathered vector can itself be computed, as in
 `alpha = m .+ s .* alpha_raw`.
 
