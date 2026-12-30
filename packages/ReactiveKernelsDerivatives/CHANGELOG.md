@@ -11,6 +11,11 @@
 - `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
   solve with `.U` when `K` is data. It infers the type of the property from its
   literal name, so assigning the triangle to a separate variable is optional.
+- If Julia cannot infer the type of a property of data, the gradient can still
+  use the concrete type of a field of the same name for an unconditional read.
+  It checks the getter's result against that type and throws a `TypeError` on
+  a mismatch. The old gradient assumed the field type and could give a wrong
+  slope. A read that needs this check in a branch or loop is refused.
 
 ## 0.1.14
 

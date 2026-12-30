@@ -85,6 +85,34 @@ Base.getproperty(s::Scale, name::Symbol) = name === :weight ? first(getfield(s, 
 @kernel weighted(x::Float64, s::Scale) = begin
     lp::Float64 = s.weight * x
 end
+
+struct HiddenWeight
+    weight::Float64
+end
+Base.getproperty(h::HiddenWeight, k::Symbol) = k === :weight ? Base.inferencebarrier(getfield(h, :weight)) : getfield(h, k)
+@kernel hidden_weight(x::Float64, h::HiddenWeight) = begin
+    lp::Float64 = x * h.weight
+end
+
+# The result can even change type from one call to the next.
+struct ChangingWeight
+    weight::Float64
+    whole::Bool
+end
+Base.getproperty(h::ChangingWeight, k::Symbol) = k === :weight && getfield(h, :whole) ? 3 : getfield(h, k)
+@kernel changing_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = x * h.weight
+end
+@kernel type_of_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = typeof(h.weight) === Float64 ? x : -x
+end
+@kernel added_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = x + h.weight
+end
+@kernel weight_alone(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = zero(x) + h.weight
+end
+
 @kernel upper_solve(A::M, m::V, y::V) = begin
     z = UpperTriangular(A) \ (y .- m)
     lp::Float64 = -sum(abs2, z) / 2 - logdet(UpperTriangular(A))
@@ -199,6 +227,28 @@ same_slopes(a, b, joined) = joined ? size(a) == size(b) && all(map(same_sum, a, 
 
     # A name supplied at run time can select either triangle. The reverse needs a concrete type for the solve.
     @test_throws "the type of the result of `getproperty` does not follow from its arguments' types" gradient_kernel(Matrices.chosen_factor; active = :v)
+end
+
+@testset "a getter whose result type is not known" begin
+    g = gradient_kernel(Matrices.hidden_weight; active = :x)
+    h = Matrices.HiddenWeight(3.5)
+    passed = prepare(g)
+    @test passed(2.0, h) === (7.0, 3.5)
+    @test passed(2.0, Matrices.HiddenWeight(-1.5)) === (-3.0, -1.5)
+    @test prepare(g; bound = (; h))(2.0) === (7.0, 3.5)
+
+    # Even where the slope needs no weight, the type check must run.
+    good, other = Matrices.ChangingWeight(3.5, false), Matrices.ChangingWeight(3.5, true)
+    for (kernel, expected) in ((Matrices.changing_weight, (7.0, 3.5)), (Matrices.type_of_weight, (2.0, 1.0)),
+                               (Matrices.added_weight, (5.5, 1.0)), (Matrices.weight_alone, (3.5, 0.0)))
+        grad = gradient_kernel(kernel; active = :x)
+        both, slope = prepare(grad), prepare(grad; want = :x_bar)
+        @test both(2.0, good) === expected
+        @test slope(2.0, good) === last(expected)
+        @test_throws TypeError both(2.0, other)
+        @test_throws TypeError slope(2.0, other)
+        @test both(2.0, good) === expected
+    end
 end
 
 @testset "a structured matrix" begin
