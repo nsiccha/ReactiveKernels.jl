@@ -173,24 +173,9 @@ function _with_julias!(around, form)
     get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
     form
 end
-# Only a bound constant has a slot whose uses we can check. A name or
-# literal in the same code can denote the very same child as data. It must
-# still go through _form_in, without reusing the decision for the binding.
-_bound_in_slot(x, parent, known) = _slot_constant(x, known)
-function _bound_in_slot(k::PreparedKernel, parent, known)
-    k.asks || return _slot_constant(k, known)
-    form = get!(() -> _kernel_form(k, false, known, parent), known, (:bound, k))
-    form === nothing ? k : form
-end
-function _bound_in_slot(x::Union{Tuple,NamedTuple}, parent, known)
-    parts = ntuple(i -> _bound_in_slot(getfield(x, i), parent, known), nfields(x))
-    all(i -> getfield(parts, i) === getfield(x, i), 1:nfields(x)) && return x
-    x isa Tuple ? parts : NamedTuple{fieldnames(typeof(x))}(parts)
-end
 
-# The holder has different field types after the child is bound to an
-# arena. Require the Base projection for the whole family of field types.
-# Never try a user's getproperty or getindex to find out what it returns.
+# At preparation, only a Base tuple projection can establish that a
+# different field is called. Never execute a getter to find a child.
 function _plain_projection(x, f, key)
     family = x isa NamedTuple ? NamedTuple{fieldnames(typeof(x))} : NTuple{nfields(x),Any}
     matches = Base._methods_by_ftype(Tuple{typeof(f),family,typeof(key)}, 1, _task_world())
@@ -211,7 +196,7 @@ end
 
 # Inspect the emitted body, including inlined sources. The only use of
 # the holder in the let must bind the local that selects the callee.
-function _held_call(accept, stmt, name, holder)
+function _calls_other_child(stmt, name, holder)
     Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol && stmt.args[1] !== name || return false
     rhs = stmt.args[2]
     Meta.isexpr(rhs, :let, 2) && _mention_count(rhs, name) == 1 || return false
@@ -219,10 +204,11 @@ function _held_call(accept, stmt, name, holder)
     length(bindings) == 1 || return false
     localname, call = only(bindings).args[1], rhs.args[2]
     localname isa Symbol && Meta.isexpr(call, :call) && _mention_count(rhs, localname) == 2 || return false
-    accept(_held_projection(first(call.args), localname, holder), call)
+    child = _held_projection(first(call.args), localname, holder)
+    child isa PreparedKernel && !getfield(child, :asks)
 end
-_holds_child(test, x) = x isa PreparedKernel && test(x)
-_holds_child(test, x::Union{Tuple,NamedTuple}) = any(i -> _holds_child(test, getfield(x, i)), 1:nfields(x))
+_holds_asking_kernel(x) = x isa PreparedKernel && getfield(x, :asks)
+_holds_asking_kernel(x::Union{Tuple,NamedTuple}) = any(i -> _holds_asking_kernel(getfield(x, i)), 1:nfields(x))
 # Only literal reads of other table entries can be ignored. A splice in
 # quoted code could also use the holder, hidden from _mention_count.
 function _other_constants(ex, i)
@@ -231,80 +217,49 @@ function _other_constants(ex, i)
     slot === nothing || return slot != i
     ex !== _CONSTANTS_ARG && (!(ex isa Expr) || all(a -> _other_constants(a, i), ex.args))
 end
-# Check every occurrence in the current constants. Rebinding can change
-# the child without changing the source or the original recipe value.
-function _only_bound_calls(accept, parent, test; require_call = true)
-    parent isa PreparedKernel || return false
-    called = false
-    for i in 1:nfields(parent.constants)
-        x = getfield(parent.constants, i)
-        _holds_child(test, x) || continue
-        i <= nfields(parent.lowered_recipes) && getfield(parent.lowered_recipes, i).op isa _BoundConstant || return false
-        length(parent.ast.args) == 2 || return false
-        body = parent.ast.args[2]
-        Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, i) || return false
-        at = findfirst(s -> Meta.isexpr(s, :(=), 2) && _constant_slot(s.args[2]) === i, body.args)
-        at === nothing && return false
-        name = body.args[at].args[1]
-        name isa Symbol || return false
-        for (j, stmt) in pairs(body.args)
-            j == at && continue
-            _other_constants(stmt, i) || return false
-            _mentions_symbol(stmt, name) || continue
-            j > at && _held_call(accept, stmt, name, x) || return false
-            called = true
-        end
-    end
-    called || !require_call
-end
-function _only_calls_child(parent, child)
-    _only_bound_calls(parent, x -> x === child) do target, call
-        # The slot enters the generated body directly, past the arity check
-        # in PreparedKernel. Only a fixed positional call proves its arity.
-        target === child && length(call.args) == nfields(inputs(child)) + 1 &&
-            !any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), @view call.args[2:end])
-    end
-end
-
 # A child can inspect an input even when the parent never does. Its Julia
 # entry also checks exemplars, after the procedure has loaded its inputs.
-# Ignore a spare asking child if the only calls select other kernels.
+# Use the current binding. Ignore a spare asking child if the only calls
+# select other kernels.
 function _bound_input_asks(parent)
-    other(target, call) = target isa PreparedKernel && !target.asks
-    !_only_bound_calls(other, parent, k -> k.asks; require_call = false)
+    for i in 1:min(nfields(parent.constants), nfields(parent.lowered_recipes))
+        getfield(parent.lowered_recipes, i).op isa _BoundConstant || continue
+        x = getfield(parent.constants, i)
+        _holds_asking_kernel(x) || continue
+        _uses_other_children(parent, i, x) || return true
+    end
+    false
+end
+function _uses_other_children(parent, i, x)
+    length(parent.ast.args) == 2 || return false
+    body = parent.ast.args[2]
+    Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, i) || return false
+    at = findfirst(s -> Meta.isexpr(s, :(=), 2) && _constant_slot(s.args[2]) === i, body.args)
+    at === nothing && return false
+    name = body.args[at].args[1]
+    name isa Symbol || return false
+    for (j, stmt) in pairs(body.args)
+        j == at && continue
+        _other_constants(stmt, i) || return false
+        _mentions_symbol(stmt, name) || continue
+        j > at && _calls_other_child(stmt, name, x) || return false
+    end
+    true
 end
 
-# A traced method may itself be a guard that would ask to restart the
-# procedure on the first array. Decide that here, before any kept write.
-function _guarded_helper(known)
-    for (f, state) in known
-        f isa Function && state isa NamedTuple && haskey(state, :taken) || continue
-        t = state.taken
-        t isa _TracedFunction && any(m -> m.code isa _AsksFor, t.methods) && return f
-    end
-    nothing
-end
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
-function _kernel_form(k::PreparedKernel, called, around, parent = nothing)
+function _kernel_form(k::PreparedKernel, called, around)
     known = _known_within(around)
     form = _DeviceKernel(k, known)
     _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
     if !_asks_for_types(k)
-        _left(known) === nothing || return _leave!(around, _left(known))
-        if !called
-            k.asks || return nothing
-            # The body can ignore an input whose exact type the ordinary
-            # entry still checks. A slot array cannot prove that type.
-            _exact_signature(k) === Nothing ||
-                return _leave!(around, "a bound kernel checks the exact types of its exemplar arguments")
-            _only_calls_child(parent, k) ||
-                return _leave!(around, "a bound kernel needs its ordinary Julia call to preserve dispatch or argument checks")
-            question = _guarded_helper(known)
-            question === nothing && (question = _found_at(_calls_unread, k))
-            question === nothing || return _leave!(around, question)
-        end
-        return ProceduresDevice._with_own_results(form, true)
+        _leave!(around, _left(known))
+        # A helper can ask for a type even if the kernel itself never does.
+        # Substituting a kernel passed as data can change dispatch on its
+        # holder. Select the original caller before any kept write.
+        !called && k.asks && return _leave!(around, "a held kernel can inspect the type of an array")
+        return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
     end
     # The kernel around runs with Julia's own arrays where this one has a question left.
     asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
