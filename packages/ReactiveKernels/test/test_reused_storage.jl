@@ -340,6 +340,28 @@ end
         @test grown < 100 * (8 + 16)    # a number of the result, and less than one allocation, per step
     end
 end
+
+@kernel rs_split(q::V, w::V, n::Int, g) = begin
+    y = scan(1:n; init = 0.0) do r, i
+        a = sum(w)
+        v = g(q .* i)
+        t = log(a) + v[1] + sum(g(v))
+        (t, t)
+    end
+end
+@testset "a read before a call in a split step" for prep in (prepare, prepare_nonallocating)
+    step = prep(rs_split)
+    q, w = [0.4, 0.3], [0.7, 0.4]
+    for g in (buffered, PROGRAM), n in (0, 1, 3)
+        expected = Float64[(v = fresh(q .* i); log(sum(w)) + v[1] + sum(fresh(v))) for i in 1:n]
+        @test step(q, w, n, g) ≈ expected
+    end
+    # v[1] throws before g(v) can throw, and neither runs without a step.
+    fail_second(x) = isempty(x) ? error("later call") : ()
+    @test isempty(step(q, w, 0, fail_second))
+    @test_throws BoundsError step(q, w, 1, fail_second)
+end
+
 # What does not read the position is computed once for all positions, in a loop of its own, and cells with
 # equal arguments share a call: each position reads the arrays after the calls of every cell.
 @kernel rs_position_two(theta, t) = begin
