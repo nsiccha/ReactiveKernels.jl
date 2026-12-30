@@ -28,6 +28,9 @@ are recorded in the git history only.
   reads `L * w` can reuse the ordinary and non-allocating programs again.
   Preparation builds the row index from the new matrix. Earlier bindings
   keep their own rows.
+- A cell of a sparse product uses the same multiply and add as SparseArrays.
+  On Julia 1.12 and later this uses `muladd`, correcting last-digit
+  differences from the full product.
 
 ## 0.2.471
 

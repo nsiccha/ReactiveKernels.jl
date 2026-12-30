@@ -249,6 +249,17 @@ end
 end
 
 @testset "a sparse product's operand and its edge cases" begin
+    @testset "the last multiply and add round as in SparseArrays" begin
+        # A separately rounded product gives 1.0, a fused accumulation
+        # preserves the small remainder after cancellation with -1.0.
+        d = 2.0^-27
+        Z = sparse([1, 1], [1, 2], [-1.0, 1.0 + d], 1, 2)
+        b = [1.0, 1.0 - d]
+        rows = ReactiveKernels._cell_sparse_rows(Z)
+        for w in (b, hcat(b, b))
+            @test ReactiveKernels._cell_sparse_product(rows, [1], [1, 2], w) == Z * w
+        end
+    end
     @testset "a vector port is read at the stored columns" begin
         Z = sparse([1, 1, 2, 4], [1, 3, 2, 4], [0.5, 2.0, 1.5, -1.0], 4, 4)
         b = [0.1, 0.2, 0.3, 0.4]

@@ -71,13 +71,19 @@ end
 @inline _cell_sparse_eltype(s::_CellSparseRows{M,Tv}, W) where {M,Tv} =
     Base.promote_op(LinearAlgebra.matprod, Tv, eltype(W))
 
+# SparseArrays switched its dense-operand product to muladd in Julia 1.12.
+# The two operations can round differently even in a two-entry row.
+@inline _cell_sparse_accumulate(a, b, total) =
+    @static VERSION < v"1.12.0-" ? total + a * b : muladd(a, b, total)
+
 # Rows `rows` of the product, from the operand's rows at `columns`: each row's
 # stored entries in ascending column, the order of Julia's sparse product, so the
 # values are the same bit for bit.
 function _cell_sparse_product(s::_CellSparseRows, rows, columns::Vector{Int}, W::AbstractVector)
     out = zeros(_cell_sparse_eltype(s, W), length(rows))
     for (i, r) in enumerate(rows), p in _cell_sparse_stored(s, r)
-        out[i] += s.nzval[p] * W[searchsortedfirst(columns, s.colval[p])]
+        c = searchsortedfirst(columns, s.colval[p])
+        out[i] = _cell_sparse_accumulate(s.nzval[p], W[c], out[i])
     end
     out
 end
@@ -87,7 +93,7 @@ function _cell_sparse_product(s::_CellSparseRows, rows, columns::Vector{Int}, W:
         c = searchsortedfirst(columns, s.colval[p])
         v = s.nzval[p]
         for k in axes(W, 2)
-            out[i, k] += v * W[c, k]
+            out[i, k] = _cell_sparse_accumulate(v, W[c, k], out[i, k])
         end
     end
     out
