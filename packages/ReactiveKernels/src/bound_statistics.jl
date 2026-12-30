@@ -674,14 +674,43 @@ end
     row(r) = foldl((u, c) -> :($u + @inbounds(s.factor[1, $r, $c]) * d[$c]), r:K; init = 0.0)
     Expr(:tuple, (row(r) for r in 1:K)...)
 end
+# Up to `_LS_LOOP_EACH_ROW` columns each row has a loop of its own, the fastest form for a
+# repeated call. Compiling a loop for each of 200 rows takes seconds, so above that one
+# function computes `_LS_ROW_GROUP` rows at a time, their sums side by side in one loop.
+# Each row adds its products in the same order either way.
+const _LS_LOOP_EACH_ROW = 40
+const _LS_ROW_GROUP = 8
 @inline _ls_rows_looped(s::_LSStatistics, d::NTuple{K,Any}) where {K} =
-    ntuple(Val(K)) do r
+    K > _LS_LOOP_EACH_ROW ? _ls_rows_in_groups(s, d) : ntuple(Val(K)) do r
         u = 0.0
         for c in r:K
             u += @inbounds(s.factor[1, r, c]) * d[c]
         end
         u
     end
+@inline @generated function _ls_rows_in_groups(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    G = _LS_ROW_GROUP
+    groups = [:($(Symbol(:group, g)) = _ls_row_group(s, d, $(G * (g - 1) + 1))) for g in 1:cld(K, G)]
+    row(r) = :($(Symbol(:group, cld(r, G)))[$(mod1(r, G))])
+    Expr(:block, groups..., Expr(:tuple, (row(r) for r in 1:K)...))
+end
+# Rows `r` to `r + _LS_ROW_GROUP - 1`, 0 for those behind the last one. A call of its own,
+# so that it is compiled once for all groups.
+@noinline @generated function _ls_row_group(s::_LSStatistics, d::NTuple{K,Any}, r::Int) where {K}
+    G = _LS_ROW_GROUP
+    u = [Symbol(:u, i) for i in 1:G]
+    add(rows) = Expr(:block, (:($(u[i]) += @inbounds(s.factor[1, r + $(i - 1), c]) * d[c]) for i in rows)...)
+    # The columns in which not every row of the group has begun.
+    corner = [:(c = r + $(j - 1); c > K && return $(Expr(:tuple, u...)); $(add(1:j))) for j in 1:G-1]
+    quote
+        $((:($x = 0.0) for x in u)...)
+        $(corner...)
+        for c in r+$(G - 1):K
+            $(add(1:G))
+        end
+        $(Expr(:tuple, u...))
+    end
+end
 
 """
     _ls_rss_grouped(s, sources)
