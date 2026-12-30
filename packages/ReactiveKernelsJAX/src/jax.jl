@@ -196,6 +196,10 @@ _jax_with_origin(v::_PyVal, origin) =
 struct _JaxCallable{F}
     f::F
 end
+# On Julia 1.10–1.13 the inferred constructor can replace a UnionAll such as
+# Tuple{T} where T<:Float64 with the equal DataType Tuple{Float64}.
+# Specify the field type as in _jax_global_value to keep the original object.
+_JaxCallable(f::Type) = _JaxCallable{typeof(f)}(f)
 # Read where the type of `f` is not known: one method for all, not one compiled for each.
 Base.getproperty(@nospecialize(c::_JaxCallable), s::Symbol) = getfield(c, s)
 # Values assembled while translating retain their fields as translated values,

@@ -77,8 +77,9 @@ end
     for (X, T) in ((Float64, DataType), (Vector, UnionAll), (Union{Int,Float64}, Union),
                    (Type{Float64}, DataType), (Tuple{Float64}, DataType),
                    (Tuple{A} where A<:Float64, DataType), (Union{}, DataType), (Float64, Union{}))
-        for x in (ReactiveKernelsJAX.Operand("x", Core.Typeof(X)),
-                  ReactiveKernelsJAX._jax_value(ctx, X, :X), ReactiveKernelsJAX.type_value(X))
+        check_isa(ReactiveKernelsJAX.Operand("x", Core.Typeof(X)), T, X isa T)
+        for x in (ReactiveKernelsJAX._jax_value(ctx, X, :X), ReactiveKernelsJAX.type_value(X))
+            @test ReactiveKernelsJAX._jax_type_of_value(x) === X
             check_isa(x, T, X isa T)
         end
     end
@@ -738,11 +739,14 @@ common(x::Real) = x + 3.0
 common(x::String) = length(x)
 array_kind(::AbstractVector) = 1.0
 array_kind(::Vector) = 2.0
+@traceable type_kind(::DataType, x) = 2x
+@traceable type_kind(::UnionAll, x) = 3x
 
 # No type identity comparison anywhere in these programs. Each one is a whole
 # recipe so the preparation cases exercise the same body in prepare_data.
 const PROGRAMS = [
     :type_literals => :(Float64 isa DataType && Vector isa UnionAll ? c + d : c - d),
+    :type_methods => :(type_kind(Float64, c) + type_kind(Vector, d)),
     :subtype_branch => :(begin x = c > 0 ? 1 : 2.0; typeof(x) <: Integer ? c + d : c - d end),
     :method_branch => :(begin x = c > 0 ? 1 : 2.0; kind(x) * c + d end),
     :method_loop => :(begin x = 1; r = 0.0; for i in 1:3; r += kind(x) * c; x += 0.5; end; r + d end),
