@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.27
+
+- `rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`
+  translates for a covariance that depends on a trial value. Failure in
+  any plate cell makes the whole real result NaN. Ordinary exceptions
+  and this declaration on a fixed covariance still stop translation.
+- A model that groups repeated data rows can now multiply the compact
+  table by the corresponding rows of a weight matrix. Export used to
+  stop at `_RowDots`.
+
+## 0.1.26
+
+- **New** A helper can take a completed plate of real vectors and call
+  `reduce(hcat, columns)`. Each vector becomes one matrix column, including
+  for a single cell. RK checks for equal positive lengths before padding.
+- **Fixed** A broader recorded method could replace the method Julia selected
+  when its body could not be translated. The exporter now checks the selected
+  method using ReactiveKernels 0.2.455 or later.
+
 ## 0.1.25
 
 - `flatppl_source` takes a dotted chain of comparisons, as in

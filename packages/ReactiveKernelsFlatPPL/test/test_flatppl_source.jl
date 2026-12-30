@@ -4526,6 +4526,44 @@ end
     L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
     out = L[1, 1]
 end
+@kernel ordinary_failure(K) = out = RK.rk_cholesky_lower(K, ArgumentError("bad data"))
+const paired_products = RK._RowDots()
+@kernel compact_products(a, w, rows, groups) = out = paired_products(a, w, rows, groups)
+@kernel trial_factor(K) = out = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+@kernel fixed_covariance(x, y) = begin
+    K = reshape(x, length(y), length(y))
+    L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+    out = L * y
+end
+@kernel inactive_factor(K) = out = K isa Matrix ? 1.0 :
+    RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))[1, 1]
+@kernel trial_sums(xs) = begin
+    totals = plate(xs) do x
+        sum(x)
+    end
+    out = plate(totals) do a
+        K = reshape([a + 1.0, 0.3, 5.0, 1.0], 2, 2)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L[2, 2]
+    end
+end
+@kernel trial_products(D, Y) = begin
+    m = size(Y, 2)
+    products = plate(axes(Y, 1)) do p
+        K = reshape(D[p, :], m, m)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L * Y[p, :]
+    end
+    out = sum(sum.(products))
+end
+@kernel trial_upper(x) = begin
+    entries = plate(x) do a
+        K = reshape([a, 0.3, 5.0, 1.0], 2, 2)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L[1, 2]
+    end
+    out = entries[1]
+end
 
 @kernel two_sums(x::Vector{Float64}) = begin
     total = sum(x)
@@ -4575,9 +4613,63 @@ end
     @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
-    for k in (throwing_factor, rejecting_factor)
+    # FlatPPL cannot propagate ordinary exceptions to its caller.
+    for k in (throwing_factor, ordinary_failure)
         @test_throws "rk_try_cholesky_lower returns a flag" text(k, (; K=A))
     end
+    compare(rejecting_factor, [(; K) for K in good])
+    compare(trial_factor, [(; K) for K in good])
+    trial = target(text(rejecting_factor, (; K=A)))
+    @test all(K -> isnan(trial((; K))), bad)
+    compare(inactive_factor, [(; K) for K in bad])
+    @test_throws "square" text(trial_factor, (; K=ones(2, 3)))
+end
+
+@testset "A compact table pairs its rows with the selected groups" begin
+    data = (a=[1.0 0.3; 0.4 2.0], w=[0.6 -1.2; 1.5 2.0], rows=[1, 2, 1], groups=[2, 1, 1])
+    src = emit(compact_products, data; want=:out)
+    for d in (data, (; data..., rows=[1]), (; data..., w=data.w[:, 1:1]),
+              (; data..., rows=[1, 2, 1, 2], groups=[1, 1, 2, 2]))
+        @test emit(compact_products, d; want=:out).text == src.text
+        @test evaluate(src, d) ≈ native(compact_products, d; want=:out)
+    end
+    @test_throws "row index outside" emit(compact_products, (; data..., groups=[3]); want=:out)
+    @test_throws "unequal matrix" emit(compact_products, (; data..., groups=[2, 1]); want=:out)
+end
+
+@testset "A failed Cholesky trial rejects the point across a plate" begin
+    data = (D=[0.6 0.3 5.0 1.0; 1.5 0.3 -2.0 1.0], Y=[0.4 -1.2; 1.0 2.0])
+    src = emit(trial_products, data; want=:out)
+    flat = target(src)
+    @test flat(data) ≈ native(trial_products, data; want=:out)
+    @test !occursin("no factor", src.text)
+    @test occursin("broadcast(", src.text)
+    larger = (D=repeat([2.0 0.1 0.2 7.0 1.0 0.3 -2.0 5.0 1.1], 7), Y=ones(7, 3))
+    @test emit(trial_products, larger; want=:out).text == src.text
+    @test flat(larger) ≈ native(trial_products, larger; want=:out)
+    bad = (D=copy(data.D), Y=data.Y)
+    bad.D[2, 4] = 0.0
+    @test_throws RK.FactorizationFailure native(trial_products, bad; want=:out)
+    @test isnan(flat(bad))
+    @test flat(data) ≈ native(trial_products, data; want=:out)
+
+    # Neither a structural zero nor selecting a different cell can hide
+    # Julia's exception. Only a trial, never fixed data, can be rejected.
+    good = (; x=[1.0, 2.0])
+    failed = (; x=[1.0, -1.0])
+    upper = target(emit(trial_upper, good; want=:out))
+    @test upper(good) == 0.0
+    @test isnan(upper(failed))
+    @test_throws "fixed matrix" emit(trial_upper, failed; want=:out, fixed=(:x,))
+    data = (x=[-1.0, 0.0, 0.0, 1.0], y=ones(2))
+    @test_throws "fixed matrix" emit(fixed_covariance, data; want=:out, fixed=(:x,))
+    @test_throws "empty input" emit(trial_upper, (; x=Float64[]); want=:out)
+
+    xs = [[0.5], Float64[], [0.2, 0.1]]
+    sums = target(emit(trial_sums, (; xs); want=:out))
+    @test sums((xs=RK.flatppl_segments(xs),)) ≈ native(trial_sums, (; xs); want=:out)
+    xs[3][2] = -2.0
+    @test all(isnan, sums((xs=RK.flatppl_segments(xs),)))
 end
 
 @kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin
@@ -7456,6 +7548,160 @@ end
         @test_throws Regex("$f.*for i") emit(filling, (; f, x))
     end
     @test_throws r"unequal.*for i" emit(different_length, (; x, n=length(x)))
+end
+
+end
+
+module FlatPPLColumnTests
+using Test
+using ..FlatPPLValues: evaluate
+using ..FlatPPLSlopes: Slope
+using ReactiveKernels: @kernel, @traceable, plate, prepare, flatppl_source, flatppl_segments
+import ReactiveKernelsFlatPPL
+
+emit(k, inputs) = flatppl_source(k, inputs; want=:out)
+native(k, inputs) = prepare(k; want=:out)(values(inputs)...)
+
+# The first call sees all the columns. The next call sees a matrix even
+# when the plate has only one cell.
+@traceable apply_columns(columns::AbstractVector{<:AbstractVector{<:Real}}, w) =
+    apply_columns(reduce(hcat, columns), w)
+apply_columns(a::Matrix, w) = a * w
+@kernel weighted(z, w) = begin
+    columns = plate(axes(z, 2)) do j
+        x = z[:, j]
+        ifelse.(x .> 0.0, x .* x, -x)
+    end
+    out = apply_columns(columns, w)
+end
+
+choose(columns::Vector{<:SubArray}) = reduce(hcat, columns)
+choose(columns::Vector{Vector{Float64}}) = -1.0 .* reduce(hcat, columns)
+@kernel views(z) = begin
+    columns = plate(axes(z, 2)) do j
+        view(z, :, j)
+    end
+    out = choose(columns)
+end
+@kernel copies(z) = begin
+    columns = plate(axes(z, 2)) do j
+        z[:, j]
+    end
+    out = choose(columns)
+end
+@traceable as_matrix(columns::AbstractVector{<:AbstractVector}) = reduce(hcat, columns)
+@kernel rows(z) = begin
+    columns = plate(axes(z, 1)) do j
+        z[j, :]
+    end
+    out = as_matrix(columns)
+end
+@kernel squared(xs) = begin
+    columns = plate(xs) do x
+        x .* x
+    end
+    out = as_matrix(columns)
+end
+@kernel unchanged(xs) = begin
+    columns = plate(xs) do x
+        x
+    end
+    out = as_matrix(columns)
+end
+
+@testset "A helper assembles all plate results as columns" begin
+    texts = Dict{Any,String}()
+    for (m, n) in ((2, 3), (3, 2), (3, 3), (1, 3), (3, 1), (1, 1), (7, 11))
+        z = Float64[(-1)^(i+j) * (100i+j) for i in 1:m, j in 1:n]
+        w = collect(1.0:n)
+        xs = collect.(eachcol(z))
+        for (k, expected) in ((views, z), (copies, -z), (rows, permutedims(z)),
+                              (unchanged, z), (squared, z .* z))
+            packed = k === unchanged || k === squared
+            d = packed ? (; xs) : (; z)
+            s = emit(k, d)
+            @test s.dims == size(expected)
+            @test native(k, d) == expected
+            @test evaluate(s, packed ? (; xs=flatppl_segments(xs)) : d) == expected
+            @test get!(texts, k, s.text) == s.text
+        end
+        d = (; z, w)
+        s = emit(weighted, d)
+        @test s.dims == (m,)
+        @test count("colstack(", s.text) == 1
+        @test get!(texts, weighted, s.text) == s.text
+        expected = ifelse.(z .> 0.0, z .* z, -z) * w
+        @test native(weighted, d) ≈ expected
+        @test evaluate(s, d) ≈ expected
+        dz, dw = reverse(z) ./ 7, reverse(w) ./ 3
+        dual = evaluate(s, (; z=Slope.(z, dz), w=Slope.(w, dw)))
+        slope = ifelse.(z .> 0.0, 2 .* z .* dz, -dz) * w + ifelse.(z .> 0.0, z .* z, -z) * dw
+        @test getfield.(dual, :slope) ≈ slope
+    end
+end
+
+ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.block_ranges(ctx, only(args))
+@kernel picked(z, offsets, pick) = begin
+    blocks = ranges(offsets)
+    columns = plate(pick) do j
+        view(z, blocks[j])
+    end
+    out = choose(columns)
+end
+@kernel doubled(z, offsets, pick) = begin
+    blocks = ranges(offsets)
+    columns = plate(pick) do j
+        2.0 .* view(z, blocks[j])
+    end
+    out = choose(columns)
+end
+@testset "Selected blocks retain their order and view type" begin
+    d = (; z=collect(1.0:6), offsets=[0, 2, 4, 6], pick=[2, 3, 1])
+    expected = [3.0 5.0 1.0; 4.0 6.0 2.0]
+    @test native(picked, d) == expected
+    @test evaluate(emit(picked, d), d) == expected
+    @test native(doubled, d) == -2 .* expected
+    @test evaluate(emit(doubled, d), d) == -2 .* expected
+    @test_throws "equal nonempty" emit(picked, (; d..., offsets=[0, 1, 4, 6]))
+end
+
+@traceable fallback(xs::AbstractVector) = reduce(hcat, xs)
+function fallback(xs::Vector{Vector{Float64}})
+    try
+        3.0 .* reduce(hcat, xs)
+    finally
+        nothing
+    end
+end
+@kernel specific(z) = begin
+    columns = plate(axes(z, 2)) do j
+        z[:, j]
+    end
+    out = fallback(columns)
+end
+@kernel other_reduction(z) = begin
+    columns = plate(axes(z, 2)) do j
+        z[:, j]
+    end
+    out = reduce(vcat, columns)
+end
+@testset "Column assembly preserves dispatch and checks the original lengths" begin
+    z = ones(2, 3)
+    @test_throws "exception handlers" emit(specific, (; z))
+    @test_throws "reduce" emit(other_reduction, (; z))
+    @test_throws "matrix and vector dimensions" emit(weighted, (; z, w=ones(2)))
+    @test_throws "empty input" emit(copies, (; z=zeros(2, 0)))
+    @test_throws "empty input" emit(views, (; z=zeros(0, 3)))
+    for k in (squared, unchanged)
+        @test_throws "empty outer column" emit(k, (; xs=Vector{Float64}[]))
+        @test_throws "empty" emit(k, (; xs=[Float64[], Float64[]]))
+        # Divisibility of the packed length would accept both of these.
+        for xs in ([Float64[], [0.0]], [[1.0], [2.0, 3.0, 4.0]])
+            @test_throws "equal nonempty cell lengths" emit(k, (; xs))
+        end
+    end
 end
 
 end
