@@ -144,13 +144,23 @@ using ReactiveKernels
 const copy = identity
 end
 @testset "copy in a kernel object's defaults and methods" begin
+    # An indexed assignment excludes the entire method from pure endpoints
+    # before the write check. Use a dotted update to reach that check below.
+    indexed = :(object(x::Vector{Float64}) = begin
+        total(t::Float64)::Float64 = begin
+            s = begin b = copy(x); b[1] = t; sum(x) end
+            return s
+        end
+    end)
+    @test_throws "requires a pure endpoint for :total" kernel_from_expr(
+        indexed; mod = @__MODULE__, bindings = (; copy = identity))
     for definition in (
         :(object(x::Vector{Float64}, s = begin b = copy(x); b[1] = 7.0; sum(x) end) = begin
             total(t::Float64)::Float64 = sum(x) + t + s
         end),
         :(object(x::Vector{Float64}) = begin
             total(t::Float64)::Float64 = begin
-                s = begin b = copy(x); b[1] = t; sum(x) end
+                s = begin b = copy(x); b .+= t; sum(x) end
                 return s
             end
         end),
