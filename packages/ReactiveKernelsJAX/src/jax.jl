@@ -6708,6 +6708,15 @@ function _jax_integer_dtype_test(code, T)
     end
     code * " == " * _jax_dtype(T)
 end
+# The type that the array type `T` declares for its entries. `eltype` gives `Any` where `T` leaves
+# it open. A bound that is an array type, as in `AbstractVector{<:AbstractVector{Float64}}`, still
+# states the dimensions of the entries.
+function _jax_declared_eltype(@nospecialize(T))
+    E = eltype(T)
+    E === Any && Base.unwrap_unionall(T) isa DataType || return E
+    bound = _jax_parameter_bound(T, AbstractArray, 1)
+    bound isa Type && bound <: AbstractArray ? bound : E
+end
 function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     S = _jax_argument_type(x)
     alternatives = _jax_authored_type_alternatives(x)
@@ -6733,8 +6742,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         rank = try ndims(E) catch; nothing end
         rank === nothing && _jax_error("checking authored array rank for ", T)
         R += rank
-        E = eltype(E)
+        E = _jax_declared_eltype(E)
     end
+    ragged = _stored_array(T) && _stored_array(_jax_declared_eltype(T))
     api = ctx.host === nothing ? "jnp" : "np"
     # A static scalar of a function may be a prepared `StaticInt`, an `int`
     # that converts to the default integer: one of a `Bool` or a sized integer
@@ -6755,12 +6765,12 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         R -= 1
     end
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
-    if ctx.host !== nothing && _jax_ragged(T)
+    if ctx.host !== nothing && ragged
         row = "np.asarray(_rk_item)"
         dtype = _jax_authored_dtype_test(ctx, row * ".dtype", E)
         valid = "all(" * row * ".ndim == " * string(R - 1) * " and (" * dtype *
                 ") for _rk_item in " * x.code * ")"
-    elseif ctx.mod.layout === :chains && _jax_ragged(T)
+    elseif ctx.mod.layout === :chains && ragged
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         packed = "jnp.asarray(" * x.code * ".values)"
         packed_dtype = _jax_authored_dtype_test(ctx, packed * ".dtype", E)
@@ -9928,11 +9938,43 @@ function _jax_signed_division(ctx::_JaxContext, f, x::_PyVal, y::_PyVal, @nospec
     dtype = known ? _host_dtype(R) : _jax_dtype(R)
     helper * "(" * join((x.code, y.code, repr(string(f)), dtype), ", ") * ")"
 end
+# From Julia 1.13 on, `mod` of a finite number by an infinite one is that number. Before, and in
+# `jnp.mod`, it is infinite where the two have opposite signs.
+const _JAX_MOD_KEEPS_FINITE = mod(-1.0, Inf) == -1.0
+const _JAX_MOD = raw"""
+def _rk_mod(x, y):
+    # Julia's `mod`: a finite number is its own remainder by an infinite one.
+    return jnp.where(jnp.isinf(y) & jnp.isfinite(x), x, jnp.mod(x, y))
+"""
+_jax_finite_literal(v::_PyVal) = isfinite(something(tryparse(Float64, v.code), Inf))
+# `rem(x, y, RoundNearest)` as Base computes it, from the exact `rem(x, 2y)`. A quotient `x / y`
+# rounded first can lie on the other side of a half.
+const _JAX_REM_NEAREST = raw"""
+def _rk_rem_nearest(x, y):
+    # Julia's `rem(x, y, RoundNearest)`: `x - n * y`, without rounding, for the whole number
+    # `n` nearest to `x / y`, the even one of two.
+    r, p = jnp.fmod(x, 2 * y), jnp.where(y < 0, -y, y)
+    r = jnp.where(x < 0, -r, r)
+    r = jnp.where(2 * r > p, jnp.where(2 * (r - p) >= p, r - p - p, r - p), r)
+    return jnp.where(x < 0, -r, r)
+"""
+# A remainder of floats by the helper `name`. That of values known while tracing stays known: NumPy
+# computes it.
+function _jax_float_remainder(ctx::_JaxContext, name, text, x::_PyVal, y::_PyVal)
+    known = _jax_known(ctx, x) && _jax_known(ctx, y)
+    helper = (known ? _host_helper! : _jax_helper!)(ctx, name, text)
+    code = helper * "(" * _jax_args(_PyVal[x, y]) * ")"
+    known || return code
+    E = _jax_return_type(rem, Any[_jax_eltype(x.T), _jax_eltype(y.T)])
+    _host_float_value(code, _jax_is_array(x.T) || _jax_is_array(y.T) ? Vector{E} : E)
+end
 # `rem(x, y)` and `mod(x, y)`. Of integers of two types both have the value that
 # `Int64`s give, in a type of their own (`mod(n, 7)` of an `Int32` n is an `Int64`).
 function _jax_remainder_code(ctx::_JaxContext, f, x::_PyVal, y::_PyVal; broadcast = nothing)
-    call(x, y) = _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
     X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
+    keeps_finite = f === mod && _JAX_MOD_KEEPS_FINITE && Y isa Type && Y <: AbstractFloat && !_jax_finite_literal(y)
+    call(x, y) = keeps_finite ? _jax_float_remainder(ctx, "_rk_mod", _JAX_MOD, x, y) :
+        _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
     mixed = _jax_mixed_integers((x, y))
     R = mixed ? _jax_return_type(f, Any[X, Y]) : nothing
     if mixed && _jax_fixed_integer(R)
@@ -11691,20 +11733,14 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(only), args::Vector{_PyVa
         return _jax_traceable_or_lowered(ctx, only, args)
     _jax_traceable_call(ctx, _only_indexed, args)
 end
-# `rem(x, y, mode)`: the remainder of the division rounded by `mode`.
+# `rem(x, y, mode)`: the remainder of the division rounded by `mode`. Base states the other modes
+# through `rem(x, y)` and `mod`.
 function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal})
     length(args) == 2 && return _jax_result(rem, args, "jnp.fmod(" * _jax_args(args) * ")")
-    length(args) == 3 && args[3].T isa Type && args[3].T <: RoundingMode ||
+    length(args) == 3 && args[3].T === RoundingMode{:Nearest} && args[1].T === args[2].T &&
+        args[1].T isa Type && args[1].T <: Union{Float32,Float64} ||
         return _jax_traceable_or_lowered(ctx, rem, args)
-    x, y = args[1].code, args[2].code
-    code = args[3].T === RoundingMode{:Down} ? "jnp.mod(" * x * ", " * y * ")" :
-        args[3].T === RoundingMode{:ToZero} ? "jnp.fmod(" * x * ", " * y * ")" :
-        args[3].T === RoundingMode{:Up} ? _py_infix("-", [x, _py_infix("*", [y, "jnp.ceil(" *
-            _py_infix("/", [x, y]) * ")"])]) :
-        args[3].T === RoundingMode{:Nearest} ? _py_infix("-", [x, _py_infix("*", [y, "jnp.round(" *
-            _py_infix("/", [x, y]) * ")"])]) :
-        _jax_error("`rem` with the rounding mode `", args[3].T, "`", _jax_where(ctx))
-    _jax_result(rem, args, code)
+    _jax_result(rem, args, _jax_float_remainder(ctx, "_rk_rem_nearest", _JAX_REM_NEAREST, args[1], args[2]))
 end
 
 # `round(x, mode)` of a floating-point number is one too. Base has an LLVM instruction for each of
