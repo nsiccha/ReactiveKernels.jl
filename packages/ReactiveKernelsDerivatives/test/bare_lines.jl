@@ -408,6 +408,60 @@ why_not(name) = try Base.invokelatest(gradient_kernel, getglobal(BesideAPackage,
         @test all(contains("may come to a method of yours for `similar`"), with)
     end
 end
+@testset "a similar for other axes beside a scalar sum" begin
+    @kernel sum_alone32(q::Vector{Float32}) = begin; lp = sum(q); end
+    # The bare sin leaves the author's module open. Only the reverse needs sum(y).
+    @kernel sum_in_reverse(q::Vector{Float64}, y::Vector{Float64}) = begin
+        x = q[1]
+        shift = sin(x)
+        lp::Float64 = dot(y .- shift, y)
+    end
+    axis = Union{Integer,Base.OneTo,UnitRange{Int}}
+    shape = Tuple{axis,Vararg{axis}}
+    by_type = similar => :(Base.similar(::Type{T}, ::$shape) where {T<:AbstractArray} = error("other axes"))
+    by_value = similar => :(Base.similar(::AbstractArray, ::Type{T}, ::$shape) where {T} = error("other axes"))
+    D, own = ReactiveKernelsDerivatives, BesideAPackage
+    beside(EXTENDS_IT, by_type, by_value) do
+        for (T, kernel, order) in ((Float64, own.sum_alone, (true, false, true)), (Float32, sum_alone32, (false, true, false)))
+            V = Vector{T}
+            for args in ((Type{V},), (V, Type{T}))
+                @test which(similar, (args..., Tuple{Int})).module === Base
+                @test which(similar, (args..., Tuple{Base.OneTo{Int}})).module === Base
+                @test which(similar, (args..., Tuple{UnitRange{Int}})).module === EXTENDS_IT
+            end
+            # A question about a possible rewrite and one about a refusal share the same operand types.
+            task_local_storage(D.AUTHORS, D.authors_of(Any[own, nothing])) do
+                b = D.Builder(own)
+                for scalar_sum in order
+                    answer = D.own_way(b, sum, typeof(identity), Any[V]; scalar_sum)
+                    @test scalar_sum ? answer === nothing : answer !== nothing && answer.f === similar
+                end
+            end
+            run = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+            for n in (0, 1, 15, 16, 1024, 1025)
+                q = fill(T(0.5), n)
+                @test run(q) == (sum(q), ones(T, n))
+            end
+        end
+        q, y = [0.3], [1.0, 2.0]
+        value, slope = gradient(own.plate_with_do, q, y)
+        @test value ≈ own.plate_with_do(q, y)
+        @test slope ≈ [sum(y .- q[1]) - q[1]]
+        @test gradient(sum_in_reverse, [0.0], y) == (5.0, [-3.0])
+    end
+    wins = similar => :(Base.similar(::Type{Vector{Float64}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
+    first_entry = Base.mapreduce_first => :(Base.mapreduce_first(::typeof(identity), ::typeof(Base.add_sum), x::Float64) = 2x)
+    beside(EXTENDS_IT, by_type, wins) do
+        @test which(similar, (Type{Vector{Float64}}, Tuple{Base.OneTo{Int}})).module === EXTENDS_IT
+        @test contains(why_not(:sum_alone), "may come to a method of yours for `similar`")
+    end
+    beside(EXTENDS_IT, by_type, by_value, first_entry) do
+        @test sum([1.0]) == 2.0
+        @test contains(why_not(:sum_alone), "may come to a method of yours for `mapreduce_first`")
+        reason = answer(sum_in_reverse, [0.0], [1.0, 2.0])
+        @test reason isa String && contains(reason, "may come to a method of yours for `mapreduce_first`")
+    end
+end
 # `map(twice, x)` runs `similar(x, Num, dims)`. The kernel is not whole yet where this is asked, and nothing in it shows the `Num`.
 @testset "and where the function of the call gives one, or something that is not known" begin
     D, own, V = ReactiveKernelsDerivatives, BesideAPackage, Vector{Float64}

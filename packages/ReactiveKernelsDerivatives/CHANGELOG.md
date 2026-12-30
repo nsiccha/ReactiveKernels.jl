@@ -6,6 +6,13 @@
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
 
+## 0.1.15
+
+- `gradient_kernel` can take `sum(q)` for a vector of `Float32` or `Float64`
+  beside a package whose `similar` accepts the vector's size and axes but
+  loses both calls to Julia's own methods. Loading the package could prevent
+  a gradient even for the sum of an ordinary plate.
+
 ## 0.1.14
 
 - The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
