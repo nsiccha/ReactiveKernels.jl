@@ -118,4 +118,158 @@ add(unread_fixed, "unread_fixed, two", (; t = 0.5, v = [0.5, 1.0, 2.0], w = [2.0
         @test_skip "RK_JAX_PYTHON names no Python with jax"
     end
 end
+
+# A packed row may compute one entry at a time. Exercise consumers that need
+# an array, and checks that must run even when the consumer reads no entries.
+@kernel selected_product(x::Float64, t::Float64, m::Matrix{Float64}) = begin
+    kept = m[[x * t * i > 1.0 for i in 1:size(m, 1)], :]
+    total = x + sum(kept * [x, 1.0])
+end
+@kernel checked_length(x::Float64, b::Rows) = begin
+    z = plate(b) do y; length(sqrt.(y .* x)) * x + x; end
+    total = sum(z)
+end
+@kernel checked_roots(x::Float64, b::Rows) = begin
+    z = plate(b) do y; sum(sqrt.(x .* y)); end
+    total = sum(z)
+end
+@kernel two_rows(x::Float64, b::Rows, c::Rows) = begin
+    z = plate(b, c) do y, w; sum(rooted.(y, w .* x)); end
+    total = sum(z)
+end
+@kernel shared_empty(x::Float64, b::Rows, w::V) = begin
+    z = plate(b, Ref(w)) do y, u; sum(y .* u .* x); end
+    total = sum(z)
+end
+@traceable first_weight(p, w, x) = w[1] * p * x
+@kernel empty_vectors(x::Float64, v::V, w::V) = begin
+    total = x + sum(first_weight.(v, Ref(w), x)) + sum(((a, b) -> a * b * w[1] * x).(v, w))
+end
+@kernel empty_matrix(x::Float64, m::Matrix{Float64}, w::V) = begin
+    total = x + sum((a -> w[1] * a * x).(m))
+end
+@traceable function branch_row(y, x)
+    u = y .* x
+    if sum(y) > 2.2
+        u = u .+ 1.0
+    end
+    sum(log.(u))
+end
+@traceable function loop_row(y, x)
+    u = y .* x
+    for i in 1:3
+        if i > 1
+            u = u .* 1.1
+        end
+    end
+    sum(sqrt.(u))
+end
+@kernel row_carries(x::Float64, b::Rows) = begin
+    z = plate(b) do y; branch_row(y, x) + loop_row(y, x); end
+    total = sum(z)
+end
+@kernel adjoint_sum(x::Float64, b::Rows) = begin
+    z = plate(b) do y; sum((y .* x)'); end
+    total = sum(z)
+end
+@kernel adjoint_products(x::Float64, b::Rows) = begin
+    z = plate(b) do y
+        m = (y .* x) * y'
+        sum(m .* y') + sum(sqrt.(x .* (y .* x)')) + sum(log.(y' .* x))
+    end
+    total = sum(z)
+end
+@kernel row_updates(x::Float64, b::Rows) = begin
+    z = plate(b) do y
+        begin
+            u = copy(y)
+            for i in eachindex(y)
+                u[i] = x * y[i]
+            end
+            s = [x, x, x]
+            s[1:length(y)] = y
+            sum(u) + sum(s .* [1.0, 2.0, 3.0])
+        end
+    end
+    total = sum(z)
+end
+@kernel dotted_updates(x::Float64, b::Rows) = begin
+    z = plate(b) do y
+        begin
+            u = zeros(length(y))
+            u .= y .* x
+            v = y .* x
+            v[1:0] .= 0.0
+            sum(log.(u)) + sum(log.(v))
+        end
+    end
+    total = sum(z)
+end
+@kernel row_operations(x::Float64, b::Rows) = begin
+    z = plate(b) do y
+        sum(diff(y .* x)) + sum(diff(y)) * x + sum(cumsum(y)) * x + sum(max.(y, y .* x, y .- 1.0))
+    end
+    total = sum(z)
+end
+@kernel joined_floats(x::Float64, b::Vector{Vector{Float32}}) = begin
+    z = plate(b) do y
+        sum(cumsum(vcat(4.0, y)) .* x) + sum(sqrt.(x .* y))
+    end
+    total = sum(z)
+end
+@kernel integer_sums(x::Float64, b::Vector{Vector{Int32}}) = begin
+    z = plate(b) do y; sum(sqrt.(x .* cumsum(y))); end
+    total = sum(z)
+end
+
+@testset "JAX consumers of computed and empty rows" begin
+    jobs, expected = NamedTuple[], Any[]
+    function compare(kernel, data; layouts = (:chains,), failure = nothing, options...)
+        x = 0.7
+        have = (:x, keys(data)...)
+        f = prepare(kernel; have, want = :total)
+        value(t) = f(t, values(data)...)
+        reference = if failure === nothing
+            (value(x), only(rk_fd_gradient(v -> value(v[1]), [x])))
+        else
+            @test_throws failure value(x)
+            failure
+        end
+        for layout in layouts
+            src = jax_source(kernel; have, data = keys(data), want = :total, plate_layout = layout, options...)
+            push!(jobs, (; src, args = Any[x, values(data)...], grad = true, prepare = true))
+            push!(expected, (; kernel, layout, reference))
+        end
+    end
+    layouts = (:chains, :padded, :groups)
+    compare(selected_product, (; t = 0.1, m = [NaN 2.0; 3.0 4.0]); layouts)
+    compare(checked_length, (; b = [[1.0], [-2.5, 1.0], Float64[]]); failure = DomainError)
+    compare(checked_roots, (; b = gaps); rejecting = (:kernel,), runtime_checks = :nan)
+    compare(two_rows, (; b = [[1.0], [2.0]], c = none))
+    compare(shared_empty, (; b = [[2.0], [3.0], Float64[]], w = Float64[]))
+    compare(empty_vectors, (; v = Float64[], w = Float64[]); layouts)
+    for m in (zeros(0, 2), zeros(2, 0))
+        compare(empty_matrix, (; m, w = Float64[]); layouts)
+    end
+    compare(adjoint_sum, (; b = gaps); layouts, failure = MethodError)
+    compare(adjoint_products, (; b = full))
+    compare(row_updates, (; b = full))
+    for kernel in (row_carries, dotted_updates, row_operations)
+        compare(kernel, (; b = gaps))
+    end
+    compare(joined_floats, (; b = [Float32[0.55, 0.8, 0.0623], Float32[1.235]]); layouts)
+    compare(integer_sums, (; b = [Int32[2147483647, 5], Int32[1], Int32[]]); layouts)
+    if rk_jax_available()
+        got = rk_jax_evaluate_cases(jobs)
+        @testset "$(c.kernel), $(c.layout)" for (c, result) in zip(expected, got)
+            if c.reference isa Type
+                @test haskey(result, :error) && occursin(string(c.reference), result.error)
+            else
+                value, slope = c.reference
+                @test haskey(result, :value) && isapprox(result.value, value; rtol = 1e-12, atol = 1e-12)
+                @test haskey(result, :grad) && isapprox(only(result.grad), slope; rtol = 1e-5, atol = 1e-6)
+            end
+        end
+    end
+end
 end
