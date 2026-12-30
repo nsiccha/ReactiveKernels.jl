@@ -1,0 +1,209 @@
+module ProcedureDeviceArrayTypeTests
+
+using ReactiveKernels
+using ReactiveKernels.Procedures
+using ReactiveKernels.ProceduresDevice
+using LinearAlgebra: Symmetric
+using SparseArrays: sparse
+using Test
+
+const V = Vector{Float64}
+const Q = [1.0 2.0 3.0; 4.0 5.0 6.0]
+const columns = [(collect(q),) for q in eachcol(Q)]
+
+@noinline bytes(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
+@noinline launch_bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+
+function check(k, want, items = columns, batch = (Q,); bound = (;), in_storage = false)
+    first_item = first(items)
+    names = ntuple(i -> Symbol(:arg, i), length(first_item))
+    callee = KernelCallee(k; want, bound)
+    p = Procedure(:evaluate; inputs = [n => typeof(x) for (n, x) in zip(names, first_item)],
+        outputs = (:out,), types = (; out = Float64), body = [Call(:out, callee, names)])
+    expected = [interpret(p, item...) for item in items]
+    one = prepare_nonallocating(p)
+    for (item, value) in zip(items, expected)
+        @test one(item...) ≈ value
+    end
+    if in_storage
+        bytes(one, first_item)
+        @test bytes(one, first_item) == 0
+    end
+    n = length(items)
+    many = prepare_device(p, n; storage = storage_needed(p, first_item...))
+    numbers, results = fill(-1, n), (fill(NaN, n),)
+    launch!(many, numbers, results, batch)
+    @test all(iszero, numbers)
+    @test only(results) ≈ expected
+    if in_storage
+        launch_bytes(many, numbers, results, batch)
+        @test launch_bytes(many, numbers, results, batch) == 0
+    end
+    expected
+end
+
+isvec(x) = typeof(x) == Vector{Float64}
+isvec2(x) = isvec(x)
+kind(x::Vector) = 1.0
+kind(x) = -1.0
+what(x) = typeof(x)
+scalar(x::T) where T = T === Float64 ? x : -x
+typed(x::AbstractVector{T}) where T = sum(x; init = zero(T))
+entries(x::T) where T = sum(x) + zero(eltype(T))
+@traceable asks(x) = x isa Vector ? sum(x) : -1.0
+@traceable positional(x, k = 2.0) = x isa Vector ? k : -1.0
+@traceable keyword(x; k = 1.0) = x isa Vector ? k : -1.0
+@traceable default(x, s = x isa Vector ? 1.0 : 2.0) = s + sum(x)
+@traceable same(x::A, y::B) where {A,B} = A == B ? 1.0 : -1.0
+@traceable accepts(x::A, y) where {A<:AbstractVector} = y isa A ? 1.0 : -1.0
+macro isvector(x)
+    :($(esc(x)) isa Vector)
+end
+@traceable expanded(x) = @isvector(x) ? sum(x) : -1.0
+@kernel calls_asks(q::V) = begin; out::Float64 = asks(q); end
+const kernels = (KernelCallee(calls_asks).prepared,)
+@kernel calls(q::V) = begin
+    plain::Float64 = isvec(q) ? 1.0 : -1.0
+    nested::Float64 = isvec2(q) ? 1.0 : -1.0
+    dispatch::Float64 = kind(q)
+    made::Float64 = kind(2 .* q)
+    mapped::Float64 = sum(map(x -> isvec(q) ? x : -x, q))
+    held::Float64 = kernels[1](q)
+    by_position::Float64 = positional(q)
+    by_keyword::Float64 = keyword(q)
+    in_default::Float64 = default(q)
+    pipe::Float64 = q |> asks
+    composed::Float64 = (asks ∘ identity)(q)
+    named::Float64 = (; f = asks).f(q)
+    latest::Float64 = Base.invokelatest(asks, q)
+    in_macro::Float64 = @isvector(q) ? sum(q) : -1.0
+    in_function::Float64 = expanded(q)
+    numeric::Float64 = scalar(q[1]) + sum(map(scalar, q)) + typed(q) + entries(q)
+end
+@kernel compares(q::V, data::V) = begin
+    types::Float64 = what(q) == what(data) ? 1.0 : -1.0
+    parameters::Float64 = same(q, data)
+    test::Float64 = accepts(q, data)
+end
+
+struct Holder
+    field::Any
+end
+@kernel with_function(q::V, f) = begin; out::Float64 = f(q) ? 1.0 : -1.0; end
+@kernel with_field(q::V, f) = begin; out::Float64 = f.field(q) ? 1.0 : -1.0; end
+@kernel reduction(q::V, f) = begin; out::Float64 = f(q); end
+
+@testset "Plain functions, defaults and functions passed as values" begin
+    for want in calls.want_names
+        check(calls, want; in_storage = want === :numeric)
+    end
+    data = [0.5, 1.5]
+    for want in compares.want_names
+        check(compares, want, [(q, data) for (q,) in columns], (Q, Shared(data)); in_storage = want === :parameters)
+    end
+    for f in (isvec, x -> typeof(x) == Vector{Float64}, let T = V; x -> typeof(x) == T end)
+        check(with_function, :out; bound = (; f))
+        check(with_function, :out, [(q, f) for (q,) in columns], (Q, f))
+        for held in ((; field = f), Holder(f))
+            check(with_field, :out; bound = (; f = held))
+        end
+    end
+    for f in (x -> sum(abs2, x), x -> sum(map(exp, x)), let a = 2.0; x -> a * sum(abs2, x) end)
+        check(reduction, :out; bound = (; f), in_storage = true)
+        check(reduction, :out, [(q, f) for (q,) in columns], (Q, f); in_storage = true)
+    end
+end
+
+safe(f, q) = try f(q) catch; NaN end
+function boxed(x)
+    q = nothing
+    f = () -> q
+    q = x
+    f
+end
+@kernel field_type(x) = begin; out::Float64 = x.field isa Vector ? sum(x.field) : -1.0; end
+@kernel captured_type(x) = begin; out::Float64 = x() isa Vector ? sum(x()) : -1.0; end
+@kernel vector_type(x) = begin; out::Float64 = x isa Vector ? sum(x) : -1.0; end
+const children = map(k -> Ref{Any}(KernelCallee(k).prepared), (field_type, captured_type, vector_type, calls_asks))
+@kernel indirect(q) = begin
+    caught::Float64 = safe(children[3][], q)
+    field::Float64 = children[1][](Holder(q))
+    captured::Float64 = children[2][](boxed(q))
+    marked::Float64 = children[4][](q)
+    hidden::Float64 = children[3][](q)
+end
+
+view_kind(x::SubArray) = sum(x)
+view_kind(x) = -sum(x)
+@kernel array_type(x) = begin; out = x isa Array ? sum(x) : -sum(x); end
+@kernel direct(q) = begin
+    child::Float64 = array_type(q)
+    vector::Float64 = vector_type(q)
+    dispatch::Float64 = view_kind(q)
+    total::Float64 = sum(abs2, q)
+end
+@testset "Indirect calls and the caller's array" begin
+    for want in indirect.want_names
+        @test check(indirect, want) == [5.0, 7.0, 9.0]
+    end
+    v = view([1.0, 2.0, 3.0, 4.0], 1:3)
+    check(indirect, :hidden, fill((v,), 3), (fill(v, 3),))
+    check(direct, :vector, fill((v,), 3), (fill(v, 3),))
+    check(direct, :dispatch, fill((v,), 3), (fill(v, 3),))
+    for a in (v, Symmetric([1.0 2.0; 2.0 4.0]), 1.0:3.0, sparse([1.0 2.0; 0.0 4.0]))
+        for want in (:child, :total)
+            check(direct, want, fill((a,), 3), (fill(a, 3),); in_storage = want === :total)
+        end
+    end
+end
+
+const ticks = Ref(0)
+@noinline tick_once(x) = (ticks[] += 1; x)
+const captured_ticks, tick_closure = let n = Ref(0)
+    n, x -> (n[] += 1; x)
+end
+@kernel counted(q::V) = begin
+    global_count::Float64 = begin
+        z = tick_once(2.0) .* q
+        isvec(z) ? sum(z) : -1.0
+    end
+    closure_count::Float64 = begin
+        z = tick_closure(2.0) .* q
+        children[3][](z)
+    end
+end
+
+@testset "An earlier step that keeps state runs once per item" begin
+    for (want, count) in ((:global_count, ticks), (:closure_count, captured_ticks))
+        p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(counted; want), (:q,))])
+        one = prepare_nonallocating(p)
+        count[] = 0
+        @test one(Q[:, 1]) == 10.0 && count[] == 1
+        many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1]))
+        numbers, results = fill(-1, 3), (zeros(3),)
+        count[] = 0
+        launch!(many, numbers, results, (Q,))
+        @test all(iszero, numbers) && count[] == 3
+        @test only(results) == [10, 14, 18]
+    end
+    for (k, want) in ((calls, :plain), (indirect, :caught), (indirect, :marked))
+        count = Ref(0)
+        tick = FunctionCallee(:tick, x -> (count[] += 1; x + count[]))
+        p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value),
+            types = (; n = Float64, value = Float64),
+            body = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(k; want), (:q,))])
+        q = Q[:, 1]
+        one = prepare_nonallocating(p)
+        count[] = 0
+        @test one(q, 0.0).n == count[] == 1
+        many = prepare_device(p, 3; storage = storage_needed(p, q, 0.0))
+        numbers, results = fill(-1, 3), (zeros(3), zeros(3))
+        count[] = 0
+        launch!(many, numbers, results, (Q, 0.0))
+        @test all(iszero, numbers) && count[] == 3
+        @test first(results) == [1, 2, 3]
+    end
+end
+
+end

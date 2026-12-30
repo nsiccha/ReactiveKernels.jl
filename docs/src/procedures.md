@@ -185,7 +185,9 @@ In a kernel, a question for a type, as `x isa Vector`, has Julia's answer. The m
 
 A list written as `[a, b]` allocates only itself, and a comprehension nothing. Call the method once and show it: `SingleMethod(step), which allocates Julia's own arrays: …` says why.
 
-A function without `@traceable` is not read for such questions: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 here and 1 in Julia. Call `kind(collect(2 .* x))` instead. The method's input counts as an `Array`, also a view. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method.
+These questions can also occur in a plain function or in a kernel called through a tuple. For example, with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, a view `x` of a vector gives `kind(x) == 2` and `kind(2 .* x) == 1`. The method may use Julia's own arrays for these calls. A reduction such as `x -> sum(abs2, x)` still runs in the item's storage.
+
+The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
