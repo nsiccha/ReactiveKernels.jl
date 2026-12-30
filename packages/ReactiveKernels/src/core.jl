@@ -933,15 +933,10 @@ end
     dest
 end
 
-# Native concatenation.  Base's methods for dense arrays of one element type,
-# `hcat`/`vcat` of `Vector{T}`s and the `typed_hcat`/`typed_vcat`/
-# `typed_hvcat` loops behind `hcat`, `vcat` and `hvcat` of `Vector{T}` and
-# `Matrix{T}` operands, read each operand from their vararg tuple at a runtime
-# index.  When the operands mix constant data with active arrays, native
-# Enzyme reverse joins their activities at that load and fails static activity
-# analysis with `EnzymeRuntimeActivityError`, although the arguments' activity
-# is fixed (`benchmark/repro_enzyme_mixed_activity_concat.jl` reproduces it
-# without ReactiveKernels).  Scalar and mixed scalar/array operands, as in
+# Native concatenation.  For `hcat` of dense vectors of the result's element
+# type, one block copy per column avoids Base's element loop.  Keeping the
+# operands separate also avoids iterating over a tuple of different types
+# when a view sits beside an array.  Scalar and mixed scalar/array operands, as in
 # the literals `[-a 0.0; a -b]` and `[M v; 0.0 1.0]`, reach whichever generic
 # method claims them: SparseArrays, which Enzyme loads, extends `hcat`, `vcat`
 # and `hvcat` to every list of `Number` and `AbstractVecOrMat{<:Number}`
@@ -961,17 +956,11 @@ end
 # that call is asserted to keep the result inferred.  A layout `hvcat`
 # rejects (unequal heights or widths, or block-row counts that do not
 # describe the operands) throws the companion's own `DimensionMismatch` or
-# `ArgumentError`, worded as Base's, and never calls Base: native Enzyme
-# reverse on Julia 1.12 cannot compile Base's `hvcat` of mixed scalar and
-# array operands even on a path that never runs
-# (`benchmark/repro_enzyme_mixed_scalar_hvcat.jl`), and Julia 1.10's `hvcat`
-# silently drops operands beyond its block-row counts.
+# `ArgumentError`.  Julia 1.10's `hvcat` silently drops operands beyond
+# its block-row counts.
 # A contiguous range view of a `Vector` (such as a parameter block read in
 # place from a packed vector) stores its elements as the vector does, and so
 # does that view reshaped to a matrix: both are dense column-major operands.
-# Base concatenates them beside arrays through a loop over a `Union` of
-# operand types, which native Enzyme reverse rejects
-# (`IllegalTypeAnalysisException` in `_typed_vcat`).
 const _NativeVectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
 
 # A non-escaping vec of a dense matrix. The consumer sees one column and
@@ -1060,46 +1049,32 @@ end
     end
     out
 end
-# A dense operand of the output's element type is copied with
-# `unsafe_copyto!` on Julia 1.10 only.  There, native Enzyme reverse
-# differentiates the copy, while the element loop above fails static activity
-# analysis on an empty fresh operand (the empty-allocation branch of
-# `reactivekernels-use` §7ai; `test_native_concat_ad.jl`'s zero-row cases).
-# From Julia 1.11, Enzyme differentiates `unsafe_copyto!` of array memory as
-# an untyped `memmove` (its `myunsafe_copyto!` override), and native reverse
-# fails with `EnzymeNoTypeError` ("Cannot deduce type of copy") whenever type
-# analysis cannot recover the element type elsewhere: measured on Julia 1.12
-# and 1.13 for `vcat([a], v)` in a kernel prepared with `bound=` data, the
-# trajectory `@rkppl` builds for a scan
-# (`test_native_concat_ad.jl`, "bound operands").  The typed element loop
-# differentiates there, empty operands included.
-@static if VERSION < v"1.11.0-"
-    @inline function _native_cat_block!(out::Array{T}, stride, row, column,
-                                        a::_LinearColumn{T}) where {T}
-        Base.unsafe_copyto!(out, column * stride + row + 1, a.data, 1, length(a))
-        out
-    end
-    @inline function _native_cat_block!(out::Array{T}, stride, row, column,
-                                        a::Array{T}) where {T}
-        height = size(a, 1)
-        if height == stride
-            # Whole columns of `out` (then `row == 0`): one contiguous block.
-            Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
-        elseif height == 1
-            # A row block has one element per column. A fixed copy length
-            # lets Julia inline each copy while the column loop stays runtime.
-            for j in 1:_native_cat_width(a)
-                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
-                                    a, j, 1)
-            end
-        else
-            for j in 1:_native_cat_width(a)
-                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
-                                    a, (j - 1) * height + 1, height)
-            end
+# A dense operand of the output's element type is copied in blocks.
+@inline function _native_cat_block!(out::Array{T}, stride, row, column,
+                                    a::_LinearColumn{T}) where {T}
+    Base.unsafe_copyto!(out, column * stride + row + 1, a.data, 1, length(a))
+    out
+end
+@inline function _native_cat_block!(out::Array{T}, stride, row, column,
+                                    a::Array{T}) where {T}
+    height = size(a, 1)
+    if height == stride
+        # Whole columns of `out` (then `row == 0`): one contiguous block.
+        Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
+    elseif height == 1
+        # A row block has one element per column. A fixed copy length
+        # lets Julia inline each copy while the column loop stays runtime.
+        for j in 1:_native_cat_width(a)
+            Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                a, j, 1)
         end
-        out
+    else
+        for j in 1:_native_cat_width(a)
+            Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                a, (j - 1) * height + 1, height)
+        end
     end
+    out
 end
 
 @inline _native_hcat(args::Vararg{Any,N}) where {N} = _operands_call(hcat, args)

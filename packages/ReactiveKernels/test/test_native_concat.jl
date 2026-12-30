@@ -182,12 +182,14 @@ splats(f, types) = count(
     scalars = ntuple(i -> i / 7, n)
     mixed = ntuple(i -> i % 3 == 0 ? _operand(Int, i, 3) : _operand(Float64, i, 3), n)
     unequal = (vectors[1:(n - 1)]..., _operand(Float64, 0, 2))
-    for args in (vectors, matrices, scalars, mixed, unequal)
+    views = ntuple(i -> view(_operand(Float64, i, 5), 2:4), n)
+    beside_views = ntuple(i -> isodd(i) ? views[i] : vectors[i], n)
+    for args in (vectors, matrices, scalars, mixed, unequal, views, beside_views)
         @test _same_as_base(RK._native_hcat, hcat, args...)
         @test splats(RK._native_hcat, map(typeof, args)) == 0
     end
     rows = ntuple(i -> _operand(Float64, i, 1 + i % 2, 3), n)
-    for args in (vectors, scalars, mixed, unequal, rows)
+    for args in (vectors, scalars, mixed, unequal, rows, views, beside_views)
         @test _same_as_base(RK._native_vcat, vcat, args...)
         @test splats(RK._native_vcat, map(typeof, args)) == 0
     end

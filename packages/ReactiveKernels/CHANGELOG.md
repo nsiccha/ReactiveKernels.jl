@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- On Julia 1.11 and later, native `hcat`, `vcat` and block literals now copy
+  dense arrays of the result's element type in contiguous blocks, as on Julia
+  1.10. Views and operands that need conversion still copy element by element.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
