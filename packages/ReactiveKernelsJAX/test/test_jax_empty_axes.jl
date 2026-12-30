@@ -600,12 +600,7 @@ const METHOD_DRIVER = raw"""
 import importlib.util, sys
 import jax, jax.numpy as jnp
 from jax.experimental import checkify
-spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-wrapped = sys.argv[2] == "debug_check"
-f = checkify.checkify(module.goes_on) if wrapped else module.goes_on
-y = jnp.array([0.5, 1.0])
+wrapped = sys.argv[1] == "debug_check"
 def outcome(g, *args):
     try:
         value = jax.block_until_ready(g(*args))
@@ -616,32 +611,50 @@ def outcome(g, *args):
         return str(bool(value)).lower()
     except Exception as e:
         return ":empty" if "reducing over an empty collection" in str(e) else ":other"
-for x in ([], [3.0], [3.0, -1.0], [-4.0, 7.0, 7.0]):
-    x = jnp.asarray(x, dtype=jnp.float64)
-    for first, second in ((False, False), (False, True), (True, False), (True, True)):
-        print("(%s, %s)" % (outcome(f, x, y, first, second), outcome(jax.jit(f), x, y, first, second)))
+# The first module with every array, those of other names with two of them.
+for k, path in enumerate(sys.argv[2:]):
+    spec = importlib.util.spec_from_file_location("rk_module_%d" % k, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    f = getattr(module, path.rsplit("/", 1)[1][:-3])
+    f = checkify.checkify(f) if wrapped else f
+    y = jnp.array([0.5, 1.0])  # float64 once a module is loaded
+    for x in ([], [3.0, -1.0]) if k else ([], [3.0], [3.0, -1.0], [-4.0, 7.0, 7.0]):
+        x = jnp.asarray(x, dtype=jnp.float64)
+        for first, second in ((False, False), (False, True), (True, False), (True, True)):
+            print("(%s, %s)" % (outcome(f, x, y, first, second), outcome(jax.jit(f), x, y, first, second)))
 """
 @testset "a method with a kernel that takes an extremum, :$mode" for mode in (:raise, :debug_check)
     P = ReactiveKernels.Procedures
     small, above = KernelCallee(jax_empty_below), KernelCallee(jax_empty_above)
-    method = P.Procedure(:goes_on; inputs = [:x => Vector{Float64}, :y => Vector{Float64}, :first => Bool, :second => Bool],
+    method(name) = P.Procedure(name; inputs = [:x => Vector{Float64}, :y => Vector{Float64}, :first => Bool, :second => Bool],
         outputs = :go, body = [P.If(:first, [P.Call(:go, small, (:x, :y)),
             P.If(:second, [P.Call(:go, above, (:x, :y))], [P.Assign(:go, :go)])], [P.Literal(:go, false)])])
-    src = jax_source(method; runtime_checks = mode)
+    src = jax_source(method(:goes_on); runtime_checks = mode)
     @test jax_has_checks(src)
     @test count(" = _selected(", src.text) == 2 && count("_by_arms(_kernel_", src.text) == 2
     # A kernel's own branch, and a method that selects nothing, need no copies.
     plain = jax_source(P.Procedure(:plain; inputs = [:x => Vector{Float64}, :y => Vector{Float64}], outputs = :go,
         body = [P.Call(:go, small, (:x, :y))]); runtime_checks = mode)
     @test jax_has_checks(plain) && !occursin("_selected(", plain.text) && !occursin("_by_arms(", plain.text)
+    # A method may have the name of one of its module's helpers, which then
+    # gets another.
+    helpers = (:_selected, :_BOTH_ARMS, :_NoEntries, :_by_arms)
+    named = [jax_source(method(name); runtime_checks = mode) for name in helpers]
+    for (name, s) in zip(helpers, named)
+        @test only(s.functions).name == String(name) && count("\ndef $name(", s.text) == 1
+        @test occursin("$(name)_2", s.text) && !occursin("$(name)_2", src.text)
+    end
     rk_jax_available() || (@test_skip false; continue)
     dir = mktempdir()
-    write(joinpath(dir, "rk_module.py"), src.text)
+    files = [joinpath(dir, "$name.py") for name in (:goes_on, helpers...)]
+    foreach((file, s) -> write(file, s.text), files, [src; named])
     write(joinpath(dir, "driver.py"), METHOD_DRIVER)
-    lines = readlines(`$RK_JAX_PYTHON $(joinpath(dir, "driver.py")) $(joinpath(dir, "rk_module.py")) $mode`)
+    lines = readlines(`$RK_JAX_PYTHON $(joinpath(dir, "driver.py")) $mode $files`)
     outcomes = Iterators.Stateful(Base.eval(Module(), Meta.parse("Any[" * join(lines, ", ") * "]")))
     y = [0.5, 1.0]
-    for x in (Float64[], [3.0], [3.0, -1.0], [-4.0, 7.0, 7.0]), first in (false, true), second in (false, true)
+    arrays = (Float64[], [3.0], [3.0, -1.0], [-4.0, 7.0, 7.0])
+    for tried in (arrays, ntuple(_ -> arrays[[1, 3]], length(helpers))...), x in tried, first in (false, true), second in (false, true)
         expected = !first ? false : isempty(x) || second && length(x) == 1 ? :empty :
             second ? maximum(x[2:end]) > sum(y) : maximum(x) < sum(y)
         @test popfirst!(outcomes) === (expected, expected)

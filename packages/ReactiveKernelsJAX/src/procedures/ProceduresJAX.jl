@@ -232,6 +232,11 @@ def _selected(condition, yes, no, *operands):
         return jax.lax.cond(condition, yes, no, *operands)
     return jax.tree.map(lambda a, b: jnp.where(condition, a, b), *arms)
 """
+# These names in a module whose function `name` may have one of them: the
+# function is defined last, and would take the place of the helper.
+_beside(helper::AbstractString, name) = helper == String(name) ? helper * "_2" : String(helper)
+selected_names(text::AbstractString, name) =
+    replace(text, r"\b_(?:BOTH_ARMS|NoEntries|by_arms|selected)\b" => helper -> _beside(helper, name))
 
 # --- names and constants ----------------------------------------------------------
 
@@ -585,7 +590,8 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
         return _written!(scope, results)
     elseif s.mark === nothing && _selects(w, scope, s, live)
         if _reduces(w, s)
-            _emit(out, indent, _listed(given), " = _selected(", join([condition; functions; _ids(w, operands)], ", "), ")")
+            helper = "_selected" in w.used ? "_selected_2" : "_selected"
+            _emit(out, indent, _listed(given), " = ", helper, "(", join([condition; functions; _ids(w, operands)], ", "), ")")
             return _written!(scope, results)
         end
         values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
