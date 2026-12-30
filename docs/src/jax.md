@@ -78,14 +78,55 @@ A helper's `map` keeps each entry's shape and lengths: mapping records to a nume
 
 ## Julia evaluation
 
-The Julia callable evaluates the same authored mathematical expression. Its output establishes the reference value for a consumer testing the emitted module.
+Use Julia's result as the reference when testing the emitted module.
 
 ```@example jax
 prepared = prepare(quadratic)
 prepared(3.0, 2.0)
 ```
 
-A PPL model can emit its sampler boundary through `jax_source(built, bound)`. The generated module includes data preparation and coordinate metadata. A top-level plate's cell recipe that reads only the plate's data and that the JAX functions cannot compute runs in `prepare_data` as a loop over the cells, and the plate reads its values as inputs of its own, one per cell. A branch in a top-level plate's cell whose condition reads only the plate's data, such as a censored row's `y <= lower`, also named (`censored = y <= lower`) or inside an arm of a parameter's support guard, is decided in `prepare_data`: for each pattern of such decisions it returns the cells that take it (`<value>_lanes_<k>`, 0-based) and the order that restores the plate (`<value>_lane_order`), and the functions run one plate per pattern over its cells. Each cell then evaluates only the arms it takes, as in Julia, instead of both arms of a batched `jax.lax.cond`. The patterns follow the cell's source, each with its plate even when no cell takes it, so one module serves every dataset. A data-only definition calling a program-level `@kernel` with positional arguments (`prepare(spec)(args...)`), including anonymous-function or `do`-block arguments, runs in `prepare_data` as a host function of that kernel's plan; parameter-dependent calls translate in the JAX functions with captures as runtime inputs (see [JAX helpers and submodels](jax-helpers.md#Helpers-with-loops-and-branches)). Inspect `UNTRANSLATED` before treating a module as a standalone raw-data pipeline; definitions without host translation remain required prepared inputs. A cell's vector argument arrives padded to the longest row, and an array it is broadcast into is padded along the same axes: `size`, reductions, also over `dims`, and `vec` read only the row's entries. Padded lengths and sizes retain bounds through `+`, `-` and `*`, including `(1 + length(parameters)) * length(row)`. Capacities follow input shapes during JAX tracing; emitted source serves different sizes. Ranges and arrays of equal valid lengths pad alike. Past its stop, a range to such a length repeats the stop, as padding repeats a row's last entry. `diff(x)` of a padded row has one valid entry fewer, and its padding repeats the last valid difference; a row with no difference (empty or one entry) has none to repeat. Two rows of a cell broadcast together (a feature row and its standard errors, `(x .- centres) ./ sqrt.(scales .^ 2 .+ s .^ 2)`) pad their result by Julia's broadcast length, the rows' common length or the other row's where one has length one; lengths Julia refuses to broadcast (`DimensionMismatch`) are not checked. Rows padding different axes by different lengths (`x .* s'`) are refused. `reduce(hcat, cells)` of vectors or matrices keeps Julia's columns; like `stack`, it raises at run time unless every column fills the padded width (Julia's `DimensionMismatch`). A response whose element type admits `missing` is passed to `prepare_data` as the caller has it, with `None` for a missing entry; the module computes its presence mask, so one module serves every absence pattern.
+For a PPL model, `jax_source(built, bound)` exports the sampler boundary, data
+preparation and coordinate metadata. Inspect `UNTRANSLATED` before passing raw
+data. Definitions without a host translation still need prepared inputs.
+
+For a top-level plate, `prepare_data` loops over cells to compute data-only
+recipes that JAX cannot evaluate. Each value becomes a per-cell plate input.
+It also resolves data-only conditions such as `y <= lower`, even when named
+(`censored = y <= lower`) or nested inside a parameter's support guard.
+For each pattern of decisions, it returns zero-based cell indices
+(`<value>_lanes_<k>`) and the permutation that restores the original order
+(`<value>_lane_order`). JAX runs a plate for each pattern in the source,
+including empty groups. Each cell evaluates only its selected branches, as in
+Julia. The same module handles every pattern.
+
+A data-only positional call to a program-level `@kernel`
+(`prepare(spec)(args...)`) runs in `prepare_data` as a host function of the
+kernel's plan. Arguments can include anonymous functions or `do` blocks.
+Parameter-dependent calls translate to JAX with captures as runtime inputs
+(see [JAX helpers and submodels](jax-helpers.md#Helpers-with-loops-and-branches)).
+
+A cell's vector argument arrives padded to the longest row. Broadcasting
+into an array pads the same axes. `size`, `vec` and reductions, including
+those over `dims`, use only valid entries. Padded sizes retain bounds
+through `+`, `-` and `*`, as in `(1 + length(parameters)) * length(row)`.
+JAX infers capacities from input shapes during tracing, so the emitted
+source works for different sizes.
+
+Ranges and arrays of equal valid lengths pad alike. A range repeats its
+stop and a row repeats its last entry. `diff(x)` has one fewer valid entry
+and repeats its last difference, if any. Empty and singleton rows have none.
+
+Broadcasting two rows, as in `(x .- centres) ./ sqrt.(scales .^ 2 .+ s .^ 2)`,
+uses Julia's result length for padding. Equal lengths stay unchanged.
+A singleton expands to the other row's length. The module does not check
+incompatible lengths that would raise Julia's `DimensionMismatch`. It rejects
+different padding lengths on different axes (`x .* s'`).
+`reduce(hcat, cells)` preserves Julia's columns for vectors and matrices.
+Like `stack`, it raises at runtime unless every column fills the padded width.
+
+For a response whose element type admits `missing`, pass `None` for each
+missing entry to `prepare_data`. The module computes the presence mask,
+so the same module handles every absence pattern.
 
 Data-only `Iterators.product` over numerical ranges or arrays runs in
 `prepare_data`, including host loops and `collect` (e.g.
