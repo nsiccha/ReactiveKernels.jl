@@ -548,6 +548,59 @@ end
     end
 end
 
+# A module's check runs its functions through `checkify` with `:nan` and
+# `:checkify`, so there an extremum brings none of its own: it reports with the
+# check of any function, and stops JAX's trace in a module that has none.
+@kernel jax_empty_modes(x::Vector{Float64}, y::Vector{Float64}, ids::Vector{Int}, i::Int) = begin
+    top = maximum(x)
+    place = 1.0 * argmax(x)
+    entry = y[i]
+    gathered = sum(x[ids])
+end
+@kernel jax_empty_below(x::Vector{Float64}, y::Vector{Float64}) = begin
+    below = maximum(x) < sum(y)
+end
+@testset "an extremum brings no check to a module of :$mode" for mode in (:raise, :debug_check, :nan, :checkify)
+    source(functions) = jax_source(jax_empty_modes; have = (:x, :y, :ids, :i), functions, runtime_checks = mode,
+                                   (mode === :nan ? (; rejecting = keys(functions)) : (;))...)
+    fork(src) = any(r -> occursin("git+", r), jax_requirements(src))
+    band = mode in (:nan, :checkify)
+    for functions in ((; kernel = :top), (; kernel = :place), (; kernel = :top, other = :place))
+        src = source(functions)
+        @test jax_has_checks(src) == !band && !fork(src)
+        @test occursin("_rk_empty_reduction(", src.text) && occursin("import checkify", src.text) == (mode === :debug_check)
+    end
+    # The check of another function, before or after it, and that of a gather.
+    for functions in ((; kernel = :top, other = :entry), (; other = :entry, kernel = :top), (; kernel = :gathered))
+        src = source(functions)
+        @test jax_has_checks(src) && fork(src) == band
+        @test occursin("    _rk_check(valid, message)\n", src.text) == (:top in values(functions))
+    end
+    if mode in (:raise, :nan) && rk_jax_available()
+        y, ids = [2.0, 5.0], [1, 1]
+        alone, beside = source((; kernel = :top)), source((; kernel = :top, other = :entry))
+        for src in (alone, beside)
+            @test rk_jax_evaluate(src, :kernel, ([-3.0, -1.0, -1.0], y, ids, 1)).value == -1.0
+        end
+        @test_throws "reducing over an empty collection" rk_jax_evaluate(alone, :kernel, (Float64[], y, ids, 1))
+        if mode === :nan
+            @test isnan(rk_jax_evaluate(beside, :kernel, (Float64[], y, ids, 1)).value)
+        else
+            @test_throws "reducing over an empty collection" rk_jax_evaluate(beside, :kernel, (Float64[], y, ids, 1))
+        end
+    end
+end
+# A method still selects between the truth values of such a kernel, as it
+# does for one that checks nothing.
+@testset "a method selects the truth value of a kernel with an extremum" begin
+    P = ReactiveKernels.Procedures
+    method = P.Procedure(:below; inputs = [:x => Vector{Float64}, :y => Vector{Float64}, :first => Bool], outputs = :go,
+        body = [P.If(:first, [P.Call(:go, KernelCallee(jax_empty_below), (:x, :y))], [P.Literal(:go, false)])])
+    for mode in (:raise, :debug_check, :checkify)
+        @test occursin("jnp.where(first, when_first(", jax_source(method; runtime_checks = mode).text)
+    end
+end
+
 # Where a function reports its checks together, a reduction without entries
 # takes its place among them. Alone it changes no other module.
 @kernel jax_empty_reduction_order(x::Vector{Float64}, y::Vector{Float64}, i::Int, j::Int) = begin

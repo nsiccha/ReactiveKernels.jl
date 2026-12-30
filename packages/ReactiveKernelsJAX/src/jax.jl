@@ -18193,8 +18193,11 @@ The functions `rejecting` names still answer `-inf` at a numerical failure.
 In every mode, a module function in an arm of your own `jax.lax.cond` that is
 not taken may read or write an entry of an empty array, as `x[1]` and `last(x)`
 do. JAX traces both arms, so the module gives such an access a value of the
-right shape and a check that fails where the function runs. `maximum(x)` and
-`x[ids]` still stop the trace of an empty `x`.
+right shape and a check that fails where the function runs. The same holds for
+`x[ids]` and for `maximum(x)`, `minimum(x)`, `argmax(x)`, `argmin(x)`,
+`findmax(x)` and `findmin(x)`. One case still stops the trace of an empty `x`:
+such an extremum in a module with `runtime_checks = :nan` or `:checkify` that
+has no other check, as a check would make it need the JAX fork named below.
 
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
@@ -19396,6 +19399,7 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                 Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(q.want, wants)])
         end
     end
+    _jax_empty_reduction_report!(mod)
     for b in blocks
         push!(bodies, b isa String ? b : _jax_entry_text(mod, b, rejecting))
     end

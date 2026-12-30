@@ -42,6 +42,15 @@ function _callee_spec(c::Procedures.External, externals)
     given
 end
 
+# Whether a kernel's module checks anything where its arrays have entries. The
+# check of a reduction without any (`_jax_empty_reduction!`) is in no such
+# program, so it does not decide how the method calls the kernel.
+function _checks_entries(source::AbstractString)
+    empties = rstrip(_JAX_EMPTY_REDUCTION)
+    occursin(empties, source) || return _jax_text_checks(source)
+    _jax_text_checks(replace(source, empties => "", "def _rk_check(" => ""))
+end
+
 """
     jax_source(procedure::Procedures.Procedure; name = procedure.name, externals = (;),
                static, runtime_checks = :debug_check, doc = nothing) -> JAXSource
@@ -86,7 +95,7 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
             continue
         end
         source = _in_module_function(spec, use, runtime_checks)
-        _jax_text_checks(source) || occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source) || push!(total, callee)
+        _checks_entries(source) || occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source) || push!(total, callee)
         println(out, "\n\ndef _kernel_$k():\n    \"\"\"The kernel `", Procedures.callee_name(c), "`, in a scope of its own.\"\"\"")
         for line in split(chomp(source), '\n')
             println(out, isempty(line) ? "" : "    " * line)

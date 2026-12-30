@@ -305,9 +305,29 @@ def _rk_empty_reduction(value: Any, valid: ArrayLike, message: str) -> Any:
     _rk_check(valid, message)
     return value
 """
+# The same where nothing can report it: in a module with `runtime_checks = :nan`
+# or `:checkify` and no other check. A check would run its functions through
+# `checkify`, which changes their programs for arrays with entries and needs
+# our JAX fork, so there JAX's trace of an empty array stops, as `jnp.max` does.
+const _JAX_EMPTY_REDUCTION_STOPS = """
+def _rk_empty_reduction(value: Any, valid: ArrayLike, message: str) -> Any:
+    # A reduction of an array without entries, which JAX cannot trace. This
+    # module has no runtime check, so nothing would report it later.
+    raise ValueError(message)
+"""
+# Which of the two the module's helper is, once all its functions are
+# translated: any of them may bring a check, in any order.
+function _jax_empty_reduction_report!(mod)
+    haskey(mod.helper_names, (:helper, "_rk_empty_reduction")) || return nothing
+    if _jax_runtime_checks() in (:nan, :checkify) && !_jax_checkified(mod)
+        replace!(mod.helpers, rstrip(_JAX_EMPTY_REDUCTION) => rstrip(_JAX_EMPTY_REDUCTION_STOPS))
+    else
+        _jax_module_helper!(mod, "_rk_check", _JAX_CHECK)
+    end
+    nothing
+end
 function _jax_empty_reduction!(ctx::_JaxContext, value::AbstractString, held::AbstractString,
                                message::AbstractString)
-    _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
     name = _jax_helper!(ctx, "_rk_empty_reduction", _JAX_EMPTY_REDUCTION)
     name * "(" * value * ", " * held * ", " * repr(message) * ")"
 end
