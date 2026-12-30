@@ -12884,6 +12884,62 @@ end
 
 const _LOADED_IMAGE_PROGRAMS = _LoadedImagePrograms(_ImagePrograms[], ReentrantLock())
 
+# A build can look up hundreds of programs. Order the tables once for the
+# calling task, and again only if Julia loads another package during the build.
+const _IMAGE_PROGRAM_ORDER = gensym(:image_program_order)
+mutable struct _ImageProgramOrder
+    const preferred::Module
+    registered::Vector{_ImagePrograms}
+    ordered::Vector{_ImagePrograms}
+    found::Bool
+end
+
+"""
+    ReactiveKernels.with_image_programs(f, mod::Module)
+    ReactiveKernels.with_image_programs(MyPackage) do ... end
+
+Run `f()` in the current task, looking first for compiled functions and
+closures saved by package `mod`. Pass the loaded package's root module.
+For a missing or unusable entry (or a package with no registered programs),
+the usual search in package load order still applies.
+
+When two packages precompile the same inner function, each can compile a
+different outer function with its own copy. Wrap the whole build so the
+inner functions already come from the preferred package when the outer
+function is looked up.
+
+For example, include both `graph = MyPackage.build_graph(data)` and
+`prepare(graph)` in the block. Calling the resulting reader needs no
+preference. A nested call temporarily replaces the preference, which is
+restored even if the build throws.
+"""
+function with_image_programs(f, mod::Module)
+    order = _ImageProgramOrder(mod, _ImagePrograms[], _ImagePrograms[], false)
+    task_local_storage(f, _IMAGE_PROGRAM_ORDER, order)
+end
+
+function _image_program_tables()
+    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+    isempty(tables) && return tables, false
+    order = get(task_local_storage(), _IMAGE_PROGRAM_ORDER, nothing)
+    order isa _ImageProgramOrder || return tables, false
+    order.registered === tables && return order.ordered, order.found
+    mod = order.preferred
+    preferred = isdefined(mod, _IMAGE_PROGRAMS) ? getglobal(mod, _IMAGE_PROGRAMS) : nothing
+    i = findfirst(t -> t === preferred, tables)
+    # Never touch the published vector. Move only a registered table, keeping
+    # all other packages (including dependencies of mod) in their usual order.
+    ordered = tables
+    if i !== nothing && i != 1
+        ordered = copy(tables)
+        pushfirst!(deleteat!(ordered, i), tables[i])
+    end
+    order.ordered = ordered
+    order.registered = tables
+    order.found = i !== nothing
+    ordered, order.found
+end
+
 # Its argument names and body id. These helpers read type parameters rather
 # than dispatch on them, and the key has one type for every argument count, so
 # they compile once, not once per program.
@@ -12899,7 +12955,7 @@ end
 
 # The generated function a loaded image compiled for the program `f` names.
 Base.@nospecializeinfer function _image_program(@nospecialize(f::RuntimeGeneratedFunction))
-    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+    tables, _ = _image_program_tables()
     isempty(tables) && return nothing
     key = _image_program_key(f)
     for table in tables
@@ -12940,10 +12996,17 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any})
-    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any},
+                                                       @nospecialize(T::DataType))
+    tables, scoped = _image_program_tables()
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), scope) && return entry
+        _kernel_same_scope(first(entry), scope) || continue
+        S = _kernel_closure_type(T, last(entry))
+        S === nothing || return S
+        # A preferred package can store a capture in a box where the caller
+        # stores it directly. Keep looking for a compatible layout. Outside
+        # a preference the first scope match still decides, as before.
+        scoped || return T
     end
     nothing
 end
