@@ -3407,6 +3407,8 @@ def _rk_common_positions(widths, counts):
     steps = jnp.arange(max(widths) if min(widths) else 0)
     return tuple(jnp.minimum(steps, jnp.maximum(n - 1, 0)) for n in counts)
 """
+_jax_map_width(c::_PyVal) = _py_atom(_jax_mapped_array(c)) * ".shape[0]"
+
 # The vectors `collections` with one common number of entries, where masks have selected
 # some of them (`f.(rows[keep], w[other])`). Julia's broadcast (`repeating`) raises where
 # the numbers differ and none is one; `map` stops at the shortest vector. Where one of them
@@ -3418,7 +3420,7 @@ function _jax_common_rows(ctx::_JaxContext, collections; repeating::Bool)
     all(_jax_reads_rows, collections) ||
         return repeating || count(!isempty, extents) > 1 ? nothing : collections
     collections = [_jax_bind!(ctx, :operand, c) for c in collections]
-    widths = [_py_atom(_jax_mapped_array(c)) * ".shape[0]" for c in collections]
+    widths = _jax_map_width.(collections)
     counts = _vector(_jax_entry_axis_extent, String, collections)
     for k in eachindex(counts)
         isempty(counts[k]) && (counts[k] = widths[k])
@@ -3483,6 +3485,14 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
         k = findfirst(c -> !isempty(_jax_entry_axis_extent(c)), collections)
         k === nothing || (selected = "(" * _jax_entry_axis_extent(collections[k]) * " > 0)")
     end
+    # Two vectors with no logical length markers need not have the same size.
+    # Julia's map reads only their common prefix, even when it is empty.
+    width = ""
+    if !repeating && length(collections) > 1 && all(c -> isempty(_jax_entry_axis_extent(c)), collections)
+        collections = [_jax_bind!(ctx, :operand, c) for c in collections]
+        widths = _jax_map_width.(collections)
+        width = _jax_bind!(ctx, :common_size, _PyVal("min(" * join(widths, ", ") * ")", Int, true)).code
+    end
     mapped(call) = isempty(selected) ? call : _jax_if_nonempty(ctx, selected, "lambda: " * call)
     elements = _PyVal[]
     params_code = String[]
@@ -3507,6 +3517,14 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
         _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
         args_code = ["*" * _jax_helper!(ctx, "_rk_repeated_rows", _JAX_REPEATED_ROWS) *
                      "(" * join(args_code, ", ") * ")"]
+    elseif !isempty(width)
+        # A serial map can stop early without unpacking its rows. For vmap
+        # slice every column, including the lengths that travel with rows.
+        if ctx.mod.layout === :chains
+            options = ", limit=" * width
+        else
+            args_code = ["*jax.tree.map(lambda a: a[:" * width * "], (" * join(args_code, ", ") * "))"]
+        end
     end
     effects = _JAX_EFFECTS[]
     result = _jax_in_callback(ctx, inner) do
@@ -3559,15 +3577,13 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     unmapped = isempty(selected) && active === nothing && !repeating && isempty(axis) && E isa Type &&
         (E <: Number || (_jax_element_array(E) || _jax_element_record(E)) &&
                         any(line -> startswith(lstrip(line), "raise "), inner.lines))
-    if unmapped
+    if unmapped && isempty(width)
         rows = _jax_bind!(ctx, :collection, first(collections))
         args_code[1] = rows.code
-        entries = eltype(rows.T)
-        stored = _jax_is_tuple(entries) ? first(_jax_record_leaf(rows.code, entries)) : rows.code
+        width = _jax_map_width(rows)
     end
     call = _jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"
-    unmapped && (call = _jax_unless_empty(call, _jax_no_values(E, false),
-                                          _py_infix("<", ["0", _py_atom(stored) * ".shape[0]"])))
+    unmapped && (call = _jax_unless_empty(call, _jax_no_values(E, false), _py_infix("<", ["0", width])))
     call = mapped(call)
     # Entries that a mask selects, of a vector that may have none at all.
     !unmapped && !repeating && isempty(axis) && _JAX_EFFECTS[] != effects &&
@@ -10861,6 +10877,14 @@ function _jax_reduction_entries(ctx, f, x)
     mapped
 end
 
+# A Boolean mask sums to an Int, including when its logical length is zero.
+# Keep count(f, xs) and non-Boolean inputs on their own Julia methods.
+function _jax_function_call(ctx::_JaxContext, ::typeof(count), args::Vector{_PyVal})
+    length(args) == 1 && _jax_is_array(args[1].T) && _jax_is_bool(args[1]) &&
+        return _jax_function_call(ctx, sum, args)
+    _jax_traceable_or_lowered(ctx, count, args)
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
     # Julia sums the adjoints (or transposes) of the entries. Unlike the
     # sum of a numeric vector, this mapped sum has no empty identity.
@@ -16533,7 +16557,7 @@ end
 # In the chain layout, map only the iterated operands. Shared operands stay in
 # the closure (in particular a prepared integer used for a static shape).
 const _JAX_SERIAL_MAP = """
-def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=None):
+def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=None, limit=None):
     def run(*args):
         axes = (0,) * len(args) if in_axes is None else in_axes
         def leaves(arg):
@@ -16565,6 +16589,8 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
                                   (jnp.arange(width),), count, row_dtypes)
         if broadcast:
             size, = np.broadcast_shapes(*[(n,) for n in sizes])
+        elif limit is not None:
+            size = limit
         elif any(n != sizes[0] for n in sizes):
             raise ValueError("plate arguments have different mapped sizes")
         else:
