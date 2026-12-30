@@ -39,14 +39,11 @@ function program(runtime)
     end
     sources = [cpp_source(getglobal(@__MODULE__, Symbol(name, F)); want = :y, name = Symbol(name, F), runtime)
                for F in NUMBERS for name in (:constant_, :matches_)]
-    # The printer of procedures has its own literals, on the portable runtime.
-    if portable
-        target = CppTarget(Symbol[], Set{String}(), 0)
-        append!(lines, ["show($(ProceduresCpp.literal(target, reinterpret(F, bits))));" for F in NUMBERS for bits in bits_of(F)])
-    end
-    """
-    $(join(sources, "\n"))
-    $(portable ? cpp_prelude() : "")
+    main_program(join(sources, "\n"), lines)
+end
+
+main_program(definitions, lines) = """
+    $definitions
     #include <cstdint>
     #include <cstdio>
     #include <cstring>
@@ -59,9 +56,16 @@ function program(runtime)
       return status;
     }
     """
-end
 
-function expected(runtime)
+# The printer of procedures has its own literals. No kernel's source is here: what they
+# call comes from the prelude, which may stand there twice.
+procedure_program() = main_program(
+    join((ReactiveKernelsCpp._cpp_portable_runtime(), ReactiveKernelsCpp._cpp_portable_matrix_runtime(),
+          ReactiveKernelsCpp._cpp_cube_runtime(true), cpp_prelude(), cpp_prelude()), "\n"),
+    ["show($(ProceduresCpp.literal(CppTarget(Symbol[], Set{String}(), 0), reinterpret(F, bits))));"
+     for F in NUMBERS for bits in bits_of(F)])
+
+function expected()
     results = String[]
     show(v) = push!(results, string(reinterpret(Unsigned, v); base = 16))
     for F in NUMBERS
@@ -69,10 +73,17 @@ function expected(runtime)
         foreach(bits -> show(reinterpret(F, bits)), (known..., last(known)))
         foreach(match -> show(match), (1.0, 2.0, 4.0, 8.0, 0.0))
     end
-    runtime === :portable && for F in NUMBERS, bits in bits_of(F)
-        show(reinterpret(F, bits))
-    end
     results
+end
+
+# What `text` prints, compiled at `level`.
+function printed(compiler, text, level)
+    mktempdir() do dir
+        source, binary = joinpath(dir, "constants.cpp"), joinpath(dir, "constants")
+        write(source, text)
+        run(`$compiler -std=c++17 $level $source -o $binary`)
+        readlines(`$binary`)
+    end
 end
 
 @testset "NaN constants keep their bits: $runtime" for runtime in (:exceptions, :portable)
@@ -88,12 +99,20 @@ end
         @test_skip "a C++17 compiler is needed to run the emitted functions"
         continue
     end
-    mktempdir() do dir
-        source, binary = joinpath(dir, "constants.cpp"), joinpath(dir, "constants")
-        write(source, program(runtime))
+    text = program(runtime)
+    @testset "$level" for level in ("-O0", "-O2")
+        @test printed(compiler, text, level) == expected()
+    end
+end
+
+@testset "NaN constants of procedures keep their bits" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to run the printed literals"
+    else
+        known = [string(bits; base = 16) for F in NUMBERS for bits in bits_of(F)]
         @testset "$level" for level in ("-O0", "-O2")
-            run(`$compiler -std=c++17 $level $source -o $binary`)
-            @test readlines(`$binary`) == expected(runtime)
+            @test printed(compiler, procedure_program(), level) == known
         end
     end
 end
