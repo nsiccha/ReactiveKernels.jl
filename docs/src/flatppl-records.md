@@ -207,3 +207,29 @@ inside a scan. Older FlatPPL compilers can confuse the two scans'
 arguments and report `record has no field` during StableHLO compilation.
 The [FlatPPL Rust scope fix](https://github.com/nsiccha/flatppl-rust/commit/30eea4520b2c41e042f8dc354e6c4a773cb4f4ba)
 keeps the two argument lists separate.
+
+## Copy matrix rows in a helper
+
+Two nested loops can fill a fresh `Matrix{Float64}` by copying whole
+rows. Here the last row comes first and appears twice.
+
+```@example flatpplrecords
+function copy_rows(x, rows)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@kernel selected(x, rows) = y = copy_rows(x, rows)
+data = (x=[1.0 2.0; 3.0 4.0], rows=[2, 1, 2])
+@assert copy_rows(data.x, data.rows) == [3.0 4.0; 1.0 2.0; 3.0 4.0]
+print(flatppl_source(selected, data))
+```
+
+The program selects `x[rows, :]` once. The row count must come from
+`length(rows)` or `size(rows, 1)` and the width from `size(x, 2)`.
+Use the same sizes for the allocation and the loops. RK checks the
+one-based integer indices when it translates. Translate again for new data.
