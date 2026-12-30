@@ -390,7 +390,8 @@ function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
     if isempty(methods) && _lowered_asks(f, known)
         plain = collect(Base.methods(f))
         signatures = Any[m.sig for m in plain]
-        guarded = Tuple(_plain_array_method(f, m, known) for m in plain)
+        views = get(known, :plain_views, ())
+        guarded = Tuple(_plain_array_method(f, m, known) for m in plain if !(m in views))
         return known[f] = (; julias = false, marked = Any[], taken = _TracedFunction(f, guarded, signatures))
     end
     state(g, julias, code = ()) = (; julias, marked = Any[m.signature for m in _sources_of(g, known).methods], taken = _with_code(g, julias, code, _sources_of(g, known).signatures))
@@ -482,7 +483,8 @@ function _device_source_callee(c, calls, externals)
     f isa KernelSpec && (f = KernelCallee(f))
     f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals)
     known = IdDict{Any,Any}()
-    seen = (calls = Set{Type}(), lowered = Set{Type}(), plain = Set{Type}(), active = Base.IdSet{Any}())
+    seen = (calls = Set{Type}(), lowered = Set{Type}(), plain = Set{Type}(), active = Base.IdSet{Any}(),
+        sites = Tuple{Core.CodeInfo,Int}[])
     if f isa Function
         for types in calls
             _device_source_call!(known, seen, typeof(f), types)
@@ -544,15 +546,40 @@ function _device_source_calls!(known, seen, signature; supplied = false, plain =
         makes = supplied && inferred(Core.SSAValue(i)) <: Array
         types = Any[inferred(x) for x in @view ex.args[2:end]]
         all(T -> T isa Type && isconcretetype(T), types) || continue
+        push!(seen.sites, (code, i))
         if plain
             _check_plain_call!(known, seen, F, types)
-            continue
+        else
+            _device_source_call!(known, seen, F, types, makes)
         end
-        _device_source_call!(known, seen, F, types, makes)
+        pop!(seen.sites)
         # A different call of the same function may still use ordinary dispatch.
         lowered |= Tuple{F,types...} in seen.lowered
     end
     lowered
+end
+# For a diagnostic only. These are native calls, before item status
+# returns exist. A conditional that rejoins before the call does not
+# give the caller a way to return a value without it.
+function _can_skip_call(site)
+    code, at = site
+    pending, visited = Int[1], BitSet()
+    while !isempty(pending)
+        i = pop!(pending)
+        (i == at || i in visited || !checkbounds(Bool, code.code, i)) && continue
+        push!(visited, i)
+        st = code.code[i]
+        if st isa Core.ReturnNode
+            isdefined(st, :val) && _pr_ir_value(code, st.val) !== Union{} && return true
+        elseif st isa Core.GotoNode
+            push!(pending, st.label)
+        else
+            Meta.isexpr(st, :call) && code.ssavaluetypes[i] === Union{} && continue
+            st isa Core.GotoIfNot && push!(pending, st.dest)
+            push!(pending, i + 1)
+        end
+    end
+    false
 end
 # If a caller stays as written, so do all its calls. A broader overload
 # can then give a number of its own. No missing method remains in the
@@ -565,16 +592,43 @@ function _check_plain_call!(known, seen, F, types)
     selected = Base._which(call; raise = false)
     selected === nothing && return
     f = F.instance
-    if _only_julias(selected.method.sig) && _another_in_storage(f, types, selected.method)
-        return _leave!(known, string("the call to `", nameof(f), "` with ", join(types, ", "),
-            " could reach a different method with an item's arrays"))
+    method = selected.method
+    view = any(T -> T <: SubArray, types)
+    if view || _only_julias(method.sig)
+        in_storage = _storage_call(f, types)
+        if any(m -> m !== method && typeintersect(in_storage, m.sig) !== Union{} &&
+                (!(in_storage <: method.sig) || !Base.morespecific(method.sig, m.sig)), methods(f))
+            return _leave!(known, string("the call to `", nameof(f), "` with ", join(types, ", "),
+                " could reach a different method with an item's arrays"))
+        end
+        view && _plain_view!(known, f, method, types)
+        # A handler in a plain method guards its whole caller. Record
+        # the missing call here, before that guard hides it in the item.
+        if typeintersect(in_storage, method.sig) === Union{} && any(_lowered_handler, _lowered_names(method))
+            name = string("`", nameof(f), "`")
+            what = any(_can_skip_call, seen.sites) ? "the branch that calls $name" : "$name takes no others, and is called"
+            return _leave!(known, string(what, " with arguments of the types ", join(types, ", ")))
+        end
     end
     _follow_device_calls!(known, seen, f, call; plain = true)
     nothing
 end
+# Only omit a guard for a whole method if changing the parent, indices
+# or stride of any view cannot change dispatch anywhere in its signature.
+# Keep the other methods guarded, including those that inspect a parent.
+function _plain_view!(known, f, method, types)
+    all(T -> T <: Union{Number,SubArray}, types) || return
+    broad(T) = T <: SubArray ? SubArray{eltype(T),ndims(T)} : T
+    S = Tuple{typeof(f),map(broad, types)...}
+    S == method.sig && !Base.hasgenerator(method) && isdefined(method, :source) && method.source !== nothing || return
+    all(m -> m === method || typeintersect(S, m.sig) === Union{} || Base.morespecific(S, m.sig), methods(f)) || return
+    named = _lowered_names(method)
+    (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return
+    push!(get!(() -> Base.IdSet{Any}(), known, :plain_views), method)
+end
 # A union can name a Vector in one arm and take the item's array in the
 # other. Test the signatures with the types that stand for these arrays.
-function _another_in_storage(f, types, selected)
+function _storage_call(f, types)
     function stored(T)
         T <: AbstractArray && _has_julias(T) || return T
         E, N = eltype(T), ndims(T)
@@ -584,8 +638,7 @@ function _another_in_storage(f, types, selected)
         T <: Union{Base.ReshapedArray,PermutedDimsArray} && return ProceduresDevice._Viewed{E,N}
         AbstractArray{E,N}
     end
-    in_storage = Tuple{typeof(f),map(stored, types)...}
-    !(in_storage <: selected.sig) && any(m -> m !== selected && typeintersect(in_storage, m.sig) !== Union{}, methods(f))
+    Tuple{typeof(f),map(stored, types)...}
 end
 function _follow_device_calls!(known, seen, f, call; plain = false)
     f in seen.active && return false

@@ -88,6 +88,10 @@ function wgsl_pick_view(x::SubArray{Float64,1,Vector{Float64}}, rest...)
 end
 wgsl_view_sum(x::AbstractVector) = -41.0
 wgsl_view_sum(x::SubArray{Float64,1}) = sum(x)
+wgsl_view_special(x::SubArray{Float64,1}) = sum(x)
+wgsl_view_special(x::SubArray{Float64,1,<:ReactiveKernels.ProceduresDevice.DeviceArray}) = -41.0
+wgsl_view_parent(x::AbstractVector) = -41.0
+wgsl_view_parent(x::SubArray{Float64,1}) = parent(x) isa Vector ? sum(x) : -41.0
 # Each of these returns where the first entry is at most 1.
 wgsl_no_method_above_1(x) = x[1] > 1 ? wgsl_matrices_only(x) : 2 .* x
 wgsl_refuses(x::AbstractVector) = x[1] > 1 ? throw(MethodError(wgsl_refuses, (x,))) : 2 .* x
@@ -120,6 +124,8 @@ end
     only_view::Float64 = x[1] > 1 ? wgsl_pick_view(view(2 .* x, 1:2)) : sum(x)
     with_view::Float64 = x[1] > 1 ? sum(x) : wgsl_pick_view(view(2 .* x, 1:2), x)
     same_view::Float64 = wgsl_view_sum(view(2 .* x, 1:2))
+    special_view::Float64 = wgsl_view_special(view(2 .* x, 1:2))
+    ask_parent::Float64 = wgsl_view_parent(view(2 .* x, 1:2))
     first_vector::Float64 = wgsl_first_or_zero(2 .* x)
     first_matrix::Float64 = wgsl_first_or_zero(x .* x')
     with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
@@ -260,6 +266,13 @@ end
         for (x, space) in ((below, nothing), (above, nothing), (below, storage), (above, storage))
             @test_throws "`wgsl_pick_view` with SubArray" wgsl_source(k, x; want, storage = space)
         end
+    end
+    # A more specific method for the device's parent or a test of the
+    # parent inside the method can change the result.
+    for want in (:special_view, :ask_parent)
+        @test prepare(k; want)(above) == 4.0
+        @test_throws WGSLEmissionError wgsl_source(k, above; want, storage)
+        @test_throws WGSLEmissionError wgsl_source(k, below; want)
     end
     # This method accepts both parents and must still run.
     source = wgsl_source(k, above; want = :same_view)
