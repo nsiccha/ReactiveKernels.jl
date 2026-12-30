@@ -1932,7 +1932,10 @@ end
 @kernel wgsl_logsumexp32(q::Vector{Float32}, X::Matrix{Float32}) = begin
     lp::Float32 = sum(logsumexp(X .* q[1]; dims = 1))
 end
+# Exercise the issparse check that SparseArrays adds to vcat in wgsl_log_simplexes.
+import SparseArrays
 @testset "wgsl_source: logsumexp along an axis" begin
+    @test Base.get_extension(ReactiveKernelsWGSL, :ReactiveKernelsWGSLSparseArraysExt) !== nothing
     want = (:columns, :rows, :both, :whole, :given, :part, :turned, :less, :simplexes)
     X = [1.0 2.0 -3.0; 3.0 4.0 0.5]
     source = wgsl_source(wgsl_logsumexp, 0.3, X; want)
