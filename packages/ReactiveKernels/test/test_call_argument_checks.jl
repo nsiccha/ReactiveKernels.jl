@@ -92,10 +92,12 @@ raises_method_error(f) =
     end
 
 @testset "a kernel with two results checks its argument for any of them" begin
-    for want in (:t, :k, (:t, :k))
-        @test_throws MethodError prepare(calls_two; want)(u)
+    for ready in (prepare, prepare_nonallocating)
+        for want in (:t, :k, (:t, :k))
+            @test_throws MethodError ready(calls_two; want)(u)
+        end
+        @test ready(calls_two_typed; want = (:t, :k))(u) == (5.0, V)
     end
-    @test prepare(calls_two_typed; want = (:t, :k))(u) == (5.0, V)
 end
 
 @testset "equal and nested calls check their argument once at least" begin
@@ -126,13 +128,13 @@ end
 end
 
 @testset "a cell checks a call's arguments beside one that nothing reads" begin
-    for kernel in (cells_beside, cells_after)
+    for kernel in (cells_beside, cells_after), ready in (prepare, prepare_nonallocating)
         # An unchecked call gives a wrong number: the sum of two `Int`s overflows.
-        @test_throws MethodError prepare(kernel)(u, [2^62, 1])
-        @test_throws MethodError prepare(kernel; bound = (; u))([2^62, 1])
-        @test prepare(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
+        @test_throws MethodError ready(kernel)(u, [2^62, 1])
+        @test_throws MethodError ready(kernel; bound = (; u))([2^62, 1])
+        @test ready(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
         # An empty plate makes no cell call.
-        @test isempty(prepare(kernel)(u, Int[]))
+        @test isempty(ready(kernel)(u, Int[]))
     end
     # The declared type of `u` proves its part of the check. The rest reads bound data alone.
     for kernel in (cells_beside, cells_after)
@@ -603,6 +605,43 @@ const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32
     @test f(w, empty(ks)) == 0.0
     @test without_cell_checks(f, W, Float64[])
 end
+@kernel square_beside(w::V, x::Float64) = begin; return x * x + 1.0; end
+@kernel nested_columns(w, m) = begin
+    totals = plate(eachcol(m), Ref(w)) do col, v
+        cells = plate(col, Ref(v)) do x, a; square_beside(a, x); end
+        sum(cells)
+    end
+    total = sum(totals)
+end
+
+# The type guard surrounds the fast inner loop and the checked fallback.
+function nested_checks(f)
+    branches = Tuple{Int,Int}[]
+    function checks(ex)
+        ex isa ReactiveKernels._PlateProgram && return checks(ex.ast)
+        ex isa Expr || return 0
+        if Meta.isexpr(ex, :if, 3) && ReactiveKernels._pr_type_guard(ex.args[1])
+            fast, slow = checks(ex.args[2]), checks(ex.args[3])
+            push!(branches, (fast, slow))
+            return fast + slow
+        end
+        Meta.isexpr(ex, :call) && ex.args[1] === GlobalRef(ReactiveKernels, :_input_check) && return 1
+        sum(checks, ex.args; init = 0)
+    end
+    total = checks(code_expr(f))
+    (total, branches)
+end
+
+@testset "a nested plate has an unchecked inner loop for known argument types" begin
+    f = prepare_nonallocating(nested_columns; want = :total)
+    @test nested_checks(f) == (1, [(0, 1)])
+    @test f([2.0], ones(3, 2)) == 12.0
+    @test_throws MethodError f([2], ones(3, 2))
+    @test_throws MethodError f([2.0], ones(Int, 3, 2))
+    @test f([2], zeros(Int, 0, 2)) == 0.0
+    @test f([2], zeros(Int, 2, 0)) == 0.0
+end
+
 # Where the type of an argument that only the check reads follows from the declared inputs,
 # the check is decided at preparation and nothing computes that argument.
 const doublings = Ref(0)
