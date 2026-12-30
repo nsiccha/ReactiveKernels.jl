@@ -75,6 +75,7 @@ const FILES = [
     "test_cpp_nb2.jl",
     "test_nb2_real_observations.jl",
     "test_cpp_cdfs.jl",
+    "test_cpp_half_priors.jl",
     "test_cpp_link_scale_laws.jl",
     "test_beta_binomial_jax.jl",
 ]
