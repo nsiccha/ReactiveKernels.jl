@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.39
+
+- Re-export JAX modules using `plate_layout = :chains` to reduce memory
+  for gradients of sums over packed rows. Reverse mode rebuilds the gather
+  indices for each row. The sums still use the longest row's width.
+
 ## 0.1.38
 
 - Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
