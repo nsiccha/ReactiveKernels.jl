@@ -74,13 +74,26 @@ end
     end)
 end
 
-@kernel local_number(lb::Float64, q::V, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
-    z = q[g]
-    b::Real = exp(lb)
-    mu = z .+ b .* x
-    total::Float64 = sum(plate(y, mu, s) do yi, m, si
-        normal(m, si).logpdf(yi)
-    end)
+for (name, f) in ((:local_number, :exp), (:local_magnitude, :abs))
+    @eval @kernel $name(lb::Real, q::V, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
+        z = q[g]
+        b::Real = $f(lb)
+        mu = z .+ b .* x
+        total::Float64 = sum(plate(y, mu, s) do yi, m, si
+            normal(m, si).logpdf(yi)
+        end)
+    end
+end
+
+for (name, cell) in ((:local_minus, :(si - (yi - m)^2)), (:local_plus, :(si + (yi - m)^2)))
+    @eval @kernel $name(lb::Real, q::V, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
+        z = q[g]
+        b::Real = abs(lb)
+        mu = z .+ b .* x
+        total::Float64 = sum(plate(y, mu, s) do yi, m, si
+            $cell
+        end)
+    end
 end
 
 @kernel open_column(b::Real, q::V, s::Float64, y::V, g::Vector{Int}, x) = begin
@@ -304,7 +317,10 @@ end
     g, j = mod1.(1:n, 4), cld.(1:n, 4)
     y = [1., -1., -1., 1.][mod1.(j, 4)]
     q = fill(0.25, 4)
-    for (spec, x, inputs) in ((local_number, Int8.(j), (0.0,)),
+    for (spec, x, inputs) in ((local_number, Int8.(j), (0.0, 0.0f0)),
+                              (local_magnitude, Int8.(j), (-1.0, Int8(-100))),
+                              (local_minus, Int8.(j), (-1.0, Int8(-100))),
+                              (local_plus, Int8.(j), (-1.0, Int8(-100))),
                               (open_column, Float64.(j), (1, 1.5)))
         bound = (; y, g, x)
         fit = prepare(spec; bound)
@@ -313,30 +329,41 @@ end
         stats = only(c for c in fit.constants if c isa RK._LSMixedStatistics)
         @test stats.usable
         @test occursin("_ls_rss", string(RK.code_expr(fit)))
-        if spec === local_number
-            # b is computed after the gather. At region entry its type,
-            # proved from exp(::Float64), suffices for the guard.
-            fast = region.fast
-            r = only(r for r in fast.recipes if r.op isa RK._LSLocationCall)
-            S, nd, nlive = typeof(r.op).parameters
-            function proved(proof)
-                checks = Any[]
-                RK._ls_check_integers!(checks, r, S, nd, nlive, RK._varnames(fast), fast, proof, nothing)
-                only(checks)
-            end
-            @test proved(nothing) === true
-            @test proved(Dict{RK.ValueId,Any}()) === false
-        end
+        call = only(r.op for r in region.fast.recipes if r.op isa RK._LSLocationCall)
         for input in inputs
-            b = spec === local_number ? exp(input) : input
+            b = spec === local_number ? exp(input) : spec === open_column ? input : abs(input)
             if spec === open_column
                 @test RK._ls_integer_safe(integer_check(fit), b, (x,))
                 @test RK._ls_integer_safe(integer_check(fit), b, (Float64[],))
             end
-            rss = RK._ls_rss_mixed(stats, q, (b,))
-            @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)
-            @test rss ≈ sum(abs2, y .- (q[g] .+ b .* x))
-            @test fit(input, q, 1.0) ≈ rows(input, q, 1.0)
+            loc = call(stats, y, g, x, q, b)
+            magnitude = spec !== local_number && spec !== open_column
+            if magnitude && b isa Int8
+                @test !RK._ls_inside_floating(loc)
+            else
+                @test RK._ls_inside_floating(loc)
+                rss = RK._ls_rss(loc)
+                @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)
+                @test rss ≈ sum(abs2, y .- (q[g] .+ b .* x))
+            end
+            args = (input, q, 1.0)
+            @test isfinite(fit(args...))
+            @test fit(args...) ≈ rows(args...)
+            if magnitude
+                # The normal law and both literal signs must
+                # take the same arm in the primal and ordinary reverse.
+                r = y .- (q[g] .+ b .* x)
+                scale = spec === local_plus ? -2.0 : spec === local_minus ? 2.0 : 1.0
+                dq = scale .* [sum(r[h:4:n]) for h in 1:4]
+                ds = spec === local_magnitude ? sum(abs2, r) - n : Float64(n)
+                for f in (fit, rows)
+                    ad = prepare_ad(f, AutoEnzyme(; mode = Enzyme.Reverse), args...; active = (:q, :s))
+                    v, (gradq, grads) = ad_value_and_gradient(ad, args...)
+                    @test v ≈ rows(args...)
+                    @test gradq ≈ dq
+                    @test grads ≈ ds
+                end
+            end
         end
     end
     u = Bool[isodd(i) for i in j]

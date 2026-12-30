@@ -716,7 +716,7 @@ end
 # a live value times a coefficient of bound data, plus bound offsets. Its
 # structure `S` records the operations and argument positions:
 #
-#     S = (gathered_slots, index::Int, terms, offsets[, integer_checks])
+#     S = (gathered_slots, index::Int, terms, offsets[, integer_checks[, inside_slots]])
 #     term = (coefficient, live slot or (slot, literal index), matrix::Int)
 #     coefficient = literal | (:data, position) | (operation, coefficients...)
 #
@@ -739,6 +739,9 @@ _ls_grouped(S) = !isempty(first(S))
 _ls_index(S) = S[2]
 _ls_terms(S) = S[3]
 _ls_offsets(S) = S[4]
+_ls_integer_checks(S) = length(S) >= 5 ? S[5] : ()
+_ls_inside_slots(S) = length(S) == 6 ? S[6] : ()
+_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
 
 # A coefficient that is the same number on every row: a literal, or an
 # operation over such coefficients. A bound column is data, whatever it holds.
@@ -855,6 +858,13 @@ function _ls_mixed_sources(grouped, sources::Expr)
     (length(grouped) == 1 ? only(gathered) : Expr(:tuple, gathered...),
      Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...))
 end
+# Only here are the types of live values produced inside the region
+# known. A literal sign can leave the partial sum unchecked, so decide
+# before computing the sum, for both literal and variable factors.
+@generated function _ls_inside_floating(::_LSLocation{S,T,D,L}) where {S,T,D,L}
+    all(slot -> _ls_floating(fieldtype(L, slot)), _ls_inside_slots(S))
+end
+
 # The residual sum of squares of the plate's response against the location.
 @generated function _ls_rss(x::_LSLocation{S}) where {S}
     grouped, _, terms, _ = S
@@ -1916,8 +1926,6 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     (design..., _tuple(check(id, tree) for (id, tree) in x.checks))
 end
 
-_ls_integer_checks(S) = length(S) == 5 ? S[5] : ()
-
 # A single +, - or * with a column need only be checked at its endpoints.
 # Read those once per binding, never in the loop over groups or per call.
 _ls_integer_columns(S) = Int[only(slots)
@@ -1957,7 +1965,6 @@ end
 
 # Only the type of a floating operand matters to an overflow check.
 # Do not read a row of a floating column, which can even be empty.
-_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
 function _ls_integer_expr(tree, D)
     op = first(tree)
     op === :live && return :((b, true))
@@ -1990,22 +1997,12 @@ end
     end
 end
 
-function _ls_check_integers!(checks, r, S, nd, nlive, names, fast, proof, evidence)
-    g = fast.graph
+function _ls_check_integers!(checks, r, S, nd, nlive, names, g)
     name(i) = names[canon_id(g, r.inputs[i].id)]
     column = 0
     for (slot, tree, slots) in _ls_integer_checks(S)
         first(tree) === :column && (column += 1)
-        id = canon_id(g, r.inputs[2 + nd + slot].id)
-        # A value computed inside the region cannot be read at entry.
-        # Its proven type can settle this check without refusing every
-        # other region in the plan.
-        if !any(v -> canon_id(g, v.id) == id, fast.have)
-            proof === nothing && (proof = _plate_contract_value_types(fast; have_types = evidence))
-            T = get(proof, id, Any)
-            push!(checks, T isa Type && _ls_floating(T))
-            continue
-        end
+        slot in _ls_inside_slots(S) && continue
         args = if first(tree) === :column
             bounds = name(2 + nd + nlive + 1)
             Expr(:call, GlobalRef(Core, :getfield), bounds, column)
@@ -2013,9 +2010,8 @@ function _ls_check_integers!(checks, r, S, nd, nlive, names, fast, proof, eviden
             Expr(:tuple, (name(2 + k) for k in slots)...)
         end
         push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_integer_safe),
-            QuoteNode(Val(tree)), names[id], args))
+            QuoteNode(Val(tree)), name(2 + nd + slot), args))
     end
-    proof
 end
 
 # One bound index supplies the disjoint blocks of the gathered columns, and no
@@ -2413,7 +2409,17 @@ function _ls_select_residual(g::Graph, residual::Vector{Recipe}, usable::Bool)
     for r in residual
         r.op isa _LSLocationCall || continue
         if usable
-            replaced[r.id] = Recipe(r.id, _slice(r.inputs, 1:length(r.inputs)-1), r.outputs, r.op, r.cost,
+            # Only the innermost region keeping this location decides
+            # which live values cannot yet be read at its entry.
+            op = r.op
+            S, nd, nl, ids = typeof(op).parameters
+            if !isempty(_ls_integer_checks(S))
+                produced = _output_ids(g, residual)
+                inside = _tuple(i for (i, _, _) in _ls_integer_checks(S)
+                    if canon_id(g, r.inputs[2 + nd + i].id) in produced)
+                isempty(inside) || (op = _LSLocationCall((S..., inside), nd, nl, ids))
+            end
+            replaced[r.id] = Recipe(r.id, _slice(r.inputs, 1:length(r.inputs)-1), r.outputs, op, r.cost,
                                     r.cse_key, r.effectful, r.source)
             union!(drop, _ls_drop(r.op))
         else
@@ -2674,7 +2680,7 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         # either: its guard takes Float64 live values only (`_LSScaleGuard`),
         # or its cells are proven to be Float64.
         nlive = typeof(r.op).parameters[3]
-        proof = _ls_check_integers!(checks, r, S, nd, nlive, names, fast, proof, evidence)
+        _ls_check_integers!(checks, r, S, nd, nlive, names, g)
         parts = r.inputs[offset - nd + 1:offset + nlive]
         if _ls_rows_narrower(parts) === nothing
             known, arriving, unproven = Union{}, Any[], false
@@ -2935,12 +2941,15 @@ function _lower_bound_statistics_native(body::Expr, ops)
     any(op -> op isa _LSLocationCall, ops) || return body
     # Each location's response.
     responses = Dict{Symbol,Any}()
+    inside = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
         lhs, rhs = ex.args
         rhs isa Expr && rhs.head === :call && _ls_location_callee(rhs.args[1], ops) &&
             length(rhs.args) >= 3 || return
         responses[lhs] = rhs.args[3]
+        op = ops[_callable_slot(rhs.args[1])]
+        isempty(_ls_inside_slots(first(typeof(op).parameters))) || push!(inside, lhs)
     end
     isempty(responses) && return body
     roots = _ls_roots(body)
@@ -2973,7 +2982,12 @@ function _lower_bound_statistics_native(body::Expr, ops)
                     Expr(:call, GlobalRef(@__MODULE__, :_ls_sum_usable), operand, s.args[2:end]...) : s
             end
         end
-        Expr(:if, ex.args[1], Expr(:block, args...))
+        fast = ex.args[1]
+        kept = Expr(:if, fast, Expr(:block, args...))
+        location in inside || return kept
+        # The following if !fast sends a refusal to the author's rows.
+        test = Expr(:call, GlobalRef(@__MODULE__, :_ls_inside_floating), operand)
+        Expr(:block, Expr(:(=), fast, Expr(:&&, fast, test)), kept)
     end
     locations = keys(responses)
     body = _ls_refusable_regions(body, locations, root)
