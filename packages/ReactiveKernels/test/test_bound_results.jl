@@ -61,15 +61,18 @@ end
     return row, other, opaque, rows, cell, live
 end
 
-function matrix_with_own_vec(s)
+# Made at each call, around the stored row. A value of this function that binding
+# keeps is a copy, in which the matrix and its vec are no longer connected.
+function matrix_with_own_vec(row, live)
     a = Matrix{Any}(undef, 1, 2)
-    a[1] = exp.(s)
+    a[1] = row
     a[2] = vec(a)
     a
 end
 
-@kernel bound_reshapes(s::Vector{Float64}) = begin
-    matrix = matrix_with_own_vec(s)
+@kernel bound_reshapes(s::Vector{Float64}, live::Float64) = begin
+    row = exp.(s)
+    matrix = matrix_with_own_vec(row, live)
     flat = vec(matrix)
     return matrix, flat
 end
@@ -224,14 +227,15 @@ end
         f = @test_logs min_level = Base.CoreLogging.Error prepare(
             bound_reshapes; bound = (; s), want, type_stability = :warn)
         i = findfirst(==(:matrix), want)
-        result = f()
+        result = f(1.0)
         matrix, flat = result[i], result[3 - i]
+        fill!(matrix[1], NaN)
         matrix[1] = 5.0
         @test matrix[2] === flat === flat[2]
         @test flat[1] == 5.0
         flat[1] = 6.0
         @test matrix[1] == 6.0
-        @test f()[i][1] == exp.(s)
+        @test f(1.0)[i][1] == exp.(s)
     end
 end
 
