@@ -778,7 +778,6 @@ function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_m
 end
 # A retry would repeat a write, even one in a helper of this kernel.
 # Decide before running the first step, using the original kernel for Julia.
-_may_keep_vectors(k) = false
 function _kernel_binding(k, original, known, retry)
     if !retry
         original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")

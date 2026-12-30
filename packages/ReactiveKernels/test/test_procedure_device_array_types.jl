@@ -196,36 +196,48 @@ end
     end
 end
 
-@testset "An earlier step that keeps state runs once per item" begin
+@testset "A step that keeps state runs once per item in either order" begin
     for (want, count) in ((:global_count, ticks), (:closure_count, captured_ticks))
         p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
             body = [Call(:out, KernelCallee(counted; want), (:q,))])
         one = prepare_nonallocating(p)
         count[] = 0
-        @test one(Q[:, 1]) == 10.0 && count[] == 1
+        for i in 1:2
+            @test one(Q[:, 1]) == 10.0 && count[] == i
+        end
         many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1]))
         numbers, results = fill(-1, 3), (zeros(3),)
         count[] = 0
-        launch!(many, numbers, results, (Q,))
-        @test all(iszero, numbers) && count[] == 3
-        @test only(results) == [10, 14, 18]
+        for i in 1:2
+            launch!(many, numbers, results, (Q,))
+            @test all(iszero, numbers) && count[] == 3i
+            @test only(results) == [10, 14, 18]
+        end
     end
-    for (k, want) in ((calls, :plain), (indirect, :caught), (indirect, :marked))
+    for (k, want) in ((calls, :plain), (indirect, :caught), (indirect, :marked)), before in (true, false)
         count = Ref(0)
         tick = FunctionCallee(:tick, x -> (count[] += 1; x + count[]))
+        steps = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(k; want), (:q,))]
         p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value),
-            types = (; n = Float64, value = Float64),
-            body = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(k; want), (:q,))])
+            types = (; n = Float64, value = Float64), body = before ? steps : reverse(steps))
         q = Q[:, 1]
+        expected = want === :plain ? ones(3) : [5.0, 7.0, 9.0]
         one = prepare_nonallocating(p)
         count[] = 0
-        @test one(q, 0.0).n == count[] == 1
+        for i in 1:2
+            result = one(q, 0.0)
+            @test result.n == count[] == i
+            @test result.value == first(expected)
+        end
         many = prepare_device(p, 3; storage = storage_needed(p, q, 0.0))
         numbers, results = fill(-1, 3), (zeros(3), zeros(3))
         count[] = 0
-        launch!(many, numbers, results, (Q, 0.0))
-        @test all(iszero, numbers) && count[] == 3
-        @test first(results) == [1, 2, 3]
+        for i in 1:2
+            launch!(many, numbers, results, (Q, 0.0))
+            @test all(iszero, numbers) && count[] == 3i
+            @test first(results) == (3i-2):3i
+            @test last(results) == expected
+        end
     end
 end
 
