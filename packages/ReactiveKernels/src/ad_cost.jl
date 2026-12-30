@@ -631,6 +631,10 @@ function _sample_callee(frames, marker::Int)
         (isempty(name) || name == "macro expansion") && continue
         file = String(frame.file)
         _language_file(file) && continue
+        # A child program's unassigned work belongs to the calling statement.
+        # On Julia 1.14 the generated entry between them has its own absolute
+        # filename. Keep looking for the function the child actually called.
+        frame.func === :generated_callfunc && file == pathof(RuntimeGeneratedFunctions) && continue
         return string(name, " (", basename(file), ")")
     end
     nothing

@@ -259,6 +259,15 @@ end
                            frame("cache_fill!", joinpath(dirname(RK._RK_SOURCE), "ext",
                                                          "ReactiveKernelsMutatingFunctionsExt.jl")),
                            marker("step")]) == ("step", false, "model_helper (model.jl)")
+    # An unassigned child call can cross two program frames on Julia 1.14.
+    # Only the generated entry of RuntimeGeneratedFunctions is transparent.
+    @test RK._sample_info([frame("model_helper", "/pkg/Model/src/model.jl"),
+                           marker("(other statements)"),
+                           frame("generated_callfunc", pathof(RK.RuntimeGeneratedFunctions)),
+                           marker("(other statements)"), marker("child")]) ==
+        ("child", false, "model_helper (model.jl)")
+    @test RK._sample_info([frame("generated_callfunc", "/pkg/Model/src/model.jl"),
+                           marker("child")]) == ("child", false, "generated_callfunc (model.jl)")
     # The display names a callee only when it holds at least half of the part.
     callee(name, g) = (; name, primal_seconds = 0.0, gradient_seconds = g)
     part(callees) = RK.ADCostPart("p", 1.0, 1.0, 1, 1, 0.0, 0.0, 0.0, 0.0, callees)
