@@ -3055,14 +3055,16 @@ function _rw_axis(x, ctx::_RwContext, seen::Set{Symbol})::@NamedTuple{known::Boo
     of(a) = _rw_axis(a, ctx, seen)
     no, yes = (; known = false, beside = Symbol[]), (; known = true, beside = Symbol[])
     # One operand with an axis is enough, and every value that a name can have needs one.
+    # Keep the known result type even when inference stops at the recursion.
+    # Widening a map here calls the similar method that CategoricalArrays extends.
     function one(all)
-        axes = map(of, all)
+        axes = _vector(of, typeof(no), all)
         beside = Symbol[]
         foreach(a -> union!(beside, a.beside), axes)
         _any_of(a -> a.known, axes) ? yes : (; known = false, beside)
     end
     function every(all)
-        open = filter(a -> !a.known, map(of, all))
+        open = filter!(a -> !a.known, _vector(of, typeof(no), all))
         isempty(all) ? no : isempty(open) ? yes : length(open) == 1 ? only(open) : no
     end
     if x isa Symbol
