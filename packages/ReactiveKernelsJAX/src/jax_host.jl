@@ -6039,7 +6039,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         # Lane, cell and derivative rewrites add values outside the graph.
         # Resolve them here so the same walk still sees input-check arguments.
         reading = isempty(given) && isempty(called) ? p : _with_checks(p,
-            InputCheck[(InputCheck(c.input, c.f, c.args, true) for c in called)...,
+            InputCheck[(InputCheck(c.input, c.f, c.args, true, c.called) for c in called)...,
                        (c for c in p.checks if _authored_check(c.f))...])
         boundary = _partial_constants(reading, dependent, residual) do values, cid
             get(() -> values[cid], hosted, cid)

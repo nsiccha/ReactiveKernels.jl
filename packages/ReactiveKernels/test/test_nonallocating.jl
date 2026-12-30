@@ -2498,6 +2498,16 @@ include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
 @testset "a non-allocating kernel's check can read any value" begin
     InputCheckAnywhere.input_check_everywhere(prepare_nonallocating)
 end
+include(joinpath(@__DIR__, "fixtures", "called_input_checks.jl"))
+@testset "a non-allocating kernel runs the input checks of its calls" begin
+    (; X, n, ts) = CalledInputChecks.data
+    for (spec, expected) in CalledInputChecks.kernels
+        reused = prepare_nonallocating(prepare(spec; want = :y), X, n, ts)
+        @test reused(X, n, ts) ≈ expected
+        @test_throws DimensionMismatch reused(X, n + 6, ts)
+        @test reused(X, n, ts) ≈ expected
+    end
+end
 
 function materialize_allocations(cache, bc)
     MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)
