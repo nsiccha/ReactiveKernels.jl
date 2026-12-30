@@ -355,8 +355,9 @@ end
         T = declared_types[index]
         # Julia checks supplied keyword values while unpacking them. Omitted
         # keyword defaults are evaluated first, then enter the typed body.
+        # An array of a method's storage is one of its type (`_takes_keyword`).
         (T === Any || supplied_index === nothing) || push!(body.args,
-            :($value isa $T || throw(TypeError(:keyword, $(string(name)), $T, $value))))
+            :($value isa $T || _takes_keyword(args, $T, $value) || _refuses_keyword($T, $(string(name)), $value)))
         push!(resolved, value)
     end
     if helper
@@ -662,9 +663,59 @@ end
 # `_kernel_synthesize_inverse_edges!`) merged with the exit: the child's
 # unchecked result joined the call's result, the child's own producer then
 # computed that result without the boundary, and the plan left out the
-# argument check. The output type rides along as in the plain key.
-_call_boundary_key(role::Symbol, output::Value) =
-    (:authored_call_boundary, role, (valtype(output),))
+# argument check. The output type rides along as in the plain key. The key of
+# `:entry` also names the call's check and its arguments (`calls`): two calls with
+# equal results share the boundary only where one check speaks for both. Otherwise
+# a plan could not tell which of them it makes, and whose arguments are checked.
+_call_boundary_key(role::Symbol, output::Value, calls = nothing) =
+    (:authored_call_boundary, role, (valtype(output),), calls)
+
+# Aliases can still join after a recipe is filed. Index the check by its
+# signature alone and compare its operands in the current graph, just as
+# _cse_recipe compares the ordinary inputs to a recipe.
+struct _CallIdentity
+    check::DataType
+    args::Vector{ValueId}
+end
+Base.hash(c::_CallIdentity, h::UInt) = hash(c.check, h)
+function _same_call(g::Graph, a::_CallIdentity, b::_CallIdentity)
+    a.check === b.check && length(a.args) == length(b.args) &&
+        all(i -> canon_id(g, a.args[i]) == canon_id(g, b.args[i]), eachindex(a.args))
+end
+const _CheckedEntryKey = Tuple{Symbol,Symbol,Tuple,Vector{_CallIdentity}}
+Base.@nospecializeinfer function _same_recipe_key(g::Graph, @nospecialize(a), @nospecialize(b))
+    a isa _CheckedEntryKey && b isa _CheckedEntryKey || return isequal(a, b)
+    a[1] === b[1] && a[2] === b[2] && a[3] === b[3] || return false
+    left, right = a[4], b[4]
+    length(left) == length(right) && all(i -> _same_call(g, left[i], right[i]), eachindex(left))
+end
+
+# The keys that a clone of `source`'s recipes into `graph` gets, `mapped` being its values
+# there: provenance keys, where an `:entry` names its call as `graph` knows it.
+struct _SpliceKeys
+    graph::Graph
+    source::Graph
+    mapped::Dict{ValueId,Value}
+    calls::Dict{ValueId,Vector{InputCheck}}   # by the checked result, in `source`
+end
+function _SpliceKeys(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph)
+    calls = Dict{ValueId,Vector{InputCheck}}()
+    for c in source.checks
+        c.f isa _AuthoredCallCheck && push!(get!(Vector{InputCheck}, calls, canon_id(source, c.input)), c)
+    end
+    _SpliceKeys(graph, source, mapped, calls)
+end
+function (keys::_SpliceKeys)(recipe::Recipe)
+    key = _kernel_provenance_key(recipe)
+    _kernel_call_boundary(recipe) && key[2] === :entry || return key
+    output = only(recipe.outputs)
+    calls = _CallIdentity[]
+    for c in get(keys.calls, canon_id(keys.source, output.id), ())
+        call = _CallIdentity(typeof(c.f), ValueId[keys.mapped[a.id].id for a in c.args])
+        any(other -> _same_call(keys.graph, other, call), calls) || push!(calls, call)
+    end
+    _call_boundary_key(:entry, output, calls)
+end
 # Whether `recipe` is one of those two identities, in the graph that spliced
 # the call or in any graph a later splice cloned it into (a clone keeps its key).
 _kernel_call_boundary(recipe::Recipe) = (key = recipe.cse_key;
@@ -716,7 +767,7 @@ end
 function _kernel_assignment_identity(graph::Graph, target::Value, source::Value)
     declaration = target.declaration
     declaration === nothing && return true
-    declaration.role === :local || return true
+    _converts(declaration) || return true
     T = declaration.type
     T in (Bool, Int8, Int16, Int32, Int64, Int128,
           UInt8, UInt16, UInt32, UInt64, UInt128, Float16, Float32, Float64) &&
@@ -887,6 +938,9 @@ Base.@nospecializeinfer function _kernel_add!(
     # chains remain valid if a later boundary attachment reparents their final
     # canonical representative.
     for id in sort!(collect(keys(child_graph.aliases)))
+        # A converted value and its input are one value in the child already.
+        _input_assignment(child_graph.values[id]) &&
+            _kernel_join!(graph, cloned[id], cloned[canon_id(child_graph, id)])
         _kernel_inline_alias!(
             graph,
             cloned[id],
@@ -903,6 +957,8 @@ Base.@nospecializeinfer function _kernel_add!(
                           for recipe in child_graph.recipes for value in recipe.inputs)
     cloned_ids = Set{ValueId}(value.id for value in values(cloned))
     guard_anchors = Value[]
+    check_type = guarded ? _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
+        Tuple(_input_list(v -> v.name, Tuple(child_inputs)))} : Nothing
     for (actual, formal) in zip(outs, child_outputs)
         result = cloned[formal.id]
         root = canon_id(graph, result.id)
@@ -918,8 +974,9 @@ Base.@nospecializeinfer function _kernel_add!(
                 # the process built before it.
                 boundary = value!(graph, _kernel_scoped_port(actual.name, :checked_call),
                                   valtype(result))
+                call = _CallIdentity(check_type, ValueId[a.id for a in call_inputs])
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
-                             _call_boundary_key(:entry, boundary), false,
+                             _call_boundary_key(:entry, boundary, [call]), false,
                              Expr(:call, GlobalRef(Base, :identity), result.name))
                 push!(guard_anchors, boundary)
                 result = boundary
@@ -945,6 +1002,7 @@ Base.@nospecializeinfer function _kernel_add!(
         _kernel_follow!(graph, actual, result)
     end
 
+    splice_key = _SpliceKeys(graph, cloned, child_graph)
     for recipe in child_graph.recipes
         # A nested recipe that produces only HAVE values recomputes
         # caller-supplied inputs: every nested HAVE is aliased to a caller
@@ -960,7 +1018,7 @@ Base.@nospecializeinfer function _kernel_add!(
         _add_recipe!(graph,
              Tuple(_input_list(value -> cloned[value.id], recipe.inputs)),
              Tuple(_input_list(value -> cloned[value.id], recipe.outputs)),
-             recipe.op, recipe.cost, _kernel_provenance_key(recipe),
+             recipe.op, recipe.cost, splice_key(recipe),
              recipe.effectful, recipe.source)
     end
     # The child's input checks follow its values: one runs in a cut that takes
@@ -971,8 +1029,7 @@ Base.@nospecializeinfer function _kernel_add!(
         for r in child_graph.recipes, v in r.outputs
             canon_id(child_graph, v.id) in child_have || push!(body, cloned[v.id])
         end
-        check = _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
-            Tuple(_input_list(v -> v.name, Tuple(child_inputs)))}((body..., guard_anchors..., outs...))
+        check = check_type((body..., guard_anchors..., outs...))
         for output in guard_anchors
             push!(graph.checks, InputCheck(output.id, check, Tuple(call_inputs)))
         end
@@ -1036,6 +1093,31 @@ function _kernel_alias_argument!(graph::Graph, argument::Value, result::Value,
         _add_recipe!(graph, (result,), (argument,), op, cost, nothing, false, source)
     end
     graph
+end
+
+# The value that a recipe with a type, `@recipe W::T = rhs`, assigns to `W`, an input of the
+# kernel too: a value of its own, which converts as a typed local does, joined with the input. The
+# input keeps its declaration, so a value that the caller or another recipe gives is checked.
+function _kernel_typed_output!(graph::Graph, input::Value)
+    declaration = input.declaration
+    declaration === nothing && return input
+    result = value!(graph, input.name, valtype(input);
+                    declaration = _AuthoredDeclaration(declaration.type, :assigned))
+    _kernel_join!(graph, result, input)
+    _kernel_follow!(graph, result, input)
+    result
+end
+# The values that recipes with a type assign to the input `port`, under its own name.
+_kernel_input_assignments(graph::Graph, port::Value) =
+    ValueId[id for (id, v) in graph.values if _input_assignment(v) && v.name === port.name &&
+            canon_id(graph, id) == canon_id(graph, port.id)]
+# `@recipe W::T = a`: one value where `a` is declared with such a type, else a conversion.
+function _kernel_alias_typed!(graph::Graph, input::Value, from::Value, @nospecialize(op), cost,
+                              @nospecialize(source = _NO_KERNEL_SOURCE))
+    declaration = input.declaration
+    declaration === nothing || _kernel_source_proves(graph, from, declaration.type) ||
+        (input = _kernel_typed_output!(graph, input))
+    _kernel_assign_alias!(graph, input, from, op, cost, source)
 end
 
 # --- macro parsing ---------------------------------------------------------
@@ -1496,6 +1578,19 @@ function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
                 end
             end
         end
+    elseif ex.head === :call && length(ex.args) > 1 && Meta.isexpr(ex.args[2], :parameters) &&
+           _kernel_call_assigns(ex)
+        # The parser puts the keyword list first. In f(2x; k = (x = y; 1))
+        # the calculation reads the input x, but in f(x; k = ...) the bare
+        # name reads the new x. Visit the normalized call in that order.
+        for arg in ex.args
+            Meta.isexpr(arg, :parameters) || _only_reads_a_name(arg) ||
+                _kernel_free_ports_flow!(out, seen, arg, known, assigned, hidden)
+        end
+        _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
+        for arg in ex.args
+            _only_reads_a_name(arg) && _kernel_free_ports_flow!(out, seen, arg, known, assigned, hidden)
+        end
     elseif ex.head === :kw
         _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
     elseif ex.head === :.
@@ -1727,36 +1822,93 @@ function _kernel_recipe(ex)
     assignment, metadata
 end
 
-# Julia parses `f(name = value)` as a keyword call, but a downstream macro-generated
-# closure cannot retain that spelling verbatim. Normalize it to the equivalent
-# `f(; name = value)` AST before endpoint and operation lowering so both authoring
-# spellings share one grammar. Keywords before a `;` come before those after it, as
-# Julia joins them, so a later `kws...` still replaces an earlier `name = value`.
+# In a call with keywords Julia delays these reads until after the computations
+# before the semicolon (see Emission.call_order).
+_only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
+    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+
+# An argument can update a caller's local even inside a `let`. Tuple fields
+# and generator bindings do not assign in the caller.
+function _kernel_call_assigns(ex, binding = false)
+    ex isa Expr || return false
+    head = ex.head
+    head in (:quote, :inert) && return false
+    (head === :(=) ? !binding : _plan_update_head(head)) && return true
+    binds = head in (:tuple, :parameters, :generator)
+    _any_of(arg -> _kernel_call_assigns(arg, binds), ex.args)
+end
+
+# The last keyword that cannot move after the semicolon: a computation before
+# a later positional computation, or after a keyword that only reads a name.
+# For example, f(k = x, l = (x = 2; 3)) reads x after computing l.
+function _kernel_keyword_prefix(call)
+    assigns = _kernel_call_assigns(call)
+    delayed = false
+    computed = prefix = 0
+    for (i, arg) in pairs(call.args)
+        if Meta.isexpr(arg, :kw)
+            value = arg.args[2]
+            if _only_reads_a_name(value)
+                # A field read may itself throw. An ordinary name keeps its
+                # value unless an argument rebinds it.
+                delayed |= value isa Expr || assigns
+            elseif value isa Expr
+                computed = i
+                delayed && (prefix = i)
+            end
+        elseif arg isa Expr && arg.head !== :parameters && !_only_reads_a_name(arg)
+            prefix = computed
+        end
+    end
+    prefix
+end
+
+# Keep the preceding computations in order, in the caller's scope. A splat
+# computes its operand here but still expands at the call.
+function _kernel_save_argument!(steps, arg)
+    arg isa Expr && !_only_reads_a_name(arg) || return arg
+    if arg.head === :kw
+        return Expr(:kw, arg.args[1], _kernel_save_argument!(steps, arg.args[2]))
+    elseif arg.head === :...
+        return Expr(:..., _kernel_save_argument!(steps, arg.args[1]))
+    end
+    name = _kernel_gensym(:argument)
+    push!(steps, Expr(:(=), name, arg))
+    name
+end
+
+# Endpoint and operation lowering take one keyword list. Join the keywords
+# before a `;` ahead of those after it, so a later `kws...` still replaces an
+# earlier `name = value`. Keep computations that would change order in place.
 function _kernel_normalize_call_kwargs(ex)
     ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     if ex.head === :function || (ex.head === :(=) && _kernel_is_method_signature(ex.args[1]))
         return Expr(ex.head, _kernel_normalize_signature_kwargs(ex.args[1]),
             (_kernel_normalize_call_kwargs(arg) for arg in ex.args[2:end])...)
     end
-    if ex.head === :call
+    if ex.head === :call && any(a -> Meta.isexpr(a, :kw), ex.args)
+        prefix = _kernel_keyword_prefix(ex)
+        steps = Any[]
         positional = Any[]
         keywords = Any[]
         after_semicolon = Any[]
-        for arg in ex.args
-            if arg isa Expr && arg.head === :kw
-                push!(keywords, arg)
-            elseif arg isa Expr && arg.head === :parameters
+        for (i, raw) in pairs(ex.args)
+            arg = _kernel_normalize_call_kwargs(raw)
+            if Meta.isexpr(arg, :parameters)
                 append!(after_semicolon, arg.args)
             else
-                push!(positional, arg)
+                i <= prefix && (arg = _kernel_save_argument!(steps, arg))
+                push!(Meta.isexpr(arg, :kw) ? keywords : positional, arg)
             end
         end
-        if !isempty(keywords)
-            call_args = Any[positional[1], Expr(:parameters, keywords..., after_semicolon...),
-                            positional[2:end]...]
-            return Expr(:call,
-                (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
-        end
+        call = Expr(:call, positional[1], Expr(:parameters, keywords..., after_semicolon...), positional[2:end]...)
+        return isempty(steps) ? call : Expr(:block, steps..., call)
+    elseif Meta.isexpr(ex, :do, 2)
+        call = _kernel_normalize_call_kwargs(ex.args[1])
+        body = _kernel_normalize_call_kwargs(ex.args[2])
+        Meta.isexpr(call, :block) || return Expr(:do, call, body)
+        return Expr(:block, call.args[1:end-1]..., Expr(:do, call.args[end], body))
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         # `round.(x, digits = 2)`: the same for a dotted call's arguments.
         keywords = Any[arg for arg in ex.args[2].args if Meta.isexpr(arg, :kw)]
@@ -2569,7 +2721,8 @@ end
 # (`_kernel_unspliced_call_lowering`), which binds it when it runs. A call that
 # cannot be right is refused where the caller is defined, in every position:
 # `authored` is the call as written, for the message.
-function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straight::Bool)
+function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straight::Bool;
+                           for_inspection = false)
     arguments = call.args[2:end]
     signature = getfield(spec, :call_signature)
     endpoint = signature isa _KernelEndpointCallSignature
@@ -2595,6 +2748,10 @@ function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straigh
             _all_of(i -> formals.optional[length(P)+i] || _kernel_name_place(names, K[i]) != 0, eachindex(K))
     known && placed || _kernel_refuse_call(authored, formals)
     endpoint && return Expr(:call, call.args[1], positional...), true
+    # Separate recipes in formal order cannot share a caller's reassignment,
+    # as in child(x; k = (x = y; 1)). Apply the prepared child in place.
+    # Inspection can still match the expressions to formals without running them.
+    !for_inspection && !isempty(names) && _kernel_call_assigns(call) && return call, false
     if splatted || !straight && (n < length(P) || length(names) < length(K))
         bound = Expr(:call, call.args[1])
         for arg in arguments
@@ -2766,7 +2923,7 @@ struct _KernelPreparedChild{K,L}
     lane::L
 end
 _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
-    _KernelPreparedChild(name, kernel, _lane_kernel(kernel.plan))
+    _KernelPreparedChild(name, kernel, _as_inner_program(_lane_kernel, kernel.plan))
 # Preparing a child enters the planner. Keep the syntax walk independent of
 # its inference so loading e.g. SparseArrays cannot invalidate the walk via
 # the planner's array methods.
@@ -2774,7 +2931,7 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
 _kernel_prepare_child(name, spec) =
-    _kernel_prepared_child(name, _deferring_unbound_names(() -> prepare(spec)))
+    _kernel_prepared_child(name, _prepare_inner(spec))
 _kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
 _kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
@@ -3187,6 +3344,16 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             push!(materialized, (endpoint_port, child_type, child))
             push!(locals, endpoint_port)
             child = endpoint_port
+        end
+        # Only the outer graph body of a plate is a straight block. Put
+        # each child's arguments and call behind the preceding cell locals.
+        # Prepending them to the block can schedule a later independent
+        # call in the child before its first read of a cell local.
+        if straight && ex.head === :block && !isempty(materialized)
+            for (name, T, rhs) in materialized
+                push!(rewritten, Expr(:(=), Expr(:(::), name, T), rhs))
+            end
+            empty!(materialized)
         end
         push!(rewritten, child)
         push!(child_types, child_type)
@@ -4099,7 +4266,7 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _scan_split_shared(_deferring_unbound_names(() -> prepare(spec)), A, H)
+    kernel = _as_inner_program(_scan_split_shared, _prepare_inner(spec), A, H)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 
@@ -4130,7 +4297,9 @@ function _scan_split_shared(kernel, atomic, history::Bool)
     isempty(shared) && return kernel
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
                                           _zip(p.recipes, kernel.lowered_recipes)))
-    split = _partial_split_recipes(p, shared, Set{Int}(), readable)
+    # Of these parts, preparation with bound data runs what reads that data alone
+    # (`_partial_scan_step`), so they keep their own nested nodes.
+    split = _partial_split_recipes(p, shared, Set{Int}(), readable; nested = true)
     split === p && return kernel
     _position_cell_kernel(split, readable)
 end
@@ -5728,11 +5897,9 @@ end
 # into a fresh module per build). A closure whose source, up to
 # generated names, the owners of its qualified globals (`_canonical_globals`)
 # and the provenance of the source operations a composed call spliced into it
-# (`_canonical_embedded`), equals an earlier closure's, from a module that
-# binds every unqualified name the source mentions to the same value, takes
-# that closure's type,
-# holding its own captured values: the two lower to the same method and read
-# the same bindings. A package image records its closures, so a build after
+# (`_canonical_embedded`), equals an earlier closure's takes that closure's
+# type only when the two read the same globals. It holds its own captured
+# values. A package image records its closures, so a build after
 # loading the image takes the image's types and runs the code it compiled.
 const _SHARED_CLOSURES = Dict{Any,Vector{Any}}()
 const _SHARED_CLOSURES_LOCK = ReentrantLock()
@@ -5741,15 +5908,21 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     T = typeof(f)
     T isa DataType || return f
     home = parentmodule(T)
-    names = _kernel_mentioned_names!(Set{Symbol}(), source)
+    globals, scope = _kernel_closure_scope(f, home, source)
+    numbered = Dict{Symbol,Symbol}()
+    # This is a key, not executable code. Number even a local method's
+    # parameters here. The labels its callers use are recorded separately.
+    canonical = _canonical_embedded(_canonical_locals(_canonical_globals(source), numbered;
+                                                      preserve_labels = false))
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
-        _canonical_embedded(_canonical_locals(_canonical_globals(source)))))
-    entry = _image_shared_closure(key, home, names)
+        Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
+    _kernel_closure_literals!(scope, canonical, home)
+    entry = _image_shared_closure(key, scope)
     if entry === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
-            index = findfirst(e -> _kernel_same_scope(first(e), home, names), entries)
-            index === nothing ? (push!(entries, (home, T.name.wrapper)); last(entries)) :
+            index = findfirst(e -> _kernel_same_scope(first(e), scope), entries)
+            index === nothing ? (push!(entries, (scope, T.name.wrapper)); last(entries)) :
                 entries[index]
         end
         target = _image_target_module()
@@ -5766,16 +5939,171 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
 end
 
-# Whether `names` denote the same values in both modules. `names` holds every
-# name the source mentions, its own parameters and locals too, so reading them
-# must bind none (`_global_value`).
-function _kernel_same_scope(a::Module, b::Module, names::Set{Symbol})
-    a === b && return true
-    for name in names
-        _global_value(a, name) === _global_value(b, name) || return false
+# The generated names of `source` that say what it computes, each with its number: a macro may give
+# the author's function such a name, or a keyword. The others are names of the source's own
+# variables. A name can be both a variable and a global read, as in `let f = f`.
+function _kernel_told_names(source::Expr, globals::Set{Symbol}, numbered::Dict{Symbol,Symbol})
+    own, labels = Set{Symbol}(), Set{Symbol}()
+    _kernel_source_binds!(own, labels, source)
+    told = Tuple{String,Symbol}[]
+    for (name, number) in numbered
+        name in own && !(name in labels) && !(name in globals) && continue
+        push!(told, (String(number), name))
     end
-    true
+    Any[Expr(:(=), Symbol(number), name) for (number, name) in sort!(told)]
 end
+
+# Adds to `own` every name that `ex` binds in any of its scopes, also inside of a macro call, and to
+# `labels` the names that it gives to keywords, fields and globals.
+function _kernel_source_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex)
+    ex isa Expr || return nothing
+    head, args = ex.head, ex.args
+    head in (:quote, :inert) && return nothing
+    first_value = 1
+    if head in (:->, :function) && !isempty(args) ||
+            _kernel_assignment_head(head) && !startswith(String(head), '.')
+        _kernel_target_binds!(own, labels, args[1], head in (:->, :function))
+        first_value = 2
+    elseif head === :where
+        return _kernel_target_binds!(own, labels, ex, false)
+    elseif head === :local
+        return foreach(arg -> _kernel_target_binds!(own, labels, arg, false), args)
+    elseif head === :global
+        return foreach(arg -> _kernel_target_binds!(labels, labels, arg, false), args)
+    elseif head === :let
+        declared = args[1]
+        for arg in (Meta.isexpr(declared, :block) ? declared.args : Any[declared])
+            _kernel_target_binds!(own, labels, arg, false)
+        end
+        first_value = 2
+    elseif head === :try && length(args) > 1 && args[2] isa Symbol
+        push!(own, args[2])
+    end
+    for arg in args[first_value:end]
+        # `(a = 1,)` and `f(x; a = 1)`; in `f((a = 1))` a variable is assigned.
+        if (Meta.isexpr(arg, :kw, 2) || head === :tuple && Meta.isexpr(arg, :(=), 2)) && arg.args[1] isa Symbol
+            push!(labels, arg.args[1])
+            _kernel_source_binds!(own, labels, arg.args[2])
+        elseif head === :parameters && arg isa Symbol
+            push!(labels, arg)
+        else
+            _kernel_source_binds!(own, labels, arg)
+        end
+    end
+    nothing
+end
+
+# The same for what stands before an `=` or is a function's signature, whose parameters are a
+# `list`: there `(a; b)` takes a keyword, and elsewhere `(; b)` reads the field `b`.
+function _kernel_target_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex, list::Bool)
+    ex isa Symbol && (push!(own, ex); return nothing)
+    ex isa Expr || return nothing
+    head, args = ex.head, ex.args
+    values = 1:0
+    if head in (:tuple, :parameters, :block, :call)
+        for arg in args
+            head === :tuple && !list && Meta.isexpr(arg, :parameters) &&
+                _kernel_target_binds!(labels, labels, arg, false)
+            _kernel_target_binds!(own, labels, arg, false)
+        end
+    elseif head === :where
+        _kernel_target_binds!(own, labels, args[1], list)
+        for arg in args[2:end]
+            # `T`, `T <: A` or `A <: T <: B`
+            name = Meta.isexpr(arg, (:<:, :>:)) ? arg.args[1] : Meta.isexpr(arg, :comparison) ? arg.args[3] : arg
+            name isa Symbol && push!(own, name)
+        end
+        values = 2:length(args)
+    elseif head in (:(::), :kw, :(=), :..., :outer) && !(head === :(::) && length(args) == 1)
+        _kernel_target_binds!(own, labels, args[1], list)
+        values = 2:length(args)
+    elseif head === :macrocall
+        # `f(@nospecialize(x)) = x`
+        foreach(arg -> _kernel_target_binds!(own, labels, arg, false), args[2:end])
+    else
+        # `x[i] = v`, `x.a = v` and `::T` bind nothing.
+        _kernel_source_binds!(own, labels, ex)
+    end
+    foreach(i -> _kernel_source_binds!(own, labels, args[i]), values)
+    nothing
+end
+
+# Julia has already resolved lexical scopes, including those of defaults,
+# generators and nested methods. Read their code without expanding macros
+# again. A macro can read a global that the author never wrote. Ignore
+# only Julia's own names for the types of the functions we just read.
+Base.@nospecializeinfer function _kernel_closure_scope(@nospecialize(f), home::Module, source::Expr)
+    reads = _NameReads()
+    _read_closure_names!(reads, f)
+    nested = Set{Symbol}(nameof(T) for T in reads.closures if parentmodule(T) === home)
+    globals = Set{Symbol}()
+    scope = Any[]
+    for (m, name) in Iterators.flatten((reads.read, reads.settled))
+        # Julia can lower Lib.f directly to a reference to f in Lib.
+        if m === home
+            name in nested || push!(globals, name)
+        else
+            push!(scope, GlobalRef(m, name))
+        end
+    end
+    annotations = Set{Symbol}()
+    _kernel_annotation_names!(annotations, source)
+    for name in annotations
+        _global_value(home, name) === nothing || push!(globals, name)
+    end
+    for name in sort!(collect(globals))
+        _kernel_closure_binding!(scope, home, name)
+    end
+    globals, scope
+end
+
+# An annotation can have been evaluated already, when Julia defined a
+# nested method. Its type name need not occur in that method's body.
+function _kernel_annotation_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    if ex.head === :(::)
+        _kernel_mentioned_names!(names, last(ex.args))
+    elseif ex.head === :where
+        foreach(bound -> _kernel_mentioned_names!(names, bound), ex.args[2:end])
+    end
+    foreach(arg -> _kernel_annotation_names!(names, arg), ex.args)
+end
+
+# Snapshot the binding when the closure is made. Looking both values up
+# later misses a replaced module, even when both closures come from Main.
+# Only defined constants can be shared by value across modules. An unbound
+# or mutable name must keep the module that will supply its value.
+function _kernel_closure_binding!(scope, home, name)
+    value = _global_value(home, name)
+    if value !== nothing && _global_isconst(home, name)
+        push!(scope, (name, value))
+    else
+        push!(scope, GlobalRef(home, name))
+        # A non-constant type alias may change between method definitions.
+        value !== nothing && something(value) isa Type && push!(scope, value)
+    end
+    nothing
+end
+
+# The content id names a module by path. Keep the actual objects in source
+# order too: two `Module(:Lib)`s can supply different functions at that path.
+function _kernel_closure_literals!(scope, @nospecialize(x), home)
+    if x isa Expr
+        if x.head === :macrocall
+            macro_function = _kernel_resolve_binding(home, x.args[1])
+            push!(scope, macro_function === var"@__MODULE__" ? home : macro_function)
+        end
+        foreach(arg -> _kernel_closure_literals!(scope, arg, home), x.args)
+    elseif x isa QuoteNode
+        _kernel_closure_literals!(scope, x.value, home)
+    elseif x isa Union{GlobalRef,Module,Function,Type}
+        push!(scope, x)
+    end
+    nothing
+end
+
+_kernel_same_scope(a::Vector{Any}, b::Vector{Any}) =
+    length(a) == length(b) && all(i -> a[i] === b[i], eachindex(a))
 
 function _kernel_source_native_scope(ex)
     ex isa Expr || return false
@@ -6678,18 +7006,28 @@ function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = fal
 end
 
 # `ex` with other names, or values, for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
-function _kernel_rename_reads(ex, names::Dict{Symbol}, label::Bool = false)
-    ex isa Symbol && return get(names, ex, ex)
+_kernel_rename_reads(ex, names::Dict{Symbol}) =
+    _rename_variables(s -> get(names, s, s), ex, true)
+
+function _rename_variables(rename::F, ex, preserve_labels::Bool, label::Bool = false) where {F}
+    ex isa Symbol && return rename(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
-    renamed(a, inside = false) = _kernel_rename_reads(a, names, inside)
-    if ex.head === :kw || ex.head === :(=) && label
+    renamed(a, inside = false) = _rename_variables(rename, a, preserve_labels, inside)
+    if preserve_labels && (ex.head === :kw || ex.head === :(=) && label)
         return Expr(ex.head, ex.args[1], renamed(ex.args[2]))
-    elseif Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
+    elseif preserve_labels && Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
         return Expr(:., renamed(ex.args[1]), ex.args[2])
-    elseif ex.head === :parameters
-        return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : renamed(a, true) for a in ex.args]...)
+    elseif preserve_labels && ex.head === :parameters
+        args = Any[]
+        for arg in ex.args
+            value = renamed(arg, true)
+            push!(args, arg isa Symbol && value !== arg ? Expr(:kw, arg, value) : value)
+        end
+        return Expr(:parameters, args...)
     end
+    # Collect into Any directly. Widening a mapped array for each different
+    # embedded plate call took a fifth of a large program's preparation.
     Expr(ex.head, Any[renamed(a, ex.head === :tuple) for a in ex.args]...)
 end
 
@@ -7384,6 +7722,11 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
     end
 
+    # The value that a recipe assigns to `name`, annotated with `T` or not.
+    function assigned_value(name, T)
+        port = :($port_values_var[$(port_indices[name])])
+        T !== nothing && _symbol_in(name, have_names) ? :($(GlobalRef(@__MODULE__, :_kernel_typed_output!))($graph_var, $port)) : port
+    end
     recipe_statements = Any[]
     consumed_names = Set{Symbol}()
     produced_names = Symbol[]
@@ -7396,7 +7739,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            authored_rhs in known && authored_rhs !== outputs[1][1] && isempty(metadata)
             push!(recipe_statements, :($first_ref($graph_var,
                                      $port_values_var[$(port_indices[authored_rhs])],
-                                     $port_values_var[$(port_indices[outputs[1][1]::Symbol])])))
+                                     $(assigned_value(outputs[1][1]::Symbol, outputs[1][2])))))
             _kernel_push_unique!(produced_names, outputs[1][1])
             push!(consumed_names, authored_rhs)
             continue
@@ -7412,7 +7755,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
             join_ref = _runtime_call(==, outputs[1][1] => authored_rhs, converted_argument)::Bool ?
-                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
+                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) :
+                       outputs[1][2] !== nothing && _symbol_in(outputs[1][1], have_names) ?
+                       GlobalRef(@__MODULE__, :_kernel_alias_typed!) : alias_ref
             push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
                                      $port_values_var[$(port_indices[authored_rhs])],
@@ -7435,8 +7780,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
         dep_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
                                    for name in deps)...)
-        out_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
-                                   for (name, _) in outputs)...)
+        out_values = Expr(:tuple, (assigned_value(name::Symbol, T) for (name, T) in outputs)...)
         cost = get(metadata, :cost, 1.0)
         cse_key = get(metadata, :cse_key, nothing)
         effectful = get(metadata, :effectful, false)
@@ -8633,8 +8977,11 @@ recipes that depend only on shared scalar ports are computed once, and the
 single scalar `want` is mapped over the batched values and reduced (a sum by
 default). Pass `reduce = nothing` to collect the per-element wants instead.
 
-The generated map/reduction form is allocation-free for native reducing
-execution. See [`lower_batched`](@ref). `simplify` is as for
+The native sum needs no intermediate array for a concrete numeric result.
+It infers the cell type even for empty inputs and widens small integers as
+Julia's `sum` does. When inference leaves the result unknown, it collects
+the cells for `sum`. Declare the output type to give an empty batch a zero
+in that case. See [`lower_batched`](@ref). `simplify` is as for
 [`prepare`](@ref): unless it is `false`, numerically fragile compositions are
 computed in their stable form (`log(exp(u))` as `u`).
 """
@@ -8716,6 +9063,12 @@ Base.@nospecializeinfer outputs(@nospecialize(spec::KernelSpec)) = _kernel_selec
 function _kernel_clone_value_map!(graph::Graph, ports::Dict{Symbol,Value},
                                   spec::KernelSpec, port_name = identity)
     public_ids = Dict(value.id => ports[port_name(name)] for (name, value) in spec.ports)
+    # What a recipe assigns to an input is shown under the input's name.
+    renamed = Dict{ValueId,Symbol}()
+    port_name === identity || for (name, value) in spec.ports
+        value.declaration === nothing && continue
+        foreach(id -> renamed[id] = port_name(name), _kernel_input_assignments(spec.graph, value))
+    end
     mapped = Dict{ValueId,Value}()
     for id in sort!(collect(keys(spec.graph.values)))
         source = spec.graph.values[id]
@@ -8723,7 +9076,8 @@ function _kernel_clone_value_map!(graph::Graph, ports::Dict{Symbol,Value},
             # Nested inclusions carry graph-visible values which intentionally
             # are not public ports.  Preserve them by identity mapping rather
             # than assuming every recipe value can be recovered by name.
-            value!(graph, source.name, valtype(source); declaration = source.declaration)
+            value!(graph, get(renamed, id, source.name), valtype(source);
+                   declaration = source.declaration)
         end
     end
     mapped
@@ -8734,11 +9088,12 @@ function _kernel_clone_recipes!(graph::Graph, mapped::Dict{ValueId,Value},
                                 keyed::Union{Nothing,_KeyedRecipes} = nothing)
     # The merged graph's recipe for each of `spec`'s.
     placed = Int[]
+    splice_key = _SpliceKeys(graph, mapped, spec.graph)
     for recipe in spec.graph.recipes
         ins = Tuple(_input_list(value -> mapped[value.id], recipe.inputs))
         outs = Tuple(_input_list(value -> mapped[value.id], recipe.outputs))
         push!(placed, _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
-             _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed).id)
+             splice_key(recipe), recipe.effectful, recipe.source, keyed).id)
     end
     placed
 end
@@ -8896,7 +9251,12 @@ Base.@nospecializeinfer function _kernel_merge(
     olds = Dict{ValueId,Value}[Dict{ValueId,Value}() for _ in specs]
     for position in eachindex(specs), id in sort!(collect(cuts[position]))
         v = getfield(specs[position]::KernelSpec, :graph).values[id]
-        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v))
+        # Another name can still share this result. Keep its conversion, including
+        # the distinction between typed and untyped recipes of inputs, but leave
+        # the input's own check on the public port.
+        declaration = _converts(v.declaration) ? v.declaration : nothing
+        olds[position][id] = value!(graph, _kernel_scoped_port(v.name, :replaced), valtype(v);
+                                     declaration)
     end
     # Boundary/internal aliases must be established before recipe insertion so
     # provenance CSE sees the final canonical inputs.

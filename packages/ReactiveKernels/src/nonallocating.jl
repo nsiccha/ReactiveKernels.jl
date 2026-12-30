@@ -1016,6 +1016,11 @@ _broadcast_reads_whole(cache, x) = _replicated_alias(cache, x)
 # let the destination driver protect a previous result passed back as a view.
 struct _CopyForUpdate end
 @inline (::_CopyForUpdate)(A, inputs...) = copy(A)
+
+# The array that a typed local `W::Matrix{Float64} = reshape(view(u, r), m, n)`
+# makes of a lazy one with the same entries (`_nonalloc_convert_declared!`).
+struct _ConvertStep{A<:Array} end
+@inline (::_ConvertStep{A})(x) where {A} = convert(A, x)
 @inline (op::_FillConstructorStep{F,T})(dims::Integer...) where {F,T} = op.f(T, dims...)
 _fill_constructor_value(::_FillConstructorStep{typeof(zeros),T}) where {T} = zero(T)
 _fill_constructor_value(::_FillConstructorStep{typeof(ones),T}) where {T} = one(T)
@@ -1107,7 +1112,7 @@ _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_GatheredSourceStep,_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_RowPositionStep,_AccumulateStep,_LogSumExpPass,
-                             _SweepStep,_CollectStep}) = true
+                             _SweepStep,_CollectStep,_ConvertStep}) = true
 
 # The output array of a plate inside a loop's body, such as the next state a
 # scan's step builds with a plate (`_nonalloc_plate_output!`): the
@@ -3671,7 +3676,7 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                               _lane_source_arguments(params, input_types),
                               Any[], Any[], Any[], length(prog.ops),
                               prog.cache_apply)
-    d = Meta.isexpr(r.source, :block) ?
+    d = Meta.isexpr(r.source, (:block, :let)) ?
         _decompose_fused_update!(ctx, r.source, op, input_types, params) :
         _decompose(ctx, r.source, false)
     d === nothing && return nothing
@@ -4688,7 +4693,7 @@ end
 # values (`_authored_scan_invariant_locals`) and a first step of its own, fill
 # their arrays again at every call.
 _nonalloc_authored_call(rhs) = Meta.isexpr(rhs, :call) && rhs.args[1] isa GlobalRef &&
-    rhs.args[1].mod !== (@__MODULE__)
+    (rhs.args[1].mod !== (@__MODULE__) || _is_owned_copy(rhs))
 
 # The bare names an expression reads as values: not a keyword's name
 # (`dims` in `cumprod(x; dims = 2)`), nor indexing syntax (`end`, `begin`,
@@ -6156,6 +6161,41 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
     first(ex.args) in (GlobalRef(@__MODULE__, :_LinearColumn), GlobalRef(@__MODULE__, :_matrix_reader),
                        GlobalRef(@__MODULE__, :_vector_reader))
 
+# The lazy arrays of Base whose conversion to an `Array` copies their entries.
+const _LazyArray = Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose,AbstractRange}
+
+# A typed local of the program's own block that holds an `Array` and is assigned
+# a lazy array: Julia's assignment makes a new `Array` at every call. The copy
+# goes into the buffer of a step instead. Other conversions stay as they are:
+# those of the entries, and those that a package's array defines itself.
+function _nonalloc_convert_declared!(prog, types, constants, body)
+    declared = _nonalloc_typed_locals(body)
+    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) || return body
+    definitions = _nonalloc_table_definitions(body)
+    assigned = Dict{Symbol,Int}()
+    _index_run_visit(body) do ex
+        for st in ex.args
+            Meta.isexpr(st, :(=), 2) || continue
+            # Read once: a lookup by a name without a type is another package's to extend.
+            name = st.args[1]
+            name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
+        end
+    end
+    for (i, st) in pairs(body.args)
+        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol && Meta.isexpr(st.args[2], :call) || continue
+        name = st.args[1]::Symbol
+        _symbol_haskey(declared, name) && get(assigned, name, 0) == 1 || continue
+        D = last(declared[name])
+        D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) || continue
+        T = _nonalloc_static_type(st.args[2], types, definitions, constants, prog.ops)
+        T isa DataType && isconcretetype(T) && T <: _LazyArray &&
+            eltype(T) === eltype(D) && ndims(T) == ndims(D) || continue
+        body.args[i] = Expr(:(=), name,
+            _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), st.args[2]))
+    end
+    body
+end
+
 # What a matrix's broadcast would compute again for each column, such as the
 # exponential of `(Y .- m) ./ exp.(u)`, gets a step of its own before it. The
 # ordinary program stores the same operands where it fills the matrix
@@ -6426,6 +6466,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # and broadcast operands too deep to fuse.
     _nonalloc_store_shared_cells!(prog, types, body)
     _nonalloc_spread_operands!(prog, types, constants, body)
+    _nonalloc_convert_declared!(prog, types, constants, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.
     mentioned = _nonalloc_mentions!(Set{Symbol}(), body)

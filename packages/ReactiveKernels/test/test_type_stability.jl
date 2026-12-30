@@ -717,8 +717,7 @@ end
 
 @testset "the code audit of a signature is kept until the world changes" begin
     m = Module(gensym(:AuditMemo))
-    Core.eval(m, :(g(x) = x + 1))
-    g = getglobal(m, :g)
+    g = Core.eval(m, :(g(x) = x + 1))
     audit() = Base.invokelatest(ReactiveKernels._level_code_findings, Val(:all), g, (Float64,))
     @test isempty(audit())
     key = Tuple{Val{:all}, Base.signature_type(g, (Float64,))}

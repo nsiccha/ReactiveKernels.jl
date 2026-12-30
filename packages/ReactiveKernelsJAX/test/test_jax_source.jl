@@ -1958,7 +1958,7 @@ end
     @test occursin("jnp.where(", string(scaled))
     @test occursin(r"1\.0, jnp\.asarray\(s\w*, dtype=jnp\.float64\)\)", string(scaled))
     mixed = jax_source(jax_mixed_arms; have = (:x,), want = :t)
-    @test occursin("jnp.where(x > 0, jnp.asarray(2, dtype=jnp.float64), 0.5)", string(mixed))
+    @test occursin("condition = x > 0\n    s = jnp.where(condition, jnp.asarray(2, dtype=jnp.float64), 0.5)", string(mixed))
     carried = jax_source(jax_mixed_carried_kernel; have = (:x, :n), want = :t, data = (; n = 3))
     @test occursin("jax.lax.cond(", string(carried))
     if !rk_jax_available()
@@ -3405,5 +3405,40 @@ end
         end
     finally
         JAX_PROVIDER_MODE[] = :off
+    end
+end
+
+# Declared for any storage, so that a view fits too; the exported program takes a dense array.
+@kernel open_storage(w::AbstractVector{Float64}, X::AbstractMatrix{Float64}) = begin
+    value = sum(X * w) + w[1]
+    return value
+end
+@kernel open_storage_kind(c::Float64, w::AbstractVector{Float64}) = begin
+    scale = w isa Vector ? 2.0 : 1.0
+    value = c * scale
+end
+@kernel open_number(x::Real) = begin value = 2 * x end
+@kernel open_elements(x::AbstractVector) = begin value = sum(x) end
+@kernel open_real_elements(x::AbstractVector{Real}) = begin value = sum(x) end
+const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
+
+@testset "an input declared for any storage is taken as a dense array" begin
+    text(kernel; options...) = string(jax_source(kernel; options...))
+    @test text(open_storage) == text(open_storage; types = DENSE_STORAGE)
+    # The default storage says nothing about whether Julia received a view.
+    original = prepare(open_storage_kind; have = (:c, :w), want = :value)
+    w = [1.0, 2.0]
+    @test original(3.0, w) == 6.0
+    @test original(3.0, view(w, :)) == 3.0
+    for data in (nothing, (:w,))
+        @test_throws "`isa` cannot be decided" jax_source(open_storage_kind; have = (:c, :w), want = :value, data)
+    end
+    # Types for some of the inputs leave the others as they are without.
+    @test text(open_storage) == text(open_storage; types = (; w = Vector{Float64})) == text(open_storage; types = (; X = Matrix{Float64}))
+    # Also where the inputs outside of `data` go into functions of their own.
+    data, functions = (; X = [1.0 2.0; 3.0 4.0]), (value = :value,)
+    @test text(open_storage; data, functions) == text(open_storage; data, functions, types = (; w = Vector{Float64}))
+    for (kernel, type) in ((open_number, "Real"), (open_elements, "AbstractVector"), (open_real_elements, "AbstractVector{Real}"))
+        @test_throws "the HAVE value `x` has type `$type`; pass a concrete type with `types`" jax_source(kernel)
     end
 end

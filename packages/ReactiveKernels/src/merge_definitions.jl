@@ -105,7 +105,9 @@ function _kernel_replacements(@nospecialize(specs::Tuple), names::Vector{Symbol}
                 string("only the ", _ordinal(only(computing)), " kernel computes it"),
             ". `replace` names a value that an earlier kernel computes and a later one computes anew.")))
         for p in computing[1:end-1]
-            push!(cuts[p], getfield(specs[p]::KernelSpec, :ports)[name].id)
+            port = getfield(specs[p]::KernelSpec, :ports)[name]
+            push!(cuts[p], port.id)
+            union!(cuts[p], _kernel_input_assignments(getfield(specs[p]::KernelSpec, :graph), port))
         end
     end
     cuts
@@ -160,6 +162,7 @@ function _kernel_rebuild_recipes!(graph::Graph, mapped::Dict{ValueId,Value}, spe
     shared = Set{ValueId}(u.id for join in joins for (v, u) in zip(join.recipe.outputs, join.into)
                           if !is_old(v))
     placed = zeros(Int, length(source.recipes))
+    splice_key = _SpliceKeys(graph, mapped, source)
     for (r, joined) in entries
         outs = r.outputs
         if any(is_old, r.inputs) || any(is_old, outs)
@@ -174,7 +177,7 @@ function _kernel_rebuild_recipes!(graph::Graph, mapped::Dict{ValueId,Value}, spe
         end
         added = _add_recipe!(graph, map(v -> mapped[v.id], r.inputs),
             map((v, o) -> v === o ? mapped[v.id] : v, outs, r.outputs), r.op, r.cost,
-            _kernel_provenance_key(r), r.effectful, r.source, keyed)
+            splice_key(r), r.effectful, r.source, keyed)
         joined || (placed[r.id] = added.id)
     end
     placed

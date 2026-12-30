@@ -83,19 +83,13 @@ end
 
 const u = [1.0, 2.0, 3.0, 4.0]
 
-raises_method_error(f) =
-    try
-        f()
-        false
-    catch err
-        err isa MethodError
-    end
-
 @testset "a kernel with two results checks its argument for any of them" begin
-    for want in (:t, :k, (:t, :k))
-        @test_throws MethodError prepare(calls_two; want)(u)
+    for ready in (prepare, prepare_nonallocating)
+        for want in (:t, :k, (:t, :k))
+            @test_throws MethodError ready(calls_two; want)(u)
+        end
+        @test ready(calls_two_typed; want = (:t, :k))(u) == (5.0, V)
     end
-    @test prepare(calls_two_typed; want = (:t, :k))(u) == (5.0, V)
 end
 
 @testset "equal and nested calls check their argument once at least" begin
@@ -126,22 +120,20 @@ end
 end
 
 @testset "a cell checks a call's arguments beside one that nothing reads" begin
-    for kernel in (cells_beside, cells_after)
+    for kernel in (cells_beside, cells_after), ready in (prepare, prepare_nonallocating)
         # An unchecked call gives a wrong number: the sum of two `Int`s overflows.
-        @test_throws MethodError prepare(kernel)(u, [2^62, 1])
-        @test_throws MethodError prepare(kernel; bound = (; u))([2^62, 1])
-        @test prepare(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
+        @test_throws MethodError ready(kernel)(u, [2^62, 1])
+        @test_throws MethodError ready(kernel; bound = (; u))([2^62, 1])
+        @test ready(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
         # An empty plate makes no cell call.
-        @test isempty(prepare(kernel)(u, Int[]))
+        @test isempty(ready(kernel)(u, Int[]))
     end
     # The declared type of `u` proves its part of the check. The rest reads bound data alone.
     for kernel in (cells_beside, cells_after)
         @test_throws MethodError prepare(kernel; bound = (; ks = [2^62, 1]))(u)
         @test prepare(kernel; bound = (; ks = [1.5, 2.0]))(u) == [3.0, 4.0]
     end
-    # Where the check still reads an open argument and preparation computes the cells, it does
-    # not run yet (todo `0gyg370`).
-    @test_broken raises_method_error(() -> prepare(cells_open; bound = (; ks = [2^62, 1]))(u))
+    @test_throws MethodError prepare(cells_open; bound = (; ks = [2^62, 1]))(u)
     # The argument that nothing reads is checked itself.
     for kernel in (cells_view, cells_summed)
         @test_throws MethodError prepare(kernel)(u, [1.5, 2.0])
@@ -208,14 +200,8 @@ end
         @test ways(kernel, w, [[2.0], [3.0]])[way]() == [2.0, 3.0]
         @test isempty(ways(kernel, w, NoCopy[])[way]())
         xs = [NoCopy([2.0])]
-        if kernel === sums_beside_open && way == 3
-            # The check still reads `u`, and preparation computes the cells (todo `0gyg370`).
-            @test_broken refused(ways(kernel, w, xs)[way])
-            @test_broken xs[1].x == [2.0]
-        else
-            @test refused(ways(kernel, w, xs)[way])
-            @test xs[1].x == [2.0]
-        end
+        @test refused(ways(kernel, w, xs)[way])
+        @test xs[1].x == [2.0]
     end
     # An empty plate makes no cell call. The enclosing kernel still checks its declared inputs.
     @test refused(() -> prepare(sums_beside)([1], NoCopy[]))
@@ -289,6 +275,9 @@ end
 @kernel pair_of_sines(x, m, n) = begin; a = sine_with(x, m); b = sine_with(x, n); return (a, b); end
 @kernel around_pair(x, m, n) = begin; (o1, o2) = pair_of_sines(x, m, n); end
 
+@kernel same_pair(x, m) = begin; (a, b) = pair_of_sines(x, m, m); return a + b; end
+@kernel around_same_pair(x, m) = begin; r = same_pair(x, m); return r; end
+
 @testset "two calls with equal results are both checked" begin
     @test prepare(around_sines)(1.0, 2, 3) == 2sin(1.0) + 3
     @test_throws MethodError prepare(around_sines)(1.0, 2, 3.5)
@@ -297,16 +286,43 @@ end
     @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2, 3.5)
     @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2.5, 3)
     @test prepare(around_norms)(2.0, 1.5, 2.5) == 12.0
-    # Two laws with one result between them: neither is checked.
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0im, 1.5, 2.5))
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0, 1, 2.5))
-    @test_broken raises_method_error(() -> prepare(around_norms)(2.0, 1.5, "a"))
-    # The call that a cut leaves out asks for nothing. It still does, for `n`.
-    @test_broken prepare(around_pair; want = :o1)(1.0, 2, 3.5) == sin(1.0)
-    @test_throws MethodError prepare(around_pair; want = :o1)(1.0, 2, 3.5)
-    @test_broken prepare(around_pair; want = :o1, have = (:x, :m))(1.0, 2) == sin(1.0)
-    @test_throws PlanningError prepare(around_pair; want = :o1, have = (:x, :m))
+    @test_throws MethodError prepare(around_norms)(2.0im, 1.5, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1.5, "a")
+    # A cut asks only for the arguments of the call it makes.
+    @test prepare(around_pair; want = :o1)(1.0, 2, 3.5) == sin(1.0)
+    @test prepare(around_pair; want = :o1, have = (:x, :m))(1.0, 2) == sin(1.0)
+    @test prepare(around_pair; want = :o2)(1.0, 3.5, 2) == sin(1.0)
+    @test_throws MethodError prepare(around_pair; want = :o2)(1.0, 2, 3.5)
     @test_throws MethodError prepare(around_pair)(1.0, 2, 3.5)
+    # Share the sine even across distinct checks. With the same actual
+    # arguments after a splice one check suffices as well.
+    @test count(r -> ReactiveKernels._kernel_operation_identity(r) === sin,
+                prepare(around_pair).plan.recipes) == 1
+    same = prepare(around_same_pair)
+    @test length(same.plan.checks) == 1
+    @test same(1.0, 2) == 2sin(1.0)
+    @test_throws MethodError same(1.0, 2.0)
+end
+
+# The same sine has different checks when its arguments trade places.
+@kernel with_pair(x, i::Int, j::Real) = begin; z = sin(x); return z; end
+@kernel flipped(x, m, n) = begin
+    p = plus_one(m)
+    q = plus_one(n)
+    a = with_pair(x, p, q)
+    b = with_pair(x, q, p)
+    return (a, b)
+end
+@kernel apart(x, m, n) = begin; (u, v) = flipped(x, m, n); end
+@kernel coincide(x, m) = begin; (u, v) = flipped(x, m, m); end
+
+@testset "the order of arguments follows aliases in the caller" begin
+    @test prepare(apart; want = :u)(1.0, 2, 3.0) == sin(1.0)
+    @test prepare(apart; want = :v)(1.0, 2.0, 3) == sin(1.0)
+    @test_throws MethodError prepare(apart; want = :u)(1.0, 2.0, 3)
+    @test_throws MethodError prepare(apart; want = :v)(1.0, 2, 3.0)
+    @test length(prepare(coincide).plan.checks) == 1
 end
 
 # Calls whose bodies compute again what the code around them computed for another call.
@@ -336,6 +352,108 @@ end
     for kernel in (in_sequence, around_sequence)
         @test prepare(kernel)(1.5) == 13.5
         @test_throws MethodError prepare(kernel)(1)
+    end
+end
+
+# Passing a kernel as an input scopes its endpoints under the input name.
+# The copy has to keep both the call inside logpdf and the local in inc.
+@kernel guarded_increment(z::Float64, k::Int) = begin; r = plus_one(z); return r; end
+@kernel standard_law() = begin
+    logpdf(z, k) = begin; r = guarded_increment(z, k); return r; end
+    inc(x)::Any = begin; l::Float64 = plus_one(x); l; end
+end
+@kernel wrap_law(standard, loc) = begin
+    logpdf(x, k) = begin; z = x + loc; a = standard.logpdf(z, k); return a; end
+    inc(x)::Any = standard.inc(x)
+end
+const wrapped_law = wrap_law(standard_law)
+@kernel use_wrapped(x, l, k) = begin; r = wrapped_law(l).logpdf(x, k); return r; end
+
+@testset "a kernel passed as an input keeps checks and typed locals" begin
+    @test_throws MethodError prepare(standard_law().logpdf)(3.0, 1.5)
+    @test_throws MethodError prepare(use_wrapped)(1.0, 2.0, 1.5)
+    @test prepare(use_wrapped)(1.0, 2.0, 1) == 4.0
+    @test prepare(wrapped_law.inc)(1.0, 1) === 2.0
+end
+
+# A typed local converts the result of plus_one. The other call must
+# receive the unconverted value unless its caller also declares the local.
+@kernel takes_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; return r; end
+@kernel makes_p(x, q::Float64) = begin; p::Float64 = plus_one(x); r = q - p; return r; end
+@kernel typed_first(x) = begin
+    q = 1.0 * x
+    b = makes_p(x, q)
+    p = plus_one(x)
+    a = takes_p(x, p)
+    return a + b
+end
+@kernel typed_last(x) = begin
+    q = 1.0 * x
+    p = plus_one(x)
+    a = takes_p(x, p)
+    b = makes_p(x, q)
+    return a + b
+end
+@kernel typed_both(x) = begin
+    q = 1.0 * x
+    b = makes_p(x, q)
+    p::Float64 = plus_one(x)
+    a = takes_p(x, p)
+    return a + b
+end
+@kernel around_first(x) = begin; r = typed_first(x); return r; end
+@kernel around_last(x) = begin; r = typed_last(x); return r; end
+@kernel around_both(x) = begin; r = typed_both(x); return r; end
+
+@testset "only matching assignments share a converted value" begin
+    for kernel in (typed_first, typed_last, around_first, around_last)
+        @test_throws MethodError prepare(kernel)(1)
+        @test prepare(kernel)(1.0) == 5.0
+    end
+    shared = prepare(around_both)
+    @test shared(1) == 5.0
+    @test count(r -> ReactiveKernels._kernel_operation_identity(r) === plus_one,
+                shared.plan.recipes) == 1
+end
+
+# A consumer can narrow the type recorded for an untyped result. Asking
+# for the result itself still gives the value before any conversion.
+const increments = Ref(0)
+incremented(x) = (increments[] += 1; x + 1)
+@kernel raw_increment(x) = begin; b = incremented(x); t = twice(b); end
+@kernel float_increment(x) = begin; a::Float64 = incremented(x); end
+@testset "a common expression retains both assignments" begin
+    for k in (merge(raw_increment, float_increment), merge(float_increment, raw_increment))
+        for (want, expected) in (((:a, :b), (2.0, 2)), ((:b, :a), (2, 2.0)))
+            p = prepare(k; want)
+            increments[] = 0
+            @test p(1) === expected
+            @test increments[] == 1
+        end
+        @test prepare(k; want = :a, have = (:x, :b))(1, 70) === 2.0
+        @test prepare(k; want = :b, have = (:x, :a))(1, 70.0) === 2
+        @test_throws MethodError prepare(k; want = (:a, :t))(1)
+    end
+end
+
+# Two equal calls to a function that reuses its result storage, with
+# another call in between. Each sum must read the preceding result.
+const scratch = zeros(2)
+buffered(x) = (scratch .= x; scratch)
+@kernel read_buffer(y::V) = begin; t = sum(y); end
+@kernel raw_sum(x) = begin; b = buffered(x); t = read_buffer(b); return t; end
+@kernel typed_sum(x) = begin; b::V = buffered(x); t = sum(b); return t; end
+@kernel sum_twice(x, y) = begin
+    s = typed_sum(x)
+    c = buffered(y)
+    t = sum(c)
+    z = raw_sum(x)
+    return (s, t, z)
+end
+@testset "a shared buffer can change between calls" begin
+    for mode in (prepare, prepare_nonallocating)
+        p = mode(sum_twice)
+        @test p([1.0, 2.0], [5.0, 7.0]) == (3.0, 12.0, 3.0)
     end
 end
 
@@ -516,6 +634,74 @@ refuses(f, T) = try
 catch e
     e isa MethodError && e.f isa ReactiveKernels._AuthoredInputCheck && typeof(only(e.args)) === T
 end
+# When the body depends only on the rows it should still run once per
+# binding. A live argument check survives both a whole and a split plate.
+const visits = Ref(0)
+counted_twice(k) = (visits[] += 1; k + k)
+@kernel count_beside(u::V, k::Float64) = begin; x = counted_twice(k); end
+@kernel all_cached(ks, u) = begin
+    out = plate(ks, Ref(u)) do k, w; count_beside(w, k); end
+    total = sum(out)
+end
+@kernel some_cached(ks, u, z) = begin
+    out = plate(ks, Ref(u), Ref(z)) do k, w, z; count_beside(w, k) * z; end
+end
+@kernel weighted_twice(ks, z) = begin
+    out = plate(ks, Ref(z)) do k, z; twice(k) * z; end
+end
+@kernel log_beside(u::V, k::Float64) = begin; x = log(k); end
+@kernel checked_logs(ks, u) = begin
+    out = plate(ks, Ref(u)) do k, w; log_beside(w, k); end
+end
+
+@testset "a bound cell checks its live argument and keeps its cached work" begin
+    for (kernel, want, args, expected) in ((all_cached, :out, (), [2.0, 4.0]),
+                                           (all_cached, :total, (), 6.0),
+                                           (some_cached, :out, (2.0,), [4.0, 8.0]))
+        cache = PreparationCache()
+        visits[] = 0
+        f = prepare!(cache, kernel; want, bound = (; ks = [1.0, 2.0]))
+        @test visits[] == 2
+        @test f(u, args...) == expected
+        @test refuses(() -> f([1], args...), Vector{Int})
+        @test visits[] == 2
+        empty = prepare!(cache, kernel; want, bound = (; ks = Float64[]))
+        @test empty([1], args...) == (want === :total ? 0.0 : Float64[])
+        @test typeof(empty) === typeof(f)
+        @test refuses(() -> prepare!(cache, kernel; want, bound = (; ks = [1]))(u, args...), Int)
+        @test visits[] == 2
+    end
+    @test refuses(() -> prepare(weighted_twice; bound = (; ks = [1]))(2.0), Int)
+    @test refuses(() -> prepare(cells_open; bound = (; ks = [1]))([1]), Vector{Int})
+    @test refuses(() -> prepare(checked_logs; bound = (; ks = [-1.0]))([1]), Vector{Int})
+    @test_throws DomainError prepare(checked_logs; bound = (; ks = [-1.0]))(u)
+end
+
+@kernel grouped_logs(groups, u, z) = begin
+    out = plate(groups, Ref(u), Ref(z)) do g, w, z
+        rows = plate(g, Ref(w), Ref(z)) do k, w, z
+            log_beside(w, k) * z
+        end
+        sum(rows)
+    end
+end
+@testset "a cached inner result keeps its check in the inner domain" begin
+    cache = PreparationCache()
+    for groups in ([[1.0], [2.0, 3.0]], [Float64[], Float64[]],
+                   Vector{Float64}[], [Float64[], [3.0]])
+        p = prepare!(cache, grouped_logs; bound = (; groups))
+        @test p(u, 2.0) ≈ [sum(2log(k) for k in g; init = 0.0) for g in groups]
+        if all(isempty, groups)
+            @test p([1], 2.0) == zeros(length(groups))
+        else
+            @test refuses(() -> p([1], 2.0), Vector{Int})
+        end
+    end
+    bad = prepare(grouped_logs; bound = (; groups = [[-1.0]]))
+    @test refuses(() -> bad([1], 2.0), Vector{Int})
+    @test_throws DomainError bad(u, 2.0)
+end
+
 told(f) = try f(); "" catch e; sprint(showerror, e) end
 const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32[0.5, 1.5]
 @testset "one question per call for an array that a step makes: $name" for (name, kernel, value, w, ks, T) in (
@@ -532,6 +718,43 @@ const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32
     @test f(w, empty(ks)) == 0.0
     @test without_cell_checks(f, W, Float64[])
 end
+@kernel square_beside(w::V, x::Float64) = begin; return x * x + 1.0; end
+@kernel nested_columns(w, m) = begin
+    totals = plate(eachcol(m), Ref(w)) do col, v
+        cells = plate(col, Ref(v)) do x, a; square_beside(a, x); end
+        sum(cells)
+    end
+    total = sum(totals)
+end
+
+# The type guard surrounds the fast inner loop and the checked fallback.
+function nested_checks(f)
+    branches = Tuple{Int,Int}[]
+    function checks(ex)
+        ex isa ReactiveKernels._PlateProgram && return checks(ex.ast)
+        ex isa Expr || return 0
+        if Meta.isexpr(ex, :if, 3) && ReactiveKernels._pr_type_guard(ex.args[1])
+            fast, slow = checks(ex.args[2]), checks(ex.args[3])
+            push!(branches, (fast, slow))
+            return fast + slow
+        end
+        Meta.isexpr(ex, :call) && ex.args[1] === GlobalRef(ReactiveKernels, :_input_check) && return 1
+        sum(checks, ex.args; init = 0)
+    end
+    total = checks(code_expr(f))
+    (total, branches)
+end
+
+@testset "a nested plate has an unchecked inner loop for known argument types" begin
+    f = prepare_nonallocating(nested_columns; want = :total)
+    @test nested_checks(f) == (1, [(0, 1)])
+    @test f([2.0], ones(3, 2)) == 12.0
+    @test_throws MethodError f([2], ones(3, 2))
+    @test_throws MethodError f([2.0], ones(Int, 3, 2))
+    @test f([2], zeros(Int, 0, 2)) == 0.0
+    @test f([2], zeros(Int, 2, 0)) == 0.0
+end
+
 # Where the type of an argument that only the check reads follows from the declared inputs,
 # the check is decided at preparation and nothing computes that argument.
 const doublings = Ref(0)

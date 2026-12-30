@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.14
+
+- `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.
+  This lets both `categorical_logit` and `categorical_logit_ref` export their
+  log probabilities. Export previously stopped at the reduction inside `logsumexp`.
+- `sum` of a nonempty tuple or named tuple of `Float64` and `Int64` values
+  now translates. In `condition ? sum(child(x)) : 0.0`, the child and its
+  default arguments run only when the condition is true.
+
+## 0.1.13
+
+- `js_source` translates a dotted call with keywords, `f.(x; k = v)`. As in Julia, only `x` broadcasts,
+  and `v` is computed once and goes whole to every call, also when it is an array. It was refused.
+  Needs ReactiveKernels 0.2.460.
+- `js_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
+  `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
+  A kernel can so take views in Julia, and its export needs no `types`. Where the element type
+  or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
+
 ## 0.1.12
 
 - `log1p.(-(1 ./ (1 .+ exp.(x))))` of a vector keeps its digits in a module as it does in the kernel, since

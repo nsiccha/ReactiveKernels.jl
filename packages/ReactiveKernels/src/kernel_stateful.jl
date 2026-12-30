@@ -653,19 +653,19 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
     for id in sort!(collect(keys(spec.graph.values)))
         source = spec.graph.values[id]
         mapped[id] = value!(graph, _kernel_scoped_port(scope, source.name),
-                            valtype(source))
+                            valtype(source); declaration = source.declaration)
     end
-    for id in sort!(collect(keys(spec.graph.aliases)))
-        _kernel_inline_alias!(graph, mapped[id],
-            mapped[canon_id(spec.graph, id)], "scoped child alias")
-    end
+    _kernel_clone_aliases!(graph, mapped, spec)
+    # Copy each recipe exactly once, as in rename. Only the subsequent
+    # splice into the caller can decide which calls it already has.
     for recipe in spec.graph.recipes
-        _add_recipe!(graph,
+        _push_recipe!(graph,
             Tuple(_input_list(value -> mapped[value.id], recipe.inputs)),
             Tuple(_input_list(value -> mapped[value.id], recipe.outputs)),
             recipe.op, recipe.cost, recipe.cse_key,
             recipe.effectful, recipe.source)
     end
+    _kernel_clone_checks!(graph, mapped, spec.graph)
     _kernel_clone_definitions!(graph, mapped, spec.graph)
     _reindex_producers!(graph)
     scoped(name) = _kernel_scoped_port(scope, name)
@@ -1085,7 +1085,7 @@ function _kernel_endpoint_arm_child(name::Symbol, spec::KernelSpec, nactuals::In
     n == nactuals || throw(ArgumentError(
         "endpoint :$name is applied in place to $nactuals input(s) but its graph has $n " *
         "($(join((v.name for v in inputs(spec)), ", ")))"))
-    _KernelPreparedChild(name, _deferring_unbound_names(() -> prepare(spec)))
+    _KernelPreparedChild(name, _prepare_inner(spec))
 end
 
 """

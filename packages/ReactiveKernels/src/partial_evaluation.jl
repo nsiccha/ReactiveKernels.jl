@@ -98,17 +98,17 @@ _PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
 # conversion. The extra HAVE port lives in a private graph, so even a cached
 # program receives a fresh binding at each invocation.
 function _prefix_plan(p, have, outputs, recipes, speculative)
-    speculative === nothing && return _partial_subplan(p, have, outputs, recipes)
+    speculative === nothing &&
+        return _kept_subplan(p, have, outputs, recipes)
     g = p.graph
-    private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
-                    nothing, g.checks)
+    private = _with_private_values(g)
     context = value!(private, :binding_cache, _BindingContext)
-    wrapped = map(recipes) do r
+    wrapped = _vector(Recipe, recipes) do r
         _binding_candidate(r, speculative) || return r
-        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(r.op),
+        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
-    _partial_subplan(private, Value[context; have], outputs, wrapped)
+    _kept_subplan(private, Value[context; have], outputs, wrapped)
 end
 
 # The program of the part of `p`'s data prefix that computes `outputs` by
@@ -502,17 +502,18 @@ function _partial_split_parts(r::Recipe; factors::Bool = false)
 end
 
 # Splitting out cached operands must not materialize a live dotted child of
-# another broadcast. Reinsert only those children into the residual source;
-# data-only children remain cache boundaries and ordinary calls remain eager.
+# another broadcast. In a scan step, keep the other live operands in the
+# expression too. Pulling `sum(g(v))` out of `log(a) + v[1] + sum(g(v))`
+# would call `g` before reading `v[1]`. Only `log(a)` is shared.
 # As for gather-map interchange, closure-owned source keeps its original path.
 #
 # One method instance for every split: `op` and the split metadata `native`
 # (whose type holds every source of the split expression) are new types for
 # each split recipe of each model, and a closure is typed by its captures, so
 # `native` is read through a `Ref{Any}` cell (todo 181xtys).
-Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @nospecialize(op),
-                                                         @nospecialize(native), nodes, dataonly,
-                                                         holds, ports)
+Base.@nospecializeinfer function _partial_fuse_live(@nospecialize(part), @nospecialize(op),
+                                                  @nospecialize(native), nodes, dataonly,
+                                                  holds, ports, nested)
     record = getfield(op, :f)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return part, op
@@ -520,9 +521,9 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     changed = Ref(false)
     source = Ref{Any}(native)
     function fuse(ex, operand = false)
-        if operand && ex isa Symbol && haskey(indices, ex)
+        if (nested || operand) && ex isa Symbol && haskey(indices, ex)
             k = indices[ex]
-            if !dataonly[k] && _cell_dotted(nodes[k].expr)
+            if !dataonly[k] && (nested || _cell_dotted(nodes[k].expr))
                 child = getfield(source[], holds[k] ? :splits : :wholes)[k]
                 child isa _KernelSource && _source_native(child) === nothing &&
                     isempty(_source_captures(child)) || return ex
@@ -548,22 +549,46 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     spelled = _kernel_collect_symbols!(Set{Symbol}(), body)
     kids = Int[k for k in eachindex(nodes) if _kernel_split_placeholder(k) in spelled]
     params = vcat(ports[direct], Symbol[_kernel_split_placeholder(k) for k in kids])
-    fused = _partial_source_op(kernel_sourceop_token(op), :_broadcast, params, body,
+    fused = _partial_source_op(kernel_sourceop_token(op), nested ? :_step : :_broadcast, params, body,
                                _kernel_endpoint_source_module(op);
                                form = kernel_sourceop_form(op))
     fused === nothing && return part, op
     (; direct, kids, body), fused
 end
 
+# Node `i` as an operation that can be split again around its own nested nodes, as the
+# expression around it can: `a * sum(exp.(S))` around `sum(exp.(S))`. Its parts are those
+# of `native`. The whole node alone where it holds none.
+Base.@nospecializeinfer function _nested_split(@nospecialize(native), nodes, ports, i::Int)
+    whole = getfield(native, :wholes)[i]
+    node = nodes[i]
+    isempty(node.kids) && return whole
+    inside = Int[]
+    collect!(k) = (foreach(collect!, nodes[k].kids); push!(inside, k))
+    foreach(collect!, node.kids)
+    names = ports[node.own]
+    # Preparation recomputes the nodes from the source, so they have to be these.
+    split = _kernel_split_nodes(node.expr, names)
+    split !== nothing && length(split.nodes) == length(inside) &&
+        all(k -> split.nodes[k].expr === nodes[inside[k]].expr, eachindex(inside)) &&
+        inside[split.root.kids] == node.kids || return whole
+    parts(@nospecialize(x)) = (; wholes = _tuple(Any[getfield(x, :wholes)[k] for k in inside]),
+                                 splits = _tuple(Any[getfield(x, :splits)[k] for k in inside]),
+                                 root = getfield(x, :splits)[i])
+    own, twins = parts(native), getfield(native, :ignored)
+    _KernelSplit(Val(_kernel_split_shape(names, split)), whole, own.wholes, own.splits, own.root,
+                 twins === nothing ? nothing : parts(twins))
+end
+
 # Replace recipe `r` by the recipes of its parts, appended to `recipes`, with
 # their readable recipes in `readable`. `dataonly[i]` is whether node `i`
-# reads bound data only.
+# reads bound data only. With `nested`, a part keeps its own nested nodes.
 #
-# Like `_partial_fuse_broadcasts`, this compiles once for every split: the
+# Like `_partial_fuse_live`, this compiles once for every split: the
 # closures below read the split metadata through a `Ref{Any}` cell.
 Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
                               r::Recipe, @nospecialize(parts), dataonly::Vector{Bool}, fresh;
-                              gather_maps::Bool = false)
+                              gather_maps::Bool = false, nested::Bool = false)
     native, split = parts.native, parts.split
     source = Ref{Any}(native)
     nodes = split.nodes
@@ -600,13 +625,14 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
         twins = ignored[]
         part = if dataonly[i] || !holds[i]
             Recipe(fresh(), Tuple(r.inputs[p] for p in node.own), (value,),
-                   operation(Symbol(:_part, i), :fused, getfield(source[], :wholes)[i],
+                   operation(Symbol(:_part, i), :fused, nested ? _nested_split(source[], nodes, ports, i) :
+                                                        getfield(source[], :wholes)[i],
                              twins === nothing ? nothing : getfield(twins, :wholes)[i]),
                    r.cost, nothing, false, node.expr)
         else
             op = operation(Symbol(:_split, i), :fused, getfield(source[], :splits)[i],
                            twins === nothing ? nothing : getfield(twins, :splits)[i])
-            node, op = _partial_fuse_broadcasts(node, op, source[], nodes, dataonly, holds, ports)
+            node, op = _partial_fuse_live(node, op, source[], nodes, dataonly, holds, ports, nested)
             kids = Value[emit!(k) for k in node.kids]
             maps!(Recipe(fresh(), (Tuple(r.inputs[p] for p in node.direct)..., kids...),
                          (value,),
@@ -621,7 +647,13 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
     root_twin = getfield(native, :ignored)
     rootop = operation(:_root, kernel_sourceop_form(r.op), getfield(native, :root),
                        root_twin === nothing ? nothing : getfield(root_twin, :root))
-    top, rootop = _partial_fuse_broadcasts(split.root, rootop, native, nodes, dataonly, holds, ports)
+    top, rootop = _partial_fuse_live(split.root, rootop, native, nodes, dataonly, holds, ports, nested)
+    if nested && _any_of(k -> !dataonly[k], top.kids)
+        # A closure whose scope Julia owns cannot be rebuilt as source.
+        # Leave this statement whole instead of moving a live call.
+        push!(recipes, r)
+        return recipes
+    end
     kids = Value[emit!(k) for k in top.kids]
     root = Recipe(r.id, (Tuple(r.inputs[p] for p in top.direct)..., kids...),
                   r.outputs,
@@ -637,12 +669,13 @@ end
 
 `inner` with each recipe that reads a live value but holds a split node whose
 arguments are all bound data (`bound`, or values computed from bound data
-alone) replaced by the recipes of its parts (`_partial_emit_split!`). Their
+alone) replaced by the recipes of its parts (`_partial_emit_split!`, which
+reads `nested`). Their
 readable recipes are added to `readable`, keyed by recipe id. New values live
 in a copy of the inner graph. Returns `inner` itself when nothing splits.
 """
 function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
-                                readable)
+                                readable; nested::Bool = false)
     g = inner.graph
     dataonly = copy(bound)
     recipes = Recipe[]
@@ -669,7 +702,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
         copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
             copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
         _partial_emit_split!(recipes, readable, copied, r, parts, nodedata, fresh;
-                             gather_maps = true)
+                             gather_maps = true, nested)
     end
     copied === nothing && return inner
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
@@ -958,13 +991,14 @@ end
 
 `inner` with each recipe whose top-level branch condition reads a live value,
 and one of whose arms holds a data-only split node, rebuilt to read those
-nodes from recipes of their own (see above). `speculative` maps each such
+nodes from recipes of their own (see above). With `blocks`, the same for a recipe
+that is a block and computes something from bound data alone (`_partial_block_recipe`). `speculative` maps each such
 node recipe's id to its key `(recipe id, arm path, node)`; nodes whose key is
 in `refused` are not split out. Returns `inner` itself when nothing changes.
 """
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
                                     readable, refused; bound_guards::Bool = false,
-                                    selected_arms::Bool = false)
+                                    selected_arms::Bool = false, blocks::Bool = false)
     speculative = Dict{Int,Any}()
     if selected_arms && !any(inner.recipes) do r
             r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
@@ -989,7 +1023,8 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
         elseif selected_arms
             _partial_selected_literals(r, reads, refused)
         else
-            _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch = _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch === nothing && blocks ? _partial_block_recipe(r, reads, refused) : branch
         end
         if rebuilt === nothing
             push!(recipes, r)
@@ -1019,7 +1054,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(values, value)
         end
         available = (r.inputs..., values...)
-        inputs = selected_arms ? map(i -> available[i], rebuilt.positions) : available
+        inputs = hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
         root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
@@ -1720,6 +1755,15 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
         nested_refused; bound_guards=true)
     merge!(speculative, nested_speculative)
+    # A lifted recipe runs as a map over just its operands. It cannot
+    # check the other arguments of a call or tell whether the inner
+    # domain is empty. Leave the call marker in that domain, even when
+    # its result can be cached.
+    for c in inner.checks
+        c.f isa _AuthoredCallCheck || continue
+        mark = get(inner.producer, canon_id(inner.graph, c.input), nothing)
+        mark === nothing || push!(excluded, mark.id)
+    end
     prefix, residual, owned = _partial_split(inner, bound, excluded)
     canon_id(inner.graph, only(inner.want).id) in owned && return nothing
     frontier = filter(v -> !(canon_id(inner.graph, v.id) in bound),
@@ -1795,7 +1839,12 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
     merge!(speculative, nested_speculative, literal_nodes)
+    # What the step of a scan in the cell computes from bound data.
+    inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
+    fixed = length(recipe.outputs) == 1 && _all_of(!isempty, op.axis_checks) &&
+        _all_of(index -> index in atomic_inputs || index in key.inputs,
+                eachindex(recipe.inputs))
     retry_speculation = false
     recomputed = Set{Int}()
     local residual, frontier, selected, cell_types, want_id
@@ -1807,6 +1856,12 @@ Base.@nospecializeinfer function _partial_plate_analysis(
             residual = filter(r -> r.id in residual_ids, inner.recipes)
             setdiff!(owned, (canon_id(inner.graph, only(r.outputs).id)
                             for r in residual))
+        end
+        # In a split cell keep the marker of a call with a live argument,
+        # just as at the top level. A whole cached plate checks its live
+        # atomic arguments once, outside the cell, instead.
+        if !(fixed && isempty(residual)) && !isempty(inner.checks)
+            _partial_call_marks!(inner, prefix, residual, owned)
         end
         frontier = filter(_partial_constants(inner, owned, residual)) do v
             !(canon_id(inner.graph, v.id) in have_ids)
@@ -1895,10 +1950,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     # authored cell, its runtime domain check and a result allocated per
     # evaluation.
     want_cached = _any_of(v -> canon_id(inner.graph, v.id) == want_id, frontier)
-    whole = want_cached && isempty(residual) && length(recipe.outputs) == 1 &&
-        _all_of(!isempty, op.axis_checks) &&
-        _all_of(index -> index in atomic_inputs || index in key.inputs,
-            eachindex(recipe.inputs))
+    whole = want_cached && isempty(residual) && fixed
     want_cached && !whole && cell_types[want_id] <: AbstractArray && return nothing
     field_reads = Set{Int}(r.id for r in selected if _shared_field_read(_unguarded_recipe(r)))
     package_calls = Set{Int}(r.id for r in selected if _shared_package_call(_unguarded_recipe(r)))
@@ -2020,6 +2072,58 @@ function _partial_cell_recipe(g, recipe, known, rewrites, one_object::Set{ValueI
                                        op, r.cost, nothing, r.effectful, r.source))
 end
 
+# A cached plate has no cell loop left in which to check a live argument.
+# Its only live inputs are atomic. The result gives the domain, including
+# on a later binding of the same program with a different number of rows.
+function _check_nonempty_plate(arg, result, check)
+    isempty(result) || check(arg)
+    nothing
+end
+
+# The broadcast of a data-only recipe does not run the cell's checks.
+# Prove the bound arguments of any call it enters before evaluating even
+# the first recipe of the body. An uncertain read keeps the checked cell
+# (including its argument order and its empty-domain behavior).
+function _partial_plate_checks(analysis, arguments, recipe, atomic)
+    inner = analysis.inner
+    outside = InputCheck[]
+    isempty(inner.checks) && return (; outside, pending = false)
+    g = inner.graph
+    positions = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(inner.have))
+    selected = Set(canon_id(g, only(r.outputs).id) for r in analysis.selected)
+    pending = false
+    for c in inner.checks
+        c.f isa _AuthoredCallCheck || continue
+        any(v -> canon_id(g, v.id) in selected, c.f.body) || continue
+        types = _call_check_types(c)
+        types === nothing && return nothing
+        for (i, arg) in enumerate(c.args)
+            T = types[i]
+            T === Any && continue
+            arg isa Value || return nothing
+            cid = canon_id(g, arg.id)
+            if haskey(arguments, cid)
+                data = arguments[cid]
+                actual = positions[cid] in atomic ? typeof(data[]) :
+                    _plate_contract_argument_type(typeof(data), false)
+                _check_type_proven(actual, T) || return nothing
+            elseif cid in selected
+                _check_type_proven(analysis.cell_types[cid], T) || return nothing
+            else
+                pending = true
+                analysis.whole || continue
+                pos = get(positions, cid, nothing)
+                pos in atomic || return nothing
+                input = recipe.inputs[pos]
+                check = _authored_argument_checks(c.f)[i]
+                push!(outside, InputCheck(input.id, _check_nonempty_plate,
+                                          (input, only(recipe.outputs), check)))
+            end
+        end
+    end
+    (; outside, pending)
+end
+
 # Generated inner-kernel types are data to this structural pass. Specializing
 # on them recompiles the entire partial evaluator once per authored plate.
 Base.@nospecializeinfer function _partial_plate_recipe(
@@ -2100,7 +2204,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # them; each attempt splits without them. The nodes in `guarded` failed
     # only so far: their guards decide in which cells they run at all.
     refused, guarded = Set{Any}(), Set{Any}()
-    local analysis
+    local analysis, live_checks
     while true
     analysis_key = _PlateAnalysisKey(recipe.id, known_indices, known_types, _field(Set{Any}, refused))
     analysis = _plate_analysis(rewrites, analysis_key, recipe, op, original_excluded,
@@ -2111,6 +2215,9 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # output, so such a cell stays as it is.
     one_cell && analysis.whole && analysis.cell_types[analysis.want_id] <: AbstractArray &&
         return nothing
+    live_checks = _partial_plate_checks(analysis, original_arguments, recipe, atomic_inputs)
+    live_checks === nothing && return nothing
+    one_cell && !isempty(live_checks.outside) && return nothing
     refused = copy(analysis.refused)
     arguments = copy(original_arguments)
     inner = analysis.inner
@@ -2130,11 +2237,12 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         for selected in analysis.selected
             current = selected.id
             r = _unguarded_recipe(selected)
+            operation = _kept_operation(r)
             args = Tuple(_input_list(v -> arguments[canon_id(inner.graph, v.id)], r.inputs))
             share = context !== nothing && _binding_candidate(r, analysis.speculative)
             batch = Base.Broadcast.instantiate(share ?
-                Base.broadcasted(_BindingCall(r.op), Ref(context), args...) :
-                Base.broadcasted(r.op, args...))
+                Base.broadcasted(_BindingCall(operation), Ref(context), args...) :
+                Base.broadcasted(operation, args...))
             cid = canon_id(inner.graph, only(r.outputs).id)
             if !empty_domain && !isempty(guarded) &&
                     _untyped(get(analysis.speculative, current, nothing)) in guarded
@@ -2198,6 +2306,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         # values would otherwise serve every cell it does visit, since they
         # vary only along bound axes. A rank-fixed domain visits exactly
         # these cells, and the exception surfaces here as before.
+        # A live argument check can fail before the cached body does.
+        live_checks.pending && return nothing
         fixed_domain && rethrow()
         return nothing
     end
@@ -2308,6 +2418,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
             _plate_require_axes(Base.Broadcast.combine_axes(
                 (args[p] for p in group)...))
         end
+        append!(g.checks, live_checks.outside)
         return (; recipe = nothing, cache_values = Value[only(recipe.outputs)],
                 cache_data = Any[replacement(args...)], key)
     end
@@ -3312,6 +3423,12 @@ after the plate partitions its lanes. The parts apply the authored operations
 to the same operands in the same order, so values are unchanged; nothing is
 algebraically simplified or reassociated.
 
+A statement that is a block, as `let … end` with a loop or the one that a method
+becomes (`KernelSpec(procedure)`), is split in the same way at top level:
+`cholesky(S)` with a bound `S` is computed once per binding and not in every pass
+of the loop. An expression that throws stays in the block, which may not get
+there, and so does one whose value the block could write into.
+
 The cell of a `plate_cell` or `plate_partition` is specialized as its plate is:
 its data-only values are computed at every position once per binding, and the
 cell reads its own. It visits only its own positions, so an exception at any
@@ -3414,7 +3531,8 @@ end
 function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     isempty(bound_values) && return p, Dict{Int,Any}()
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
-    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused)
+    p, speculative = _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
+    _partial_scan_recipes(p, bound, refused, speculative), speculative
 end
 
 # The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose
@@ -3474,7 +3592,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
         end
         args = Tuple(_input_list(v -> known[canon_id(g, v.id)], r.inputs))
         try
-            known[canon_id(g, only(r.outputs).id)] = Base.invokelatest(r.op, args...)
+            known[canon_id(g, only(r.outputs).id)] = Base.invokelatest(_kept_operation(r), args...)
         catch err
             err isa InterruptException && rethrow()
             push!(failed, speculative[r.id])
@@ -3584,8 +3702,9 @@ _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
 # given a live argument runs in the residual. What the call computes from bound
 # arguments alone is computed here, so these are checked here, before it.
 function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, recipes::Vector{Recipe})
-    plan = _partial_subplan(p, b.bound, want, recipes)
-    g = p.graph
+    plan = _kept_subplan(p, b.bound, want, recipes)
+    # A separate copy recipe can read an intermediate value private to this subplan.
+    g = plan.graph
     bound_ids = Set(canon_id(g, v.id) for v in b.bound)
     made(v) = haskey(plan.producer, canon_id(g, v.id))
     checks = copy(plan.checks)
@@ -3596,8 +3715,9 @@ function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, 
             (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
         isempty(given) && continue
         names = typeof(c.f).parameters[2]
-        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), Tuple(names[k] for k in given)}(c.f.body)
-        push!(checks, InputCheck(c.input, f, Tuple(c.args[k] for k in given)))
+        # `_tuple`: `Tuple` of values of unknown type calls the `similar` that CategoricalArrays extends.
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), _tuple(names[k] for k in given)}(c.f.body)
+        push!(checks, InputCheck(c.input, f, _tuple(c.args[k] for k in given)))
     end
     length(checks) == length(plan.checks) && return plan
     Plan(g, plan.have, plan.want, _authored_call_order(g, plan.recipes, checks, plan.producer),

@@ -251,6 +251,30 @@ end
 gathered_rows_data(groups, n) = (rows = [collect(g:groups:n) for g in 1:groups],
     y = [[0.01 * r for r in g:groups:n] for g in 1:groups], c = [0.1 * sin(i) for i in 1:n])
 
+columns_name(spec) = only(name for name in (:event_columns, :inline_columns, :affine_columns, :literal_columns)
+    if getglobal(@__MODULE__, name) === spec)
+slope_by_difference(k, inputs, h=1e-5) =
+    (k(Base.front(inputs)..., last(inputs) + h) - k(Base.front(inputs)..., last(inputs) - h)) / 2h
+
+# When a joined column is chosen at run time, Enzyme can lose track of which array was read
+# (benchmark/enzyme_chosen_array_load.jl). We saw EnzymeRuntimeActivityError for the matrix
+# data below with Julia 1.10.14 and Enzyme 0.13.239, and with Julia 1.10.12 and Enzyme 0.13.235.
+# Only this error at a known call with registered Enzyme counts as a broken check. On the
+# development line we require the gradient. Always check a returned gradient against its formula.
+function or_refused(gradient, call; known)
+    say(what) = known && println("  The gradient of ", call, " ", what, " (Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme),
+        isdefined(Enzyme, :require_dogfood_repairs) ? " of the `dogfood` line" : "", ", EnzymeCore ", pkgversion(Enzyme.EnzymeCore), ")")
+    result = try
+        Some(gradient())
+    catch e
+        say("stops with an `$(nameof(typeof(e)))`")
+        known && !isdefined(Enzyme, :require_dogfood_repairs) && e isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+        return nothing
+    end
+    say("is given")
+    result
+end
+
 @testset "array recipes compose through nested scalar readers" begin
     groups = [[0.2, -0.4], Float64[], [0.7, 1.2, -0.1]]
     original = deepcopy(groups)
@@ -263,14 +287,22 @@ gathered_rows_data(groups, n) = (rows = [collect(g:groups:n) for g in 1:groups],
             (xs, s) -> sum(x -> sum(v -> 2(s + (s - 1) * v) * (1 + v), x; init=0.0), xs; init=0.0)),
         (literal_columns, (xs, s) -> sum(x -> 2sum(abs2, x; init=0.0) + sum(v -> abs2(s + v), x; init=0.0), xs; init=0.0),
             (xs, s) -> sum(x -> sum(v -> 2(s + v), x; init=0.0), xs; init=0.0)))
-        for data in (groups, [zeros(0)], Vector{Float64}[], [[1.0], [2.0, 3.0]],
-                     [reshape([1.0, 2.0, 3.0, 4.0], 2, 2), zeros(0, 2), ones(1, 3)])
+        matrix_groups = [reshape([1.0, 2.0, 3.0, 4.0], 2, 2), zeros(0, 2), ones(1, 3)]
+        for data in (groups, [zeros(0)], Vector{Float64}[], [[1.0], [2.0, 3.0]], matrix_groups)
             for (k, bound) in ((prepare(spec), false), (prepare(spec; bound=(; groups=data)), true))
                 # Both live and bound data retain the same runtime loop body.
                 inputs = bound ? (0.6,) : (data, 0.6)
                 @test k(inputs...) ≈ reference(data, 0.6)
+                @test derivative(data, 0.6) ≈ slope_by_difference(k, inputs) atol=1e-8 rtol=1e-8
                 ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), inputs...; active=:scale)
-                @test ad_gradient(ad, inputs...) ≈ derivative(data, 0.6)
+                gradient = or_refused(() -> ad_gradient(ad, inputs...),
+                    "$(columns_name(spec)), $(bound ? "bound" : "live"), $(length(data)) $(eltype(data))";
+                    known=data === matrix_groups)
+                if gradient === nothing
+                    @test_broken false
+                else
+                    @test something(gradient) ≈ derivative(data, 0.6)
+                end
             end
         end
         @test occursin("_cell_array_hcat", string(code_expr(prepare(spec))))
@@ -456,10 +488,15 @@ end
     @test x == Float32[0.2, 0.4]
 end
 
-function event_allocations(groups, spec=event_columns)
+function event_allocations(groups, spec=event_columns, slope=1.2 * sum(x -> sum(abs2, x), groups); known=false)
     k = prepare(spec; bound=(; groups))
     ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), 0.6; active=:scale)
-    k(0.6), ad_gradient(ad, 0.6)
+    k(0.6)
+    @test slope ≈ slope_by_difference(k, (0.6,)) atol=1e-8 rtol=1e-8
+    gradient = or_refused(() -> ad_gradient(ad, 0.6),
+        "$(columns_name(spec)), counting allocations, $(length(groups)) $(eltype(groups))"; known)
+    gradient === nothing && return nothing
+    @test something(gradient) ≈ slope
     ((@allocations k(0.6)), (@allocations ad_gradient(ad, 0.6)))
 end
 @testset "event-dependent recipes allocate independently of event count" begin
@@ -467,11 +504,20 @@ end
     @test vectors[1] == vectors[2]
     # The scalar subtraction is lifted out of the event loop. Its generated
     # input name must still resolve when composing the remaining broadcast.
-    affine = map(n -> event_allocations([fill(0.1i, 3) for i in 1:n], affine_columns), (3, 60))
+    affine = map(n -> event_allocations([fill(0.1i, 3) for i in 1:n], affine_columns,
+        sum(i -> 3 * 2 * (0.6 - 0.4 * 0.1i) * (1 + 0.1i), 1:n)), (3, 60))
     @test affine[1] == affine[2]
     # Matrix broadcasts still materialize per event (`_cell_array_broadcast`).
-    matrices = map(n -> event_allocations([fill(0.1i, 2, 2) for i in 1:n]), (3, 60))
-    @test_broken matrices[1] == matrices[2]
+    matrices = map((3, 60)) do n
+        counted = nothing
+        @testset "$n matrices" begin
+            # Both sizes stopped with Julia 1.10.12 and Enzyme 0.13.235.
+            counted = event_allocations([fill(0.1i, 2, 2) for i in 1:n]; known=n in (3, 60))
+            counted === nothing && @test_broken false
+        end
+        counted
+    end
+    any(isnothing, matrices) || @test_broken matrices[1] == matrices[2]
 end
 
 @testset "cell composition preserves index-run grouping" begin
@@ -512,6 +558,15 @@ end
         @test table[I...] == full[I...]
     end
     @test_throws BoundsError table[[1, 5], 1]
+    # Base handles mixed Cartesian indices, including the trailing index in
+    # _mapreducedim! that used to invalidate the lowering (test_image_lowering.jl).
+    for I in ((2, CartesianIndex()), (CartesianIndex(2), 1), (:, CartesianIndex(2)),
+              (CartesianIndex(3, 2), CartesianIndex()))
+        @test table[I...] == full[I...]
+    end
+    @test composed[2, CartesianIndex()] === dense[2]
+    @test_throws BoundsError table[5, CartesianIndex(1)]
+    @test which(getindex, Tuple{ReactiveKernels._CellArray,Int,CartesianIndex{0}}).module === Base
 end
 
 @testset "a composed value gathered by each group's rows computes those rows" begin

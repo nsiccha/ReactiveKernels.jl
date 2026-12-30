@@ -39,6 +39,11 @@ Without `replace`, `merge` throws an error that names `y`, since the merged
 kernel could only use one of the two computations. If both kernels compute the
 value the same way, they merge without it.
 
+Replacing one name leaves other names for the old computation alone.
+For example, if `y::Float64 = f(x)` and `b::Float64 = f(x)` share a result,
+replacing `y` leaves `b` equal to `f(x)` converted to `Float64`. A separate
+assignment `raw = f(x)` keeps the value in its original type.
+
 A kernel that declares its computation with `@recipe`, as another way to compute
 the same value, also merges without `replace`. `compose` does the same as
 `merge` for any number of kernels.

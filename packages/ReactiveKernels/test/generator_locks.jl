@@ -100,6 +100,16 @@ end
     foreach(RK._clear_preference!, caches)
     @test inferred_beside(f; held = true) == (T = Float64, in_time = true)
     @test any(cache -> (@atomic cache.value) !== nothing, caches)
+    @test Base.invokelatest(f, 3.0) === -17.0
+end
+
+# Classifying a callback outside Base also asks for its module's root, this
+# time in the generator that decides whether to copy a result.
+@testset "a callback from another module" begin
+    callback = x -> x
+    f = x -> RK._brings_functions(x, callback)
+    @test inferred_beside(f; held = true) == (T = Bool, in_time = true)
+    @test Base.invokelatest(f, 3.0) === true
 end
 
 # `_module_root` answers without the loading lock what `Base.moduleroot` answers,

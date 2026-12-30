@@ -44,6 +44,7 @@ end
     vec(permutedims(reshape(x, size(M))))
 end
 @form BOTH rs_temporary vec(permutedims(reshape(x .* 2.0, 2, n)))
+@form BOTH rs_three_temporary vec(reshape(x .* 2.0, 1, 2, n))
 @form BOTH rs_slice vec(permutedims(reshape(x[1:end], 2, n)))
 @form BOTH rs_view vec(permutedims(reshape(view(x, 1:2n), 2, n)))
 @form BOTH rs_view_whole vec(permutedims(reshape(view(x, :), 2, n)))
@@ -271,8 +272,7 @@ extern "C" int checked_$name(const double* x, int64_t nx, int64_t n, const int64
 }
 """
 
-function compiled(f, sources; flags = String[])
-    compiler = Sys.which("c++")
+function compiled(f, sources; flags = String[], compiler = Sys.which("c++"))
     mktempdir() do dir
         file, library = joinpath(dir, "reshape.cpp"), joinpath(dir, "reshape." * Libdl.dlext)
         write(file, join(sources, "\n"))
@@ -318,13 +318,17 @@ end
         return
     end
 
-    @testset "values and errors ($runtime)" for (runtime, forms) in
-            ((:portable, [BOTH; SHARED]), (:exceptions, BOTH))
+    # C++ leaves the order in which a call evaluates its arguments to the
+    # compiler: GCC takes the last one first and clang the first one, so an
+    # argument that changes what another one reads shows with one of them only.
+    compilers = unique(realpath, filter(!isnothing, Sys.which.(["c++", "clang++"])))
+    @testset "values and errors ($runtime, $(basename(compiler)))" for (runtime, forms) in
+            ((:portable, [BOTH; SHARED]), (:exceptions, BOTH)), compiler in compilers
         portable = runtime === :portable
         all_forms = [forms; :colon_zero => colon_zero; :wrapped_extents => wrapped_extents]
         sources = [cpp_source(spec; want = :result, name, runtime) for (name, spec) in all_forms]
         portable || push!(sources, CHECKED, (checked(name) for (name, _) in all_forms)...)
-        compiled(sources; flags = portable ? ["-fno-exceptions"] : String[]) do symbol
+        compiled(sources; flags = portable ? ["-fno-exceptions"] : String[], compiler) do symbol
             fn(name) = symbol(portable ? name : Symbol(:checked_, name))
             for (name, spec) in forms
                 native = prepare(spec; want = :result)
@@ -333,7 +337,7 @@ end
                     expected = try native(copy(x), n, k) catch err; err end
                     status, value = entry(fn(name), x, n, k)
                     same = expected isa Exception ? status == status_of(expected) : status == 0 && value == expected
-                    same || @info "C++ and native differ" runtime name n expected status value
+                    same || @info "C++ and native differ" compiler runtime name n expected status value
                     @test same
                 end
             end

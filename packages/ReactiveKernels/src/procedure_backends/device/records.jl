@@ -5,8 +5,10 @@
 # also a complex one.
 _is_record(@nospecialize(T)) = isbitstype(T) && !(T <: Number) && !isprimitivetype(T) && fieldcount(T) > 0 && !_has_arena(T)
 # An array in an arena is plain data where the buffers are, as in a shader. Its entries
-# are elsewhere, so storing its fields would not keep them.
-_has_arena(@nospecialize(T)) = T <: Arena || isconcretetype(T) && isstructtype(T) && !(T <: Array) && any(_has_arena, fieldtypes(T))
+# are elsewhere, so storing its fields would not keep them. A type can have itself as the
+# type of a field, as `DataType` does.
+_has_arena(@nospecialize(T), around = ()) = T <: Arena || isconcretetype(T) && isstructtype(T) && !(T <: Array) && !(T in around) &&
+    any(F -> _has_arena(F, (around..., T)), fieldtypes(T))
 # Whether buffers of the entry types of `B` have room for entries of type `T`. A
 # field without content, such as `nothing`, takes none.
 _has_room(@nospecialize(B), @nospecialize(T)) = any(V -> eltype(V) === T, B.parameters) ||

@@ -8,7 +8,7 @@ using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using ReactiveKernelsWGSL
 using KernelAbstractions: KernelAbstractions
-using LinearAlgebra: Cholesky, Diagonal, Hermitian, LU, LowerTriangular, Symmetric, UnitUpperTriangular, cholesky, logdet, lu
+using LinearAlgebra: LinearAlgebra, Cholesky, Diagonal, Hermitian, LU, LowerTriangular, Symmetric, UnitUpperTriangular, cholesky, logdet, lu
 using Test
 
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -207,6 +207,124 @@ end
         body = [Call((:y, :z, :total), KernelCallee(declared; want = (:y, :z, :total)), (:x, :counts, :h))])
     @test type_of(p, :z) === V
     check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
+end
+
+# Declared as a value of the kernel, and in the lines of a step, an arm, a loop and a plate's cell.
+@kernel declares_locals(q::Vector{Float64}, A::Matrix{Float64}, n::Int) = begin
+    open_top::Vector = 2 .* q
+    a = sum(open_top) + (open_top isa Vector ? 1.0 : 2.0)
+    union_top::Union{Nothing,Vector{Float64}} = 3 .* q
+    b = union_top === nothing ? 0.0 : union_top[1]
+    ints::Vector{Float64} = [1, 2, 3]
+    c = ints[2] + sum(q)
+    row::Vector{Float64} = view(A, 1, :)
+    d = row[1] + row[2]
+    shaped::Matrix{Float64} = reshape(2 .* q, 1, :)
+    e = shaped[1, 2]
+    listed::Vector{Vector{Float64}} = [k .* q for k in 1:2]
+    f = listed[2][1]
+    pair::Tuple{Vector{Float64},Int} = (2 .* q, n)
+    g = pair[1][2] + pair[2]
+    h = begin; y::Vector{Float64} = 2 .* q; y[1] = 7.0; y[1] + y[2]; end
+    i = begin; y::Vector{Float64} = 2 .* q; z = y; z[1] = 7.0; y[1] + y[2]; end
+    j = begin; y::Matrix{Float64} = reshape(2 .* q, 1, :); y[1, 1] = 7.0; sum(y); end
+    k = begin; y::Vector = view(A, :, 1); sum(y) + A[1, 1] + (y isa Vector ? 1.0 : 2.0); end
+    l = begin; local y::Vector{Float64}; if n > 1; y = 2 .* q; else; y = 3 .* q; end; sum(y); end
+    m = begin; s = 0.0; for t in 1:n; y::Vector{Float64} = t .* q; s += y[1]; end; s; end
+    o = n > 1 ? begin; y::Vector{Float64} = 2 .* q; sum(y); end : 0.0
+    r = sum(plate(q) do v; y::Vector{Float64} = v .* q; sum(y); end)
+    s = sum(plate(q) do v; w::Vector{Float64} = v .* q; u = w[1] + w[2]; end)
+    wide::Vector{Float64} = 2 .* q .+ 1
+    t = sum(wide) + sum(abs2, wide)
+    narrow::Vector{Int} = [k for k in 1:n]
+    u = 1.0 * narrow[n] + sum(narrow)
+end
+@testset "declared locals take no memory" begin
+    q, A = [1.0, 2.0, 3.0], [1.0 2.0; 3.0 4.0]
+    for want in (:a, :b, :c, :d, :e, :f, :g, :h, :i, :j, :k, :l, :m, :o, :r, :s, :t, :u)
+        value = prepare(declares_locals; want)(q, A, 2)
+        p = Procedure(:evaluate; inputs = [:q => V, :A => Matrix{Float64}, :n => Int], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(declares_locals; want), (:q, :A, :n))])
+        m = prepare_device(p, 2; storage = [Float64 => 60, Bool => 20, Int => 20])
+        numbers, out, inputs = fill(-1, 2), zeros(2), (Shared(q), Shared(A), 2)
+        launch!(m, numbers, (out,), inputs)
+        @test (want, prepare_nonallocating(p)(q, A, 2), numbers, out) == (want, value, [0, 0], [value, value])
+        # Of a view, `Vector` without its entries has Julia make the array.
+        want === :k || @test (want, bytes(m, numbers, (out,), inputs)) == (want, 0)
+    end
+end
+
+# `reshape` and `vec` of an array are the same entries under two names, also where one is declared.
+@traceable function declared_shape(q)
+    r = 2 .* q
+    y::Matrix{Float64} = reshape(r, 1, length(r))
+    r[1] = 0.0
+    y[2] = 5.0
+    y[1] + 10 * r[2]
+end
+@traceable function declared_vec(q)
+    total = 0.0
+    for k in 1:3
+        A = k .* [q q]
+        y::Vector{Float64} = vec(A)
+        A[1] = 0.0
+        total += sum(y) + y[1]
+    end
+    total
+end
+const TwoNumbers = @NamedTuple{a::Float64,b::Float64}
+@traceable function declared_records(q)
+    r = [(a = x, b = 2x) for x in q]
+    y::Matrix{TwoNumbers} = reshape(r, 1, length(r))
+    r[1] = (a = 0.0, b = 7.0)
+    y[1].b + y[2].b
+end
+@kernel declares_shapes(q::Vector{Float64}) = begin
+    shape = declared_shape(q)
+    entries = declared_vec(q)
+    records = declared_records(q)
+    in_an_arm = length(q) > 1 ? declared_shape(q) : 0.0
+end
+@testset "a declared local that is another shape of an array" begin
+    for want in declares_shapes.want_names
+        p = Procedure(:evaluate; inputs = [:q => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, KernelCallee(declares_shapes; want), :q)])
+        @test interpret(p, [1.0, 2.0, 3.0]) == (; shape = 50.0, entries = 66.0, records = 11.0, in_an_arm = 50.0)[want]
+        check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0; 0.5 0.25 1.0],))
+    end
+end
+
+# Data that all slots share and that are no `Array`, under a declared name: Julia makes one.
+@kernel declares_shared(q::Vector{Float64}, data, bits) = begin
+    copied::Vector{Float64} = data
+    step = copied isa Vector ? 1.0 : 2.0
+    inside = begin
+        y::Vector = data
+        y isa Vector ? 1.0 : 2.0
+    end
+    left = begin
+        y::AbstractVector{Float64} = data
+        y isa Vector ? 1.0 : 2.0
+    end
+    of_bits = begin
+        y::Vector{Bool} = bits
+        y isa Vector{Bool} ? sum(y) + 1.0 : 2.0
+    end
+    are_bits = bits isa Vector{Bool} ? 1.0 : 2.0
+end
+@testset "shared data under a declared name" begin
+    q = [1.0, 2.0]
+    for data in ([1.0, 2.0], view([1.0, 2.0, 3.0], 1:2)), bits in ([true, false], BitVector([1, 0])), want in (:step, :inside, :left, :of_bits, :are_bits)
+        value = prepare(declares_shared; want)(q, data, bits)
+        p = Procedure(:evaluate; inputs = [:q => V, :data => typeof(data), :bits => typeof(bits)], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(declares_shared; want), (:q, :data, :bits))])
+        numbers, out = fill(-1, 2), zeros(2)
+        m = prepare_device(p, 2; storage = [Float64 => 20, Bool => 20, Int => 20])
+        launch!(m, numbers, (out,), (Shared(q), Shared(data), Shared(bits)))
+        @test (want, typeof(data), typeof(bits), numbers, out) == (want, typeof(data), typeof(bits), [0, 0], [value, value])
+        taken = bytes(m, numbers, (out,), (Shared(q), Shared(data), Shared(bits)))
+        # A type for numbers that are true or false can be a `BitArray` in Julia, which decides itself.
+        want === :of_bits && bits isa BitVector || @test (want, taken) == (want, 0)
+    end
 end
 
 # Arrays that plates and scans fill, and arrays of records: numbers, tuples and records
@@ -781,6 +899,32 @@ end
     @test results[6] ≈ [xs[3, s] + 2xs[2, s] for s in 1:3]
 end
 
+# The read of a joined column used to stay a call that a shader could not make.
+@kernel joined_scalars(a::Float64, b::Float64, j::Int) = begin
+    table = [a b]
+    total = table[1, j]
+end
+@kernel joined_ranges(n::Int, i::Int, j::Int) = begin
+    table = hcat(1:n, 3:(n + 2))
+    total = table[i, j]
+end
+@kernel joined_ones(n::Int, i::Int, j::Int) = begin
+    table = hcat(Base.OneTo(n), 3:(n + 2))
+    total = table[i, j]
+end
+@testset "a shader reads either column of joined numbers or ranges" begin
+    for (kernel, inputs, expected) in (
+            (joined_scalars, ((0.25, -0.5, 1), (0.25, -0.5, 2)), (0.25, -0.5)),
+            (joined_ranges, ((3, 2, 1), (3, 2, 2), (1024, 1024, 2)), (2, 4, 1026)),
+            (joined_ones, ((3, 2, 1), (3, 2, 2), (1024, 1024, 2)), (2, 4, 1026)))
+        f = prepare(kernel; want = :total)
+        @test map(args -> f(args...), inputs) == expected
+        shader = wgsl_source(kernel, first(inputs)...; want = :total).shader
+        @test occursin("@compute", shader)
+        @test wgsl_source(kernel, last(inputs)...; want = :total).shader == shader
+    end
+end
+
 @testset "a kernel with comprehensions, called by a kernel" begin
     x = [1.0 2.0; 0.5 1.5]
     for (kernel, inputs, types) in ((calls_reads, (x, [0.3, 0.7]), (V, Float64)),
@@ -1120,6 +1264,38 @@ end
 end
 const D = ReactiveKernels.ProceduresDevice
 struct PlainBuffer <: AbstractVector{Float64} end
+@traceable adds_first(x, y) = (x[1] += y[1]; x[1])
+@traceable joined_vectors(vectors) = reduce(vcat, vectors)
+@kernel joins_on_copies(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_on_copies_in_let(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = let s = adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_by_function(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        joined_vectors(cells)
+    end
+end
+@kernel joined_by_child(cells::Vector{Vector{Float64}}, q::Vector{Float64}) = begin
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_through_child(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined = joined_by_child(cells, q)
+end
 @testset "lists of vectors" begin
     method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
         body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
@@ -1178,6 +1354,13 @@ struct PlainBuffer <: AbstractVector{Float64} end
             Call(:first, KernelCallee(first_of; want = :y), (:joined,)), ReplaceSlice(:joined, :joined, :i, :v; dimension = 1, in_place = true)])
     @test prepare_nonallocating(p)(x, 2, 9.0) == interpret(p, x, 2, 9.0)
     @test prepare_nonallocating(p)(x, 2, 9.0).cells[1][1] != 9.0
+    # The same where the step that joins also writes, and so runs on copies.
+    for joins in (joins_on_copies, joins_on_copies_in_let, joins_by_function, joins_through_child)
+        p = Procedure(:in_place; inputs = [:x => Vector{Float64}, :v => Float64], outputs = (:cells, :joined), types = (; i = Int64),
+            body = [Literal(:i, 1), Call((:cells, :joined), KernelCallee(joins; want = (:cells, :joined)), (:x,)), ReplaceSlice(:joined, :joined, :i, :v; dimension = 1, in_place = true)])
+        got = prepare_nonallocating(p)(x, 9.0)
+        @test got == interpret(p, x, 9.0) && got.joined[1] == 9.0 && got.cells[1] == x
+    end
     # An open call keeps vectors of its own, not those of the example.
     example = [[1.0, 2.0], [3.0]]
     p = Procedure(:open; inputs = [:w => Vector{Vector{Float64}}], outputs = (:y,), body = [Call(:y, External(:f; inputs = (Vector{Vector{Float64}},), outputs = (Float64,)), (:w,))])
@@ -1349,6 +1532,12 @@ device_twice(v::Vector{Float64}) = 2 .* v
         r[1] = 0.0
         y[1]
     end
+    # Of a view Julia makes an array of its own there, as storage does.
+    declared_copy::Float64 = let r = 2 .* x
+        y::Vector{Float64} = view(r, 1:1)
+        r[1] = 0.0
+        y[1] + (y isa Vector ? 10.0 : 20.0)
+    end
     converted::Float64 = let r = 2 .* x, y = convert(Vector{Float64}, r)
         r[1] = 0.0
         y[1]
@@ -1375,6 +1564,22 @@ device_twice(v::Vector{Float64}) = 2 .* v
         l = Vector{Float64}[r, x]
         r[1] = 0.0
         l
+    end
+end
+# Stands in for the arrays of a graphics card: a type of its own, which `similar` keeps.
+struct DeviceCard{T,N} <: AbstractArray{T,N}
+    held::Array{T,N}
+end
+Base.size(x::DeviceCard) = size(x.held)
+Base.IndexStyle(::Type{<:DeviceCard}) = IndexLinear()
+Base.getindex(x::DeviceCard, i::Int) = x.held[i]
+Base.setindex!(x::DeviceCard, v, i::Int) = (x.held[i] = v)
+Base.similar(::DeviceCard, ::Type{T}, dims::Dims) where {T} = DeviceCard(Array{T}(undef, dims))
+@kernel asks_in_a_try(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    asked = try
+        x isa Vector ? sum(x) : -1.0
+    catch
+        -2.0
     end
 end
 @kernel calls_for_arrays(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
@@ -1415,6 +1620,37 @@ end
     cells = sum(plate(x) do v
         v > 0.15 && v < 9 ? (v > 0.25 ? device_twice(v) : device_total(v)) : 0.0
     end)
+end
+# Questions about how an array is made. Julia's own arrays answer all but the first two.
+@kernel asks_how_made(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    size_given = Float64(sizeof(x))
+    size_made = Float64(sizeof(2 .* view(x, 2:3)) + sizeof(x[1]) + sizeof(Float32))
+    size_tests = Float64(sizeof(x .> 0.2))
+    told = Float64(length(summary(x)))
+    told_to = Float64(length(sprint(summary, 2 .* x)))
+    shown = Float64(length(repr(MIME"text/plain"(), x)))
+    shown_to = Float64(length(sprint((io, y) -> show(io, MIME"text/plain"(), y), x)))
+    written = Float64(length(repr(x)))
+    fields = Float64(nfields(2 .* x) + length(propertynames(x)))
+end
+# Local functions that ask for the type of an argument by a name that `where` binds.
+@kernel asks_by_where(x::Vector{Float64}) = begin
+    plain = begin
+        kind(v::T) where {T} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    above = begin
+        kind(v::T) where {T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    below = begin
+        kind(v::T) where {T>:Vector{Float64}} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    between = begin
+        kind(v::T) where {Union{}<:T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
 end
 # Functions that are only for Julia's own arrays.
 device_vector_only(v::Vector{Float64}) = sum(v)
@@ -1465,7 +1701,7 @@ end
 
 @testset "what needs Julia's own arrays" begin
     x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
-    for k in (needs_arrays, calls_for_arrays, calls_vectors_only, calls_holders_only, needs_none), want in k.want_names
+    for k in (needs_arrays, asks_in_a_try, calls_for_arrays, calls_vectors_only, calls_holders_only, needs_none), want in k.want_names
         alone = prepare_nonallocating(plated_method(k, (want,), (x, rows)))
         # The second call keeps to what the first has found out.
         @test alone(x, rows) == prepare(k; want)(x, rows)
@@ -1475,9 +1711,24 @@ end
     # A method says that it allocates for this, and why; one that needs none does not.
     shown(k, want) = (alone = prepare_nonallocating(plated_method(k, (want,), (x, rows))); alone(x, rows); string(alone))
     @test occursin("something for a `Vector{Float64}`", shown(calls_for_arrays, :in_list))
-    @test occursin("`r isa Vector{Float64}`", shown(needs_arrays, :asked))
+    # A question for a type has Julia's answer without them, except where Julia has two.
+    @test shown(needs_arrays, :asked) == shown(needs_arrays, :compared) == "SingleMethod(plated)"
+    @test occursin("another one in Julia", shown(needs_arrays, :asked_bits))
     @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
+    for want in asks_by_where.want_names
+        alone = prepare_nonallocating(plated_method(asks_by_where, (want,), (x,)))
+        @test alone(x) == alone(x) == prepare(asks_by_where; want)(x) == 1.0
+    end
+    for want in asks_how_made.want_names
+        p = plated_method(asks_how_made, (want,), (x, rows))
+        alone, value = prepare_nonallocating(p), prepare(asks_how_made; want)(x, rows)
+        @test alone(x, rows) == value && alone(x, rows) == value
+        @test (string(alone) == "SingleMethod(plated)") == (want in (:size_given, :size_made))
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, x, rows)), numbers, (out,), ([x x], Shared(rows)))
+        @test numbers == [0, 0] && out == [value, value]
+    end
     # An input of another type is an error, after which the method goes on as before.
     alone = prepare_nonallocating(plated_method(needs_none, (:total,), (x, rows)))
     @test_throws MethodError alone([1, 2, 3], rows)
@@ -1525,9 +1776,16 @@ end
     numbers, a = fill(-1, 2), zeros(Float32, 2)
     launch!(prepare_device(q, 2; storage = storage_needed(q, Float32[1, 2]), to), numbers, (a,), (Float32[1 3; 2 4],))
     @test numbers == [0, 0] && a == [6, 14]
-    # A graphics card has no such arrays.
-    p = plated_method(needs_arrays, (:asked,), (x, rows))
-    @test_throws "`r isa Vector{Float64}`" prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+    # A graphics card has no such arrays. What it can run there gives Julia's values, and the
+    # rest is refused, when the method is prepared or at its launch.
+    on_a_card(k, want) = prepare_device(plated_method(k, (want,), (x, rows)), 2; storage = [Float64 => 60, Int => 60, Bool => 60], to = DeviceCard)
+    launched(m) = (numbers = fill(-1, 2); out = zeros(2); launch!(m, numbers, (out,), ([x 2x], Shared(rows))); (numbers, out))
+    for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any),
+                      (needs_arrays, :declared))
+        @test launched(on_a_card(k, want)) == ([0, 0], [prepare(k; want)(y, rows) for y in (x, 2x)])
+    end
+    @test_throws "another one in Julia" launched(on_a_card(needs_arrays, :asked_bits))
+    @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :stored))
 end
 
 # A child kernel that asks for the type of an array, called in a branch, a loop or a
@@ -1618,14 +1876,151 @@ end
         @test prepare(k; want = :y)(x, true) === value
         alone = prepare_nonallocating(p)
         @test alone(x, true) === value && alone(x, true) === value
-        question = k === asks_by_alias || k === alias_in_function ? "`x isa Held`" : "`x isa Vector`"
-        @test occursin(question, string(alone)) == (k !== asks_nowhere)
+        # The code gets Julia's answer from the arrays of the slot.
+        @test string(alone) == "SingleMethod(evaluate)" && (bytes_of(alone, (x, true)); bytes_of(alone, (x, true))) == 0
         numbers, y = fill(-1, 2), zeros(2)
         launch!(prepare_device(p, 2; storage = storage_needed(p, x, true)), numbers, (y,), ([x 2x], [true, false]))
         @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
-        # A graphics card has no such arrays.
-        k === asks_nowhere ||
-            @test_throws question prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+        # So a graphics card can run it.
+        fill!(numbers, -1); fill!(y, 0)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, x, true), to = DeviceCard), numbers, (y,), ([x 2x], [true, false]))
+        @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
+    end
+end
+
+# What Julia has is often no `Array`: a view, a `reshape` of one, what a kernel is bound to, and
+# what it makes from that. Each result is one question.
+@kernel asks_of_parts(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    reshaped = reshape(q, 1, length(q)) isa Matrix ? 1.0 : 2.0
+    in_one = vec(A) isa Vector ? 1.0 : 2.0
+    in_one_type = typeof(vec(A)) == typeof(q) ? 1.0 : 2.0
+    behind = parent(view(q, 1:2)') isa Vector ? 1.0 : 2.0
+    behind_shape = parent(reshape(view(q, 1:4), 2, 2)) isa Vector ? 1.0 : 2.0
+    shape = reshape(view(q, 1:4), 2, 2) isa Matrix ? 1.0 : 2.0
+    shape_of_gaps = typeof(reshape(view(A, 1:2, 1:2), 4)) <: Base.ReshapedArray{Float64,1,<:SubArray,<:Tuple{Any}} ? 1.0 : 2.0
+    shape_of_flipped = typeof(vec(A')) <: Base.ReshapedArray{Float64,1,<:Any,<:Tuple{Any}} ? 1.0 : 2.0
+    bits = reshape(q .> 0.2, 2, 2) isa BitMatrix ? 1.0 : 2.0
+    of_shape = parent(view(reshape(q, 2, 2), :, 1)) isa Matrix ? 1.0 : 2.0
+    in_order = view(A, 1:3) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
+    twice = view(view(q, 1:3), 1:2) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
+    own_bytes = Float64(sizeof(q') + sizeof(A') + sizeof(view(q, 1:2)))
+    can_change = (ismutable(vec(A)) ? 1.0 : 2.0) + (ismutable(view(q, 1:2)) ? 10.0 : 20.0) + (isimmutable(q) ? 100.0 : 200.0)
+    how_made = Float64(Core.sizeof(q) + Base.summarysize(q) + 10 * hasproperty(q, :arena) + 100 * isdefined(q, 1))
+    text = Float64(length(string(2 .* A[1:0, :])) + length("$(A[1:0, :])") + length(string(A)))
+    text_of_row = Float64(length(string(q')) + length(string(transpose(2 .* q))))
+    text_of_ref = Float64(length(string(Ref(2 .* q))))
+    text_of_list = Float64(length(string([view(q, 1:k) for k in 1:2])))
+    by_types = invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
+    by_types_caught = try
+        invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
+    catch
+        -5.0
+    end
+end
+@kernel asks_of_data(q::Vector{Float64}, data) = begin
+    kind = (data isa Vector ? 1.0 : 2.0) + (data isa Matrix ? 10.0 : 20.0) + (data isa SubArray ? 100.0 : 200.0) + (typeof(data) == typeof(q) ? 1e3 : 2e3)
+    twice = 2 .* data isa Array ? sum(q) : -sum(q)
+    turned = typeof(data') <: LinearAlgebra.Adjoint{Float64,<:Array} ? sum(q) : -sum(q)
+end
+# The cells of a plate, the default of an argument, a marked function that has a value only with
+# Julia's arrays or that calls one for a `Vector`, and functions that never return in a slot.
+@kernel default_asks(x; T = typeof(x), bytes = sizeof(x)) = begin; out = (T == Vector{Float64} ? 1.0 : 2.0) + bytes; end
+@traceable only_with_julias(x) = Float64(length(summary(x)))
+kind_of(x) = 2.0
+kind_of(x::Vector) = 1.0
+@traceable kind_after(x, k) = k == 0 ? kind_of(x) : kind_after(x, k - 1)
+@traceable kind_through(x) = kind_of(x)
+# Defaults that ask by the entries of a list, by a marked function and by a comparison.
+@traceable kind_said(x) = x isa Vector ? 1.0 : 2.0
+@kernel entry_default(xs; T = eltype(xs)) = begin; out = T == Vector{Float64} ? 1.0 : 2.0; end
+@kernel marked_default(x; kind = kind_said(x)) = begin; out = kind + sum(x); end
+@kernel compared_default(xs, kind = eltype(xs) == Vector{Float64} ? 1.0 : 2.0) = begin; out = 1.0 * kind; end
+@kernel asks_elsewhere(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    of_entries = size(A, 1) > 1 ? entry_default([k .* q for k in 1:2]) : 0.0
+    of_marked = size(A, 1) > 1 ? marked_default(2 .* q) : 0.0
+    of_compared = size(A, 1) > 1 ? compared_default([k .* q for k in 1:2]) : 0.0
+    # Along an axis, with a function that has a value only with Julia's arrays.
+    along = sum(sum(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = 1))
+    along_two = sum(prod(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = (1, 2)))
+    along_from = sum(maximum(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = 2, init = -1.0))
+    # `sizeof` as a value, where the code of a function stays as it is.
+    either = Float64(sum(k -> (k == 1 ? sizeof : length)(q), 1:2))
+    # The names of a tuple, and a method for types that arrays of a slot have too.
+    named = begin
+        p = (; a = 2 .* q, b = 1.0)
+        (hasproperty(p, :c) ? 1.0 : 2.0) + (isdefined(p, :a) ? 10.0 : 20.0) + 100 * nfields(p) + length(propertynames(p))
+    end
+    by_abstract = Float64(invoke(length, Tuple{AbstractVector{Float64}}, 2 .* q))
+    views = sum(c -> c isa Vector ? 1.0 : 2.0, plate(q) do v; view(q, 1:2); end)
+    defaults = length(q) > 1 ? default_asks(q) : 0.0
+    only_julias = only_with_julias(q)
+    after = kind_after(q, 2)
+    through = kind_through(q)
+    summed = sum(x -> (q .> 1.5) isa BitVector ? x : -x, q)
+    multiplied = prod(x -> (q .> 1.5) isa BitVector ? x : -x, q)
+    mapped = sum(map(x -> (q .> 1.5) isa BitVector ? x : -x, q))
+    listed = sum([(q .> 1.5) isa BitVector ? x : -x for x in q])
+    dotted = sum((x -> x * length(summary(q))).(q))
+    # Functions of the kernel itself, with the name of a question.
+    own_size = begin
+        sizeof(x) = 3.0
+        sizeof(q)
+    end
+    own_type = begin
+        function typeof(x)
+            x isa Vector ? 5.0 : 6.0
+        end
+        typeof(q)
+    end
+    given_size = begin
+        f(sizeof, x) = sizeof(x)
+        f(sum, q)
+    end
+    # The name of a field or of a keyword is none, and all have the same `sizeof` of a type.
+    names = (; summary = sum(q), sizeof = 2.0).summary + Float64(sizeof(Float64))
+end
+@testset "questions about arrays that are no `Array` in Julia" begin
+    q, A = [0.1, 0.2, 0.3, 0.4], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    # In a slot of its own twice, and in two slots.
+    function values_of(k, inputs, want; bound = (;))
+        names = [Symbol(:x, i) for i in eachindex(inputs)]
+        p = Procedure(:evaluate; inputs = [n => typeof(x) for (n, x) in zip(names, inputs)], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(k; want, bound), Tuple(names))])
+        alone = prepare_nonallocating(p)
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, inputs...)), numbers, (out,), map(Shared, inputs))
+        (alone(inputs...), alone(inputs...), (numbers == [0, 0] ? out : numbers)...), string(alone), (bytes_of(alone, inputs); bytes_of(alone, inputs))
+    end
+    for k in (asks_of_parts, asks_elsewhere), want in k.want_names
+        value = prepare(k; want)(q, A)
+        got, shown, bytes = values_of(k, (q, A), want)
+        @test (want => got) == (want => (value, value, value, value))
+        # Of no entries as well, where Julia has no value for the sum of a function's.
+        if want in (:views, :summed, :multiplied)
+            @test_throws MethodError prepare(k; want)(Float64[], A)
+            @test_throws MethodError values_of(k, (Float64[], A), want)
+        elseif k === asks_elsewhere
+            @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
+        end
+        # What has one answer in every slot takes no heap.
+        want in (:reshaped, :in_one, :behind, :shape, :in_order, :own_size, :own_type, :given_size, :names, :of_entries, :named, :by_abstract) &&
+            @test (want, shown, bytes) == (want, "SingleMethod(evaluate)", 0)
+    end
+    datas = (; view = view([1.0, 2.0, 3.0], 1:2), bits = BitVector([1, 0, 1]), symmetric = LinearAlgebra.Symmetric([1.0 2.0; 2.0 3.0]),
+        shaped = reshape(view([1.0, 2.0, 3.0, 4.0], 1:4), 2, 2), range = 1.0:3.0, vector = [1.0, 2.0])
+    for (kind, data) in pairs(datas), want in asks_of_data.want_names
+        value = prepare(asks_of_data; want)(q, data)
+        got, shown, _ = values_of(asks_of_data, (q,), want; bound = (; data))
+        @test (kind, want, got) == (kind, want, (value, value, value, value))
+        # Only what Julia makes around a view can be another type.
+        (kind === :vector || kind in (:view, :shaped) && want !== :turned) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
+        # What every slot reads is no copy either.
+        kind in (:view, :symmetric) || continue
+        p = Procedure(:evaluate; inputs = [:q => Vector{Float64}, :data => typeof(data)], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(asks_of_data; want), (:q, :data))])
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, q, data)), numbers, (out,), (Shared(q), Shared(data)))
+        @test (kind, want, numbers, out) == (kind, want, [0, 0], [value, value])
     end
 end
 
@@ -2251,6 +2646,41 @@ end
         @test bytes_of(alone, inputs) == 0
     end
     @test_throws "the call of `top` failed" prepare_nonallocating(plated_method(largest_of, (:top,), ([1.0],)))(Float64[])
+end
+
+# A marked method of `Base.size` for a type of its own leaves `size` of another array a plain call.
+struct HalfOf <: AbstractMatrix{Float64}
+    values::Matrix{Float64}
+end
+@traceable Base.size(h::HalfOf) = (size(h.values, 1), size(h.values, 2) ÷ 2)
+@traceable Base.getindex(h::HalfOf, i::Int, j::Int) = h.values[i, j]
+@kernel by_size(q::Vector{Float64}, m::Matrix{Float64}) = begin
+    r::Float64 = size(m, 1) > 1 ? 2 * sum(q) : 0.0
+    s::Float64 = size(m .* 2, 2) + length(q)
+end
+# Of a function with such a method, one that is not marked is never passed over for Julia's.
+struct Doubled <: Real
+    value::Float64
+end
+Base.Float64(d::Doubled) = d.value
+@traceable Base.count(h::HalfOf) = 0
+Base.count(x::Vector{Doubled}) = -1
+Base.count(x::AbstractVector{Doubled}) = -2
+@traceable Base.prod(h::HalfOf) = 1.0
+@eval Base prod(x::Vector{$Doubled}) = 9.0
+@eval Base prod(x::AbstractVector{$Doubled}) = 8.0
+@kernel by_count(q::Vector{Float64}) = begin
+    n::Int = count(map(Doubled, q))
+    p::Float64 = prod(map(Doubled, q))
+end
+@testset "a marked method of one of Julia's functions" begin
+    inputs = ([1.0, 2.0], [1.0 2.0 3.0; 4.0 5.0 6.0])
+    for (want, value) in ((:r, 6.0), (:s, 5.0))
+        alone = prepare_nonallocating(plated_method(by_size, (want,), inputs))
+        @test alone(inputs...) === value
+        @test !occursin("Julia's own arrays", string(alone)) && bytes_of(alone, inputs) == 0
+    end
+    @test prepare_nonallocating(plated_method(by_count, (:n, :p), ([1.0, 2.0],)))([1.0, 2.0]) === (n = -1, p = 9.0)
 end
 
 end

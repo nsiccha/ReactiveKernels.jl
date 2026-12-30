@@ -1,5 +1,129 @@
 # Changelog
 
+## 0.1.36
+
+- **Fixed:** With default runtime checks, a scalar gradient after a batched
+  gradient could raise `UnexpectedTracerError` when a branch computed a matrix
+  exponential. Regenerate affected Python modules with `jax_source`.
+
+## 0.1.35
+
+- Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.
+  Floating-point inputs used only by the branch condition could dilute the
+  sensitivity error estimate and change the step count and saved states.
+  RK45 now excludes arguments and captures unused by the right-hand side.
+
+## 0.1.34
+
+- **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
+  `fld` and `cld` on the device and in `prepare_data`. Earlier versions could raise an
+  internal `MethodError` or name an unrelated Base function. When Julia's `widemul`
+  result needs 128 bits, the export error names the call and both operand types.
+
+## 0.1.33
+
+- `jax_source` now translates `count(mask)` for Boolean arrays, including a
+  computed mask such as `kept .> x`. An empty row contributes zero.
+- `map(f, v, w)` now stops at the shorter vector when the lengths are fixed
+  by the data. Previously JAX could report a size mismatch. If either vector
+  is empty, the result is empty.
+
+## 0.1.32
+
+- **Fixed:** When a mask selects no rows of `m`, a NaN in the first row
+  could make the gradient of `sum(m[mask, :] * [x, 1.0])` NaN. The product
+  now contributes zero to the gradient. Empty broadcasts skip the element
+  function even with several operands or a matrix with a zero dimension.
+- A scan over ragged rows can start a floating-point state at an integer
+  or a `Float32` literal. With `plate_layout = :chains`, `diff(h)`,
+  `argmax(h)`, `argmin(h)` and slices such as `h[2:end]` now work on its
+  history. An untaken `minimum` no longer fails when every row is empty.
+- With `plate_layout = :chains`, `length(sqrt.(y .* x))` checks the domain
+  even though it only uses the length. Gradients of checked broadcasts work
+  with `runtime_checks = :nan` and `:checkify`. Computed rows can cross
+  branches and loops, supply array assignments and broadcast as adjoints.
+  Summing the adjoint of an empty row raises as in Julia.
+- `vcat(4.0, y)` promotes a `Float32` row to `Float64` in a 64-bit module.
+  Packed products of a `Float64` scalar and a `Float32` row also keep double
+  precision. Regenerate the module and its prepared data to use these fixes.
+
+## 0.1.31
+
+- `jax_source` now recognizes the `Array` returned by `zeros` and `ones`
+  when the dimensions come from data. This lets `prepare_data` select the
+  vector method of `plan_czt` even when the vector length varies.
+
+## 0.1.30
+
+- **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
+  a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
+  doubled value. In `f(2k; by = (k = 2.0 * k; k))`, it computes `2k` before the assignment.
+  The module now follows Julia's order. Requires ReactiveKernels 0.2.460.
+- **Fixed:** A reduction could use the wrong vector when `init` reassigned a name.
+  With `v = [1, 2]`, `sum(init = (v = [2, 3]; 1), (a for a in v))` gives 6.
+  Starting from the same `v`, `sum((a for a in v); init = (v = [2, 3]; 1))` gives 4.
+  The generated module and `prepare_data` evaluate the iterator once and read
+  the names captured by the filter and body after both arguments are ready.
+- With the default runtime checks, a failed read in a map over a filtered
+  vector is reported before a later error. When the filter selects nothing
+  the read is skipped. The empty branch preserves the result's sharding.
+- **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
+  vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
+  sorts or writes `collect(zip(a, b))`, which is a new vector.
+- **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
+  meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
+  `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
+  `c = Float32(pi)`. No value of a kernel with `Float64` inputs alone was wrong. There, only
+  `fill(c, n)` of such a number is refused again: in Julia it is an array of the constant itself.
+- `jax_source` now uses dense storage by default for `AbstractVector{Float64}` and
+  `AbstractMatrix{Float64}` inputs. These declarations still allow views in Julia. Export
+  refuses a type test or method choice that depends on the distinction. An open element
+  type or rank still needs a concrete type in `types`.
+- **Fixed:** a store `A[...] = x` of another length than the entries it writes gave wrong numbers in
+  a `jax_source` module. With one number in `x`, `A[:, 2] = x` filled the whole column, and a matrix
+  with one row or one column was repeated too, also in `prepare_data`. The module now raises a
+  `DimensionMismatch`, as Julia throws one. Rows of ragged data count by their own lengths.
+  `A[:, 2] = 1.0`, for which Julia throws an `ArgumentError`, is refused; `A[:, 2] .= 1.0` works.
+- `jax_source` modules take the stores Julia takes: a vector into several columns (`A[:, 1:2] = x`),
+  a matrix into a row, a column or a vector, and `A[mask] = x`. JAX stopped with an error about shapes.
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
+  function is applied to a vector with no entries and has no value or slope at the number that
+  fills its storage. This affected `map(p -> sqrt(x * p), y)` and `[x * log(p) for p in y]` where a
+  row `y` of ragged data is empty or a mask selects nothing; `x * v[mask]` where the first entry
+  of `v` is `NaN` or infinite; and, with `plate_layout = :chains`, `f.(v[mask])` and
+  `x .* v[mask]`, also without `jax.jit` and under `jax.vmap`. The function now counts for no entry,
+  as in Julia. `sum([w[1] * a for a in v[mask]])` no longer stops where `w` is empty too.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a cell hands a
+  row of ragged data to a function that reads all of it. These work now: `sum(p -> sqrt(x * p), y)`,
+  `prod(f, y)`, `maximum(f, y)`, `count(f, y)`, `g.(y)` with a local function `g`, a dotted call with
+  a `Ref` beside the row, `cumsum(y)`, `dot(y, z)`, `y' * z`, `y * z'`, `norm(y)`, `zero(y)`,
+  `sum(y; dims = 1)`, `y[1:2]`, `view(y, 1:2)` and `c ? y : z`. Beside a whole vector, as in
+  `g.(y, w)`, a row of one entry is repeated and other lengths raise an error, as in Julia.
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped, where a function reads
+  `cumsum(y)` of a ragged row and has no value or slope at the sum that would follow if the row's last
+  entry came again, as `sqrt.(x .* cumsum(y))` with `y = [3.0, -2.0]` beside a longer row; and
+  where it reads `vcat(x, y)` with an empty row `y`, as `x ./ vcat(x, y)`.
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped with a false `DomainError`,
+  where a function reads what a `scan` over a ragged row gives back, as in
+  `h = scan(y; init = x) do s, p; s = 0.5s + abs(p) * x; (s, s); end; sum(x ./ h)`, and the row is
+  shorter than another. With `include_init = true` and with `history` too.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped with a false `DomainError`
+  where a function uses a row of ragged data and a number of that row, as in
+  `sum(map(p -> log(p - least), y))` with another `least` for each row `y`. It also read entries
+  of the next row, which can be smaller than this row's `least`.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a `scan` with
+  `history` runs over a row of ragged data.
+- With `plate_layout = :chains`, `jax_source` translates a dotted call that checks its argument
+  (`sqrt.(x .* y)`) in a branch that depends on data. It was refused.
+- **Fixed:** a `jax_source` module can run under `jax.vmap` where the cell of a plate selects by the
+  parameters, as in `y[x .* y .> 1.0]`. JAX stopped with `Cannot lower jaxpr with verifier errors`.
+- **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
+  where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
+  that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+- **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
+  vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
+  modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
 ## 0.1.29
 
 - `jax_source` now emits `convert(Float32, flag ? x64 : x32)` for a choice

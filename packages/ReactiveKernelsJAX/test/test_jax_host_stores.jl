@@ -524,13 +524,37 @@ foreach(on_the_host, (lengths_in_an_index, factor_from_init, logs_of_a_base))
 @traceable constant_in_a_loop(x) = begin c = pi; t = 0.0; for i in 1:3; t += c * x[i]; c = c + 1.0; end; t end
 @traceable constant_in_a_branch(x) = begin c = 2.0; if x[1] > 0; c = pi; end; c * x[1] end
 @traceable constant_in_an_arm(x) = begin c = x[1] > 0 ? pi : 0.7f0; c * x[1] end
+@traceable constant_converted(x) = begin c = 2.0; if x[1] > 0; c = pi; end; Float64(c) * x[1] end
+@traceable constant_declared(x) = begin c::Float64 = 2.0; if x[1] > 0; c = pi; end; c * x[1] end
+@traceable constant_as_single(x) = begin c = 2.0; if x[1] > 0; c = pi; end; Float32(c) * x[1] end
+@traceable constant_in_two_branches(x) = begin c = 2.0; if x[1] > 0; if x[2] > 0; c = pi; end; end; c * x[1] end
+@traceable constant_in_a_new_local(x) = begin if x[1] > 0; c = pi; else; c = 2.0; end; c * x[1] end
+@traceable constant_in_a_tuple(x) = begin t = x[1] > 0 ? (pi, 1.0) : (2.0, 2.0); t[1] * x[1] + t[2] end
+@traceable constant_in_a_tuple_replaced(x) = begin t = (2.0, 2.0); if x[1] > 0; t = (pi, 1.0); end; t[1] * x[1] + t[2] end
+@traceable constant_in_a_branch_and_a_loop(x) = begin c = 2.0; if x[1] > 0; c = pi; end; t = 0.0; for i in 1:3; t += c * x[i]; end; t end
 @testset "Float32 in prepare_data" begin
     single = Float32[0.1, 1.3, -0.25, 2.7]
     @kernel constant_of_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_loop(x) end
     @kernel constant_of_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_branch(x) end
     @kernel constant_of_an_arm(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_an_arm(x) end
-    for k in (constant_of_a_loop, constant_of_a_branch, constant_of_an_arm), data in ((), (:x,))
+    @kernel constant_of_two_branches(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_two_branches(x) end
+    @kernel constant_of_a_new_local(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_new_local(x) end
+    @kernel constant_of_a_tuple(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_tuple(x) end
+    @kernel constant_of_a_tuple_replaced(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_tuple_replaced(x) end
+    @kernel constant_of_a_branch_and_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_branch_and_a_loop(x) end
+    @kernel converted_of_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_converted(x) end
+    @kernel declared_in_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_declared(x) end
+    @kernel converted_to_single(s::Float64, x::Vector{Float32}) = begin total = s * constant_as_single(x) end
+    @testset "$name, data $data" for (name, k) in pairs((; constant_of_a_loop, constant_of_a_branch, constant_of_an_arm, constant_of_two_branches,
+            constant_of_a_new_local, constant_of_a_tuple, constant_of_a_tuple_replaced, constant_of_a_branch_and_a_loop)), data in ((), (:x,))
         @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data)
+    end
+    # A conversion leaves one type in every branch.
+    @testset "$name, data $data" for (name, k) in pairs((; converted_of_a_branch, declared_in_a_branch, converted_to_single)), data in ((), (:x,))
+        src = jax_source(k; have = (:s, :x), want = :total, data)
+        rk_jax_available() && for x in (single, -single)
+            @test rk_jax_evaluate(src, "kernel", (1.0, x); prepare = !isempty(data)).value ≈ prepare(k; want = :total)(1.0, x) rtol = 1e-11
+        end
     end
     @testset "entry $k" for k in 1:4
         spec = @eval @kernel $(Symbol(:rounded_constant_, k))(s::Float64, x::Vector{Float32}) = begin r = rounded_constants(x); total = s * r[$k] end
@@ -923,6 +947,21 @@ end
 end
 foreach(on_the_host, (saved_zip, growing_each_pass, converted_row, integer_rows, entry_of_a_list, entry_in_a_loop))
 
+# A vector that grows before it gets its second name, and again after that, is one list of both names.
+@traceable named_after_it_grew(x) = begin v = [0.0]; for q in x; q > 1 && push!(v, q); end; w = v; push!(v, 7.0); length(w) + 10sum(w) end
+@traceable named_in_each_pass(x) = begin
+    v = [0.0]; t = 0.0
+    for q in x; push!(v, q); w = v; push!(w, 1.0); t += length(v) + sum(w); end
+    t
+end
+# `collect` and `Dict` read an iterator at once: what they make is new, also where a function sorts it in place.
+@traceable sorted_pairs(a, b) = begin r = collect(zip(a, b)); sort!(r; by = p -> p[2]); r[1][1] + 10r[end][1] end
+@traceable sorted_places(a, b) = begin r = collect(zip(a, zip(b, a))); sort!(r; by = p -> p[2][1]); r[1][1] + 10r[end][1] + r[end][2][2] end
+@traceable collected_and_sorted(x) = begin u = 2 .* x; sorted_pairs(u, [3.0, 1.0, 2.0, 4.0]) + 100u[1] end
+@traceable collected_twice_and_sorted(x) = begin u = 2 .* x; sorted_places(u, x) + 100u[1] end
+@traceable replaced_in_a_dictionary(x) = begin u = 2 .* x; d = Dict(zip(1:4, u)); d[1] = 50.0; d[1] + d[2] + 100u[1] end
+foreach(on_the_host, (named_after_it_grew, named_in_each_pass, collected_and_sorted, collected_twice_and_sorted, replaced_in_a_dictionary))
+
 @testset "stores in prepare_data give Julia's results" begin
     rk_jax_test_cases(CASES)
 end
@@ -1006,6 +1045,14 @@ end
 @traceable repeated(x) = begin rows = repeat([copy(x)], 2); rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_replaced(x) = begin rows = fill(copy(x), 2); rows[1] = 2 .* x; rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_grown(x) = begin rows = fill(copy(x), 2); push!(rows, 2 .* x); rows[1][1] = 50.0; rows[2][1] + rows[3][1] end
+# `float(v)` is `v` itself in Julia and a copy in NumPy: `w` of one pass has to grow in the next.
+@traceable converted_and_grown(x) = begin
+    v = [0.0]; t = 0.0
+    for i in 1:2; push!(v, x[i]); i > 1 && (t += length(w)); w = float(v); end
+    w = v
+    t + length(w)
+end
+@traceable collected_later_and_written(x) = begin rows = [copy(x), 2 .* x]; r = collect(zip(rows, x)); r[1][1][1] = 50.0; rows[1][1] end
 # The same where a comprehension, `map`, `vcat` or a dictionary has the vector that grows,
 @traceable grown_in_a_comprehension(x) = begin v = copy(x); rows = [(v, i) for i in 1:2]; push!(v, 1.0); sum(rows[1][1]) end
 @traceable grown_after_a_filter(x) = begin v = copy(x); rows = [q for q in [v, 2 .* x] if q[1] > 0]; push!(v, 1.0); sum(rows[1]) end
@@ -1149,7 +1196,7 @@ end
         joined_rows_written,
         pushed_row_written, grown_by_helper, grown_in_a_record, grown_in_a_tuple, list_in_a_record,
         list_in_rows, grown_in_a_nested_record, grown_after_push, grown_after_a_store,
-        grown_in_a_loop, grown_or_new, grown_by_another_name, list_in_a_record_written, filled,
+        grown_in_a_loop, grown_or_new, grown_by_another_name, converted_and_grown, collected_later_and_written, list_in_a_record_written, filled,
         repeated, filled_and_replaced, filled_and_grown,
         grown_in_a_comprehension, grown_after_a_filter, grown_after_map, grown_after_vcat, grown_after_append,
         grown_in_a_dictionary, entry_grown, chosen_entry_grown, field_grown, first_grown, entries_grown_in_a_loop,

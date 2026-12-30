@@ -117,8 +117,7 @@ end
 
 # Each default and the body have their own lexical scope. In particular a
 # default can read an outer binding hidden in the body by a later argument.
-function _helper_record(params, body, mod, bindings)
-    native = _kernel_source_native_scope(body)
+function _helper_record(params, body, mod, bindings, native = _kernel_source_native_scope(body))
     own = Set{Symbol}(params)
     if native
         refusal = _constructor_refusal(Expr(:->, Expr(:tuple, params...), body), keys(bindings))

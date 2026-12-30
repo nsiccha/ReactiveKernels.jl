@@ -71,6 +71,9 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
         cid = canon_id(g, v.id)
         cid in have_ids && continue
         haskey(producer, cid) || continue
+        # A recipe with that type converts its value itself (`_kernel_typed_output!`).
+        any(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
+            producer[cid].outputs) && continue
         # Composition can produce another fragment's formal at an internal
         # boundary. It checks the produced value; it does not convert it.
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -218,6 +221,9 @@ function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
                       alternatives = nothing)
     input = canon_id(g, c.input)
     c.f isa _AuthoredInputCheck && return input in have_ids
+    # Once the whole plate is cached, only the check reads this live
+    # argument. It runs where both the argument and the cache are available.
+    c.f === _check_nonempty_plate && return input in have_ids || input in reads.written
     if c.f isa _AuthoredCallCheck
         input in have_ids && return false # a supplied result bypasses the call
         (input in reads.wanted || input in reads.read || input in reads.written) ||

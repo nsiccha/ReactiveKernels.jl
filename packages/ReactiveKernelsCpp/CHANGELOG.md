@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.1.29
+
+- With the default runtime, the C++ from `cpp_source` for `vec(A)` of a matrix or
+  three-dimensional array computed in the kernel, and for `permutedims(v)` of a vector,
+  works when clang compiles it, so also on macOS. It threw `std::invalid_argument`
+  ("RK reshape dimensions") for every array that is not empty: one call moved the array
+  and read its length, and clang moves first. GCC was not affected. Print the C++ again
+  with `cpp_source` to get the repair.
+
+## 0.1.28
+
+- Portable C++ export now handles a call to a helper that always throws, such
+  as the size check in a generated gradient. The printer tried to inspect the
+  fields of a result the helper never returns.
+
+## 0.1.27
+
+- `cpp_source` keeps a check that returns `nothing` without declaring a C++ variable
+  for its result. An empty initializer prevented compilation, for example when
+  exporting the slope by `q` of `sum(exp, y .* q[1])`.
+- With `runtime = :exceptions`, a check such as `x >= -2 || throw(ArgumentError("x is below -2"))`
+  could stop translation when the printer looked for array fields in the result of
+  `throw`. A throwing branch returns no value.
+
+## 0.1.26
+
+- **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
+  one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
+  gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
+  A splat was affected also without a keyword, as in `f((v,)..., (v = [x, 3.0]; 1.0))`.
+  So was a generator whose `init` assigns what it runs over: `sum((2a for a in v); init = (v = [x]; 1.0))`.
+  The generator's input and `init` now follow Julia's argument order even when they use
+  different names for the same array or the call puts `init` first.
+  Needs ReactiveKernels 0.2.460.
+- `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
+  `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
+  A kernel can so take views in Julia, and its export needs no `types`. Where the element type
+  or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
+  `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
 ## 0.1.25
 
 - `cpp_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,

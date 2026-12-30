@@ -43,9 +43,10 @@
 # A matched composition becomes a call of one of the `_rk_*_of` helpers below,
 # whose methods decide by dispatch: the stable form for `Real` operands, the
 # literal composition for every other type (a matrix exponential, a custom
-# number), so the pass needs no type information. A statement of a pure inner
-# call that nothing reads any more is removed: kept, its reverse could still
-# form `0 * Inf`. Dotted calls (`log.(exp.(u))`) are rewritten elementwise.
+# number). Reading through an index also needs evidence that the two arrays
+# index alike (`_rw_log_index`). A statement of a pure inner call that nothing
+# reads any more is removed: kept, its reverse could still form `0 * Inf`.
+# Dotted calls (`log.(exp.(u))`) are rewritten elementwise.
 #
 # Scope. This covers the programs `prepare` and `prepare_nonallocating` compile
 # (and so `prepare_ad`, the RKPPL queries and samplers), inside plate cells
@@ -714,8 +715,11 @@ end
 
 # An inlined source, `let <param> = <arg>, … ; <call> end`, as the call over the
 # arguments, when every argument is available here and the body is one call.
+# A plate assigns its output twice (buffer, then finished result). As for the
+# same call without a let, the binding can read that name while the definition
+# is live. A later assignment to it invalidates the definition.
 _rw_peel_let(ex::Expr, ctx::_RwContext, env) =
-    _rw_peel_let(ex, x -> _rw_available(x, ctx, env))
+    _rw_peel_let(ex, x -> _rw_readable(x, ctx, env))
 function _rw_peel_let(ex::Expr, available)
     length(ex.args) == 2 || return nothing
     bindings, body = ex.args
@@ -922,12 +926,17 @@ function _rw_view(ex, ctx::_RwContext, env)
     args = Any[ex.args[2:end]...]
     slot = _callable_slot(callee)
     slot === nothing || return _rw_table_view(ctx, slot, args)
-    # A broadcast a non-allocating step materializes into its buffer.
+    # A copy that a non-allocating step makes, and a broadcast one materializes into its buffer.
+    callee === _CACHE_APPLY_ARG && _rw_copied(ex, ctx) !== nothing &&
+        return _rw_view(_rw_named_value(last(args), env), ctx, env)
     _rw_materialize_step(ex, ctx) &&
         return (inner = _rw_view(last(args), ctx, env);
                 inner !== nothing && inner.broadcast ? inner : nothing)
     f = _rw_resolve(callee, @__MODULE__)
     f === nothing && return nothing
+    # A copy holds the values of what it copies (`reused_storage.jl`).
+    _rw_is_copy(f) && !isempty(args) &&
+        return _rw_view(_rw_named_value(args[1], env), ctx, env)
     # A materialized or lazy cell array of a broadcast holds its entries as
     # they are (`_cell_array_materialize` of a `Broadcasted` keeps each one).
     # The non-allocating step program materializes a dotted call that needs no
@@ -994,8 +1003,9 @@ end
 # the definition read.
 _rw_movable(x, from_definition::Bool, ctx, env) =
     !from_definition || _rw_movable_operand(x, ctx, env)
-_rw_movable_operand(x, ctx, env) = _rw_available(x, ctx, env) ||
-    (x isa Symbol && get(ctx.counts, x, 0) >= 2) || _rw_movable_arithmetic(x, ctx, env)
+_rw_readable(x, ctx, env) = _rw_available(x, ctx, env) ||
+    (x isa Symbol && get(ctx.counts, x, 0) >= 2)
+_rw_movable_operand(x, ctx, env) = _rw_readable(x, ctx, env) || _rw_movable_arithmetic(x, ctx, env)
 
 # An operand a definition computes inline from such names and literals with
 # sums, differences and products (a linear predictor `a .+ b .* x`, read as
@@ -1096,13 +1106,17 @@ function _rw_set!(scope, name::Symbol, value)
     value isa _RwAbsent ? delete!(scope.defs, name) : (scope.defs[name] = value)
 end
 
-function _rw_define!(scope, name::Symbol, value)
+# `authored` is the value with the names that the program gives its operands. `value` can read them
+# under names of their own (`_rw_keep_operands`), which hold the same arrays where no copy is needed.
+function _rw_define!(scope, name::Symbol, value, authored = nothing)
     # A name that a function of the body assigns can change with any call.
     unsteady = scope.writes.unsteady
-    isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value)) ||
+    isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value) ||
+                           _rw_reads_any(unsteady, authored)) ||
         (value = _RwOuter())
     _rw_set!(scope, name, value)
     _rw_index_reads!(scope, name, value, value isa _RwRounding ? value.rhs : value)
+    _rw_index_reads!(scope, name, value, authored)
 end
 _rw_reads_any(names, ex) = ex isa Symbol ? ex in names :
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) && _any_of(a -> _rw_reads_any(names, a), ex.args)
@@ -1126,7 +1140,19 @@ function _rw_invalidate!(scope, name)
     push!(scope.edges, (name, list))
     for (reader, value) in list
         now = get(scope.defs, reader, _RwAbsent())
-        (now isa _RwBeforeWrite ? now.value : now) === value && _rw_set!(scope, reader, _RwOuter())
+        (now isa _RwBeforeWrite ? now.value : now) === value || continue
+        _rw_set!(scope, reader, _RwOuter())
+        _rw_invalidate_rounded!(scope, reader, value)
+    end
+end
+# The same for the typed locals that got the value of `raw`, which `rhs` computes.
+function _rw_invalidate_rounded!(scope, raw::Symbol, rhs)
+    for (name, value) in get(scope.readers, raw, ())
+        value isa _RwRounding && value.raw === raw && value.rhs === rhs || continue
+        now = get(scope.defs, name, _RwAbsent())
+        (now isa _RwBeforeWrite ? now.value : now) === value || continue
+        _rw_set!(scope, name, _RwOuter())
+        _rw_invalidate_rounded!(scope, name, value)
     end
 end
 
@@ -1457,10 +1483,78 @@ _rw_logistic(f) = f === LogExpFunctions.logistic ||
     _runtime_call(_metadata_function, f) === LogExpFunctions.logistic
 _rw_exp_or_logistic(f) = _rw_is_exp(f) || _rw_logistic(f)
 
+# The type of a parameter, an alias, or a call over parameters and literals.
+# Follow just these live definitions: a cell's indices may be broadcastable(1:n),
+# and a saved operand is a copy of the value a helper returned. The copy's
+# source supplies type evidence only. The reader still uses the saved name.
+function _rw_index_type(x, ctx::_RwContext, env)
+    origins = _rw_origins(ctx)
+    for _ in 1:64
+        x isa Symbol || break
+        x in ctx.params && return get(origins.types, x, nothing)
+        value = get(env, x, nothing)
+        if value isa _RwOuter && _rw_is_operand_name(x)
+            values = get(origins.values, x, nothing)
+            values !== nothing && length(values) == 1 || return nothing
+            x = _rw_copied(only(values), ctx)
+        elseif Meta.isexpr(value, :call, 2) &&
+               _rw_resolve(value.args[1], @__MODULE__) === Base.broadcastable
+            x = value.args[2]
+        else
+            x = value
+        end
+    end
+    x isa Int && return Int
+    Meta.isexpr(x, :call) && !isempty(x.args) && !(x.args[1] isa Symbol) || return nothing
+    view = _rw_view(x, ctx, env)
+    view !== nothing && !view.broadcast && view.f isa Function &&
+        _all_of(a -> a isa Number || (a isa Symbol && a in ctx.params), view.args) || return nothing
+    _rw_type(Expr(:call, view.f, view.args...), origins.types)
+end
+
+# log(p[i]) or log.(p[I]) where p = logistic.(x). Keep the index, including
+# the native gather's bounds check, at the reader and use the same live
+# operand as log.(p). Only ordinary dense vectors and integer indices are
+# interchangeable here: a custom getindex or broadcast can change the values.
+function _rw_log_index(outer::_RwView, a::Expr, ctx::_RwContext, env)
+    if Meta.isexpr(a, :call, 3)
+        a.args[1] isa Symbol && return nothing
+        f = _rw_resolve(a.args[1], @__MODULE__)
+        f === getindex || f === _IndexGather || f === _lane_gathered || return nothing
+    elseif !Meta.isexpr(a, :ref, 2)
+        return nothing
+    end
+    base, index = a.args[end-1], a.args[end]
+    base isa Symbol || return nothing
+    inner, def = _rw_operand(base, ctx, env)
+    inner !== nothing && inner.broadcast && inner.f === LogExpFunctions.logistic &&
+        length(inner.args) == 1 || return nothing
+    x = only(inner.args)
+    x isa Symbol && _rw_movable(x, def, ctx, env) || return nothing
+    _rw_index_type(x, ctx, env) in (Vector{Float64}, Vector{Float32}) || return nothing
+    parts = _rw_read_parts(index)
+    if parts === nothing
+        index isa Union{Int,Symbol} || return nothing
+        T = _rw_index_type(index, ctx, env)
+        T === Int || (outer.broadcast && T in (Vector{Int}, UnitRange{Int})) || return nothing
+    else
+        # A generated cell read gives one entry of the plate argument.
+        call = parts[2]
+        _rw_pure_read(index, ctx, env) && length(call.args) == 3 &&
+            _rw_index_type(call.args[2], ctx, env) in (Vector{Int}, UnitRange{Int}) || return nothing
+    end
+    read = a.head === :ref ? Expr(:ref, x, index) : Expr(:call, a.args[1], x, index)
+    _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), read)
+end
+
 # `log(…)`.
 function _rw_rule_log(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     a = only(outer.args)
+    if a isa Expr && ctx.program.asks === true
+        indexed = _rw_log_index(outer, a, ctx, env)
+        indexed === nothing || return indexed
+    end
     # log(sum(exp.(x)))
     if !outer.broadcast
         inner, def = _rw_operand(a, ctx, env)
@@ -2071,7 +2165,7 @@ function _rw_loop_version(ctx::_RwContext, env, helper::Symbol, operands,
     for (operand, p) in loop.versions
         p === part && return operand
     end
-    operand = Symbol("#stable_operand#", ctx.reads[] += 1)
+    operand = Symbol(_RW_OPERAND, ctx.reads[] += 1)
     push!(loop.versions, operand => part)
     operand
 end
@@ -2455,7 +2549,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
             # A definition reading an outer name the binding shadows no
             # longer reads what that name means inside.
             _rw_invalidate!(scope, name)
-            _rw_define!(scope, name, value)
+            _rw_define!(scope, name, value, value isa _RwRounding ? value.raw : nothing)
             value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
         end
         since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
@@ -2734,12 +2828,19 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     mark = _rw_mark(scope)
     env = scope.defs
     out = Expr(:block)
+    reads = _rw_read_parts(ex) !== nothing
     for st in ex.args
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
         _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st))
         new = _rw_expr(st, ctx, scope)
-        for part in _rw_name_operands(new, ctx, env)
+        parts = _rw_name_operands(new, ctx, env)
+        for part in (parts isa Tuple ? parts : copy(parts))
+            kept = reads ? nothing : _rw_keep_operands(part, parts, ctx, env)
+            if kept !== nothing
+                append!(out.args, kept.copies)
+                foreach(st -> _rw_set!(scope, st.args[1], _RwOuter()), kept.copies)
+            end
             push!(out.args, part)
             a = _rw_assignment(part)
             a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 || continue
@@ -2749,12 +2850,424 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             value = a[2]
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
-            _rw_define!(scope, a[1], definition)
+            # A rounding local goes with the definition of the value that it got.
+            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition, T === nothing ? nothing : value) :
+                _rw_define!(scope, a[1], kept.definition, value)
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end
     _rw_restore!(scope, mark)
     out
+end
+
+# --- storage that a function writes over again --------------------------------
+
+# A function may give storage that it writes over at its next call (`reused_storage.jl`), so
+# `log.(e)` with `u = f(a); e = exp.(u)` is `u` only as `u` was then. A definition reads such an operand
+# under a name of its own, which is a copy made where the definition stands. The types decide whether a copy
+# is needed (`_owned_copy_beside`), and a name that no rewrite reads goes again (`_rw_restore_named!`).
+# A cell's read of an entry stays as it is (`_rw_read_parts`), and it is the entry that is copied.
+
+# What the program assigns to each name, wherever it does, and what follows for the names.
+struct _RwOrigins
+    body::Any
+    types::Dict{Symbol,Any}             # the declared types of its parameters
+    inner::Bool                         # whether another program calls it (`_as_inner_program`)
+    values::Dict{Symbol,Vector{Any}}    # what the program writes into an array as `[x]`
+    stored::Set{Symbol}                 # the arrays that it writes into
+    read::Base.RefValue{Bool}
+    calls::Base.RefValue{Int}           # the calls of other functions, or -1 before they are counted
+    certain::Base.RefValue{Bool}        # whether one of them is such a call whatever the types of the parameters
+    given::Set{Symbol}                  # else the parameters whose types tell
+    safe::Set{Symbol}                   # names that hold no such storage
+    data::Dict{Symbol,Bool}             # whether a name holds no function
+end
+function _RwOrigins(signature::Expr, body)
+    types = Dict{Symbol,Any}()
+    for arg in signature.args
+        T = Meta.isexpr(arg, :(::), 2) && arg.args[1] isa Symbol && arg.args[2] isa Type ? arg.args[2] : Any
+        foreach(name -> types[name] = T, _kernel_assignment_names!(Set{Symbol}(), arg))
+    end
+    _RwOrigins(body, types, get(task_local_storage(), _INNER_PROGRAM, false)::Bool, Dict{Symbol,Vector{Any}}(), Set{Symbol}(),
+        Ref(false), Ref(-1), Ref(false), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Bool}())
+end
+# `f(args...)`, which prepares the step of a scan or a kernel that another one calls: what it is given can be
+# what a function gave before, as in an earlier step.
+const _INNER_PROGRAM = :ReactiveKernels_inner_program
+Base.@nospecializeinfer _as_inner_program(@nospecialize(f), @nospecialize(args...)) =
+    _with_task_value(f, _INNER_PROGRAM, true, args...)
+_prepare_inner(spec::KernelSpec) = _as_inner_program(_prepare_inner_spec, spec)
+_prepare_inner_spec(spec::KernelSpec) = _deferring_unbound_names(() -> prepare(spec))
+_rw_origins(ctx::_RwContext) = ctx.program.origins::_RwOrigins
+function _rw_assigned_values(x::_RwOrigins, name::Symbol)
+    x.read[] || (x.read[] = true; _rw_collect_assigned!(x, x.body))
+    get(x.values, name, nothing)
+end
+function _rw_collect_assigned!(x::_RwOrigins, ex, entry::Bool = false)
+    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return
+    assigned!(name, value) = push!(get!(() -> Any[], x.values, name), value)
+    stored!(name::Symbol, value) = (push!(x.stored, name); assigned!(name, Expr(:vect, value)))
+    if ex.head === :(=) && length(ex.args) == 2
+        left, value = ex.args
+        if Meta.isexpr(left, :ref) && left.args[1] isa Symbol
+            stored!(left.args[1], value)
+        else
+            # `(a, b) = x` and `for a in x` read entries of `x`.
+            (entry || Meta.isexpr(left, :tuple)) && (value = Expr(:call, GlobalRef(Base, :getindex), value))
+            foreach(name -> assigned!(name, value), _kernel_assignment_names!(Set{Symbol}(), left))
+        end
+    elseif Meta.isexpr(ex, :(.=), 2)
+        into = Meta.isexpr(ex.args[1], :ref) ? ex.args[1].args[1] : ex.args[1]
+        into isa Symbol && stored!(into, ex.args[2])
+    elseif ex.head === :call && !isempty(ex.args) && _rw_writer(ex.args[1])
+        # `push!(us, x)`: any of its arguments can be the array.
+        foreach(a -> a isa Symbol && stored!(a, ex), @view ex.args[2:end])
+    end
+    heads = ex.head === :for ? (1:1) : ex.head === :generator ? (2:length(ex.args)) : (1:0)
+    for (k, a) in enumerate(ex.args)
+        k in heads && Meta.isexpr(a, :block) ? foreach(b -> _rw_collect_assigned!(x, b, true), a.args) :
+            _rw_collect_assigned!(x, a, k in heads)
+    end
+end
+
+# The operands of the definition `st` that may be such storage, each copied under a new name ahead of `st`:
+# these statements and the definition that reads the new names, or `nothing`. `parts` are the
+# statements that `st` stands in (`_rw_name_operands`). Only a native program has such storage, not one
+# that an exporter reads. A single call writes over what it gave only where it runs again, so then only what
+# the program keeps in an array, or is given by another one, needs a copy.
+function _rw_keep_operands(st, parts, ctx::_RwContext, env)
+    a = _rw_assignment(st)
+    ctx.parts && !(ctx.program.asks isa _RwTypes) && a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 &&
+        _rw_call_count(ctx) > 0 || return nothing
+    value = a[2]
+    Meta.isexpr(value, :let) && (value = _rw_peel_let(value, ctx, env))
+    Meta.isexpr(value, :call) && _rw_copied(value, ctx) === nothing || return nothing
+    at = Pair{Any,Any}[]
+    for x in _rw_call_operands!(Any[], value)
+        origins = _rw_origins(ctx)
+        x isa Symbol && x in origins.safe && continue
+        shared, asked, seen, axes = _rw_storage_of(x, ctx, env)
+        if shared == _RW_NOT_SHARED && isempty(asked)
+            union!(origins.safe, seen)
+            continue
+        end
+        _rw_call_count(ctx) > 1 ||
+            _any_of(name -> name in origins.stored || origins.inner && haskey(origins.types, name), seen) || continue
+        # A name that `st` reads has its value there, also one that two arms assign, but for a name of its own.
+        x isa Symbol && !(x in _local_symbols!(Set{Symbol}(), value)) || _rw_available(x, ctx, env) || return nothing
+        beside = shared == _RW_NOT_SHARED ? asked : origins.certain[] ? nothing : sort!(collect(origins.given))
+        copied(f, args...) = Expr(:call, GlobalRef(@__MODULE__, f), x, args...)
+        push!(at, x => beside !== nothing ? copied(:_owned_copy_beside, beside...) :
+                       shared == _RW_ENTRIES_SHARED ? copied(:_owned_entries) :
+                       shared == _RW_SHARED_WITHOUT_AXIS ? copied(:_owned_beside_axes, axes...) : _owned_argument(x))
+    end
+    isempty(at) && return nothing
+    fresh = isempty(ctx.named) || (last(ctx.named)::_RwNamed).statements !== parts
+    group = fresh ? _RwNamed(Any[], Symbol[], st) : last(ctx.named)::_RwNamed
+    copies = Any[]
+    named = Pair{Any,Symbol}[]
+    for (x, copy) in at
+        name = _rw_name!(group, _rw_operand_name(group, length(ctx.named) + fresh, ctx), copy, ctx)
+        push!(copies, Expr(:(=), name, copy))
+        push!(named, x => name)
+    end
+    if fresh
+        append!(group.statements, copies)
+        push!(group.statements, st)
+        push!(ctx.named, group)
+    else
+        splice!(group.statements, (k = findfirst(x -> x === st, group.statements)::Int; k:k-1), copies)
+    end
+    (; copies, definition = _rw_put_names(value, named))
+end
+function _rw_put_names(ex, named)
+    for (x, name) in named
+        _same_source(x, ex) && return name
+    end
+    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
+    Expr(ex.head, Any[_rw_put_names(a, named) for a in ex.args]...)
+end
+_rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside || f === _owned_entries || f === _owned_beside_axes
+# What `ex` copies, also as a step of a program without allocations, or `nothing`.
+function _rw_copied(ex, ctx::_RwContext)
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    _rw_is_copy(_rw_resolve(ex.args[1], @__MODULE__)) && return ex.args[2]
+    ex.args[1] === _CACHE_APPLY_ARG && length(ex.args) == 4 || return nothing
+    k = _callable_slot(ex.args[3])
+    k !== nothing && 1 <= k <= length(ctx.recipes) && ctx.recipes[k] === _owned_copy ? ex.args[4] : nothing
+end
+# The names that the call `ex` and the calls in it are given, and the entries that they read in a cell.
+function _rw_call_operands!(names::Vector{Any}, ex)
+    if ex isa Symbol || _rw_read_parts(ex) !== nothing
+        _any_of(x -> _same_source(x, ex), names) || push!(names, ex)
+        return names
+    end
+    ex isa Expr || return names
+    first_operand = ex.head !== :call ? 1 : _rw_is_broadcasted(_rw_resolve(ex.args[1], @__MODULE__)) ? 3 : 2
+    foreach(a -> _rw_call_operands!(names, a), @view ex.args[first_operand:end])
+    names
+end
+
+_rw_is_dotted_node(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
+    _rw_is_broadcasted(_rw_resolve(x.args[1], @__MODULE__))
+_rw_dots_numbers(x) = _rw_is_dotted_node(x) && _rw_numbers(_rw_resolve(x.args[2], @__MODULE__))
+_rw_numbers(f) = f === _native_mul || _any_of(g -> g === f, (+, -, *, /, \, ^)) || _rw_of_numbers(f)
+_rw_own_operation(f) = !(f isa Union) &&
+    _module_root(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) === @__MODULE__
+# Whether `op`, a function, a type, an object that can be called or a step of a program, may run a
+# function that is not Julia's own, apart from its operands. Not every operation is known.
+function _rw_runs_others(op)
+    op === nothing && return true
+    op isa NonAllocatingKernel && return true
+    op isa PreparedKernel && return _calls_others(op, nothing)
+    if _rw_own_operation(op)
+        op isa Union{Function,Type} && return false
+        return _any_of(T -> T isa Type && _may_call_others(T), typeof(op).parameters)
+    end
+    op isa Type ? op isa Union || !(_julia_function(op) || _numbers_function(op)) : _is_other_function(op)
+end
+# The functions of Julia that call nothing they are given, and those whose result holds nothing of it.
+_rw_calls_nothing(op) = op isa Function &&
+    (_any_of(g -> g === op, (Base.broadcastable, Base.Broadcast.preprocess, Base.Broadcast._broadcast_getindex)) ||
+     _symbol_in(_nameof(op), _CALL_NOTHING_ALONE))
+_rw_holds_nothing(op) = op isa Function && _rw_holds(op) === _RW_NOT_HELD || _any_of(g -> g === op,
+    (CartesianIndex, Base.simd_index, Base.simd_outer_range, Base.simd_inner_length))
+# The operation that the call `ex` makes and its operands: a function, a recipe or a step of the
+# program, or `nothing` for one that is not known.
+function _rw_operation(ex::Expr, ctx::_RwContext)
+    first_operand = ex.args[1] === _CACHE_APPLY_ARG && length(ex.args) > 3 ? 4 : 2
+    callee, args = ex.args[first_operand-1], ex.args[first_operand:end]
+    slot = _callable_slot(callee)
+    slot === nothing ? (_rw_resolve(callee, @__MODULE__), args) :
+        (1 <= slot <= length(ctx.recipes) ? ctx.recipes[slot] : nothing, args)
+end
+
+# How much of `x` can be the storage of a function: nothing, its entries where `x` is an array or a tuple of
+# its own, or `x`, which can hang on whether one of the parameters `axes` has an axis (`_rw_axis`).
+# Where the function is among the values of the names `asked`, their types tell. An
+# input of the program is taken to be no result of a function that the program calls, but for an inner program.
+const _RW_NOT_SHARED, _RW_ENTRIES_SHARED, _RW_SHARED_WITHOUT_AXIS, _RW_SHARED = 0, 1, 2, 3
+function _rw_storage_of(x, ctx::_RwContext, env)
+    asked, axes, levels = Symbol[], Symbol[], Dict{Symbol,Int}()
+    # A name can be computed from itself, as in a loop: again until nothing changes.
+    while true
+        before, seen = copy(levels), Set{Symbol}()
+        shared = _rw_storage_of!(asked, x, ctx, env, levels, seen, axes)
+        levels == before && return (; shared, asked, seen, axes)
+    end
+end
+function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, levels::Dict{Symbol,Int},
+                         seen::Set{Symbol}, axes::Vector{Symbol})::Int
+    of(a) = _rw_storage_of!(asked, a, ctx, env, levels, seen, axes)
+    # Reads all, for the names in `seen`.
+    most(all) = (n = _RW_NOT_SHARED; foreach(a -> n = max(n, of(a)), all); n)
+    entries(shared) = min(shared, _RW_ENTRIES_SHARED)
+    if x isa Symbol
+        x in seen && return get(levels, x, _RW_NOT_SHARED)
+        push!(seen, x)
+        origins = _rw_origins(ctx)
+        values = _rw_assigned_values(origins, x)
+        shared = origins.inner && haskey(origins.types, x) ? _RW_SHARED : _RW_NOT_SHARED
+        values === nothing || (shared = max(shared, most(values)))
+        shared == _RW_NOT_SHARED || (levels[x] = shared)
+        return shared
+    end
+    x isa Expr || return _RW_NOT_SHARED
+    _constant_slot(x) === nothing || return _RW_NOT_SHARED
+    inner = _rw_parts_of(x)
+    inner === nothing || return isempty(inner) ? _RW_SHARED :
+        _symbol_in(x.head, (:tuple, :vect)) ? entries(most(inner)) : most(inner)
+    x.head === :call || return _RW_SHARED
+    ask(a) = _rw_ask!(asked, a, ctx, env)
+    if _rw_copied(x, ctx) !== nothing
+        # A copy that the types decide on can be what it was given.
+        _rw_resolve(x.args[1], @__MODULE__) === _owned_copy_beside || return _RW_NOT_SHARED
+        return _all_of(ask, @view x.args[3:end]) ? of(x.args[2]) : _RW_SHARED
+    end
+    # A dotted call makes an array of its own, whose entries can be what the function gives, and
+    # `f.(Ref(x))` is what the function gives. Of functions of numbers the entries are numbers.
+    function dotted(a)
+        shared = _rw_dots_numbers(a) ? _RW_NOT_SHARED : of(a)
+        shared == _RW_NOT_SHARED && return shared
+        axis = _rw_axis(a, ctx)
+        axis.known && return _RW_ENTRIES_SHARED
+        isempty(axis.beside) || !isempty(axes) && !issetequal(axes, axis.beside) && return _RW_SHARED
+        isempty(axes) && append!(axes, axis.beside)
+        _RW_SHARED_WITHOUT_AXIS
+    end
+    _rw_materialize_step(x, ctx) && return dotted(last(x.args))
+    op, args = _rw_operation(x, ctx)
+    if op isa Recipe
+        given = most(args)
+        return length(args) == length(op.inputs) && !_calls_others(op) && _all_of(i -> ask(args[i]), _asked_inputs(op)) &&
+            given == _RW_NOT_SHARED ? _RW_NOT_SHARED : _RW_SHARED
+    end
+    _rw_holds_nothing(op) && return _RW_NOT_SHARED
+    if _rw_materializes(op) && length(args) == 1
+        return dotted(args[1])
+    elseif _rw_is_broadcasted(op)
+        f, given = _rw_resolve(first(args), @__MODULE__), most(@view args[2:end])
+        return _rw_numbers(f) || !_rw_runs_others(f) && _all_of(ask, @view args[2:end]) ? given : _RW_SHARED
+    end
+    _rw_of_numbers(op) && return _RW_NOT_SHARED
+    # A step of a program without allocations writes into an array of its own, and so do `copy` and `fill`.
+    if _nonalloc_fresh_step(op) || _rw_makes(op) !== _RW_GIVEN
+        return most(args) == _RW_NOT_SHARED && _all_of(ask, args) ? _RW_NOT_SHARED : _RW_ENTRIES_SHARED
+    end
+    length(args) == 2 && _rw_numbers(op) && return _all_of(ask, args) ? _RW_NOT_SHARED : _RW_SHARED
+    given = most(args)
+    !_rw_runs_others(op) && (_rw_own_operation(op) || _rw_calls_nothing(op) || _all_of(ask, args)) || return _RW_SHARED
+    given == _RW_NOT_SHARED || _rw_gives_operand(op) ? given : _RW_SHARED
+end
+# The functions whose result is an operand, or an array of the same entries.
+_rw_gives_operand(op) = _any_of(g -> g === op, (Base.broadcastable, Base.Broadcast.preprocess, _plate_finish_output))
+# Whether `x` has an axis, so that a dotted call that reads it makes an array: `known`, or where one of the
+# parameters `beside` has one.
+_rw_axis(x, ctx::_RwContext) = _rw_axis(x, ctx, Set{Symbol}())
+function _rw_axis(x, ctx::_RwContext, seen::Set{Symbol})::@NamedTuple{known::Bool, beside::Vector{Symbol}}
+    of(a) = _rw_axis(a, ctx, seen)
+    no, yes = (; known = false, beside = Symbol[]), (; known = true, beside = Symbol[])
+    # One operand with an axis is enough, and every value that a name can have needs one.
+    # Keep the known result type even when inference stops at the recursion.
+    # Widening a map here calls the similar method that CategoricalArrays extends.
+    function one(all)
+        axes = _vector(of, typeof(no), all)
+        beside = Symbol[]
+        foreach(a -> union!(beside, a.beside), axes)
+        _any_of(a -> a.known, axes) ? yes : (; known = false, beside)
+    end
+    function every(all)
+        open = filter!(a -> !a.known, _vector(of, typeof(no), all))
+        isempty(all) ? no : isempty(open) ? yes : length(open) == 1 ? only(open) : no
+    end
+    if x isa Symbol
+        x in seen && return no
+        push!(seen, x)
+        origins = _rw_origins(ctx)
+        T, values = get(origins.types, x, nothing), _rw_assigned_values(origins, x)
+        T === nothing && return values === nothing ? no : every(values)
+        return values !== nothing ? no : _has_axis(T) ? yes : (; known = false, beside = [x])
+    end
+    x isa Expr || return no
+    inner = _rw_parts_of(x)
+    inner === nothing || return _symbol_in(x.head, (:tuple, :vect)) ? yes : every(inner)
+    x.head === :call || return no
+    copied = _rw_copied(x, ctx)
+    copied === nothing || return of(copied)
+    _rw_materialize_step(x, ctx) && return of(last(x.args))
+    op, args = _rw_operation(x, ctx)
+    _rw_is_broadcasted(op) && return one(args[2:end])
+    (_rw_materializes(op) || _rw_gives_operand(op)) && !isempty(args) ? of(last(args)) : no
+end
+# The expressions one of which the value of `ex` is or is made of, where `ex` is no call: the
+# arms of a branch, the last statement of a block, `x[i]` as a call. `nothing` for a call, and none
+# where it is not known.
+function _rw_parts_of(ex::Expr)
+    if ex.head === :let
+        peeled = _rw_peel_let(ex, _ -> true)
+        return peeled === nothing ? Any[] : Any[peeled]
+    elseif ex.head === :block
+        parts = _rw_read_parts(ex)
+        parts === nothing || return Any[parts[2]]
+        assigns = _all_of(a -> a isa LineNumberNode || Meta.isexpr(a, :(=)), @view ex.args[1:end-1])
+        return isempty(ex.args) || !assigns ? Any[] : Any[last(ex.args)]
+    elseif ex.head === :if || ex.head === :elseif
+        return length(ex.args) == 3 ? ex.args[2:3] : Any[]
+    elseif ex.head === :ref
+        return Any[Expr(:call, GlobalRef(Base, :getindex), ex.args...)]
+    end
+    _symbol_in(ex.head, (:tuple, :vect)) && !isempty(ex.args) ? ex.args : nothing
+end
+# Puts the names that `x` reads and that may hold a function into `asked`, and gives `false` where `x`
+# can hold one whatever the types of these are.
+function _rw_ask!(asked::Vector{Symbol}, x, ctx::_RwContext, env)
+    if x isa Symbol
+        _rw_is_data(x, ctx) && return true
+        _rw_available(x, ctx, env) || return false
+        x in asked || push!(asked, x)
+        return true
+    end
+    x isa Expr || return _rw_is_data(x, ctx)
+    x.head === :tuple && return _all_of(a -> _rw_ask!(asked, a, ctx, env), x.args)
+    x.head === :call || return false
+    op, args = _rw_operation(x, ctx)
+    !(op isa Recipe) && !_rw_runs_others(op) && _all_of(a -> _rw_ask!(asked, a, ctx, env), args)
+end
+# Whether `x` holds no function, by the declared types of the parameters and by what computes it. With `given`,
+# parameters of another type go there.
+function _rw_is_data(x, ctx::_RwContext)
+    x isa Symbol || return _rw_is_data(x, ctx, Set{Symbol}())
+    known = _rw_origins(ctx).data
+    get!(known, x) do
+        seen = Set{Symbol}()
+        data = _rw_is_data(x, ctx, seen)
+        data && foreach(name -> known[name] = true, seen)
+        data
+    end
+end
+function _rw_is_data(x, ctx::_RwContext, seen::Set{Symbol}, given::Union{Nothing,Set{Symbol}} = nothing)
+    of(a) = _rw_is_data(a, ctx, seen, given)
+    if x isa Symbol
+        x in seen && return true
+        push!(seen, x)
+        origins = _rw_origins(ctx)
+        values = _rw_assigned_values(origins, x)
+        T = get(origins.types, x, nothing)
+        if T === nothing ? values === nothing : T === Any || _may_call_others(T)
+            given !== nothing && x in ctx.params || return false
+            push!(given, x)
+        end
+        return values === nothing || _all_of(of, values)
+    end
+    if !(x isa Expr)
+        f = x isa GlobalRef ? _rw_resolve(x, @__MODULE__) : x
+        f === nothing && return x === nothing
+        return f isa Function && _rw_own_operation(f) || !_is_other_function(f)
+    end
+    _constant_slot(x) === nothing || return false
+    inner = _rw_parts_of(x)
+    inner === nothing || return !isempty(inner) && _all_of(of, inner)
+    x.head === :call || return false
+    copied = _rw_copied(x, ctx)
+    copied === nothing || return of(copied)
+    _rw_materialize_step(x, ctx) && return _rw_dots_numbers(last(x.args)) || of(last(x.args))
+    op, args = _rw_operation(x, ctx)
+    op isa Recipe && return !_calls_others(op) && !_holds_function(op.op) && _all_of(of, args)
+    _rw_materializes(op) && length(args) == 1 && _rw_dots_numbers(args[1]) && return true
+    _rw_of_numbers(op) || _rw_holds_nothing(op) || !_rw_runs_others(op) && _all_of(of, args)
+end
+# How many calls in the program may run a function that is not Julia's own.
+function _rw_call_count(ctx::_RwContext)
+    origins = _rw_origins(ctx)
+    origins.calls[] < 0 && (origins.calls[] = _rw_count_calls(origins.body, ctx))
+    origins.calls[]
+end
+function _rw_count_calls(ex, ctx::_RwContext)::Int
+    ex isa _PlateProgram && return (_rw_origins(ctx).certain[] = true; 2)
+    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return 0
+    n = 0
+    foreach(a -> n += _rw_count_calls(a, ctx), ex.args)
+    n + (ex.head === :call && !isempty(ex.args) && _rw_calls_other(ex, ctx))
+end
+function _rw_calls_other(ex::Expr, ctx::_RwContext)
+    _rw_calls_other(ex, ctx, a -> _rw_is_data(a, ctx)) || return false
+    origins = _rw_origins(ctx)
+    origins.certain[] |= _rw_calls_other(ex, ctx, a -> _rw_is_data(a, ctx, Set{Symbol}(), origins.given))
+    true
+end
+function _rw_calls_other(ex::Expr, ctx::_RwContext, @nospecialize(data))
+    Meta.isexpr(ex.args[1], (:function, :->)) && return false    # its body is read by itself
+    op, args = _rw_operation(ex, ctx)
+    op isa Recipe && return _calls_others(op) || length(args) != length(op.inputs) ||
+        !_all_of(i -> data(args[i]), _asked_inputs(op))
+    _rw_numbers(op) && return false
+    if _rw_is_broadcasted(op)
+        f = _rw_resolve(first(args), @__MODULE__)
+        return !_rw_numbers(f) && _rw_runs_others(f) || !_all_of(data, @view args[2:end])
+    end
+    # What a call in the operands of a function of this package runs is counted there.
+    _rw_runs_others(op) || (_rw_own_operation(op) ? !_all_of(a -> a isa Expr || data(a), args) :
+        !_rw_calls_nothing(op) && !_all_of(data, args))
 end
 
 # --- naming a definition's operands -------------------------------------------
@@ -2772,6 +3285,8 @@ end
 # called is needed, and the rest of the definition keeps the form the rules
 # read (`1 / (1 + exp(v1))`). A definition no rewrite read through gets its
 # authored statement back (`_rw_restore_named!`).
+const _RW_OPERAND = "#stable_operand#"
+_rw_is_operand_name(name::Symbol) = startswith(String(name), _RW_OPERAND)
 struct _RwNamed
     statements::Vector{Any}
     names::Vector{Symbol}
@@ -2850,6 +3365,9 @@ _rw_dotted_inner(ex) = Meta.isexpr(ex, :call, 3) &&
 # again as it is (`_rw_movable_arithmetic`): an undotted call, as the matrix
 # product in `logistic.(a .+ X * b)`.
 function _rw_hides_call(x)
+    # Indexing is an undotted call too. Keep its result where it was read,
+    # including any checks or user-defined getindex, just as for f(x).
+    Meta.isexpr(x, :ref) && return true
     x isa Expr && x.head === :call && length(x.args) >= 2 || return false
     f = _rw_resolve(x.args[1], @__MODULE__)
     _rw_is_broadcasted(f) && return _any_of(_rw_hides_call, x.args[3:end])
@@ -2987,10 +3505,23 @@ end
 
 # A new name holding `value`, numbered in the walk's order (as `_rw_fresh`).
 function _rw_name!(group::_RwNamed, value, ctx::_RwContext)
-    name = Symbol("#stable_operand#", length(ctx.named) + 1, "#", length(group.names) + 1)
-    push!(group.names, name)
+    name = _rw_operand_name(group, length(ctx.named) + 1, ctx)
     push!(group.statements, Expr(:(=), name, value))
+    _rw_name!(group, name, value, ctx)
+end
+# The next name of the group with number `n`. The program can have some already, from an earlier pass.
+function _rw_operand_name(group::_RwNamed, n::Int, ctx::_RwContext)
+    k = length(group.names) + 1
+    while true
+        name = Symbol(_RW_OPERAND, n, "#", k)
+        _symbol_get(ctx.counts, name, 0) == 0 && return name
+        k += 1
+    end
+end
+function _rw_name!(group::_RwNamed, name::Symbol, value, ctx::_RwContext)
+    push!(group.names, name)
     ctx.program.asks isa _RwTypes && push!(ctx.program.asks.made, name => value)
+    _rw_origins(ctx).values[name] = Any[value]
     ctx.counts[name] = 1
     name
 end
@@ -3001,11 +3532,15 @@ function _rw_restore_named!(body, ctx::_RwContext)
     isempty(ctx.named) && return body
     reads = _rw_reads!(Dict{Symbol,Int}(), body)
     authored = IdDict{Any,_RwNamed}()
-    for group in ctx.named
+    # The last first: its operands can be the names of an earlier one (`_rw_keep_operands`).
+    for k in length(ctx.named):-1:1
+        group = ctx.named[k]::_RwNamed
         own = Dict{Symbol,Int}()
         foreach(st -> _rw_reads!(own, st), group.statements)
-        _all_of(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) &&
-            (authored[first(group.statements)] = group)
+        _all_of(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) || continue
+        authored[first(group.statements)] = group
+        foreach(((name, n),) -> reads[name] = _symbol_get(reads, name, 0) - n, own)
+        _rw_reads!(reads, group.authored)
     end
     isempty(authored) || _rw_restore_blocks!(body, authored)
     body
@@ -3071,6 +3606,7 @@ function _rw_pure(rhs, ctx::_RwContext)
     rhs isa Symbol && return true
     rhs isa Expr || return false
     _rw_materialize_step(rhs, ctx) && return _rw_pure(last(rhs.args), ctx)
+    _rw_copied(rhs, ctx) === nothing || return _all_of(a -> a isa Symbol, @view rhs.args[rhs.args[1] === _CACHE_APPLY_ARG ? (4:4) : (2:end)])
     if rhs.head === :let
         length(rhs.args) == 2 || return false
         bindings, body = rhs.args
@@ -3277,7 +3813,8 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         asks = _RwTypes(ast.args[2], inputs)
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks)
+               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks,
+               origins = _RwOrigins(ast.args[1], ast.args[2]))
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions

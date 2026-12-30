@@ -161,7 +161,7 @@ function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild,
     ctx.active === nothing && return (nothing, R)
     plan = child.kernel.plan
     length(plan.have) == length(types) && _nonallocating_plan_supported(plan) || return nothing
-    kernel = _prepare_nonallocating(plan, ctx.cache_apply)
+    kernel = _as_inner_program(_prepare_nonallocating, plan, ctx.cache_apply)
     # Its results are the child's own. A program whose types differ there, or
     # that keeps nothing, has no use.
     _static_type(kernel, types...) === R || return nothing

@@ -903,10 +903,11 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 
 # With `moved`, a set of the body's own locals, each top-level statement
 # assigning one of them goes to `prefix` instead, renamed alike: the caller
-# runs those once, before the embedded statements (`_authored_scan_step`).
+# runs those once, before the embedded statements (`_authored_scan_step`). `kept` are the
+# locals whose values are kept as copies (`_kept_locals`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
-                              moved = nothing, prefix = nothing)
+                              moved = nothing, prefix = nothing, kept = nothing)
     ast.head === :function || throw(ArgumentError(
         "nested preparation requires an RK-generated function expression"))
     signature, body = ast.args
@@ -959,12 +960,41 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     _any_of(statement -> statement isa Expr && statement.head === :return,
         bodyargs[1:(return_index - 1)]) && throw(ArgumentError(
             "embedded RK kernel has an early return"))
-    for statement in bodyargs[1:(return_index - 1)]
+    # A plate first binds an uninitialized buffer and finishes it after its
+    # loop. Only the completed array can be read to keep its entries.
+    finished = Dict{Symbol,Int}()
+    if kept !== nothing && !isempty(kept) && moved === nothing
+        for i in 1:(return_index - 1)
+            name = _assignment_symbol(bodyargs[i])
+            name === nothing && continue
+            form = _symbol_get(kept, name, false)
+            form isa Vector{Any} && isempty(form) && (finished[name] = i)
+        end
+    end
+    for i in 1:(return_index - 1)
+        statement = bodyargs[i]
         statement isa LineNumberNode && continue
-        target = moved !== nothing && statement isa Expr && statement.head === :(=) &&
-            statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved) ?
-            prefix : statements
-        push!(target, _rewrite_embedded(statement, names, op_offset))
+        assigned = _assignment_symbol(statement)
+        keep = kept === nothing || assigned === nothing || get(finished, assigned, i) != i ?
+            false : _symbol_get(kept, assigned, false)
+        if keep isa Vector{Any}
+            # An operand that the statement no longer spells is not asked: it gets the copy.
+            read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
+            keep = _all_of(a -> _symbol_in(a, read), keep) ?
+                Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
+        end
+        append!(moved !== nothing && assigned !== nothing && _symbol_in(assigned, moved) ? prefix : statements,
+                _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
+        # A scan can assign its trajectory or a reader in the arms of an
+        # emptiness test. One statement can also assign two values.
+        several = Meta.isexpr(statement, :(=), 2) && Meta.isexpr(statement.args[1], :tuple)
+        kept !== nothing && moved === nothing && (several || Meta.isexpr(statement, :if)) && !isempty(kept) || continue
+        for name in _local_symbols!(Set{Symbol}(), statement)
+            keep = _symbol_get(kept, name, false)
+            keep === true || keep isa Vector{Any} && (several || isempty(keep)) || continue
+            append!(statements, _kept_statements(Expr(:(=), names[name], names[name]),
+                keep === true || Any[_rewrite_embedded(a, names, op_offset) for a in keep]))
+        end
     end
     returned = _rewrite_embedded(
         bodyargs[return_index].args[1], names, op_offset)
@@ -1145,7 +1175,7 @@ end
 # are the separate `prefix`, which a lowering runs once before its first step
 # and only when a step runs.
 function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry,
-                             output; strips = nothing, type_offset = nothing)
+                             output; strips = nothing, type_offset = nothing, given = nothing)
     step = op.kernel
     # `A` marks the atomic operands: index 1 (the carry seed) plus the `Ref`
     # shareds.  The iterated sequences are the remaining operand indices; each is
@@ -1179,11 +1209,13 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
     step_ast = strips !== nothing && !isempty(strips.hoisted) ?
         _scan_hoisted_rewrite(step.ast, strips, index) : step.ast
     moved = _authored_scan_invariant_locals(op, step_ast)
+    step_ast = _scan_moved_operands(op, step_ast, moved, given)
     prefix = Any[]
     append!(arguments, _scan_shared_arguments!(prefix, moved,
         Any[callargs[i] for i in shared_positions]))
     step_statements = _embedded_statements(
-        step_ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix)
+        step_ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
+        kept = _scan_kept_locals(op, moved, given))
     step_body = Expr(:block, elements..., step_statements...)
     # The step's static output type for an empty sequence: the step's argument
     # types are the carry seed, one element of each sequence and the shared
@@ -1194,7 +1226,7 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
         push!(step_input_types, Expr(:call, eltype_ref, callargs[i]))
     end
     for i in shared_positions
-        push!(step_input_types, Expr(:call, typeof_ref, callargs[i]))
+        push!(step_input_types, _scan_shared_type(callargs[i]))
     end
     carry_type, output_type = _authored_scan_step_types(step, step_input_types,
                                                         offset; type_offset)
@@ -1218,7 +1250,8 @@ end
 #
 # A statement moves only when it is the one binding of its own local (no other
 # statement assigns or declares it), and every name it reads from the step is
-# a shared parameter or the local of an earlier moved statement.
+# a shared parameter or the local of an earlier moved statement. The names that a
+# rewrite gave its operands (`_rw_is_operand_name`) are no recipes: they move with it.
 function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
     moved = Set{Symbol}()
     step = op.kernel
@@ -1245,18 +1278,60 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
     end
     allowed = Set{Symbol}(params[i] for i in shared)
     dynamic = union!(Set{Symbol}(keys(bindings)), params)
+    operands = Dict{Symbol,Set{Symbol}}()    # with the operands that each reads itself
     for s in statements
         s isa Expr && s.head === :(=) && s.args[1] isa Symbol || continue
         name = s.args[1]
-        _symbol_in(name, candidates) && _symbol_get(bindings, name, 0) == 1 || continue
-        rhs = s.args[2]
+        operand = _rw_is_operand_name(name)
+        (operand || _symbol_in(name, candidates)) && _symbol_get(bindings, name, 0) == 1 || continue
+        # What an operand asks besides is answered there (`_scan_moved_operands`).
+        rhs = operand && _asks_beside(s.args[2]) ? s.args[2].args[2] : s.args[2]
         reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
-        any(r -> r in dynamic && !(r in allowed), reads) && continue
-        push!(moved, name)
-        push!(allowed, name)
+        _any_of(r -> r in dynamic && !(r in allowed) && !haskey(operands, r), reads) && continue
+        own = Set{Symbol}()
+        foreach(r -> haskey(operands, r) && union!(push!(own, r), operands[r]), reads)
+        operand && (operands[name] = own; continue)
+        push!(own, name)
+        union!(moved, own)
+        union!(allowed, own)
     end
     moved
+end
+
+# The program `ast` of a step, where an operand moved ahead of the loop no longer asks for the type of the
+# carry or of an entry, which has no value there. The type that the kernel declares for the entries answers, and
+# else the operand is a copy: a later carry can hold a function that the first one does not.
+_asks_beside(ex) = Meta.isexpr(ex, :call) && ex.args[1] == GlobalRef(@__MODULE__, :_owned_copy_beside)
+function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
+    _any_of(_rw_is_operand_name, moved) || return ast
+    signature, body = ast.args
+    params = Symbol[_signature_name(p) for p in signature.args[3:end]]
+    there = union!(Set{Symbol}(moved), (params[i] for i in _scan_shared_parameters(op)))
+    types = _given_types(op, given)
+    data = Set{Symbol}()
+    types === nothing || foreach(2:length(params)) do k
+        types[k] === Any || _may_call_others(types[k]) || push!(data, params[k])
+    end
+    function answered(s)
+        Meta.isexpr(s, :(=), 2) && _symbol_in(s.args[1], moved) && _rw_is_operand_name(s.args[1]) &&
+            _asks_beside(s.args[2]) || return s
+        call = s.args[2]
+        asked = filter(a -> !_symbol_in(a, data), call.args[3:end])
+        value = isempty(asked) ? call.args[2] : _all_of(a -> _symbol_in(a, there), asked) ?
+            Expr(:call, call.args[1], call.args[2], asked...) : _owned_argument(call.args[2])
+        Expr(:(=), s.args[1], value)
+    end
+    Expr(ast.head, signature, Expr(body.head, Any[answered(s) for s in body.args]...))
+end
+
+# Of the locals `moved` ahead of a scan, those whose value the steps' own calls may write
+# over (`_reused_recipes`), with `true` or the names of the operands that decide it. `given` holds the
+# inputs of the scan's recipe, where they are known.
+function _scan_kept_locals(op::_AuthoredScanOp, moved, given)
+    isempty(moved) && return nothing
+    sp = op.kernel.plan
+    filter!(entry -> _symbol_in(first(entry), moved), _kept_locals(sp, eachindex(sp.recipes), sp, _given_types(op, given)))
 end
 
 # The positions of a scan step's shared parameters among its HAVE ports
@@ -1317,14 +1392,14 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
                                       pointwise_recycled = nothing,
                                       type_offset = nothing, strips = nothing,
                                       terminals = nothing, columns = nothing,
-                                      element_type = nothing, typed::Bool = false)
+                                      element_type = nothing, typed::Bool = false, given = nothing)
     _scan_has_history(op) && return _lower_authored_scan_history_native!(
-        body, op, callargs, lhs, offset; recycled, typed)
+        body, op, callargs, lhs, offset; recycled, typed, given)
     indices, index, carry, output, output_type, position = gensym.((:scan_indices,
         :scan_index, :scan_carry, :scan_output, :scan_output_type, :scan_position))
     (; seqs, xs, step_body, prefix, inferred_output_type, inferred_carry_type) =
         _authored_scan_step(op, callargs, offset, index, carry, output; strips,
-                            type_offset)
+                            type_offset, given)
     typeof_ref = GlobalRef(Base, :typeof)
     invariant = Any[]
     # `typing` runs before the emptiness branch: it binds the inferred output
@@ -1485,7 +1560,7 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         # the materialized scan and its original source callables.
         fallback = Expr(:block)
         _lower_authored_scan_native!(fallback, op, callargs, terminals.scan_lhs,
-            offset; recycled, type_offset)
+            offset; recycled, type_offset, given)
         for term in terminals.items
             input = terminals.scan_lhs
             if term.transform !== nothing
@@ -1564,7 +1639,7 @@ end
 # when the body is compiled; otherwise the ordinary scan and the reader's own
 # call `reader_call` run.
 function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
-        offset, demand, reader_args, lhs, reader_call; type_offset = nothing)
+        offset, demand, reader_args, lhs, reader_call; type_offset = nothing, given = nothing)
     # Binding and source splitting can lift `lo:hi` into a reader argument.
     # Its concrete type selects slice demand here; integer and other index
     # arguments retain the existing element/fallback path. Inspect the range
@@ -1582,9 +1657,9 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
             hi = Expr(:call, GlobalRef(Base, :last), parameter)))::NamedTuple
         range_body, element_body = Expr(:block), Expr(:block)
         _lower_authored_scan_slice_native!(range_body, op, callargs, offset,
-            window, arguments, lhs, reader_call; type_offset)
+            window, arguments, lhs, reader_call; type_offset, given)
         _lower_authored_scan_slice_native!(element_body, op, callargs, offset,
-            element, arguments, lhs, reader_call; type_offset)
+            element, arguments, lhs, reader_call; type_offset, given)
         push!(body.args, Expr(:if, :($argument isa $(UnitRange{Int})),
                              range_body, element_body))
         return body
@@ -1592,7 +1667,7 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
     indices, index, carry, output = gensym.((:scan_indices, :scan_index,
         :scan_carry, :scan_output))
     (; seqs, xs, step_body, prefix, inferred_output_type, inferred_carry_type) =
-        _authored_scan_step(op, callargs, offset, index, carry, output; type_offset)
+        _authored_scan_step(op, callargs, offset, index, carry, output; type_offset, given)
     init = Int(_scan_includes_init(op))
     seed = callargs[1]
     # Evaluate each reader argument once, as its call would.
@@ -1610,7 +1685,7 @@ function _lower_authored_scan_slice_native!(body, op::_AuthoredScanOp, callargs,
 
     ordinary = Expr(:block)
     trajectory = gensym(:scan_trajectory)
-    _lower_authored_scan_native!(ordinary, op, callargs, trajectory, offset; type_offset)
+    _lower_authored_scan_native!(ordinary, op, callargs, trajectory, offset; type_offset, given)
     ordinary_args = copy(reader_args)
     ordinary_args[demand.position] = trajectory
     push!(ordinary.args, Expr(:(=), lhs, Expr(:call, reader_call, ordinary_args...)))
@@ -1769,7 +1844,7 @@ end
 # they wrote, not what the local's type makes of it.
 function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callargs,
                                               lhs, offset; recycled = nothing,
-                                              typed::Bool = false)
+                                              typed::Bool = false, given = nothing)
     lhs === nothing && throw(ArgumentError(
         "a `history =` scan materializes its output vector"))
     buffer = typed ? gensym(:scan_history_buffer) : lhs
@@ -1792,7 +1867,8 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
         Any[callargs[i] for i in shared_positions]))
     push!(arguments, earlier)
     step_body = _embedded_statements(
-        step.ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix)
+        _scan_moved_operands(op, step.ast, moved, given), arguments, Expr(:tuple, carry, output), offset;
+        moved, prefix, kept = _scan_kept_locals(op, moved, given))
     module_ref(name) = GlobalRef(@__MODULE__, name)
     start = gensym(:scan_history_offset)
     record = Any[
@@ -1810,7 +1886,7 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
     typeof_ref, eltype_ref = GlobalRef(Base, :typeof), GlobalRef(Base, :eltype)
     input_types = Any[:($typeof_ref($(callargs[1])))]
     append!(input_types, Any[:($eltype_ref($(callargs[i]))) for i in iterated_positions])
-    append!(input_types, Any[:($typeof_ref($(callargs[i]))) for i in shared_positions])
+    append!(input_types, Any[_scan_shared_type(callargs[i]) for i in shared_positions])
     push!(input_types, :($typeof_ref($earlier)))
     carry_type = something(first(_authored_scan_step_types(step, input_types, offset)), Any)
     typing = Expr(:block)
@@ -2474,7 +2550,7 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
     end
     if isempty(outer) || _any_of(_plate_shares_array_work, records)
         emit_plates!(body, false, false; ordinary = true)
-        return _lower_authored_scan_native!(body, op, callargs, lhs, offset;
+        return _lower_authored_scan_native!(body, op, callargs, lhs, offset; given = scan_recipe.inputs,
                                             type_offset, recycled, columns, element_type)
     end
     lo, hi, axis = gensym(:strip_lo), gensym(:strip_hi), gensym(:strip_axis)
@@ -2491,11 +2567,11 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
             $lo + $(GlobalRef(@__MODULE__, :_PLATE_STRIP)) - 1,
             $(GlobalRef(Base, :last))($axis))))
     emit_plates!(bind_views(fused), true, false)
-    _lower_authored_scan_native!(fused, op, callargs, lhs, offset; type_offset,
+    _lower_authored_scan_native!(fused, op, callargs, lhs, offset; type_offset, given = scan_recipe.inputs,
         recycled, columns, element_type, strips = (; positions, lo, hi, axis, refill,
                                        hoisted = hoisting.lhs))
     ordinary = emit_plates!(Expr(:block), false, false; ordinary = true)
-    _lower_authored_scan_native!(ordinary, op, callargs, lhs, offset; type_offset,
+    _lower_authored_scan_native!(ordinary, op, callargs, lhs, offset; type_offset, given = scan_recipe.inputs,
                                  recycled, columns, element_type)
     ready = Expr(:call, GlobalRef(@__MODULE__, :_plate_strip_ready), outer..., others...)
     isempty(hoisting.types) || (ready = Expr(:&&, ready,
@@ -3253,9 +3329,72 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     Plan(p.graph, p.have, p.want, selected, producer, p.cost, p.candidates)
 end
 
+# When both assignments are selected, the untyped one can provide the
+# original value to a typed local. Only the local converts. Sharing any
+# earlier would let a supplied value of one port bypass the other call.
+function _share_local_calls(p::Plan)
+    eligible(r) = !r.effectful && length(r.outputs) == 1 && r.cse_key !== nothing &&
+        !_authored_key(r.cse_key) && !_kernel_call_boundary(r)
+    typed(r) = eligible(r) && _assigned_type(only(r.outputs)) !== Any
+    any(typed, p.recipes) || return p
+
+    # Neither call may move ahead of its own check. Do not extend the
+    # lifetime of an array that a later call could overwrite, either.
+    g = p.graph
+    protected = Set{ValueId}()
+    for c in p.checks
+        if c.f isa _AuthoredCallCheck
+            union!(protected, _operand_ids(g, c.f.body))
+        else
+            push!(protected, canon_id(g, c.input))
+        end
+    end
+    key(r) = (r.cse_key, _operand_ids(g, r.inputs))
+    raw = Dict{Any,Int}()
+    for (i, r) in enumerate(p.recipes)
+        eligible(r) || continue
+        v = only(r.outputs)
+        v.declaration === nothing && _holds_no_array(valtype(v)) &&
+            !(canon_id(g, v.id) in protected) && (raw[key(r)] = i)
+    end
+    isempty(raw) && return p
+
+    sources = Dict{Int,Recipe}()
+    for (i, r) in enumerate(p.recipes)
+        typed(r) && !(canon_id(g, only(r.outputs).id) in protected) || continue
+        j = get(raw, key(r), 0)
+        j == 0 && continue
+        # A later input check can narrow an untyped result's apparent
+        # type. A call in between could reuse its storage even then.
+        between = @view p.recipes[min(i,j)+1:max(i,j)-1]
+        any(q -> q.effectful || _calls_others(q) || !isempty(_asked_inputs(q)), between) && continue
+        sources[r.id] = p.recipes[j]
+    end
+    isempty(sources) && return p
+    selected = Recipe[]
+    emitted = Set{Int}()
+    for r in p.recipes
+        r.id in emitted && continue
+        source = get(sources, r.id, nothing)
+        if source !== nothing
+            # Compute the common expression where it first occurs.
+            if !(source.id in emitted)
+                push!(selected, source)
+                push!(emitted, source.id)
+            end
+            v = only(source.outputs)
+            r = Recipe(r.id, (v,), r.outputs, identity, 0.0, nothing, false,
+                       Expr(:call, GlobalRef(Base, :identity), v.name))
+        end
+        push!(selected, r)
+        push!(emitted, r.id)
+    end
+    Plan(g, p.have, p.want, selected, _producers(g, selected), p.cost, p.candidates, p.checks)
+end
+
 # Both backend products keep plate boundaries until lowering. Shared cell work
 # belongs inside its plate's nonempty-domain guard, not in the enclosing plan.
-_lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
+_lowering_plan(p::Plan) = _fuse_authored_plate_chains(_share_local_calls(p))
 
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
@@ -4909,7 +5048,8 @@ function _native_plate_inline_arm(entry, by_name, declarations)
             push!(invariant, output)
             T = _assigned_type(q, outval)
             push!(declarations, Expr(:local, T === Any ? local_name : Expr(:(::), local_name, T)))
-            push!(once.args, Expr(:(=), local_name, call))
+            # Later cells read it after other calls (`_kept_form`).
+            append!(once.args, _kept_statements(Expr(:(=), local_name, call), _kept_form(q, args)))
         else
             q.op isa _BoundConstant ||
                 _declare_typed_output!(cell, outval, local_name, cell_declared)
@@ -5845,6 +5985,7 @@ Base.@nospecializeinfer function _plate_shared_invariants(
     # every copy of the cells reads it, and none declares it again
     # (`_lower_authored_plate_loop_native!`).
     declared = Set{Symbol}()
+    reused = _reused_recipes(inner, _given_types(callvalues, atomic))
     for (recipe_index, recipe) in enumerate(inner.recipes)
         output = only(recipe.outputs)
         cid = canon_id(g, output.id)
@@ -5858,9 +5999,11 @@ Base.@nospecializeinfer function _plate_shared_invariants(
             held[cid] = out
             recipe.op isa _BoundConstant ||
                 _declare_typed_output!(statements, output, out, declared)
+            written = length(statements.args)
             _lower_plate_recipe_native!(statements, recipe, args, out,
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), nothing;
                 slot_inlines = _inline_sources_enabled())
+            _keep_last!(statements, written, get(reused, recipe_index, false), args, out)
         end
         cid == last && break
     end
@@ -5895,7 +6038,7 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
     end
     if recipe.op isa _AuthoredScanOp
         _lower_authored_scan_native!(body, recipe.op, args, out, slots.offset;
-                                     slots.type_offset, recycled)
+                                     slots.type_offset, recycled, given = recipe.inputs)
         return body
     end
     # The destination form reads each argument where its source does, so
@@ -6010,8 +6153,9 @@ end
 # The type a value of type `T` has once assigned to a local of type `D`.
 _assigned_value_type(@nospecialize(D), @nospecialize(T)) =
     D === Any ? T : isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
-function _declared_body_type(declared, recipe, output, T)
-    D = declared ? _assigned_type(recipe, output) : Any
+_declared_body_type(declared, recipe, output, T) =
+    _declared_body_type(declared ? _assigned_type(recipe, output) : Any, T)
+function _declared_body_type(D, T)
     D === Any && return T
     isconcretetype(D) && return D
     # An abstract declaration can still change the value's concrete type,
@@ -6295,7 +6439,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
             arguments = Any[_lane_argument(program, last(pair)) for pair in kept]
             append!(region_lanes.lanes, (lane for (_, lane) in lanes if first(lane) in arguments))
         end
-        push!(regions, (; region.indices, ast = program, offset = length(runtime_ops),
+        push!(regions, (; region.indices, kept = _kept_locals(inner, region.indices, q, _given_types(callvalues, atomic)), ast = program, offset = length(runtime_ops),
                         inputs = q.have, outputs = q.want, slot_arguments = arguments,
                         slots = Symbol[slot for slot in arguments if slot isa Symbol]))
         append!(runtime_ops, _table_ops(region_constants, region_callables, region_recipes))
@@ -6712,6 +6856,12 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         bound, total_seed, contract_types)
 end
 
+# The type of a shared value of a plate or a scan, in code: `Type{Float64}` for `Float64`, by
+# which Julia types the cells and the steps that build an array of it.
+_shared_type(arg, holds_type::Bool) =
+    Expr(:call, holds_type ? GlobalRef(Core, :Typeof) : GlobalRef(Base, :typeof), arg)
+_plate_shared_type(arg, value) = _shared_type(arg, valtype(value) <: Type)
+_scan_shared_type(arg) = _shared_type(arg, arg isa Symbol && arg in get(task_local_storage(), _TYPE_NAMES, ()))
 # Append a cell kernel's operations to the table and build the type expression
 # of every cell value from the argument types.
 Base.@nospecializeinfer function _plate_cell_types!(
@@ -6745,10 +6895,10 @@ Base.@nospecializeinfer function _plate_cell_types!(
         cid = canon_id(inner.graph, input.id)
         plate_type_exprs[cid] =
             (position in atomic || valtype(callvalues[position]) <: Number) ?
-                Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+                _plate_shared_type(callargs[position], callvalues[position]) :
                 Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
-            Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+            _plate_shared_type(callargs[position], callvalues[position]) :
             # Rows the compiler keeps unevaluated have the type of the array
             # they stand for: each of their reads returns its element type.
             Expr(:call, GlobalRef(@__MODULE__, :_plate_guard_argument_type),
@@ -7202,6 +7352,14 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         end
     end
     cells || append!(body.args, share_tables)
+    # What the plate computes once for several cells, a later cell reads after other
+    # calls: it is kept as a copy where one of those may write over it (`_kept_form`).
+    reused = _reused_recipes(inner, _given_types(callvalues, atomic))
+    function lower_kept!(block, recipe_index, args, out, operation, looped)
+        written = length(block.args)
+        lower_recipe!(block, recipe_index, args, out, operation, looped)
+        _keep_last!(block, written, get(reused, recipe_index, false), args, out)
+    end
     function lower_recipe!(block, recipe_index, args, out, operation, looped)
         # `getfield`, not `.`: the cell is `Any`, and a property read would
         # compile once per plate's record type.
@@ -7223,7 +7381,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             input, index, looped) for input in scan_recipe.inputs]
         slots = getfield(c, :scan_offsets)[scan_index]
         _lower_authored_scan_slice_native!(block, scan_recipe.op, scan_args,
-            slots.offset, demand, args, out, operation; slots.type_offset)
+            slots.offset, demand, args, out, operation; slots.type_offset, given = scan_recipe.inputs)
     end
     # The first cell up to its late invariants, ahead of the cell loop
     # (`late_prologue`): the late invariants are then computed above the loop,
@@ -7314,7 +7472,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             args = Any[_authored_plate_scalar_ref(
                 inner, locals, callargs, callvalues, prepared_arguments, atomic,
                 input, index, false) for input in recipe.inputs]
-            lower_recipe!(invariants, recipe_index, args, out,
+            lower_kept!(invariants, recipe_index, args, out,
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), false)
         end
     end
@@ -7357,7 +7515,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         args = Any[_authored_plate_scalar_ref(
             inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
             input, first_cell, !late) for input in recipe.inputs]
-        lower_recipe!(block, recipe_index, args,
+        (late ? lower_kept! : lower_recipe!)(block, recipe_index, args,
             head_locals[canon_id(inner.graph, only(recipe.outputs).id)],
             Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
     end
@@ -7369,7 +7527,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             input, first_cell, false) for input in region.inputs]
         result = gensym(:plate_shared_region)
         append!(block.args, _embedded_statements(region.ast,
-            [args; region.slot_arguments], result, region.offset))
+            [args; region.slot_arguments], result, region.offset; region.kept))
         for (k, output) in enumerate(region.outputs)
             id = canon_id(inner.graph, output.id)
             bound !== nothing && haskey(bound, id) && continue
@@ -7507,7 +7665,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                         operation, args, recipe.inputs,
                         arm.names, arm.slots, shared, declarations)))
             else
-                lower_recipe!(assignments, recipe_index, args, out, operation, true)
+                once = late || !_authored_plate_unconditional_group(
+                    roots, root_positions, atomic, callvalues)
+                (once ? lower_kept! : lower_recipe!)(assignments, recipe_index, args, out,
+                    operation, true)
             end
         end
         isempty(assignments.args) && continue
@@ -8854,20 +9015,22 @@ end
 # Mutually exclusive versions of one plate do not add a second plate to a
 # call. Count the largest path through branches, so retaining an optimized
 # and a literal arm preserves the original single-plate inlining choice.
+# The result is declared and `_sum_of` is a loop: a package that extends `sum` for its own values
+# would else discard the compiled code of all callers (test_nonallocating_image_invalidation.jl).
 _program_plate_count(node) = 0
-function _program_plate_count(node::Expr)
+function _program_plate_count(node::Expr)::Int
     node.head === :quote && return 0
     _is_plate_block(node) && return 1
     if _is_ls_region_block(node)
         _, rows, rest = last(node.args).args
         return max(_program_plate_count(rows), _program_plate_count(rest) +
-            sum(_program_plate_count, node.args[2:end-1]; init = 0))
+            _sum_of(_program_plate_count, @view node.args[2:end-1]))
     end
     if node.head in (:if, :elseif)
         return _program_plate_count(node.args[1]) +
             maximum(_program_plate_count, node.args[2:end]; init = 0)
     end
-    sum(_program_plate_count, node.args; init = 0)
+    _sum_of(_program_plate_count, node.args)
 end
 
 # `node` with each call of a `_PlateProgram` replaced by that program's
@@ -9333,6 +9496,30 @@ function _plate_inferred_values(g::Graph, values, scalar_types; rank_types = not
     result
 end
 
+# `values`, the arguments of a plate in the plan `p`, with `Type` for the shared ones, at
+# `atomic`, whose source gives a type, as `T` with `T = eltype(x)` or `T = float(eltype(x))`.
+# `typeof(T)` is `DataType`, which leaves a cell with `T[v, 2.0]` untyped, where the same loop
+# in Julia has a type (`_shared_type`). `have_types` are the types of a cell's inputs.
+function _plate_type_values(p::Plan, values, atomic, have_types)
+    g = p.graph
+    Any[position in atomic && valtype(v) === Any && _holds_type(p, canon_id(g, v.id), have_types) ?
+        Value{Type}(v.id, v.name, v.declaration) : v for (position, v) in enumerate(values)]
+end
+function _holds_type(p::Plan, id::ValueId, have_types)
+    g = p.graph
+    have = findfirst(v -> canon_id(g, v.id) == id, p.have)
+    have === nothing || return valtype(p.have[have]) <: Type ||
+        have_types !== nothing && get(have_types, id, Any) <: Type
+    k = findfirst(r -> length(r.outputs) == 1 && canon_id(g, only(r.outputs).id) == id, p.recipes)
+    k === nothing && return false
+    r = p.recipes[k]
+    _names_number_type(r.source) && return true
+    # A call such as `float(S)` gives a type where `S` is one. Other sources end the search.
+    _names_number_type(r.source, Symbol[v.name for v in r.inputs]) || return false
+    _names_number_type(r.source, Symbol[v.name for v in r.inputs
+        if _holds_type(p, canon_id(g, v.id), have_types)])
+end
+
 # The plate lanes a non-allocating program collects (`plate_lanes` of
 # `_lower_with_ops`): each lane's slot name with the array type of its value,
 # shared by every nested lowering, and the value types of the plan the current
@@ -9427,8 +9614,10 @@ function _lower_with_ops(p::Plan; exemplar_types = nothing,
         task_local_storage(_CELL_TABLES, cell_tables) do
             task_local_storage(_CELL_SLOTS, cell_slots) do
                 task_local_storage(_PLATE_LANES, plate_lanes) do
-                    Base.inferencebarrier(_lower_with_ops_collecting)(p; exemplar_types = types,
-                        kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                    task_local_storage(_TYPE_NAMES, Symbol[]) do
+                        Base.inferencebarrier(_lower_with_ops_collecting)(p; exemplar_types = types,
+                            kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                    end
                 end
             end
         end
@@ -9448,6 +9637,9 @@ end
 const _CELL_SLOTS = :ReactiveKernels_cell_slots
 const _CELL_TABLES = :ReactiveKernels_cell_tables
 const _PLATE_LANES = :ReactiveKernels_plate_lanes
+# The names of the values that hold a type and that a program's plates and scans share
+# (`_scan_shared_type`).
+const _TYPE_NAMES = :ReactiveKernels_type_names
 const _INDEXED_INVARIANT_DEPTH = :ReactiveKernels_indexed_invariant_depth
 
 # Whether a plate keeps per-cell tables (`_lane_cell_take!`): a plate of a
@@ -9609,6 +9801,14 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         end
     end
     nm(v) = names[canon_id(g, v.id)]
+    type_names = get(task_local_storage(), _TYPE_NAMES, Symbol[])::Vector{Symbol}
+    for r in p.recipes
+        r.op isa Union{_AuthoredScanOp,_AuthoredPlateOp} || continue
+        for position in typeof(r.op).parameters[2]
+            id = canon_id(g, r.inputs[position].id)
+            _holds_type(p, id, cell_have_types) && push!(type_names, names[id])
+        end
+    end
     argexprs = Any[_CONSTANTS_ARG, _CALLABLES_ARG]
     for v in p.have
         push!(argexprs, :($(nm(v))::$(valtype(v))))
@@ -9759,9 +9959,16 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
+            # A cell can read only some of the varying arguments in one
+            # recipe (p = logistic(ai)), then all of them in the next
+            # (bi * log(p)). Use the contract's vector evidence here too:
+            # the first recipe then runs at every index and its definition
+            # reaches the second, just as when the author declared a vector.
             if _plate_checks_authored(r.op.kernel.plan) ||
                     (length(r.op.kernel.plan.recipes) > 1 &&
-                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs) ||
+                         (length(r.inputs) > 1 &&
+                          _static_plate_axis_class(valtype(_plate_argument(r.inputs, j))) === :ambiguous),
                          eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
@@ -9803,6 +10010,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             contract_types === nothing ||
                 (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
                     rank_types = contract_value_types))
+            callvalues = _plate_type_values(p, callvalues, typeof(r.op).parameters[2], cell_have_types)
             length(r.outputs) == 1 || throw(ArgumentError(
                 "an authored plate recipe must have exactly one pointwise output"))
             pointwise = only(r.outputs)
@@ -9878,7 +10086,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_native!(
                     body, scan_recipe.op, scan_args, nothing, scan_offset; consumer,
                     pointwise_recycled = recycled(pointwise_id),
-                    type_offset = scan_type_offset)
+                    type_offset = scan_type_offset, given = scan_recipe.inputs)
             elseif r.id in strip_members
                 hints = type_hints === nothing ? nothing :
                     Any[type_hints[canon_id(g, v.id)] for v in r.inputs]
@@ -10106,7 +10314,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     (r, callargs, scan_index, type_offset, slice)
             elseif terminal !== nothing
                 _lower_authored_scan_native!(body, r.op, callargs, nothing,
-                    scan_index; type_offset,
+                    scan_index; type_offset, given = r.inputs,
                     recycled = recycled(canon_id(g, only(r.outputs).id)),
                     terminals = (; items = terminal_records, scan_lhs = lhs,
                         eltype = declare_types ? _scan_terminal_eltype(valtype(only(r.outputs))) : nothing))
@@ -10124,7 +10332,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             elseif consumer === nothing
                 output = only(r.outputs)
                 _lower_authored_scan_native!(body, r.op, callargs, lhs, scan_index;
-                    type_offset, recycled = lhs === nm(output) ?
+                    type_offset, given = r.inputs, recycled = lhs === nm(output) ?
                         recycled(canon_id(g, output.id)) : nothing, columns,
                     element_type = _declared_buffer_eltype(declare_types, r),
                     typed = declare_types && _assigned_type(r, output) !== Any)
@@ -10201,7 +10409,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_slice_native!(body, scan_recipe.op, scan_args,
                     scan_offset, slice, callargs, lhs,
                     Expr(:ref, _CALLABLES_ARG, length(runtime_ops));
-                    type_offset = scan_type_offset)
+                    type_offset = scan_type_offset, given = scan_recipe.inputs)
                 continue
             end
             if r.op isa _BoundConstant
@@ -10869,13 +11077,14 @@ function _replicated_parts(p::Plan, analysis)
     g = p.graph
     # Position-invariant cell values of position-dependent plates join the
     # prefix as plates of their own (`_replicated_shared_cells`).
-    p = _replicated_shared_cells(p, shared)
+    kept_cells = Set{Int}()
+    p = _replicated_shared_cells(p, shared, kept_cells)
     prefix, residual, prefix_owned = _partial_split(p, shared)
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     prefix_want = Value[v for v in constants if !(canon_id(g, v.id) in have_ids)]
     residual_plan = _partial_subplan(p, vcat(mapped_have, constants), p.want, residual)
-    (; plan = p, prefix = _partial_subplan(p, shared_have, prefix_want, prefix),
+    (; plan = p, kept_cells, prefix = _partial_subplan(p, shared_have, prefix_want, prefix),
        residual = _lane_fuse_gathered_sums(residual_plan))
 end
 
@@ -10896,6 +11105,12 @@ function _replicated_part_ast(part::Plan; recycle = Pair{ValueId,Symbol}[],
     captures = Iterators.flatten((something(cell_slots, ()), something(cell_tables, ())))
     ast = _extract_plate_programs(ast, captures; inline_single = true)
     ast, constants, callables, recipes
+end
+# The locals of the shared part's program that are kept as copies: every position reads them after the calls of the
+# earlier ones.
+function _replicated_kept_locals(parts)
+    shared = _lowering_plan(parts.prefix)
+    _kept_locals(shared, eachindex(shared.recipes), shared; batch = parts)
 end
 
 # A bound constant keeps its exact value type (a bound view stays a view).
@@ -11070,7 +11285,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
               Expr(:tuple, prefix_names...)
         arguments = Any[nm(v) for v in parts.prefix.have]
         append!(arguments, last.(prefix_recycle))
-        append!(body.args, _embedded_statements(prefix_ast, arguments, lhs, 0))
+        append!(body.args, _embedded_statements(prefix_ast, arguments, lhs, 0; kept = _replicated_kept_locals(parts)))
     end
 
     # Borrowed cache slots: the stacked outputs, then one lane per HAVE port,
@@ -11194,6 +11409,29 @@ end
 _replicated_lane_producer(r::Recipe) =
     r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} || _lane_source_eligible(r)
 
+# Infer a broadcast read without indexing, even on empty axes. A custom
+# array's getindex can give a more precise type than its eltype.
+@inline _batched_read_type(arg, ::NTuple{N,Any}) where {N} =
+    _promote_op(Base.Broadcast._broadcast_getindex, typeof(arg), CartesianIndex{N})
+
+# Shared values are already available. Propagate the read types through the
+# remaining recipes, including each local's conversion in both cell loops.
+function _batched_sum_type!(body, p::Plan, groups, name, prepared, axes, want)
+    declared = valtype(want)
+    isconcretetype(declared) && return declared
+    cid(v) = canon_id(p.graph, v.id)
+    types = Dict{ValueId,Any}(id => Expr(:call, GlobalRef(@__MODULE__, :_batched_read_type), arg, axes)
+                              for (id, arg) in prepared)
+    for (_, members) in groups, k in members
+        r = p.recipes[k]
+        out = only(r.outputs)
+        inputs = (get(types, cid(v), Expr(:call, GlobalRef(Core, :Typeof), name(v))) for v in r.inputs)
+        types[cid(out)] = _declared_body_type(valtype(out), _slot_type_expr(r, k, inputs))
+    end
+    inferred = only(_bind_native_type_exprs!(body, [types[cid(want)]]))
+    Expr(:call, GlobalRef(@__MODULE__, :_plate_result_eltype), inferred, declared)
+end
+
 """
     lower_batched(p::Plan; batched, reduce = :+) -> Expr
 
@@ -11212,12 +11450,14 @@ coordinates without an intermediate buffer. Recipes independent of every
 batched port are emitted once above the traversal.
 
 The single scalar `want` is accumulated by `reduce` (default `:+`, a sum).
+The sum infers the cell type without evaluating a sample. It uses Julia's
+integer widening and collects the cells if their type stays unknown.
 Pass `reduce=nothing` to collect the broadcast-shaped pointwise wants instead;
 only that requested output is materialized.
 
 Restricted (this lowering) to single-output recipes and a single scalar `want`
-that is itself batched (the per-element density). `reduce` is spliced as a bare
-callee, so use a `Base` reducer symbol (`:+`).
+that is itself batched (the per-element density). Other reducers are spliced
+as bare callees, so use a `Base` reducer symbol such as `:max`.
 """
 function lower_batched(p::Plan; batched, reduce = :+)
     g = p.graph
@@ -11281,6 +11521,7 @@ function lower_batched(p::Plan; batched, reduce = :+)
 
     assigned = Set(canon_id(g, v.id) for v in p.have)
     declared = Set{Symbol}()
+    reused = _reused_recipes(p)
     for (k, r) in enumerate(p.recipes)
         isempty(analysis.recipe_dependencies[k]) || continue
         out = only(r.outputs)
@@ -11289,6 +11530,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
         push!(assigned, cid)
         r.op isa _BoundConstant || _declare_typed_output!(body, out, nm(out), declared)
         push!(body.args, Expr(:(=), nm(out), callexpr(k, r)))
+        # The entries read it after other calls, as they read what depends on some of the batched ports (`_kept_form`).
+        _keep_last!(body, length(body.args) - 1, get(reused, k, false), Any[nm(input) for input in r.inputs], nm(out))
     end
 
     # The batch-dependent recipes, grouped by the batched ports they depend on:
@@ -11332,6 +11575,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
                 end
             end
             push!(block.args, Expr(:(=), name(only(r.outputs)), callexpr(k, r, args)))
+            length(analysis.recipe_dependencies[k]) == length(prepared_arguments) ||
+                _keep_last!(block, length(block.args) - 1, get(reused, k, false), args, name(only(r.outputs)))
         end
         block
     end
@@ -11357,10 +11602,11 @@ function lower_batched(p::Plan; batched, reduce = :+)
         push!(loopbody.args,
               Expr(:(=), Expr(:ref, result, index), nm(want)))
     elseif reduce === :+
+        T = _batched_sum_type!(body, p, ordered_groups, nm, prepared_arguments, output_axes, want)
         push!(body.args, Expr(:(=), result,
-            Expr(:call, GlobalRef(Base, :zero), valtype(want))))
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed), T, valtype(want))))
         push!(loopbody.args, Expr(:(=), result,
-            Expr(:call, reduce, result, nm(want))))
+            Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, nm(want))))
     else
         # Any other operator starts from the first cell, as Julia's `reduce`.
         push!(body.args, Expr(:local, Expr(:(::), result, valtype(want))))
@@ -11391,7 +11637,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
     # Without a cell: what Julia's `reduce` gives or throws.
     reduce === nothing || reduce === :+ || push!(body.args, Expr(:if, first_coordinate,
         Expr(:(=), result, Expr(:call, GlobalRef(Base, :reduce_empty), reduce, valtype(want)))))
-    push!(body.args, Expr(:return, result))
+    total = reduce === :+ ? Expr(:call, GlobalRef(@__MODULE__, :_plate_total_value), result) : result
+    push!(body.args, Expr(:return, total))
     Expr(:function, Expr(:tuple, argexprs...), body)
 end
 
@@ -11432,7 +11679,7 @@ function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_argu
     value = looped[canon_id(g, want.id)]
     push!(cell.args, reduce === nothing ?
         _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
-        Expr(:(=), result, Expr(:call, reduce, result, value)))
+        Expr(:(=), result, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, value)))
     _plate_has_loop_control(cell) && return nothing
     loop(cell) = macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
         LineNumberNode(0), Expr(:for, Expr(:(=), linear,
@@ -12150,28 +12397,22 @@ end
 # hygiene is preserved; quoted data and every other symbol are untouched. A
 # name derived from a gensym carries its counter too (a bound lazy-arm lane,
 # `lane_then_##plate_argument#245`), so a `##` anywhere marks one. This can
-# also number a generated port whose original name has no counter.
+# also number a generated port whose original name has no counter. `names` gets
+# the new name of each.
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr)
-    names = Dict{Symbol,Symbol}()
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}();
+                           preserve_labels::Bool = true)
     function canonical(s::Symbol)
+        _lowering_gensym(s) || return s
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
         end
     end
-    function walk(node)
-        node isa Symbol && return _lowering_gensym(node) ? canonical(node) : node
-        node isa Expr || return node
-        node.head === :quote && return node
-        # `Any[...]`, not `map`: `map` collects into an array of the first
-        # argument's type and widens it at each argument of another, which
-        # over a body's embedded plate calls (`_PlateCall`) took a fifth of a
-        # large program's preparation.
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    # A generated keyword or field name is data, even when the value on
+    # its right reads a local with the very same spelling.
+    _rename_variables(canonical, ast, preserve_labels)
 end
 
 # A body embeds objects: a composed call splices the source operations of the
@@ -12677,7 +12918,7 @@ Base.@nospecializeinfer function _record_image_program!(target::Module,
 end
 
 # Record, in the image being generated, a closure type `_kernel_shared_closure`
-# shares, and find the one a loaded image recorded for a closure of `home`.
+# shares, and find the one a loaded image recorded for the same scope.
 Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospecialize(key),
                                                         @nospecialize(entry))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
@@ -12690,11 +12931,10 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home::Module,
-                                                       names::Set{Symbol})
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any})
     tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), home, names) && return entry
+        _kernel_same_scope(first(entry), scope) && return entry
     end
     nothing
 end
@@ -12789,6 +13029,9 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # Exporters that read the plan must use the scalar rewrite setting of
     # this preparation, including an explicit opt-out.
     simplify::Bool
+    # Whether the kernel's code asks for a type. Read where a call gives it an array of a
+    # method's storage (`_given_ours`).
+    asks::Bool
 end
 
 # Assemble new prepared types without compiling a constructor for each one;
@@ -12808,11 +13051,12 @@ Base.@nospecializeinfer function _executed_prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple), exact_signature::Type,
-        @nospecialize(rebinding), simplify::Bool)
+        @nospecialize(rebinding), simplify::Bool,
+        asks::Bool = _steps_ask(callables, lowered_recipes))
     T = PreparedKernel{typeof(f),typeof(constants),typeof(callables),typeof(inputs),
                        typeof(outputs),typeof(lowered_recipes),exact_signature}
     _kernel_new_instance(T, (f, constants, callables, inputs, outputs, plan, ast,
-                             lowered_recipes, rebinding, simplify))::PreparedKernel
+                             lowered_recipes, rebinding, simplify, asks))::PreparedKernel
 end
 
 # The `exact_signature` a prepared kernel was built with.
@@ -12831,7 +13075,7 @@ Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
         _execution_copy(c, getfield(k, :outputs)), _EXECUTION_PLAN, _EXECUTION_AST,
-        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify)
+        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify, k.asks)
 end
 
 # One operation per lowered recipe of a prepared kernel (`_table_ops`).
@@ -13849,6 +14093,8 @@ end
         args::Vararg{Any,N}) where {F,C,O,IN,OUT,RR,S,N}
     N == fieldcount(IN) || throw(MethodError(k, args))
     S === Nothing || args isa S || _prepared_argument_types_error(k, S, args)
+    # The field first: where a type is known only at run time, all else is a call of its own.
+    k.asks && _given_ours(args) && _asks_in_storage()
     _prepared_call(k, args, Val(N))
 end
 

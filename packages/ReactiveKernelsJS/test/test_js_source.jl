@@ -1018,4 +1018,35 @@ agree(a, b) = false
     end
 end
 
+# Declared for any storage, so that a view fits too; the exported program takes a dense array.
+@kernel open_storage(w::AbstractVector{Float64}, X::AbstractMatrix{Float64}) = begin
+    value = sum(X * w) + w[1]
+    return value
+end
+@kernel open_number(x::Real) = begin value = 2 * x end
+@kernel open_elements(x::AbstractVector) = begin value = sum(x) end
+@kernel open_real_elements(x::AbstractVector{Real}) = begin value = sum(x) end
+const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
+
+@testset "an input declared for any storage is taken as a dense array" begin
+    taken(T) = ReactiveKernels._export_type(T)
+    @test taken(AbstractVector{Float64}) === taken(DenseVector{Float64}) === Vector{Float64}
+    @test taken(AbstractMatrix{Int}) === Matrix{Int} && taken(AbstractArray{Bool,3}) === Array{Bool,3}
+    @test taken(AbstractVector{Vector{Float64}}) === Vector{Vector{Float64}}
+    # Declared in full, or with more left open than the storage: as it stands. No range is an `Array`.
+    for T in (Vector{Float64}, UnitRange{Int}, Float64, Real, Any, AbstractVector, AbstractArray{Float64},
+              AbstractVector{Real}, AbstractVector{<:Real}, AbstractVector{Union{Missing,Float64}}, AbstractRange{Float64})
+        @test taken(T) === T
+    end
+
+    @test ReactiveKernelsJS.js_source(open_storage) == ReactiveKernelsJS.js_source(open_storage; types = DENSE_STORAGE)
+    @test ReactiveKernelsJS.js_source(open_storage) == ReactiveKernelsJS.js_source(open_storage; types = (; w = Vector{Float64}))
+    # What the caller names counts, also where the kernel or the exporter does not take it.
+    @test_throws "the input `w` has type `Vector{Float32}`" ReactiveKernelsJS.js_source(open_storage; types = (; w = Vector{Float32}))
+    for (kernel, type) in ((open_number, "Real"), (open_elements, "AbstractVector"), (open_real_elements, "AbstractVector{Real}"))
+        @test_throws "the HAVE value `x` has type `$type`; pass a concrete type with `types`" ReactiveKernelsJS.js_source(kernel)
+    end
+    @test_throws "pass a concrete type with `types`" ReactiveKernelsJS.js_source(open_storage; types = (; w = AbstractVector{Float64}))
+end
+
 end

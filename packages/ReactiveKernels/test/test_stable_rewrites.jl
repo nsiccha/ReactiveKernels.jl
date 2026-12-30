@@ -968,6 +968,127 @@ const _STABLE_REWRITE_PREPARERS =
     end
 end
 
+# The output of a plate has two assignments in the generated program. A
+# second reader must see the same finished vector as the logistic does.
+@kernel stable_log_plate(x::Vector{Float64}) = begin
+    mu = plate(x) do xi
+        2xi + 0.1
+    end
+    p = logistic.(mu)
+    y = sum(log.(p))
+end
+_log_predictor(x::Float64) = 2x + 0.1
+@kernel stable_log_readers(x::Vector{Float64}) = begin
+    mu = plate(x) do xi
+        _log_predictor(xi)
+    end
+    p = logistic.(mu)
+    y = sum(log.(p)) + sum(mu)
+end
+_log_shift(x) = x .+ 0.0
+@kernel stable_log_call(w::Vector{Float64}) = begin
+    a = logistic.(_log_shift(w))
+    y = sum(log.(a))
+end
+@kernel stable_log_cells(w::Vector{Float64}, x::Vector{Float64}) = begin
+    a = _log_shift(w)
+    b = _log_shift(x)
+    y = plate(a, b) do ai, bi
+        p = logistic(ai)
+        bi * log(p)
+    end
+end
+@kernel stable_log_entry(w::Vector{Float64}, x::Vector{Float64}) = begin
+    y = plate(1:2) do k
+        p = logistic.(w)
+        log(p[k]) * x[k]
+    end
+end
+@kernel stable_log_positions(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
+    y = plate(x) do xi
+        p = logistic.(w)
+        xi * sum(log.(p[ix]))
+    end
+end
+@kernel stable_log_selected(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
+    y = plate(x) do xi
+        p = logistic.(w[ix])
+        xi * sum(log.(p))
+    end
+end
+
+@kernel stable_log_signed(w::Vector{Float32}, ix::Vector{Int}) = begin
+    p = logistic.(w)
+    y = log.(p[ix])
+end
+@kernel stable_log_first_error(w::Vector{Float32}, ix::Vector{Int}) = begin
+    y = plate(ix) do i
+        p = logistic.(w)
+        l = log(p[i])
+        z = log(w[1])
+        l + z
+    end
+end
+
+# Replacing p[ix] by w[ix] would call a different method here.
+struct _LogInput <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(w::_LogInput) = size(w.data)
+Base.getindex(w::_LogInput, i::Int) = w.data[i]
+Base.getindex(::_LogInput, ::Vector{Int}) = error("only the broadcast result is gathered")
+@kernel stable_log_custom(w::_LogInput, ix::Vector{Int}) = begin
+    p = logistic.(w)
+    y = sum(log.(p[ix]))
+end
+
+# The second call overwrites the first call's storage.
+const _log_storage = zeros(2)
+_log_buffered(x) = copyto!(_log_storage, x)
+@kernel stable_log_saved(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
+    u = _log_buffered(w)
+    a = logistic.(u)
+    v = _log_buffered(x)
+    b = logistic.(v)
+    y = sum(log.(a[ix])) + sum(log.(b[ix]))
+end
+
+@testset "log of logistic through plates, calls and indices" begin
+    w, x, ix = [-800.0, -1.0], [1.0, 2.0], [1, 2, 1]
+    logs = _log_sigmoid.(w)
+    for prep in _STABLE_REWRITE_PREPARERS
+        likelihood = prep(stable_log_plate)
+        mu = _log_predictor.(w)
+        @test _close(likelihood(w), sum(_log_sigmoid, mu))
+        @test _vgradient(likelihood, w) ≈ 2 .* logistic.(-mu)
+        @test _close(prep(stable_log_readers)(w), sum(_log_sigmoid, mu) + sum(mu))
+        @test _close(prep(stable_log_call)(w), sum(logs))
+        cells = prep(stable_log_cells)
+        @test all(_close.(cells(w, x), x .* logs))
+        @test isempty(cells(Float64[], Float64[]))
+        @test all(_close.(prep(stable_log_entry)(w, x), x .* logs))
+        for kernel in (stable_log_positions, stable_log_selected)
+            k = prep(kernel)
+            @test all(_close.(k(w, x, ix), x .* sum(logs[ix])))
+            @test all(iszero, k(w, x, Int[]))
+            @test isempty(k(w, Float64[], [0]))
+            @test_throws BoundsError k(w, x, [0])
+        end
+        @test _close(prep(stable_log_custom)(_LogInput(x), ix), sum(_log_sigmoid, x[ix]))
+        @test _close(prep(stable_log_saved)(w, x, ix), sum(logs[ix]) + sum(_log_sigmoid, x[ix]))
+        signed = Float32[-800, -1, -0.0, 0.0, 3, 110]
+        indices = [2, 5, 4, 3, 6, 1, 1]
+        logs32 = prep(stable_log_signed)(signed, indices)
+        @test logs32 ≈ -log1pexp.(-signed[indices])
+        @test isequal(logs32[5], -0.0f0)
+        first_error = prep(stable_log_first_error)
+        @test isempty(first_error(signed, Int[]))
+        @test_throws BoundsError first_error(signed, [0])
+        @test_throws DomainError first_error(signed, [1, 0])
+        @test prep(stable_log_plate; simplify = false)(w) == -Inf
+    end
+end
+
 # With dots, `1 ./ (1 .+ exp.(w))` is the logistic of `-w` for each entry of `w`.
 @kernel stable_dotted_sigmoid(x::Vector{Float64}) = begin
     out = sum(log.(1 ./ (1 .+ exp.(-x))))
