@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.29
+
+- A plate can call a Julia helper on each cell's real vector when the
+  vectors have one common positive length. A recurrence in the helper
+  starts afresh in each cell. A helper can distinguish a packed view
+  from a copy of that view when Julia selects a method.
+
 ## 0.1.28
 
 - `flatppl_source` accepts per-cell scans such as `2:counts[i]` with a

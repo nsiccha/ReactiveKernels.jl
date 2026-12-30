@@ -76,12 +76,39 @@ const S2 = Static.S2
         :made_inside, :as_an_array, :in_a_helper, :carries_a_slope, :a_gather, :made_and_used_again, :beside_a_made_one)
     against_differences(getglobal(Static, name), [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
 end
+# Enzyme report native-enzyme-re-2b7e725c, test/inline_memory_phi.jl at
+# cf0eb0de6. Match the instructions in the report, ignoring LLVM numbering.
+function static_pointer_phi(err, name)
+    name in (:data_under_a_dot, :a_dotted_difference) || return false
+    VERSION == v"1.12.7" && pkgversion(Enzyme) == v"0.13.242" || return false
+    isdefined(Enzyme, :dogfood_libenzyme) && return false
+    err isa Enzyme.Compiler.EnzymeRuntimeExceptionMI || return false
+    msg = sprint(showerror, err)
+    occursin("ReactiveKernels._ADNativeKernelCall{1,", msg) &&
+        occursin("Enzyme could not determine how to keep a pointer phi in this function rooted", msg) &&
+        occursin(r"st\.inst:.* = phi ptr addrspace\(13\)", msg) &&
+        occursin(r"st\.v0:.*@julia\.gc_loaded.*Memory\{Float64\}", msg) &&
+        occursin(r"(?m)^\s*v:.*@julia\.pointer_from_objref", msg) &&
+        occursin(r"(?m)^\s*offset: i64 0\s*$", msg)
+end
 @testset "static: against Enzyme, $name" for name in (:data_under_a_dot, :a_dotted_difference, :carries_a_slope)
     kernel, data = getglobal(Static, name), ([1.5, 2.5], S2(0.7, -1.2))
     ours, theirs = gradient_kernel(kernel; active = :q), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
     value, slope = ours([0.3, 0.8], data...)
     @test value ≈ kernel([0.3, 0.8], data...)
-    like_enzyme((slope,), (last(theirs([0.3, 0.8], data...)),), (difference(kernel, ([0.3, 0.8], data...), 1),); known = 1e-6)
+    reference = difference(kernel, ([0.3, 0.8], data...), 1)
+    result = try
+        theirs([0.3, 0.8], data...)
+    catch err
+        static_pointer_phi(err, name) || rethrow()
+        @test close_to(slope, reference; tolerance = 1e-6)
+        println("native-enzyme-re-2b7e725c ", name, " Julia ", VERSION, " Enzyme ", pkgversion(Enzyme),
+                " EnzymeCore ", pkgversion(Enzyme.EnzymeCore),
+                " EnzymeRuntimeExceptionMI in _ADNativeKernelCall, pointer phi with gc_loaded of Memory{Float64} and pointer_from_objref")
+        @test_broken false
+        continue
+    end
+    like_enzyme((slope,), (last(result),), (reference,); known = 1e-6)
 end
 @testset "static: without an entry, and with sizes that differ" begin
     @test against_differences(Static.of_no_entry, Float64[], Static.S0()) == Float64[]

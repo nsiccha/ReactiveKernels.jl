@@ -4,6 +4,7 @@ using MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 using Test
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 # Storage reuse and the opt-in generated reverse must compose. A matching
 # gradient alone would miss the original bug: the explicit nonallocating
@@ -230,11 +231,19 @@ end
         expected = scale * factor
         derivative = 4 .* x.^3 .* factor .+
             scale .* cos.(x.^2 .+ x) .* (2 .* x .+ 1)
-        for (nonallocating, ad) in (prepared..., (late_kernel, late_ad))
+        for (route, (nonallocating, ad)) in zip((:off, :on, :late), (prepared..., (late_kernel, late_ad)))
             gradient = similar(x)
-            value, _ = ad_value_and_gradient!(ad, gradient, x)
-            @test value ≈ expected rtol = 1e-12
-            @test gradient ≈ derivative rtol = 1e-10 atol = 1e-12
+            result = try
+                Some(ad_value_and_gradient!(ad, gradient, x))
+            catch err
+                mark_changed_axes(err, "napr_changing_shape $route", size(exemplar), size(x)) || rethrow()
+                nothing
+            end
+            if result !== nothing
+                value, _ = something(result)
+                @test value ≈ expected rtol = 1e-12
+                @test gradient ≈ derivative rtol = 1e-10 atol = 1e-12
+            end
             @test nonallocating(x) ≈ expected rtol = 1e-12
             @test x == original
         end
