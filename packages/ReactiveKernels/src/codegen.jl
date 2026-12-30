@@ -12854,7 +12854,7 @@ Base.@nospecializeinfer function _record_image_program!(target::Module,
 end
 
 # Record, in the image being generated, a closure type `_kernel_shared_closure`
-# shares, and find the one a loaded image recorded for a closure of `home`.
+# shares, and find the one a loaded image recorded for the same scope.
 Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospecialize(key),
                                                         @nospecialize(entry))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
@@ -12867,11 +12867,10 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home::Module,
-                                                       names::Set{Symbol})
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any})
     tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), home, names) && return entry
+        _kernel_same_scope(first(entry), scope) && return entry
     end
     nothing
 end

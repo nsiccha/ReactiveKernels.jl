@@ -5834,11 +5834,9 @@ end
 # into a fresh module per build). A closure whose source, up to
 # generated names, the owners of its qualified globals (`_canonical_globals`)
 # and the provenance of the source operations a composed call spliced into it
-# (`_canonical_embedded`), equals an earlier closure's, from a module that
-# binds every unqualified name the source mentions to the same value, takes
-# that closure's type,
-# holding its own captured values: the two lower to the same method and read
-# the same bindings. A package image records its closures, so a build after
+# (`_canonical_embedded`), equals an earlier closure's takes that closure's
+# type only when the two read the same globals. It holds its own captured
+# values. A package image records its closures, so a build after
 # loading the image takes the image's types and runs the code it compiled.
 const _SHARED_CLOSURES = Dict{Any,Vector{Any}}()
 const _SHARED_CLOSURES_LOCK = ReentrantLock()
@@ -5847,17 +5845,18 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     T = typeof(f)
     T isa DataType || return f
     home = parentmodule(T)
-    names = _kernel_mentioned_names!(Set{Symbol}(), source)
+    globals, scope = _kernel_closure_scope(f, home, source)
     numbered = Dict{Symbol,Symbol}()
-    canonical = _canonical_locals(_canonical_globals(source), numbered)
-    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(_canonical_embedded(
-        Expr(:block, canonical, _kernel_told_names(source, home, numbered)...))))
-    entry = _image_shared_closure(key, home, names)
+    canonical = _canonical_embedded(_canonical_locals(_canonical_globals(source), numbered))
+    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
+        Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
+    _kernel_closure_literals!(scope, canonical, home)
+    entry = _image_shared_closure(key, scope)
     if entry === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
             entries = get!(() -> Any[], _SHARED_CLOSURES, _untyped(key))
-            index = findfirst(e -> _kernel_same_scope(first(e), home, names), entries)
-            index === nothing ? (push!(entries, (home, T.name.wrapper)); last(entries)) :
+            index = findfirst(e -> _kernel_same_scope(first(e), scope), entries)
+            index === nothing ? (push!(entries, (scope, T.name.wrapper)); last(entries)) :
                 entries[index]
         end
         target = _image_target_module()
@@ -5876,14 +5875,13 @@ end
 
 # The generated names of `source` that say what it computes, each with its number: a macro may give
 # the author's function such a name, or a keyword. The others are names of the source's own
-# variables. A name that both stands for a variable and is read from `home`, as in `let f = f`,
-# is told by its binding.
-function _kernel_told_names(source::Expr, home::Module, numbered::Dict{Symbol,Symbol})
+# variables. A name can be both a variable and a global read, as in `let f = f`.
+function _kernel_told_names(source::Expr, globals::Set{Symbol}, numbered::Dict{Symbol,Symbol})
     own, labels = Set{Symbol}(), Set{Symbol}()
     _kernel_source_binds!(own, labels, source)
     told = Tuple{String,Symbol}[]
     for (name, number) in numbered
-        name in own && !(name in labels) && _global_value(home, name) === nothing && continue
+        name in own && !(name in labels) && !(name in globals) && continue
         push!(told, (String(number), name))
     end
     Any[Expr(:(=), Symbol(number), name) for (number, name) in sort!(told)]
@@ -5964,16 +5962,83 @@ function _kernel_target_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex, list::
     nothing
 end
 
-# Whether `names` denote the same values in both modules. `names` holds every
-# name the source mentions, its own parameters and locals too, so reading them
-# must bind none (`_global_value`).
-function _kernel_same_scope(a::Module, b::Module, names::Set{Symbol})
-    a === b && return true
-    for name in names
-        _global_value(a, name) === _global_value(b, name) || return false
+# Julia has already resolved lexical scopes, including those of defaults,
+# generators and nested methods. Read their code without expanding macros
+# again. The types Julia minted for nested functions are themselves globals
+# of `home`, but do not occur in the author's text.
+Base.@nospecializeinfer function _kernel_closure_scope(@nospecialize(f), home::Module, source::Expr)
+    mentioned = _kernel_mentioned_names!(Set{Symbol}(), source)
+    reads = _NameReads()
+    _read_closure_names!(reads, f)
+    globals = Set{Symbol}()
+    scope = Any[]
+    for (m, name) in Iterators.flatten((reads.read, reads.settled))
+        name in mentioned || continue
+        # Julia can lower Lib.f directly to a reference to f in Lib.
+        if m === home
+            push!(globals, name)
+        else
+            push!(scope, GlobalRef(m, name))
+        end
     end
-    true
+    annotations = Set{Symbol}()
+    _kernel_annotation_names!(annotations, source)
+    for name in annotations
+        _global_value(home, name) === nothing || push!(globals, name)
+    end
+    for name in sort!(collect(globals))
+        _kernel_closure_binding!(scope, home, name)
+    end
+    globals, scope
 end
+
+# An annotation can have been evaluated already, when Julia defined a
+# nested method. Its type name need not occur in that method's body.
+function _kernel_annotation_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    if ex.head === :(::)
+        _kernel_mentioned_names!(names, last(ex.args))
+    elseif ex.head === :where
+        foreach(bound -> _kernel_mentioned_names!(names, bound), ex.args[2:end])
+    end
+    foreach(arg -> _kernel_annotation_names!(names, arg), ex.args)
+end
+
+# Snapshot the binding when the closure is made. Looking both values up
+# later misses a replaced module, even when both closures come from Main.
+# Only defined constants can be shared by value across modules. An unbound
+# or mutable name must keep the module that will supply its value.
+function _kernel_closure_binding!(scope, home, name)
+    value = _global_value(home, name)
+    if value !== nothing && _global_isconst(home, name)
+        push!(scope, (name, value))
+    else
+        push!(scope, GlobalRef(home, name))
+        # A non-constant type alias may change between method definitions.
+        value !== nothing && something(value) isa Type && push!(scope, value)
+    end
+    nothing
+end
+
+# The content id names a module by path. Keep the actual objects in source
+# order too: two `Module(:Lib)`s can supply different functions at that path.
+function _kernel_closure_literals!(scope, @nospecialize(x), home)
+    if x isa Expr
+        if x.head === :macrocall
+            macro_function = _kernel_resolve_binding(home, x.args[1])
+            push!(scope, macro_function === var"@__MODULE__" ? home : macro_function)
+        end
+        foreach(arg -> _kernel_closure_literals!(scope, arg, home), x.args)
+    elseif x isa QuoteNode
+        _kernel_closure_literals!(scope, x.value, home)
+    elseif x isa Union{GlobalRef,Module,Function,Type}
+        push!(scope, x)
+    end
+    nothing
+end
+
+_kernel_same_scope(a::Vector{Any}, b::Vector{Any}) =
+    length(a) == length(b) && all(i -> a[i] === b[i], eachindex(a))
 
 function _kernel_source_native_scope(ex)
     ex isa Expr || return false
