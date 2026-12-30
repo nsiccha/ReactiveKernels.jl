@@ -8,7 +8,7 @@ A procedure that runs for one item in storage it keeps, made by
 [`prepare_single`](@ref). Called with the procedure's inputs it returns the
 output, or a named tuple of several.
 """
-struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I}
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P}
     f::F
     callees::C
     buffers::B
@@ -18,6 +18,7 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I}
     name::Symbol
     later::OnJuliasLater
     status_inputs::Type{I}
+    by_status::P
 end
 function Base.show(io::IO, m::SingleMethod)
     print(io, "SingleMethod(", m.name, ")")
@@ -66,8 +67,9 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
     f = compiled(_device_function(p, _slice_sources(p)))
-    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals),
-        _status_inputs(p, called))
+    inputs = _status_inputs(p, called)
+    direct = inputs === Union{} ? nothing : (; empty = _empty_repeat(p), calls = _reuse_operands(p, called))
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
 
 # Entering a catch and passing the arena across it costs as much as several
@@ -83,6 +85,51 @@ function _status_inputs(p, called)
         s isa Call && all(n -> type_of(p, n) <: Array && ndims(type_of(p, n)) > 0, s.inputs)
     all(v -> plain(v.type), p.variables) && all(eligible, p.body) && all(_uses_status, called) || return Union{}
     Tuple{map(n -> type_of(p, n), p.inputs)...}
+end
+
+# If the whole procedure is a counted loop, zero passes can leave its sole
+# result at an input. Copy once, straight into the result. The source can
+# itself be the previous result, including under another array header.
+function _empty_repeat(p)
+    length(p.body) == length(p.outputs) == 1 || return nothing
+    loop, output = only(p.body), only(p.outputs)
+    loop isa Repeat && loop.first === 1 && !loop.at_least_once && loop.next === nothing || return nothing
+    output in p.inputs && type_of(p, output) <: Array || return nothing
+    Val((findfirst(==(loop.count), p.inputs), findfirst(==(output), p.inputs)))
+end
+@inline _pass_through!(::Nothing, result, inputs) = false
+@inline function _pass_through!(::Val{positions}, result, inputs) where {positions}
+    iszero(inputs[positions[1]]) || return false
+    source = inputs[positions[2]]
+    size(result.value) == size(source) || (result.value = similar(source))
+    copyto!(result.value, source)
+    true
+end
+
+# The slot copies each writable input separately, even when two inputs
+# overlap. ReadSlice and Copy make fresh arrays. If every call also makes
+# a fresh array and no Assign shares one, the old value of a destination
+# is private. All uses of a callee must agree on which argument that is.
+_one_broadcast(f) = false
+struct IntoOperand{I,F}
+    kernel::F
+end
+function _reuse_operands(p, called)
+    isempty(called) && return called
+    all(_one_broadcast, called) || return called
+    positions = IdDict{Callee,Int}()
+    function eligible(s)
+        s isa Repeat && return all(eligible, s.body)
+        s isa Call || return s isa Union{ReadSlice,Copy}
+        length(s.outputs) == 1 || return false
+        out = only(s.outputs)
+        i = findfirst(==(out), s.inputs)
+        i === nothing && return false
+        all(n -> type_of(p, n) === type_of(p, out), s.inputs) || return false
+        get!(positions, s.callee, i) == i
+    end
+    all(eligible, p.body) || return called
+    map((k, c) -> IntoOperand{positions[c],typeof(k)}(k), called, Tuple(callees(p)))
 end
 
 # ReadSlice makes its own copy. If nothing else sees the source, it can stay
@@ -170,6 +217,7 @@ end
     # Decide before making the counters so they never have to cross a call
     # to the fallback on the path that uses only status.
     if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
+        _pass_through!(m.by_status.empty, first(m.results), inputs) && return _result(m.results)
         return _run_single(m, inputs, Val(true))
     end
     _run_single(m, inputs, Val(false))
@@ -188,7 +236,7 @@ function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tupl
     end
 end
 @inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
-    _run_slot!(f, m.callees, arena, results, inputs, taken)
+    _run_slot!(f, m.by_status.calls, arena, results, inputs, taken)
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
