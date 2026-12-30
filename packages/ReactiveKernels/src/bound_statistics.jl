@@ -1730,7 +1730,7 @@ function _ls_integer_form(p, x::_LSLinearForm, op, operands)
             for o in operands
                 o isa _LSCoefficient && o.tree isa ValueId || continue
                 D = valtype(p.graph.values[o.tree])
-                if D <: Vector{<:Base.BitInteger} && isconcretetype(D)
+                if D <: Vector{<:Union{Base.BitInteger,Bool}} && isconcretetype(D)
                     tree = (:column, tree)
                 end
             end
@@ -1968,35 +1968,54 @@ function _ls_integer_expr(tree)
     foldl((x, y) -> :(_ls_checked_integer($(GlobalRef(Base.Checked, f)), $x, $y)), args)
 end
 
+# When an open data port supplies a floating column only its type
+# matters. No integer operation after it can wrap, even on an empty column.
+@inline _ls_integer_operand(x) = x
+@inline _ls_integer_operand(::AbstractVector{<:AbstractFloat}) = 0.0
+
 # No integer arithmetic, and no data reads, for a floating-point input.
-@inline _ls_integer_safe(::Val, b, data) = b isa AbstractFloat || b isa AbstractVector{<:AbstractFloat}
+_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
+@inline _ls_integer_safe(::Val, b, data) = _ls_floating(typeof(b))
 @inline @generated function _ls_integer_safe(::Val{tree}, b::Base.BitInteger, data::Tuple) where {tree}
     first(tree) === :rows && return false
     if first(tree) === :column
         return :(_ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[1],)) &&
                  _ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[2],)))
     end
-    data <: Tuple{Vararg{Base.BitInteger}} || return false
+    all(T -> T <: Union{Base.BitInteger,Bool} || _ls_floating(T), fieldtypes(data)) || return false
     quote
+        data = map(_ls_integer_operand, data)
         i = 1
         last($(_ls_integer_expr(tree)))
     end
 end
 
-function _ls_check_integers!(checks, r, S, nd, nlive, names, g)
+function _ls_check_integers!(checks, r, S, nd, nlive, names, fast, proof, evidence)
+    g = fast.graph
     name(i) = names[canon_id(g, r.inputs[i].id)]
     column = 0
     for (slot, tree, slots) in _ls_integer_checks(S)
+        first(tree) === :column && (column += 1)
+        id = canon_id(g, r.inputs[2 + nd + slot].id)
+        # A value computed inside the region cannot be read at entry.
+        # Its proven type can settle this check without refusing every
+        # other region in the plan.
+        if !any(v -> canon_id(g, v.id) == id, fast.have)
+            proof === nothing && (proof = _plate_contract_value_types(fast; have_types = evidence))
+            T = get(proof, id, Any)
+            push!(checks, T isa Type && _ls_floating(T))
+            continue
+        end
         args = if first(tree) === :column
-            column += 1
             bounds = name(2 + nd + nlive + 1)
             Expr(:call, GlobalRef(Core, :getfield), bounds, column)
         else
             Expr(:tuple, (name(2 + k) for k in slots)...)
         end
         push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_integer_safe),
-            QuoteNode(Val(tree)), name(2 + nd + slot), args))
+            QuoteNode(Val(tree)), names[id], args))
     end
+    proof
 end
 
 # One bound index supplies the disjoint blocks of the gathered columns, and no
@@ -2450,12 +2469,12 @@ function _ls_regions(p::Plan, residual::Vector{Recipe})
     checked = Set(canon_id(g, a.id) for c in p.checks for a in c.args if a isa Value)
     any(region -> any(r -> any(v -> canon_id(g, v.id) in checked, r.outputs),
                       residual[region]), merged) && return nothing
-    # A live value checked for magnitude or integer overflow at region
-    # entry must already be available in front of the region.
+    # Every live value whose rearranged product must be magnitude-checked at
+    # region entry must already be available in front of the region.
     for region in merged
         produced = _output_ids(g, residual[region])
         any(r -> r.op isa _LSLocationCall &&
-            any(v -> canon_id(g, v.id) in produced, _ls_location_checked_values(r)),
+            any(v -> canon_id(g, v.id) in produced, _ls_location_product_values(r)),
             residual[region]) && return nothing
     end
     merged
@@ -2473,15 +2492,6 @@ end
 function _ls_location_product_values(r::Recipe)
     S, ND = typeof(r.op).parameters[1], typeof(r.op).parameters[2]
     Value[r.inputs[2 + ND + slot] for slot in _ls_product_slots(S)]
-end
-
-function _ls_location_checked_values(r::Recipe)
-    S, nd = typeof(r.op).parameters
-    checked = _ls_location_product_values(r)
-    for (slot, _, _) in _ls_integer_checks(S)
-        push!(checked, r.inputs[2 + nd + slot])
-    end
-    checked
 end
 
 function _ls_class_residual(p::Plan, residual::Vector{Recipe})
@@ -2664,7 +2674,7 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         # either: its guard takes Float64 live values only (`_LSScaleGuard`),
         # or its cells are proven to be Float64.
         nlive = typeof(r.op).parameters[3]
-        _ls_check_integers!(checks, r, S, nd, nlive, names, g)
+        proof = _ls_check_integers!(checks, r, S, nd, nlive, names, fast, proof, evidence)
         parts = r.inputs[offset - nd + 1:offset + nlive]
         if _ls_rows_narrower(parts) === nothing
             known, arriving, unproven = Union{}, Any[], false

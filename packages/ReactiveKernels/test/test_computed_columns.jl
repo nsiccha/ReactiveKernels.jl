@@ -74,6 +74,30 @@ end
     end)
 end
 
+@kernel local_number(lb::Float64, q::V, s::Float64, y::V, g::Vector{Int}, x::Vector{Int8}) = begin
+    z = q[g]
+    b::Real = exp(lb)
+    mu = z .+ b .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel open_column(b::Real, q::V, s::Float64, y::V, g::Vector{Int}, x) = begin
+    mu = q[g] .+ b .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel boolean_column(b::Real, t::Float64, q::V, s::Float64, y::V, g::Vector{Int},
+                       u::Vector{Bool}, x::V, w::V) = begin
+    mu = q[g] .* w .+ (b .+ u) .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
 @kernel two_terms(a::Real, b::Real, q::V, s::Float64, y::V, g::Vector{Int}, u::Vector{Int8}, w::V) = begin
     z = a .+ b .* u
     mu = q[g] .* w .+ z
@@ -273,6 +297,53 @@ end
     rows = prepare(two_terms; bound, bound_statistics = false)
     @test any(c -> c isa RK._LSMixedStatistics && c.usable, fit.constants)
     @test fit(Int8(100), Int8(40), q, 1.0) ≈ rows(Int8(100), Int8(40), q, 1.0)
+end
+
+@testset "a floating term or column with an open declaration" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    y = [1., -1., -1., 1.][mod1.(j, 4)]
+    q = fill(0.25, 4)
+    for (spec, x, inputs) in ((local_number, Int8.(j), (0.0,)),
+                              (open_column, Float64.(j), (1, 1.5)))
+        bound = (; y, g, x)
+        fit = prepare(spec; bound)
+        rows = prepare(spec; bound, bound_statistics = false)
+        region = only(r.op for r in fit.plan.recipes if r.op isa RK._LSRegion)
+        stats = only(c for c in fit.constants if c isa RK._LSMixedStatistics)
+        @test stats.usable
+        @test occursin("_ls_rss", string(RK.code_expr(fit)))
+        if spec === local_number
+            # b is computed after the gather. At region entry its type,
+            # proved from exp(::Float64), suffices for the guard.
+            fast = region.fast
+            r = only(r for r in fast.recipes if r.op isa RK._LSLocationCall)
+            S, nd, nlive = typeof(r.op).parameters
+            checks = Any[]
+            RK._ls_check_integers!(checks, r, S, nd, nlive, RK._varnames(fast), fast, nothing, nothing)
+            @test all(c -> c !== false, checks)
+        end
+        for input in inputs
+            b = spec === local_number ? exp(input) : input
+            if spec === open_column
+                @test RK._ls_integer_safe(integer_check(fit), b, (x,))
+            end
+            rss = RK._ls_rss_mixed(stats, q, (b,))
+            @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)
+            @test rss ≈ sum(abs2, y .- (q[g] .+ b .* x))
+            @test fit(input, q, 1.0) ≈ rows(input, q, 1.0)
+        end
+    end
+    u = Bool[isodd(i) for i in j]
+    bound = (; y, g, u, x = Float64.(j), w = ones(n))
+    fit = prepare(boolean_column; bound)
+    rows = prepare(boolean_column; bound, bound_statistics = false)
+    check = integer_check(fit)
+    @test any(c -> c isa RK._LSMixedStatistics && c.usable, fit.constants)
+    for b in (Int8(1), Int8(127))
+        @test RK._ls_integer_safe(check, b, extrema(u)) == (b == 1)
+        @test fit(b, 0.0, q, 1.0) ≈ rows(b, 0.0, q, 1.0)
+    end
 end
 
 @testset "a live number can itself be an integer" begin
