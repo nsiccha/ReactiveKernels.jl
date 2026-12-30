@@ -60,14 +60,11 @@ end
 end
 
 @testset "Julia functions that can return or share their argument" begin
-    for f in (:(float(a)), :(real(a)), :(conj(a)), :(complex(a)), :(*(reshape(a, 1, :))),
-              :(Base.broadcastable(a)), :(Base.materialize(a)), :(values(a)),
-              :(dropdims(reshape(a, 1, :); dims = 1)), :(permutedims(a)))
+    for f in (:(*(reshape(a, 1, :))), :(dropdims(reshape(a, 1, :); dims = 1)))
         for (src, expected) in ((:x, [:x]), (:(copy(x)), Symbol[]))
             ex = :(begin a = $src; b = $f; b[1] = v end)
             @test statement_writes(ex, @__MODULE__, (:x,)) == expected
-            T = f == :(complex(a)) ? Vector{ComplexF64} : V
-            k = :(@kernel k(x::$T, v::Float64) = begin z = begin $ex; sum(x) end end)
+            k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
             if isempty(expected)
                 @test macroexpand(@__MODULE__, k) isa Expr
             else
@@ -78,6 +75,45 @@ end
     @test isempty(statement_writes(:(begin b = +x; b[1] = v end), @__MODULE__, (:x,)))
     @test isempty(statement_writes(:(begin b = x + x; b[1] = v end), @__MODULE__, (:x,)))
     @test isempty(statement_writes(:(begin b = g(x); b[1] = v end), @__MODULE__, (:x,)))
+end
+
+function converted(T, float)
+    @kernel k(x::T) = begin
+        z = begin b = float(x); b[1] = 0.5; sum(b) end
+    end
+    k
+end
+@testset "only a declared type establishes a type-dependent alias" begin
+    for (f, shared, separate) in (
+        (:float, V, Vector{Int}), (:real, V, Vector{ComplexF64}), (:conj, V, Vector{ComplexF64}),
+        (:complex, Vector{ComplexF64}, V), (:permutedims, V, Matrix{Float64}),
+        (:(Base.broadcastable), V, Set{Float64}),
+        (:(Base.materialize), V, typeof(Base.broadcasted(identity, [1.0]))),
+        (:values, V, nothing),
+    )
+        ex = :(begin b = $f(x); b[1] = v; sum(b) end)
+        @test isempty(statement_writes(ex, @__MODULE__, (:x,)))
+        def = :(k(x::T, v::Float64) = begin z = $ex end)
+        build(T) = KernelSpec(def; mod = @__MODULE__, bindings = (; T))
+        @test_throws "writes into `x`, an input of the kernel" build(shared)
+        @test build(Any) isa KernelSpec
+        if separate !== nothing
+            @test build(separate) isa KernelSpec
+        end
+        fresh = :(k(x::T, v::Float64) = begin z = begin b = $f(copy(x)); b[1] = v; sum(b) end end)
+        @test KernelSpec(fresh; mod = @__MODULE__, bindings = (; T = shared)) isa KernelSpec
+    end
+    @test_throws "writes into `x`" converted(V, float)
+    @test converted(V, copy) isa KernelSpec
+    counts = [1, 2]
+    @test prepare(converted(Vector{Int}, float); want = :z)(counts) == 2.5
+    @test counts == [1, 2]
+    @kernel matrix_copy(x::V) = begin
+        z = begin m = permutedims(reshape(x, 2, :)); m[1, 1] = 0.0; sum(m) end
+    end
+    x = [1.0, 2.0]
+    @test prepare(matrix_copy; want = :z)(x) == 2.0
+    @test x == [1.0, 2.0]
 end
 
 @testset "a name local to the statement hides the outer function" begin

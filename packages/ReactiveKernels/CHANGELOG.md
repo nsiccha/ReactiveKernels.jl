@@ -25,9 +25,10 @@ are recorded in the git history only.
 ## 0.2.481
 
 - **Breaking:** `@kernel` now refuses more writes into inputs and shared
-  values. It follows tuple assignments, splatted arguments, names reassigned
-  by local functions and calls such as `float(x)` that can return `x` itself.
-  `statement_writes` reports these writes too. Make a separate array in the
+  values. Both `@kernel` and `statement_writes` follow tuple assignments,
+  splatted arguments, names reassigned by local functions and `dropdims`.
+  For direct calls such as `float(x)`, `@kernel` also uses the declared
+  type to recognize sharing. Make a separate array in the
   statement that writes into it. If this relies on an unqualified `copy` or
   `similar`, the kernel checks at definition that the name is bound to
   Julia's function and cannot be reassigned. Use `Base.copy` or `Base.similar`

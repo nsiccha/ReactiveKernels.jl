@@ -17,10 +17,39 @@
 # through a function this file does not know. A write on one of the statement's paths
 # counts, whichever path a call takes.
 
+# Some calls share storage only for particular array types. Follow a mark
+# for the result of a direct call on a port. If the mark reaches a write,
+# the port's actual declaration can settle it when the kernel is built.
+struct _PossibleAlias
+    port::Symbol
+    operation::Symbol
+    callee::Union{Symbol,GlobalRef}
+end
+const _AliasMarks = Dict{Symbol,_PossibleAlias}
+const _ARRAY_CONVERSIONS = (float, real, conj, complex, permutedims, Base.broadcastable, Base.materialize, values)
+
+function _shares_declared_array(operation, @nospecialize(T))
+    T <: Array || return false
+    operation === :permutedims && return T <: Vector
+    operation === :float && return T <: Array{<:AbstractFloat}
+    operation === :complex && return T <: Array{<:Complex}
+    operation in (:conj, :real) && return T <: Array{<:Real}
+    operation in (:broadcastable, :materialize, :values)
+end
+
+function _kernel_check_declared_write(@nospecialize(actual), operation, port::Value, msg)
+    actual === getglobal(Base, operation) || return nothing
+    declaration = port.declaration
+    declaration === nothing && return nothing
+    _shares_declared_array(operation, declaration.type) && throw(ArgumentError(msg))
+    nothing
+end
+
 # Refuse a write of `statement` into one of `values`; `holder(name)` says whose
 # array it is. Refuse a draw from a random generator too (`statement_draws.jl`):
 # `names` are those that stand for values, numbers included, not for functions.
-function _check_statement_writes(statement, mod, values, holder; counters = (), names = values, checks = nothing)
+function _check_statement_writes(statement, mod, values, holder;
+                                 counters = (), names = values, checks = nothing, aliases = nothing)
     assignment, options = _kernel_recipe(statement)
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && !Meta.isexpr(assignment.args[1], (:ref, :., :call, :where)) ?
@@ -32,8 +61,11 @@ function _check_statement_writes(statement, mod, values, holder; counters = (), 
         "in one statement, for example `y = begin a = copy(", name, "); a[1] = 0.0; sum(a) end`.",
         _calls_own_writer(body, mod) ? string(" A call `f!(a, …)` counts as a write into `a`. If yours writes into ",
             "a later argument only, call it in a function whose name has no `!`.") : "")
-    for name in _written_values(body, mod, values, counters)
-        throw(ArgumentError(message(name)))
+    marks = aliases === nothing ? nothing : aliases.marks
+    for name in _written_values(body, mod, values, counters; marks)
+        alias = marks === nothing ? nothing : get(marks, name, nothing)
+        alias === nothing && throw(ArgumentError(message(name)))
+        _symbol_in(alias.callee, names) || get!(aliases.written, alias, message(alias.port))
     end
     for f in (:copy, :similar)
         _calls_unqualified(body, f) || continue
@@ -90,11 +122,12 @@ function _check_kernel_writes(statements, mod, declarations, checks)
     end
     made = _made_names(statements, mod)
     names = union(made, Set{Symbol}(name for (name, _) in declarations))
+    aliases = (; marks = _AliasMarks(), written = Dict{_PossibleAlias,String}())
     for statement in statements
         _kernel_is_line(statement) || _check_statement_writes(statement, mod, union(arrays, made), name ->
-            name in made ? "which another statement makes" : "an input of the kernel"; names, counters, checks)
+            name in made ? "which another statement makes" : "an input of the kernel"; names, counters, checks, aliases)
     end
-    nothing
+    aliases.written
 end
 
 _is_bits_type(T) = T isa Type && isbitstype(T)
@@ -150,9 +183,9 @@ end
 # The names of `values` that `statement` writes into, on one of its paths, in the
 # order of the writes: through the name itself, a second name (`b = buf`) or a view.
 # `counters` are names known to take one entry when used as indices.
-function _written_values(statement, mod, names, counters = (); shadow = nothing)
+function _written_values(statement, mod, names, counters = (); shadow = nothing, marks = nothing)
     values = _symbol_set(names)
-    found, scope = Symbol[], _StatementScope(statement, shadow)
+    found, scope = Symbol[], _StatementScope(statement, shadow, marks)
     union!(scope.counters, counters)
     _follow_writes!(found, statement, mod, values, scope)
     unique!(found)
@@ -180,17 +213,19 @@ struct _StatementScope
     functions::Dict{Symbol,_StatementFunction}
     splats::Union{Nothing,_SplatEntries}
     shadow::Union{Nothing,Symbol}           # an outer name that might mean another function
+    marks::Union{Nothing,_AliasMarks}
     counters::Set{Symbol}                  # single-entry indices
     dotted::Bool                           # below `@.`
     views::Bool                            # below `@views`
     repeated::Bool                         # in a later pass over a loop
     left::Vector{_StatementScope}              # where a `break` or `continue` left the loop's body
 end
-_StatementScope(statement, shadow) = _StatementScope(Dict{Symbol,Vector{Symbol}}(), Dict{Symbol,_StatementFunction}(),
-                            _has_statement_splat(statement) ? _SplatEntries() : nothing, shadow, Set{Symbol}(),
+_StatementScope(statement, shadow, marks) = _StatementScope(Dict{Symbol,Vector{Symbol}}(), Dict{Symbol,_StatementFunction}(),
+                            _has_statement_splat(statement) ? _SplatEntries() : nothing, shadow, marks, Set{Symbol}(),
                             false, false, false, _StatementScope[])
 _inner_scope(s::_StatementScope; repeated = s.repeated, left = s.left) =
-    _StatementScope(copy(s.arrays), copy(s.functions), s.splats, s.shadow, copy(s.counters), s.dotted, s.views, repeated, left)
+    _StatementScope(copy(s.arrays), copy(s.functions), s.splats, s.shadow, s.marks,
+                    copy(s.counters), s.dotted, s.views, repeated, left)
 _named_arrays(scope::_StatementScope, values::Set{Symbol}, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
 
 # Array lists are read-only after binding. Distinct empty lists mark a local
@@ -360,7 +395,7 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head === :macrocall
         foreach(name -> scope.arrays[name] = Symbol[], _loop_outputs(ex, mod))
         name = _called_name(args[1])
-        inner = _StatementScope(scope.arrays, scope.functions, scope.splats, scope.shadow, scope.counters,
+        inner = _StatementScope(scope.arrays, scope.functions, scope.splats, scope.shadow, scope.marks, scope.counters,
                             scope.dotted || _symbol_in(name, (Symbol("@."), Symbol("@__dot__"))),
                             scope.views || _symbol_in(name, (Symbol("@view"), Symbol("@views"))), scope.repeated, scope.left)
         arrays = Symbol[]
@@ -742,9 +777,18 @@ function _follow_call!(found, call, block, mod, values, scope)
         return arrays[2]
     elseif f === something || f === coalesce
         return union(Symbol[], arrays...)
-    elseif length(arrays) == 1 && (f === (*) || f === permutedims)
-        # Unary * of a matrix and permutedims of a vector.
+    elseif length(arrays) == 1 && f === (*)
+        # Unary * of a matrix.
         return arrays[1]
+    elseif scope.marks !== nothing && length(call.args) == 2 && _any_of(g -> g === f, _ARRAY_CONVERSIONS)
+        # An intervening call can change both rank and element type. In
+        # particular permutedims(reshape(x, m, n)) gives a new matrix.
+        arg = call.args[2]
+        _symbol_in(arg, values) && !haskey(scope.arrays, arg) || return Symbol[]
+        op = _nameof(f)
+        mark = gensym(:alias)
+        scope.marks[mark] = _PossibleAlias(arg, op, callee isa Symbol ? callee : GlobalRef(Base, op))
+        return Symbol[mark]
     end
     # The array follows a type in `reinterpret(T, a)`.
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
@@ -769,8 +813,7 @@ end
 const _ENTRYWISE_FUNCTIONS = (foreach, map, sum, prod, maximum, minimum, any, all, count, filter)
 # Functions whose result is their first argument, or reads and writes its entries.
 const _VIEWING_FUNCTIONS = (view, reshape, vec, transpose, adjoint, parent, identity, selectdim, eachcol, eachrow,
-    eachslice, PermutedDimsArray, reinterpret, dropdims, float, real, conj, complex,
-    Base.broadcastable, Base.materialize, Base.values, LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
+    eachslice, PermutedDimsArray, reinterpret, dropdims, LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
     LinearAlgebra.Symmetric, LinearAlgebra.Hermitian, LinearAlgebra.Diagonal, LinearAlgebra.LowerTriangular,
     LinearAlgebra.UpperTriangular, LinearAlgebra.UnitLowerTriangular, LinearAlgebra.UnitUpperTriangular)
 # Which of `n` arguments the call of a function `f!` writes into, 0 where that is not

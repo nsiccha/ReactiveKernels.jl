@@ -7406,12 +7406,13 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
+    declared_writes = nothing
     if authored_order
         copy_checks === nothing && (copy_checks = Dict{Symbol,String}())
         given = Set{Symbol}(first(f) for f in signature_inputs)
         _kernel_check_cell_bodies(block, mod, given, copy_checks)
-        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block],
-                             mod, authored_declarations, copy_checks)
+        declared_writes = _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block],
+                                               mod, authored_declarations, copy_checks)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -7736,6 +7737,15 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
                 $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
                 $declaration, $(label...))))
+        end
+    end
+    if declared_writes !== nothing
+        # Use the declaration the graph already has. Never evaluate an
+        # annotation again or infer a type by running the author's code.
+        for (alias, msg) in declared_writes
+            haskey(authored_types, alias.port) && haskey(port_indices, alias.port) || continue
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_declared_write))(
+                $(alias.callee), $(QuoteNode(alias.operation)), $port_values_var[$(port_indices[alias.port])], $msg)))
         end
     end
     for name in have_names

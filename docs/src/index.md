@@ -69,9 +69,11 @@ above all a call `f!(x, a)` that only reads `x`. Put that call into a function
 whose name has no `!`.
 
 The check follows tuple assignments, arguments passed with `...` and names
-reassigned by a local function. A write through a call such as `float(x)` or
-`permutedims(x)` counts as a write into `x` when the call can share storage.
-For example, `permutedims` of a vector shares its entries with the vector.
+reassigned by a local function. For some calls the result depends on the
+declared type. With `x::Vector{Float64}`, both `float(x)` and `permutedims(x)`
+share storage with `x`. With `x::Vector{Int}`, `float(x)` makes a new array.
+The check can miss a write if the type is unknown or the argument is an
+intermediate expression.
 If the write is safe only because `copy` or `similar` makes a new array, a
 surrounding function must bind that name to Julia's function and keep it
 fixed. The kernel checks the binding when it is defined.

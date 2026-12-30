@@ -83,6 +83,10 @@ Copy an array before writing to it or passing it back as an input.
   Even `copy` of a broadcast with no dimensions returns the scalar result,
   which can itself be the input array. With `w = Base.broadcasted(identity, Ref(x))`,
   `b = copy(w)` gives `b === x`, so `b[1] = 7` changes `x`.
+- A direct call such as `float(x)` can return `x` or make a separate array.
+  The check uses the declared type of `x` where that settles the question.
+  With an untyped input or an intervening operation, check which array the
+  result shares before writing into it.
 - For ordinary arrays the check relies on Julia's `copy` and `similar` giving
   the new array its own storage. This holds whether you name that array or
   put it in a tuple. The check does not detect a replacement method such as
