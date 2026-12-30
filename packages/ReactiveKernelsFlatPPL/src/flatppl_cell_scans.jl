@@ -37,20 +37,23 @@ end
 # Repeated boundaries are significant. Scatter-add one for every subject
 # starting at a position, then a prefix sum gives the subject of each step.
 # The extra boundary after the last step can receive trailing empty cells.
-# Filter that boundary out before calling the user's step, also for zero steps.
+# Leave that boundary out before calling the user's step, also for zero steps.
+# `slots` has one entry per step and one for the boundary. The text uses only
+# the lengths of the filtered positions and of `slots`: FlatPPL Rust knows a
+# length for up to 65536 entries, but the entries themselves only up to 4096.
 function step_axis!(ctx)
     ends = running_ends!(ctx)
     ids = once!(id -> "$id(i) = i > 1", ctx, :stepids)
     cells = once!(ctx, :stepcells) do id
-        "$id(before, total) = $ends(scatter(indicesof(before) .* 0 .+ 1, total + 1, before .+ 1))" *
-        "[filter($ids, indicesof(zeros(total + 1))) .- 1]"
+        "$id(before, slots) = $ends(scatter(indicesof(before) .* 0 .+ 1, lengthof(slots), before .+ 1))" *
+        "[indicesof(filter($ids, indicesof(slots)))]"
     end
     axis = once!(ctx, :stepaxis) do id
         "$id(cells, before, widths) = record(cells = cells, values = indicesof(cells) .- before[cells], " *
         "before = before, widths = widths, ends = before .+ widths)"
     end
     steps = once!(ctx, :stepbounds) do id
-        "$id(before, widths, total) = $axis($cells(before, total), before, widths)"
+        "$id(before, widths, total) = $axis($cells(before, zeros(total + 1)), before, widths)"
     end
     once!(ctx, :stepwidths) do id
         "$id(widths, total) = $steps(cat([0], $ends(widths))[indicesof(widths)], widths, total)"
