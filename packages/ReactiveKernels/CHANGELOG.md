@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.482
+
+- On Julia 1.14, the Gaussian process sampler could stop with `failed to
+  infer source` while checking whether a sum of squares could run as vector
+  code. The check now uses the exact argument type Julia sees at run time,
+  so preparation can proceed to the gradient step.
+
 ## 0.2.481
 
 - On the CPU without a backend, a kernel or `@traceable` helper can keep
