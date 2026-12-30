@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.27
+## 0.1.28
 
 - With the default runtime, the C++ from `cpp_source` for `vec(A)` of a matrix or
   three-dimensional array computed in the kernel, and for `permutedims(v)` of a vector,
@@ -8,6 +8,15 @@
   ("RK reshape dimensions") for every array that is not empty: one call moved the array
   and read its length, and clang moves first. GCC was not affected. Print the C++ again
   with `cpp_source` to get the repair.
+
+## 0.1.27
+
+- `cpp_source` keeps a check that returns `nothing` without declaring a C++ variable
+  for its result. An empty initializer prevented compilation, for example when
+  exporting the slope by `q` of `sum(exp, y .* q[1])`.
+- With `runtime = :exceptions`, a check such as `x >= -2 || throw(ArgumentError("x is below -2"))`
+  could stop translation when the printer looked for array fields in the result of
+  `throw`. A throwing branch returns no value.
 
 ## 0.1.26
 
