@@ -225,6 +225,45 @@ const D = ProceduresDevice
     end
 end
 
+# A counter stands in for a visible effect, to detect a second execution
+# even when the number returned by the kernel would be the same.
+const ticks = Ref(0)
+@noinline tick(x) = (ticks[] += 1; x)
+@kernel counted(q::V, factor::Float64) = begin
+    inside::Float64 = begin
+        x = tick(factor) .* q
+        rows = [x for i in 1:3]
+        rows[1][1] = 50.0
+        x[1] + rows[2][1]
+    end
+    earlier::Float64 = begin
+        x = factor .* q
+        rows = [x for i in 1:3]
+        rows[1][1] = 50.0
+        x[1] + rows[2][1]
+    end
+end
+@testset "a write before a list is made runs once" for want in (:inside, :earlier)
+    first_call = Call(:factor, FunctionCallee(:tick, tick), (:a,))
+    kernel = Call(want, KernelCallee(counted; want), (:q, :factor))
+    inputs = [:q => V, (want === :inside ? :factor : :a) => Float64]
+    p = Procedure(:evaluate; inputs, outputs = (want,), types = NamedTuple{(want,)}((Float64,)),
+        body = want === :inside ? [kernel] : [first_call, kernel])
+    q = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    many = prepare_device(p, 3; storage = storage_needed(p, q[:, 1], 2.0))
+    one = prepare_nonallocating(p)
+    numbers, out = fill(-1, 3), zeros(3)
+    for pass in 1:2
+        ticks[] = 0
+        launch!(many, fill!(numbers, -1), (fill!(out, NaN),), (q, 2.0))
+        @test all(iszero, numbers) && out == fill(100.0, 3)
+        @test ticks[] == 3
+        ticks[] = 0
+        @test one(q[:, 1], 2.0) == 100.0
+        @test ticks[] == 1
+    end
+end
+
 plain(x) = x[1]
 @traceable kind(x) = x isa Vector ? 1.0 : -1.0
 @kernel lists(q::V) = begin
