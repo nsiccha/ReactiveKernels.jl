@@ -251,7 +251,7 @@ function _loop_llvm(f)
     code_llvm(io, f, Tuple{Vector{Float64}}; debuginfo = :none)
     String(take!(io))
 end
-_has_vector_doubles(f) = occursin(r"<\d+ x double>", _loop_llvm(f))
+_has_vector_doubles(code) = occursin(r"<\d+ x double>", code)
 _loop_width(code) = maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code)); init = 1)
 _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
 
@@ -279,10 +279,15 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test ReactiveKernels._vector_log1pexp(big"0.5") == log1pexp(big"0.5")
     @test ReactiveKernels._vector_log1pexp(0.5) === vs(0.5) === ReactiveKernels._vector_rk_log1pexp(0.5)
 
-    # The vector rule's summed loop holds vector arithmetic; the owned
-    # softplus's does not, which is why a vector loop swaps it.
-    @test _has_vector_doubles(vector_sum)
-    @test !_has_vector_doubles(scalar_sum)
+    # Forced bounds checks can leave an error path in the indexed loop
+    # and keep even the vector rule scalar. Require evidence of that path.
+    vector_code = _loop_llvm(vector_sum)
+    scalar_code = _loop_llvm(scalar_sum)
+    @test !isempty(vector_code) && !isempty(scalar_code)
+    checks_bounds = Base.JLOptions().check_bounds == 1 &&
+        occursin(r"\b(?:call|invoke)\b[^@\n]*@\w*bounds_?error\w*\(", vector_code)
+    @test _has_vector_doubles(vector_code) || checks_bounds
+    @test !_has_vector_doubles(scalar_code)
 
     # The swap needs a CPU whose vectors hold at least four doubles: with two
     # the vector softplus would be level with the source's at best.
@@ -291,7 +296,7 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test twin(log1pexp, 4) === :_vector_log1pexp && twin(rk_log1pexp, 8) === :_vector_rk_log1pexp
     @test twin(exp, 8) === nothing && twin(logistic, 8) === nothing
     # The width is read from the loop this process compiles, not from the CPU.
-    compiled = _loop_width(_loop_llvm(vector_sum))
+    compiled = _loop_width(vector_code)
     @test ReactiveKernels._vector_doubles() == compiled
     wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
     @test twin(log1pexp) === (wide ? :_vector_log1pexp : nothing)
@@ -816,7 +821,8 @@ _twins(kernel) = sort!(unique!([String(m.match) for m in eachmatch(r"_vector_\w+
     @test compiles(:($(ref(@__MODULE__, :smooth_term))(z))) == _vector_loop(function_sum)
     @test !compiles(:($(ref(Base, :sqrt))(z)))                      # its domain check can throw
     @test !compiles(:($(ref(Base, :log))(z)))                       # a call that stays a call
-    @test compiles(:($(ref(Base, :log))(2.0)))                      # a constant
+    # Even a constant is eligible only when the softplus probe is vector code.
+    @test compiles(:($(ref(Base, :log))(2.0))) == (ReactiveKernels._vector_doubles() >= 2)
     @test !compiles(:(f(z)))                                        # a callee it cannot name
     @test !compiles(:($(ref(Base, :abs2))(data[i])))                # an indexed read
     @test !compiles(:($(ref(Base, :abs2))(__constants__[2])))       # a table read of unknown type
