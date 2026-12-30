@@ -590,15 +590,25 @@ end
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
-# Read each named field by its own number, also when all have one type.
-# `values(x)` can allocate beyond 32 fields, and a loop over `getfield(x, i)` can
-# box all of `x` at each step (Julia 1.12, `x` beside a number in a context).
-# Long named tuples call the check of each field, so that they compile faster.
+# Named fields of one type: a loop, which compiles once for any number of fields.
+# It must stay a function of its own. Inlined beside a number in a context,
+# `getfield(x, i)` boxes all of `x` at each step on Julia 1.12.
+_shadow_disjoint(dx, x::NamedTuple{(),Tuple{}}) = true
+@noinline function _shadow_disjoint(dx, x::NamedTuple{names,NTuple{N,T}}) where {names,N,T}
+    for i in 1:N
+        _shadow_disjoint(dx, getfield(x, i)) || return false
+    end
+    true
+end
+# Named fields of several types: each is read by its own number, because
+# `values(x)` can allocate beyond 32 fields. Code for many fields is long. It is
+# compiled once, not inlined for each destination, and calls each field's check.
 const _INLINED_NAMED_FIELDS = 64
 function _each_named_field(check, T)
     n = fieldcount(T)
-    fields = [n <= _INLINED_NAMED_FIELDS ? check(i) : :(Base.@noinline $(check(i))) for i in 1:n]
-    Expr(:block, Expr(:meta, :inline), [:($field || return false) for field in fields]..., true)
+    short = n <= _INLINED_NAMED_FIELDS
+    fields = [short ? check(i) : :(Base.@noinline $(check(i))) for i in 1:n]
+    Expr(:block, Expr(:meta, short ? :inline : :noinline), [:($field || return false) for field in fields]..., true)
 end
 @generated _shadow_disjoint(dx, x::T) where {T<:NamedTuple} =
     _each_named_field(i -> :(_shadow_disjoint(dx, getfield(x, $i))), T)
@@ -668,6 +678,13 @@ end
     checks = [:(_push_shadow_interval!(work, getfield(x, $i), kind) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
+end
+_push_shadow_interval!(work, x::NamedTuple{(),Tuple{}}, kind) = true
+@noinline function _push_shadow_interval!(work, x::NamedTuple{names,NTuple{N,T}}, kind) where {names,N,T}
+    for i in 1:N
+        _push_shadow_interval!(work, getfield(x, i), kind) || return false
+    end
+    true
 end
 @generated _push_shadow_interval!(work, x::T, kind) where {T<:NamedTuple} =
     _each_named_field(i -> :(_push_shadow_interval!(work, getfield(x, $i), kind)), T)
