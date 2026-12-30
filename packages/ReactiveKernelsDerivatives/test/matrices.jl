@@ -93,6 +93,18 @@ Base.getproperty(h::HiddenWeight, k::Symbol) = k === :weight ? Base.inferencebar
 @kernel hidden_weight(x::Float64, h::HiddenWeight) = begin
     lp::Float64 = x * h.weight
 end
+@kernel guarded_arm(x::Float64, h::HiddenWeight, take::Bool) = begin
+    lp::Float64 = take ? h.weight * x : -x
+end
+@kernel in_loop(x::Float64, h::HiddenWeight, n::Int) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in 1:n
+            t += x * h.weight
+        end
+        t
+    end
+end
 
 # The result can even change type from one call to the next.
 struct ChangingWeight
@@ -105,6 +117,10 @@ Base.getproperty(h::ChangingWeight, k::Symbol) = k === :weight && getfield(h, :w
 end
 @kernel type_of_weight(x::Float64, h::ChangingWeight) = begin
     lp::Float64 = typeof(h.weight) === Float64 ? x : -x
+end
+@kernel type_of_named_weight(x::Float64, h::ChangingWeight) = begin
+    w = h.weight
+    lp::Float64 = typeof(w) === Float64 ? x : -x
 end
 @kernel added_weight(x::Float64, h::ChangingWeight) = begin
     lp::Float64 = x + h.weight
@@ -237,17 +253,26 @@ end
     @test passed(2.0, Matrices.HiddenWeight(-1.5)) === (-3.0, -1.5)
     @test prepare(g; bound = (; h))(2.0) === (7.0, 3.5)
 
-    # Even where the slope needs no weight, the type check must run.
-    good, other = Matrices.ChangingWeight(3.5, false), Matrices.ChangingWeight(3.5, true)
-    for (kernel, expected) in ((Matrices.changing_weight, (7.0, 3.5)), (Matrices.type_of_weight, (2.0, 1.0)),
-                               (Matrices.added_weight, (5.5, 1.0)), (Matrices.weight_alone, (3.5, 0.0)))
+    arm = prepare(gradient_kernel(Matrices.guarded_arm; active = :x))
+    loop = prepare(gradient_kernel(Matrices.in_loop; active = :x))
+    @test arm(2.0, h, false) === (-2.0, -1.0)
+    @test arm(2.0, h, true) === (7.0, 3.5)
+    @test loop(2.0, h, 0) === (0.0, 0.0)
+    @test loop(2.0, h, 3) === (21.0, 10.5)
+
+    # The same prepared calls must follow the getter as its result changes type.
+    fractional, whole = Matrices.ChangingWeight(3.5, false), Matrices.ChangingWeight(3.5, true)
+    for (kernel, floating, integer) in ((Matrices.changing_weight, (7.0, 3.5), (6.0, 3.0)),
+                                       (Matrices.type_of_weight, (2.0, 1.0), (-2.0, -1.0)),
+                                       (Matrices.type_of_named_weight, (2.0, 1.0), (-2.0, -1.0)),
+                                       (Matrices.added_weight, (5.5, 1.0), (5.0, 1.0)),
+                                       (Matrices.weight_alone, (3.5, 0.0), (3.0, 0.0)))
         grad = gradient_kernel(kernel; active = :x)
         both, slope = prepare(grad), prepare(grad; want = :x_bar)
-        @test both(2.0, good) === expected
-        @test slope(2.0, good) === last(expected)
-        @test_throws TypeError both(2.0, other)
-        @test_throws TypeError slope(2.0, other)
-        @test both(2.0, good) === expected
+        for (holder, expected) in ((whole, integer), (fractional, floating), (whole, integer))
+            @test both(2.0, holder) == expected
+            @test slope(2.0, holder) == last(expected)
+        end
     end
 end
 

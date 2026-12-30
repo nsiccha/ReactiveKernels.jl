@@ -240,13 +240,6 @@ function backwards(spec::KernelSpec, p, result::Symbol, wrt, types::NamedTuple, 
         push!(given, c)
         push!(outputs, sized!(b, c, b.sizes))
     end
-    # Even `typeof(h.weight)` can use the field type and leave no read of its value.
-    # Keep the check on each output, including a slope that is always zero.
-    for k in eachindex(b.steps)
-        step = b.steps[k]
-        step isa Statement && step.f === checked_property || continue
-        map!(a -> checked!(b, a, step.name), outputs, outputs)
-    end
     kernel_of(b, signature, result, wrt, outputs)
 end
 

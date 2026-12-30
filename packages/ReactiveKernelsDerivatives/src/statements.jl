@@ -56,10 +56,8 @@ struct HeldTypes
     open::Dict{Symbol,Bool}
     # The arrays under a name that is declared with a type, where it is not known whether Julia has made a copy for that name.
     perhaps_copied::Set{Symbol}
-    # Only a check in this block may run on every call, even when only a slope is requested.
-    outer::Vector{Any}
 end
-HeldTypes(outer) = HeldTypes(Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}(), Any[], Dict{Symbol,Bool}(), Set{Symbol}(), outer)
+HeldTypes() = HeldTypes(Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}(), Any[], Dict{Symbol,Bool}(), Set{Symbol}())
 
 """
     Builder
@@ -100,11 +98,8 @@ mutable struct Builder
     in_an_arm::Bool
 end
 Builder(fields::Vararg{Any,16}) = Builder(fields..., nothing, false)
-function Builder(mod::Module)
-    steps = Any[]
-    Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(), Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(),
-        HeldTypes(steps), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], steps, true, false, false)
-end
+Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), HeldTypes(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used, b.held,
@@ -178,9 +173,22 @@ no_range!(b::Builder, a) = a isa Union{Each,Column} || !is_range(atom_type(b, a)
 # `Union{}`, the type of what always throws, is below every type.
 is_range(T) = T <: AbstractRange && T !== Union{}
 
-# A getter can hide its result type from inference or give something other than the stored field.
-# Check the value that came back from the getter itself, without converting it.
-checked_property(x, name, ::Type{T}) where {T} = getproperty(x, name)::T
+literal_property(f, args) = f === getproperty && length(args) == 2 && args[2] isa QuoteNode && args[2].value isa Symbol
+inferred_property(T, k) = Base.promote_op(ReadBy{k}(), typeof(getproperty), T)
+
+# A Cholesky computes .L and .U from the same fields. Even a property with a field of
+# its own name can have a different type. Use the field only where inference falls short.
+function type_of_property(T, k)
+    R = inferred_property(T, k)
+    R === Union{} || isconcretetype(R) || !hasfield(T, k) ? R : fieldtype(T, k)
+end
+
+function uses_field_type(b::Builder, a)
+    a isa Symbol && !is_active(b, a) || return false
+    s = get(b.definitions, a, nothing)
+    s isa Statement && !s.dotted && literal_property(s.f, s.args) || return false
+    !isconcretetype(inferred_property(atom_type(b, s.args[1]), s.args[2].value))
+end
 
 """
 Write one call and return the name of its result. `by_entry`: a dotted call stands for the
@@ -238,16 +246,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
     # `2^-1` is a `Float64`, since Julia calls `literal_pow` for it, for which the author can have a method too.
     g, over = by_julia(f, args, types)
-    # Infer the actual property with its literal name. For example, a Cholesky computes `.L` and `.U` from the same fields.
-    property = !dotted && f === getproperty && length(args) == 2 && args[2] isa QuoteNode && args[2].value isa Symbol
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(g), over...) :
-        property ? Base.promote_op(ReadBy{args[2].value}(), typeof(getproperty), types[1]) :
+        literal_property(f, args) ? type_of_property(types[1], args[2].value) :
         Base.promote_op(g, over...)
-    if property && T !== Union{} && !isconcretetype(T) && b.forward && !is_active(b, args[1]) && !b.in_cells &&
-            b.steps === b.held.outer && hasfield(types[1], args[2].value)
-        field = fieldtype(types[1], args[2].value)
-        isconcretetype(field) && field <: T && return write!(b, checked_property, args..., reference!(b, field); base)
-    end
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
