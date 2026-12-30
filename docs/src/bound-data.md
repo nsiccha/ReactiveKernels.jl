@@ -51,6 +51,15 @@ loop so the call reaches it only when the original loop would. A condition
 inside the loop that depends on a parameter also keeps the terms it guards
 in the loop. The last digits of a sum can change with the order of addition.
 
+In a scan step, preparation can also compute a factorization that depends
+only on bound data. If it would throw, the error waits until a call reaches
+that step. A scan with zero steps can still return normally.
+
+If a block contains a macro such as `@inbounds`, a generator expression,
+a local function or a `try`, ReactiveKernels keeps the whole block in a
+Julia closure to preserve its scoping rules. Work inside that block can
+repeat even when its inputs are bound.
+
 ## Rebinding
 
 Treat bound data as read-only for the lifetime of the prepared object.
