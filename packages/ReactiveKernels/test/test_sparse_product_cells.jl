@@ -38,6 +38,16 @@ end
     return terms
 end
 
+@kernel two_products(b::AbstractVector{Float64}, c::AbstractVector{Float64}, Z,
+                     g::Vector{Int}) = begin
+    left = Z * b
+    right = Z * c
+    terms = plate(g) do i
+        -(left[i] - right[i])^2 / 2
+    end
+    return terms
+end
+
 # The product inside a larger expression keeps its row form and reads whole.
 @kernel dotted_effects(b::AbstractVector{Float64}, Z, a::Float64, g::Vector{Int},
                        y::Vector{Float64}) = begin
@@ -200,6 +210,24 @@ end
             @test any(v -> v === row.op.value, kernel.constants)
         end
         @test partition_footprint(changed, x, 1).eta == [2, 9, 16, 23]
+    end
+end
+
+@testset "two products share one row index per binding" begin
+    RK = ReactiveKernels
+    cache = PreparationCache()
+    spec = plate_cell(two_products, :terms; index = :i, locality = :error)
+    b, c = [0.1, 0.2, 0.3, 0.4], [1.0, -0.5, 0.3, -0.1]
+    g = collect(1:4)
+    factors = (sparse(blocks(4)), spdiagm(1 => [2.0, -3.0, 4.0]))
+    kernels = [prepare!(cache, spec; have = (:b, :c, :Z, :g, :i), want = :terms_cell,
+                        bound = (; Z, g)) for Z in factors]
+    @test kernels[1].ast === kernels[2].ast
+    for (Z, k) in zip(factors, kernels)
+        @test only(v for v in k.constants if v isa RK._CellSparseRows).matrix === Z
+        for i in g
+            @test k(b, c, i) == -((Z * b)[i] - (Z * c)[i])^2 / 2
+        end
     end
 end
 
