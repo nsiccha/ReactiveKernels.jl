@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.40
+
+- `jax_source` maps the independent steps of a loop with `jax.vmap` again when
+  another method of a function that a step calls writes its argument. With
+  `total(f, x) = sum(f, x)` and `total(::Mark, x, y) = (x[1] += y; y)`, a step
+  that calls `total(v -> a * v, x)` was taken to write `x`, and the steps ran
+  one after another. Values and gradients were right. Re-export a module to
+  get the faster loop. A method no longer counts if it takes another number of
+  arguments, or no function where the call passes `v -> ...`.
+- A loop can call a helper that writes its argument with a `do` block, as in
+  `scale_first!(w) do v ... end`. Export used to refuse this loop.
+
 ## 0.1.39
 
 - Re-export JAX modules using `plate_layout = :chains` to reduce memory
