@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.13
+
+- When two empty sums share a factor, `gradient_kernel` now keeps their
+  contribution to its slope at zero. With `w = 1 / q[2]` at `q[2] == 0`,
+  two empty plates using `w` could give a slope of `NaN` in `q[2]`.
+  A use of `w` outside the sums still contributes its own slope.
+
 ## 0.1.12
 
 - `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,
