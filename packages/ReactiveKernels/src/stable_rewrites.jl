@@ -1050,14 +1050,15 @@ struct _RwWrites
     found::IdDict{Expr,Any}     # what each write in place writes (`_rw_find_writes!`)
     unsteady::Set{Symbol}       # the names that a function of the body assigns
     held::IdDict{Expr,Any}      # the dotted calls that are computed later than they stand
+    reads::IdDict{Expr,_RwRead} # a read whose result alone may share the written array
     since::Dict{Symbol,Int}     # for the writes that reach the arrays made since a place, that place
     made::Dict{Symbol,Int}      # where each name got its last value, if there are such writes
 end
 _RwWrites() = _RwWrites(Symbol[], IdDict{Expr,Any}(), IdDict{Expr,Any}(), Set{Symbol}(), IdDict{Expr,Any}(),
-                        Dict{Symbol,Int}(), Dict{Symbol,Int}())
+                        IdDict{Expr,_RwRead}(), Dict{Symbol,Int}(), Dict{Symbol,Int}())
 # A list of its own for one expression of the same body.
 _rw_apart(writes::_RwWrites) =
-    _RwWrites(Symbol[], IdDict{Expr,Any}(), writes.found, writes.unsteady, writes.held, writes.since, writes.made)
+    _RwWrites(Symbol[], IdDict{Expr,Any}(), writes.found, writes.unsteady, writes.held, writes.reads, writes.since, writes.made)
 function _rw_assigned(writes::_RwWrites, ex)
     ex isa Expr || return ()
     range = get(writes.ranges, ex, nothing)::Union{Nothing,UnitRange{Int}}
@@ -1156,9 +1157,18 @@ function _rw_invalidate_rounded!(scope, raw::Symbol, rhs)
     end
 end
 
-function _rw_drop_stale!(scope, ctx, assigned)
-    since = _rw_since(scope.writes, assigned)
-    since == typemax(Int) || _rw_drop_definitions!(scope, since)
+function _rw_drop_stale!(scope, ctx, assigned, st = nothing)
+    writes = scope.writes
+    since = _rw_since(writes, assigned)
+    if since != typemax(Int)
+        # Only the write itself, standing alone. Nested writes, a loop's
+        # next iteration or another possible alias still cost the definition.
+        read = since > 0 && st isa Expr ? get(writes.reads, st, nothing) : nothing
+        if read !== nothing && !(haskey(scope.defs, read.result) && count(x -> haskey(writes.since, x), assigned) == 1)
+            read = nothing
+        end
+        _rw_drop_definitions!(scope, since; read)
+    end
     isempty(scope.readers) && return
     for name in assigned
         get(ctx.counts, name, 0) >= 2 && _rw_invalidate!(scope, name)
@@ -1167,11 +1177,16 @@ end
 
 # The names stay readable, and one that got its value since that place is read
 # through its definition only where that is of numbers. The index of a plate has none.
-function _rw_drop_definitions!(scope, since::Int = 0; numbers::Bool = true)
+function _rw_drop_definitions!(scope, since::Int = 0; numbers::Bool = true, read = nothing)
     scope.before_write[] |= numbers
     for (name, value) in scope.defs
-        value === nothing || value isa _RwOuter || numbers && value isa _RwBeforeWrite ||
-            _rw_made_before(scope.writes, name, since) || _rw_set!(scope, name, numbers ? _RwBeforeWrite(value) : _RwOuter())
+        (value === nothing || value isa _RwOuter || _rw_made_before(scope.writes, name, since)) && continue
+        if numbers && value isa _RwBeforeWrite
+            # One read cannot rule out a second write.
+            value.read === nothing || _rw_set!(scope, name, _RwBeforeWrite(value.value, nothing))
+        else
+            _rw_set!(scope, name, numbers ? _RwBeforeWrite(value, read) : _RwOuter())
+        end
     end
 end
 
@@ -2770,7 +2785,22 @@ function _rw_number_tests(name::Symbol, ctx, env)
     names = Symbol[name]
     d isa _RwRounding && return Any[of(d.raw, d.type)]
     _rw_reads_names!(names, _rw_before(d), Symbol[], ctx, env) || return nothing
+    # Only the original array operand is known to be independent of the
+    # write. Another name can hold the written array even through a dotted
+    # call on a wrapper. The first name is the definition, not an operand.
+    read = d.read
+    independent = read !== nothing && length(names) > 1 &&
+        _all_of(x -> x === read.operand, @view names[2:end])
     tests = Any[of(x, GlobalRef(Core, :Number)) for x in unique!(names)]
+    if independent
+        array, result = read.operand, read.result
+        # Test the values themselves. A new method of getindex can give
+        # a view even where inference used to say Float64.
+        if haskey(env, result) && (array in ctx.params || haskey(env, array))
+            plain = Expr(:&&, of(result, _RwPlainNumber), of(array, Array{<:_RwPlainNumber}))
+            tests = Any[Expr(:||, plain, foldr((a, b) -> Expr(:&&, a, b), tests))]
+        end
+    end
     d.value isa _RwRounding && push!(tests, of(d.value.raw, d.value.type))
     tests
 end
@@ -2832,7 +2862,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     for st in ex.args
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
-        _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st))
+        _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st), st)
         new = _rw_expr(st, ctx, scope)
         parts = _rw_name_operands(new, ctx, env)
         for part in (parts isa Tuple ? parts : copy(parts))
