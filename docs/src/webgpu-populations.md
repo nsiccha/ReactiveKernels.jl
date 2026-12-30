@@ -82,6 +82,8 @@ wgsl_source(by_plate, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]], [0.1, 0.2];
 
 A list that a kernel makes must have a vector of numbers in each cell. Only inputs can nest lists.
 
+Both examples make a new vector for each entry. A branch can instead keep a vector made before the loop. If packing the list would break that sharing, the shader reports -9 in `failures` for that item. Other items can still succeed. A comprehension that keeps a vector from a `shared` input is [refused at export](webgpu.md#What-is-refused).
+
 ## Plates, scans and records
 
 A `plate`, a `scan` and a comprehension can fill an array with numbers, tuples or records:

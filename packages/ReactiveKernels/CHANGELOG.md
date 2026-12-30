@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.479
+
+- `wgsl_source` again exports comprehensions and plates that make a new vector
+  for each entry. If packing the vectors would lose a shared reference, the
+  shader reports -9 for that item. Code that requires Julia arrays regardless
+  of the input is still refused.
+
 ## 0.2.478
 
 - On Julia 1.14, generated kernels again name statements in diagnostics
