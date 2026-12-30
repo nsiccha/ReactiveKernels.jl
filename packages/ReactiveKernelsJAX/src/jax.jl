@@ -11940,7 +11940,16 @@ function _jax_any_array(@nospecialize(T))
         return isconcretetype(E) ? AbstractArray{E,ndims(T)} : AbstractArray{<:E,ndims(T)}
     end
     _any_of(P -> P isa Type && _jax_any_array(P) !== P, T.parameters) || return T
-    T <: Tuple ? Tuple{map(_jax_any_array, T.parameters)...} : Base.typename(T).wrapper
+    T <: Tuple && return Tuple{map(_jax_any_array, T.parameters)...}
+    # A record keeps what is known of each parameter: `Held{Vector{Float64}}` is a `Held{<:AbstractVector{Float64}}`.
+    open = TypeVar[]
+    parameters = map(T.parameters) do P
+        bound = P isa Type ? _jax_any_array(P) : P
+        bound === P && return P
+        push!(open, TypeVar(:A, bound))
+        last(open)
+    end
+    foldr(UnionAll, open; init = Base.typename(T).wrapper{parameters...})
 end
 # Whether no value of the type `S`, which is known of a value, is a `T`. `S` can be wider than the
 # type `given` that the value has but for its storage (`_jax_any_array`). Julia intersects
