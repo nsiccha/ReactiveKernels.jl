@@ -405,6 +405,11 @@ function _partial_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vecto
     Plan(g, have, want, recipes, producer, cost, recipes)
 end
 
+# `p` running `checks` instead of those that its graph selects: a pass that rewrites a
+# plan's recipes keeps the plan's own checks, which a split may have divided.
+_with_checks(p::Plan, checks::Vector{InputCheck}) =
+    Plan(p.graph, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates, checks)
+
 _partial_prefix_values(want::Vector{Value}, result) =
     length(want) == 1 ? (result,) : result
 

@@ -75,7 +75,8 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _assignment_children, _authored_argument_checks, _authored_boundary_declarations,
     _authored_check, _authored_names, _authored_plate_op, _authored_recipe_line,
     _bound_shape_context, _bound_shape_type, _broadcast_operator_callee, _call_effect, _cell_gather_alone,
-    _cell_row_plan, _check_arguments_known, _cholesky_lower, _concrete_value_type, _dict_from,
+    _cell_row_plan, _check_arguments_known, _check_given, _cholesky_lower, _concrete_value_type,
+    _dict_from,
     _display_text, _each, _emission_graph_copy, _emit_ready_checks!, _export_type, _field, _gathered_sum_plan,
     _has_plate_cells, _has_source, _held_operands, _hoist_plan_plates, _holds_label, _identity_array_eltype,
     _input_check, _is_authored_plate_op, _items, _jax_text_checks, _join_first_cell_guards!,
@@ -107,7 +108,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _stored_array, _sum_of, _symbol_dict, _symbol_get, _symbol_haskey, _symbol_in, _symbol_set,
     _tie_exact_logaddexp, _topo, _traceable_arguments, _traceable_keyword_source, _traceable_source,
     _traceable_tail_body, _translation_endless, _translation_input_types, _tuple,
-    _type_operation_type, _unique, _unique!, _vector, _with_simplify, _zip
+    _type_operation_type, _unique, _unique!, _vector, _with_checks, _with_simplify, _zip
 using LinearAlgebra
 import LogExpFunctions, SHA
 

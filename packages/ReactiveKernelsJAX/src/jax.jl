@@ -19151,13 +19151,15 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
     cells = Dict{Int,Set{Int}}()
     cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}()
     host_constants = Set{Int}()
+    # The input checks of data that only the functions can run.
+    unhosted = Set{Int}()
     # The prepared integer scalars a use needs while tracing (`_JaxStaticScalars`).
     static_scalars = Set{String}()
     while true
         try
             return _jax_module_text(plans, types, constants, docstring,
                                     _JaxPreparation(data, excluded, defs, untranslated, keep, reasons,
-                                     promoted, cells, cell_reasons, definitions_module, host_constants);
+                                     promoted, cells, cell_reasons, definitions_module, host_constants, unhosted);
                                     function_docs, source_regions, rejecting, layout, static_scalars)
         catch e
             if e isa _JaxStaticScalars
@@ -19168,6 +19170,8 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
             elseif e isa _HostUnsupported && !(e.recipe in excluded)
                 push!(excluded, e.recipe)
                 reasons[e.recipe] = e.error
+            elseif e isa _HostUnsupportedCheck && !(e.check in unhosted)
+                push!(unhosted, e.check)
             elseif e isa _JaxPromote && !issubset(e.recipes, promoted)
                 # A cover downstream of the failing recipe is promoted only
                 # when each of its recipes reads data alone.
@@ -19379,6 +19383,7 @@ struct _JaxPreparation
     cell_reasons::Dict{Tuple{Int,Int},JAXEmissionError}
     definitions_module::Module
     host_constants::Set{Int}
+    unhosted::Set{Int}
 end
 Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), constants, docstring::String,
                           prepare::Union{Nothing,_JaxPreparation};
@@ -19450,14 +19455,14 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         end
         _jax_functions!(mod, bodies, functions, plans, types; function_docs, rejecting)
     else
-        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants) = prepare
+        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants, unhosted) = prepare
         mod.definitions_module = prepare.definitions_module
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
         meta = _jax_prepared_functions!(mod, bodies, functions, plans, types, data, excluded,
                                         defs, untranslated; keep, function_docs, promoted, cells,
-                                        rejecting, host_constants)
+                                        rejecting, host_constants, unhosted)
         # The module's own metadata takes the place of a constant of its name.
         own = Dict{Symbol,Any}(meta)
         constants = Pair{Symbol,Any}[Pair{Symbol,Any}(key, pop!(own, key, value)) for (key, value) in constants]
@@ -19563,7 +19568,8 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
                                   excluded, defs::_JaxGivenDefinitions = nothing,
                                   untranslated = Dict{Symbol,JAXEmissionError}(); keep = Symbol[],
                                   function_docs = Dict{Symbol,Any}(), promoted = Set{Int}(),
-                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}())
+                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}(),
+                                  unhosted = Set{Int}())
     ports = _symbol_set(_jax_data_names(data))
     # A promoted recipe's values (`_JaxPromote`) are data inputs of every
     # function, which its definitions give: the recipe is not run.
@@ -19593,7 +19599,7 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
-                               helper_names = mod.helper_names)
+                               helper_names = mod.helper_names, unhosted)
     mod.host_graph = split.plan.graph
     # A host prefix can replace a group of rows with their concatenation.
     # Remember which public results read that nested port in the program as it was before
@@ -19881,11 +19887,10 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                        by = c -> something(findfirst(==(c), g.checks), typemax(Int)), alg = MergeSort)
         p = Plan(g, first_plan.have, all_wants, Recipe[recipes[r] for r in order],
                  producer, 0.0, Recipe[], checks)
-        # Its gathered row sums are one operation each, as `_jax_plan!`'s are;
-        # the entries keep their checks. A fused recipe keeps its reader's id,
-        # so the entries' selections still name it.
-        fused = _gathered_sum_plan(p)
-        fused === p || (p = Plan(g, p.have, p.want, fused.recipes, fused.producer, 0.0, Recipe[], checks))
+        # Its gathered row sums are one operation each, as `_jax_plan!`'s are.
+        # A fused recipe keeps its reader's id, so the entries' selections
+        # still name it.
+        p = _gathered_sum_plan(p)
         labels = _vector(first, Symbol, group)
         selections = Dict(fname => Set(r.id for r in q.recipes) for (fname, (q, _)) in group)
         demand = Dict(r.id => [fname for fname in labels if r.id in selections[fname]]
