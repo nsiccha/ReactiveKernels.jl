@@ -2,6 +2,7 @@ using ReactiveKernelsPPLExamples.SumToZeroExample
 using ReactiveKernelsPPLExamples.EightSchoolsExample:
     EIGHT_SCHOOLS_Y, EIGHT_SCHOOLS_SIGMA
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauchy
+using MutatingFunctions
 
 _sum_to_zero_reference_normal(x, location, scale) =
     -0.5 * log(2π) - log(scale) - 0.5 * ((x - location) / scale)^2
@@ -198,5 +199,19 @@ _sum_to_zero_reference_cauchy(x, location, scale) =
                        model.log_jacobian, model.posterior)
             @test !(canon_id(model.graph, pruned.id) in produced)
         end
+    end
+
+    @testset "small suffix after a large first weight" begin
+        # With weights [2^56, 1, 1], the total and the second prefix round
+        # to the same number. Check the small effects on their own scale.
+        mixed = [α_s2z, log_τ, ldexp(sqrt(2.0), 56), sqrt(6.0), sqrt(12.0)]
+        pivot = prepare(model; have = :unconstrained, want = :effects_s2z)
+        buffered = prepare_nonallocating(model, mixed;
+            have = :unconstrained, want = :effects_s2z)
+        for f in (pivot, buffered)
+            @test f(mixed)[3:4] ≈ [-1.0, -3.0]
+            @test f(-mixed)[3:4] ≈ [1.0, 3.0]
+        end
+        @test pivot([α_s2z, log_τ]) == [0.0]
     end
 end

@@ -24,7 +24,7 @@ const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
     "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe. The packed W is made from a copied slice, since W is declared a Matrix and a reshaped view is none."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
-    "The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
+    "The pivot loop keeps its running sum in a scalar and writes the first effect after the loop. The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
     "The model uses artifact-backed real data, scalar-indexed packed extraction, the model_only evaluator/init path, automatic tuple-unpack edges and Stan's lower-bound half-Cauchy kernel (bare Cauchy, no proper-half normalization). " * _SCALE_RECIPE_DELTA
 const _DOCS_BASELINE_MARKERS = (
@@ -418,23 +418,23 @@ function sum_to_zero_model_source_preserves_published_authority(current, publish
             "\n" *
             "    K::Int = length(effects_s2z)\n",
         ),
-        # The pivot-coordinate transform is vectorized (`w`, suffix sum via
-        # `cumsum`, tail rule); the values are identical.  The prepared graph
-        # differs from the one the published v1 measurements ran, so those
-        # measurements stay attributed to the pinned blob and this delta stays
-        # explicit here.
+        # The published loop stored each partial sum before overwriting it
+        # on the next pass. Keep the measurements tied to that exact source.
         (
-            "    # Vectorized: `w[i] = y[i] / sqrt(i (i + 1))`, the running sum from the\n" *
-            "    # top is the suffix sum `sum(w) - cumsum(w) + w`, and each\n" *
-            "    # `constrained[i + 1]` is the running sum at `i` minus `(i + 1) w[i]`;\n" *
-            "    # the last entry is the tail of that rule and the first is the full sum.\n" *
+            "    # Subtracting a prefix from the total can lose a small suffix after a\n" *
+            "    # large first weight. Accumulate each suffix directly, finishing effect\n" *
+            "    # i + 1 at each step. The first effect gets the sum of all the weights.\n" *
             "    effects_s2z::AbstractVector{Float64} = let\n" *
             "        nfree = length(effects_free)\n" *
-            "        index = 1:nfree\n" *
-            "        w = effects_free ./ sqrt.(index .* (index .+ 1))\n" *
-            "        running = sum(w) .- cumsum(w) .+ w\n" *
-            "        tail = running .- (index .+ 1) .* w\n" *
-            "        vcat(running[1], tail)\n" *
+            "        constrained = zeros(nfree + 1)\n" *
+            "        running = 0.0\n" *
+            "        for i in nfree:-1:1\n" *
+            "            w = effects_free[i] / sqrt(i * (i + 1))\n" *
+            "            running += w\n" *
+            "            constrained[i + 1] = running - (i + 1) * w\n" *
+            "        end\n" *
+            "        constrained[1] = running\n" *
+            "        constrained\n" *
             "    end\n" *
             "\n",
             "    effects_s2z::AbstractVector{Float64} = let\n" *
