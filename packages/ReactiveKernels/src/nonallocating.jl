@@ -308,6 +308,167 @@ _RowReduceStep(f, dims) = _RowReduceStep(f, dims, identity)
 @inline _row_reduce(f, g, A, dims) = f(g, A; dims)
 @inline _row_reduce(f, ::typeof(identity), A, dims) = f(A; dims)
 
+# The two preparations share this test of the authored call. Only names of
+# inputs are moved into the sum, never an expression that might write or throw.
+function _difference_sum_call(source, mod, params)
+    length(params) == 2 && Meta.isexpr(source, :call, 4) || return nothing
+    f, a, b, c = source.args
+    # A semicolon puts the keyword first, a comma leaves it last.
+    g, diff, kw = Meta.isexpr(a, :parameters, 1) ? (b, c, only(a.args)) : (a, b, c)
+    Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims || return nothing
+    d = kw.args[2]
+    d === 1 || d === 2 || return nothing
+    Meta.isexpr(diff, :call, 3) || return nothing
+    # The kernel can declare m before X. Keep the order of the subtraction.
+    x = diff.args[2] === params[1] ? 1 : 2
+    m = 3 - x
+    diff.args[2] === params[x] && diff.args[3] === params[m] || return nothing
+    sub = _broadcast_operator_callee(diff.args[1])
+    for (name, fn) in ((f, sum), (g, abs2), (sub, -))
+        !_native_callee_shadowed(name, params) && _rw_resolve(name, mod) === fn || return nothing
+    end
+    (; dims = d, x, m)
+end
+
+# Keep Float32 on its original path. With two arrays to read, Julia 1.10
+# can group its SIMD additions differently and change the last digits.
+# Check the keyword call on the matrix that materializing the difference gives.
+function _difference_sum_types(A, B)
+    A === Matrix{Float64} && (B === A || B === Vector{Float64}) || return false
+    kw = NamedTuple{(:dims,),Tuple{Int}}
+    style = Base.Broadcast.DefaultArrayStyle{2}
+    lazy = Base.Broadcast.Broadcasted{style,Nothing,typeof(-),Tuple{A,B}}
+    ready = Base.Broadcast.Broadcasted{style,NTuple{2,Base.OneTo{Int}},typeof(-),Tuple{A,B}}
+    for (f, types) in ((Core.kwcall, (kw, typeof(sum), typeof(abs2), A)),
+                       (abs2, (Float64,)), (-, (Float64, Float64)),
+                       (Base.broadcasted, (typeof(-), A, B)),
+                       (Base.broadcasted, (style, typeof(-), A, B)),
+                       (Base.materialize, (lazy,)), (Base.Broadcast.instantiate, (lazy,)),
+                       (copy, (ready,)))
+        method = _unique_method(f, types)
+        method !== nothing && method.module in (Base, Base.Broadcast) || return false
+    end
+    true
+end
+
+@inline _column_center(m::Vector, j) = m
+@inline _column_center(m::Matrix, j) = @inbounds m[1, j]
+
+# Keep Base's short-column loop out of line. If the compiler sees the
+# limit of 16, it can split the sum differently and change the last digits.
+@noinline function _short_square_columns!(out, X, m)
+    @inbounds for j in axes(X, 2)
+        r = out[1, j]
+        c = _column_center(m, j)
+        @simd for i in axes(X, 1)
+            r = Base.add_sum(r, abs2(X[i, j] - _direct_at(c, i)))
+        end
+        out[1, j] = r
+    end
+    out
+end
+
+# Index a dense column directly. Passing a view to the reduction can allocate
+# per column and change the order of the SIMD additions on Julia 1.10.
+struct _SquareColumn
+    data::Matrix{Float64}
+    j::Int
+end
+@inline _square_column(A::Matrix, j) = _SquareColumn(A, size(A, 2) == 1 ? 1 : j)
+@inline _square_column(v::Vector, j) = v
+Base.@propagate_inbounds _direct_at(c::_SquareColumn, i) = c.data[i, c.j]
+@inline _square_operand(a) = length(a) == 1 ? @inbounds(a[1]) : a
+@noinline function _short_square_column(x, m, n)
+    r = 0.0
+    @inbounds @simd for i in 1:n
+        r = Base.add_sum(r, abs2(_direct_at(x, i) - _direct_at(m, i)))
+    end
+    r
+end
+
+# For a single short row Base's @simd loop over each column allows a
+# fused multiply-add. Separate multiplication and addition can round twice.
+# Keep this loop out of line so another use of the product cannot prevent fusion.
+@noinline function _short_square_row(x, m, n)
+    r = 0.0
+    @inbounds for j in 1:n
+        d = _direct_at(x, j) - _direct_at(m, j)
+        r = muladd(d, d, r)
+    end
+    r
+end
+
+# For longer columns Base._mapreducedim! adds a pairwise sum to zero.
+@inline _sum_square_column(f, rows) =
+    0.0 + Base.mapreduce_impl(f, Base.add_sum, rows, 1, length(rows))
+@inline function _sum_square_column(x, m, n)
+    n <= 16 && return _short_square_column(x, m, n)
+    _sum_square_column(Base.OneTo(n)) do i
+        @inbounds abs2(_direct_at(x, i) - _direct_at(m, i))
+    end
+end
+
+@inline _difference_sums(d, X, m) = _difference_sums(nothing, d, X, m)
+@inline _difference_sums(cache, d, X, m) = sum(abs2, X .- m; dims = d)
+@inline function _difference_sums(cache, d, X::Matrix{Float64},
+                                  m::Union{Vector{Float64},Matrix{Float64}})
+    bc = Base.Broadcast.instantiate(Base.broadcasted(-, X, m))
+    rows, cols = axes(bc)
+    shape = d == 1 ? (1, length(cols)) : (length(rows), 1)
+    out = cache isa Matrix{Float64} && size(cache) == shape &&
+        !_shares_storage(cache, X) && !_shares_storage(cache, m) ? cache : Matrix{Float64}(undef, shape)
+    # A singleton dimension can expand on either side, also on a later call.
+    direct = axes(X) == axes(bc) &&
+        (m isa Vector ? axes(m, 1) == rows : size(m) == (1, length(cols)))
+    if d == 1 && !direct
+        @inbounds for j in cols
+            x, c = _square_column(X, j), _square_column(m, j)
+            # Hoist singleton reads and keep both operands concrete.
+            out[1, j] = if size(X, 1) == 1
+                _sum_square_column(_direct_at(x, 1), c, length(rows))
+            elseif size(m, 1) == 1
+                _sum_square_column(x, _direct_at(c, 1), length(rows))
+            else
+                _sum_square_column(x, c, length(rows))
+            end
+        end
+    elseif d == 1
+        if length(rows) <= 16
+            fill!(out, 0.0)
+            return _short_square_columns!(out, X, m)
+        end
+        @inbounds for j in cols
+            c = _column_center(m, j)
+            out[1, j] = _sum_square_column(rows) do i
+                @inbounds abs2(X[i, j] - _direct_at(c, i))
+            end
+        end
+    elseif length(rows) == 1
+        # Base treats a single long row as one contiguous reduction too.
+        out[1, 1] = length(cols) <= 16 ?
+            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
+            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
+    else
+        fill!(out, 0.0)
+        @inbounds for j in cols
+            if direct
+                c = _column_center(m, j)
+                @simd for i in rows
+                    out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
+                end
+            else
+                @simd for i in rows
+                    out[i, 1] += abs2(bc[i, j])
+                end
+            end
+        end
+    end
+    out
+end
+
+const _DifferenceSumStep = _RowReduceStep{typeof(sum),Int,typeof(abs2)}
+@inline (op::_DifferenceSumStep)(X, m) = _difference_sums(op.dims, X, m)
+
 # The entries for a fused sum are still a broadcast when the reduction
 # receives them. A fresh destination follows the same path as a reused one.
 struct _RowSumEntries{B}
@@ -3676,9 +3837,16 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                               _lane_source_arguments(params, input_types),
                               Any[], Any[], Any[], length(prog.ops),
                               prog.cache_apply)
-    d = Meta.isexpr(r.source, (:block, :let)) ?
-        _decompose_fused_update!(ctx, r.source, op, input_types, params) :
+    call = _difference_sum_call(r.source, ctx.mod, params)
+    d = if call !== nothing && _difference_sum_types(input_types[call.x], input_types[call.m])
+        T = input_types[call.x]
+        step = _RowReduceStep(sum, call.dims, abs2)
+        (_emit_step!(ctx, step, T, callargs[call.x], callargs[call.m]), T)
+    elseif Meta.isexpr(r.source, (:block, :let))
+        _decompose_fused_update!(ctx, r.source, op, input_types, params)
+    else
         _decompose(ctx, r.source, false)
+    end
     d === nothing && return nothing
     append!(prog.ops, ctx.ops)
     append!(prog.caches, ctx.caches)

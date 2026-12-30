@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- Native `prepare` and `prepare_nonallocating` now compute
+  `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
+  without storing the matrix of differences. This applies when `X` is a
+  `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
+  A separate assignment such as `D = X .- m` still computes the matrix.
+
 ## 0.2.483
 
 - Enzyme can compile a gradient when one statement assigns many names or

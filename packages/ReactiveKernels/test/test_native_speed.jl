@@ -491,6 +491,47 @@ plain_row_scales(Y, logs) = (s = exp.(logs); t = 0.0; for j in axes(Y, 2), i in 
 @kernel row_squares(X::Matrix{Float64}) = begin
     s = sum(abs2, X; dims = 2)
 end
+@kernel column_distances(X::Matrix{Float64}, m::Vector{Float64}) = begin
+    s = sum(abs2, X .- m; dims = 1)
+end
+@kernel centered_rows(X::Matrix{Float64}, m::Matrix{Float64}) = begin
+    s = sum(abs2, X .- m; dims = 2)
+end
+# Count the returned matrix on the allocating side, but no matrix of differences.
+function plain_column_distances(X, m)
+    out = Matrix{Float64}(undef, 1, size(X, 2))
+    @inbounds for j in axes(X, 2)
+        s = 0.0
+        @simd for i in axes(X, 1)
+            s += abs2(X[i, j] - m[i])
+        end
+        out[1, j] = s
+    end
+    out
+end
+function plain_centered_rows(X, m)
+    out = zeros(size(X, 1), 1)
+    @inbounds for j in axes(X, 2)
+        @simd for i in axes(X, 1)
+            out[i] += abs2(X[i, j] - m[1, j])
+        end
+    end
+    out
+end
+@testset "squared differences along an axis" begin
+    X = [sin(i * j) for i in 1:1000, j in 1:50]
+    for (spec, plain, m, d) in ((column_distances, plain_column_distances, cos.(1:1000), 1),
+                                (centered_rows, plain_centered_rows, [cos(j) for _ in 1:1, j in 1:50], 2))
+        expected = sum(abs2, X .- m; dims = d)
+        @test plain(X, m) ≈ expected rtol = 1e-12
+        for k in (prepare(spec), prepare_nonallocating(spec, X, m))
+            @test k(X, m) == expected
+            @test least_ratio(k, plain, X, m) < LIMIT
+            @test (@allocated called(k, X, m)) < sizeof(X)
+        end
+    end
+end
+
 @testset "a vector read again and again: $name" for (name, spec, plain, args) in (
         ("inner plate", nested_weights, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
         ("few rows", scaled_rows, plain_scaled, ([sin(i * j) for i in 1:10, j in 1:1000],
