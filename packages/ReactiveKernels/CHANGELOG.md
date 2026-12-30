@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- `prepare_nonallocating` now reuses the result of `hcat` on dense numeric
+  matrices when native lowering inlines the call, including joins of matrix
+  slices read by a scan. The value and its gradient each own their storage.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as

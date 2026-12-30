@@ -1894,7 +1894,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             types[2] === Vector{T}
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
     end
+    # A reader of a composed value can arrive as native source, with
+    # _native_hcat joining the dense matrices its slices produced. An
+    # operand with a user-defined element or index can have its own hcat.
     (f === Base.vcat || f === Base.hcat ||
+     (f === _native_hcat && T isa DataType && isconcretetype(T) &&
+      T <: Matrix{<:_NativeBroadcastNumber} && !isempty(types) &&
+      all(t -> t isa DataType && isconcretetype(t) && t <: _BufferedHcatOperand &&
+          (t <: _NativeBroadcastNumber || _julia_array(t)), types)) ||
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
