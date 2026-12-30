@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.34
+
+- **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
+  `fld` and `cld` on the device and in `prepare_data`. Earlier versions could raise an
+  internal `MethodError` or name an unrelated Base function. When Julia's `widemul`
+  result needs 128 bits, the export error names the call and both operand types.
+
 ## 0.1.33
 
 - `jax_source` now translates `count(mask)` for Boolean arrays, including a
