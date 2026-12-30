@@ -27,6 +27,14 @@ end
             Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])
     m = prepare_nonallocating(update_in_place(p))
     @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
+    # No pass needs working storage, even if the input is larger than it.
+    space = map(length, m.buffers)
+    original = collect(1.0:1024)
+    result = m(zeros(0, 0), original, 0)
+    @test result == original && result !== original
+    @test m(zeros(0, 0), result, 0) === result && result == original
+    @test map(length, m.buffers) == space
     for (n, width) in ((6, 10), (100, 10), (0, 3), (3, 0), (4, 321))
         a = reshape(collect(1.0:n*width), n, width)
         x = collect(1.0:width)
@@ -69,6 +77,38 @@ end
     @test plane(a, 1) == a[2, :, :]
     @test plane(Shared(a), 0) == a[1, :, :]
     @test_throws ArgumentError plane(a, 2)
+end
+
+@testset "only a private argument can hold a broadcast result" begin
+    c = KernelCallee(add_row)
+    inputs = [:x => V, :y => V]
+    x = collect(1.0:100)
+    before = copy(x)
+    p = Procedure(:twice; inputs, outputs = (:x, :y),
+        body = [Call(:x, c, (:x, :x))])
+    m = prepare_single(p)
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{1}
+    @test m(x, x) == (x = 2 .* before, y = before)
+    @test x == before
+
+    p = Procedure(:shared; inputs, outputs = (:x, :y),
+        body = [Assign(:y, :x), Call(:x, c, (:x, :y))])
+    m = prepare_single(p)
+    @test m.by_status.calls === m.callees
+    @test m(x, zeros(1)) == (x = 2 .* before, y = before)
+
+    p = Procedure(:different; inputs, outputs = (:x, :y),
+        body = [Call(:x, c, (:x, :y)), Call(:y, c, (:x, :y))])
+    m = prepare_single(p)
+    @test m.by_status.calls === m.callees
+    @test m(x, x) == (x = 2 .* before, y = 3 .* before)
+    @test x == before
+
+    p = Procedure(:required; inputs = [:x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [Call(:x, c, (:x, :x))]; at_least_once = true)])
+    m = prepare_single(p)
+    @test_throws ArgumentError m(x, 0)
+    @test m(x, 2) == 4 .* before
 end
 
 @kernel two_steps(a::Vector{Float32}, b::Vector{Float32}) = begin
