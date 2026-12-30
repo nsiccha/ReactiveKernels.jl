@@ -968,6 +968,22 @@ takes_values(f) = !RK._julia_own_module(parentmodule(typeof(f))) &&
 _flatppl_elementwise(ctx, f) = nothing
 const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
+# At x = 0 the value of xlogy is zero but its slope in x is log(y).
+# At y = 0 or +Inf the product would be NaN and a constant zero would
+# lose the infinite slope. The signed square root has the same value and
+# vertical tangent there. Give both the unused root and log a regular input.
+function _flatppl_elementwise(ctx, ::typeof(LogExpFunctions.xlogy))
+    once!(ctx, :xlogy) do id
+        # Julia returns positive zero for a zero multiplier, even at y < 1.
+        push!(ctx.definitions, "$(id)_zero(x, z) = ifelse(iszero(x), 0.0 + z, z)")
+        push!(ctx.definitions,
+            "$(id)_value(x, y, corner) = ifelse(corner, " *
+            "ifelse(iszero(y), -1.0, 1.0) * sqrt(ifelse(corner, 0.0 + x, 1.0)), " *
+            "x * log(ifelse(corner, 1.0, y)))")
+        "$id(x, y) = $(id)_zero(x, $(id)_value(x, y, iszero(x) && (iszero(y) || (inf <= y))))"
+    end
+end
+
 function scalar!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     y = scalar_call!(ctx, f, args; broadcast)
     keeps_nonnegative(ctx, f, args) ? nonnegative!(ctx, y) : y
