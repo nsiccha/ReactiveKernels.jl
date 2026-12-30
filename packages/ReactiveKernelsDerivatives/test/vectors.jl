@@ -645,6 +645,20 @@ end
         sum(x)
     end
 end
+# Julia computes these initial values before the positional expression that follows.
+@kernel read_before_fill(q::V) = begin
+    lp::Float64 = begin
+        x = q .* 2
+        sum(init = x[1], (x .= q[1]; x))
+    end
+end
+@kernel set_before_product(q::V) = begin
+    lp::Float64 = begin
+        x = q .* 2
+        t = 1.0
+        sum(init = (t = 2.0; 1.0), x .* t)
+    end
+end
 # Only the data says that the next vector is shorter.
 @kernel gets_shorter(q::V, y::V) = begin
     lp::Float64 = begin
@@ -1324,9 +1338,9 @@ end
             # A macro is written out before anything looks for a write.
             :(x .* @.(x = q[1])), :(@view(x[1:3]) .* (x .= q[1])),
             :((x, q)[1] .* (x .= q[1])), :((; a = x, b = (x .= q[1])).b), :((a = x, b = (x .= q[1])).a),
-            # What Julia takes first depends on where the keyword stands, which the kernel's source does not say.
-            :(sum(x; init = (x .= q[1]; 0.0))), :(sum(init = x[1], (x .= q[1]; x))), :(sum(init = (x[1] = 7.0; 1.0), x)),
-            :((t = 1.0; sum(init = (t = 2.0; 1.0), x .* t))),
+            # One argument writes what the other reads in the same call.
+            :(sum(x; init = (x .= q[1]; 0.0))), :(sum((x .= q[1]; x); init = x[1])), :(sum(init = (x[1] = 7.0; 1.0), x)),
+            :((t = 1.0; sum(x .* t; init = (t = 2.0; 1.0)))),
             # One array under two names, or in a tuple.
             :((z = x; (z .* 2) .+ begin; x[1] = 5.0; q; end)), :((p = (x, q); (p[1] .* 2) .+ begin; x[1] = 5.0; q; end)),
             :((p = (; a = x); (p.a .* 2) .+ begin; x[1] = 5.0; q; end)), :((z = x; sum(init = (x[1] = 7.0; 1.0), z))),
@@ -1334,6 +1348,14 @@ end
             :(x .* sum(x; init = (y = q .* 2; y .= 1.0; y[1]))), :([1.0, 2.0, 0.5] .* sum(x; init = (y = q .* 2; y .= 1.0; y[1])))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
         @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+    # With the keyword first, @kernel saves its value before the fill or the product.
+    # The sums are 2q[1] + length(q)*q[1] and 1 + 4sum(q).
+    @testset "keyword first: $name" for (name, expected, slope) in (
+            (:read_before_fill, 2.5, [5.0, 0.0, 0.0]), (:set_before_product, 6.0, [4.0, 4.0, 4.0]))
+        kernel, q = getfield(VK, name), [0.5, -0.75, 1.5]
+        @test prepare(extract(kernel; want = :lp))(q) == expected
+        @test prepare(gradient_kernel(kernel; active = :q, want = :lp))(q) == (expected, slope)
     end
     for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
             :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3]),
