@@ -92,10 +92,20 @@ function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
     end
     false
 end
-@inline function ProceduresDevice.called(::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
+@inline function ProceduresDevice.called(arena::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
                                          args::Vararg{Any,N}) where {I,N}
     k = into.kernel
-    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, args...)
+    inputs = ProceduresDevice._broadcast_args(arena, args, I, args[I])
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, inputs...)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.RunningResult, ::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # The row and running vector have equal sizes. On later passes a
+    # destination entry only aliases the source entry at that same index.
+    ProceduresDevice._fill_result!(out.dest, bc) do b, i
+        ProceduresDevice._entry(b, ProceduresDevice.Direct(i))
+    end
+    ProceduresDevice.RunningResult(out.dest, out.dest)
 end
 @inline function ProceduresDevice.made(out::ProceduresDevice.SingleArray, f::typeof(_native_broadcast_materialize),
                                        bc::Base.Broadcast.Broadcasted)

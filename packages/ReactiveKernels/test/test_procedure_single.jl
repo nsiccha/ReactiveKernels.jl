@@ -29,6 +29,7 @@ end
     @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
     @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
     @test m.by_status.rows === Val(1)
+    @test m.by_status.accumulate === Val((1, 3, 2))
     # No pass needs working storage, even if the input is larger than it.
     space = map(length, m.buffers)
     original = collect(1.0:1024)
@@ -97,6 +98,51 @@ end
     @test plane(a, 1) == a[2, :, :]
     @test plane(Shared(a), 0) == a[1, :, :]
     @test_throws ArgumentError plane(a, 2)
+end
+
+@kernel subtract_row(x::Vector{Float32}, row::Vector{Float32}) = begin
+    result = x .- row
+end
+@testset "a checked row loop can fill its result directly" begin
+    function subtract(origin)
+        p = Procedure(:subtract; inputs = [:x => Vector{Float32}, :n => Int, :a => Matrix{Float32}],
+            outputs = :x, body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1, origin),
+                Call(:x, KernelCallee(subtract_row), (:x, :row))]; index = :i)])
+        p, prepare_single(p)
+    end
+    p, m = subtract(1)
+    # The result already fits. A packed row fits too, but a second
+    # vector of the same size would require the arena to grow.
+    space = map(length, m.buffers)
+    a, x = reshape(collect(1f0:576f0), 3, 192), fill(-1f0, 192)
+    before = copy(a), copy(x)
+    r = m(x, 0, a)
+    for k in (3, 1, 2)
+        fill!(r, NaN32)
+        @test (@inferred m(x, k, a)) === r
+        @test r == interpret(p, x, k, a)
+        @test bytes(m, (x, k, a)) == 0
+    end
+    @test map(length, m.buffers) == space
+    @test (a, x) == before
+    # A later invalid read must not leave the previous result half filled.
+    saved = copy(r)
+    @test_throws ArgumentError m(x, 4, a)
+    @test r == saved
+    @test_throws DimensionMismatch m(ones(Float32, 2), 4, a)
+    @test r == saved
+    # A previous result can be the source. Reading it into private
+    # storage can require growth and a retry.
+    @test m(r, 2, a) == interpret(p, saved, 2, a)
+    @test m(x, 3, a) == interpret(p, x, 3, a)
+    # A different origin can fail even with a count within the row extent.
+    q, shifted = subtract(0)
+    @test shifted.by_status.accumulate === nothing
+    keep = shifted(x, 2, a)
+    @test keep == interpret(q, x, 2, a)
+    saved = copy(keep)
+    @test_throws ArgumentError shifted(x, 3, a)
+    @test keep == saved
 end
 
 @testset "a returned or overwritten row needs its own storage" begin
