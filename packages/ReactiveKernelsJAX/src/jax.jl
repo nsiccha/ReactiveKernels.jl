@@ -1357,8 +1357,13 @@ _jax_value(ctx::_JaxContext, ::Colon, hint) = _PyVal("None", Colon, true)
 # `:` as a value, also as lowered code passes it (a callable global).
 _jax_is_colon(v::_PyVal) = v.T === Colon || v.T isa _JaxCallable{Colon}
 # A type passed as a value (`ones(Float64, n)`, `Float64.(x)`): static, read
-# by the calls that take a type argument.
-_jax_value(ctx::_JaxContext, x::Type, hint) = _PyVal("<type " * string(x) * ">", Type{x}, true)
+# by the calls that take a type argument. Keep the exact type object as in
+# lowered calls. On Julia 1.14, Type{Float64} alone does not imply DataType.
+function _jax_value(ctx::_JaxContext, x::Type, hint)
+    # Core.Typeof(Union{}) has no type parameter on Julia 1.14.
+    S = x === Union{} ? Type{Union{}} : Core.Typeof(x)
+    _PyVal("<type " * string(x) * ">", S, true)
+end
 # A singleton (`RoundDown`, `Val(:logit)`) carries everything in its type.
 _jax_value(ctx::_JaxContext, x, hint) = Base.issingletontype(typeof(x)) ?
     _PyVal("None", typeof(x), true) :
@@ -1366,13 +1371,13 @@ _jax_value(ctx::_JaxContext, x, hint) = Base.issingletontype(typeof(x)) ?
                _jax_where(ctx))
 _jax_is_singleton_value(v::_PyVal) = v.T isa Type && v.T !== Nothing && !(v.T <: Function) &&
     Base.issingletontype(v.T)
-# The type a type value carries: `Type{T}` from source, or a callable type from
+# The type a type value carries: `Core.Typeof(T)` from source, or a callable type from
 # lowered code and type-level calls (`Float64` read as a global, a `where T`
 # parameter, `promote_type(...)`), as `clamp`'s `convert(T, x)` passes it.
 _jax_type_of_value(v::_PyVal) = v.T isa _JaxCallable ? (v.T.f isa Type ? v.T.f : nothing) :
-    _jax_is_type_value(v) ? v.T.parameters[1] : nothing
-# `Type{T}` is a `DataType` up to Julia 1.13 and has a type of its own from 1.14 on.
+    _jax_is_type_value(v) ? _jax_type_parameter(v.T) : nothing
 _jax_is_type_value(v::_PyVal) = v.T isa Type && Base.isType(v.T)
+_jax_type_parameter(@nospecialize(T)) = isdefined(Base, :type_parameter) ? Base.type_parameter(T) : T.parameters[1]
 _jax_dtype(@nospecialize(E)) = (E === Char ? "jnp.uint32" : E <: Bool ? "jnp.bool_" : E <: Integer ? _jax_int_dtype(E) :
     E <: Complex ? (E in (ComplexF32,ComplexF64) ? "jnp." * _jax_dtype_name(E) :
         _jax_error("no JAX dtype for `", E, "`")) :
@@ -8318,8 +8323,11 @@ const _JAX_SCALAR_ARITHMETIC = Base.IdSet{Any}(Any[+, -, *, /, \, ^, div, rem, m
     signed, unsigned, widemul, abs, abs2, sign, inv, min, max, muladd, fma, float, exp, log, sqrt, cbrt,
     log1p, expm1, log2, log10, exp2, Base.literal_pow, Base.add_sum, Base.mul_prod, identity, zero, one,
     _rw_float])
-_jax_number_type(v::_PyVal) = _jax_is_type_value(v) && v.T.parameters[1] isa Type &&
-    v.T.parameters[1] <: Number
+function _jax_number_type(v::_PyVal)
+    _jax_is_type_value(v) || return false
+    T = _jax_type_parameter(v.T)
+    T isa Type && T <: Number
+end
 # A stable rewrite of such arithmetic (`log(1 + n)`) is arithmetic too, and
 # `_rw_float` reads only its operands' types. A
 # declared type's check reads only the value's dtype and rank, which a traced

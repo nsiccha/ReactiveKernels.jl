@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.43
+
+- On Julia 1.14, `jax_source` now evaluates `Float64 isa DataType` as
+  `true`, as Julia does. Export used to stop at the test because the
+  bound `Type{Float64}` alone no longer implies `DataType`.
+
 ## 0.1.41
 
 - **Fixed:** you can put a module function in an arm of your own
