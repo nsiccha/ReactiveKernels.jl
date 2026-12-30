@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- **Fixed** ordinary native `prepare` returning its stored array when a
+  result was computed from bound data. Writing to that result or a view
+  of it could silently change later calls. Results sharing that array now
+  share a copy within the call. A view can therefore cost a copy of the
+  whole parent. Inputs passed through still belong to the caller.
+  `prepare_nonallocating` still lends its results. Copy a borrowed array
+  before writing into it.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as

@@ -44,11 +44,30 @@ This includes a `plate` in a branch, loop or local function. For example, when
 three cells call `raise_first(values, v)` for `v` in `[1, 10, 100]`, the sums are
 `[7, 16, 106]`. Each cell starts with the same three values.
 
-An array returned by `prepare_nonallocating` may belong to the kernel itself.
-Copy such a result before passing it back as an input. The next call can reuse
-that storage.
+## Arrays returned to the caller
 
-Three things remain with the author:
+If a kernel returns an input or a view of one, the result can still share your
+array. This includes [bound inputs](bound-data.md), which stay fixed for the
+life of the binding.
+
+An ordinary native `prepare` call gives you separate storage for an array the
+kernel computed from bound inputs and kept. For example, if it computed
+`A = exp.(S)` once and returns both `A` and a column view, writing to the
+column changes the returned matrix. The next call still sees the original
+values. Returning the view alone can also copy the whole matrix to preserve
+its parent and indices. A call returning only `A * q` can read the stored
+matrix in place.
+
+The same protection applies to arrays in lists, tuples, immutable records
+and `Ref` cells. A list such as `Any[A, A]` still has two references to one
+array. Lists with abstract element types need a run-time search for shared
+arrays. Other mutable objects, such as a user-defined mutable struct, pass
+through as they are and can still expose their fields.
+
+With [`prepare_nonallocating`](nonallocating.md), the result is borrowed.
+Copy an array before writing to it or passing it back as an input.
+
+## Responsibilities of the author
 
 - A function without `@traceable` and without `!` in its name must not write into
   its arguments: ReactiveKernels does not look into it. The same goes for a C

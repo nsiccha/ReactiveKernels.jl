@@ -37,6 +37,14 @@ result. A scan step can do this too when it reads an entry and calls the
 program in the same expression. A state built by `prepare_reactive` can
 also retain an overwritten result between updates.
 
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned
+array. A result can also be an input, a field of an input or a view into it.
+If the kernel computed `A = exp.(S)` once from bound data, writing into the
+returned `A` or a view of it can change every later call that reads `A`.
+Use `copy(borrowed)` for a writable array of numbers, to keep it across calls,
+or to pass it back as an input. For nested arrays, copy the inner arrays you
+intend to change as well.
+
 [Inputs stay unchanged](inputs.md).
 
 A rank-changing `reshape` reuses a kernel-owned array's header until its shape or storage changes. Gradients allocate the header per call unless a single product or elementary broadcast reads the array, as in `z .+ reshape(v, 1, :)`. Input vectors allow multiple such reads. The same rules apply to `permutedims(v)`. Reshaped inputs retain Julia's aliasing.
