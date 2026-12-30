@@ -225,10 +225,19 @@ function _ensure_expr(plan::Plan, index, recipe_index, id::ValueId,
         # `_own_result` copies a fresh object that is an operand's own array: the next
         # evaluation would otherwise fill that operand.
         own_result = GlobalRef(@__MODULE__, :_own_result)
+        # A caller can hand a result back as a HAVE, even one this recipe
+        # does not read. In that case run the first-call path again instead
+        # of filling a buffer that is now an input.
+        shares = GlobalRef(@__MODULE__, :_any_storage_shared)
+        reusable = :(isassigned(__slots__[$slot_index]))
+        for source in plan.have
+            i = index[canon_id(graph, source.id)]
+            reusable = :($reusable && !$shares(__slots__[$slot_index][], __slots__[$i][]))
+        end
         push!(body.args, quote
             if !__valid__[$slot_index]
                 __slots__[$slot_index][] = $own_result(__slots__[$slot_index],
-                    isassigned(__slots__[$slot_index]) ?
+                    $reusable ?
                         __cache_apply__(__slots__[$slot_index][], __callables__[$k], $(args...)) :
                         __callables__[$k]($(args...)),
                     $(args...))

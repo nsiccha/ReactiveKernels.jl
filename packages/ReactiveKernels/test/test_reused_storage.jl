@@ -583,6 +583,19 @@ end
     p = prepare_reactive_nonallocating(graph; have = (h, w), want = (a, b))
     rs_check_slots(p([1.0, 2.0], [3.0, 4.0]), statevalue(p, h), statevalue(p, a), statevalue(p, b),
                    op === copy ? identity : fresh)
+    # A previous destination can itself become a source, even one the
+    # recipe about to refill the destination does not read.
+    for source in (h, w)
+        state = p([1.0, 2.0], [3.0, 4.0])
+        prior = get!(state, a)
+        saved = copy(prior)
+        set!(state, source, prior)
+        source === h || set!(state, h, [0.4, 0.5])
+        updated = get!(state, a)
+        @test get!(state, source) == saved
+        @test updated !== get!(state, source)
+        @test updated == (op === copy ? identity : fresh)(get!(state, h))
+    end
 end
 
 @kernel rs_batched_number(x::Float64, w::V) = begin a = buffered(w); s = x * a[1]; b = buffered(w .* x); y = s + b[2] end
