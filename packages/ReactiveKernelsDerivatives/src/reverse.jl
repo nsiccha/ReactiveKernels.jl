@@ -591,18 +591,33 @@ function entries_behind(b::Builder, c, p)
     s !== nothing && s.f === unless_empty ? Tuple(s.args) : (c, counted_by(b, c))
 end
 
-# The number of entries that `c` is a sum over, times numbers in the source.
-function counted_by(b::Builder, c)
+# A count that is zero when all the contributions to `c` come from empty arrays.
+# When combining contributions, a sum in the density itself is an ordinary number.
+function counted_by(b::Builder, c, counts = nothing)
+    counts !== nothing && c in b.own && return nothing
     s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
     s isa Statement && !s.dotted || return nothing
     is_sum(s) && return write!(b, length, rows(b, last(s.args)))
     s.f === unless_empty && return s.args[2]
-    s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
-    s.f === unless_zero && return counted_by(b, first(s.args))
+    s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args), counts)
+    s.f === unless_zero && return counted_by(b, first(s.args), counts)
+    if s.f in (+, -) && length(s.args) == 2 && !(c in b.own)
+        all(a -> a isa Symbol, s.args) || return nothing
+        # A partial sum can feed both sides. Visit each such sum once per search,
+        # even when one of its terms has no count.
+        seen = counts === nothing ? Dict{Symbol,Any}() : counts
+        return get!(seen, c) do
+            n = counted_by(b, s.args[1], seen)
+            n === nothing && return nothing
+            m = counted_by(b, s.args[2], seen)
+            m === nothing && return nothing
+            n === m ? n : write!(b, max, n, m)
+        end
+    end
     s.f in (*, /) && length(s.args) == 2 || return nothing
     known(x) = x isa Number && isfinite(x) && !iszero(x)
     x, y = s.args
-    known(y) ? counted_by(b, x) : s.f === (*) && known(x) ? counted_by(b, y) : nothing
+    known(y) ? counted_by(b, x, counts) : s.f === (*) && known(x) ? counted_by(b, y, counts) : nothing
 end
 
 # What `count` is the length of; another number, such as `size(A, 1)`, stands for itself.
