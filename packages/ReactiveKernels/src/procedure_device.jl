@@ -884,7 +884,7 @@ function _kernel_binding(k, original, known, retry)
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
-ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
+ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks || _bound_input_asks(c.prepared)
 ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
 function _may_write_state(k)
     known = IdDict{Any,Any}()

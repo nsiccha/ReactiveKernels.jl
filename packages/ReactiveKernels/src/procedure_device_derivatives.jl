@@ -211,7 +211,7 @@ end
 
 # Inspect the emitted body, including inlined sources. The only use of
 # the holder in the let must bind the local that selects the callee.
-function _calls_held_child(stmt, name, holder, child)
+function _held_call(accept, stmt, name, holder)
     Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol && stmt.args[1] !== name || return false
     rhs = stmt.args[2]
     Meta.isexpr(rhs, :let, 2) && _mention_count(rhs, name) == 1 || return false
@@ -219,14 +219,10 @@ function _calls_held_child(stmt, name, holder, child)
     length(bindings) == 1 || return false
     localname, call = only(bindings).args[1], rhs.args[2]
     localname isa Symbol && Meta.isexpr(call, :call) && _mention_count(rhs, localname) == 2 || return false
-    # The slot enters the generated body directly, past the arity check
-    # in PreparedKernel. Only a fixed positional call proves its arity.
-    length(call.args) == nfields(inputs(child)) + 1 || return false
-    any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), @view call.args[2:end]) && return false
-    _held_projection(first(call.args), localname, holder) === child
+    accept(_held_projection(first(call.args), localname, holder), call)
 end
-_holds_child(x, k) = x === k
-_holds_child(x::Union{Tuple,NamedTuple}, k) = any(i -> _holds_child(getfield(x, i), k), 1:nfields(x))
+_holds_child(test, x) = x isa PreparedKernel && test(x)
+_holds_child(test, x::Union{Tuple,NamedTuple}) = any(i -> _holds_child(test, getfield(x, i)), 1:nfields(x))
 # Only literal reads of other table entries can be ignored. A splice in
 # quoted code could also use the holder, hidden from _mention_count.
 function _other_constants(ex, i)
@@ -237,15 +233,16 @@ function _other_constants(ex, i)
 end
 # Check every occurrence in the current constants. Rebinding can change
 # the child without changing the source or the original recipe value.
-function _only_calls_child(parent, child)
+function _only_bound_calls(accept, parent, test; require_call = true)
     parent isa PreparedKernel || return false
-    body = parent.ast.args[2]
-    Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, 1) || return false
     called = false
     for i in 1:nfields(parent.constants)
         x = getfield(parent.constants, i)
-        _holds_child(x, child) || continue
+        _holds_child(test, x) || continue
         i <= nfields(parent.lowered_recipes) && getfield(parent.lowered_recipes, i).op isa _BoundConstant || return false
+        length(parent.ast.args) == 2 || return false
+        body = parent.ast.args[2]
+        Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, i) || return false
         at = findfirst(s -> Meta.isexpr(s, :(=), 2) && _constant_slot(s.args[2]) === i, body.args)
         at === nothing && return false
         name = body.args[at].args[1]
@@ -254,11 +251,27 @@ function _only_calls_child(parent, child)
             j == at && continue
             _other_constants(stmt, i) || return false
             _mentions_symbol(stmt, name) || continue
-            j > at && _calls_held_child(stmt, name, x, child) || return false
+            j > at && _held_call(accept, stmt, name, x) || return false
             called = true
         end
     end
-    called
+    called || !require_call
+end
+function _only_calls_child(parent, child)
+    _only_bound_calls(parent, x -> x === child) do target, call
+        # The slot enters the generated body directly, past the arity check
+        # in PreparedKernel. Only a fixed positional call proves its arity.
+        target === child && length(call.args) == nfields(inputs(child)) + 1 &&
+            !any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), @view call.args[2:end])
+    end
+end
+
+# A child can inspect an input even when the parent never does. Its Julia
+# entry also checks exemplars, after the procedure has loaded its inputs.
+# Ignore a spare asking child if the only calls select other kernels.
+function _bound_input_asks(parent)
+    other(target, call) = target isa PreparedKernel && !target.asks
+    !_only_bound_calls(other, parent, k -> k.asks; require_call = false)
 end
 
 # A traced method may itself be a guard that would ask to restart the
