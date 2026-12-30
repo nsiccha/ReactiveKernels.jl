@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- The stable rewrites now leave the original expression intact when removing
+  an unused assignment inside an index such as `y[(p = logistic(v); 1)] = 3`.
+  The original could lose the definition of `p` while still reading it later.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as

@@ -296,15 +296,45 @@ RK._traceable_form(::Type{typeof(first_given)}, ::Val{:writes}) = ((:x, :y), :x,
 _block(statements...) = Base.remove_linenums!(Expr(:block,
     Iterators.flatten(s isa Vector ? s : Any[s] for s in statements)...))
 
-# `body` over `q` as the rewrites give it back, built as `_stable_body` builds it.
-function _rewritten(body)
-    lazy = RK._stable_lazy(RK._stable_view(body, [:q], @__MODULE__))
-    ast = Expr(:->, Expr(:tuple, :q), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
-    RK._stable_rewrites(ast, ())
+# Build the program as `_stable_body` does.
+function _program(body, arg)
+    lazy = RK._stable_lazy(RK._stable_view(body, [arg], @__MODULE__))
+    Expr(:->, Expr(:tuple, arg), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
 end
+function _rewrite_checked(ast)
+    before = copy(ast)
+    rewritten = RK._stable_rewrites(ast, ())
+    @test ast == before
+    rewritten
+end
+_rewritten(body) = _rewrite_checked(_program(body, :q))
 _value(ast) = Base.invokelatest(Core.eval(@__MODULE__, ast), copy(Q))
 # Whether a rewrite of a logarithm stands in `ast`.
 _joined(ast) = occursin("_rk_log_of", string(ast))
+
+@testset "removing an unused assignment in an index leaves the input intact" begin
+    # Dropping r makes p unread on the next sweep. The original still reads p.
+    ast = _program(quote
+        y = zeros(2)
+        y[(p = logistic(v); 1)] = 3.0
+        r = exp(p)
+        e = exp(v)
+        return sum(y) + log(e)
+    end, :v)
+    rewritten = _rewrite_checked(ast)
+    @test !haskey(RK._rw_count!(Dict{Symbol,Int}(), rewritten.args[2]), :p)
+    @test RK.compile(copy(rewritten))(0.7) ≈ 3.7
+    @test RK.compile(copy(ast))(0.7) ≈ 3.7
+    @test _rewrite_checked(ast) == rewritten
+
+    # A let stores a single binding directly and several bindings in a block.
+    for index in (:(let t = v; 1 end), :(let t = v, i = 1; i end))
+        body = _block(:(y = zeros(2)), :(y[$index] = 3.0), :(e = exp(v)), :(sum(y) + log(e)))
+        result = _rewrite_checked(_program(body, :v))
+        @test !haskey(RK._rw_count!(Dict{Symbol,Int}(), result.args[2]), :t)
+        @test RK.compile(result)(0.7) ≈ 3.7
+    end
+end
 
 const PRE = [:(x = 2 .* q), :(e = exp.(x))]
 const LISTS = [:(xs = [2 .* q, q .+ 1.0]), :(v = xs[1]), :(e = exp.(v))]
