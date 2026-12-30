@@ -40,7 +40,9 @@ class _RKChainRow:
         self.length = length
         self.shape = (capacity,)
         self.dtype = dtype
-        self.read = read
+        # A map of a cell runs on every stored position. As in the other layouts, a position
+        # past the row's end has its last entry, and not what is stored behind the row.
+        self.read = lambda i: read(jnp.clip(i, 0, jnp.maximum(length - 1, 0)))
         # An array-backed read can gather several positions and fill missing
         # entries with zero. An arbitrary cell must only run on real entries.
         self.gather = gather
@@ -52,7 +54,7 @@ class _RKChainRow:
         return cls(length, capacity, values.dtype, lambda i: values[start + i], gather)
 
     def __getitem__(self, i):
-        return self.read(i)
+        return _rk_repeated_row(self)[i] if isinstance(i, slice) else self.read(i)
 
 
 def _rk_pack_rows(rows, dtype=None, rank=1):
@@ -220,7 +222,7 @@ def _rk_prepend(initial, history):
 
 
 def _rk_vcat_tail(row):
-    """Copy a numeric row into array storage for concatenation."""
+    """Copy a numeric row into array storage, zeros past its end, for a reader that masks them."""
     if not isinstance(row, _RKChainRow):
         return row
     if not row.shape[0]:
@@ -248,10 +250,20 @@ def _rk_repeated_row(row):
 
 def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
     packed = any(isinstance(x, _RKChainRow) for x in args)
+    # An array can have storage and no entry, such as a selection of none: `fn` then runs for none.
+    counts = [count for count in lengths if count is not None and not isinstance(count, int)]
+    def entries_only(run):
+        return _rk_if_nonempty(jnp.all(jnp.stack(counts) > 0), run) if counts else run()
     capacities = [x.shape[0] for x, count in zip(args, lengths) if count is not None]
     if not packed and not scalar_fn:
         if len(set(capacities) - {1}) <= 1:
-            return fn(*args)
+            # Rows of different lengths: one entry fills the other's length. Its array can hold
+            # other values past its end, which a running sum or a store leaves there.
+            stretch = len({id(count) for count in lengths if count is not None}) > 1
+            rows = [jnp.where(count == 1, x[:1], x) if stretch and count is not None
+                    and not isinstance(count, int) and x.shape[0] > 1 else x
+                    for x, count in zip(args, lengths)]
+            return entries_only(lambda: fn(*rows))
         # Incompatible physical widths cannot be combined by a dense
         # operation at trace time. Leave their logical checks in cell order.
         if 0 in capacities:
@@ -267,7 +279,9 @@ def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
     if scalar_fn:
         if packed:
             return _rk_local_scan(lambda _, xs: (None, read(xs[0])), None, (jnp.arange(width),), n, dtype)
-        return jax.lax.map(read, jnp.arange(width)) if width else jnp.empty(0, dtype=dtype)
+        if not width:
+            return jnp.empty(0, dtype=dtype)
+        return entries_only(lambda: jax.lax.map(read, jnp.arange(width)))
     if not packed:
         # A valid broadcast reads only logical entries. While a failed check
         # is pending, never index a shorter operand beyond its end.

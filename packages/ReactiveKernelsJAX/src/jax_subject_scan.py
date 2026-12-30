@@ -3,7 +3,8 @@ def _rk_subject_scan(step, seed, sequences, shared, schedule, tables, reads, dec
     if schedule is None:
         # The caller already gathered full columns. Checkpoint the two-argument
         # step with its subject values closed over, as in the padded recurrence.
-        return jax.lax.scan(decorate(lambda c, row: step(c, row, *shared)), seed, sequences)[1]
+        return _rk_repeat_last(jax.lax.scan(decorate(lambda c, row: step(c, row, *shared)), seed, sequences)[1],
+                               shared[0])
 
     tables = tuple(_rk_pack_record(table) for table in tables)
 
@@ -42,7 +43,7 @@ def _rk_subject_scan(step, seed, sequences, shared, schedule, tables, reads, dec
             values = gather_sites(table, jax.tree.map(lambda _: False, table), [(None, xs[i]) for i in read])
             for i, value in zip(read, values):
                 columns[i] = value
-        return jax.lax.scan(lambda c, row: advance(c, row, *shared), seed, tuple(columns))[1]
+        return _rk_repeat_last(jax.lax.scan(lambda c, row: advance(c, row, *shared), seed, tuple(columns))[1], shared[0])
 
     # A nested helper may still close over a subject value that could not be
     # passed as a scan operand. Its original subject-local scan is valid.

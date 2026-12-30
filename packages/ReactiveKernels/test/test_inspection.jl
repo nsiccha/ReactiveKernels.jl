@@ -95,6 +95,16 @@ end
     @test calls[] == 0
     # A separate, deliberate call verifies what the provider reads.
     @test bindings[4].provider(100, 4, 7) == 11
+    # A reassignment prevents splicing the child, but its bindings are known.
+    rhs = :(x = z; counted(x))
+    for call in (:(options(x; scale = $rhs)), :(options(scale = $rhs, x)))
+        args = call_bindings(options, call)
+        @test args[1].expression === :x
+        @test args[3].expression === rhs
+        @test [b.omitted for b in args] == [false, true, false, true]
+    end
+    @test call_bindings(options, :(options(xs...; scale = $rhs))) === nothing
+    @test calls[] == 0
     all_given = call_bindings(options, :(options((a, b)...; shift = 2, scale)))
     @test [b.expression for b in all_given] == [:a, :b, :scale, 2]
     literal = call_bindings(options, Expr(:call, :options, :a, nothing, Expr(:kw, :scale, 1)))[2]

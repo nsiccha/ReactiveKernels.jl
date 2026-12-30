@@ -565,4 +565,29 @@ end
     end
 end
 
+# The split takes an input declared for any storage as `cpp_source` does.
+@kernel ds_open_storage(q::AbstractVector{Float64}, x::AbstractVector{Float64}) = begin
+    centred = x .- sum(x) / length(x)
+    value = sum(centred .* q[1]) + sum(abs2, centred) * q[2]
+    return value
+end
+@kernel ds_open_number(q::Vector{Float64}, x::AbstractVector) = begin value = q[1] * sum(x) end
+
+@testset "a data split takes an input declared for any storage as a dense array" begin
+    dense = (; q = Vector{Float64}, x = Vector{Float64})
+    split, named = cpp_data_split(ds_open_storage; data = :x), cpp_data_split(ds_open_storage; data = :x, types = dense)
+    @test split.prepared == named.prepared && !isempty(split.prepared)
+    @test Dict(pairs(split.types)) == Dict(pairs(named.types)) && split.types.x === Vector{Float64}
+    for half in (:data, :varying)
+        @test cpp_source(getproperty(split, half); split.types, runtime = :portable) ==
+            cpp_source(getproperty(named, half); named.types, runtime = :portable)
+    end
+    x, q = [1.0, 2.0, 4.0], [0.5, 3.0]
+    prepared = prepare(split.data)(x)
+    @test prepare(split.varying)(q, x, (length(split.prepared) == 1 ? (prepared,) : prepared)...) ≈ prepare(ds_open_storage)(q, x)
+    @test_throws "the data input `x` requires a concrete type" cpp_data_split(ds_open_number; data = :x)
+    # The native split asks, because its kernels also take a view or a range.
+    @test_throws "the data input `x` requires a concrete type" ReactiveKernels.data_split(ds_open_storage; data = :x)
+end
+
 end

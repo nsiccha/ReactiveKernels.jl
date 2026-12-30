@@ -151,7 +151,8 @@ Real sums and products keep their order. `min` and `max` take operands
 of one type, `Int` or `Float64`. On equal reals `min` selects the second
 argument and `max` the first, with negative zero below positive zero.
 Array sizes are positive, so `min(1, n)` becomes 1 and `max(1, n)` becomes `n`
-for a size `n`. Other `min` or `max` sizes, as in `x[1:min(2, n)]`, fail to compile.
+for a size `n`. Other `min` or `max` sizes, as in `x[1:min(2, n)]`, need FlatPPLRust
+from [`6f90844`](https://github.com/nsiccha/flatppl-rust/commit/6f908447bdde0e4508614cad756659f989bd746e) on.
 `ifelse(class == 2, a, b)` selects by an integer class in a plate.
 Integer division truncates toward zero. A nonzero remainder takes the
 dividend’s sign. For example, `div(-7,3) == -2` and `-7 % 3 == -1`.

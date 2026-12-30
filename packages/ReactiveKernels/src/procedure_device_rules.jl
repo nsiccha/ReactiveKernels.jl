@@ -79,22 +79,22 @@ end
 # In the density of a gradient a rule stays as it is, so that Enzyme takes the derivative that
 # its graph gives, and not that of the code of its value.
 _for_a_derivative() = IdDict{Any,Any}(_MathRule => true)
-# So it does in a child kernel of that density, which has forms of its own (`_kernel_form`).
-_for_a_child(known) = haskey(known, _MathRule) ? _for_a_derivative() : IdDict{Any,Any}()
 # A rule that makes no array runs in a slot as it is.
 function _looked_at(rule::_MathRule, known::IdDict{Any,Any})
     haskey(known, _MathRule) && return (; julias = false, marked = Any[], taken = nothing)
     get!(known, rule) do
         kernel = _rule_kernel(rule, known)
-        asks = _asks_for_a_type(kernel, known)
-        form = asks === nothing ? _DeviceKernel(kernel, known) : ProceduresDevice.OnJulias(rule, string("`", _without_lines(asks), "`"))
+        form = _with_julias!(known, _in_arena_or_julia(kernel, found -> _DeviceKernel(kernel, found), rule, _known_within(known)))
         n, code = length(kernel.inputs), _RuleInArena(form)
         signature = Tuple{typeof(rule),ntuple(_ -> Any, n)...}
-        taken = asks === nothing && !_takes_storage(kernel, form) ? nothing :
-            _TracedFunction(rule, (_TracedMethod{signature,n,typeof(code),nothing}(code),), Any[signature])
+        taken = form isa _DeviceKernel && !_asks_for_types(kernel) && !_takes_storage(kernel, form) ? nothing :
+            _TracedFunction(rule, (_TracedMethod{signature,n}(code),), Any[signature])
         (; julias = false, marked = Any[], taken)
     end
 end
+# A rule whose value asks for a type does so as a `@traceable` function does (`_names_asking`),
+# also in the density of a gradient, where it runs on what the slot has.
+_asks_by_name(rule::_MathRule, known, level) = _asks_for_types(_rule_kernel(rule, known))
 # A rule that the kernel took from the code around it, as a derivative kernel can be, is a
 # value that the code reads.
 _slot_form(rule::_MathRule, known) = (own = _traced(rule, known); own === nothing ? nothing : _InArena(own))
@@ -128,15 +128,15 @@ _with_moved(move, rule::_MathRule) = _with_operations(ops -> _with_moved(move, o
 _with_moved(move, region::_RuleRegion{Name}) where {Name} =
     _RuleRegion{Name}(region.f, _with_moved(move, region.constants), _with_moved(move, region.callables), region.plan)
 _with_moved(move, r::_RuleInArena) = _RuleInArena(_with_moved(move, r.kernel))
-function _with_moved(move, t::_TracedFunction{F,A,M,G}) where {F,A,M,G}
+function _with_moved(move, t::_TracedFunction{F,A,M,G,Added}) where {F,A,M,G,Added}
     methods = map(m -> _with_moved(move, m), t.methods)
     f = isbits(t.f) ? t.f : _LeftOnProcessor{F}()
-    _TracedFunction{F,A,typeof(methods),typeof(f)}(f, methods)
+    _TracedFunction{F,A,typeof(methods),typeof(f),Added}(f, methods)
 end
 # The function itself is called where only Julia's own arrays would do, which no device has.
 struct _LeftOnProcessor{F} end
 (::_LeftOnProcessor)(arguments...) = throw(ArgumentError("a function that holds arrays of ordinary Julia is called on a device"))
-_with_moved(move, m::_TracedMethod{S,N,F,C}) where {S,N,F,C} = (code = _with_moved(move, m.code); _TracedMethod{S,N,typeof(code),C}(code))
+_with_moved(move, m::_TracedMethod{S,N,F,C,Asks}) where {S,N,F,C,Asks} = _TracedMethod{S,N}(_with_moved(move, m.code), C, Asks)
 _with_moved(move, f::_KernelSource) = _KernelSource(_with_moved(move, _source_captures(f)), getfield(f, :companion), getfield(f, :native))
 ProceduresDevice.moved(to, f::Union{_TracedFunction,_MathRule}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 # One rule in another, or in a function that a rule calls, is no recursion: as in

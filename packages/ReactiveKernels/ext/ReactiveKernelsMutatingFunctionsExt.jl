@@ -963,6 +963,13 @@ end
     copyto!(cache, A)
 end
 
+# A typed local's `Array` made of a lazy array (`ReactiveKernels._ConvertStep`).
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._ConvertStep{Array{T,N}}, x::AbstractArray{T,N}) where {T,N}
+    axes(cache) == axes(x) && !ReactiveKernels._replicated_aliases(cache, (x,)) || return op(x)
+    copyto!(cache, x)
+end
+
 # The value a called function writes into (`ReactiveKernels._owned_copy`), in the
 # arrays of the previous call's.
 @inline MutatingFunctions.apply!!(cache, ::typeof(ReactiveKernels._owned_copy), x) =

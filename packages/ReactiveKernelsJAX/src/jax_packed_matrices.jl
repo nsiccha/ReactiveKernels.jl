@@ -102,7 +102,7 @@ function _jax_padded_reshape(ctx, x, dims, types)
     block = x.T <: AbstractVector ? x : _jax_function_call(ctx, vec, [x])
     if ctx.mod.layout === :chains
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-        block = _jax_bind!(ctx, :block, _PyVal("_rk_vcat_tail(" * block.code * ")", block.T,
+        block = _jax_bind!(ctx, :block, _PyVal("_rk_repeated_row(" * block.code * ")", block.T,
                                               false, block.extent))
     end
     sizes = _jax_dimension_values(dims)
@@ -448,11 +448,12 @@ function _jax_matmul_packed(ctx, a::_PyVal, z::_PyVal)
 end
 
 # A padded row of a `:chains` cell can be lazy (`_RKChainRow`): read it into
-# an array.
+# an array, whose last entry repeats past its end as in the other layouts. A
+# function of the whole array then has a value and a slope there too.
 function _jax_row_array(ctx, v::_PyVal)
     ctx.mod.layout === :chains && _jax_vector_like(v.T) && !isempty(v.extent) || return v
     _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-    _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static, v.extent, v.limit, v.padded,
+    _PyVal("_rk_repeated_row(" * v.code * ")", v.T, v.static, v.extent, v.limit, v.padded,
            v.origin, v.field_extents)
 end
 

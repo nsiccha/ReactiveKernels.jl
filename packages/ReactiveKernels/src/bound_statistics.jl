@@ -1222,7 +1222,7 @@ function _ls_fraction_expr(x::Tuple)
     op === :data && return :(_ls_fraction(_ls_at(data[$(only(args))], i)))
     op === :live_product && (op = :*)
     parts = Any[_ls_fraction_expr(arg) for arg in args]
-    op in (:+, :-, :*, :/) && !any(isnothing, parts) || return nothing      # a root
+    _symbol_in(op, (:+, :-, :*, :/)) && !any(isnothing, parts) || return nothing      # a root
     Expr(:call, :_ls_fraction, GlobalRef(Base, op), parts...)
 end
 # Numbers that `Float64` holds, whatever their values.
@@ -2684,7 +2684,7 @@ function _ls_reads_rows(ex, locations, root; functions::Bool = true)
     ex isa Expr || return false
     ex.head in (:quote, :inert) && return false
     !functions && ex.head in (:function, :->) && return false
-    _index_run_read(ex) && ex.args[2] isa Symbol && root(ex.args[2]) in locations && return true
+    _index_run_read(ex) && ex.args[2] isa Symbol && _symbol_in(root(ex.args[2]), locations) && return true
     any(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
 end
 _ls_row_loop(ex::Expr) = ex.head === :for ?
@@ -2734,7 +2734,7 @@ function _ls_refusable(ex::Expr, locations, root)
     inner === statistics || return Expr(:if, eligible, inner, rows)
     own = nothing
     _index_run_visit(statistics) do s
-        own === nothing && s.head === :(=) && s.args[1] isa Symbol && s.args[1] in locations &&
+        own === nothing && s.head === :(=) && s.args[1] isa Symbol && _symbol_in(s.args[1], locations) &&
             (own = s.args[1])
     end
     own === nothing && return ex

@@ -215,11 +215,24 @@ end
     y = asking(x)
     inside = sum(asking(x))
 end
-@testset "a rule that asks for the type of an array gets Julia's own" begin
-    # A compiled kernel has no heap for them.
-    p = of_kernel(asks, (V,), (:y, :inside))
-    m = check(p, (X,), x -> (2 .* x, 2 * sum(x)); allocates = true, named = false)
-    @test_throws "`x isa Vector`" launch!(KernelAbstractions.CPU(), m, fill(-1, 2), (zero(X), zeros(2)), (X,))
+# The same question in a rule that a gradient can go back through.
+const asking_back = derivative_rule(@kernel(asking_back_graph(x::AbstractVector{Float64}, ybar::AbstractVector{Float64}) = begin
+    y = x isa Vector ? 2 .* x : 3 .* x
+    xbar = 2 .* ybar
+    return y, xbar
+end); primal = :y, covector = :ybar, cotangents = (x = :xbar,), name = :asking_back)
+@kernel of_asking(q::Vector{Float64}) = begin
+    lp::Float64 = sum(2 .* asking_back(q))
+end
+@testset "a rule that asks for the type of an array gets Julia's answer" begin
+    check(of_kernel(asks, (V,), (:y, :inside)), (X,), x -> (2 .* x, 2 * sum(x)))
+    # In a density too, which takes the rule's own derivative.
+    slope = External(:slope; inputs = (V,), outputs = (Float64, V))
+    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), slope, :q)])
+    value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(of_asking))))(X[:, 1])
+    native = zeros(3)
+    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(prepare(of_asking)), Enzyme.Active, Enzyme.Duplicated(X[:, 1], native))
+    @test value ≈ 4 * sum(X[:, 1]) && g ≈ native
 end
 
 @kernel of_scaled(q::Vector{Float64}) = begin

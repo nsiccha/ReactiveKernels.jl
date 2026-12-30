@@ -253,6 +253,8 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 
 # What `similar` gives: one of Julia's own for entries that the arena has no buffer for.
 @inline _like(arena::Arena, ::Type{T}, dims) where {T} = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
+@inline _like(::Arena, ::Type{Union{}}, dims) = _of_no_value()
+@inline _of_no_value() = _needs_julias("a function that fills an array has no value for an array of an item's storage")
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
@@ -293,6 +295,10 @@ end
     a
 end
 @inline Base.copy(a::StoredArray{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
+# The same entries with other sides.
+@inline _at_same_place(a::ArenaArray{T}, dims::Dims) where {T} = ArenaArray{T}(a.arena, a.before, dims)
+@inline _at_same_place(a::RecordArray{T}, dims::Dims) where {T} = RecordArray{T}(a.arena, map(f -> _at_same_place(f, dims), a.fields), dims)
+@inline _at_same_place(a::SameEntries, dims::Dims) = a
 @inline Base.copyto!(a::StoredArray, source::StoredArray) = store_all!(a, source)
 # A name that is only reserved has an array at no place, and so has its copy.
 @inline _reserved(a) = false
@@ -439,6 +445,7 @@ end
     _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
+@inline _on_heap(::Type{Union{}}, dims, bc) = _of_no_value()
 # Entries that the arena has no room for go into an array of Julia's.
 @noinline function _on_heap(::Type{T}, dims, bc) where {T}
     out = Array{T}(undef, dims)
@@ -532,7 +539,7 @@ const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
 @inline _reduce_wrapped(f, op::Union{_Adding,_Multiplying}, a, ::Colon, init) =
     init === nothing && !_has_neutral(Core.Compiler.return_type(f, Tuple{eltype(a)})) ? _reduce_in_base(f, op, a, :, init) : _reduce(f, op, _in_memory(f, op, a), init)
 # Whether a type alone tells a zero and a one. That of an array does not tell its size.
-@inline _has_neutral(::Type{R}) where {R} = isconcretetype(R) && !(R <: Union{Array,DeviceArray,Wrapped})
+@inline _has_neutral(::Type{R}) where {R} = R === Union{} || isconcretetype(R) && !(R <: Union{Array,DeviceArray,Wrapped})
 @inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(f, op, a), init)
 @inline _reduce_in_slot(f, op, a, axes::Union{Int,Tuple{Int},Tuple{Int,Int}}, init) = _over(f, op, _within(a), axes, init)
 @inline _reduce_in_slot(f, op, a, axes, init) = _reduce_in_base(f, op, a, axes, init)
@@ -555,7 +562,13 @@ end
 @inline _in_memory(::typeof(identity), ::_Multiplying, a::_Flipped{<:Real}) = parent(a)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
 @inline _reduce(f, op::Union{_Adding,_Multiplying}, a::Union{DeviceArray,Wrapped}, ::Nothing) =
-    _fold(f, op, a, _of_none(f, op, eltype(a)), 1)
+    _has_no_value(f, eltype(a)) ? _reduce_nothing(f, a) : _fold(f, op, a, _of_none(f, op, eltype(a)), 1)
+# Asked with the type written out, for Julia to answer it when it compiles the call. Written as
+# a plain call in the methods that reduce, the question of a sum within the function of another
+# sum counts as a recursion for Julia, and stays a call that a run makes.
+@inline @generated _has_no_value(f, ::Type{T}) where {T} = :(Core.Compiler.return_type(f, $(Tuple{T})) === Union{})
+# With a function that never returns, as one with a question that only Julia's own arrays answer.
+@inline _reduce_nothing(f, a) = (length(a) == 0 || f(_first(a)); _needs_julias("a reduction calls a function that has no value for an array of an item's storage"))
 @inline function _reduce(f, op, a::Union{DeviceArray,Wrapped}, ::Nothing)
     if length(a) == 0
         none = _of_none(f, op, eltype(a))

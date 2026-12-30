@@ -275,7 +275,7 @@ wgsl_choice_plain(x, a) = 2 .* (a > 1 ? a .* cumsum(x) : x .+ a)
 end
 
 # As for a kernel: an array in an item's storage is an `AbstractVector` and no
-# `Vector`, so code that asks would give another value there.
+# `Vector`, and code that asks gets Julia's answer there.
 const wgsl_asking = derivative_rule(@kernel(wgsl_asking_graph(x::AbstractVector{Float64}, dx::AbstractVector{Float64}) = begin
     y = x isa Vector ? 2 .* x : 3 .* x
     dy = 2 .* dx
@@ -287,9 +287,13 @@ end
 @kernel wgsl_asks_inside(x) = begin
     y = 2 .* wgsl_asking(x)
 end
-@testset "a rule that asks for the type of an array" begin
-    @test_throws "isa Vector`" wgsl_source(wgsl_asks, [1.0])
-    @test_throws "isa Vector`" wgsl_source(wgsl_asks_inside, [1.0])
+@testset "a rule that asks for the type of an array: $name" for (name, kernel, factor) in (
+        ("by itself", wgsl_asks, 2), ("in an expression", wgsl_asks_inside, 4))
+    x = [1.0, -2.0, 0.5]
+    expected(x) = factor .* x
+    @test isempty(wgsl_refusals(kernel, x))
+    @test prepare(kernel)(x) == expected(x)
+    wgsl_same_values(wgsl_source(kernel, x), (:x,), [(x,), (3 .* x,)], expected)
 end
 
 # A rule whose only array says the type of its entries by its name, asks for it, or has it

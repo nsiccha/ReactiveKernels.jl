@@ -406,7 +406,9 @@ function _sorted_partitions(spec::KernelSpec)
                getfield(spec, :want_names), nothing)
 end
 
-function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want, types, keep, compact_rows = true)
+# `declared(v)` is the type the target takes for an input `v` that `types` leaves out.
+function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want, types, keep, compact_rows = true;
+                     declared = valtype)
     spec = _sorted_partitions(spec)
     g = getfield(spec, :graph)
     haves = _kernel_selected_values(spec, have, getfield(spec, :have_names), :have)
@@ -414,6 +416,12 @@ function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want,
     types = types === nothing ? NamedTuple() : types isa NamedTuple ? types :
         length(types) == length(haves) ? NamedTuple{Tuple(v.name for v in haves)}(Tuple(types)) :
         throw(ArgumentError("one type is required per HAVE input"))
+    for v in haves
+        port = g.values[canon_id(g, v.id)]
+        T = declared(port)
+        T === valtype(port) || haskey(types, v.name) || haskey(types, port.name) ||
+            (types = merge(types, NamedTuple{(v.name,)}((T,))))
+    end
     boundary = Set{ValueId}(canon_id(g, v.id) for v in haves)
     inputs = _split_names(caller, spec, data, "data")
     isempty(inputs) && throw(ArgumentError("$caller: `data` names no input; " *

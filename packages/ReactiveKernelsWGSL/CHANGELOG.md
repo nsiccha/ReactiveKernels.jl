@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9
+
+- `wgsl_source` supports the new check for a shared scale in a summed `plate`.
+  Both precision modes use the exponent of a 32-bit number to check the scale.
+  Requires ReactiveKernels 0.2.460.
+
 ## 0.1.8
 
 - A refusal by `wgsl_source` begins with the functions through which the kernel comes to

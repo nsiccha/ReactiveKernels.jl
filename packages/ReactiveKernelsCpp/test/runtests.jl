@@ -15,6 +15,7 @@ const FILES = [
     "test_cpp_matrix_view.jl",
     "test_cpp_view_writes.jl",
     "test_cpp_operand_order.jl",
+    "test_cpp_keyword_order.jl",
     "test_cpp_generator_assignments.jl",
     "test_cpp_generator_variables.jl",
     "test_cpp_loop_storage.jl",
