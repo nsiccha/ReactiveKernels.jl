@@ -213,6 +213,10 @@ function branch!(ctx, fold::FillFold, env, mod, captures, active=nothing)
                   active, fold.accumulator)
 end
 
+# RK checks the reads of an interval at each of its steps, up to this many.
+# For more steps it knows only their range, so a wide range costs no memory.
+const CHECKED_STEPS = 2^20
+
 # One end of an interval: the integer input it reads at the output index, or
 # `nothing` for an end that all passes share, and its value in each pass.
 function interval_end!(ctx, x, ex, n)
@@ -225,7 +229,7 @@ function interval_end!(ctx, x, ex, n)
             raw = get(ctx.indices, from, nothing)
             raw !== nothing && plain(from) && length(raw) == n && counts_to(at, n) && return from, raw
         end
-    elseif plain(x) || is_size(ctx, x)
+    elseif plain(x) || literal(x) || is_size(ctx, x)
         value = known(ctx, x)
         value isa Int && return nothing, fill(value, n)
     end
@@ -247,36 +251,52 @@ function interval_fold!(ctx, start, fold, env, mod, captures, active)
     lane = (lo, hi)[k]
     from, los = interval_end!(ctx, lo, fold.ids.lo, lane.n)
     to, his = interval_end!(ctx, hi, fold.ids.hi, lane.n)
-    foreach(raw -> foldl(Base.checked_add, raw; init=length(raw)), (los, his))
-    widths = map((a, b) -> Base.checked_add(Base.checked_sub(b, a), 1), los, his)
+    lo, hi = (startswith(x.code, "-") ? rename(x, "($x)") : x for x in (lo, hi))
+    # Check each sum that the text takes, before anything is as long as it.
+    checked_sum(xs) = foldl(Base.checked_add, xs; init=0)
     skip = literal(lo) ? first(los) - 1 : -1
     if skip >= 0
         # Only the passes that take a step count.
-        widths = max.(widths, 0)
+        checked_sum(b for b in his if b > skip)
+        widths = [b > skip ? b - skip : 0 for b in his]
         axis = "max.($hi, $skip) .- $skip, $(first(step_total!(ctx, skip)))($to)"
     else
+        foreach(checked_sum, (los, his))
+        widths = map((a, b) -> Base.checked_add(Base.checked_sub(b, a), 1), los, his)
         k = findfirst(<(0), widths)
         k === nothing || unsupported("the range $(los[k]):$(his[k]) stops before $(los[k] - 1). FlatPPL sizes " *
             "the scan by the sums of the range ends, so an empty range must end at $(los[k] - 1)")
         total(x, input) = input === nothing ? "$x * lengthof($lane)" : "sum($input)"
         axis = "$hi .- $lo .+ 1, $(total(hi, to)) - $(total(lo, from)) + lengthof($lane)"
     end
+    # The path holds the initial value of each pass and then all steps.
+    count = checked_sum(widths)
+    Base.checked_add(count, lane.n)
 
     inner = local_context(ctx)
     (; term, vars, args, localenv, columns) =
         operands = fold_operands!(ctx, inner, fold.update, env, fold.accumulator, "[cell]")
-    cells = [r for (r, width) in enumerate(widths) for _ in 1:width]
-    steps = [t for (a, b) in zip(los, his) for t in a:b]
     # Without any step no read can fail, whatever its index.
-    localenv[fold.index] = know!(inner, Term("i", Int, nothing, isempty(steps) ? (1, 2) : extrema(steps)), steps)
+    run = widths .> 0
+    localenv[fold.index] = Term("i", Int, nothing,
+        count == 0 ? (1, 2) : (minimum(los[run]), maximum(his[run])))
     localenv[fold.accumulator] = Term("acc", Float64)
-    for (s, a) in zip(vars, args)
-        a isa Term && a.mapped || continue
-        value = known(ctx, a)
-        know!(inner, localenv[s], value isa AbstractVector ? value[cells] : value)
+    if count <= CHECKED_STEPS
+        cells = [r for (r, width) in enumerate(widths) for _ in 1:width]
+        know!(inner, localenv[fold.index], [t for (a, b) in zip(los, his) for t in a:b])
+        for (s, a) in zip(vars, args)
+            a isa Term && a.mapped || continue
+            value = known(ctx, a)
+            know!(inner, localenv[s], value isa AbstractVector ? value[cells] : value)
+        end
     end
     before = length(ctx.definitions)
-    x = branch!(inner, term, localenv, mod, captures)
+    x = try
+        branch!(inner, term, localenv, mod, captures)
+    catch e
+        count > CHECKED_STEPS && is_refusal(e) || rethrow()
+        throw(ArgumentError("$(e.msg). RK checks single steps only up to $CHECKED_STEPS steps, and there are $count"))
+    end
     x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
     append!(columns, read_fields(operands.passed, "data", ["$x"; ctx.definitions[before+1:end]]))
 

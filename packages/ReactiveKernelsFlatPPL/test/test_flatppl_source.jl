@@ -8084,6 +8084,116 @@ end
     end
 end
 
+# The range may start at a number that the source gives, or both ends may be
+# shared numbers that the caller binds.
+function from_zero(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in 0:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function from_below(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in -2:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function shared_start(x, first, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in first:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function shared_end(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.5
+        for t in first[i]:last
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel zero_start(x, last) = y = from_zero(x, last)
+@kernel negative_start(x, last) = y = from_below(x, last)
+@kernel one_start(x, first, last) = y = shared_start(x, first, last)
+@kernel one_end(x, first, last) = y = shared_end(x, first, last)
+
+# FlatPPL adds up the ends. An empty range stops right before its start,
+# unless the source starts it at a positive number.
+@testset "Literal and shared ends of a range" begin
+    x = [0.3, -0.7, 1.1, 0.4, -0.2]
+    for (k, f, empty) in ((zero_start, from_zero, -1), (negative_start, from_below, -3))
+        texts = [agrees(k, f, (; x, last)) for last in ([3, empty], [5, 1, 0], [empty])]
+        @test allequal(texts)
+        @test f(x, [3, empty - 1]) == f(x, [3, empty])
+        @test_throws "stops before $empty" emit(k, (; x, last=[3, empty - 1]))
+    end
+    # The caller's number stays data, in either position.
+    texts = [agrees(one_start, shared_start, (; x, first, last)) for (first, last) in (
+        (2, [4, 5, 1]), (3, [4, 5, 2]), (1, [1]), (0, [3, -1]), (-1, [3, -2]))]
+    @test allequal(texts)
+    texts = [agrees(one_end, shared_end, (; x, first, last)) for (first, last) in (
+        ([1, 3, 2], 3), ([1, 6, 2], 5), ([0], 0), ([-1, 1], 2))]
+    @test allequal(texts)
+    @test_throws "3:1 stops before 2" emit(one_start, (; x, first=3, last=[4, 1]))
+    @test_throws "4:2 stops before 3" emit(one_end, (; x, first=[1, 4], last=2))
+end
+
+function repeated(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.0
+        for t in first[i]:last[i]
+            s = s + x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel repeats(x, first, last) = y = repeated(x, first, last)
+# No binding below may be run, or translated one step at a time.
+@testset "The number of steps is checked before anything is that long" begin
+    x = [0.5, 1.5]
+    text = emit(repeats, (; x, first=[1, 2], last=[2, 2])).text
+    wide = (; x, first=[1, 1], last=[2^40, 2^40])
+    @test emit(repeats, wide).text == text
+    @test (@allocated emit(repeats, wide)) < 2^26
+    # Each range fits an Int here, but not all of them together, their ends
+    # added up, or the steps with one initial value per entry.
+    for (first, last) in (([-2^62, -2^62], [-1, -1]), ([typemin(Int), 1], [5, 1]),
+                          (fill(typemax(Int) - 1, 2), fill(typemax(Int) - 1, 2)), ([2, 1], [typemax(Int), 1]))
+        @test_throws OverflowError emit(repeats, (; x, first, last))
+    end
+    @test_throws OverflowError emit(tails, (; x, base=x, last=[2^62, 2^62]))
+    # A read of the whole range needs only its ends. A guard needs each step.
+    @test_throws "RK checks single steps only up to" emit(one_start, (; x, first=0, last=[2^40]))
+end
+
 function in_an_arm(x, first, last)
     y = Vector{Float64}(undef, length(first))
     for i in 1:length(first)

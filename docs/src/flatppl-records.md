@@ -243,9 +243,13 @@ record. Ranges can overlap, repeat or be empty, as `3:2` is here. FlatPPL needs
 the number of steps before it runs, so give each end as an integer vector with
 one entry per record, read as `first[i]`, or as one number for all records. To
 use a computed end, compute that vector first and pass it to the kernel.
-Unless the first position is a literal, as in `2:last[i]`, an empty range must
-stop right before it starts. RK checks the reads of the steps that
-Julia runs. Translate again for new ranges. FlatPPL Rust compiles up to
+An empty range must stop right before it starts, such as `3:2` or `0:-1`.
+It can stop anywhere below only if the helper itself starts it at a positive
+number, as in `2:last[i]`.
+
+RK checks the reads of the steps that Julia runs, so translate again for new
+ranges. For more than 1048576 steps in total it knows only the first and last
+position, and refuses a read that needs its guard. FlatPPL Rust compiles up to
 65535 steps in total.
 
 RK refuses such a loop inside a conditional arm or another inner loop, and
