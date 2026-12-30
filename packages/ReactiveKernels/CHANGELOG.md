@@ -22,13 +22,42 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.474
+## 0.2.477
 
 - On Julia 1.14, generated kernels again name statements in diagnostics
   and in profiles where Julia can resolve the stack frames. Within a nested
   assignment the innermost name is visible. The enclosing name resumes
   when that assignment ends. AD splitting can again count the inlined
   operations in each statement.
+
+## 0.2.476
+
+- **Fixed:** In native `sum` over a plate with repeated bound rows, multiplying
+  small integers by their counts could change the value or type of a mixed
+  sum. Both `prepare` and `prepare_nonallocating` now sum mixed cell values
+  in the original row order, including inside nested plates. Grouping still
+  evaluates the cell once per distinct row.
+
+## 0.2.475
+
+- When several packages precompile the same inner function, use
+  `ReactiveKernels.with_image_programs(MyPackage) do … end` around a build to
+  look first in Julia's cache for `MyPackage`. This lets an outer function
+  reuse the inner function it was compiled with. Builds outside the block
+  still search packages in load order.
+
+## 0.2.474
+
+- When several child calls can produce the same result, planning now
+  considers the work needed for their argument checks. A call whose
+  argument is unavailable or depends on its own result can give way to
+  another call. The selected call still checks its declared arguments.
+- Wrapping a kernel with a typed result keeps the conversion on the
+  recipe that produces it and avoids a redundant identity step.
+  **Breaking:** supplying that result through an internal alias in
+  `have` can now raise `MethodError` where a wrapper lost the type
+  check. Supply a value of the declared type, such as `4.0` for
+  `Float64`, or let the recipe compute it.
 
 ## 0.2.473
 

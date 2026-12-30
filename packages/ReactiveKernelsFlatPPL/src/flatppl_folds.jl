@@ -74,27 +74,17 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
     ordered_fold!(ctx, lower(iter), lower(init), counter, term, env, mod, captures, active)
 end
 
-# A generator supplies an addend. A loop that fills a vector supplies
-# the complete next accumulator, possibly through a call of a helper.
-function ordered_fold!(ctx, ids, start, counter, term, env, mod, captures, active, acc=nothing)
-    start isa Term && start.element === Float64 && branch_scalar(start) ||
-        unsupported("sum needs a real scalar initializer")
-
-    # Pass shared arrays intact and each mapped scalar separately. The
-    # accumulator starts at init so that the additions keep Julia's order.
-    vars = sort!([s for s in keys(env) if s !== acc && RK._kernel_mentions(term, s) &&
-                  !(env[s] isa Static)])
+# What the body of a fold reads. Pass shared arrays intact and each mapped
+# scalar separately: `lane` is the text that reads its entry in the body.
+function fold_operands!(ctx, inner, term, env, acc, lane="")
+    vars = sort!([s for s in keys(env) if s !== acc && mentions(term, s) && !(env[s] isa Static)])
     args = [env[s] for s in vars]
     all(x -> x isa Union{MatrixTerm,Group,FillHistory} || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
-    moving(x) = x isa Term && x.mapped
-    n = axis(x for x in (start, args...) if moving(x))
-    inner = local_context(ctx)
     localenv = Dict{Symbol,Any}(s => f for (s, f) in env if f isa Static)
-    localenv[counter] = Term("i", Int, nothing, ids.bounds)
-    acc === nothing || (localenv[acc] = Term("acc", Float64))
     columns, passed = Pair{String,Any}[], Pair{String,Any}[]
-    before = length(ctx.definitions)
-    for (j,s) in enumerate(vars)
+    # The size of an inner fold is fixed outside the step, so pass its axis.
+    term = pass_axes!(columns, term)
+    for (j, s) in enumerate(vars)
         x = args[j]
         x isa FillHistory && continue
         if x isa Group
@@ -102,17 +92,48 @@ function ordered_fold!(ctx, ids, start, counter, term, env, mod, captures, activ
             continue
         end
         localenv[s] = x isa MatrixTerm ? MatrixTerm("data.v$j", x.rows, x.cols, x.julia_type, nothing) :
-                      x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
+                      x.mapped ? Term("data.v$j$lane", x.element, nothing, x.bounds) :
                       formal_arg(ctx, inner, x, "data.v$j")
         push!(columns, "v$j" => x)
     end
+    (; term, vars, args, localenv, columns, passed)
+end
+pass_axes!(columns, ex) = ex isa Expr ? Expr(ex.head, map(x -> pass_axes!(columns, x), ex.args)...) : ex
+function pass_axes!(columns, fold::FillFold)
+    ids = fold.ids
+    if ids isa Term
+        k = findfirst(c -> last(c).code == ids.code, columns)
+        k === nothing && push!(columns, "axis$(length(columns)+1)" => ids)
+        ids = rename(ids, "data.$(first(columns[something(k, end)]))")
+    end
+    FillFold(fold.init, fold.index, ids, fold.accumulator, pass_axes!(columns, fold.update))
+end
+
+# A generator supplies an addend. A loop that fills a vector supplies
+# the complete next accumulator, possibly through a call of a helper.
+function ordered_fold!(ctx, ids, start, counter, term, env, mod, captures, active, acc=nothing)
+    start isa Term && start.element === Float64 && branch_scalar(start) ||
+        unsupported("sum needs a real scalar initializer")
+
+    # The accumulator starts at init so that the additions keep Julia's order.
+    inner = local_context(ctx)
+    (; term, vars, args, localenv, columns, passed) = fold_operands!(ctx, inner, term, env, acc)
+    moving(x) = x isa Term && x.mapped
+    n = axis(x for x in (start, args...) if moving(x))
+    localenv[counter] = Term("i", Int, nothing, ids.bounds)
+    acc === nothing || (localenv[acc] = Term("acc", Float64))
+    before = length(ctx.definitions)
     if active === nothing && acc === nothing
         x = expr!(inner, term, localenv, mod, captures)
     else
         # In an arm each term is as lazy as the arm. Lanes are the first
-        # dimension of the known values, terms the second.
+        # dimension of the known values, terms the second. The terms of a
+        # fold inside another fold have the next dimension to themselves.
+        depth = ctx.depth
+        inner = merge(inner, (; depth=depth+1))
         lanes(v) = v isa AbstractVector ? reshape(v, :, 1) : v
-        know!(inner, localenv[counter], reshape(first(ids.bounds):last(ids.bounds), 1, :))
+        know!(inner, localenv[counter],
+              reshape(first(ids.bounds):last(ids.bounds), ntuple(_ -> 1, depth)..., :))
         foreach((s, a) -> moving(a) && know!(inner, localenv[s], lanes(known(ctx, a))), vars, args)
         for (s, h) in zip(vars, args)
             h isa FillHistory || continue

@@ -301,42 +301,10 @@ function _nested_group_build(leaf, ::Type{L}, keyed, lengths, level = 1,
     out
 end
 
-# The grouped cell: plan `op`'s cell over its HAVE ports in `order`, then the
-# row count, returning the count times the cell's value.
-Base.@nospecializeinfer function _nested_group_kernel(@nospecialize(op::_AuthoredPlateOp),
-                                                     order::Vector{Int})
-    cell = _plate_cell_kernel(op)
-    inner = cell.plan::Plan
-    readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
-                          zip(inner.recipes, cell.lowered_recipes)))
-    ig = inner.graph
-    ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
-               copy(ig.aliases), ig.version, nothing, copy(ig.checks))
-    value = only(inner.want)
-    count = value!(ig, :cell_multiplicity, Int)
-    weighted = value!(ig, Symbol(value.name, :_weighted), _cell_multiplicity_type(valtype(value)))
-    id = minimum((r.id for r in inner.recipes); init = 0) - 1
-    step = Recipe(id, (count, value), (weighted,), _cell_multiplicity_weighted,
-                  0.0, nothing, false, Expr(:call, :*, count.name, value.name))
-    readable[id] = step
-    # The cell's recipes its value reads: the dropped ports are read by none.
-    read = _nested_group_read(inner)
-    recipes = Recipe[[r for r in inner.recipes
-                      if any(v -> canon_id(ig, v.id) in read, r.outputs)]..., step]
-    template = Plan(ig, inner.have, inner.want, inner.recipes, inner.producer,
-                    inner.cost, inner.candidates)
-    cell_plan = _partial_subplan(template, Value[inner.have[order]..., count],
-                                 Value[weighted], recipes)
-    kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
-    _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
-        kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
-        _tuple(readable[r.id] for r in recipes))
-end
-
 # Cell plan `p` with recipe `r` replaced by `replacement` and `added` appended
 # to its HAVE ports; pure recipes nothing reads any longer are dropped.
 function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
-                              added::Vector{Value})
+                              added::Vector{Value}, total)
     g = p.graph
     g = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
               g.version, nothing, copy(g.checks))
@@ -344,6 +312,7 @@ function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
         haskey(g.values, v.id) || (_register!(g, v); g.version += 1)
     end
     recipes = Recipe[q === r ? replacement : q for q in p.recipes]
+    total === nothing || (recipes[findfirst(q -> q.id == total.id, recipes)] = total)
     read = Set{ValueId}(canon_id(g, v.id) for v in p.want)
     kept = Recipe[]
     for q in Iterators.reverse(recipes)
@@ -361,11 +330,12 @@ end
 # atomic positions `atomic`.
 Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_AuthoredPlateOp),
                                                       plan::Plan, replaced::Recipe,
-                                                      atomic::Tuple)
+                                                      atomic::Tuple, total)
     cell = _plate_cell_kernel(old)
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
                           _zip(cell.plan.recipes, cell.lowered_recipes)))
     readable[replaced.id] = replaced
+    total === nothing || (readable[total.id] = total)
     kernel = _prepare(plan, _lower_with_ops(plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
@@ -474,7 +444,8 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     _any_of(w -> canon_id(enclosing.graph, w.id) == pid, enclosing.want) && return nothing
     consumers = [r for r in enclosing.recipes
                  if _any_of(v -> canon_id(enclosing.graph, v.id) == pid, r.inputs)]
-    _partition_sum_consumer(consumers, plate) === nothing && return nothing
+    total = _partition_sum_consumer(consumers, plate)
+    total === nothing && return nothing
     _plate_output_holds_counts(valtype, plate) || return nothing
 
     # Every per-position operand the cell reads is a bind-time cache; the
@@ -545,7 +516,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     keys = [k for (k, t) in enumerate(traced) if reads(t.index) && !(t.index in exempt)]
 
     # The groups of each leaf.
-    groups = Vector{Tuple{Vector{Int},Vector{Int}}}(undef, length(paths))
+    groups = Vector{_BoundRowGroups}(undef, length(paths))
     total_rows = 0
     total_groups = 0
     for p in eachindex(paths)
@@ -555,10 +526,9 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             data = leaves[k][p]
             push!(_cell_content_key(data, cell, traced[k].index) ? contents : columns, data)
         end
-        groups[p] = n == 0 ? (Int[], Int[]) : isempty(keys) ? ([1], [n]) :
-                    _cell_group_lanes(_tuple(columns), (), _tuple(contents))
+        groups[p] = _cell_groups(_tuple(columns), (), _tuple(contents), n)
         total_rows += n
-        total_groups += length(first(groups[p]))
+        total_groups += length(groups[p].lanes)
     end
     # No cells, or rows that barely repeat: the plate keeps its own loop.
     total_rows > 0 || return nothing
@@ -567,7 +537,9 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     # The rewrite follows from the plate structure and the key, never from the
     # data, so later bindings that group alike share it.
     leaf_types = Type[Vector{eltype(first(leaves[k]))} for k in eachindex(traced)]
+    ordered = !_cell_weight_proven(v -> _fold_port_type(enclosing, v), plate)
     push!(leaf_types, Vector{Int})
+    ordered && push!(leaf_types, _CellRowOrder)
     key = (:nested_cell_groups, recipe.id, objectid(recipe.op), _tuple(path),
            _tuple((t.index, t.position, _tuple(t.atomic)) for t in traced),
            _tuple(dropped), _tuple(exempt), _tuple(keyed), _tuple(leaf_types))
@@ -577,6 +549,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         # `plans[l]` holds them (one lane of each keyed level above it), `top`
         # as the bound plate receives them.
         names = Symbol[_runtime_collect(plate.inputs[t.index].name for t in traced)..., :multiplicity]
+        ordered && push!(names, :rows)
         held = _runtime_collect(Value[Value(Symbol(pointwise.name, :_grouped_, name),
                             _nested_group_type(T, count(keyed[l+1:end])))
                       for (name, T) in zip(names, leaf_types)] for l in 1:depth)
@@ -587,19 +560,21 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         # and the counts.
         kept = [index for index in eachindex(plate.inputs) if index in atomic]
         order = Int[kept..., (t.index for t in traced)...]
-        kernel = _nested_group_kernel(qop, order)
         position = Dict(index => p for (p, index) in enumerate(order))
         axis_checks = _tuple(_tuple(position[index] for index in group if haskey(position, index))
                             for group in qop.axis_checks)
         axis_checks = _tuple(group for group in axis_checks if !isempty(group))
-        replacement_op = _authored_plate_op(kernel, _tuple(1:length(kept)), axis_checks)
+        replacement_op = _cell_group_kernel(qop, ordered;
+            ports = order, atomic = _tuple(1:length(kept)), axis_checks)
         replaced = Recipe(plate.id, (_slice(plate.inputs, kept)..., held[depth]...),
                           plate.outputs, replacement_op, plate.cost, nothing, false,
                           plate.source)
         # Each enclosing plate receives the new values from the plan above it,
         # whole where its level is not keyed.
         for l in depth:-1:1
-            newplan = _nested_group_replan(plans[l], recipes[l], replaced, held[l])
+            reducer = ordered && l == depth ?
+                _ordered_sum_recipe(total, pointwise) : nothing
+            newplan = _nested_group_replan(plans[l], recipes[l], replaced, held[l], reducer)
             enclosing_recipe = l == 1 ? recipe : recipes[l - 1]
             appended = l == 1 ? top : held[l - 1]
             old_atomic = _nested_group_atomic(enclosing_recipe.op)
@@ -607,7 +582,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             new_atomic = keyed[l] ? old_atomic :
                 _tuple(vcat(collect(old_atomic), collect(n+1:n+length(appended))))
             rebuilt = _nested_group_rebuild(enclosing_recipe.op, newplan, replaced,
-                                            new_atomic)
+                                            new_atomic, reducer)
             replaced = Recipe(enclosing_recipe.id, (enclosing_recipe.inputs..., appended...),
                 enclosing_recipe.outputs, rebuilt, enclosing_recipe.cost, nothing,
                 enclosing_recipe.effectful, enclosing_recipe.source)
@@ -626,12 +601,18 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     for k in eachindex(traced)
         push!(new_data, _nested_group_build(leaf_types[k], keyed, lengths) do p
             i = index_of[p]
-            leaves[k][i][first(groups[i])]
+            _cell_representatives(leaves[k][i], groups[i].lanes)
         end)
     end
     push!(new_data, _nested_group_build(Vector{Int}, keyed, lengths) do p
-        last(groups[index_of[p]])
+        groups[index_of[p]].counts
     end)
+    if ordered
+        push!(new_data, _nested_group_build(_CellRowOrder, keyed, lengths) do p
+            i = index_of[p]
+            _cell_row_order(groups[i], length(first(leaves)[i]))
+        end)
+    end
     updated = Recipe(recipe.id, (recipe.inputs..., top...), recipe.outputs,
                      outer_op, recipe.cost, nothing, recipe.effectful, recipe.source)
     (; recipe = updated, cache_values = Value[cache_values..., top...],
