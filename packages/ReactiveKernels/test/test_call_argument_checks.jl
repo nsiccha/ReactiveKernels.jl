@@ -339,6 +339,27 @@ end
     end
 end
 
+# Passing a kernel as an input scopes its endpoints under the input name.
+# The copy has to keep both the call inside logpdf and the local in inc.
+@kernel guarded_increment(z::Float64, k::Int) = begin; r = plus_one(z); return r; end
+@kernel standard_law() = begin
+    logpdf(z, k) = begin; r = guarded_increment(z, k); return r; end
+    inc(x)::Any = begin; l::Float64 = plus_one(x); l; end
+end
+@kernel wrap_law(standard, loc) = begin
+    logpdf(x, k) = begin; z = x + loc; a = standard.logpdf(z, k); return a; end
+    inc(x)::Any = standard.inc(x)
+end
+const wrapped_law = wrap_law(standard_law)
+@kernel use_wrapped(x, l, k) = begin; r = wrapped_law(l).logpdf(x, k); return r; end
+
+@testset "a kernel passed as an input keeps checks and typed locals" begin
+    @test_throws MethodError prepare(standard_law().logpdf)(3.0, 1.5)
+    @test_throws MethodError prepare(use_wrapped)(1.0, 2.0, 1.5)
+    @test prepare(use_wrapped)(1.0, 2.0, 1) == 4.0
+    @test prepare(wrapped_law.inc)(1.0, 1) === 2.0
+end
+
 # A typed local converts the result of plus_one. The other call must
 # receive the unconverted value unless its caller also declares the local.
 @kernel takes_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; return r; end
