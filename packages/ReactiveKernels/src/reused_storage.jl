@@ -259,8 +259,9 @@ function _kept_locals(p::Plan, indices, q::Plan, given = nothing; batch = nothin
     kept
 end
 # The operation of `r` with a copy of its value, for preparation, which only runs it.
-_kept_operation(r::Recipe) = (form = _kept_form(r);
-    form === true ? _KeptOperation(r.op) : form === false ? r.op : isempty(form) ? _KeptEntries(r.op) : _AskedOperation(r.op))
+_kept_operation(r::Recipe) = _kept_operation(r.op, _kept_form(r))
+_kept_operation(op, form) = form === true ? _KeptOperation(op) : form === false ? op :
+    isempty(form) ? _KeptEntries(op) : _AskedOperation(op)
 # The operation of `r` for a call whose value several cells read, which also tells whether it calls others.
 _kept_call(r::Recipe) = _calls_others(r) ? _KeptOperation(r.op) : isempty(_asked_inputs(r)) ? r.op : _AskedOperation(r.op)
 # A plate and its total, or a scan and its slice, stay recognizable: a

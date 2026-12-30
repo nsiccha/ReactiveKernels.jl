@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.36
+## 0.1.38
 
 - Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
   test on an array of arrays when only one answer was possible. For an array
@@ -11,6 +11,19 @@
   `RoundToZero`, `RoundDown`, `RoundUp` and `RoundNearest`. On Julia 1.13,
   this is needed to export `div`, `fld` and `cld` computed in `Float32`, such
   as `div(7.5f0, 2)`.
+
+## 0.1.37
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, or `isequal` with a `Symbol`, as NLopt does, no longer discards the compiled
+  code of `jax_source`. With ReactiveKernels 0.2.468 this also holds for the code that `jax_source` uses
+  from there. The generated modules are unchanged.
+
+## 0.1.36
+
+- **Fixed:** With default runtime checks, a scalar gradient after a batched
+  gradient could raise `UnexpectedTracerError` when a branch computed a matrix
+  exponential. Regenerate affected Python modules with `jax_source`.
 
 ## 0.1.35
 
