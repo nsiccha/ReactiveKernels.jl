@@ -777,6 +777,14 @@ end
         f = prepare!(cache, kernel; want, bound = (; ks = [1.0, 2.0]))
         @test visits[] == 2
         @test f(u, args...) == expected
+        if kernel === some_cached
+            # The live check and the multiplication use the same cached column.
+            @test count(r -> r.op isa ReactiveKernels._BoundConstant &&
+                             r.op.value == [2.0, 4.0], f.plan.recipes) == 1
+            live = prepare_nonallocating(f)
+            @test live(u, 3.0) == [6.0, 12.0]
+            @test refuses(() -> live([1], 3.0), Vector{Int})
+        end
         @test refuses(() -> f([1], args...), Vector{Int})
         @test visits[] == 2
         empty = prepare!(cache, kernel; want, bound = (; ks = Float64[]))
