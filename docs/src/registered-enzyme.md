@@ -30,7 +30,7 @@ On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, 
 - **It does not show with `--check-bounds=yes`,** which `Pkg.test` sets: with that flag the same file was right at every length on Julia 1.12.7 with 0.13.242. Test such a loop without the flag.
 - **If your code has such a loop:** run that file with your versions, and compare each slope of your loop with exact ones at every length that you use, as `slopes` does there. For the form of our stored fit, two changes gave right slopes at every length from 1 to 10: no comparison of the length in front, or every number looked up once in front of the loops.
 
-Before ReactiveKernels 0.2.460 a stored fit for a normal density with four separate coefficients had this fault. In 2,000 bound rows one slope was off by 0.4 %. Since 0.2.460 the dense fit reads each separate coefficient once. With at most 16 distances of one type it writes out the triangle. Larger fits, mixed distances, vectors and gathered coefficients (`b[group]`) beside shared ones use loops.
+The previous implementation of a stored fit for a normal density with four separate coefficients had this fault. In 2,000 bound rows one slope was off by 0.4 %. The revised dense fit reads each separate coefficient once. With at most 16 distances of one type it writes out the triangle. Larger fits, mixed distances, vectors and gathered coefficients (`b[group]`) beside shared ones use loops.
 
 `test_fit_slopes.jl` checks slopes for 1 to 32 coefficients separately or in a vector, five longer reversed tuples and 13 combinations of gathered and shared coefficients.
 
