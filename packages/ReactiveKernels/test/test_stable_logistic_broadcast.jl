@@ -465,6 +465,87 @@ end
     end
 end
 
+@kernel declared_box(x) = begin
+    y::Float64 = begin
+        local p::BoxedProbability
+        p = logistic.(x)
+        sum(log.(p))
+    end
+end
+struct RejectedProbability <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::RejectedProbability) = size(p.data)
+Base.getindex(p::RejectedProbability, i::Int) = p.data[i]
+function Base.convert(::Type{RejectedProbability}, x::Vector{Float64})
+    push!(calls, :reject)
+    first(x) == 0.5 && throw(DomainError(first(x)))
+    RejectedProbability(x)
+end
+@kernel declared_error(x) = begin
+    y::Float64 = begin
+        local p::RejectedProbability
+        p = logistic.(x)
+        sum(log.(p))
+    end
+end
+@kernel declared_again(x) = begin
+    y::Float64 = begin
+        local p::Vector{Float64}
+        p = logistic.(x)
+        p = logistic.(-x)
+        sum(log.(p))
+    end
+end
+
+@testset "a typed probability inside the scalar block" begin
+    v = [-800.0, -2.0]
+    for mode in (:fresh, :reuse)
+        build(k, x) = mode === :fresh ? prepare(k) : prepare_nonallocating(k, x)
+        @testset "typed block ($mode)" begin
+            f = build(declared, v)
+            for x in (v, [-1.0, 0.5], v)
+                @test f(x) ≈ sum(loglogistic, x)
+            end
+            for k in (declared, aliased)
+                literal = mode === :fresh ? prepare(k; simplify = false) :
+                    prepare_nonallocating(k, v; simplify = false)
+                @test literal(v) === -Inf
+            end
+            x = Float32[0]
+            @test build(declared, x)(x) === log(0.5)
+            @test build(declared_again, v)(v) ≈ sum(loglogistic, -v)
+            box = build(declared_box, [0.0])
+            empty!(calls)
+            @test box([0.0]) === 0.5
+            @test calls == [:convert, :log]
+            reject = build(declared_error, [-2.0])
+            empty!(calls)
+            @test_throws DomainError reject([0.0])
+            @test calls == [:reject]
+        end
+    end
+end
+
+@testset "only the single unshadowed definition crosses the typed declaration" begin
+    ctx = (; mod = @__MODULE__, argmap = Dict(:x => :input), argtypes = Dict(:x => Vector{Float64}))
+    scope = Dict(:x => :input, :p => :probability)
+    decl = :(local p::Vector{Float64})
+    store = :(p = logistic.(x))
+    result = :(sum(log.(p)))
+    check(s, statements, read) = ReactiveKernels._body_probability_local(ctx, s, statements, read)
+    @test check(scope, [decl, store], result) === :probability
+    for name in (:Vector, :Float64, :logistic, :sum, :log)
+        @test check(merge(scope, Dict(name => :masked)), [decl, store], result) === nothing
+    end
+    for body in ([decl, :(x = -x), store], [decl, store, store],
+                 [decl, store, :(q = p), :(q[1] = 0.25)], [decl, store, :(x[1] = 1.0)],
+                 [:(local p::Vector{typeof(x[1])}), store])
+        @test check(scope, body, result) === nothing
+    end
+    @test check(scope, [decl, store], :(sum(log.((p[1] = 0.25; p))))) === nothing
+end
+
 function reused_bytes(k::K, x) where {K}
     k(x)
     k(x)
