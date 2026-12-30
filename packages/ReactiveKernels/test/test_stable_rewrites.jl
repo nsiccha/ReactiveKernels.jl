@@ -1498,6 +1498,126 @@ end
     @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
 end
 
+@kernel logistic_minus(x) = begin
+    out = log1p.(-logistic.(x))
+end
+@kernel exponential_minus(x::Tuple{Float64,Float64}) = begin
+    out = log1p.(-exp.(-2 .* x))
+end
+@kernel exponential_matrix_minus(x::Tuple{Matrix{Float64}}) = begin
+    out = log1p.(-exp.(x))
+end
+@kernel logistic_dotted_minus(x::Tuple{Float64,Float64}) = begin
+    out = log1p.(.-logistic.(x))
+end
+@kernel logistic_odds_minus(x) = begin
+    p = logistic.(x)
+    out = log.(p) .- log1p.(-p)
+    return out
+end
+@kernel unread_logistic(m::Vector{Matrix{Float64}}, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = logistic.(m)
+        sum(log.(exp.(x)))
+    end
+end
+@kernel unread_exponential(m::Vector{Matrix{Float64}}, x::Vector{Float64}, take::Bool) = begin
+    out::Float64 = begin
+        if take
+            e = exp.(m)
+        end
+        sum(log.(exp.(x)))
+    end
+end
+
+# The abstract element type forces materialization of the unread broadcast.
+mutable struct CountedLogistic
+    calls::Int
+end
+function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
+    x.calls += 1
+    Base.Broadcast.broadcasted(logistic, Real[0.0])
+end
+function Base.Broadcast.broadcasted(::typeof(logistic), t::Tuple{CountedLogistic})
+    x = only(t)
+    x.calls += 1
+    [x.calls == 1 ? 0.25 : 0.75]
+end
+# A tuple operand whose broadcast produces a vector with a unary minus.
+struct VectorResult <: Function end
+Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
+
+@testset "errors in dotted logarithms" begin
+    method_error(f, args...) = try
+        f(args...)
+        nothing
+    catch e
+        e isa MethodError || rethrow()
+        e
+    end
+    # Julia negates an array as a whole, but a tuple only entry by entry.
+    t = (1.0, 40.0)
+    x = collect(t)
+    @test_throws MethodError -logistic.(t)
+    @test_throws MethodError -exp.(-2 .* t)
+    expected = LogExpFunctions.log1mlogistic.(t)
+    # Rewriting the sum must preserve errors in earlier, unread statements.
+    m = [zeros(2, 3)]
+    @test_throws MethodError logistic.(m)
+    @test_throws DimensionMismatch exp.(m)
+    for p in _STABLE_REWRITE_PREPARERS
+        for (kernel, operand) in ((logistic_minus, logistic.(t)), (exponential_minus, exp.(-2 .* t)),
+                                  (logistic_odds_minus, logistic.(t)))
+            err = method_error(p(kernel), t)
+            @test err isa MethodError && err.f === (-) && err.args == (operand,)
+        end
+        @test method_error(p(logistic_minus), (only(m),)).f === logistic
+        @test_throws DimensionMismatch p(exponential_matrix_minus)((only(m),))
+        @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
+        @test p(logistic_minus)(x) ≈ collect(expected)
+        odds = p(logistic_odds_minus)
+        @test odds(x) ≈ x
+        counted_entry = CountedLogistic(0)
+        @test only(odds((counted_entry,))) ≈ log(0.25) - log1p(-0.25)
+        @test counted_entry.calls == 1
+        unread = p(unread_logistic)
+        @test method_error(unread, m, x).f === logistic
+        @test unread(Matrix{Float64}[], x) ≈ sum(x)
+        k = p(unread_exponential)
+        @test k(m, x, false) ≈ sum(x)
+        @test_throws DimensionMismatch k(m, x, true)
+    end
+    state = prepare_reactive(logistic_minus)
+    @test _reactive_value(state, logistic_minus.out, x) ≈ collect(expected)
+    @test_throws MethodError _reactive_value(state, logistic_minus.out, t)
+    # A source backend can see a tuple, or know too little about the
+    # operand to rule one out. Keep the stable form in the latter case.
+    bc = GlobalRef(Base.Broadcast, :broadcasted)
+    mat = GlobalRef(Base.Broadcast, :materialize)
+    lg = GlobalRef(LogExpFunctions, :logistic)
+    ast = :((x,) -> begin
+        $mat($bc(log1p, -($mat($bc($lg, x)))))
+    end)
+    rewritten(T) = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => T))
+    @test_throws MethodError Base.invokelatest(eval(rewritten(typeof(t))), t)
+    @test Base.invokelatest(eval(rewritten(Any)), x) ≈ collect(expected)
+
+    counted = :((x,) -> begin
+        p = $mat($bc($lg, x))
+        log(exp(1.0))
+    end)
+    counter = CountedLogistic(0)
+    @test Base.invokelatest(eval(RK._stable_rewrites(counted, ())), counter) ≈ 1.0
+    @test counter.calls == 1
+
+    probabilities = (0.25, 0.75)
+    arg = RK._rw_negatable(probabilities, VectorResult())
+    literal(h) = Base.materialize(RK._native_broadcasted(h, RK._RwFn(VectorResult()), arg))
+    v = collect(probabilities)
+    @test literal(RK._rk_log1p_neg_of) == log1p.(-v)
+    @test literal(RK._rk_log_odds_of) == log.(v) .- log1p.(-v)
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one
