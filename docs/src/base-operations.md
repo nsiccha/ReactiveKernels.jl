@@ -74,10 +74,10 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - `maximum` and `minimum` on numerical vectors, matrices and unit ranges
   fold `max` or `min` in order, optionally mapping a function first. They
   propagate NaNs and order `-0.0` below `0.0`. Empty inputs raise an error
-  (portable status 10, Julia 1.10 `MethodError`, 1.13 `ArgumentError`), except
-  that `maximum` of `abs` or `abs2` gives zero. A real `init` (0.1.654+)
-  starts the fold and determines the
-  result type together with the mapped element type. For example,
+  (portable status 10), except that `maximum` of `abs` or `abs2` gives zero.
+  Julia 1.10 raises a `MethodError` for the empty reduction. Julia 1.12
+  and 1.13 raise an `ArgumentError`. A real `init` (0.1.654+) starts the fold
+  and determines the result type together with the mapped element type. For example,
   `maximum(Float64[]; init = 0)` gives `0.0` in C++ and integer `0` in Julia.
 - `all(f, x)` and `any(f, x)` short-circuit. `sum(f, x)` and `prod(f, x)` reduce
   `f.(x)` and raise the same empty-input error unless `f` is `identity`, `abs`
