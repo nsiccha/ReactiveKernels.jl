@@ -7,8 +7,9 @@
   again. With an infinite divisor, `mod`, `fld` and these functions now give what the Julia version
   that exports gives, such as `cld(1.0, Inf) == 0` from Julia 1.13 on.
 - **Fixed:** the module of an input declared `AbstractVector{<:AbstractVector{Float64}}`, or with
-  another bound that is an array type, rejected every valid call. Export it again. A bound that
-  leaves the number of dimensions open, such as `<:AbstractArray{Float64}`, is refused at export.
+  another bound that is an array type, rejected valid calls unless only `prepare_data` read the
+  input. Export it again. Where the input reaches the compiled function, a bound that leaves the
+  number of dimensions open, such as `<:AbstractArray{Float64}`, is refused at export.
 
 ## 0.1.40
 
