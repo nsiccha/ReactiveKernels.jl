@@ -207,7 +207,7 @@ _is_lazy(ex) = Meta.isexpr(ex, Symbol("'")) || Meta.isexpr(ex, :., 2) && ex.args
 
 # The name of the part that computes `ex`, or `nothing` where it is none.
 function _part_name!(x::_BlockParts, ex, data)
-    _reads_data(x, ex, data) && !_is_lazy(ex) || return nothing
+    _reads_data(x, ex, data) && !_is_lazy(ex) && !_loop_row_count(ex) || return nothing
     _kernel_split_worthwhile(ex) || _kernel_split_matrix_work(ex) || return nothing
     source = _with_data(x, ex, data)
     source === nothing ? nothing : _new_part!(x, source)
@@ -288,7 +288,11 @@ function _take_inner_parts!(x::_BlockParts, ex, data)
 end
 function _take_iterated_parts!(x::_BlockParts, ex, data)
     Meta.isexpr(ex, :block) && return Expr(:block, Any[_take_iterated_parts!(x, a, data) for a in ex.args]...)
-    Meta.isexpr(ex, :(=), 2) ? Expr(:(=), ex.args[1], _take_parts!(x, ex.args[2], data)) : ex
+    Meta.isexpr(ex, :(=), 2) || return ex
+    index, range = ex.args
+    # A loop with a table checks the current range against the one it had at binding.
+    Meta.isexpr(range, :call) && range.args[1] === GlobalRef(@__MODULE__, :_loop_rows) && return ex
+    Expr(:(=), index, _take_parts!(x, range, data))
 end
 # Note what `lhs` stands for after `lhs = rhs`, whose parts are taken out in `value`.
 function _assign_data!(x::_BlockParts, data, lhs, rhs, value)

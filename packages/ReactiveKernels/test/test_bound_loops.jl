@@ -913,6 +913,15 @@ const BODIES = [
     :twice => :(for i in eachindex(y); c = m; t += c; c = y[i] * 1.1; t += m * log(c); end),
     :raised => :(for i in eachindex(y); c = y[i]; c += 1; t += m * log(c); c = y[i] * 1.1; t += m * exp(c); end),
     :two_ranges => quote for i in 1:length(y)-1; t += m * log(y[i]); end; for i in 1:length(y); t += log(y[i]) / m; end end,
+    :changed_in_range => quote
+        c = y[1]
+        for j in (c = m; 1:2)
+            t += j
+        end
+        for i in eachindex(y)
+            t += m * log(y[i] * c)
+        end
+    end,
     :local_function => quote g = v -> log(v) * m; for i in eachindex(y); t += g(y[i]); end end,
     :index_again => :(for i in eachindex(y); t += m * sum(log(y[i]) for i in 1:2); end),
     :written_in_front => quote v = [1.0, 2.0, 3.0]; setfirst(v, m); for i in eachindex(y); t += log(v[i] * y[i]); end end,

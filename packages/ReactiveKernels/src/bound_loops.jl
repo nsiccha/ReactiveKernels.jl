@@ -214,10 +214,13 @@ function _loop_assigned!(counts, ex, inputs; loops::Bool = true)
     ex.head in (:quote, :inert) && return counts
     add!(name, n) = (counts[name] = get(counts, name, 0) + n)
     if ex.head === :for
-        if loops
-            foreach(name -> add!(name, 1), _lhs_symbols!(Set{Symbol}(), _loop_indices(ex.args[1])))
-            _loop_assigned!(counts, ex.args[2], inputs)
+        # A range can assign a name read by another loop. Its index is local to this one.
+        spec = ex.args[1]
+        for binding in (Meta.isexpr(spec, :block) ? spec.args : (spec,))
+            Meta.isexpr(binding, :(=), 2) || continue
+            _loop_assigned!(counts, loops ? binding : binding.args[2], inputs; loops)
         end
+        loops && _loop_assigned!(counts, ex.args[2], inputs)
         return counts
     elseif _symbol_in(ex.head, _LOOP_OWN_SCOPES) ||
            ex.head === :(=) && _kernel_is_method_signature(ex.args[1])
@@ -233,8 +236,6 @@ end
 const _LOOP_OWN_SCOPES = (:->, :function, :do, :let, :generator, :comprehension,
                           :typed_comprehension, :flatten, :try, :while, :local, :global,
                           :macrocall)
-_loop_indices(spec) = Meta.isexpr(spec, :block) ?
-    Expr(:tuple, (s.args[1] for s in spec.args if s isa Expr)...) : spec.args[1]
 
 # The names of the arrays that `ex` writes into, or `nothing` if it may write into another
 # one. Every write must have a form listed here and go into an array that the step makes
@@ -416,18 +417,17 @@ end
 # `y[i]` as work, since it may gather an array; here a read at a name or a number is an
 # input like any other.
 _loop_has_work(ex) = _kernel_split_worthwhile(_loop_inputs(ex))
+# Count a generated row count like length(y). The loop still asks eachindex at every call.
+function _loop_row_count(ex)
+    Meta.isexpr(ex, :call, 2) && _loop_callee_name(ex.args[1]) === :length || return false
+    indices = ex.args[2]
+    Meta.isexpr(indices, :call, 2) && _loop_callee_name(indices.args[1]) === :eachindex &&
+        indices.args[2] isa Symbol
+end
 function _loop_inputs(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
-    # A generated loop can name its row count as n = length(eachindex(y)).
-    # Count this like length(y) for cost only. The range still uses eachindex.
-    if Meta.isexpr(ex, :call, 2) && _loop_callee_name(ex.args[1]) === :length
-        indices = ex.args[2]
-        if Meta.isexpr(indices, :call, 2) && _loop_callee_name(indices.args[1]) === :eachindex &&
-           indices.args[2] isa Symbol
-            return Expr(:call, :length, indices.args[2])
-        end
-    end
+    _loop_row_count(ex) && return Expr(:call, :length, ex.args[2].args[2])
     inputs = Expr(ex.head, Any[_loop_inputs(arg) for arg in ex.args]...)
     _cell_index_source(inputs) || return inputs
     base, indices = ex.head === :ref ? (inputs.args[1], inputs.args[2:end]) :

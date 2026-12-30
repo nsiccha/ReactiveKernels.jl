@@ -28,8 +28,8 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
-A `for` loop is split the same way. Here the logarithms of `y` are computed
-during preparation, and each call reads them from an array.
+In a `for` loop over `eachindex(y)`, preparation can compute `log(y[i])`
+once for each observation. Each call then reads those numbers from an array.
 
 ```@example binding
 @kernel lognormal_loop(y::Vector{Float64}, m::Float64) = begin
@@ -42,8 +42,14 @@ during preparation, and each call reads them from an array.
     end
 end
 fixed_loop = prepare(lognormal_loop; bound=(; y=x), want=:lp)
-fixed_loop(0.5) == prepare(lognormal_loop; want=:lp)(x, 0.5)
+fixed_loop(0.5) ≈ prepare(lognormal_loop; want=:lp)(x, 0.5)
 ```
+
+The array costs one number per observation, even for a loop in a branch
+that no call takes. If a term throws during preparation, it stays in the
+loop so the call reaches it only when the original loop would. A condition
+inside the loop that depends on a parameter also keeps the terms it guards
+in the loop. The last digits of a sum can change with the order of addition.
 
 ## Rebinding
 

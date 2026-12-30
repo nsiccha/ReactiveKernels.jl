@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
+  can compute terms such as `log(y[i])` once and keep them in an array.
+  This also applies to loops in generated gradients. A term such as
+  `sum(y)` needs only one number. A term that throws at binding, or that a
+  parameter guards inside the loop, stays in the loop. The last digits of
+  a sum can change with the order of addition.
+  Bind again after changing an observation. A prepared loop can still
+  read the old numbers and throws `DimensionMismatch` if its range no
+  longer matches the stored array. The change does not extend to
+  `data_split` or exported JAX, C++ and JavaScript programs.
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
