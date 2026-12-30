@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.45
+
+- **Fixed:** a branch that is not taken may read an empty array with a list of
+  indices, `x[ids]`, or take its `maximum`, `minimum`, `argmax`, `argmin`,
+  `findmax` or `findmin`, in the kernel or in your own `jax.lax.cond` around a
+  module function. JAX stopped there while tracing, for example with
+  `zero-size array to reduction operation max which has no identity`. If the
+  code does run, the module raises as Julia does: `BoundsError` for the
+  indices, and the error of an empty reduction for the others. One case still
+  stops: with `runtime_checks = :nan` or `:checkify`, such an extremum in a
+  module without any other check. A check would make that module need our JAX
+  fork. With `:raise` and `:debug_check` it has one now, and `jax_has_checks`
+  says so. A method that selects between truth values of such kernels branches
+  where an array has no entries. Nonempty arrays give the same JAX program as
+  before. Re-export affected modules with `jax_source`.
+
 ## 0.1.44
 
 - `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
@@ -34,8 +50,13 @@
   size 0` while JAX traced it, also where the arm is not taken. If the
   function does run, the access now raises Julia's `BoundsError` like any
   failed runtime check. `first` and `last` in an `if` inside the kernel are
-  fixed too. Nonempty arrays give the same JAX program as before. Re-export
-  affected modules with `jax_source`.
+  fixed too. Re-export affected modules with `jax_source`.
+- Nonempty arrays give the same JAX program as before in a module that already
+  had a check. A module that has none but that of `first(x)` or `last(x)` of a
+  vector, or of a row it computes, such as `rows[1]` after `rows = map(f, x)`,
+  had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
+  `runtime_checks = :nan` or `:checkify` it needs our JAX fork and runs through
+  `checkify`, and a method branches on its truth values with `jax.lax.cond`.
 
 ## 0.1.40
 
