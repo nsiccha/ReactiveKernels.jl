@@ -10846,6 +10846,14 @@ function _jax_reduction_entries(ctx, f, x)
     mapped
 end
 
+# A Boolean mask sums to an Int, including when its logical length is zero.
+# Keep count(f, xs) and non-Boolean inputs on their own Julia methods.
+function _jax_function_call(ctx::_JaxContext, ::typeof(count), args::Vector{_PyVal})
+    length(args) == 1 && _jax_is_array(args[1].T) && _jax_is_bool(args[1]) &&
+        return _jax_function_call(ctx, sum, args)
+    _jax_traceable_or_lowered(ctx, count, args)
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
     prepared = length(args) == 1 ? _jax_prepared_integer_reduction(ctx, sum, args[1]) : nothing
     prepared === nothing || return prepared

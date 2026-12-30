@@ -88,6 +88,23 @@ end
     z = plate(b) do y; x * count(p -> x * p > 1.0, y); end
     total = sum(z)
 end
+@kernel mask_count(x::Float64, mask::Vector{Bool}) = begin
+    total = count(mask)
+end
+@kernel selected_count(x::Float64, v::Vector{Float64}) = begin
+    kept = v[v .> 0.0]
+    total = count(kept .> x)
+end
+@kernel row_counts(x::Float64, b::Vector{Vector{Bool}}) = begin
+    total = plate(b) do y; count(y); end
+end
+@kernel selected_counts(x::Float64, b::Rows) = begin
+    z = plate(b) do y
+        kept = y[y .> 0.0]
+        x * count(kept .> x)
+    end
+    total = sum(z)
+end
 @kernel cumulative(x::Float64, b::Rows) = begin
     z = plate(b) do y; x * sum(cumsum(y)) + sum(cumsum(y .* x)); end
     total = sum(z)
@@ -168,7 +185,12 @@ end
 end
 
 const CASES = NamedTuple[]
-add(kernel, name, args) = push!(CASES, (; kernel, name, args = (; x = 0.7, args...)))
+add(kernel, name, args; grad = true) = push!(CASES, (; kernel, name, grad, args = (; x = 0.7, args...)))
+add(mask_count, "data mask", (; mask = Bool[true, false, true]); grad = false)
+add(selected_count, "computed mask", (; v = [1.0, -2.0, 0.4, 2.0]); grad = false)
+add(selected_count, "empty selection", (; v = [-1.0]); grad = false)
+add(row_counts, "ragged masks", (; b = [Bool[true, true, false], Bool[true], Bool[]]); grad = false)
+add(selected_counts, "count a selection in each row", (; b = [[1.0, -2.0, 0.4, 2.0], [2.0], [-1.0], Float64[]]))
 for (name, b) in (("full rows", [[1.0, 2.0, 3.0], [2.0]]), ("an empty row", [[1.0, 2.0, 3.0], [2.0], Float64[]])),
     kernel in (:summed, :summed_from, :multiplied, :multiplied_from, :largest, :known, :dotted,
                :counted, :cumulative, :products, :norms, :along, :parts, :chosen)
@@ -217,7 +239,7 @@ end
         jobs = [(; c..., layout) for c in CASES for layout in (:padded, :groups, :chains)]
         got = rk_jax_evaluate_cases([(; src = jax_source(j.kernel; have = keys(j.args), want = :total,
                                                          data = Base.tail(keys(j.args)), plate_layout = j.layout),
-                                        args = Any[values(j.args)...], grad = true, prepare = true) for j in jobs])
+                                        args = Any[values(j.args)...], grad = j.grad, prepare = true) for j in jobs])
         errors = 0
         @testset "$(j.name), $(j.layout)" for (j, g) in zip(jobs, got)
             f(x) = prepare(j.kernel; have = keys(j.args), want = :total)(x, Base.tail(values(j.args))...)
@@ -227,6 +249,9 @@ end
                 message = expected isa DimensionMismatch ? "DimensionMismatch" : "reducing over an empty collection"
                 @test occursin(message, sprint(showerror, expected))
                 @test haskey(g, :error) && occursin(message, string(g.error))
+            elseif !j.grad
+                @test haskey(g, :value) && g.value == expected
+                @test haskey(g, :value) && typeof(g.value) === typeof(expected)
             else
                 @test haskey(g, :value) && isapprox(g.value, expected; rtol = 1e-12)
                 @test haskey(g, :grad) && isapprox(only(g.grad), only(rk_fd_gradient(v -> f(v[1]), [j.args.x])); rtol = 1e-5, atol = 1e-6)
