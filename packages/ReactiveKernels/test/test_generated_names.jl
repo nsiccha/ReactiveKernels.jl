@@ -107,4 +107,38 @@ end
     @test runone.(ps) == [1.0, 1.0]
 end
 
+@testset "generated keyword and field names survive compilation" begin
+    m = fresh()
+    Core.eval(m, :(key(; kws...) = first(keys(kws))))
+    for a in (gensym(:a), gensym(:a))
+        f = gensym(:f)
+        Core.eval(m, :(@noinline $f(v; $a) = v[1] + $a))
+        @test runone(build(kernel(m, :($f(x; $a = 1.0) + 0.0)))) == 2.0
+        for expr in (:(key(; $a = x[1])), :(key($a = x[1])),
+                     :(let $a = x[1]; key(; $a); end),
+                     :(first(keys((; $a = x[1])))), :(first(keys(($a = x[1],)))))
+            @test runone(build(kernel(m, expr, :Symbol))) === a
+        end
+        k = gensym(:k)
+        Core.eval(m, :(@kernel $k(x::Vector{Float64}) = begin
+            t = (; $a = x[1])
+            q::Float64 = t.$a
+        end))
+        @test runone(build(Base.invokelatest(getglobal, m, k))) == 1.0
+
+        # The program an image compiles goes through hygiene and numbering
+        # a second time. A local of the same name must still be renamed.
+        rk = ReactiveKernels
+        ast = Expr(:->, Expr(:tuple, a), :(key(; $a = $a)))
+        ast = rk._canonical_locals(ast)
+        @test only(ast.args[1].args) !== a
+        qualified = rk._qualified_program(ast, rk, GlobalRef(rk, Symbol("@_native_context")))
+        for program in (ast, qualified)
+            kw = only(program.args[2].args[2].args)
+            @test kw.args[1] === a
+            @test kw.args[2] === only(program.args[1].args)
+        end
+    end
+end
+
 end

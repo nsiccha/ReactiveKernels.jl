@@ -5847,7 +5847,10 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     home = parentmodule(T)
     globals, scope = _kernel_closure_scope(f, home, source)
     numbered = Dict{Symbol,Symbol}()
-    canonical = _canonical_embedded(_canonical_locals(_canonical_globals(source), numbered))
+    # This is a key, not executable code. Number even a local method's
+    # parameters here. The labels its callers use are recorded separately.
+    canonical = _canonical_embedded(_canonical_locals(_canonical_globals(source), numbered;
+                                                      preserve_labels = false))
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
         Expr(:block, canonical, _kernel_told_names(source, globals, numbered)...)))
     _kernel_closure_literals!(scope, canonical, home)
@@ -6941,18 +6944,28 @@ function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = fal
 end
 
 # `ex` with other names, or values, for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
-function _kernel_rename_reads(ex, names::Dict{Symbol}, label::Bool = false)
-    ex isa Symbol && return get(names, ex, ex)
+_kernel_rename_reads(ex, names::Dict{Symbol}) =
+    _rename_variables(s -> get(names, s, s), ex, true)
+
+function _rename_variables(rename::F, ex, preserve_labels::Bool, label::Bool = false) where {F}
+    ex isa Symbol && return rename(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
-    renamed(a, inside = false) = _kernel_rename_reads(a, names, inside)
-    if ex.head === :kw || ex.head === :(=) && label
+    renamed(a, inside = false) = _rename_variables(rename, a, preserve_labels, inside)
+    if preserve_labels && (ex.head === :kw || ex.head === :(=) && label)
         return Expr(ex.head, ex.args[1], renamed(ex.args[2]))
-    elseif Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
+    elseif preserve_labels && Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
         return Expr(:., renamed(ex.args[1]), ex.args[2])
-    elseif ex.head === :parameters
-        return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : renamed(a, true) for a in ex.args]...)
+    elseif preserve_labels && ex.head === :parameters
+        args = Any[]
+        for arg in ex.args
+            value = renamed(arg, true)
+            push!(args, arg isa Symbol && value !== arg ? Expr(:kw, arg, value) : value)
+        end
+        return Expr(:parameters, args...)
     end
+    # Collect into Any directly. Widening a mapped array for each different
+    # embedded plate call took a fifth of a large program's preparation.
     Expr(ex.head, Any[renamed(a, ex.head === :tuple) for a in ex.args]...)
 end
 

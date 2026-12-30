@@ -12332,23 +12332,17 @@ end
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}();
+                           preserve_labels::Bool = true)
     function canonical(s::Symbol)
+        _lowering_gensym(s) || return s
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
         end
     end
-    function walk(node)
-        node isa Symbol && return _lowering_gensym(node) ? canonical(node) : node
-        node isa Expr || return node
-        node.head === :quote && return node
-        # `Any[...]`, not `map`: `map` collects into an array of the first
-        # argument's type and widens it at each argument of another, which
-        # over a body's embedded plate calls (`_PlateCall`) took a fifth of a
-        # large program's preparation.
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    # A generated keyword or field name is data, even when the value on
+    # its right reads a local with the very same spelling.
+    _rename_variables(canonical, ast, preserve_labels)
 end
 
 # A body embeds objects: a composed call splices the source operations of the
