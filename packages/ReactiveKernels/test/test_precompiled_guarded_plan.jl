@@ -152,14 +152,9 @@ end
             end
             """)
         setup = """
-            using Pkg
-            include($(repr(joinpath(root, "..", "..", "deps", "source_dependencies.jl"))))
-            # Julia 1.10 does not read the core package's [sources] table.
-            Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((root, consumer)))]; rk_source_dependencies()])
+            include($(repr(joinpath(@__DIR__, "precompile_consumer.jl"))))
             # The fresh process differentiates the image's planned body.
-            Pkg.add("Enzyme")
-            Pkg.precompile()
+            precompile_consumer($(repr((root, consumer))); extra = "Enzyme")
             """
         julia = Base.julia_cmd()
         setup_ok = success(pipeline(`$julia --startup-file=no --project=$env -e $setup`;

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.46
+## 0.1.47
 
 - **Fixed:** an array inside of a tuple, a named tuple or a record could select the wrong method.
   Where one method takes a `Vector` and another one any array, the module used the first also for
@@ -13,6 +13,11 @@
   is written in the program, such as `f(Vector{Float64}, x)`, is exact.
 - **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
   `prepare_data` can select a method for `Vector`. The export was refused.
+
+## 0.1.46
+
+- **Fixed:** in 0.1.45 every call of `jax_driver` failed with
+  `MethodError: no method matching ReactiveKernelsJAX.ProceduresJAX.Printer`.
 
 ## 0.1.45
 

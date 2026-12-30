@@ -26,6 +26,7 @@ end
         body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
             Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])
     m = prepare_nonallocating(update_in_place(p))
+    @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
     for (n, width) in ((6, 10), (100, 10), (0, 3), (3, 0), (4, 321))
         a = reshape(collect(1.0:n*width), n, width)
         x = collect(1.0:width)
@@ -39,6 +40,7 @@ end
             @test bytes(m, (a, x, k)) == 0
         end
         n == 100 && @test map(length, m.buffers) == space
+        width == 321 && @test map(length, m.buffers) != space
         for k in (-1, n + 1)
             @test thrown(() -> m(a, x, k)) == thrown(() -> interpret(p, a, x, k))
         end
@@ -49,7 +51,10 @@ end
     a = [1.0 2.0 3.0; 4.0 5.0 6.0]
     @test m(a, zeros(2), 0) == zeros(2)
     @test_throws DimensionMismatch m(a, zeros(2), 1)
+    @test_throws DimensionMismatch m(a, zeros(2), 3)
+    @test_throws ArgumentError m(zeros(0, 3), zeros(2), 1)
     @test m(a, [1.0], 2) == interpret(p, a, [1.0], 2)
+    @test m(Shared(a), ones(3), 2) == interpret(p, a, ones(3), 2)
 
     # Both inputs may share storage, even with the result of the previous call.
     x = m(zeros(0, 4), [2.0, 3.0, 5.0, 7.0], 0)
@@ -64,6 +69,43 @@ end
     @test plane(a, 1) == a[2, :, :]
     @test plane(Shared(a), 0) == a[1, :, :]
     @test_throws ArgumentError plane(a, 2)
+end
+
+@kernel two_steps(a::Vector{Float32}, b::Vector{Float32}) = begin
+    c = a .* b
+    result = c .- a
+end
+@testset "a temporary runs out of storage before a second broadcast" begin
+    p = Procedure(:two_steps; inputs = [:a => Vector{Float32}, :b => Vector{Float32}], outputs = :x,
+        body = [Call(:x, KernelCallee(two_steps), (:a, :b))])
+    m = prepare_single(p)
+    @test m.status_inputs === Tuple{Vector{Float32},Vector{Float32}}
+    # The inputs fit, but the product does not. Its empty stand-in must
+    # not turn the storage failure into a shape error at the subtraction.
+    a, b = collect(1f0:100f0), fill(3f0, 100)
+    space = map(length, m.buffers)
+    @test m(a, b) == interpret(p, a, b)
+    @test map(length, m.buffers) != space
+    @test bytes(m, (a, b)) == 0
+    @test_throws DimensionMismatch m(a, b[1:end-1])
+    @test m(a, b) == interpret(p, a, b)
+end
+
+only_arrays(v::Vector{Float64}) = sum(v)
+@kernel later_array(v::Vector{Float64}) = begin
+    result = v[1] < 0 ? only_arrays(v) : sum(v)
+end
+@testset "a later branch needs Julia's arrays" begin
+    p = Procedure(:on_branch; inputs = [:a => V], outputs = :result,
+        body = [Call(:result, KernelCallee(later_array), :a)])
+    m = prepare_single(p)
+    x = [1.0, 2.0, 3.0]
+    @test m.status_inputs === Union{}
+    @test m(x) == sum(x)
+    @test !occursin("Julia's own arrays", string(m))
+    @test m(-x) == sum(-x)
+    @test occursin("only_arrays", string(m))
+    @test m(x) == sum(x)
 end
 
 @testset "the shared cases for one item" begin
