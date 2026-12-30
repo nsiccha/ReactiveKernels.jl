@@ -27,6 +27,11 @@ println(first(split(source.shader, "@group")))
 
 The arguments are the inputs of one item, here one subject. They give the types, and they measure the memory that an item needs, so take the largest sizes you will use. No number of the example becomes part of the shader. `shared` names the inputs that are the same for all items.
 
+Pass a value that may change as an input, even when every item uses the same value.
+For example, use `shared = (:v,)` for a volume that changes between runs.
+A shader cannot read a Julia global after export. If the compiled code still
+reads a global that is not `const`, `wgsl_source` refuses it.
+
 A method in the [structured form](procedures.md) goes in the same way: `wgsl_source(procedure, inputs...)`.
 
 ## In the browser
@@ -98,6 +103,10 @@ The shader is made from the code that Julia's compiler leaves for one item, once
 Loops, branches, comprehensions, plates, scans, broadcasts, reductions (nested, or with `dims`) and running sums translate, also over tuples and records. So do products of matrices and vectors, `LowerTriangular` and `UpperTriangular` included, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number, as in `(sin, cos)[k](x)`.
 
 [A function of your own](webgpu-populations.md#Functions-of-your-own) can make arrays if it is marked `@traceable`.
+
+Loading SparseArrays can change the Julia method that joins two dense matrices
+with `vcat`. The shader still treats the arrays in its own storage as dense.
+This does not add support for sparse matrix inputs.
 
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 
