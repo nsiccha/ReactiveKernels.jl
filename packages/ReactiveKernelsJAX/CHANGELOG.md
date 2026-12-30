@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.38
+
+- Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
+  test on an array of arrays when only one answer was possible. For an array
+  of arrays of vectors, a method for `AbstractArray{<:AbstractArray{<:Number}}`
+  counted as a second candidate. A call that passes the array itself is still
+  refused if its methods differ between a view and a `Vector`. An array inside
+  a tuple is not checked: for a view, the module can silently use the method
+  for a `Vector`.
+- `jax_source` translates `round(x, mode)` of a `Float64` or `Float32` for
+  `RoundToZero`, `RoundDown`, `RoundUp` and `RoundNearest`. On Julia 1.13,
+  this is needed to export `div`, `fld` and `cld` computed in `Float32`, such
+  as `div(7.5f0, 2)`.
+
 ## 0.1.37
 
 - **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
