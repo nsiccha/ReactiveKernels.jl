@@ -1149,28 +1149,40 @@ end
 # Price check-only work after the ordinary search. Feeding these arguments
 # into the search itself would connect independent results through a shared
 # argument, making it try every combination of their alternative calls.
-function _checked_plan(g, have_ids, want_ids, haves, wants)
-    initial = _plan_selection(g, have_ids, want_ids)
-    calls = _selection_checks(g, have_ids, initial[1], wants, true)
-    extra = _missing_arguments(g, have_ids, initial[2], calls)
+function _checked_plan(g, have_ids, want_ids, haves, wants, routes = g)
+    required = want_ids
+    selection = _plan_selection(routes, have_ids, required)
+    calls = _selection_checks(g, have_ids, selection[1], wants, true)
     ordinary = try
-        _complete_plan(g, g, have_ids, want_ids, haves, wants, initial, extra)
+        # A check may itself be the only reader of another call. Keep the
+        # selection and its proofs at each step, including the last step
+        # before a required argument turns out to be unavailable.
+        while true
+            extra = _missing_arguments(g, have_ids, selection[2], calls)
+            isempty(extra) && break
+            required = unique!([required; extra])
+            selection = _plan_selection(routes, have_ids, required)
+            calls = _selection_checks(g, have_ids, selection[1], wants, true)
+        end
+        _complete_plan(g, routes, have_ids, required, haves, wants, selection)
     catch err
-        err isa PlanningError || rethrow()
+        err isa PlanningError && routes === g || rethrow()
         # Even with no missing value an argument can depend on the result
         # of its own call. Reconsider the selected calls in that case too.
-        routes = _alternative_calls(g, have_ids, initial, calls)
-        routes === g && rethrow()
-        return _complete_plan(g, routes, have_ids, want_ids, haves, wants)
+        other = _alternative_calls(g, have_ids, selection, calls)
+        other === g && rethrow()
+        return _checked_plan(g, have_ids, want_ids, haves, wants, other)
     end
-    isempty(extra) && return ordinary
-    routes = _alternative_calls(g, have_ids, initial, calls)
-    routes === g && return ordinary
+    # Compare at most one alternative. Restart from the original wants:
+    # arguments that only an abandoned call needed must not be evaluated.
+    (routes !== g || required === want_ids) && return ordinary
+    other = _alternative_calls(g, have_ids, selection, calls)
+    other === g && return ordinary
 
     # A local preference can lose sharing elsewhere or change which enclosing
     # checks run. Compare complete plans with their actual checks and costs.
     trial = try
-        _complete_plan(g, routes, have_ids, want_ids, haves, wants)
+        _checked_plan(g, have_ids, want_ids, haves, wants, other)
     catch err
         err isa PlanningError || rethrow()
         return ordinary
@@ -1179,19 +1191,8 @@ function _checked_plan(g, have_ids, want_ids, haves, wants)
     rank(trial) < rank(ordinary) ? trial : ordinary
 end
 
-function _complete_plan(g, routes, have_ids, want_ids, haves, wants,
-                        initial = _plan_selection(routes, have_ids, want_ids),
-                        extra = _check_arguments(g, have_ids, initial[1], initial[2], wants; authored = true))
-    recipes, producer, cost, cand_ids = initial
-    # Unlike optional shape checks, a live authored call requires every
-    # argument, including an unused typed formal. Discover nested calls until
-    # adding their argument producers reaches a fixed point.
-    required = want_ids
-    while !isempty(extra)
-        required = unique!([required; extra])
-        recipes, producer, cost, cand_ids = _plan_selection(routes, have_ids, required)
-        extra = _check_arguments(g, have_ids, recipes, producer, wants; authored = true)
-    end
+function _complete_plan(g, routes, have_ids, required, haves, wants, selection)
+    recipes, producer, cost, cand_ids = selection
     # Prefer the producers for optional checks only if the resulting calls
     # still have all their arguments.
     extra = _check_arguments(g, have_ids, recipes, producer, wants)
@@ -1212,8 +1213,8 @@ _call_exit(r::Recipe) = _kernel_call_boundary(r) && r.cse_key[2] === :exit
 
 # Only compare a call with the other producers of the same result. Each
 # checked call has a private entry and an exit to the caller's result.
-function _alternative_calls(g, have, initial, calls)
-    recipes, producer, _, _ = initial
+function _alternative_calls(g, have, selection, calls)
+    recipes, producer, _, _ = selection
     choices = Dict{ValueId,Int}()
     for r in recipes
         _call_exit(r) || continue

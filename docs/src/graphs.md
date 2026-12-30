@@ -33,8 +33,11 @@ as an input. Bound data obey the same declarations. A plate with cached
 rows still checks live arguments. An empty plate makes no child call.
 
 A typed assignment like `y::Float64 = x` converts, even in a recipe for
-an input. Supplying `y` through `have` checks its type instead. Inferred
-types impose no restrictions.
+an input. Supplying `y` through `have` checks its type instead. This also
+applies to another name for the same result inside a wrapper. If a
+child declares `score(x)::Float64`, supply its result as `4.0`. Supplying
+`4` skips the conversion and raises `MethodError`. Inferred types impose
+no restrictions.
 
 Calls and operators follow Julia's dotted and undotted forms. For example,
 `x + y` on vectors requires matching axes, while `x .+ y` can expand a
@@ -305,7 +308,9 @@ Suppose two calls can produce the same result. One takes a mean and the
 other takes its logarithm. Even if the first call uses the mean only in an
 argument check, that call still needs the mean. When only the logarithm is
 available, the planner can take the second call and check the logarithm.
-Supplying the result itself bypasses both calls.
+This also applies when another call needs the result only to check an
+argument. Supplying the result itself bypasses both producers. The call
+that receives it still checks its argument.
 
 The planner first minimizes the cost of the recipes that produce the
 requested values. If argument checks need extra inputs, it estimates the

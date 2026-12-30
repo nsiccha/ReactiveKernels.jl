@@ -30,6 +30,10 @@ are recorded in the git history only.
   another call. The selected call still checks its declared arguments.
 - Wrapping a kernel with a typed result keeps the conversion on the
   recipe that produces it and avoids a redundant identity step.
+  **Breaking:** supplying that result through an internal alias in
+  `have` can now raise `MethodError` where a wrapper lost the type
+  check. Supply a value of the declared type, such as `4.0` for
+  `Float64`, or let the recipe compute it.
 
 ## 0.2.469
 

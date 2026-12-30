@@ -1,6 +1,5 @@
 # A child kernel's declared arguments are checked at every call, whichever of its
-# results are read and wherever the call stands (todo `1wsebma`). The forms that are
-# not yet so are marked broken, each with what it gives now.
+# results are read and wherever the call stands (todo `1wsebma`).
 module CallArgumentCheckTests
 
 using ReactiveKernels, Test
@@ -386,11 +385,48 @@ end
 const shifted_score = shift_score(scoring_law)
 @kernel use_score(x, offset) = begin; y = shifted_score(offset).score(x); return y; end
 
+@kernel translated(loc::Float64) = begin
+    standardized(x::Float64)::Float64 = x - loc
+    inv(standardized, z::Float64)::Float64 = loc + z
+    quantile(p::Float64)::Float64 = begin
+        z::Float64 = plus_one(p)
+        inv(standardized, z)
+    end
+end
+@kernel translated_quantile(p, l) = begin; v = translated(l).quantile(p); return v; end
+
 @testset "a copied endpoint keeps its conversion on the producing recipe" begin
     p = prepare(use_score)
     @test p(1, 1) === 3.0
     @test_throws InexactError p(1 + im, 1)
     @test length(p.plan.recipes) == 2  # plus_one and the shift
+
+    # Supplying the result skips plus_one. Its type is checked, not converted.
+    for (f, name) in ((shifted_score.score, Symbol("child.score")),
+                      (use_score, Symbol("y.child.score")))
+        g = f.graph
+        lifted = [v for v in values(g.values) if v.name === name]
+        @test !isempty(lifted)
+        for v in lifted
+            supplied = prepare(g; have = (v, f.ports[:offset]), want = ReactiveKernels.outputs(f))
+            @test supplied(4.0, 1) === 5.0
+            @test_throws MethodError supplied(4, 1)
+        end
+    end
+end
+
+@testset "an inverse retains the recovered input's check" begin
+    f = translated_quantile
+    p = prepare(f)
+    @test p(2.0, 0.5) === 3.5
+    @test any(c -> c.f isa ReactiveKernels._AuthoredInputCheck{Float64,Symbol("v.x")}, p.plan.checks)
+    name = Symbol("v.quantile__inv(standardized)")
+    result = only(v for v in values(f.graph.values) if v.name === name)
+    supplied = prepare(f.graph; have = (result, ReactiveKernels.inputs(f)...),
+                       want = ReactiveKernels.outputs(f))
+    @test supplied(4.0, 2.0, 0.5) === 4.0
+    @test_throws MethodError supplied(4, 2.0, 0.5)
+    @test_throws MethodError supplied(4.0, 2, 0.5)
 end
 
 # A typed local converts the result of plus_one. The other call must
@@ -604,6 +640,47 @@ end
     @test prepare(norm_with_feedback; have = (:y, :mu), want = :n)(2.0, 0.5) == 6.0
 end
 
+# Nothing in the outer call reads n except the check of d.
+@kernel checked_norm(y, l, log_mu) = begin
+    h = dear(l)
+    k = dear(h)
+    mu = dear(k)
+    n = norm_given_mean(y, mu)
+    @recipe n = norm_given_log(y, log_mu)
+    r = takes_dear(y, n)
+    return r
+end
+@kernel checked_feedback(y, mu, log_mu) = begin
+    n = norm_given_mean(y, mu)
+    @recipe mu = n + 1.0
+    @recipe n = norm_given_log(y, log_mu)
+    r = takes_dear(y, n)
+    return r
+end
+
+@testset "a check discovers another call with alternative producers" begin
+    for kernel in (checked_norm, checked_feedback)
+        p = prepare(kernel; have = (:y, :log_mu), want = :r)
+        @test p(2.0, 0.5) == 3.0
+        @test_throws MethodError p(2.0, 1)
+        @test_throws PlanningError prepare(kernel; have = (:y,), want = :r)
+        direct = prepare(kernel; have = (:y, :n), want = :r)
+        @test direct(2.0, 6.0) == 3.0
+        @test_throws MethodError direct(2.0, 6)
+        @test prepare(kernel; have = :r, want = :r)(12) === 12
+    end
+    # Even though mu can be made, the alternative must leave no work from
+    # the abandoned check in the plan. Evaluating dear("x") would throw.
+    p = prepare(checked_norm; have = (:y, :l, :log_mu), want = :r)
+    @test p.plan.cost == 4
+    @test p(2.0, "x", 0.5) == 3.0
+    err = try
+        p(2.0, "x", 1)
+    catch e
+        e
+    end
+    @test err isa MethodError && err.f isa ReactiveKernels._AuthoredInputCheck{Float64,:log_mu}
+end
 
 # The compiler keeps the array of an ordinary step (`2 .* w`, `x[index]`) unevaluated where
 # only cells and checks read it. The plate asks once per call whether the types are the
