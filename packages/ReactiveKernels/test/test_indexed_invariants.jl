@@ -628,6 +628,21 @@ end
 bound_counts(k) = bound_counts!(Any[], k.constants, k.ast)
 counts_rows(k) = occursin("indexed_reads#", sprint(show, code_expr(k; cells=true)))
 
+# On a new non-allocating reader each table slot starts empty. After one
+# call only the tables that were filled have a buffer.
+function table_buffer_sizes(k)
+    definitions = ReactiveKernels._nonalloc_table_definitions(k.ast)
+    sizes = Int[]
+    for expr in values(definitions)
+        ReactiveKernels._index_run_call(expr, GlobalRef(ReactiveKernels, :_indexed_map), 3) ||
+            continue
+        slot = ReactiveKernels._cache_slot(definitions[expr.args[4]])
+        buffer = k.caches[slot][]
+        push!(sizes, buffer === nothing ? 0 : length(buffer))
+    end
+    sizes
+end
+
 @kernel cheap_column(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
     terms = plate(events) do event
         cells = plate(eachindex(event)) do j
@@ -674,14 +689,25 @@ end
         @test kept(p) ≈ original(p)
     end
     @test nodes(original.ast) == nodes(bind(full(25)).ast)
-    # Each representative contributes twice to the answer and its slope.
-    doubled = repeat(b, 2)
-    grouped = bind(doubled)
-    value, slope = reference_gradient(p[:, 2:2], doubled, false)
-    for reader in (grouped, prepare_nonallocating(grouped, p))
-        @test reader(p) ≈ value
-        ad = prepare_ad(reader, backend, p; active=:p)
-        @test ad_gradient(ad, p) ≈ hcat(zero(slope), slope)
+    # Multiplicity affects the value and slope. Only the representatives
+    # contribute to the table decision, including exactly at the cutoff.
+    for n in (19, 20, 25)
+        events = [Bool[isodd(mod(i, n) >> j) for j in 0:4] for i in 0:3n-1]
+        grouped = bind(events)
+        reused = prepare_nonallocating(grouped, p)
+        value, slope = reference_gradient(p[:, 2:2], events, false)
+        for reader in (grouped, reused)
+            @test bound_counts(reader) == [5n]
+            @test !counts_rows(reader)
+            @test ReactiveKernels._indexed_data_safe((reader.constants, p))
+            @test reader(p) ≈ value
+        end
+        @test filled_entries(grouped, p)[2] == (n < 20 ? 0 : 10)
+        @test table_buffer_sizes(reused) == (n < 20 ? [0, 0] : [5, 5])
+        for reader in (grouped, reused)
+            ad = prepare_ad(reader, backend, p; active=:p)
+            @test ad_gradient(ad, p) ≈ hcat(zero(slope), slope)
+        end
     end
     @test_throws BoundsError bind(b)(p[:, 1:1])
     bad = copy(p)
