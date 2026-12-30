@@ -165,13 +165,13 @@ function device_function(p::Procedure)
     union!(t.own, (names[n] for n in own))
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
-    observed = _observed_inputs(p)
+    observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
-        if n in observed && (n in own || n in updated)
-            entry = Expr(:call, _own(:_check_copy), entry, QuoteNode(n))
+        if n in copied
+            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
@@ -611,10 +611,10 @@ _asks_input(c::Mapped) = _asks_input(c.callee)
 # A question in a separate call does not constrain a joined input. Follow
 # names that can refer to the same array, including parallel assignments and
 # loop-carried names. A call may return any one of its arguments.
-function _observed_inputs(p)
+function _observed_inputs(p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    isempty(functions) && !any(_asks_input, callees(p)) && return observed
+    isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
         for s in steps
@@ -634,19 +634,30 @@ function _observed_inputs(p)
         end
     end
     visit(p.body)
-    pending = collect(observed)
+    _follow_sources!(p, observed, sources)
+    # Assigning a shared array to an owned name also copies it (assign!).
+    # A call can return that same array only if the two names have its type.
+    copied = intersect(observed, union(own, updated))
+    _follow_sources!(p, copied, sources; same_type = true)
+    observed, copied
+end
+function _follow_sources!(p, names, sources; same_type = false)
+    pending = collect(names)
     while !isempty(pending)
-        for n in get(sources, pop!(pending), ())
-            n in observed || (push!(observed, n); push!(pending, n))
+        dest = pop!(pending)
+        for n in get(sources, dest, ())
+            same_type && type_of(p, dest) !== type_of(p, n) && continue
+            n in names || (push!(names, n); push!(pending, n))
         end
     end
-    observed
 end
 # A loop or branch that joins this name requires a single owned representation.
 # Refuse a copy that would change the answer before the first step runs.
-@inline _check_copy(x, name) = x
-@inline _check_copy(x::Several, name) = (_entries((n, y) -> _check_copy(y, n), name, x); x)
-@inline _check_copy(w::Whole, name) = w.array isa Array ? w : throw(ProcedureError(
+@inline _check_copy(arena, x, name) = x
+@inline _check_copy(arena, x::Several, name) = (_entries((a, y) -> _check_copy(a, y, name), arena, x); x)
+@inline _check_copy(arena::_ProcessorArena, w::Shared, name) =
+    w.array isa FlatLists ? w : (_check_copy(arena, Whole(w.array), name); w)
+@inline _check_copy(arena, w::Whole, name) = w.array isa Array ? w : throw(ProcedureError(
     "the method needs its own copy of input `", name, "`, which would change the array type a kernel can see"))
 @inline _as_given(x) = x
 @inline _as_given(x::Several) = map(_as_given, x)

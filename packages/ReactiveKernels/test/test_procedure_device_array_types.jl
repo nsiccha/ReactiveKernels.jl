@@ -61,6 +61,9 @@ low_rank(v) = v isa AbstractVecOrMat ? 1.0 : -1.0
     inspected::Float64 = inspects(q)
     rank::Float64 = low_rank(q)
 end
+@kernel choose_array(q, on) = begin
+    out::Float64 = on ? ordered(2 .* q) : ordered(q)
+end
 
 @testset "A concrete method sees the array Julia would pass" begin
     @test check(specialized, :given; in_storage = true) == [6, 9, 12]
@@ -70,6 +73,8 @@ end
     for batch in (fill(v, 3), Shared(v)), want in (:given, :inspected)
         @test check(specialized, want, fill((v,), 3), (batch,)) == fill(-5, 3)
     end
+    @test check(choose_array, :out, [(v, true), (v, false)], (Shared(v), [true, false])) == [12, -5]
+    @test check(choose_array, :out, [(v, false), (v, true)], (Shared(v), [false, true])) == [-5, 12]
     for a in (Q[:, 1], Q, reshape(Q, 2, 1, 3))
         @test check(specialized, :rank, fill((a,), 3), (Shared(a),); in_storage = true) ==
             fill(ndims(a) == 3 ? -1 : 1, 3)
@@ -284,6 +289,31 @@ end
     @test interpret(p, v, w, false) == -5.0
     @test_throws "input `q`" prepare_nonallocating(p)(v, w, false)
     @test_throws "input `q`" storage_needed(p, v, w, false)
+    m = prepare_device(p, 2; storage = [T => 64 for T in ProceduresDevice.storage_types(p)])
+    numbers, out, flags = fill(-1, 2), fill(NaN, 2), [false, true]
+    @test_throws "input `q`" launch!(m, numbers, (out,), (Shared(v), Shared(w), flags))
+    @test_throws "input `q`" launch!(m, numbers, (out,), (Shared(v), fill(w, 2), flags))
+    @test_throws "input `other`" launch!(m, numbers, (out,), (fill(v, 2), Shared(w), flags))
+    @test all(isnan, out)
+    launch!(m, numbers, (out,), (fill(v, 2), fill(w, 2), flags))
+    @test all(iszero, numbers) && out == [-5, -7]
+    # A call can pass a shared view through to the same assignment. Check
+    # before the first step, even when the first slot skips that branch.
+    count = Ref(0)
+    tick = FunctionCallee(:tick, x -> (count[] += 1; x))
+    function through(f, T)
+        next = Procedure(:through; inputs = [:q => T, :other => typeof(w), :on => Bool],
+            outputs = (:out,), types = (; out = Float64, flag = Bool),
+            body = [Call(:flag, tick, (:on,)), If(:flag, [Call(:q, FunctionCallee(:f, f), (:other,))]),
+                Call(:out, KernelCallee(direct; want = :child), (:q,))])
+        prepare_device(next, 2; storage = [T => 64 for T in ProceduresDevice.storage_types(next)])
+    end
+    m = through(identity, typeof(v))
+    @test_throws "input `other`" launch!(m, numbers, (out,), (fill(v, 2), Shared(w), flags))
+    @test count[] == 0
+    m = through(copy, V)
+    launch!(m, numbers, (out,), (Shared(Q[:, 1]), Shared(w), flags))
+    @test all(iszero, numbers) && out == [5, 7] && count[] == 2
     # This time the question is about a separate array.
     separate = Procedure(:separate; inputs = [:q => typeof(v), :other => typeof(w), :r => V, :on => Bool],
         outputs = (:total, :out), types = (; total = Float64, out = Float64),
@@ -295,6 +325,12 @@ end
         @test one(args...) == interpret(separate, args...)
         @test bytes(one, args) == 0
     end
+    inputs = (Shared(v), Shared(w), Shared(Q[:, 1]), flags)
+    m = prepare_device(separate, 2; storage = storage_needed(separate, v, w, Q[:, 1], true))
+    results = (zeros(2), zeros(2))
+    launch!(m, numbers, results, inputs)
+    @test all(iszero, numbers) && results == ([17, 29], [5, 5])
+    @test launch_bytes(m, numbers, results, inputs) == 0
 end
 
 end
