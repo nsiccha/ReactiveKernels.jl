@@ -648,12 +648,12 @@ end
     full(m) = [Bool[isodd(i >> j) for j in 0:4] for i in 1:m]
     rows(n) = push!(full(19), Bool[false, false], Bool[j == 1 for j in 1:n])
     a, b = rows(2), rows(3)
-    first = bind(a)
-    kept = prepare_nonallocating(first, p)
+    original = bind(a)
+    kept = prepare_nonallocating(original, p)
     for (events, total) in ((a, 99), (b, 100), (a, 99), (rows(4), 101))
         k = bind(events)
         reused = prepare_nonallocating(k, p)
-        @test k.f === first.f
+        @test k.f === original.f
         @test reused.f === kept.f
         expected, slope = reference_gradient(p[:, 2:2], events, false)
         for reader in (k, reused)
@@ -669,11 +669,20 @@ end
         actual, gradient = ad_value_and_gradient(ad, p)
         @test actual ≈ expected
         @test gradient ≈ hcat(zero(slope), slope)
-        @test bound_counts(first) == bound_counts(kept) == [99]
-        @test first(p) ≈ reference(p[:, 2:2], a, false)
-        @test kept(p) ≈ first(p)
+        @test bound_counts(original) == bound_counts(kept) == [99]
+        @test original(p) ≈ reference(p[:, 2:2], a, false)
+        @test kept(p) ≈ original(p)
     end
-    @test nodes(first.ast) == nodes(bind(full(25)).ast)
+    @test nodes(original.ast) == nodes(bind(full(25)).ast)
+    # Each representative contributes twice to the answer and its slope.
+    doubled = repeat(b, 2)
+    grouped = bind(doubled)
+    value, slope = reference_gradient(p[:, 2:2], doubled, false)
+    for reader in (grouped, prepare_nonallocating(grouped, p))
+        @test reader(p) ≈ value
+        ad = prepare_ad(reader, backend, p; active=:p)
+        @test ad_gradient(ad, p) ≈ hcat(zero(slope), slope)
+    end
     @test_throws BoundsError bind(b)(p[:, 1:1])
     bad = copy(p)
     bad[1, 2] = -1.0
@@ -682,6 +691,9 @@ end
         @test filled_entries(bind(data), p[:, 1:1]) == (0.0, 0)
     end
     @test ReactiveKernels._indexed_row_total(Vector{Vector{Bool}}(undef, 2)) === nothing
+    # A zero-size element lets the total overflow with no large allocation.
+    huge = Vector{Nothing}(undef, typemax(Int) ÷ 2 + 1)
+    @test ReactiveKernels._indexed_row_total([huge, huge]) === nothing
 
     # A live column extent or an unbound outer domain keeps the original
     # counter and adds no bound value. The same holds for a live weight row.
