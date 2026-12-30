@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.29
+
+- `jax_source` now emits `convert(Float32, flag ? x64 : x32)` for a choice
+  between `Float64` and `Float32`, including a choice returned by a helper.
+  The result has type `Float32` on either branch.
+
 ## 0.1.28
 
 - **Fixed:** `jax_source` can prepare a comprehension in an `if` branch
