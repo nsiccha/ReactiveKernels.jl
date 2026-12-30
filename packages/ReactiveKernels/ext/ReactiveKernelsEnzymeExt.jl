@@ -585,9 +585,9 @@ function _shadow_disjoint(dx, x::NTuple{N,T}) where {N,T}
     end
     true
 end
-# The fields of a named tuple, each read by its own number. `values(x)` boxes
-# every field beyond 32 of them, and `getfield(x, i)` with a running `i` can box
-# all of `x` at each step (Julia 1.12, `x` beside a number in a context).
+# The fields of a named tuple, each read by its own number. `values(x)` can
+# allocate once there are more than 32, and `getfield(x, i)` with a running `i`
+# can box all of `x` at each step (Julia 1.12, `x` beside a number in a context).
 @generated _named_fields(x::NamedTuple) = Expr(:block, Expr(:meta, :inline),
     Expr(:tuple, [:(getfield(x, $i)) for i in 1:fieldcount(x)]...))
 # When every field has the same type, keep the loop even for many names.
