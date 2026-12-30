@@ -6063,9 +6063,9 @@ function _kernel_annotation_names!(names, ex)
     if ex.head === :(::)
         _kernel_mentioned_names!(names, last(ex.args))
     elseif ex.head === :where
-        foreach(bound -> _kernel_mentioned_names!(names, bound), ex.args[2:end])
+        _each(bound -> _kernel_mentioned_names!(names, bound), ex.args[2:end])
     end
-    foreach(arg -> _kernel_annotation_names!(names, arg), ex.args)
+    _each(arg -> _kernel_annotation_names!(names, arg), ex.args)
 end
 
 # Snapshot the binding when the closure is made. Looking both values up

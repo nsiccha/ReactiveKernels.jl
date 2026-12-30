@@ -33,7 +33,7 @@ mode), as metadata reports.
 
 `fma` of `Float64` or `Float32` values, also broadcast, rounds once, as in
 Julia; `jax.grad` gives `(y, x, 1)`. Integer `fma` and `muladd` are
-`x * y + z`. Subnormals follow the backend.
+`x * y + z`. See [subnormals](#Subnormal-numbers-on-CPU).
 
 For `qr(A)`, `rk_cholesky_lower(A)` and `L \ b`, see
 [factorizations and triangular solves](jax-translations.md#Factorizations-and-triangular-solves).
@@ -75,6 +75,22 @@ Public named-record results use Python dictionaries, so an empty record is `{}`.
 Record-valued plates can keep empty fields beside numerical leaves, including
 in ragged cells. A plate of records with no numerical leaves remains unsupported.
 A helper's `map` keeps each entry's shape and lengths: mapping records to a numerical field (`map(records) do r; r.nested.y end`) gives dense rows that indexing, `first`, `last`, `similar`, loops and `sum` read as arrays.
+
+## Subnormal numbers on CPU
+
+For nonzero `Float64` inputs below `floatmin(Float64)` in magnitude,
+comparisons can silently fail. On the CPU tested with
+JAX `0.12.2.dev20261226+d9060efac` and jaxlib
+`0.12.2+nsiccha.zeta2`, both signs of `5e-324` and `1e-310` compared
+equal to zero under `jax.jit` by default. For `beta(1.0, 2.0).logpdf(x)`,
+the export gave `log(2)` at `-1e-310` instead of `-Inf`.
+At `1e-310` the value agreed, but the first shape's derivative was
+`-Inf` instead of −712.30.
+
+Checking inputs misses products of normal numbers that become zero.
+`JAX_CPU_FLUSH_SUBNORMALS=false` restored comparisons and products here,
+but `log(5e-324)` gave −709.09 instead of −744.44.
+See `benchmark/repro_jax_subnormal_branches.py`.
 
 ## Julia evaluation
 
