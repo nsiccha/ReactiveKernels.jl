@@ -1229,7 +1229,8 @@ end
 _ls_float64_holds(T) = T <: Union{Base.IEEEFloat,Bool,Int8,Int16,Int32,UInt8,UInt16,UInt32}
 # Whether the type of the data alone shows that no entry of a column was rounded:
 # 1, bound data or the design, up to the sign.
-_ls_is_sign(c) = c isa Real && abs(c) == 1
+# A machine integer sign can change promotion or wrap in a product.
+_ls_is_sign(c) = c isa Float64 && abs(c) == 1
 function _ls_unrounded(c, D, X)
     X === Nothing || return _ls_is_sign(c) && _ls_float64_holds(eltype(X))
     c isa Tuple || return _ls_is_sign(c)
@@ -1413,7 +1414,7 @@ _ls_is_call(x, f, n) = x isa Expr && x.head === :call && length(x.args) == n + 1
 # Cold polynomial analysis. Data-only expressions are coefficients. Only a
 # product with at most one live operand remains degree one.
 struct _LSCoefficient
-    tree::Union{Float64,ValueId,Tuple}
+    tree::Union{Float64,Base.BitInteger,ValueId,Tuple}
 end
 _ls_one() = _LSCoefficient(1.0)
 # The data a coefficient reads, as written. A tree's type repeats the tree, so
@@ -1487,7 +1488,7 @@ function _ls_bound_product(a, b)
     _ls_product_range(x) && _ls_product_range(y) && _ls_product_range(xy) ? xy : NaN
 end
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
-    _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms), _runtime_collect(_ls_scale(c, d) for c in x.offsets))
+    _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms), _runtime_collect(_ls_scale_live(c, d) for c in x.offsets))
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
@@ -1642,7 +1643,11 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
 end
 
 _ls_affine_of(x::Union{_LSLinearForm,_LSInconsistentForm}, p) = x
-_ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [x])
+# Keep a literal's integer type inside data arithmetic. At the boundary
+# with a live expression it becomes a multiplier or offset of the fit.
+# Distributing 4 over (a .+ d) must not introduce an integer d * 4.
+_ls_fit_literal(c::_LSCoefficient) = c.tree isa Base.BitInteger ? _LSCoefficient(Float64(c.tree)) : c
+_ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [_ls_fit_literal(x)])
 # A live value read whole: a live number; anything else has no known reading.
 function _ls_affine_of(x::_LSLive, p)
     T = valtype(x.value)
@@ -1672,6 +1677,25 @@ function _ls_tuple_entry(p, v, i, dataonly, guarded, seen, depth)
     _ls_operand(p, r.inputs[findfirst(n -> n === rhs.args[i], names)], dataonly, guarded, seen, depth + 1)
 end
 
+# Only an integer prefix can wrap before Julia adds the first floating
+# operand. Keep the tree when the declaration leaves the entry type open.
+_ls_may_wrap(p, x::Real) = x isa Integer
+_ls_may_wrap(p, id::ValueId) =
+    typeintersect(_ls_entry_type(valtype(p.graph.values[id])), Integer) !== Union{}
+_ls_may_wrap(p, x::Tuple) = first(x) in (:+, :-, :*, :muladd) &&
+    all(a -> _ls_may_wrap(p, a), Base.tail(x))
+_ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
+
+# A single multiplier normally needs no product guard. Distributing an
+# integer product can also change the arithmetic of an open live argument.
+# Use the same call-time check as for a pair of successive multipliers.
+_ls_guard_integer_product(p, x::_LSInconsistentForm) = x
+function _ls_guard_integer_product(p, x::_LSLinearForm)
+    all(t -> _ls_may_wrap(p, _ls_read_owner(t[2])), x.terms) || return x
+    guard(c) = _ls_has_live_product(c.tree) ? c : _LSCoefficient((:live_product, 1.0, c.tree))
+    _LSLinearForm(_runtime_collect((guard(c), l, m, i) for (c, l, m, i) in x.terms), x.offsets)
+end
+
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
 # element of its batched arguments.
 function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, depth, elementwise::Bool)
@@ -1680,6 +1704,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         x = env[ex]
         return x isa Value ? _ls_operand(p, x, dataonly, guarded, seen, depth) : x
     end
+    ex isa Base.BitInteger && return _LSCoefficient(ex)
     ex isa Real && !(ex isa Bool) && return _LSCoefficient(Float64(ex))
     ex isa Expr || return nothing
     if ex.head === :block
@@ -1734,6 +1759,19 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:+, (o.tree for o in operands)...))
         end
+        # +(d, e, b) adds d and e before b. Separate floating offsets
+        # stay separate, as required by the proof in _ls_response_exact.
+        if length(operands) > 2
+            n = 0
+            for o in operands
+                o isa _LSCoefficient && _ls_may_wrap(p, o) || break
+                n += 1
+            end
+            if n > 1
+                prefix = _LSCoefficient((:+, (operands[i].tree for i in 1:n)...))
+                splice!(operands, 1:n, Any[prefix])
+            end
+        end
         forms = Any[_ls_affine_of(o, p) for o in operands]
         _any_of(isnothing, forms) && return nothing
         return _ls_add(forms)
@@ -1750,12 +1788,23 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
     elseif f === Base.:* && length(operands) >= 2
         return _fold_left((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
-        product = _ls_affine_of(_ls_product(operands[1], operands[2], p, true), p)
-        addend = _ls_affine_of(operands[3], p)
+        a, b, c = operands
+        # muladd promotes all three operands before multiplying. Splitting
+        # it into an integer product and a floating addend can invent a wrap.
+        if a isa _LSCoefficient && b isa _LSCoefficient && _ls_may_wrap(p, a) && _ls_may_wrap(p, b)
+            c isa _LSCoefficient && return _LSCoefficient((:muladd, a.tree, b.tree, c.tree))
+            addend = _ls_affine_of(c, p)
+            addend === nothing && return nothing
+            addend = _ls_guard_integer_product(p, addend)
+            product = _ls_affine_of(_ls_scale_live(_ls_fit_literal(a), _ls_fit_literal(b)), p)
+        else
+            product = _ls_affine_of(_ls_product(a, b, p, true), p)
+            addend = _ls_affine_of(c, p)
+        end
         return product === nothing || addend === nothing ? nothing : _ls_add(Any[product, addend])
     elseif f === Base.:/ && length(operands) == 2 && operands[2] isa _LSCoefficient
         a, b = operands
-        (dotted || (b.tree isa Float64 ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
+        (dotted || (b.tree isa Real ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
         reciprocal = _LSCoefficient((:/, 1.0, b.tree))
         return _ls_product(reciprocal, a, p, true)
     elseif f === sqrt && length(operands) == 1 && only(operands) isa _LSCoefficient && dotted
@@ -1766,7 +1815,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
     nothing
 end
 
-_ls_scalar_coefficient(p::Plan, x::Float64) = true
+_ls_scalar_coefficient(p::Plan, x::Real) = true
 function _ls_scalar_coefficient(p::Plan, id::ValueId)
     T = valtype(p.graph.values[id])
     T !== Union{} && T <: Real
@@ -1783,16 +1832,24 @@ function _ls_product(a, b, p, dotted)
     a isa _LSCoefficient || b isa _LSCoefficient || return nothing
     c, other = a isa _LSCoefficient ? (a, b) : (b, a)
     if other isa _LSCoefficient
+        # Multiply as written, even by one. In (d * 1) * e the first
+        # product can widen d before the second multiplication.
         return dotted || _ls_scalar_coefficient(p, c.tree) || _ls_scalar_coefficient(p, other.tree) ?
-            _ls_scale(c, other) : nothing
+            _LSCoefficient((:*, c.tree, other.tree)) : nothing
     end
     (dotted || _ls_scalar_coefficient(p, c.tree) ||
         (other isa _LSLive && (T = valtype(other.value); T !== Union{} && T <: Real))) || return nothing
     x = _ls_affine_of(other, p)
-    x === nothing ? nothing : _ls_scale(x, c)
+    x === nothing && return nothing
+    product = _ls_scale(x, _ls_fit_literal(c))
+    if x isa _LSLinearForm && !isempty(x.offsets) && _ls_may_wrap(p, c) &&
+            any(o -> _ls_may_wrap(p, o), x.offsets)
+        return _ls_guard_integer_product(p, product)
+    end
+    product
 end
 
-_ls_slots(x::Float64, data) = x
+_ls_slots(x::Real, data) = x
 _ls_slots(id::ValueId, data) = (:data, something(findfirst(==(id), data)))
 _ls_slots(x::Tuple, data) = (first(x), (_ls_slots(a, data) for a in Base.tail(x))...)
 

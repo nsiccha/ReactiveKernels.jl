@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.484
+
+- Recheck Gaussian totals and gradients prepared with bound integer data
+  if a coefficient or offset could wrap. For example, with
+  `d = Int64(1) << 61`, a fit for `(b / (d * 4)) .* u` used the opposite
+  sign because it multiplied by `4.0`. Binding now preserves the integer
+  product and the initial sum in `d + e + b`. In `(b + d) * e` and
+  `muladd(d, e, b)` with `b::Float64`, binding now multiplies in
+  floating point even when both `d` and `e` are integers.
+
 ## 0.2.483
 
 - Enzyme can compile a gradient when one statement assigns many names or

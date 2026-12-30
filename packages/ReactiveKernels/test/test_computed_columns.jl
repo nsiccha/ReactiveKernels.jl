@@ -1,0 +1,147 @@
+# An integer product in a bound column has to wrap in Julia's promoted type
+# before it meets a floating-point parameter. Converting the literal 4 to
+# 4.0 first reversed the sign of a column, including its reverse derivative.
+module IntegerProductTests
+using ReactiveKernels, Test
+using ReactiveKernels: prepare, prepare_ad, ad_value_and_gradient
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+const RK = ReactiveKernels
+const V = Vector{Float64}
+
+for (name, mean, extra) in (
+        (:divide, :(q[g] .+ (b / (d * 4)) .* u .+ t .* x), ()),
+        (:multiply, :(q[g] .+ (b * (d * 4)) .* u .+ t .* x), ()),
+        (:grouped, :(q[g] ./ (d * 4) .+ b .* u .+ t .* x), ()),
+        (:large, :(q[g] .+ (b / (d * 288230376151711744)) .* u .+ t .* x), ()),
+        (:written, :(q[g] .+ ((b + d) * 4) .* u .+ t .* x), ()),
+        (:inside, :(q[g] .+ ((b + d) * e) .* u .+ t .* x), (:(e::Integer),)),
+        (:leading, :(q[g] .+ (d + e + b) .* u .+ t .* x), (:(e::Integer),)),
+        (:fused, :(q[g] .+ muladd.(d, e, b) .* u .+ t .* x), (:(e::Integer),)),
+        (:data_fused, :(q[g] .+ b .* muladd.(d, e, 1) .* u .+ t .* x), (:(e::Integer),)),
+        (:narrow, :(q[g] .+ (b / (d * e)) .* u .+ t .* x), (:(e::Integer),)),
+        (:promoted, :(q[g] .+ (b / ((d * 1) * e)) .* u .+ t .* x), (:(e::Integer),)))
+    @eval @kernel $name(b::Float64, t::Float64, q::V, s::Float64, y::V, u::V,
+                       x::V, g::Vector{Int}, d::Integer, $(extra...)) = begin
+        mu = $mean
+        total::Float64 = sum(plate(y, mu, s) do yi, m, si
+            normal(m, si).logpdf(yi)
+        end)
+    end
+end
+
+@kernel cell_sum(b::Float64, t::Float64, q::V, s::Float64, y::V, u::V,
+                 x::V, g::Vector{Int}, d::Integer, e::Integer) = begin
+    z = plate(d, e, b, u) do dj, ej, bj, uj
+        dj + ej + bj * uj
+    end
+    mu = q[g] .+ z .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+@kernel open_number(b::Real, t::Float64, q::V, s::Float64, y::V, x::V,
+                    g::Vector{Int}, d::Int8, e::Int8) = begin
+    mu = q[g] .+ ((b + d) * e) .+ t .* x
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        normal(m, si).logpdf(yi)
+    end)
+end
+
+nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
+nodes(x::RK._PlateProgram) = nodes(x.ast)
+nodes(x::RK._PlateCall) = nodes(RK._program_expression(x.program))
+
+function eligible(fit, b, q, n)
+    stats = only(c for c in fit.constants if c isa RK._LSMixedStatistics)
+    rss = RK._ls_rss_mixed(stats, q, (b, 0.0))
+    @test stats.usable && RK._ls_product_argument(b)
+    @test RK._plate_square_sum_usable(rss, n, -log(2pi)/2, -0.5)
+    @test rss ≈ n rtol = 1e-12
+end
+
+function check(kernel, factors, b; qscale = 1.0, bscale = b, n = 448,
+               uscale = 1.0, offset = 0.0, slope = 1.0)
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    levels = [1., 2., 4., 8.]
+    y = [1., -1., -1., 1.][mod1.(j, 4)]
+    u, x = uscale .* levels[g], Float64.(j)
+    q = -(slope .* u[1:4] .+ offset) .* qscale
+    bound = (; y, u, x, g, factors...)
+    fit = prepare(kernel; bound)
+    rows = prepare(kernel; bound, bound_statistics = false)
+    eligible(fit, b, q, n)
+    @test !any(c -> c isa RK._LSMixedStatistics, rows.constants)
+    for f in (fit, rows)
+        ad = prepare_ad(f, AutoEnzyme(; mode = Enzyme.Reverse), b, 0.0, q, 1.0;
+                        active = (:b, :t, :q, :s))
+        # Every mean equals shift. Compare derivatives in the same units even
+        # when b is of order 2^-63 or 2^63. At zero all slopes vanish.
+        for shift in (0.0, 0.25)
+            args = (b, 0.0, q .+ shift * qscale, 1.0)
+            v, (db, dt, dq, ds) = ad_value_and_gradient(ad, args...)
+            r = y .- shift
+            exact = -(n * log(2pi) + sum(abs2, r)) / 2
+            @test f(args...) ≈ exact rtol = 1e-12
+            @test v ≈ exact rtol = 1e-12
+            @test bscale * db ≈ sum(r .* levels[g]) atol = 1e-9 rtol = 1e-12
+            @test dt ≈ sum(r .* x) atol = 1e-9 rtol = 1e-12
+            @test qscale .* dq ≈ fill(-n * shift / 4, 4) atol = 1e-9 rtol = 1e-12
+            @test ds ≈ sum(abs2, r) - n atol = 1e-9 rtol = 1e-12
+        end
+    end
+    nodes(RK.code_expr(fit))
+end
+
+@testset "bound integer products in shared and grouped columns" begin
+    d = Int64(1) << 61
+    w = Float64(d * 4)
+    @test w == -2.0^63
+    small = check(divide, (; d), w)
+    @test small == check(divide, (; d), w; n = 896)
+    check(divide, (; d = Int64(3)), 12.0)
+    check(multiply, (; d), inv(w))
+    check(grouped, (; d), 1.0; qscale = w)
+    check(written, (; d), 0.0; uscale = 2.0^-63, slope = 2.0^63, bscale = 2.0^61)
+    check(written, (; d = 3), -2.75; bscale = 0.25)
+    @testset "promotion from $T" for T in (Int8, Int32)
+        # Two narrow factors wrap. A literal one promotes before the
+        # product. A large enough literal overflows even after promotion.
+        a, e = T(1) << (8 * sizeof(T) - 3), T(4)
+        check(narrow, (; d = a, e), Float64(a * e))
+        check(grouped, (; d = a), 1.0; qscale = Float64(a * 4))
+        check(promoted, (; d = a, e), Float64((a * 1) * e))
+        check(divide, (; d = a), Float64(a * 4))
+        check(large, (; d = T(32)), w)
+        # The offset in (b + a) * e is already floating point, even when
+        # the fit distributes the product and computes a * e separately.
+        check(inside, (; d = a, e), 1 / e - a; bscale = 1 / e)
+    end
+    @testset "live operand beside $a" for a in (3, Int8(3), Int8(100))
+        e = oftype(a, 2)
+        check(inside, (; d = a, e), 0.5 - a; bscale = 0.5)
+        check(leading, (; d = a, e = a), 1.0 - (a + a); bscale = 1.0)
+        check(cell_sum, (; d = a, e = a), 1.0; offset = Float64(a + a))
+        check(fused, (; d = a, e), 0.5; slope = muladd(a, e, 0.5), bscale = 1.0)
+        check(data_fused, (; d = a, e), inv(Float64(muladd(a, e, 1))))
+    end
+end
+
+@testset "a live number can itself be an integer" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    d, e = Int8(100), Int8(2)
+    bound = (; y = [1., -1., -1., 1.][mod1.(j, 4)], x = Float64.(j), g, d, e)
+    fit = prepare(open_number; bound)
+    rows = prepare(open_number; bound, bound_statistics = false)
+    for b in (1.5, Int8(100))
+        q = fill(-Float64((b + d) * e), 4)
+        b isa Float64 && eligible(fit, b, q, n)
+        expected = -n * (log(2pi) + 1) / 2
+        @test rows(b, 0.0, q, 1.0) ≈ expected
+        @test fit(b, 0.0, q, 1.0) ≈ expected
+    end
+end
+end

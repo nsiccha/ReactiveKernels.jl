@@ -45,6 +45,7 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_statistics_runtime.jl",
     "test_bound_location_arguments.jl",
     "test_bound_statistics_narrow_rows.jl",
+    "test_computed_columns.jl",
     "test_bound_statistics_rebinding.jl",
     "test_statistics_region_kept_arm.jl",
     "test_statistics_never_independent.jl",
