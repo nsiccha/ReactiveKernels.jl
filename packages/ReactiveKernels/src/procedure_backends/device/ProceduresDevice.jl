@@ -170,6 +170,9 @@ function device_function(p::Procedure)
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
+        if asks && (n in own || n in updated)
+            entry = Expr(:call, _own(:_check_copy), entry, QuoteNode(n))
+        end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             Expr(:call, _own(n in own ? :load_own : asks ? :load_as_given : :load_input), :arena, entry)
         T = type_of(p, n)
@@ -605,6 +608,12 @@ end
 # just as for one array shared by several slots.
 _asks_input(c) = false
 _asks_input(c::Mapped) = _asks_input(c.callee)
+# A loop or branch that joins this name requires a single owned representation.
+# Refuse a copy that would change the answer before the first step runs.
+@inline _check_copy(x, name) = x
+@inline _check_copy(x::Several, name) = (_entries((n, y) -> _check_copy(y, n), name, x); x)
+@inline _check_copy(w::Whole, name) = w.array isa Array ? w : throw(ProcedureError(
+    "the method needs its own copy of input `", name, "`, which would change the array type a kernel can see"))
 @inline _as_given(x) = x
 @inline _as_given(x::Several) = map(_as_given, x)
 @inline _as_given(w::Whole) = w.array isa Array ? w : Shared{typeof(w.array)}(w.array)

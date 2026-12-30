@@ -187,6 +187,8 @@ A list written as `[a, b]` allocates only itself, and a comprehension nothing. C
 
 These questions can also occur in a plain function or in a kernel called through a tuple. For example, with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, a view `x` of a vector gives `kind(x) == 2` and `kind(2 .* x) == 1`. The method may use Julia's own arrays for these calls. A reduction such as `x -> sum(abs2, x)` still runs in the item's storage.
 
+If a branch or loop assigns to an input, the method may need a copy in its own storage. When that copy would change an array type the kernel can inspect, the method stops and names the input.
+
 The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method.
 
 ```@example methods

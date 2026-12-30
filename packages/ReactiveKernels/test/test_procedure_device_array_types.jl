@@ -206,4 +206,14 @@ end
     end
 end
 
+@testset "An owned input whose type a kernel inspects" begin
+    v, w = view(Q, :, 1), view(Q, :, 2)
+    p = Procedure(:joined; inputs = [:q => typeof(v), :other => typeof(w), :on => Bool],
+        outputs = (:out,), types = (; out = Float64),
+        body = [If(:on, [Assign(:q, :other)]), Call(:out, KernelCallee(direct; want = :child), (:q,))])
+    @test interpret(p, v, w, false) == -5.0
+    @test_throws "input `q`" prepare_nonallocating(p)(v, w, false)
+    @test_throws "input `q`" storage_needed(p, v, w, false)
+end
+
 end
