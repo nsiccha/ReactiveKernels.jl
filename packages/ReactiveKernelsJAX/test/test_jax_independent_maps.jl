@@ -1,4 +1,5 @@
 module JAXIndependentMaps
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -575,10 +576,26 @@ end
     end
 end
 
+# Helpers with a method for a `Mark` that writes its second argument.
+module TwoMethods
+using ReactiveKernels
+struct Mark end
+@traceable total(f, x) = sum(f, x)
+@traceable total(::Mark, x, y) = (x[1] += y; y)
+@traceable scaled(f, x; by = 1.0) = by * sum(f, x)
+@traceable scaled(::Mark, x, y; by = 1.0) = (x[1] += by * y; y)
+@traceable shifted(f, x, c = 1.0; by = 1.0) = by * sum(f, x) + c
+@traceable shifted(::Mark, x, c = 1.0; by = 1.0) = (x[1] += by * c; c)
+@traceable joined(f, x, rest...) = sum(f, x) + length(rest)
+@traceable joined(::Mark, x, rest...) = (x[1] += rest[1]; rest[2])
+@traceable scale_first!(f, w) = (w[1] = f(w[1]); w[1])
+end
+
 # Loops whose steps are independent, and whose length is an array's. Each
 # writes its own entries of fresh arrays and reads none of them.
 module IndependentSteps
 using ReactiveKernels
+using ..TwoMethods: joined, scaled, shifted, total
 using ReactiveKernels: random_fold, random_normal, random_uniform, random_bool
 @traceable function squares(a, x)
     n = length(x)
@@ -659,6 +676,36 @@ end
     end
     out
 end
+# A second method of each helper, for a `Mark`, writes the second argument. These
+# calls cannot select it: they pass a function, or another number of arguments.
+@traceable function two_methods(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = total(v -> a * v * x[i], x)
+    end
+    out
+end
+@traceable function two_methods_keyword(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = scaled(v -> a * v * x[i], x; by = 2.0)
+    end
+    out
+end
+@traceable function two_methods_default(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = shifted(v -> a * v * x[i], x)
+    end
+    out
+end
+@traceable function two_methods_trailing(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = joined(v -> a * v * x[i], x)
+    end
+    out
+end
 # The array layout of a sampler's random draws: an outer loop over the last
 # index, an inner loop over the first for each array.
 @traceable function draws(a, x)
@@ -683,6 +730,7 @@ end
 # Loops whose steps depend on each other, or that a map would not reproduce.
 module OrderedSteps
 using ReactiveKernels
+using ..TwoMethods: Mark, joined, scale_first!, scaled, shifted, total
 @traceable function reads_output(a, x)
     out = zeros(length(x))
     for i in 1:length(x)
@@ -703,6 +751,70 @@ end
     s = 0.0
     for i in 1:length(x)
         s += a * x[i]
+        out[i] = s
+    end
+    out
+end
+# Here each call selects the method that writes `w`.
+@traceable function writes_through_method(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        out[i] = total(Mark(), w, a * x[i]) + w[1]
+    end
+    out
+end
+@traceable function writes_through_keyword(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        out[i] = scaled(Mark(), w, a * x[i]; by = 2.0) + w[1]
+    end
+    out
+end
+@traceable function writes_through_default(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        out[i] = a * x[i] * shifted(Mark(), w) + a * w[1]
+    end
+    out
+end
+@traceable function writes_through_trailing(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        out[i] = joined(Mark(), w, a * x[i], 1.0) + w[1]
+    end
+    out
+end
+# One step calls both methods. The loop carries `w`, not `x`, whichever comes first.
+@traceable function reads_then_writes(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        r = total(v -> a * v * x[i], x)
+        out[i] = r + total(Mark(), w, a * x[i]) + w[1]
+    end
+    out
+end
+@traceable function writes_then_reads(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        r = total(Mark(), w, a * x[i]) + w[1]
+        out[i] = r + total(v -> a * v * x[i], x)
+    end
+    out
+end
+# A `do` block passes its function first, so the helper writes its second argument.
+@traceable function writes_through_do(a, x)
+    out = zeros(length(x))
+    w = copy(x)
+    for i in 1:length(x)
+        s = scale_first!(w) do v
+            v + a * x[i]
+        end
         out[i] = s
     end
     out
@@ -788,8 +900,12 @@ end
     work_columns = sum(IndependentSteps.work_columns(a, x))
     whole_columns = sum(IndependentSteps.whole_columns(a, x))
     inner_functions = sum(IndependentSteps.inner_functions(a, x))
+    two_methods = sum(IndependentSteps.two_methods(a, x))
+    two_methods_keyword = sum(IndependentSteps.two_methods_keyword(a, x))
+    two_methods_default = sum(IndependentSteps.two_methods_default(a, x))
+    two_methods_trailing = sum(IndependentSteps.two_methods_trailing(a, x))
     draws = sum(IndependentSteps.draws(a, x))
-    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, whole_columns, inner_functions, draws
+    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, whole_columns, inner_functions, two_methods, two_methods_keyword, two_methods_default, two_methods_trailing, draws
 end
 @kernel function ordered_steps(a::Float64, x::Vector{Float64})
     reads_output = sum(OrderedSteps.reads_output(a, x))
@@ -798,7 +914,15 @@ end
     leaves_early = sum(OrderedSteps.leaves_early(a, x))
     writes_argument = sum(OrderedSteps.writes_argument(a, x))
     two_positions = sum(OrderedSteps.two_positions(a, x))
-    return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions
+    writes_through_method = sum(OrderedSteps.writes_through_method(a, x))
+    writes_through_do = sum(OrderedSteps.writes_through_do(a, x))
+    writes_through_keyword = sum(OrderedSteps.writes_through_keyword(a, x))
+    writes_through_default = sum(OrderedSteps.writes_through_default(a, x))
+    writes_through_trailing = sum(OrderedSteps.writes_through_trailing(a, x))
+    reads_then_writes = sum(OrderedSteps.reads_then_writes(a, x))
+    writes_then_reads = sum(OrderedSteps.writes_then_reads(a, x))
+    return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions, writes_through_method, writes_through_do,
+           writes_through_keyword, writes_through_default, writes_through_trailing, reads_then_writes, writes_then_reads
 end
 @kernel function linear_index_total(a::Float64, x::Vector{Float64})
     total = sum(OrderedSteps.linear_index(a, x))
@@ -814,8 +938,10 @@ end
 
 const STEP_NAMES = (
     independent = (:squares, :some_entries, :numbered_entries, :flags, :halving, :table, :work_columns, :whole_columns,
-                   :inner_functions, :draws),
-    ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions))
+                   :inner_functions, :two_methods, :two_methods_keyword, :two_methods_default, :two_methods_trailing, :draws),
+    ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions,
+               :writes_through_method, :writes_through_do, :writes_through_keyword, :writes_through_default,
+               :writes_through_trailing, :reads_then_writes, :writes_then_reads))
 const STEP_DATA = (Float64[], [0.7], [0.4, -1.3, 2.5], collect(range(-1.0, 2.6; length = 11)))
 
 # Run `code` in one Python process beside the modules `sources`, and return
@@ -850,6 +976,8 @@ end
     for name in STEP_NAMES.ordered
         text = string(jax_source(ordered_steps; have, want = name))
         @test !occursin("_rk_mapped_rows(", text)
+        # Of the arrays, only the one that the selected method writes is carried.
+        name in (:reads_then_writes, :writes_then_reads) && @test occursin(r"^ +\(w\w*,\) = state$"m, text)
     end
     # One index into a matrix is an entry of its first column, not a row.
     @test !occursin("_rk_mapped_rows(", string(jax_source(linear_index_total; have, want = :total)))
@@ -891,6 +1019,37 @@ print("same program for every length")
             end
         end
     end
+end
+
+# The source of a compiled helper has no signature, so it counts for every call.
+const add_first = compile_helper(:(add_first(w, y) = begin
+        w[1] += y
+        y
+    end); mod = @__MODULE__)
+@testset "Which recorded methods a call can select" begin
+    J = ReactiveKernelsJAX
+    total, Mark = TwoMethods.total, TwoMethods.Mark
+    writes(f, k, call; memo = Dict{Tuple{Any,Int},Bool}()) = J._jax_may_write(f, k, memo; call)
+    bound(f, args...) = J._jax_call_bound(f, Any[args...])
+    reading, writing = bound(total, :(v -> v), :x), bound(total, :m, :w, :y)
+    # Each answer holds in both orders of the two calls, which share a memo.
+    for calls in ((reading, writing), (writing, reading))
+        memo = Dict{Tuple{Any,Int},Bool}()
+        @test [writes(total, 2, call; memo) for call in calls] == [call === writing for call in calls]
+        # Without a call, any method counts.
+        @test J._jax_may_write(total, 2, memo)
+    end
+    @test !writes(TwoMethods.scaled, 2, bound(TwoMethods.scaled, :(v -> v), :x))
+    @test writes(TwoMethods.scaled, 2, bound(TwoMethods.scaled, :m, :w, :y))
+    @test !writes(TwoMethods.shifted, 2, bound(TwoMethods.shifted, :(v -> v), :x))
+    @test writes(TwoMethods.shifted, 2, bound(TwoMethods.shifted, :m, :w))
+    @test writes(TwoMethods.shifted, 2, bound(TwoMethods.shifted, :m, :w, :y))
+    @test !writes(TwoMethods.joined, 2, bound(TwoMethods.joined, :(v -> v), :x, :y))
+    @test writes(TwoMethods.joined, 2, bound(TwoMethods.joined, :m, :w, :y, :z))
+    only_record = only(J._jax_recorded_sources(add_first))
+    @test last(only_record) === nothing
+    @test J._jax_may_select(only_record, reading)
+    @test writes(add_first, 1, bound(add_first, :w, :y)) && !writes(add_first, 2, bound(add_first, :w, :y))
 end
 
 @traceable function row_columns(a, x)

@@ -549,6 +549,11 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     classes = _partial_plate_classes(entry.boundary, hoisted)
     _, specialized, signature = _bound_residual(entry, cache, hoisted, classes,
                                                 _binding_context(_data_cache))
+    # A data-only call may return a supplied array for one binding and a
+    # new one of the same type for another. Key only the storage distinction.
+    if _any_of(v -> !_holds_no_array(valtype(v)), entry.plan.want)
+        specialized = _bound_result_plan(_bound_residual_plan(entry, specialized, hoisted), data)
+    end
     # Multi-arm partitions and whole-plate folds still prepare their own
     # residual. A single selected arm contributes its rewrite to the signature.
     signature === nothing &&

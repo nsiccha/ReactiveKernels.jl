@@ -29,6 +29,7 @@ const _MATRIX_CORE_TESTS = (
     "test_zero_axis_plate.jl",
     "test_zero_axis_plate_ad.jl",
     "test_partial_evaluation.jl",
+    "test_bound_results.jl",
     "test_bound_alias_values.jl",
     "test_alias_runtime_inputs.jl",
     "test_alias_runtime_emission.jl",

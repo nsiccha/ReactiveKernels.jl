@@ -3474,7 +3474,8 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 union!(refused::Set{Any}, failed::Set{Any})
                 continue
             end
-            return last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
+            residual = last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
+            return _bound_result_plan(residual, value_tuple)
         end
     end
 end
