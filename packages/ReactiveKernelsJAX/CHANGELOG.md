@@ -1,5 +1,109 @@
 # Changelog
 
+## 0.1.41
+
+- **Fixed:** you can put a module function in an arm of your own
+  `jax.lax.cond` when an array it reads is empty. A read such as `x[1]`,
+  `x[length(y)]`, `first(x)` or `X[1, :]`, or a write `x[1] = v`, stopped the
+  whole program with `IndexError: index is out of bounds for axis 0 with
+  size 0` while JAX traced it, also where the arm is not taken. If the
+  function does run, the access now raises Julia's `BoundsError` like any
+  failed runtime check. `first` and `last` in an `if` inside the kernel are
+  fixed too. Nonempty arrays give the same JAX program as before. Re-export
+  affected modules with `jax_source`.
+
+## 0.1.40
+
+- `jax_source` maps the independent steps of a loop with `jax.vmap` again when
+  another method of a function that a step calls writes its argument. With
+  `total(f, x) = sum(f, x)` and `total(::Mark, x, y) = (x[1] += y; y)`, a step
+  that calls `total(v -> a * v, x)` was taken to write `x`, and the steps ran
+  one after another. Values and gradients were right. Re-export a module to
+  get the faster loop. A method no longer counts if it takes another number of
+  arguments, or no function where the call passes `v -> ...`.
+- A loop can call a helper that writes its argument with a `do` block, as in
+  `scale_first!(w) do v ... end`. Export used to refuse this loop.
+
+## 0.1.39
+
+- Re-export JAX modules using `plate_layout = :chains` to reduce memory
+  for gradients of sums over packed rows. Reverse mode rebuilds the gather
+  indices for each row. The sums still use the longest row's width.
+
+## 0.1.38
+
+- Fixed a regression in 0.1.25: `jax_source` could refuse a call or an `isa`
+  test on an array of arrays when only one answer was possible. For an array
+  of arrays of vectors, a method for `AbstractArray{<:AbstractArray{<:Number}}`
+  counted as a second candidate. A call that passes the array itself is still
+  refused if its methods differ between a view and a `Vector`. An array inside
+  a tuple is not checked: for a view, the module can silently use the method
+  for a `Vector`.
+- `jax_source` translates `round(x, mode)` of a `Float64` or `Float32` for
+  `RoundToZero`, `RoundDown`, `RoundUp` and `RoundNearest`. On Julia 1.13,
+  this is needed to export `div`, `fld` and `cld` computed in `Float32`, such
+  as `div(7.5f0, 2)`.
+
+## 0.1.37
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, or `isequal` with a `Symbol`, as NLopt does, no longer discards the compiled
+  code of `jax_source`. With ReactiveKernels 0.2.468 this also holds for the code that `jax_source` uses
+  from there. The generated modules are unchanged.
+
+## 0.1.36
+
+- **Fixed:** With default runtime checks, a scalar gradient after a batched
+  gradient could raise `UnexpectedTracerError` when a branch computed a matrix
+  exponential. Regenerate affected Python modules with `jax_source`.
+
+## 0.1.35
+
+- Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.
+  Floating-point inputs used only by the branch condition could dilute the
+  sensitivity error estimate and change the step count and saved states.
+  RK45 now excludes arguments and captures unused by the right-hand side.
+
+## 0.1.34
+
+- **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
+  `fld` and `cld` on the device and in `prepare_data`. Earlier versions could raise an
+  internal `MethodError` or name an unrelated Base function. When Julia's `widemul`
+  result needs 128 bits, the export error names the call and both operand types.
+
+## 0.1.33
+
+- `jax_source` now translates `count(mask)` for Boolean arrays, including a
+  computed mask such as `kept .> x`. An empty row contributes zero.
+- `map(f, v, w)` now stops at the shorter vector when the lengths are fixed
+  by the data. Previously JAX could report a size mismatch. If either vector
+  is empty, the result is empty.
+
+## 0.1.32
+
+- **Fixed:** When a mask selects no rows of `m`, a NaN in the first row
+  could make the gradient of `sum(m[mask, :] * [x, 1.0])` NaN. The product
+  now contributes zero to the gradient. Empty broadcasts skip the element
+  function even with several operands or a matrix with a zero dimension.
+- A scan over ragged rows can start a floating-point state at an integer
+  or a `Float32` literal. With `plate_layout = :chains`, `diff(h)`,
+  `argmax(h)`, `argmin(h)` and slices such as `h[2:end]` now work on its
+  history. An untaken `minimum` no longer fails when every row is empty.
+- With `plate_layout = :chains`, `length(sqrt.(y .* x))` checks the domain
+  even though it only uses the length. Gradients of checked broadcasts work
+  with `runtime_checks = :nan` and `:checkify`. Computed rows can cross
+  branches and loops, supply array assignments and broadcast as adjoints.
+  Summing the adjoint of an empty row raises as in Julia.
+- `vcat(4.0, y)` promotes a `Float32` row to `Float64` in a 64-bit module.
+  Packed products of a `Float64` scalar and a `Float32` row also keep double
+  precision. Regenerate the module and its prepared data to use these fixes.
+
+## 0.1.31
+
+- `jax_source` now recognizes the `Array` returned by `zeros` and `ones`
+  when the dimensions come from data. This lets `prepare_data` select the
+  vector method of `plan_czt` even when the vector length varies.
+
 ## 0.1.30
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned

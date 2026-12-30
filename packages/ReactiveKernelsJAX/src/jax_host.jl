@@ -335,7 +335,7 @@ _host_tuple_vector(T) = T isa Type && T <: AbstractVector &&
 # `e = rows[1]` be a view of it, which `rows[1] = c` overwrites.
 function _host_literal_rows(values, @nospecialize(T))
     T isa Type && (T <: AbstractArray && _stored_array(T) || _host_tuple_vector(Vector{T})) || return nothing
-    codes = map(values) do v
+    codes = _vector(Union{Nothing,String}, values) do v
         S = _jax_argument_type(v)
         S === T && return T <: AbstractRange ? "np.asarray(" * v.code * ")" : v.code
         _host_is_numeric_array(T) && _host_is_numeric_array(S) ?

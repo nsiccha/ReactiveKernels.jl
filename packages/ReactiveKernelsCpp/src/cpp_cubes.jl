@@ -89,7 +89,7 @@ template<class T> cube<T> filled_cube(int64_t rows, int64_t cols, int64_t slices
   return {filled<T>(n, value), rows, cols, slices};
 }
 template<class T> cube<T> copy(const cube<T>& a) { return a; }
-template<class T> cube<T> reshaped_cube(std::vector<T> data, int64_t rows, int64_t cols, int64_t slices) {
+template<class T> cube<T> reshaped_cube(std::vector<T>&& data, int64_t rows, int64_t cols, int64_t slices) {
   if (!cube_fits(length(data), rows, cols, slices)) throw std::invalid_argument("RK reshape dimensions");
   return {std::move(data), rows, cols, slices};
 }

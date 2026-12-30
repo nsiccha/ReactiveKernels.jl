@@ -73,6 +73,11 @@ end
     t = (x, y)
 end
 
+@kernel untyped_pack(x, y) = begin
+    params = (; x, y)
+    t = (x, y)
+end
+
 @kernel splat_pack(x::Float64, ys::Vector{Float64}) = begin
     t = (x, ys...)
 end
@@ -228,6 +233,7 @@ end
 
 @testset "automatic tuple pack/unpack edges" begin
     F = InverseEdgesFixture
+    mixed = (x = 1.0, y = 2)
 
     @testset "named tuple shorthand" begin
         forward = prepare(F.named_pack; have = (:x, :y), want = :params)
@@ -236,9 +242,14 @@ end
         get_x = prepare(F.named_pack; have = (:params,), want = :x)
         @test get_x((x = 1.0, y = 2.0)) == 1.0
         get_y = prepare(F.named_pack; have = (:params,), want = :y)
-        @test get_y((x = 1.0, y = 2.0)) == 2.0
+        @test get_y((x = 1.0, y = 2.0)) === 2.0
         get_both = prepare(F.named_pack; have = (:params,), want = (:x, :y))
         @test get_both((x = 1.0, y = 2.0)) == (1.0, 2.0)
+
+        # Only the requested field supplies an argument. Like a Julia method
+        # signature, y::Float64 rejects an Int without converting it.
+        @test @inferred(get_x(mixed)) === 1.0
+        @test_throws MethodError get_y(mixed)
     end
 
     @testset "named tuple keyword and = forms" begin
@@ -281,13 +292,13 @@ end
     end
 
     @testset "unpack edges infer like literal field access" begin
-        # A value-held selector (e.g. Fix2(getproperty, :x)) widens to the
-        # union of all field types; the parametric accessors must not.
-        get_x = prepare(F.named_pack; have = (:params,), want = :x)
-        @test @inferred(get_x((x = 1.0, y = 2))) === 1.0
-        get_y = prepare(F.named_pack; have = (:params,), want = :y)
-        @test @inferred(get_y((x = 1.0, y = 2))) === 2
-        get_first = prepare(F.positional_pack; have = (:t,), want = :x)
+        # Leave arguments untyped so a type check cannot mask an accessor
+        # that infers the union of all field types.
+        get_x = prepare(F.untyped_pack; have = (:params,), want = :x)
+        @test @inferred(get_x(mixed)) === 1.0
+        get_y = prepare(F.untyped_pack; have = (:params,), want = :y)
+        @test @inferred(get_y(mixed)) === 2
+        get_first = prepare(F.untyped_pack; have = (:t,), want = :x)
         @test @inferred(get_first((1.0, 2))) === 1.0
     end
 end

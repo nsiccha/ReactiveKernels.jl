@@ -3329,9 +3329,72 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     Plan(p.graph, p.have, p.want, selected, producer, p.cost, p.candidates)
 end
 
+# When both assignments are selected, the untyped one can provide the
+# original value to a typed local. Only the local converts. Sharing any
+# earlier would let a supplied value of one port bypass the other call.
+function _share_local_calls(p::Plan)
+    eligible(r) = !r.effectful && length(r.outputs) == 1 && r.cse_key !== nothing &&
+        !_authored_key(r.cse_key) && !_kernel_call_boundary(r)
+    typed(r) = eligible(r) && _assigned_type(only(r.outputs)) !== Any
+    any(typed, p.recipes) || return p
+
+    # Neither call may move ahead of its own check. Do not extend the
+    # lifetime of an array that a later call could overwrite, either.
+    g = p.graph
+    protected = Set{ValueId}()
+    for c in p.checks
+        if c.f isa _AuthoredCallCheck
+            union!(protected, _operand_ids(g, c.f.body))
+        else
+            push!(protected, canon_id(g, c.input))
+        end
+    end
+    key(r) = (r.cse_key, _operand_ids(g, r.inputs))
+    raw = Dict{Any,Int}()
+    for (i, r) in enumerate(p.recipes)
+        eligible(r) || continue
+        v = only(r.outputs)
+        v.declaration === nothing && _holds_no_array(valtype(v)) &&
+            !(canon_id(g, v.id) in protected) && (raw[key(r)] = i)
+    end
+    isempty(raw) && return p
+
+    sources = Dict{Int,Recipe}()
+    for (i, r) in enumerate(p.recipes)
+        typed(r) && !(canon_id(g, only(r.outputs).id) in protected) || continue
+        j = get(raw, key(r), 0)
+        j == 0 && continue
+        # A later input check can narrow an untyped result's apparent
+        # type. A call in between could reuse its storage even then.
+        between = @view p.recipes[min(i,j)+1:max(i,j)-1]
+        any(q -> q.effectful || _calls_others(q) || !isempty(_asked_inputs(q)), between) && continue
+        sources[r.id] = p.recipes[j]
+    end
+    isempty(sources) && return p
+    selected = Recipe[]
+    emitted = Set{Int}()
+    for r in p.recipes
+        r.id in emitted && continue
+        source = get(sources, r.id, nothing)
+        if source !== nothing
+            # Compute the common expression where it first occurs.
+            if !(source.id in emitted)
+                push!(selected, source)
+                push!(emitted, source.id)
+            end
+            v = only(source.outputs)
+            r = Recipe(r.id, (v,), r.outputs, identity, 0.0, nothing, false,
+                       Expr(:call, GlobalRef(Base, :identity), v.name))
+        end
+        push!(selected, r)
+        push!(emitted, r.id)
+    end
+    Plan(g, p.have, p.want, selected, _producers(g, selected), p.cost, p.candidates, p.checks)
+end
+
 # Both backend products keep plate boundaries until lowering. Shared cell work
 # belongs inside its plate's nonempty-domain guard, not in the enclosing plan.
-_lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
+_lowering_plan(p::Plan) = _fuse_authored_plate_chains(_share_local_calls(p))
 
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
@@ -9896,9 +9959,16 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
+            # A cell can read only some of the varying arguments in one
+            # recipe (p = logistic(ai)), then all of them in the next
+            # (bi * log(p)). Use the contract's vector evidence here too:
+            # the first recipe then runs at every index and its definition
+            # reaches the second, just as when the author declared a vector.
             if _plate_checks_authored(r.op.kernel.plan) ||
                     (length(r.op.kernel.plan.recipes) > 1 &&
-                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs) ||
+                         (length(r.inputs) > 1 &&
+                          _static_plate_axis_class(valtype(_plate_argument(r.inputs, j))) === :ambiguous),
                          eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
@@ -12332,23 +12402,17 @@ end
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}();
+                           preserve_labels::Bool = true)
     function canonical(s::Symbol)
+        _lowering_gensym(s) || return s
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
         end
     end
-    function walk(node)
-        node isa Symbol && return _lowering_gensym(node) ? canonical(node) : node
-        node isa Expr || return node
-        node.head === :quote && return node
-        # `Any[...]`, not `map`: `map` collects into an array of the first
-        # argument's type and widens it at each argument of another, which
-        # over a body's embedded plate calls (`_PlateCall`) took a fifth of a
-        # large program's preparation.
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    # A generated keyword or field name is data, even when the value on
+    # its right reads a local with the very same spelling.
+    _rename_variables(canonical, ast, preserve_labels)
 end
 
 # A body embeds objects: a composed call splices the source operations of the
@@ -12854,7 +12918,7 @@ Base.@nospecializeinfer function _record_image_program!(target::Module,
 end
 
 # Record, in the image being generated, a closure type `_kernel_shared_closure`
-# shares, and find the one a loaded image recorded for a closure of `home`.
+# shares, and find the one a loaded image recorded for the same scope.
 Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospecialize(key),
                                                         @nospecialize(entry))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
@@ -12867,11 +12931,10 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home::Module,
-                                                       names::Set{Symbol})
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any})
     tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), home, names) && return entry
+        _kernel_same_scope(first(entry), scope) && return entry
     end
     nothing
 end
@@ -14213,8 +14276,9 @@ Registered allocating operations such as `copy` normally seed fresh
 kernel-retained storage, but aliasing operations may retain caller-owned
 inputs, and a no-recipe plan returns its `have` value directly. Treat mutable
 results as borrowed values that may alias inputs or be overwritten by later
-calls. A kernel instance is therefore neither reentrant nor safe for concurrent
-calls; prepare one instance per independent caller.
+calls. Writing into one can also change the data a later call reads. Copy
+it first. A kernel instance is neither reentrant nor safe for concurrent
+calls. Prepare one instance per independent caller.
 
 A kernel prepared from exemplar arguments (`prepare_nonallocating(spec,
 args...)`) is typed for exactly those argument types (`S`, a `Tuple` type);
@@ -14474,10 +14538,21 @@ remaining HAVE ports positionally (in their original relative order); the
 hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
+When an ordinary native call returns a stored array computed from bound
+data, you get a copy. Outputs that use one stored array share its copy
+within one call. A matrix and a view of it that a function returned while
+binding are stored as separate arrays.
+Returning a view can copy its entire parent. A returned input or a view
+of one can still share your storage.
+This covers arrays returned directly, through views, in lists and
+immutable records, and inside a `Ref` cell. Other mutable objects can
+still expose the arrays they hold.
+
 Preparing a `Graph` (or an authored `KernelSpec`) with a non-empty `bound`
 reuses the plan and the compiled data-only prefix from earlier bindings of the
 same graph version, HAVE/WANT boundary, bound port set and passes, and the
-compiled residual of an earlier binding that gave it values of the same types,
+compiled residual of an earlier binding with the same types and the same
+distinction between supplied and computed arrays in the returned values,
 exactly as [`prepare!`](@ref) does with a [`PreparationCache`](@ref), which also
 names the residuals that are lowered at every binding. Otherwise a binding of
 new values costs the prefix's execution, not a fresh planning, lowering and
@@ -14736,6 +14811,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
+    _own_bound_return!(native_ast, recipes)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)
@@ -14853,8 +14929,10 @@ guarantee.
 Every selected recipe must have exactly one output. A no-recipe plan returns
 its input directly, and a directly called operation's result may alias an
 input. Treat mutable results as borrowed values that may alias inputs or be
-overwritten by the next call; a prepared instance is not reentrant or
-thread-safe.
+overwritten by the next call. Writing into a borrowed array or view can
+change a value computed once from bound data, affecting every later call.
+Use `copy(result)` for a writable array of numbers. A prepared instance
+is neither reentrant nor thread-safe.
 
 Preparation checks the non-allocating program as [`prepare`](@ref) checks its
 own, with the same `type_stability` and `type_stability_level` keywords and

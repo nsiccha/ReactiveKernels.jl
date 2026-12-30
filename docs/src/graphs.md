@@ -23,18 +23,18 @@ predict = prepare(calibration)
    changed_input=predict(4.0, 3.0, 1.0))
 ```
 
-The call supplies arguments in signature order. Type annotations are optional;
-the prepared function specializes on the values passed to it.
-An authored input declaration constrains the argument as a Julia method
-signature does: `x::Float64` accepts a `Float64`, and rejects an `Int` or an
-array without converting it. Use `::Real` or `::AbstractVector{Float64}` when
-the input should accept a wider family of values, including views in the
-latter case. Bound inputs obey the same declaration.
+Supply arguments in signature order. The prepared function specializes on
+their types. Annotations are optional. As in Julia, `x::Float64` rejects
+an `Int` or array without conversion. Use `::Real` to accept other real
+numbers or `::AbstractVector{Float64}` for vectors including views.
 
-A typed assignment such as `y::Float64 = x` converts at the assignment,
-also where `y` is an input that a recipe can compute. Supplying that named
-value through a selected `have` boundary instead checks its declared type.
-Inferred graph types do not add restrictions to unannotated source.
+Each child call checks every declared argument, even inside a kernel passed
+as an input. Bound data obey the same declarations. A plate with cached
+rows still checks live arguments. An empty plate makes no child call.
+
+A typed assignment like `y::Float64 = x` converts, even in a recipe for
+an input. Supplying `y` through `have` checks its type instead. Inferred
+types impose no restrictions.
 
 Calls and operators follow Julia's dotted and undotted forms. For example,
 `x + y` on vectors requires matching axes, while `x .+ y` can expand a

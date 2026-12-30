@@ -46,8 +46,9 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
         op = _called_on_copies(r)
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
     end
-    constants = _slot_constant(k.constants, known)
-    code, callables = _arena_code(k, constants, callables, known, constants === k.constants ? Returns(false) : f -> !(f isa Function))
+    stored = _without_bound_storage(k.constants)
+    constants = _slot_constant(stored, known)
+    code, callables = _arena_code(k, constants, callables, known, constants === stored ? Returns(false) : f -> !(f isa Function))
     _DeviceKernel(code, constants, callables, lends, known[:asked])
 end
 # What Julia makes of a `Symmetric`, of a sparse matrix or of `x'` can be one again and no `Array`,
@@ -504,7 +505,7 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-_device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+_device_ast(k) = _inline_plate_programs(_lent_bound_return(k.ast); expand = (node, call, declared) -> _inline_plate_program(call, declared))
 function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.

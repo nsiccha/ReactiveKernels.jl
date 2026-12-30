@@ -232,7 +232,21 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 include("unstored.jl")
-include("lists.jl")
+
+# Row belongs to DeviceArray, which the list generators need through DeviceVector.
+"""
+    Row{T}
+
+One vector of an [`ArrayList`](@ref): `dims` entries of `whole` after the first
+`before`. It is read where it stands. `copy` gives an array of its own.
+"""
+struct Row{T,N,X<:Union{ArenaArray{T,N},SharedArray{T,N}},A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    whole::X
+    before::Int
+    dims::NTuple{N,Int}
+end
+
 """
     Within{T,N}
 
@@ -260,8 +274,10 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
 const _Flipped{T} = Union{LinearAlgebra.Adjoint{T,<:DeviceArray}, LinearAlgebra.Transpose{T,<:DeviceArray}}
 const Wrapped = Union{_Viewed, _Flipped}
+const DeviceVector{T} = Union{DeviceArray{T,1}, _Viewed{T,1}}
 @inline _arena(x::DeviceArray) = x.arena
 @inline _arena(x::Wrapped) = _arena(parent(x))
+include("lists.jl")
 include("within.jl")
 
 @inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
@@ -307,6 +323,20 @@ end
 @inline own_copy(a::StoredArray) = _reserved(a) ? a : copy(a)
 
 # --- broadcasts -----------------------------------------------------------------
+
+# The generator for _arena_of must see every leaf type when it is defined.
+"""
+    Positions{N}
+
+The positions `argmin(a; dims)` gives, a `CartesianIndex{N}` each. Only the place
+along the reduced axis is stored. The other numbers of a position follow from
+where it stands.
+"""
+struct Positions{N,M,A<:DeviceArray{Int,M}} <: AbstractArray{CartesianIndex{N},M}
+    places::A
+    dims::NTuple{N,Int}
+    axis::Int
+end
 
 struct ArenaStyle <: Broadcast.BroadcastStyle end
 Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped,ArrayList}}) = ArenaStyle()
