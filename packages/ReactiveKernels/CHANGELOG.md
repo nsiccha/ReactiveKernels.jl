@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.462
+
+- **Faster on Julia 1.12.** A new process reuses the compiled lowering from the
+  package image. Julia used to discard it when loading the package. In an
+  earlier test on Julia 1.12.7, the first `prepare` of a small kernel took
+  6.8 s before the fix and 2.8 s with it (one run each).
+
 ## 0.2.461
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
