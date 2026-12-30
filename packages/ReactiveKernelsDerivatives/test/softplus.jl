@@ -287,6 +287,40 @@ end
     y = log1pexp.(x)
     s::Float64 = y[i] == c ? t : -t
 end
+
+# Report 1s2qruk. The nine calls without marks are in
+# benchmark/repro_enzyme_branch_on_constant_broadcast.jl. The two Julia 1.12
+# instruction patterns have a separate reproducer in
+# benchmark/repro_enzyme_branch_broadcast_ref.jl.
+# Only t is active. The vector used for the comparison depends on x alone.
+# Match the failing instruction and method without depending on LLVM's numbering.
+function branch_activity_error(err, name, route, input)
+    input in (:threshold, :equal, :unequal) || return false
+    pkgversion(Enzyme) == v"0.13.242" || return false
+    isdefined(Enzyme, :dogfood_libenzyme) && return false
+    err isa Enzyme.Compiler.EnzymeRuntimeActivityError || return false
+    msg = sprint(showerror, err)
+    occursin("Unknown object of type Vector{Float64}", msg) || return false
+    if VERSION == v"1.10.14" && name == "softplus" && route === :direct_reused
+        return occursin("NonAllocatingKernel{", msg) &&
+               occursin(r"Mismatched activity for:\s+store \{\} addrspace\(10\)\*", msg)
+    end
+    VERSION == v"1.12.7" && name == "logistic" || return false
+    occursin(r"Mismatched activity for:.* = phi ptr addrspace\(10\)", msg) || return false
+    if route === :public_reused
+        return occursin("_ADNonAllocatingKernelCall{2, false", msg) &&
+               occursin(r"const val:\s+ptr addrspace\(10\)", msg)
+    end
+    route === :direct_reused && occursin("_MaterializeStep", msg) &&
+        occursin(r"const val:.*load atomic ptr.*::Broadcasted", msg)
+end
+
+function report_branch_call(name, route, input, outcome)
+    println("1s2qruk ", name, " ", route, " ", input, " Julia ", VERSION,
+            " Enzyme ", pkgversion(Enzyme), " EnzymeCore ", pkgversion(Enzyme.EnzymeCore),
+            " ", outcome)
+end
+
 @testset "a branch on the last digit of one entry: $name" for (name, kernel, x, c, i) in (
         ("logistic", arm_of_logistic, [-800.0, -745.2, -40.0, -37.0, -5.0, -0.5, -0.0, 0.0, 0.3, 1.0, 12.0, 34.0, 36.5, 40.0, 710.0],
          loglogistic(34.0), 12),
@@ -309,10 +343,34 @@ end
         @test route(x, 2.0, 0.0, last_entry) === 2.0
         @test route(x, 2.0, 1.0, last_entry) === -2.0
     end
-    for route in (by_backend(plain), by_backend(reused), by_enzyme(plain), by_enzyme(reused),
-                  prepare(generated), prepare_nonallocating(generated, args...))
-        @test route(args...) in arms
-        @test route(x, 2.0, 0.0, last_entry) === (2.0, 1.0)
-        @test route(x, 2.0, 1.0, last_entry) === (-2.0, -1.0)
+    for (label, route) in ((:public_plain, by_backend(plain)), (:public_reused, by_backend(reused)),
+                           (:direct_plain, by_enzyme(plain)), (:direct_reused, by_enzyme(reused)),
+                           (:generated, prepare(generated)),
+                           (:generated_reused, prepare_nonallocating(generated, args...)))
+        for (input, call) in ((:threshold, args), (:equal, (x, 2.0, 0.0, last_entry)),
+                              (:unequal, (x, 2.0, 1.0, last_entry)))
+            result = try
+                route(call...)
+            catch err
+                branch_activity_error(err, name, label, input) || rethrow()
+                report_branch_call(name, label, input, "EnzymeRuntimeActivityError")
+                for line in eachline(IOBuffer(sprint(showerror, err)))
+                    occursin("Mismatched activity for:", line) && println(strip(line))
+                end
+                @test_broken false
+                continue
+            end
+            if (name == "softplus" && label === :direct_reused) ||
+               (name == "logistic" && label in (:public_reused, :direct_reused))
+                report_branch_call(name, label, input, result)
+            end
+            if input === :threshold
+                @test result in arms
+            elseif input === :equal
+                @test result === (2.0, 1.0)
+            else
+                @test result === (-2.0, -1.0)
+            end
+        end
     end
 end

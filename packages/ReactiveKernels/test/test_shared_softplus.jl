@@ -252,6 +252,7 @@ function _loop_llvm(f)
     String(take!(io))
 end
 _has_vector_doubles(f) = occursin(r"<\d+ x double>", _loop_llvm(f))
+_loop_width(code) = maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code)); init = 1)
 _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
 
 @testset "a vector loop computes softplus with the vector rule" begin
@@ -290,8 +291,7 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test twin(log1pexp, 4) === :_vector_log1pexp && twin(rk_log1pexp, 8) === :_vector_rk_log1pexp
     @test twin(exp, 8) === nothing && twin(logistic, 8) === nothing
     # The width is read from the loop this process compiles, not from the CPU.
-    compiled = maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", _loop_llvm(vector_sum)));
-                       init = 1)
+    compiled = _loop_width(_loop_llvm(vector_sum))
     @test ReactiveKernels._vector_doubles() == compiled
     wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
     @test twin(log1pexp) === (wide ? :_vector_log1pexp : nothing)
@@ -777,17 +777,22 @@ function _vector_loop(f)
     code = _loop_llvm(f)
     any(l -> occursin(r"\b(?:call|invoke)\b", l) && !occursin("@llvm.", l), eachline(IOBuffer(code))) && return false
     doubles = ReactiveKernels._vector_doubles()
-    doubles >= 2 && maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code)); init = 1) >= doubles
+    doubles >= 2 && _loop_width(code) >= doubles
 end
 _twins(kernel) = sort!(unique!([String(m.match) for m in eachmatch(r"_vector_\w+|_log_exp_sum", string(code_expr(prepare(kernel))))]))
 
 @testset "a softplus cell is vector code beside every call the compiler vectorizes" begin
     wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
-    simd = ReactiveKernels._vector_doubles() >= 2
-    # A square is a vectorizable product. With forced bounds checks its
-    # LLVM can also contain a call to throw_boundserror, which rules it
-    # out of the call-free loops RK selects below.
-    @test _has_vector_doubles(square_sum) == simd
+    # With forced bounds checks Julia 1.12.7 emitted a scalar square loop
+    # and two-wide arithmetic in the softplus probe. Compare both readings
+    # of the same loop. The checks below also require a call-free loop
+    # before the kernel can select the vector helper beside that square.
+    square = _loop_llvm(square_sum)
+    native = ReactiveKernels._llvm_code(square_sum, Tuple{Vector{Float64}})
+    @test !isempty(square) && !isempty(native)
+    @test _loop_width(square) == _loop_width(native)
+    println("Square width from code_llvm ", _loop_width(square), ", from ReactiveKernels ",
+            _loop_width(native), ", softplus probe ", ReactiveKernels._vector_doubles())
     @test !_vector_loop(bare_root_sum) && !_vector_loop(log_sum)
     for (kernel, loop) in ((beside_square, square_sum), (beside_cube, cube_sum), (beside_fourth, fourth_sum),
                            (beside_float_power, float_power_sum), (beside_root, root_sum),
