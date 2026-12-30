@@ -75,7 +75,11 @@ function _reactive_cell_kernel(plan::Plan, r::Recipe)
     one = Plan(copied, Value[position, r.inputs...], Value[cell], Recipe[recipe],
                Dict{ValueId,Recipe}(canon_id(copied, cell.id) => recipe), r.cost,
                Recipe[recipe], InputCheck[])
-    _prepare_plan(one)
+    kernel = _prepare_plan(one)
+    # An indexed update stores the cell directly, bypassing the whole
+    # plate's getter. Keep the entry before any later call can overwrite it.
+    i = findfirst(q -> q.id == r.id, plan.recipes)
+    haskey(_reused_recipes(plan), i) ? _KeptOperation(kernel) : kernel
 end
 
 _is_reactive_sum(op) = op === sum

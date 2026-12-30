@@ -414,6 +414,101 @@ end
     end
     @test vectorize(prepare(kernel; bound = (; w)); batched = :theta)(thetas) ≈ want
 end
+
+# A valid slot can be read again after another call has overwritten its result.
+const STATE_BUFFER = zeros(2)
+state_buffered(x) = (STATE_BUFFER .= 2 .* x .+ 0.25; STATE_BUFFER)
+@kernel rs_state(theta, w) = begin
+    a = state_buffered(w)
+    s = sum(theta .* a)
+    b = state_buffered(theta .+ 1)
+    y = s + sum(b)
+end
+@kernel rs_state_map(theta, w, g) = begin
+    a = map(g, (w,))
+    s = sum(theta .* a[1])
+    y = s + sum(g(theta .+ 1))
+end
+@testset "reactive slots across calls" for prep in (prepare_reactive, prepare_reactive_nonallocating)
+    for (spec, args, offset) in ((rs_state, (), 0.25), (rs_shared_record, (), 0.1),
+                                (rs_shared_entry, (), 0.1), (rs_shared_pair, (), 0.1),
+                                (rs_state_map, (buffered,), 0.1), (rs_state_map, (PROGRAM,), 0.1))
+        p = prep(spec; want = :y)
+        x, w = [0.4, 0.5], [1.0, 2.0]
+        reference(t) = sum(t .* (2 .* w .+ offset)) + sum(2 .* (t .+ 1) .+ offset)
+        for edit in (:set, :mutate, :touch)
+            theta = [0.1, 0.2]
+            state = p(theta, w, args...)
+            @test get!(state, spec.y) ≈ reference(theta)
+            if edit === :set
+                set!(state, spec.theta, x)
+            elseif edit === :mutate
+                mutate!(t -> copyto!(t, x), state, spec.theta)
+            else
+                copyto!(theta, x)
+                touch!(state, spec.theta)
+            end
+            @test get!(state, spec.y) ≈ reference(x)
+            @test get!(state, spec.s) ≈ sum(x .* (2 .* w .+ offset))
+            if spec === rs_state
+                @test get!(state, spec.a) == [2.25, 4.25]
+                @test get!(state, spec.b) == 2 .* (x .+ 1) .+ offset
+                set!(state, spec.w, [2.0, 3.0])
+                @test get!(state, spec.y) ≈ sum(x .* [4.25, 6.25]) + sum(2 .* (x .+ 1) .+ offset)
+            end
+        end
+    end
+end
+@kernel rs_state_plate(theta, w) = begin
+    a = plate(w) do x
+        buffered(x)
+    end
+    s = sum(theta .* a[1])
+    b = buffered(theta .+ 1)
+    y = s + sum(b)
+end
+@testset "an indexed update also keeps the cell" for prep in (prepare_reactive, prepare_reactive_nonallocating)
+    p = prep(rs_state_plate)
+    state = p([0.1, 0.2], [[1.0, 2.0]])
+    get!(state, rs_state_plate.y)
+    w, x = [0.7, 0.8], [0.4, 0.5]
+    mutate!(v -> (v[1] = w), state, rs_state_plate.w, 1)
+    @test get!(state, rs_state_plate.b) == fresh([1.1, 1.2])
+    set!(state, rs_state_plate.theta, x)
+    @test get!(state, rs_state_plate.y) ≈ sum(x .* fresh(w)) + sum(fresh(x .+ 1))
+    @test only(get!(state, rs_state_plate.a)) == fresh(w)
+end
+
+# The first call supplies the destination of every later update. Even a
+# registered destination method must never be handed the function's buffer.
+state_registered(x) = buffered(x)
+MutatingFunctions.apply!!(dest::V, ::typeof(state_registered), x::V) = (dest .= 2 .* x .+ 0.1; dest)
+function rs_update!(state, h, x, a)
+    set!(state, h, x)
+    get!(state, a)
+end
+function rs_check_slots(state, h, a, b, expected)
+    x = [0.4, 0.5]
+    first = get!(state, a)
+    last = get!(state, b)
+    @test first == expected([1.0, 2.0])
+    @test first !== last
+    @test first !== BUFFER && last !== BUFFER
+    @test rs_update!(state, h, x, a) === first
+    @test (@allocated rs_update!(state, h, x, a)) == 0
+    @test first == expected(x)
+    @test last == expected([3.0, 4.0])
+end
+@testset "typed reactive destinations" for op in (copy, buffered, state_registered)
+    graph = Graph()
+    h, w, a, b = (value!(graph, k, V) for k in (:h, :w, :a, :b))
+    add!(graph, h => a, op)
+    add!(graph, w => b, op)
+    p = prepare_reactive_nonallocating(graph; have = (h, w), want = (a, b))
+    rs_check_slots(p([1.0, 2.0], [3.0, 4.0]), statevalue(p, h), statevalue(p, a), statevalue(p, b),
+                   op === copy ? identity : fresh)
+end
+
 @kernel rs_batched_number(x::Float64, w::V) = begin a = buffered(w); s = x * a[1]; b = buffered(w .* x); y = s + b[2] end
 @testset "batched numbers" begin
     xs = [0.1, 0.5, 0.9]

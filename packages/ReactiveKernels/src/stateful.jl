@@ -446,16 +446,29 @@ end
 # any other operation is rewritten unless `simplify = false`. A plate whose
 # slot is reused in place writes its cells there; another such recipe keeps its
 # operation, which selects the in-place method (`_mutating_slots`).
-function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int})
+function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int}, reused)
     graph = plan.graph
     Tuple(begin
         in_place = length(recipe.outputs) == 1 &&
             get(index, canon_id(graph, only(recipe.outputs).id), 0) in mutating_slots
-        in_place ? (recipe.op isa _AuthoredPlateOp ?
+        op = in_place ? (recipe.op isa _AuthoredPlateOp ?
                     _reactive_native_op(plan, recipe; in_place) : recipe.op) :
             recipe.op isa _LoweredOnlyOp ? _reactive_native_op(plan, recipe) :
             _simplify() ? _stable_recipe_op(recipe) : recipe.op
-    end for recipe in plan.recipes)
+        # A valid slot outlives calls in other getters. Keep the result of the
+        # lowered operation, including the first value of an in-place slot.
+        _kept_operation(op, get(reused, i, false))
+    end for (i, recipe) in enumerate(plan.recipes))
+end
+
+# Give the destination method the original operation. A replacement buffer
+# can be the function's again. Even a refilled plate can hold borrowed entries.
+@inline _reactive_refill(apply, cache, op, args...) = apply(cache, op, args...)
+@inline function _reactive_refill(apply, cache, op::Union{_KeptOperation,_AskedOperation,_KeptEntries}, args...)
+    result = apply(cache, op.f, args...)
+    op isa _AskedOperation && !_brings_functions(args...) && return result
+    (result === cache || op isa _KeptEntries) && return _owned_entries(result)
+    _owned_into(cache, result)
 end
 
 # A type is a candidate for in-place reuse when it is a mutable, non-isbits
@@ -487,18 +500,24 @@ _reactive_inplace_destination(cache_apply, recipe::Recipe) = true
 # The slot indices whose single-output, owned producer recipe is selected for
 # in-place evaluation. Empty (so the AST is byte-identical to the pure program)
 # whenever no `cache_apply` was injected.
-function _mutating_slots(plan::Plan, graph::Graph, index, cache_apply, is_mutating)
-    slots = Set{Int}()
-    cache_apply === nothing && return slots
-    for recipe in plan.recipes
+function _mutating_slots(plan::Plan, graph::Graph, index, cache_apply, is_mutating, reused)
+    slots, copies = Set{Int}(), Set{Int}()
+    cache_apply === nothing && return slots, copies
+    for (i, recipe) in enumerate(plan.recipes)
         length(recipe.outputs) == 1 || continue
         output_id = canon_id(graph, only(recipe.outputs).id)
         _owned_output(plan, recipe, output_id) || continue
         is_mutating(recipe) || continue
-        _reactive_inplace_destination(cache_apply, recipe) || continue
-        push!(slots, index[output_id])
+        T = valtype(only(recipe.outputs))
+        if _reactive_inplace_destination(cache_apply, recipe)
+            push!(slots, index[output_id])
+        elseif get(reused, i, false) === true && isconcretetype(T) && T <: Array{<:Number}
+            # A private copy can be refilled even without a registered
+            # method. Keep the ordinary native lowering and stable rewrites.
+            push!(copies, index[output_id])
+        end
     end
-    slots
+    slots, copies
 end
 
 """
@@ -553,9 +572,9 @@ runs its own operation, which selects its in-place method.
 
 Selection is per recipe via `is_mutating(recipe)::Bool` (default: mutable/
 array-like outputs). With the MutatingFunctions hook a selected recipe is
-reused in place only when a registered `apply!!` method fills its slot for its
-declared port types; any other recipe recomputes on the pure path, because its
-first result may alias caller data that the generic fallback would overwrite.
+reused in place when a registered `apply!!` method fills its slot for its
+declared port types, or the slot keeps a private copy of a dense numeric array.
+Other recipes recompute on the pure path because their first result may alias caller data.
 The injected core hook is a single MF-agnostic callable
 `cache_apply(cache, op, args...) -> newcache`; `MutatingFunctions.apply!!`
 supplies it, and any conforming hand-written mutating op (including a
@@ -591,11 +610,15 @@ function _prepare_reactive_program(graph::Graph, have, want, cache_apply, is_mut
     token = Ref{Nothing}(nothing)
     handles = _state_handles(token, graph, values)
     recipe_index = Dict(recipe.id => i for (i, recipe) in enumerate(selected.recipes))
-    mutating_slots = _mutating_slots(selected, graph, index, cache_apply, is_mutating)
-    ops = _reactive_ops(selected, index, mutating_slots)
+    reused = _reused_recipes(selected)
+    mutating_slots, copies = _mutating_slots(selected, graph, index, cache_apply, is_mutating, reused)
+    ops = _reactive_ops(selected, index, mutating_slots, reused)
+    union!(mutating_slots, copies)
+    refill = isempty(mutating_slots) || isempty(reused) ? cache_apply :
+        (cache, op, args...) -> _reactive_refill(cache_apply, cache, op, args...)
     getters = Tuple(
         _prepare_getter(selected, index, recipe_index, canon_id(graph, value.id);
-                        cache_apply = cache_apply, mutating_slots = mutating_slots,
+                        cache_apply = refill, mutating_slots = mutating_slots,
                         ops = ops)
         for value in values
     )
