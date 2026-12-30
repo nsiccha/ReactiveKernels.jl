@@ -6788,9 +6788,16 @@ function _jax_declared_conversion(ctx, T, x::_PyVal; whole::Bool = false)
         x = _jax_with_origin(x, narrow ? nothing : x.origin.previous)
     end
     S isa Type && S <: T && return _jax_rounded(x, T)
-    if S isa Type && _jax_return_type(convert, Any[Type{T}, S]) === Union{}
+    R = S isa Type ? _jax_return_type(convert, Any[Type{T}, S]) : Any
+    if R === Union{}
         _jax_error("authored local conversion from ", S, " to ", T,
                    " has no returning Julia method", _jax_where(ctx))
+    end
+    if T isa Type && T <: Integer && !isconcretetype(T)
+        # Check the range of the concrete result of Julia's conversion method.
+        _jax_fixed_integer(R) ||
+            _jax_error("conversion of `", S, "` to `", T, "`", _jax_where(ctx))
+        return _jax_declared_conversion(ctx, R, x; whole)
     end
     E = T <: AbstractArray ? eltype(T) : T
     F = S isa Type && S <: AbstractArray ? eltype(S) : S
@@ -8247,8 +8254,8 @@ end
 # tracing: `_jax_static_scalar!` records its keys, for the module emitted
 # again with them as `StaticInt`s, and gives this emission a known copy.
 const _JAX_SCALAR_ARITHMETIC = Base.IdSet{Any}(Any[+, -, *, /, \, ^, div, rem, mod, fld, cld,
-    abs, abs2, sign, inv, min, max, muladd, fma, float, exp, log, sqrt, cbrt, log1p, expm1,
-    log2, log10, exp2, Base.literal_pow, Base.add_sum, Base.mul_prod, identity, zero, one,
+    signed, unsigned, widemul, abs, abs2, sign, inv, min, max, muladd, fma, float, exp, log, sqrt, cbrt,
+    log1p, expm1, log2, log10, exp2, Base.literal_pow, Base.add_sum, Base.mul_prod, identity, zero, one,
     _rw_float])
 _jax_number_type(v::_PyVal) = _jax_is_type_value(v) && v.T.parameters[1] isa Type &&
     v.T.parameters[1] <: Number
@@ -9829,14 +9836,18 @@ end
 # `UInt64` holds their magnitudes.
 const _JAX_SIGNED_DIVISION = raw"""
 def _rk_signed_division(x, y, operation, dtype):
-    # Julia's `div(x, y)`, `rem(x, y)` or `mod(x, y)` of a uint64 and a signed integer.
+    # Divide magnitudes so a negative operand and a large unsigned one both stay exact.
     x, y = jnp.asarray(x), jnp.asarray(y)
-    a, b = x.astype(jnp.uint64), y.astype(jnp.uint64)
+    unsigned = jnp.result_type(jnp.uint64)
+    a, b = x.astype(unsigned), y.astype(unsigned)
     a = jnp.where(x < 0, jnp.negative(a), a)
     b = jnp.where(y < 0, jnp.negative(b), b)
     differ = (x < 0) != (y < 0)
-    if operation == "div":
+    if operation in ("div", "fld", "cld"):
         r, negative = jnp.floor_divide(a, b), differ
+        if operation != "div":
+            # Round away from zero only for an inexact negative floor or positive ceiling.
+            r = r + ((r * b != a) & (differ == (operation == "fld")))
     else:
         r, negative = jnp.fmod(a, b), x < 0
         if operation == "mod":
@@ -9850,8 +9861,10 @@ _jax_no_negative(a::_PyVal) =
 _jax_division_type(x::_PyVal, y::_PyVal) = !(UInt64 in (_jax_eltype(x.T), _jax_eltype(y.T))) ? Int64 :
     _jax_no_negative(x) && _jax_no_negative(y) ? UInt64 : nothing
 function _jax_signed_division(ctx::_JaxContext, f, x::_PyVal, y::_PyVal, @nospecialize(R))
-    helper = _jax_helper!(ctx, "_rk_signed_division", _JAX_SIGNED_DIVISION)
-    dtype = ctx.host === nothing ? _jax_dtype(R) : _host_dtype(R)
+    known = _jax_known(ctx, x) && _jax_known(ctx, y)
+    emit = known ? _host_helper! : _jax_helper!
+    helper = emit(ctx, "_rk_signed_division", _JAX_SIGNED_DIVISION)
+    dtype = known ? _host_dtype(R) : _jax_dtype(R)
     helper * "(" * join((x.code, y.code, repr(string(f)), dtype), ", ") * ")"
 end
 # `rem(x, y)` and `mod(x, y)`. Of integers of two types both have the value that
@@ -11091,6 +11104,39 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(div), args::Vector{_PyVal
                                 "), jnp.asarray(" * b.code * ", dtype=" * _jax_dtype(W) * "))", W), R)
 end
 
+# `signed` and `unsigned` preserve the bits, unlike checked `convert`.
+for f in (signed, unsigned)
+    @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        S = length(args) == 1 ? only(args).T : nothing
+        S isa Type && (S === Bool || _jax_fixed_integer(S)) || return _jax_traceable_or_lowered(ctx, $f, args)
+        R = _jax_return_type($f, Any[S])
+        R === S && return only(args)
+        _jax_typed_result(R, args, "jnp.asarray(" * only(args).code * ").astype(" * _jax_dtype(R) * ")")
+    end
+end
+# With opposite signedness Julia keeps the dividend's signedness, even for
+# a negative quotient. With equal signedness it promotes before checking overflow.
+for f in (fld, cld)
+    @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        length(args) == 2 && all(a -> _jax_fixed_integer(a.T), args) && args[1].T !== args[2].T ||
+            return _jax_traceable_or_lowered(ctx, $f, args)
+        X, Y = args[1].T, args[2].T
+        x, y = (X <: Signed) == (Y <: Signed) ? _jax_common_integers(ctx, args) : args
+        _jax_integer_divisor!(ctx, div, x, y)
+        R = _jax_return_type($f, Any[X, Y])
+        _PyVal(_jax_signed_division(ctx, $f, x, y, R), R, x.static && y.static)
+    end
+end
+# `widemul(x, y)` of integers: both in the type of the product, which holds it.
+function _jax_function_call(ctx::_JaxContext, ::typeof(widemul), args::Vector{_PyVal})
+    length(args) == 2 && all(a -> _jax_fixed_integer(a.T), args) ||
+        return _jax_traceable_or_lowered(ctx, widemul, args)
+    W = _jax_return_type(widemul, Any[a.T for a in args])
+    _jax_fixed_integer(W) || _jax_error("`widemul` of `", args[1].T, "` and `", args[2].T,
+                                        "` requires `", W, "`, which JAX cannot represent", _jax_where(ctx))
+    _jax_call(ctx, *, _vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args))
+end
+
 # `x in t` for a scalar `x` and a tuple of scalars `t`: Python's `in` when
 # both are known while tracing (a shape test `size(x, 1) in (1, K)` decides
 # then), else `jnp.isin`.
@@ -11776,13 +11822,14 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(float), args::Vector{_PyV
     _jax_result(float, args, "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")")
 end
 # `convert(T, x)`: `x` itself when it is a `T` already (`convert(::Type{T}, x::T)`
-# returns `x`), else, to a concrete float or integer type, the conversion `T(x)`.
+# returns `x`), else use the checked conversion to Julia's result type.
 function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_PyVal})
     T = length(args) == 2 ? _jax_type_of_value(args[1]) : nothing
     x = args[end]
     T isa Type && x.T isa Type || return _jax_traceable_or_lowered(ctx, convert, args)
     x.T <: T && return _jax_rounded(x, T)
-    isconcretetype(T) && T <: Union{AbstractFloat,Integer} && x.T <: Real &&
+    (isconcretetype(T) || T === Signed || T === Unsigned || T === Integer) &&
+        T <: Union{AbstractFloat,Integer} && x.T <: Real &&
         return _jax_declared_conversion(ctx, T, x)
     _jax_traceable_or_lowered(ctx, convert, args)
 end
