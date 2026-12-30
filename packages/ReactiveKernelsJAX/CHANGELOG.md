@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.35
+
+- Re-export JAX modules that call `rk_ode_rk45_tol` inside a branch.
+  Floating-point inputs used only by the branch condition could dilute the
+  sensitivity error estimate and change the step count and saved states.
+  RK45 now excludes arguments and captures unused by the right-hand side.
+
 ## 0.1.34
 
 - **Fixed** `jax_source` now translates `signed`, `unsigned`, `widemul` and mixed integer
