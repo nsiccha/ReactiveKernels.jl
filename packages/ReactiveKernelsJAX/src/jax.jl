@@ -9952,13 +9952,23 @@ def _rk_rem_nearest(x, y):
     r = jnp.where(2 * r > p, jnp.where(2 * (r - p) >= p, r - p - p, r - p), r)
     return jnp.where(x < 0, -r, r)
 """
+# A remainder of floats by the helper `name`. That of values known while tracing stays known: NumPy
+# computes it.
+function _jax_float_remainder(ctx::_JaxContext, name, text, x::_PyVal, y::_PyVal)
+    known = _jax_known(ctx, x) && _jax_known(ctx, y)
+    helper = (known ? _host_helper! : _jax_helper!)(ctx, name, text)
+    code = helper * "(" * _jax_args(_PyVal[x, y]) * ")"
+    known || return code
+    E = _jax_return_type(rem, Any[_jax_eltype(x.T), _jax_eltype(y.T)])
+    _host_float_value(code, _jax_is_array(x.T) || _jax_is_array(y.T) ? Vector{E} : E)
+end
 # `rem(x, y)` and `mod(x, y)`. Of integers of two types both have the value that
 # `Int64`s give, in a type of their own (`mod(n, 7)` of an `Int32` n is an `Int64`).
 function _jax_remainder_code(ctx::_JaxContext, f, x::_PyVal, y::_PyVal; broadcast = nothing)
     X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
-    name = f === mod && _JAX_MOD_KEEPS_FINITE && Y isa Type && Y <: AbstractFloat && !_jax_finite_literal(y) ?
-        _jax_helper!(ctx, "_rk_mod", _JAX_MOD) : _JAX_ELEMENTWISE[f]
-    call(x, y) = name * "(" * _jax_args(_PyVal[x, y]) * ")"
+    keeps_finite = f === mod && _JAX_MOD_KEEPS_FINITE && Y isa Type && Y <: AbstractFloat && !_jax_finite_literal(y)
+    call(x, y) = keeps_finite ? _jax_float_remainder(ctx, "_rk_mod", _JAX_MOD, x, y) :
+        _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
     mixed = _jax_mixed_integers((x, y))
     R = mixed ? _jax_return_type(f, Any[X, Y]) : nothing
     if mixed && _jax_fixed_integer(R)
@@ -11724,8 +11734,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal
     length(args) == 3 && args[3].T === RoundingMode{:Nearest} && args[1].T === args[2].T &&
         args[1].T isa Type && args[1].T <: Union{Float32,Float64} ||
         return _jax_traceable_or_lowered(ctx, rem, args)
-    _jax_result(rem, args, _jax_helper!(ctx, "_rk_rem_nearest", _JAX_REM_NEAREST) * "(" *
-        _jax_args(args[1:2]) * ")")
+    _jax_result(rem, args, _jax_float_remainder(ctx, "_rk_rem_nearest", _JAX_REM_NEAREST, args[1], args[2]))
 end
 
 # `round(x, mode)` of a floating-point number is one too. Base has an LLVM instruction for each of

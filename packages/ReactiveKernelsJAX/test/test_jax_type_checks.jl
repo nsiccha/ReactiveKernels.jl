@@ -393,6 +393,19 @@ end
 @kernel modulo(c::Float64, d::Float64) = begin r = mod(c, d) end
 @kernel quotients(c::Vector{Float64}, d::Vector{Float64}) = begin r = sum(cld.(c, d) .+ mod.(c, d)) end
 @kernel whole_remainder(c::Int64, d::Int64) = begin r = 100 * rem(c, d, RoundUp) + rem(c, d, RoundNearest) end
+# Both numbers are known while tracing, so the remainder is too: it can decide a branch.
+@kernel known_remainder(c::Float64) = begin
+    a, b = 7.5, 2.0
+    r = rem(a, b, RoundNearest) > 0 ? c : c^2
+end
+@kernel known_modulo(c::Float64) = begin
+    a, b = -1.5, Inf
+    r = mod(a, b) < 0 ? c : c^2
+end
+@kernel known_single(c::Float32) = begin
+    a, b = 7.5f0, 2.0f0
+    r = c * rem(a, b, RoundNearest)
+end
 @kernel prepared_remainder(a::Float64, c::Float64, d::Float64) = begin
     b = rem(c, d, RoundNearest) + cld(c, d) + mod(c, d)
     r = a * b
@@ -1050,5 +1063,8 @@ end
                        [case(K.raised_by_float, (3, 0.3)), case(K.modulo, (-1.0, Inf)), case(K.modulo, (-1.0, 0.3)),
                         case(K.quotients, ([3.0, -7.5, -7.0], [0.3, 0.1, 2.0])), case(K.whole_remainder, (7, 2)),
                         case(K.whole_remainder, (-9007199254740993, 4)),
+                        case(K.known_remainder, (3.0,); have = (:c,), grad = 6.0),
+                        case(K.known_modulo, (3.0,); have = (:c,), grad = mod(-1.5, Inf) < 0 ? 1.0 : 6.0),
+                        case(K.known_single, (3.0f0,); have = (:c,), grad = -0.5),
                         case(K.prepared_remainder, (1.5, -7.5, 0.1); have = (:a, :c, :d), data = (:c, :d), grad = true)]])
 end
