@@ -796,6 +796,7 @@ function _rw_rebinds(found::IdDict{Expr,Any}, name::Symbol, ex)
         return !own && _rw_rebinds(found, name, ex.args[2])
     end
     (ex.head === :(=) || _write_updating(ex.head)) && name in _rw_binds!(Symbol[], ex.args[1]) && return true
+    ex.head === :try && ex.args[2] === name && return true
     name in _rw_written_names(found, ex) || haskey(_rw_mutated!(Dict{Symbol,Int}(), ex, nothing), name) ||
         _any_of(a -> _rw_rebinds(found, name, a), ex.args)
 end

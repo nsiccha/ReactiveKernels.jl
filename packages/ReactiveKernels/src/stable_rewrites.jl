@@ -1109,11 +1109,12 @@ end
 # `authored` is the value with the names that the program gives its operands. `value` can read them
 # under names of their own (`_rw_keep_operands`), which hold the same arrays where no copy is needed.
 function _rw_define!(scope, name::Symbol, value, authored = nothing)
-    # A name that a function of the body assigns can change with any call.
+    # A name that a function of the body assigns can change with any call, and
+    # `a = exp(a)` reads what `a` was before.
     unsteady = scope.writes.unsteady
-    isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value) ||
-                           _rw_reads_any(unsteady, authored)) ||
-        (value = _RwOuter())
+    computed = value isa _RwRounding ? value.rhs : value
+    reads(names) = _rw_reads_any(names, computed) || _rw_reads_any(names, authored)
+    (reads((name,)) || !isempty(unsteady) && (name in unsteady || reads(unsteady))) && (value = _RwOuter())
     _rw_set!(scope, name, value)
     _rw_index_reads!(scope, name, value, value isa _RwRounding ? value.rhs : value)
     _rw_index_reads!(scope, name, value, authored)
@@ -1156,12 +1157,13 @@ function _rw_invalidate_rounded!(scope, raw::Symbol, rhs)
     end
 end
 
-function _rw_drop_stale!(scope, ctx, assigned)
+function _rw_drop_stale!(scope, assigned)
     since = _rw_since(scope.writes, assigned)
     since == typemax(Int) || _rw_drop_definitions!(scope, since)
     isempty(scope.readers) && return
+    # One assignment is enough: the name can be a parameter.
     for name in assigned
-        get(ctx.counts, name, 0) >= 2 && _rw_invalidate!(scope, name)
+        _rw_invalidate!(scope, name)
     end
 end
 
@@ -2046,12 +2048,12 @@ function _rw_plate_expr(ex, plate, ctx, scope)
     # index readable by existing cell-read rewrites, but never loop-invariant.
     _rw_set!(scope, plate.index, nothing)
     # Every arm's cells share the loop's one prelude.
-    rewritten = Any[_rw_expr(body,
-                             _RwContext(ctx.recipes, _rw_cell_counts(body, ctx.counts, scope.writes),
-                                        ctx.params, ctx.reads, ctx.hoisted, ctx.loops,
-                                        ctx.parts, ctx.vectorize_cells, ctx.named,
-                                        ctx.program),
-                             scope) for body in plate.bodies]
+    rewritten = Any[_rw_inner_scope(body,
+                                    _RwContext(ctx.recipes, _rw_cell_counts(body, ctx.counts, scope.writes),
+                                               ctx.params, ctx.reads, ctx.hoisted, ctx.loops,
+                                               ctx.parts, ctx.vectorize_cells, ctx.named,
+                                               ctx.program),
+                                    scope) for body in plate.bodies]
     _rw_restore!(scope, mark)
     pop!(ctx.loops)
     # Before the cell's vector forms are chosen: they read its final statements.
@@ -2450,6 +2452,9 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         _rw_count_name!(counts, writes, ex.args[1], 1)
     elseif (_write_updating(ex.head) || _symbol_in(ex.head, _RW_DOTTED_UPDATES)) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 2)
+    elseif ex.head === :try && ex.args[2] isa Symbol
+        # `catch a` assigns what was thrown to the `a` of the body, if it has one.
+        _rw_count_name!(counts, writes, ex.args[2], 2)
     end
     # A name whose value is written in place (`x[i] = v`, `x .= v`, a mutating
     # `f!(x, …)` call) no longer holds what its assignment computed: never a
@@ -2505,6 +2510,8 @@ function _rw_closure_assigned!(counts::Dict{Symbol,Int}, ex, writes)
     ex.head in (:quote, :inert) && return counts
     if ex.head === :(=) || _write_updating(ex.head)
         foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], ex.args[1]))
+    elseif ex.head === :try && ex.args[2] isa Symbol
+        _rw_count_name!(counts, writes, ex.args[2], 2)
     end
     foreach(a -> _rw_closure_assigned!(counts, a, writes), ex.args)
     counts
@@ -2516,8 +2523,35 @@ function _rw_enter_loop!(scope, ctx, assigned, hoisted)
             _rw_set!(scope, name, _RwOuter())
         end
     else
-        _rw_drop_stale!(scope, ctx, assigned)
+        _rw_drop_stale!(scope, assigned)
     end
+end
+
+# `ex`, a part of the program with a scope of its own. A name that it declares
+# (`local a`, wherever that stands in it) is another variable than outside.
+_rw_inner_scope(ex, ctx::_RwContext, scope::_RwScope) = ex isa Expr ?
+    _rw_with_own_names(_rw_expr, ex, ctx, scope, _kernel_explicit_locals!(Set{Symbol}(), ex)) : ex
+# `rewrite(ex, ctx, scope)` where `names` are other variables than outside: no
+# definition from outside is of such a name or reads it, and nothing that reads
+# it is computed before a loop outside.
+function _rw_with_own_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, names::Set{Symbol}) where {F}
+    isempty(names) && return rewrite(ex, ctx, scope)
+    loop = isempty(ctx.loops) ? nothing : last(ctx.loops)
+    before_loop(name) = loop !== nothing &&
+        (name in loop.available || loop.plate !== nothing && name in loop.plate.available)
+    filter!(name -> haskey(scope.defs, name) || haskey(scope.readers, name) || before_loop(name), names)
+    isempty(names) && return rewrite(ex, ctx, scope)
+    mark = _rw_mark(scope)
+    for name in names
+        _rw_invalidate!(scope, name)
+        haskey(scope.defs, name) && _rw_set!(scope, name, _RwAbsent())
+    end
+    stays = _any_of(before_loop, names)
+    stays && push!(ctx.loops, _rw_barrier())
+    result = rewrite(ex, ctx, scope)
+    stays && pop!(ctx.loops)
+    _rw_restore!(scope, mark)
+    result
 end
 
 # Every recursive call leaves the surrounding definitions as it found them.
@@ -2533,30 +2567,9 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         return _rw_block(ex, ctx, scope)
     elseif head === :let
         length(ex.args) == 2 || return ex
-        bindings = _rw_expr(ex.args[1], ctx, scope)
-        # Resolve rounding aliases in the outer scope before shadowing any of them.
-        bound = Tuple{Symbol,Any}[]
-        for b in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
-            a = _rw_assignment(b)
-            a === nothing || push!(bound, (a[1], _rw_same_name(a[2], env)))
-        end
-        mark = _rw_mark(scope)
-        body_writes = _rw_assigned(scope.writes, ex.args[2])
-        for (name, value) in bound
-            # The body can give the name another value.
-            _symbol_in(name, body_writes) && _rw_rebinds(scope.writes.found, name, ex.args[2]) &&
-                (value = _RwOuter())
-            # A definition reading an outer name the binding shadows no
-            # longer reads what that name means inside.
-            _rw_invalidate!(scope, name)
-            _rw_define!(scope, name, value, value isa _RwRounding ? value.raw : nothing)
-            value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
-        end
-        since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
-        since == typemax(Int) || _rw_drop_definitions!(scope, since)
-        body = _rw_expr(ex.args[2], ctx, scope)
-        _rw_restore!(scope, mark)
-        return Expr(:let, bindings, body)
+        bare = Set{Symbol}()
+        foreach(b -> union!(bare, _rw_bare_names(b)), Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]])
+        return _rw_with_own_names(_rw_let_expr, ex, ctx, scope, bare)
     elseif head in (:if, :elseif, :&&, :||)
         args = Any[_rw_expr(ex.args[1], ctx, scope)]
         loops = copy(ctx.loops)
@@ -2582,9 +2595,10 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         # the body assigned, so no definition reading such a name reaches it.
         mark = _rw_mark(scope)
         _rw_enter_loop!(scope, ctx, assigned, head === :for && ctx.hoisted)
-        condition = head === :for ? ex.args[1] : _rw_expr(ex.args[1], ctx, scope)
+        condition = head === :for ? ex.args[1] : head === :while ? _rw_expr(ex.args[1], ctx, scope) :
+            _rw_inner_scope(ex.args[1], ctx, scope)
         result = Expr(head, condition,
-            Any[_rw_expr(a, ctx, scope) for a in ex.args[2:end]]...)
+            Any[_rw_inner_scope(a, ctx, scope) for a in ex.args[2:end]]...)
         _rw_restore!(scope, mark)
         empty!(ctx.loops)
         append!(ctx.loops, loops)
@@ -2621,6 +2635,38 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         return _rw_call_expr(ex, ctx, scope)
     end
     Expr(head, Any[_rw_expr(a, ctx, scope) for a in ex.args]...)
+end
+# The names that a binding of a `let` gives no definition: `let a`, `let a::T`,
+# `let (a, b) = t` and `let a(x) = …`.
+_rw_bare_names(b) = _rw_assignment(b) === nothing ? _kernel_explicit_locals!(Set{Symbol}(), Expr(:local, b)) : Set{Symbol}()
+function _rw_let_expr(ex::Expr, ctx::_RwContext, scope::_RwScope)
+    env = scope.defs
+    bindings = _rw_expr(ex.args[1], ctx, scope)
+    # Resolve rounding aliases in the outer scope before shadowing any of them.
+    bound = Tuple{Symbol,Any}[]
+    for b in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
+        a = _rw_assignment(b)
+        a === nothing ? foreach(name -> push!(bound, (name, _RwAbsent())), _rw_bare_names(b)) :
+            push!(bound, (a[1], _rw_same_name(a[2], env)))
+    end
+    mark = _rw_mark(scope)
+    body_writes = _rw_assigned(scope.writes, ex.args[2])
+    for (name, value) in bound
+        # A definition reading an outer name the binding shadows no
+        # longer reads what that name means inside.
+        _rw_invalidate!(scope, name)
+        value isa _RwAbsent && continue
+        # The body can give the name another value.
+        _symbol_in(name, body_writes) && _rw_rebinds(scope.writes.found, name, ex.args[2]) &&
+            (value = _RwOuter())
+        _rw_define!(scope, name, value, value isa _RwRounding ? value.raw : nothing)
+        value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
+    end
+    since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
+    since == typemax(Int) || _rw_drop_definitions!(scope, since)
+    body = _rw_inner_scope(ex.args[2], ctx, scope)
+    _rw_restore!(scope, mark)
+    Expr(:let, bindings, body)
 end
 function _rw_call_expr(ex::Expr, ctx::_RwContext, scope::_RwScope)
     arms = _rw_number_arms(ex, ctx, scope)
@@ -2832,7 +2878,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     for st in ex.args
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
-        _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st))
+        _rw_drop_stale!(scope, _rw_assigned(scope.writes, st))
         new = _rw_expr(st, ctx, scope)
         parts = _rw_name_operands(new, ctx, env)
         for part in (parts isa Tuple ? parts : copy(parts))
