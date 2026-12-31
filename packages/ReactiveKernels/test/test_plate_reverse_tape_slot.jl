@@ -284,11 +284,13 @@ end
 # vector is shorter than the slot's is written past its end by the next call
 # through its preparation, which no bounds check sees.
 #
-# An Enzyme without the repair below can refuse the derivative of the rule,
-# which stores a constant operand in active memory (registered 0.13.244 does on
-# Julia 1.10, not on 1.12). Preparation then warns and differentiates the plate
-# without the rule, so no slot is left to check, and the values must be right
-# all the same.
+# Registered Enzyme can refuse the derivative of the rule. Version 0.13.244 does on
+# Julia 1.10, where the rule stores a constant operand in active memory, and on 1.13
+# and 1.14, at a choice between a constant and an active number, but not on 1.12.
+# Preparation then warns and differentiates the plate without the rule, so no slot is
+# left to check, and the values must be right all the same. Enzyme's `dogfood` line
+# keeps the rule on 1.10, 1.12 and 1.13. The repair below is the one for Julia 1.10
+# and tells the two lines apart.
 const HVP_KEEPS_RULE = isdefined(Enzyme, :has_dogfood_repair) &&
     Enzyme.has_dogfood_repair(:constant_argument_stores)
 @testset "a Hessian-vector operator's tape slot and its shadows hold vectors of one length, $n cells" for (n, grouped_run) in
