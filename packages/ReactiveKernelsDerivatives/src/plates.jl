@@ -75,8 +75,11 @@ function cell_inputs(b::Builder, r::Recipe, inputs)
     cell, values, like
 end
 
-"The steps of a plate. Its result is an array with an entry for each cell."
-function plate!(b::Builder, r::Recipe, inputs)
+"""
+The steps of a plate. Its result is an array with an entry for each cell. Where they become a
+loop, it computes the entries of the arrays `in_pass` itself (`made_in_a_pass`).
+"""
+function plate!(b::Builder, r::Recipe, inputs, in_pass = Symbol[])
     cell, values, like = cell_inputs(b, r, inputs)
     id(v) = canon_id(cell.graph, v.id)
     foreach(v -> (a = values[id(v)]; a isa Union{Each,Column} && same_cells!(b, like, a isa Each ? a.name : a.cells)), cell.have)
@@ -104,7 +107,18 @@ function plate!(b::Builder, r::Recipe, inputs)
             take_back!(b, before)
         end
     end
-    name = region_of!(inner -> cells_in_a_loop!(inner, r, cell, values, each), b, Any[only_name(r)])
+    in_a_loop(in_pass) = region_of!(inner -> cells_in_a_loop!(inner, r, cell, values, each; in_pass), b, Any[only_name(r)])
+    # What the cells share may have asked an array for its size, and then it is made in any case.
+    in_pass = filter(x -> reads_of(b, x) == 0, in_pass)
+    name = isempty(in_pass) ? nothing : try
+        in_a_loop(in_pass)
+    catch e
+        # What this alone cannot do, the loop over the finished array may.
+        e isa GradientError || rethrow()
+        take_back!(b, before)
+        nothing
+    end
+    name === nothing && (name = in_a_loop(Symbol[]))
     shaped_like!(b, name, like)
 end
 has_rows(b::Builder, a::Each) = eltype(b.types[a.name]) <: AbstractArray

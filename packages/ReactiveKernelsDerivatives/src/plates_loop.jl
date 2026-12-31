@@ -5,9 +5,10 @@
 
 """
 The cells of the plate `r` as one loop, which runs `recipes` in every pass. `values`
-says what a cell starts from: an `Each` is read anew for each cell.
+says what a cell starts from: an `Each` is read anew for each cell, or computed there if its
+array is one of `in_pass`.
 """
-function cells_in_a_loop!(b::Builder, r::Recipe, cell, values, recipes)
+function cells_in_a_loop!(b::Builder, r::Recipe, cell, values, recipes; in_pass = Symbol[])
     id(v) = canon_id(cell.graph, v.id)
     each = [id(v) for v in cell.have if values[id(v)] isa Union{Each,Column}]
     array_of(a) = a isa Column ? a.each : a.name
@@ -15,7 +16,7 @@ function cells_in_a_loop!(b::Builder, r::Recipe, cell, values, recipes)
     for x in arrays
         b.types[x] <: AbstractVector || refuse("a plate over a ", b.types[x], " whose cells take more than elementwise steps")
     end
-    in_one_loop!(b, arrays, only_name(r)) do body, entry
+    in_one_loop!(b, arrays, only_name(r); in_pass) do body, entry
         inside = copy(values)
         foreach(i -> inside[i] = entry[array_of(values[i])], each)
         foreach(q -> cell_recipe!(body, cell, inside, q), recipes)
@@ -28,20 +29,25 @@ end
 
 One loop over the entries of `arrays`, which have one length. `value(body, entry)`
 writes the steps of one pass and gives what the new array holds there; `entry` has
-the entry of each array. The builder has to be that of a region.
+the entry of each array. The builder has to be that of a region. The arrays `in_pass` are not
+read: each pass computes their entries from those of the arrays behind them.
 """
-function in_one_loop!(value, b::Builder, arrays, base)
+function in_one_loop!(value, b::Builder, arrays, base; in_pass = Symbol[])
     b.apart = b.in_cells = true
-    parts = Dict{Symbol,Any}(x => entries!(b, x) for x in arrays[1:1])
-    passes = first(parts[first(arrays)])
-    for x in arrays[2:end]
+    computed = filter(in(in_pass), arrays)
+    read = unique(Symbol[y for x in arrays for y in (x in computed ? arrays_behind(b, x) : (x,))])
+    parts = Dict{Symbol,Any}(x => entries!(b, x) for x in read[1:1])
+    passes = first(parts[first(read)])
+    for x in read[2:end]
         parts[x] = entries!(b, x)
         passes = write!(b, common_length, passes, columns_in(b, x) === nothing ? x : first(parts[x]); base = :n)
     end
     array = Ref{Any}(nothing)
     loop!(b, passes, Symbol[], Any[]) do body, k, _
-        body.definitions[k] = AnyOrder(arrays)
-        a = value(body, Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in arrays))
+        body.definitions[k] = AnyOrder(read)
+        entry = Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in read)
+        foreach(x -> entry[x] = entry_behind!(body, x, entry), computed)
+        a = value(body, entry)
         T = atom_type(body, a)
         T <: AbstractFloat && isconcretetype(T) || refuse("a plate whose cells give a ", T)
         # The array is made before the loop, by the time its entries' type is known.
@@ -50,6 +56,57 @@ function in_one_loop!(value, b::Builder, arrays, base)
         Any[]
     end
     array[]
+end
+
+# --- an array that only the loop reads ------------------------------------------------------
+
+# With `mean = a .+ b .* x`, a loop over the entries of `mean` writes a slope for each of them
+# into an array, and those of `a` and `b` are sums over it: several passes over the rows, where
+# the density makes one. If the pass computes its entry of `mean` itself, the gradient flows
+# into numbers alone, and the loop adds up their slopes as it goes.
+
+"How many times the steps of `b` read `x`."
+reads_of(b::Builder, x::Symbol) = (uses = Dict{Symbol,Int}(); foreach(s -> count_names!(uses, s), b.steps); get(uses, x, 0))
+
+"""
+The arrays among the `inputs` of the plate `r` whose entries its loop may compute itself. They
+are made of sums, differences, products and quotients of data and of numbers that the gradient
+flows through, and nothing but this plate reads them. In 32 bits the array stays: a running sum
+of the slopes has fewer digits than the `sum` over an array of them. Behind them are at most
+`COLUMNS_IN_A_PASS` arrays of data.
+"""
+function made_in_a_pass(b::Builder, p, values, r::Recipe, inputs)
+    outputs = [v for q in p.recipes for v in q.outputs]
+    # Another value of the plan can have the same steps behind it, also one that is read later.
+    alone(x) = all(v -> get(values, canon_id(p.graph, v.id), nothing) !== x || read_by_one(p, values, v), outputs)
+    made = Symbol[x for (v, x) in zip(r.inputs, inputs) if x isa Symbol && is_active(b, x) && is_array(b.types[x]) &&
+        read_by_one(p, values, v) && from_numbers(alone, b, x, 0)]
+    length(unique(Symbol[y for x in made for y in arrays_behind(b, x)])) <= COLUMNS_IN_A_PASS ? made : Symbol[]
+end
+# Counted on a Zen 3 for a normal density over 4,340 rows, on Julia 1.10 and 1.12: at four columns one loop takes no
+# more instructions for a row than passes with an array in between, where Julia runs their dotted lines several entries
+# at a time (8.4 to 8.5, 8.1 to 9.6). At five it takes more (10.5 to 9.3, 12.2 to 11.4), at ten twice as many on 1.10.
+const COLUMNS_IN_A_PASS = 4
+function from_numbers(alone, b::Builder, x::Symbol, reads::Int)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && s.dotted && any(f -> f === s.f, (+, -, *, /)) && b.types[x] === Vector{Float64} || return false
+    any(step -> step === s, b.steps) && reads_of(b, x) == reads && alone(x) || return false
+    all(s.args) do a
+        T = atom_type(b, a)
+        # Data stays as it is, also what is computed from it: an array of one entry can stand beside others there.
+        is_active(b, a) || return is_number(T) || a isa Symbol && T <: AbstractVector{<:Number}
+        T === Float64 || is_array(T) && from_numbers(alone, b, a, 1)
+    end
+end
+is_made_of_more(b::Builder, a) = is_active(b, a) && is_array(b.types[a])
+"The arrays of data that the entries of `x` are computed from."
+arrays_behind(b::Builder, x::Symbol) = Symbol[y for a in b.definitions[x].args if is_array(atom_type(b, a))
+    for y in (is_made_of_more(b, a) ? arrays_behind(b, a) : (a,))]
+"The steps that give the entry of `x` in this pass, from the `entry` of each array behind it."
+function entry_behind!(body::Builder, x::Symbol, entry)
+    s = body.definitions[x]
+    args = Any[!(a isa Symbol) || !is_array(body.types[a]) ? a : is_made_of_more(body, a) ? entry_behind!(body, a, entry) : entry[a] for a in s.args]
+    call!(body, s.f, s.ref, args; base = x, as_written = true)
 end
 
 # A plate in the cell is a loop in the loop, in the same region: the gradient of what
