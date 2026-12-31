@@ -66,7 +66,8 @@ end
     smallest = reduce(min, M'; dims = 1, init = from)
     count = reduce(+, N; dims = d, init = 3)
 end
-const REDUCED = (:lse, :lse1, :lse2, :lse_int, :total, :product, :largest, :smallest, :count)
+const REDUCED = (:lse, :lse1, :lse2, :lse_int, :total, :product, :count)
+const EXTREMES = (:largest, :smallest)
 
 @kernel read_at(M::Matrix{Float64}, x::Vector{Float64}, K::Matrix{Int}, p::Vector{Int}) = begin
     entries = M[K]
@@ -139,16 +140,21 @@ end
     out = eachcol(M)
 end
 
-# Of one type and shape; `exp` may differ from Julia's in the last bits.
+# Of one type and shape, entry by entry; `exp` may differ from Julia's in the last bits.
+# A zero has Julia's sign.
 agree(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(agree, a, b))
-agree(a::AbstractArray, b::AbstractArray) = eltype(a) === eltype(b) && size(a) == size(b) && isapprox(a, b; rtol = 1e-14, nans = true)
-agree(a, b) = typeof(a) === typeof(b) && isapprox(a, b; rtol = 1e-14, nans = true)
+agree(a::AbstractArray, b::AbstractArray) = eltype(a) === eltype(b) && size(a) == size(b) && all(map(agree, a, b))
+agree(a, b) = typeof(a) === typeof(b) && (isequal(a, b) || !iszero(a) && isapprox(a, b; rtol = 1e-14))
+# `max` and `min` round nothing: the same numbers, with `0.0` and `-0.0` told apart.
+same(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(same, a, b))
+same(a, b) = eltype(a) === eltype(b) && isequal(a, b)
 native_error(f, args) = try f(args...); nothing catch e; string(nameof(typeof(e))) end
 
 const Z = [0.1 -Inf 3.0; 2.0 -Inf 1.0]
 const TALL = [sin(3.0i + j) for i in 1:40, j in 1:3]  # Julia folds more than 16 rows in blocks
 const EMPTY = (zeros(0, 3), zeros(2, 0), zeros(0, 0))
 const NO_INTS = zeros(Int, 0, 3)
+const ZEROS = [0.0 -0.0 -0.0; -0.0 0.0 -0.0]  # both orders along a row and along a column
 
 @testset "repeat, columns and one dimension in JavaScript" begin
     cases = [
@@ -167,6 +173,8 @@ const NO_INTS = zeros(Int, 0, 3)
         (by_column, :weighted, [(Z, [1.0, 2.0], 0.5), ([1.0; 2.0;;], [1.0, 2.0], 0.5)]),
         (reduced, REDUCED, [(M, N, d, 0.25) for (M, N) in ((Z, [1 2; 3 4]), (TALL, [5 6 7]), ([Inf NaN; 1.0 Inf], NO_INTS),
                                                        ((M, NO_INTS) for M in EMPTY)...) for d in 1:3]),
+        (reduced, EXTREMES, [(M, NO_INTS, d, from) for M in (Z, TALL, ZEROS, [Inf NaN; 1.0 Inf], EMPTY...) for d in 1:3
+                             for from in (0.25, 0.0, -0.0)]),
         (reduced, :lse, [(Z, NO_INTS, d, 0.0) for d in (0, -1)]),
         (reduced, :total, [(Z, NO_INTS, 0, 0.0)]),
         (read_at, (:entries, :across, :window, :window_matrix, :column),
@@ -187,7 +195,7 @@ const NO_INTS = zeros(Int, 0, 3)
             @testset "$want" for (given, outcome) in zip(inputs, js_run(source, :kernel, inputs; vectors))
                 raised = native_error(f, given)
                 @test outcome.error == raised && !outcome.inputs_mutated
-                raised === nothing && @test agree(outcome.value, f(given...))
+                raised === nothing && @test (want === EXTREMES ? same : agree)(outcome.value, f(given...))
             end
         end
         message(kernel, want, given) = only(js_run(js_source(kernel; want), :kernel, [given])).message
