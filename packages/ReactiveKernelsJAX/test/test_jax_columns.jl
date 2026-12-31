@@ -243,7 +243,7 @@ end
     weights = [[3.0, -4.0], [1.0, 2.0], [4.0, 2.0]]
     design = jax_source(jax_nested_design; have = (:a, :groups, :weights), want = :total,
                         data = (; groups, weights))
-    @test occursin("jax.vmap(", stacked.text)
+    @test occursin("jax.vmap(", model_code(stacked))
     if !rk_jax_available()
         @test_skip false
     else
