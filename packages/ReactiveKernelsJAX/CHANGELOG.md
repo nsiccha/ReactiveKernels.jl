@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.65
+## 0.1.66
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -23,6 +23,13 @@
 - **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
+
+## 0.1.65
+
+- **Fixed:** on Julia 1.10, loading a package such as NLopt or CategoricalArrays after an export discarded
+  up to 11 compiled functions of `jax_source`, since 0.1.54. Julia compiled them again when they were next
+  needed. It is none now. ReactiveKernels 0.2.513 repairs the same fault in the core. The generated
+  modules are unchanged.
 
 ## 0.1.64
 

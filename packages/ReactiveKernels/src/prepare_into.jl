@@ -242,9 +242,8 @@ function _into_single_broadcast(::Type{_IntoBroadcast{B,D}}) where
     ready = _static_type(Base.Broadcast.instantiate, B)
     isconcretetype(ready) || return false
     E = _static_type(Base.Broadcast.combine_eltypes, fieldtype(ready, :f), fieldtype(ready, :args))
-    E isa DataType && Base.isType(E) || return false
-    T = only(E.parameters)
-    isconcretetype(T) && T <: _NativeBroadcastNumber || return false
+    T = _type_value(E)
+    T !== nothing && isconcretetype(T) && T <: _NativeBroadcastNumber || return false
     D === Any && return true
     _cell_broadcast_tree_eltype(ready, _task_world(), Any[]) !== nothing &&
         _into_declared_compatible(ready, T, D)
