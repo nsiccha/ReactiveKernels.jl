@@ -20,6 +20,10 @@ We also saw the process stop when a gradient prepared with `prepare_nonallocatin
 
 On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong without an error. The smallest case in `benchmark/repro_enzyme_vector_push.jl` is `s = [x[1]^2]; push!(s, x[2]^2); s[1] + 3s[2]`: the derivative in `x[1]` came out as 0, and `2x[1]` is right. On Julia 1.10, four of the six functions in that file gave wrong gradients with Enzyme 0.13.233, 0.13.238 and 0.13.239 (the first two on 1.10.14, the last on 1.10.12). On Julia 1.12.7 the same four were right with all three versions, but a function that keeps its numbers in a `Vector{Any}` stopped with an `IllegalTypeAnalysisException`. The one function whose vector has its length from the start was right in all six runs. No other registered version was run. The fault is in Enzyme: its `dogfood` line got all six right on both Julia versions, at `997c1cc0` with libEnzyme build `26c3539c` on 1.10.12 and at `450d6d98` with build `f534cd91` on 1.12.7.
 
+## A range times a number
+
+On Julia 1.12.7 with registered Enzyme 0.13.244, the slope of a range times a number is 0, without an error. `benchmark/repro_enzyme_range_times_number.jl` shows this in plain Julia: `E = a .* (1:4); E[1] + 2.0 * E[4]` has the slope 9 in `a`, and Enzyme gave 0 in reverse and in forward mode. A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope, with `prepare` and with `prepare_nonallocating`. The `dogfood` line of Enzyme gives 9 (`e990d16e` with library `22b9389b`).
+
 ## Plate cells that find their indices with a passed function
 
 On Julia 1.10, the gradient of some plate cells throws with registered Enzyme 0.13.238 and 0.13.239. Their values are right, and no gradient came out wrong. Two errors occur:
