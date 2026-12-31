@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.501
+## 0.2.504
 
 - On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
   Julia parses that form differently from 1.14 on, and it was refused with
@@ -48,6 +48,37 @@ are recorded in the git history only.
 - On Julia 1.14, a `plate` inside a `plate` over tuples of different lengths, as in
   `[(0.25, 0.9), (), (0.7,)]`, infers its total as a number again. It was inferred
   as `Any`, and Enzyme refused the gradient.
+
+## 0.2.503
+
+- **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
+  also in a `plate`. Since 0.2.472 it refused this with "`loggamma` asks for a type".
+  A function that a kernel hands on to a call with plain numbers alone no longer
+  counts as asking for the type of an array. A kernel that does so can also stop
+  allocating on a processor.
+  **Known limit:** the shader computes what it computed in 0.2.471. In 32 bits its
+  result can be off by 1.8e-4 relative to the exact one, as at `a = 255.5` and
+  `m = -0.125`, and by more as `m` comes closer to 0.
+
+## 0.2.502
+
+- A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
+  `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
+  `x` that it reads, in a program that also calls functions of your own. The prepared
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
+
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
 
 ## 0.2.500
 
