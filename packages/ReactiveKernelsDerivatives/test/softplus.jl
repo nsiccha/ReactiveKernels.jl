@@ -294,7 +294,7 @@ end
 # benchmark/repro_enzyme_branch_broadcast_ref.jl.
 # Only t is active. The vector used for the comparison depends on x alone.
 # Match the failing instruction and method without depending on LLVM's numbering.
-# Any registered Enzyme may raise these, and our own build may not.
+# Any registered Enzyme may raise these, and our own build must not.
 function branch_activity_error(err, name, route, input)
     input in (:threshold, :equal, :unequal) || return false
     isdefined(Enzyme, :dogfood_libenzyme) && return false
@@ -344,10 +344,12 @@ end
         @test route(x, 2.0, 0.0, last_entry) === 2.0
         @test route(x, 2.0, 1.0, last_entry) === -2.0
     end
-    for (label, route) in ((:public_plain, by_backend(plain)), (:public_reused, by_backend(reused)),
-                           (:direct_plain, by_enzyme(plain)), (:direct_reused, by_enzyme(reused)),
-                           (:generated, prepare(generated)),
-                           (:generated_reused, prepare_nonallocating(generated, args...)))
+    # Each route has a test set of its own, so that an unknown error in one leaves the others tested.
+    @testset "$label" for (label, route) in (
+            (:public_plain, by_backend(plain)), (:public_reused, by_backend(reused)),
+            (:direct_plain, by_enzyme(plain)), (:direct_reused, by_enzyme(reused)),
+            (:generated, prepare(generated)),
+            (:generated_reused, prepare_nonallocating(generated, args...)))
         for (input, call) in ((:threshold, args), (:equal, (x, 2.0, 0.0, last_entry)),
                               (:unequal, (x, 2.0, 1.0, last_entry)))
             result = try

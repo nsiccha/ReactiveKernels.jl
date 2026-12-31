@@ -78,7 +78,7 @@ const S2 = Static.S2
 end
 # Enzyme report native-enzyme-re-2b7e725c, test/inline_memory_phi.jl at
 # cf0eb0de6. Match the instructions in the report, ignoring LLVM numbering.
-# Any registered Enzyme may raise it on Julia 1.12, and our own build may not.
+# Any registered Enzyme may raise it on Julia 1.12, and our own build must not.
 function static_pointer_phi(err, name)
     name in (:data_under_a_dot, :a_dotted_difference) || return false
     (VERSION.major, VERSION.minor) == (1, 12) || return false
