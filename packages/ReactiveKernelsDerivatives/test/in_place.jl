@@ -12,6 +12,7 @@ using ReactiveKernels
 const V = Vector{Float64}
 const WEIGHTS = [0.5, -1.5, 2.0]
 no_constant = sum
+once(t) = 1.0 * t
 end
 plain_in(m, line) = (f = Core.eval(m, :((q, x) -> $(deepcopy(line)))); (args...) -> Base.invokelatest(f, args...))
 kernel_in(m, line) = Core.eval(m, :(@kernel $(gensym(:in_place))(q::Vector{Float64}, x::Vector{Float64}) = begin; lp::Float64 = $line; end))
@@ -74,18 +75,28 @@ end
     end
 end
 
-# From the left `2^53 + 1` is `2^53`, and the sum is 0. Julia adds in pairs of blocks here, where the 1 comes to `1 - 2^53` first.
+# One after the other, each 1 is lost beside `2^53` and the sum is 0. Julia adds in pairs of blocks, where the ones come together first.
 @testset "the order in which Julia adds: $line" for line in (:(sum(t -> t * x[1], q)), :(sum(map(t -> t * x[1], q))), :(sum(t -> 1.0 * t, q)),
         :(sum(t -> t < -1e9 ? log(-t) * 0.0 + t : t, q)), :(begin; v = map(t -> t * x[1], q); sum(v); end))
     q, x = zeros(4096), [1.0]
-    q[1], q[3000], q[4000] = 2.0^53, 1.0, -2.0^53
+    q[1], q[2049:3072], q[4000] = 2.0^53, ones(1024), -2.0^53
     f, g = plain_in(Named, line), gradient_in(Named, line)
-    @test f(q, x) === 1.0
+    @test f(q, x) === 1024.0 && foldl(+, q) === 0.0
     for run in (prepare(g), prepare_nonallocating(g, q, x))
         value, slopes = Base.invokelatest(run, q, x)
-        @test value === 1.0
+        @test value === 1024.0
         @test slopes == ones(4096)
     end
+end
+# A kept program runs a dotted step and its sum in one loop of the core, which adds blocks of 1,024 one after the other
+# (`joined_loops.jl`). A single 1 is lost there, for a function in place as for one with a name.
+@testset "a function in place adds as one with a name" begin
+    q, x = zeros(4096), [1.0]
+    q[1], q[3000], q[4000] = 2.0^53, 1.0, -2.0^53
+    in_place, by_name = gradient_in(Named, :(sum(t -> 1.0 * t, q))), gradient_in(Named, :(sum(once, q)))
+    @test plain_in(Named, :(sum(once, q)))(q, x) === 1.0
+    @test Base.invokelatest(prepare(in_place), q, x) == (1.0, ones(4096)) == Base.invokelatest(prepare(by_name), q, x)
+    @test Base.invokelatest(prepare_nonallocating(in_place, q, x), q, x) == Base.invokelatest(prepare_nonallocating(by_name, q, x), q, x)
 end
 
 @testset "without an entry" begin
