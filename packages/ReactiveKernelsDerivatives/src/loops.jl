@@ -905,9 +905,9 @@ end
 # and what was computed from it before is a value of its own: no step may stand for that
 # call again. Only the number of entries is what it was.
 earlier(xs...) = nothing
-is_sum(s::Statement) = s.f in (sum, dot) || s.f === earlier && !s.dotted
+is_sum(s::Statement) = s.f in (sum, stored_sum, dot) || s.f === earlier && !s.dotted
 is_read_from(name, s, array) =
-    s isa Statement && (s.dotted || s.f === sum) && s.f !== earlier && (name === array || array in s.args)
+    s isa Statement && (s.dotted || s.f in (sum, stored_sum)) && s.f !== earlier && (name === array || array in s.args)
 function out_of_date!(b::Builder, array::Symbol)
     for (name, s) in collect(b.definitions)
         is_read_from(name, s, array) || continue

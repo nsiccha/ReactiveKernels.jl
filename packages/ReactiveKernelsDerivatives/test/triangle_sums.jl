@@ -75,4 +75,69 @@ end
         end
     end
 end
+
+@kernel lower_total(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(K)); end
+@kernel upper_total(K::Matrix{Float64}) = begin; lp::Float64 = sum(UpperTriangular(K)); end
+@kernel lower_mapped(K::Matrix{Float64}) = begin; lp::Float64 = sum(identity, LowerTriangular(K)); end
+@kernel upper_mapped(K::Matrix{Float64}) = begin; lp::Float64 = sum(identity, UpperTriangular(K)); end
+@kernel lower_single(K::Matrix{Float32}) = begin; lp::Float32 = sum(LowerTriangular(K)); end
+@kernel diagonal_single(v::Vector{Float32}) = begin; lp::Float32 = sum(identity, Diagonal(v)); end
+@kernel unit_total(K::Matrix{Float64}) = begin; lp::Float64 = sum(UnitLowerTriangular(K)); end
+
+# `-0.0 == 0.0`, and a `NaN` equals nothing.
+same_bits(x, y) = typeof(x) === typeof(y) && (isnan(x) ? isnan(y) : x === y)
+"Matrices with `n` rows whose sum shows the order of the additions, or which zeros outside of the triangle are added."
+function telling(T, n)
+    large = T(2) / eps(T)
+    single(x, k) = (A = fill(-zero(T), n, n); A[k] = x; A)
+    Any[fill(-zero(T), n, n), zeros(T, n, n), T[sin(3i + 5j) for i in 1:n, j in 1:n],
+        T[(large, 1, -large, -0.0, 0.5)[mod1(i + 3j, 5)] for i in 1:n, j in 1:n],
+        T[(1, large, 1, -large)[mod1(2i + j, 4)] for i in 1:n, j in 1:n],
+        (single(x, k) for x in T[NaN, Inf, 0, 1], k in 1:n^2)...]
+end
+stored_form(g) = occursin("stored_sum", string(code_expr(g)))
+const COMPARED = VERSION < v"1.11-" || v"1.12" <= VERSION < v"1.13-"
+
+@testset "the bits of Julia's sum from the stored entries: $name" for (name, kernel, T, input, structure, total) in (
+        ("sum(L)", lower_total, Float64, identity, LowerTriangular, sum), ("sum(U)", upper_total, Float64, identity, UpperTriangular, sum),
+        ("sum(identity, L)", lower_mapped, Float64, identity, LowerTriangular, D -> sum(identity, D)),
+        ("sum(identity, U)", upper_mapped, Float64, identity, UpperTriangular, D -> sum(identity, D)),
+        ("sum(identity, D)", mapped_diagonal, Float64, diag, Diagonal, D -> sum(identity, D)),
+        ("sum(L) of Float32", lower_single, Float32, identity, LowerTriangular, sum),
+        ("sum(identity, D) of Float32", diagonal_single, Float32, diag, Diagonal, D -> sum(identity, D)))
+    g = gradient_kernel(kernel; active = structure === Diagonal ? :v : :K, want = :lp)
+    @test stored_form(g) == COMPARED
+    fresh, reuse = prepare(g), prepare_nonallocating(g, input(zeros(T, 9, 9)))
+    for n in (0, 1, 2, 9, 1)
+        ones_ = input(collect(structure(input(ones(T, n, n)))))
+        @test all(telling(T, n)) do A
+            x = input(A)
+            before, right = copy(x), total(structure(x))
+            all((fresh, reuse)) do f
+                value, slope = f(x)
+                same_bits(value, right) && slope == ones_ && isequal(x, before)
+            end
+        end
+    end
+end
+
+@testset "Julia's own sum stays for a unit triangle, and where a method of the author's may run" begin
+    @test !stored_form(gradient_kernel(unit_total; active = :K, want = :lp))
+    for (method, kernels) in (
+            :(Base.getindex(L::LowerTriangular{Float64,Matrix{Float64}}, i::Int, j::Int) = i < j ? 0.0 : 2 * L.data[i, j]) => (lower_total, lower_mapped),
+            :(Base.mapfoldl(::typeof(identity), ::typeof(Base.add_sum), U::UpperTriangular{Float64,Matrix{Float64}}) = 7.0) => (upper_total, upper_mapped))
+        Core.eval(@__MODULE__, method)
+        own = [m for f in (getindex, mapfoldl) for m in Base.invokelatest(methods, f) if m.module === @__MODULE__]
+        try
+            @test length(own) == 1
+            for kernel in kernels
+                # The gradient may refuse it. It may not add up what is stored.
+                g = try Base.invokelatest(gradient_kernel, kernel; active = :K, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+                @test g === nothing || !stored_form(g)
+            end
+        finally
+            foreach(Base.delete_method, own)
+        end
+    end
+end
 end

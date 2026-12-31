@@ -17,6 +17,7 @@
 - `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
   change a cancellation, select the other branch and give a different slope.
+  The gradient reads only the entries that are stored and adds them in Julia's order.
 
 ## 0.1.15
 
