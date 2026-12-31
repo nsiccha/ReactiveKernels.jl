@@ -98,8 +98,8 @@ const KNOWN = Dict{Tuple{String,String},String}([
     [("Symmetric * number", "value, prepared at $from, called at $to") => PRODUCTS for from in "UL" for to in "UL"];
     [("Bidiagonal * number", "value, prepared at $from, called at $to") => PRODUCTS for (from, to) in ("UL", "LU")]])
 
-# Registered Enzyme (0.13.244, Julia 1.12.7) does not give the gradients listed here. It stops with this
-# error, or its slope of `u[1] .* (1:4)` is 0. Only that at the listed place counts as a broken check.
+# Registered Enzyme (0.13.244) does not give the gradients listed here, on Julia 1.12.7 and on 1.10. It stops
+# with this error, or its slope of `u[1] .* (1:4)` is 0. Only that at the listed place counts as a broken check.
 # Enzyme's repair line `dogfood` with its own native library gives every gradient but those of `REPAIRED` below.
 const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
 const WAYS = ("plain", "bound", "reused", "reused and bound")
@@ -113,7 +113,12 @@ const REGISTERED = Dict{Tuple{String,String},Function}([
         ("active Diagonal", TYPES), ("active triangular", ACTIVITY),
         ("active static vector", Enzyme.Compiler.EnzymeRuntimeException))];
     [(name, "gradient, called at c = $c") => stops_with(TYPES) for name in ("sum", "sum, then product", "sum, then a dotted call") for c in (0.0, 1.0)];
-    [(name, "gradient") => stops_with(ConcurrencyViolationError) for name in ("type", "type, then a product", "side")]])
+    [(name, "gradient") => stops_with(ConcurrencyViolationError) for name in ("type", "type, then a product", "side")];
+    # Only on Julia 1.10. It stopped at each of these before the types were kept as well.
+    VERSION >= v"1.11" ? [] : [
+        [("active triangular", "gradient, $way") => stops_with(ACTIVITY) for way in WAYS[1:2]];
+        [(name, "gradient, prepared at $from, called at $to") => stops_with(T) for from in "UL" for to in "UL" for (name, T) in (
+            ("dotted Bidiagonal", TYPES), ("Symmetric * number", ACTIVITY), ("copy of a Symmetric", ACTIVITY))]]])
 
 # On Julia 1.12 the repair line stops at these places, each with this error. Before the types were kept, the
 # slope was wrong for the first two and for `c = 0.0`, and the cells of a plate stopped as well.
@@ -268,11 +273,11 @@ half(u, x, side) = Symmetric(u * x', Symbol(side))
         from in "UL"
     u, x = [0.4, -0.3, 0.7, 1.1], copy(x0)
     k = prepare_nonallocating(prepare(kernel; want = :total), u, x, from)
-    ad, g = prepare_ad(k, REV, u, x, from; active = :u), zero(u)
+    gradient = prepared(k, u, x, from)
     for to in (from, from == 'U' ? 'L' : 'U', from)
         want = f(u, x, to)
         check(name, "value, prepared at $from, called at $to", () -> k(u, x, to), want)
-        @test right((first(ad_value_and_gradient!(ad, g, u, x, to)), g), (want, slope(v -> f(v, x, to), u)))
+        check(name, "gradient, prepared at $from, called at $to", () -> gradient(x, to), (want, slope(v -> f(v, x, to), u)))
     end
 end
 end
