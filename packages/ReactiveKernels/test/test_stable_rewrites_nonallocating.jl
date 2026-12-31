@@ -23,4 +23,7 @@ include("run_files.jl")
     RunFiles.load(@__MODULE__, only(RunFiles.choose(
         ["test_stable_shared_memory.jl:a write through a second name"],
         ["test_stable_shared_memory.jl"]; dir = @__DIR__)))
+    # The names of a `let`, a loop or a `catch`.
+    RunFiles.load(@__MODULE__, only(RunFiles.choose(
+        ["test_stable_scopes.jl:a prepared kernel"], ["test_stable_scopes.jl"]; dir = @__DIR__)))
 end

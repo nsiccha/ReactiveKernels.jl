@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.32
+## 0.1.33
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
   `cpp_source` checks how the operand was computed before omitting the broadcast.
@@ -8,6 +8,14 @@
   `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
   If the caller supplies `a`, the multiplication no longer establishes its type.
   A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
+## 0.1.32
+
+- **Fixed:** on Windows, the C++ from `cpp_source` for `logabsgamma` and `logabsbeta` of `Float32`
+  operands gives the right value for a negative number close to zero. Compiled with MinGW it gave
+  infinity, without an error, for a negative number closer to zero than about 2.6e-23, because
+  MinGW's `lgammaf` does. Print the C++ again with `cpp_source` to get the repair. `Float64`
+  operands, Linux and macOS were not affected.
 
 ## 0.1.31
 

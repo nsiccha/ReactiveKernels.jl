@@ -86,7 +86,7 @@ _is_plain(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
 function _is_plain_function(@nospecialize(f))
     f isa Function && _julia_function(f) || return false
     name = _nameof(f)
-    name !== :eltype && (_symbol_in(name, _CALL_NOTHING_ALONE) || _symbol_in(name, _NEW) || _symbol_in(name, _COPYING) ||
+    name !== :eltype && (f === repeat || _symbol_in(name, _CALL_NOTHING_ALONE) || _symbol_in(name, _NEW) || _symbol_in(name, _COPYING) ||
                          _symbol_in(name, (:sum, :prod, :maximum, :minimum)))
 end
 # Whether the value is plain: by its declared type, or as what such a step gives.
