@@ -48,6 +48,16 @@ end
     return terms
 end
 
+# `w` is computed once at binding and kept with the kernel, beside the factor's row index.
+@kernel stored_beside(b::AbstractVector{Float64}, Z, d::Vector{Float64}, g::Vector{Int}) = begin
+    w = exp.(d)
+    mu = Z * b
+    terms = plate(g) do i
+        -mu[i]^2 / 2
+    end
+    return terms, w
+end
+
 # The product inside a larger expression keeps its row form and reads whole.
 @kernel dotted_effects(b::AbstractVector{Float64}, Z, a::Float64, g::Vector{Int},
                        y::Vector{Float64}) = begin
@@ -228,6 +238,33 @@ end
         for i in g
             @test k(b, c, i) == -((Z * b)[i] - (Z * c)[i])^2 / 2
         end
+    end
+end
+
+@testset "a result stored at binding beside a sparse factor: $way" for (way, ready) in (
+        ("ordinary", identity), ("non-allocating", k -> prepare_nonallocating(k, ones(4), 1)))
+    RK = ReactiveKernels
+    cache = PreparationCache()
+    spec = plate_cell(stored_beside, :terms; index = :i)
+    b, g = [0.1, 0.2, 0.3, 0.4], collect(1:4)
+    data = ((; Z = sparse(blocks(4)), d = [1.0, 2.0], g),
+            (; Z = spdiagm(1 => [2.0, -3.0, 4.0]), d = [3.0, 4.0, 5.0], g))
+    kernels = [ready(prepare!(cache, spec; have = (:b, :Z, :d, :g, :i),
+                              want = (:terms_cell, :w), bound)) for bound in data]
+    @test kernels[2].ast === kernels[1].ast
+    @test kernels[2].f === kernels[1].f
+    ordinary = first(kernels) isa PreparedKernel
+    for k in kernels
+        @test any(v -> v isa RK._BoundStorage, k.constants)
+        ordinary && @test any(v -> v isa RK._CellSparseRows, k.constants)
+    end
+    for _ in 1:2, (bound, k) in zip(data, kernels), i in g
+        term, w = k(b, i)
+        @test term == -(bound.Z * b)[i]^2 / 2
+        @test w == exp.(bound.d)
+        # An ordinary call gives the caller an array of its own. A
+        # non-allocating one lends the stored array.
+        ordinary && fill!(w, NaN)
     end
 end
 
