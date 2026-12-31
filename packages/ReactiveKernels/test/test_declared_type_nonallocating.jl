@@ -115,6 +115,315 @@ end
     end
 end
 
+# Every reader of a typed local gets what its declaration made of the value: the
+# next step (`cumsum(v)`) as much as a reshape with a declared type of its own.
+# With reused arrays the first call could be right and the second wrong.
+declared_reads = Pair{Any,Any}[]
+@kernel rounded_product(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_product => function (A, x)
+    local v::Vector{Float32} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_dotted(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = 0.1 .* (A * x)
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_dotted => function (A, x)
+    local v::Vector{Float32} = 0.1 .* (A * x)
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_running(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_running => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_twice(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    p = W .* W
+    y = p .+ W .* W
+end
+push!(declared_reads, rounded_twice => function (A, x)
+    local v::Vector{Float32} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    p = W .* W
+    y = p .+ W .* W
+    y
+end)
+@kernel rounded_renamed(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    u = v
+    W::Matrix{Float64} = reshape(u, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_renamed => function (A, x)
+    local v::Vector{Float32} = A * x
+    u = v
+    local W::Matrix{Float64} = reshape(u, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_row(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    r::Matrix{Float64} = permutedims(v)
+    y = r .* r
+end
+push!(declared_reads, rounded_row => function (A, x)
+    local v::Vector{Float32} = A * x
+    local r::Matrix{Float64} = permutedims(v)
+    y = r .* r
+    y
+end)
+@kernel rounded_column(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    M::Matrix{Float32} = A .* x
+    c::Vector{Float64} = vec(M)
+    y = c .* c
+end
+push!(declared_reads, rounded_column => function (A, x)
+    local M::Matrix{Float32} = A .* x
+    local c::Vector{Float64} = vec(M)
+    y = c .* c
+    y
+end)
+@kernel rounded_abstract(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::AbstractVector{Float32} = cumsum(x)
+    W::AbstractMatrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_abstract => function (A, x)
+    local v::AbstractVector{Float32} = cumsum(x)
+    local W::AbstractMatrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_once(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_once => function (A, x)
+    local v::Vector{Float32} = A * x
+    W = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    y = cumsum(v)
+end
+push!(declared_reads, rounded_step => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    y = cumsum(v)
+    y
+end)
+@kernel rounded_steps(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w = cumsum(v)
+    y = cumsum(w)
+end
+push!(declared_reads, rounded_steps => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    w = cumsum(v)
+    y = cumsum(w)
+    y
+end)
+@kernel rounded_product_steps(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    w = cumsum(v)
+    y = cumsum(w)
+end
+push!(declared_reads, rounded_product_steps => function (A, x)
+    local v::Vector{Float32} = A * x
+    w = cumsum(v)
+    y = cumsum(w)
+    y
+end)
+@kernel rounded_total(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    y = sum(cumsum(v))
+end
+push!(declared_reads, rounded_total => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    y = sum(cumsum(v))
+    y
+end)
+@kernel rounded_sorted(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = sort(x)
+    y = reverse(v)
+end
+push!(declared_reads, rounded_sorted => function (A, x)
+    local v::Vector{Float32} = sort(x)
+    y = reverse(v)
+    y
+end)
+@kernel rounded_copy(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = reverse(x)
+    y = copy(v)
+end
+push!(declared_reads, rounded_copy => function (A, x)
+    local v::Vector{Float32} = reverse(x)
+    y = copy(v)
+    y
+end)
+@kernel rounded_plate(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    p::Vector{Float32} = plate(v, x) do a, b
+        a * b
+    end
+    y = cumsum(p)
+end
+push!(declared_reads, rounded_plate => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local p::Vector{Float32} = v .* x
+    y = cumsum(p)
+    y
+end)
+@kernel widened_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w::Vector{Float64} = v
+    y = cumsum(w)
+end
+push!(declared_reads, widened_step => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local w::Vector{Float64} = v
+    y = cumsum(w)
+    y
+end)
+@kernel kept_types(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float64} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, kept_types => function (A, x)
+    local v::Vector{Float64} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+
+# The same where a scan fills the typed local, inside a scan's step, for a value
+# whose type Julia cannot infer, and for other conversions than rounding.
+_uninferred(x) = Any[x][1]
+@kernel rounded_scan(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, n)
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan => function (A, x)
+    local h::Vector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_scan_abstract(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::AbstractVector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, n)
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan_abstract => function (A, x)
+    local h::AbstractVector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_scan_uninferred(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, _uninferred(n))
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan_uninferred => function (A, x)
+    local h::Vector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_in_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = x) do c, t
+        v::Vector{Float32} = cumsum(c .+ t)
+        w = cumsum(v)
+        n = c .+ cumsum(w) ./ 30
+        (n, Float64(sum(w)))
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_in_step => function (A, x)
+    c, sums = x, Float64[]
+    for t in x
+        local v::Vector{Float32} = cumsum(c .+ t)
+        w = cumsum(v)
+        c = c .+ cumsum(w) ./ 30
+        push!(sums, sum(w))
+    end
+    local h::Vector{Float32} = sums
+    y = cumsum(h)
+    y
+end)
+@kernel packed_mask(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    b::BitVector = map(a -> a > 0.5, x)
+    y = reverse(b)
+end
+push!(declared_reads, packed_mask => function (A, x)
+    local b::BitVector = map(a -> a > 0.5, x)
+    y = reverse(b)
+    y
+end)
+@kernel complex_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    z::Vector{ComplexF64} = cumsum(x)
+    y = cumsum(z)
+end
+push!(declared_reads, complex_step => function (A, x)
+    local z::Vector{ComplexF64} = cumsum(x)
+    y = cumsum(z)
+    y
+end)
+@kernel converted_chain(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w::Vector{Float64} = cumsum(v)
+    u::Vector{Float32} = cumsum(w)
+    y = cumsum(u)
+end
+push!(declared_reads, converted_chain => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local w::Vector{Float64} = cumsum(v)
+    local u::Vector{Float32} = cumsum(w)
+    y = cumsum(u)
+    y
+end)
+
+@testset "nonallocating: every reader of a typed local gets the converted value" begin
+    A = [sin(i + 2j) / 3 + (i == j) for i in 1:4, j in 1:4]
+    inputs = ([0.3, 0.7, 1.1, 1.3], [1.7, -0.2, 0.9, 0.4], [0.3, 0.7, 1.1, 1.3])
+    for (kernel, plain) in declared_reads
+        k = prepare_nonallocating(kernel, A, first(inputs); have = (:A, :x), want = :y)
+        for x in inputs
+            y, expected = k(A, x), plain(A, x)
+            @test typeof(y) === typeof(expected)
+            @test y ≈ expected rtol = 4eps(float(real(eltype(expected))))
+        end
+    end
+    # A declaration that changes nothing still lets the matrix be read in place.
+    k = prepare_nonallocating(kept_types, A, first(inputs); have = (:A, :x), want = :y)
+    @test occursin("_matrix_reader", string(code_expr(k)))
+end
+
 # A recipe with a declared type converts where the name is an input too
 # (`test_typed_recipes_of_inputs.jl`), and the caller's own value is checked.
 @kernel _nonallocating_typed_recipe(u::Vector{Float64}, W::Matrix{Float64}, x::Vector{Float64}) = begin
@@ -186,5 +495,192 @@ _converted_bytes(k::K, args::Vararg{Any,N}) where {K,N} = (k(args...); k(args...
     u = collect(1.0:5.0)
     result = v(u)
     @test result !== u && (result[1] = 9.0; u[2] === 2.0)
+end
+
+# An author's array types. Each converts with methods of its own, which halve
+# the entries, so a value that skips the conversion is wrong by a factor. Only
+# one of them has a method for arrays other than the `Vector` Julia passes, and
+# that method quarters them.
+struct _Halved <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+struct _Either <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+struct _HalvedMatrix <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+end
+const _Author = Union{_Halved,_Either,_HalvedMatrix}
+Base.size(p::_Author) = size(p.data)
+Base.getindex(p::_Author, i::Int...) = p.data[i...]
+Base.convert(::Type{_Halved}, x::Vector{Float64}) = _Halved(x ./ 2)
+Base.convert(::Type{_Either}, x::Vector{Float64}) = _Either(x ./ 2)
+Base.convert(::Type{_Either}, x::AbstractVector{Float64}) = _Either(x ./ 4)
+Base.convert(::Type{_HalvedMatrix}, x::Matrix{Float64}) = _HalvedMatrix(x ./ 2)
+# A number type of the author in an ordinary `Vector`, whose own method again
+# takes the `Vector` Julia passes.
+struct _HalvedNumber <: Real
+    value::Float64
+end
+Base.convert(::Type{_HalvedNumber}, x::Float64) = _HalvedNumber(x)
+Base.convert(::Type{Vector{_HalvedNumber}}, x::Vector{Float64}) = _HalvedNumber.(x ./ 2)
+Base.Float64(x::_HalvedNumber) = x.value
+
+# Each statement as a kernel and as the literal Julia function, with `map` for
+# `plate`.
+_as_map(x) = x === :plate ? :map : x isa Expr ? Expr(x.head, map(_as_map, x.args)...) : x
+const _AUTHOR_CASES = Pair{Any,Any}[]
+macro _author_case(definition)
+    name = definition.args[1].args[1]
+    julia = _as_map(definition)
+    julia.args[1].args[1] = plain = Symbol(name, :_julia)
+    esc(quote
+        @kernel $definition
+        $julia
+        push!(_AUTHOR_CASES, $name => $plain)
+    end)
+end
+const _logistic = ReactiveKernels.LogExpFunctions.logistic
+@_author_case _author_read(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = _logistic.(x)
+    y = p[1]
+end
+@_author_case _author_method(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Either = _logistic.(x)
+    y = p[1] + p[2]
+end
+@_author_case _author_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Either = _logistic.(x)
+    y = log(p[1])
+end
+@_author_case _author_complement(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = _logistic.(x)
+    y = sum(1 .- p)
+end
+@_author_case _author_alias(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    q = _logistic.(x)
+    p::_Either = q
+    y = p[1] + q[1]
+end
+@_author_case _author_number(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{_HalvedNumber} = _logistic.(x)
+    y = Float64(p[1])
+end
+@_author_case _strided_read(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::StridedVector{Float64} = _logistic.(x)
+    y = p[1]
+end
+@_author_case _author_argument(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = x
+    y = sum(p .+ 1)
+end
+@_author_case _author_row(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = A[2, :]
+    y = sum(p .+ 1)
+end
+@_author_case _author_product(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = A * x
+    y = sum(p .+ 1)
+end
+@_author_case _author_matrix(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_HalvedMatrix = A * A'
+    y = sum(p .+ 1)
+end
+@_author_case _author_chain(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = exp.(x)
+    q::_Halved = p .+ 1
+    y = sum(log.(q)) + q[1]
+end
+@_author_case _author_cells(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    y = plate(1:3) do i
+        p::_Either = _logistic.(x .+ i)
+        log(p[2])
+    end
+end
+@_author_case _single_sum(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = log.(x .+ 3)
+    y = sum(p .+ 1)
+end
+@_author_case _single_chain(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = exp.(x)
+    q = p .* 1.1f0
+    y = q .+ p
+end
+@_author_case _integer_sum(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Int} = round.(x .* 4)
+    y = sum(p .+ 1)
+end
+# A selection of a column: the one form whose arguments differ.
+@kernel _author_column(A::Matrix{Float64}, rows::Vector{Int}, k::Int) = begin
+    p::_Either = A[rows, k]
+    y = sum(p .+ 1)
+end
+function _author_column_julia(A, rows, k)
+    p::_Either = A[rows, k]
+    sum(p .+ 1)
+end
+# A scan fills an array of its own: the declared type may have no `setindex!`
+# (`_Halved`), and one that has it (`_Filled`) still converts the finished array.
+struct _Filled <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::_Filled) = size(p.data)
+Base.getindex(p::_Filled, i::Int) = p.data[i]
+Base.setindex!(p::_Filled, v, i::Int) = p.data[i] = v
+Base.convert(::Type{_Filled}, x::Vector{Float64}) = _Filled(x ./ 2)
+@kernel _author_scan(x::Vector{Float64}) = begin
+    p::_Halved = scan(x; init = 0.0) do total, v
+        (total + v, total + v)
+    end
+    filled::_Filled = scan(x; init = 0.0) do total, v
+        (total + v, total + v)
+    end
+    earlier::_Filled = scan(x; init = 0.0, history = 0.0) do total, v, before
+        (total + v, total + v)
+    end
+    q = plate(filled) do v
+        v + 1
+    end
+    y = sum(p .+ 1)
+    z = sum(filled) + earlier[2]
+end
+function _author_scan_julia(x)
+    p::_Halved = accumulate(+, x)
+    filled::_Filled = accumulate(+, x)
+    earlier::_Filled = accumulate(+, x)
+    (; p, y = sum(p .+ 1), z = sum(filled) + earlier[2], q = map(v -> v + 1, filled))
+end
+
+@testset "a typed local gets Julia's conversion" begin
+    A = [0.1 0.4 -0.7; 1.1 -0.2 0.3; 0.9 0.8 0.5]
+    inputs = ([0.5, 1.0, -2.0], [-0.3, 0.0, 1.5])
+    @testset "$(nameof(plain))" for (kernel, plain) in _AUTHOR_CASES
+        for simplify in (true, false),
+            f in (prepare(kernel; simplify), prepare_nonallocating(kernel, first(inputs), A; simplify))
+            # The second call finds the first one's buffers.
+            for x in inputs
+                y, expected = f(x, A), plain(x, A)
+                @test typeof(y) === typeof(expected)
+                @test y ≈ expected rtol = 8eps(float(eltype(expected)))
+            end
+        end
+    end
+    A = reshape(collect(1.0:12.0), 4, 3) ./ 7
+    @testset "a selected column" for simplify in (true, false),
+        f in (prepare(_author_column; simplify),
+              prepare_nonallocating(_author_column, A, [1, 3], 2; simplify))
+        for (rows, k) in (([1, 3], 2), ([4, 2, 2], 3), (Int[], 1))
+            @test f(A, rows, k) ≈ _author_column_julia(A, rows, k) rtol = 1e-14
+        end
+    end
+    @testset "a scan's result" for simplify in (true, false), want in (:p, :y, :z, :q),
+        f in (prepare(_author_scan; want, simplify),
+              prepare_nonallocating(_author_scan, first(inputs); want, simplify))
+        for x in inputs
+            y, expected = f(x), _author_scan_julia(x)[want]
+            @test typeof(y) === typeof(expected)
+            @test y ≈ expected rtol = 1e-14
+        end
+    end
 end
 end

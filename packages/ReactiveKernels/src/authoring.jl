@@ -472,11 +472,27 @@ Base.@nospecializeinfer function _kernel_add!(graph::Graph,
                       @nospecialize(ins), @nospecialize(outs), @nospecialize(op),
                       cost, cse_key, effectful,
                       source = _NO_KERNEL_SOURCE, destructured::Bool = false)
-    destructured && length(outs) == 1 || return _add_recipe!(
-        graph, ins, outs, op, cost, cse_key, effectful, source)
+    destructured && length(outs) == 1 || return _scan_fills_other_type(op, outs) ?
+        _kernel_add_converted!(graph, ins, only(outs), op, cost, cse_key, effectful, source) :
+        _add_recipe!(graph, ins, outs, op, cost, cse_key, effectful, source)
     whole = value!(graph, gensym(:destructured_value), Any)
     _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
     _kernel_add_first!(graph, whole, only(outs))
+end
+
+# A `scan` fills an `Array`, its rows in the array its result is assigned to.
+# Where no `Array` has the declared type of that result, as in `p::T = scan(…)`
+# for an author's array type `T`, the scan gets a value of its own and `p` is
+# assigned the finished array: `T`'s conversion reads it whole, once.
+_scan_fills_other_type(@nospecialize(op), @nospecialize(outs)) =
+    op isa _AuthoredScanOp && length(outs) == 1 &&
+    (T = _assigned_type(only(outs)); T isa Type && typeintersect(T, Array) === Union{})
+
+Base.@nospecializeinfer function _kernel_add_converted!(graph::Graph, @nospecialize(ins),
+        output::Value, @nospecialize(op), cost, cse_key, effectful, @nospecialize(source))
+    whole = value!(graph, gensym(:scan_result), Any)
+    _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
+    _add_recipe!(graph, (whole,), (output,), identity, 1.0, nothing, false, whole.name)
 end
 
 # Element `i` of `(a, b, …) = value`: what Julia's lowering binds through
@@ -4076,13 +4092,17 @@ function _plate_cell_plan(p::Plan)
     graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
-        if length(r.outputs) == 1
+        # A region is lowered with all its results, and a pass can put one into the plan alone.
+        if length(r.outputs) == 1 || _region_arms(r.op) !== nothing
             push!(recipes, r)
             continue
         end
-        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        # The graph's recipe itself, or one that a pass put in its place in the plan alone:
+        # over copies of its inputs (`_owned_inputs`), or reading the parts of it that bound
+        # data alone gives (`_partial_split_recipes`, `_partial_speculate_recipes`). `root`
+        # takes the inputs that it has in the plan.
         known = get(graph.recipes, r.id, nothing)
-        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
+        known isa Recipe && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,

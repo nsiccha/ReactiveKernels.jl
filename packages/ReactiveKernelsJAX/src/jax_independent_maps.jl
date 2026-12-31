@@ -606,7 +606,7 @@ function _jax_prefix_store(ctx, var, body, hi)
     _jax_masked_check(ctx, _PyVal("False", Bool), repr("BoundsError: block exceeds array dimensions"))
     _jax_emit!(ctx, result * " = " * dest.code)
     ctx.scope.indent -= 1
-    ctx.locals[name] = _PyVal(result, dest.T)
+    ctx.locals[name] = _PyVal(result, dest.T, false, "", "", 0, _jax_kept_array(dest))
     _PyVal("None", Nothing, true)
 end
 
@@ -1113,7 +1113,7 @@ function _jax_added_entries(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
             _jax_helper!(ctx, "_rk_add_entries", _JAX_ADD_ENTRIES) * "(" * target.code * ", " * position[2:end-1] * ", " * terms.code * ")" :
             _py_atom(target.code) * ".at" * position * ".add(" * terms.code * ")"))
         empty!(ctx.locals); merge!(ctx.locals, saved)
-        ctx.locals[name] = _PyVal(result, target.T)
+        ctx.locals[name] = _PyVal(result, target.T, false, "", "", 0, _jax_kept_array(target))
         return _PyVal("None", Nothing, true)
     catch e
         # What the whole range does not translate stays a loop.

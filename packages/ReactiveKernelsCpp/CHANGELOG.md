@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.32
+
+- **Fixed:** on Windows, the C++ from `cpp_source` for `logabsgamma` and `logabsbeta` of `Float32`
+  operands gives the right value for a negative number close to zero. Compiled with MinGW it gave
+  infinity, without an error, for a negative number closer to zero than about 2.6e-23, because
+  MinGW's `lgammaf` does. Print the C++ again with `cpp_source` to get the repair. `Float64`
+  operands, Linux and macOS were not affected.
+
 ## 0.1.31
 
 - On Windows, `cpp_source` of a kernel with a Fourier transform or `erfcx` works from a git

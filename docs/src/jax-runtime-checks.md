@@ -62,8 +62,8 @@ meets first.
   `jax.value_and_grad`, and not where the value is computed alone. One that
   only an array rule's reverse branch runs, after the value is known, makes
   the gradient NaN instead.
-- The gradient at either failure is unspecified. Check the density before
-  using its gradient.
+- The gradient at either failure is unspecified. Check the density first.
+  With `:chains`, [plain `jax.grad` can fail](jax-install.md#When-plain-gradients-fail).
 
 A failed plate cell or loop step affects the whole evaluation. When
 `jax.vmap` batches evaluations across chains, only the failing chains get
@@ -177,14 +177,14 @@ checks inside the gradient.
 
 ## Runtime requirements
 
-When device checks are present, also that of `first(x)`, `:nan` and `:checkify` use
-`jax.experimental.checkify` inside each function. They need
-[our JAX fork](jax-install.md), with `Error.has_error` and the differentiation
-fixes listed in `jax_source`'s docstring.
-A `:nan` module without device checks still defines `explain`,
-`checked_value_and_grad` and `raise_failed`. Its status is always zero.
+With device checks, `:nan` and `:checkify` use `jax.experimental.checkify`
+inside each function and need [our JAX fork](jax-install.md) (see `jax_source`).
+[Some that check only `first(x)` or `last(x)`](jax-install.md) need it just for
+empty arrays.
+Without device checks, a `:nan` module still defines `explain`,
+`checked_value_and_grad` and `raise_failed`, with status zero.
 
-Other callbacks are independent of this setting. Diffrax uses Equinox
+Other callbacks ignore this setting. Diffrax uses Equinox
 callbacks for its own runtime errors. Setting `EQX_ON_ERROR=nan` before
 importing Equinox changes those errors to NaNs for **every** Equinox
 program in that process. An ODE tolerance below Float32 precision can
