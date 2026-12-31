@@ -707,11 +707,15 @@ end
 end
 
 # A retained plate can receive the count and the table buffers as arguments.
-# Resolve those arguments on a copy for inspection.
+# Resolve those arguments on a copy for inspection. A program may stay where a
+# plate only asks for the types of its cells (`_plate_moves_no_whole`), which
+# never runs it, but none may still be called.
+calls_program(x) = x isa Expr && x.head !== :quote &&
+    (x.head === :call && first(x.args) isa ReactiveKernels._PlateProgram || any(calls_program, x.args))
 function table_body(k)
     body = ReactiveKernels._inline_plate_programs(k.ast;
         expand = (node, call, declared) -> ReactiveKernels._inline_plate_program(call, declared))
-    @test !ReactiveKernels._has_plate_programs(body)
+    @test !calls_program(body)
     body
 end
 
