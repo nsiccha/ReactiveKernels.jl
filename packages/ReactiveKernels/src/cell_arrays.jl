@@ -804,10 +804,20 @@ end
 end
 
 # A declaration still converts values as authored. A same-element, same-rank
-# dense Array declaration can keep the internal recipe representation; all
-# other declarations materialize and convert normally.
+# dense Array declaration can keep the internal recipe representation, and so
+# can an abstract type that has it as an instance. Julia's own conversion fills
+# another array of plain numbers from its entries.
 @inline _cell_array_as(::Type{T}, x) where {T} = convert(T, x)
 @inline _cell_array_as(::Type{Array{T,N}}, x::_CellArray{T,N}) where {T,N} = x
+# Whether a name declared `T` can be assigned that representation. The array
+# type of a package or an author, or an `Array` of such elements, may convert
+# with a method of its own, which has to get the array that Julia passes it: a
+# method for `Vector{Float64}` does not take the representation, and a second
+# one for `AbstractVector` may give other entries. Such a name stays Julia's
+# typed local, which computes the array first.
+_cell_array_declarable(@nospecialize(T)) = T isa Type &&
+    (typeintersect(T, _CellArray{<:_CellReal}) !== Union{} ||
+     T <: Array && typeintersect(T, Array{<:_CellReal}) !== Union{})
 
 _cell_array_ref(name) = GlobalRef(@__MODULE__, name)
 _cell_array_has(x, names) = x isa Symbol ? x in names :
@@ -1344,6 +1354,8 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             gather && !(name in elementwise) && continue
             aliases = _cell_array_grow_aliases!(Set([name]), sources)
             isempty(intersect(aliases, repeated)) || continue
+            all(a -> !_symbol_haskey(declarations, a) ||
+                    _cell_array_declarable(declarations[a]), aliases) || continue
             # An authored check reads a gather's view as the copy Julia's
             # indexing returns only when the gather borrowed it from its source
             # (`_CellGathered`), so the source must be one name, whose type is
