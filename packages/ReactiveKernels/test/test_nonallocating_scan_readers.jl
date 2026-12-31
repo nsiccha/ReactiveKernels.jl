@@ -49,8 +49,11 @@ function first_gradient!(ad, g, args; known)
     end
 end
 
-value_bytes(k::K, args::T) where {K,T} = @allocated k(args...)
-gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient!(ad, g, args...)
+# A result that nobody reads can vanish with its bytes, so the count keeps it, and the call stays a call.
+@noinline kept_call(f::F, args::T) where {F,T} = f(args...)
+value_bytes(k::K, args::T) where {K,T} = @allocated Base.donotdelete(kept_call(k, args))
+gradient_bytes(ad::A, g, args::T) where {A,T} =
+    @allocated Base.donotdelete(kept_call(ad_value_and_gradient!, (ad, g, args...)))
 
 function check(k::K, ad::A, args::T, expected, slope; products = false, known = false) where {K,A,T}
     x = first(args)

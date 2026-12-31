@@ -22,9 +22,12 @@ function first_gradient!(ad, g, args)
         nothing
     end
 end
-value_bytes(k::K, args::T) where {K,T} = (k(args...); @allocated k(args...))
+# A result that nobody reads can vanish with its bytes, so the count keeps it, and the call stays a call.
+@noinline kept_call(f::F, args::T) where {F,T} = f(args...)
+value_bytes(k::K, args::T) where {K,T} = (k(args...); @allocated Base.donotdelete(kept_call(k, args)))
 gradient_bytes(ad::A, g, args::T) where {A,T} =
-    (ad_value_and_gradient!(ad, g, args...); @allocated ad_value_and_gradient!(ad, g, args...))
+    (ad_value_and_gradient!(ad, g, args...);
+     @allocated Base.donotdelete(kept_call(ad_value_and_gradient!, (ad, g, args...))))
 
 @testset "native matrix hcat fills a matching, independent destination" begin
     for n in (2, 18, 33, 40, 200)
