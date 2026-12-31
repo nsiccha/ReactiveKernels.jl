@@ -1991,3 +1991,75 @@ end
         end
     end
 end
+# Matrices of all items below and beside an item's own, in both orders. Each has a type of
+# its own in a shader. `wgsl_stacked` and `wgsl_blocks` are functions that call Base's.
+wgsl_stacked(a, b) = vcat(a, b)
+wgsl_blocks(a, b) = [a b; b a]
+@kernel wgsl_joined_matrices(u::Vector{Float64}, z::Matrix{Float64}, w::Matrix{Float64}) = begin
+    m = exp.(reshape(u, 3, 2))
+    below::Matrix{Float64} = vcat(z, m)
+    above::Matrix{Float64} = vcat(m, z)
+    before::Matrix{Float64} = hcat(w, m)
+    after::Matrix{Float64} = hcat(m, w)
+    blocks::Matrix{Float64} = [m w; z z[:, 1:2]; m m]
+    typed::Matrix{Float64} = Float64[z; m; z .+ u[1]]
+    running::Matrix{Float64} = cumsum(vcat(z[1:1, :], m); dims = 1) .* u[1:2]'
+    turned::Matrix{Float64} = vcat(w', m', reshape(view(u, 1:6), 2, 3), transpose(u[1:3]))
+    columns::Matrix{Float64} = hcat(w[:, 1], u[1:3], 1:3, m)
+    halves::Matrix{Float64} = hcat(LowerTriangular(m' * m), UnitUpperTriangular(z), w'[:, 1:1])
+    product::Float64 = hcat(1.0, w[1, :]', u[1:2]') * vcat(u[1], z[1, :], u[5:6])
+    stacked::Matrix{Float64} = wgsl_stacked(z, m)
+    called::Matrix{Float64} = wgsl_blocks(z, m[1:2, :])
+    list::Vector{Float64} = vcat(w[:, 1], u, 0.5, 1:2)
+end
+@testset "wgsl_source: matrices of all items joined with an item's own" begin
+    want = (:below, :above, :before, :after, :blocks, :typed, :running, :turned, :columns, :halves, :product, :stacked, :called, :list)
+    z, w = [0.5 -1.0; 2.0 0.25], [1.5 0.5; -0.75 3.0; 0.0 1.25]
+    given = [[0.1, 0.2, 0.3, -0.4, 0.5, 0.6], [1.0, -2.0, 0.5, 0.25, 0.0, 0.75]]
+    native = [prepare(wgsl_joined_matrices; want)(u, z, w) for u in given]
+    source = wgsl_source(wgsl_joined_matrices, given[1], z, w; want, shared = (:z, :w))
+    pairs = wgsl_source(wgsl_joined_matrices, given[1], z, w; want, shared = (:z, :w), pairs = true)
+    # Pairs hold more, and deliver 32 bits.
+    for (s, rtol) in ((source, 2e-6), (pairs, 1.3e-7))
+        rk_wgsl_available(s) || continue
+        got = rk_wgsl_evaluate(s, (; u = reduce(vcat, given), z, w), length(given))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(v[k])) for v in native)); rtol)
+        end
+    end
+end
+# The copies are written out for the arrays, not for their entries, and one shader serves all
+# sizes. A size that does not fit fails its item alone.
+@kernel wgsl_join_sizes(u::Vector{Float64}, z::Matrix{Float64}, n::Int) = begin
+    out::Matrix{Float64} = vcat(z[:, 1:n], exp.(reshape(u, :, 2)))
+end
+# More than 32, which Julia no longer splats without a lookup while it runs.
+@eval @kernel wgsl_many_joined(u::Vector{Float64}, z::Matrix{Float64}) = begin
+    m = exp.(reshape(u, 2, 2))
+    out::Matrix{Float64} = hcat($((isodd(k) ? :m : :z for k in 1:35)...))
+end
+@testset "wgsl_source: sizes and numbers of joined matrices" begin
+    short, long = [0.5 -1.0], [0.5 -1.0; 2.0 0.25; 1.0 3.0]
+    u = [0.1, 0.2, 0.3, -0.4]
+    source = wgsl_source(wgsl_join_sizes, u, long, 2; want = :out, shared = (:z,))
+    @test wgsl_source(wgsl_join_sizes, u, short, 2; want = :out, shared = (:z,)).shader == source.shader
+    @test_throws "arrays of different sizes meet" wgsl_source(wgsl_join_sizes, u, long, 1; want = :out, shared = (:z,))
+    if rk_wgsl_available(source)
+        for z in (short, long)
+            rows = size(z, 1) + 2
+            got = rk_wgsl_evaluate(source, (; u = [u; 2u], z, n = [2, 2]), 2; sizes = "{ z: [$(rows - 2), 2], out: [$rows, 2] }")
+            @test all(iszero, got["failures"])
+            @test isapprox(got["out"], reduce(vcat, (vec(prepare(wgsl_join_sizes; want = :out)(v, z, 2)) for v in (u, 2u))); rtol = 2e-6)
+        end
+        got = rk_wgsl_evaluate(source, (; u = [u; u], z = long, n = [2, 1]), 2)
+        @test iszero.(got["failures"]) == [true, false]
+    end
+    z = [1.0 2.0; 3.0 4.0]
+    many = wgsl_source(wgsl_many_joined, u, z; want = :out, shared = (:z,))
+    if rk_wgsl_available(many)
+        got = rk_wgsl_evaluate(many, (; u, z), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["out"], vec(prepare(wgsl_many_joined; want = :out)(u, z)); rtol = 2e-6)
+    end
+end

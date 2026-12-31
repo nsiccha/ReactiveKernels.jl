@@ -988,7 +988,7 @@ const _NativeMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_NativeVectorVie
 const _NativeCatOperand = Union{Number,_NativeVector,_NativeMatrix}
 const _NativeColumnOperand = Union{Number,_NativeVector}
 
-@inline _native_cat_width(a::_NativeColumnOperand) = 1
+@inline _native_cat_width(a::Union{Number,AbstractVector}) = 1
 @inline _native_cat_width(a::AbstractMatrix) = size(a, 2)
 
 # A layout `hcat`/`vcat` does not lay out calls Base for its error (or `vcat`'s

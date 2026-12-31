@@ -103,6 +103,8 @@ Loops, branches, comprehensions, plates, scans, broadcasts, reductions (nested, 
 
 [A function of your own](webgpu-populations.md#Functions-of-your-own) can make arrays if it is marked `@traceable`.
 
+`vcat`, `hcat` and `[a b; c d]` join matrices and vectors, also one that all items share with one that an item calculates. A number beside a matrix, as in `hcat(1.0, m)`, is refused: write `fill(1.0, 1, 1)`.
+
 Loading SparseArrays can change the Julia method that joins two dense matrices
 with `vcat`. The shader still treats the arrays in its own storage as dense.
 This does not add support for sparse matrix inputs.

@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.503
+
+- In a WebGPU shader and in the other device forms, `vcat`, `hcat` and
+  `[a b; c d]` join a matrix that all items share with one that an item
+  calculates, in any order. `wgsl_source` refused this as "an array chosen from
+  several of different types". It also works for transposed, reshaped and
+  triangular matrices, ranges, more than 32 arrays, and in a function that a
+  kernel calls. ReactiveKernelsWGSL needs no new version.
+- `prepare_nonallocating(::Procedure)` allocates nothing for `[a b; c d]`, nor
+  for a `vcat` or `hcat` of four or more matrices, when a kernel's own code
+  joins them.
+
 ## 0.2.502
 
 - A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
