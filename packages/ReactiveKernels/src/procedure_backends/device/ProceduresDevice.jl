@@ -69,7 +69,8 @@ function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
     if !isempty(t.calls)
         call = popfirst!(t.calls)
         call.step.callee === c || error("the calls of a procedure are not in the order of its steps")
-        _repeats(call) && (target = Expr(:call, _own(:_with_repetitions), target, Val(call.first_use)))
+        same = _same_operands(call)
+        same === nothing || (target = Expr(:call, _own(:_with_repetitions), target, Val(same)))
     end
     Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
 end
@@ -426,14 +427,89 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
-    # A retry starts the item again. A Julia function or an open call may
-    # keep state, and a write to kept storage may already be visible.
-    retry = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+    retry = _can_retry(p)
     _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
 end
+# A retry starts the item again. A Julia function or an open call may
+# keep state, and a write to kept storage may already be visible.
+_can_retry(p) = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
 device_callee(c, externals, calls, retry) = device_callee(c, externals)
+
+# Only a processor with a deferred Julia call can restart the item. Keep the
+# individual calls until binding: joining two vector types can hide the type
+# of a mapped function argument. The outer by_value still gets the original
+# argument_types, which it projects for its own copy decisions.
+struct _ProcessorCall
+    step::Call
+    types::Vector{Any}
+    # For each argument the first position with the same value.
+    first_use::Tuple
+    # Pairs of positions that come from one value but may be two arrays. A
+    # pair in neither field has no proof, which does not make it independent.
+    uncertain::Vector{Tuple{Int,Int}}
+end
+# Every call in the order of the blocks, a step that occurs twice as two, and
+# which of them call each callee. This does not depend on whether a run may
+# start again.
+struct _ProcessorCalls
+    occurrences::Vector{_ProcessorCall}
+    indices::IdDict{Callee,Vector{Int}}
+end
+_calls_of(calls::_ProcessorCalls, c::Callee) = calls.occurrences[calls.indices[c]]
+function _processor_calls(p)
+    calls = _ProcessorCalls(_ProcessorCall[], IdDict{Callee,Vector{Int}}())
+    # With what the moves of the procedure prove of its names (positions.jl).
+    _direct_occurrences(p) do _, x
+        push!(calls.occurrences, _ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
+        push!(get!(() -> Int[], calls.indices, x.step.callee), length(calls.occurrences))
+    end
+    calls
+end
+function _processor_callees(p, externals, calls = _processor_calls(p))
+    retry = _can_retry(p)
+    _device_callees(p) do c, outer
+        given = retry && !(c isa Mapped) ? outer : _calls_of(calls, c)
+        device_callee(c, externals, given, retry)
+    end
+end
+
+# What the callee of a `Mapped` gets in one pass.
+function _project_call(call::_ProcessorCall, flags)
+    types = Any[!flags[i] ? T : isconcretetype(T) ? Procedures._slice_type(T) : Any for (i, T) in enumerate(call.types)]
+    first_use, uncertain = collect(1:length(types)), Tuple{Int,Int}[]
+    for i in eachindex(types), j in 1:i-1
+        same = call.first_use[i] == call.first_use[j]
+        same || (j, i) in call.uncertain || continue
+        relation = _slices_relate(call.types[j], flags[j], call.types[i], flags[i])
+        if relation === :same && same
+            first_use[i] = min(first_use[i], first_use[j])
+        elseif relation !== :separate
+            push!(uncertain, (j, i))
+        end
+    end
+    _ProcessorCall(call.step, types, Tuple(first_use), uncertain)
+end
+# Two arguments that are one value outside of the `Mapped`. A slice of an
+# `Array` with more dimensions is a new copy each time. An entry of a `Vector`
+# is the entry itself, and only a vector that can hold itself has one that is
+# the whole. Any other array may do either where it is indexed.
+function _slices_relate(S, s::Bool, T, t::Bool)
+    copied(A, mapped) = mapped && isconcretetype(A) && A <: Array && ndims(A) > 1
+    (copied(S, s) || copied(T, t)) && return :separate
+    s || t || return :same
+    plain(A, mapped) = !mapped || isconcretetype(A) && A <: Vector
+    plain(S, s) && plain(T, t) || return :uncertain
+    s && t && return :same
+    whole, vector = s ? (T, S) : (S, T)
+    typeintersect(whole, eltype(vector)) === Union{} ? :separate : :uncertain
+end
+function device_callee(c::Mapped, externals, calls::Vector{_ProcessorCall}, retry)
+    inner = _ProcessorCall[_project_call(call, c.mapped) for call in calls]
+    MappedFunction(device_callee(c.callee, externals, inner, retry), c.mapped)
+end
+
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -524,12 +600,13 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     end
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
-    callees = device_callees(p; externals)
-    _on_processor(to) || check_compiles(callees)
+    processor = _on_processor(to)
+    callees = processor ? _processor_callees(p, externals) : device_callees(p; externals)
+    processor || check_compiles(callees)
     buffers, called = vectors(), map(c -> moved(to, c), callees)
     DeviceMethod(compiled(device_function(p)), called, buffers,
         something(derivatives, any(takes_derivative, callees)) ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken,
-        _on_processor(to) ? OnJuliasLater(p, externals) : nothing)
+        processor ? OnJuliasLater(p, externals) : nothing)
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x

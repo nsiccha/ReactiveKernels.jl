@@ -125,6 +125,18 @@ _can_repeat(p::Procedure, steps = p.body) = any(steps) do s
 end
 _sees_type(x::_Occurrence, i) = x.observed === nothing || i in x.observed
 
+# The first positions of the arguments that the callee gets as one array, or
+# `nothing` where it gets none so. The callee is the one within every layer of a
+# `Mapped`. A run and `storage_bound` both ask here (`_with_repetitions`).
+_same_operands(x::_Occurrence) = _repeats(x) ? _same_operands(_ProcessorCall(x.step, x.types, x.first_use, x.uncertain)) : nothing
+function _same_operands(call::_ProcessorCall)
+    c = call.step.callee
+    while c isa Mapped
+        call, c = _project_call(call, c.mapped), c.callee
+    end
+    any(i -> call.first_use[i] != i && _holds_array(call.types[i]), eachindex(call.types)) ? call.first_use : nothing
+end
+
 # A callee on Julia's own arrays whose argument `i` is its argument `I[i]`. The place
 # of the call decides, whatever made the callee need them and whenever that was.
 struct _RepeatedOperands{I,F}

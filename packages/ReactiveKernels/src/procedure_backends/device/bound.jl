@@ -176,7 +176,8 @@ _walk!(w::_Walk, at::_Point, steps, facts) =
 
 function _walk!(w::_Walk, at::_Point, s::Call, facts)
     given, f, call = [at.held[n] for n in s.inputs], w.callees[s.callee], w.calls[facts]
-    _repeats(call) && (f = _with_repetitions(f, Val(call.first_use)))
+    same = _same_operands(call)
+    same === nothing || (f = _with_repetitions(f, Val(same)))
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
     run(arguments) = () -> (r = result_of(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)

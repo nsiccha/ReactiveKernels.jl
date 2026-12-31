@@ -162,7 +162,7 @@ _slot_form(k::PreparedKernel, known) = _kernel_form(k, false, known)
 # a kernel around it asks: the answer can come from what the child is bound to.
 function _known_within(around)
     known = IdDict{Any,Any}(:told => get(around, :told, false), :asked => get(around, :asked, false))
-    for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule)
+    for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule, _keeps_parts)
         haskey(around, key) && (known[key] = around[key])
     end
     known

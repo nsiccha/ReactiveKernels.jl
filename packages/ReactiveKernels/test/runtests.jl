@@ -274,6 +274,7 @@ const _MATRIX_CORE_TESTS = (
     "test_procedure_device.jl",
     "test_procedure_device_kernels.jl",
     "test_procedure_device_array_types.jl",
+    "test_procedure_device_repeated_lists.jl",
     "test_procedure_device_aliases.jl",
     "test_procedure_device_repeated_arguments.jl",
     "test_procedure_device_catches.jl",

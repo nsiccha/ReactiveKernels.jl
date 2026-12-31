@@ -60,7 +60,7 @@ together a `DimensionMismatch`.
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
     buffers = map(T -> zeros(T, 256), types)
-    in_slot = device_callees(p; externals)
+    in_slot = _processor_callees(p, externals)
     derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
