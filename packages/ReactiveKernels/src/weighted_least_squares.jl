@@ -437,7 +437,9 @@ end
     rss = _ls_rss(loc)
     # A proven zero at the centre is exact. The authored mean can itself
     # round away a term there, which a small sigma would magnify.
-    exact = iszero(rss) && _ls_proven(w.fit) && iszero(_ls_farthest(loc))
+    # Inlined: as a call it takes the location, so every call would copy the
+    # whole record to the stack for a check that only a zero `rss` reaches.
+    exact = iszero(rss) && _ls_proven(w.fit) && iszero(@inline _ls_farthest(loc))
     exact || _plate_square_sum_usable(rss, n) || return false, rss, 0.0
     scaled = rss / sigma / sigma
     exact || _plate_square_sum_usable(scaled, n) || return false, rss, 0.0
