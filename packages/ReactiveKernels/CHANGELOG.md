@@ -33,6 +33,10 @@ are recorded in the git history only.
 - The stable rewrites now leave the original expression intact when removing
   an unused assignment inside an index such as `y[(p = logistic(v); 1)] = 3`.
   The original could lose the definition of `p` while still reading it later.
+- A prepared kernel or `plate` cell could return `Inf` after reading a number
+  such as `sum(x)` from a new array `x = 2 .* r`. If the kernel saves
+  `e = exp.(r)` and then writes to `x`, `log.(e)` now recovers the finite
+  values of `r` even when the exponential overflows or underflows.
 
 ## 0.2.484
 
