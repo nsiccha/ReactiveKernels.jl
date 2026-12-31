@@ -179,10 +179,13 @@ end
 # the value without changing the source or the original recipe.
 _holds_asking_kernel(x) = x isa PreparedKernel && getfield(x, :asks)
 _holds_asking_kernel(x::Union{Tuple,NamedTuple}) = any(i -> _holds_asking_kernel(getfield(x, i)), 1:nfields(x))
+function _holds_asking_child(k)
+    any(i -> getfield(k.lowered_recipes, i).op isa _BoundConstant && _holds_asking_kernel(getfield(k.constants, i)),
+        1:min(nfields(k.constants), nfields(k.lowered_recipes)))
+end
 function _held_input_positions(c)
     k = c.prepared
-    any(i -> getfield(k.lowered_recipes, i).op isa _BoundConstant && _holds_asking_kernel(getfield(k.constants, i)),
-        1:min(nfields(k.constants), nfields(k.lowered_recipes))) || return ()
+    _holds_asking_child(k) || return ()
     ast = k.ast
     Meta.isexpr(ast, :function, 2) || return nothing
     signature, body = ast.args
@@ -195,8 +198,8 @@ function _held_input_positions(c)
         name isa Symbol && !haskey(names, name) || return nothing
         names[name] = BitSet((i,))
     end
-    seen = BitSet()
-    _held_block(body, names, seen; outer = true) isa BitSet ? seen : nothing
+    seen = (; positions = BitSet(), prior_call = Ref(false))
+    _held_block(body, names, seen; outer = true) isa BitSet ? seen.positions : nothing
 end
 
 # Accept straight-line definitions only. A reassignment could change the
@@ -250,7 +253,10 @@ function _held_sources(ex, names, seen)
         return _held_sources(ex.args[2], inner, seen)
     elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
            Meta.isexpr(ex, :ref, 2) && ex.args[2] isa Int
-        return _held_sources(ex.args[1], names, seen)
+        base = _held_sources(ex.args[1], names, seen)
+        # A getter on an input is also a call on that input.
+        base === :holder || (seen.prior_call[] = true)
+        return base
     end
     Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
     f = first(ex.args)
@@ -263,8 +269,49 @@ function _held_sources(ex, names, seen)
         arg isa BitSet || return nothing
         union!(from, arg)
     end
-    target === :holder && union!(seen, from)
+    if target === :holder
+        # A previous helper can have stored another input in a container
+        # that reaches this call, even if it returned nothing.
+        seen.prior_call[] && return nothing
+        union!(seen.positions, from)
+    elseif !_into_type_check(ex)
+        seen.prior_call[] = true
+    end
     from
+end
+
+# Only the extra choice below needs this call boundary. The original
+# kernel remains the ordinary callee on a call with no repeated operand.
+struct _HeldQuestion end
+_said(::_HeldQuestion) = "a held kernel can inspect the type of an array"
+struct _HeldCaller{F}
+    f::F
+end
+@inline (c::_HeldCaller)(args...) = c.f(args...)
+
+# Each procedure variable has its own identifier in `arguments`. Two
+# steps can use the same callee with different repetitions. Equal storage
+# handles would not suffice, in particular for fresh empty arrays.
+function ProceduresDevice._at_operands(c::KernelCallee, target, arguments)
+    allunique(arguments) && return target
+    _holds_asking_child(c.prepared) || return target
+    first_use = Tuple(findfirst(isequal(name), arguments) for name in arguments)
+    Expr(:call, GlobalRef(@__MODULE__, :_with_repetitions), target, Val(first_use))
+end
+struct _RepeatedOperands{I,F}
+    f::F
+end
+@inline _with_repetitions(c, ::Val) = c
+@inline _with_repetitions(c::ProceduresDevice.OnJulias{_HeldCaller{F}}, ::Val{I}) where {I,F} =
+    _RepeatedOperands{I,F}(c.f.f)
+@inline @generated function ProceduresDevice.called(arena::ProceduresDevice.Arena, c::_RepeatedOperands{I}, args...) where {I}
+    names = [gensym(:given) for _ in I]
+    reads = [:($(names[i]) = ProceduresDevice._given_to_julia(args[$i])) for i in eachindex(I) if I[i] == i]
+    given = map(i -> names[i], I)
+    quote
+        $(reads...)
+        ProceduresDevice._stored_in(arena, c.f($(given...)))
+    end
 end
 
 # One that asks for the type of an array gets Julia's own. The code around may write into
@@ -278,7 +325,7 @@ function _kernel_form(k::PreparedKernel, called, around)
         # A helper can ask for a type even if the kernel itself never does.
         # Substituting a kernel passed as data can change dispatch on its
         # holder. Select the original caller before any kept write.
-        !called && k.asks && return _leave!(around, "a held kernel can inspect the type of an array")
+        !called && k.asks && return _leave!(around, _HeldQuestion())
         return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
     end
     # The kernel around runs with Julia's own arrays where this one has a question left.

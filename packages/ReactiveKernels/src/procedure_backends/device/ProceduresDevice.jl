@@ -61,8 +61,11 @@ _holds_array(@nospecialize(T)) = !isbitstype(T)
 # Inlined where it is called: a call that stays a call passes every array through
 # the memory of the thread's stack, which on a GPU is device memory.
 _inlined(call) = Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), nothing, call)
-call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number) =
-    Fallible(_inlined(Expr(:call, _own(:result_of), :arena, t.callee(position), arguments...)), _number_of(c, number))
+_at_operands(c, target, arguments) = target
+function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
+    target = _at_operands(c, t.callee(position), arguments)
+    Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
+end
 _number_of(c::Callee, number) = isempty(sites(c)) ? nothing : number
 _number_of(c::Mapped, number) = Expr(:call, _own(:mapped_number), :arena, number, isempty(sites(c.callee)))
 # A callee that holds arrays of its own needs the slot's arena for what it makes of them.

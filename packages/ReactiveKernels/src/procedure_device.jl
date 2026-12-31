@@ -871,7 +871,9 @@ function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     _kernel_binding(k, k, known, !_may_write_state(k))
 end
 function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_may_write_state(c.prepared))
-    _kernel_binding(_device_prepared(c), c.prepared, known, retry)
+    form = _kernel_binding(_device_prepared(c), c.prepared, known, retry)
+    form isa ProceduresDevice.OnJulias && _left(known) isa _HeldQuestion ?
+        ProceduresDevice.OnJulias(_HeldCaller(form.f), form.why) : form
 end
 # A retry would repeat a write, even one in a helper of this kernel.
 # Decide before running the first step, using the original kernel for Julia.
