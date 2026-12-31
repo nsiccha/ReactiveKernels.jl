@@ -32,9 +32,10 @@ are recorded in the git history only.
   read a row or column directly from its parent array. Matrix products
   can also share a reshaped vector. These reads avoid rebuilding array
   headers in the gradient.
-  For the example kernels `hmm_example`, `iohmm_reg` and `hmm_drive_0` the
-  saving in the gradient needs Enzyme's `dogfood` line. Registered Enzyme
-  0.13.244 raises an error for these three gradients, as it does with 0.2.484.
+  The gradients of the example kernels `hmm_example`, `iohmm_reg` and
+  `hmm_drive_0` need Enzyme's `dogfood` line for this. Registered Enzyme
+  0.13.244 raises an error for them, as it does with 0.2.484. Only on Julia
+  1.12 it gives the one of `hmm_example`, and still allocates in it.
 - On Julia 1.10 with registered Enzyme, a prepared non-allocating kernel now
   gives the gradient of a product of a constant matrix and a vector that is
   reshaped or flattened for that product. It raised an

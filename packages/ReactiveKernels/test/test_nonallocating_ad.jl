@@ -2511,7 +2511,9 @@ end
 # kernel's slot, the header the exemplar call cached had a shadow of its own,
 # not a view of its parent's, so the gradient, pushforward and Hessian-vector
 # product read zero (snag nonallocating-pr-c4018422). The AD copy runs the
-# cell over slots of its own, without header slots.
+# cell over slots of its own, without header slots. The product in the first
+# cell reads the reshape from its parent and needs no header. The second cell
+# returns the reshape and has one.
 @kernel naad_reshaped_cells(u::Vector{Float64}, scale::Float64, who::Vector{Int}) = begin
     eta = reshape(view(u, 1:8), 4, 2)
     cells = plate(who) do j
@@ -2520,14 +2522,22 @@ end
     end
     total::Float64 = sum(c -> sum(c), cells)
 end
+@kernel naad_returned_reshapes(u::Vector{Float64}, scale::Float64, who::Vector{Int}) = begin
+    eta = reshape(view(u, 1:8), 4, 2)
+    cells = plate(who) do j
+        reshape(exp.(scale .* eta[:, j]), 2, 2)
+    end
+    total::Float64 = sum(c -> sum(abs2, c), cells)
+end
 
-@testset "reshaped array cells of a nested plate keep their derivative" begin
+@testset "reshaped array cells of a nested plate keep their derivative" for (cells, headers) in
+        ((naad_reshaped_cells, 0), (naad_returned_reshapes, 1))
     ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
     u = [0.1, -0.2, 0.3, 0.05, 0.5, 0.7, 0.2, 0.9]
     have = (:u, :scale, :who)
     bound = (; scale = 0.8, who = [1, 2, 1, 2, 2])
-    kb = prepare(naad_reshaped_cells; have, want = :total, bound)
-    kbna = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total, bound)
+    kb = prepare(cells; have, want = :total, bound)
+    kbna = prepare_nonallocating(cells, u; have, want = :total, bound)
     prep = prepare_ad(kb, NA_AD_BACKEND, u; active = :u)
     prepna = prepare_ad(kbna, NA_AD_BACKEND, u; active = :u)
     v, g = ad_value_and_gradient(prep, u)
@@ -2545,14 +2555,16 @@ end
         @test a !== p && a.kernel !== p.kernel && a.result !== p.result
         pc, ac = getfield(p.kernel, :caches), getfield(a.kernel, :caches)
         @test !any(j -> pc[j] isa Base.RefValue && ac[j] === pc[j], eachindex(pc))
-        @test count(isnothing, ac) > count(isnothing, pc)
+        dropped = ReactiveKernels._ad_na_header_slots!(Set{Int}(), code_expr(p.kernel))
+        @test length(dropped) == headers && all(s -> ac[s] === nothing, dropped)
+        @test count(isnothing, ac) == count(isnothing, pc) + headers
     end
     # A primal call at another point between gradients changes nothing.
     kbna(u .+ 0.3)
     @test ad_value_and_gradient(prepna, u)[2] == gna
     @test ad_value_and_gradient(prepna, 2 .* u)[2] ≈ ad_value_and_gradient(prep, 2 .* u)[2]
     # One differentiated type across bound numbers.
-    other = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total,
+    other = prepare_nonallocating(cells, u; have, want = :total,
                                   bound = (; bound..., scale = 1.7))
     @test typeof(prepare_ad(other, NA_AD_BACKEND, u; active = :u)) == typeof(prepna)
     # Forward mode and the Hessian-vector product run the same cell copy. They
