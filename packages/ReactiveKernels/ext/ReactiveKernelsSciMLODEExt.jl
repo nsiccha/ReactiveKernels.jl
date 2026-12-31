@@ -93,12 +93,18 @@ end
 # derivative has a spike where the right-hand side jumps, which a solver steps
 # over without notice, and it diverges faster than the right-hand side where that
 # goes to infinity, so that the solver fails. The value stays as it is.
+#
+# This and the slope in an output time (`_with_rates`) are derivatives that we
+# supply: the times are cut out of the ordinary path, and the right-hand side at the
+# start and at the outputs takes their place. They are written once, here, and are
+# no rule of an AD package. The tests compare them with exact slopes.
 function _moving_start(prob, budget; reltol, abstol, _...)
     eltype(prob.p) <: AbstractFloat && return prob
     u0, p, start = _primal.(prob.u0), _primal.(prob.p), first(prob.tspan)
     rate = similar(u0)
     prob.f(rate, u0, p, start)
-    _end_rate!(rate, prob, u0, p, start, 1, budget, abstol, reltol)
+    _end_rate!(rate, prob, u0, p, start, 1, abstol, reltol) ||
+        _failed(budget, :UnconfirmedSlope, start)
     shift = (prob.p[1] - p[1]) / budget.span
     remake(prob; u0 = prob.u0 .- shift .* rate)
 end
@@ -111,21 +117,27 @@ const _RATE_DISTANCES = (1e-5, 1e-6, 1e-7, 1e-8, 1e-9)
 # does not move the solution and can be another, as a wrong number filled in for
 # 0/0. So `rate`, that value, is compared with the right-hand side a little inside
 # (`inward` is 1 or -1) and replaced by the limit if it differs. The limit must then
-# pass the same comparison. A slope that is not confirmed is a failure, not a number.
-function _end_rate!(rate, prob, u, p, time, inward, budget, abstol, reltol)
+# pass the same comparison. Returns whether the slope is confirmed. If not, `rate`
+# is the right-hand side's own value again.
+function _end_rate!(rate, prob, u, p, time, inward, abstol, reltol)
     limit(x) = 10 * (abstol + reltol * abs(x))
     for _ in 1:2
         found = _limit_rate!(rate, prob, u, p, time, inward, limit)
-        found === :kept && return rate
+        found === :kept && return true
         found === :unknown && break
     end
-    _failed(budget, :UnconfirmedSlope, time)
+    prob.f(rate, u, p, time)
+    false
 end
 
-# The value stays if it agrees with the right-hand side at two distances. If not,
-# two estimates of the limit from the distances h to 16h count, each if it agrees
-# with itself at the doubled distances within ten times the solve's tolerance for
-# the rate:
+# The value stays if it agrees with the right-hand side at two distances. It also
+# stays if only the state makes the difference, as where an uptake into an empty
+# compartment saturates its elimination at once: at the time itself, the moved
+# states then give what they give inside, up to a smooth change with the time.
+#
+# If not, two estimates of the limit from the distances h to 16h count, each if it
+# agrees with itself at the doubled distances within ten times the solve's
+# tolerance for the rate:
 # - a line, for a smooth right-hand side. It is off by at most 24 times the
 #   tolerance where the right-hand side bends like `sqrt(abs(t - c))`;
 # - a line and a power of the distance (`_power_limit`), for a bend. The states
@@ -143,11 +155,19 @@ end
 # in a test this also kept wrong numbers, off by up to 0.5 at the tolerance 1e-6.
 function _limit_rate!(rate, prob, u, p, time, inward, limit)
     slope = [ifelse(isfinite(r), r, zero(r)) for r in rate]
-    inside(h) = (du = similar(u); prob.f(du, u .+ (inward * h) .* slope, p, time + inward * h); du)
+    moved(h, t) = (du = similar(u); prob.f(du, u .+ (inward * h) .* slope, p, t); du)
+    inside(h) = moved(h, time + inward * h)
     near, next = inside(last(_RATE_DISTANCES)), inside(2 * last(_RATE_DISTANCES))
     open = map(rate, near, next) do r, a, b
         isfinite(r) && !(abs(a - r) <= limit(r) && abs(b - r) <= limit(r))
     end
+    any(open) || return :kept
+    # What the time alone changes on the way to the two states, without the part
+    # that shrinks with the distance. A limit from a first pass is not `own`: the
+    # right-hand side does not have that value at the time.
+    h, own = last(_RATE_DISTANCES), moved(0, time)
+    jump = 2 .* (moved(h, time) .- near) .- (moved(2h, time) .- next)
+    open .&= .!((rate .== own) .& (abs.(jump) .<= limit.(rate)))
     any(open) || return :kept
     gaps, closer, found = fill(Inf, length(rate)), fill(true, length(rate)), :kept
     for h in _RATE_DISTANCES
@@ -195,7 +215,10 @@ function _with_rates(sol, prob, budget, opts)
     states = [sol.u[_saved_index(sol.t, s)] for s in budget.times]
     rates = map(zero, states)
     foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
-    _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1, budget,
+    # At the last output a slope that is not confirmed concerns that time only. It
+    # stays the right-hand side's own value, so that no other slope is lost. At the
+    # start it would move the whole solution, so `_moving_start` fails there.
+    _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1,
         opts.abstol, opts.reltol)
     all(rate -> all(isfinite, rate), rates) || _rates_beside!(rates, sol, prob, budget, opts)
     foreach(rate -> rate ./= budget.span, rates)

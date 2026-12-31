@@ -65,6 +65,12 @@ end
 # No number is the slope at that end: the right-hand side goes to infinity.
 _ode_infinite(t, u, k, start::Bool) = (d = start ? t - 0.1 : 1.9 - t;
     [k * (d > 0 ? 1 / sqrt(d) : 0.0) - 1.3 * u[1]])
+# Uptake into an empty compartment whose elimination is saturated almost at once. With
+# `wave` the uptake also changes smoothly with the time.
+function _ode_saturating(t, u, k, (half, wave))
+    uptake = 1.5 * u[1] * (1 + wave * sin(50 * t))
+    [-uptake, uptake - k * u[2] / (half + u[2])]
+end
 # The start state moves with the start time.
 function _ode_moving_loss(solve::S, p, ts) where {S}
     sum(solve(_ode_time_rhs, [sin(3 * p[1]) + 1], p[1], ts, 1e-9, 1e-9, 10000, p[2]))
@@ -321,15 +327,32 @@ end
             @test got.dt[i] ≈ inside(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
         end
     end
-    @testset "no slope at one end, start=$start" for start in (true, false)
+    @testset "no slope at the start" begin
         u, p, ts = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9]
-        @test isfinite(_ode_saved_loss(solve, _ode_infinite, u, p, ts, start))
+        @test isfinite(_ode_saved_loss(solve, _ode_infinite, u, p, ts, true))
         failure = try
-            _ode_saved_loss_gradient!(solve, _ode_infinite, u, p, ts, start)
+            _ode_saved_loss_gradient!(solve, _ode_infinite, u, p, ts, true)
         catch err
             err
         end
         @test failure isa ReactiveKernels.ODESolveFailure
+    end
+    @testset "no slope at the last output, all others right" begin
+        u, p, ts, a = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9], 1.3
+        loss(k) = _ode_saved_loss(solve, _ode_infinite, u, [p[1], k], ts, false)
+        got = _ode_saved_gradient(solve, _ode_infinite, u, p, ts, false)
+        states = solve(_ode_infinite, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], false)
+        rate(t, y) = _ode_infinite(t, [y], p[2], false)[1]
+        shrink = sum(exp.(-a .* (ts .- p[1])))
+        @test got.value == loss(p[2])
+        @test got.du[1] ≈ shrink rtol=1e-6
+        @test got.dp[1] ≈ -shrink * rate(p[1], u[1]) rtol=1e-6
+        # The solution is linear in `k`.
+        @test got.dp[2] ≈ (loss(p[2]) - loss(0.0)) / p[2] rtol=1e-5
+        for i in 1:2
+            @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=1e-6
+        end
+        @test isfinite(got.dt[3])
     end
     @testset "a slope at the start is checked along the state" begin
         # `v' = -2v / t - k` from the centre of a ball: v = 0 and v' = -k / 3 there. At
@@ -337,10 +360,26 @@ end
         ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
         rhs!(dv, v, p, t) = (dv[1] = -2 * v[1] / t - p[1]; nothing)
         prob = SciMLBase.ODEProblem(rhs!, [0.0], (0.0, 1.0), [0.7])
-        check(slope) = ext._end_rate!([slope], prob, prob.u0, prob.p, 0.0, 1,
-            ext.OutputBudget(alg, [1.0], 10000), 1e-9, 1e-9)
-        @test check(-0.7 / 3) == [-0.7 / 3]
-        @test_throws ReactiveKernels.ODESolveFailure check(1.0)
+        check(slope) = ext._end_rate!(slope, prob, prob.u0, prob.p, 0.0, 1, 1e-9, 1e-9)
+        slope = [-0.7 / 3]
+        @test check(slope) && slope == [-0.7 / 3]
+        @test !check([1.0])
+    end
+    @testset "a start that saturates at once, $k and $c" for (k, c, ts) in
+            ((15.0, (1e-6, 0.0), [0.5, 1.0, 2.0]), (15.0, (1e-6, 0.5), [0.5, 1.0, 2.0]),
+                (150.0, (3.6e-5, 0.0), [1.0, 6.0, 24.0]))
+        # The last case is too stiff for DP5 once the compartment is empty again.
+        k == 150.0 && !(alg isa FBDF) && continue
+        got = _ode_saved_gradient(solve, _ode_saturating, [100.0, 0.0], [0.0, k], ts, c)
+        @test isfinite(got.value)
+        # Without the wave the right-hand side does not contain the time.
+        iszero(last(c)) && @test got.dp[1] + sum(got.dt) ≈ 0 atol=1e-4
+        # Saturated, the elimination takes k from the sum of both states. The start is
+        # saturated within 1e-7, which moves the slope there by a few 1e-6 at most.
+        if k == 15.0
+            @test got.dt ≈ fill(-k, 3) rtol=1e-5
+            @test got.dp[1] ≈ 3k rtol=1e-5
+        end
     end
     @testset "a start state that moves with the start time" begin
         p, ts = [0.15, 0.7], [0.4, 1.6]

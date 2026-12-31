@@ -8,8 +8,8 @@ or a step budget `maxsteps` between two requested outputs ran out.
 - `method::String`: the solver, for example `"native DP5"`.
 - `retcode::Symbol`: the name of the SciML return code, for example
   `:Unstable` or `:DtLessThanMin`; `:MaxIters` when `maxsteps` ran out;
-  `:UnconfirmedSlope` when a gradient finds no slope in the start time or the
-  last output time (see [`rk_ode_bdf_tol`](@ref)).
+  `:UnconfirmedSlope` when a gradient finds no slope in the start time (see
+  [`rk_ode_bdf_tol`](@ref)).
 - `t::Float64`: the time, in the caller's units, the solver had reached.
 """
 struct ODESolveFailure <: NumericalFailure
@@ -83,8 +83,10 @@ time is the right-hand side at that output, and the slope in the start time
 follows from the right-hand side at the start. The right-hand side is not
 differentiated in time, so it may jump. At the start and at the last output its
 limit from inside the solve counts, not a different value that it has at that one
-time only. If that limit cannot be confirmed from a few values next to the time,
-the gradient throws `ODESolveFailure` with the return code `:UnconfirmedSlope`.
+time only. If a few values next to the time do not confirm such a limit, the
+gradient throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the
+start. At the last output the slope in that time is then the right-hand side's
+own value there, and all other slopes are as usual.
 
 On Julia 1.10, a gradient whose RHS reads a
 constant that is not plain bits, such as an integer array, a `Symbol`, or a
