@@ -199,6 +199,12 @@ end
     z[1:k] .= 0.5
     sum(z .* z)
 end
+# Two numbers for as many places as `k` says.
+@traceable function rowbounds_fillpair(x::V, y::V, k::Int)
+    z = 2 .* x
+    z[1:k] = y[1:2]
+    sum(z .* z) + 5 * z[1]
+end
 @traceable rowbounds_shift!(out, c) = (out .+= c; out)
 @traceable function rowbounds_column(x::V, k::Int)
     a = hcat(x, 2 .* x)
@@ -233,6 +239,7 @@ end
     putone = rowbounds_putone(x, y, ks, use)
     putlists = rowbounds_firstlist(x, y) + 1000 * rowbounds_otherlist(x, y, k)
     fillupto = rowbounds_fill(x, k)
+    fillpair = rowbounds_fillpair(x, y, k)
     viewcolumn = rowbounds_column(x, k)
     viewpart = rowbounds_part(x, k)
     # A function that is given several of the rows, whose number is data.
@@ -320,9 +327,10 @@ const PROVED = (:each, :eachsome, :mapeach, :mapsome, :doteach, :dotsome, :compe
 const NAMED = (:named, :dotnamed, :compnamed, :given)
 const OTHERS = (:mapx, :before, :odd, :plain, :dotplain, :ends, :oddnamed, :missnamed, :nested, :walksome)
 const WRITES = (:put, :putsome, :putmany, :putsomemany, :putpair, :putother, :putif, :putlane, :putloop,
-    :putupto, :putfrom, :putone, :putlists, :fillupto, :viewcolumn, :viewpart)
+    :putupto, :putfrom, :putone, :fillupto, :fillpair, :viewcolumn, :viewpart)
 const SLICES = (:upto, :from, :uptolength, :uptoif, :uptotal, :gathered)
-const WHOLE = (:puteach, :putagain, :putends, :without1)
+# Fixed ends outside the rows stop JAX while it traces, in every check mode.
+const WHOLE = (:puteach, :putagain, :putends, :putlists, :without1)
 rowbounds_kernel(want) = want in (WRITES..., SLICES..., WHOLE..., :uptosqrt, :uptolog) ? rowbounds_writes : rowbounds_reads
 rowbounds_source(mode, want) = mode === :chains ?
     jax_source(rowbounds_kernel(want); have = HAVE, functions = (; density = want), plate_layout = :chains) :
