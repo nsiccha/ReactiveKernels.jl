@@ -6,10 +6,12 @@
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
   `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
   had the entries of the first cell only, and its sum and gradient were wrong without an
-  error. A later plate over `z` stopped with an error about sizes, and so did a plate with
-  cells `vcat(x, y)` where one of the two repeats. The same faults are gone where such rows
-  are selected with `z[k]`, or one selected row stands beside several entries. Modules whose
-  plate arguments all have the same number of entries do not change. Export the others again.
+  error. A later plate over `z` stopped with an error about sizes. Beside an argument with a
+  row for every cell, it read the entries of the first cell in all of them, without an error.
+  A plate with cells `vcat(x, y)` where one of the two repeats stopped too. The same faults
+  are gone where such rows are selected with `z[k]`, or one selected row stands beside
+  several entries. Modules whose plate arguments all have the same number of entries compute
+  what they did. Export the others again.
 - **Fixed, wrong values:** a sum over the entries of each row, as in
   `plate(a, p) do x, t; sum(plate(e -> e * t, x)); end`, now raises an error if `a` has two rows
   and `p` three entries, as Julia does. With padded rows, which are the default, the module
