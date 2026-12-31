@@ -51,6 +51,20 @@ take different numbers of iterations. With the default user checks, JAX
 now accepts checks before and after such a loop. The condition and body
 must still be free of checks.
 
+With the default checks, a scan inside a subject can check a table index
+at each step. If JAX checkpoints that subject, the module can import and
+return the right value on JAX 0.12.2, yet stop at an assertion when you ask
+for the gradient. Use the fork printed by `jax_requirements` from ReactiveKernels
+0.2.496 or later. A check of the subject's output lengths alone does not
+need this fix.
+
+For an older saved module, refresh the requirements file and install it
+again. `jax_requirements` recognizes the generated cell's direct call to a
+local scan whose step contains the check. It does not follow indirect
+Python calls. If the check runs through an indirect call, select the same
+fork revision in the requirements file. You can keep the saved Python
+unchanged.
+
 Write the list to a file and install it:
 
 ```text
