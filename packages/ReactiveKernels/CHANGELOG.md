@@ -27,6 +27,10 @@ are recorded in the git history only.
 - **Faster on Julia 1.12 beside Enzyme and SparseArrays.** Loading either
   package, before or after this one, made Julia discard the compiled lowering
   of the package image. The first kernel of each session compiled it again.
+- Where a least-squares statistic of grouped rows or the type-stability audit
+  meets two vectors with different indices, the `DimensionMismatch` now says
+  "two vectors must have the same indices, got … and …". It was Julia's own
+  text for `eachindex(a, b)`.
 
 ## 0.2.489
 
