@@ -1021,11 +1021,11 @@ version = "0.4.2"
 
 [[deps.MutatingFunctions]]
 deps = ["LinearAlgebra", "Random", "Statistics"]
-git-tree-sha1 = "350c78ba0b6c209fe344c86acb70d2e36fdbef3f"
-repo-rev = "03397c5280e7bd27169d1f6eb2119a702b7d9340"
+git-tree-sha1 = "a704ebd3063a8d2712d796c966d01052f9260eb9"
+repo-rev = "5f87cfd65561ce9bfdd771f8b9dd75f82fd31457"
 repo-url = "https://github.com/nsiccha/MutatingFunctions.jl.git"
 uuid = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
-version = "0.1.10"
+version = "0.1.16"
 
 [[deps.NDTools]]
 deps = ["LinearAlgebra", "MutableShiftedArrays", "Random", "Statistics"]
@@ -1223,7 +1223,7 @@ version = "1.6.0"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "KrylovKit", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = "../packages/ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.454"
+version = "0.2.493"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1259,7 +1259,7 @@ version = "0.2.454"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
-version = "0.1.25"
+version = "0.1.30"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsCpp.extensions]
@@ -1272,7 +1272,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.57"
+version = "0.1.59"
 weakdeps = ["ReactiveKernelsFlatPPL"]
 
     [deps.ReactiveKernelsDistributionKernels.extensions]
@@ -1282,7 +1282,7 @@ weakdeps = ["ReactiveKernelsFlatPPL"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsFlatPPL"
 uuid = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
-version = "0.1.25"
+version = "0.1.32"
 weakdeps = ["SpecialFunctions"]
 
     [deps.ReactiveKernelsFlatPPL.extensions]
@@ -1292,7 +1292,7 @@ weakdeps = ["SpecialFunctions"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsJAX"
 uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
-version = "0.1.23"
+version = "0.1.50"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJAX.extensions]
@@ -1305,7 +1305,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["LinearAlgebra", "Random", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsJS"
 uuid = "3b2df419-72fe-4a56-9440-54492fa0891f"
-version = "0.1.12"
+version = "0.1.14"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJS.extensions]
@@ -1318,10 +1318,11 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["ReactiveKernels"]
 path = "../packages/ReactiveKernelsWGSL"
 uuid = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
-version = "0.1.8"
-weakdeps = ["SpecialFunctions"]
+version = "0.1.10"
+weakdeps = ["SparseArrays", "SpecialFunctions"]
 
     [deps.ReactiveKernelsWGSL.extensions]
+    ReactiveKernelsWGSLSparseArraysExt = "SparseArrays"
     ReactiveKernelsWGSLSpecialFunctionsExt = "SpecialFunctions"
 
 [[deps.Reexport]]
