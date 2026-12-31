@@ -461,7 +461,7 @@ end
 _with_keywords(@nospecialize(f), known) = _sources_of(f, known, _traceable_keyword_source).methods
 _all_methods(@nospecialize(f), known) = Any[_sources_of(f, known).methods; _with_keywords(f, known)]
 function _device_source(names, body, mod, signature, given, more, result, call = nothing)
-    body = _plain_macros(body)
+    body = _plain_macros(_record_types(body, mod))
     read = _read_source(body, mod, names, given, signature)
     (; names, body, mod, signature, given, more, result, read, call)
 end

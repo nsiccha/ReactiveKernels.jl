@@ -80,14 +80,9 @@ using ReactiveKernels, Test
             end
             """)
         setup = """
-            using Pkg
-            include($(repr(joinpath(root, "..", "..", "deps", "source_dependencies.jl"))))
-            # Julia 1.10 does not read the core package's [sources] table.
-            Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((root, consumer)))]; rk_source_dependencies()])
+            include($(repr(joinpath(@__DIR__, "precompile_consumer.jl"))))
             # The typed-IR audit imports it; ReactiveKernels already depends on it.
-            Pkg.add("DifferentiationInterface")
-            Pkg.precompile()
+            precompile_consumer($(repr((root, consumer))); extra = "DifferentiationInterface")
             """
         julia = Base.julia_cmd()
         output = IOBuffer()
@@ -159,7 +154,9 @@ using ReactiveKernels, Test
             data = [1.0, 2.0, 3.0]
             q = [1.0, 2.0, 3.0]
             bound = prepare(bound_dot; bound = (; data))
-            op = last(bound.plan.recipes).op
+            # Binding can append storage metadata after the recipe for total.
+            p = bound.plan
+            op = p.producer[canon_id(p.graph, only(p.want).id)].op
             @test bound(q) == 28.0
             @test (@inferred op(2 .* data, q)) === 28.0
             @test isempty(ReactiveKernels._uninferred_values(bound, (typeof(q),)))

@@ -502,8 +502,16 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     f === (*) && !dotted && !own_method && length(args) == 1 && only(types) <: Union{Number,AbstractMatrix{<:Number}} && return only(args)
     zeros_ = !dotted && !own_method && (f === similar || f === zero) && !isempty(args) ? zeros_like!(b, f, args[1], args[2:end]) : nothing
     zeros_ === nothing || return zeros_
-    # The type is known here.
     if (f === typeof || f === eltype && !own_method) && !dotted && length(args) == 1 && isconcretetype(types[1])
+        # A field type can guide the reverse without telling us what the getter returned.
+        # Ask the value already read, so a branch on typeof(h.weight) sees the same type as Julia.
+        if f === typeof && uses_field_type(b, only(args))
+            name = fresh!(b, :kind)
+            b.types[name] = DataType
+            push!(b.steps, Written(name, Expr(:call, GlobalRef(Core, :typeof), only(args)), false))
+            made_by!(b, last(b.steps))
+            return name
+        end
         note_types!(b, f, args, dotted)
         return reference!(b, f === typeof ? types[1] : eltype(types[1]))
     end

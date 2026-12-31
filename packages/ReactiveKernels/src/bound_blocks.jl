@@ -417,7 +417,7 @@ function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculativ
     dataonly = copy(bound)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
+    fresh = _FreshIds(p.recipes)
     for r in p.recipes
         if all(v -> canon_id(g, v.id) in dataonly, r.inputs)
             foreach(v -> push!(dataonly, canon_id(g, v.id)), r.outputs)
@@ -429,8 +429,7 @@ function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculativ
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         cid(v) = canon_id(step.inner.graph, v.id)
         available = _dict_from(Dict{ValueId,Value},
             (cid(v) => input for (v, input) in zip(step.inner.have, r.inputs)))
@@ -438,9 +437,8 @@ function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculativ
             output = only(q.outputs)
             value = value!(copied, Symbol(first(r.outputs).name, :_step_, output.name), Any)
             # A generator that a step makes stays there: kept, it would go on from call to call.
-            part = Recipe(next_id[], Tuple(available[cid(v)] for v in q.inputs), (value,),
+            part = Recipe(fresh(), Tuple(available[cid(v)] for v in q.inputs), (value,),
                           _calls_others(q) ? _NoGeneratorOperation(q.op) : q.op, q.cost, nothing, false, q.source)
-            next_id[] -= 1
             push!(recipes, part)
             readable === nothing || (readable[part.id] = part)
             speculative[part.id] = step.keys[q.id]

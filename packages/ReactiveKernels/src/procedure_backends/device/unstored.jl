@@ -57,7 +57,7 @@ end
 Base.size(a::Unstored) = a.dims
 Base.IndexStyle(::Type{<:Unstored}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::Unstored{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))
     _read(a, i)
 end
 Base.@propagate_inbounds Base.getindex(a::Unstored{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]

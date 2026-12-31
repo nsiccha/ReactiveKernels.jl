@@ -31,7 +31,9 @@ struct Plan
     recipes::Vector{Recipe}          # selected, in execution order
     producer::Dict{ValueId,Recipe}   # value id => the recipe that produces it
     cost::Float64
-    candidates::Vector{Recipe}       # all backward-reachable candidates (for explain)
+    # The recipes the search chose from. Those it could rule out before are not
+    # here (`_candidate_recipes`); a display finds them (`_plan_alternatives`).
+    candidates::Vector{Recipe}
     # The graph's input checks this plan runs at entry (`_plan_checks`).
     checks::Vector{InputCheck}
     Plan(graph, have, want, recipes, producer, cost, candidates, checks) =
@@ -48,7 +50,8 @@ function Plan(g::Graph, have, want, recipes, producer, cost, candidates)
 end
 
 # The graph's input checks a plan runs: those of a HAVE input that one of its
-# recipes reads, each of whose arguments is a HAVE value, a value the plan
+# recipes reads, and those another part of a divided plan left to it
+# (`InputCheck.owed`), each of whose arguments is a HAVE value, a value the plan
 # produces or a literal. A check whose arguments the plan does not compute is
 # left out; `plan` selects them when it can (`_check_arguments`).
 function _plan_checks(g::Graph, have, recipes, producer, want = ())
@@ -231,6 +234,7 @@ function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
         group = alternatives === nothing ? nothing : get(alternatives, input, nothing)
         return group === nothing || _authored_call_selected(g, c, group, reads)
     end
+    c.owed && return true
     input in have_ids && input in reads.read
 end
 
@@ -413,6 +417,26 @@ function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId},
     _prune_dominated_candidates!(g, have, cand)
     _prune_ungroundable_candidates!(g, have, cand)
     cand
+end
+
+# The recipes a display of `p` names beside the selected ones, and the ids of
+# those the search did not consider: `p.candidates`, which also make the arguments
+# of input checks, and every other recipe that is reachable backwards from WANT. A
+# plan whose recipes were rewritten holds others than its graph does, so it has
+# `p.candidates` alone.
+function _plan_alternatives(p::Plan)
+    g = p.graph
+    selected = Set{Int}(r.id for r in p.recipes)
+    searched = Set{Int}(r.id for r in p.candidates)
+    of_graph(r) = r.id in eachindex(g.recipes) && g.recipes[r.id] === r
+    reachable = p.candidates
+    if _all_of(of_graph, p.recipes) && _all_of(of_graph, p.candidates)
+        ids = _backward_recipes(g, Set{ValueId}(canon_id(g, v.id) for v in p.have),
+                                ValueId[canon_id(g, v.id) for v in p.want])
+        reachable = Recipe[g.recipes[rid] for rid in sort!(collect(union(searched, ids)))]
+    end
+    alternatives = Recipe[r for r in reachable if !(r.id in selected)]
+    alternatives, Set{Int}(r.id for r in alternatives if !(r.id in searched))
 end
 
 # An input is available before a recipe if the recipe reads it, or reads
@@ -996,8 +1020,7 @@ end
 function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     any(vs -> length(vs) > 1, values(groups)) || return p
     old = p.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, InputCheck[])
+    g = _graph_without_recipes(old; checks = InputCheck[])
     boundary = Dict{ValueId,Value}()
     representatives = Dict{ValueId,Value}()
     joined = Set{ValueId}()
@@ -1026,7 +1049,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     for check in p.checks
         input = get(representatives, canon_id(old, check.input), nothing)
         args = _runtime_map(a -> a isa Value ? replace(a) : a, check.args)
-        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args))
+        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args, check.owed))
     end
     for r in p.recipes
         # A selected multi-output producer may also produce a supplied value.
