@@ -12,6 +12,13 @@ end
 @kernel es_default(f, a::Float64, c::Float64 = 1.0) = begin
     b::Float64 = f(a) + c
 end
+@kernel es_keyword(f, a::Float64; c::Float64 = 1.0) = begin
+    b::Float64 = f(a) + c
+end
+@kernel es_two(f, a::Float64) = begin
+    b::Float64 = f(a) + 1.0
+    d::Float64 = 2.0 * b
+end
 @kernel es_numbers_only(c::Float64, a::Float64) = begin
     b::Float64 = c * a + 1.0
 end
@@ -68,8 +75,20 @@ function es_apart(k::K, d::D, f::F, a::A) where {K,D,F,A}
     end
     after[] - before[]
 end
-# The header of a returned array, which an inlined call whose result is unused can drop.
-const ES_HEADER = 64
+# The header of a returned array on Julia 1.12, which an inlined call drops if its result
+# is unused.
+const ES_HEADER = 32
+
+function es_keyword_apart(k::K, f::F, a::A) where {K,F,A}
+    before, after = Ref{Int64}(0), Ref{Int64}(0)
+    for _ in 1:2
+        Base.gc_bytes(before)
+        result = @noinline k(f, a; c = 2.0)
+        Base.gc_bytes(after)
+        Base.donotdelete(result)
+    end
+    after[] - before[]
+end
 
 @testset "a call that is not inlined allocates no more than an inlined one" begin
     number = prepare(es_number; have = (:f, :a), want = :b)
@@ -85,6 +104,13 @@ const ES_HEADER = 64
             @test es_apart(kernel, f, 0.3) == 0
         end
     end
+    @testset "a keyword, $name" for (name, kernel) in ("prepare" => prepare(es_keyword), "compile_helper" => helper)
+        @test kernel(sin, 0.3; c = 2.0) == sin(0.3) + 2.0
+        @test es_keyword_apart(kernel, sin, 0.3) == 0
+    end
+    two = prepare(es_two; have = (:f, :a), want = (:b, :d))
+    @test two(sin, 0.3) == (sin(0.3) + 1.0, 2.0 * (sin(0.3) + 1.0))
+    @test es_apart(two, sin, 0.3) == 0
 
     x = [1.0, 2.0, 3.0, 4.0]
     batches = (

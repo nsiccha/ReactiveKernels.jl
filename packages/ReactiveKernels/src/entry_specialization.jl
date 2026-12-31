@@ -18,6 +18,8 @@ function _entry_signatures()
     kernels = (PreparedKernel, NonAllocatingKernel, _ShapedKernel, ReplicatedKernel,
         GraphReplicatedKernel, BorrowedBatchedKernel, _ScheduledBatchedKernel, _ReplicatedADKernel,
         _KernelSignatureCallable, _CompiledHelper,
+        # Its method for more operands than `_PLATE_CALL_MAX_ARGUMENTS`.
+        _KernelPreparedChild,
         (ADDerivativeKernel{mode} for mode in (:gradient, :pullback, :pushforward, :jacobian))...)
     writers = (_IntoWriter, _KernelSignatureCallable{<:_IntoWriter})
     batch_writers = (_IntoBatchWriter, _KernelSignatureCallable{<:_IntoBatchWriter})
