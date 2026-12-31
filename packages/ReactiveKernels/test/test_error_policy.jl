@@ -53,6 +53,15 @@ end
     end
     return result
 end
+# A union of types is called as a function too.
+struct Meters <: Real
+    value::Float64
+end
+const Numbers = Union{Int,Float64}
+const Lengths = Union{Float64,Meters}
+@kernel union_dotted(X) = sum(Numbers.(X))
+@kernel union_called(x) = 2 * Numbers(x)
+@kernel own_union_dotted(X) = sum(Lengths.(X))
 opaque(x) = (x > 0 || throw(ArgumentError("opaque")); x * x)
 @kernel opaque_score(x) = opaque(x)
 @kernel bound_score(x, data) = begin
@@ -92,4 +101,21 @@ end
     @test prepare!(cache, F.bound_score; bound = (; data = -2.0), on_error = :ignore)(3.0) == 7.0
     @test prepare!(cache, F.bound_score; bound = (; data = -3.0), on_error = :ignore)(3.0) == 12.0
     @test_throws ArgumentError prepare!(cache, F.bound_score; bound = (; data = -2.0))
+end
+
+@testset "a union of types as the callee, on_error = $on_error" for on_error in (nothing, :ignore)
+    F = ErrorPolicyFixture
+    @test prepare(F.union_dotted; on_error)([1.5, 2.0]) === 3.5
+    @test prepare(F.union_dotted; on_error)([1, 2]) === 3
+    @test prepare(F.union_called; on_error)(1.5) === 3.0
+    @test prepare(F.own_union_dotted; on_error)([1.5, 2.0]) === 3.5
+end
+
+@testset "the module of a union of types" begin
+    F = ErrorPolicyFixture
+    home = ReactiveKernels._parentmodule
+    julias(T) = ReactiveKernels._module_root(home(T)) in (Base, Core)
+    @test all(julias, (F.Numbers, VecOrMat, StridedVecOrMat, Union{Missing,T} where T))
+    @test all(T -> home(T) === F, (F.Lengths, Union{F.Meters,Int}, Union{Missing,Int,F.Meters},
+                                   Union{Missing,T} where T<:F.Meters))
 end
