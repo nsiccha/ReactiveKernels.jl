@@ -6,6 +6,13 @@
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
 
+## 0.1.15
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
 ## 0.1.14
 
 - The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
