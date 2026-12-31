@@ -114,6 +114,12 @@ end
         @test g == expected
         @test (@allocated ad_value_and_gradient!(r, g, x, w)) == 0
     end
+    # The buffers serve all these shapes. But a call at another shape that
+    # allocates for any reason makes the next one renew (`_ad_renew!`), and on
+    # Julia 1.12 a C callback allocates in its first call after a definition,
+    # Enzyme's `enter_overwrites_behind` here. Make that call at the prepared
+    # shape, which counts nothing.
+    ad_value_and_gradient!(r, similar(w), copy(w), w)
     check_shape(r, ones(1, 3), w, [24.0 12.0 4.0])
     check_shape(r, ones(4, 1), w, fill(6.0, 4, 1))
     check_shape(r, ones(1, 1), w, fill(24.0, 1, 1))
