@@ -166,6 +166,17 @@ end
 @kernel times(A, x) = begin
     y = A * x
 end
+# An array of plain bits. It holds a pointer and says itself what it overlaps.
+struct Borrowed <: AbstractVector{Float64}
+    start::Ptr{Float64}
+    length::Int
+end
+Borrowed(a::Vector{Float64}) = Borrowed(pointer(a), length(a))
+Base.size(b::Borrowed) = (b.length,)
+Base.getindex(b::Borrowed, i::Int) = unsafe_load(b.start, i)
+Base.mightalias(a::Array, b::Borrowed) =
+    pointer(a) < b.start + 8 * b.length && b.start < pointer(a) + sizeof(a)
+Base.mightalias(b::Borrowed, a::Array) = Base.mightalias(a, b)
 @testset "a destination inside an input or bound data" begin
     x = [1.0, 10.0, 100.0]
     for wrap in (identity, Reversed, v -> Held(v, "offset"), Loose)
@@ -177,6 +188,11 @@ end
     end
     d = [2.0, 3.0, 5.0]
     @test_throws "overlaps an input" prepare_into(times)(d, Diagonal(d), x)
+    GC.@preserve d begin
+        @test_throws "overlaps an input" prepare_into(shifted)(d, x, Borrowed(d))
+        @test d == [2.0, 3.0, 5.0]
+        @test prepare_into(shifted)(zeros(3), x, Borrowed(d)) == x .+ d
+    end
     # Two parts of one array do not overlap.
     v = collect(1.0:6.0)
     @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
@@ -277,6 +293,12 @@ RK._into_aliases(h::Handed, ::Vector{Vector{Float64}}, seen) = (push!(h.tables, 
     end
     for value in (rows..., [[Record((0.1, 0.0))], Record[]])
         @test walk_bytes(d, deepcopy(value)) == 0
+    end
+    # An array of plain bits is asked wherever it stands.
+    other = [3.0, 4.0]
+    GC.@preserve d other for hold in (identity, b -> (b, [5.0]), Ref, b -> Ref((b, [5.0])), b -> (; b, name = "b"))
+        @test walk(d, hold(Borrowed(d))) && !walk(d, hold(Borrowed(other)))
+        @test isempty(walk_findings(d, hold(Borrowed(d))))
     end
     # Mutable entries are noted in one table, not in one each.
     handed = Handed([])
