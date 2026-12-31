@@ -14613,7 +14613,8 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
     names, body, mod, inputs = source
     # A closure over the callee would be of a type of its own for each.
     held = Ref{Any}(callee)
-    _jax_inside_call(ctx, callee, args, Any[_jax_argument_type(a) for a in args]) do
+    types = Any[_jax_argument_type(a) for a in args]
+    translate() = _jax_inside_call(ctx, held[], args, types) do
         f = held[]
         ctx.host === nothing ||
             return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
@@ -14627,6 +14628,12 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
             inputs = _PyVal[inputs..., _PyVal("True", Bool)]
         end
         _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
+    end
+    try
+        return translate()
+    catch e
+        e isa JAXEmissionError && isempty(kw) && _jax_read_back(callee, types) || rethrow()
+        _jax_unread_loops(callee, e)
     end
 end
 
@@ -14697,6 +14704,17 @@ Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
     source isa Tuple && last(source) === nothing || return nothing
     source[1:3]
 end
+# Whether the source of `f` is that one, and the error where its translation stopped: it names `f`
+# and what to do, as for lowered code that is not read, and the innermost such function only.
+Base.@nospecializeinfer _jax_read_back(@nospecialize(f), types) = _jax_recorded_source(f, types, ()) === nothing &&
+    _provided_source(f, types) === nothing && _jax_loop_source(f, types) !== nothing
+Base.@nospecializeinfer _jax_unread_loops(@nospecialize(f), e::JAXEmissionError) =
+    occursin("has loops or branches", e.message) ? throw(e) :
+    _jax_error("the function `", f, "` has loops or branches, and what was read back from its lowered code ",
+               "is not translated: ", e.message, ". ", _JAX_SOURCE_ADVICE)
+const _JAX_SOURCE_ADVICE = "Define it with `@traceable` (its authored body is translated), author it as a kernel, " *
+    "or give it a `ReactiveKernelsJAX.translate_call` method; for a method a package generates, the package " *
+    "supplies its source with `ReactiveKernels.register_source_provider!`"
 # A provider and `_jax_loop_source` read lowered code, which calls the function objects themselves.
 # `1:n` is spelled as in source, and any other callee is quoted, as elsewhere in a body.
 _jax_spelled_calls(ex) = ex isa Expr ? Expr(ex.head, Any[!(ex.head === :call && i == 1 && a isa Function) ? _jax_spelled_calls(a) :
@@ -15814,11 +15832,7 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     (; cyclic_or_exceptional, writes) = _lowered_control(ci)
     cyclic_or_exceptional &&
         _jax_error("the function `", f, "` has loops or branches, so its lowered code is ",
-                   "not translated", _jax_where(ctx), ". Define it with `@traceable` (its ",
-                   "authored body is translated), author it as a kernel, or give it a ",
-                   "`ReactiveKernelsJAX.translate_call` method; for a method ",
-                   "a package generates, the package supplies its source with ",
-                   "`ReactiveKernels.register_source_provider!`")
+                   "not translated", _jax_where(ctx), ". ", _JAX_SOURCE_ADVICE)
     ssa = Vector{Any}(undef, length(ci.code))
     # A call whose value is read once stays an expression at that read, as an
     # authored body composes it (`level + trend * t`, not three temporaries); a

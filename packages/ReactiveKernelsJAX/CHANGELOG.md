@@ -7,6 +7,8 @@
   was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
 - A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
   `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
+  Where such a loop does not translate, the error names the function and what stopped it. `@traceable`
+  can still help there: it translates the function as you wrote it.
 - A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
   a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
   which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
