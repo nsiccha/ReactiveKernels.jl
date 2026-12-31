@@ -391,13 +391,13 @@ def _rk_collect_rows(cell, args, mapped, layouts, dtypes, report=None):
 def _rk_subject_axes(columns, extra, tags):
     sources = jax.tree.leaves((columns, extra), is_leaf=lambda a: isinstance(a, _RKChainRows))
     n, = np.broadcast_shapes(*[(a.shape[0],) for a in sources])
-    # A single-row input is regular. Broadcasting it repeats exactly its
-    # authored events. In the common case every input already has n rows.
-    if all(x.shape[0] == 1 for x in columns) and n != 1 and tags is not None:
+    columns = tuple(x if x.shape[0] == n else jnp.broadcast_to(x, (n,) + x.shape[1:]) for x in columns)
+    # A single prepared row is regular. Repeating it, here or in the plate that computed
+    # a column, repeats exactly its authored events. In the common case every input has n.
+    if tags is not None and tags.shape[0] != _rk_flat_count(columns[0]):
         width = columns[0].shape[1]
         rows = jnp.arange(1, n + 1, dtype=tags.dtype)[:, None]
         tags = jnp.where(jnp.arange(width) == 0, -rows, rows).reshape(-1)
-    columns = tuple(x if x.shape[0] == n else jnp.broadcast_to(x, (n,) + x.shape[1:]) for x in columns)
     return columns, tags
 
 
@@ -410,8 +410,8 @@ def _rk_map_rows(cell, args, axes, layout, dtypes, sum_rows, domains, vector_rea
     counts, offsets, width, tags, positions = layout
     n = counts.shape[0]
     # Additional subject-specific shared operands can broadcast a single
-    # scheduled row across several subjects.
-    sources = jax.tree.leaves([x for x, axis in zip(args, axes) if axis == "row"],
+    # scheduled row across several subjects, or an earlier plate has repeated it.
+    sources = jax.tree.leaves([x for x, axis in zip(args, axes) if axis != "shared"],
                               is_leaf=lambda a: isinstance(a, _RKChainRows))
     size, = np.broadcast_shapes((n,), *[(x.shape[0],) for x in sources], *[(d,) for d in domains])
     events = []
@@ -419,10 +419,14 @@ def _rk_map_rows(cell, args, axes, layout, dtypes, sum_rows, domains, vector_rea
     for x, axis in zip(args, axes):
         if axis == "event":
             idx = next(places)
+            if size != n and x.shape[0] == size:
+                # Every subject's own row of an array that stores the repeated one.
+                events.append((x if idx is None else x[:, idx]).reshape(-1))
+                continue
             flat = _rk_flat_values(x)
-            events.append(flat if idx is None else flat[idx])
+            flat = flat if idx is None else flat[idx]
+            events.append(flat if size == n else jnp.tile(flat, size))
     if size != n:
-        events = [jnp.tile(x, size) for x in events]
         tags = jnp.repeat(jnp.arange(size), int(width))
     if tags.shape[0]:
         def apply(event):

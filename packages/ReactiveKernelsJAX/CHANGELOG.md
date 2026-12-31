@@ -7,8 +7,9 @@
   `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
   had the entries of the first cell only, and its sum and gradient were wrong without an
   error. A later plate over `z` stopped with an error about sizes, and so did a plate with
-  cells `vcat(x, y)` where one of the two repeats. Modules whose plate arguments all have
-  the same number of entries do not change. Export the others again.
+  cells `vcat(x, y)` where one of the two repeats. The same faults are gone where such rows
+  are selected with `z[k]`, or one selected row stands beside several entries. Modules whose
+  plate arguments all have the same number of entries do not change. Export the others again.
 - **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
   It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
   gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of

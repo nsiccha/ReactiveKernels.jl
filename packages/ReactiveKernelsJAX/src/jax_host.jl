@@ -4868,9 +4868,10 @@ def _rk_prepare_row_layout(*operands):
         if isinstance(lengths, tuple):
             lengths = lengths[0]
         if selector is not None:
-            if np.any(selector < 1) or np.any(selector > len(lengths)):
+            # A plate can repeat one prepared row. The read checks its own index.
+            if np.any(selector < 1) or np.any(selector > len(lengths)) and len(lengths) != 1:
                 return None
-            lengths = lengths[selector - 1]
+            lengths = lengths[np.minimum(selector, len(lengths)) - 1]
         if counts is None:
             counts = lengths
         else:

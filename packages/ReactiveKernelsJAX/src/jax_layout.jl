@@ -596,7 +596,7 @@ function _jax_layout_row(ctx::_JaxContext, (lengths, selector), params, args, ax
     j = findfirst(==(selector), params)
     (i === nothing || j === nothing || max(i, j) > length(args)) && return nothing
     axes[i] == "None" && axes[j] == "0" || return nothing
-    rows = get(ctx.scope.prepared_keys, args[i], nothing)
+    rows = _jax_rows_key(ctx, args[i])
     index = get(ctx.scope.prepared_keys, args[j], nothing)
     rows === nothing || index === nothing ? nothing : (rows, index)
 end

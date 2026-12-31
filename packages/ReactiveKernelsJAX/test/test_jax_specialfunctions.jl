@@ -7,6 +7,10 @@ isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_pyt
     total = sum(values)
     return total
 end
+@kernel jax_besseli_literal(x::Float64) = begin
+    zero = besseli(0, x)
+    one = besseli(1, x)
+end
 @kernel jax_besseli_edges(x::Vector{Float64}, n::Vector{Int}) = begin
     values = besseli.(n, x)
     total = sum(values)
@@ -82,16 +86,27 @@ end
         second = [(besseli(k - 2, z) + 2besseli(k, z) + besseli(k + 2, z)) / 4 for k in orders for z in points]
         mktempdir() do dir
             write(joinpath(dir, "rk_module.py"), src)
+            for want in (:zero, :one)
+                write(joinpath(dir, "literal_$want.py"), jax_source(jax_besseli_literal; have = (:x,), want))
+            end
             program = """
                 import sys
                 sys.path.insert(0, $(_rk_py(dir)))
-                import jax, numpy as np, rk_module as m
+                import importlib, jax, numpy as np, rk_module as m
                 n, x = map(np.ravel, np.meshgrid($(_rk_py(orders)), $(_rk_py(points)), indexing='ij'))
                 f = lambda x, n: m.kernel(x[None], n[None])
                 for outer in (jax.grad, jax.jacfwd):
                     for inner in (jax.grad, jax.jacfwd):
                         got = jax.jit(jax.vmap(outer(inner(f))))(x, n)
                         np.testing.assert_allclose(got, $(_rk_py(second)), rtol=1e-11, atol=1e-12)
+                # The literal orders 0 and 1 are JAX's own i0 and i1.
+                for name, k in (("literal_zero", 0), ("literal_one", 1)):
+                    f = importlib.import_module(name).kernel
+                    want = [w for w, order, z in zip($(_rk_py(second)), n, x) if order == k and z in (0, -1e-3)]
+                    for outer in (jax.grad, jax.jacfwd):
+                        for inner in (jax.grad, jax.jacfwd):
+                            got = [outer(inner(f))(z) for z in (0.0, -0.0, -1e-3)]
+                            np.testing.assert_allclose(got, want, rtol=1e-11, atol=1e-12)
                 """
             @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
         end
