@@ -1205,9 +1205,11 @@ end
 # generic method's order over the shared dimension (each product added in turn
 # to a zero start).  A strided real matrix times a strided vector, or a row
 # vector times a strided matrix, makes Base's own BLAS call
-# (`_native_mul_unlooped` below).  Every other operand list, including other
-# pairs of strided operands (which Base may send to BLAS), structured and
-# static matrices, and more than two factors, calls Base itself.
+# (`_native_mul_unlooped` below), and on Julia 1.10 two dense matrices BLAS
+# has no element type for get Base's sums from `_native_matmat!`.  Every other
+# operand list, including other pairs of strided operands (which Base may send
+# to BLAS), structured and static matrices, and more than two factors, calls
+# Base itself.
 @inline _native_mul_operand(::Array) = true
 @inline _native_mul_operand(
     A::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
@@ -1319,9 +1321,95 @@ end
     _native_mul_accumulate!(fill!(y, zero(T)), A, x)
 end
 
+# Dense matrix-matrix products BLAS has no element type for, such as cells'
+# vectors times a shared integer matrix (`V * transpose(A)`, a batched plate's
+# tile).  On Julia 1.10 Base's `*` calls LinearAlgebra's `generic_matmatmul!`,
+# which takes the transpose codes as run-time `Char`s and keeps a symmetric and
+# Hermitian fallback, `wrap(A, tA)`, without a concrete type. So it dispatches
+# its inner call at run time for every such product, native Enzyme reverse
+# compiled that as `runtime_generic_augfwd` and `runtime_generic_rev` with both
+# codes boxed, and `type_stability = :error` refused the gradient (snag
+# `reverse-gradient-eb4c27d8`).  Later versions propagate the codes as constants,
+# so Base's call stays.  It also stays for any number type a package defines,
+# whose own `*` or `mul!` it may reach.
+#
+# `_native_matmat!` gives Base's result bit for bit. For a transposed or a
+# `BitMatrix` left factor, whose columns are not in memory to add, it makes
+# Base's inner call itself, with concrete arguments. Any other left factor is
+# summed by columns here, which vectorizes and needs none of Base's 10 KB tile
+# buffers, in Base's order: over the shared dimension in blocks of
+# `_native_matmat_block`, each block added in turn to a zero start and then to
+# the entry. Base writes 2x2 and 3x3 products out, without the zero start, which
+# only the sign of a zero shows: `-0.0` is the start that changes nothing.
+@inline _native_matmat_operand(A::StridedMatrix) = _native_mul_operand(A)
+@inline _native_matmat_operand(::BitMatrix) = true
+@inline _native_matmat_operand(A::LinearAlgebra.AdjOrTrans) = _native_matmat_operand(parent(A))
+@inline _native_matmat_operand(_) = false
+
+const _NativeMatmatNumber = Union{Bool,Base.BitInteger64,Float16,Float32,Float64}
+@inline _native_mul_matmat(A, B) = false
+@static if VERSION < v"1.11-"
+    @inline function _native_mul_matmat(A::AbstractMatrix{TA},
+            B::AbstractMatrix{TB}) where {TA<:_NativeMatmatNumber,TB<:_NativeMatmatNumber}
+        TA <: LinearAlgebra.BlasReal && TB <: LinearAlgebra.BlasReal && return false
+        isconcretetype(TA) && isconcretetype(TB) || return false
+        _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
+    end
+end
+
+# The side of the square tiles Julia 1.10 sums a product in.
+@inline _native_matmat_block(types...) =
+    floor(Int, sqrt(LinearAlgebra.tilebufsize / max(map(sizeof, types)..., 1)))
+
+# Writes `A * B` into `C`, a strided matrix of its size and element type that
+# aliases neither factor, for operands `_native_mul_matmat` accepts.
+@inline function _native_matmat!(C::StridedMatrix{T}, A, B) where {T}
+    size(A, 2) == size(B, 1) || _native_mul_dimension_error(A, B)
+    unrolled = size(A) == size(B) && (size(A, 1) == 2 || size(A, 1) == 3)
+    A isa StridedMatrix ? _native_matmat_columns!(C, A, B, unrolled ? -zero(T) : zero(T)) :
+        _native_matmat_base!(C, A, B, unrolled)
+end
+
+@inline _native_matmat_code(A) = ('N', A)
+@inline _native_matmat_code(A::LinearAlgebra.AdjOrTrans) = ('T', parent(A))
+@inline function _native_matmat_base!(C, A, B, unrolled)
+    (tA, P), (tB, Q) = _native_matmat_code(A), _native_matmat_code(B)
+    add = LinearAlgebra.MulAddMul()
+    unrolled || return LinearAlgebra._generic_matmatmul!(C, tA, tB, P, Q, add)
+    size(A, 1) == 2 ? LinearAlgebra.matmul2x2!(C, tA, tB, P, Q, add) :
+        LinearAlgebra.matmul3x3!(C, tA, tB, P, Q, add)
+end
+
+# A function of its own: inlined into a plate's loop over its tiles, the same
+# sum's reverse pass takes about six times as long.
+@noinline function _native_matmat_columns!(C::StridedMatrix{T}, A, B, start) where {T}
+    fill!(C, start)
+    m, n = size(A)
+    block = _native_matmat_block(T, eltype(A), eltype(B))
+    n <= block && return _native_mul_accumulate!(C, A, B)
+    column = Vector{T}(undef, m)
+    @inbounds for j in 1:size(B, 2), first in 1:block:n
+        fill!(column, zero(T))
+        for k in first:min(first + block - 1, n)
+            b = B[k, j]
+            for i in 1:m
+                column[i] += A[i, k] * b
+            end
+        end
+        for i in 1:m
+            C[i, j] += column[i]
+        end
+    end
+    C
+end
+
 # The product of two operands `_native_mul` does not sum itself.
-@inline _native_mul_unlooped(A, B) =
-    _native_mul_gemv(A, B) ? _native_gemv!(similar(B, size(A, 1)), A, B) : A * B
+@inline function _native_mul_unlooped(A, B)
+    _native_mul_gemv(A, B) && return _native_gemv!(similar(B, size(A, 1)), A, B)
+    _native_mul_matmat(A, B) || return A * B
+    T = Base.promote_op(LinearAlgebra.matprod, eltype(A), eltype(B))
+    _native_matmat!(similar(B, T, (size(A, 1), size(B, 2))), A, B)
+end
 @inline _native_mul_unlooped(
         x::LinearAlgebra.TransposeAbsVec{T}, A::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
     transpose(_native_mul_unlooped(transpose(A), parent(x)))
@@ -2957,11 +3045,12 @@ _assigned_type(recipe::Recipe, value::Value) =
     recipe.op isa _BoundConstant ? Any : _assigned_type(value)
 # Whether a typed local of type `T` can hold another value than the one
 # computed for it, where that is a `Float64` or an array of them: `Float32` and
-# `Int` round or refuse it. A stable rewrite reads the definition of such a
-# local (`log(v)` of `v = exp(a)`) only where the local left the value as it
-# was, that is where the computed type is a `T`.
+# `Int` round or refuse it, and an array type of a package or an author, which
+# no `Array` is of, converts with a method of its own. A stable rewrite reads
+# the definition of such a local (`log(v)` of `v = exp(a)`) only where the local
+# left the value as it was, that is where the computed type is a `T`.
 _rounding_local(@nospecialize(T)) = T isa Type && !(Float64 <: T) &&
-    !(T <: AbstractArray && Float64 <: eltype(T))
+    !(T <: AbstractArray && typeintersect(T, Array) !== Union{} && Float64 <: eltype(T))
 
 # Run `emit(check)` for each of the `pending` input checks that is `ready`, in
 # order, and drop it: a lowering calls this wherever more values are known.
