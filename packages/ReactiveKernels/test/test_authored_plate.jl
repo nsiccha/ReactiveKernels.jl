@@ -1189,7 +1189,9 @@ end
     @test_throws DimensionMismatch scaled([[1.0, 2.0], [3.0]], 1.0)
     # refused: as `sum(Vector{Float64}[])`, a sum of no arrays has no zero.
     @test_throws MethodError sum(Vector{Float64}[])
-    @test_throws "zero(::Type{Vector{Float64}})" scaled(Vector{Float64}[], 1.0)
+    # Julia 1.14 writes the type of a type in a message as `Core.TypeEgal{T}`.
+    no_zero = "zero(::$(Core.Typeof(Vector{Float64})))"
+    @test_throws no_zero scaled(Vector{Float64}[], 1.0)
 
     pairs = prepare(P.pair_total)
     @test pairs([1.0, 3.0, 0.5], [2.0, -1.0, 0.25], 0.3) ≈ [0.3 * 4.5, 0.3 * 1.25]
@@ -1201,7 +1203,7 @@ end
     scanned = prepare(P.scan_pair_total)
     @test !occursin("trajectory", string(code_expr(scanned)))
     @test scanned([1.0, 2.0, 0.5]) ≈ [1.0 + 3.0 + 3.5, 2.0 * (1.0 + 3.0 + 3.5)]
-    @test_throws "zero(::Type{Vector{Float64}})" scanned(Float64[])
+    @test_throws no_zero scanned(Float64[])
 end
 
 @testset "authored plate chain: redundant axis-check elision + preserved domain guards" begin

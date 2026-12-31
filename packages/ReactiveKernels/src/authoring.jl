@@ -5506,7 +5506,7 @@ Base.@nospecializeinfer function _kernel_captures(@nospecialize(f), source::Expr
         name in mentioned || continue
         push!(names, name)
         push!(values, value)
-        push!(types, value isa Type ? Type{value} : typeof(value))
+        push!(types, Core.Typeof(value))
     end
     allunique(names) || throw(ArgumentError(string("@kernel: a statement reads two variables that are both written `",
         first(name for name in names if count(==(name), names) > 1), "`. Give one of them another name.")))
@@ -7999,13 +7999,17 @@ end
 # name already has a producer. Introduce the synthetic result assignment
 # only after the discriminators have rejected the stateful paths.
 function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::Bool)
-    # Julia wraps the RHS of `f(x) = expr` in a two-item block containing a
-    # LineNumberNode and `expr`. An explicit `begin ... end` has its own inner
-    # line marker/statements and stays on the established graph-body path.
+    # Julia wraps the RHS of `f(x) = expr` in a block of a LineNumberNode and
+    # `expr`. An explicit `begin ... end` has its own inner line marker/statements
+    # and stays on the established graph-body path. From 1.14 on an `expr` that
+    # starts on a later line than `=` has a second marker too. A `begin` block of
+    # one value parses to the same `Expr` there, so it is the result as well.
     short_form || return body
-    body isa Expr && body.head === :block && length(body.args) == 2 &&
-        _kernel_is_line(body.args[1]) || return body
-    result = body.args[2]
+    body isa Expr && body.head === :block || return body
+    markers = length(body.args) - 1
+    markers == 1 || (VERSION >= v"1.14-" && markers == 2) || return body
+    all(_kernel_is_line, @view body.args[1:markers]) || return body
+    result = last(body.args)
     # Preserve the pre-existing compact graph forms `f(x) = (y = rhs)` and
     # `f(x) = (x::T)`. Expression-result sugar applies to value expressions.
     result isa Expr && (result.head === :(=) || result.head === :return ||

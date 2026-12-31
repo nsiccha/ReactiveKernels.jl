@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
+  Julia parses that form differently from 1.14 on, and it was refused with
+  `unsupported @kernel statement`. A bare name there, as in `f(x) =` and `x` on
+  the next line, silently gave a kernel without a result. On 1.14 a `begin` block
+  that holds one value and nothing else is that value too, because Julia parses
+  the two alike. Up to 1.13 it is still refused: write `return`, or drop the
+  `begin`.
+- On Julia 1.14, a kernel that captures a type and gives it parameters, as in
+  `M{1,2}(x, y)` with `M = SMatrix`, infers its result again. It was inferred as
+  `Any`: the values were right, but every call dispatched at run time and
+  `type_stability = :error` refused it.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as
