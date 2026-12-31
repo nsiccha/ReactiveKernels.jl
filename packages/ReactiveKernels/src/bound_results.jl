@@ -205,7 +205,7 @@ end
 # including the borrowed program, keep reading it in place. Each result is left
 # as it is where the plan shows that a call makes it (0), copied where the binding
 # computed it (its position, or that of the same result before), and otherwise
-# looked up among the stored arrays (-1).
+# looked up among the stored arrays (-1). The plan of a partition is no result, and is lent.
 function _own_bound_return!(ast::Expr, @nospecialize(recipes::Tuple), p::Plan)
     # The table of this plan. A kernel run in place brings its own, with its own copies.
     own = nothing
@@ -221,6 +221,8 @@ function _own_bound_return!(ast::Expr, @nospecialize(recipes::Tuple), p::Plan)
                 _is_bound(_producer(p, v)) ? findfirst(==(ids[i]), ids) : live(v) ? 0 : -1 for (i, v) in enumerate(p.want)]
     _all_of(i -> forms[i] == 0 && (_holds_no_array(valtype(p.want[i])) || _holds_no_array(eltype(valtype(p.want[i])))), eachindex(forms)) && return
     ret = last(ast.args[2].args)
+    # A plan goes back into the kernel, which knows its own rows in it by identity.
+    _returns_partition_plan(ret) && return
     table = findfirst(i -> getfield(recipes, i).op === own, 1:nfields(recipes))
     ret.args[1] = Expr(:call, GlobalRef(@__MODULE__, :_own_bound_result), only(ret.args),
                        Expr(:ref, _CONSTANTS_ARG, table), Val(_tuple(forms)))

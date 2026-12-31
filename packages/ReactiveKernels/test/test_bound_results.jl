@@ -425,6 +425,29 @@ struct HasStored; STORED::Function; end
     @test prepare(input_stored)(HasStored(_ -> 7.0)) == 7.0
 end
 
+# Only the plan of a partition is lent. A kernel without a plan port, and one that is prepared
+# while a planner binds its data, give their ordinary results.
+const BUILT = Ref{Any}(nothing)
+@noinline builds(w) = (BUILT[] = prepare(plain_stored; bound = (; y0 = w)); 2 .* w)
+@kernel plain_stored(q::Vector{Float64}, y0::Vector{Float64}) = begin; w::Vector{Float64} = exp.(y0); return w; end
+@kernel weighted_cells(q::Vector{Float64}, w::Vector{Float64}, group::Vector{Int}) = begin
+    v::Vector{Float64} = builds(w)
+    dens = plate(q[group], v) do a, b
+        a * b
+    end
+    return dens
+end
+@testset "a kernel prepared as a planner still owns its ordinary results" begin
+    q, w, group = [1.0, 0.5], [0.5, 1.5, 0.25], [1, 1, 2]
+    spec = plate_partition(weighted_cells, :dens; by = :group, index = :label, plan = :plan)
+    partition_plan_kernel(spec; have = (:q, :w, :group, :label, :plan), want = :partition_total, bound = (; w, group))
+    for f in (partition_plan_kernel(plain_stored; bound = (; y0 = w)), BUILT[])
+        @test f(q) == exp.(w)
+        fill!(f(q), NaN)
+        @test f(q) == exp.(w)
+    end
+end
+
 @kernel counts_hidden(q::Vector{Float64}, y0::Vector{Float64}, none::Tuple) = begin
     w = exp.(y0)
     same_kw = repeat(w; inner = nothing, outer = nothing)
