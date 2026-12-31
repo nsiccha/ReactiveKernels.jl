@@ -60,6 +60,8 @@ On the CPU without a backend, a kernel's `catch` can handle an out-of-range inde
 
 An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for the loops of a method and for a `for` or `while` in the code of a kernel. So measure with a few passes, at least two, and run any number of them. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
 
+Pass the same `to` to `storage_needed`, `storage_bound` and `prepare_device`. Beside a function that can keep state, a processor and a graphics card can need different storage: if a kernel collects parts of several vectors, a processor gives it Julia's own arrays, and a card runs it in the item's storage. Without `to`, the number is that of a processor. It can be too small for a card, and the launch then reports that the storage ran out.
+
 `storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
 
 ```@example devices
@@ -91,7 +93,7 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `prepare_device` and give `launch!` device arrays.
+Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `storage_needed` and `prepare_device`, and give `launch!` device arrays.
 
 With ordinary arrays, `launch!(CPU(), many, failures, results, inputs)` runs Julia on KernelAbstractions 0.9. On 0.10 it compiles an OpenCL kernel and runs it on the CPU with PoCL. Check GPU support separately.
 

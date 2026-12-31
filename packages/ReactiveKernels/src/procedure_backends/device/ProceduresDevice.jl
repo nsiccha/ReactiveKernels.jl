@@ -588,7 +588,7 @@ the next, each with an example of its size for one slot: `keep = (; q = zeros(3)
 They have the same size in every slot. Pass `method.kept.q` to `launch!` as the
 input `q`, which is then read where it is, as the result `q`, which is then
 written only if the method changed it, or as both. [`keep!`](@ref) sets such a
-value and [`kept`](@ref) reads it. Pass the same `keep` to `storage_needed`,
+value and [`kept`](@ref) reads it. Pass the same `keep` and `to` to `storage_needed`,
 which then leaves these values out of what it measures. It counts on a value that
 is both an input and a result to be passed as both: an input that
 [`update_in_place`](@ref) writes in place is copied first if its place is not that
@@ -620,7 +620,7 @@ moved(to, x::Union{Tuple,NamedTuple}) = map(y -> moved(to, y), x)
 moved(to, x::MappedFunction) = MappedFunction(moved(to, x.f), x.mapped)
 
 """
-    storage_needed(procedure, inputs...; keep = (), externals = (;)) -> Vector{Pair}
+    storage_needed(procedure, inputs...; keep = (), externals = (;), to = identity) -> Vector{Pair}
 
 The entries of each element type one slot needs for these inputs, by running
 the method once on the CPU: `[Float64 => 40, Int => 0, Bool => 0]`. Give
@@ -631,9 +631,13 @@ on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
 `keep` names the inputs and results that the slot keeps, as names or as given to
 [`prepare_device`](@ref); what they take is not counted.
+
+Pass the same `to` as to `prepare_device`. Beside a function that can keep state, a
+processor gives some kernels Julia's own arrays, and a graphics card runs them in the
+slot's storage. The two take different storage, and without `to` it is that of a processor.
 """
-storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    _storage_needed(p, inputs, device_callees(p; externals), externals, keep)
+storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity) =
+    _storage_needed(p, inputs, _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals), externals, keep)
 _storage_needed(p, inputs, bound, externals, keep = ()) =
     storage_used(p, compiled(device_function(p)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))

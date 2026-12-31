@@ -407,13 +407,13 @@ _sets_sizes(x::Several) = all(_sets_sizes, x)
 # --- the bound ------------------------------------------------------------------------
 
 """
-    storage_bound(procedure, inputs...; keep = (), externals = (;)) -> Vector{Pair}
+    storage_bound(procedure, inputs...; keep = (), externals = (;), to = identity) -> Vector{Pair}
 
 The entries of each element type that one slot can need, whichever branches of
 the method it takes and however often its loops run, for arrays of the sizes of
 these inputs and for the integers among them as they are. It has the form of
-[`storage_needed`](@ref), takes `keep` as that does, and at times gives more
-entries.
+[`storage_needed`](@ref), takes `keep` and `to` as that does, and at times gives
+more entries.
 
 The steps are walked with these inputs, every arm of a branch too, and each
 callee runs on what reaches it, then with several other sets of numbers. If what
@@ -429,11 +429,11 @@ takes the arm that needs more, the bound is too small for it. A slot that finds
 no storage fails and says so, whatever its storage came from. Write such a
 branch as an `If` of the method to have it counted.
 """
-function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple())
+function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity)
     length(inputs) == length(p.inputs) || throw(ArgumentError("procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(inputs))"))
     keep, updated = _kept_names(p, keep), _updated_inputs(p)
     # Before the leading copies go: they say which inputs a run can change.
-    bound = device_callees(p; externals)
+    bound = _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     types = storage_types(p)
     n = length(types) + 1
