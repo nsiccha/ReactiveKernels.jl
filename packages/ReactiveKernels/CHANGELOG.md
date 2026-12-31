@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
+
 ## 0.2.488
 
 - **Fixed** two errors since 0.2.471 for kernels with bound data that return an
