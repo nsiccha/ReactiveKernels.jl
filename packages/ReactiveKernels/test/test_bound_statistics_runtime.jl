@@ -475,9 +475,10 @@ end
         k = prepare(TABLE_KERNELS[(form, law)]; bound)
         rows = prepare(TABLE_KERNELS[(form, law)]; bound, bound_statistics = false)
         @test distinct in table_rows(k) && table_rows(rows) == [distinct]
-        # The fit's row arm is a call of its own (`_ls_arm_block`). Both programs add
-        # the same row terms, all of one sign, under `@simd`, so each compilation
-        # chooses the order: Julia 1.10 on GitHub's machines gave another last digit.
+        # The fit's row arm is compiled as a call of its own (`_ls_arm_block`), and the
+        # rows are added under `@simd`: the two sums agree to rounding, not in every
+        # bit. On Julia 1.10 with 60 rows they were up to 2.1 eps of the sum of the
+        # terms' absolute values apart, with the same joined rows in both programs.
         near(a, b) = isapprox(a, b; rtol = length(bound.y) * eps())
         @test near(k(beta, scale), rows(beta, scale))
         (value, slopes), (row_value, row_slopes) = table_gradient(k, beta, scale), table_gradient(rows, beta, scale)
