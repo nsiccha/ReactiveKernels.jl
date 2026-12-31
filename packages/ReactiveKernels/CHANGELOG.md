@@ -22,15 +22,52 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.494
+## 0.2.498
 
 - Binding another sparse matrix of the same type to a `plate_cell` that
   reads `L * w` can reuse the ordinary and non-allocating programs again.
   Preparation builds the row index from the new matrix. Earlier bindings
   keep their own rows.
-- A cell of a sparse product uses the same multiply and add as SparseArrays.
-  On Julia 1.12 and later this uses `muladd`, correcting last-digit
-  differences from the full product.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
+
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
+
+## 0.2.494
+
+- **Recompute results of kernels in which a `let` binds a name to a value
+  computed from that same name**, as `let a = exp(a); log(a); end` or
+  `let x = exp.(x); sum(log.(x)); end`, and export such kernels again.
+  `prepare`, `js_source`, `jax_source` and `cpp_source` gave `exp(a)` where
+  Julia gives `a`, without an error. The rewrites that keep such pairs
+  accurate took the inner `a` for the outer one. A bare `let a` or `local a`
+  around a read of an outer `exp(a)` stopped with an `UndefVarError` or was
+  refused by an exporter, or it gave a number where Julia stops.
+  `prepare(k; simplify = false)` was right.
 
 ## 0.2.493
 
