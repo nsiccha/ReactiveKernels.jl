@@ -67,6 +67,7 @@ solve_rows(x::AbstractMatrix{Float64}, f::AbstractMatrix{Float64}) = begin
     return solve_into!(zeros(Float64, k, groups), x, f)
 end
 raised_copy(x) = raise!(copy(x), 2.0)
+raised_zeros(x) = raise!(Base.zeros(length(x)), x[1])
 # A plain function with `for (i, x) in enumerate(…)`.
 add_columns!(out, c, columns) = begin
     for (i, column) in enumerate(columns), k in axes(out, 1)
@@ -80,6 +81,7 @@ end
 @kernel new_arrays(x::Vector{Float64}) = begin
     solved = solved_rows(x)
     copied = beside_its_copy(x)
+    qualified = sum(raised_zeros(x) .* x)
     pairs = numbered(x)
 end
 
@@ -129,7 +131,7 @@ end
 
 @testset "a call writes into an array that it is given without a name" begin
     for (kernel, wants) in ((views, (:column, :row, :part, :macros, :another, :after, :loop, :layer, :layers, :result, :order)),
-                            (new_arrays, (:solved, :copied, :pairs)),
+                            (new_arrays, (:solved, :copied, :qualified, :pairs)),
                             (sizes_given, (:alone, :twice, :looped, :columns, :partly, :listed)))
         sources = [jax_source(kernel; have = (:x,), want, name = :kernel) for want in wants]
         @test all(s -> occursin("def kernel(", string(s)), sources)

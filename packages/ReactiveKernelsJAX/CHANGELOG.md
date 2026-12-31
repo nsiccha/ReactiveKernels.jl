@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.64
+## 0.1.66
 
 - **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
   `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
@@ -25,6 +25,19 @@
   if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
   has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
   only for a table without rows.
+
+## 0.1.65
+
+- **Fixed:** on Julia 1.10, loading a package such as NLopt or CategoricalArrays after an export discarded
+  up to 11 compiled functions of `jax_source`, since 0.1.54. Julia compiled them again when they were next
+  needed. It is none now. ReactiveKernels 0.2.513 repairs the same fault in the core. The generated
+  modules are unchanged.
+
+## 0.1.64
+
+- **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
+  function that fills it, such as `solve(x, f) = solve!(zeros(size(x)), x, f)`. It prints there now, as on
+  Julia 1.10. On every version the array can also come from a qualified name, as in `Base.zeros(n)`.
 
 ## 0.1.63
 

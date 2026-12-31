@@ -16212,7 +16212,7 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
         current
     end
     # Whether `x` is a new array that nothing else reads: `zeros(n)` in `fill!(zeros(n), 1.0)`.
-    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code[x.id])
+    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code, ci.code[x.id])
     function region(start)
         i = start
         while i <= length(ci.code)
@@ -16264,10 +16264,13 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     end
     region(1)
 end
-# Whether the lowered statement `st` makes a new array.
-function _jax_lowered_new_array(st)
-    Meta.isexpr(st, :call) && st.args[1] isa GlobalRef && isdefined(st.args[1].mod, st.args[1].name) || return false
-    f = getglobal(st.args[1].mod, st.args[1].name)
+# Whether the statement `st` of the lowered `code` makes a new array. Its function can be named by a
+# statement of its own, as each is from Julia 1.12 on (`_jax_lowered_step`).
+function _jax_lowered_new_array(code::Vector{Any}, st)
+    Meta.isexpr(st, :call) || return false
+    name = _jax_lowered_name!(Int[], code, st.args[1])
+    name isa GlobalRef && isdefined(name.mod, name.name) || return false
+    f = getglobal(name.mod, name.name)
     any(g -> g === f, (zeros, ones, fill, similar, copy))
 end
 # The call `f(args...)` in lowered code, whose arguments are `given` there. A function that writes into

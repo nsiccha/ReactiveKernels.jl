@@ -44,7 +44,7 @@ These still refuse to import: a checked custom derivative rule, also with only
 `first(x)` in it, a [procedure](procedures.md), `rows[1]` in a branch of the
 kernel itself, `rows[1]` of rows that may be none, as those of `x[x .> 0]`, and a
 computed index such as `rows[k]`, `rows[ks]` or `rows[1:k]`, also in a write
-`rows[k] = v` (ReactiveKernelsJAX 0.1.64).
+`rows[k] = v` (ReactiveKernelsJAX 0.1.66).
 
 `rows[i]` needs no check in a loop, a `map`, a broadcast or a comprehension over
 `eachindex(rows)`, nor does `rows[i] = v` in such a loop. With `ids = eachindex(rows)`
