@@ -2588,8 +2588,8 @@ end
 end
 end
 
-# As in Julia, an input, a local name or the variable of a loop hides a module of its name, so
-# `Mod.child(x)` goes through that value and never to the module's kernel.
+# As in Julia, an input, a local name or the variable of a loop hides a module or a kernel object
+# of its name, so `Mod.child(x)` and `D.logpdf(z)` go through that value and never to a kernel.
 module HiddenModuleFixture
 using ReactiveKernels
 module Mod
@@ -2611,13 +2611,41 @@ end
 @kernel local_name(own::Own) = begin; Mod = own; r = Mod.child(Mod); return r; end
 @kernel loop_variable(own::Own) = begin; r = sum(Mod.child(1.0) for Mod in (own, own)); return r; end
 @kernel of_module(x::Float64) = begin; r = Mod.child(x); return r; end
+@kernel in_branch(Mod::Own) = begin
+    v = plate([1.0, 2.0]) do x
+        x > 1.5 ? Mod.child(x) : 0.0
+    end
+    r = sum(v)
+    return r
 end
 
-@testset "a value hides the module of its name in a call through it" begin
+@kernel D() = begin; logpdf(z::Float64)::Float64 = 2.0; end
+@kernel E(a::Float64) = begin; logpdf(z::Float64)::Float64 = 2.0 + a; end
+struct Density; logpdf::Function; end
+@kernel object_input(D::Density) = begin; z::Float64 = 1.0; r = D.logpdf(z); return r; end
+@kernel object_made(E::Function) = begin; a::Float64 = 0.5; z::Float64 = 1.0; r = E(a).logpdf(z); return r; end
+@kernel object_local(own::Density) = begin; z::Float64 = 1.0; D = own; r = D.logpdf(z); return r; end
+@kernel object_in_branch(D::Density) = begin
+    v = plate([1.0, 2.0]) do x
+        x > 1.5 ? D.logpdf(x) : 0.0
+    end
+    r = sum(v)
+    return r
+end
+@kernel of_object(z::Float64) = begin; r = D.logpdf(z) + E(0.5).logpdf(z); return r; end
+end
+
+@testset "a value hides the module or the kernel object of its name in a call through it" begin
     own = HiddenModuleFixture.Own(_ -> 7.0, (_, y) -> 7.0 + y)
     for (name, want) in ((:statement, 7.0), (:two_arguments, 7.5), (:in_expression, 8.0),
-                         (:in_plate, 14.0), (:local_name, 7.0), (:loop_variable, 14.0))
+                         (:in_plate, 14.0), (:local_name, 7.0), (:loop_variable, 14.0), (:in_branch, 7.0))
         @test (name, prepare(getfield(HiddenModuleFixture, name))(own)) == (name, want)
     end
     @test prepare(HiddenModuleFixture.of_module)(1.0) == 2.0
+    density = HiddenModuleFixture.Density(_ -> 7.0)
+    for (name, given, want) in ((:object_input, density, 7.0), (:object_local, density, 7.0), (:object_in_branch, density, 7.0),
+                                (:object_made, a -> HiddenModuleFixture.Density(_ -> 7.0 + a), 7.5))
+        @test (name, prepare(getfield(HiddenModuleFixture, name))(given)) == (name, want)
+    end
+    @test prepare(HiddenModuleFixture.of_object)(1.0) == 4.5
 end

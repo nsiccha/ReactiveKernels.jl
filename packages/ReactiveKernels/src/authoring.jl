@@ -3119,11 +3119,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # application.  Resolve the object and endpoint while the macro expands,
     # retarget its implicit owner signature to the caller ports, and let the
     # established nested-KernelSpec splicer clone the complete endpoint graph.
+    # An input or a local name hides an object of its name, as in Julia.
     if ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
+        hidden(object) = _native_callee_shadowed(object, locals) || _native_callee_shadowed(object, scoped)
         if callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
                 callee.args[2] isa QuoteNode && !(callee.args[1] isa Expr &&
-                callee.args[1].head === :call) && !(_symbol_in(callee.args[1], scoped))
+                callee.args[1].head === :call) && !hidden(callee.args[1])
             object = _kernel_resolve_binding(mod, callee.args[1])
             name = callee.args[2].value
             if object isa Union{KernelObjectSpec,_KernelObjectSkeleton} &&
@@ -3142,7 +3144,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         end
         if callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[1] isa Expr && callee.args[1].head === :call &&
-           callee.args[2] isa QuoteNode && !(_symbol_in(callee.args[1].args[1], scoped))
+           callee.args[2] isa QuoteNode && !hidden(callee.args[1].args[1])
             constructor = callee.args[1]
             object = _kernel_resolve_binding(mod, constructor.args[1])
             endpoint_name = callee.args[2].value
