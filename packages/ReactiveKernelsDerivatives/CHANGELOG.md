@@ -6,6 +6,10 @@
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
 
+- `gradient_kernel` can now read a `for` loop in an ordinary helper without
+  `@traceable` when ReactiveKernels can recover the loop from Julia's code.
+  This includes the two helpers in the `kronecker_gp` example.
+
 ## 0.1.15
 
 - `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding

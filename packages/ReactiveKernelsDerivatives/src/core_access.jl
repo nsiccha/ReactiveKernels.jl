@@ -270,7 +270,7 @@ function source_of(f, types)
     source = RK._provided_source(f, types)
     source !== nothing && length(source) < 7 &&
         return (; names = source[1], body = without_macros(source[3], source[2]), module_ = source[3], trailing = nothing, recorded = false)
-    source = RK._lowered_source(f, types)
+    source = RK._lowered_source(f, types; loops = true)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
 end

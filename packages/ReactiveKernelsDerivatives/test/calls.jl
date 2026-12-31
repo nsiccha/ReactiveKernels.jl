@@ -796,6 +796,35 @@ end
     @test ReactiveKernelsDerivatives.writes_into_operands(r, [Vector{Float64} for _ in r.inputs]) == expected
 end
 
+@testset "calls: for loops in plain helpers" for kernel in (In64.has_a_loop, In64.own_matrix)
+    g = gradient_kernel(kernel; active = :q)
+    given = prepare(g)
+    for q in ([0.5, -0.75, 1.25], Float64[], [-2.0])
+        before = copy(q)
+        expected = kernel === In64.own_matrix ?
+            ((sum(q)^2 + sum(abs2, q)) / 2, sum(q) .+ q) : (sum(q), ones(length(q)))
+        @test given(q) == expected
+        reused = prepare_nonallocating(g, q)
+        @test reused(q) == expected
+        @test allocated(reused, q) == 0
+        @test q == before
+    end
+    compare(kernel, [0.5, -0.75, 1.25])
+end
+
+# A step returning an Int could already run whole when its helper could not be read.
+@testset "calls: rounding the result of a loop in a helper" begin
+    g = gradient_kernel(In64.rounded_total; active = :q)
+    y = [2.0, 3.0]
+    reused = prepare_nonallocating(g, [0.5, 0.75], y)
+    for (q, n) in (([0.5, 0.75], 3), ([-0.5, 0.75], 1))
+        expected = (n * q[1], [n, 0.0])
+        @test prepare(g)(q, y) == expected
+        @test reused(q, y) == expected
+        @test allocated(reused, q, y) == 0
+    end
+end
+
 @testset "calls: refused by name" begin
     @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
     @test_throws "`maximum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
@@ -820,7 +849,9 @@ end
     end
     @test_throws "neither a number nor an array" gradient_kernel(In64.tuple_beside_an_array; active = :q)
     @test_throws "neither a number nor an array" gradient_kernel(In64.reference_beside_an_array; active = :q)
-    @test_throws "`total_of`" gradient_kernel(In64.has_a_loop; active = :q)
+    # A helper must leave its input intact. The reader cannot reconstruct a while loop.
+    @test_throws "writes into an array it is given" gradient_kernel(In64.squares_input; active = :q)
+    @test_throws "`total_while`" gradient_kernel(In64.has_a_while; active = :q)
 end
 
 @testset "calls: refused for writing into an array it is given, $name" for name in (keys(In64.WRITING_CALLS)..., keys(In64.WRITING_JULIAS)...,
