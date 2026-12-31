@@ -148,7 +148,6 @@ end
 # One of Julia's arrays can hold an array or a number of the author's, as a view does, and
 # one of its other types anything.
 function may_be_own(T, asked)
-    asked.anything && return true
     held = T <: Number ? Number : T <: AbstractArray ? Union{AbstractArray,Number} : Any
     any(N -> N <: held, own_types(asked))
 end
@@ -314,19 +313,20 @@ numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `un
 writes_into_operands(sig) = why_it_writes(sig) !== nothing
 """
 What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
-in code of the modules `around.modules`, whose types may be what an open type hides. So
-may be those in `standing`, or any type with `ANYTHING`.
+in code of the modules `around.modules`, whose types may be what an open type hides. Where the
+gradient is called, `standing` has the types of all that then stands in open places, Julia's too:
+an operand of an open type has one of these.
 """
 function why_it_writes(sig, around = NOWHERE, standing = ())
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
-    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel, standing === ANYTHING)
+    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel, collect(Any, standing))
     writes = try
         foreach(m -> is_from(asked, m), around.modules)
         foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
-        standing === ANYTHING || stands_there!(asked, standing)
+        stands_there!(asked, standing)
         # What follows calls itself in a circle. Julia infers it once from here, and not again
         # and again for each caller that does not know `sig`, which took minutes.
         first(Base.inferencebarrier(call_writes)(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))::Bool
@@ -337,7 +337,6 @@ function why_it_writes(sig, around = NOWHERE, standing = ())
     !writes ? nothing : isempty(asked.why) ? SURELY_WRITES : asked.why
 end
 const SURELY_WRITES = " writes into an array it is given"
-const ANYTHING = :anything
 # Of a package that is in `asked` for no other reason only these types count.
 function stands_there!(asked, standing)
     own = unique!(reduce(vcat, map(own_data_in, standing); init = Any[]))
@@ -358,8 +357,8 @@ mutable struct WriteAnswers
     tries::Bool
     # The top modules that the kernel's own can be.
     kernel::Vector{Module}
-    # Whether an open type counts as the author's, whoever has a type that can stand there.
-    anything::Bool
+    # The types that stand in the open places when the gradient is called, or none while it is written.
+    standing::Vector{Any}
 end
 is_from(asked, m::Module) = by_convention(m) || foreach(M -> get!(asked.from, M, nothing), (m, Base.moduleroot(m)))
 function own_types(asked)
@@ -913,6 +912,12 @@ function call_writes(f, types, given, veiled, T, asked)
     veiled = Bool[v && leaves_open(X, asked) for (v, X) in zip(veiled, types)]
     any(given) || return false, false, false, leaves_open(T, asked) && makes_veiled(types, given, veiled, asked)
     types[1] <: Core.OpaqueClosure && return not_known(asked, " hands an array it is given to a function that is not known")
+    # With the real types Julia picks the methods that run, such as one that a package has for its own array.
+    k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && given[k] && stand_in(types[k], asked) != [], eachindex(types))
+    if k !== nothing
+        put(list, x) = [list[1:k-1]; x; list[k+1:end]]
+        return any_of(Any[call_writes(f, put(types, Any[S]), put(given, can_be_written(S)), veiled, T, asked) for S in stand_in(types[k], asked)])
+    end
     shares = can_be_written(T)
     if f === Core._apply_iterate
         # `f(xs...)`. Of what stands in `xs` the types are known for a tuple only.
@@ -965,6 +970,8 @@ function call_writes(f, types, given, veiled, T, asked)
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found === nothing || isempty(found) ? (true, shares, true, true) : any_of(code_writes(m.method, m.spec_types, given, veiled, asked) for m in found)
 end
+# What an operand of the type `T` can be of all that stands in open places.
+stand_in(T, asked) = isconcretetype(T) || T isa Type && T <: Type ? Any[] : filter(S -> S <: T, asked.standing)
 any_of(answers) = reduce((a, b) -> a .| b, answers; init = (false, false, false, false))
 # The same for a call that is handed nothing from outside: only what it gives matters.
 function makes_veiled(types, given, veiled, asked)

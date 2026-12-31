@@ -23,7 +23,7 @@ end
 """
 A call of this gives `nothing`, or refuses the operands. `Ways` are the ways to the open places, the
 number of the operand first. `ask(types)` says why the call may write into an operand where these
-types stand there, or `nothing`. It is asked once for the same types.
+types stand there, or `nothing`. After a yes it is not asked again for the same types.
 """
 mutable struct LooksInside{Ways}
     const ask::Any
@@ -54,12 +54,12 @@ struct NothingThere end
     end
 end
 @noinline function look_again(x::LooksInside, types)
-    # An array of Julia's own is not asked about.
-    own = unique!(Any[T for T in types if T !== NothingThere && !isempty(own_data_in(T))])
-    if !isempty(own)
-        why = x.ask(own)::Union{Nothing,String}
-        why === nothing || refuse("`", x.call, "`", why, ". In this call it is ", join(map(a_type, own), " or "),
-            ". Put an array of Julia's there, or declare the field with its full type and call `gradient_kernel` again, which then reads that type's methods")
+    standing = unique!(Any[T for T in types if T !== NothingThere])
+    why = x.ask(standing)::Union{Nothing,String}
+    if why !== nothing
+        others = filter(T -> !by_convention(home_of(T)), standing)
+        refuse("`", x.call, "`", why, ". It reads a field without a full type, where this call has ", join(map(a_type, isempty(others) ? standing : others), " or "),
+            isempty(others) ? "" : ". Put an array or a number of Julia's there, or declare the field with its full type and call `gradient_kernel` again, which then reads that type's methods")
     end
     # Two calls at once can lose one of the two. It is asked again then.
     @atomic :release x.taken = Taken(types, @atomic :acquire x.taken)
@@ -67,29 +67,44 @@ end
 end
 
 """
-The check of what stands in the open places of the operands `args`, or `nothing` where nothing that
-could stand there would write into one of them. `ask(standing)` is `why_it_writes` for that call.
+The check of what stands in the open places of the operands `args`, or `nothing` where all types are
+known. `ask(standing)` is `why_it_writes` for that call. It stands also where no method that would
+write is there yet: a package that is loaded later can bring one with its type.
 """
 function look_inside!(b::Builder, ask, call, args)
-    b.forward || return nothing
-    args = Any[a isa Each ? whole(a) : a for a in args]
-    any(a -> a isa Union{Column,Parts}, args) && return nothing
-    ways = Vector{Int}[[k; way] for (k, a) in enumerate(args) for way in ways_to_open(atom_type(b, a))]
-    (isempty(ways) || ask(ANYTHING) === nothing) && return nothing
+    atoms, ways = open_places(b, args)
+    isempty(ways) && return nothing
     looks = bound!(b, :types_that_stand_there, LooksInside(ways, ask, call))
     name = fresh!(b, :check)
     b.types[name] = Nothing
-    push!(b.steps, Written(name, Expr(:call, looks, args...), false))
+    push!(b.steps, Written(name, Expr(:call, looks, atoms...), false))
     name
 end
+# The operands with an open place in them, and the ways to these. Of a tuple each part is one.
+function open_places(b::Builder, args, atoms = Any[], ways = Vector{Int}[])
+    b.forward || return atoms, ways
+    for a in args
+        a isa Parts && open_places(b, a.atoms, atoms, ways)
+        a isa Union{Parts,Each,Column,Law,LawMethod} && continue
+        found = ways_to_open(atom_type(b, a))
+        isempty(found) || push!(atoms, a)
+        foreach(way -> push!(ways, [length(atoms); way]), found)
+    end
+    atoms, ways
+end
+has_no_type(a) = a isa LawMethod || a isa Parts && any(has_no_type, a.atoms)
+# Such a call stays one where no gradient flows through it. It may still get what moves, as a condition does.
 function look_inside!(b::Builder, f, args, dotted::Bool)
-    # What Julia's own functions are given has a type that is known, or the call is refused.
-    f isa Function && is_read(Core.Typeof(f)) && !any(a -> is_active(b, a), args) || return nothing
+    (isempty(last(open_places(b, args))) || any(has_no_type, args)) && return nothing
     types = Type[atom_type(b, a) for a in args]
-    callee, around = Tuple{Core.Typeof(f),(dotted ? map(entries_under_a_dot, types) : types)...}, code_around(b)
-    look_inside!(b, standing -> why_it_writes(callee, around, standing), string(nameof(f)), args)
+    dotted && (types = Type[map(entries_under_a_dot, types)...])
+    # What Julia's own functions are given has a type that is known, or the call is refused.
+    is_read(f isa Type ? f : Core.Typeof(f)) || runs_an_own_method(b, f, types) || return nothing
+    callee, around = Tuple{Core.Typeof(f),types...}, code_around(b)
+    look_inside!(b, standing -> why_it_writes(callee, around, standing), string(f isa Function ? nameof(f) : f), args)
 end
 function look_inside!(b::Builder, r::Recipe, inputs)
+    isempty(last(open_places(b, inputs))) && return nothing
     types, around = Type[atom_type(b, a) for a in inputs], code_around(b)
     look_inside!(b, standing -> why_it_writes(r, types, around, standing), string(only_name(r)), inputs)
 end
