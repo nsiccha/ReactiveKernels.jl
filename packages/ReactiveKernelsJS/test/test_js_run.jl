@@ -124,8 +124,8 @@ export function spin(x) { for (;;) {} }
                 export function f() { return $value; }
                 """, :f, [()])).value
             @test declared("Tuple{Int64, Matrix{Float64}}", "[1, [[2, 3]]]") == (1, [2.0 3.0])
-            spaced = NamedTuple{(Symbol("a b"), :end),Tuple{Int64,Bool}}
-            @test declared(string(spaced), "{ \"a b\": 1, end: true }") === spaced((1, true))
+            spaced = NamedTuple{(Symbol("a b"), :end, Symbol("a β")),Tuple{Int64,Bool,Int64}}
+            @test declared(string(spaced), "{ \"a b\": 1, end: true, \"a β\": 2 }") === spaced((1, true, 2))
             for type in ("Tuple{Int64, Rational{Int64}}", "Tuple{Int64, Vararg{Int64}}", "Tuple{Int64, Any}")
                 @test isequal(declared(type, "[1, 2]"), [1.0, 2.0])
             end
@@ -135,7 +135,9 @@ export function spin(x) { for (;;) {} }
             end
             # A value that is not of its declared type is an error, as for one output.
             @test_throws ReactiveKernels.JSRunError declared("Tuple{Int64, Int64}", "[1]")
+            @test_throws ReactiveKernels.JSRunError declared("Tuple{Int64, Int64}", "[1, 2, 3]")
             @test_throws ReactiveKernels.JSRunError declared("@NamedTuple{a::Int64}", "{ b: 1 }")
+            @test_throws ReactiveKernels.JSRunError declared("@NamedTuple{a::Int64}", "{ a: 1, b: 2 }")
         end
 
         @testset "numbers cross exactly, nonfinite ones and -0.0 included" begin

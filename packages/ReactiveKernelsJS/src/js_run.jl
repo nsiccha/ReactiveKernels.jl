@@ -250,7 +250,7 @@ function _js_run_named_tuple_type(name)
     all(f -> length(f) == 2, fields) || return nothing
     types = map(f -> _js_run_type(f[2]), fields)
     # Julia 1.12 prints a name that is no identifier as `var"a b"`, and 1.10 as `a b`.
-    names = [startswith(f[1], "var\"") ? unescape_string(f[1][5:end-1]) : f[1] for f in fields]
+    names = [startswith(f[1], "var\"") ? unescape_string(chop(f[1]; head = 4, tail = 1)) : f[1] for f in fields]
     nothing in types ? nothing : NamedTuple{Tuple(Symbol.(names)),Tuple{types...}}
 end
 
@@ -312,7 +312,8 @@ end
 _js_run_value(::Type{T}, x) where {T<:Tuple} = x isa Vector && length(x) == fieldcount(T) ?
     ntuple(i -> _js_run_value(fieldtype(T, i), x[i]), fieldcount(T)) :
     throw(JSRunError("the module returned $(repr(x)) where a $T was expected"))
-_js_run_value(::Type{T}, x) where {T<:NamedTuple} = x isa Dict && all(n -> haskey(x, String(n)), fieldnames(T)) ?
+_js_run_value(::Type{T}, x) where {T<:NamedTuple} =
+    x isa Dict && length(_js_run_keys(x)) == fieldcount(T) && all(n -> haskey(x, String(n)), fieldnames(T)) ?
     T(ntuple(i -> _js_run_value(fieldtype(T, i), x[String(fieldname(T, i))]), fieldcount(T))) :
     throw(JSRunError("the module returned $(repr(x)) where a $T was expected"))
 # Without a declared type: numbers as Float64, arrays element by element.
