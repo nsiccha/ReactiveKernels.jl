@@ -518,17 +518,24 @@ function plain_centered_rows(X, m)
     end
     out
 end
-@testset "squared differences along an axis" begin
+# Timed only with normal bounds checks. With --check-bounds=yes the time depends
+# on which checks the compiler can settle before a loop. It settles those of
+# the plain column loop on Julia 1.10, but not those of Base's reduction, which
+# the kernel calls to add in Julia's order.
+@testset "squared differences along an axis: $name" for (name, spec, plain, m, d) in (
+        ("columns", column_distances, plain_column_distances, cos.(1:1000), 1),
+        ("rows", centered_rows, plain_centered_rows, [cos(j) for _ in 1:1, j in 1:50], 2))
     X = [sin(i * j) for i in 1:1000, j in 1:50]
-    for (spec, plain, m, d) in ((column_distances, plain_column_distances, cos.(1:1000), 1),
-                                (centered_rows, plain_centered_rows, [cos(j) for _ in 1:1, j in 1:50], 2))
-        expected = sum(abs2, X .- m; dims = d)
-        @test plain(X, m) ≈ expected rtol = 1e-12
-        for k in (prepare(spec), prepare_nonallocating(spec, X, m))
-            @test k(X, m) == expected
+    expected = sum(abs2, X .- m; dims = d)
+    @test plain(X, m) ≈ expected rtol = 1e-12
+    @testset "$preparation" for (preparation, k) in (
+            ("prepare", prepare(spec)),
+            ("prepare_nonallocating", prepare_nonallocating(spec, X, m)))
+        @test k(X, m) == expected
+        if Base.JLOptions().check_bounds != 1
             @test least_ratio(k, plain, X, m) < LIMIT
-            @test (@allocated called(k, X, m)) < sizeof(X)
         end
+        @test (@allocated called(k, X, m)) < sizeof(X)
     end
 end
 
