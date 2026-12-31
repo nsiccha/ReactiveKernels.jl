@@ -117,10 +117,10 @@ function _partial_index_runs(p::Plan,bound_values::Vector{Value})
         !(canon_id(g,r.inputs[1].id) in dataonly) &&
         canon_id(g,r.inputs[2].id) in dataonly)
     isempty(eligible) && return p
-    copied=Graph(copy(g.values),copy(g.recipes),copy(g.producers),copy(g.aliases),g.version, nothing, copy(g.checks))
+    copied=_graph_copy(g)
     recipes=Recipe[]
     metadata=Dict{ValueId,Value}()
-    fresh=minimum((r.id for r in p.recipes);init=0)-1
+    fresh=_FreshIds(p.recipes)
     for r in p.recipes
         if !(r.id in eligible)
             push!(recipes,r);continue
@@ -132,9 +132,8 @@ function _partial_index_runs(p::Plan,bound_values::Vector{Value})
             # program's identity and recompiles the AD operator every time.
             value=value!(copied,Symbol(index.name,:_index_runs),_IndexRunData)
             metadata[cid]=value
-            push!(recipes,Recipe(fresh,(index,),(value,),_index_run_metadata,
+            push!(recipes,Recipe(fresh(),(index,),(value,),_index_run_metadata,
                 0.0,nothing,false))
-            fresh-=1
         end
         push!(recipes,Recipe(r.id,(r.inputs...,metadata[cid]),r.outputs,
             _readonly_gather_runs,r.cost,r.cse_key,false))

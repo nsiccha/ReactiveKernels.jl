@@ -28,6 +28,15 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
+In a scan step, preparation can also compute a factorization that depends
+only on bound data. If it would throw, the error waits until a call reaches
+that step. A scan with zero steps can still return normally.
+
+If a block contains a macro such as `@inbounds`, a generator expression,
+a local function or a `try`, ReactiveKernels keeps the whole block in a
+Julia closure to preserve its scoping rules. Work inside that block can
+repeat even when its inputs are bound.
+
 ## Rebinding
 
 Treat bound data as read-only for the lifetime of the prepared object.
@@ -58,6 +67,11 @@ preprocessing()
 Expose preprocessing as graph values when it is part of the model. That makes
 its dependencies inspectable and lets the planner select it without copying
 the preprocessing code into another function.
+
+With ordinary native `prepare`, you can edit the returned `centered` array
+without changing later calls. The original `x` remains bound. See
+[arrays returned to the caller](inputs.md#Arrays-returned-to-the-caller)
+for views and borrowed results.
 
 ## Gaussian observation plates
 
@@ -113,8 +127,11 @@ uses two local columns per group and one shared column. Binding projects the
 shared column and response off the local design within each group, then
 factors the remaining shared design. Shared coefficients may also come from
 a matrix product, fixed positions such as `beta[1]` and `beta[2]`, or
-elements of a tuple such as `(beta, -gamma)`. A gathered vector can itself
-be computed, as in `alpha = m .+ s .* alpha_raw`.
+elements of a tuple such as `(beta, -gamma)`. For
+`beta[1] .+ beta[2] .* x .+ beta[3] .* z`, declaring `beta::Vector{Float64}`
+lets a call use the statistics, while with `beta::Vector` each call
+reads the rows. A gathered vector can itself be computed, as in
+`alpha = m .+ s .* alpha_raw`.
 
 Retained rows of a group with dependent columns count toward the cost of the
 statistics. With one gathered term beside shared values, as in

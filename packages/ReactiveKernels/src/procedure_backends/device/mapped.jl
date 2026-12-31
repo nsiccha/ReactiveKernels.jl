@@ -57,7 +57,7 @@ end
 @inline @generated _entries_type(z::Iterators.Zip{Is}) where {Is<:Tuple} =
     Expr(:curly, GlobalRef(Core, :Tuple), (:(_entries_type(getfield(z.is, $k))) for k in 1:fieldcount(Is))...)
 # A comprehension over values of known number, `[f(x) for x in xs]`, in the arena.
-# What one entry takes is given back before the next. Others are Julia's own: those
+# What one entry takes goes back unless the record keeps arrays. Others are Julia's own: those
 # whose number only a run tells, and those of entries that the arena has no room for.
 @inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, _entries_type(g.iter)), g)
 # The same where the code asks for types. A view would become an array of the arena, as if it
@@ -73,7 +73,7 @@ function made_as_told end
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)
     entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
-        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g)
+        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g, T)
     _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
     out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
     status(arena) == 0 || return out
@@ -81,7 +81,8 @@ function made_as_told end
     for x in g.iter
         top = mark(arena)
         value = convert(T, g.f(x))
-        compact(arena, top, ())
+        # A record may still name arrays made in this iteration.
+        can_move(out) && compact(arena, top, ())
         _write!(out, value, i += 1)
     end
     out
@@ -130,6 +131,12 @@ end
 @inline made(::Arena, f::F, arguments...) where {F} = f(arguments...)
 @inline made(arena::Arena, ::typeof(Base.vect), a::Number, others::Vararg{Number,N}) where {N} =
     _made_of(arena, Base.promote_typeof(a, others...), (N + 1,), (a, others...))
+@inline function made(arena::Arena, ::typeof(Base.vect), a::V, others::Vararg{V,N}) where {V<:ArenaArray{<:Number,1},N}
+    # One place distinguishes two lists of the same vectors, also for ===.
+    tag = allocate(arena, Int, (1,))
+    status(arena) == 0 && _write!(tag, N + 1, 1)
+    ArrayList((a, others...), tag)
+end
 @inline made(arena::Arena, ::typeof(getindex), ::Type{T}, entries::Vararg{Number,N}) where {T<:Number,N} =
     _made_of(arena, T, (N,), entries)
 # `order` gives the position in `entries` of the entry stored at `k`.

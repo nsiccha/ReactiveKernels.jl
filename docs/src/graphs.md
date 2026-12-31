@@ -23,18 +23,19 @@ predict = prepare(calibration)
    changed_input=predict(4.0, 3.0, 1.0))
 ```
 
-The call supplies arguments in signature order. Type annotations are optional;
-the prepared function specializes on the values passed to it.
-An authored input declaration constrains the argument as a Julia method
-signature does: `x::Float64` accepts a `Float64`, and rejects an `Int` or an
-array without converting it. Use `::Real` or `::AbstractVector{Float64}` when
-the input should accept a wider family of values, including views in the
-latter case. Bound inputs obey the same declaration.
+Supply arguments in signature order. Prepared functions specialize on their
+types. Optional annotations follow Julia. `x::Float64` rejects integers
+and arrays. Use `::Real` for other real numbers or `::AbstractVector{Float64}`
+for vectors including views.
 
-A typed assignment such as `y::Float64 = x` converts at the assignment,
-also where `y` is an input that a recipe can compute. Supplying that named
-value through a selected `have` boundary instead checks its declared type.
-Inferred graph types do not add restrictions to unannotated source.
+Child calls check every declared argument, even inside kernels passed as
+inputs. Bound data obey the same declarations. Cached plates still
+check live arguments. Empty plates make no calls.
+
+`y::Float64 = x` converts, even in an input recipe. Supplying `y` through
+`have` checks its type, including through aliases inside wrappers. For
+`score(x)::Float64`, supply `4.0`. Passing `4` skips conversion and raises
+`MethodError`. Inferred types impose no restrictions.
 
 Calls and operators follow Julia's dotted and undotted forms. For example,
 `x + y` on vectors requires matching axes, while `x .+ y` can expand a
@@ -249,8 +250,7 @@ contains either one; otherwise construction raises `ArgumentError`.
 
 ## Boundary
 
-`have` selects supplied values; `want` selects results. A value computed in one
-query can be supplied directly to another.
+Choose inputs with `have` and results with `want`. One query can supply another.
 
 ```@example graphs
 square = prepare(calibration; have=:prediction, want=:squared)
@@ -258,37 +258,32 @@ parts = prepare(calibration; want=(:scaled, :prediction))
 (; square=square(7.0), parts=parts(2.0, 3.0, 1.0))
 ```
 
-A scalar `want` returns one value. A tuple of requested names returns a tuple in
-that order. Supplying `prediction` means the square query needs neither `x`
-nor the calibration coefficients.
+A scalar `want` returns one value. A tuple returns results in order.
+Supplying `prediction` bypasses `x` and the coefficients.
 
-Distinct requested `have` names keep one positional argument each, in the
-requested order, even when identical computations or an explicit alias make
-them names for one graph value. Their supplied values must be the same object,
-or have the same type and be `isequal`; conflicting values raise an
-`ArgumentError` naming the ports. This includes a supplied value beside a bound
-alias. Binding one requested name removes only that argument. Binding all the
-names checks their agreement before caching the result.
+Each distinct `have` name keeps its slot in the requested order. Even if
+`left = sin(x)` and `right = sin(x)`, `have=(:left, :right, :scale)`
+takes three arguments. When identical computations or explicit aliases
+share one value, their arguments must agree. Supply the same object or
+`isequal` values of the same type. Conflicts raise `ArgumentError` naming
+both ports. Comparing array copies reads their elements without modifying
+them.
 
-For example, if `left = sin(x)` and `right = sin(x)`, a reader requested with
-`have=(:left, :right, :scale)` takes three arguments. Both aliases represent
-one value: they do not become independent variables. In `prepare_ad`, either
-alias selects its first requested representative; selecting both as active
-would select the same input twice. Position batching still names each
-requested argument separately. Equal array copies are accepted without
-modifying them; checking their agreement reads their elements.
-Binding either alias fixes the shared value, so derivatives through the
-remaining arguments are zero. Every function of one `jax_source`
-module (its `functions`) takes the names in the same argument slots and checks
-their agreement; with bound data, `prepare_data` computes each name once for
-all the functions.
+Binding one alias removes only its slot. Other aliases must agree with it
+and have zero derivatives. If you bind all aliases, the kernel checks
+their agreement before caching the result.
+
+In `prepare_ad`, either alias selects the first requested representative.
+Activating both would select it twice. Position batching names each
+argument separately. All functions in a `jax_source` module use the same
+slots and check agreement. For bound data, `prepare_data` computes each
+name once across functions.
 
 [Inputs stay unchanged](inputs.md).
 
 ## Plan
 
-The plan exposes the selected recipes. The graph below contains the
-prediction-to-square computation, so it has no coefficient inputs.
+This plan squares a supplied prediction without reading the coefficients.
 
 ```@example graphs
 using Main.Tutorials # hide
@@ -296,16 +291,24 @@ selected = plan(calibration; have=:prediction, want=:squared)
 Tutorials.html(visualize(selected))
 ```
 
-Planning chooses an executable set of recipes from the available boundary.
-Dependencies shared by several requested values are computed once. Declared
-alternative producers are selected by cost; a cost describes planning
-preference, not a timing measurement.
+The planner first minimizes the cost of producing the requested values.
+Costs express preferences. They do not measure time. Shared work counts once.
+
+Suppose two calls produce the same result from a mean or its logarithm.
+Even if the first call needs the mean only for a check, it must be
+available. Given only the logarithm, the planner can choose the second
+call and check the logarithm. This applies even when only another
+check needs the result. Supplying the result bypasses both producers
+but keeps the receiving call's check.
+
+When checks need extra inputs, the planner estimates their cost and
+compares at most one alternative complete plan. It can miss cheaper
+combinations when calls share arguments.
 
 ### Choose the inputs for a smaller cut
 
-The calibration's `scaled` value needs only `x` and `slope`. To discover these
-names before binding data, ask `required_input_names` about the desired output
-and use the result as the new input list.
+`required_input_names` finds the inputs to keep before binding data.
+Here `scaled` needs only `x` and `slope`.
 
 ```@example graphs
 available = (:x, :slope, :intercept)

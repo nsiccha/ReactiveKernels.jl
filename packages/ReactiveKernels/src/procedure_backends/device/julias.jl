@@ -129,7 +129,9 @@ end
 # `invokelatest` keeps the second run out of what Julia compiles for the first. Seen from
 # there it could be a call of `_run_caught!` for `OrOnJulias` again, and then every run allocates.
 @noinline function _run_on_julias!(f::F, later::OnJuliasLater, arena, results, inputs, taken) where {F}
-    Base.invokelatest(_run_caught!, f, (@atomic later.callees), arena, results, inputs, taken)::Int
+    # A child reached through a value may be the first to ask, after the slot
+    # has taken a copy. Start again with the caller's own kinds of array.
+    Base.invokelatest(_run_caught!, f, (@atomic later.callees), arena, results, _as_given(inputs), taken)::Int
 end
 @noinline _made!(later::OnJuliasLater, why::String) = @lock later.making if (@atomic later.callees) === nothing
     later.why = why

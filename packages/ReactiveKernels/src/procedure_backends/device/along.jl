@@ -175,18 +175,6 @@ end
     out
 end
 
-"""
-    Positions{N}
-
-The positions `argmin(a; dims)` gives, a `CartesianIndex{N}` each. Only the place
-along the reduced axis is stored. The other numbers of a position follow from
-where it stands.
-"""
-struct Positions{N,M,A<:DeviceArray{Int,M}} <: AbstractArray{CartesianIndex{N},M}
-    places::A
-    dims::NTuple{N,Int}
-    axis::Int
-end
 Base.size(p::Positions) = size(p.places)
 Base.IndexStyle(::Type{<:Positions}) = IndexLinear()
 @inline _arena(p::Positions) = p.places.arena
@@ -200,10 +188,10 @@ Base.IndexStyle(::Type{<:Positions}) = IndexLinear()
 end
 @inline _quotient(a::Int, b::Int) = Core.Intrinsics.sdiv_int(a, max(b, 1))
 Base.@propagate_inbounds function Base.getindex(p::Positions{N}, i::Int) where {N}
-    @boundscheck 1 <= i <= length(p) || (fail!(_arena(p), OUT_OF_RANGE); return CartesianIndex(ntuple(_ -> 0, Val(N))))
+    @boundscheck 1 <= i <= length(p) || (_bad_index(p, (i,)); return CartesianIndex(ntuple(_ -> 0, Val(N))))
     _read(p, i)
 end
-Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear(size(p), index)]
+Base.@propagate_inbounds Base.getindex(p::Positions{N,M}, index::Vararg{Int,M}) where {N,M} = p[_linear_index(p, index)]
 Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = invoke(getindex, Tuple{Positions{N},Int}, p, i)
 @inline function Base.reshape(p::Positions, dims::Dims)
     _entries(dims) == length(p) || fail!(_arena(p), WRONG_SHAPE)

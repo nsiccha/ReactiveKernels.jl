@@ -217,7 +217,7 @@ end
     catch error
         error
     end
-    # A `MethodError`, from Julia 1.13 on an `ArgumentError`.
+    # A `MethodError`, from Julia 1.11 on an `ArgumentError`.
     base_error = try
         reduce(vcat, Vector{Float64}[])
     catch error

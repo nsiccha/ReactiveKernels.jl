@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
+  such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
+  observations and weights. It used to report that the helper wrote into its input.
+
+## 0.1.15
+
+- `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
+  solve with `.U` when `K` is data. It infers the type of the property from its
+  literal name, so assigning the triangle to a separate variable is optional.
+- When a getter on data can return several types, a branch on `typeof(h.weight)`
+  now sees the type the getter returned. Assuming the type of the stored field
+  could reverse the signs of both the value and the slope.
+
+## 0.1.14
+
+- The gradient of `sum(exp, y .* q[1])` now checks for an empty `y` once.
+  Asking for the slope alone still gives an `ArgumentError` on empty input.
+  With this smaller program Julia can inline the call with reusable storage.
+  Portable C++ export of this gradient needs ReactiveKernelsCpp 0.1.28
+  or later to translate the helper that throws the error.
+
+## 0.1.13
+
+- When two empty sums share a factor, `gradient_kernel` now keeps their
+  contribution to its slope at zero. With `w = 1 / q[2]` at `q[2] == 0`,
+  two empty plates using `w` could give a slope of `NaN` in `q[2]`.
+  A use of `w` outside the sums still contributes its own slope.
+
 ## 0.1.12
 
 - `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,

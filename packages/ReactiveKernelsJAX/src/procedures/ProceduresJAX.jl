@@ -204,6 +204,40 @@ const PRELUDE_HELPERS = """
         return jax.lax.cond(_any_active(predicate), lambda *x: jax.lax.cond(predicate, yes, no, *x), no, *operands)
     """
 
+# A branch between truth values whose arms check nothing but reductions of
+# arrays without entries. Only tracing tells whether an arm reaches one, as the
+# array may be computed in the arm. So while both arms run, each kernel is a
+# copy of itself (`_by_arms`) that raises `_NoEntries` there, and has caches of
+# its own in JAX. An arm that ends has checked nothing, and either is selected.
+const SELECTED_HELPER = """
+_BOTH_ARMS = _ContextVar("both_arms", default=False)
+
+class _NoEntries(Exception):
+    pass
+
+def _by_arms(kernel, kernel_in_both):
+    return lambda *x: (kernel_in_both if _BOTH_ARMS.get() else kernel)(*x)
+
+def _selected(condition, yes, no, *operands):
+    \"\"\"`jnp.where` of the results of both arms, or `jax.lax.cond` where an arm
+    reduces an array without entries, which is an error only if it is taken.\"\"\"
+    token = _BOTH_ARMS.set(True)
+    try:
+        arms = yes(*operands), no(*operands)
+    except _NoEntries:
+        arms = None
+    finally:
+        _BOTH_ARMS.reset(token)
+    if arms is None:
+        return jax.lax.cond(condition, yes, no, *operands)
+    return jax.tree.map(lambda a, b: jnp.where(condition, a, b), *arms)
+"""
+# These names in a module whose function `name` may have one of them: the
+# function is defined last, and would take the place of the helper.
+_beside(helper::AbstractString, name) = helper == String(name) ? helper * "_2" : String(helper)
+selected_names(text::AbstractString, name) =
+    replace(text, r"\b_(?:BOTH_ARMS|NoEntries|by_arms|selected)\b" => helper -> _beside(helper, name))
+
 # --- names and constants ----------------------------------------------------------
 
 # `numbered` counts the failure sites of the steps printed so far, in the
@@ -211,7 +245,8 @@ const PRELUDE_HELPERS = """
 # `failing` counts what is printed that can fail while the function runs.
 # `returns_error` says that the function returns the error value of its one map,
 # whose Python name is then `error`. `total` holds the callees that neither
-# check anything nor loop.
+# check anything nor loop, and `reducing` those of them that check a reduction
+# of an array without entries (`_selected` in `SELECTED_HELPER`).
 mutable struct Printer
     const procedure::Procedure
     const names::Dict{Symbol,String}
@@ -225,6 +260,7 @@ mutable struct Printer
     returns_error::Bool
     error::String
     const total::Vector{Callee}
+    const reducing::Vector{Callee}
 end
 
 # Where a step is printed: inside a branch or loop JAX traces every value,
@@ -533,6 +569,10 @@ _total(w::Printer, s::Step) = false
 _total(w::Printer, s::Union{Assign,Copy,Literal}) = true
 _total(w::Printer, s::Call) = any(c -> c === s.callee, w.total)
 _total(w::Printer, s::If) = all(arm -> _total(w, arm), blocks(s))
+_reduces(w::Printer, block) = any(s -> _reduces(w, s), block)
+_reduces(w::Printer, s::Step) = false
+_reduces(w::Printer, s::Call) = any(c -> c === s.callee, w.reducing)
+_reduces(w::Printer, s::If) = any(arm -> _reduces(w, arm), blocks(s))
 function _selects(w::Printer, scope::Scope, s::If, live)
     results = joined(s, live)
     !isempty(results) && !any(n -> haskey(scope.written, n), results) &&
@@ -549,6 +589,11 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
         _emit(out, indent, isempty(given) ? "" : _listed(given) * " = ", "(", functions[1], ")(", join(_ids(w, operands), ", "), ")")
         return _written!(scope, results)
     elseif s.mark === nothing && _selects(w, scope, s, live)
+        if _reduces(w, s)
+            helper = "_selected" in w.used ? "_selected_2" : "_selected"
+            _emit(out, indent, _listed(given), " = ", helper, "(", join([condition; functions; _ids(w, operands)], ", "), ")")
+            return _written!(scope, results)
+        end
         values = [isempty(arm) ? _packed(given) : string(f, "(", join(_ids(w, operands), ", "), ")")
                   for (arm, f) in _zip(blocks(s), functions)]
         text = length(given) == 1 ? "jnp.where(" * join([condition; values], ", ") * ")" :
@@ -764,7 +809,9 @@ pass. Every array has a fixed shape: a name that a branch joins or a loop
 threads has the same shape on every path, and a reserved one takes it from
 `like` or `size`. `Copy` and `in_place` change nothing. A branch that only
 gives a truth value, as `a && b` does, is `jnp.where` instead, if its arms
-check nothing and call only kernels known to neither check nor loop.
+check nothing and call only kernels known to neither check nor loop. For a
+kernel that takes the largest or smallest entry of an array, it is
+`jax.lax.cond` where that array has no entries.
 
 `static` names the integer inputs that are Python integers while JAX traces;
 the default is what the procedure needs ([`jax_static`](@ref)). The sizes of a
@@ -812,19 +859,21 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "", total = []) -> (source, inputs, returns_error)
+    printed_function(procedure; name, static, bound = nothing, doc = "", total = [], reducing = []) -> (source, inputs, returns_error)
 
 What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
 the function returns an error value before its results. `bound`
 has the Python expression of each callee, in order, for a function that is to
 find them in its module; it takes `callees` only if one of them reads it.
-`total` holds the callees whose Python code neither checks anything nor loops.
+`total` holds the callees whose Python code neither checks anything nor loops,
+and `reducing` those of them whose code checks a reduction of an array without
+entries; the module then has `SELECTED_HELPER`, and their `bound` a `_by_arms`.
 """
-function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[])
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[], reducing = Callee[])
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total))
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total), collect(Callee, reducing))
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)

@@ -401,7 +401,6 @@ of(name, T) = getglobal(Stable, Symbol(name, T === Float64 ? "" : "32"))
 slope_of(name, T; simplify = true) = prepare(gradient_kernel(of(name, T); active = :q); simplify)
 exactly(f, T, x) = setprecision(() -> T(f(big(x))), BigFloat, 4000)
 sigmoid(x) = 1 / (1 + exp(-x))
-# Not `bytes`: runtests.jl loads all files into one `Main`, where that of roots.jl and shorter.jl takes the arguments as one tuple.
 bytes_of_call(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
 
 @testset "$name far out, $T" for (name, _, value, slope, where_) in Stable.FORMS, T in (Float64, Float32)

@@ -194,6 +194,16 @@ bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
         @test count(x -> x isa Array, bound_in(k)) == count(x -> x isa UnitRange, bound_in(there)) == 2
         @test nameof(typeof(there)) === nameof(typeof(k))
     end
+    # What an ordinary return needs to copy a stored array is no plain data, and stays behind.
+    @kernel stored_and_live(q::V, y0::V) = begin; w = exp.(y0); x = q .* w; total = sum(x); end
+    y0, q = [0.5, 1.5], [1.0 2.0; 3.0 4.0]
+    for want in ((:x, :w), (:w,), (:total,))
+        callee = KernelCallee(stored_and_live; have = (:q,), want, bound = (; y0))
+        there = KernelAbstractions.Adapt.adapt(Elsewhere(), ReactiveKernels._device_binding(callee))
+        @test isbits(bound_in(there))
+    end
+    callee = KernelCallee(stored_and_live; have = (:q,), want = (:x, :w), bound = (; y0))
+    check(Procedure(:both; inputs = [:q => V], outputs = (:x, :w), types = (; x = V, w = V), body = [Call((:x, :w), callee, :q)]), 2, (q,))
 end
 
 @testset "a division by an exponential" begin
@@ -1997,8 +2007,22 @@ end
         @test (want => got) == (want => (value, value, value, value))
         # Of no entries as well, where Julia has no value for the sum of a function's.
         if want in (:views, :summed, :multiplied)
-            @test_throws MethodError prepare(k; want)(Float64[], A)
-            @test_throws MethodError values_of(k, (Float64[], A), want)
+            empty_q = Float64[]
+            base_error = try
+                if want === :views
+                    sum(c -> c isa Vector ? 1.0 : 2.0, [view(empty_q, 1:2) for _ in empty_q])
+                else
+                    reduce_with = want === :summed ? sum : prod
+                    reduce_with(x -> (empty_q .> 1.5) isa BitVector ? x : -x, empty_q)
+                end
+            catch err
+                err
+            end
+            @test base_error isa Union{MethodError,ArgumentError}
+            # Match the message too on Julia 1.11+. The MethodError on 1.10 contains the mapper itself.
+            expected = base_error isa ArgumentError ? base_error : typeof(base_error)
+            @test_throws expected prepare(k; want)(empty_q, A)
+            @test_throws expected values_of(k, (empty_q, A), want)
         elseif k === asks_elsewhere
             @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
         end

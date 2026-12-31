@@ -58,6 +58,80 @@ with tempfile.TemporaryDirectory() as d:
     put(f"{core}/test/test_inner.jl", ""); put(f"{core}/test/test_a.jl", 'include("test_inner.jl")'); far = commit("a file of another runner")
     code, text, out = planned(f'commit = "{far}"\n' + F("test_far")); check("the runner of another package, with what its tests load", code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsHelp", text + str(out))
     code, text, out = planned(f'commit = "{far}"\n' + F("test_*")); check("a pattern says what it leaves out", code == 0 and "ReactiveKernels/test_far" in out["tests"] and "1 files are not named here" in text and "names: test_unlisted" in text, text)
+    # Only dependency discovery ignores Julia comments, including references to other files.
+    put(f"{core}/test/test_a.jl", '''# using ReactiveKernelsPPL
+x = A'#' ReactiveKernelsHelp
+include("test_inner.jl") # include("unused.jl")
+#= " #= nested =# import ReactiveKernelsHelp
+include("unused.jl") =#''')
+    put(f"{core}/test/test_inner.jl", '#= using ReactiveKernelsPPL =#\n# include("unused.jl")')
+    put(f"{core}/test/unused.jl", "using ReactiveKernelsHelp")
+    put("packages/Extra/Project.toml", '[deps]\nReactiveKernelsHelp = "1"\n')
+    comments = commit("comments in the test and its include")
+    loads = ["ReactiveKernels" + s for s in ("Direct", "Generated", "String", "Command", "Nested")]
+    for p in loads: put(f"packages/{p}/Project.toml", f'name = "{p}"\n')
+    put(f"{core}/test/test_a.jl", r'''s = "\"#="; using ReactiveKernelsDirect # ReactiveKernelsHelp
+@eval using ReactiveKernelsGenerated
+code = raw"""println("#"); using ReactiveKernelsString"""
+run(`julia -e 'println("#="); import ReactiveKernelsCommand'`)
+x = A'; c = '#'; s = "$(repr("#="))"; include("test_inner.jl") # no final newline''')
+    put(f"{core}/test/test_inner.jl", '#= #= nested =# " =# import ReactiveKernelsNested\nusing ReactiveKernelsPPL # ReactiveKernelsHelp')
+    put(f"{core}/test/test_unlisted.jl", "using ReactiveKernelsHelp")
+    put("packages/Extra/test/runtests.jl", "using Test")
+    loaded = commit("loads in Julia, generated code, subprocesses and an included file")
+    past = f'commit = "{comments}"\n' + F("test_a")
+    code, text, out = planned(past); check("comments add no packages or includes", code == 0 and out["packages"] == "ReactiveKernels", text)
+    code, text, out = planned(past + 'packages = ["Extra"]'); check("explicit packages bring their dependencies", code == 0 and out["packages"] == "Extra ReactiveKernels ReactiveKernelsHelp", text)
+    expected = sorted(["ReactiveKernels", "ReactiveKernelsPPL", *loads])
+    code, text, out = planned(F("test_a")); check("quoted hashes and comments leave all loads visible", code == 0 and out["packages"].split() == expected, text)
+    # Both sides use one environment, even when the comparison only runs on failure.
+    code, text, out = planned(past + f'compare_with = "{loaded}"')
+    check("a package only the comparison commit has", code == 1 and "ReactiveKernelsDirect/Project.toml is missing on the change" in text and not out, text)
+    put(f"{core}/test/test_a.jl", '# using ReactiveKernelsDirect\ninclude("test_inner.jl")')
+    put(f"{core}/test/test_inner.jl", "# using ReactiveKernelsPPL")
+    put(f"{core}/test/test_unlisted.jl", "")
+    put(f"{core}/test/runtests.jl", listed([*names, "test_new", "test_unlisted", "test_far"]))
+    put("packages/Extra/test/test_added.jl", "using Test")
+    commit("comment out the loads on one side")
+    compare = f'compare_with = "{loaded}"\n' + F("test_a", "test_unlisted")
+    for mode in ("red", "all"):
+        code, text, out = planned(compare + f'compare = "{mode}"')
+        check(f"{mode} keeps the comparison file's loads but ignores its comments and unlisted files",
+              code == 0 and out["packages"].split() == expected and json.loads(out["tests"])[0]["new"] == ["ReactiveKernels/test_unlisted"], text)
+    code, text, out = planned(f'compare_with = "{loaded}"\n' + F("test_far"))
+    check("the other commit's runner brings its test dependencies", code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsHelp", text)
+    code, text, out = planned(f'compare_with = "{loaded}"\nfiles = ["Extra/test_added"]')
+    check("a plain runner cannot run a file absent on its side", code == 0 and json.loads(out["tests"])[0]["new"] == ["Extra/test_added"], text)
+    put("packages/ReactiveKernelsNested/Project.toml", 'name = "ReactiveKernelsNested"\n[deps]\nB = "2"\n')
+    commit("a different project for a comparison-only load")
+    code, text, out = planned(compare)
+    check("a comparison-only load needs compatible declarations", code == 1 and "ReactiveKernelsNested/Project.toml declares other packages" in text and not out, text)
+    # The core runner develops DistributionKernels even for a C++ import.
+    # Neither the C++ project nor the other runner asks for it.
+    for p in ("ReactiveKernelsCpp", "ReactiveKernelsDistributionKernels"):
+        put(f"packages/{p}/Project.toml", f'name = "{p}"\n')
+    put(f"{core}/test/runtests.jl", listed(names))
+    put(f"{core}/test/test_a.jl", "using ReactiveKernels, ReactiveKernelsCpp, Test")
+    put(f"{core}/test/test_b.jl", "using ReactiveKernels, Test # import ReactiveKernelsCpp")
+    put(f"{core}/test/test_time.jl", 'using ReactiveKernels\nbackend = "ReactiveKernelsCpp"')
+    put(f"{core}/test/test_far.jl", "import ReactiveKernelsCpp")
+    put(f"{core}/test/test_both_red.jl", 'include("test_inner.jl")')
+    put(f"{core}/test/test_inner.jl", "import ReactiveKernels,\n    ReactiveKernelsCpp")
+    cpp = commit("the same import under two runners")
+    required = "ReactiveKernels ReactiveKernelsCpp ReactiveKernelsDistributionKernels"
+    code, text, out = planned(F("test_a", "test_b"))
+    check("prepare the core runner's packages before parallel files start", code == 0 and out["packages"] == required, text)
+    code, text, out = planned(F("test_both_red"))
+    check("a continued import in an include also triggers core setup", code == 0 and out["packages"] == required, text)
+    code, text, out = planned(F("test_b", "test_far"))
+    check("a core-only file and another runner's import do not trigger core setup",
+          code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsCpp ReactiveKernelsHelp", text)
+    code, text, out = planned(F("test_time"))
+    check("a quoted package name alone does not trigger core setup", code == 0 and out["packages"] == "ReactiveKernels ReactiveKernelsCpp", text)
+    put(f"{core}/test/test_a.jl", "using ReactiveKernels")
+    commit("only the comparison imports the C++ package")
+    code, text, out = planned(f'compare_with = "{cpp}"\n' + F("test_a"))
+    check("prepare the comparison runner's packages too", code == 0 and out["packages"] == required, text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):

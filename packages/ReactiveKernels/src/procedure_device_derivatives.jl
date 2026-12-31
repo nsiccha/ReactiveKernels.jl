@@ -76,21 +76,51 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
 @inline function (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N}
-    given = map(_for_a_question, arguments)
+    # This child already needs Julia's heap. Give it one copy per array,
+    # including when the same array occurs in different arguments.
+    given = _for_child(IdDict{Any,Any}(), arguments)
     value = b.f.f(given...)
     _still(given, arguments) || ProceduresDevice._needs_julias("a function that a kernel calls writes into an array that the kernel was given")
-    _given_back(ProceduresDevice._stored_in(b.arena, value), value, given, arguments)
+    _given_back(ProceduresDevice._stored_in(b.arena, value), value, given, arguments, Set{UInt}())
+end
+@inline _for_child(copies, x) = _for_a_question(x)
+@inline _for_child(copies, x::Union{Tuple,NamedTuple}) = map(a -> _for_child(copies, a), x)
+@inline function _for_child(copies, x::AbstractArray)
+    a = _for_a_question(x)
+    # A shared array otherwise reaches the call itself. A write must be
+    # detected on a private copy before deciding whether to start again.
+    get!(copies, x, x isa ProceduresDevice.SharedArray && a isa Array ? copy(a) : a)::typeof(a)
 end
 # Whether the call has left the arrays that it was given as they were.
 @inline _still(given, argument) = true
-@inline _still(given::Array, argument::Union{ProceduresDevice.ArenaArray,ProceduresDevice.Wrapped}) = all(k -> isequal(given[k], argument[k]), 1:length(given))
+@inline _still(given::Array, argument::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) =
+    size(given) == size(argument) && all(k -> isequal(given[k], argument[k]), 1:length(given))
 @inline _still(given::Union{Tuple,NamedTuple}, argument::Union{Tuple,NamedTuple}) = all(map(_still, Tuple(given), Tuple(argument)))
 # A kernel can give back an array that it was given. The code around then has one array by
 # two names, which a write into it shows, and not a copy.
-@inline _given_back(stored, value, given, arguments) = stored
-@inline _given_back(stored::Union{Tuple,NamedTuple}, value::Union{Tuple,NamedTuple}, given, arguments) =
-    map((s, v) -> _given_back(s, v, given, arguments), stored, value)
-@inline _given_back(stored::ProceduresDevice.ArenaArray, value::Array, given, arguments) = something(_one_given(typeof(stored), value, given, arguments), stored)
+@inline _given_back(stored, value, given, arguments, seen) = stored
+@inline _given_back(stored::Union{Tuple,NamedTuple}, value::Union{Tuple,NamedTuple}, given, arguments, seen) =
+    map((s, v) -> _given_back(s, v, given, arguments, seen), stored, value)
+@inline function _given_back(stored::AbstractArray, value::AbstractArray, given, arguments, seen)
+    original = _one_given(typeof(stored), value, given, arguments)
+    original === nothing || return original
+    # A row, a view or a reshape may share storage without being the very
+    # argument above. A list or tuple can also repeat a newly made vector.
+    _any_storage_shared(value, given) && ProceduresDevice._needs_julias("a child returns an array that shares storage with an argument")
+    _separate_result!(seen, value)
+    stored
+end
+function _separate_result!(seen, value::AbstractArray)
+    ids = _storage_identities(value)
+    isdisjoint(seen, ids) || ProceduresDevice._needs_julias("arrays returned by a child share storage")
+    union!(seen, ids)
+    if value isa AbstractVector{<:AbstractVector}
+        for row in value
+            _separate_result!(seen, row)
+        end
+    end
+    nothing
+end
 @inline _one_given(S, value, given, argument) = nothing
 @inline _one_given(::Type{S}, value, given::Array, argument) where {S} = given === value && argument isa S ? argument : nothing
 @inline _one_given(::Type{S}, value, given::NamedTuple, argument::NamedTuple) where {S} = _one_given(S, value, Tuple(given), Tuple(argument))

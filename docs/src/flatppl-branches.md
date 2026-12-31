@@ -52,11 +52,15 @@ print(guarded)
 ```
 
 RK checks the called kernel's argument types for either selection.
-Recursion remains unsupported. A [scan over a bound count](flatppl-cells.md#one-count-per-cell)
+Recursion remains unsupported. A [scan over a bound count](flatppl-cells.md#One-count-per-cell)
 can take zero steps in a cell.
 
-An arm can also call `logaddexp` and `logsumexp`. A function that your
-package translates itself, with a method of
+An arm can also call `logaddexp`, `logsumexp` and `LogExpFunctions.xlogy`.
+For negative `y`, `xlogy(x, y)` gives NaN where Julia throws.
+At either beta endpoint, `xlogy(shape - 1, 0.0)` is zero for shape one.
+Its slope in that shape is `-Inf`.
+
+A function that your package translates itself, with a method of
 `ReactiveKernelsFlatPPL.translate_call`, is refused in an arm until you
 declare that the translation is valid there, with
 `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`. RK then calls
