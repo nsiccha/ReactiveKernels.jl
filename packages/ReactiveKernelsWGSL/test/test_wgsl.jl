@@ -1396,7 +1396,15 @@ end
         end
     end
     @test_throws "mark that function `@traceable`" wgsl_source(wgsl_calls_plain, x)
-    @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
+    # Julia selects the unmarked Vector method over the marked AbstractVector method.
+    selected = wgsl_source(wgsl_calls_only_vectors, x)
+    native = prepare(wgsl_calls_only_vectors)(x)
+    @test native == -sum(2 .* x)
+    if rk_wgsl_available(selected)
+        got = rk_wgsl_evaluate(selected, (; x), 1)
+        @test only(got["failures"]) == 0
+        @test isapprox(only(got["out"]), native; rtol = 2e-6)
+    end
 end
 
 # `[a, b]` and `Float64[a, b]` as the calls that Julia makes of them, which generated code
