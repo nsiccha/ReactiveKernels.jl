@@ -16,15 +16,15 @@ const EXAMPLE_PACKAGES = (
 
 # These choose files with `packages/ReactiveKernels/test/run_files.jl`.
 const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsJAX", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
-    "ReactiveKernelsWGSL", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
+    "ReactiveKernelsWGSL", "ReactiveKernelsDerivatives", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
 
 # No arguments test every package. Package names restrict the run to those
 # packages, without the checks of all packages at the end, and `--exclude=<name>`
-# removes one. After the name of one package that can choose files, `test_*`
-# arguments, `--shard=i/n` and `--stop` go to it.
+# removes one. With one package that can choose files, pass it file names
+# (including `stable.jl:far out`), patterns, `--shard=i/n` and `--stop`.
 # ReactiveKernelsPPL is tested in its own repository, nsiccha/ReactiveKernelsPPL.jl.
 function selection(args)
-    for_files(arg) = occursin(r"^(test_|\*|--shard=|--stop$)", arg)
+    for_files(arg) = occursin(r"^(test_|\*|--shard=|--stop$)|\.jl(:|$)", arg)
     test_args = filter(for_files, args)
     others = filter(!for_files, args)
     excluded = [chopprefix(arg, "--exclude=") for arg in others if startswith(arg, "--exclude=")]

@@ -488,16 +488,25 @@ end
             total::Float64 = sum(terms)
         end
         k = prepare_nonallocating(spec; have = (:x, :g, :powers), want = :total)
+        products = prepare_nonallocating(spec; have = (:x, :g, :powers), want = :probability)
         g = [3, 1, 1, 2]
         powers = [0, 3, 1, 2]
         x = [0.2, 0.3, 0.4]
         other = reverse(x)
         for values in (x, other, x)
-            @test k(values, g, powers) == sum(values[g] .^ powers .* values[g])
+            expected = values[g] .^ powers .* values[g]
+            @test products(values, g, powers) == expected
+            # SIMD can regroup the additions. For these four rounded products,
+            # all addition orders give just the two Float64s bracketing their sum.
+            s = sum(BigFloat, expected)
+            total = k(values, g, powers)
+            @test total === Float64(s, RoundDown) || total === Float64(s, RoundUp)
             @test ownership_allocations(k, (values, g, powers)) == 0
         end
         @test x == [0.2, 0.3, 0.4]
         @test other == [0.4, 0.3, 0.2]
+        @test g == [3, 1, 1, 2]
+        @test powers == [0, 3, 1, 2]
     end
 
     @testset "exemplar arguments type the program" begin

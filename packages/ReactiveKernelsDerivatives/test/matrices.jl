@@ -45,6 +45,90 @@ end
     U = cholesky(Symmetric(A)).U
     lp::Float64 = sum(sin, U * m) + sum(abs2, U' \ y) + sum(abs2, U)
 end
+@kernel lower_inline(K::M, m::V, y::V) = begin
+    z = cholesky(Symmetric(K)).L \ (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel lower_named(K::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(K)).L
+    z = L \ (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel upper_inline(K::M, m::V, y::V) = begin
+    z = cholesky(Symmetric(K)).U \ (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel upper_named(K::M, m::V, y::V) = begin
+    U = cholesky(Symmetric(K)).U
+    z = U \ (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel product_inline(K::M, m::V, y::V) = begin
+    z = cholesky(Symmetric(K)).L * (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel product_named(K::M, m::V, y::V) = begin
+    L = cholesky(Symmetric(K)).L
+    z = L * (y .- m)
+    lp::Float64 = sum(abs2, z)
+end
+@kernel chosen_factor(K::M, v::V, name::Symbol) = begin
+    z = getproperty(cholesky(Symmetric(K)), name) \ v
+    lp::Float64 = sum(abs2, z)
+end
+
+# The property can even have the same name as a field of a different type.
+struct Scale
+    weight::V
+end
+Base.getproperty(s::Scale, name::Symbol) = name === :weight ? first(getfield(s, :weight)) : getfield(s, name)
+@kernel weighted(x::Float64, s::Scale) = begin
+    lp::Float64 = s.weight * x
+end
+
+struct HiddenWeight
+    weight::Float64
+end
+Base.getproperty(h::HiddenWeight, k::Symbol) = k === :weight ? Base.inferencebarrier(getfield(h, :weight)) : getfield(h, k)
+@kernel hidden_weight(x::Float64, h::HiddenWeight) = begin
+    lp::Float64 = x * h.weight
+end
+@kernel guarded_arm(x::Float64, h::HiddenWeight, take::Bool) = begin
+    lp::Float64 = take ? h.weight * x : -x
+end
+@kernel in_loop(x::Float64, h::HiddenWeight, n::Int) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in 1:n
+            t += x * h.weight
+        end
+        t
+    end
+end
+
+# The result can even change type from one call to the next.
+struct ChangingWeight
+    weight::Float64
+    whole::Bool
+end
+Base.getproperty(h::ChangingWeight, k::Symbol) = k === :weight && getfield(h, :whole) ? 3 : getfield(h, k)
+@kernel changing_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = x * h.weight
+end
+@kernel type_of_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = typeof(h.weight) === Float64 ? x : -x
+end
+@kernel type_of_named_weight(x::Float64, h::ChangingWeight) = begin
+    w = h.weight
+    lp::Float64 = typeof(w) === Float64 ? x : -x
+end
+@kernel added_weight(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = x + h.weight
+end
+@kernel weight_alone(x::Float64, h::ChangingWeight) = begin
+    lp::Float64 = zero(x) + h.weight
+end
+
 @kernel upper_solve(A::M, m::V, y::V) = begin
     z = UpperTriangular(A) \ (y .- m)
     lp::Float64 = -sum(abs2, z) / 2 - logdet(UpperTriangular(A))
@@ -129,6 +213,150 @@ const M64, M32 = Matrix{Float64}, Matrix{Float32}
 has_joined_loop(k) = occursin("_joined_run", string(code_expr(k)))
 same_sum(a, b) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
 same_slopes(a, b, joined) = joined ? size(a) == size(b) && all(map(same_sum, a, b)) : isequal(a, b)
+
+module MatrixShifts
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel last_shift(q::V, y::V) = begin
+    S = q * q' + y * y' + 2.0 * I
+    lp::Float64 = sum(abs2, S)
+end
+@kernel first_shift(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, 2.0 * I + q * q' + y * y')
+end
+@kernel middle_shift(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, q * q' + 2.0 * I + y * y')
+end
+@kernel four_terms(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, Symmetric(q * q') + q[1] * I + y * y' + I)
+end
+@kernel mixed(A::M, B::Matrix{Int}) = begin
+    lp::Float64 = sum(abs2, A + B + I)
+end
+@kernel in_loop(A::M, B::M, w::V) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(w)
+            t += sum(A + B + I) * w[i]
+        end
+        t
+    end
+end
+@kernel two_shifts(q::V, A::M) = begin
+    lp::Float64 = sum(q[1] * I + q[2] * I + A)
+end
+
+# The first binary + has a method of the author's.
+struct Twice <: AbstractMatrix{Float64} end
+Base.size(::Twice) = (2, 2)
+Base.getindex(::Twice, i::Int, j::Int) = 2.0
+Base.:+(A::M, ::Twice) = 2 .* A
+@kernel own(A::M, B::Twice) = begin
+    lp::Float64 = sum(A + B + I)
+end
+end
+
+@testset "a diagonal shift in a sum of three or more matrices" begin
+    for (kernel, f) in ((MatrixShifts.last_shift, (q, y) -> sum(abs2, q * q' + y * y' + 2.0 * I)),
+                        (MatrixShifts.first_shift, (q, y) -> sum(abs2, 2.0 * I + q * q' + y * y')),
+                        (MatrixShifts.middle_shift, (q, y) -> sum(abs2, q * q' + 2.0 * I + y * y')),
+                        (MatrixShifts.four_terms, (q, y) -> sum(abs2, Symmetric(q * q') + q[1] * I + y * y' + I)))
+        g = gradient_kernel(kernel; active = (:q, :y))
+        run = prepare(g)
+        for n in (1, 3)
+            _, q, y = points_of(n)
+            value, dq, dy = run(q, y)
+            @test value ≈ f(q, y)
+            @test close_to(dq, difference(f, (q, y), 1); tolerance = 1e-8)
+            @test close_to(dy, difference(f, (q, y), 2); tolerance = 1e-8)
+        end
+    end
+    g = gradient_kernel(MatrixShifts.mixed; active = :A)
+    mixed = prepare(g)
+    # (1e16 - 1e16) + 1 gives 1. Adding 1 to the second term first gives 0.
+    A, B = fill(1e16, 1, 1), fill(-10^16, 1, 1)
+    @test mixed(A, B) == (1.0, fill(2.0, 1, 1))
+    @test mixed(zeros(0, 0), zeros(Int, 0, 0)) == (0.0, zeros(0, 0))
+    @test_throws DimensionMismatch zeros(2, 3) + zeros(Int, 2, 3) + I
+    @test_throws DimensionMismatch mixed(zeros(2, 3), zeros(Int, 2, 3))
+
+    A, B = matrix_of(2), ones(2, 2)
+    loop = prepare(gradient_kernel(MatrixShifts.in_loop; active = :A))
+    for w in (Float64[], [0.5], [2.0, -0.5, 1.0])
+        value, slope = loop(A, B, w)
+        f(X) = sum((sum(X + B + I) * wi for wi in w); init = 0.0)
+        @test value ≈ f(A)
+        @test close_to(slope, difference(f, (A,), 1); tolerance = 1e-8)
+    end
+    # Julia's three-argument + can pass A to the author's binary method.
+    # Keep the check for writes to an input described in gradient_kernel.
+    @test A + MatrixShifts.Twice() + I == 2 .* A + I
+    @test_throws "`+` gets an array beside a `Twice`" gradient_kernel(MatrixShifts.own; active = :A)
+    # Until the reverse can read a combined active shift, it must not discard either slope.
+    @test_throws "a multiple of `I` that is not written as `s * I`" gradient_kernel(MatrixShifts.two_shifts; active = :q)
+end
+
+@testset "properties in an expression" begin
+    for (inline, named) in ((Matrices.lower_inline, Matrices.lower_named),
+                            (Matrices.upper_inline, Matrices.upper_named),
+                            (Matrices.product_inline, Matrices.product_named))
+        density = prepare(extract(inline; want = :lp))
+        g = gradient_kernel(inline; active = :m)
+        split = gradient_kernel(named; active = :m)
+        passed, separate = prepare(g), prepare(split)
+        both = prepare(gradient_kernel(inline; active = (:K, :m)))
+        both_named = prepare(gradient_kernel(named; active = (:K, :m)))
+        for n in (2, 4)
+            K, m, y = args = points_of(n)
+            value, dm = passed(args...)
+            @test value ≈ density(args...)
+            @test close_to(dm, difference(density, args, 2); tolerance = 1e-8)
+            @test separate(args...) == (value, dm)
+            @test prepare(g; bound = (; K))(m, y) == (value, dm)
+            @test prepare(split; bound = (; K))(m, y) == (value, dm)
+            primal, dK, slope = both(args...)
+            @test primal ≈ value
+            @test slope ≈ dm
+            @test close_to(dK, difference(density, args, 1); tolerance = 1e-8)
+            @test both_named(args...) == (primal, dK, slope)
+        end
+    end
+    @test prepare(gradient_kernel(Matrices.weighted; active = :x))(2.0, Matrices.Scale([3.5])) == (7.0, 3.5)
+
+    # A name supplied at run time can select either triangle. The reverse needs a concrete type for the solve.
+    @test_throws "the type of the result of `getproperty` does not follow from its arguments' types" gradient_kernel(Matrices.chosen_factor; active = :v)
+end
+
+@testset "a getter whose result type is not known" begin
+    g = gradient_kernel(Matrices.hidden_weight; active = :x)
+    h = Matrices.HiddenWeight(3.5)
+    passed = prepare(g)
+    @test passed(2.0, h) === (7.0, 3.5)
+    @test passed(2.0, Matrices.HiddenWeight(-1.5)) === (-3.0, -1.5)
+    @test prepare(g; bound = (; h))(2.0) === (7.0, 3.5)
+
+    arm = prepare(gradient_kernel(Matrices.guarded_arm; active = :x))
+    loop = prepare(gradient_kernel(Matrices.in_loop; active = :x))
+    @test arm(2.0, h, false) === (-2.0, -1.0)
+    @test arm(2.0, h, true) === (7.0, 3.5)
+    @test loop(2.0, h, 0) === (0.0, 0.0)
+    @test loop(2.0, h, 3) === (21.0, 10.5)
+
+    # The same prepared calls must follow the getter as its result changes type.
+    fractional, whole = Matrices.ChangingWeight(3.5, false), Matrices.ChangingWeight(3.5, true)
+    for (kernel, floating, integer) in ((Matrices.changing_weight, (7.0, 3.5), (6.0, 3.0)),
+                                       (Matrices.type_of_weight, (2.0, 1.0), (-2.0, -1.0)),
+                                       (Matrices.type_of_named_weight, (2.0, 1.0), (-2.0, -1.0)),
+                                       (Matrices.added_weight, (5.5, 1.0), (5.0, 1.0)),
+                                       (Matrices.weight_alone, (3.5, 0.0), (3.0, 0.0)))
+        grad = gradient_kernel(kernel; active = :x)
+        both, slope = prepare(grad), prepare(grad; want = :x_bar)
+        for (holder, expected) in ((whole, integer), (fractional, floating), (whole, integer))
+            @test both(2.0, holder) == expected
+            @test slope(2.0, holder) == last(expected)
+        end
+    end
+end
 
 @testset "a structured matrix" begin
 @testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 150)
@@ -1041,7 +1269,9 @@ end
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
     # The shader has no storage for the factorization. The diagnostic names the failing call.
     numbers = map(x -> Float32.(x), args)
-    needs_factor() = any(r -> occursin("`Cholesky{Float32, Matrix{Float32}}`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
+    # Julia qualifies the type name when only this module imports LinearAlgebra.
+    factor = Cholesky{Float32, Matrix{Float32}}
+    needs_factor() = any(r -> occursin("`$factor`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
     source = shader_unless(e -> e isa ReactiveKernelsWGSL.WGSLEmissionError &&
         occursin(r"`add_inverse!` takes no others, and is called with arguments of the types .*Cholesky", e.message) &&
         needs_factor(), g, numbers...)

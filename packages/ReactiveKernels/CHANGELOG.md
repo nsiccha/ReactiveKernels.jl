@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.483
+## 0.2.502
 
 - In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
   can compute terms such as `log(y[i])` once and keep them in an array.
@@ -34,6 +34,229 @@ are recorded in the git history only.
   read the old numbers and throws `DimensionMismatch` if its range no
   longer matches the stored array. The change does not extend to
   `data_split` or exported JAX, C++ and JavaScript programs.
+
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.500
+
+- **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
+  argument, declared as `f::typeof(g)` or typed by an example, allocates nothing also where
+  Julia does not inline the call. Each such call found its program at run time and took 32 to
+  528 bytes in three small kernels, the same for 40 entries as for 4,000. On Julia 1.12
+  `@allocated` shows it, because it no longer inlines the call it measures. Values are unchanged.
+
+## 0.2.499
+
+- **Fixed** wrong results from concurrent calls to the same prepared
+  kernel. When a function defined a kernel, a statement or argument
+  default could overwrite a variable of that function with the same
+  name. Each call now has its own locals. A statement that only reads
+  the surrounding variable still sees its current value.
+
+## 0.2.498
+
+- `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
+  gives several results and computes a part of them from bound data alone, as
+  in `(s, q) = totals(exp.(x), a)` with `x` bound. It stopped with `plate cell
+  recipe 1 is not its graph's recipe 1`; `prepare` accepted the same kernel.
+  Two regressions on bound data beside any statement with several results were
+  refused in the same way.
+
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
+
+## 0.2.494
+
+- **Recompute results of kernels in which a `let` binds a name to a value
+  computed from that same name**, as `let a = exp(a); log(a); end` or
+  `let x = exp.(x); sum(log.(x)); end`, and export such kernels again.
+  `prepare`, `js_source`, `jax_source` and `cpp_source` gave `exp(a)` where
+  Julia gives `a`, without an error. The rewrites that keep such pairs
+  accurate took the inner `a` for the outer one. A bare `let a` or `local a`
+  around a read of an outer `exp(a)` stopped with an `UndefVarError` or was
+  refused by an exporter, or it gave a number where Julia stops.
+  `prepare(k; simplify = false)` was right.
+
+## 0.2.493
+
+- **Fixed** a kernel changing the caller's array when a helper wrote into
+  `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
+  now makes a private copy before writing, including when a splat is empty
+  or a keyword sets the count to `nothing`.
+  **Known limit:** when a statement in a `plate` cell reads `x` again after
+  such a write, it now gets the value from before the write, where plain Julia
+  gives the written one. A helper that is given `x` itself already behaved so.
+
+## 0.2.492
+
+- **Fixed** wrong results after a caller changed an array that a kernel with bound
+  data had returned. Later calls returned the changed values, without an error.
+  Since 0.2.471 an ordinary call returns a copy of an array computed at binding,
+  but it still returned the stored array where binding also made an argument of a
+  `plate` unnecessary, as `n` in `log(x + n) * p[1]` with `x` and `n` bound.
+- **Known limit:** the limits listed under 0.2.488 now hold for these kernels too.
+  Enzyme's reverse mode or a method for a device can refuse one that it took
+  before, also where the gradient was right. Declare the type of the result and
+  return a copy, as described there. Kernels whose results are declared as
+  numbers, or are arrays that the plan shows to be new, are not affected.
+- `vectorize` of a kernel rebound through a `PreparationCache` reuses its program
+  also when bound rows repeat. It was built again for every binding.
+
+## 0.2.491
+
+- A local declared with an array type of a package or an author, such as
+  `p::Probabilities = logistic.(x)`, gets the conversion Julia makes. The
+  type's `convert` method could receive an internal lazy array, which gave a
+  `MethodError` or, with a second method for `AbstractVector`, a silently
+  wrong number. A simplified `log(p[1])` or `1 .- p`, and a sum in a
+  non-allocating kernel, could also skip the conversion. The same holds for
+  a `convert` method for `Vector{T}` of an author's number type `T`, and for
+  a local declared `StridedVector`.
+- `p::Probabilities = scan(...)` converts the finished array. The scan wrote
+  its entries into a `Probabilities` directly, which failed for a type without
+  `setindex!` and skipped the conversion for one that has it.
+- In a non-allocating kernel, `sum(p .+ 1)` of a `p::Vector{Float32}` or
+  `p::Vector{Int}` computed from `Float64` entries sums the converted entries
+  in their own type.
+
+## 0.2.490
+
+- `jax_requirements` also names our JAX fork for a module that needs it only
+  for empty arrays. With ReactiveKernelsJAX 0.1.56 such a module imports on a
+  released JAX (see its changelog). The function is unchanged.
+
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
+
+## 0.2.488
+
+- **Fixed** two errors since 0.2.471 for kernels with bound data that return an
+  array:
+  - Enzyme's reverse mode raised `IllegalTypeAnalysisException` for such a
+    kernel, called directly or as a step of another kernel. It works again
+    where the kernel's code and declared types show that each call makes the
+    array, or that it was computed at binding, as in `w = exp.(y0)`,
+    `x = q .* w`, a `plate` over arrays, or `[w[i] * q[i] for i in 1:n]`.
+  - A method for a device failed with `type Nothing has no field groups` where a
+    kernel calls such a kernel.
+- An ordinary call no longer looks up those results. It returns several arrays
+  without a table of copies.
+- In a method for a device, a kernel that returns such an array gives another one
+  in each step that calls it. All steps gave the one stored array, which `===`
+  could tell. This costs a copy, except where the only such result stays inside
+  the kernel that calls it. Remeasure tight storage with `storage_needed`.
+- **Known limits:**
+  - Enzyme's reverse mode still refuses other results with an error: `repeat(w)`
+    and arrays inside a list or a `Ref`. Registered Enzyme 0.13.242 also refuses
+    a matrix returned with a column or the `vec` of it, which the `dogfood` line
+    differentiates since `fe200e1fb`. Checked on Julia 1.10.12 with these two.
+    `benchmark/repro_enzyme_address_or_number.jl` and
+    `benchmark/repro_enzyme_constant_copy_reshape.jl` show the two causes with
+    Enzyme alone.
+  - It also refuses results of a function outside Julia, as in `logistic.(w)`,
+    and of an input without a concrete declared type. A package's method can
+    return the stored array there. Declare the type of the result and return a
+    copy: `x::Vector{Float64} = logistic.(w)`, then `copy(x)`.
+  - A call with an empty list of keywords, as in `A * q` written `*(A, q;)`, is
+    refused although its result is new, because the plan does not read that form.
+    Leave out the `;`.
+  - Separately, Enzyme called directly on a kernel with bound data can raise
+    `EnzymeRuntimeActivityError` where it worked with 0.2.470, also if the kernel
+    returns a number. Both Enzyme versions do for a loop inside a dotted call, as
+    in `2.0 .* [w[i] * q[i] for i in 1:n]`, and 0.13.242 does for a `plate` whose
+    bound data choose between branches. `prepare_ad_pullback` differentiates that
+    `plate` with both versions. For the loop, `prepare_ad` on its sum and
+    `prepare_ad_pullback` on its vector work on the `dogfood` line and raise the
+    same error on 0.13.242, as before.
+  - In a method for a device, two steps that call a kernel returning a view of a
+    stored array still get views of the same memory, as before.
+  - A method for a device refuses a kernel that passes on such results of another
+    kernel, or a view of an array stored there, before any step has run. Use the
+    value inside the kernel that calls it, or return a copy as above.
+
+## 0.2.487
+
+- **No bytes per call:** with `prepare_nonallocating`, `copy` of a matrix, of an array of
+  any other rank or of a view of one fills the array of the last call, as that of a vector
+  did. It made a new array in every call, 896 bytes for a 10 × 10 matrix. Another size
+  makes a new array once. An adjoint, a `Diagonal` and a `Symmetric` matrix are still
+  copied anew.
+- The non-allocating extension now requires MutatingFunctions 0.1.16. `copy` of a matrix
+  into a buffer came with its 0.1.14. Since 0.1.10 it also solves with triangular matrices
+  as accurately as Julia, no longer reads a buffer that it has begun to overwrite, as in
+  `sort`, `cumsum`, `quantile` or `*`, and gives a broadcast of numbers back as a number:
+  [changelog](https://github.com/nsiccha/MutatingFunctions.jl/blob/main/CHANGELOG.md).
+
+## 0.2.486
+
+- The Enzyme extension now checks gradient destinations against bound data
+  without allocating. With more than 32 bound values, this check could
+  allocate on every `ad_value_and_gradient!` call.
+
+## 0.2.485
+
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the marks that `@inbounds` leaves,
+  `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements, as generated
+  source writes them. Such a statement was called whole and made the array anew in every
+  call, 896 bytes at 100 entries. The marks stay in the code, and a helper called between
+  them keeps its own bounds checks. Marks that do not close in the block they stand in
+  leave the statement as it was.
+- **Fixed:** with `prepare_nonallocating`, a kernel called under `@inbounds` in a
+  `@traceable` helper, as in `@inbounds v[i] = entry(x, i + 1)`, lost the bounds checks of
+  its own reads. An index outside the array then read other memory and gave a wrong value.
+  It throws a `BoundsError` again, as with `prepare`.
+
+## 0.2.484
+
+- `prepare_ad` on a non-allocating kernel keeps a comparison mask such as
+  `w .> 0` as a `BitVector`, including when the input length changes. A
+  helper with a method for `BitVector` could previously receive a
+  `Vector{Bool}` and silently give the wrong value and gradient.
+
+## 0.2.483
+
+- Enzyme can compile a gradient when one statement assigns many names or
+  a long name. The compiler used the whole statement label as a file name
+  and could fail with `ENAMETOOLONG`. Long labels in stack traces and
+  `ad_cost_profile` now end in `…#` and a fingerprint of the full label.
+  `code_expr` still shows the complete assignment.
 
 ## 0.2.482
 

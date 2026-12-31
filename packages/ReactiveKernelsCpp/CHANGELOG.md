@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.32
+
+- **Fixed:** on Windows, the C++ from `cpp_source` for `logabsgamma` and `logabsbeta` of `Float32`
+  operands gives the right value for a negative number close to zero. Compiled with MinGW it gave
+  infinity, without an error, for a negative number closer to zero than about 2.6e-23, because
+  MinGW's `lgammaf` does. Print the C++ again with `cpp_source` to get the repair. `Float64`
+  operands, Linux and macOS were not affected.
+
+## 0.1.31
+
+- On Windows, `cpp_source` of a kernel with a Fourier transform or `erfcx` works from a git
+  checkout too. Git wrote the C++ files that the exporter reads with Windows line ends, and it
+  stopped with "the vendored pocketfft header lost its leading license comment". An existing
+  checkout needs these files written again: delete `packages/ReactiveKernelsCpp/src/pocketfft`
+  and `packages/ReactiveKernelsCpp/src/faddeeva`, then run `git checkout -- packages/ReactiveKernelsCpp/src`.
+  An installed package was not affected.
+- On Windows, `cpp_library` leaves out `-fPIC`, which clang refuses for the MSVC target. That
+  clang exports a function only if told its name, as in `link_flags = ["-Wl,/EXPORT:energy"]`.
+
 ## 0.1.30
 
 - **Fixed:** a NaN constant with another sign or payload than `NaN` keeps its bits in the C++ from
