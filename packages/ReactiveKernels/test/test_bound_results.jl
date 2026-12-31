@@ -77,6 +77,55 @@ end
     return matrix, flat
 end
 
+# Binding stores the weights, so the plate stops taking `n`.
+@kernel stored_beside_plate(s::Vector{Float64}, n::Int, q::Vector{Float64}) = begin
+    row = exp.(s)
+    shifted = plate(s, Ref(n), Ref(q)) do x, m, p
+        weight = log(x + m)
+        weight * p[1]
+    end
+    total = sum(shifted)
+    return row, total
+end
+
+# Binding settles `parts` completely, so nothing reads `live` any longer.
+const WORK_CALLS = Ref(0)
+counted_work(q) = (WORK_CALLS[] += 1; cumsum(q))
+@kernel settled_beside_plate(kinds::Vector{Float64}, use::Bool, s::Vector{Float64}, n::Int,
+                             q::Vector{Float64}) = begin
+    live = counted_work(q)
+    parts = plate(kinds, use, Ref(live)) do x, u, a
+        u ? 2.0 * x : x * a[1]
+    end
+    shifted = plate(s, Ref(n), Ref(q)) do x, m, p
+        weight = log(x + m)
+        weight * p[1]
+    end
+    total = sum(parts) + sum(shifted)
+    return total
+end
+
+@testset "a plate without an operand leaves no unread work" begin
+    kinds, s, q = [1.0, 2.0], [1.0, 2.0, 3.0], [0.5, 0.7]
+    for (use, calls) in ((true, 0), (false, 1))
+        f = prepare(settled_beside_plate; bound = (; kinds, use, s, n = 7))
+        WORK_CALLS[] = 0
+        @test f(q) ≈ (use ? 2.0 : q[1]) * sum(kinds) + q[1] * sum(log.(s .+ 7))
+        @test WORK_CALLS[] == calls
+    end
+end
+
+@testset "a plate without an operand leaves the binding protected" begin
+    s, q = [1.0, 2.0, 3.0], [0.5, 0.7]
+    f = prepare(stored_beside_plate; bound = (; s, n = 7))
+    row, total = f(q)
+    @test row == exp.(s)
+    @test total ≈ 0.5 * sum(log.(s .+ 7))
+    fill!(row, NaN)
+    @test first(f(q)) == exp.(s)
+    @test all(isnan, row)
+end
+
 @testset "writing an ordinary result leaves the binding intact" begin
     S = [0.7 0.2; -0.4 1.1]
     q = [0.4, 0.3]

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.490
+## 0.2.494
 
 - **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
   each ordinary call, for a kernel with bound data that returns an array read at an array
@@ -34,7 +34,7 @@ are recorded in the git history only.
     as in `w::Vector{Float64} = exp.(x)`,
   - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
 
-## 0.2.489
+## 0.2.493
 
 - **Fixed** a kernel changing the caller's array when a helper wrote into
   `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
@@ -43,6 +43,53 @@ are recorded in the git history only.
   **Known limit:** when a statement in a `plate` cell reads `x` again after
   such a write, it now gets the value from before the write, where plain Julia
   gives the written one. A helper that is given `x` itself already behaved so.
+
+## 0.2.492
+
+- **Fixed** wrong results after a caller changed an array that a kernel with bound
+  data had returned. Later calls returned the changed values, without an error.
+  Since 0.2.471 an ordinary call returns a copy of an array computed at binding,
+  but it still returned the stored array where binding also made an argument of a
+  `plate` unnecessary, as `n` in `log(x + n) * p[1]` with `x` and `n` bound.
+- **Known limit:** the limits listed under 0.2.488 now hold for these kernels too.
+  Enzyme's reverse mode or a method for a device can refuse one that it took
+  before, also where the gradient was right. Declare the type of the result and
+  return a copy, as described there. Kernels whose results are declared as
+  numbers, or are arrays that the plan shows to be new, are not affected.
+- `vectorize` of a kernel rebound through a `PreparationCache` reuses its program
+  also when bound rows repeat. It was built again for every binding.
+
+## 0.2.491
+
+- A local declared with an array type of a package or an author, such as
+  `p::Probabilities = logistic.(x)`, gets the conversion Julia makes. The
+  type's `convert` method could receive an internal lazy array, which gave a
+  `MethodError` or, with a second method for `AbstractVector`, a silently
+  wrong number. A simplified `log(p[1])` or `1 .- p`, and a sum in a
+  non-allocating kernel, could also skip the conversion. The same holds for
+  a `convert` method for `Vector{T}` of an author's number type `T`, and for
+  a local declared `StridedVector`.
+- `p::Probabilities = scan(...)` converts the finished array. The scan wrote
+  its entries into a `Probabilities` directly, which failed for a type without
+  `setindex!` and skipped the conversion for one that has it.
+- In a non-allocating kernel, `sum(p .+ 1)` of a `p::Vector{Float32}` or
+  `p::Vector{Int}` computed from `Float64` entries sums the converted entries
+  in their own type.
+
+## 0.2.490
+
+- `jax_requirements` also names our JAX fork for a module that needs it only
+  for empty arrays. With ReactiveKernelsJAX 0.1.56 such a module imports on a
+  released JAX (see its changelog). The function is unchanged.
+
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
 
 ## 0.2.488
 
