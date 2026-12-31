@@ -155,11 +155,16 @@ function _read_checked!(g::Graph, recipes::Vector{Recipe}, want::Vector{Value}, 
         reads = r -> !_all_of(in(common), _operand_ids(g, r.inputs))
     end
     readers = Set{Int}(r.id for r in recipes if !(r.id in asked) && reads(r))
-    held = unique(Iterators.flatten((
-        (cid for r in recipes if r.id in readers for cid in _operand_ids(g, r.inputs) if cid in checked),
-        (id(v) for v in want if id(v) in checked))))
+    # As loops: `unique` over ids whose type inference loses would walk the keys of a
+    # set of unknown type, which DataStructures extends (construction_iteration.jl).
+    held, seen = ValueId[], Set{ValueId}()
+    hold!(cid) = cid in checked && !(cid in seen) && (push!(seen, cid); push!(held, cid))
+    for r in recipes
+        r.id in readers && _each(hold!, _operand_ids(g, r.inputs))
+    end
+    _each(v -> hold!(id(v)), want)
     # Nothing but the arguments reads the value: the cell's result waits for the check.
-    isempty(held) && (held = ValueId[id(first(want))]; empty!(readers))
+    isempty(held) && (push!(held, id(first(want))); empty!(readers))
     replaced = Dict{ValueId,Value}()
     recipes = copy(recipes)
     for cid in held

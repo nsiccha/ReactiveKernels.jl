@@ -50,8 +50,10 @@ function _statement_locals(f::Expr, mod)
     changed ? tree : source
 end
 
+# Not `any`: of a function that calls itself this way, inference also considers
+# `any(f, A; dims)`, which calls `similar` (construction_iteration.jl).
 _statement_has_writes(x) = x isa Expr && (x.head in (:(=), :function, :for, :try, :macrocall, :...) ||
-    x.head in _SCOPE_UPDATES || any(_statement_has_writes, x.args))
+    x.head in _SCOPE_UPDATES || _any_of(_statement_has_writes, x.args))
 
 # Keep the surface shape of nested generators. Julia recognizes a flattened
 # generator by its term. Its first range is evaluated in the enclosing scope.

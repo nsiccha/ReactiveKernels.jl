@@ -3551,7 +3551,7 @@ _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
          _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
              _function_name(check.f), (a isa Function ? _function_name(a) : a for a in args)...)
-_function_name(f::Function) = GlobalRef(parentmodule(f), nameof(f))
+_function_name(f::Function) = GlobalRef(_parentmodule(f), _nameof(f))
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
