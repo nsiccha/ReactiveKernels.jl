@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.489
+## 0.2.490
 
 - **Fixed, wrong value and gradient without an error:** `prepare_ad` on a
   non-allocating kernel could go on with a dense `Matrix` where the kernel
@@ -38,10 +38,20 @@ are recorded in the git history only.
   did a broadcast over a `Bidiagonal` whose side, `:U` or `:L`, had changed.
 - A matrix whose type the values decide, and a `Bidiagonal`, is now made anew
   in every call of the kernel. In a gradient that holds for every matrix that
-  is not a plain one, except inside the cells of a plate. So these calls
-  allocate where they did not before, or more. The gradient of `sum(Diagonal(u) .+ 1.0)` takes 256 bytes per call at
+  is not a plain one. In the cells of a plate that return arrays, the rule of
+  the kernel applies. So these calls allocate where they did not before, or
+  more. The gradient of `sum(Diagonal(u) .+ 1.0)` takes 256 bytes per call at
   three entries, before it took none. Broadcasts over plain arrays, and in a
   kernel all whose type is known, reuse their buffers as before.
+
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
 
 ## 0.2.488
 
