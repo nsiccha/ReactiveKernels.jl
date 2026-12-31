@@ -224,6 +224,8 @@ function products(x)
     end
     a
 end
+by_place(x) = (s = zero(eltype(x)); for i in 1:length(x); s += x[i] * i; end; s)
+by_horner(x) = (s = x[end]; for i in length(x)-1:-1:1; s = s * x[1] + x[i]; end; s)
 function square_entries(x)
     for i in eachindex(x)
         x[i] = x[i]^2
@@ -247,6 +249,12 @@ end
 end
 @kernel own_matrix(q::Vector{Float64}) = begin
     lp = sum(products(q))
+end
+@kernel counts_up(q::Vector{Float64}) = begin
+    lp = by_place(q)
+end
+@kernel counts_down(q::Vector{Float64}) = begin
+    lp = by_horner(q)
 end
 @kernel squares_input(q::Vector{Float64}) = begin
     lp = square_entries(q)

@@ -281,8 +281,12 @@ function lowered_as_written(f, types)
     source isa Tuple && source[4] === nothing ? RK.TraceableSource(source[1:3]...) : nothing
 end
 
+"The name of the function `f` in its own module. `nameof(:)` is `Colon`, the name of its type."
+name_at_home(f::Function) = GlobalRef(parentmodule(f), nameof(f))
+name_at_home(::Colon) = GlobalRef(Base, :(:))
 "The global name of the function `f`, or `nothing` when it has none."
 function_name(f) = RK._const_call_ref(f)
+function_name(f::Colon) = name_at_home(f)
 function_name(f::Type) = RK._const_type_ref(f)
 
 "The graph of a kernel that is called like a function, or `nothing` for anything else."

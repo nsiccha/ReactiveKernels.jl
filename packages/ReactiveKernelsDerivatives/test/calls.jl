@@ -812,6 +812,20 @@ end
     compare(kernel, [0.5, -0.75, 1.25])
 end
 
+# In Julia's code a range calls the function `:` itself. Only by its name does the core write the loop out with its arrays.
+@testset "calls: a range in a plain helper, $name" for (name, expected) in (
+        :counts_up => q -> (q[1] + 2q[2] + 3q[3], [1.0, 2.0, 3.0]),
+        :counts_down => q -> (q[1] + q[2] * q[1] + q[3] * q[1]^2, [1 + q[2] + 2q[3] * q[1], q[1], q[1]^2]),
+        :own_matrix => q -> ((sum(q)^2 + sum(abs2, q)) / 2, sum(q) .+ q))
+    g = gradient_kernel(getglobal(In64, name); active = :q)
+    reused = prepare_nonallocating(g, [0.5, -0.75, 1.25])
+    for q in ([0.5, -0.75, 1.25], [-1.5, 0.25, 2.0])
+        @test prepare(g)(q) == expected(q)
+        @test reused(q) == expected(q)
+        @test allocated(reused, q) == 0
+    end
+end
+
 # A step returning an Int could already run whole when its helper could not be read.
 @testset "calls: rounding the result of a loop in a helper" begin
     g = gradient_kernel(In64.rounded_total; active = :q)
