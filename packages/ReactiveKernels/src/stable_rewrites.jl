@@ -119,9 +119,10 @@ _cell_array_plain_operand(::_RwFn) = true
 # A dotted logistic may return another function, or the same function on
 # different operands. The outer log can have its own method too. Ask both
 # before fusing and read the operand from the call they actually returned.
+# The style of an array type, such as a static array's, does not change the entries.
 const _RwUnaryStyle = Union{Broadcast.DefaultArrayStyle,Broadcast.Style{Tuple}}
 @inline _rw_default_unary(bc, f) = false
-@inline _rw_default_unary(bc::Broadcast.Broadcasted{S,Nothing}, f) where {S<:_RwUnaryStyle} =
+@inline _rw_default_unary(bc::Broadcast.Broadcasted{S,Nothing}, f) where {S<:Broadcast.BroadcastStyle} =
     bc.f === f && length(bc.args) == 1
 @inline function _native_broadcasted(helper::typeof(_rk_log_of),
                                     f::_RwFn{typeof(LogExpFunctions.logistic)}, x)

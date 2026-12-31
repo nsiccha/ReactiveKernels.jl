@@ -24,6 +24,12 @@ Base.broadcasted(::typeof(logistic), x::Own{:same}) =
 Base.broadcasted(::typeof(log), bc::Broadcasted{DefaultArrayStyle{1},A,typeof(logistic),Tuple{Own{:outer}}}) where {A} =
     Base.broadcasted(abs, only(bc.args).data)
 
+# A style of the array type alone, as a static array has: Julia's own logistic and log.
+struct SizedStyle{N} <: Base.Broadcast.AbstractArrayStyle{N} end
+SizedStyle{N}(::Val{M}) where {N,M} = SizedStyle{M}()
+Base.BroadcastStyle(::Type{Own{:sized}}) = SizedStyle{1}()
+Base.similar(b::Broadcasted{SizedStyle{1}}, ::Type{T}) where {T} = similar(Vector{T}, axes(b))
+
 @testset "log of a dotted logistic uses the array's broadcast methods" begin
     k = prepare(log_probability)
     for T in (Own{:absolute}, Own{:eager}, Own{:half}, Own{:same}, Own{:outer})
@@ -44,6 +50,9 @@ Base.broadcasted(::typeof(log), bc::Broadcasted{DefaultArrayStyle{1},A,typeof(lo
     t = Tuple(x)
     @test k(t) == loglogistic.(t)
     @test prepare_nonallocating(log_probability, t)(t) == loglogistic.(t)
+    s = Own{:sized}(x)
+    @test k(s) ≈ loglogistic.(x)
+    @test prepare_nonallocating(log_probability, s)(s) ≈ loglogistic.(x)
 end
 
 # Julia supplies the lazy logistic to a nested log, but passes a vector to
