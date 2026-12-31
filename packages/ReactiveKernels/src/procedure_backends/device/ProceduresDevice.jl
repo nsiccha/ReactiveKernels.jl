@@ -53,8 +53,8 @@ struct DeviceTarget{F,G} <: JuliaStatements
     # printed twice is one function to Julia and compiles once. They begin with
     # `_`, as no identifier of a method's own name does (`spelling`).
     loops::Base.RefValue{Int}
-    # The calls still to come, in the order of the steps, or none where no callee
-    # has to get one array for several arguments (positions.jl).
+    # The calls still to come, in the order of the steps, or none where no call has
+    # one array for several arguments (positions.jl).
     calls::Vector{Any}
 end
 DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
@@ -174,9 +174,10 @@ function _device_function(p::Procedure, sliced)
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
-    calls = any(_holds_question, callees(p)) ? _direct_occurrences(p) : _Occurrence[]
+    calls = _can_repeat(p) ? _direct_occurrences(p) : _Occurrence[]
     any(_repeats, calls) && append!(t.calls, calls)
     w = statements(t, p)
+    isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]

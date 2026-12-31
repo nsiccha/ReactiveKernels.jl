@@ -885,7 +885,6 @@ end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
-ProceduresDevice._holds_question(c::KernelCallee) = _holds_asking_child(c.prepared)
 ProceduresDevice._observed_positions(c::KernelCallee) = c.prepared.asks ? nothing : _held_input_positions(c)
 ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
 function _may_write_state(k)
