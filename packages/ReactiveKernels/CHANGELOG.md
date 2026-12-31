@@ -30,9 +30,10 @@ are recorded in the git history only.
   spurious remainder. These calls now evaluate the rows, as do calls where
   the multiplier for the reverse pass goes out of range. Recompute affected
   values and gradients with the new version.
-  An ordinary fit takes 89 more instructions for a value than before,
+  A fit without groups takes 89 more instructions for a value than before,
   whatever the number of rows (383 instead of 294 for 256 rows on Julia
-  1.10.12).
+  1.10.12), and about 140 more for a gradient, which is about 10 %. The
+  fits with 4 and 16 groups that were counted cost the same.
 - **Fixed** wrong sums and gradients of Gaussian totals prepared with
   bound integer data, where a coefficient or offset can wrap. Recheck
   earlier results of such totals. For example, with
