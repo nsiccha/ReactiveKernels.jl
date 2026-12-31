@@ -19,7 +19,8 @@
 # cell's vector one row of a matrix over the tile, and every statement runs once
 # per tile on those, the way JAX's `vmap` of the cell does in the JAX target
 # (`jax.jl`). A product `A * v` of a shared matrix and a cell's vector is one
-# product `V * transpose(A)` per tile.
+# product `V * transpose(A)` per tile, except where that product can skip
+# a zero that the cell multiplies by a nonfinite entry.
 #
 # The batched statement is the authored statement rewritten by these rules
 # (`_batch_expr`), then lowered as an inline source is (`_kernel_native_body`,
@@ -450,11 +451,12 @@ end
 function _batch_vec_row_product(c::_BatchContext, ex)
     Meta.isexpr(ex, :call, 3) && _batch_callee(c, ex.args[1]) === Base.:* || return nothing
     lhs, rhs = ex.args[2], ex.args[3]
-    vec_arg = if Meta.isexpr(lhs, Symbol("'"), 1)
-        lhs.args[1]
-    elseif Meta.isexpr(lhs, :call, 2) &&
-            _batch_callee(c, lhs.args[1]) in (Base.transpose, Base.adjoint)
-        lhs.args[2]
+    vec_arg, row = if Meta.isexpr(lhs, Symbol("'"), 1)
+        lhs.args[1], Base.adjoint
+    elseif Meta.isexpr(lhs, :call, 2)
+        f = _batch_callee(c, lhs.args[1])
+        f === Base.transpose || f === Base.adjoint || return nothing
+        lhs.args[2], f
     else
         return nothing
     end
@@ -466,7 +468,7 @@ function _batch_vec_row_product(c::_BatchContext, ex)
     Ev !== nothing && Ev <: Real || return nothing
     E = _batch_promote(Base.:*, m, v)
     c.products += 1
-    (:vector, Expr(:call, GlobalRef(Base, :*), v[2], m[2]), _batch_vector_type(E))
+    (:vector, _batch_matrix_product(m, v, row), _batch_vector_type(E))
 end
 
 function _plate_batch_dot(a, b)
@@ -554,8 +556,7 @@ function _batch_times(c::_BatchContext, a, b)
     E = _batch_promote(Base.:*, a, b)
     if ka === :invmat && kb === :vector
         c.products += 1
-        return (:vector, Expr(:call, GlobalRef(Base, :*), b[2], _batch_transpose(a[2])),
-                _batch_vector_type(E))
+        return (:vector, _batch_matrix_product(a, b, nothing), _batch_vector_type(E))
     end
     if (_batch_number(ka) && kb === :vector) || (ka === :vector && _batch_number(kb))
         return (:vector, _batch_dot(Symbol(".*"), a[2], b[2]), _batch_vector_type(E))
@@ -567,6 +568,55 @@ function _batch_times(c::_BatchContext, a, b)
     ka === :invvec && kb === :scalar &&
         return (:vector, _batch_dot(Symbol(".*"), _batch_transpose(a[2]), b[2]), _batch_vector_type(E))
     nothing
+end
+
+# For A * x the tile uses X * transpose(A). For vec(x' * A) it uses X * A.
+# Keep the original matrix and the written row operation for the cell path.
+function _batch_matrix_product(m, v, row)
+    if _batch_checks_zeros(m[3], v[3])
+        op = row === nothing ? GlobalRef(Core, :nothing) : GlobalRef(Base, nameof(row))
+        return Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_checked_product), v[2], m[2], op)
+    end
+    Expr(:call, GlobalRef(Base, :*), v[2], row === nothing ? _batch_transpose(m[2]) : m[2])
+end
+
+# A matrix product can skip a zero that the cell multiplies by Inf or NaN.
+# Keep the ordinary tile for dense BLAS products, Boolean masks and diagonal
+# scaling. Other matrices, including views and triangular factors, get the
+# check regardless of the strides or the number of stored zeros.
+function _batch_checks_zeros(A, V)
+    # An intermediate broadcast can have an unknown element type. Let the
+    # actual product choose the method in that case.
+    V isa Type && A isa Type || return true
+    V <: AbstractVector{<:Base.IEEEFloat} && A <: AbstractMatrix{<:Real} || return false
+    A <: Diagonal && return false
+    S, T = eltype(A), eltype(V)
+    if A <: Union{Matrix{S},Transpose{S,Matrix{S}},Adjoint{S,Matrix{S}}}
+        S === Bool && return false
+        S <: LinearAlgebra.BlasReal && T <: LinearAlgebra.BlasReal && return false
+    elseif A <: Union{Symmetric{S,Matrix{S}},Hermitian{S,Matrix{S}}}
+        S === Bool && return false
+        S === T && S <: LinearAlgebra.BlasReal && return false
+    end
+    true
+end
+
+# Each finite entry contributes zero to the check. A nonfinite entry
+# contributes NaN. In that case run the cell's product, so the matrix itself
+# determines which zeros are structural and which are multiplied.
+function _plate_batch_checked_product(X, A, row::F) where {F}
+    S, T = eltype(A), eltype(X)
+    if !(T <: Base.IEEEFloat && S <: Real) || isempty(X) || iszero(sum(x -> x - x, X))
+        return _native_mul(X, row === nothing ? transpose(A) : A)
+    end
+    R = row === nothing ? Base.promote_op(LinearAlgebra.matprod, S, T) :
+                          Base.promote_op(LinearAlgebra.matprod, T, S)
+    result = Matrix{R}(undef, size(X, 1), size(A, row === nothing ? 1 : 2))
+    for (i, k) in enumerate(axes(X, 1))
+        x = X[k, :]
+        result[i, :] = row === nothing ? _native_mul(A, x) : vec(_native_mul(row(x), A))
+    end
+    result
 end
 
 function _batch_add(a, b, op::Symbol)

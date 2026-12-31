@@ -52,6 +52,53 @@ end
     return dens
 end
 
+@kernel integer_product(q::Vector{Vector{Float64}}, A::Matrix{Int}) = begin
+    total::Float64 = sum(plate(q) do x
+        sum(A * x)
+    end)
+end
+
+@kernel weighted_product(q::Vector{Vector{Float64}}, A::Matrix{Int}, θ::Vector{Float64}) = begin
+    total::Float64 = sum(plate(q) do x
+        sum(A * (θ .* x))
+    end)
+end
+
+@kernel product_cells(q, A) = begin
+    out = plate(q) do x
+        A * x
+    end
+    return out
+end
+
+@kernel adjoint_entry(q, A, j::Int) = begin
+    out = plate(q) do x
+        vec(x' * A)[j]
+    end
+    return out
+end
+
+@kernel transpose_entry(q, A, j::Int) = begin
+    out = plate(q) do x
+        vec(transpose(x) * A)[j]
+    end
+    return out
+end
+
+@kernel lower_product(q::Vector{Vector{Float64}}, L::Matrix{Float64}) = begin
+    A = LowerTriangular(L)
+    total::Float64 = sum(plate(q) do x
+        sum(A * x)
+    end)
+end
+
+@kernel upper_product(q::Vector{Vector{Float64}}, L::Matrix{Float64}) = begin
+    A = UpperTriangular(L)
+    total::Float64 = sum(plate(q) do x
+        sum(A * x)
+    end)
+end
+
 # Two shared matrices in front of the cell's vector.
 @kernel low_rank(U::Matrix{Float64}, V::Matrix{Float64}, x::Vector{Vector{Float64}}, a::Float64) = begin
     out = plate(x) do c
@@ -213,6 +260,118 @@ end
     @test values isa Vector{Vector{Float64}}
     @test length(values) == length(expected)
     @test all(_close(v, e) for (v, e) in zip(values, expected))
+end
+
+@testset "stored zeros in a matrix multiply every cell value" begin
+    A = [1 0; 1 0]
+    q = [[1.0, 2.0] for _ in 1:32]
+    k = prepare(B.integer_product; exemplars = (q, A))
+    bound = prepare(B.integer_product; bound = (; A), exemplars = (q,))
+    @test _batched(k)
+    @test _batched(bound)
+    @test k(q, A) == bound(q) == 64.0
+    for (n, i) in ((1, 1), (32, 5), (513, 513))
+        cells = [[1.0, 2.0] for _ in 1:n]
+        for value in (NaN, Inf, -Inf, 2.0)
+            cells[i][2] = value
+            saved = deepcopy(cells)
+            expected = sum(x -> sum(A * x), cells)
+            @test isequal(k(cells, A), expected)
+            @test isequal(bound(cells), expected)
+            @test isequal(k(cells, ones(Int, 2, 2)), sum(x -> 2 * sum(x), cells))
+            @test isequal(cells, saved)
+            @test A == [1 0; 1 0]
+        end
+    end
+    @test k([Float64[] for _ in 1:32], zeros(Int, 2, 0)) == 0.0
+    @test k(Vector{Float64}[], A) == 0.0
+    q[5][2] = Inf
+    @test_throws DimensionMismatch k(q, zeros(Int, 2, 3))
+    @test_throws DimensionMismatch bound([[x; 0.0] for x in q])
+    @test_throws DimensionMismatch k([q; [[1.0]]], A)
+    q[5][2] = 2.0
+    args = (q, [1 0; 1 1], [3.0, 4.0])
+    weighted = prepare(B.weighted_product; exemplars = args)
+    @test _batched(weighted)
+    ad = prepare_ad(weighted, BACKEND, args...; active = :θ)
+    @test ad_value_and_gradient(ad, args...) == (448.0, [64.0, 64.0])
+
+    # Inspect the rows themselves. The sum could hide a NaN in just one row.
+    D = [1 0; 1 1]
+    F = Float64.(D)
+    for (matrix, T, checked) in (
+            (D, Float32, true),
+            (Int32.(D), Float64, true),
+            (Int8.(D), Float32, true),
+            (Float16.(D), Float64, true),
+            (UInt32.(D), Float64, true),
+            (Float16.(D), Float16, true),
+            (transpose([1 1; 0 1]), Float64, true),
+            ([1 1; 0 1]', Float32, true),
+            (Symmetric(D), Float64, true),
+            (Hermitian(D), Float32, true),
+            (Symmetric(Float32.(D)), Float64, true),
+            (Hermitian(Float32.(D)), Float64, true),
+            (Symmetric(F), Float32, true),
+            (Hermitian(F), Float32, true),
+            (view(D, :, :), Float64, true),
+            (view(repeat(F, inner = (2, 1)), 1:2:4, :), Float64, true),
+            (transpose(view(permutedims(D), :, :)), Float64, true),
+            (reshape(view(vec(copy(D)), 1:4), 2, 2), Float64, true),
+            (Symmetric(view(D, :, :)), Float64, true),
+            (PermutedDimsArray(permutedims(D), (2, 1)), Float64, true),
+            (PermutedDimsArray(permutedims(F), (2, 1)), Float64, true),
+            (LowerTriangular(D), Float64, true),
+            (UpperTriangular(permutedims(D)), Float64, true),
+            (LowerTriangular(F), Float64, true),
+            (UpperTriangular(permutedims(F)), Float64, true),
+            (Diagonal([1, 1]), Float64, false),
+            (Matrix{Bool}(D), Float64, false),
+            (F, Float32, false),
+            (Symmetric(F), Float64, false),
+            (transpose(F), Float64, false))
+        values = [T[1, 2] for _ in 1:32]
+        f = prepare(B.product_cells; exemplars = (values, matrix))
+        @test _batched(f)
+        @test occursin("_plate_batch_checked_product", string(code_expr(f))) == checked
+        for column in 1:2, v in (Inf, -Inf, NaN, 2)
+            values[5][column] = T(v)
+            expected = map(x -> matrix * x, values)
+            got = f(values, matrix)
+            @test isequal(got, expected)
+            @test typeof(got[5]) === typeof(expected[5])
+        end
+    end
+
+    # Inspect each product entry. Summing a row could mask the missing NaN.
+    for matrix in (D, LowerTriangular(F)), (kernel, row) in
+            ((B.adjoint_entry, adjoint), (B.transpose_entry, transpose))
+        values = [[1.0, 2.0] for _ in 1:32]
+        f = prepare(kernel; exemplars = (values, matrix, 1))
+        @test _batched(f)
+        @test occursin("_plate_batch_checked_product", string(code_expr(f)))
+        for column in 1:2, v in (Inf, -Inf, NaN, 2.0)
+            values[5][column] = v
+            for j in 1:2
+                expected = map(x -> vec(row(x) * matrix)[j], values)
+                @test isequal(f(values, matrix, j), expected)
+            end
+        end
+    end
+
+    # A row reads 1 and 2. Each stored entry gets the sum of its column's
+    # inputs over the 32 cells. The unused half has zero derivative.
+    L = [1.0 3.0; 4.0 2.0]
+    for (kernel, value, slope) in (
+            (B.lower_product, 288.0, [32.0 0.0; 32.0 64.0]),
+            (B.upper_product, 352.0, [32.0 64.0; 0.0 64.0]))
+        f = prepare(kernel; exemplars = (q, L))
+        @test _batched(f)
+        @test occursin("_plate_batch_checked_product", string(code_expr(f)))
+        @test f(q, L) == value
+        gradient = prepare_ad(f, BACKEND, q, L; active = :L)
+        @test ad_value_and_gradient(gradient, q, L) == (value, slope)
+    end
 end
 
 @testset "numbers, shared rows, columns and scalar calls around a product" begin
