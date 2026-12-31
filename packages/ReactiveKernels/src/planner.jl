@@ -31,7 +31,9 @@ struct Plan
     recipes::Vector{Recipe}          # selected, in execution order
     producer::Dict{ValueId,Recipe}   # value id => the recipe that produces it
     cost::Float64
-    candidates::Vector{Recipe}       # all backward-reachable candidates (for explain)
+    # The recipes the search chose from. Those it could rule out before are not
+    # here (`_candidate_recipes`); a display finds them (`_plan_alternatives`).
+    candidates::Vector{Recipe}
     # The graph's input checks this plan runs at entry (`_plan_checks`).
     checks::Vector{InputCheck}
     Plan(graph, have, want, recipes, producer, cost, candidates, checks) =
@@ -48,7 +50,8 @@ function Plan(g::Graph, have, want, recipes, producer, cost, candidates)
 end
 
 # The graph's input checks a plan runs: those of a HAVE input that one of its
-# recipes reads, each of whose arguments is a HAVE value, a value the plan
+# recipes reads, and those another part of a divided plan left to it
+# (`InputCheck.owed`), each of whose arguments is a HAVE value, a value the plan
 # produces or a literal. A check whose arguments the plan does not compute is
 # left out; `plan` selects them when it can (`_check_arguments`).
 function _plan_checks(g::Graph, have, recipes, producer, want = ())
@@ -231,6 +234,7 @@ function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
         group = alternatives === nothing ? nothing : get(alternatives, input, nothing)
         return group === nothing || _authored_call_selected(g, c, group, reads)
     end
+    c.owed && return true
     input in have_ids && input in reads.read
 end
 
@@ -271,19 +275,26 @@ end
 # the body reads it.
 function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, want = ();
                           authored = false)
-    missing_ids = ValueId[]
+    checks = _selection_checks(g, have_ids, recipes, want, authored)
+    _missing_arguments(g, have_ids, producer, checks)
+end
+
+function _selection_checks(g, have_ids, recipes, want, authored)
     alternatives = authored ? _authored_call_alternatives(g) : nothing
     reads = _SelectionReads(g, recipes, want)
     live = InputCheck[c for c in g.checks if (c.f isa _AuthoredCallCheck) == authored &&
                       _check_reads(g, c, have_ids, reads, alternatives)]
-    for c in (authored ? _running_checks(g, live) : live)
-        for a in c.args
-            a isa Value || continue
-            cid = canon_id(g, a.id)
-            cid in have_ids || haskey(producer, cid) || cid in missing_ids || push!(missing_ids, cid)
-        end
+    authored ? _running_checks(g, live) : live
+end
+
+function _missing_arguments(g, have_ids, producer, checks)
+    missing_ids = ValueId[]
+    for c in checks, a in c.args
+        a isa Value || continue
+        cid = canon_id(g, a.id)
+        cid in have_ids || haskey(producer, cid) || push!(missing_ids, cid)
     end
-    missing_ids
+    unique!(missing_ids)
 end
 
 # The recipes that each recipe reads a value of, by recipe id.
@@ -347,8 +358,15 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
         # Two calls can each compute again what the other is given, and share it
         # with the code that makes the arguments. Such a value precedes the call.
         needs = _recipe_predecessors(g, recipes, producer)
-        for (arguments, body) in edges
+        for (call, (arguments, body)) in zip(calls, edges)
             before = _all_before(arguments, needs)
+            # A shared expression can precede its call. The private checked
+            # result of that very call cannot supply one of its arguments.
+            boundary = get(producer, canon_id(g, call.input), nothing)
+            if boundary !== nothing && _kernel_call_boundary(boundary) &&
+                    boundary.cse_key[2] === :entry && boundary.id in before
+                throw(PlanningError("an authored call depends on its own checked result"))
+            end
             for rid in body
                 rid in before || union!(needs[rid], arguments)
             end
@@ -399,6 +417,26 @@ function _candidate_recipes(g::Graph, have::Set{ValueId}, want::Vector{ValueId},
     _prune_dominated_candidates!(g, have, cand)
     _prune_ungroundable_candidates!(g, have, cand)
     cand
+end
+
+# The recipes a display of `p` names beside the selected ones, and the ids of
+# those the search did not consider: `p.candidates`, which also make the arguments
+# of input checks, and every other recipe that is reachable backwards from WANT. A
+# plan whose recipes were rewritten holds others than its graph does, so it has
+# `p.candidates` alone.
+function _plan_alternatives(p::Plan)
+    g = p.graph
+    selected = Set{Int}(r.id for r in p.recipes)
+    searched = Set{Int}(r.id for r in p.candidates)
+    of_graph(r) = r.id in eachindex(g.recipes) && g.recipes[r.id] === r
+    reachable = p.candidates
+    if _all_of(of_graph, p.recipes) && _all_of(of_graph, p.candidates)
+        ids = _backward_recipes(g, Set{ValueId}(canon_id(g, v.id) for v in p.have),
+                                ValueId[canon_id(g, v.id) for v in p.want])
+        reachable = Recipe[g.recipes[rid] for rid in sort!(collect(union(searched, ids)))]
+    end
+    alternatives = Recipe[r for r in reachable if !(r.id in selected)]
+    alternatives, Set{Int}(r.id for r in alternatives if !(r.id in searched))
 end
 
 # An input is available before a recipe if the recipe reads it, or reads
@@ -670,16 +708,18 @@ end
 
 # Shared readiness traversal. `token` maps input/output elements to dependencies;
 # recipe availability uses ValueIds, authored-call ordering uses recipe ids.
-# Integer selection keys determine priority in both cases. A token is released
+# By default the lowest id goes first. With costs, add each input's cost
+# once and take the cheapest ready recipe, breaking ties by id. A token is released
 # once even when several selected recipes produce it.
 # Map inside the traversal: a Generator over a recipe's heterogeneous tuple
 # specializes its constructor on the entire port tuple, recompiling per width.
 function _availability_order(selected, have::Set{T}, inputs::F, outputs::G,
-                             token::H = identity; withheld = nothing) where {T,F,G,H}
+                             token::H = identity; withheld = nothing, costs = nothing) where {T,F,G,H}
     available = copy(have)
     missing = Dict{Int,Int}()
     waiting = Dict{T,Vector{Int}}()
-    ready = Int[]
+    ready = costs === nothing ? Int[] : Tuple{Float64,Int}[]
+    priority(id) = costs === nothing ? id : (costs[id], id)
     for rid in selected
         haskey(missing, rid) && continue
         count = 0
@@ -692,11 +732,12 @@ function _availability_order(selected, have::Set{T}, inputs::F, outputs::G,
             count += 1
         end
         missing[rid] = count
-        count == 0 && _heap_push!(ready, rid)
+        count == 0 && _heap_push!(ready, priority(rid))
     end
     order = Int[]
     while !isempty(ready)
-        rid = _heap_pop!(ready)
+        item = _heap_pop!(ready)
+        rid = costs === nothing ? item : last(item)
         push!(order, rid)
         for output in outputs(rid)
             cid = token(output)
@@ -704,15 +745,16 @@ function _availability_order(selected, have::Set{T}, inputs::F, outputs::G,
             cid in available && continue
             push!(available, cid)
             for reader in get(waiting, cid, ())
-                (missing[reader] -= 1) == 0 && _heap_push!(ready, reader)
+                costs === nothing || (costs[reader] += costs[rid])
+                (missing[reader] -= 1) == 0 && _heap_push!(ready, priority(reader))
             end
         end
     end
     order, available
 end
 
-# A binary min-heap of ids held in a vector.
-function _heap_push!(heap::Vector{Int}, x::Int)
+# A binary min-heap of ids or (cost, id) pairs.
+function _heap_push!(heap::Vector{T}, x::T) where {T}
     push!(heap, x)
     i = length(heap)
     while i > 1
@@ -724,7 +766,7 @@ function _heap_push!(heap::Vector{Int}, x::Int)
     heap[i] = x
     heap
 end
-function _heap_pop!(heap::Vector{Int})
+function _heap_pop!(heap::Vector)
     top = heap[1]
     x = pop!(heap)
     n = length(heap)
@@ -978,8 +1020,7 @@ end
 function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     any(vs -> length(vs) > 1, values(groups)) || return p
     old = p.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, InputCheck[])
+    g = _graph_without_recipes(old; checks = InputCheck[])
     boundary = Dict{ValueId,Value}()
     representatives = Dict{ValueId,Value}()
     joined = Set{ValueId}()
@@ -1008,7 +1049,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     for check in p.checks
         input = get(representatives, canon_id(old, check.input), nothing)
         args = _runtime_map(a -> a isa Value ? replace(a) : a, check.args)
-        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args))
+        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args, check.owed))
     end
     for r in p.recipes
         # A selected multi-output producer may also produce a supplied value.
@@ -1089,10 +1130,13 @@ end
 """
     plan(g; have, want) -> Plan
 
-Select the minimum-cost executable set of recipes producing every value in `want`
-from the boundary `have`. Values in `have` are authoritative and are never
-recomputed (gist §7). Cyclic alternatives may use external grounding producers;
-throws `PlanningError` when no executable selection exists.
+Select recipes producing `want` from the boundary `have`. The search minimizes
+recipe cost for ordinary dependencies. When a child call needs extra work
+solely to check its arguments, the planner also compares an alternative
+selection with those costs included. It need not find the global minimum
+over combinations of shared check arguments. Values in `have` are authoritative
+and are never recomputed. Cyclic alternatives may use external grounding
+producers. Throws `PlanningError` if no executable selection is found.
 """
 plan(g::Graph; have = (), want = ()) =
     first(_plan_with_inputs(g, _value_vector(have), _value_vector(want)))
@@ -1121,30 +1165,131 @@ function _plan_with_inputs(g::Graph, have::Vector{Value}, wants::Vector{Value})
         all(v -> canon_id(g, v.id) in have_ids, r.inputs) || continue
         push!(want_ids, canon_id(g, only(r.outputs).id))
     end
-    recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, want_ids)
-    # Unlike optional shape checks, a live authored call requires every
-    # argument, including an unused typed formal. Discover nested calls until
-    # adding their argument producers reaches a fixed point.
-    required = copy(want_ids)
-    while true
-        extra = _check_arguments(g, have_ids, recipes, producer, wants; authored = true)
-        isempty(extra) && break
-        append!(required, extra)
-        recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, unique(required))
+    p = _checked_plan(g, have_ids, want_ids, haves, wants)
+    _plan_alias_boundary(p, requested, groups), requested
+end
+
+# Price check-only work after the ordinary search. Feeding these arguments
+# into the search itself would connect independent results through a shared
+# argument, making it try every combination of their alternative calls.
+function _checked_plan(g, have_ids, want_ids, haves, wants, routes = g)
+    required = want_ids
+    selection = _plan_selection(routes, have_ids, required)
+    calls = _selection_checks(g, have_ids, selection[1], wants, true)
+    ordinary = try
+        # A check may itself be the only reader of another call. Keep the
+        # selection and its proofs at each step, including the last step
+        # before a required argument turns out to be unavailable.
+        while true
+            extra = _missing_arguments(g, have_ids, selection[2], calls)
+            isempty(extra) && break
+            required = unique!([required; extra])
+            selection = _plan_selection(routes, have_ids, required)
+            calls = _selection_checks(g, have_ids, selection[1], wants, true)
+        end
+        _complete_plan(g, routes, have_ids, required, haves, wants, selection)
+    catch err
+        err isa PlanningError && routes === g || rethrow()
+        # Even with no missing value an argument can depend on the result
+        # of its own call. Reconsider the selected calls in that case too.
+        other = _alternative_calls(g, have_ids, selection, calls)
+        other === g && rethrow()
+        return _checked_plan(g, have_ids, want_ids, haves, wants, other)
     end
-    # An input check this selection runs also reads values it may not compute
-    # (a total read from data): select their producers too, when the boundary
-    # can compute them. They are not outputs.
+    # Compare at most one alternative. Restart from the original wants:
+    # arguments that only an abandoned call needed must not be evaluated.
+    (routes !== g || required === want_ids) && return ordinary
+    other = _alternative_calls(g, have_ids, selection, calls)
+    other === g && return ordinary
+
+    # A local preference can lose sharing elsewhere or change which enclosing
+    # checks run. Compare complete plans with their actual checks and costs.
+    trial = try
+        _checked_plan(g, have_ids, want_ids, haves, wants, other)
+    catch err
+        err isa PlanningError || rethrow()
+        return ordinary
+    end
+    rank(p) = (p.cost, length(p.recipes))
+    rank(trial) < rank(ordinary) ? trial : ordinary
+end
+
+function _complete_plan(g, routes, have_ids, required, haves, wants, selection)
+    recipes, producer, cost, cand_ids = selection
+    # Prefer the producers for optional checks only if the resulting calls
+    # still have all their arguments.
     extra = _check_arguments(g, have_ids, recipes, producer, wants)
     if !isempty(extra)
         try
-            recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, [required; extra])
+            other = _plan_selection(routes, have_ids, [required; extra])
+            if isempty(_check_arguments(g, have_ids, other[1], other[2], wants; authored = true))
+                recipes, producer, cost, cand_ids = other
+            end
         catch err
             err isa PlanningError || rethrow()
         end
     end
-    p = Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
-    _plan_alias_boundary(p, requested, groups), requested
+    Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
+end
+
+_call_exit(r::Recipe) = _kernel_call_boundary(r) && r.cse_key[2] === :exit
+
+# Only compare a call with the other producers of the same result. Each
+# checked call has a private entry and an exit to the caller's result.
+function _alternative_calls(g, have, selection, calls)
+    recipes, producer, _, _ = selection
+    choices = Dict{ValueId,Int}()
+    for r in recipes
+        _call_exit(r) || continue
+        result = canon_id(g, only(r.outputs).id)
+        length(get(g.producers, result, ())) > 1 || continue
+        canon_id(g, only(r.inputs).id) in have && continue
+        choices[result] = r.id
+    end
+    isempty(choices) && return g
+    # Include the arguments of active calls and prospective alternatives
+    # in the forward pass. Leave out checks proven by the selected calls.
+    # An argument that depends on a checked result cannot make the call
+    # ready until some other producer supplies the result.
+    live = Set{ValueId}(canon_id(g, c.input) for c in calls)
+    needs = Dict{Int,Vector{Value}}()
+    for c in g.checks
+        c.f isa _AuthoredCallCheck || continue
+        anchor = canon_id(g, c.input)
+        anchor in have && continue
+        haskey(producer, anchor) && !(anchor in live) && continue
+        for id in get(g.producers, anchor, ())
+            entry = g.recipes[id]
+            _kernel_call_boundary(entry) && entry.cse_key[2] === :entry || continue
+            args = get!(needs, id) do
+                collect(Value, entry.inputs)
+            end
+            for a in c.args
+                a isa Value && push!(args, a)
+            end
+        end
+    end
+    # Like Dijkstra's algorithm, the cheapest ready producer settles a
+    # value. Each edge is visited once. These sums can count a shared
+    # ancestor twice, so use them to propose a single alternative plan,
+    # never as the cost of the plan itself.
+    costs = [r.cost for r in g.recipes]
+    candidates = (r.id for r in g.recipes if !r.effectful)
+    order, _ = _availability_order(candidates, have,
+        id -> get(needs, id, g.recipes[id].inputs),
+        id -> g.recipes[id].outputs, v -> canon_id(g, v.id); costs)
+    producers = nothing
+    for rid in order
+        r = g.recipes[rid]
+        length(r.outputs) == 1 || continue
+        result = canon_id(g, only(r.outputs).id)
+        chosen = pop!(choices, result, 0)
+        (chosen == 0 || chosen == rid) && continue
+        producers === nothing && (producers = copy(g.producers))
+        producers[result] = [rid]
+    end
+    producers === nothing && return g
+    Graph(g.values, g.recipes, producers, g.aliases, g.version, nothing, g.checks, g.definitions)
 end
 
 # A split must preserve the checks of its existing interface. When choosing a

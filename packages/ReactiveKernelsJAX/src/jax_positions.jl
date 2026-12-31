@@ -48,25 +48,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(argmin), args::Vector{_Py
     length(args) == 1 && ctx.host === nothing && _jax_rank(args[1].T) == 1 &&
         eltype(args[1].T) <: _JaxBranchReal || return _jax_traceable_or_lowered(ctx, argmin, args)
     x = _jax_bind!(ctx, :values, only(args))
-    _jax_nonempty_extreme!(ctx, argmin, x)
     # The padding repeats the first entry, which cannot come before it.
     entries = _jax_padded_reduced(ctx, argmin, x, x.code * "[0]")
-    index = _jax_first_extreme!(ctx) * "(jnp.asarray(" * entries * "), 0, False) + 1"
-    ctx.traced_branches > 0 && (index = _py_conditional(index, "len(" * x.code * ")", "1"))
-    _jax_typed_result(Int, [x], index)
-end
-function _jax_nonempty_extreme!(ctx::_JaxContext, f, x::_PyVal)
-    n = _jax_function_call(ctx, length, [x])
-    _jax_call(ctx, _runtime_check, [_jax_call(ctx, >, [n, _jax_literal(0)]),
-        _PyVal(repr(string(nameof(f)) * " of an empty vector is undefined"), ArgumentError)])
+    code = _jax_first_extreme!(ctx) * "(jnp.asarray(" * entries * "), 0, False)"
+    _jax_typed_result(Int, [x], _jax_extreme_position(ctx, x, code, "argmin of an empty vector is undefined"))
 end
 function _jax_function_call(ctx::_JaxContext, f::Union{typeof(findmin),typeof(findmax)}, args::Vector{_PyVal})
     length(args) == 1 && ctx.host === nothing && _jax_rank(args[1].T) == 1 &&
         eltype(args[1].T) <: _JaxBranchReal || return _jax_traceable_or_lowered(ctx, f, args)
     x = _jax_bind!(ctx, :values, only(args))
     at = _jax_bind!(ctx, :position, _jax_function_call(ctx, f === findmin ? argmin : argmax, [x]))
-    entry = _PyVal(_py_atom(x.code) * "[" * _jax_minus_one(at) * "]", eltype(x.T))
-    _jax_call(ctx, tuple, [entry, at])
+    _jax_call(ctx, tuple, [_jax_end_entry(ctx, x, _jax_minus_one(at); checked = true), at])
 end
 
 # The same along an axis, a literal `dims`.

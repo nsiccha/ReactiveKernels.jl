@@ -624,6 +624,33 @@ end
     end
     @test count > 200
 end
+@testset "calls: the operand of the inner dots in a helper" begin
+    function entry(b, outer = Base.broadcasted)
+        types = Any[typeof(outer), typeof(*), Vector{Float64}, typeof(b)]
+        ReactiveKernelsDerivatives.called_with(typeof(b.f), outer, types, 4)
+    end
+    x = [1.0, 2.0]
+    inner = Base.broadcasted(Writing.twice, x)
+    @test entry(inner) === Float64
+    @test entry(Base.broadcasted(isodd, [1, 2])) === Int
+    @test entry(Base.broadcasted(Writing.twice, inner)) === Any
+    @test entry(Base.broadcasted(Writing.one_of, x, x)) === Any
+    @test entry(Base.Broadcast.Broadcasted(Writing.OF_LAWS.RunsStyle(), Writing.twice, (x,))) === Any
+    @test entry(inner, map) === Any
+    @test entry(Base.Broadcast.instantiate(inner)) === Any
+    # With a leading style, the third slot holds the callable.
+    styled = Any[typeof(Base.broadcasted), Base.Broadcast.DefaultArrayStyle{1}, typeof(inner), typeof(x)]
+    @test ReactiveKernelsDerivatives.called_with(typeof(inner.f), Base.broadcasted, styled, 3) === Any
+    styled[2] = Any
+    @test ReactiveKernelsDerivatives.called_with(typeof(inner.f), Base.broadcasted, styled, 3) === Any
+    # One function can see different entries in the two calls.
+    f = Writing.change_on_vector
+    a = Base.broadcasted(f, x)
+    b = Base.broadcasted(f, [x])
+    both = Any[typeof(Base.broadcasted), typeof(+), typeof(a), typeof(b)]
+    @test ReactiveKernelsDerivatives.called_with(typeof(f), Base.broadcasted, both, 3) === Float64
+    @test ReactiveKernelsDerivatives.called_with(typeof(f), Base.broadcasted, both, 4) === Vector{Float64}
+end
 @testset "calls: whether a function writes into what it is given" begin
     writes(f, types...) = ReactiveKernelsDerivatives.writes_into_operands(Tuple{Core.Typeof(f),types...})
     why(f) = something(ReactiveKernelsDerivatives.why_it_writes(Tuple{Core.Typeof(f),Writing.Numbers,Float64}), "taken")
@@ -854,11 +881,7 @@ end
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
     # An array that is made anew in each call can stay unnoticed for a few rows.
-    # On Julia 1.12 the law's call in the inner of two sets of dots is asked about with an argument of unknown type. No code can be
-    # read for that, and it is taken for one that may write into `y` (todo 1tsjs0k).
-    refused = name === :weighted_in_a_helper && VERSION >= v"1.12-"
-    refused && @test_throws "`weighted` writes into an array it is given" gradient_kernel(kernel; active = :q)
-    for observed in (refused ? () : (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000])), q in ([1.5, 0.75], [0.6, 2.0])
+    for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)

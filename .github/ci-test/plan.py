@@ -106,12 +106,25 @@ def texts_of(commit, name, *, comments=True):
         todo += [p for n in re.findall(r'"([\w./-]+\.jl)"', text) if (p := os.path.normpath(f"{tests}/{n}")) in commit.paths and os.path.basename(p) != "runtests.jl"]
     return found
 
+# The core runner's _loads looks at using/import lists, including continued
+# lines. A package name in a path or after a colon does not trigger its setup.
+CORE_IMPORT = re.compile(r"^[ \t]*(?:using|import)\s(?:[^\n#:]*,[ \t]*\n)*[^\n#:]*\bReactiveKernels\w+", re.M)
+
 def needed(commit, names, more):
     "The packages of the repository that these test files load, with those that they need themselves."
-    # A package whose runner runs one of the files brings what its own tests load.
-    tested = {n.split("/")[0] for n in names} | {r.split("/")[1] for n in names if "/" in (r := runner(commit, n) or "")}
-    here = commit.packages(); todo = tested | set(more) | {CORE}; found = set()
-    for n in names: todo |= set(re.findall(r"\bReactiveKernels[A-Z]\w*", texts_of(commit, n, comments=False))) & (here | {"ReactiveKernelsPPL"})
+    here = commit.packages(); todo = set(more) | {CORE}; found = set()
+    tested = {n.split("/")[0] for n in names}
+    for name in names:
+        # A package whose runner runs one of the files brings what its own tests load.
+        run = runner(commit, name) or ""
+        if "/" in run: tested.add(run.split("/")[1])
+        text = texts_of(commit, name, comments=False)
+        loads = set(re.findall(r"\bReactiveKernels[A-Z]\w*", text))
+        # Prepare what runtests.jl would otherwise develop while other files run.
+        if run == f"packages/{CORE}/test/runtests.jl" and CORE_IMPORT.search(text):
+            loads.add("ReactiveKernelsDistributionKernels")
+        todo |= loads & (here | {"ReactiveKernelsPPL"})
+    todo |= tested
     while todo:
         p = todo.pop(); found.add(p)
         project = tomllib.loads(commit.text(f"packages/{p}/Project.toml"))

@@ -51,18 +51,36 @@ end
     ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(),
         ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
         Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    function check_isa(x, T, expected)
+        for t in (ReactiveKernelsJAX.type_value(T),
+                  ReactiveKernelsJAX._jax_value(ctx, T, :T))
+            if expected === nothing
+                @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, isa, [x, t])
+                continue
+            end
+            value = ReactiveKernelsJAX.call(ctx, isa, [x, t])
+            @test value.code == (expected ? "True" : "False")
+            @test value.static
+        end
+    end
+    # On Julia 1.14 the bound Type{Float64} alone no longer proves DataType.
+    datatype = Type{Float64} <: DataType ? true : nothing
     for (S, T, expected) in ((Float64, Real, true), (Float64, Integer, false),
                              (Real, Number, true), (Real, AbstractString, false),
                              (Union{Float64,Int}, Real, true),
                              (Vector{Float64}, AbstractVector, true),
-                             (Type{Float64}, DataType, true),
+                             (Type{Float64}, DataType, datatype),
                              (Type{Vector}, UnionAll, true))
-        x = ReactiveKernelsJAX.Operand("x", S)
-        for t in (ReactiveKernelsJAX.type_value(T),
-                  ReactiveKernelsJAX._jax_value(ctx, T, :T))
-            value = ReactiveKernelsJAX.call(ctx, isa, [x, t])
-            @test value.code == (expected ? "True" : "False")
-            @test value.static
+        check_isa(ReactiveKernelsJAX.Operand("x", S), T, expected)
+    end
+    # Type{X} need not pin down the representation of X. A literal does.
+    for (X, T) in ((Float64, DataType), (Vector, UnionAll), (Union{Int,Float64}, Union),
+                   (Type{Float64}, DataType), (Tuple{Float64}, DataType),
+                   (Tuple{A} where A<:Float64, DataType), (Union{}, DataType), (Float64, Union{}))
+        check_isa(ReactiveKernelsJAX.Operand("x", Core.Typeof(X)), T, X isa T)
+        for x in (ReactiveKernelsJAX._jax_value(ctx, X, :X), ReactiveKernelsJAX.type_value(X))
+            @test ReactiveKernelsJAX._jax_type_of_value(x) === X
+            check_isa(x, T, X isa T)
         end
     end
     for S in (Real, Any, Union{Float64,Int})
@@ -317,7 +335,7 @@ end
                            have = (:s, :x, :M), data = (:x, :M), want = :total, grad = true)
                         for f in JAXTypeConditions.PROGRAMS]])
     # Only the arm that Julia runs is translated.
-    source = string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total))
+    source = plain_reads(string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total)))
     @test occursin("r = B[0, :]", source) && !occursin("[0, :, :]", source)
 end
 
@@ -362,6 +380,12 @@ end
     c = entries_pair((rows, w), x)
     r = a + b + c
 end
+@kernel rows_by_bound(x::Float64, rows::AbstractVector{<:AbstractVector{Float64}}) = begin r = sum(map(v -> sum(exp.(x .* v)), rows)) end
+@kernel rows_of_reals(x::Float64, rows::Vector{<:AbstractVector{<:Real}}) = begin r = sum(map(v -> sum(exp.(x .* v)), rows)) end
+@kernel groups_by_bound(x::Float64, rows::AbstractVector{<:AbstractVector{<:AbstractVector{Float64}}}) = begin
+    r = sum(map(g -> sum(map(v -> sum(exp.(x .* v)), g)), rows))
+end
+@kernel rows_of_any_rank(x::Float64, rows::AbstractVector{<:AbstractArray{Float64}}) = begin r = x * sum(map(sum, rows)) end
 @kernel divided(c::Float64, d::Int64) = begin r = div(c, d) end
 @kernel divided_by_float(c::Int64, d::Float64) = begin r = div(c, d) end
 @kernel divided_single(c::Float32, d::Int64) = begin r = div(c, d) end
@@ -376,6 +400,33 @@ for (name, C, D, x, y) in ((:i64, Float32, Int64, :c, :d), (:i32, Float32, Int64
 end
 for T in (Float64, Float32), mode in (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
     @eval @kernel $(Symbol(:rounded_, T, :_, mode))(c::$T) = begin r = c * round(c, $mode) end
+end
+# The divisor comes first in `quotient_` and `remainder_by_`, so that a gradient is over it.
+for T in (Float64, Float32), mode in (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
+    @eval @kernel $(Symbol(:quotient_, T, :_, mode))(d::$T, c::$T) = begin r = div(c, d, $mode) end
+    @eval @kernel $(Symbol(:remainder_, T, :_, mode))(c::$T, d::$T) = begin r = rem(c, d, $mode) end
+    @eval @kernel $(Symbol(:remainder_by_, T, :_, mode))(d::$T, c::$T) = begin r = rem(c, d, $mode) end
+end
+@kernel raised_by_float(c::Int64, d::Float64) = begin r = cld(c, d) end
+@kernel modulo(c::Float64, d::Float64) = begin r = mod(c, d) end
+@kernel quotients(c::Vector{Float64}, d::Vector{Float64}) = begin r = sum(cld.(c, d) .+ mod.(c, d)) end
+@kernel whole_remainder(c::Int64, d::Int64) = begin r = 100 * rem(c, d, RoundUp) + rem(c, d, RoundNearest) end
+# Both numbers are known while tracing, so the remainder is too: it can decide a branch.
+@kernel known_remainder(c::Float64) = begin
+    a, b = 7.5, 2.0
+    r = rem(a, b, RoundNearest) > 0 ? c : c^2
+end
+@kernel known_modulo(c::Float64) = begin
+    a, b = -1.5, Inf
+    r = mod(a, b) < 0 ? c : c^2
+end
+@kernel known_single(c::Float32) = begin
+    a, b = 7.5f0, 2.0f0
+    r = c * rem(a, b, RoundNearest)
+end
+@kernel prepared_remainder(a::Float64, c::Float64, d::Float64) = begin
+    b = rem(c, d, RoundNearest) + cld(c, d) + mod(c, d)
+    r = a * b
 end
 @kernel prepared_division(a::Float64, c::Float32, d::Int64) = begin
     b = div(c, d)
@@ -721,10 +772,14 @@ common(x::Real) = x + 3.0
 common(x::String) = length(x)
 array_kind(::AbstractVector) = 1.0
 array_kind(::Vector) = 2.0
+@traceable type_kind(::DataType, x) = 2x
+@traceable type_kind(::UnionAll, x) = 3x
 
 # No type identity comparison anywhere in these programs. Each one is a whole
 # recipe so the preparation cases exercise the same body in prepare_data.
 const PROGRAMS = [
+    :type_literals => :(Float64 isa DataType && Vector isa UnionAll ? c + d : c - d),
+    :type_methods => :(type_kind(Float64, c) + type_kind(Vector, d)),
     :subtype_branch => :(begin x = c > 0 ? 1 : 2.0; typeof(x) <: Integer ? c + d : c - d end),
     :method_branch => :(begin x = c > 0 ? 1 : 2.0; kind(x) * c + d end),
     :method_loop => :(begin x = 1; r = 0.0; for i in 1:3; r += kind(x) * c; x += 0.5; end; r + d end),
@@ -979,6 +1034,24 @@ end
           3 * 0.5 + 3 + 2 * 0.4)
 end
 
+# `eltype` of `AbstractVector{<:AbstractVector{Float64}}` is `Any`, but its entries have one dimension.
+@testset "jax_source: rows declared by a bound on their type" begin
+    K, F = JAXTypeIdentity, Vector{Float64}
+    case(k, rows, data...; types = Vector{F}, grad = true) =
+        (; name = "$(k === K.rows_of_reals ? "reals " : "")$rows $data", kernel = k, args = (0.3, rows), have = (:x, :rows),
+           data, want = :r, grad, types = (; rows = types))
+    some = ([[1.0, 2.0], [3.0]], [[1.0, 2.0], [3.0, 4.0]], [[1.0, 2.0], Float64[]])
+    groups = ([[[1.0, 2.0], [3.0]], [[4.0]]], [[[1.0], Float64[]], F[]], Vector{F}[])
+    rk_jax_test_cases([[case(k, rows, data...) for k in (K.rows_by_bound, K.rows_of_reals) for rows in some for data in ((), (:rows,))];
+                       [case(K.groups_by_bound, rows, :rows; types = Vector{Vector{F}}) for rows in groups];
+                       # No rows, then entries of another type and rows of another number of dimensions.
+                       case(K.rows_by_bound, F[], :rows); case(K.rows_by_bound, [[1, 2], [3]]; grad = false);
+                       case(K.rows_by_bound, [1.0, 2.0], :rows; grad = false);
+                       case(K.rows_by_bound, [[[1.0, 2.0]]], :rows; grad = false);
+                       case(K.groups_by_bound, [[1.0, 2.0]], :rows; types = Vector{Vector{F}}, grad = false)])
+    @test_throws "checking authored array rank" jax_source(K.rows_of_any_rank; have = (:x, :rows), want = :r, types = (; rows = Vector{F}))
+end
+
 @testset "jax_source: division and rounding in each mode" begin
     K, modes = JAXTypeIdentity, (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
     case(k, args; have = (:c, :d), data = (), grad = false) =
@@ -993,4 +1066,27 @@ end
                              grad = Float64(round(T(x), getfield(Base, mode))))
                         for mode in modes for T in (Float64, Float32) for x in (2.75, -2.75, 2.5, -0.25)];
                        case(K.prepared_division, (1.5, -7.5f0, 2); have = (:a, :c, :d), data = (:c, :d), grad = -3.0)])
+end
+
+# `x / y` of the first three is rounded to a whole number that the exact quotient only comes close to.
+@testset "jax_source: quotients and remainders of floats are exact" begin
+    K, modes = JAXTypeIdentity, (:RoundToZero, :RoundDown, :RoundUp, :RoundNearest)
+    case(k, args; have = (:c, :d), data = (), grad = false) =
+        (; name = "$args", kernel = k, args, have, data, want = :r, grad)
+    pairs = ((3.0, 0.3), (-7.5, 0.1), (-7.0, 0.1), (1.5e16, 2.9999999999999996), (5.0, 2.0), (-7.0, 2.0), (3.0, -3.0), (0.0, 2.0),
+             (1.0, Inf), (-1.0, Inf), (1.0, -Inf), (Inf, 2.0), (1.0, 0.0), (1.0, NaN), (1.7e308, 1.0e308))
+    singles = ((0.3f0, 0.1f0), (16777216.0f0, 3.0f0), (-7.0f0, 2.0f0), (-1.0f0, Inf32))
+    rk_jax_test_cases([[case(getfield(K, Symbol(:quotient_, T, :_, mode)), (d, c); have = (:d, :c))
+                        for mode in modes for (T, all) in ((Float64, pairs), (Float32, singles)) for (c, d) in all];
+                       [case(getfield(K, Symbol(:remainder_, T, :_, mode)), args; grad = isfinite(rem(args...)) && 1.0)
+                        for mode in modes for (T, all) in ((Float64, pairs), (Float32, singles)) for args in all];
+                       [case(getfield(K, Symbol(:remainder_by_, Float64, :_, mode)), (d, c); have = (:d, :c), grad = true)
+                        for mode in modes for (c, d) in ((7.6, 2.0), (-7.6, 2.0), (7.6, -2.0), (0.7, 2.0), (1.3, 2.0))];
+                       [case(K.raised_by_float, (3, 0.3)), case(K.modulo, (-1.0, Inf)), case(K.modulo, (-1.0, 0.3)),
+                        case(K.quotients, ([3.0, -7.5, -7.0], [0.3, 0.1, 2.0])), case(K.whole_remainder, (7, 2)),
+                        case(K.whole_remainder, (-9007199254740993, 4)),
+                        case(K.known_remainder, (3.0,); have = (:c,), grad = 6.0),
+                        case(K.known_modulo, (3.0,); have = (:c,), grad = mod(-1.5, Inf) < 0 ? 1.0 : 6.0),
+                        case(K.known_single, (3.0f0,); have = (:c,), grad = -0.5),
+                        case(K.prepared_remainder, (1.5, -7.5, 0.1); have = (:a, :c, :d), data = (:c, :d), grad = true)]])
 end

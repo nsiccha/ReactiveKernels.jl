@@ -7940,6 +7940,382 @@ end
 end
 end
 
+module FlatPPLIntervalLoopTests
+using Test
+using ..FlatPPLValues: evaluate
+using ..FlatPPLSlopes: Slope
+using ReactiveKernels: @kernel, flatppl_source
+
+# Each entry adds up a range of its own.
+function interval_sums(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.0
+        for t in first[i]:last[i]
+            s = s + x[t]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel sums(x, first, last) = y = interval_sums(x, first, last)
+
+# A weighted history inside each step of the range. The guard keeps the
+# innermost sum from reading before the first row.
+function delayed_means(A, W, D, R, first, last, group, day, effect, scale)
+    lags, parts = size(D, 1), size(A, 2)
+    out = Vector{Float64}(undef, length(first))
+    for r in 1:length(first)
+        g = group[r]
+        total = 0.0
+        for t in first[r]:last[r]
+            delayed = 0.0
+            for lag in 1:lags
+                u = t - lag + 1
+                if u >= 1
+                    weighted = 0.0
+                    for k in 1:parts
+                        weighted = weighted + A[u, k] * W[k, g]
+                    end
+                    delayed = delayed + D[lag, g] * exp(R[u, g]) * weighted
+                end
+            end
+            total = total + scale[g] * effect[day[t]] * delayed
+        end
+        out[r] = total + 1e-8
+    end
+    out
+end
+@kernel means(A, W, D, R, first, last, group, day, effect, scale) =
+    y = delayed_means(A, W, D, R, first, last, group, day, effect, scale)
+mean_data(first, last, group; steps=6, lags=3, parts=2) =
+    (; A=[1.0 + sin(i + 2j) for i in 1:steps, j in 1:parts], W=[0.3k + 0.1g for k in 1:parts, g in 1:2],
+       D=[1 / (l + g) for l in 1:lags, g in 1:2], R=[cos(i - j) / 3 for i in 1:steps, j in 1:2],
+       first, last, group, day=[mod1(i, 3) for i in 1:steps], effect=[0.8, 1.0, 1.3], scale=[2.0, 5.0])
+
+# The initial value differs between the entries, and an `if` without an else
+# keeps the sum. The range has a literal start.
+function seeded_tails(x, base, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = base[i]
+        for t in 2:last[i]
+            if x[t] > 0.0
+                s += x[t] * x[t-1]
+            end
+        end
+        y[i] = s / 3.0
+    end
+    y
+end
+@kernel tails(x, base, last) = y = seeded_tails(x, base, last)
+
+function products(x, w)
+    y = Vector{Float64}(undef, size(x, 1))
+    for i in 1:size(x, 1)
+        s = 0.0
+        for j in 1:size(x, 2)
+            p = 1.0
+            for k in 1:length(w)
+                p = p * (w[k] + x[i, j])
+            end
+            s = s + p * x[i, j]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel nested(x, w) = y = products(x, w)
+
+emit(k, d) = flatppl_source(k, d; want=:y)
+# Compare the values exactly, and each derivative with a central difference.
+function agrees(k, f, d)
+    src = emit(k, d)
+    @test evaluate(src, d) == f(values(d)...)
+    for (name, x) in pairs(d)
+        x isa Array{Float64} || continue
+        with(v) = merge(d, NamedTuple{(name,)}((v,)))
+        for i in eachindex(x)
+            dx = zero(x)
+            dx[i] = 1.0
+            slopes = [y isa Slope ? y.slope : 0.0 for y in evaluate(src, with(Slope.(x, dx)))]
+            h = 1e-6
+            @test slopes ≈ (f(values(with(x + h * dx))...) - f(values(with(x - h * dx))...)) / 2h atol=1e-7 rtol=1e-6
+        end
+    end
+    src.text
+end
+
+@testset "Each entry of a filled vector sums over its own range" begin
+    x = [0.3, -0.7, 1.1, 0.4, -0.2]
+    # Changed, repeated, overlapping, single and empty ranges.
+    texts = [agrees(sums, interval_sums, (; x, first, last)) for (first, last) in (
+        ([2, 4, 3], [4, 4, 5]), ([2, 2, 2], [4, 4, 4]), ([1, 2, 1], [3, 5, 5]), ([5, 1, 3], [5, 1, 3]), ([2], [4]),
+        ([3, 1, 2, 6], [2, 0, 5, 5]), ([2, 4], [1, 3]), (repeat([1, 3], 30), repeat([5, 2], 30)))]
+    @test allequal(texts)
+
+    texts = [agrees(means, delayed_means, d) for d in (
+        mean_data([1, 3, 3, 2], [2, 5, 4, 1], [1, 2, 1, 2]), mean_data([6, 1], [6, 1], [1, 2]),
+        mean_data([2, 4], [1, 3], [1, 2]), mean_data([1], [4], [2]; steps=4, lags=7, parts=1),
+        mean_data([1, 8, 3, 1], [7, 9, 2, 9], [1, 2, 2, 1]; steps=9, lags=1, parts=5))]
+    @test allequal(texts)
+
+    # A first position after the end is an empty range in Julia, as far as it goes.
+    texts = [agrees(tails, seeded_tails, (; x, base, last)) for (base, last) in (
+        ([1.0, 2.0, -1.0, 0.5], [5, 0, 1, -3]), ([3.0, 4.0], [1, 0]), ([0.5], [2]))]
+    @test allequal(texts)
+    texts = [agrees(nested, products, (; x, w)) for (x, w) in (
+        ([0.3 0.1 0.2; 1.0 -0.4 0.6], [0.5, 1.5]), (fill(0.3, 1, 1), [0.5]))]
+    @test allequal(texts)
+end
+
+@testset "A range's reads are checked for the steps that Julia runs" begin
+    x = [0.3, -0.7, 1.1, 0.4, -0.2]
+    for (first, last) in (([2, 4], [3, 6]), ([0, 4], [3, 5]))
+        @test_throws BoundsError interval_sums(x, first, last)
+        @test_throws "not proven inside" emit(sums, (; x, first, last))
+    end
+    d = mean_data([1, 2], [2, 3], [1, 2])
+    # No step reads the later days, so their values do not matter.
+    @test evaluate(emit(means, merge(d, (; day=[1, 2, 3, 9, 0, 9]))), d) == delayed_means(values(d)...)
+    for bad in ((; day=[1, 2, 4, 1, 1, 1]), (; group=[1, 3]))
+        @test_throws BoundsError delayed_means(values(merge(d, bad))...)
+        @test_throws "not proven inside" emit(means, merge(d, bad))
+    end
+end
+
+# The range may start at a number that the source gives, or both ends may be
+# shared numbers that the caller binds.
+function from_zero(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in 0:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function from_below(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in -2:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function shared_start(x, first, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in first:last[i]
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+function shared_end(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.5
+        for t in first[i]:last
+            if t >= 1
+                s = s + x[t]
+            end
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel zero_start(x, last) = y = from_zero(x, last)
+@kernel negative_start(x, last) = y = from_below(x, last)
+@kernel one_start(x, first, last) = y = shared_start(x, first, last)
+@kernel one_end(x, first, last) = y = shared_end(x, first, last)
+
+# FlatPPL adds up the ends. An empty range stops right before its start,
+# unless the source starts it at a positive number.
+@testset "Literal and shared ends of a range" begin
+    x = [0.3, -0.7, 1.1, 0.4, -0.2]
+    for (k, f, empty) in ((zero_start, from_zero, -1), (negative_start, from_below, -3))
+        texts = [agrees(k, f, (; x, last)) for last in ([3, empty], [5, 1, 0], [empty])]
+        @test allequal(texts)
+        @test f(x, [3, empty - 1]) == f(x, [3, empty])
+        @test_throws "stops before $empty" emit(k, (; x, last=[3, empty - 1]))
+    end
+    # The caller's number stays data, in either position.
+    texts = [agrees(one_start, shared_start, (; x, first, last)) for (first, last) in (
+        (2, [4, 5, 1]), (3, [4, 5, 2]), (1, [1]), (0, [3, -1]), (-1, [3, -2]))]
+    @test allequal(texts)
+    texts = [agrees(one_end, shared_end, (; x, first, last)) for (first, last) in (
+        ([1, 3, 2], 3), ([1, 6, 2], 5), ([0], 0), ([-1, 1], 2))]
+    @test allequal(texts)
+    @test_throws "3:1 stops before 2" emit(one_start, (; x, first=3, last=[4, 1]))
+    @test_throws "4:2 stops before 3" emit(one_end, (; x, first=[1, 4], last=2))
+end
+
+@eval function from_lowest(x, last)
+    y = Vector{Float64}(undef, length(last))
+    for i in 1:length(last)
+        s = 0.5
+        for t in $(typemin(Int)):last[i]
+            s = s + x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel lowest_start(x, last) = y = from_lowest(x, last)
+function positions(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.5
+        for t in first[i]:last[i]
+            s = s + (t > 0 ? 2.0 : 3.0) * x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel signs(x, first, last) = y = positions(x, first, last)
+# One step at either end of Int. No number next to it may wrap around.
+@testset "A range at the ends of Int" begin
+    d = (; x=[1.5], last=[typemin(Int)])
+    @test evaluate(emit(lowest_start, d), d) == from_lowest(values(d)...) == [2.0]
+    for last in ([-1], [typemax(Int)], [typemin(Int), typemin(Int)])
+        @test_throws OverflowError emit(lowest_start, (; x=ones(length(last)), last))
+    end
+    for (first, last) in (([typemax(Int)], [typemax(Int)]), ([typemin(Int)], [typemin(Int)]),
+                          ([typemax(Int) - 1], [typemax(Int)]))
+        d = (; x=[1.5], first, last)
+        @test evaluate(emit(signs, d), d) == positions(values(d)...)
+    end
+end
+
+function repeated(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.0
+        for t in first[i]:last[i]
+            s = s + x[i]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel repeats(x, first, last) = y = repeated(x, first, last)
+# No binding below may be run, or translated one step at a time.
+@testset "The number of steps is checked before anything is that long" begin
+    x = [0.5, 1.5]
+    text = emit(repeats, (; x, first=[1, 2], last=[2, 2])).text
+    wide = (; x, first=[1, 1], last=[2^40, 2^40])
+    @test emit(repeats, wide).text == text
+    @test (@allocated emit(repeats, wide)) < 2^26
+    # Each range fits an Int here, but not all of them together, their ends
+    # added up, or the steps with one initial value per entry.
+    for (first, last) in (([-2^62, -2^62], [-1, -1]), ([typemin(Int), 1], [5, 1]),
+                          (fill(typemax(Int) - 1, 2), fill(typemax(Int) - 1, 2)), ([2, 1], [typemax(Int), 1]))
+        @test_throws OverflowError emit(repeats, (; x, first, last))
+    end
+    @test_throws OverflowError emit(tails, (; x, base=x, last=[2^62, 2^62]))
+    # A read of the whole range needs only its ends. A guard needs each step.
+    @test_throws "RK checks single steps only up to" emit(one_start, (; x, first=0, last=[2^40]))
+end
+
+function in_an_arm(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        if i > 1
+            s = 0.0
+            for t in first[i]:last[i]
+                s = s + x[t]
+            end
+            y[i] = s
+        else
+            y[i] = 0.0
+        end
+    end
+    y
+end
+function in_a_loop(x, first, last)
+    y = Vector{Float64}(undef, length(x))
+    for i in 1:length(x)
+        s = 0.0
+        for j in 1:length(first)
+            p = x[i]
+            for t in first[j]:last[j]
+                p = p * x[t]
+            end
+            s = s + p
+        end
+        y[i] = s
+    end
+    y
+end
+function beside_history(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 1.0
+        for t in first[i]:last[i]
+            s = s + (i > 1 ? y[i-1] : 0.0) * x[t]
+        end
+        y[i] = s
+    end
+    y
+end
+function computed_end(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.0
+        for t in first[i]:first[i]+1
+            s = s + x[t]
+        end
+        y[i] = s
+    end
+    y
+end
+function two_locals(x, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        s = 0.0
+        q = 1.0
+        for t in first[i]:last[i]
+            q = q * 0.5
+            s = s + q * x[t]
+        end
+        y[i] = s
+    end
+    y
+end
+@kernel attempt(f, x, first, last) = y = f(x, first, last)
+# FlatPPL takes the length of a scan from a sum of an integer input. These
+# ranges have no such length, or the loop carries more than its sum.
+@testset "A range without a size in FlatPPL is refused" begin
+    x = [0.3, -0.7, 1.1, 0.4]
+    first, last = [2, 1], [3, 2]
+    for (f, message) in ((in_an_arm, "conditional arm"), (in_a_loop, "enclosing inner loop"),
+                         (beside_history, "read of an earlier entry"), (computed_end, "range end"),
+                         (two_locals, "expected an update of q"))
+        @test all(isfinite, f(x, first, last))
+        @test_throws message emit(attempt, (; f, x, first, last))
+    end
+    # Julia takes no step from 4 to 1. The sums of the ends would count -2.
+    @test interval_sums(x, [4, 1], [1, 3])[1] == 0.0
+    @test_throws "4:1 stops before 3" emit(sums, (; x, first=[4, 1], last=[1, 3]))
+    @test_throws "one entry per output" emit(sums, (; x, first, last=[3, 2, 4]))
+end
+end
+
 module FlatPPLColumnTests
 using Test
 using ..FlatPPLValues: evaluate

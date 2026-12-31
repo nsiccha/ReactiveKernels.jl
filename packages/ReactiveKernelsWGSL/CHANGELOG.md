@@ -1,12 +1,24 @@
 # Changelog
 
-## 0.1.10
+## 0.1.11
 
 - In single precision, `loggamma(a + m) - loggamma(a)` could lose digits
   below a shape of 256. At `a = 200` and `m = -0.5` it gave -2.647339
   instead of -2.647281. Regenerate shaders to use the 32-bit series
   cutoff. Paired precision keeps the 64-bit cutoff. Requires
-  ReactiveKernels 0.2.472.
+  ReactiveKernels 0.2.485.
+
+## 0.1.10
+
+- `wgsl_source` recognizes constants in Julia 1.14's compiled code. An integer
+  addition in a loop could stop the export at `Base.add_int`. A read of a
+  changing global is refused on earlier Julia versions too. Pass its value as
+  an input so the shader can see changes.
+- On Julia 1.13, loading SparseArrays could prevent export of a dense `vcat`,
+  including a matrix passed to `logsumexp` along an axis.
+- `wgsl_precision` keeps the kernel's names and the calls in an expression
+  even when an inlined function has no line number. This applies to both
+  ordinary precision and `pairs = true`.
 
 ## 0.1.9
 

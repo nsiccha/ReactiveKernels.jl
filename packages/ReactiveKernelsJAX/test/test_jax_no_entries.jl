@@ -225,8 +225,8 @@ end
 
 @testset "JAX consumers of computed and empty rows" begin
     jobs, expected = NamedTuple[], Any[]
-    function compare(kernel, data; layouts = (:chains,), failure = nothing, options...)
-        x = 0.7
+    x = 0.7
+    function compare(kernel, data; layouts = (:chains,), failure = nothing, jax_failure = failure, options...)
         have = (:x, keys(data)...)
         f = prepare(kernel; have, want = :total)
         value(t) = f(t, values(data)...)
@@ -234,7 +234,7 @@ end
             (value(x), only(rk_fd_gradient(v -> value(v[1]), [x])))
         else
             @test_throws failure value(x)
-            failure
+            jax_failure
         end
         for layout in layouts
             src = jax_source(kernel; have, data = keys(data), want = :total, plate_layout = layout, options...)
@@ -256,7 +256,15 @@ end
     for m in (zeros(0, 2), zeros(2, 0))
         compare(empty_matrix, (; m, w = Float64[]); layouts)
     end
-    compare(adjoint_sum, (; b = gaps); layouts, failure = MethodError)
+    # Julia changed the empty adjoint sum's error in 1.11. JAX still reports MethodError.
+    base_error = try
+        sum((last(gaps) .* x)')
+    catch err
+        err
+    end
+    @test base_error isa Union{MethodError,ArgumentError}
+    native_error = base_error isa ArgumentError ? base_error : typeof(base_error)
+    compare(adjoint_sum, (; b = gaps); layouts, failure = native_error, jax_failure = MethodError)
     compare(adjoint_products, (; b = full))
     compare(row_updates, (; b = full))
     for kernel in (row_carries, dotted_updates, row_operations)

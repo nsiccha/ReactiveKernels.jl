@@ -106,6 +106,32 @@ x = A'; c = '#'; s = "$(repr("#="))"; include("test_inner.jl") # no final newlin
     commit("a different project for a comparison-only load")
     code, text, out = planned(compare)
     check("a comparison-only load needs compatible declarations", code == 1 and "ReactiveKernelsNested/Project.toml declares other packages" in text and not out, text)
+    # The core runner develops DistributionKernels even for a C++ import.
+    # Neither the C++ project nor the other runner asks for it.
+    for p in ("ReactiveKernelsCpp", "ReactiveKernelsDistributionKernels"):
+        put(f"packages/{p}/Project.toml", f'name = "{p}"\n')
+    put(f"{core}/test/runtests.jl", listed(names))
+    put(f"{core}/test/test_a.jl", "using ReactiveKernels, ReactiveKernelsCpp, Test")
+    put(f"{core}/test/test_b.jl", "using ReactiveKernels, Test # import ReactiveKernelsCpp")
+    put(f"{core}/test/test_time.jl", 'using ReactiveKernels\nbackend = "ReactiveKernelsCpp"')
+    put(f"{core}/test/test_far.jl", "import ReactiveKernelsCpp")
+    put(f"{core}/test/test_both_red.jl", 'include("test_inner.jl")')
+    put(f"{core}/test/test_inner.jl", "import ReactiveKernels,\n    ReactiveKernelsCpp")
+    cpp = commit("the same import under two runners")
+    required = "ReactiveKernels ReactiveKernelsCpp ReactiveKernelsDistributionKernels"
+    code, text, out = planned(F("test_a", "test_b"))
+    check("prepare the core runner's packages before parallel files start", code == 0 and out["packages"] == required, text)
+    code, text, out = planned(F("test_both_red"))
+    check("a continued import in an include also triggers core setup", code == 0 and out["packages"] == required, text)
+    code, text, out = planned(F("test_b", "test_far"))
+    check("a core-only file and another runner's import do not trigger core setup",
+          code == 0 and out["packages"] == "Other ReactiveKernels ReactiveKernelsCpp ReactiveKernelsHelp", text)
+    code, text, out = planned(F("test_time"))
+    check("a quoted package name alone does not trigger core setup", code == 0 and out["packages"] == "ReactiveKernels ReactiveKernelsCpp", text)
+    put(f"{core}/test/test_a.jl", "using ReactiveKernels")
+    commit("only the comparison imports the C++ package")
+    code, text, out = planned(f'compare_with = "{cpp}"\n' + F("test_a"))
+    check("prepare the comparison runner's packages too", code == 0 and out["packages"] == required, text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):
