@@ -813,6 +813,69 @@ end
     @test !any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
 end
 
+# A number, or a size, whose call changes something: it counts how often it runs. The
+# array `w` keeps its buffer, so the helper is lowered also where `out` gets no step.
+const NAAD_DRAWS = Ref(0)
+naad_draw(a) = (NAAD_DRAWS[] += 1; a + NAAD_DRAWS[])
+@traceable function naad_fill_drawn(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), length(x))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    out
+end
+@traceable function naad_fill_drawn_tuple(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), (length(x), 2))
+    for i in 2:length(x)
+        out[i, 2] += w[i]
+    end
+    out
+end
+@traceable function naad_fill_drawn_total(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), length(x))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    sum(out)
+end
+@traceable function naad_fill_drawn_size(x, other)
+    w = x .* 2
+    out = fill(0.5, (length(x) + Int(naad_draw(0)),))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    out
+end
+
+@testset "a helper computes the number and the sizes of its fill once per call" begin
+    # Beside an input whose declared type is not concrete, no step can make the array and
+    # the call runs as written. With example arguments, their own types count.
+    @testset "$f, $O" for f in (:naad_fill_drawn, :naad_fill_drawn_tuple, :naad_fill_drawn_total,
+                                :naad_fill_drawn_size),
+                          O in (Vector{Float64}, StridedVector{Float64}, Array{Float64}, AbstractVector)
+        spec = @eval @kernel $(Symbol(f, :_kernel))(x::Vector{Float64}, other::$O) = begin
+            y = $f(x, other)
+        end
+        plain = prepare(spec; have = (:x, :other), want = :y)
+        other = [0.5, 1.0]
+        points = ([1.0, 2.0, 3.0], [2.0, 1.0, 4.0, 5.0], [3.0, 2.0], [1.0, 2.0, 3.0])
+        NAAD_DRAWS[] = 0
+        wanted = [copy(plain(x, other)) for x in points]
+        @test NAAD_DRAWS[] == length(points)
+        for k in (prepare_nonallocating(plain), prepare_nonallocating(plain, first(points), other))
+            NAAD_DRAWS[] = 0
+            @test [copy(k(x, other)) for x in points] == wanted
+            @test NAAD_DRAWS[] == length(points)
+        end
+        concrete = isconcretetype(O)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate,
+                    prepare_nonallocating(plain).callables) == concrete
+    end
+end
+
 # A helper may take its index data whole, as a named tuple or an immutable
 # struct of sizes and integer vectors, read its fields (`D.n`, `D.ro[g]`), and
 # put its loops and reads under `@inbounds`: the array stays owned storage, for

@@ -1509,29 +1509,34 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     if f === Base.copy && length(types) == 1 && only(types) === T && isbitstype(eltype(T)) &&
        which(copy, Tuple{T}) === which(copy, Tuple{Array})
-        op, dims = _CopyForUpdate(), args
+        op, dims, optypes = _CopyForUpdate(), args, types
     elseif f === Base.zeros || f === Base.ones
         sizes = _fill_sizes(args, types, T)
         sizes === nothing && return nothing
-        filltypes = types
-        dims, types = sizes
-        op = _FillForUpdate(f, Val(length(types)), eltype(T))
+        dims, optypes = sizes
+        op = _FillForUpdate(f, Val(length(optypes)), eltype(T))
     elseif f === Base.fill
         # An author's own method runs as written: no step stands in for it.
         _julias_fill(types) || return (Expr(:call, GlobalRef(Base, :fill), args...), T)
         ndims(T) >= 1 && eltype(T) <: _NativeBroadcastNumber || return nothing
-        # The number is computed once, before the array is made, and follows the sizes.
-        value, V = _traced_value!(ctx, (first(args), first(types)))
-        dims, types = _fill_dimensions(ctx, args[2:end], types[2:end])
-        dims, types = Any[dims..., value], Any[types..., V]
+        D = last(types)
+        optypes = Any[(D <: Tuple ? fieldtypes(D) : types[2:end])..., first(types)]
         op = _FillForUpdate(f, Val(ndims(T)), eltype(T))
     else
         return nothing
     end
     guards = _body_guards(ctx.guards, T)
-    operands = Any[dims..., (g[1] for g in guards)...]
     _nonalloc_destination(ctx.cache_apply, op, T,
-                          (types..., (g[2] for g in guards)...)) || return nothing
-    (f === Base.zeros || f === Base.ones) && _fill_type!(ctx, args, filltypes, T)
-    (_emit_step!(ctx, op, T, operands...), T)
+                          (optypes..., (g[2] for g in guards)...)) || return nothing
+    # Only now is anything of the call computed: without a step, the call runs as
+    # written and computes its arguments itself.
+    if f === Base.fill
+        # The number is computed once, before the array is made, and follows the sizes.
+        value, _ = _traced_value!(ctx, (first(args), first(types)))
+        sizes, _ = _fill_dimensions(ctx, args[2:end], types[2:end])
+        dims = Any[sizes..., value]
+    elseif f !== Base.copy
+        _fill_type!(ctx, args, types, T)
+    end
+    (_emit_step!(ctx, op, T, dims..., (g[1] for g in guards)...), T)
 end
