@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.498
+
+- **Fixed** wrong results of `prepare_nonallocating`, with MutatingFunctions
+  loaded, where a declaration converts an undotted array step that a sum reads,
+  without an error. After `p::Vector{Float32} = x + w` of `Float64` vectors,
+  `2 * sum(p) + sum(w)` added the `Float64` entries. The same holds for `x - w`,
+  `2.0 * x` and matrices, and for an author's array type whose `convert` changes
+  the entries. The sum now reads the converted array, as in plain Julia. A
+  declaration that converts nothing, such as `p::AbstractVector = x + w`, keeps its
+  single loop. Kernels made with `prepare` were not affected.
+
 ## 0.2.497
 
 - **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
