@@ -10,6 +10,7 @@ module CppReshapeTests
 # Enzyme plugin (with clang++-21 and opt-21).
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # Every kernel takes a vector `x` of `2n` numbers, `n` and the positions `1:2n`.
 const BOTH = Pair{Symbol,Any}[]
@@ -321,7 +322,7 @@ end
     # C++ leaves the order in which a call evaluates its arguments to the
     # compiler: GCC takes the last one first and clang the first one, so an
     # argument that changes what another one reads shows with one of them only.
-    compilers = unique(realpath, filter(!isnothing, Sys.which.(["c++", "clang++"])))
+    compilers = cpp_compilers()
     @testset "values and errors ($runtime, $(basename(compiler)))" for (runtime, forms) in
             ((:portable, [BOTH; SHARED]), (:exceptions, BOTH)), compiler in compilers
         portable = runtime === :portable

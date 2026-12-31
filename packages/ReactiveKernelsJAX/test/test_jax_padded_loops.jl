@@ -130,7 +130,7 @@ const JAX_PADDED_LOOP_KERNELS = (jax_padded_loop_fixed, jax_padded_loop_unpadded
     # Each step is a lazy branch whose other arm keeps the whole carry; no
     # write or carry is selected element by element past the row's end.
     for k in JAX_PADDED_LOOP_KERNELS
-        @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", sources[k])
+        @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", model_code(sources[k]))
         @test !occursin("jnp.where(t <= ", sources[k])
     end
     # A lane may take none of the steps, so the write and its read are the
@@ -172,7 +172,7 @@ end
 
 @testset "jax_source: a loop to a padded row's length runs no body past the row's end" begin
     src = jax_source(jax_padded_loop_past_end; have = (:x, :R), want = :total)
-    @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", string(src))
+    @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", model_code(src))
     if !rk_jax_available()
         @test_skip false
     else

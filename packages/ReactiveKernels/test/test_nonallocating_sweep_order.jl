@@ -114,6 +114,12 @@ end
         @test g == expected
         @test (@allocated ad_value_and_gradient!(r, g, x, w)) == 0
     end
+    # The buffers serve all these shapes. But a call at another shape that
+    # allocates for any reason makes the next one renew (`_ad_renew!`), and on
+    # Julia 1.12 a C callback allocates in its first call after a definition,
+    # Enzyme's `enter_overwrites_behind` here. Make that call at the prepared
+    # shape, which counts nothing.
+    ad_value_and_gradient!(r, similar(w), copy(w), w)
     check_shape(r, ones(1, 3), w, [24.0 12.0 4.0])
     check_shape(r, ones(4, 1), w, fill(6.0, 4, 1))
     check_shape(r, ones(1, 1), w, fill(24.0, 1, 1))
@@ -152,17 +158,46 @@ end
         b = @allocated ad_value_and_gradient!(r, g, x, ix, w, ids)
         v, g, b
     end
-    function check(x, ix, w, ids)
+    # The score in the number type of its input. `scale` is apart from the
+    # entries of `x` that `ix` gathers.
+    function formula(scale, x, ix, w, ids, pad)
         u = cumprod(1 .- x[ix]; dims = 2)
-        t = hcat(ones(size(u, 1)), cumprod(1 .- x[1] .* u; dims = 2)) .* w
-        expected = sum(abs2, vec(sum(vcat(vec(t), -0.5)[ids]; dims = 2)) .+ 0.125)
+        t = hcat(ones(size(u, 1)), cumprod(1 .- scale .* u; dims = 2)) .* w
+        sum(abs2, vec(sum(vcat(vec(t), pad)[ids]; dims = 2)) .+ 0.125)
+    end
+    # The slopes from the formula alone, in 256 bits, and the size of the terms
+    # that each one adds up. With entries of `x` between 0 and 1, as here, and
+    # positive weights and padding, the terms of a part have one sign: none cancel.
+    function reference(x, ix, w, ids)
+        y, h = big.(x), big(2.0)^-80
+        slope(f) = (f(h) - f(-h)) / 2h
+        parts(w, pad) = hcat(
+            [slope(d -> formula(y[1], y .+ d .* (eachindex(y) .== i), ix, w, ids, pad))
+             for i in eachindex(y)],
+            [i == 1 ? slope(d -> formula(y[1] + d, y, ix, w, ids, pad)) : big(0.0)
+             for i in eachindex(y)])
+        vec(sum(parts(w, -0.5); dims = 2)), vec(sum(abs, parts(abs.(w), 0.5); dims = 2))
+    end
+    function check(x, ix, w, ids)
+        expected = formula(x[1], x, ix, w, ids, -0.5)
         v, g, b = run_one(r, x, ix, w, ids)
         v0, g0, _ = run_one(ref, x, ix, w, ids)
         # Compare exactly with the same reduction in the unfused program.
         # Julia's allocating sum(abs2, ...) can round the final total differently.
         @test v == v0
         @test isapprox(v, expected; rtol = 8eps(Float64))
-        @test g == g0
+        exact, terms = reference(x, ix, w, ids)
+        near(a, b) = all(abs.(a .- b) .<= 4eps() .* terms)
+        # The compiler may round a product and the subtraction after it once or
+        # twice, and on Julia 1.12.7 it does not do the same in both programs.
+        # This moves a slope by a fraction of the size of its terms, at most 0.21
+        # eps in a trial. Where the terms cancel, that is hundreds of units in
+        # the slope's own last place. A slope without terms must be equal.
+        @test near(g, g0)
+        # Neither program is the reference. Both are within 0.5 eps of the terms'
+        # size; another correct order of rounding was off by 1.4, so 4 may pass.
+        @test near(g, exact)
+        @test near(g0, exact)
         if size(ids) == (3, 3)
             @test b == 0
         end

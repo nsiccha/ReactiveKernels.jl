@@ -1925,6 +1925,8 @@ end
 
 # Function barrier so `@allocated` measures the kernel, not global-ref boxing.
 _plate_gather_allocated(k, plan, units, weights) = @allocated k(plan, units, weights)
+@noinline _plate_gather_output(n) = Vector{Float64}(undef, n)
+_plate_gather_output_bytes(n) = @allocated _plate_gather_output(n)
 
 @testset "authored plate block: per-cell generator reduction over host indices" begin
     shifts = [0, 40, 100]
@@ -1951,7 +1953,9 @@ _plate_gather_allocated(k, plan, units, weights) = @allocated k(plan, units, wei
         bytes[(:broadcast, nobs)] = _plate_gather_allocated(broadcast_cell, lattice, units, weights)
     end
     growth(kind) = bytes[(kind, 513)] - bytes[(kind, 257)]
-    per_cell_output = sizeof(Float64) * (513 - 257)
+    # Measured, because the allocator can round an array's size up, as macOS does.
+    _plate_gather_output_bytes(1)
+    per_cell_output = _plate_gather_output_bytes(513) - _plate_gather_output_bytes(257)
     # Lattice: the output plus the `collect(1:nobs)` domain recipe grow with
     # the lane count; exact rows (`eachrow` is lazy): the output only. Nothing
     # per cell in either case.

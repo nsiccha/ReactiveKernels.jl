@@ -74,6 +74,7 @@ const FILES = [
     "test_scan_plate_nonallocating.jl",
     "test_branch_regions_nonallocating.jl",
     "test_scan_history_columns_nonallocating.jl",
+    "test_nonallocating_scan_elements.jl",
     "test_reductions_along_dimension.jl",
     "test_reactive_nonallocating.jl",
     "../../ReactiveKernelsBatchingExamples/test/test_batched_nonallocating.jl",
