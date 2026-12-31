@@ -24,21 +24,25 @@ end
 
 # Written out rather than with `args...`, which would itself be compiled for any `Function`.
 function es_inlined(k::K, f::F, a::A) where {K,F,A}
-    k(f, a)
     before, after = Ref{Int64}(0), Ref{Int64}(0)
-    Base.gc_bytes(before)
-    result = @inline k(f, a)
-    Base.gc_bytes(after)
-    Base.donotdelete(result)
+    # The first round can still compile.
+    for _ in 1:2
+        Base.gc_bytes(before)
+        result = @inline k(f, a)
+        Base.gc_bytes(after)
+        Base.donotdelete(result)
+    end
     after[] - before[]
 end
 function es_apart(k::K, f::F, a::A) where {K,F,A}
-    k(f, a)
     before, after = Ref{Int64}(0), Ref{Int64}(0)
-    Base.gc_bytes(before)
-    result = @noinline k(f, a)
-    Base.gc_bytes(after)
-    Base.donotdelete(result)
+    # The first round can still compile.
+    for _ in 1:2
+        Base.gc_bytes(before)
+        result = @noinline k(f, a)
+        Base.gc_bytes(after)
+        Base.donotdelete(result)
+    end
     after[] - before[]
 end
 # The header of a returned array, which an inlined call whose result is unused can drop.
