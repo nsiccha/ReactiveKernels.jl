@@ -1779,8 +1779,7 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
     r = _jax_rank(target.T)
     r >= 1 && !_jax_slots(target) && !_jax_ragged(target.T) &&
         !(target.origin isa _JaxRowView && !_jax_followed_store(ctx, ex, target) ||
-          target.origin isa _JaxRowShape &&
-          (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
+          _jax_stored_row(target)) ||
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
     stored = _jax_broadcast_stored(ctx, target, v, ex)
@@ -1925,9 +1924,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
         target = _jax_one_entry_type(ctx, ctx.locals[array])
         _jax_slots(target) && return _jax_slots_write!(ctx, lhs, target, v)
         (target.origin isa _JaxRowView && !_jax_followed_store(ctx, lhs, target) ||
-            target.origin isa _JaxRowShape &&
-            (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
-            _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
+            _jax_stored_row(target)) &&
+            _jax_error("mutation through a row alias needs reference writeback", _jax_where(ctx))
         target = _jax_bound_row(ctx, target)
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
         position = _jax_store_position(ctx, target, lhs, indexed)
@@ -11093,6 +11091,22 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.svd), args:
     _jax_bind!(ctx, :singular, _PyVal(api * ".linalg.svd(" * matrix * ", full_matrices=False)", T, host))
 end
 
+# The size of a square matrix.
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.checksquare), args::Vector{_PyVal})
+    length(args) == 1 && _jax_rank(only(args).T) == 2 ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.checksquare, args)
+    n, m = (_jax_function_call(ctx, size, [only(args), _jax_literal(d)]) for d in (1, 2))
+    _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
+        _PyVal(repr("DimensionMismatch: matrix is not square"), DimensionMismatch)])
+    n
+end
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.tr), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: StridedMatrix{<:Number} ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.tr, args)
+    _jax_function_call(ctx, LinearAlgebra.checksquare, args)
+    _jax_function_call(ctx, sum, [_jax_function_call(ctx, LinearAlgebra.diag, args)])
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diag), args::Vector{_PyVal})
     length(args) == 1 && _jax_rank(args[1].T) == 2 ||
         return _jax_traceable_or_lowered(ctx, LinearAlgebra.diag, args)
@@ -15629,7 +15643,7 @@ function _jax_input_key(ctx, a::_PyVal)
                 Tuple(_jax_input_key(ctx, c) for c in f.captures),
                 _jax_source_captures_key(f.source_captures))
     end
-    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin,
+    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin, _jax_stored_row(a),
      get(ctx.scope.prepared_keys, a.code, nothing),
      Tuple(!isempty(e) for e in a.field_extents),
      Tuple(_jax_flat_kind(ctx, e) for e in (a.extent, a.field_extents...)))
@@ -16430,6 +16444,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
     name = _jax_static_symbol(ctx, field)
     # `StanBlocks.jcall` in lowered code is `getproperty(StanBlocks, :jcall)`.
     x.T isa _JaxCallable{Module} && return _jax_module_global(ctx, x.T.f, name, getproperty)
+    x.T isa _JaxCallable{<:LinearAlgebra.UniformScaling} && name === :λ && return _jax_literal(x.T.f.λ)
     _jax_property(ctx, x, name)
 end
 
@@ -17014,6 +17029,7 @@ Base.@nospecializeinfer function _jax_source_expr(ctx::_JaxContext, source, name
     ctx.unbound = _JaxUnbound[]
     ctx.locals = Dict{Symbol,_PyVal}(_zip(names, inputs))
     _jax_slots_inputs!(ctx, inputs)
+    function_body && _jax_given_views!(ctx)
     ctx.source_module = mod
     ctx.captures = captures
     source = _local_functions_filled(_jax_without_loop_marks(source))
