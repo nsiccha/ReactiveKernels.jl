@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.495
+## 0.2.498
 
 - `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
   dense numeric matrices and vectors, including joins with numbers,
@@ -45,12 +45,30 @@ are recorded in the git history only.
   without storing the matrix of differences. This applies when `X` is a
   `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
   A separate assignment such as `D = X .- m` still computes the matrix.
-- **Fixed** results of `prepare_nonallocating` that were computed in the wrong
-  number type. After `v::Vector{Float32} = A * x` with `Float64` factors,
-  `W::Matrix{Float64} = reshape(v, 2, :)` did not convert, so that `W .* W` was
-  computed in `Float32`. The same happened with `vec` and `permutedims`. Both
-  declared types now convert, as in plain Julia. Kernels made with `prepare`
-  were not affected.
+
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
 
 ## 0.2.494
 
