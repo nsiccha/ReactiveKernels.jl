@@ -76,7 +76,7 @@ end
     prepared(x) = jax_source(nested_rows; have, functions = outputs, data = (; x))
     bound = prepared(first(data))
     @test bound.text == prepared(last(data)).text
-    @test occursin("jax.vmap(", bound.text)
+    @test occursin("jax.vmap(", model_code(bound))
     if rk_jax_available()
         native = prepare(nested_rows; have, want = :total)
         by_group = prepare(nested_rows; have, want = :by_group)

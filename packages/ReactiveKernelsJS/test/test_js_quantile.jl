@@ -22,6 +22,11 @@ end
     q = sort(x)
 end
 
+# Statistics 1.11 rounds the place between two entries once, with `fma`; the
+# module rounds it twice, as Statistics 1.10 does. The last bit may differ there.
+const FUSED = quantile(collect(1.0:6.0), 0.4) == 3.0
+same(a, b) = isequal(a, b) || FUSED && size(a) == size(b) && all(isapprox.(a, b; rtol = 2eps()))
+
 function check(k, cases)
     source = js_source(k; name = :sample)
     if ReactiveKernelsJS.default_node() === nothing
@@ -44,7 +49,7 @@ function check(k, cases)
             else
                 @test r.error === nothing
                 @test r.value isa typeof(expected)
-                @test isequal(r.value, expected)
+                @test same(r.value, expected)
             end
         end
     end
