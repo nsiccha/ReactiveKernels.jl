@@ -29,10 +29,10 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
-kernel calls, functions with a reverse of their own by `derivative_rule`, plates and
-`for` loops.
+and a vector or a matrix, reads such as `effect[group]` with `group` a vector or a
+matrix of positions, branches, tuples and named tuples, `hcat`, `vcat`, `maximum`,
+`minimum`, `cumsum`, functions and kernels that the kernel calls, functions with a
+reverse of their own by `derivative_rule`, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
@@ -250,7 +250,7 @@ end
 # counts as not, which costs a copy.
 function made_here(b::Builder, c, steps = b.steps)
     s = get(b.definitions, c, nothing)
-    s isa Statement && return s.dotted || s.f in (transposed_times, *, \, solve_factored)
+    s isa Statement && return s.dotted || is_one_of(s.f, (transposed_times, *, \, solve_factored))
     any(steps) do s
         s isa Written && return s.new && s.name === c
         if s isa Region
