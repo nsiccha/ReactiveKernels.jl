@@ -961,7 +961,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         end
         take_step(index) = _jax_with_data_reach(padded) do
             _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
-            recurring && _jax_hide_body_locals!(ctx, body)
+            _jax_hide_body_locals!(ctx, rewritten, _jax_loop_targets(var))
             _jax_statements(ctx, _jax_map_statements(rewritten); value = false)
             _jax_carry_widens(ctx, carried, carry_in)
         end
@@ -1065,6 +1065,128 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         ctx.locals[A] = _jax_loop_carried(ctx, mapped, k, v)
     end
     _PyVal("None", Nothing, true)
+end
+
+# A loop whose steps only add to one entry each, `A[index[k]] += x[k]`: all terms are added in one
+# operation. No step reads `A` anywhere else, so none depends on another one.
+const _JAX_ADD_ENTRIES = """
+def _rk_add_entries(out, index, values):
+    # Adds `values` to the entries of `out` at `index` (from 0), where an entry may occur more
+    # than once. A GPU starts every step of a loop on its own, so there one scatter adds them all.
+    # On a CPU the loop is the faster one, above all under `jax.vmap`.
+    if out.size == 0 or index.size == 0:
+        return out
+
+    def in_turn(out, index, values):
+        return jax.lax.fori_loop(0, index.size, lambda k, o: o.at[index[k]].add(values[k]), out)
+
+    def at_once(out, index, values):
+        return out.at[index].add(values)
+    values = jnp.broadcast_to(jnp.asarray(values, out.dtype), index.shape)
+    return jax.lax.platform_dependent(out, index, values, cpu=in_turn, default=at_once)
+"""
+function _jax_added_entries(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
+    var isa Symbol && ctx.host === nothing && ctx.mod.layout !== :chains && lo.static && hi.static || return nothing
+    added = _jax_added_entry(ctx, var, body)
+    added === nothing && return nothing
+    name, indices, value = added
+    target, k = ctx.locals[name], findfirst(i -> _kernel_mentions(i, var), indices)::Int
+    range, entries = gensym(:range), gensym(:entries)
+    saved, emitted, mark = copy(ctx.locals), length(ctx.scope.lines), _jax_effects_mark()
+    try
+        ctx.locals[range] = _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true)
+        steps(ex) = _jax_all_steps(ex, var, range, Expr(:call, :(:), lo, hi))
+        at = indices[k] === var ? steps(var)[2] : begin
+            ctx.locals[entries] = _jax_bind!(ctx, :entries, _jax_expr(ctx, first(steps(indices[k]))))
+            entries
+        end
+        lhs = Expr(:ref, name, (i == k ? at : index for (i, index) in enumerate(indices))...)
+        position = _jax_store_position(ctx, target, lhs, _jax_index(ctx, target, lhs.args[2:end]; target = true))
+        terms = _jax_expr(ctx, first(steps(value)))
+        E, V = eltype(target.T), _jax_eltype(terms.T)
+        E <: Union{Float32,Float64} && V isa Type && isconcretetype(V) && V <: _JaxBranchReal && promote_type(E, V) === E &&
+            isempty(terms.extent) && (_jax_is_scalar(terms.T) || _jax_rank(terms.T) == 1) ||
+            _jax_error("adding a `", terms.T, "` to entries of a `", target.T, "`", _jax_where(ctx))
+        result = _jax_fresh(ctx, name)
+        # Entries in a row, or in a row or column of a matrix, occur once each.
+        _jax_emit!(ctx, result * " = " * (ndims(target.T) == 1 && !occursin(':', position) ?
+            _jax_helper!(ctx, "_rk_add_entries", _JAX_ADD_ENTRIES) * "(" * target.code * ", " * position[2:end-1] * ", " * terms.code * ")" :
+            _py_atom(target.code) * ".at" * position * ".add(" * terms.code * ")"))
+        empty!(ctx.locals); merge!(ctx.locals, saved)
+        ctx.locals[name] = _PyVal(result, target.T)
+        return _PyVal("None", Nothing, true)
+    catch e
+        # What the whole range does not translate stays a loop.
+        e isa JAXEmissionError || rethrow()
+        empty!(ctx.locals); merge!(ctx.locals, saved)
+        resize!(ctx.scope.lines, emitted)
+        _jax_restore_effects!(mark)
+        return nothing
+    end
+end
+# The array, the indices and the term of a step that only adds to one entry, with the step's own
+# locals written out, or `nothing`. One index has to move with the step.
+function _jax_added_entry(ctx, var, body)
+    own = Dict{Symbol,Any}()
+    written_out(ex) = ex isa Symbol ? get(own, ex, ex) : ex isa Expr && !(ex.head in (:quote, :inert)) ?
+        Expr(ex.head, Any[written_out(a) for a in ex.args]...) : ex
+    statements = Any[_jax_unwrapped(st) for st in _jax_map_statements(body)]
+    isempty(statements) && return nothing
+    # `n` and what the step's own local is, also where both arms of an `if` set it.
+    function set_once(st)
+        _jax_map_assignment(st) && st.args[1] isa Symbol && return st.args[1], st.args[2]
+        Meta.isexpr(st, :if, 3) || return nothing, nothing
+        arms = [_jax_map_statements(arm) for arm in st.args[2:3]]
+        _all_of(arm -> length(arm) == 1, arms) || return nothing, nothing
+        (n, a), (m, b) = set_once(only(arms[1])), set_once(only(arms[2]))
+        n === m ? (n, Expr(:if, st.args[1], a, b)) : (nothing, nothing)
+    end
+    for st in statements[1:end-1]
+        n, value = set_once(st)
+        n === nothing || n === var || _symbol_haskey(ctx.locals, n) || _symbol_haskey(own, n) ? (return nothing) : (own[n] = written_out(value))
+    end
+    store = last(statements)
+    store isa Expr && length(store.args) == 2 && Meta.isexpr(store.args[1], :ref) && store.args[1].args[1] isa Symbol || return nothing
+    entry, value = written_out(store.args[1]), written_out(store.args[2])
+    if store.head === :(=)
+        Meta.isexpr(value, :call, 3) && value.args[2] == entry && _jax_call_callee(ctx, value.args[1]) === (+) || return nothing
+        value = value.args[3]
+    elseif store.head !== :+=
+        return nothing
+    end
+    name, indices = entry.args[1], entry.args[2:end]
+    target = _symbol_get(ctx.locals, name, nothing)
+    _jax_plain_copy_array(ctx, target) && ndims(target.T) == length(indices) || return nothing
+    count(i -> _kernel_mentions(i, var), indices) == 1 &&
+        _all_of(ex -> _jax_steps_alone(ctx, ex, var, name), Any[indices; value]) ? (name, indices, value) : nothing
+end
+# Whether `ex` reads locals other than `array`, entries that move with the step, and sums, differences
+# and products of them: all that a step can fail with is an index out of bounds.
+function _jax_steps_alone(ctx, ex, var, array)
+    ex isa Union{Int,Float64,Float32} && return true
+    alone(a) = _jax_steps_alone(ctx, a, var, array)
+    if ex isa Symbol
+        frame = _jax_frame()
+        return ex === var || ex !== array && _symbol_haskey(ctx.locals, ex) &&
+            !(frame !== nothing && haskey(frame.matrix_reshape_sources, ex))
+    elseif Meta.isexpr(ex, :ref)
+        return count(i -> _kernel_mentions(i, var), ex.args[2:end]) == 1 && ex.args[1] isa Symbol && _all_of(alone, ex.args)
+    elseif Meta.isexpr(ex, :if, 3)
+        condition = ex.args[1]
+        return Meta.isexpr(condition, :call, 3) && _jax_call_callee(ctx, condition.args[1]) === isa &&
+            !_kernel_mentions(condition, var) && !_kernel_mentions(condition, array) && _all_of(alone, ex.args[2:3])
+    end
+    Meta.isexpr(ex, :call) && _jax_adds_or_multiplies(_jax_call_callee(ctx, ex.args[1])) && _all_of(alone, ex.args[2:end])
+end
+_jax_adds_or_multiplies(f) = f === (+) || f === (-) || f === (*)
+# `ex` for all steps together, with `range` for `var`, and as an index `whole`.
+function _jax_all_steps(ex, var, range::Symbol, whole)
+    ex === var && return range, whole
+    _kernel_mentions(ex, var) || return ex, ex
+    values = Any[_jax_all_steps(a, var, range, whole) for a in ex.args]
+    all = ex.head === :ref ? Expr(:ref, ex.args[1], last.(values[2:end])...) :
+        ex.head === :call ? Expr(:., ex.args[1], Expr(:tuple, first.(values[2:end])...)) : Expr(ex.head, first.(values)...)
+    all, all
 end
 
 const _PY_CHECK_CALL = r"\b_rk_(?:check|reject)\("

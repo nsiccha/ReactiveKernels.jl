@@ -80,7 +80,7 @@ end
     # CONTRIBUTING.md: binding more rows or longer cells never replicates
     # the plate body in RK emission. One module serves every binding below.
     @test all(src -> src.text == first(sources).text, sources)
-    @test occursin("jax.vmap(", first(sources).text)
+    @test occursin("jax.vmap(", model_code(first(sources)))
     src = first(sources)
     native = prepare(retained_rows; have, want = :total)
     if !rk_jax_available()
@@ -153,7 +153,7 @@ end
     src = jax_source(broadcast_rows; options..., data = first(data))
     @test occursin("def combine_rows", src.text)
     @test src.text == jax_source(broadcast_rows; options..., data = last(data)).text
-    @test occursin("jax.vmap(", src.text)
+    @test occursin("jax.vmap(", model_code(src))
     if rk_jax_available()
         native = prepare(broadcast_rows; have, want = :total)
         for reverse in (false, true)
@@ -214,7 +214,7 @@ end
     sources = [jax_source(prefixed_rows; have, functions, data = d) for d in data]
     src = first(sources)
     @test all(s -> s.text == src.text, sources)
-    @test occursin("jax.vmap(", src.text)
+    @test occursin("jax.vmap(", model_code(src))
     @test occursin("do not add up", src.text)
     if rk_jax_available()
         native = prepare(prefixed_rows; have, want = :total)
@@ -283,7 +283,7 @@ end
     # CONTRIBUTING.md: more rows never replicate the plate bodies.
     @test all(src -> src.text == first(sources).text, sources)
     src = first(sources)
-    @test occursin("jax.vmap(", src.text)
+    @test occursin("jax.vmap(", model_code(src))
     # Full rows need neither the masked gather nor its runtime check.
     @test !occursin("jnp.nonzero", src.text)
     @test !occursin("do not add up", src.text)

@@ -1,13 +1,24 @@
 # Changelog
 
-## 0.1.31
+## 0.1.32
 
 - `cpp_data_split` stores each distinct row once when row-wise steps follow a
   data table, such as `table .- a` or `mask .* table`, as `data_split` of
-  ReactiveKernels 0.2.485 does. The prepared fields of such a matrix `basis`
+  ReactiveKernels 0.2.486 does. The prepared fields of such a matrix `basis`
   are `basis_compact` and `basis_index` in place of `basis`, so the C records
   change: regenerate both entries and their bindings together, or pass
   `compact_rows = false`.
+
+## 0.1.31
+
+- On Windows, `cpp_source` of a kernel with a Fourier transform or `erfcx` works from a git
+  checkout too. Git wrote the C++ files that the exporter reads with Windows line ends, and it
+  stopped with "the vendored pocketfft header lost its leading license comment". An existing
+  checkout needs these files written again: delete `packages/ReactiveKernelsCpp/src/pocketfft`
+  and `packages/ReactiveKernelsCpp/src/faddeeva`, then run `git checkout -- packages/ReactiveKernelsCpp/src`.
+  An installed package was not affected.
+- On Windows, `cpp_library` leaves out `-fPIC`, which clang refuses for the MSVC target. That
+  clang exports a function only if told its name, as in `link_flags = ["-Wl,/EXPORT:energy"]`.
 
 ## 0.1.30
 

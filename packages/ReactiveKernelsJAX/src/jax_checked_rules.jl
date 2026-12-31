@@ -100,6 +100,73 @@ class _RKCheckedJVP:
         return _rk_fail(checks, self.f.__name__, *call(*args))
 """
 
+# The same for a module whose checks report in their order (`jax_check_order.py`). JAX traces a rule
+# apart from its caller, so a rule that captured the caller's flag would leak it under `jit`.
+const _JAX_ORDERED_JVP = """
+class _RKOrderedJVP:
+    # jax.custom_jvp for a function that runs runtime checks, itself or in its
+    # rule. The flag that says whether all preceding checks passed is an
+    # argument and a result of the call, so that the rule captures no tracer.
+    def __init__(self, f):
+        self.f = f
+
+    def defjvp(self, jvp, symbolic_zeros=False):
+        self.jvp, self.symbolic_zeros = jvp, symbolic_zeros
+
+    def __call__(self, *args):
+        @jax.custom_jvp
+        def call(prior, *xs):
+            value, passed = _rk_run_checks(self.f, prior, xs, {})
+            return value, _rk_all_passed(jnp.asarray(passed))
+
+        def call_jvp(primals, tangents):
+            (value, tangent), passed = _rk_run_checks(
+                self.jvp, primals[0], (primals[1:], tangents[1:]), {})
+            passed = _rk_all_passed(jnp.asarray(passed))
+            return (value, passed), (tangent, jnp.zeros(passed.shape, dtype=jax.dtypes.float0))
+        call.defjvp(call_jvp, symbolic_zeros=self.symbolic_zeros)
+        value, passed = call(jnp.asarray(_rk_passed()), *args)
+        _rk_record(passed)
+        return value
+"""
+
+const _JAX_ORDERED_RULE = """
+def _rk_ordered_derivative_rule(primal, forward, stages, differentiable, layouts, out_layout,
+                                back_layouts, args):
+    # The call of a _RKDerivativeRule whose branches run runtime checks, as
+    # _RKOrderedJVP makes a custom_jvp's. The flag travels beside the last
+    # argument, and in the residuals of a reverse branch.
+    def ordered_primal(*xs):
+        *xs, (active, prior) = xs
+        return _rk_run_checks(primal, prior, (*xs, active), {})
+
+    def ordered_forward(*xs):
+        *xs, (active, prior) = xs
+        (value, tangent), passed = _rk_run_checks(forward, prior, (*xs, active), {})
+        passed = jnp.asarray(passed)
+        return (value, passed), (tangent, _rk_hijax.Zero(jax.typeof(passed).to_tangent_aval()))
+
+    def ordered_stage(stage, back):
+        def ordered(*xs):
+            *xs, (active, prior) = xs
+            (value, *residuals), passed = _rk_run_checks(stage, prior, (*xs, active), {})
+            return ((value, passed), *residuals, passed)
+
+        def ordered_back(*xs):
+            *residuals, passed, (covector, _), (active, _) = xs
+            return _rk_run_checks(back, passed, (*residuals, covector, active), {})[0]
+        return ordered, ordered_back
+
+    args = (*args[:-1], (args[-1], jnp.asarray(_rk_passed())))
+    rule = _RKDerivativeRule(
+        ordered_primal, forward and ordered_forward,
+        stages and tuple(branches and ordered_stage(*branches) for branches in stages),
+        differentiable, layouts, (out_layout, None), back_layouts, args)
+    value, passed = rule(*args)
+    _rk_record(_rk_all_passed(passed))
+    return value
+"""
+
 # How a reverse branch reports its failed check besides the NaN cotangents.
 # In a `runtime_checks = :checkify` module the caller's checkify around the
 # gradient receives it.
@@ -162,7 +229,8 @@ function _jax_custom_jvp!(mod, definition::AbstractString)
 end
 # Reserved in every module: a rule's own name makes its helpers' names.
 const _JAX_CHECKED_RULE_NAMES = ("_rk_first_failure", "_rk_failure_kinds", "_rk_with_failure",
-    "_rk_fail", "_rk_per_lane", "_rk_per_lane_batch", "_RKCheckedJVP", "_rk_checked_derivative_rule")
+    "_rk_fail", "_rk_per_lane", "_rk_per_lane_batch", "_RKCheckedJVP", "_RKOrderedJVP",
+    "_rk_checked_derivative_rule", "_rk_ordered_derivative_rule")
 
 const _PY_DEFINITION = r"^(?:def |class )?([A-Za-z_]\w*)(?:\(|:| = )"m
 const _PY_RULE_DEFINITION = r"^([A-Za-z_]\w*)\.defjvp\("m
@@ -202,6 +270,23 @@ function _jax_checking_helpers(helpers)
 end
 # `_rk_selected_masked_cut` wraps only the cuts of rules that run checks.
 const _JAX_CHECKING_NAMES = ("_rk_check", "_rk_reject", "_rk_selected_masked_cut")
+
+# Where the checks report in their order: gives each rule that runs one its other text, and returns the
+# definitions this text uses and their place, before the first use.
+function _jax_order_rules!(mod, checking)
+    rules = [i for (i, text) in enumerate(mod.helpers)
+             if checking[i] && haskey(mod.helper_names, (:checked_rule, text))]
+    for i in rules
+        mod.helpers[i] = replace(mod.helper_names[(:checked_rule, mod.helpers[i])],
+            "@_RKCheckedJVP\n" => "@_RKOrderedJVP\n",
+            "_rk_checked_derivative_rule(" => "_rk_ordered_derivative_rule(")
+    end
+    uses(name) = any(i -> occursin(name, mod.helpers[i]), rules)
+    needed = String[]
+    uses("@_RKOrderedJVP\n") && push!(needed, rstrip(_JAX_ORDERED_JVP))
+    uses("_rk_ordered_derivative_rule(") && push!(needed, rstrip(_JAX_ORDERED_RULE))
+    isempty(rules) ? 1 : first(rules), needed
+end
 
 # The helpers of a module whose functions run through `checkify`: its checks
 # are checkify's, and a custom derivative rule that runs one reports it

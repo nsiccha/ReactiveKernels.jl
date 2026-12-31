@@ -22,16 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.485
+## 0.2.486
 
 - `data_split` keeps repeated rows of a data table together when row-wise steps
   follow it. Before, a step such as `table .- a`, `mask .* table` or
-  `hcat(cos.(angles), sin.(angles))` stored every row. The prepared fields of such a matrix `basis` are now
-  `basis_compact` and `basis_index` in place of `basis`: regenerate a caller
-  that lists them, or pass `compact_rows = false`. `cpp_data_split` needs
-  ReactiveKernelsCpp 0.1.31.
+  `hcat(cos.(angles), sin.(angles))` stored every row. The prepared fields of
+  such a matrix `basis` are now `basis_compact` and `basis_index` in place of
+  `basis`: regenerate a caller that lists them, or pass `compact_rows = false`.
+  `cpp_data_split` needs ReactiveKernelsCpp 0.1.32.
 - **Fixed:** the data half of `data_split` was not type stable when the rows of
   a data table read columns of different types, such as a vector and a matrix.
+
+## 0.2.485
+
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the marks that `@inbounds` leaves,
+  `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements, as generated
+  source writes them. Such a statement was called whole and made the array anew in every
+  call, 896 bytes at 100 entries. The marks stay in the code, and a helper called between
+  them keeps its own bounds checks. Marks that do not close in the block they stand in
+  leave the statement as it was.
+- **Fixed:** with `prepare_nonallocating`, a kernel called under `@inbounds` in a
+  `@traceable` helper, as in `@inbounds v[i] = entry(x, i + 1)`, lost the bounds checks of
+  its own reads. An index outside the array then read other memory and gave a wrong value.
+  It throws a `BoundsError` again, as with `prepare`.
 
 ## 0.2.484
 

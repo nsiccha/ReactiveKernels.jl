@@ -37,6 +37,18 @@ the variable where that is not possible: another `c` hides the one `f` reads, th
 receives `f` writes the array it reads, or `f` is part of another value, as in
 `Base.Fix2(f, 2.0)`. Make the function where it is used instead.
 
+## Variables without a value
+
+After `let a` or `local a`, the variable `a` has no value until it is assigned. The same holds
+above an assignment `a = …` further down in the same function, `let`, loop or comprehension.
+Julia throws `UndefVarError` for a read that comes first. `jax_source` raises
+`JAXEmissionError` and names the variable (ReactiveKernelsJAX 0.1.52 and later). It never reads
+an outer variable or a global `a` instead.
+
+A loop may take no step, so a variable that only a loop assigns counts as unassigned after it.
+Give it a value before the loop. A `for` loop over a range with literal ends, such as `1:3`, does
+assign it. For a conditional, see [helpers](jax-helpers.md).
+
 ## Keywords in a dotted call
 
 In `f.(x; k = v)` only `x` broadcasts. As in Julia, `v` is computed once and goes whole to

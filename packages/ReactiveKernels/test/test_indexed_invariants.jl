@@ -428,6 +428,99 @@ end
     end
     total = sum(event_terms)
 end
+@kernel indexed_reversed_choices(events, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                event[j] ? log1p(-value) : log(value)
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+# A prepared call may keep the loop in a separate plate program.
+visit_table_exprs(f, x) = nothing
+visit_table_exprs(f, x::ReactiveKernels._PlateProgram) = visit_table_exprs(f, x.ast)
+function visit_table_exprs(f, x::Expr)
+    x.head in (:quote, :inert) && return
+    f(x)
+    foreach(a -> visit_table_exprs(f, a), x.args)
+end
+
+function indexed_table_uses(ast)
+    tables = Set{Symbol}()
+    reads = Symbol[]
+    visit_table_exprs(ast) do x
+        if Meta.isexpr(x, :(=), 2) && Meta.isexpr(x.args[2], :call) &&
+                first(x.args[2].args) == GlobalRef(ReactiveKernels, :_indexed_map)
+            push!(tables, x.args[1])
+        elseif x.head === :ref && first(x.args) in tables
+            push!(reads, first(x.args))
+        end
+    end
+    tables, reads
+end
+
+@testset "both arms read their tables" begin
+    for (kernel, yes) in ((indexed_log_choices, true), (indexed_reversed_choices, false))
+        reader = prepare(kernel)
+        # A table can be filled and never read. Check the reads themselves.
+        tables, reads = indexed_table_uses(reader.ast)
+        @test length(tables) == 2
+        @test !isempty(reads)
+        @test Set(reads) == tables
+
+        p = reshape([0.25, 0.75, 0.5], 3, 1)
+        invalid = reshape([-0.25, 1.25, 0.5], 3, 1)
+        @test reader(fill(Bool[], 20), invalid) == 0.0
+        for n in (59, 60)
+            rows = [fill(Bool[yes, !yes, yes], 19); fill(Bool[yes], n - 57)]
+            @test reader(rows, p) ≈ 19 * (2log(0.25) + log(0.5)) + (n - 57) * log(0.25)
+            inactive = [fill(Bool[!yes, yes], n ÷ 2); [fill(!yes, n % 2)]]
+            @test reader(inactive, invalid) ≈ n * log(1.25)
+            long = Bool[!yes, yes, yes, yes]
+            bad = fill(Bool[yes], n - 4)
+            @test_throws BoundsError reader([[long]; bad], invalid)
+            @test_throws DomainError reader([bad; [long]], invalid)
+        end
+    end
+end
+
+@testset "an arm read needs the same assignment and guard with no earlier effect" begin
+    for which in (:same, :copy, :guard, :effect), i in (2, 3)
+        child = :(v = let a = x; log1p(-a) end)
+        arm = Expr(:block, LineNumberNode(1), child, :v)
+        which === :effect && insert!(arm.args, 2, :(touch!()))
+        rhs = Expr(:if, :condition, :x, :x)
+        rhs.args[i] = arm
+        parent = Expr(:(=), :value, rhs)
+        fast = Expr(:if, rhs.args...)
+        fast.args[5-i] = :from_table
+        entry = :(table[j])
+        guard(x) = Expr(:call, GlobalRef(Core, :isa), x, :(Union{Float32,Float64}))
+        replacement(s, x, value) = Expr(:(=), s.args[1], Expr(:if, guard(x), value, s.args[2]))
+        key = which === :copy ? deepcopy(child) : child
+        transformed = IdDict(parent => fast, key => entry)
+        replacements = IdDict(parent => replacement(parent, :x, fast),
+                              key => replacement(key, which === :guard ? :y : :x, entry))
+        original = deepcopy(rhs)
+        ReactiveKernels._indexed_arm_reads!(transformed, replacements)
+        branch = replacements[parent].args[2]
+        @test branch.args[3] === rhs && isequal(rhs, original)
+        @test branch.args[2] === transformed[parent]
+        if which === :same
+            @test branch.args[2].args[i].args[2].args[2] === entry
+        else
+            @test branch.args[2].args[i] === arm
+        end
+    end
+end
+
 # The number of table entries that a call fills, counted on the program itself:
 # each table is made by a call of `_indexed_map` with the part it covers.
 const FILLS = Int[]
