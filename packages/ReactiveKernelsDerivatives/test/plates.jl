@@ -669,7 +669,8 @@ end
     @test_throws "`logrising` of a Vector{Int64} in the cell of a plate" gradient(Plates.owned_rule_of_all)
     @test_throws "`cells` writes into an array it is given" gradient(Plates.kept_and_writes)
     @test_throws GradientError gradient(Plates.always_throws)
-    @test_throws "evalpoly" gradient(Plates.whole_array)
+    # `evalpoly` runs over the coefficients in a loop.
+    @test_throws "a loop in the cell of a plate" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
 end
 
