@@ -54,6 +54,8 @@ function total_of!(b::Builder, steps, x::Symbol, active::Bool)
     length(writers) == 1 && only(writers) isa Loop || return nothing
     count_of(b, last(made.args)) === count_of(b, only(writers).passes) || return nothing
     l, writes = only(writers), Any[]
+    over = get(b.definitions, l.position, nothing)
+    over isa AnyOrder && x in over.in_pairs && return nothing
     each_step(s -> s isa Union{Store,StoreAll} && s.array === x && push!(writes, s), l.body.steps)
     length(writes) == 1 && any(s -> s === only(writes), l.body.steps) || return nothing
     write = only(writes)

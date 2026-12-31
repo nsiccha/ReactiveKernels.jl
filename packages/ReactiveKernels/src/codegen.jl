@@ -9566,11 +9566,12 @@ end
 # it (`_nonallocating_program`). Any other plate allocates its output.
 # `results` and `excluded`: those of `_plate_lane_values`.
 function _plate_lane_types(p::Plan, have_types; results::Bool = false, excluded = ())
-    types = _nonalloc_value_types(p, have_types)
+    computed = Dict{ValueId,Any}()
+    types = _nonalloc_value_types(p, have_types, computed)
     laned = Pair{ValueId,Pair{Symbol,Type}}[]
     for v in _plate_lane_values(p; results, excluded)
         cid = canon_id(p.graph, v.id)
-        A = get(types, cid, Any)
+        A = get(computed, cid, get(types, cid, Any))
         A isa Type && A <: Array && isconcretetype(A) || continue
         push!(laned, cid => (gensym(Symbol(v.name, :_plate_lane)) => A))
     end
@@ -14540,6 +14541,12 @@ _nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
     S === Nothing || args isa S || _nonallocating_argument_types_error(k, S, args)
     _nonallocating_call(k, args, Val(N))
 end
+# This method only passes its arguments on, and Julia compiles such a method for any
+# `Function`, not for the one it is given. Wherever the call is not inlined, it then
+# finds the program at run time and allocates, in every call of a kernel that takes a
+# function. This mark, which Base sets on its own `allocated`, has Julia compile the
+# method for the function's type.
+which(Tuple{NonAllocatingKernel,Vararg{Any}}).called = 0xff
 
 @noinline _nonallocating_argument_types_error(k, ::Type{S}, args) where {S} =
     throw(ArgumentError(

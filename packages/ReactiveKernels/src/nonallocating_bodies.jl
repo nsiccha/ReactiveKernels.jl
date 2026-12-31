@@ -18,7 +18,7 @@
 # A buffer stands in for a fresh array only while nothing else can still read
 # what it held:
 # - An array the helper returns may come back as an input. Every array the body
-#   makes with `zeros`, `ones` or `copy` therefore passes all inputs that can
+#   makes with `zeros`, `ones`, `fill` or `copy` therefore passes all inputs that can
 #   hold storage (`guards`) to the alias check of the destination driver, in
 #   nested helpers as well; the check is dropped again for an array the helper
 #   does not return (`_body_buffers!`). The step of another expression
@@ -999,7 +999,7 @@ Base.@nospecializeinfer function _body_code(
 end
 
 # The inputs an array of type `T` is checked against, which the body makes with
-# `zeros`, `ones` or `copy`: those that can be, or hold, an earlier result of
+# `zeros`, `ones`, `fill` or `copy`: those that can be, or hold, an earlier result of
 # that type.
 _body_guards(guards, T) = filter(g -> _body_may_share(g[2], T), guards)
 
@@ -1113,6 +1113,7 @@ end
 # How many of a step's operands make its array; the rest are only checked for
 # sharing memory with it.
 _body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
+_body_step_operands(::_FillForUpdate{typeof(fill),N}, operands) where {N} = N + 1
 _body_step_operands(::_CopyForUpdate, operands) = 1
 _body_step_operands(op, operands) = length(operands)
 
@@ -1545,7 +1546,7 @@ end
 
 # --- arrays a body makes -----------------------------------------------------
 
-# `zeros`, `ones` or `copy` in a body (`_decompose_body!`): the step of an
+# `zeros`, `ones`, `fill` or `copy` in a body (`_decompose_body!`): the step of an
 # update (`_FillForUpdate`, `_CopyForUpdate`), whose operands let the
 # destination driver refuse a buffer that came back as an input.
 function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
@@ -1553,20 +1554,34 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     if f === Base.copy && length(types) == 1 && only(types) === T && isbitstype(eltype(T)) &&
        which(copy, Tuple{T}) === which(copy, Tuple{Array})
-        op, dims = _CopyForUpdate(), args
+        op, dims, optypes = _CopyForUpdate(), args, types
     elseif f === Base.zeros || f === Base.ones
         sizes = _fill_sizes(args, types, T)
         sizes === nothing && return nothing
-        filltypes = types
-        dims, types = sizes
-        op = _FillForUpdate(f, Val(length(types)), eltype(T))
+        dims, optypes = sizes
+        op = _FillForUpdate(f, Val(length(optypes)), eltype(T))
+    elseif f === Base.fill
+        # An author's own method runs as written: no step stands in for it.
+        _julias_fill(types) || return (Expr(:call, GlobalRef(Base, :fill), args...), T)
+        ndims(T) >= 1 && eltype(T) <: _NativeBroadcastNumber || return nothing
+        D = last(types)
+        optypes = Any[(D <: Tuple ? fieldtypes(D) : types[2:end])..., first(types)]
+        op = _FillForUpdate(f, Val(ndims(T)), eltype(T))
     else
         return nothing
     end
     guards = _body_guards(ctx.guards, T)
-    operands = Any[dims..., (g[1] for g in guards)...]
     _nonalloc_destination(ctx.cache_apply, op, T,
-                          (types..., (g[2] for g in guards)...)) || return nothing
-    f === Base.copy || _fill_type!(ctx, args, filltypes, T)
-    (_emit_step!(ctx, op, T, operands...), T)
+                          (optypes..., (g[2] for g in guards)...)) || return nothing
+    # Only now is anything of the call computed: without a step, the call runs as
+    # written and computes its arguments itself.
+    if f === Base.fill
+        # The number is computed once, before the array is made, and follows the sizes.
+        value, _ = _traced_value!(ctx, (first(args), first(types)))
+        sizes, _ = _fill_dimensions(ctx, args[2:end], types[2:end])
+        dims = Any[sizes..., value]
+    elseif f !== Base.copy
+        _fill_type!(ctx, args, types, T)
+    end
+    (_emit_step!(ctx, op, T, dims..., (g[1] for g in guards)...), T)
 end
