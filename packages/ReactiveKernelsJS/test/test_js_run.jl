@@ -33,7 +33,7 @@ end
 # One output, whose type is a whole tuple or named tuple.
 @kernel js_named(w::Matrix{Float64}, k::Int) = begin
     twice = k .* w
-    return (; twice, above = w .> 1, shape = size(twice), n = k, first_row = w[1:min(1, end), :])
+    return (; twice, above = w .> 1, shape = size(twice), n = k, flat = vec(w))
 end
 @kernel js_nested(x::Vector{Float64}, m::Matrix{Int}, flag::Bool) = begin
     return (m, (; flags = x .> 0, inner = (length(x), flag, (; m, x))), sum(x))
@@ -104,12 +104,13 @@ export function spin(x) { for (;;) {} }
 
         @testset "a returned tuple or named tuple has the native types" begin
             matrices = ([1.0 2.0; 3.0 -0.0], [NaN 1.5], zeros(0, 3), zeros(2, 0), zeros(0, 0))
-            cases = [(js_named, [(w, 2) for w in matrices]),
-                     (js_nested, [(x, Int.(isfinite.(w)), flag) for w in matrices for (x, flag) in ((Float64[], true), ([1.0, -2.0], false))]),
-                     (js_long, [(3, 0.5), (-1, Inf)])]
-            for (kernel, inputs) in cases, vectors in (:array, :float64array)
-                native = prepare(kernel)
-                for (c, o) in zip(inputs, js_run(ReactiveKernels.js_source(kernel), :kernel, inputs; vectors))
+            cases = ["matrices" => (js_named, [(w, 2) for w in matrices]),
+                     "nested" => (js_nested, [(x, Int.(isfinite.(w)), flag) for w in matrices
+                                              for (x, flag) in ((Float64[], true), ([1.0, -2.0], false))]),
+                     "long" => (js_long, [(3, 0.5), (-1, Inf)])]
+            @testset "$name" for (name, (kernel, inputs)) in cases
+                source, native = ReactiveKernels.js_source(kernel), prepare(kernel)
+                for vectors in (:array, :float64array), (c, o) in zip(inputs, js_run(source, :kernel, inputs; vectors))
                     expected = native(c...)
                     @test o.error === nothing
                     @test typeof(o.value) == typeof(expected) && isequal(o.value, expected)
