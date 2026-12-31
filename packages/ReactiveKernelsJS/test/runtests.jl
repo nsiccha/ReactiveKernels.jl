@@ -15,6 +15,7 @@ const FILES = [
     "test_js_runtime_definitions.jl",
     "test_js_tuples_matrices.jl",
     "test_js_positions.jl",
+    "test_js_matrix_gather.jl",
     "test_js_bool_arithmetic.jl",
     "test_js_bool_products.jl",
     "test_js_unary_operators.jl",
