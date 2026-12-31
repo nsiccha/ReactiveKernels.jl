@@ -10,6 +10,10 @@
   cells `vcat(x, y)` where one of the two repeats. The same faults are gone where such rows
   are selected with `z[k]`, or one selected row stands beside several entries. Modules whose
   plate arguments all have the same number of entries do not change. Export the others again.
+- **Fixed, wrong values:** a sum over the entries of each row, as in
+  `plate(a, p) do x, t; sum(plate(e -> e * t, x)); end`, now raises an error if `a` has two rows
+  and `p` three entries, as Julia does. With padded rows, which are the default, the module
+  gave a number for more entries than rows and `NaN` for fewer.
 - **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
   It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
   gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of

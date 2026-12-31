@@ -100,6 +100,11 @@ end
     z = plate(a, p) do x, t; t .* x; end
     total = sum(z[k] .^ 2) * length(z)
 end
+# Only one entry repeats: other counts that differ are an error in Julia.
+@kernel unequal_counts(p::V, a::Rows) = begin
+    w = plate(a, p) do x, t; v = plate(x, Ref(t)) do e, f; (e * f)^2 + e; end; sum(v); end
+    total = sum(w)
+end
 
 const ONE, THREE, GAP = [[1.0, 2.0]], [[0.5], [0.6, 0.7], [0.2, 0.1, -0.3, 0.4]], [[0.5], Float64[], [0.2, 0.1, -0.3, 0.4]]
 const S1, P3 = [0.7], [0.7, -0.4, 1.3]
@@ -127,7 +132,11 @@ end
 # An index past the rows that the plate gives, and not past the prepared ones.
 push!(CASES, (; kernel = repeated_read, have = (:p, :k, :a), args = (P3, 3, ONE), layouts = LAYOUTS))
 for (kernel, p, k) in ((repeated_read, P3, 4), (repeated_taken, S1, [3]), (taken_repeated, S1, [3]), (taken_repeated, P3, [4]))
-    push!(CASES, (; kernel, have = (:p, :k, :a), args = (p, k, ONE), layouts = LAYOUTS, outside = true))
+    push!(CASES, (; kernel, have = (:p, :k, :a), args = (p, k, ONE), layouts = LAYOUTS, raises = BoundsError => "BoundsError"))
+end
+# The padded layout gave a number for more entries than rows, and `NaN` for fewer.
+for (p, a) in ((P3, THREE[1:2]), (P3[1:2], THREE))
+    push!(CASES, (; kernel = unequal_counts, have = (:p, :a), args = (p, a), layouts = LAYOUTS, raises = DimensionMismatch => "broadcast"))
 end
 
 @testset "jax_source: rows of a plate argument with one entry" begin
@@ -145,9 +154,9 @@ end
         got = rk_jax_evaluate_cases([(; r.src, r.c.args, grad = true, prepare = true) for r in runs])
         @testset "$(r.c.kernel), $(r.c.args), $(r.layout)" for (r, g) in zip(runs, got)
             native = prepare(r.c.kernel; r.c.have, want = :total)
-            if get(r.c, :outside, false)
-                @test_throws BoundsError native(r.c.args...)
-                @test occursin("BoundsError", get(g, :error, ""))
+            if haskey(r.c, :raises)
+                @test_throws first(r.c.raises) native(r.c.args...)
+                @test occursin(last(r.c.raises), get(g, :error, ""))
                 continue
             end
             if isempty(last(r.c.args)) && r.c.kernel in (repeated_flat, repeated_joined)
