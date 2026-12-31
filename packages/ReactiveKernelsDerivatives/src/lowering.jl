@@ -362,6 +362,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         added = for_a_sum!(b, entries)
         return if_it_has_entries!(b, g, x, added, write_instead!(b, sum, added))
     end
+    if f === sum && !dotted && length(args) == 1
+        total = sum_of_iterator!(b, s, only(args))
+        total === nothing || return total
+    end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
     atoms = Any[lower!(b, s, a) for a in args]
@@ -570,6 +574,10 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     f isa OwnedArrayRule && b.forward && any(a -> is_active(b, a), args) && return ruled!(b, f, ref, args, dotted)
     step = !dotted ? nothing : f === (+) ? plus_unit_matrix!(b, args) : f === (*) ? dotted_unit!(b, args) : nothing
     step === nothing || return step
+    if !dotted && b.forward && !own_method && (f === map || f === foldl || f === foldr || f === mapfoldl || f === mapfoldr)
+        value = over_vector!(b, f, args, types)
+        value === nothing || return Opened(value)
+    end
     result = opened!(b, f, ref, args, dotted)
     result === nothing ? call!(b, f, ref, args; dotted) : Opened(result)
 end
