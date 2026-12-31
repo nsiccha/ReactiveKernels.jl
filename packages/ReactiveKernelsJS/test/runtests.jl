@@ -2,7 +2,8 @@
 #     julia --project=packages packages/test.jl ReactiveKernelsJS test_js_run.jl
 include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
-# `test_js_ode.jl` needs the ODE solvers: ReactiveKernelsPPLExamples runs it.
+# `test_js_ode.jl` needs the ODE solvers and `test_js_models.jl` the example models:
+# ReactiveKernelsPPLExamples runs them.
 const FILES = [
     "test_js_package.jl",
     "test_js_source.jl",
@@ -16,6 +17,7 @@ const FILES = [
     "test_js_tuples_matrices.jl",
     "test_js_positions.jl",
     "test_js_matrix_gather.jl",
+    "test_js_repeat_columns_dims.jl",
     "test_js_bool_arithmetic.jl",
     "test_js_bool_products.jl",
     "test_js_unary_operators.jl",

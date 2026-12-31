@@ -36,6 +36,7 @@ const FILES = [
     "../../ReactiveKernels/test/test_native_ode.jl",
     "../../ReactiveKernelsJAX/test/test_jax_ode.jl",
     "../../ReactiveKernelsJS/test/test_js_ode.jl",
+    "../../ReactiveKernelsJS/test/test_js_models.jl",
     "../../ReactiveKernelsCpp/test/test_cpp_ode.jl",
     "test_gp_first_use.jl",
     "test_startup_initialization.jl",
