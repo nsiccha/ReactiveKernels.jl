@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
 ## 0.1.19
 
 - `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with

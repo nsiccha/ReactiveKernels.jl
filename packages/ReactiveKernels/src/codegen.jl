@@ -661,7 +661,18 @@ end
 # cell with 33 or more operands then computed its element type on every call,
 # allocating about 900 B per plate call. Spelled out positionally, the tuple
 # type folds at compile time for any number of types.
-@inline @generated _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_body(N)
+@static if VERSION < v"1.14-"
+    @inline @generated _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_body(N)
+else
+    # Julia 1.14 tells `Core.TypeEgal{T}`, the type of exactly `T`, from `Type{T}`, and
+    # often infers only the latter. It then writes a generated function's body only if
+    # the generator has at least as many slots as the call has arguments
+    # (`Base.may_invoke_generator`). With the types as separate arguments it has fewer,
+    # and the call was inferred as `Any`. As one tuple they are one argument.
+    @inline _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_of(f, types)
+    @inline @generated _promote_op_of(f, types::Tuple{Vararg{Type,N}}) where {N} =
+        _promote_op_body(N)
+end
 
 function (op::_AuthoredPlateOp{K,A})(args...) where {K,A}
     batch = _authored_plate_broadcast(Val(A), args...)
@@ -6193,6 +6204,18 @@ Base.@nospecializeinfer function _plate_body_type!(
     Any[types[canon_id(plan.graph, v.id)] for v in plan.want]
 end
 
+# The type `T` that a value of type `X` must be, where `X` says so, or `nothing`.
+# Inference gives `Type{T}` for it, and from Julia 1.14 on `Core.TypeEgal{T}`. The
+# latter is neither a `DataType` nor `===` to the former. `Core.Typeof(Union{})` has
+# no parameter there.
+Base.@nospecializeinfer function _type_value(@nospecialize(X))
+    X === Core.Typeof(Union{}) && return Union{}
+    Base.isType(X) || return nothing
+    # The `parameters` of such a type are deprecated from Julia 1.14 on.
+    T = isdefined(Base, :type_parameter) ? Base.type_parameter(X) : X.parameters[1]
+    T isa Type ? T : nothing
+end
+
 @inline _plate_argument_type(::Type{T}, atomic) where {T} =
     atomic || T <: Number ? T : eltype(T)
 # An empty tuple has no coordinate type of its own. Its enclosing collection
@@ -6200,6 +6223,13 @@ end
 # for bottom; concrete nonempty lanes keep their ordinary inferred types.
 @inline _plate_coordinate_type(::Type{T}, hint) where {T} = T
 @inline _plate_coordinate_type(::Type{Union{}}, hint) = hint
+# The element type of the value that a nested plate runs over, on Julia 1.14. That
+# version infers `eltype` of a tuple whose length it does not know as `Type`, where
+# Julia 1.13 has `Union{Type{Union{}},Type{Float64}}` for a `Tuple{Vararg{Float64}}`.
+# Asking first whether the tuple is empty gives both types back. The value is that of
+# `eltype`.
+@inline _plate_element_type(x) = eltype(x)
+@inline _plate_element_type(x::Tuple) = x isa Tuple{Any,Vararg} ? eltype(x) : Union{}
 @inline _plate_marker_type(::Tuple{}) = Nothing
 # Inlining each branch of this recursive search expands the broad DataType
 # specialization exponentially before constant propagation selects a marker.
@@ -6221,7 +6251,7 @@ end
     # promote_op leaves runtime inference once Julia's tuple-splat limit is hit.
     # An operand inferred as bottom has no axes to type: it comes from the cell
     # of an empty plate, whose element access can only throw.
-    _any_of(j -> !(j in A) && args[j] === Type{Union{}}, 1:N) && return :(Any)
+    _any_of(j -> !(j in A) && _type_value(args[j]) === Union{}, 1:N) && return :(Any)
     batched = Any[]
     for j in 1:N
         j in A || push!(batched, :(getfield(args, $j)))
@@ -6908,6 +6938,8 @@ Base.@nospecializeinfer function _plate_cell_types!(
     # uninferrable recipe yields `Any`: the pointwise buffer is a `Vector{Any}`
     # narrowed at runtime by `_narrow_plate_output`, and a total starts from its
     # first cell (`_plate_total_seed`).
+    element_type = VERSION < v"1.14-" || input_type_hints === nothing ?
+        GlobalRef(Base, :eltype) : GlobalRef(@__MODULE__, :_plate_element_type)
     plate_type_exprs = Dict{ValueId,Any}()
     actual_type_exprs = Dict{ValueId,Any}()
     for (position, input) in enumerate(inner.have)
@@ -6915,7 +6947,7 @@ Base.@nospecializeinfer function _plate_cell_types!(
         plate_type_exprs[cid] =
             (position in atomic || valtype(callvalues[position]) <: Number) ?
                 _plate_shared_type(callargs[position], callvalues[position]) :
-                Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
+                Expr(:call, element_type, raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
             _plate_shared_type(callargs[position], callvalues[position]) :
             # Rows the compiler keeps unevaluated have the type of the array
@@ -7097,7 +7129,7 @@ Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, c
     F = typeof(identity)
     if length(call.args) == 3
         F = _plate_sum_type(lanes, p, inputs, call.args[2])
-        F isa DataType && (isconcretetype(F) || F <: Type) || return false
+        F isa Type && (isconcretetype(F) || _type_value(F) !== nothing) || return false
     end
     V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
     picked(types...) = Base._which(Tuple{types...}; raise = false)
@@ -14311,6 +14343,9 @@ function _mark_prepared_call_recursion!()
         method.recursion_relation = _prepared_call_recursion_well_founded
     end
     which(Tuple{typeof(_promote_op),Any,Vararg{Type}}).recursion_relation = _cell_question_well_founded
+    @static if VERSION >= v"1.14-"
+        only(methods(_promote_op_of)).recursion_relation = _cell_question_well_founded
+    end
     _mark_generated_callfunc_recursion!(@__MODULE__)
     return nothing
 end
