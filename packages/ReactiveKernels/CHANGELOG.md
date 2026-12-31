@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
+  now raise Julia's error for negating a tuple. Use `.-` to negate each
+  entry. If the inner broadcast itself fails, its error comes first.
+  A broadcast of `logistic` or `exp` can still raise an error when the
+  body leaves its result unused. Removing an unused broadcast also
+  preserves conversion into a separately declared local.
+- The stable rewrites now leave the original expression intact when removing
+  an unused assignment inside an index such as `y[(p = logistic(v); 1)] = 3`.
+  The original could lose the definition of `p` while still reading it later.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as
