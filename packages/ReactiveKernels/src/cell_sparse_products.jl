@@ -121,9 +121,8 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
         (j, r.inputs[f.operand])
     end
     any(r -> product(r) !== nothing, p.recipes) || return p
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
-    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    g = _graph_copy(old)
+    fresh = _FreshIds(p.recipes)
     indexed = Dict{ValueId,Any}()
     recipes = Recipe[]
     for r in p.recipes
@@ -136,8 +135,7 @@ function _cell_sparse_products(p::Plan; argument_types = nothing, outlined = Set
         factor = cidof(r.inputs[j])
         rows = get!(() -> _runtime_call(_cell_sparse_rows, factors[factor]), indexed, factor)
         i = value!(g, Symbol(r.inputs[j].name, :_stored_rows), typeof(rows))
-        push!(recipes, Recipe(next_id, (), (i,), _BoundConstant(rows), 0.0, nothing, false, rows))
-        next_id -= 1
+        push!(recipes, Recipe(fresh(), (), (i,), _BoundConstant(rows), 0.0, nothing, false, rows))
         push!(recipes, Recipe(r.id, (i, operand), r.outputs, _CellSparseProduct(), r.cost,
                               nothing, false, r.source))
     end

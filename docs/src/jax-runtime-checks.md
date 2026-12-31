@@ -122,28 +122,28 @@ the density alone does not run its reverse rules.
 ## Module functions inside your own branches
 
 Under `jax.vmap`, JAX runs both arms of a `jax.lax.cond` for every chain
-and selects the results. It also keeps running the body of a
-`jax.lax.while_loop` for chains that have finished. A callback cannot tell,
+and selects the results. It also keeps running a `jax.lax.while_loop` body
+for finished chains. A callback cannot tell,
 so the default `:raise` can raise for a chain that never takes the branch.
 
 Export such a module with
 `jax_source(spec; have, functions, runtime_checks = :checkify)`. A failed
 check of any of its functions is then a
 [`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
-check of the program that calls it, and JAX drops the checks of a branch a
+check of the calling program, and JAX drops the checks of a branch a
 chain does not take. Such a branch may read `x[1]` of an empty `x`
-(ReactiveKernelsJAX 0.1.41).
+(ReactiveKernelsJAX 0.1.41), and `x[ids]` or `maximum(x)` (0.1.45). A
+`:nan` or `:checkify` module without another check cannot trace that maximum.
 
 `jax_has_checks(source)` is `false` for a module without any check. Its
 functions need none of this, and both arms of a branch may run.
 
-1. Write the program for one chain, here `step(state)`, with its branches
-   and loops.
+1. Write the program for one chain, here `step(state)`.
 2. Map the checked program:
    `run = jax.jit(jax.vmap(checkify.checkify(step)))`. `checkify` goes
-   inside `jax.vmap`. Around it, the false errors come back.
-3. Call `error, states = run(states)`, then `error.throw()` on the host. It
-   raises the first failed check, if any.
+   inside `jax.vmap`, or false errors return.
+3. Call `error, states = run(states)`, then `error.throw()` on the host for
+   the first failed check.
    `error.has_error()` gives one Boolean per chain.
 
 A failed chain keeps computing until the compiled call returns, so discard
@@ -153,7 +153,7 @@ wrapper: `error, y = jax.vmap(checkify.checkify(g))(x)`, then
 
 Without the wrapper, JAX refuses to compile the program. Without
 `jax.jit`, a module function raises directly. The module's `bind_gradient`
-compiles the density itself, so it wraps each chain and raises for you.
+compiles the density itself, so it wraps each chain and raises.
 
 The functions `rejecting` names still give `-inf` at a numerical failure
 that comes first. All others report it like a runtime check.
@@ -177,11 +177,11 @@ checks inside the gradient.
 
 ## Runtime requirements
 
-When device checks are present, `:nan` and `:checkify` use
+When device checks are present, also that of `first(x)`, `:nan` and `:checkify` use
 `jax.experimental.checkify` inside each function. They need
 [our JAX fork](jax-install.md), with `Error.has_error` and the differentiation
-fixes described in the `jax_source` docstring.
-A `:nan` module with no device checks still defines `explain`,
+fixes listed in `jax_source`'s docstring.
+A `:nan` module without device checks still defines `explain`,
 `checked_value_and_grad` and `raise_failed`. Its status is always zero.
 
 Other callbacks are independent of this setting. Diffrax uses Equinox

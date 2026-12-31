@@ -284,10 +284,17 @@ _continue_at(label, ex) = !(ex isa Expr) || ex.head in (:quote, :inert) || ex.he
 function _expanded(ex, mod, names)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     name = ex.head === :macrocall ? _macro_called(ex) : nothing
-    name in names && isdefined(mod, name) && getglobal(mod, name) === getglobal(Base, name) || return Expr(ex.head, map(a -> _expanded(a, mod, names), ex.args)...)
+    name in names || return _answers_within(ex, a -> _expanded(a, mod, names), eachindex(ex.args))
+    _value_named(ex.args[1], mod) === getglobal(Base, name) || return ex
     _expanded(macroexpand(mod, ex; recursive = false), mod, names)
 end
 const _WRITTEN_OUT = map(Symbol, ("@inbounds", "@__dot__", "@view", "@views"))
+
+# Read the declaration before looking for arrays in its fields. A macro left in
+# the source would also prevent lifting a comprehension into the slot. Keep the
+# original expression when nothing changed: _in_arena uses that identity.
+_record_types(ex, mod) = _found_in(e -> e.head === :macrocall && _macro_called(e) === Symbol("@NamedTuple"), ex) ?
+    _expanded(ex, mod, (Symbol("@NamedTuple"),)) : ex
 
 # `for i in a, j in b` as a loop in a loop, each with passes of its own. A new value for `i`
 # is gone in the next pass, and the loop in a loop would keep it: such a loop stays.
