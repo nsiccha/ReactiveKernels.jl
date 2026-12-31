@@ -2444,17 +2444,31 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
             continue
         end
         inputs === nothing && unsupported("check inside a plate or scan")
-        # Other checks need actual values, including any computed lengths.
+        # Other checks run on actual values, including any computed lengths.
         actual = map(check.args) do a
-            a isa RK.Value || return a
-            haskey(inputs, key(a)) && return inputs[key(a)]
+            a isa RK.Value || return Some(a)
+            haskey(inputs, key(a)) && return Some(inputs[key(a)])
             x = values[key(a)]
-            x isa BlockRanges && return x.ranges
+            x isa BlockRanges && return Some(x.ranges)
             x isa Term && x.n === nothing && x.bounds !== nothing &&
-                first(x.bounds) == last(x.bounds) || unsupported("check on intermediate $(a.name)")
-            first(x.bounds)
+                first(x.bounds) == last(x.bounds) ? Some(first(x.bounds)) : nothing
         end
-        check.f(actual...)
+        if all(!isnothing, actual)
+            check.f(map(something, actual)...)
+        else
+            # The array that a called kernel checks can be an intermediate. Its size is known
+            # here, though not its entries: the check is translated, as one in a cell is.
+            known(x) = x isa Union{Int,Float64,Bool} ? expr!(ctx, x, Dict{Symbol,Any}(), RK, (;)) : Constant(x)
+            given = Any[!(a isa RK.Value) ? known(a) : haskey(values, key(a)) ? values[key(a)] :
+                        known(inputs[key(a)]) for a in check.args]
+            try
+                call!(ctx, check.f, given)
+            catch e
+                e isa ArgumentError && startswith(e.msg, REFUSAL) || rethrow()
+                name = check.args[findfirst(isnothing, actual)].name
+                unsupported("check on intermediate $name: $(chopprefix(e.msg, REFUSAL))")
+            end
+        end
     end
     [values[key(v)] for v in plan.want]
 end

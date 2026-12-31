@@ -1,10 +1,18 @@
 # Changelog
 
-## 0.1.18
+## 0.1.19
 
-- With ReactiveKernels 0.2.505, `js_source` checks the operand of the
+- With ReactiveKernels 0.2.506, `js_source` checks the operand of the
   minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
   the unsupported negation of a tuple. Use `.-` for elementwise negation.
+
+## 0.1.18
+
+- **Fixed:** the module from `js_source` could leave out a call whose value Julia knows ahead
+  of time, such as a size check that returns `nothing`. It did so for a call with splatted
+  arguments, `check(values...)`, and for `invoke`, without a message, so an input that
+  Julia refuses gave a number. The first now runs in the module. The export refuses the second,
+  which has no JavaScript translation. Export affected modules again.
 
 ## 0.1.17
 

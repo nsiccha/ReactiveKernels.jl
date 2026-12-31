@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.33
+## 0.1.34
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
   `cpp_source` checks how the operand was computed before omitting the broadcast.
@@ -8,6 +8,12 @@
   `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
   If the caller supplies `a`, the multiplication no longer establishes its type.
   A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
+## 0.1.33
+
+- The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
+  one calls, also in a plate or scan. Like any other, such a check needs a C++ translation,
+  and the export stops without one. Requires ReactiveKernels 0.2.505.
 
 ## 0.1.32
 
