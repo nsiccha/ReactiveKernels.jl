@@ -149,6 +149,27 @@ end
 @kernel with_field(q::V, f) = begin; out::Float64 = f.field(q) ? 1.0 : -1.0; end
 @kernel reduction(q::V, f) = begin; out::Float64 = f(q); end
 
+# `@deprecate` writes `Core.Typeof(spread)` for its warning: the type of a function, not of an array.
+spread(v::AbstractArray{<:Number}) = maximum(v) - minimum(v)
+@deprecate spread(a::Real, b::Real) abs(a - b) false
+named_type(v) = typeof(spread) === typeof(sum) ? -1.0 : sum(v)
+both_types(v) = typeof(spread) === typeof(v) ? -1.0 : sum(v)
+@kernel deprecated_method(q) = begin
+    spreads::Float64 = spread(2 .* q)
+    named::Float64 = named_type(2 .* q)
+    both::Float64 = both_types(2 .* q)
+end
+
+@testset "The type of a function by its name is no question about an array" begin
+    asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
+    @test !asks(spread) && !asks(named_type) && asks(both_types)
+    # Such a test keeps its answer where Julia names the type in a statement of its own.
+    @test !asks(low_rank) && asks(inspects)
+    @test check(deprecated_method, :spreads; in_storage = true) == [6, 6, 6]
+    @test check(deprecated_method, :named; in_storage = true) == [10, 14, 18]
+    @test check(deprecated_method, :both; on_julias = true) == [10, 14, 18]
+end
+
 @testset "Plain functions, defaults and functions passed as values" begin
     for want in calls.want_names
         check(calls, want; in_storage = want === :numeric)
