@@ -28,9 +28,15 @@ same(a::Real, b::Real) = isnan(a) ? isnan(b) :
 same(a::AbstractArray, b::AbstractArray) = size(a) == size(b) && all(same.(a, b))
 same(a, b) = false
 
-function check(k, types, cases; have = (:a, :b))
+# Julia 1.11 and 1.12 give NaN for `false * NaN` in a Bool matrix times a Float64
+# matrix: `muladd` promotes `false` to 0.0 first, which Julia 1.13 repaired. The
+# module keeps Julia's strong zero. The transposed product keeps it on every
+# version, and gives the expected value there.
+const STRONG_ZERO = iszero(only(fill(false, 1, 1) * fill(NaN, 1, 1)))
+bool_by_float(a, b) = STRONG_ZERO ? a * b : permutedims(permutedims(b) * permutedims(a))
+
+function check(k, types, cases; have = (:a, :b), native = prepare(k; have, want = :y))
     source = RK.js_source(k; have, want = :y, types, name = :bool_product)
-    native = prepare(k; have, want = :y)
     for vectors in (:array, :float64array)
         outcomes = RK.js_run(source, :bool_product, cases; vectors)
         for (c, r) in zip(cases, outcomes)
@@ -87,7 +93,8 @@ end
                 b = fill(false, n, 2)
                 check(product, (; a = Matrix{Float64}, b = Matrix{Bool}), [(a, b), (a, .!b)])
                 check(product, (; a = Matrix{Bool}, b = Matrix{Float64}),
-                      [(permutedims(b), permutedims(a)), (permutedims(.!b), permutedims(a))])
+                      [(permutedims(b), permutedims(a)), (permutedims(.!b), permutedims(a))];
+                      native = bool_by_float)
             end
             check(product, (; a = Matrix{Float64}, b = Matrix{Bool}),
                   [(zeros(0, 2), fill(false, 2, 3)), (ones(2, 3), fill(true, 2, 2))])

@@ -41,7 +41,8 @@ together with any C++ of your own, into a shared library, and return its path.
 - `flags` go to the compiler, for example `["-isystem", eigen_include]` or a
   command such as `` `-O1 -g` ``.
   `enzyme_flags` go to the run of Enzyme's pass, `link_flags` to the last call,
-  for example `["-lblas"]`.
+  for example `["-lblas"]`. On Windows, clang for the MSVC target exports only the
+  functions it is told to: `["-Wl,/EXPORT:energy"]` for an entry named `energy`.
 - `dir` keeps every file of the build: `name.cpp`, `name.log`, and for a gradient
   the LLVM IR before (`name.ll`) and after (`name.enzyme.ll`) Enzyme's pass. The
   default is a temporary directory that Julia removes when it exits. Two libraries
@@ -54,12 +55,16 @@ A program that fails, or is missing, is a [`CppBuildError`](@ref) with its outpu
 """
 cpp_library
 
+# All Windows code is position-independent, and clang refuses the option for the
+# MSVC target.
+const _CPP_PIC = Sys.iswindows() ? () : ("-fPIC",)
+
 # One string would be taken apart into its characters. A `Cmd` is a list of words.
 const _CppFlags = Union{AbstractVector,Tuple,Cmd}
 
 function Emission.emission(::CppTarget, ::typeof(cpp_library), source::AbstractString; name::AbstractString = "kernel",
                            dir::AbstractString = mktempdir(), link_flags::_CppFlags = String[], options...)
-    _cpp_build(source, name * "." * Base.Libc.Libdl.dlext; name, dir, link_flags = ["-shared", "-fPIC", link_flags...],
+    _cpp_build(source, name * "." * Base.Libc.Libdl.dlext; name, dir, link_flags = ["-shared", _CPP_PIC..., link_flags...],
                options...)
 end
 
@@ -75,7 +80,7 @@ function _cpp_build(source::AbstractString, output::AbstractString; name::Abstra
     mkpath(dir)
     write(file, source)
     rm(log; force = true)
-    compile = ["-std=c++17", "-O2", "-fPIC", (exceptions ? () : ("-fno-exceptions",))..., flags...]
+    compile = ["-std=c++17", "-O2", _CPP_PIC..., (exceptions ? () : ("-fno-exceptions",))..., flags...]
     if !gradient
         compiler = something(tools.clang, Sys.which("c++"), Some(nothing))
         compiler === nothing && throw(CppBuildError("no C++ compiler",
