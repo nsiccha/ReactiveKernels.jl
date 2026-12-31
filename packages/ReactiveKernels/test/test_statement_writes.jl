@@ -263,11 +263,15 @@ module ReassignableNames
 using ReactiveKernels
 copy = Base.copy
 end
+module OwnCopy
+using ReactiveKernels
+copy(x) = x
+end
 @testset "the advice where `$f` may not be Julia's: $what" for (what, f, build) in (
     ("a name of the kernel", :copy, () -> Core.eval(@__MODULE__, :(@kernel k(x::V, copy) = begin
         z = begin b = copy(x); b[1] = 7.0; sum(x) end
     end))),
-    ("another function of the module", :copy, () -> Core.eval(ObjectBindings, :(@kernel k(x::Vector{Float64}) = begin
+    ("another function of the module", :copy, () -> Core.eval(OwnCopy, :(@kernel k(x::Vector{Float64}) = begin
         z = begin b = copy(x); b[1] = 7.0; sum(x) end
     end))),
     ("another function around the kernel", :copy, () -> captured_copy(identity)),
