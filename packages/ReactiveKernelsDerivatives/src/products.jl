@@ -35,7 +35,8 @@ function in_julias_order!(b::Builder, ref, args)
     kinds = String(map(factor_kind, types))
     if length(args) == 3
         x, y, z = args
-        # Julia multiplies the number into the vector, but for a transposed matrix into the result.
+        # Julia multiplies the number into the vector. Up to 1.13 it goes into the result where the matrix is a transposed one.
+        VERSION >= v"1.14-" && kinds in ("ntv", "tvn") && (kinds = replace(kinds, 't' => 'm'))
         kinds == "nmv" && return times(y, scaled(x, z))
         kinds == "mvn" && return times(x, scaled(z, y))
         kinds == "rtn" && return times(times(z, x), y)

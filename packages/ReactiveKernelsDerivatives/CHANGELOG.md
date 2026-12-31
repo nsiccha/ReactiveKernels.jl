@@ -13,6 +13,10 @@
 - On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
   a function or a type of yours and a data array. It now takes such a call as on
   earlier versions.
+- On Julia 1.14, the products `s * A' * x` and `A' * x * s` of a number, a matrix and
+  a vector follow the order that Julia has from 1.14 on. It shows only for small whole
+  numbers that leave their range, such as `Int8`, where the value and the slope were
+  those of the other order.
 
 ## 0.1.15
 

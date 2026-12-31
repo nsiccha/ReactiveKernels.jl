@@ -244,7 +244,7 @@ function entries_for!(found, F, T)
     has_parameters(T) || return T isa Type && F in named_in(T) ? push!(found, Any) : found
     over, own = T <: Base.Generator && length(T.parameters) == 2 ? T.parameters : T <: Base.Iterators.Filter && length(T.parameters) == 2 ? reverse(collect(T.parameters)) : (nothing, nothing)
     own === F && over isa Type && return entries_for!(push!(found, entry_type(over)), F, over)
-    foreach(X -> entries_for!(found, F, X), T.parameters)
+    foreach(X -> entries_for!(found, F, X), parameters_of(T))
     found
 end
 # These call a function that they find among their operands, or in a list that is one.
@@ -273,7 +273,7 @@ by_convention(m::Module) = (root = Base.moduleroot(m); get!(() -> by_convention(
 by_convention(root, _) = root in (Base, Core, Base.moduleroot(Core.Compiler)) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 # From Julia 1.11 on it can also come from the registry, and lies in another folder then.
 is_statistics(root) = Base.PkgId(root).uuid === Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
-home_of(F) = Base.isType(F) ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
+home_of(F) = Base.isType(F) ? home_of(named_type(F)) : parentmodule(Base.unwrap_unionall(F))
 # What can be written into through a value of type `T`, or what it holds.
 can_be_written(T) = !(T <: Union{AbstractString,Symbol,Type,Module,Nothing}) && (!isbitstype(T) || holds_an_address(T))
 # A type without references of Julia's can still hold the address of an array.
@@ -917,9 +917,9 @@ function call_writes(f, types, given, veiled, T, asked)
         F = types[3]
         return call_writes(isdefined(F, :instance) ? F.instance : nothing, Any[F; rest], [given[3]; held], [veiled[3]; behind], T, asked)
     end
-    if f === Core.invoke && length(types) > 2 && Base.isType(types[3]) && types[3] <: Type{<:Tuple} && only(types[3].parameters) isa DataType
+    if f === Core.invoke && length(types) > 2 && Base.isType(types[3]) && types[3] <: Type{<:Tuple} && named_type(types[3]) isa DataType
         # `invoke(f, T, xs...)` is `f(xs...)` with the method that `T` picks.
-        F, picked = types[2], Tuple{types[2],only(types[3].parameters).parameters...}
+        F, picked = types[2], Tuple{types[2],named_type(types[3]).parameters...}
         method = Base._which(picked; raise = false)
         kept = [2; 4:length(types)]
         method === nothing || return by_convention(method.method.module) ?
@@ -975,7 +975,7 @@ function julias_writes(f, types, given, veiled, T, asked)
     end
     # The address of an array can be written to after it was made a whole number.
     T !== Union{} && T <: Ptr && return not_known(asked, " takes the address of an array it is given, with `", name_of(f, types), "`")
-    f === nothing && Base.isType(types[1]) && (f = only(types[1].parameters))
+    f === nothing && Base.isType(types[1]) && (f = named_type(types[1]))
     if f === Base.broadcasted && length(types) > 2 && (styled = with_a_style(types[2], types[3:end])) !== nothing && has_own_method(styled)
         method = Base._which(styled; raise = false)
         method === nothing && return true, shares, true, true
@@ -1027,7 +1027,7 @@ function julias_writes(f, types, given, veiled, T, asked)
         writable = Any[X for j in eachindex(types) if given[j] for X in named_in(types[j]) if can_be_written(X) && !(X <: Function)]
         for N in named_in(types[k])
             (N === types[1] || !(beside(k) || N !== types[k] && given[k])) && continue
-            G = N isa DataType && isdefined(N, :instance) ? N.instance : Base.isType(N) ? only(N.parameters) : nothing
+            G = N isa DataType && isdefined(N, :instance) ? N.instance : Base.isType(N) ? named_type(N) : nothing
             G isa Union{Function,Type} && !of_the_author(N) && !(G isa Type ? G <: MADE_WITHOUT_WRITING : is_listed(G) || G isa HOLDS_WHAT_IT_CALLS) &&
                 takes_one(G, writable) && return not_known(asked, " hands an array it is given to `", G, "`, and it is not known that this only reads it")
         end

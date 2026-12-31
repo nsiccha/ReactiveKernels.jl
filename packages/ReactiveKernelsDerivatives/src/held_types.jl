@@ -303,7 +303,7 @@ function before_a_throw(code::Core.CodeInfo)
 end
 "Whether what the compiler has built in gives the same for operands of the types `As` and `Bs`, up to the type of what it hands on."
 function flows_on(f, As, Bs)
-    of(T) = Base.isType(T) ? only(T.parameters) : nothing
+    of(T) = Base.isType(T) ? named_type(T) : nothing
     if f in (isa, typeassert)
         S, T = of(As[2]), of(Bs[2])
         return S !== nothing && T !== nothing && (As[1] <: S) == (Bs[1] <: T) && all(isconcretetype, (As[1], Bs[1]))
@@ -324,7 +324,7 @@ const ONLY_HAND_ON = known_names(Core, (:typeof, :tuple, :svec, :apply_type, :if
 # Half of a triangle or of a `Symmetric` does not count. What stands there differs between the two, and between versions of Julia.
 
 const HalfRead = Union{LinearAlgebra.AbstractTriangular,Symmetric,Hermitian}
-has_a_half(T) = T <: HalfRead || has_parameters(T) && any(p -> p isa Type && has_a_half(p), T.parameters)
+has_a_half(T) = T <: HalfRead || has_parameters(T) && any(p -> p isa Type && has_a_half(p), parameters_of(T))
 "Whether something of the type `A` can store other numbers than the same value as a `B`. `parent` of a `Diagonal` is its vector."
 function is_other_storage(A, B)
     # What `iterate` gives is `nothing` or a tuple.
