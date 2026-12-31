@@ -22,7 +22,11 @@ On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong 
 
 ## A range times a number
 
-On Julia 1.12.7 with registered Enzyme 0.13.244, the slope of a range times a number is 0, without an error. `benchmark/repro_enzyme_range_times_number.jl` shows this in plain Julia: `E = a .* (1:4); E[1] + 2.0 * E[4]` has the slope 9 in `a`, and Enzyme gave 0 in reverse and in forward mode. A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope, with `prepare` and with `prepare_nonallocating`. The `dogfood` line of Enzyme gives 9 (`e990d16e` with library `22b9389b`).
+With registered Enzyme 0.13.244, the slope of a range times a number can be 0 without an error. `benchmark/repro_enzyme_range_times_number.jl` shows this in plain Julia: `E = a .* (1:4); E[1] + 2.0 * E[4]` has the slope 9 in `a`, and Enzyme gave 0 at `a = 0.0`, `0.4`, `1/3` and `1.234567`, but 9 at `pi / 10`. The result was the same in reverse and in forward mode, on Julia 1.10.12 and 1.12.7, and for `a * (1:4)` and `range(a; step = a, length = 4)`.
+
+It depends on the number because Julia looks for a fraction of whole numbers up to 2^24 that equals `a`. If there is one, Julia makes the range from these whole numbers, and Enzyme loses the slope. So numbers written by hand are often affected, a start at zero too, and numbers from a sampler seldom.
+
+A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope, with `prepare` and with `prepare_nonallocating`. In the script, the `dogfood` line of Enzyme is right in every case (`e990d16e` with library `22b9389b`). [The repair](https://github.com/nsiccha/Enzyme.jl/commit/612fb5707e702f29010f9a21baed38bead7d7d5a) gives Enzyme a rule for such ranges.
 
 ## Plate cells that find their indices with a passed function
 
