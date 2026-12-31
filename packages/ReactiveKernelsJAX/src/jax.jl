@@ -18534,8 +18534,8 @@ right shape and a check that fails where the function runs. The same holds for
 `findmax(x)` and `findmin(x)`. One case still stops the trace of an empty `x`:
 such an extremum in a module with `runtime_checks = :nan` or `:checkify` that
 has no other check, as a check would make it need the JAX fork named below.
-`first(x)`, `last(x)` and `rows[1]` of rows the kernel computes do bring a
-check, so there they need that fork.
+`first(x)`, `last(x)`, and `rows[1]` or `rows[end]` of rows the kernel computes
+do bring a check, so for an empty array they need that fork there.
 
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
@@ -18550,8 +18550,16 @@ Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
 `checkify` (numerical failures, or a runtime check in the modes `:nan` and
 `:checkify`). No JAX release has them. [`jax_requirements`](@ref) gives the
-commit of our fork that does. The module checks for `has_error` on import. See also
+commit of our fork that does. The module checks for `has_error` on import and
+raises an `ImportError` without it. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
+A module whose only checks are those of `first(x)`, `last(x)`, `rows[1]` and
+`rows[end]` above imports on a JAX release too. There it runs without
+`checkify`, and raises that error where JAX traces such a read of an empty
+array, also in an arm that is not taken. The refusal on import stays where such a
+read is in a custom derivative rule, whose check runs through `checkify` in the
+rule, for a procedure, for a row read in an arm of the kernel itself, and for the
+rows of the entries that a mask selects, which may be none.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.
 
@@ -19313,7 +19321,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     end
     push!(lines, header)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
-    _jax_checkified(mod) && _jax_checkify_helpers!(mod)
+    _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
     _each(_jax_check_placeholders, mod.helpers)
@@ -19737,6 +19745,7 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                 Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(q.want, wants)])
         end
     end
+    _jax_end_access_report!(mod)
     _jax_empty_reduction_report!(mod)
     for b in blocks
         push!(bodies, b isa String ? b : _jax_entry_text(mod, b, rejecting))

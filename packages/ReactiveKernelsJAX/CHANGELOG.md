@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.55
+
+- **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,
+  `last(x)` or the first or last row the kernel computes, such as `rows[1]`,
+  refused every JAX release on import. A module that has no other check imports
+  again and runs there for arrays with entries.
+- **Changed:** such a module raises the `ImportError` that names our JAX fork
+  when JAX traces one of these reads of an empty array, also in a branch that is
+  not taken. `jax_has_checks` stays `true` and `jax_requirements` still names
+  the fork, which the empty case needs.
+- **Unchanged:** every other module that has a check still refuses on import. So
+  do a checked custom derivative rule, also with only `first(x)` in it, a
+  procedure, `rows[1]` in a branch of the kernel itself, and `rows[1]` of the rows
+  of `x[x .> 0]`, which may be none.
+- **Changed:** in a module with `first(x) + maximum(y)`, an empty `y` raises this
+  `ImportError` on a JAX release. 0.1.40 raised the message about the empty maximum.
+
 ## 0.1.54
 
 - `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in

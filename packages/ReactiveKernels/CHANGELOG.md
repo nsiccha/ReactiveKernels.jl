@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.486
+
+- `jax_requirements` also names our JAX fork for a module that needs it only
+  for empty arrays. With ReactiveKernelsJAX 0.1.55 such a module imports on a
+  released JAX (see its changelog). The function is unchanged.
+
 ## 0.2.485
 
 - **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over

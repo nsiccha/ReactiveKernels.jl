@@ -33,6 +33,17 @@ With `runtime_checks = :debug_check` it does not. No JAX release has the repaire
 `checkify`, so such a module refuses to import on one. Its error message names the
 same requirement.
 
+One kind of module imports on a JAX release and needs the fork only for empty arrays
+(ReactiveKernelsJAX 0.1.55): its only checks are those of `first(x)`, `last(x)`,
+and the first or last of the rows the kernel computes, such as `rows[1]`.
+It raises the same error when JAX traces such a read of an empty array, which can
+be late in a run. JAX traces both branches of a `jax.lax.cond`, so this happens
+also in the one that is not taken. If your arrays can be empty, install the fork.
+
+These still refuse to import: a checked custom derivative rule, also with only
+`first(x)` in it, a [procedure](procedures.md), `rows[1]` in a branch of the
+kernel itself, and `rows[1]` of rows that may be none, as those of `x[x .> 0]`.
+
 For a checked density with a Gamma CDF in a plate, install the revision
 listed by `jax_requirements` from ReactiveKernels 0.2.380 or later. Older
 revisions of the fork can pass the import check and still fail when rows
