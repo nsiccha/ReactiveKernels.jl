@@ -90,7 +90,7 @@ end
 const COLUMNS_IN_A_PASS = 4
 function from_numbers(alone, b::Builder, x::Symbol, reads::Int)
     s = get(b.definitions, x, nothing)
-    s isa Statement && s.dotted && any(f -> f === s.f, (+, -, *, /)) && b.types[x] === Vector{Float64} || return false
+    s isa Statement && s.dotted && is_one_of(s.f, (+, -, *, /)) && b.types[x] === Vector{Float64} || return false
     any(step -> step === s, b.steps) && reads_of(b, x) == reads && alone(x) || return false
     all(s.args) do a
         T = atom_type(b, a)
