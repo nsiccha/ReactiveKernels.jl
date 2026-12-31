@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `gradient_kernel` accepts a write into a vector made at the call, such as
+  `mul!(zeros(n), A, q)`, `copyto!(zeros(n), q)` and `map!(abs2, zeros(n), q)`.
+  It also takes `softmax(q)` and `circshift(q, k)` on dense floating-point vectors.
+  A call that writes into an input or a shared vector is still refused.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.

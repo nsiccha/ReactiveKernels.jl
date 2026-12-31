@@ -36,6 +36,7 @@ const FILES = [
     "behind_loops.jl",
     "beta_ends.jl",
     "own_writes.jl",
+    "fresh_destinations.jl",
     "writes_among_operands.jl",
     "bare_lines.jl",
     "set_in_an_expression.jl",

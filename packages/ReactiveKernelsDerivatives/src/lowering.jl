@@ -366,6 +366,10 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
     atoms = Any[lower!(b, s, a) for a in args]
     in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
+    if !dotted && b.forward && writes_fresh(f)
+        value = on_fresh_array!(b, s, f, args, atoms)
+        value === nothing || return value
+    end
     apply!(b, f, ref, atoms, dotted)
 end
 
