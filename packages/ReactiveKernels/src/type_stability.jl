@@ -458,7 +458,10 @@ const _OPEN_FIELD_WARNING =
     "type stands in a field declared with an abstract type, so it can miss a method of that type " *
     "that writes into an array the kernel reads. Declare the field with its full type, such as " *
     "`Vector{Float64}`, or with a type parameter of the struct."
-_reads_open_field(f::_CodeFinding) = f.kind === :root && occursin("getfield(", f.statement)
+# A field has a name. An entry of a tuple has a number, and a captured variable that is assigned
+# again is the `contents` of a `Core.Box`: for neither is there a field to declare.
+_reads_open_field(f::_CodeFinding) =
+    f.kind === :root && occursin(r"getfield\([^,]+, :(?!contents\))", f.statement)
 
 function _uninferred_value_message(u::_UninferredValue; summarized = nothing, detail_limit = 512)
     # Print types without inferring `string(::Any)` over the untyped vector:

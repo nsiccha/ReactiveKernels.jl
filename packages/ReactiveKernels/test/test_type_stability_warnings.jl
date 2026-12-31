@@ -77,6 +77,11 @@ struct Typed{W<:AbstractVector{Float64}}; w::W; end
 @noinline first_weight(m, v) = (m.w[1] * v)::Float64
 either(flag) = flag ? 1 : 2.0
 @noinline one_of_two(flag, v) = (Base.inferencebarrier(either(flag)) * v)::Float64
+@noinline function captured(v)
+    total = 0.0
+    foreach(x -> (total += x), (v, v))
+    total::Float64
+end
 end
 
 @testset "a field of an abstract type is named as a way to a wrong generated gradient" begin
@@ -93,6 +98,9 @@ end
     # Another call that is not type stable has no such field.
     other = ask(M.one_of_two, Bool, Float64)
     @test !isempty(other) && !occursin("gradient_kernel", said(other))
+    # A captured variable that is assigned again is read with `getfield` too.
+    boxed = ask(M.captured, Float64)
+    @test any(f -> occursin("getfield(", f.statement), boxed) && !occursin("gradient_kernel", said(boxed))
     @test_logs (:warn, r"`gradient_kernel` can be wrong too") RK._report_type_stability((), open, :warn)
 end
 
