@@ -1,4 +1,4 @@
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
 
 # A destructuring `(a, b, …) = f(x…)` of an opaque call inside an authored
 # plate cell, or inside a kernel the cell calls, binds each element as Julia
@@ -197,6 +197,19 @@ end
     out = s + q
     return out
 end
+# A block that computes something from `x` alone, as the loop of a gradient does.
+@kernel _cd_top_block(x::Vector{Float64}, a::Float64) = begin
+    (s, q) = begin
+        n = length(x)
+        u = 0.0
+        for k in 1:n
+            u += exp(x[k]) * a
+        end
+        (u, a^2)
+    end
+    out = s + q
+    return out
+end
 
 @testset "a top-level destructuring under bound= caches its data-only nodes" begin
     x = [0.1, 0.2, 0.3]
@@ -230,6 +243,24 @@ end
     branch = prepare(_cd_top_branch; bound = (; x))
     @test branch(0.7) ≈ sum(exp.(x)) * 0.7 + 0.7^2
     @test branch(-0.7) == 1.0
+
+    # The same split where storage is kept between the calls. The root then has other
+    # inputs than its graph's recipe, and preparing it failed.
+    kept = prepare_nonallocating(_cd_top, 0.7; bound = (; x))
+    _CD_DATA_RUNS[] = 0
+    for a in (0.7, -0.4, 1.1)
+        @test kept(a) ≈ reference(x, a)
+    end
+    @test _CD_DATA_RUNS[] == 0
+    @test prepare_nonallocating(_cd_top, 0.7; bound = (; x = Float64[]))(0.7) ≈ 0.7^2
+    @test prepare_nonallocating(_cd_top_density, 0.7; bound = (; x))(0.7) ≈ reference(x, 0.7)
+    @test_throws BoundsError prepare_nonallocating(_cd_top_short, 0.7; bound = (; x))(0.7)
+    @test prepare_nonallocating(_cd_top_gathered, v; bound = (; rows))(v) ≈ sum(exp.(v[rows])) * sum(v)
+    @test prepare(_cd_top_block; bound = (; x))(0.7) ≈ reference(x, 0.7)
+    @test prepare_nonallocating(_cd_top_block, 0.7; bound = (; x))(0.7) ≈ reference(x, 0.7)
+    kept_branch = prepare_nonallocating(_cd_top_branch, 0.7; bound = (; x))
+    @test kept_branch(0.7) ≈ sum(exp.(x)) * 0.7 + 0.7^2
+    @test kept_branch(-0.7) == 1.0
 
     # Splitting introduces no run-time dispatch into a concretely typed program.
     strict = ReactiveKernels._with_type_stability(:error, :all) do

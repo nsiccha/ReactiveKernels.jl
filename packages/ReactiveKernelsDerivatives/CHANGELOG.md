@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The gradients that `gradient_kernel` makes for `q[1]`, `q[2:3]`, `effect[group]` and for plates
+  and branches with such reads can be printed by `jax_source`. Needs ReactiveKernelsJAX 0.1.54.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
@@ -12,7 +14,8 @@
   A scale of each row, as in `s .* z`, is computed there in the same way. This is done
   for 64-bit means and scales made of sums, differences, products and quotients, of
   together at most four columns of data, that nothing else reads. Where slopes nearly
-  cancel, their last digits can differ from before.
+  cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.485, which
+  prepares such a loop with bound data for reusable storage.
 
 ## 0.1.15
 
