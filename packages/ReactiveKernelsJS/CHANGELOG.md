@@ -2,7 +2,7 @@
 
 ## 0.1.19
 
-- With ReactiveKernels 0.2.506, `js_source` checks the operand of the
+- With ReactiveKernels 0.2.508, `js_source` checks the operand of the
   minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
   the unsupported negation of a tuple. Use `.-` for elementwise negation.
 
