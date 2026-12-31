@@ -5866,11 +5866,14 @@ Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::
     haskey(memo, key) && return memo[key]
     memo[key] = false
     sources = _jax_recorded_sources(f)
-    call === nothing || (sources = filter(s -> _jax_may_select(s, call), sources))
     # A caller's other callees can reach this same function. Their analysis
     # needs the same summaries of its returned aliases and stores.
     returned = returned === nothing ? _AnyTable() : _jax_function_facts(returned)
-    written = any(sources) do (names, body, mod, vararg, captures)
+    # Asked in this loop: `filter` of a list whose type inference does not know calls `similar`,
+    # which other packages extend.
+    written = _any_of(sources) do source
+        call === nothing || _jax_may_select(source, call) || return false
+        names, body, mod, vararg, captures = source
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
@@ -12137,7 +12140,7 @@ end
 # `T` without what is not known of an array: a view, a range, a `BitVector` and a `Vector` are
 # all one array in JAX, and `T` can name another of them than Julia has.
 function _jax_any_array(@nospecialize(T))
-    T isa Union && return Union{map(_jax_any_array, Base.uniontypes(T))...}
+    T isa Union && return Union{_vector(_jax_any_array, Any, Base.uniontypes(T))...}
     T isa UnionAll && return T.var.ub isa Type && _jax_any_array(T.var.ub) !== T.var.ub ? Base.typename(T).wrapper : T
     if Base.isType(T)    # no `DataType` from Julia 1.14 on
         P = _jax_type_parameter(T)
