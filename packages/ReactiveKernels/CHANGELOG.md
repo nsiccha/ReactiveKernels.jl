@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.498
+
+- `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
+  gives several results and computes a part of them from bound data alone, as
+  in `(s, q) = totals(exp.(x), a)` with `x` bound. It stopped with `plate cell
+  recipe 1 is not its graph's recipe 1`; `prepare` accepted the same kernel.
+  Two regressions on bound data beside any statement with several results were
+  refused in the same way.
+
 ## 0.2.497
 
 - **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
