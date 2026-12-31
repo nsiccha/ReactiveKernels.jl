@@ -3770,7 +3770,7 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value}, due = InputChec
     for c in checks, a in c.args
         a isa Value || continue
         id = canon_id(g, a.id)
-        any(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
+        _any_of(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
     end
     _PartialBoundary(bound_values, remaining, prefix, residual, constants,
                      _partial_plate_slots(g, residual, constants), one_object, checks)

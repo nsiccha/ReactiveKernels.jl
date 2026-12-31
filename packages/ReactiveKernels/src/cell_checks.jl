@@ -46,7 +46,7 @@ _checked_cells(@nospecialize(op), over, checks) =
 # again: a cut computes what its checks read, also where nothing else reads it.
 function _shared_cell_checks(spec::KernelSpec, shared)
     lifted = _CellCheck[]
-    any(c -> !_authored_check(c.f), spec.graph.checks) || return spec, lifted
+    _any_of(c -> !_authored_check(c.f), spec.graph.checks) || return spec, lifted
     p = plan(spec)
     g = p.graph
     positions = Dict{ValueId,Int}(canon_id(g, p.have[k].id) => k for k in shared)
@@ -65,7 +65,7 @@ function _shared_cell_checks(spec::KernelSpec, shared)
     left = filter(g.checks) do c
         !_authored_check(c.f) && c in p.checks || return true
         input, args = argument(canon_id(g, c.input)), Any[argument(a) for a in c.args]
-        (ismissing(input) || any(ismissing, args)) && return true
+        (ismissing(input) || _any_of(ismissing, args)) && return true
         push!(lifted, _CellCheck(input, c.f, args))
         false
     end
@@ -99,7 +99,7 @@ function _cell_domain!(over::Vector{Value}, graph::Graph, v::Value)
             k in atomic || _cell_domain!(over, graph, x)
         end
     elseif !(valtype(v) <: Number)
-        any(x -> canon_id(graph, x.id) == canon_id(graph, v.id), over) || push!(over, v)
+        _any_of(x -> canon_id(graph, x.id) == canon_id(graph, v.id), over) || push!(over, v)
     end
     over
 end
@@ -108,7 +108,7 @@ end
 # source like the author's own, so every lowering and target reads it as it reads theirs.
 function _checked_value!(g::Graph, checked::Value, value::Value, c::InputCheck)
     id(v) = canon_id(g, v.id)
-    operands = unique(id, Value[value; Value[a for a in c.args if a isa Value]])
+    operands = unique(id, pushfirst!(Value[a for a in c.args if a isa Value], value))
     # Fixed names: the compiled code of a source is shared by its text.
     name = Dict{ValueId,Symbol}(id(v) => Symbol(:operand_, k) for (k, v) in enumerate(operands))
     source = Expr(:block, _input_check_call(c, (a isa Value ? name[id(a)] : a for a in c.args)...),
@@ -145,14 +145,14 @@ function _read_checked!(g::Graph, recipes::Vector{Recipe}, want::Vector{Value}, 
     # the cell's own statements read of that work.
     common = Set{ValueId}(shared)
     for r in recipes
-        all(in(common), _operand_ids(g, r.inputs)) && union!(common, _operand_ids(g, r.outputs))
+        _all_of(in(common), _operand_ids(g, r.inputs)) && union!(common, _operand_ids(g, r.outputs))
     end
-    if only(checked) in common && !all(a -> id(a) in common, args)
+    if only(checked) in common && !_all_of(a -> id(a) in common, args)
         for r in recipes
-            all(in(common), _operand_ids(g, r.inputs)) && any(in(checked), _operand_ids(g, r.inputs)) &&
+            _all_of(in(common), _operand_ids(g, r.inputs)) && _any_of(in(checked), _operand_ids(g, r.inputs)) &&
                 union!(checked, _operand_ids(g, r.outputs))
         end
-        reads = r -> !all(in(common), _operand_ids(g, r.inputs))
+        reads = r -> !_all_of(in(common), _operand_ids(g, r.inputs))
     end
     readers = Set{Int}(r.id for r in recipes if !(r.id in asked) && reads(r))
     held = unique(Iterators.flatten((
@@ -166,12 +166,12 @@ function _read_checked!(g::Graph, recipes::Vector{Recipe}, want::Vector{Value}, 
         value = g.values[cid]
         replaced[cid] = value!(g, value.name, valtype(value))
         read = Set{ValueId}((cid, (id(a) for a in args)...))
-        after = something(findlast(r -> any(o -> id(o) in read, r.outputs), recipes), 0)
+        after = something(findlast(r -> _any_of(o -> id(o) in read, r.outputs), recipes), 0)
         insert!(recipes, after + 1, _checked_value!(g, replaced[cid], value, c))
     end
     substitute(v) = get(replaced, id(v), v)
     for (k, r) in enumerate(recipes)
-        r.id in readers && any(v -> haskey(replaced, id(v)), r.inputs) || continue
+        r.id in readers && _any_of(v -> haskey(replaced, id(v)), r.inputs) || continue
         recipes[k] = Recipe(r.id, Tuple(_input_list(substitute, r.inputs)), r.outputs, r.op, r.cost,
                             r.cse_key, r.effectful, r.source)
         r.id in eachindex(g.recipes) && (g.recipes[r.id] = recipes[k])
@@ -186,7 +186,7 @@ end
 
 # The step of a scan, whose inputs at the positions `shared` are the same in every step.
 function _prepare_step(spec::KernelSpec, shared)
-    any(c -> !_authored_check(c.f), spec.graph.checks) || return _prepare_inner(spec)
+    _any_of(c -> !_authored_check(c.f), spec.graph.checks) || return _prepare_inner(spec)
     p = plan(spec)
     p = _checked_cell_values(p, (canon_id(p.graph, p.have[k].id) for k in shared))
     _as_inner_program(_deferring_unbound_names, () -> prepare(p))
