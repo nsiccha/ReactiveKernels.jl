@@ -522,6 +522,16 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
         is_discrete(Base.promote_op(f, types...)) && return call!(b, f, ref, args; dotted)
         refuse(own, ": its types are not known")
     end
+    # Julia adds A + B + s * I from the left. Only a binary sum knows
+    # which matrix supplies the size of I and shifts just its diagonal.
+    if f === (+) && !dotted && length(args) > 2 && any(T -> T <: LinearAlgebra.UniformScaling, types) &&
+            any(T -> T <: AbstractMatrix, types) && any(a -> is_active(b, a), args)
+        total = first(args)
+        for i in 2:length(args)
+            total = apply!(b, +, ref, Any[total, args[i]], false)
+        end
+        return total
+    end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         dotted || Base.promote_op(*, types...) !== Union{} || refuse("a product of a ", join(types, ", a "), ", which Julia does not have")
         ordered = dotted ? nothing : in_julias_order!(b, ref, args)
