@@ -302,9 +302,8 @@ function branch_activity_error(err, name, route, input)
     msg = sprint(showerror, err)
     occursin("Unknown object of type Vector{Float64}", msg) || return false
     julia = (VERSION.major, VERSION.minor)
-    if julia == (1, 10) && (route === :direct_plain || (name == "softplus" && route === :direct_reused))
-        method = route === :direct_plain ? r"Failure within method:\s+\(::(ReactiveKernels\.)?PreparedKernel\{" : "NonAllocatingKernel{"
-        return occursin(method, msg) &&
+    if julia == (1, 10) && name == "softplus" && route === :direct_reused
+        return occursin("NonAllocatingKernel{", msg) &&
                occursin(r"Mismatched activity for:\s+store \{\} addrspace\(10\)\*", msg)
     end
     julia == (1, 12) && name == "logistic" || return false
