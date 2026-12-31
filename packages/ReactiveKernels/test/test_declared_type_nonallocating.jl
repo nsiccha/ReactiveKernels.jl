@@ -301,6 +301,18 @@ end
     p::Vector{Int} = round.(x .* 4)
     y = sum(p .+ 1)
 end
+# A logarithm in the assigned expression runs ahead of the loop that the rest of it
+# joins, here with `z`. The array of that loop is then converted.
+@_author_case _author_joined_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = x .* x
+    p::_Halved = 2 .* x .- log.(x .+ 3)
+    y = sum(p) + sum(z)
+end
+@_author_case _single_joined_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = x .* x
+    p::Vector{Float32} = 2 .* x .- log.(x .+ 3)
+    y = sum(p) + sum(z)
+end
 # A selection of a column: the one form whose arguments differ.
 @kernel _author_column(A::Matrix{Float64}, rows::Vector{Int}, k::Int) = begin
     p::_Either = A[rows, k]
@@ -355,6 +367,10 @@ end
                 @test y ≈ expected rtol = 8eps(float(eltype(expected)))
             end
         end
+    end
+    for kernel in (_author_joined_log, _single_joined_log)
+        k = prepare_nonallocating(kernel, first(inputs), A)
+        @test count("_joined_run!", string(code_expr(k))) == 2
     end
     A = reshape(collect(1.0:12.0), 4, 3) ./ 7
     @testset "a selected column" for simplify in (true, false),
