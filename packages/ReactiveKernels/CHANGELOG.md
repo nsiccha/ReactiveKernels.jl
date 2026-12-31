@@ -40,6 +40,11 @@ are recorded in the git history only.
   allocated one at every call or every step. `prepare_into` writes a dotted
   result straight into the destination again (`writes_directly`). Values were
   right in both cases.
+- On Julia 1.14, a `plate` that hands a row or block of a matrix, as in
+  `f(X[i, :], b)`, to a function that only reads it no longer copies it in every
+  cell. Two more checks read Julia's optimized code the same way and work again:
+  which values bound data make once, and which arrays the threads of a gradient
+  share.
 
 ## 0.2.488
 
