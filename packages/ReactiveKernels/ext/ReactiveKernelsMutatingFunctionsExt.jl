@@ -644,10 +644,18 @@ end
 function _cache_apply!(slot::Base.RefValue{S}, op::F, args::Tuple) where {S,F}
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
-    cache = slot[]
+    cache = _type_by_value(op, args) ? nothing : slot[]
     result = _apply_operands!!(cache, op, args)
     _keep_result!(slot, cache, op, result, args)
 end
+
+# Whether the values decide what the result of a step is, where Julia cannot tell
+# its type: `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a `Diagonal` for
+# `c = 0.0`. The array of an earlier call cannot stand for it.
+@inline _type_by_value(op, args) = false
+@inline _type_by_value(::ReactiveKernels._MaterializeStep, ::Tuple{Base.Broadcast.Broadcasted}) = true
+@inline _type_by_value(::ReactiveKernels._MaterializeStep,
+    ::Tuple{Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}}) = false
 
 # A new result becomes the slot's buffer, unless it is an array of the caller.
 @inline function _keep_result!(slot, cache, op, result, args)
