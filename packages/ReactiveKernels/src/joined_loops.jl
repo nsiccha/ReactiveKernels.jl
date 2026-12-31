@@ -371,6 +371,14 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex; ahead = false
     T <: _JoinedNumber || Base.issingletontype(T) || T <: _RwFn
 end
 
+# Whether each operand without fields in `ex` has a type of Julia's or of this
+# package. An author's may have a broadcast of its own, which a loop over the
+# entries skips. TODO `0uozjmb`: steps that join without a call ahead do not ask.
+function _joined_known(ctx::_JoinedContext, ex)
+    _joined_call(ctx, ex) === nothing || return all(k -> _joined_known(ctx, ex.args[k]), 3:length(ex.args))
+    T = ctx.type_of(ex)
+    !(T isa DataType && Base.issingletontype(T)) || _module_root(parentmodule(T)) in (Base, Core, @__MODULE__)
+end
 # `ex` with a name for each call in it that may run ahead; `calls` gets those.
 function _joined_split!(calls, ctx::_JoinedContext, ex)
     call = _joined_call(ctx, ex)
@@ -430,6 +438,7 @@ function _joined_step(ctx::_JoinedContext, statement)
     call = _joined_call(ctx, value)
     (ctx.whole === nothing || _symbol_in(name, ctx.whole) || call === nothing || _joined_ahead(first(call))) &&
         return nothing
+    _joined_known(ctx, value) || return nothing
     calls = _JoinedAhead[]
     rest = _joined_split!(calls, ctx, value)
     empty!(vectors); empty!(reads)

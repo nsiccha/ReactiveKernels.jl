@@ -193,6 +193,32 @@ end
     lp::Float64 = sum(abs2, w) + sum(w)
     out = (rows, lp)
 end
+# A value without fields whose author gave it a broadcast of its own, which reverses.
+struct TurningStyle <: Base.Broadcast.AbstractArrayStyle{1} end
+TurningStyle(::Val{1}) = TurningStyle()
+struct Turning end
+const TURNING = Turning()
+Base.:*(x::Float64, ::Turning) = 2x
+Base.:-(::Turning, x::Float64) = 2 - x
+Base.broadcastable(t::Turning) = t
+Base.axes(::Turning) = ()
+Base.ndims(::Type{Turning}) = 0
+Base.getindex(t::Turning, I...) = t
+Base.Broadcast.BroadcastStyle(::Type{Turning}) = TurningStyle()
+Base.similar(bc::Base.Broadcast.Broadcasted{TurningStyle}, ::Type{T}) where {T} = Vector{T}(undef, length(bc))
+Base.copy(bc::Base.Broadcast.Broadcasted{TurningStyle}) = [bc[i] for i in reverse(eachindex(bc))]
+Base.copyto!(d::Vector{Float64}, bc::Base.Broadcast.Broadcasted{TurningStyle}) = copyto!(d, copy(bc))
+@kernel joined_log_turned(y::Vector{Float64}, s::Vector{Float64}) = begin
+    a = y .* TURNING .- log.(s)
+    lp::Float64 = sum(a .* y) + sum(a)
+end
+@kernel joined_turned_log(y::Vector{Float64}, s::Vector{Float64}) = begin
+    a = TURNING .- log.(s)
+    lp::Float64 = sum(a .* y) + sum(a)
+end
+@kernel joined_log_irrational(y::Vector{Float64}, s::Vector{Float64}) = begin
+    lp::Float64 = sum(π .* y .- log.(s ./ ℯ)) + sum(y)
+end
 # Two steps that may each throw, an undotted sum, and a division by an exponential.
 @kernel joined_two_errors(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
     a = 2 .* y .- log.(s)
@@ -709,6 +735,15 @@ same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
         @test joined_loops(k) == 0
         @test close_to(k(y, s), prepare(kernel)(y, s))
     end
+    # An author's broadcast runs as in plain Julia. Julia's own constants do join.
+    for (kernel, plain) in ((joined_log_turned, () -> y .* TURNING .- log.(s)), (joined_turned_log, () -> TURNING .- log.(s)))
+        turned = plain()
+        @test turned != reverse(turned)
+        @test prepare_nonallocating(kernel, y, s)(y, s) ≈ sum(turned .* y) + sum(turned)
+    end
+    k = prepare_nonallocating(joined_log_irrational, y, s)
+    @test joined_loops(k) == 2
+    @test close_to(k(y, s), prepare(joined_log_irrational)(y, s))
     k = prepare_nonallocating(joined_log_beside, y, s, a)
     @test joined_loops(k) == 1
     @test close_to(k(y, s, a), prepare(joined_log_beside)(y, s, a))

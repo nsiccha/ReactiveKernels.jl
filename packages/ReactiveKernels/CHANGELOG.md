@@ -29,9 +29,11 @@ are recorded in the git history only.
   their sums in one loop, but a `log`, `log1p` or `exp` inside a term, as in
   `sum(-0.5 .* z .^ 2 .- log.(s))`, kept the whole term out of it. Now that call
   alone fills an array in a loop of its own, and the rest of the term joins, if
-  there is another step or a sum to join. Sizes are checked first, and errors
-  stay those of the kernel as written. The total of such a term now adds in the
-  order of the loop, so its last digit can change.
+  there is another step or a sum to join. An empty term still takes no
+  logarithm. If several steps of one loop are wrong, the first one written still
+  throws. A statement that stands between two such steps can now throw before
+  both, as it already could beside steps without a logarithm. The total of such a
+  term now adds in the order of the loop, so its last digit can change.
 
 ## 0.2.484
 
