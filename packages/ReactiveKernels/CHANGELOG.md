@@ -22,6 +22,74 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
+
+## 0.2.488
+
+- **Fixed** two errors since 0.2.471 for kernels with bound data that return an
+  array:
+  - Enzyme's reverse mode raised `IllegalTypeAnalysisException` for such a
+    kernel, called directly or as a step of another kernel. It works again
+    where the kernel's code and declared types show that each call makes the
+    array, or that it was computed at binding, as in `w = exp.(y0)`,
+    `x = q .* w`, a `plate` over arrays, or `[w[i] * q[i] for i in 1:n]`.
+  - A method for a device failed with `type Nothing has no field groups` where a
+    kernel calls such a kernel.
+- An ordinary call no longer looks up those results. It returns several arrays
+  without a table of copies.
+- In a method for a device, a kernel that returns such an array gives another one
+  in each step that calls it. All steps gave the one stored array, which `===`
+  could tell. This costs a copy, except where the only such result stays inside
+  the kernel that calls it. Remeasure tight storage with `storage_needed`.
+- **Known limits:**
+  - Enzyme's reverse mode still refuses other results with an error: `repeat(w)`
+    and arrays inside a list or a `Ref`. Registered Enzyme 0.13.242 also refuses
+    a matrix returned with a column or the `vec` of it, which the `dogfood` line
+    differentiates since `fe200e1fb`. Checked on Julia 1.10.12 with these two.
+    `benchmark/repro_enzyme_address_or_number.jl` and
+    `benchmark/repro_enzyme_constant_copy_reshape.jl` show the two causes with
+    Enzyme alone.
+  - It also refuses results of a function outside Julia, as in `logistic.(w)`,
+    and of an input without a concrete declared type. A package's method can
+    return the stored array there. Declare the type of the result and return a
+    copy: `x::Vector{Float64} = logistic.(w)`, then `copy(x)`.
+  - A call with an empty list of keywords, as in `A * q` written `*(A, q;)`, is
+    refused although its result is new, because the plan does not read that form.
+    Leave out the `;`.
+  - Separately, Enzyme called directly on a kernel with bound data can raise
+    `EnzymeRuntimeActivityError` where it worked with 0.2.470, also if the kernel
+    returns a number. Both Enzyme versions do for a loop inside a dotted call, as
+    in `2.0 .* [w[i] * q[i] for i in 1:n]`, and 0.13.242 does for a `plate` whose
+    bound data choose between branches. `prepare_ad_pullback` differentiates that
+    `plate` with both versions. For the loop, `prepare_ad` on its sum and
+    `prepare_ad_pullback` on its vector work on the `dogfood` line and raise the
+    same error on 0.13.242, as before.
+  - In a method for a device, two steps that call a kernel returning a view of a
+    stored array still get views of the same memory, as before.
+  - A method for a device refuses a kernel that passes on such results of another
+    kernel, or a view of an array stored there, before any step has run. Use the
+    value inside the kernel that calls it, or return a copy as above.
+
+## 0.2.487
+
+- **No bytes per call:** with `prepare_nonallocating`, `copy` of a matrix, of an array of
+  any other rank or of a view of one fills the array of the last call, as that of a vector
+  did. It made a new array in every call, 896 bytes for a 10 × 10 matrix. Another size
+  makes a new array once. An adjoint, a `Diagonal` and a `Symmetric` matrix are still
+  copied anew.
+- The non-allocating extension now requires MutatingFunctions 0.1.16. `copy` of a matrix
+  into a buffer came with its 0.1.14. Since 0.1.10 it also solves with triangular matrices
+  as accurately as Julia, no longer reads a buffer that it has begun to overwrite, as in
+  `sort`, `cumsum`, `quantile` or `*`, and gives a broadcast of numbers back as a number:
+  [changelog](https://github.com/nsiccha/MutatingFunctions.jl/blob/main/CHANGELOG.md).
+
 ## 0.2.486
 
 - The Enzyme extension now checks gradient destinations against bound data

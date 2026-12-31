@@ -257,3 +257,327 @@ end
     @test value ≈ sum(exp.(S) * (-q))
     @test slope ≈ vec(sum(exp.(S); dims = 1))
 end
+
+# Kernels with bound data as steps of others, which run them in place.
+@kernel live_and_stored(q::Vector{Float64}, y0::Vector{Float64}, S::Matrix{Float64}) = begin
+    w = exp.(y0)
+    A = exp.(S)
+    x::Vector{Float64} = q .* w
+    col = Base.maybeview(A, :, 1)
+    flat = vec(A)
+    listed = [w, x]
+    cell = Ref(w)
+    again = repeat(w)
+    chain = 2 .* w
+    held = identity.(fill(w))
+    rows = [w for i in 1:2]
+    nested = [[w, x], [x]]
+    return x, w, A, col, flat, listed, cell, again, chain, held, rows, nested
+end
+const INNER = (; y0 = [0.5, 1.5], S = [0.7 0.2; -0.4 1.1])
+inner(want) = prepare(live_and_stored; want, bound = map(copy, INNER))
+const LIVE, STORED, OTHER = inner(:x), inner(:w), inner((:A, :col))
+const BOTH = inner((:x, :w))
+
+@kernel reads_live(q::Vector{Float64}) = begin; r = LIVE(q); lp::Float64 = sum(r) + sum(q); end
+@kernel reads_stored(q::Vector{Float64}) = begin; r = STORED(q); lp::Float64 = sum(r .* q); end
+@kernel reads_both(q::Vector{Float64}) = begin; (r, s) = BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+@kernel gives_inner(q::Vector{Float64}) = begin
+    r = STORED(q)
+    (A, col) = OTHER(q)
+    chosen = q[1] > 0 ? STORED(q) : LIVE(q)
+    rows = plate(q) do v; STORED([v, v]); end
+    s = r .+ A[:, 1]
+    return r, A, col, chosen, rows, s
+end
+@kernel stored_value(x::Vector{Float64}, seed::Vector{Float64}) = begin
+    y::Vector{Float64} = STORED(x)
+    dx::Vector{Float64} = 0 .* seed
+    return y, dx
+end
+const inner_rule = derivative_rule(stored_value; primal = :y, covector = :seed, cotangents = (x = :dx,))
+
+@testset "a kernel run in place keeps its stored arrays" begin
+    q, w, A = [1.0, 0.5], exp.(INNER.y0), exp.(INNER.S)
+    for want in (:r, :A, :col, :chosen, (:r, :A, :col), (:A, :chosen, :s))
+        f = prepare(gives_inner; want)
+        expected = deepcopy(f(q))
+        foreach(x -> fill!(x, NaN), want isa Tuple ? f(q) : (f(q),))
+        @test f(q) == expected
+    end
+    rows = prepare(gives_inner; want = :rows)
+    foreach(row -> fill!(row, NaN), rows(q))
+    @test rows(q) == [w, w]
+    r, matrix, col = prepare(gives_inner; want = (:r, :A, :col))(q)
+    @test r == w && matrix == A
+    fill!(matrix, 2.0)
+    @test col == [2.0, 2.0]
+    @test STORED(q) == w
+    @test OTHER(q) == (A, A[:, 1])
+    # A derivative rule is called by itself, too.
+    fill!(inner_rule(q), NaN)
+    @test inner_rule(q) == STORED(q) == w
+    # So is the program that `lower_with_ops` gives with the inner kernel spliced in.
+    ast, constants, callables, _ = lower_with_ops(plan(gives_inner); inline_embedded = true)
+    program = compile(ast)
+    given = deepcopy(Base.invokelatest(program, constants, callables, q))
+    foreach(a -> a isa Array{Float64} && fill!(a, NaN), Base.invokelatest(program, constants, callables, q))
+    @test isequal(Base.invokelatest(program, constants, callables, q), given)
+end
+
+# Two calls give two arrays, and one result used twice is one array.
+@noinline alike(a, b) = a === b ? 1.0 : 0.0
+@kernel two_calls(q::Vector{Float64}) = begin; a = STORED(q); b = STORED(q); s::Float64 = alike(a, b); end
+@kernel two_inputs(q::Vector{Float64}) = begin; a = STORED(q); b = STORED(2 .* q); s::Float64 = alike(a, b); end
+@kernel one_call(q::Vector{Float64}) = begin; a = STORED(q); b = a; s::Float64 = alike(a, b); end
+@kernel call_and_view(q::Vector{Float64}) = begin; (A, c) = OTHER(q); (B, d) = OTHER(q); s::Float64 = alike(A, parent(c)) + 10 * alike(A, B) + 100 * alike(A, parent(d)); end
+@testset "a program sees the arrays of separate calls as separate" begin
+    q = [1.0, 0.5]
+    @test STORED(q) !== STORED(q) && STORED(q) == STORED(q)
+    for (kernel, want) in ((two_calls, 0.0), (two_inputs, 0.0), (one_call, 1.0), (call_and_view, 1.0)),
+        f in (prepare(kernel), prepare_nonallocating(kernel, q))
+        @test only(f(q)) == only(f(q)) == want
+    end
+    give = prepare(two_calls; want = (:a, :b))
+    a, b = give(q)
+    fill!(a, NaN)
+    @test b == STORED(q) == exp.(INNER.y0)
+end
+
+@kernel counts_hidden(q::Vector{Float64}, y0::Vector{Float64}, none::Tuple) = begin
+    w = exp.(y0)
+    same_kw = repeat(w; inner = nothing, outer = nothing)
+    same_splat = repeat(w, none...)
+    plus = +(w, none...)
+end
+@testset "what the plan proves about a result" begin
+    q, w = [1.0, 0.5], exp.(INNER.y0)
+    # A result that each call makes is not looked up.
+    @test !occursin("_own_bound_result", string(code_expr(LIVE)))
+    # A dotted call over a `fill` is what that holds, and new rows can be a stored array.
+    for want in (:held, :rows, (:w, :held), (:chain, :w))
+        f = inner(want)
+        expected = deepcopy(f(q))
+        spoil!(x::AbstractArray{Float64}) = fill!(x, NaN)
+        spoil!(x) = foreach(spoil!, x)
+        spoil!(f(q))
+        @test f(q) == expected
+    end
+    # Julia's `repeat(x)` is `x`, so it proves no new array.
+    again = inner((:w, :again))
+    a, b = again(q)
+    @test a === b == w
+    fill!(b, NaN)
+    @test again(q) == (w, w)
+    alone = inner(:again)
+    fill!(alone(q), NaN)
+    @test alone(q) == w
+    # Keywords and splats hide how many arguments a call has.
+    for want in (:same_kw, :same_splat, :plus)
+        f = prepare(counts_hidden; want, bound = (; y0 = copy(INNER.y0), none = ()))
+        fill!(f(q), NaN)
+        @test f(q) == w
+    end
+end
+
+# Methods of Julia's functions for a type of a package can return the array they are given,
+# and so can `*` of one matrix. A stored array reaches the caller that way.
+struct Keep end
+Base.:*(a::Vector{Float64}, ::Keep) = a
+Base.broadcasted(::typeof(*), a::Vector{Float64}, ::Keep) = a
+const KEEP = Keep()
+# A type of Julia can carry the package's: as a type, a parameter or an element.
+const KeepValue = Val{KEEP}
+Base.:*(a::Vector{Float64}, ::Union{Type{Keep},KeepValue,Vector{Keep}}) = a
+@kernel keeps(q::Vector{Float64}, y0::Vector{Float64}, S::Matrix{Float64}, k::Keep, T::DataType, value::KeepValue, none::Tuple) = begin
+    w = exp.(y0)
+    m = exp.(S)
+    kept = w * k
+    twice = w * k * k
+    dotted = w .* k
+    global_kept = w * KEEP
+    unary = *(m, none...)
+    given = q * k
+    by_type = w * T
+    by_value = w * value
+    tags = [Keep() for _ in q]
+    turned = reverse(tags)
+    by_tags = w * turned
+    listed = [v * q[1] for v in w]
+    new = w * listed[1]
+end
+@testset "a method that returns the array it is given" begin
+    data = (; y0 = copy(INNER.y0), S = copy(INNER.S))
+    q, w, m = [1.0, 0.5], exp.(data.y0), exp.(data.S)
+    live = (KEEP, Keep, KeepValue(), ())
+    for (stored, name, one) in ((:w, :kept, true), (:w, :twice, true), (:w, :dotted, true), (:m, :unary, true), (:w, :by_type, true),
+                               (:w, :by_value, true), (:w, :by_tags, true), (:w, :given, false), (:w, :listed, false), (:w, :new, false))
+        both, alone = prepare(keeps; want = (stored, name), bound = data), prepare(keeps; want = name, bound = data)
+        expected = deepcopy(both(q, live...))
+        @test first(expected) == (stored === :w ? w : m)
+        a, b = both(q, live...)
+        @test (a === b) == one
+        @test (b === q) == (name === :given)
+        name === :given && continue
+        fill!(a, NaN); fill!(b, NaN); fill!(alone(q, live...), NaN)
+        @test both(q, live...) == expected
+        @test alone(q, live...) == last(expected)
+    end
+    # Every input of this one is bound, so binding computes it.
+    alone = prepare(keeps; want = :global_kept, bound = data)
+    fill!(alone(q, live...), NaN)
+    @test alone(q, live...) == w
+end
+
+# A number, and an array without a dimension, give a comprehension none, and a dotted call over
+# that gives what it holds.
+@kernel without_dimension(s::Float64, y0::Vector{Float64}) = begin
+    w = exp.(y0)
+    box = [w for _ in s]
+    held = identity.(box)
+    filled = [w for _ in fill(s)]
+    held_filled = identity.(filled)
+    many = [v * s for v in w]
+    new = 2.0 .* many
+end
+@testset "a dotted call over an array without a dimension" begin
+    data = (; y0 = copy(INNER.y0))
+    w = exp.(data.y0)
+    for (name, one) in ((:held, true), (:held_filled, true), (:new, false))
+        both, alone = prepare(without_dimension; want = (:w, name), bound = data), prepare(without_dimension; want = name, bound = data)
+        expected = one ? (w, w) : (w, 6 .* w)
+        a, b = both(3.0)
+        @test (a, b) == expected && (a === b) == one
+        fill!(a, NaN); fill!(b, NaN); fill!(alone(3.0), NaN)
+        @test both(3.0) == expected
+        @test alone(3.0) == last(expected)
+    end
+end
+
+# Of the loops of a comprehension, `1:n` has a dimension. A package's `1:stop`, or a `:` of
+# the module's own, perhaps has none.
+# `*(m;)` is `m`. A plate over numbers alone gives what its only cell gives.
+module OwnColon
+using ReactiveKernels
+const (:) = +
+@kernel sum_for_range(s::Float64, n::Int, y0::Vector{Float64}) = begin
+    w = exp.(y0)
+    boxed = [w for _ in 1:n]
+    held = identity.(boxed)
+end
+end
+struct StopBeforeRange end
+Base.:(:)(a::Int, ::StopBeforeRange) = a
+@kernel ranges_and_plates(s::Float64, n::Int, stop::StopBeforeRange, q::Vector{Float64}, y0::Vector{Float64}, S::Matrix{Float64}) = begin
+    w = exp.(y0)
+    ranged = [w[i] * s for i in 1:n]
+    doubled = 2.0 .* ranged
+    to_length = 2.0 .* [w[i] * q[i] for i in 1:length(q)]
+    boxed = [w for _ in 1:stop]
+    held = identity.(boxed)
+    A = exp.(S)
+    m::Matrix{Float64} = s > 0 ? A : -A
+    same = *(m;)
+    split = plate(q, w) do a, b
+        b > 2 ? a * b : 2.0 * a + 1.0
+    end
+    beside = plate(s, w) do a, b; a * b; end
+    whole = plate(s, Ref(w)) do a, b; b; end
+end
+@testset "loops over a range, a call with an empty keyword list, and plates" begin
+    q, data = [1.0, 0.5], (; y0 = copy(INNER.y0), S = copy(INNER.S))
+    w, A, s = exp.(data.y0), exp.(data.S), 3.0
+    # The value, whether it is the stored array, and whether the plan shows that it is new.
+    for (name, stored, value, one, new) in ((:ranged, :w, n -> s .* w[1:n], false, true), (:doubled, :w, n -> 2s .* w[1:n], false, true),
+                                            (:to_length, :w, n -> 2.0 .* w .* q, false, true), (:held, :w, n -> w, true, false),
+                                            (:same, :A, n -> A, true, false), (:split, :w, n -> ifelse.(w .> 2, q .* w, 2.0 .* q .+ 1.0), false, true),
+                                            (:beside, :w, n -> s .* w, false, true), (:whole, :w, n -> w, true, false))
+        kept = stored === :w ? w : A
+        both, alone = prepare(ranges_and_plates; want = (stored, name), bound = data), prepare(ranges_and_plates; want = name, bound = data)
+        @test any(r -> r.op isa ReactiveKernels._BoundConstant && r.op.value isa ReactiveKernels._BoundStorage && 1 in r.op.value.made, alone.plan.recipes) == new
+        live(k, n) = k(s, n, StopBeforeRange(), q)
+        for n in (name in (:ranged, :doubled) ? (2, 0) : (2,))
+            a, b = live(both, n)
+            @test (a, b) == (kept, value(n)) && (a === b) == one
+            fill!(a, NaN); fill!(b, NaN); fill!(live(alone, n), NaN)
+            @test live(both, n) == (kept, value(n))
+            @test live(alone, n) == value(n)
+        end
+    end
+    own = prepare(OwnColon.sum_for_range; want = (:w, :held), bound = (; data.y0))
+    a, b = own(s, 2)
+    @test a === b == w
+    fill!(a, NaN)
+    @test own(s, 2) == (w, w)
+end
+
+# The reverse derivative of a kernel that returns arrays, by its caller and in place.
+slope(f, q) = (g = zero(q); Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, Enzyme.Duplicated(copy(q), g)); g)
+# Enzyme refuses two kinds of correct code here, each with a reproducer of its own under
+# `benchmark/`: `repro_enzyme_address_or_number.jl` and `repro_enzyme_constant_copy_reshape.jl`.
+# Any other error, and a wrong gradient, fails.
+function slope_or_refusal(f, q)
+    try
+        slope(f, q)
+    catch err
+        text = sprint(showerror, err)
+        err isa Enzyme.Compiler.IllegalTypeAnalysisException && occursin("[1] unsafe_convert", text) &&
+            occursin("[2] pointer", text) && return :address_or_number
+        err isa Enzyme.Compiler.EnzymeNoDerivativeError && occursin("(ijl_reshape_array)", text) &&
+            return :constant_copy_reshape
+        rethrow()
+    end
+end
+@kernel fitted_and_kept(a::Float64, b::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
+    mu = exp.(a .+ b .* x)
+    terms = plate(y, mu) do yi, m; (yi - m)^2; end
+    ll::Float64 = sum(terms)
+    return ll, mu
+end
+@kernel split_by_sign(x::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(x, y) do xi, yi
+        yi > 0 ? xi * yi : 2.0 * xi + 1.0
+    end
+    return cells
+end
+@testset "reverse derivatives through results that may be stored" begin
+    q, w, A = [1.0, 0.5], exp.(INNER.y0), exp.(INNER.S)
+    two, chain = inner((:w, :A)), inner((:x, :chain))
+    # What the plan proves is differentiated: new in each call, or computed at binding.
+    for (f, want) in ((prepare(reads_live), 1 .+ w), (prepare(reads_stored), w), (prepare(reads_both), 1 .+ w .^ 2),
+                      (q -> sum(LIVE(q)), w), (q -> sum(STORED(q) .* q), w),
+                      (q -> (r = BOTH(q); sum(r[1] .* r[2])), w .^ 2),
+                      (q -> (r = two(q); sum(r[1] .* q) + sum(r[2]) * q[1]), w .+ [sum(A), 0]),
+                      (q -> (r = chain(q); sum(r[1] .* r[2])), 2 .* w .^ 2))
+        @test slope(f, q) ≈ want
+    end
+    # Through `prepare_ad`: a fit that is kept beside the gradient, and a plate that the
+    # binding splits by its branches.
+    x, y, seed = [0.5, -1.0, 2.0, 0.25], [1.0, -0.5, 0.75, -2.0], [1.0, -2.0, 0.5, 3.0]
+    backend, slopes = AutoEnzyme(; mode = Enzyme.Reverse), (Ref(NaN), Ref(NaN))
+    fit = prepare_ad(prepare(fitted_and_kept; bound = (; x, y)), backend, 0.1, 0.2; active = (:a, :b), retain = (:mu,))
+    snapshots = map(((0.1, 0.2), (-0.02, 0.13))) do (a, b)
+        mu = exp.(a .+ b .* x)
+        value, _, held = ReactiveKernels.ad_value_gradient_and_retained!(fit, slopes, a, b)
+        @test value ≈ sum(abs2, mu .- y) && held.mu ≈ mu
+        @test [slopes[1][], slopes[2][]] ≈ [sum(2 .* (mu .- y) .* mu), sum(2 .* (mu .- y) .* mu .* x)]
+        held.mu => mu
+    end
+    @test all(((held, mu),) -> held ≈ mu, snapshots)
+    branches = prepare_ad_pullback(prepare(split_by_sign; bound = (; y), want = :cells), backend, seed, x; active = :x)
+    into = fill(NaN, 4)
+    cells, _ = ReactiveKernels.ad_value_and_pullback!(branches, into, seed, x)
+    @test cells ≈ ifelse.(y .> 0, x .* y, 2.0 .* x .+ 1.0)
+    @test into ≈ seed .* ifelse.(y .> 0, y, 2.0)
+    # The others are looked up.
+    again, shapes, cell, lists, nested = inner(:again), inner((:A, :flat)), inner((:cell, :x)), inner(:listed), inner(:nested)
+    for (f, want, known) in ((q -> sum(again(q) .* q), w, :address_or_number),
+                             (q -> (r = cell(q); sum(r[1][] .* r[2])), w .^ 2, :address_or_number),
+                             (q -> (r = lists(q); sum(r[1] .* r[2])), w .^ 2, :address_or_number),
+                             (q -> (r = nested(q); sum(r[1][1] .* r[2][1])), w .^ 2, :address_or_number),
+                             (q -> (r = OTHER(q); sum(r[1]) * q[1] + sum(r[2]) * q[2]), [sum(A), sum(A[:, 1])], :constant_copy_reshape),
+                             (q -> (r = shapes(q); sum(r[1]) * q[1] + sum(r[2]) * q[2]), [sum(A), sum(A)], :constant_copy_reshape))
+        found = slope_or_refusal(f, q)
+        @test found isa Symbol ? found === known : found ≈ want
+    end
+end
