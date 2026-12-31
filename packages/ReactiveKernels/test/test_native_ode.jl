@@ -20,6 +20,8 @@ _ode_scaled_cbrt(t, u, k, c) = [cbrt(k * (t - c)^3)]
 function _ode_saved_loss(solve::S, f::F, u, p, ts, c) where {S,F}
     sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c))
 end
+_ode_second_loss(solve::S, f::F, u, p, ts, c) where {S,F} =
+    sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c)[:, 2])
 function _ode_saved_loss_gradient!(solve::S, f::F, u, p, ts, c, du = zero(u), dp = zero(p),
         dt = zero(ts)) where {S,F}
     Enzyme.autodiff(Enzyme.ReverseWithPrimal, _ode_saved_loss, Enzyme.Active,
@@ -229,6 +231,7 @@ end
             ((_ode_scaled_gap, 1.1, false), (_ode_scaled_gap, 1.0, false),
              (_ode_scaled_cbrt, 1.0, false),
              (_ode_two_gaps, (0.5, 1.0), false), (_ode_two_gaps, (0.5, 1.5), false),
+             (_ode_scaled_gap, 2.0, false), (_ode_two_gaps, (1.0, 2.0), false),
              (_ode_scaled_gap, 1.0, true))
         # With the first time at nextfloat(0.0), it rounds to the start on
         # the solver's scale. The solver saves the start only once.
@@ -269,8 +272,8 @@ end
         @test got.dt ≈ k .* sin.(1e3 .* ts) .- k .* decay atol=2e-5
         @test got.dp[1] ≈ k * sum(decay) atol=2e-5
     end
-    # No verified rate gives `NaN` for the value and that output's slope. Every
-    # other slope is right.
+    # An output without a slope has the slope `NaN`. The value and every other slope
+    # are right.
     @testset "one bad output, $kind" for (kind, limit) in
             ((:pulse, 1.0), (:jump, NaN), (:bend, NaN), (:log, NaN), (:root, NaN))
         u, p, ts = [0.0, 1.3], [0.0, 0.7], [0.31, 0.73, 1.37, 1.9]
@@ -281,7 +284,7 @@ end
         got = _ode_saved_gradient(solve, _ode_beside, u, p, ts, Val(kind))
         plain = _ode_saved_loss(solve, _ode_beside, u, p, ts, Val(kind))
         @test isfinite(plain)
-        @test isequal(got.value, isnan(limit) ? NaN : plain)
+        @test got.value == plain
         @test isnan(got.dt[2]) == isnan(limit)
         for i in eachindex(ts)
             i == 2 && isnan(limit) && continue
@@ -289,6 +292,37 @@ end
         end
         @test got.dp[1] ≈ k * (sum(decay) - length(ts) * g(p[1])) atol=2e-5
         @test got.du ≈ [length(ts), sum(decay) / 1.3] rtol=3e-6
+    end
+    # At the last output the solution ends before a jump, so the limit from there counts.
+    @testset "a last output without a value, $kind" for (kind, limit) in
+            ((:fast, sin(730.0)), (:jump, -0.5), (:bend, 0.0), (:log, NaN), (:root, NaN))
+        u, p, ts = [0.0, 1.3], [0.0, 0.7], [0.31, 0.5, 0.73]
+        k = p[2]
+        g(t) = _ode_beside(t, u, 1.0, Val(kind))[1]
+        decay = 1.3 .* exp.(-k .* ts)
+        right = k .* [g(ts[1]), g(ts[2]), limit] .- k .* decay
+        got = _ode_saved_gradient(solve, _ode_beside, u, p, ts, Val(kind))
+        loss(k) = _ode_saved_loss(solve, _ode_beside, u, [p[1], k], ts, Val(kind))
+        @test isfinite(got.value)
+        @test got.value == loss(k)
+        @test isnan(got.dt[3]) == isnan(limit)
+        for i in 1:(isnan(limit) ? 2 : 3)
+            @test got.dt[i] ≈ right[i] atol=2e-5
+        end
+        @test got.dp[1] ≈ k * (sum(decay) - length(ts) * g(p[1])) atol=2e-5
+        # The first state is linear in `k`.
+        @test got.dp[2] ≈ (loss(k) - sum(decay)) / k - sum(ts .* decay) rtol=1e-5
+        @test got.du ≈ [length(ts), sum(decay) / 1.3] rtol=3e-6
+    end
+    # The first state has no slope at 0.73, but the loss reads only the second one.
+    @testset "a state without a slope that the loss does not use, last=$last" for
+            last in (false, true)
+        u, p, ts = [0.0, 1.3], [0.0, 0.7], last ? [0.31, 0.73] : [0.31, 0.73, 1.37]
+        dt = zero(ts)
+        Enzyme.autodiff(Enzyme.Reverse, _ode_second_loss, Enzyme.Active, Enzyme.Const(solve),
+            Enzyme.Const(_ode_beside), Enzyme.Duplicated(u, zero(u)),
+            Enzyme.Duplicated(p, zero(p)), Enzyme.Duplicated(ts, dt), Enzyme.Const(Val(:log)))
+        @test dt ≈ -0.7 * 1.3 .* exp.(-0.7 .* ts) rtol=1e-5
     end
     # A large state must not make a jump or a bend look smooth.
     @testset "a rate is checked against its own size, $kind from $y0" for (kind, y0) in
@@ -355,7 +389,7 @@ end
         for i in 1:2
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=1e-6
         end
-        @test isfinite(got.dt[3])
+        @test isnan(got.dt[3])
     end
     @testset "a slope at the start is checked along the state" begin
         # `v' = -2v / t - k` from the centre of a ball: v = 0 and v' = -k / 3 there. At

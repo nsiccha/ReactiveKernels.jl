@@ -115,19 +115,16 @@ const _RATE_DISTANCES = (1e-5, 1e-6, 1e-7, 1e-8, 1e-9)
 # At the start and at the end only one side belongs to the solution, and its slope
 # there is the limit of the right-hand side from inside. The value at that one time
 # does not move the solution and can be another, as a wrong number filled in for
-# 0/0. So `rate`, that value, is compared with the right-hand side a little inside
-# (`inward` is 1 or -1) and replaced by the limit if it differs. The limit must then
-# pass the same comparison. Returns whether the slope is confirmed. If not, `rate`
-# is the right-hand side's own value again.
+# 0/0, or none at all. So `rate`, that value, is compared with the right-hand side a
+# little inside (`inward` is 1 or -1) and replaced by the limit if it differs. The
+# limit must then pass the same comparison. Returns whether all slopes are confirmed.
+# A slope that is not becomes `NaN`.
 function _end_rate!(rate, prob, u, p, time, inward, abstol, reltol)
     limit(x) = 10 * (abstol + reltol * abs(x))
-    for _ in 1:2
-        found = _limit_rate!(rate, prob, u, p, time, inward, limit)
-        found === :kept && return true
-        found === :unknown && break
-    end
-    prob.f(rate, u, p, time)
-    false
+    kept = _limit_rate!(rate, prob, u, p, time, inward, limit)
+    all(kept) || (kept = _limit_rate!(rate, prob, u, p, time, inward, limit))
+    rate[.!kept] .= NaN
+    all(kept)
 end
 
 # The value stays if it agrees with the right-hand side at two distances. It also
@@ -152,6 +149,8 @@ end
 # A value that close to the limit stays. Without an estimate the value stays if the
 # right-hand side comes closer to it with each distance.
 #
+# Returns for each state whether its value stays. One that is not finite never does.
+#
 # The states inside follow the slope to be checked. The state at the time itself is
 # not enough: with `-2v / t` at the start zero, where v is zero, it gives the rate
 # zero, whatever the slope of v.
@@ -166,9 +165,9 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
     inside(h) = moved(h, time + inward * h)
     near, next = inside(last(_RATE_DISTANCES)), inside(2 * last(_RATE_DISTANCES))
     open = map(rate, near, next) do r, a, b
-        isfinite(r) && !(abs(a - r) <= limit(r) && abs(b - r) <= limit(r))
+        !(isfinite(r) && abs(a - r) <= limit(r) && abs(b - r) <= limit(r))
     end
-    any(open) || return :kept
+    any(open) || return .!open
     # `jump` is what the time alone changes on the way to the two states, without the
     # part that shrinks with the distance. A limit from a first pass is not `own`: the
     # right-hand side does not have that value at the time.
@@ -177,9 +176,9 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
     jump = 2 .* (moved(h, time) .- near) .- (moved(2h, time) .- next)
     open .&= .!((rate .== own) .& (abs.(beside .- own) .<= limit.(rate)) .&
         (abs.(jump) .<= limit.(rate)))
-    any(open) || return :kept
-    gaps, closer, found = fill(Inf, length(rate)), fill(true, length(rate)), :kept
+    gaps, closer, replaced = fill(Inf, length(rate)), isfinite.(rate), fill(false, length(rate))
     for h in _RATE_DISTANCES
+        any(open) || break
         values = map(inside, (h, 2h, 4h, 8h, 16h))
         for i in eachindex(rate)
             open[i] || continue
@@ -192,12 +191,11 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
                 open[i] && abs(x - y) <= limit(x) || continue
                 open[i] = false
                 abs(x - rate[i]) <= 2.4 * limit(x) && continue
-                rate[i], found = x, :replaced
+                rate[i], replaced[i] = x, true
             end
         end
-        any(open) || return found
     end
-    all(i -> !open[i] || closer[i], eachindex(rate)) ? found : :unknown
+    .!replaced .& (.!open .| closer)
 end
 
 # The next number after `x` in the direction of `d`, not a subnormal one.
@@ -228,12 +226,13 @@ function _with_rates(sol, prob, budget, opts)
     states = [sol.u[_saved_index(sol.t, s)] for s in budget.times]
     rates = map(zero, states)
     foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
-    # At the last output a slope that is not confirmed concerns that time only. It
-    # stays the right-hand side's own value, so that no other slope is lost. At the
-    # start it would move the whole solution, so `_moving_start` fails there.
+    # A slope that nothing confirms is `NaN` and concerns that output's time only
+    # (`_moved`). At the start it would move the whole solution, so `_moving_start`
+    # fails there.
     _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1,
         opts.abstol, opts.reltol)
-    all(rate -> all(isfinite, rate), rates) || _rates_beside!(rates, sol, prob, budget, opts)
+    inner = rates[begin:(end - 1)]
+    all(rate -> all(isfinite, rate), inner) || _rates_beside!(inner, sol, prob, budget, opts)
     foreach(rate -> rate ./= budget.span, rates)
     SciMLBase.build_solution(prob, sol.alg, sol.t, sol.u; sol.retcode, sol.stats,
         interp = SciMLBase.HermiteInterpolation(budget.outputs, states, rates))
@@ -250,8 +249,9 @@ end
 # the state must not count: a large one would hide a jump. An accepted rate is then
 # off by at most 10 / (sqrt(2) - 1), or 24, times the tolerance where the
 # right-hand side has a bend no sharper than `sqrt(abs(t - c))`. Distances that
-# fail are reduced a few times. A rate that none confirms is `NaN`, which the
-# value and the gradient then show.
+# fail are reduced a few times. A rate that none confirms is `NaN`.
+#
+# `rates` leaves out the last output, after which there is nothing (`_end_rate!`).
 #
 # Both sides are taken on the solution's own path, from a second solve that saves
 # the states there. The state at the output is not enough: for `y / t` at zero it
@@ -284,6 +284,18 @@ function _rates_beside!(rates, sol, prob, budget, opts)
         end
     end
     rates
+end
+
+# The state `x` of an output, moved with the output's own time by `d` at `rate`. `d` is
+# zero, so this is `x`, and its derivative in `d` is `rate`. If that is `NaN`, the state
+# has no slope in this time. `x + d * NaN` would lose the value too, so `d` is then
+# multiplied by numbers whose product is not defined: a derivative overflows to
+# infinity in the first or the last three factors and is `NaN` at the zero between them,
+# in both modes. A loss that does not use this state keeps the derivative zero.
+function _moved(x, d, rate)
+    isnan(rate) || return x + d * rate
+    huge = floatmax(d)
+    x + d * huge * huge * huge * zero(d) * huge * huge * huge
 end
 
 # The states of the solution at the times `around`. This solve does not end a step
@@ -623,7 +635,7 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     for i in eachindex(ts)
         u = saved_u[_saved_index(saved_t, times[i])]
         if EnzymeCore.within_autodiff()
-            u = u .+ (Float64(ts[i]) - nodes[i]) .* rates[i]
+            u = _moved.(u, Float64(ts[i]) - nodes[i], rates[i])
         end
         for j in eachindex(u)
             result[i, j] = u[j]

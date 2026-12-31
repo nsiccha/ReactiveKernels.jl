@@ -85,8 +85,8 @@ differentiated in time, so it may jump. At the start and at the last output its
 limit from inside the solve counts, not a different value that it has at that one
 time only. If a few values next to the time do not confirm such a limit, the
 gradient throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the
-start. At the last output the slope in that time is then the right-hand side's
-own value there, and all other slopes are as usual.
+start. An output time without a slope, or without one that the values beside it
+confirm, has the slope `NaN`. The value and all other slopes are as usual.
 
 On Julia 1.10, a gradient whose RHS reads a
 constant that is not plain bits, such as an integer array, a `Symbol`, or a
