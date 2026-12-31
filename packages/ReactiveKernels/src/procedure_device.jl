@@ -27,6 +27,7 @@ _stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stand
 @inline _rw_plain_entries(::ProceduresDevice.DeviceArray{T}) where {T} = _rw_plain_type(T)
 @inline _rw_plain_entries(::ProceduresDevice.Unstored{T,N,S}) where {T,N,S} = S <: ProceduresDevice.DeviceArray && _rw_plain_type(T)
 @inline _rw_plain_entries(x::ProceduresDevice.Wrapped) = _rw_plain_entries(parent(x))
+@inline _rw_plain_entries(x::ProceduresDevice.Within) = _rw_plain_entries(x.array)
 @inline _rw_plain_entries(x::SubArray{<:Any,<:Any,<:ProceduresDevice.DeviceArray,I}) where {I} =
     I <: Tuple{Vararg{Union{_RwPlainIndex,ProceduresDevice.DeviceArray{<:Base.BitInteger}}}} && _rw_plain_entries(parent(x))
 # Lengths that do not meet fail the item. Base's `axes` puts them into a message, which a
