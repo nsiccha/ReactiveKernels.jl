@@ -30,6 +30,20 @@ are recorded in the git history only.
   spurious remainder. These calls now evaluate the rows, as do calls where
   the multiplier for the reverse pass goes out of range. Recompute affected
   values and gradients with the new version.
+- Recheck Gaussian totals and gradients prepared with bound integer data
+  if a coefficient or offset could wrap. For example, with
+  `d = Int64(1) << 61`, a fit for `(b / (d * 4)) .* u` used the opposite
+  sign because it multiplied by `4.0`. Binding now preserves the integer
+  product and the initial sum in `d + e + b`. In `(b + d) * e` and
+  `muladd(d, e, b)` with `b::Float64`, binding now multiplies in
+  floating point even when both `d` and `e` are integers.
+  For a single live integer in `(b + d) * e`, each call checks the
+  sum and product in their promoted types. A call that would wrap
+  uses the original rows. Gathered integers and expressions with
+  several live operands can use the rows even for small values.
+  This costs more, and the cost grows with the number of rows.
+  A product of an integer matrix with a live integer vector is not
+  checked yet, so it can still give a wrong sum if it wraps.
 
 ## 0.2.484
 
