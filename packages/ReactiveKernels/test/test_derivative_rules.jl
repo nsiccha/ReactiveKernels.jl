@@ -733,6 +733,23 @@ end
     @test gradient(xx -> sum(matvec(A, xx) .* w), backend, x) ≈ transpose(A) * w
 end
 
+@kernel known_result_math(x::Float64, y_bar::Float64) = begin
+    y::Float64 = x * x
+    x_bar::Float64 = 2x * y_bar
+    return y, x_bar
+end
+# `_promote_op` of a rule returns the result type inferred when the rule was built. On
+# Julia 1.14 it did not recognise the argument types and inferred the call again.
+@testset "vector derivative rule: its known result type needs no query" begin
+    rule = derivative_rule(known_result_math; primal = :y, covector = :y_bar,
+        cotangents = (; x = :x_bar), name = :known_result)
+    @test ReactiveKernels._promote_op(rule, Float64) === Float64
+    asks(T) = occursin("_return_type",
+        string(only(code_lowered(ReactiveKernels._promote_op, Tuple{typeof(rule),Core.Typeof(T)})).code))
+    @test !asks(Float64)
+    @test asks(Float32)
+end
+
 @testset "vector derivative rule: bare-type callees stay inferable" begin
     # `UnitRange(h1, n)` has two bare-port arguments, so it lowers to the
     # `UnionAll` itself in the operation table. A generated cut body calling

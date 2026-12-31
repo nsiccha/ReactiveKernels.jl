@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.19
+## 0.1.21
 
 - **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
   a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
@@ -12,6 +12,20 @@
   helps only where `gradient_kernel` accepts that type.
   Not found are an array that a helper takes out of a list or a dictionary, a string of a
   package's own type, and a method that is defined after a call with the same type was taken.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
+## 0.1.19
+
+- `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
+  `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
+  Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
 
 ## 0.1.18
 
