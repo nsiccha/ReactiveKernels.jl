@@ -116,7 +116,10 @@ end
 end
 
 # `known` is what was found so far for the functions and children that its code calls.
-function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
+# Every kernel has a type of its own. So the functions that prepare one for a slot are compiled
+# once for all kernels (`@nospecialize`, also below). Otherwise the first use of a method waits
+# until Julia has compiled them again for each of its kernels.
+function _DeviceKernel(@nospecialize(k::PreparedKernel), known = IdDict{Any,Any}())
     k = _device_prepared(k)
     _leave!(known, _held_question(k.constants, known))
     known[:asks] = _asks_for_types(k)
@@ -614,10 +617,11 @@ end
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
 _device_ast(k) = _device_bound_copies(_inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared)), k.plan)
-function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
+function _arena_code(@nospecialize(k::PreparedKernel), constants, callables, known, may_be_one)
     ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.
-    ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
+    own = length(k.callables)
+    ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, own + n), known)
     callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
     get(known, :asks, false) && (ast = _with_answers(_plain_answers(ast, k.lowered_recipes), nothing))
@@ -880,7 +884,7 @@ function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_m
 end
 # A retry would repeat a write, even one in a helper of this kernel.
 # Decide before running the first step, using the original kernel for Julia.
-function _kernel_binding(k, original, known, retry)
+function _kernel_binding(@nospecialize(k), @nospecialize(original), known, retry)
     if !retry
         original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
         _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
