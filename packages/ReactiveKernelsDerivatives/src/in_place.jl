@@ -53,8 +53,8 @@ function value_in_place!(b::Builder, g::InPlace, x)
     T <: g.type || refuse("it takes a ", g.type, " and gets a ", T)
     names = copy(g.scope.names)
     names[g.argument] = x
-    # A step from before is not found again here. It would not show below that this body has it too.
-    forget!(b.calls)
+    # Else a step from before would be found again, and it would not show below that this body has it too.
+    find_none_from_before!(b.calls, b.steps)
     before = length(b.steps)
     value = lower!(b, Scope(names, g.scope.mod, g.body, Symbol[], copy(g.scope.hidden)), g.body)
     steps, results = b.steps[before+1:end], Any[whole(a) for a in leaves(value) if a isa Union{Symbol,Each,Column}]
@@ -63,6 +63,13 @@ function value_in_place!(b::Builder, g::InPlace, x)
     foreach(a -> count_names!(read, a), Any[results; live(Block(steps, results))])
     union!(g.needed, keys(read))
     value
+end
+"From here on no call is found again among `steps`. After `forget!` they would all be entered once more."
+function find_none_from_before!(calls::Calls, steps)
+    empty!(calls.names)
+    calls.seen = length(steps)
+    calls.last = isempty(steps) ? nothing : last(steps)
+    nothing
 end
 "Refused where `g` names a value of the code around it and never needs it: the step that gives it may be dropped, with the error it throws."
 function refuse_unneeded(b::Builder, g::InPlace)
