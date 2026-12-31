@@ -2973,14 +2973,20 @@ one with `input_check!`.
 A plan divided into parts can leave a check to a later one: `input` is known
 before, but another argument is not. Such a check is `owed`, and every plan that
 has all of its arguments runs it, whether it reads `input` or not (`_owe_checks`).
+
+The check of a kernel that another one calls is `called`: `input` is what the call
+gives it. It runs where the caller computes that value too.
 """
 struct InputCheck
     input::ValueId
     f::Any
     args::Tuple
     owed::Bool
+    called::Bool
 end
-InputCheck(input, f, args) = InputCheck(input, f, args, false)
+InputCheck(input, f, args, owed = false) = InputCheck(input, f, args, owed, false)
+# The same check of other values.
+_moved_check(c::InputCheck, input::ValueId, f, args::Tuple) = InputCheck(input, f, args, c.owed, c.called)
 
 # Authored argument contracts are distinct from the shape-only public
 # InputCheck API. The planner retains these even for unused selected formals.
