@@ -123,6 +123,8 @@ function own_data_in(T, found = Any[])
     foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
     found
 end
+# Julia's own `convert(Union{Nothing,Mine}, x)` goes on to the author's `convert(Mine, x)`. So do `Union{Nothing,Mine}[x]` and a variable declared so.
+names_an_own_union(T) = T isa DataType && T <: Type && length(T.parameters) == 1 && Base.unwrap_unionall(only(T.parameters)) isa Union && is_read(T)
 # Nothing can be written into such an array or through it, and Julia's code hands it alone to
 # the methods that read it.
 is_without_memory(T) = T <: AbstractArray && !can_be_written(T)
@@ -1003,6 +1005,7 @@ function julias_writes(f, types, given, veiled, T, asked)
     # and data that a helper reads from a constant often stands in such a place.
     if !calls_nothing_own(f, types, veiled .& given) && !meets_entries(f, types, given)
         for k in looked_at
+            names_an_own_union(types[k]) && return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a union with a type of yours, whose `convert` may write into it")
             for N in own_data_in(types[k])
                 return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a `", nameof(Base.unwrap_unionall(N)),
                     "`, whose methods may write into it")

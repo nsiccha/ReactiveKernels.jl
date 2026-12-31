@@ -462,4 +462,22 @@ end
     @test beside(() -> why_not(:dots_in32), EXTENDS_IT, made) == "taken"
     @test beside(() -> why_not(:dots_in32), EXTENDS_IT, style, made) != "taken"
 end
+# Julia's own `convert` to a union goes on to the one for `Kept`, which writes into the data that the gradient reads again on the way back.
+module ConvertsToAUnion
+using ReactiveKernels
+const V = Vector{Float64}
+struct Kept
+    v::V
+end
+Base.convert(::Type{Kept}, y::V) = (y[1] = 7.0; Kept(y))
+second_of(y) = (k::Union{Nothing,Kept} = y; k.v[2])
+@kernel in_a_helper(q::V, y::V) = begin; s = sum(q .* y); c = second_of(y); lp::Float64 = s * c; end
+@kernel in_the_line(q::V, y::V) = begin; s = sum(q .* y); k = convert(Union{Nothing,Kept}, y); lp::Float64 = s * k.v[2]; end
+end
+@testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line)
+    kernel, q = getglobal(ConvertsToAUnion, name), [0.3, 0.8]
+    @test prepare(kernel)(q, [1.0, 2.0]) == 3.8
+    slopes = try gradient(kernel, q, [1.0, 2.0])[2] catch e; e isa GradientError ? :refused : rethrow() end
+    @test slopes in (:refused, [2.0, 4.0])
+end
 end
