@@ -24,6 +24,7 @@ const FILES = [
     "softplus.jl",
     "stable.jl",
     "axes.jl",
+    "reductions.jl",
     "matrices.jl",
     "what_is_written.jl",
     "static.jl",
