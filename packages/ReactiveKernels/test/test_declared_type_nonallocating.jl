@@ -610,6 +610,38 @@ end
     p::Vector{Int} = round.(x .* 4)
     y = sum(p .+ 1)
 end
+# An undotted step is written under the declared name itself. A sum that reads the
+# name takes the converted entries, not those of the loop that computes the step.
+@_author_case _author_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = x + x
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _author_scaled(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = 2.0 * x
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _single_scaled(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = 0.3 * x
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _single_minus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = x - 0.3 * x
+    q = p .* 2.0
+    y = sum(q) + sum(p)
+end
+@_author_case _single_matrix(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    P::Matrix{Float32} = A + A
+    y = sum(P) + sum(A .* A)
+end
+# These declarations change nothing, so the step and its sum stay one loop.
+@_author_case _same_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float64} = x + x
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _wide_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::AbstractVector = x + x
+    y = 2 * sum(p) + sum(x)
+end
 # A selection of a column: the one form whose arguments differ.
 @kernel _author_column(A::Matrix{Float64}, rows::Vector{Int}, k::Int) = begin
     p::_Either = A[rows, k]
@@ -664,6 +696,10 @@ end
                 @test y ≈ expected rtol = 8eps(float(eltype(expected)))
             end
         end
+    end
+    for kernel in (_same_plus, _wide_plus)
+        k = prepare_nonallocating(kernel, first(inputs), A)
+        @test count("_joined_run!", string(code_expr(k))) == 1
     end
     A = reshape(collect(1.0:12.0), 4, 3) ./ 7
     @testset "a selected column" for simplify in (true, false),
