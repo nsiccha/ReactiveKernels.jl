@@ -16028,6 +16028,8 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
         escape && writable && (buffers[v.code] = (current, false))
         current
     end
+    # Whether `x` is a new array that nothing else reads: `zeros(n)` in `fill!(zeros(n), 1.0)`.
+    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code[x.id])
     function region(start)
         i = start
         while i <= length(ci.code)
@@ -16058,13 +16060,13 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
                 hint = _jax_slot_hint(ci, id)
                 # An expression a single-read call left unbound is bound here.
                 v = _jax_bind!(ctx, hint, value_of_rhs(ctx, st.args[2], value, reference,
-                                                       buffers, splats, fields; hint))
+                                                       buffers, splats, fields; hint, made))
                 slots[id] = v
                 delete!(splats, id)
                 ssa[i] = v
             elseif st isa Expr && st.head === :call
                 ssa[i] = value_of_rhs(ctx, st, value, reference, buffers, splats, fields;
-                                      hint = uses[i] == 1 ? nothing : :t)
+                                      hint = uses[i] == 1 ? nothing : :t, made)
                 _jax_lowered_fields!(fields, i, st, value)
             elseif st isa Expr && st.head in (:meta, :code_coverage_effect, :inbounds, :boundscheck)
                 ssa[i] = nothing
@@ -16079,7 +16081,21 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     end
     region(1)
 end
-function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t)
+# Whether the lowered statement `st` makes a new array.
+function _jax_lowered_new_array(st)
+    Meta.isexpr(st, :call) && st.args[1] isa GlobalRef && isdefined(st.args[1].mod, st.args[1].name) || return false
+    f = getglobal(st.args[1].mod, st.args[1].name)
+    any(g -> g === f, (zeros, ones, fill, similar, copy))
+end
+# The call `f(args...)` in lowered code, whose arguments are `given` there. A function that writes into
+# a new array which only this call has needs no name of it to hand the entries back to (`_jax_writeback!`).
+# That holds for numbers: `copy(rows)` and `fill(row, n)` have the same rows as before.
+Base.@nospecializeinfer function _jax_lowered_call(ctx::_JaxContext, @nospecialize(f), args, given, made)
+    new = Bool[made(a) && v.T isa Type && v.T <: AbstractArray{<:Number} for (a, v) in _zip(given, args)]
+    any(new) || return _jax_call(ctx, f, args)
+    _jax_with_call_arguments(() -> _jax_call(ctx, f, args), ctx, f, Any[n ? Expr(:vect) : nothing for n in new])
+end
+function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t, made = Returns(false))
     rhs isa Expr && rhs.head === :call || return reference(rhs)
     callee = rhs.args[1]
     # In a method with `where T`, Julia can put the static parameter directly
@@ -16094,7 +16110,8 @@ function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, 
         return bind(_jax_lowered_splat(ctx, rhs.args[2:end], value, splats, fields))
     g === Core.kwcall &&
         return bind(_jax_lowered_kwcall(ctx, rhs.args[2:end], value, fields))
-    buffers === nothing && return bind(_jax_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]]))
+    buffers === nothing &&
+        return bind(_jax_lowered_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]], rhs.args[2:end], made))
     if g === Base.materialize! && length(rhs.args) == 3
         dest = reference(rhs.args[2])
         entry = get(buffers, dest.code, nothing)
@@ -16108,7 +16125,7 @@ function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, 
     # These reads compute values without retaining an alias to the buffer.
     escape = !any(f -> f === g, (Base.broadcasted, length, size, eltype, typeof, sum, similar))
     args = _PyVal[value(a, escape) for a in rhs.args[2:end]]
-    result = bind(_jax_call(ctx, g, args))
+    result = bind(_jax_lowered_call(ctx, g, args, rhs.args[2:end], made))
     if ctx.host === nothing && result.T isa Type && result.T <: Array{<:Real} &&
        (any(f -> f === g, (similar, zeros, ones, fill)) ||
         g isa Type && g <: Array && !isempty(args) && args[1].T === UndefInitializer)
@@ -16753,6 +16770,9 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_KernelDestructureEleme
     _jax_destructure_elements(ctx, only(inputs), (I,))
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::typeof(_kernel_destructure_first), inputs) =
     _jax_destructure_elements(ctx, only(inputs), (1,))
+# The same read as a call, where a loop read back from lowered code has `for (i, x) in …`.
+_jax_call_positional(ctx::_JaxContext, ::_KernelDestructureElement{I}, args::Vector{_PyVal}) where {I} =
+    only(_jax_destructure_elements(ctx, only(args), (I,)))
 
 # A bare function identity (`+`, `sum`, `log`): its call on the inputs.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Function, inputs)

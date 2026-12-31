@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.57
+
+- `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
+  also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
+  views have the new entries afterwards, as in Julia.
+- A plain function, one without `@traceable`, can hand a new array of numbers to a function that fills
+  it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
+- `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
+  loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
+
 ## 0.1.56
 
 - **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,
