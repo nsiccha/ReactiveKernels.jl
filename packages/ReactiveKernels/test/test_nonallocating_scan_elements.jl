@@ -93,13 +93,16 @@ end
         @test in_place(k) > 0
         @test headers(k) == 0
     end
-    cad = prepare_ad(c, backend, x, z, u; active = :x)
-    rad = prepare_ad(r, backend, x, u; active = :x)
-    sad = prepare_ad(s, backend, x, u; active = :x)
-    for steps in (u[1:1], u[1:2], u, repeat(u, 3)[1:7]), y in (x, -x)
-        check(c, cad, (y, z, steps), columns_reference(y, a, b, steps))
-        check(r, rad, (y, steps), rows_reference(y, steps))
-        check(s, sad, (y, steps), rows_reference(y, 2 .* steps .+ 1))
+    # A gradient is prepared for the lengths of its inputs.
+    for steps in (u[1:1], u[1:2], u, repeat(u, 3)[1:7])
+        cad = prepare_ad(c, backend, x, z, steps; active = :x)
+        rad = prepare_ad(r, backend, x, steps; active = :x)
+        sad = prepare_ad(s, backend, x, steps; active = :x)
+        for y in (x, -x)
+            check(c, cad, (y, z, steps), columns_reference(y, a, b, steps))
+            check(r, rad, (y, steps), rows_reference(y, steps))
+            check(s, sad, (y, steps), rows_reference(y, 2 .* steps .+ 1))
+        end
     end
     wide = repeat(x, 11)
     wad = prepare_ad(r, backend, wide, u; active = :x)
