@@ -36,21 +36,25 @@ end
 function check(k::K, ad::A, args::T, expected, slope; products = false) where {K,A,T}
     x = first(args)
     before = deepcopy(args)
-    g = fill(NaN, size(x))
+    g = slope isa Tuple ? map(similar, slope) : similar(slope)
+    parts = g isa Tuple ? g : (g,)
+    expected_parts = slope isa Tuple ? slope : (slope,)
     for _ in 1:3
         @test k(args...) ≈ expected
         # A value call with another input must not overwrite the slope's storage.
         k(-x, Base.tail(args)...)
-        fill!(g, NaN)
+        for part in parts
+            fill!(part, NaN)
+        end
         value, dest = ad_value_and_gradient!(ad, g, args...)
         @test value ≈ expected
-        @test dest === g && g ≈ slope
+        @test dest === g && all(isapprox.(parts, expected_parts))
     end
     @test (@allocated k(args...)) == 0
     reuse = !products || isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:constant_shared_callees)
     @test (@allocated ad_value_and_gradient!(ad, g, args...)) == 0 skip = !reuse
-    @test g ≈ slope && args == before
+    @test all(isapprox.(parts, expected_parts)) && args == before
 end
 
 @testset "a scan can read the parent of a row or column directly" begin
@@ -65,22 +69,30 @@ end
         @test calls(code_expr(k), :_array_header!) == 0
     end
     lse(y) = log(sum(exp, y))
+    weights(y) = exp.(y) ./ sum(exp, y)
+    # Changing b changes each emission. z stays fixed as an independent input.
     for steps in (u[1:1], u[1:2], u, repeat(u, 6))
-        cad = prepare_ad(c, backend, x, z, b, steps; active = :x)
-        rad = prepare_ad(r, backend, x, b, steps; active = :x)
+        cad = prepare_ad(c, backend, x, z, b, steps; active = (:x, :b))
+        rad = prepare_ad(r, backend, x, b, steps; active = (:x, :b))
         for y in (x, -x)
             n = length(steps)
             # With z[i,j] = a[i] + b[j], every new column equals the same
             # scalar plus 2b[j]. Only the first scalar depends on y.
             values = lse(y + a) .+ cumsum(steps) .+ (0:n-1) .* lse(a + 2b) .+ lse(2b)
-            slope = n .* exp.(y + a) ./ sum(exp, y + a)
-            check(c, cad, (y, z, b, steps), sum(values), slope)
+            # A change in the emission affects its own score and each later
+            # score. Across n steps there are n*(n-1)/2 such later scores.
+            later = n * (n - 1) ÷ 2
+            dx = n .* weights(y + a)
+            db = n .* weights(2b) .+ later .* weights(a + 2b)
+            check(c, cad, (y, z, b, steps), sum(values), (dx, db))
             state, value = copy(y), 0.0
             for t in steps
                 value += length(y) * (0.5 * sum(state) + sum(b .+ t))
                 state .+= b .+ t
             end
-            check(r, rad, (y, b, steps), value, fill(0.5 * n * length(y), length(y)))
+            dx = fill(0.5 * n * length(y), length(y))
+            db = fill((n + 0.5 * later) * length(y), length(y))
+            check(r, rad, (y, b, steps), value, (dx, db))
         end
     end
 end
