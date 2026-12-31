@@ -4310,8 +4310,7 @@ function _read_bound_constants(@nospecialize(recipes::Tuple), @nospecialize(tabl
     for (j, c) in enumerate(constants)
         if _any_of(x -> x === c, recipes)
             push!(read, j)
-        elseif !(c.source isa _IndexedRowTotal)
-            # Only a slot of its own recipe reads a row total, whatever equals it.
+        else
             value = c.op.value
             _any_of(x -> x === value, table) && return nothing
         end

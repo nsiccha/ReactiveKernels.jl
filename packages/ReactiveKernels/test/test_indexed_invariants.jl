@@ -755,8 +755,8 @@ end
     total = sum(terms)
 end
 
-# Preparation caches `log(size + m)`. The plate then drops its operand `n`,
-# and the plan the count that no recipe reads. The program still reads `n`.
+# Preparation caches `log(size + m)`, and the plate then drops its operand `n`.
+# The count stays, although no recipe reads it. The program still reads `n`.
 @kernel column_beside_sizes(events::Vector{Vector{Bool}}, sizes::Vector{Float64}, n::Int,
                             p::Matrix{Float64}) = begin
     terms = plate(events) do event
@@ -805,7 +805,7 @@ end
     @test length(entry.templates) == 2
     @test all(key -> last(key.key) === (), keys(entry.templates))
 
-    # A bound integer equal to an unread count must not cost the template. The
+    # A bound integer equal to the count must not cost the template. The
     # programs would still be shared, so the template itself is checked.
     sizes = [1.0, 2.0, 3.0]
     for first_n in (99, 7)
@@ -819,6 +819,7 @@ end
             reused = prepare_nonallocating(k, p)
             @test k.f === original.f
             @test reused.f === kept.f
+            @test only(bound_counts(k)) === only(bound_counts(reused)) === 97 + n
             expected = reference(p[:, 2:2], rows(n), false) +
                 p[1, 1] * (sum(log.(sizes .+ m)) + m)
             @test k(p) ≈ reused(p) ≈ expected
