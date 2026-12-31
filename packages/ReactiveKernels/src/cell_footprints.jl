@@ -123,7 +123,8 @@ end
 function _footprint_spell_ends(ex, first = :begin, last = :end)
     ex === :begin && return first
     ex === :end && return last
-    ex isa Expr && ex.head !== :quote || return ex
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
     ex.head === :ref && !isempty(ex.args) ||
         return Expr(ex.head, Any[_footprint_spell_ends(a, first, last) for a in ex.args]...)
     source, indices = ex.args[1], _slice(ex.args, 2:length(ex.args))

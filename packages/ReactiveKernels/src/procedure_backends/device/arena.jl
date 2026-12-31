@@ -349,6 +349,9 @@ end
 @inline _reserved(a::ArenaArray) = a.before < 0
 @inline own_copy(a) = copy(a)
 @inline own_copy(a::StoredArray) = _reserved(a) ? a : copy(a)
+# What `copy` runs for it. SparseArrays has a `copy` for a reshaped sparse matrix, and
+# Julia cannot rule out that this is one, so it would drop the compiled code.
+@inline own_copy(a::Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}) = Base.copymutable(a)
 
 # --- broadcasts -----------------------------------------------------------------
 

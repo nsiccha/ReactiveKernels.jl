@@ -1319,7 +1319,7 @@ end
 _asks_beside(ex) = Meta.isexpr(ex, :call) && ex.args[1] == GlobalRef(@__MODULE__, :_owned_copy_beside)
 function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
     _any_of(_rw_is_operand_name, moved) || return ast
-    signature, body = ast.args
+    signature, body = ast.args[1]::Expr, ast.args[2]::Expr
     params = Symbol[_signature_name(p) for p in signature.args[3:end]]
     there = union!(Set{Symbol}(moved), (params[i] for i in _scan_shared_parameters(op)))
     types = _given_types(op, given)

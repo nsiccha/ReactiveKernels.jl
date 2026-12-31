@@ -2984,7 +2984,8 @@ function _rw_put_names(ex, named)
     for (x, name) in named
         _same_source(x, ex) && return name
     end
-    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert, :meta) && return ex
     Expr(ex.head, Any[_rw_put_names(a, named) for a in ex.args]...)
 end
 _rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside || f === _owned_entries || f === _owned_beside_axes

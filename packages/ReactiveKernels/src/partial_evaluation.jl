@@ -2159,7 +2159,10 @@ function _partial_plate_checks(analysis, arguments, recipe, atomic)
     outside = InputCheck[]
     isempty(inner.checks) && return (; outside, pending = false)
     g = inner.graph
-    positions = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(inner.have))
+    positions = Dict{ValueId,Int}()
+    for i in eachindex(inner.have)
+        positions[canon_id(g, inner.have[i].id)] = i
+    end
     selected = Set(canon_id(g, only(r.outputs).id) for r in analysis.selected)
     pending = false
     for c in inner.checks

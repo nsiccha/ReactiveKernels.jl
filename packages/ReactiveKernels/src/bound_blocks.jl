@@ -153,7 +153,8 @@ function _with_data(x::_BlockParts, ex, data)
         value = get(data, ex, ex)
         return value isa Symbol ? value : _new_part!(x, value)
     end
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     args = copy(ex.args)
     # The name of a keyword stays.
     for k in (ex.head === :kw ? 2 : 1):length(args)
