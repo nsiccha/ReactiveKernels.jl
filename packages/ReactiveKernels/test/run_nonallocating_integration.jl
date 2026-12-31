@@ -110,7 +110,8 @@ end
 using Pkg
 include(joinpath(@__DIR__, "..", "..", "..", "deps", "source_dependencies.jl"))
 
-const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions")
+const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions",
+                  "LogExpFunctions")
 function install()
     root = normpath(joinpath(@__DIR__, "..", "..", ".."))
     # test_batched_nonallocating.jl exercises the reverse-mode gradient path, so
@@ -119,6 +120,7 @@ function install()
     # test_nonallocating_plate_reverse.jl write `@rkppl` models.
     # test_stable_rewrites_nonallocating.jl runs test_stable_rewrites.jl, whose
     # BigFloat oracles call SpecialFunctions.
+    # test_nonallocating_scan_elements.jl loads LogExpFunctions by its own name.
     Pkg.add(collect(PACKAGES))
     # MutatingFunctions comes from the PPL examples' source pin, the revision
     # every setup entrypoint uses.
