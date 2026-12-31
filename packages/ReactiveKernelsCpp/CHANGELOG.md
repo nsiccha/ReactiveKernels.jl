@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.31
+## 0.1.32
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
   `cpp_source` checks how the operand was computed before omitting the broadcast.
@@ -8,6 +8,17 @@
   `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
   If the caller supplies `a`, the multiplication no longer establishes its type.
   A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
+## 0.1.31
+
+- On Windows, `cpp_source` of a kernel with a Fourier transform or `erfcx` works from a git
+  checkout too. Git wrote the C++ files that the exporter reads with Windows line ends, and it
+  stopped with "the vendored pocketfft header lost its leading license comment". An existing
+  checkout needs these files written again: delete `packages/ReactiveKernelsCpp/src/pocketfft`
+  and `packages/ReactiveKernelsCpp/src/faddeeva`, then run `git checkout -- packages/ReactiveKernelsCpp/src`.
+  An installed package was not affected.
+- On Windows, `cpp_library` leaves out `-fPIC`, which clang refuses for the MSVC target. That
+  clang exports a function only if told its name, as in `link_flags = ["-Wl,/EXPORT:energy"]`.
 
 ## 0.1.30
 

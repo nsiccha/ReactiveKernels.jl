@@ -472,11 +472,27 @@ Base.@nospecializeinfer function _kernel_add!(graph::Graph,
                       @nospecialize(ins), @nospecialize(outs), @nospecialize(op),
                       cost, cse_key, effectful,
                       source = _NO_KERNEL_SOURCE, destructured::Bool = false)
-    destructured && length(outs) == 1 || return _add_recipe!(
-        graph, ins, outs, op, cost, cse_key, effectful, source)
+    destructured && length(outs) == 1 || return _scan_fills_other_type(op, outs) ?
+        _kernel_add_converted!(graph, ins, only(outs), op, cost, cse_key, effectful, source) :
+        _add_recipe!(graph, ins, outs, op, cost, cse_key, effectful, source)
     whole = value!(graph, gensym(:destructured_value), Any)
     _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
     _kernel_add_first!(graph, whole, only(outs))
+end
+
+# A `scan` fills an `Array`, its rows in the array its result is assigned to.
+# Where no `Array` has the declared type of that result, as in `p::T = scan(…)`
+# for an author's array type `T`, the scan gets a value of its own and `p` is
+# assigned the finished array: `T`'s conversion reads it whole, once.
+_scan_fills_other_type(@nospecialize(op), @nospecialize(outs)) =
+    op isa _AuthoredScanOp && length(outs) == 1 &&
+    (T = _assigned_type(only(outs)); T isa Type && typeintersect(T, Array) === Union{})
+
+Base.@nospecializeinfer function _kernel_add_converted!(graph::Graph, @nospecialize(ins),
+        output::Value, @nospecialize(op), cost, cse_key, effectful, @nospecialize(source))
+    whole = value!(graph, gensym(:scan_result), Any)
+    _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
+    _add_recipe!(graph, (whole,), (output,), identity, 1.0, nothing, false, whole.name)
 end
 
 # Element `i` of `(a, b, …) = value`: what Julia's lowering binds through

@@ -167,6 +167,52 @@ function _body_loop_statements!(out::Vector{Any}, b::_BodyLowering, body, outer:
     _body_statements!(out, b, statements, scope, own, Set{Symbol}()) !== nothing
 end
 
+# `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements are what
+# `@inbounds` leaves in its place, as generated source writes them. The source with the
+# macro's call again, which Julia reads the same way and which the grammar takes. Marks
+# that do not close in their own block stay, and leave the body to its plain call.
+function _body_inbounds_calls(ex)
+    _body_has_marks(ex) || return ex
+    _body_inbounds_calls(ex, _program_symbol_counts(ex))
+end
+_body_has_marks(ex) = ex isa Expr && ex.head !== :quote && ex.head !== :inert &&
+    (ex.head === :inbounds || any(_body_has_marks, ex.args))
+_body_inbounds_calls(ex, counts) = ex
+function _body_inbounds_calls(ex::Expr, counts)
+    _body_has_marks(ex) && ex.head !== :inbounds || return ex
+    args = Any[_body_inbounds_calls(a, counts) for a in ex.args]
+    ex.head === :block || return Expr(ex.head, args...)
+    # `closed` holds the statements of the last pair of marks that this block closes.
+    out, open, closed = Any[], Int[], nothing
+    for a in args
+        if Meta.isexpr(a, :inbounds, 1) && only(a.args) !== :pop
+            push!(open, length(out) + 1)
+        elseif Meta.isexpr(a, :inbounds, 1) && !isempty(open)
+            first_mark = pop!(open)
+            if only(out[first_mark].args) === true
+                closed = Expr(:block, @view(out[first_mark+1:end])...)
+                resize!(out, first_mark - 1)
+                a = _body_inbounds_call(closed)
+            end
+        end
+        push!(out, a)
+    end
+    # `@inbounds value` leaves `local x = value` between the marks and then `x`. Only the
+    # pair closed in this very block counts, not another macro's call or a nested pair.
+    lines = filter(a -> !(a isa LineNumberNode), out)
+    if closed !== nothing && length(lines) == 2 && lines[2] isa Symbol && counts[lines[2]] == 2 &&
+       Meta.isexpr(lines[1], :macrocall, 3) && lines[1].args[3] === closed
+        marked = filter(a -> !(a isa LineNumberNode), closed.args)
+        if length(marked) == 1 && Meta.isexpr(marked[1], :local, 1) &&
+           Meta.isexpr(marked[1].args[1], :(=), 2) && marked[1].args[1].args[1] === lines[2]
+            return _body_inbounds_call(marked[1].args[1].args[2])
+        end
+    end
+    Expr(:block, out...)
+end
+_body_inbounds_call(ex) =
+    Expr(:macrocall, GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0), ex)
+
 # The variables of a loop, `i` or `(i, x)`, each new in every iteration, or
 # `nothing` for anything else in their place.
 function _body_loop_variables!(scope::Dict{Symbol,Any}, variable)
@@ -529,10 +575,14 @@ function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, sc
     ctx = b.ctx
     own = _BodyLowering(_FusedDecomposition(mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops,
         ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active), b.guards)
+    source = _body_inbounds_calls(source)
     lines = _nonalloc_straight_line(source)
     lines === nothing && return false
-    inner = _body_own_statements!(out, own, source, lines[1], inner, formals)
-    inner !== nothing && _body_assign!(out, own, name, lines[2], inner)
+    called = Any[]
+    inner = _body_own_statements!(called, own, source, lines[1], inner, formals)
+    inner !== nothing && _body_assign!(called, own, name, lines[2], inner) || return false
+    push!(out, Expr(:body_called, called...))
+    true
 end
 
 # The value of `ex` (`_body_value`), after the statements of the blocks and operations
@@ -666,6 +716,12 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         push!(out, Expr(:inbounds, true))
         all(a -> _body_emit!(out, a, env, true), ex.args) || return false
         push!(out, Expr(:inbounds, :pop))
+        return true
+    elseif ex.head === :body_called
+        # An `@inbounds` around the call of a kernel does not reach into the kernel.
+        inbounds && push!(out, Expr(:inbounds, false))
+        all(a -> _body_emit!(out, a, env, false), ex.args) || return false
+        inbounds && push!(out, Expr(:inbounds, :pop))
         return true
     elseif ex.head === :if
         condition = _body_emit_value!(out, ex.args[1], env, inbounds)
@@ -916,6 +972,10 @@ Base.@nospecializeinfer function _body_code(
     end
     b = _BodyLowering(ctx, guards)
     body = Expr(:block, statements..., result)
+    if _body_has_marks(body)
+        body = _body_inbounds_calls(body)
+        statements, result = _nonalloc_straight_line(body)
+    end
     code = Any[]
     # A formal the body assigns is a local that starts as the argument.
     for name in _body_assigned_anywhere!(Set{Symbol}(), body)
