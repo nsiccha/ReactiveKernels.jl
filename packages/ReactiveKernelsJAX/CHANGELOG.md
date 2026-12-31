@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.60
+## 0.1.61
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -18,7 +18,7 @@
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
 
-## 0.1.59
+## 0.1.60
 
 - **Fixed:** `rows[k]` and `rows[ks]` of rows that the kernel computes, such as
   `rows = map(v -> v .* y, x)`, raise `BoundsError` for an index outside them. Before,
@@ -48,6 +48,12 @@
   computed rows in its step now has such a check, unless the prepared indices prove that
   every row exists. With default checks its gradient then needs our JAX fork, which
   `jax_requirements` names. With `:nan` the entry above applies.
+
+## 0.1.59
+
+- **Fixed:** a matrix that a loop only adds to or copies into, as in `A[rows[k], 2] += v[k]`,
+  `P[i, j] = Q[i, j]` or `P[i, i] = 1.0`, keeps its Julia type too. Before, a helper with a separate
+  method for transposed vectors was refused for it after the loop.
 
 ## 0.1.58
 

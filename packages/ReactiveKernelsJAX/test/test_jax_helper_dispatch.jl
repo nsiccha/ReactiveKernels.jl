@@ -126,6 +126,39 @@ end
     P .= a .* P
     plain(P)
 end
+# Loops that only add to or copy into a matrix. The last three are printed as one operation.
+@traceable function added_in_loop(a, b)
+    P = fill(b, 2, 2)
+    v = [a, a * b]
+    for i in 1:2
+        P[i, 1] += v[i]
+    end
+    plain(P)
+end
+@traceable function added_at_index(a, b)
+    P = zeros(2, 2)
+    v = [a, a * b, b]
+    rows = [2, 1, 2]
+    for k in 1:3
+        P[rows[k], 1] += v[k]
+    end
+    plain(P)
+end
+@traceable function copied_in_loop(a, b)
+    P = fill(b, 2, 2)
+    Q = fill(a * b, 2, 2)
+    for i in 1:2, j in 1:2
+        P[i, j] = Q[i, j]
+    end
+    plain(P)
+end
+@traceable function diagonal_in_loop(a, b)
+    P = fill(a * b, 2, 2)
+    for i in 1:2
+        P[i, i] = 1.0
+    end
+    plain(P)
+end
 @traceable first_entry!(P, a) = (P[1, 1] = a; nothing)
 @traceable function stored_by_helper(a, b)
     P = fill(b, 2, 2)
@@ -139,6 +172,7 @@ pick(::typeof(rates), a, b) = turned(a, b)
 picked(a, b) = plain(pick(rates, a, b))
 
 const FORMS = (; written, zeros_written, zeros_branched, zeros_looped, filled_looped, multiplied,
+                 added_in_loop, added_at_index, copied_in_loop, diagonal_in_loop,
                  stored_whole, stored_by_helper, filled, picked)
 for name in keys(FORMS)
     @eval @kernel $(Symbol(:k_, name))(a::Float64, b::Float64) = begin
