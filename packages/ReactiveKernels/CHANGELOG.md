@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.500
+
+- **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
+  argument, declared as `f::typeof(g)` or typed by an example, allocates nothing also where
+  Julia does not inline the call. Each such call found its program at run time and took 32 to
+  528 bytes in three small kernels, the same for 40 entries as for 4,000. On Julia 1.12
+  `@allocated` shows it, because it no longer inlines the call it measures. Values are unchanged.
+
 ## 0.2.499
 
 - **Fixed** wrong results from concurrent calls to the same prepared
