@@ -9514,6 +9514,15 @@ Base.@nospecializeinfer function _jax_nonnegative_result(ctx::_JaxContext, @nosp
     end
     nothing
 end
+# Native Julia's derivative of `sqrt` at 0 is 0, where JAX's is infinite: a scale such as
+# `s * sqrt(1 - rho^2)` at `rho = 1` then has a NaN gradient, infinity times the zero slope
+# of its operand. A zero is its own square root, sign included (`sqrt(-0.0) == -0.0`), and
+# is taken without a slope, so JAX differentiates every order of this by its own rules.
+const _JAX_SQRT = """
+def _rk_sqrt(x):
+    zero = x == 0
+    return jnp.where(zero, jax.lax.stop_gradient(x), jnp.sqrt(jnp.where(zero, 1, x)))
+"""
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
 function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
@@ -9544,7 +9553,9 @@ function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
         lower == 0 && literal === nothing && !x.static &&
             _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
-    code = _JAX_ELEMENTWISE[f] * "(" * x.code * ")"
+    name = f === sqrt && ctx.host === nothing && !x.static && _jax_eltype(x.T) <: AbstractFloat ?
+        _jax_helper!(ctx, "_rk_sqrt", _JAX_SQRT) : _JAX_ELEMENTWISE[f]
+    code = name * "(" * x.code * ")"
     # A broadcast hands its whole operand. Julia's result type then comes
     # from the scalar method, even for matrices with their own log and sqrt.
     _jax_is_array(x.T) || return _jax_result(f, [x], code)

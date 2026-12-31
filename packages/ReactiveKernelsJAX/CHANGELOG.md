@@ -9,6 +9,10 @@
   error. A later plate over `z` stopped with an error about sizes, and so did a plate with
   cells `vcat(x, y)` where one of the two repeats. Modules whose plate arguments all have
   the same number of entries do not change. Export the others again.
+- **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
+  It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
+  gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of
+  `x^0.5` at 0 stays infinite, as in Julia. Export a module again to have this.
 
 ## 0.1.58
 

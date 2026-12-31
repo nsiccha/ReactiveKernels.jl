@@ -55,6 +55,7 @@ const FILES = [
     "test_jax_helper_dispatch.jl",
     "test_jax_changed_lengths.jl",
     "test_jax_static_callee.jl",
+    "test_jax_sqrt_zero.jl",
     "test_jax_specialfunctions.jl",
     "test_jax_statistics.jl",
     "test_jax_search.jl",
