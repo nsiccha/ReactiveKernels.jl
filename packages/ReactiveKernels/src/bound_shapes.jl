@@ -135,7 +135,7 @@ function _bound_shape_literal(x, names::Dict{Symbol,Value}, mod)
     x isa Number && return true
     x isa Symbol && return !haskey(names, x) && _bound_shape_callee(x, mod) isa Number
     x isa Expr && x.head === :call && length(x.args) == 2 &&
-        _bound_shape_callee(first(x.args), mod) in (-, +) &&
+        _identical_in(_bound_shape_callee(first(x.args), mod), (-, +)) &&
         return _bound_shape_literal(x.args[2], names, mod)
     false
 end
@@ -156,7 +156,7 @@ function _bound_shape_throws(x, mod)
     x isa Expr && x.head === :block && !isempty(x.args) &&
         return _bound_shape_throws(last(x.args), mod)
     x isa Expr && x.head === :call &&
-        _bound_shape_callee(first(x.args), mod) in (throw, error)
+        _identical_in(_bound_shape_callee(first(x.args), mod), (throw, error))
 end
 
 # The argument a check returns (`cond ? x : throw(...)`), or `nothing`.

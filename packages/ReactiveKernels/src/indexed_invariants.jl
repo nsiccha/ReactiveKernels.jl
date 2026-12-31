@@ -342,8 +342,7 @@ function _indexed_coordinate_varies(x, outer, inner, definitions, inside,
     alias = _indexed_alias(x)
     alias === nothing || return _indexed_coordinate_varies(alias, outer, inner,
                                                            definitions, inside, seen)
-    if x.head === :call && _cell_array_function(first(x.args)) in
-            (axes, eachindex, length, size)
+    if x.head === :call && _identical_in(_cell_array_function(first(x.args)), (axes, eachindex, length, size))
         return false
     end
     any(a -> _indexed_coordinate_varies(a, outer, inner, definitions, inside,

@@ -3111,7 +3111,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # cell and lift their recipes outside the region that supplies the inputs.
     if ex.head === :do && length(ex.args) == 2
         call = ex.args[1]
-        if _kernel_call_binding(mod, call, locals) in (plate, scan)
+        if _identical_in(_kernel_call_binding(mod, call, locals), (plate, scan))
             return ex, nothing
         end
         # A child with a `do` block is applied, prepared once, on a straight line

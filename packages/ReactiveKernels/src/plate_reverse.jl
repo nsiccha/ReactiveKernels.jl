@@ -1354,7 +1354,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
 end
 
 _pr_is_read(s, st) = s isa _PRCall &&
-    s.f in (Base.Broadcast._broadcast_getindex, _plate_read) &&
+    _identical_in(s.f, (Base.Broadcast._broadcast_getindex, _plate_read)) &&
     _symbol_haskey(st.prepared, s.args[1])
 
 # Reads of active batched operands are active.
@@ -2883,12 +2883,12 @@ function _pr_quotient_bounds!(q, stmts, st, external, invariant)
             s isa _PRCall || return unproved
             _pr_is_read(s, st) && return (1, 0, 0)
             s.f === identity && length(s.args) == 1 && return bound(only(s.args))
-            if s.f in (+, -) && length(s.args) in (1, 2)
+            if _identical_in(s.f, (+, -)) && length(s.args) in (1, 2)
                 parts = NTuple{3,Int}[bound(a) for a in s.args]
                 return (maximum(p -> p[1], parts), maximum(p -> p[2], parts),
                         maximum(p -> p[3], parts) + 53)
             end
-            if length(s.args) == 2 && s.f in (*, _native_mul)
+            if length(s.args) == 2 && _identical_in(s.f, (*, _native_mul))
                 a, b = bound(s.args[1]), bound(s.args[2])
                 return (a[1] + b[1], a[2] + b[2], a[3] + b[3] + 1)
             end
@@ -2935,7 +2935,7 @@ function _pr_checked_reads(stmts, st, linear, written)
             end
         elseif s isa _PRCall && s.f === Base.CartesianIndex && length(s.args) == 1 && s.args[1] === linear
             push!(indices, s.lhs)
-        elseif !(s isa _PRCall && (s.f in (+, -, *, /, _native_mul, abs, abs2) ||
+        elseif !(s isa _PRCall && (_identical_in(s.f, (+, -, *, /, _native_mul, abs, abs2)) ||
                 (s.f === (^) && length(s.args) == 2 && s.args[2] isa Int && s.args[2] >= 0)))
             return nothing
         end

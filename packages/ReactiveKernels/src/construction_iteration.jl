@@ -393,9 +393,17 @@ _runtime_broadcast(f, xs::Array) = Base.inferencebarrier(broadcast)(f, xs)::Arra
 # which Julia compiles for the candidate's own type: one version per operation
 # type of a model, and for a callable that holds a program a hash of all of it,
 # which then also runs. Generic functions and types are identical when equal.
+# An author's callable may also have a `==` or a `hash` by which it equals a
+# function of Julia's and does something else: `f in (*, /)` took it for that one.
 Base.@nospecializeinfer function _identical_in(@nospecialize(x), items::Vector{Any})
     for item in items
         item === x && return true
+    end
+    false
+end
+Base.@nospecializeinfer function _identical_in(@nospecialize(x), @nospecialize(items::Tuple))
+    for i in 1:nfields(items)
+        getfield(items, i) === x && return true
     end
     false
 end

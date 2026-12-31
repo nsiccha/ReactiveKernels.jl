@@ -2637,7 +2637,7 @@ function _ls_read_arg(rhs, index::Symbol)
     parts = _rw_read_parts(rhs)
     parts === nothing && return nothing
     call = parts[2]
-    _rw_resolve(call.args[1], @__MODULE__) in (Base.Broadcast._broadcast_getindex, _plate_read) &&
+    _identical_in(_rw_resolve(call.args[1], @__MODULE__), (Base.Broadcast._broadcast_getindex, _plate_read)) &&
         length(call.args) == 3 && call.args[3] === index && call.args[2] isa Symbol || return nothing
     call.args[2]
 end

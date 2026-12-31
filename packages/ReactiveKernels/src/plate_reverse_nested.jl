@@ -264,7 +264,7 @@ function _pr_expand_group_reads(ast, positions)
         ex isa Expr || return ex
         ex.head === :quote && return ex
         if Meta.isexpr(ex, :call, 2) &&
-                ex.args[1] in (typeof, GlobalRef(Base, :typeof), GlobalRef(Core, :typeof)) &&
+                (ex.args[1] === typeof || ex.args[1] isa GlobalRef && ex.args[1] in (GlobalRef(Base, :typeof), GlobalRef(Core, :typeof))) &&
                 _symbol_haskey(original_types, ex.args[2])
             return Expr(:call, GlobalRef(@__MODULE__, :_pr_broadcast_type), original_types[ex.args[2]])
         end

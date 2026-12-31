@@ -299,7 +299,7 @@ function _split_passes(calls, code, s::Expr, seen)
         f === Core.getfield ? passes(args[1]) &&
             (!(_split_value_type(code, args[1]) <: SubArray) || args[2] == QuoteNode(:parent)) :
         isdefined(Core, :arrayref) && f === Core.arrayref ? passes(args[2]) :
-        isdefined(Core, :memoryrefget) && f in (Core.memoryrefget, Core.memoryrefnew) && passes(args[1])
+        isdefined(Core, :memoryrefget) && _identical_in(f, (Core.memoryrefget, Core.memoryrefnew)) && passes(args[1])
     else
         false
     end

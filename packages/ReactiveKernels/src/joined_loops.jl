@@ -225,10 +225,10 @@ end
 
 # --- which statements join ---------------------------------------------------
 
-const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
+const _JOINED_ARITHMETIC = Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
     _joined_product, _joined_plus, _joined_minus, <, <=, >, >=, ==, !=, !, &, |,
     zero, one, identity, isnan,
-    _rk_div_by_half_of, _rk_div_by_unit_half_of])
+    _rk_div_by_half_of, _rk_div_by_unit_half_of]
 const _JoinedVector = Union{Vector{<:_JoinedNumber},
     SubArray{<:_JoinedNumber,1,<:Vector,<:Tuple{AbstractUnitRange{Int}},true}}
 const _JoinedArray = Union{_JoinedVector,Matrix{<:_JoinedNumber}}
@@ -294,7 +294,7 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex)
     call = _joined_call(ctx, ex)
     if call !== nothing
         f, operands = call
-        f in _JOINED_ARITHMETIC || f === Base.literal_pow && _joined_power(ctx, ex) || return false
+        _identical_in(f, _JOINED_ARITHMETIC) || f === Base.literal_pow && _joined_power(ctx, ex) || return false
         # A division by `exp(x)`: of a matrix `x`, that is the matrix exponential, which
         # no entry of `x` gives.
         if (f === _rk_div_by_half_of || f === _rk_div_by_unit_half_of) && length(operands) > 1
@@ -411,7 +411,7 @@ function _joined_sum(ctx::_JoinedContext, ex)
         vectors = Symbol[_joined_name(ctx, x)]
         value = only(vectors)
     elseif f === Base.sum && length(ex.args) == 3 && ex.args[3] isa Symbol &&
-            _nonalloc_callee(ex.args[2], ctx.prog.ops) in (abs2, abs, identity)
+            _identical_in(_nonalloc_callee(ex.args[2], ctx.prog.ops), (abs2, abs, identity))
         # `sum(abs2, x)`. For any other function the sum over nothing throws.
         vectors = Symbol[_joined_name(ctx, ex.args[3])]
         value = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ex.args[2], only(vectors))

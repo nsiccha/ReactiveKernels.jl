@@ -206,7 +206,7 @@ function _nonalloc_broadcast_constants(ex)
     args = Any[_nonalloc_broadcast_constants(a) for a in ex.args]
     if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
        isdefined(args[1].mod, args[1].name) &&
-       getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+       _identical_in(getglobal(args[1].mod, args[1].name), (Base.Broadcast.broadcasted, _native_broadcasted))
         for i in 3:length(args)
             _nonalloc_constant_operand(args[i]) || continue
             args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
@@ -2335,7 +2335,7 @@ function _traced_update_expr(ex, mod, bindings, target,
         any(isnothing, args) && return nothing
         # logcosh is scalar math too: retaining its stable library call must
         # not prevent a traced update from reusing its owned destination.
-        if !(f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh)
+        if !(_identical_in(f, _TRACED_UPDATE_CALLS) || f === LogExpFunctions.logcosh)
             call = Expr(:call, ref, args...)
             push!(calls, call)
             return call
@@ -5346,7 +5346,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     if node.head === :call && length(node.args) >= 2
         fn = _cell_array_function(node.args[1])
         if length(node.args) == 2 && named(node.args[2]) &&
-                (fn in (size, axes, length, ndims, eltype, firstindex, lastindex, typeof) ||
+                (_identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)) ||
                  fn === _authored_plate_is_axis || fn === _plate_unconditional_root)
             return 0
         end

@@ -545,7 +545,7 @@ function _forwarded_allocation(f, types)
     names, body, mod, trailing = source
     trailing === nothing && Meta.isexpr(body, :call) || return nothing
     maker = first(body.args)
-    maker in (fill, zeros, ones) || return nothing
+    _identical_in(maker, (fill, zeros, ones)) || return nothing
     args = @view body.args[2:end]
     all(a -> a isa Number || a isa Symbol && a in names, args) || return nothing
     (names, Expr(:call, GlobalRef(Base, nameof(maker)), args...), mod)

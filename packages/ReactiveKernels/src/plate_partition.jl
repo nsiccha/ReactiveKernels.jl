@@ -1257,7 +1257,7 @@ function _footprint_inline_reads(r::Recipe, s::Int)
             ex.args[2:end]
         elseif ex.head === :call && length(ex.args) >= 3 && ex.args[2] === source &&
                 !_native_callee_shadowed(ex.args[1], params) &&
-                _cell_binding(ex.args[1], mod) in (Base.view, Base.getindex)
+                _identical_in(_cell_binding(ex.args[1], mod), (Base.view, Base.getindex))
             ex.args[3:end]
         else
             return all(walk, ex.args)
