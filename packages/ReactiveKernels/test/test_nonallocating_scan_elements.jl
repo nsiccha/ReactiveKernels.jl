@@ -68,15 +68,17 @@ end
 value_bytes(k::K, args::A) where {K,A} = @allocated k(args...)
 gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient!(ad, g, args...)
 
-# With `z` constant beside the active carry, `carry .+ z` stops registered Enzyme with an
-# EnzymeRuntimeActivityError, also where every step makes its headers (Julia 1.10.14, Enzyme
-# 0.13.243). Only this error at a known call counts as a broken check. On the development
-# line we require the gradient.
+# Registered Enzyme (0.13.243 and 0.13.244, Julia 1.10.14) allocates the caches of its reverse
+# pass in every call of these gradients. With `z` constant beside the active carry it stops at
+# `carry .+ z` with an EnzymeRuntimeActivityError. It does both also where every step makes its
+# headers. Only this error at a known call counts as a broken check. Enzyme's repair line
+# `dogfood` with its own native library has to give every gradient, in 0 bytes.
+const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
 function is_given(ad, g, args; known)
     try
         ad_value_and_gradient!(ad, g, args...)
     catch e
-        known && !isdefined(Enzyme, :require_dogfood_repairs) && e isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+        known && !ENZYME_REPAIRED && e isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
         return false
     end
     true
@@ -96,7 +98,7 @@ function check(k, ad, args, (expected, slope); known = false)
     @test value_bytes(k, args) == 0
     @test args == before
     given || return @test_broken false
-    @test gradient_bytes(ad, g, args) == 0
+    @test gradient_bytes(ad, g, args) == 0 skip = !ENZYME_REPAIRED
     @test g ≈ slope && args == before
 end
 
