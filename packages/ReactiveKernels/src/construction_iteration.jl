@@ -409,5 +409,14 @@ end
 """`nameof(x)`, dispatched at run time."""
 _nameof(@nospecialize(x)) = Base.inferencebarrier(nameof)(x)::Symbol
 
-"""`parentmodule(x)`, dispatched at run time."""
-_parentmodule(@nospecialize(x)) = Base.inferencebarrier(parentmodule)(x)::Module
+"""
+`parentmodule(x)`, dispatched at run time. Julia has no answer for a union of
+types, which is a callee too (`Union{Int,Float64}.(x)`): that is the module of its
+first part that is not Julia's own (`_julia_function`), and else of its last.
+"""
+function _parentmodule(@nospecialize(x))
+    T = x isa UnionAll ? Base.unwrap_unionall(x) : x
+    T isa TypeVar && return _parentmodule(T.ub)
+    T isa Union || return Base.inferencebarrier(parentmodule)(x)::Module
+    _parentmodule(_julia_function(T.a) ? T.b : T.a)
+end
