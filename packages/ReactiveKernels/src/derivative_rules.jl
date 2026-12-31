@@ -486,10 +486,10 @@ _rule_result(::DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse,Staged,PO,FO,
 @inline @generated function _promote_op(f::DerivativeRule{Name,N,Inputs,Primal,Forward,
         Reverse,Staged,PO,FO,RO,SO,LO,Result}, types::Vararg{Type,K}) where
         {Name,N,Inputs,Primal,Forward,Reverse,Staged,PO,FO,RO,SO,LO,Result,K}
-    # Each argument is `Type{T}` for a type the caller's inference knows.
-    known(A) = A isa DataType && A.name === Type.body.name
-    if Result !== nothing && all(known, types) &&
-            Tuple{map(A -> A.parameters[1], types)...} == Result.parameters[1]
+    # Each argument is the type of one type where the caller's inference knows it.
+    known = map(_type_value, types)
+    if Result !== nothing && !any(isnothing, known) &&
+            Tuple{known...} == Result.parameters[1]
         return Result.parameters[2]
     end
     _promote_op_body(K)

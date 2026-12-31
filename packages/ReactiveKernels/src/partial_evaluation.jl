@@ -3419,6 +3419,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     marker === nothing || _ls_pending_settle!(copied, p, recipes, pending, known, signature,
         marker, marker_signature, nothing, fresh, false)
     changed || return p, ()
+    whole || _bind_indexed_reads!(copied, recipes, known, signature, fresh)
     template = Plan(copied, p.have, p.want, p.recipes, p.producer,
                     p.cost, p.candidates)
     specialized = _partial_subplan(template, p.have, p.want, recipes)
@@ -3555,6 +3556,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             q, speculative = _partial_speculate_bound(split, bound_values, refused)
             q = _partial_bound_statistics(q, bound_values)
             q = _partial_index_runs(q, bound_values)
+            q = _partial_indexed_reads(q, bound_values)
             q, due = _binding_checks(q, bound_values)
             boundary = _partial_boundary(q, bound_values, due)
             hoisted = try
@@ -3770,6 +3772,8 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value}, due = InputChec
     prefix, residual, prefix_owned = _partial_split(p, bound_ids)
     _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
+    # Only the lowering reads a row total (`_partial_indexed_reads`).
+    append!(constants, (only(r.outputs) for r in prefix if r.op isa _IndexedRowTotal))
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
     prefix = Recipe[_shared_data_plate(g, r, r.op, kept, one_object) for r in prefix]
@@ -3851,15 +3855,19 @@ _partial_hoisted(p::Plan, b::_PartialBoundary, values::Tuple) =
 # The zero-input constant recipes carrying one binding's hoisted values into
 # the residual plan. Splitting and fusion can leave synthetic negative ids in
 # the residual, so allocate below those too, not just below graph recipe ids.
-function _partial_constant_recipes(constants::Vector{Value}, @nospecialize(hoisted),
+function _partial_constant_recipes(p::Plan, constants::Vector{Value}, @nospecialize(hoisted),
                                    residual::Vector{Recipe})
     base = _first_fresh_id(residual) + 1
     # A loop, not a comprehension: its closure would be typed by `hoisted` and
     # compiled again for every binding's value types.
-    recipes = Vector{Recipe}(undef, length(constants))
+    recipes = Recipe[]
     for (index, value) in enumerate(constants)
-        recipes[index] = Recipe(base - index, (), (value,), _BoundConstant(hoisted[index]),
-                                0.0, nothing, false)
+        # Its type keys the template. The plan is then as if none was tried.
+        hoisted[index] isa _LiveRowTotal && continue
+        made = get(p.producer, canon_id(p.graph, value.id), nothing)
+        source = made !== nothing && made.op isa _IndexedRowTotal ? made.op : _NO_KERNEL_SOURCE
+        push!(recipes, Recipe(base - index, (), (value,), _BoundConstant(hoisted[index]),
+                              0.0, nothing, false, source))
     end
     recipes
 end
@@ -3946,7 +3954,7 @@ end
 function _partial_residual_plan(p::Plan, b::_PartialBoundary, @nospecialize(hoisted),
                                 residual::Vector{Recipe})
     recipes = isempty(b.constants) ? residual :
-        vcat(_partial_constant_recipes(b.constants, hoisted, residual), residual)
+        vcat(_partial_constant_recipes(p, b.constants, hoisted, residual), residual)
     # Least-squares statistics this binding's residual does not read
     # (`_ls_class_residual`) leave it as if never computed.
     _partial_subplan(p, b.remaining, p.want, _ls_unread_statistics(p.graph, recipes))
@@ -4260,6 +4268,7 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     p, speculative = _partial_speculate_bound(p, bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
+    p = _partial_indexed_reads(p, bound_values)
     p, due = _binding_checks(p, bound_values)
     boundary = _partial_boundary(p, bound_values, due)
     prefix = isempty(boundary.constants) ? nothing :
