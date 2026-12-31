@@ -2,3 +2,8 @@
 name = "docs lint"
 run = ["julia", "--startup-file=no", "docs/lint.jl"]
 timeout_s = 120
+
+[[landing_check]]
+name = "packages that the pinned PPL needs"
+run = ["python3", "-B", ".github/ci-test/check_pinned.py"]
+timeout_s = 60

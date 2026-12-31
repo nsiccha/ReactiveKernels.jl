@@ -107,7 +107,10 @@ runs its functions through `checkify` refuses one: it can report a numerical
 failure (an ODE solve, a factorization with a
 `ReactiveKernels.FactorizationFailure`, a checked distribution argument), or it
 has a runtime check and `runtime_checks = :nan` or `:checkify`. There the
-requirement is a commit of our JAX fork, which needs `git` to install.
+requirement is a commit of our JAX fork, which needs `git` to install. It is
+also the requirement of a module that needs the fork only for empty arrays, as
+one whose only check is that of `first(x)`: that module imports on a released
+JAX and refuses the empty array.
 
 The list holds the packages ReactiveKernels itself writes imports for: `jax`,
 `numpy`, `scipy`, `diffrax` and `equinox`. Add those your own translations import.
