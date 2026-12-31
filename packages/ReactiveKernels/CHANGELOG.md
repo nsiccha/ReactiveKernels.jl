@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.504
+
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
+  or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
+  its entries, as it does for `zeros` and `ones`. The array was made anew in every call, 896
+  bytes at 100 entries. `v` is a plain number: a literal, an argument, or computed from the
+  arguments, and its derivative is part of the gradient. `fill(v, m, n)` and `fill(v, size(x))`
+  are covered too. So the array now belongs to the program: copy it before you keep it.
+- **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
+  runs in every call. Where the array did not leave the helper, only the first call ran it.
+
 ## 0.2.503
 
 - **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
