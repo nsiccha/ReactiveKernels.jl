@@ -30,6 +30,11 @@ are recorded in the git history only.
   and a shorter method that you write yourself still runs as written. A helper that also declares
   the type of its result, or has keywords, still allocates. The array now belongs to the program:
   copy it before you keep it.
+- **Fixed:** the result of a `@traceable` helper with a declared result type, such as
+  `f(x)::Vector{Float32}` or `f(x)::Int`, is converted to it in a kernel of
+  `prepare_nonallocating` too. The kernel left the conversion out, so it returned the body's own
+  type and digits, and no error where the conversion throws one. A helper whose result needs the
+  conversion now allocates.
 
 ## 0.2.504
 

@@ -2050,11 +2050,20 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     signatures = ctx.active.signatures
     any(S -> S === signature, signatures) && return nothing
     push!(signatures, signature)
-    try
-        return _decompose_traceable_source(ctx, f, args, types)
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = try
+        _decompose_traceable_source(ctx, f, args, types)
     finally
         pop!(signatures)
     end
+    d === nothing && return nothing
+    if _converts_result(f, types, d[2])
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+        return nothing
+    end
+    d
 end
 
 # Whether the call decomposed last in `active`, one of `method`, belongs to a
@@ -2099,6 +2108,11 @@ function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}
     end
     n
 end
+
+# Whether a call of `f(x)::T` converts the result of its body, of type `R`, which the
+# recorded body does not say: the call then runs as written.
+_converts_result(@nospecialize(f), types, @nospecialize(R)) =
+    _traceable_result(typeof(f), types...) !== nothing && R !== _static_type(f, types...)
 
 # The method that arguments of `types` call and its recorded source, or `nothing`.
 # The source is the `@traceable` method's. A more specific plain method

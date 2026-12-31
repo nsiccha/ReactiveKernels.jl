@@ -876,3 +876,56 @@ end
     @test prepare_nonallocating(ha_default_replaced_kernel, x)(x) == -x
     @test prepare_nonallocating(ha_default_forwarded_kernel, x)(x) == 3 .+ x
 end
+
+# --- declared result types ---------------------------------------------------
+
+@traceable function ha_declared_loop(x)::Vector{Float32}
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] / 3
+    end
+    out
+end
+@traceable ha_declared_dotted(x)::Vector{Float32} = x ./ 3
+@traceable ha_declared_number(x)::Float32 = x[1] / 3
+@traceable ha_declared_integer(x)::Int = x[1]
+@traceable ha_declared_inside(x) = 3 .* ha_declared_loop(x)
+# The body has these types already.
+@traceable function ha_declared_same(x)::Vector{Float64}
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] / 3
+    end
+    out
+end
+@traceable function ha_declared_abstract(x)::AbstractVector
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] / 3
+    end
+    out
+end
+for helper in (:loop, :dotted, :number, :integer, :inside, :same, :abstract)
+    @eval @kernel $(Symbol(:ha_declared_, helper, :_kernel))(x::Vector{Float64}) = begin
+        y = $(Symbol(:ha_declared_, helper))(x)
+    end
+end
+
+@testset "a helper's result has its declared type" begin
+    x = [1.0, 2.0, 4.0]
+    for (spec, f) in ((ha_declared_loop_kernel, ha_declared_loop), (ha_declared_dotted_kernel, ha_declared_dotted),
+                      (ha_declared_number_kernel, ha_declared_number), (ha_declared_integer_kernel, ha_declared_integer),
+                      (ha_declared_inside_kernel, ha_declared_inside), (ha_declared_same_kernel, ha_declared_same),
+                      (ha_declared_abstract_kernel, ha_declared_abstract))
+        kept = prepare_nonallocating(spec, x)
+        for v in (x, [3.0, 5.0], x)
+            @test isequal(kept(v), f(v))
+            @test typeof(kept(v)) === typeof(f(v))
+        end
+    end
+    @test_throws InexactError prepare_nonallocating(ha_declared_integer_kernel, x)([1.5])
+    # A declared type that converts nothing keeps the array.
+    for spec in (ha_declared_same_kernel, ha_declared_abstract_kernel)
+        @test ha_allocations(prepare_nonallocating(spec, x), (x,)) == 0
+    end
+end
