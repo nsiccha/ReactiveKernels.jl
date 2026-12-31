@@ -467,4 +467,88 @@ end
     @test count[] == 1
 end
 
+# A number can hold an array that its type does not name. A question about that array has Julia's
+# answer too, and the slot does not hand on the storage of an array that such a number still holds.
+struct Untyped <: Real; c::Any end
+struct Optional <: Real; c::Union{Nothing,AbstractVector{Float64}} end
+struct Around <: Real; n::Real end
+struct Entries <: Real; c::Vector{Any} end
+mutable struct Changing <: Real; c::Any end
+struct TwoParts{T,N} <: Real; value::T; parts::NTuple{N,T} end
+of_inner(x::Number) = total_of(x.n)
+of_entry(x::Number) = typeof(x.c[1]) == V ? sum(x.c[1]) : -1.0
+of_first(x) = total_of(first(x))
+untyped(x) = Untyped(x)
+@traceable of_marked(x::Number) = typeof(x.c) == V ? sum(x.c) : -1.0
+@traceable marked_makes(x) = hand_on(total_of, Untyped(2 .* x))
+@kernel of_child(x) = begin; out::Float64 = total_of(x); end
+const child_of_number = KernelCallee(of_child).prepared
+# These ask for no type, so they stay in the slot's storage.
+@traceable makes_untyped(x) = Untyped(2 .* x)
+reads_first(x, later) = sum(x.c) + 0 * sum(later)
+@traceable puts!(x, q) = (x.c = 2 .* q; nothing)
+@traceable function changed(q)
+    x = Changing(q)
+    puts!(x, q)
+    later = 3 .* q
+    sum(x.c) + 0 * sum(later)
+end
+@traceable function each_pass(q)
+    x = Untyped(1 .* q)
+    for _ in 1:3
+        x = Untyped(x.c .+ 1)
+        later = 3 .* q
+        x = later[1] > 1e9 ? Untyped(later) : x
+    end
+    sum(x.c)
+end
+of_big(x::Number) = Float64(typeof(x) === BigFloat ? x : -x)
+of_complex(x::Number) = typeof(x) === ComplexF64 ? real(x) : -1.0
+of_parts(x::Number) = typeof(x) === TwoParts{Float64,2} ? x.value : -1.0
+@kernel numbers_with_arrays(q::V) = begin
+    made::Float64 = total_of(Untyped(2 .* q))
+    given::Float64 = total_of(Untyped(q))
+    optional::Float64 = total_of(Optional(2 .* q))
+    inner::Float64 = of_inner(Around(Untyped(2 .* q)))
+    inner_named::Float64 = of_inner(Around(Poly(2 .* q)))
+    entry::Float64 = of_entry(Entries(Any[2 .* q]))
+    in_list::Float64 = of_first(Real[Untyped(2 .* q), 1.0])
+    in_tuple::Float64 = of_first((Untyped(2 .* q), 1.0))
+    from_function::Float64 = total_of(untyped(2 .* q))
+    handed::Float64 = hand_on(total_of, Untyped(2 .* q))
+    marked::Float64 = of_marked(Untyped(2 .* q))
+    within_marked::Float64 = marked_makes(q)
+    child::Float64 = child_of_number(Untyped(2 .* q))
+    changing::Float64 = total_of(Changing(2 .* q))
+    kept::Float64 = reads_first(makes_untyped(q), 3 .* q)
+    put::Float64 = changed(q)
+    passes::Float64 = each_pass(q)
+    plain::Float64 = sign_of(q[1]) + sum(2 .* q)
+    big_number::Float64 = of_big(big(q[1])) + sum(2 .* q)
+    complex_number::Float64 = of_complex(complex(q[1], 1.0)) + sum(2 .* q)
+    parts::Float64 = of_parts(TwoParts(q[1], (1.0, 0.0))) + sum(2 .* q)
+end
+@testset "A number that holds an array its type does not name: $want" for want in numbers_with_arrays.want_names
+    # The first column is [1, 4].
+    value = get((; given = 5.0, passes = 11.0, plain = 11.0, big_number = 11.0, complex_number = 11.0, parts = 11.0), want, 10.0)
+    @test first(check(numbers_with_arrays, want; in_storage = want in (:plain, :complex_number, :parts))) == value
+    count = Ref(0)
+    tick = FunctionCallee(:tick, x -> (count[] += 1; x))
+    p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value), types = (; n = Float64, value = Float64),
+        body = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(numbers_with_arrays; want), (:q,))])
+    @test prepare_nonallocating(p)(Q[:, 1], 0.0).value == value
+    @test count[] == 1
+end
+@testset "Which numbers are looked into" begin
+    looked_into(T) = (!ReactiveKernels._holds_none(T), ProceduresDevice._of_a_slot(T, :x) !== false,
+        ProceduresDevice._may_hide(T), ProceduresDevice._takes_arrays(T))
+    for T in (Float64, Float32, Int, Bool, BigInt, BigFloat, ComplexF64, Rational{Int}, Rational{BigInt}, Complex{BigFloat},
+            TwoParts{Float64,2}, TwoParts{TwoParts{Float64,2},2}, Union{Float64,Int}, Union{Float64,TwoParts{Float64,2}})
+        @test looked_into(T) === (false, false, false, false)
+    end
+    for T in (Untyped, Optional, Around, Entries, Changing, Real)
+        @test looked_into(T) === (true, true, true, true)
+    end
+end
+
 end

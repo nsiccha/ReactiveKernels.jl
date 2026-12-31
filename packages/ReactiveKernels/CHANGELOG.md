@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.504
+
+- **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
+  without an error, where a number holds an array that the number's type does not name,
+  as in `struct Open <: Real; c::Any; end`. There were two causes:
+  - A question about that array's type was answered for the array of the slot, not for
+    the `Vector` that Julia has. The method now runs such a kernel on Julia's own arrays,
+    which allocates.
+  - The slot handed on the storage of an array that such a number still held, and the
+    next array overwrote it. This needed no question about a type.
+
+  The numbers of Base, `Complex`, `Rational`, and dual numbers with typed fields run as
+  before, without a look at their values.
+
 ## 0.2.503
 
 - **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,

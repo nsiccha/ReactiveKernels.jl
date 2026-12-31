@@ -838,12 +838,15 @@ end
 # Whether an array of type `A` has no array of an arena in it.
 _keeps_no_array(@nospecialize(A)) = A <: StoredArray ? !_array_record(eltype(A)) :
     A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+# The numbers that surely hold no array. Any other type of number is asked for its fields, as
+# every type is: that of `struct Open <: Real; c::Any; end` does not say what it holds.
+const _PlainNumber = Union{Bool,Base.BitInteger,Base.IEEEFloat,BigInt,BigFloat}
 # Whether a value of type `T` may hold an array that its type does not show, as a
 # `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
 # value says how many arrays there are.
 function _may_hide(@nospecialize(T), above = ())
     T <: RecordArray && return _array_record(eltype(T))
-    T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
+    T <: Union{ArenaArray,Arena,SharedArray,Type,_PlainNumber,AbstractString,Symbol,Nothing} && return false
     T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) && any(F -> _may_hide(F, (above..., T)), _held_types(T))
@@ -945,7 +948,8 @@ end
 # of arrays on Julia's heap, or a value with one of them in it.
 function _takes_arrays(@nospecialize(T), above = ())
     T <: RecordArray && return _array_record(eltype(T))
-    T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
+    T <: Union{DeviceArray,ArrayList,Arena,_PlainNumber,AbstractString,Symbol,Type,Nothing} && return false
+    T isa Union && return any(U -> _takes_arrays(U, above), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) || return false
     parts, above = _held_types(T), (above..., T)

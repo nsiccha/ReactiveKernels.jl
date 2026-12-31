@@ -79,7 +79,7 @@ end
 # an array nor a tuple a derivative would not see what the density stores in that arena.
 const _OfASlot = Union{Arena,DeviceArray}
 # What holds no value of a call. The graph of a kernel is large and has no types.
-const _HoldsNone = Union{Type,Module,Method,Expr,Symbol,AbstractString,AbstractChar,Number,Nothing,Missing,Procedures.Procedure,KernelSpec,Graph,Plan}
+const _HoldsNone = Union{Type,Module,Method,Expr,Symbol,AbstractString,AbstractChar,_PlainNumber,Nothing,Missing,Procedures.Procedure,KernelSpec,Graph,Plan}
 # The fields of a value that can hold one: of a function or a kernel, what it has read from
 # around it and what it was given.
 _fields_of_a_call(@nospecialize(T)) = T <: _KernelSource ? (:captures,) : T <: PreparedKernel ? (:constants, :callables) :
@@ -90,6 +90,8 @@ function _of_a_slot(@nospecialize(T), code, inside = ())
     # Also `Union{}`, the entries of an empty array, which is a type of everything.
     T <: _HoldsNone && return false
     T <: _OfASlot && return true
+    # Of a small union, as `Union{Missing,Float32}`, each type can say so.
+    T isa Union && all(U -> _of_a_slot(U, code, inside) === false, Base.uniontypes(T)) && return false
     later = :(_look_later!(open, $code))
     isconcretetype(T) && !(T in inside) && length(inside) < 8 || return later
     held = _parts_of_a_slot(T, code, (inside..., T))
@@ -127,7 +129,7 @@ end
 _address(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
 @generated _holds_one_here(x, open) = _of_a_slot(x, :x)
 # Numbers first: that test alone is quick, and a list without a type often has many.
-@noinline _look_later!(open, @nospecialize(x)) = (x isa Number || x isa _HoldsNone || push!(open, x); false)
+@noinline _look_later!(open, @nospecialize(x)) = (x isa _PlainNumber || x isa _HoldsNone || push!(open, x); false)
 _look_at_entries!(open, x) = (foreach(k -> isassigned(x, k) && _look_later!(open, x[k]), eachindex(x)); false)
 @generated function _without_one_of_a_slot(x)
     held = _of_a_slot(x, :x)
@@ -136,7 +138,7 @@ end
 # With arrays of Julia's own, which a processor then runs the method with, it does.
 @noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative, or of a kernel that asks for the type of an array, is a `", nameof(typeof(x)),
     "` that holds an array of the method, and not that array itself, or a tuple or named tuple of it"))
-@inline _constant(arena, x::Number) = x
+@inline _constant(arena, x::_PlainNumber) = x
 @inline _constant(arena, a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
 @inline _constant(arena, a::SharedArray) = a.array
 @inline _constant(arena, r::Row) = _constant(arena, copy(r))

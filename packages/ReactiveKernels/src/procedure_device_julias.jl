@@ -443,7 +443,7 @@ end
 # A function can be bound under a field name. Follow records and captures, including
 # fields declared as Any, without reading entries of the data or calling getproperty.
 function _held_question(@nospecialize(x), known, seen = nothing)
-    x isa Union{ProceduresDevice._HoldsNone,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
+    x isa Union{ProceduresDevice._HoldsNone,Number,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
     T = typeof(x)
     _user_function(x) && _in_methods(_type_question, T, known) && return x
     isstructtype(T) && fieldcount(T) > 0 || return nothing
@@ -542,7 +542,7 @@ end
 # and it has no derivative.
 @noinline function _holds_ours(arguments)::Bool
     seen, open, k = Set{Ptr{Cvoid}}(), Any[arguments], 0
-    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
+    later(@nospecialize(x)) = (x isa ProceduresDevice._PlainNumber || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
     while k < length(open)
         x = open[k += 1]
         _in_storage(typeof(x)) && return true

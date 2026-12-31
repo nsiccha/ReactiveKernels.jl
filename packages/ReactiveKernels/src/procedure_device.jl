@@ -916,7 +916,7 @@ function _input_function_asks(@nospecialize(T), known, captured = false)
     elseif captured
         # A reassigned variable or an Any field can hold an asking function
         # whose identity the declaration of this input does not reveal.
-        T <: Union{ProceduresDevice._HoldsNone,AbstractArray} && return false
+        T <: Union{ProceduresDevice._HoldsNone,Number,AbstractArray} && return false
         isconcretetype(T) || return true
     elseif !(T <: Union{Tuple,NamedTuple})
         return false
