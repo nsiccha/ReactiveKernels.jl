@@ -30,8 +30,12 @@ are recorded in the git history only.
   spurious remainder. These calls now evaluate the rows, as do calls where
   the multiplier for the reverse pass goes out of range. Recompute affected
   values and gradients with the new version.
-- Recheck Gaussian totals and gradients prepared with bound integer data
-  if a coefficient or offset could wrap. For example, with
+  An ordinary fit takes 89 more instructions for a value than before,
+  whatever the number of rows (383 instead of 294 for 256 rows on Julia
+  1.10.12).
+- **Fixed** wrong sums and gradients of Gaussian totals prepared with
+  bound integer data, where a coefficient or offset can wrap. Recheck
+  earlier results of such totals. For example, with
   `d = Int64(1) << 61`, a fit for `(b / (d * 4)) .* u` used the opposite
   sign because it multiplied by `4.0`. Binding now preserves the integer
   product and the initial sum in `d + e + b`. In `(b + d) * e` and
@@ -41,7 +45,11 @@ are recorded in the git history only.
   sum and product in their promoted types. A call that would wrap
   uses the original rows. Gathered integers and expressions with
   several live operands can use the rows even for small values.
-  This costs more, and the cost grows with the number of rows.
+  This costs more, also where nothing wraps, and the cost grows with the
+  number of rows. In one example with a gathered `Int8` input and 4,480
+  rows, on Julia 1.12.7 a value took about 100 times as many instructions
+  as before, and a value with its gradient about 14 times as many. These
+  checks do not affect floating-point inputs.
   A product of an integer matrix with a live integer vector is not
   checked yet, so it can still give a wrong sum if it wraps.
 
