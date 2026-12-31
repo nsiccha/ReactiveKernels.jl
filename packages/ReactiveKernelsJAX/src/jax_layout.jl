@@ -541,6 +541,18 @@ def _rk_checked_result(failed, error, result):
     return result
 """
 
+# In a `runtime_checks = :nan` module with a check in a scan that a subject's
+# checkpoint contains, the gradient runs that check again, outside the density's own
+# `checkify`. Collect it around each chain's gradient; the value reports it as there.
+const _JAX_STATUS_CHAINS = """
+def _rk_status_chains(gradient, positions):
+    def chain(position):
+        error, (value, grad) = checkify.checkify(gradient)(position)
+        failed = jnp.where(_rk_first_failure_rejects(error), -jnp.inf, jnp.nan)
+        return jnp.where(error.has_error(), failed, value), grad
+    return jax.vmap(chain)(positions)
+"""
+
 function _jax_gradient_binding!(mod, bodies, functions, layout)
     name = _jax_identifier(mod.used, :bind_gradient)
     batch = _jax_param_name(mod.used, :_rk_batched_gradient; stable=false)
@@ -550,6 +562,10 @@ function _jax_gradient_binding!(mod, bodies, functions, layout)
         _jax_module_helper!(mod, "_rk_checked_chains", _JAX_CHECKED_CHAINS)
         batched = "_rk_checked_chains(" * per_chain * ", positions)"
         result = "_rk_checked_result(*" * result * ")"
+    elseif _jax_runtime_checks() === :nan && _jax_checkified(mod) &&
+           haskey(mod.helper_names, (:checked_subject_scan,))
+        _jax_module_helper!(mod, "_rk_status_chains", _JAX_STATUS_CHAINS)
+        batched = "_rk_status_chains(" * per_chain * ", positions)"
     end
     push!(bodies, rstrip(replace(_JAX_BIND_GRADIENT, "def bind_gradient(" => "def " * name * "(",
         "_BATCHED_GRADIENT(positions)" => batched, "_BOUND_RESULT" => result,

@@ -5033,6 +5033,7 @@ _jax_running_slot(carried, running) = (findfirst(==(running), carried)::Int) - 1
 function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::AbstractString,
                            around::Vector{String} = String[])
     margin = "    "^body.indent
+    _jax_one_line_guards!(body.lines, margin)
     found = Pair{Int,Union{Nothing,RegexMatch}}[
         i => match(_PY_CHECK_STATEMENT, line) for (i, line) in enumerate(body.lines)
         if startswith(line, margin) && !startswith(line, margin * " ") && occursin(_PY_CHECK_CALL, line)]
@@ -5056,6 +5057,19 @@ function _jax_loop_checks!(ctx, body::_JaxScope, names::Vector{String}, carry::A
     line = margin * _jax_tuple_code([_PyVal(n, Any) for n in [names; failed]]) * " = " * carry
     isempty(names) ? pushfirst!(body.lines, line) : (body.lines[1] = line)
     (; failed = _PyVal(failed, Int32), checks)
+end
+# A block at `margin` that holds only checks, as `_jax_unless_proven!` writes it where the
+# prepared data can rule their failure out: each check on a line with the block's condition.
+function _jax_one_line_guards!(lines::Vector{String}, margin::String)
+    i = 0
+    while (i = findnext(line -> startswith(line, margin * "if ") && endswith(line, ":"), lines, i + 1)) !== nothing
+        stop = something(findnext(line -> !startswith(line, margin * " "), lines, i + 1), length(lines) + 1)
+        checks = [match(_PY_CHECK_STATEMENT, line) for line in lines[i+1:stop-1]]
+        isempty(checks) || startswith(get(lines, stop, ""), r" *(?:else|elif)\b") ||
+            !_all_of(m -> m !== nothing && m[1] == margin * "    " && m[2] === nothing, checks) ||
+            splice!(lines, i:stop-1, [lines[i] * " " * lstrip(line) for line in lines[i+1:stop-1]])
+    end
+    lines
 end
 # The carried number before the first step, and the checks after the last one.
 _jax_checks_start(checks) = checks === nothing ? _PyVal[] : _PyVal[_PyVal("jnp.int32(0)", Int32)]
@@ -7381,6 +7395,25 @@ def _rk_carrying_rejecting(f, /, *args, **kwargs):
     checkify.check_error(_rk_replace(error, _pred={
         effect: failed & jnp.logical_not(rejected) for effect, failed in error._pred.items()}))
     return jnp.where(rejected, -jnp.inf, value)
+"""
+# `_rk_in_band`'s call, and the same one in a module with a check in a scan that a
+# subject's checkpoint contains, which plain `jax.grad` cannot trace.
+const _JAX_IN_BAND_CALL = """
+    if _RK_EXPLAINING.get():
+        return _rk_raising(f, *args, **kwargs)
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
+"""
+const _JAX_IN_BAND_NAMED_CALL = """
+    if _RK_EXPLAINING.get():
+        return _rk_raising(f, *args, **kwargs)
+    try:
+        error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
+    except ValueError as e:
+        if "not functionalized" not in str(e):
+            raise
+        raise ValueError(
+            "jax.grad cannot differentiate this function: it checks an index inside a "
+            "checkpointed scan. Use this module's checked_value_and_grad") from e
 """
 const _JAX_UNCHECKED_GRADIENT = """
 def _rk_checked_gradient(f):
@@ -19451,6 +19484,9 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
        haskey(mod.helper_names, (:checked_subject_scan,))
         push!(lines, _JAX_CHECKED_SCAN)
     end
+    # There a caller's own `jax.grad` fails while JAX traces it. Say what works.
+    _jax_runtime_checks() === :nan && haskey(mod.helper_names, (:checked_subject_scan,)) &&
+        map!(h -> replace(h, _JAX_IN_BAND_CALL => _JAX_IN_BAND_NAMED_CALL), mod.helpers, mod.helpers)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
     _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&

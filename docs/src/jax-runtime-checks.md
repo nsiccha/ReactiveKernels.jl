@@ -110,6 +110,16 @@ code at a time, so this procedure reports the first affected chain in
 chain order. Decode codes with the same loaded module that produced them.
 It assigns codes to messages while tracing. They can change across imports.
 
+## Checks inside a subject's scan
+
+This section is about modules exported with `runtime_checks = :nan` and
+`plate_layout = :chains`. JAX computes a subject's scan again for the
+gradient. If the scan checks an index in its step, plain `jax.grad` or
+`jax.value_and_grad` of the density fails while JAX traces it, also for valid
+data. This happens where the prepared indices do not prove that every read
+exists, for example where `0` marks no visit. Take the gradient with
+`model.checked_value_and_grad` or `model.bind_gradient` instead.
+
 ## Replaying a value check
 
 Pass the original, uncompiled function and the failing point to

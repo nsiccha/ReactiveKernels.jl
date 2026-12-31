@@ -20,6 +20,16 @@
   selects the rows. That loop, `rows[ids]`, a `map` over `collect(ids)`, and a `map` over
   `1:length(rows)` where a mask selects the rows keep a check that always holds, and with
   it the need for the fork.
+- **Fixed:** with `runtime_checks = :nan` or `:checkify`, a loop `for i in ks` over prepared
+  indices that reads `x[i]` failed while JAX traced it, also for valid indices.
+- **Fixed:** with `runtime_checks = :nan` and `plate_layout = :chains`, the module's
+  `bind_gradient` failed where a subject's scan checks an index in its step.
+- **Changed:** in such a module plain `jax.grad` of the density still fails, now with an
+  error that names `checked_value_and_grad`. That and `bind_gradient` work.
+- **Changed:** with `plate_layout = :chains`, a subject's scan that reads `rows[k]` of
+  computed rows in its step now has such a check, unless the prepared indices prove that
+  every row exists. With default checks its gradient then needs our JAX fork, which
+  `jax_requirements` names. With `:nan` the entry above applies.
 
 ## 0.1.58
 

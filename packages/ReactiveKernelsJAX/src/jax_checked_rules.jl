@@ -313,6 +313,10 @@ const _JAX_WITHOUT_FORK_CHAINS = """
 def _rk_checked_chains(gradient, positions):
     return False, None, jax.vmap(gradient)(positions)
 """
+const _JAX_WITHOUT_FORK_STATUS_CHAINS = """
+def _rk_status_chains(gradient, positions):
+    return jax.vmap(gradient)(positions)
+"""
 # A method has checks of its own beside its kernels', so it keeps the refusal.
 const _JAX_METHOD_KERNEL_KEY = :reactivekernels_jax_method_kernel
 function _jax_without_fork!(mod, bodies)
@@ -327,7 +331,8 @@ function _jax_without_fork!(mod, bodies)
     for name in ("_rk_rejecting", "_rk_raising", "_rk_in_band", "_rk_carrying", "_rk_carrying_rejecting")
         runs(name) && (text *= "\n    " * name * " = _rk_unchecked")
     end
-    for (name, plain) in (("_rk_checked_gradient", _JAX_UNCHECKED_GRADIENT), ("_rk_checked_chains", _JAX_WITHOUT_FORK_CHAINS))
+    for (name, plain) in (("_rk_checked_gradient", _JAX_UNCHECKED_GRADIENT), ("_rk_checked_chains", _JAX_WITHOUT_FORK_CHAINS),
+                          ("_rk_status_chains", _JAX_WITHOUT_FORK_STATUS_CHAINS))
         runs(name) && (text *= "\n\n" * replace(rstrip(plain), r"^(?=.)"m => "    "))
     end
     if has("_rk_checkify_needed")
