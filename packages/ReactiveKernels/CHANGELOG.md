@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.502
+
+- A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
+  `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
+  `x` that it reads, in a program that also calls functions of your own. The prepared
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
+
 ## 0.2.501
 
 - A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
