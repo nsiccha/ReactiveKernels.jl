@@ -2623,13 +2623,14 @@ end
 end
 
 # Every method the step can take, an empty slot's and the fallbacks' included.
-@testset "a concatenation step of $n operands holds no run-time splat" for n in (32, 33, 40)
+@testset "a concatenation step of $n operands holds no run-time splat" for n in (2, 18, 32, 33, 40, 200)
     splats(types) = count(
         x -> Meta.isexpr(x, :call) && x.args[1] in (Core._apply_iterate, GlobalRef(Core, :_apply_iterate)),
         only(code_typed(MutatingFunctions.apply!!, types)).first.code)
     vectors = ntuple(i -> collect(i .+ (1.0:3.0)), n)
     strided = ntuple(i -> view(reshape(collect(i .+ (1.0:8.0)), 4, 2), 1:2:3, :), n)
     for (f, args) in ((hcat, vectors), (hcat, strided), (vcat, vectors), (vcat, strided),
+                      (ReactiveKernels._native_hcat, vectors), (ReactiveKernels._native_hcat, strided),
                       (ReactiveKernels._native_vcat, vectors))
         step, expected = ReactiveKernels._ConcatenateStep(f), f(args...)
         for cache in (nothing, fill!(similar(expected), NaN), similar(expected, 0, size(expected)[2:end]...))
