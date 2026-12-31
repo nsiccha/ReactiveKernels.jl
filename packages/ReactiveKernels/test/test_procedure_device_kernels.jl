@@ -4,6 +4,7 @@ module ProcedureDeviceKernelTests
 # form: the same results as the interpreter and no allocation.
 
 using ReactiveKernels
+using ReactiveKernels.LogExpFunctions: logistic
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using ReactiveKernelsWGSL
@@ -108,6 +109,14 @@ end
     z = (x .- 1) ./ exp(s)
     lp = -sum(abs2, z) / 2 - length(x) * s
 end
+# So is the log of a logistic, which is finite where the logistic is zero.
+@kernel log_shares(x::Vector{Float64}) = begin
+    nested = sum(log.(logistic.(x)))
+    p = logistic.(x)
+    stored = sum(log.(p))
+    q = logistic.(2 .* x)
+    scaled = sum(log.(q))
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -210,6 +219,14 @@ end
     p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
         body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])
     check(p, 2, ([1.0 2.0; 3.0 -1.0], [0.5, -0.2]))
+end
+
+@testset "the log of a logistic" begin
+    names = (:nested, :stored, :scaled)
+    p = Procedure(:shares; inputs = [:x => V], outputs = names, body = [Call(names, KernelCallee(log_shares; want = names), (:x,))])
+    x = [-800.0 1.0; 2.0 -1000.0]
+    @test all(isfinite, interpret(p, x[:, 1]))
+    check(p, 2, (x,))
 end
 
 @testset "locals declared as arrays" begin

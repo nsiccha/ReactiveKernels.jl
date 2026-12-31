@@ -161,7 +161,8 @@ end
 # Even a product of ordinary numbers can have its own broadcast style.
 # Its logistic constructor may have returned a different operation.
 @inline _rw_log_input(::Broadcast.Broadcasted) = false
-@inline function _rw_log_input(b::Broadcast.Broadcasted{S,Nothing}) where {S<:_RwUnaryStyle}
+@inline _rw_log_input(b::Broadcast.Broadcasted{S,Nothing}) where {S<:_RwUnaryStyle} = _rw_log_call(b)
+@inline function _rw_log_call(b)
     a = b.args
     valid = b.f === (+) || b.f === (*) || b.f === _native_mul ||
             length(a) == 1 && _rw_never_throws(b.f, a[1]) ||
