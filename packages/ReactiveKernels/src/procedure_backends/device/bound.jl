@@ -210,7 +210,7 @@ function _each_way!(most, w::_Walk, s::Call, call, first_use, pairs, run, given,
         left_now == left && _sizes(ours) == _sizes(results) || _no_bound(w, "the size of what ", _step_name(s),
             " gives depends on whether ", join(("`$(s.inputs[j])` and `$(s.inputs[i])`" for (j, i) in pairs), " or "), " are one array")
         alike = _look_again(w, s, call, first_use, run, now, ours, left_now, most_now)
-        foreach(k -> fixed[k] &= alike[k] && ours[k] === results[k], eachindex(fixed))
+        foreach(k -> fixed[k] &= alike[k] && isequal(ours[k], results[k]), eachindex(fixed))
         most .= max.(most, most_now)
         foreach(k -> _count!(w.arena, k + 1, copied[k]), eachindex(copied))
     end
