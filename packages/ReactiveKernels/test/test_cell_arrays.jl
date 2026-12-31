@@ -1552,6 +1552,13 @@ end
     end
     @test c == hcat(collect(a), fill(x, RK._CELL_RECIPE_DEPTH + 1)...)
 
+    # On Julia 1.12, registered Enzyme rebuilds the shared lengths of a long chain
+    # over and over when it sizes a cache. Its first gradient needed 1.5 GB for 16
+    # statements, passed 5 GB for 32 and 12.5 GB for 80, and did not finish: more
+    # than a GitHub machine has, so no test file after this one ran. The long
+    # chain's gradient therefore waits for Enzyme's `available_loop_bounds`.
+    long_gradient = VERSION < v"1.12" || isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:available_loop_bounds)
     lens = [3, 1, 0, 5]
     for (length, spec) in ((8, chain_lane8), (80, chain_lane80))
         xs = [[[0.01k * g + 0.1j for j in 1:lens[g]] for g in eachindex(lens)] for k in 1:length]
@@ -1561,6 +1568,10 @@ end
         k = prepare(spec; type_stability=:error)
         @test occursin("_cell_array_broadcast", string(code_expr(k)))
         @test k(xs, y, off, q) ≈ wide_lane_value(xs, y, off, q)
+        if length > 8 && !long_gradient
+            @test_skip "the gradient of $length statements"
+            continue
+        end
         ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), xs, y, off, q;
                         active=:q, type_stability=:error)
         @test ad_gradient(ad, xs, y, off, q) ≈ wide_lane_q(xs, y, off, q)
