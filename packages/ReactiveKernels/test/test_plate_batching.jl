@@ -34,6 +34,24 @@ using ReactiveKernels, LinearAlgebra, StaticArrays
     return total
 end
 
+# The product with W makes this plate eligible for a tile. The masked term
+# is the dot product, so the product and dot use different cell inputs.
+@kernel mask_right(q, r::Vector{Vector{Float64}}, W::Matrix{Float64}, u) = begin
+    total::Float64 = sum(plate(q, r) do x, z
+        dot(x, u) + sum(W * z)
+    end)
+end
+@kernel mask_left(q, r::Vector{Vector{Float64}}, W::Matrix{Float64}, u) = begin
+    total::Float64 = sum(plate(q, r) do x, z
+        dot(u, x) + sum(W * z)
+    end)
+end
+@kernel mask_shift(θ::Vector{Float64}, q::Vector{Vector{Float64}}, u, W::Matrix{Float64}) = begin
+    total::Float64 = sum(plate(q) do x
+        dot(x .+ θ, u) + sum(W * x)
+    end)
+end
+
 # The same field, partitioned by a label of its cells.
 @kernel labelled(θ::Vector{Float64}, frequency::Matrix{Float64}, coordinates::Vector{Vector{Float64}},
                  y::Matrix{Float64}, idx::Vector{Int}, C::Int, label::Vector{Int}) = begin
@@ -214,6 +232,54 @@ function _selecting(spec, exemplars; kwargs...)
     selection = ReactiveKernels._NonallocatingSelection(Returns(true))
     kernel = prepare(ReactiveKernels.plan(spec; kwargs...); exemplars, _nonallocating = selection)
     kernel isa ReactiveKernels.PreparedKernel && _batched(kernel)
+end
+
+@testset "a false entry in a shared dot product suppresses nonfinite values" begin
+    W = Matrix(1.0I, 2, 2)
+    for spec in (B.mask_right, B.mask_left), u in
+            (Bool[1, 0], view(Bool[1, 1, 0], 1:2:3), BitVector([1, 0]), Bool[0, 0])
+        q = [[1.0, 2.0] for _ in 1:32]
+        k = prepare(spec; exemplars = (q, q, W, u))
+        bound = prepare(spec; bound = (; u), exemplars = (q, q, W))
+        @test _batched(k) && _batched(bound)
+        for n in (32, 256, 257)
+            cells = [[1.0, 2.0] for _ in 1:n]
+            r = deepcopy(cells)
+            for x in (NaN, Inf, -Inf, 2.0)
+                cells[end][2] = x
+                expected = sum(dot(v, u) + 3 for v in cells)
+                @test k(cells, r, W, u) == expected
+                @test bound(cells, r, W) == expected
+            end
+        end
+    end
+
+    # Conversely a shared floating vector can contain a masked nonfinite
+    # entry. Here the Boolean vectors belong to the separate cells.
+    q = [Bool[1, 0] for _ in 1:32]
+    r = [[1.0, 2.0] for _ in 1:32]
+    for spec in (B.mask_right, B.mask_left)
+        args = (q, r, W, [1.0, NaN])
+        k = prepare(spec; exemplars = args)
+        @test _batched(k)
+        @test k(args...) == 128.0
+    end
+
+    for T in (Float32, Float64)
+        V = T[1 NaN; 2 Inf; 3 -Inf]
+        @test ReactiveKernels._plate_batch_dot_inv(V, Bool[1, 0]) == T[1, 2, 3]
+        @test all(isnan, ReactiveKernels._plate_batch_dot_inv(V, T[1, 0]))
+        @test_throws DimensionMismatch ReactiveKernels._plate_batch_dot_inv(V, Bool[1])
+    end
+
+    args = ([0.0, 0.0], r, Bool[1, 0], W)
+    k = prepare(B.mask_shift; exemplars = args)
+    @test _batched(k)
+    ad = prepare_ad(k, BACKEND, args...; active = :θ)
+    for x in (NaN, Inf, -Inf, 0.0)
+        θ = [0.0, x]
+        @test ad_value_and_gradient(ad, θ, r, args[3], W) == (128.0, [32.0, 0.0])
+    end
 end
 
 function _field_arguments(; rows = 40, C = 3, F = 8, D = 2, seed = 7)

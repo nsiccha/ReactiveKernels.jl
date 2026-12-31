@@ -479,6 +479,19 @@ end
 function _plate_batch_dot_inv(V, u)
     size(V, 2) == length(u) && !Base.has_offset_axes(u) || throw(DimensionMismatch(
         "dot operands have different axes: $(axes(V, 2)) and $(axes(u, 1))"))
+    # A matrix product can convert the Boolean mask to floating point before
+    # multiplying. A false entry in dot suppresses even NaN and Inf. Add the
+    # selected columns in order, reading each mask entry once for the tile.
+    if V isa StridedMatrix{<:LinearAlgebra.BlasReal} && u isa StridedVector{Bool}
+        y = zeros(eltype(V), size(V, 1))
+        for j in axes(V, 2)
+            u[j] || continue
+            @inbounds for i in axes(V, 1)
+                y[i] += V[i, j]
+            end
+        end
+        return y
+    end
     V * u
 end
 
