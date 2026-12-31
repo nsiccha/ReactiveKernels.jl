@@ -14,6 +14,13 @@ const MODELS = Core.eval(Base.__toplevel__, :(module OpenFieldModels
     by_dot(m, v) = (dot(m.w, m.data) * v)::Float64
     by_tuple(m, v) = (t = (m.w, 1.0); (dot(t[1], m.data) * v)::Float64)
     by_first(m, v) = (dot(first((m.w,)), m.data) * v)::Float64
+    function in_passes(q, m)
+        s = 0.0
+        for k in eachindex(q)
+            s += q[k]^2 * by_index(m, 1.0)
+        end
+        s
+    end
 end))
 const ARRAYS = Core.eval(Base.__toplevel__, :(module OpenFieldArrays
     import LinearAlgebra
@@ -37,6 +44,23 @@ for name in HELPERS
         second_part::Float64 = $name(m, c)
         out::Float64 = first_part + second_part
     end
+end
+# The call of the helper stands in the body of a function written in place, also in one arm of a branch.
+@kernel in_place(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
+    first_part::Float64 = sum(abs2, y .* q)
+    second_part::Float64 = sum(x -> x * by_index(m, c), q)
+    out::Float64 = first_part + second_part
+end
+@kernel in_an_arm(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
+    first_part::Float64 = sum(abs2, y .* q)
+    second_part::Float64 = sum(x -> x > 1.5 ? x * by_index(m, c) : 3.0 * x, q)
+    out::Float64 = first_part + second_part
+end
+const in_passes = MODELS.in_passes
+@kernel in_a_loop(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
+    first_part::Float64 = sum(abs2, y .* q)
+    second_part::Float64 = c * in_passes(q, m)
+    out::Float64 = first_part + second_part
 end
 @kernel in_cells(q::Vector{Float64}, m::Weights, cs::Vector{Float64}, y::Vector{Float64}) = begin
     out::Float64 = sum(plate(cs, y) do c, z
@@ -97,6 +121,18 @@ end
     cells(made) = (y = [0.5, 0.25]; ([1.0, 2.0], O.Weights(made(y), y), [3.0, 4.0], y))
     @test all(g(cells(same)...) .≈ (1.25, [1.25, 0.0]))
     refused(g, cells(O.ARRAYS.Changes), "`e`", "Changes")
+end
+
+@testset "a helper in $where" for (where, k, right) in (
+        ("a function written in the call", O.in_place, w -> (0.5 + 4.5w, [0.5 + 1.5w, 0.25 + 1.5w])),
+        ("one arm of a function written in the call", O.in_an_arm, w -> (3.5 + 3.0w, [3.5, 0.25 + 1.5w])),
+        ("the loop of another helper", O.in_a_loop, w -> (0.5 + 7.5w, [0.5 + 3.0w, 0.25 + 6.0w])))
+    g = gradient(k)
+    for _ in 1:2
+        @test all(g(operands(same)...) .≈ right(1.0))
+        @test all(g(operands(y -> O.ARRAYS.Constant(2.0))...) .≈ right(2.0))
+        refused(g, operands(O.ARRAYS.Changes), "`by_index`", "Changes")
+    end
 end
 
 @testset "the check adds no warning of its own" begin
