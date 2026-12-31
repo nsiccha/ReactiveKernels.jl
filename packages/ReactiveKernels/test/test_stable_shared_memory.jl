@@ -316,10 +316,13 @@ end
     stable(x) = LogExpFunctions.loglogistic(x)
     for prepared in PREPARERS
         r, s = [-400.0, 1.0], -400.0
-        @test prepared(read_computed_argument)(copy(r), s) ≈ 2sum(r) + 3 + sum(stable, 2r)
+        @test prepared(read_computed_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 2Q)
         @test prepared(read_computed_number)(copy(r), s) ≈ 2sum(r) + 3 + stable(2s)
         @test prepared(read_written_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 4Q)
     end
+    # What shares memory with an array that `prepare_nonallocating` fills again is not
+    # known (`_rw_step_holds`), so after a write there only a form of numbers stays.
+    @test prepare(read_computed_argument)([-400.0, 1.0], -400.0) ≈ -795 + sum(stable, [-800.0, 2.0])
 end
 
 # Only `x` names the array here, so the write ends just the definitions that read `x`.
@@ -487,10 +490,15 @@ end
         @test prepared(written_getindex)(copy(Q)) ≈ 1.0 rtol = 1e-14
         r = [-400.0, 1.0]
         @test prepared(written_entries)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, 2r) rtol = 1e-14
-        @test prepared(written_to_the_end)([1.0, -400.0]) == -800.0
-        @test prepared(written_masked)([1.0, -400.0]) == -800.0
-        @test prepared(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
+        @test prepared(written_to_the_end)([1.0, -0.5]) ≈ lp(-1.0) rtol = 1e-14
+        @test prepared(written_masked)([1.0, -0.5]) ≈ lp(-1.0) rtol = 1e-14
+        @test prepared(written_after_sum)(copy(Q)) ≈ sum(lp, sum(2Q) .* Q) rtol = 1e-14
     end
+    # Of arrays, so only here (see the computed argument above).
+    r = [-400.0, 1.0]
+    @test prepare(written_to_the_end)([1.0, -400.0]) == -800.0
+    @test prepare(written_masked)([1.0, -400.0]) == -800.0
+    @test prepare(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
 end
 
 # --- the pass itself: each body against the same statements run by Julia -------

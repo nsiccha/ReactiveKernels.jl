@@ -146,6 +146,8 @@ end
     UnitRange{<:_NativeBroadcastReal},StepRange{<:_NativeBroadcastReal,<:_NativeBroadcastReal},
     Base.StepRangeLen{<:_NativeBroadcastReal},LinRange{<:_NativeBroadcastReal}}) = true
 @inline _rw_log_input(x::Union{Transpose,Adjoint}) = _rw_log_input(parent(x))
+# `x[I]`, which `prepare_nonallocating` reads through `I` where it is used.
+@inline _rw_log_input(g::Union{_IndexGather,_GatheredRows}) = _rw_log_input(g.x)
 # The operands of a sum or product have fixed positions in the call,
 # as in _native_broadcast_operands. Only their types matter here.
 @inline @generated function _rw_log_arguments(args::Tuple)
