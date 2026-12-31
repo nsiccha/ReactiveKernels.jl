@@ -154,6 +154,14 @@ add_outer!(out::Matrix{T}, s, u::StridedVector{T}, v::StridedVector{T}) where {T
     BLAS.ger!(T(s), u, v, out)
 add_outer!(out::Matrix{T}, s, u::StridedMatrix{T}, v::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
     BLAS.gemm!('N', 'T', T(s), u, v, one(T), out)
+# What the printers read for the methods that call BLAS. For `s == 0`, `ger!` leaves `out` as it is, also
+# beside an infinite entry, and `gemm!` does not.
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedVector{T},StridedVector{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= ifelse.(iszero(s), zero(eltype(out)), s .* u .* transpose(v)); out), @__MODULE__)
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedMatrix{T},StridedMatrix{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= s .* (u * transpose(v)); out), @__MODULE__)
 function add_lower_outer!(out, s, u, v)
     for j in 1:size(out, 2)
         add_column!(out, s, u, v, j:size(out, 1), j)
@@ -200,6 +208,9 @@ function add_symmetric_outer!(out::Matrix{T}, uplo, s, u::StridedVecOrMat{T}, v:
     end
     out
 end
+printed_as(::typeof(add_symmetric_outer!), ::Type{<:Tuple{Matrix{T},Any,Any,StridedVecOrMat{T},StridedVecOrMat{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :uplo, :s, :u, :v),
+        :(add_folded!(out, u * transpose(v), uplo, s)), @__MODULE__)
 
 # The same for `s * x * x'`.
 function add_symmetric_square!(out, uplo, s, x)

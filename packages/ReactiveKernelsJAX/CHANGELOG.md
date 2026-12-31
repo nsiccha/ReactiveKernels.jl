@@ -5,8 +5,8 @@
 - `jax_source` prints a call that writes into an array whose size is written out, such as
   `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
   arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
-- `LinearAlgebra.checksquare` translates. With ReactiveKernelsDerivatives 0.1.17, slopes of
-  `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
 
 ## 0.1.61
 

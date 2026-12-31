@@ -11100,6 +11100,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.checksquare
         _PyVal(repr("DimensionMismatch: matrix is not square"), DimensionMismatch)])
     n
 end
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.tr), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: StridedMatrix{<:Number} ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.tr, args)
+    _jax_function_call(ctx, LinearAlgebra.checksquare, args)
+    _jax_function_call(ctx, sum, [_jax_function_call(ctx, LinearAlgebra.diag, args)])
+end
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diag), args::Vector{_PyVal})
     length(args) == 1 && _jax_rank(args[1].T) == 2 ||
@@ -16438,6 +16444,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
     name = _jax_static_symbol(ctx, field)
     # `StanBlocks.jcall` in lowered code is `getproperty(StanBlocks, :jcall)`.
     x.T isa _JaxCallable{Module} && return _jax_module_global(ctx, x.T.f, name, getproperty)
+    x.T isa _JaxCallable{<:LinearAlgebra.UniformScaling} && name === :λ && return _jax_literal(x.T.f.λ)
     _jax_property(ctx, x, name)
 end
 
