@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
 ## 0.2.496
 
 - **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
