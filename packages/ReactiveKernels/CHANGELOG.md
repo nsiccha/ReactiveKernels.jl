@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.500
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. After a first `jax_source`, a method for
+  `isequal` like the one in NLopt discarded 87 functions since 0.2.488, and 1990 since 0.2.493. A method
+  for `similar` like the one in CategoricalArrays discarded the function that reads a plain Julia function
+  with a `for` loop. None is discarded now. Values and generated code are unchanged.
+
 ## 0.2.499
 
 - **Fixed** wrong results from concurrent calls to the same prepared

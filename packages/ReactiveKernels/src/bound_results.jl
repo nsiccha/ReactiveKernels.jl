@@ -119,7 +119,7 @@ function _is_plain_source(ex, mod::Module, given::Dict{Symbol,Any})
         Meta.isexpr(ex.args[1], :generator) || return false
         body, loops = ex.args[1].args[1], ex.args[1].args[2:end]
         _all_of(i -> Meta.isexpr(i, :(=), 2) && i.args[1] isa Symbol && go(i.args[2]), loops) || return false
-        return _is_plain_source(body, mod, merge(given, Dict{Symbol,Any}(i.args[1] => Any for i in loops)))
+        return _is_plain_source(body, mod, merge(given, Dict{Symbol,Any}(i.args[1]::Symbol => Any for i in loops)))
     end
     Meta.isexpr(ex, :call) || _dotted_operands(ex) !== nothing ||
         return _symbol_in(ex.head, (:ref, :tuple, :vect, :parameters, Symbol("'"))) && !Meta.isexpr(ex, :parameters, 0) && _all_of(go, ex.args)
@@ -134,7 +134,7 @@ end
 # The ends of a range as `1:n` or `1:length(x)`: an integer as written, by its declared type,
 # or as a length.
 function _is_plain_integer(x, mod::Module, given::Dict{Symbol,Any})
-    Meta.isexpr(x, :call, 2) && return !(x.args[1] isa Symbol && haskey(given, x.args[1])) &&
+    Meta.isexpr(x, :call, 2) && return !_symbol_haskey(given, x.args[1]) &&
         _constant_named(mod, x.args[1]) === length && _is_plain_source(x, mod, given)
     T = x isa Symbol ? get(() -> typeof(_constant_named(mod, x)), given, x) : typeof(x)
     T isa Type && T <: Base.BitInteger
