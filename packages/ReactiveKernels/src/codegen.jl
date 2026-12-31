@@ -14576,6 +14576,12 @@ _nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
     S === Nothing || args isa S || _nonallocating_argument_types_error(k, S, args)
     _nonallocating_call(k, args, Val(N))
 end
+# This method only passes its arguments on, and Julia compiles such a method for any
+# `Function`, not for the one it is given. Wherever the call is not inlined, it then
+# finds the program at run time and allocates, in every call of a kernel that takes a
+# function. This mark, which Base sets on its own `allocated`, has Julia compile the
+# method for the function's type.
+which(Tuple{NonAllocatingKernel,Vararg{Any}}).called = 0xff
 
 @noinline _nonallocating_argument_types_error(k, ::Type{S}, args) where {S} =
     throw(ArgumentError(
