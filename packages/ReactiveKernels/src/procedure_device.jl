@@ -891,7 +891,7 @@ function _kernel_binding(k, original, known, retry)
     parts = get(known, _keeps_parts, nothing)
     if form isa _DeviceKernel && parts !== nothing && !isempty(parts) && _keeps_parts(form, parts) &&
             !_collects_plain_data(k, get(known, _collects_plain_data, ()), known)
-        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state")
+        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state", true)
     end
     form
 end
@@ -922,7 +922,7 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
         _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
         # A mapped argument with unknown element type can hide a function.
         processor && !retry && T === Any &&
-            return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state")
+            return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state", true)
     end
     _device_binding(c, known, retry)
 end

@@ -37,6 +37,17 @@ end
     observed = identified(a, b, shared, i)
     passed_on = relayed(a, b, shared, i)
 end
+@traceable reads_type(x) = x[1:end] isa eltype(x) ? 0.0 : 2 * sum(x)
+@kernel asks_itself(a::AbstractVector{Float64}, b::AbstractVector{Float64}, shared::Bool, i::Int) = begin
+    told::Float64 = reads_type(a) + (a === b ? 100.0 : 0.0)
+end
+@traceable longer_as_one(a, b) = fill(1.0, a === b ? 2 * length(a) : length(a))
+@traceable longer_if_unequal(a, b) = fill(1.0, a == b ? length(a) : 2 * length(a))
+@kernel sized(a::AbstractVector{Float64}, b::AbstractVector{Float64}, shared::Bool, i::Int) = begin
+    by_place = longer_as_one(a, b)
+    by_entries = longer_if_unequal(a, b)
+    same_size = a .+ b
+end
 @kernel numbers(xs::Vector{Float64}, i::Int) = begin
     scale = scaled(xs, i)
     open = opened(xs, i)
@@ -86,6 +97,48 @@ end
         inputs = (two_lists(3)..., false, [7, 8])
         @test interpret(p, inputs...) == [13, 14] .+ more
         @test m(inputs...) == [13, 14] .+ more
+    end
+end
+
+# After `If(:shared, [Assign(:b, :a)])` two names are one array on one path only.
+one_path(c, T, out) = Procedure(:one_path; inputs = [:a => T, :b => T, :shared => Bool, :item => Int], outputs = (:answer,), types = (; answer = out),
+    body = [Call(:i, FunctionCallee(:front, counted), :item), If(:shared, [Assign(:b, :a)]), Call(:answer, c, (:a, :b, :shared, :i))])
+
+@testset "two names that are one list on one path only" begin
+    p = one_path(KernelCallee(lists; want = :observed), VV, Int)
+    m = prepare_nonallocating(p)
+    @test on_julias(m) && why(m) == [PARTS] && form(m).by_place
+    for n in (3, 2), shared in (true, false)
+        inputs = (two_lists(n)..., shared, 7)
+        @test interpret(p, inputs...) == 2n + 7 + (shared ? 100 : 0)
+        visits[] = 0
+        @test m(inputs...) == 2n + 7 + (shared ? 100 : 0)
+        @test visits[] == 1
+    end
+end
+
+# Two empty arrays can have one place in the slot, and so can an array and a reshaped one.
+@testset "different arrays in one place stay two where the kernel asks for a type" begin
+    c = KernelCallee(asks_itself; want = :told)
+    m = prepare_nonallocating(one_path(c, Vector{Float64}, Float64))
+    @test on_julias(m) && !form(m).by_place
+    @test m(Float64[], Float64[], false, 7) == 0.0
+    p = Procedure(:reshaped; inputs = [:a => Vector{Float64}, :b => Vector{Float64}, :shared => Bool, :item => Int], outputs = (:answer,),
+        types = (; answer = Float64), body = [Call(:i, FunctionCallee(:front, counted), :item),
+            If(:shared, [Assign(:b, :a)], [Call(:b, FunctionCallee(:flat, x -> vec(reshape(x, :, 1))), :a)]), Call(:answer, c, (:a, :b, :shared, :i))])
+    inputs = ([1.0, 2.0], [1.0, 2.0], false, 7)
+    @test interpret(p, inputs...) == prepare_nonallocating(p)(inputs...) == 6.0
+end
+
+@testset "storage_bound tries both ways where that sets a size" begin
+    x = [1.0, 2.0]
+    bounded(want) = one_path(KernelCallee(sized; want), Vector{Float64}, Vector{Float64})
+    for shared in (true, false)
+        @test_throws "are one array" storage_bound(bounded(:by_place), x, copy(x), shared, 7)
+        # The entries are equal on both paths of these examples, but need not be.
+        @test_throws "does not follow from the sizes" storage_bound(bounded(:by_entries), x, copy(x), shared, 7)
+        p = bounded(:same_size)
+        @test all(last.(storage_bound(p, x, copy(x), shared, 7)) .>= last.(storage_needed(p, x, copy(x), shared, 7)))
     end
 end
 

@@ -70,7 +70,7 @@ function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
         call = popfirst!(t.calls)
         call.step.callee === c || error("the calls of a procedure are not in the order of its steps")
         same = _same_operands(call)
-        same === nothing || (target = Expr(:call, _own(:_with_repetitions), target, Val(same)))
+        isempty(same) || (target = Expr(:call, _own(:_with_repetitions), target, same...))
     end
     Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
 end
@@ -176,7 +176,7 @@ function _device_function(p::Procedure, sliced)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
     calls = _can_repeat(p) ? _direct_occurrences(p) : _Occurrence[]
-    any(_repeats, calls) && append!(t.calls, calls)
+    all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
     w = statements(t, p)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)

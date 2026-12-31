@@ -156,9 +156,9 @@ function _other_given(x::SharedArray, l::_Look)
 end
 _another(x) = nothing
 _another(x::SubArray{<:Any,<:Any,<:Array}) = (y = view(copy(parent(x)), parentindices(x)...); typeof(y) === typeof(x) ? y : nothing)
-# Other arguments for a call. Those that are one array stay one.
-function _other_arguments(w::_Walk, s::Call, call::_Occurrence, given, look)
-    others, first_use = Any[], _repeats(call) ? call.first_use : eachindex(given)
+# Other arguments for a call. Those that are one array stay one, as `first_use` says.
+function _other_arguments(w::_Walk, s::Call, call::_Occurrence, first_use, given, look)
+    others = Any[]
     for (i, g) in enumerate(given)
         k = first_use[i]
         # The callee can see the type of an array at any place that it has in the call.
@@ -177,27 +177,63 @@ _walk!(w::_Walk, at::_Point, steps, facts) =
 function _walk!(w::_Walk, at::_Point, s::Call, facts)
     given, f, call = [at.held[n] for n in s.inputs], w.callees[s.callee], w.calls[facts]
     same = _same_operands(call)
-    same === nothing || (f = _with_repetitions(f, Val(same)))
+    isempty(same) || (f = _with_repetitions(f, same...))
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
     run(arguments) = () -> (r = result_of(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)
     start = _in_use(w)
     value, left, most = _try_step(run(Tuple(g.value for g in given)), w, s)
     results = several ? Tuple(value) : (value,)
-    fixed = all(g -> g.fixed, given) ? fill(true, length(results)) : _look_again(w, s, call, run, given, results, left, most)
+    first_use, pairs = _repeats(call) ? call.first_use : Tuple(eachindex(given)), _unproven_pairs(call)
+    fixed = isempty(pairs) ? _look_again(w, s, call, first_use, run, given, results, left, most) :
+        _each_way!(most, w, s, call, first_use, pairs, run, given, results, left)
     _used!(w, at, left, most)
     foreach((n, r, k) -> _hold!(w, at, n, r, start, given; fixed = k), s.outputs, results, fixed)
 end
+# Two arguments can be one array on one path to a call and two on another. The walk holds
+# those of the path that the examples take. So the callee also gets every such pair as two
+# arrays, and once for each pair that one as one array. What it leaves in use must be the
+# same each time, and `most` becomes the largest. Three arguments that are one array only
+# together are not tried.
+function _each_way!(most, w::_Walk, s::Call, call, first_use, pairs, run, given, results, left)
+    start, fixed = _in_use(w), fill(true, length(results))
+    apart = copy(given)
+    for (j, i) in pairs
+        g = apart[i]
+        apart[j].value === g.value && (apart[i] = _Held(first(_measured(() -> _own_value(g.value), w)), g.made, g.places, g.fixed))
+    end
+    copied = _in_use(w)
+    function try_way(first_use)
+        now = [apart[k] for k in first_use]
+        value, left_now, most_now = _try_step(run(Tuple(g.value for g in now)), w, s)
+        ours = length(results) > 1 ? Tuple(value) : (value,)
+        left_now == left && _sizes(ours) == _sizes(results) || _no_bound(w, "the size of what ", _step_name(s),
+            " gives depends on whether ", join(("`$(s.inputs[j])` and `$(s.inputs[i])`" for (j, i) in pairs), " or "), " are one array")
+        alike = _look_again(w, s, call, first_use, run, now, ours, left_now, most_now)
+        foreach(k -> fixed[k] &= alike[k] && ours[k] === results[k], eachindex(fixed))
+        most .= max.(most, most_now)
+        foreach(k -> _count!(w.arena, k + 1, copied[k]), eachindex(copied))
+    end
+    try_way(first_use)
+    for (j, i) in pairs
+        x, y = apart[j].value, apart[i].value
+        # Otherwise no path gives them as one array.
+        typeof(x) === typeof(y) && _sizes(x) == _sizes(y) && try_way(map(k -> k == i ? j : k, first_use))
+    end
+    foreach(k -> _count!(w.arena, k + 1, start[k]), eachindex(start))
+    fixed
+end
 # The callee on other values, each time from what is in use now. Whether each result
 # is an integer that never changed, and so may set a size further on.
-function _look_again(w::_Walk, s::Call, call, run, given, results, left, most)
+function _look_again(w::_Walk, s::Call, call, first_use, run, given, results, left, most)
+    all(g -> g.fixed, given) && return fill(true, length(results))
     after = _in_use(w)
     fixed = Bool[r isa Integer && !(r isa Bool) for r in results]
     for (kinds, ways) in _LOOKS
         changed = seen = 0
         for way in 1:ways
             look = _Look(kinds, way, 0)
-            others = first(_measured(() -> _other_arguments(w, s, call, given, look), w))
+            others = first(_measured(() -> _other_arguments(w, s, call, first_use, given, look), w))
             look.n == 0 && break
             changed += 1
             foreach(k -> _room!(w, k, _count(w.arena, k + 1) + most[k]), eachindex(after))

@@ -125,20 +125,29 @@ _can_repeat(p::Procedure, steps = p.body) = any(steps) do s
 end
 _sees_type(x::_Occurrence, i) = x.observed === nothing || i in x.observed
 
-# The first positions of the arguments that the callee gets as one array, or
-# `nothing` where it gets none so. The callee is the one within every layer of a
-# `Mapped`. A run and `storage_bound` both ask here (`_with_repetitions`).
-_same_operands(x::_Occurrence) = _repeats(x) ? _same_operands(_ProcessorCall(x.step, x.types, x.first_use, x.uncertain)) : nothing
+# What `_with_repetitions` gets for a call: the first positions of the arguments that
+# are one array, and the pairs of those that are one on some paths only, where there
+# are any. Nothing if the callee gets neither. The callee is the one within every
+# layer of a `Mapped`. A run and `storage_bound` both ask here.
+_same_operands(x::_Occurrence) = _same_operands(_ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
 function _same_operands(call::_ProcessorCall)
     c = call.step.callee
     while c isa Mapped
         call, c = _project_call(call, c.mapped), c.callee
     end
-    any(i -> call.first_use[i] != i && _holds_array(call.types[i]), eachindex(call.types)) ? call.first_use : nothing
+    first_use = call.first_use
+    pairs = Tuple(_unproven_pairs(call))
+    isempty(pairs) || return (Val(first_use), Val(pairs))
+    any(i -> first_use[i] != i && _holds_array(call.types[i]), eachindex(call.types)) ? (Val(first_use),) : ()
 end
+# An argument that is certainly an earlier one follows it.
+_unproven_pairs(call) = [(j, i) for (j, i) in call.uncertain if call.first_use[j] == j && call.first_use[i] == i && _holds_array(call.types[i])]
 
 # A callee on Julia's own arrays whose argument `i` is its argument `I[i]`. The place
-# of the call decides, whatever made the callee need them and whenever that was.
-struct _RepeatedOperands{I,F}
+# of the call decides, whatever made the callee need them and whenever that was. With
+# `by_place`, the arguments of a pair in `P` are one array if they have one place in
+# the slot, which only a run sees.
+struct _RepeatedOperands{I,P,F}
     f::F
+    by_place::Bool
 end
