@@ -558,6 +558,64 @@ end
         @test slope(q -> sum(f(q)), q) ≈ twice
     end
 end
+
+# An index that is an array with a dimension gives `x[i]` one. `boxes[k]` and `lists[point]`
+# are arrays without one, and a dotted call over them gives the stored array they hold.
+# `pair[rows]` is a tuple and `lists[rows]` a new list, both of stored arrays.
+@kernel indexed(q::Vector{Float64}, s::Float64, y0::Vector{Float64}, rows::Vector{Int}, k::Int) = begin
+    w = exp.(y0)
+    lists = [w, 2 .* w]
+    boxes = [fill(w), fill(w)]
+    pair = (exp.(y0), 3 .* w)
+    point = fill(k)
+    declared::Array{Int,0} = fill(k)
+    gathered = s .* q[rows]
+    folded = w[rows] .* 2.0
+    masked = s .* q[q .> 0.0]
+    next = s .* q[rows .- 1]
+    of_box = identity.(boxes[k])
+    at_point = identity.(lists[point])
+    at_declared = identity.(lists[declared])
+    of_pair = identity.(pair[rows])
+    of_list = identity.(lists[rows])
+    total::Float64 = sum(abs2, q)
+end
+spoil_all!(x::AbstractArray{Float64}) = fill!(x, NaN)
+spoil_all!(x) = foreach(spoil_all!, x)
+@testset "a dotted call over an indexed array: $which" for (which, names) in (("bound indices", (:y0, :rows, :k)), ("live indices", (:y0,)))
+    q, s, data = [1.0, 0.5], 3.0, (; y0 = copy(INNER.y0), rows = [2, 2], k = 1)
+    w, bound = exp.(data.y0), NamedTuple{names}(data)
+    live = Tuple(data[n] for n in (:rows, :k) if !(n in names))
+    form(want) = prepare(indexed; want, bound)
+    mark(f) = match(r"Val\{\(([^)]*)\)\}\(\)", string(code_expr(f)))[1]
+    # Beside `w`, which binding computed: 0 leaves a result as the call made it, its own
+    # position copies what binding computed, and -1 looks it up.
+    folded = isempty(live) ? "1, 2" : "1, 0"
+    for (name, value, marked) in ((:gathered, [1.5, 1.5], "1, 0"), (:masked, [3.0, 1.5], "1, 0"), (:next, [3.0, 3.0], "1, 0"),
+                                  (:folded, 2.0 .* w[[2, 2]], folded), (:of_box, w, "1, -1"), (:at_point, w, "1, -1"), (:at_declared, w, "1, -1"))
+        both, f = form((:w, name)), form(name)
+        @test mark(both) == marked
+        result, pair = f(q, s, live...), both(q, s, live...)
+        @test result == value && pair == (w, value)
+        foreach(x -> fill!(x, NaN), (result, pair...))
+        @test f(q, s, live...) == value && both(q, s, live...) == (w, value)
+    end
+    # The type of these says that they hold arrays, which are the kernel's.
+    for (name, value) in ((:of_pair, (3 .* w, 3 .* w)), (:of_list, [2 .* w, 2 .* w]))
+        f = form(name)
+        result = f(q, s, live...)
+        @test result == value
+        spoil_all!(result)
+        @test f(q, s, live...) == value
+    end
+    kept = form((:w, :of_box, :at_point))(q, s, live...)
+    @test kept[1] === kept[2] === kept[3]
+    # Results that binding computed beside those of a call.
+    both, summed = form((:gathered, :folded)), form((:folded, :total))
+    @test slope(q -> (r = both(q, s, live...); sum(r[1]) + sum(r[2]) * q[1]), q) ≈ [4.0 * w[2], 2s]
+    @test slope(q -> (r = summed(q, s, live...); sum(r[1]) * q[2] + r[2]), q) ≈ [2.0, 1.0 + 4.0 * w[2]]
+end
+
 @testset "reverse derivatives through results that may be stored" begin
     q, w, A = [1.0, 0.5], exp.(INNER.y0), exp.(INNER.S)
     two, chain = inner((:w, :A)), inner((:x, :chain))

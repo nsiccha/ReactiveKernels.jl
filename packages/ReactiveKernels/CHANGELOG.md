@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.490
+
+- **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
+  each ordinary call, for a kernel with bound data that returns a dotted call over an
+  array read at an array of positions or flags, as in `s .* q[rows]` or
+  `x[group] .* 2.0`. 0.2.488 did not name this limit. Still looked up, and refused by
+  Enzyme:
+  - the same where the indexed array and the positions are both bound and another operand
+    is not, as in `s .* x[group]` for a parameter `s`,
+  - an indexed array returned as it is, as in `x[group]`,
+  - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
+
 ## 0.2.489
 
 - **Fixed** a kernel changing the caller's array when a helper wrote into
