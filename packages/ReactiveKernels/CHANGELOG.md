@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.499
+## 0.2.500
 
 - A plate of 16 or more cells that multiplies a shared matrix by each cell's
   vector gives Julia's result where the vector holds `NaN` or `Inf`. On Julia
@@ -32,11 +32,19 @@ are recorded in the git history only.
   read the entry. These plates now check the entries first: in 30 measured
   cases the middle one executes 1.4 % more instructions on Julia 1.12.7 and
   2.0 % more on 1.10.12, a matrix with one row up to 14 % and 31 %. A
-  `Matrix{Float64}` or `Matrix{Float32}` with vectors of the same number type
-  keeps its product.
+  `Matrix{Float64}` or `Matrix{Float32}` keeps its product with vectors of
+  either type.
 - `dot(x, u)` in such a plate, with a shared `u::Vector{Bool}`, leaves out the
   entries of `x` under a `false`, as Julia does. It returned `NaN` where such
   an entry was `NaN` or `Inf`.
+
+## 0.2.499
+
+- **Fixed** wrong results from concurrent calls to the same prepared
+  kernel. When a function defined a kernel, a statement or argument
+  default could overwrite a variable of that function with the same
+  name. Each call now has its own locals. A statement that only reads
+  the surrounding variable still sees its current value.
 
 ## 0.2.498
 
