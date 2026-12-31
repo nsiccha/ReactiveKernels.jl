@@ -280,40 +280,6 @@ function _held_sources(ex, names, seen)
     from
 end
 
-# Only the extra choice below needs this call boundary. The original
-# kernel remains the ordinary callee on a call with no repeated operand.
-struct _HeldQuestion end
-_said(::_HeldQuestion) = "a held kernel can inspect the type of an array"
-struct _HeldCaller{F}
-    f::F
-end
-@inline (c::_HeldCaller)(args...) = c.f(args...)
-
-# Each procedure variable has its own identifier in `arguments`. Two
-# steps can use the same callee with different repetitions. Equal storage
-# handles would not suffice, in particular for fresh empty arrays.
-function ProceduresDevice._at_operands(c::KernelCallee, target, arguments)
-    allunique(arguments) && return target
-    _holds_asking_child(c.prepared) || return target
-    first_use = Tuple(findfirst(isequal(name), arguments) for name in arguments)
-    Expr(:call, GlobalRef(@__MODULE__, :_with_repetitions), target, Val(first_use))
-end
-struct _RepeatedOperands{I,F}
-    f::F
-end
-@inline _with_repetitions(c, ::Val) = c
-@inline _with_repetitions(c::ProceduresDevice.OnJulias{_HeldCaller{F}}, ::Val{I}) where {I,F} =
-    _RepeatedOperands{I,F}(c.f.f)
-@inline @generated function ProceduresDevice.called(arena::ProceduresDevice.Arena, c::_RepeatedOperands{I}, args...) where {I}
-    names = [gensym(:given) for _ in I]
-    reads = [:($(names[i]) = ProceduresDevice._given_to_julia(args[$i])) for i in eachindex(I) if I[i] == i]
-    given = map(i -> names[i], I)
-    quote
-        $(reads...)
-        ProceduresDevice._stored_in(arena, c.f($(given...)))
-    end
-end
-
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
@@ -325,7 +291,7 @@ function _kernel_form(k::PreparedKernel, called, around)
         # A helper can ask for a type even if the kernel itself never does.
         # Substituting a kernel passed as data can change dispatch on its
         # holder. Select the original caller before any kept write.
-        !called && k.asks && return _leave!(around, _HeldQuestion())
+        !called && k.asks && return _leave!(around, "a held kernel can inspect the type of an array")
         return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
     end
     # The kernel around runs with Julia's own arrays where this one has a question left.

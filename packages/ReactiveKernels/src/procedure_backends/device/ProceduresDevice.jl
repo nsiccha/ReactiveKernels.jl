@@ -53,17 +53,24 @@ struct DeviceTarget{F,G} <: JuliaStatements
     # printed twice is one function to Julia and compiles once. They begin with
     # `_`, as no identifier of a method's own name does (`spelling`).
     loops::Base.RefValue{Int}
+    # The calls still to come, in the order of the steps, or none where no callee
+    # has to get one array for several arguments (positions.jl).
+    calls::Vector{Any}
 end
 DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
-    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0))
+    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0), Any[])
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
 # Inlined where it is called: a call that stays a call passes every array through
 # the memory of the thread's stack, which on a GPU is device memory.
 _inlined(call) = Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), nothing, call)
-_at_operands(c, target, arguments) = target
 function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
-    target = _at_operands(c, t.callee(position), arguments)
+    target = t.callee(position)
+    if !isempty(t.calls)
+        call = popfirst!(t.calls)
+        call.step.callee === c || error("the calls of a procedure are not in the order of its steps")
+        _repeats(call) && (target = Expr(:call, _own(:_with_repetitions), target, Val(call.first_use)))
+    end
     Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
 end
 _number_of(c::Callee, number) = isempty(sites(c)) ? nothing : number
@@ -167,6 +174,8 @@ function _device_function(p::Procedure, sliced)
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
+    calls = any(_holds_question, callees(p)) ? _direct_occurrences(p) : _Occurrence[]
+    any(_repeats, calls) && append!(t.calls, calls)
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
@@ -733,6 +742,7 @@ _check_slots(slots::Int, x::Several) = (_entries(_check_slots, slots, x); nothin
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 
+include("positions.jl")
 include("kept.jl")
 include("mapped.jl")
 include("gradient.jl")

@@ -30,6 +30,8 @@ mutable struct _Walk{A<:Arena}
     const numbers::Vector{Int}
     # The names whose arrays are always the slot's own.
     const own::Set{Symbol}
+    # What is known of each call, by the facts of its step (positions.jl).
+    const calls::IdDict{Any,_Occurrence}
     # Steps taken, and the most entries in use so far.
     steps::Int
     most::Vector{Int}
@@ -141,33 +143,58 @@ end
 _other(x::ArrayList, l::_Look) = ArrayList(_other(x.entries, l), x.ends, x.before, length(x))
 _other(x::SharedArray, l::_Look) = _changes(l, eltype(x)) ? SharedArray(x.arena, map(y -> _other(y, l), Array(x.array))) : x
 _other(x::Several, l::_Look) = map(y -> _other(y, l), x)
+# The same for an argument whose type the callee can see: an array of that type, or
+# `nothing` where none could be made.
+_other_given(x, l::_Look) = _other_argument(x, l)
+_other_given(x::Several, l::_Look) = (parts = map(y -> _other_given(y, l), x); any(isnothing, Tuple(parts)) ? nothing : parts)
+function _other_given(x::SharedArray, l::_Look)
+    (x.array isa Union{Array,Constant} || !_changes(l, eltype(x))) && return _other(x, l)
+    out = _another(x.array)
+    out === nothing && return nothing
+    foreach(i -> out[i] = _other(x.array[i], l), eachindex(out))
+    SharedArray(x.arena, out)
+end
+_another(x) = nothing
+_another(x::SubArray{<:Any,<:Any,<:Array}) = (y = view(copy(parent(x)), parentindices(x)...); typeof(y) === typeof(x) ? y : nothing)
+# Other arguments for a call. Those that are one array stay one.
+function _other_arguments(w::_Walk, s::Call, call::_Occurrence, given, look)
+    others = Any[]
+    for (i, g) in enumerate(given)
+        k = _repeats(call) ? call.first_use[i] : i
+        x = k < i ? others[k] : g.fixed ? g.value : _sees_type(call, i) ? _other_given(g.value, look) : _other_argument(g.value, look)
+        x === nothing && _no_bound(w, _step_name(s), " can see the type of `", s.inputs[i], "`, and there are no other values of that type to try")
+        push!(others, x)
+    end
+    Tuple(others)
+end
 _sizes(x) = map(a -> _reserved(a) ? nothing : size(a), _arrays_in(x))
 
 _walk!(w::_Walk, at::_Point, steps, facts) =
     (foreach((s, f) -> (w.steps += 1; _walk!(w, at, s, f)), steps, facts); at)
 
 function _walk!(w::_Walk, at::_Point, s::Call, facts)
-    given, f = [at.held[n] for n in s.inputs], w.callees[s.callee]
+    given, f, call = [at.held[n] for n in s.inputs], w.callees[s.callee], w.calls[facts]
+    _repeats(call) && (f = _with_repetitions(f, Val(call.first_use)))
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
     run(arguments) = () -> (r = result_of(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)
     start = _in_use(w)
     value, left, most = _try_step(run(Tuple(g.value for g in given)), w, s)
     results = several ? Tuple(value) : (value,)
-    fixed = all(g -> g.fixed, given) ? fill(true, length(results)) : _look_again(w, s, run, given, results, left, most)
+    fixed = all(g -> g.fixed, given) ? fill(true, length(results)) : _look_again(w, s, call, run, given, results, left, most)
     _used!(w, at, left, most)
     foreach((n, r, k) -> _hold!(w, at, n, r, start, given; fixed = k), s.outputs, results, fixed)
 end
 # The callee on other values, each time from what is in use now. Whether each result
 # is an integer that never changed, and so may set a size further on.
-function _look_again(w::_Walk, s::Call, run, given, results, left, most)
+function _look_again(w::_Walk, s::Call, call, run, given, results, left, most)
     after = _in_use(w)
     fixed = Bool[r isa Integer && !(r isa Bool) for r in results]
     for (kinds, ways) in _LOOKS
         changed = seen = 0
         for way in 1:ways
             look = _Look(kinds, way, 0)
-            others = first(_measured(() -> Tuple(g.fixed ? g.value : _other_argument(g.value, look) for g in given), w))
+            others = first(_measured(() -> _other_arguments(w, s, call, given, look), w))
             look.n == 0 && break
             changed += 1
             foreach(k -> _room!(w, k, _count(w.arena, k + 1) + most[k]), eachindex(after))
@@ -359,19 +386,27 @@ branch as an `If` of the method to have it counted.
 function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple())
     length(inputs) == length(p.inputs) || throw(ArgumentError("procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(inputs))"))
     keep, updated = _kept_names(p, keep), _updated_inputs(p)
+    # Before the leading copies go: they say which inputs a run can change.
+    bound = device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     types = storage_types(p)
     n = length(types) + 1
     numbers = zeros(Int, _own_numbers(n))
     GC.@preserve numbers begin
         arena = Arena(map(T -> zeros(T, 1024), types), OwnCounters{true}(pointer(numbers), n), 1, 1, map(T -> zeros(T, 1024), types))
-        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), device_callees(p; externals))), arena, numbers, _own_names(p), 0, zeros(Int, n - 1))
+        facts, calls, own = Procedures.liveness(p), IdDict{Any,_Occurrence}(), _own_names(p)
+        _direct_occurrences((f, call) -> calls[f] = call, p, facts)
+        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), bound)), arena, numbers, own, calls, 0, zeros(Int, n - 1))
+        observed, copied = _observed_inputs(p, own, updated)
         at = _Point(Dict{Symbol,_Held}(), zeros(Int, n - 1))
         read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
         for (name, x) in zip(p.inputs, inputs)
             T, start = type_of(p, name), _in_use(w)
+            # As the device function loads it. What a slot keeps is an array of the slot.
+            given = name in copied && !(name in keep) ? _check_copy(arena, _whole(x), name) : _whole(x)
+            loaded = name in own || name in updated ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
             value, left, most = _measured(w) do
-                name in read || !_can_reserve(T) ? (name in w.own ? load_own : load_input)(arena, _whole(x)) : _nothing_of(arena, T)
+                name in read || !_can_reserve(T) ? loaded(arena, given) : _nothing_of(arena, T)
             end
             # What is kept has its place outside of the storage counted here, but for
             # the copy of one that is updated in place and not a result.
@@ -380,7 +415,7 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
             places = [Set{Tuple{Symbol,Int}}(stays ? ((name, k),) : ()) for k in eachindex(_arrays_in(value))]
             at.held[name] = _Held(value, map(_ -> 0, places), places, _sets_sizes(x))
         end
-        _walk!(w, at, p.body, Procedures.liveness(p))
+        _walk!(w, at, p.body, facts)
         # A result in the place of another one that is kept is moved out of the way.
         for name in p.outputs
             name in keep || continue

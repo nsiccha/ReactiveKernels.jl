@@ -871,9 +871,7 @@ function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     _kernel_binding(k, k, known, !_may_write_state(k))
 end
 function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_may_write_state(c.prepared))
-    form = _kernel_binding(_device_prepared(c), c.prepared, known, retry)
-    form isa ProceduresDevice.OnJulias && _left(known) isa _HeldQuestion ?
-        ProceduresDevice.OnJulias(_HeldCaller(form.f), form.why) : form
+    _kernel_binding(_device_prepared(c), c.prepared, known, retry)
 end
 # A retry would repeat a write, even one in a helper of this kernel.
 # Decide before running the first step, using the original kernel for Julia.
@@ -887,6 +885,7 @@ end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
+ProceduresDevice._holds_question(c::KernelCallee) = _holds_asking_child(c.prepared)
 ProceduresDevice._observed_positions(c::KernelCallee) = c.prepared.asks ? nothing : _held_input_positions(c)
 ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
 function _may_write_state(k)

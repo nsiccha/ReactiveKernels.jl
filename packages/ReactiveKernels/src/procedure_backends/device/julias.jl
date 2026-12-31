@@ -14,6 +14,14 @@ struct OnJulias{F}
     why::String
 end
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
+# One conversion for the arguments that are one array (positions.jl).
+@inline _with_repetitions(c, ::Val) = c
+@inline _with_repetitions(c::OnJulias{F}, ::Val{I}) where {F,I} = _RepeatedOperands{I,F}(c.f)
+@inline @generated function called(arena::Arena, c::_RepeatedOperands{I}, arguments...) where {I}
+    names = [Symbol("_given", i) for i in eachindex(I)]
+    given = (:($(names[i]) = _given_to_julia(arguments[$i])) for i in eachindex(I) if I[i] == i)
+    :($(given...); _stored_in(arena, c.f($((names[i] for i in I)...))))
+end
 # Data that all slots share stays where it is.
 @inline _given_to_julia(x) = _as_julias(x)
 @inline _given_to_julia(x::SharedArray) = x.array isa Constant ? _as_julias(x) : x.array
