@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.51
+
+- **Fixed:** a `@plate for` loop that reads two arrays at its index, as in `y[i] * q[group[i]]`, failed
+  without observations. The result is 0, as in Julia. `first(r)` and `last(r)` of a range without
+  entries now give Julia's indices, as in `last(1:0) == 0`.
+
 ## 0.1.50
 
 - **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
