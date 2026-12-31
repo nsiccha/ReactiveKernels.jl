@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.17
+
+- `js_run` gives a returned tuple or named tuple the native types. A kernel that ends in
+  `return (; a, b)` has one output of a named tuple's type, and a matrix in it came back as a
+  vector of rows, an integer as a `Float64`. An output with an element of a type that
+  `js_run` does not know still comes back untyped as a whole. A value that does not fit its
+  declared tuple type, such as one with a field too many, now throws a `JSRunError`, as for
+  other outputs. It came back untyped before.
+
 ## 0.1.16
 
 - `js_source` translates a vector read at a matrix of integers, `x[M]`, as in
