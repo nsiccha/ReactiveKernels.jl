@@ -28,6 +28,9 @@ are recorded in the git history only.
   `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
   now makes a private copy before writing, including when a splat is empty
   or a keyword sets the count to `nothing`.
+  **Known limit:** when a statement in a `plate` cell reads `x` again after
+  such a write, it now gets the value from before the write, where plain Julia
+  gives the written one. A helper that is given `x` itself already behaved so.
 
 ## 0.2.484
 
