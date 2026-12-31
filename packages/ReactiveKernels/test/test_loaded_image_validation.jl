@@ -52,9 +52,18 @@ function lost_code(load)
 end
 
 @testset "cached code beside other packages" begin
-# On both Julia versions. With 0.2.482, Julia 1.12.7 could not use 521 of 11,499
-# functions alone, 2,577 with SparseArrays loaded first and 1,471 with it loaded
-# afterwards. The lowering was among them, and a first kernel took 36 s and 24 s.
+# On both Julia versions. The limits come from a count on 0.2.489, before the
+# repair in 0.2.496, with SparseArrays and with Enzyme as the other package:
+#
+#     functions of ours without usable code   Julia 1.12.7      Julia 1.10.14
+#     compiled                                11,567            11,241
+#     alone                                   521               66
+#     the other package loaded first          2,577 and 2,596   69 and 69
+#     the other package loaded afterwards     1,471 and 1,508   69 and 69
+#
+# On Julia 1.12.7 a first small kernel then took 19 to 35 s, and 1.3 to 1.6 s
+# with the repair, which loses 2 more functions than alone in each order. One
+# in a hundred, about 115, lies between those 2 and the 950 of 0.2.489.
 @testset "the compiled code can be used in each load order" begin
     total, alone = lost_code("using ReactiveKernels")
     @test total > 5_000
