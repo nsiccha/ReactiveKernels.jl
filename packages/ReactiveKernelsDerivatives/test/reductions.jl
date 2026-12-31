@@ -8,6 +8,7 @@ using ReactiveKernels
 const V = Vector{Float64}
 @kernel added(q::V) = begin lp::Float64 = reduce(+, q) end
 @kernel multiplied(q::V) = begin lp::Float64 = reduce(*, q) end
+@kernel weighted(q::V, c::Float64) = begin lp::Float64 = c * reduce(*, q) end
 @kernel largest(q::V) = begin lp::Float64 = reduce(max, q) end
 @kernel squares(q::V) = begin lp::Float64 = mapreduce(abs2, +, q) end
 @kernel sines(q::V) = begin lp::Float64 = mapreduce(sin, *, q) end
@@ -134,6 +135,22 @@ end
         @test slope == last(reference(x))
     end
     @test prepare(gradient_of(VR.optional))(Float64[], false) == (0.0, Float64[])
+end
+
+# The exact slopes, one entry left out at a time: also where the whole product overflows or underflows and one of them does not.
+without(q, c) = Float64[prod((big(q[j]) for j in eachindex(q) if j != i); init = big(c)) for i in eachindex(q)]
+@testset "a finite slope beside overflow, and either side of half a subnormal" begin
+    m, u = floatmax(Float64), nextfloat(0.0)
+    g = gradient_of(VR.weighted)
+    ordinary, reuse = prepare(g), prepare_nonallocating(g, [1.0, 2.0], 1.0)
+    for (q, c) in (([0.95, 43.0, 1/43, m], 1.0), ([0.95, 43.0, nextfloat(1/43), m], 1.0), ([-0.0, 43.0, 1/43, -m], 1.0),
+            ([0.95, 43.0, 1/43, u], 0.5), ([0.95, 3.0, nextfloat(1/3), u], 0.5))
+        for f in (ordinary, reuse)
+            value, slope = f(q, c)
+            @test isequal(value, c * reduce(*, q))
+            @test slope == without(q, c)
+        end
+    end
 end
 
 @testset "a computed function and the order of the operands" begin
