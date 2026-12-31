@@ -131,9 +131,16 @@ function _end_rate!(rate, prob, u, p, time, inward, abstol, reltol)
 end
 
 # The value stays if it agrees with the right-hand side at two distances. It also
-# stays if only the state makes the difference, as where an uptake into an empty
-# compartment saturates its elimination at once: at the time itself, the moved
-# states then give what they give inside, up to a smooth change with the time.
+# stays if only the state makes the difference and the right-hand side is continuous
+# in the state there, as where an uptake into an empty compartment saturates its
+# elimination at once:
+# - At the time itself, the moved states give what they give inside, up to a smooth
+#   change with the time.
+# - The smallest possible step of the state changes nothing. It does where the
+#   right-hand side switches at this state, as an elimination of order zero from an
+#   empty compartment. The value then belongs to the one state only.
+# A change with the time that is over within about 1e-7 of the solve can still count
+# as a jump, and at a saturation so can a wave with several thousand periods in it.
 #
 # If not, two estimates of the limit from the distances h to 16h count, each if it
 # agrees with itself at the doubled distances within ten times the solve's
@@ -162,12 +169,14 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
         isfinite(r) && !(abs(a - r) <= limit(r) && abs(b - r) <= limit(r))
     end
     any(open) || return :kept
-    # What the time alone changes on the way to the two states, without the part
-    # that shrinks with the distance. A limit from a first pass is not `own`: the
+    # `jump` is what the time alone changes on the way to the two states, without the
+    # part that shrinks with the distance. A limit from a first pass is not `own`: the
     # right-hand side does not have that value at the time.
-    h, own = last(_RATE_DISTANCES), moved(0, time)
+    h, own, beside = last(_RATE_DISTANCES), moved(0, time), similar(u)
+    prob.f(beside, _nudge.(u, inward .* slope), p, time)
     jump = 2 .* (moved(h, time) .- near) .- (moved(2h, time) .- next)
-    open .&= .!((rate .== own) .& (abs.(jump) .<= limit.(rate)))
+    open .&= .!((rate .== own) .& (abs.(beside .- own) .<= limit.(rate)) .&
+        (abs.(jump) .<= limit.(rate)))
     any(open) || return :kept
     gaps, closer, found = fill(Inf, length(rate)), fill(true, length(rate)), :kept
     for h in _RATE_DISTANCES
@@ -190,6 +199,10 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
     end
     all(i -> !open[i] || closer[i], eachindex(rate)) ? found : :unknown
 end
+
+# The next number after `x` in the direction of `d`, not a subnormal one.
+_nudge(x, d) = iszero(d) ? x : iszero(x) ? copysign(floatmin(x), d) :
+    d > 0 ? nextfloat(x) : prevfloat(x)
 
 # The limit L of `L + C * h^a` from its values at h, 2h and 4h. A change that does
 # not shrink towards the limit, as for `log`, has none.

@@ -71,6 +71,9 @@ function _ode_saturating(t, u, k, (half, wave))
     uptake = 1.5 * u[1] * (1 + wave * sin(50 * t))
     [-uptake, uptake - k * u[2] / (half + u[2])]
 end
+# The same with an elimination of order zero, which starts with the first amount.
+_ode_switching(t, u, k, c) =
+    (uptake = 1.5 * u[1]; [-uptake, uptake - (u[2] > 0 ? k : 0.0)])
 # The start state moves with the start time.
 function _ode_moving_loss(solve::S, p, ts) where {S}
     sum(solve(_ode_time_rhs, [sin(3 * p[1]) + 1], p[1], ts, 1e-9, 1e-9, 10000, p[2]))
@@ -380,6 +383,14 @@ end
             @test got.dt ≈ fill(-k, 3) rtol=1e-5
             @test got.dp[1] ≈ 3k rtol=1e-5
         end
+    end
+    @testset "a start where the right-hand side switches" begin
+        got = _ode_saved_gradient(solve, _ode_switching, [100.0, 0.0], [0.0, 15.0],
+            [0.5, 1.0, 2.0], nothing)
+        @test isfinite(got.value)
+        # The elimination takes 15 from the sum of both states, from the start on.
+        @test got.dt ≈ fill(-15.0, 3) rtol=1e-6
+        @test got.dp[1] ≈ 45 rtol=1e-6
     end
     @testset "a start state that moves with the start time" begin
         p, ts = [0.15, 0.7], [0.4, 1.6]
