@@ -106,7 +106,7 @@ arrays of one plate and of one dotted call of a function. In an expression a vec
 `maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
 
-A value that the result does not use is not computed, also not for the error it would
+A value that the result does not use may be left out, and with it the error that it would
 throw. With a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a
 negative `q[1]`, where the kernel throws, and Enzyme with it. The same holds for a part of a
 tuple, of a named tuple or of a pair, such as `sqrt(q[1])` in `p = (q[2], sqrt(q[1]))` where

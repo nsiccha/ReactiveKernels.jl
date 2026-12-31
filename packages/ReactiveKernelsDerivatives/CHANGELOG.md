@@ -6,9 +6,9 @@
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
 - The guide of `gradient_kernel` now says for more cases that a value which the result
-  does not use is not computed, also not for the error it would throw. This holds for an
-  unread part of a tuple, of a named tuple or of a pair, and for an argument that a
-  helper does not read. The behaviour is the same as before.
+  does not use may be left out, and with it the error that it would throw. This can
+  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
+  argument that a helper does not read. The behaviour is the same as before.
 
 ## 0.1.15
 

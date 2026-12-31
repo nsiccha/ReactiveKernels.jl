@@ -514,7 +514,7 @@ end
     @test_throws "a loop in which `p` is a" gradient_kernel(K.changes_names; active = :q, want = :lp)
 end
 
-# A value that the result does not use is not computed, also not for its error: the docstring of `gradient_kernel` says so.
+# A value that the result does not use may be left out, and with it its error: the docstring of `gradient_kernel` says so.
 module Unread
 using ReactiveKernels
 const V = Vector{Float64}
