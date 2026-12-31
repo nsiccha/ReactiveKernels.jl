@@ -366,6 +366,10 @@ of_an_entry(x) = 1.0
 of_an_entry(x::Float64) = P.Num(x)
 @kernel maps_twice(q::V) = begin; a = map(twice, q); lp = sum(q); end
 @kernel maps_in_place(q::V) = begin; a = map(v -> twice(v), q); lp = sum(q); end
+const Numbers, Lengths = Union{Int,Float64}, Union{Float64,P.Num}
+@kernel dots_of_a_union(q::V) = begin; lp = sum(Numbers.(q)); end
+@kernel dots_of_an_own_union(q::V) = begin; lp = sum(Lengths.(q)); end
+@kernel calls_a_union(q::V) = begin; lp = 2 * Numbers(q[1]); end
 end
 "What `ask()` gives while `package` has the `methods`, each for one of Julia's functions."
 function beside(ask, package, methods...)
@@ -407,6 +411,19 @@ why_not(name) = try Base.invokelatest(gradient_kernel, getglobal(BesideAPackage,
         @test without == "taken"
         @test all(contains("may come to a method of yours for `similar`"), with)
     end
+end
+# CategoricalArrays has such a method. Julia has no module for a union, and asking for it stopped the gradient of nearly every kernel with a `MethodError`.
+const FOR_THEIR_UNION = similar => :(Base.similar(x::Vector, ::Type{Union{$(P.Theirs){T},Missing}}, n::Dims) where {T} = Vector{Union{$(P.Theirs){T},Missing}}(undef, n))
+@testset "a method for the type of a union" begin
+    asked() = map(why_not, (:sum_alone, :plate_with_do, :holds_one)), gradient(BesideAPackage.sum_alone, [0.3, 0.8])
+    @test beside(asked, EXTENDS_IT, FOR_THEIR_UNION) == (("taken", "taken", "taken"), (1.1, [1.0, 1.0]))
+    # A union as the callee: taken or refused, and no other error, which `why_not` would throw.
+    @test all(name -> why_not(name) isa String, (:dots_of_a_union, :dots_of_an_own_union, :calls_a_union))
+    # Julia chooses which part of a union comes first. One of the standard library must not hide one of a package.
+    is_read, of_a_library = ReactiveKernelsDerivatives.is_read, Test.FallbackTestSet
+    @test Union{of_a_library,P.Num}.a === Union{of_a_library,P.Theirs{Int}}.a === of_a_library
+    @test all(U -> is_read(Type{U}), (Union{Missing,P.Num}, Union{of_a_library,P.Num}, Union{of_a_library,P.Theirs{Int}}, Union{Missing,Type{P.Num}}))
+    @test !any(U -> is_read(Type{U}), (Union{Int,Float64}, Union{Missing,of_a_library}, VecOrMat))
 end
 # `map(twice, x)` runs `similar(x, Num, dims)`. The kernel is not whole yet where this is asked, and nothing in it shows the `Num`.
 @testset "and where the function of the call gives one, or something that is not known" begin

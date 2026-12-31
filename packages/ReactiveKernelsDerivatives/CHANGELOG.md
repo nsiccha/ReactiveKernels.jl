@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.17
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
 ## 0.1.16
 
 - `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
