@@ -76,6 +76,54 @@ function agrees(spec, have, args; want = :y, rtol = 1e-12)
         isapprox(jax_gradient, gradient; rtol, nans = true)
 end
 
+# Methods whose plate cell calls another method with a name of the cell. The call
+# stays in the cell as a prepared kernel, and in `sibling`, `inverse` and `child`
+# it is the whole cell.
+@kernel cell_square() = begin
+    logpdf(z::Float64)::Float64 = -0.5 * z^2
+end
+@kernel cell_calls(standard, m::Float64, s::Float64) = begin
+    scaled(x::Float64)::Float64 = (x - m) / s
+    inv(scaled, z::Float64)::Float64 = m + s * z
+    child(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        standard.logpdf((yi - m) / s)
+    end)
+    sibling(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        scaled(yi)
+    end)
+    inverse(y::Vector{Float64})::Float64 = sum(plate(y) do yi
+        inv(scaled, yi)
+    end)
+    assigned(y::Vector{Float64}, w::Float64)::Float64 = sum(plate(y) do yi
+        z = yi + 1.0
+        z > 0 ? scaled(z) * scaled(w) : 0.0
+    end)
+    nested(y::Vector{Float64}, u::Vector{Float64})::Float64 = sum(plate(y) do yi
+        sum(plate(u) do ui
+            scaled(yi * ui)
+        end)
+    end)
+end
+@kernel cell_calls_square = cell_calls(cell_square)
+
+@testset "a method call that stays in a plate cell: $name" for (name, rest) in (
+        (:child, ()), (:sibling, ()), (:inverse, ()), (:assigned, (1.5,)), (:nested, ([1.0, -2.0, 0.25],)))
+    method = getproperty(cell_calls_square, name)
+    src = jax_source(method; want = name)
+    @test src isa JAXSource
+    if rk_jax_available()
+        k = prepare(method; want = name)
+        cases = [(; src, args = (0.5, 2.0, y, rest...), prepare = false, grad = true)
+                 for y in ([0.5], [0.5, -3.0, 2.0], collect(-2.0:0.5:7.0))]
+        for (c, got) in zip(cases, rk_jax_evaluate_cases(cases))
+            @test got.value ≈ k(c.args...)
+            @test got.grad ≈ native_gradient(k, c.args...)
+        end
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
 @testset "A prepared child as a recipe, in an expression, in either order" begin
     for spec in (direct, direct_reversed, nested, alone)
         @test jax_source(spec; have = (:x, :s), want = :y) isa JAXSource

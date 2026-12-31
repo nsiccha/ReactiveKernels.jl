@@ -26,7 +26,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:read_where}, ex)
     # Named, as a rule's domain check reads its operand again.
     read(T, v) = _jax_bind!(ctx, :read, _PyVal(_jax_helper!(ctx, "_rk_read_where", _JAX_READ_WHERE_CODE) *
         "(" * flag.code * ", " * x.code * ")", T, false, v.extent, v.limit, v.padded, x.origin, v.field_extents))
-    R == 0 && return S == 0 || isempty(x.extent) && x.origin === nothing ? read(x.T, x) : x
+    R == 0 && return S == 0 || isempty(x.extent) && (x.origin === nothing || _jax_known_array(x)) ? read(x.T, x) : x
     S == 0 && return read(Array{x.T,R}, _PyVal("", x.T, false, flag.extent, "", flag.padded))
     R == S && x.extent == flag.extent && x.padded == flag.padded ? read(x.T, x) : x
 end

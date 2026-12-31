@@ -1069,9 +1069,15 @@ end
 
 const _PY_CHECK_CALL = r"\b_rk_(?:check|reject)\("
 const _PY_CHECK_STATEMENT = r"^( *)(?:if (.*): )?(_rk_check|_rk_reject)\((.*), (\"(?:[^\"\\]|\\.)*\")\)$"
-# An access in its empty-axis form (`_jax_empty_axis_select`): the sizes it
-# reads, and its check's message.
-const _PY_EMPTY_ACCESS = r" if ((?:[\w.]+(?:\[\d+\])? != 0(?: and )?)+) else _rk_empty_access\("
+# An access in a form for an empty axis (`_jax_empty_axis_select`,
+# `_jax_note_read!`): the sizes it reads. One with its own check, and that
+# check's message.
+const _PY_SHAPE_TEST = r" if ((?:(?:len\([\w.\[\]]+\)|[\w.]+(?:\[\d+\])?) != 0(?: and )?)+) else "
+const _PY_EMPTY_ACCESS = Regex(_PY_SHAPE_TEST.pattern * raw"_rk_empty_access\(")
+# A reduction in its form for an array without entries (`_jax_empty_reduction!`).
+const _PY_EMPTY_REDUCTION = Regex(_PY_SHAPE_TEST.pattern * raw"_rk_empty_reduction\(")
+# Either of them, with the call that reports it.
+const _PY_EMPTY_FORM = Regex(_PY_SHAPE_TEST.pattern * raw"(_rk_empty_(?:access|reduction)\()")
 const _PY_EMPTY_MESSAGE = r"\"BoundsError: attempt to access an empty axis of (?:[^\"\\]|\\.)*\""
 const _JAX_HOLDS = "<holds>"
 
@@ -1118,6 +1124,10 @@ function _jax_failures(ctx, lines, hi::AbstractString)
             condition !== nothing && outside(condition) ? push!(shapes, (condition, ("_rk_check", message))) :
                 push!(values, ("_rk_check", message))
         end
+        # A reduction of an array of the step's own is not known here to be empty.
+        for (condition, message) in _jax_empty_reductions(ctx, line, hi)
+            outside(condition) && push!(shapes, (condition, ("_rk_check", message)))
+        end
         occursin(_PY_CHECK_CALL, line) || continue
         m = match(_PY_CHECK_STATEMENT, line)
         if m === nothing || occursin(_PY_CHECK_CALL, m[4]) || m[2] !== nothing && occursin(_PY_CHECK_CALL, m[2])
@@ -1146,7 +1156,7 @@ function _jax_reached_helpers(mod, lines)
     seen, pending = Int[], String[join(lines, "\n")]
     while !isempty(pending)
         for m in eachmatch(_PY_NAME, pop!(pending))
-            m.match in ("_rk_check", "_rk_reject", "_rk_empty_access") && continue
+            m.match in ("_rk_check", "_rk_reject", "_rk_empty_access", "_rk_empty_reduction") && continue
             for i in get(defining, m.match, ())
                 i in seen || (push!(seen, i); push!(pending, mod.helpers[i]))
             end
@@ -1188,6 +1198,16 @@ function _jax_empty_accesses(ctx, line, hi::AbstractString)
         sizes = [chopsuffix(part, " != 0") for part in split(m[1], " and ")]
         filter!(n -> !_jax_covers(ctx, hi, [n]), sizes)
         isempty(sizes) || push!(found, (join((n * " == 0" for n in sizes), " or "), message))
+    end
+    found
+end
+# The same for its reductions of an array without entries.
+function _jax_empty_reductions(ctx, line, hi::AbstractString)
+    found = Tuple{String,String}[]
+    for m in eachmatch(_PY_EMPTY_REDUCTION, line)
+        n = chopsuffix(m[1], " != 0")
+        arguments, _ = _py_call_arguments(line, m.offset + ncodeunits(m.match), 3)
+        _jax_covers(ctx, hi, [n]) || push!(found, (n * " == 0", String(arguments[3])))
     end
     found
 end

@@ -28,6 +28,14 @@ worst = maximum(r -> r.relative, report.results)
 @assert 1e-4 < worst < 1e-2
 ```
 
+On Julia 1.14.0-rc2, use ReactiveKernels 0.2.478 or later with
+ReactiveKernelsWGSL 0.1.10 to see which value a step computes.
+For example, the report names `curve` beside `ka - ke`. With older
+versions of ReactiveKernels the name can be missing, and a difference
+such as `total - fast` can expand into the arithmetic behind each value.
+For each `r` in `report.results`, use `r.name`, `r.relative_at.item` and
+`r.relative` to find the affected output, the worst item and its error.
+
 - **An item that fails only in 32 bits** has no result, and counts as an error of `Inf`. `report.failures` says where its way parts from that of 64 bits.
 - **The estimate is close, not exact.** On six kernels, it was within a factor of 1.7 of the errors measured in Chrome on its software device, for errors above 3e-7.
 - **It follows the code as it is written.** A driver may do better: the two measured here (Chrome's software device and an NVIDIA card) cancel the constant in `(400.0 + x) - 400.0` themselves.

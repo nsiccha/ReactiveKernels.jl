@@ -13,8 +13,25 @@ function _closure_program(k)
     replace(string(code_expr(k)),
             r"var\"[^\"]*\"" => m -> get!(names, m, "v$(length(names) + 1)"))
 end
-# The call of the callable `f` through its table position, as the body prints it.
-_callable_call(k, f) = "(__callables__[$(findfirst(op -> op === f, k.callables))])("
+
+# Follow each call back to the callable table. In a separate
+# plate program the caller passes the callable as a positional argument.
+# This checks the first call. The counter checks how often it runs.
+_called_before_plate_loop(k, f) = _called_before_plate_loop(code_expr(k), k.callables, f)
+function _called_before_plate_loop(ast, callables, f)
+    expand(_, call, declared) = ReactiveKernels._inline_plate_program(call, declared)
+    body = ReactiveKernels._inline_plate_programs(ast; expand)
+    order = Symbol[]
+    ReactiveKernels._index_run_visit(body) do ex
+        if ex.head === :for
+            push!(order, :loop)
+        elseif ex.head === :call
+            slot = ReactiveKernels._callable_slot(ex.args[1])
+            slot !== nothing && callables[slot] === f && push!(order, :call)
+        end
+    end
+    :loop in order && first(order) === :call
+end
 
 # Each closure kernel below is paired with its `Ref` spelling: the captured
 # names passed as trailing `Ref` operands, in the order the body first reads
@@ -547,9 +564,7 @@ end
         _SHARED_CALLS[] = 0
         @test k(t, dose, 0.3) == expected
         @test _SHARED_CALLS[] == 1
-        program = _closure_program(k)
-        @test findfirst(_callable_call(k, _counted_exp), program).start <
-              findfirst("for ", program).start
+        @test _called_before_plate_loop(k, _counted_exp)
     end
     # The lifted value is one more invariant recipe of the cell.
     cell(spec) = only(r for r in plan(spec).recipes if recipe_kind(r) === :plate)
@@ -623,9 +638,7 @@ end
         _SHARED_CALLS[] = 0
         @test k(t, dose, arg) == [_shared_decay(ti, d, exp(log_k)) for (ti, d) in zip(t, dose)]
         @test _SHARED_CALLS[] == 1
-        program = _closure_program(k)
-        @test findfirst(_callable_call(k, _counted_exp), program).start <
-              findfirst("for ", program).start
+        @test _called_before_plate_loop(k, _counted_exp)
     end
     cell(spec) = only(r for r in plan(spec).recipes if recipe_kind(r) === :plate)
     @test length(plate_body(cell(_scalar_arg_inline)).recipes) == 2

@@ -15,8 +15,7 @@ function _cell_factor_aliases(p::Plan, argument_types)
         get(types, canon_id(p.graph, only(r.inputs).id), Any) <: valtype(only(r.outputs)))
     isempty(redundant) && return p
     old = p.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_without_recipes(old)
     for r in p.recipes
         if r.id in redundant
             g.aliases[canon_id(g, only(r.outputs).id)] = canon_id(g, only(r.inputs).id)
@@ -49,8 +48,7 @@ function _cell_factor_typed_inputs(p::Plan)
     typed = Dict{ValueId,Value}(cid(v) => v for v in p.have
                                 if valtype(v) !== valtype(g.values[cid(v)]))
     isempty(typed) && return p
-    h = Graph(copy(g.values), Recipe[], Dict{ValueId,Vector{Int}}(), copy(g.aliases),
-              g.version, nothing, copy(g.checks))
+    h = _graph_without_recipes(g)
     for r in p.recipes
         inputs = Tuple(_input_list(v -> get(typed, cid(v), v), r.inputs))
         _add_recipe!(h, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
@@ -140,8 +138,7 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
         end
     end
     original = p.graph
-    g = Graph(copy(original.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(original.aliases), original.version, nothing, copy(original.checks))
+    g = _graph_without_recipes(original)
     ports, order = copy(original_ports), copy(original_order)
     for v in p.have
         ports[v.name] = v
@@ -375,8 +372,7 @@ end
 # here is descriptive; strict locality is checked on the executable residual.
 function _cell_factor_full_spec(spec::KernelSpec, prefix::Plan)
     old = spec.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_without_recipes(old)
     assigned = Set{ValueId}()
     for r in Iterators.flatten((prefix.recipes, old.recipes))
         all(v -> canon_id(g, v.id) in assigned, r.outputs) && continue
@@ -418,8 +414,7 @@ function _cell_factor_scalar_reads(spec::KernelSpec, cell_outputs; bound, locali
         T === nothing ? map(valtype, r.outputs) : _recipe_output_types(r, T)
     end
     old = spec.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_without_recipes(old)
     cellvalues = Set{ValueId}()
     for r in p.recipes
         inputs, op = r.inputs, r.op
@@ -535,8 +530,7 @@ function _cell_factor_shape_reads(spec::KernelSpec; bound)
     reads = Set(r.id for r in p.recipes if _cell_shape_call(r) &&
                 haskey(indices, canon_id(old, only(r.inputs).id)))
     isempty(reads) && return spec
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_without_recipes(old)
     for r in p.recipes
         inputs = r.id in reads ? (indices[canon_id(old, only(r.inputs).id)],) : r.inputs
         _add_recipe!(g, inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
@@ -547,8 +541,7 @@ end
 
 function _copy_cell_factor_spec(spec::KernelSpec; omit = Set{ValueId}())
     old = spec.graph
-    g = Graph(copy(old.values), Recipe[], Dict{ValueId,Vector{Int}}(),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_without_recipes(old)
     for r in old.recipes
         any(v -> v.id in omit, r.outputs) && continue
         _add_recipe!(g, r.inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)

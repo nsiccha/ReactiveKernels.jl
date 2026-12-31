@@ -243,6 +243,41 @@ end
 
 using ReactiveKernelsDistributionKernels: DistributionKernelSources as ScalingLaws
 
+# Either of two shared computations can feed the otherwise unread
+# arguments of every call. Searching their combinations is exponential.
+@kernel _checked_term(y, a::Float64) = begin; term = 3.0 * y; return term; end
+function checked_terms(n)
+    name = Symbol(:checked_terms_, n)
+    terms = [Symbol(:term, i) for i in 1:n]
+    calls = Expr[]
+    for (i, term) in enumerate(terms)
+        a, b = Symbol(:a, i), Symbol(:b, i)
+        push!(calls, :($a = s + $i), :($b = t - $i),
+              :($term = _checked_term(ys[$i], $a)),
+              :(@recipe $term = _checked_term(ys[$i], $b)))
+    end
+    Core.eval(@__MODULE__, :(@kernel $name(q, ys) = begin
+        s = q + 1
+        t = q + 2
+        $(calls...)
+        total = +($(terms...))
+        return total
+    end))
+    Base.invokelatest(getglobal, @__MODULE__, name)
+end
+
+@testset "alternative calls share work needed only for argument checks" begin
+    function measure(n)
+        k = checked_terms(n)
+        @test plan(k).cost == 3n + 2
+        @allocated plan(k)
+    end
+    small = measure(4)
+    linear = measure(8) < 3 * small
+    @test linear
+    linear && @test measure(24) < 9 * small
+end
+
 # One kernel summing the log densities of `n` scalar `normal` priors.
 function law_priors_kernel(n)
     name = Symbol(:law_priors_, n)
