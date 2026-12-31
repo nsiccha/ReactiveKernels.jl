@@ -1992,9 +1992,9 @@ end
     end
 end
 # Matrices of all items below and beside an item's own, in both orders. Each has a type of
-# its own in a shader. `wgsl_stacked` and `wgsl_blocks` are functions that call Base's.
-wgsl_stacked(a, b) = vcat(a, b)
-wgsl_blocks(a, b) = [a b; b a]
+# its own in a shader. `wgsl_join_below` and `wgsl_join_blocks` are functions that call Base's.
+wgsl_join_below(a, b) = vcat(a, b)
+wgsl_join_blocks(a, b) = [a b; b a]
 @kernel wgsl_joined_matrices(u::Vector{Float64}, z::Matrix{Float64}, w::Matrix{Float64}) = begin
     m = exp.(reshape(u, 3, 2))
     below::Matrix{Float64} = vcat(z, m)
@@ -2008,8 +2008,8 @@ wgsl_blocks(a, b) = [a b; b a]
     columns::Matrix{Float64} = hcat(w[:, 1], u[1:3], 1:3, m)
     halves::Matrix{Float64} = hcat(LowerTriangular(m' * m), UnitUpperTriangular(z), w'[:, 1:1])
     product::Float64 = hcat(1.0, w[1, :]', u[1:2]') * vcat(u[1], z[1, :], u[5:6])
-    stacked::Matrix{Float64} = wgsl_stacked(z, m)
-    called::Matrix{Float64} = wgsl_blocks(z, m[1:2, :])
+    stacked::Matrix{Float64} = wgsl_join_below(z, m)
+    called::Matrix{Float64} = wgsl_join_blocks(z, m[1:2, :])
     list::Vector{Float64} = vcat(w[:, 1], u, 0.5, 1:2)
 end
 @testset "wgsl_source: matrices of all items joined with an item's own" begin
