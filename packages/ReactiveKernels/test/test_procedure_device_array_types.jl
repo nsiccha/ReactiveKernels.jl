@@ -154,6 +154,9 @@ spread(v::AbstractArray{<:Number}) = maximum(v) - minimum(v)
 @deprecate spread(a::Real, b::Real) abs(a - b) false
 named_type(v) = typeof(spread) === typeof(sum) ? -1.0 : sum(v)
 both_types(v) = typeof(spread) === typeof(v) ? -1.0 : sum(v)
+# This global can hold an array by the time the code runs.
+exchanged = spread
+changing_type(v) = typeof(exchanged) === typeof(sum) ? -1.0 : sum(v)
 @kernel deprecated_method(q) = begin
     spreads::Float64 = spread(2 .* q)
     named::Float64 = named_type(2 .* q)
@@ -162,7 +165,7 @@ end
 
 @testset "The type of a function by its name is no question about an array" begin
     asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
-    @test !asks(spread) && !asks(named_type) && asks(both_types)
+    @test !asks(spread) && !asks(named_type) && asks(both_types) && asks(changing_type)
     # Such a test keeps its answer where Julia names the type in a statement of its own.
     @test !asks(low_rank) && asks(inspects)
     @test check(deprecated_method, :spreads; in_storage = true) == [6, 6, 6]
