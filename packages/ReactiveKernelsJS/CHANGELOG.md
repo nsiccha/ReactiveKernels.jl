@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15
+
+- `js_source` translates a vector read at a matrix of integers, `x[M]`, as in
+  `sum(w .* q[M])`. As in Julia, the result is a new matrix of the shape of `M`, and a position outside
+  `x` raises a `BoundsError`. `x[M']` and `x[p']` translate as well. It stopped before. A matrix of `Bool`
+  selects entries instead, and still stops.
+
 ## 0.1.14
 
 - `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.
