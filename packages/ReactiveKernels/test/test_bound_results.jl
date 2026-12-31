@@ -589,6 +589,24 @@ end
     end
     return cells
 end
+# `repeat(x)` is `x`, and what is computed from any `repeat` is new.
+@kernel times_repeated(q::Vector{Float64}, y0::Vector{Float64}) = begin
+    w = exp.(y0)
+    direct = repeat(w, 2) .* q
+    r = repeat(w, 2)
+    stepped = r .* q
+    by_keyword = q .* repeat(w; outer = 2)
+end
+@testset "a result computed from a repeated stored array" begin
+    q, twice = [1.0, 0.5, -2.0, 0.25], repeat(exp.(INNER.y0), 2)
+    for name in (:direct, :stepped, :by_keyword)
+        f = prepare(times_repeated; want = name, bound = (; y0 = copy(INNER.y0)))
+        # 0 leaves a result as the call made it, and -1 would look it up.
+        @test occursin("Val{(0,)}()", string(code_expr(f)))
+        @test f(q) == twice .* q
+        @test slope(q -> sum(f(q)), q) ≈ twice
+    end
+end
 @testset "reverse derivatives through results that may be stored" begin
     q, w, A = [1.0, 0.5], exp.(INNER.y0), exp.(INNER.S)
     two, chain = inner((:w, :A)), inner((:x, :chain))

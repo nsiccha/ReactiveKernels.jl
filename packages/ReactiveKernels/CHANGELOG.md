@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.493
+
+- **Fixed** a kernel changing the caller's array when a helper wrote into
+  `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
+  now makes a private copy before writing, including when a splat is empty
+  or a keyword sets the count to `nothing`.
+  **Known limit:** when a statement in a `plate` cell reads `x` again after
+  such a write, it now gets the value from before the write, where plain Julia
+  gives the written one. A helper that is given `x` itself already behaved so.
+
 ## 0.2.492
 
 - **Fixed** wrong results after a caller changed an array that a kernel with bound
