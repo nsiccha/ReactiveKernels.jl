@@ -22,6 +22,42 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.509
+
+- **Fewer instructions per call, more per binding:** a `plate` that reads a costly function
+  such as `log` of one fixed column, as in `log(p[j, 2])`, first counts these reads to see
+  whether a table of its values pays. With bound rows the number is now counted once at
+  binding, not in every call. In small examples a call needs 1 to 2 percent fewer
+  instructions, and each later binding 0.6 to 1.5 percent more, and more memory. Times were
+  not measured. Results are the same.
+
+## 0.2.508
+
+- **Fixed** wrong results of `prepare_nonallocating`, with MutatingFunctions
+  loaded, where a declaration converts an array and a sum reads it, without an
+  error. After `p::Vector{Float32} = x + w` of `Float64` vectors,
+  `2 * sum(p) + sum(w)` added the `Float64` entries. After `p::Halved = x + w`,
+  with an author's array type whose `convert` changes the entries, the value and
+  Enzyme's gradient were those of the unconverted array. After
+  `p::Vector{Float32} = cumsum(x)`, a sum of `p` beside `p .* 2` was added in
+  `Float64`. Only a call of plain names was affected, such as `x + w`, `x - w`,
+  `-x`, `x / s`, `cumsum(x)` or `sort(x)`, for vectors and matrices. Kernels made
+  with `prepare` were right.
+  A step or sum whose declared array converts can now take a loop of its own. A
+  declaration that converts nothing, such as `p::AbstractVector = x + w`, keeps
+  the single loop.
+
+## 0.2.507
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
+
 ## 0.2.506
 
 - **No bytes for passing a function on:** where Julia does not inline the call, the kernels of

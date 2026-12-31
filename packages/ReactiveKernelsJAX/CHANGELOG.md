@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.64
+## 0.1.65
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -23,6 +23,12 @@
 - **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
+
+## 0.1.64
+
+- **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
+  function that fills it, such as `solve(x, f) = solve!(zeros(size(x)), x, f)`. It prints there now, as on
+  Julia 1.10. On every version the array can also come from a qualified name, as in `Base.zeros(n)`.
 
 ## 0.1.63
 
