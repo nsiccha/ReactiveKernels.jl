@@ -405,6 +405,7 @@ end
 @kernel module_stored(q::Vector{Float64}) = begin; r = Kept.STORED(q); lp::Float64 = sum(r .* q); end
 @kernel inner_stored(q::Vector{Float64}) = begin; r = Kept.Inner.STORED(q); lp::Float64 = sum(r .* q); end
 @kernel module_both(q::Vector{Float64}) = begin; (r, s) = Kept.BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+@eval @kernel global_stored(q::Vector{Float64}) = begin; r = $(GlobalRef(Kept, :STORED))(q); lp::Float64 = sum(r .* q); end
 # Here `Kept` is the input, and the call goes through its field.
 struct HasStored; STORED::Function; end
 @kernel input_stored(Kept::HasStored) = begin; r = Kept.STORED(Kept); return r; end
@@ -412,7 +413,7 @@ struct HasStored; STORED::Function; end
     q, backend = [1.0, 0.5], AutoEnzyme(; mode = Enzyme.Reverse, function_annotation = Enzyme.Const)
     written(kernel) = replace(string(code_expr(prepare(kernel))), r"#\d+" => "#")
     for (named, spliced) in ((reads_live, spliced_live), (reads_stored, spliced_stored), (reads_both, spliced_both),
-                             (reads_stored, module_stored), (reads_stored, inner_stored), (reads_both, module_both))
+                             (reads_stored, module_stored), (reads_stored, inner_stored), (reads_stored, global_stored), (reads_both, module_both))
         @test written(spliced) == written(named)
         f, expected = prepare(spliced; want = (:r, :lp)), prepare(named; want = (:r, :lp))(q)
         r, lp = f(q)

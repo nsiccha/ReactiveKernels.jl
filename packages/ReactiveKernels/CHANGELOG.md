@@ -24,6 +24,10 @@ are recorded in the git history only.
 
 ## 0.2.500
 
+- **Fixed** a wrong value without an error where a kernel calls `Mod.child(x)` and
+  `Mod` is an input or a local name of that kernel. If a module `Mod` with a
+  `@kernel child` was also in scope, the call ran the kernel of the module
+  instead of the function in the value `Mod`. Recompute such results.
 - **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
   or called through its module, as in `r = Mod.child(q)`, now gives the same
   program as a call by its name alone.** Before, the caller held it as an
