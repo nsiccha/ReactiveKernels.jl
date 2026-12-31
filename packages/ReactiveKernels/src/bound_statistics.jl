@@ -591,16 +591,16 @@ end
 # ‖R_p * (θ[perm] - θ̂[perm])‖² of block `b`, `θ` read by `entry(c)`. Only the
 # statistics' own arrays are read in bounds: a live source keeps its bounds
 # check, so an index value beyond it raises as the row-wise gather does.
-@inline function _ls_block_norm(s::_LSStatistics, b::Int, entry::F) where {F}
+@inline _ls_block_norm(s::_LSStatistics, b::Int, entry::F) where {F} =
+    _ls_distance_norm(s, b, p -> (entry(p) - @inbounds(s.hi[b, p])) - @inbounds(s.lo[b, p]))
+# The same with the distance `θ[p] - θ̂[p]` given by `distance(p)`.
+@inline function _ls_distance_norm(s::_LSStatistics, b::Int, distance::F) where {F}
     k = s.k
     total = 0.0
     for r in 1:k
         u = 0.0
         for c in r:k
-            p = @inbounds s.perm[b, c]
-            x = entry(p)
-            d = (x - @inbounds(s.hi[b, p])) - @inbounds(s.lo[b, p])
-            u += @inbounds(s.factor[b, r, c]) * d
+            u += @inbounds(s.factor[b, r, c]) * distance(@inbounds s.perm[b, c])
         end
         total += u * u
     end
@@ -616,7 +616,100 @@ and vectors, in the order of the design's columns).
 function _ls_rss_dense(s::_LSStatistics, sources::Tuple)
     _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
         "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
+    if sources isa Tuple{Vararg{Number}}
+        return s.rss0 + _ls_dense_norm(s, _ls_distances(s, sources))
+    end
     s.rss0 + _ls_block_norm(s, 1, j -> _ls_dense_entry(sources, j))
+end
+# The extension checks the loaded Enzyme once. In repro_enzyme_permuted_squares.jl
+# a permutation of 64 Float64 distances already loses two slopes. Float32
+# coefficients give Float64 distances too (Enzyme snag julia-1-12-rever-29197a99).
+const _LS_PERMUTATION_LOST = Ref(false)
+@inline function _ls_check_permutation(d::Tuple)
+    if length(d) >= 64 && EnzymeCore.within_autodiff() && _LS_PERMUTATION_LOST[]
+        throw(ArgumentError("Enzyme on Julia 1.12 can silently return zero slopes when " *
+            "reordering 64 or more fit coefficients (seen with Enzyme 0.13.240). " *
+            "Use Enzyme dogfood with the float_stack_slot repair."))
+    end
+    nothing
+end
+@inline function _ls_dense_norm(s::_LSStatistics, d::Tuple{T,Vararg{T}}) where {T}
+    _ls_check_permutation(d)
+    foldl((total, u) -> total + u * u, _ls_triangle(s, d); init = 0.0)
+end
+# Distances of different types, as a dual number beside a `Float64`: which of them the
+# fit's order asks for is known only in the call, and indexing them there would box it.
+@inline _ls_dense_norm(s::_LSStatistics, d::Tuple) =
+    _ls_distance_norm(s, 1, p -> _ls_dense_entry(d, p))
+
+# `θ - (hi + lo)` of a dense block of numbers, in the author's order.
+@inline _ls_distances(s::_LSStatistics, sources::Tuple{Vararg{Number,K}}) where {K} =
+    ntuple(j -> (sources[j] - @inbounds(s.hi[1, j])) - @inbounds(s.lo[1, j]), Val(K))
+# `R d[perm]`, one number for each row of the triangle. Up to `_LS_WRITTEN_OUT` columns
+# its k(k + 1)/2 products are written out, above that they are a loop.
+const _LS_WRITTEN_OUT = 16
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    sorted = ntuple(c -> @inbounds(d[s.perm[1, c]]), Val(K))
+    K <= _LS_WRITTEN_OUT ? _ls_rows_written_out(s, sorted) : _ls_rows_looped(s, sorted)
+end
+# For two scalar coefficients, select between the two distances directly.
+# Read both positions independently, even when they name the same coefficient.
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{2,Number})
+    a, b = d
+    first = Core.ifelse(@inbounds(s.perm[1, 1]) == 1, a, b)
+    second = Core.ifelse(@inbounds(s.perm[1, 2]) == 1, a, b)
+    _ls_rows_written_out(s, (first, second))
+end
+# With four distances a dynamic tuple index can store the whole tuple
+# on the stack and reload each entry. Select from two pairs instead.
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{4,Number})
+    d1, d2, d3, d4 = d
+    sorted = ntuple(Val(4)) do j
+        p = @inbounds s.perm[1, j]
+        Core.ifelse(p <= 2, Core.ifelse(p == 1, d1, d2), Core.ifelse(p == 3, d3, d4))
+    end
+    _ls_rows_written_out(s, sorted)
+end
+@inline @generated function _ls_rows_written_out(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    row(r) = foldl((u, c) -> :($u + @inbounds(s.factor[1, $r, $c]) * d[$c]), r:K; init = 0.0)
+    Expr(:tuple, (row(r) for r in 1:K)...)
+end
+# Up to `_LS_LOOP_EACH_ROW` columns each row has a loop of its own, the fastest form for a
+# repeated call. Compiling a loop for each of 200 rows takes seconds, so above that one
+# function computes `_LS_ROW_GROUP` rows at a time, their sums side by side in one loop.
+# Each row adds its products in the same order either way.
+const _LS_LOOP_EACH_ROW = 40
+const _LS_ROW_GROUP = 8
+@inline _ls_rows_looped(s::_LSStatistics, d::NTuple{K,Any}) where {K} =
+    K > _LS_LOOP_EACH_ROW ? _ls_rows_in_groups(s, d) : ntuple(Val(K)) do r
+        u = 0.0
+        for c in r:K
+            u += @inbounds(s.factor[1, r, c]) * d[c]
+        end
+        u
+    end
+@inline @generated function _ls_rows_in_groups(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    G = _LS_ROW_GROUP
+    groups = [:($(Symbol(:group, g)) = _ls_row_group(s, d, $(G * (g - 1) + 1))) for g in 1:cld(K, G)]
+    row(r) = :($(Symbol(:group, cld(r, G)))[$(mod1(r, G))])
+    Expr(:block, groups..., Expr(:tuple, (row(r) for r in 1:K)...))
+end
+# Rows `r` to `r + _LS_ROW_GROUP - 1`, 0 for those behind the last one. A call of its own,
+# so that it is compiled once for all groups.
+@noinline @generated function _ls_row_group(s::_LSStatistics, d::NTuple{K,Any}, r::Int) where {K}
+    G = _LS_ROW_GROUP
+    u = [Symbol(:u, i) for i in 1:G]
+    add(rows) = Expr(:block, (:($(u[i]) += @inbounds(s.factor[1, r + $(i - 1), c]) * d[c]) for i in rows)...)
+    # The columns in which not every row of the group has begun.
+    corner = [:(c = r + $(j - 1); c > K && return $(Expr(:tuple, u...)); $(add(1:j))) for j in 1:G-1]
+    quote
+        $((:($x = 0.0) for x in u)...)
+        $(corner...)
+        for c in r+$(G - 1):K
+            $(add(1:G))
+        end
+        $(Expr(:tuple, u...))
+    end
 end
 
 """

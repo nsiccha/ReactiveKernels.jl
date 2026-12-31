@@ -201,11 +201,13 @@ struct _SelectionReads
     wanted::Set{ValueId}
     read::Set{ValueId}
     written::Set{ValueId}
+    bound::Set{ValueId}   # the written values that a binding holds (`_BoundConstant`)
 end
 function _SelectionReads(g::Graph, recipes, want = ())
     wanted = Set{ValueId}(canon_id(g, v.id) for v in want)
     read = Set{ValueId}()
     written = Set{ValueId}()
+    bound = Set{ValueId}()
     # Plain loops: `foreach` over a recipe's port tuple compiles once for
     # every port count (`test_wide_prepared_call.jl`).
     for r in recipes
@@ -214,9 +216,10 @@ function _SelectionReads(g::Graph, recipes, want = ())
         end
         for v in r.outputs
             push!(written, canon_id(g, v.id))
+            r.op isa _BoundConstant && push!(bound, canon_id(g, v.id))
         end
     end
-    _SelectionReads(wanted, read, written)
+    _SelectionReads(wanted, read, written, bound)
 end
 _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = (), alternatives = nothing) =
     _check_reads(g, c, have_ids, _SelectionReads(g, recipes, want), alternatives)
@@ -235,7 +238,9 @@ function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
         return group === nothing || _authored_call_selected(g, c, group, reads)
     end
     c.owed && return true
-    input in have_ids && input in reads.read
+    # The binding ran the check of a value that it holds.
+    (input in have_ids || c.called && input in reads.written && !(input in reads.bound)) &&
+        input in reads.read
 end
 
 # Inlined calls that produce the same result: alternative recipes of one value,
@@ -1049,7 +1054,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     for check in p.checks
         input = get(representatives, canon_id(old, check.input), nothing)
         args = _runtime_map(a -> a isa Value ? replace(a) : a, check.args)
-        push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args, check.owed))
+        push!(g.checks, _moved_check(check, input === nothing ? check.input : input.id, check.f, args))
     end
     for r in p.recipes
         # A selected multi-output producer may also produce a supplied value.

@@ -513,6 +513,29 @@ end
         bad_shape = (0.5, zeros(3, 1), args[2:end]...)
         @test_throws DimensionMismatch native(bad_shape...)
         @test_throws "two weight rows required" rk_jax_evaluate(src, "kernel", bad_shape; prepare = :arguments)
+        # With `runtime_checks = :nan` the module's own gradient works too, and a wrong index is NaN.
+        nan = jax_source(jax_subject_weighted_history; have, want = :total, data = Base.tail(have),
+                         plate_layout = :chains, runtime_checks = :nan, rejecting = (:kernel,))
+        @test occursin("return _rk_status_chains(", nan.text)
+        mktempdir() do dir
+            write(joinpath(dir, "history.py"), nan)
+            write(joinpath(dir, "good.py"), _rk_jax_args(Any[0.5, args...], nan))
+            write(joinpath(dir, "bad.py"), _rk_jax_args(Any[0.5, w, [[1.0], [2.0]], [[2], [1]], [[1], [1]], [[1], [1]]], nan))
+            write(joinpath(dir, "driver.py"), raw"""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            import history, numpy as np, jax.numpy as jnp
+            def bound(name):
+                scope = {"np": np}
+                exec(open(f"{sys.argv[1]}/{name}.py").read(), scope)
+                prepared = history.prepare_data(**scope["raw_data"](scope["ARGS"][1:]))
+                return history.bind_gradient(history.kernel, prepared)(jnp.array([0.5, 1.0]))
+            half, whole = map(float, sys.argv[2:])
+            np.testing.assert_allclose(bound("good"), ([half, whole], [whole, whole]))
+            assert np.isnan(bound("bad")[0]).all()
+            """)
+            @test rk_jax_passes(`$(joinpath(dir, "driver.py")) $dir $(native(0.5, args...)) $(native(1.0, args...))`)
+        end
     else
         @test_skip "RK_JAX_PYTHON not set"
     end

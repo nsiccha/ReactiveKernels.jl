@@ -3575,22 +3575,37 @@ end
 
 # Gives each definition whose named operands nothing else reads its authored
 # statement back, in `body`, the part of the program that can read them.
+# `ctx.named` also holds the groups of other parts and those that got their
+# statement back in an earlier call (a plate's cells come before the program).
+# They have no reads in `body` to take away: counted, they would hide a read of
+# an operand that they name again, and its definition would go too.
 function _rw_restore_named!(body, ctx::_RwContext)
     isempty(ctx.named) && return body
     reads = _rw_reads!(Dict{Symbol,Int}(), body)
+    standing = _rw_block_statements!(IdDict{Any,Nothing}(), body)
     authored = IdDict{Any,_RwNamed}()
     # The last first: its operands can be the names of an earlier one (`_rw_keep_operands`).
     for k in length(ctx.named):-1:1
         group = ctx.named[k]::_RwNamed
+        haskey(standing, first(group.statements)) || continue
         own = Dict{Symbol,Int}()
         foreach(st -> _rw_reads!(own, st), group.statements)
         _all_of(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) || continue
         authored[first(group.statements)] = group
         foreach(((name, n),) -> reads[name] = _symbol_get(reads, name, 0) - n, own)
         _rw_reads!(reads, group.authored)
+        _rw_block_statements!(standing, group.authored)
     end
     isempty(authored) || _rw_restore_blocks!(body, authored)
     body
+end
+# The statements of the blocks that `_rw_restore_blocks!` visits.
+function _rw_block_statements!(standing::IdDict{Any,Nothing}, ex)
+    ex isa Expr || return standing
+    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return standing
+    ex.head === :block && foreach(a -> a isa Expr && (standing[a] = nothing), ex.args)
+    foreach(a -> _rw_block_statements!(standing, a), ex.args)
+    standing
 end
 function _rw_restore_blocks!(ex, authored)
     ex isa Expr || return

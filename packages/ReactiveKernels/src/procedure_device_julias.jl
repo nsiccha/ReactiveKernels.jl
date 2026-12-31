@@ -312,10 +312,21 @@ function _lowered_names(m::Method)
     named = Any[]
     bound = _type_variables!(Any[], m.sig)
     variables = _all_variables(m.sig)
+    (Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing) && return named
+    code = Base.uncompressed_ir(m).code
+    # Julia can give a global a statement of its own. A constant is read where it is used.
+    # Another global can hold something else by the time the code runs.
+    constant(x) = x isa GlobalRef && _global_isconst(x.mod, x.name)
+    at_use(x) = x isa Core.SSAValue && constant(code[x.id]) ? code[x.id] : x
     function look(x)
+        x = at_use(x)
         if Meta.isexpr(x, :call)
+            x = Expr(:call, map(at_use, x.args)...)
             f = _value_named(x.args[1], nothing)
-            if f === isa && length(x.args) == 3
+            if (f === typeof || f === Core.Typeof) && length(x.args) == 2 && constant(x.args[2]) && _value_named(x.args[2], nothing) isa Function
+                # The type of a function by its name, as in the warning of `@deprecate`.
+                return
+            elseif f === isa && length(x.args) == 3
                 y, t = x.args[2], x.args[3]
                 T = _value_named(t, nothing)
                 # Numbers and an abstract array keep their type tests. In
@@ -349,7 +360,7 @@ function _lowered_names(m::Method)
             v === nothing || push!(named, v)
         end
     end
-    Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing || foreach(look, Base.uncompressed_ir(m).code)
+    foreach(x -> constant(x) || look(x), code)
     named
 end
 _named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])

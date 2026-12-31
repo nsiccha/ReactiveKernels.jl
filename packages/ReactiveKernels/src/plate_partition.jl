@@ -1427,7 +1427,7 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
     end
     needed = Set(cidof(v) for v in frontier)
     checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
-        canon_id(p.graph, c.input) in shared && _check_given(p.graph, c, owned)]
+        _check_input_in(p.graph, c, shared, owned) && _check_given(p.graph, c, owned)]
     local selected
     while true
         selected = Recipe[]
