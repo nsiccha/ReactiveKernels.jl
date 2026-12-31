@@ -709,3 +709,170 @@ end
         @test ha_bytes(kept, x, by) == 0
     end
 end
+
+# --- default arguments -------------------------------------------------------
+
+# Julia gives a method with a default argument a second, shorter method, which computes
+# the default and calls the first one. Each helper stands beside the same one that
+# computes the value in its body, and `ha_default_two` has a default that reads an earlier
+# one, a `where` parameter and an argument without a name.
+for (kind, array, entry) in ((:zeros, :(zeros(n)), :(x[i] + s)), (:ones, :(ones(n)), :(out[i] + x[i] * s)),
+                             (:copy, :(copy(x)), :(out[i] * s)), (:fill, :(fill(s, n)), :(out[i] * x[i])))
+    @eval @traceable function $(Symbol(:ha_default_, kind))(x, s, n = length(x))
+        out = $array
+        for i in 1:n
+            out[i] = $entry
+        end
+        out
+    end
+    @eval @traceable function $(Symbol(:ha_computed_, kind))(x, s)
+        n = length(x)
+        out = $array
+        for i in 1:n
+            out[i] = $entry
+        end
+        out
+    end
+end
+@traceable function ha_default_two(x::Vector{T}, s::T, n::Int = length(x), k = n + 1, ::Int = 2) where {T}
+    out = zeros(T, n)
+    for i in 1:n
+        out[i] = x[i] * s + k
+    end
+    out
+end
+@traceable function ha_computed_two(x::Vector{T}, s::T) where {T}
+    n = length(x)
+    k = n + 1
+    out = zeros(T, n)
+    for i in 1:n
+        out[i] = x[i] * s + k
+    end
+    out
+end
+for kind in (:zeros, :ones, :copy, :fill, :two), helper in (Symbol(:ha_default_, kind), Symbol(:ha_computed_, kind))
+    @eval @kernel $(Symbol(helper, :_score))(x::Vector{Float64}, s::Float64) = begin
+        y = $helper(x, s)
+        score = sum(abs2, y)
+    end
+end
+# With the argument given, the method with all its arguments is called itself.
+@kernel ha_default_given_score(x::Vector{Float64}, s::Float64) = begin
+    y = ha_default_zeros(x, s, 2)
+    score = sum(abs2, y)
+end
+
+# The value and the gradient at `points` beside the ordinary kernel. Returns the bytes of
+# a call and of a gradient at each point.
+function ha_default_bytes(spec, f, points, s)
+    plain = prepare(spec; want = :score)
+    kept = prepare_nonallocating(plain, first(points), s)
+    expected = prepare_ad(plain, HA_BACKEND, first(points), s; active = :x)
+    actual = prepare_ad(kept, HA_BACKEND, first(points), s; active = :x)
+    @test ha_buffers(kept) == 1
+    map(points) do x
+        @test kept(x, s) === plain(x, s) === sum(abs2, f(x, s))
+        grad, reference = similar(x), similar(x)
+        value, _ = ad_value_and_gradient!(actual, grad, x, s)
+        oracle, _ = ad_value_and_gradient!(expected, reference, x, s)
+        @test value ≈ oracle rtol = 1e-14
+        @test grad ≈ reference
+        (ha_allocations(kept, (x, s)), ha_gradient_allocations(actual, grad, (x, s)))
+    end
+end
+
+@testset "helpers with default arguments" begin
+    s, points = 0.5, ([0.3, -0.7, 1.1], [0.2, 0.4, -0.6, 0.8, 1.5], [0.3, -0.7, 1.1])
+    @testset "$f" for (spec, f, computed_spec, computed) in (
+            (ha_default_zeros_score, ha_default_zeros, ha_computed_zeros_score, ha_computed_zeros),
+            (ha_default_ones_score, ha_default_ones, ha_computed_ones_score, ha_computed_ones),
+            (ha_default_copy_score, ha_default_copy, ha_computed_copy_score, ha_computed_copy),
+            (ha_default_fill_score, ha_default_fill, ha_computed_fill_score, ha_computed_fill),
+            (ha_default_two_score, ha_default_two, ha_computed_two_score, ha_computed_two))
+        bytes = ha_default_bytes(spec, f, points, s)
+        @test all(iszero ∘ first, bytes)
+        # The gradient of some of these loops takes a few bytes on Julia 1.12, with or
+        # without a default.
+        @test bytes == ha_default_bytes(computed_spec, computed, points, s)
+    end
+    bytes = ha_default_bytes(ha_default_given_score, (x, s) -> ha_default_zeros(x, s, 2), points, s)
+    @test all(iszero ∘ first, bytes)
+end
+
+const HA_DEFAULT_RUNS = Ref(0)
+ha_default_length(x) = (HA_DEFAULT_RUNS[] += 1; length(x))
+@traceable function ha_default_counted(x, n = ha_default_length(x))
+    out = zeros(n)
+    for i in 1:n
+        out[i] = 2.0 * x[i]
+    end
+    out
+end
+# The short call is a method of the author's own.
+@traceable function ha_default_replaced(x, n = length(x))
+    out = zeros(n)
+    for i in 1:n
+        out[i] = 2.0 * x[i]
+    end
+    out
+end
+ha_default_replaced(x) = -1.0 .* x
+# A more specific method takes the call that the default completes.
+@traceable function ha_default_forwarded(x, n = length(x))
+    out = zeros(n)
+    for i in 1:n
+        out[i] = 2.0 * x[i]
+    end
+    out
+end
+ha_default_forwarded(x::Vector{Float64}, n::Int) = n .+ x
+# The result is converted to the declared type.
+@traceable function ha_default_declared(x, n = length(x))::Vector{Float32}
+    out = zeros(n)
+    for i in 1:n
+        out[i] = x[i] / 3
+    end
+    out
+end
+# `ha_default_extent` in the first default is the constant, not the argument after it.
+const ha_default_extent = 2
+@traceable function ha_default_global(x, n = ha_default_extent, ha_default_extent = 3)
+    out = zeros(n)
+    for i in 1:n
+        out[i] = ha_default_extent * x[i]
+    end
+    out
+end
+@kernel ha_default_counted_kernel(x::Vector{Float64}) = begin
+    y = ha_default_counted(x)
+end
+@kernel ha_default_replaced_kernel(x::Vector{Float64}) = begin
+    y = ha_default_replaced(x)
+end
+@kernel ha_default_forwarded_kernel(x::Vector{Float64}) = begin
+    y = ha_default_forwarded(x)
+end
+@kernel ha_default_declared_kernel(x::Vector{Float64}) = begin
+    y = ha_default_declared(x)
+end
+@kernel ha_default_global_kernel(x::Vector{Float64}) = begin
+    y = ha_default_global(x)
+end
+
+@testset "what a call with a default argument runs" begin
+    x = [0.3, -0.7, 1.1]
+    kept = prepare_nonallocating(ha_default_counted_kernel, x)
+    HA_DEFAULT_RUNS[] = 0
+    @test kept(x) == 2.0 .* x
+    @test HA_DEFAULT_RUNS[] == 1
+    for (spec, f) in ((ha_default_replaced_kernel, ha_default_replaced), (ha_default_forwarded_kernel, ha_default_forwarded),
+                      (ha_default_declared_kernel, ha_default_declared), (ha_default_global_kernel, ha_default_global))
+        kept = prepare_nonallocating(spec, x)
+        for v in (x, 2x, x)
+            @test kept(v) == f(v)
+            @test typeof(kept(v)) === typeof(f(v))
+        end
+    end
+    @test prepare_nonallocating(ha_default_replaced_kernel, x)(x) == -x
+    @test prepare_nonallocating(ha_default_forwarded_kernel, x)(x) == 3 .+ x
+end

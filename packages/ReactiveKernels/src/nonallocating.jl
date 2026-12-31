@@ -2100,19 +2100,36 @@ function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}
     n
 end
 
-function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
-    source = _traceable_source(typeof(f), types...)
-    source === nothing && return nothing
-    names, body, mod, traced = source
-    # The source is the `@traceable` method's. A more specific plain method
-    # (a `Float64` specialization, say) is the one these arguments call, so
-    # the source stands for the call only when its method is the one called.
+# The method that arguments of `types` call and its recorded source, or `nothing`.
+# The source is the `@traceable` method's. A more specific plain method
+# (a `Float64` specialization, say) is the one these arguments call, so
+# the source stands for the call only when its method is the one called.
+function _called_traceable_source(f, types)
     called = try
         which(f, Tuple{types...})
     catch
         return nothing
     end
-    called.sig == traced || return nothing
+    source = _traceable_source(typeof(f), types...)
+    source !== nothing && called.sig == source[4] && return called, source
+    # A method with default arguments. An author can write the shorter call as a method
+    # of its own, with the signature of the one Julia made: a record that is older than
+    # the method called belongs to one that this has replaced.
+    record = try
+        which(_traceable_default_source, Tuple{Type{typeof(f)},(Type{T} for T in types)...})
+    catch
+        return nothing
+    end
+    record.primary_world >= called.primary_world || return nothing
+    source = _in_latest_world(_traceable_default_source, typeof(f), types...)
+    source !== nothing && called.sig == source[4] ? (called, source) : nothing
+end
+
+function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
+    found = _called_traceable_source(f, types)
+    found === nothing && return nothing
+    called, source = found
+    names, body, mod = source
     _traceable_outgrown!(ctx.active, called) && return nothing
     formal_types = _traceable_arguments(source, types, rest -> Tuple{rest...})
     formal_types === nothing && return nothing

@@ -4969,6 +4969,8 @@ function _traceable_definition(def, mod::Module)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
+    # The records do not say that a call converts its result to a declared type.
+    result === nothing && append!(source, _traceable_default_methods(callee, formals, wheres, sourcebody, mod))
     esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
@@ -5064,6 +5066,11 @@ _traceable_source(@nospecialize(args...)) = nothing
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
 
+# The records of a method with default arguments and no keywords, separate for the same
+# reason: `prepare_nonallocating` reads them, and other source readers go on with the
+# method Julia compiled.
+_traceable_default_source(@nospecialize(args...)) = nothing
+
 # `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
 # a definition of `f` as written, one method for each whose signature
 # `_traceable_source` does not describe: with a default, a keyword or an argument
@@ -5123,6 +5130,41 @@ function _traceable_arguments(source, args, group)
     push!(bound, group(values[fixed+1:end]))
 end
 
+# The records (`_traceable_default_source`) of a method with default arguments: one for
+# the method with all its arguments, and one for each shorter call Julia adds a method for.
+# That one computes the defaults left out, in order, and calls the function with them. A
+# shorter call without a record runs as Julia compiled it: where a default names its own
+# argument or a later one, which Julia reads as a global, where a `where` parameter is
+# not in the arguments left, and where an argument hides the function.
+function _traceable_default_methods(callee, formals, wheres, body, mod)
+    first_default = findfirst(a -> Meta.isexpr(a, :kw, 2), formals)
+    (first_default === nothing || any(a -> Meta.isexpr(a, :parameters), formals)) && return Any[]
+    registry = :_traceable_default_source
+    plain = Any[Meta.isexpr(a, :kw, 2) ? a.args[1] : a for a in formals]
+    records = _traceable_source_method(callee, plain, wheres, body, mod; registry)
+    isempty(records) && return records
+    fixed = length(plain) - (_traceable_vararg(last(plain), length(plain)) !== nothing)
+    names = Symbol[_traceable_formal_name(plain[k], k) for k in 1:fixed]
+    any(name -> _kernel_mentions(callee, name), names) && return records
+    default(k) = formals[k].args[2]
+    for count in first_default-1:fixed-1
+        any(k -> any(j -> _kernel_mentions(default(k), names[j]), k:fixed), count+1:fixed) && continue
+        given = Expr(:tuple, plain[1:count]...)
+        all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
+        call = Expr(:block, (Expr(:(=), names[k], default(k)) for k in count+1:fixed)...,
+                    Expr(:call, callee, names...))
+        append!(records, _traceable_source_method(callee, plain[1:count], wheres, call, mod; registry))
+    end
+    records
+end
+# The name a record gives a formal, which has none in `::Val{1}`.
+_traceable_formal_name(formal, k) = formal isa Symbol ? formal :
+    length(formal.args) == 2 ? formal.args[1] : Symbol("_unnamed_", k)
+function _traceable_bound_parameter(parameter, formals)
+    parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
+    parameter isa Symbol && _kernel_mentions(formals, parameter)
+end
+
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
     (x isa Expr && x.head === :. && _symbol_in(x.args[1], (:Core, :Base)) && x.args[2] == QuoteNode(:Vararg))
 
@@ -5153,8 +5195,9 @@ end
 # formals as type bounds, so dispatch selects the source of the method that
 # values of those types call. A trailing Vararg formal bounds each trailing
 # argument type by its element type, and its count by the formal's. Keyword
-# methods also record their default-positional forwarding methods. Other
-# defaulted and destructured formals record no source.
+# methods also record their default-positional forwarding methods. Others with
+# defaults have records of their own (`_traceable_default_methods`), and
+# destructured formals record no source.
 function _traceable_source_method(callee, formals, wheres, body, mod;
                                   registry = :_traceable_source, keywords = nothing,
                                   defaults = ())

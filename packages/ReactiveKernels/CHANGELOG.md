@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.505
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with
+  default arguments, such as `f(x, s, n = length(x))`, as it does for one without. Such a helper
+  made its array anew in every call, 112 bytes at 6 entries. A default is computed once per call,
+  and a shorter method that you write yourself still runs as written. A helper that also declares
+  the type of its result, or has keywords, still allocates. The array now belongs to the program:
+  copy it before you keep it.
+
 ## 0.2.504
 
 - **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,

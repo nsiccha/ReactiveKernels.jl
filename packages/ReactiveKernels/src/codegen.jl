@@ -15016,8 +15016,10 @@ A [`@traceable`](@ref) helper with loops and indexed stores gets a buffer for
 each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
-written. An array still read in the next iteration, or passed to a function
-that may keep it, is allocated afresh. So is a returned array of another
+written, and a default argument that the call leaves out is computed as in the
+call. A helper with keywords, or with a default argument and a declared result
+type, is called as written and allocates its arrays. An array still read in the
+next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
 and `A * x` with such an argument. In a loop such an array keeps its buffer, and

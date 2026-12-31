@@ -86,7 +86,7 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
-Helpers may also make such arrays with `ones`, `copy`, or `fill(v, n)` of a number `v`.
+Helpers may also make such arrays with `ones`, `copy`, or `fill(v, n)` of a number `v`, and may have default arguments, as in `doubled(x, n = length(x))`. A helper with a default argument and a declared result type, or with keywords, still allocates.
 
 [Loops reuse buffers](derivative-kernels.md) too.
 
