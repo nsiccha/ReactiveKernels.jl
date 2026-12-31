@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.58
+
+- **Fixed:** a matrix that a loop only adds to or copies into, as in `A[rows[k], 2] += v[k]`,
+  `P[i, j] = Q[i, j]` or `P[i, i] = 1.0`, keeps its Julia type too. Before, a helper with a separate
+  method for transposed vectors was refused for it after the loop.
+
 ## 0.1.57
 
 - **Fixed:** `jax_source` now knows the Julia type of an array that a function returns, wherever
