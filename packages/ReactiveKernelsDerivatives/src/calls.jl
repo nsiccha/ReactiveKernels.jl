@@ -73,7 +73,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     # fills in a default.
     key = (f, entries)
     open = get(task_local_storage(), OPEN_CALLS, ())
-    key in open && refuse(show_call(ref, dotted), " calls itself")
+    any(k -> first(k) === f && last(k) == entries, open) && refuse(show_call(ref, dotted), " calls itself")
     length(open) < 100 || refuse(show_call(ref, dotted), " is called from within 100 other calls")
     task_local_storage(OPEN_CALLS, (open..., key)) do
         try
@@ -228,7 +228,7 @@ function is_as_in_the_text(b::Builder, x, E, p, dotted::Bool)
     # and an `n` that is 2 it gives another last digit, and for `-0.0` and an `n` that is 1 a `0.0` before Julia 1.12.
     !(p in -2:3)
 end
-const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
+const WRITTEN_BY_LOWERING = identity_table(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
 
 """
 Refuse code in which an array is written into after the dots that read it and before Julia works them out. For

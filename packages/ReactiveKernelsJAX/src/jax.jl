@@ -1779,8 +1779,7 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
     r = _jax_rank(target.T)
     r >= 1 && !_jax_slots(target) && !_jax_ragged(target.T) &&
         !(target.origin isa _JaxRowView && !_jax_followed_store(ctx, ex, target) ||
-          target.origin isa _JaxRowShape &&
-          (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
+          _jax_stored_row(target)) ||
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
     stored = _jax_broadcast_stored(ctx, target, v, ex)
@@ -1925,9 +1924,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
         target = _jax_one_entry_type(ctx, ctx.locals[array])
         _jax_slots(target) && return _jax_slots_write!(ctx, lhs, target, v)
         (target.origin isa _JaxRowView && !_jax_followed_store(ctx, lhs, target) ||
-            target.origin isa _JaxRowShape &&
-            (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
-            _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
+            _jax_stored_row(target)) &&
+            _jax_error("mutation through a row alias needs reference writeback", _jax_where(ctx))
         target = _jax_bound_row(ctx, target)
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
         position = _jax_store_position(ctx, target, lhs, indexed)
@@ -11093,6 +11091,22 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.svd), args:
     _jax_bind!(ctx, :singular, _PyVal(api * ".linalg.svd(" * matrix * ", full_matrices=False)", T, host))
 end
 
+# The size of a square matrix.
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.checksquare), args::Vector{_PyVal})
+    length(args) == 1 && _jax_rank(only(args).T) == 2 ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.checksquare, args)
+    n, m = (_jax_function_call(ctx, size, [only(args), _jax_literal(d)]) for d in (1, 2))
+    _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
+        _PyVal(repr("DimensionMismatch: matrix is not square"), DimensionMismatch)])
+    n
+end
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.tr), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: StridedMatrix{<:Number} ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.tr, args)
+    _jax_function_call(ctx, LinearAlgebra.checksquare, args)
+    _jax_function_call(ctx, sum, [_jax_function_call(ctx, LinearAlgebra.diag, args)])
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diag), args::Vector{_PyVal})
     length(args) == 1 && _jax_rank(args[1].T) == 2 ||
         return _jax_traceable_or_lowered(ctx, LinearAlgebra.diag, args)
@@ -15629,7 +15643,7 @@ function _jax_input_key(ctx, a::_PyVal)
                 Tuple(_jax_input_key(ctx, c) for c in f.captures),
                 _jax_source_captures_key(f.source_captures))
     end
-    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin,
+    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin, _jax_stored_row(a),
      get(ctx.scope.prepared_keys, a.code, nothing),
      Tuple(!isempty(e) for e in a.field_extents),
      Tuple(_jax_flat_kind(ctx, e) for e in (a.extent, a.field_extents...)))
@@ -16430,6 +16444,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
     name = _jax_static_symbol(ctx, field)
     # `StanBlocks.jcall` in lowered code is `getproperty(StanBlocks, :jcall)`.
     x.T isa _JaxCallable{Module} && return _jax_module_global(ctx, x.T.f, name, getproperty)
+    x.T isa _JaxCallable{<:LinearAlgebra.UniformScaling} && name === :λ && return _jax_literal(x.T.f.λ)
     _jax_property(ctx, x, name)
 end
 
@@ -16748,13 +16763,17 @@ _jax_check_ready(ctx::_JaxContext, g::Graph, c::InputCheck) =
 # Each emitted recipe is on `ctx.mod.path` while it is emitted; an emission
 # error records the path where it was raised, innermost recipe last, so the
 # caller can tell a plate cell's recipe from its plate (`_jax_cell_failure`).
-function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe)
+#
+# `known` are the values that the recipe's place can read, if the scope also holds others
+# (`_jax_fixed_work!`).
+function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe, known = nothing)
     # Region emission may select recipes individually instead of walking
     # `_jax_plan!`; invocation checks still precede their child body.
     for c in p.checks
         c.f isa _AuthoredCallCheck || continue
         _any_of(v -> _any_of(o -> canon_id(p.graph, o.id) == canon_id(p.graph, v.id), recipe.outputs), c.f.body) || continue
-        _jax_check_ready(ctx, p.graph, c) && _jax_input_check!(ctx, p.graph, c)
+        ready = known === nothing ? _jax_check_ready(ctx, p.graph, c) : _check_given(p.graph, c, known)
+        ready && _jax_input_check!(ctx, p.graph, c)
     end
     path = ctx.mod.path
     push!(path, (p, recipe))
@@ -17010,6 +17029,7 @@ Base.@nospecializeinfer function _jax_source_expr(ctx::_JaxContext, source, name
     ctx.unbound = _JaxUnbound[]
     ctx.locals = Dict{Symbol,_PyVal}(_zip(names, inputs))
     _jax_slots_inputs!(ctx, inputs)
+    function_body && _jax_given_views!(ctx)
     ctx.source_module = mod
     ctx.captures = captures
     source = _local_functions_filled(_jax_without_loop_marks(source))
@@ -19151,13 +19171,15 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
     cells = Dict{Int,Set{Int}}()
     cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}()
     host_constants = Set{Int}()
+    # The input checks of data that only the functions can run.
+    unhosted = Set{Int}()
     # The prepared integer scalars a use needs while tracing (`_JaxStaticScalars`).
     static_scalars = Set{String}()
     while true
         try
             return _jax_module_text(plans, types, constants, docstring,
                                     _JaxPreparation(data, excluded, defs, untranslated, keep, reasons,
-                                     promoted, cells, cell_reasons, definitions_module, host_constants);
+                                     promoted, cells, cell_reasons, definitions_module, host_constants, unhosted);
                                     function_docs, source_regions, rejecting, layout, static_scalars)
         catch e
             if e isa _JaxStaticScalars
@@ -19168,6 +19190,8 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
             elseif e isa _HostUnsupported && !(e.recipe in excluded)
                 push!(excluded, e.recipe)
                 reasons[e.recipe] = e.error
+            elseif e isa _HostUnsupportedCheck && !(e.check in unhosted)
+                push!(unhosted, e.check)
             elseif e isa _JaxPromote && !issubset(e.recipes, promoted)
                 # A cover downstream of the failing recipe is promoted only
                 # when each of its recipes reads data alone.
@@ -19379,6 +19403,7 @@ struct _JaxPreparation
     cell_reasons::Dict{Tuple{Int,Int},JAXEmissionError}
     definitions_module::Module
     host_constants::Set{Int}
+    unhosted::Set{Int}
 end
 Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), constants, docstring::String,
                           prepare::Union{Nothing,_JaxPreparation};
@@ -19450,14 +19475,14 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         end
         _jax_functions!(mod, bodies, functions, plans, types; function_docs, rejecting)
     else
-        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants) = prepare
+        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants, unhosted) = prepare
         mod.definitions_module = prepare.definitions_module
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
         meta = _jax_prepared_functions!(mod, bodies, functions, plans, types, data, excluded,
                                         defs, untranslated; keep, function_docs, promoted, cells,
-                                        rejecting, host_constants)
+                                        rejecting, host_constants, unhosted)
         # The module's own metadata takes the place of a constant of its name.
         own = Dict{Symbol,Any}(meta)
         constants = Pair{Symbol,Any}[Pair{Symbol,Any}(key, pop!(own, key, value)) for (key, value) in constants]
@@ -19563,7 +19588,8 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
                                   excluded, defs::_JaxGivenDefinitions = nothing,
                                   untranslated = Dict{Symbol,JAXEmissionError}(); keep = Symbol[],
                                   function_docs = Dict{Symbol,Any}(), promoted = Set{Int}(),
-                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}())
+                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}(),
+                                  unhosted = Set{Int}())
     ports = _symbol_set(_jax_data_names(data))
     # A promoted recipe's values (`_JaxPromote`) are data inputs of every
     # function, which its definitions give: the recipe is not run.
@@ -19593,7 +19619,7 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
-                               helper_names = mod.helper_names)
+                               helper_names = mod.helper_names, unhosted)
     mod.host_graph = split.plan.graph
     # A host prefix can replace a group of rows with their concatenation.
     # Remember which public results read that nested port in the program as it was before
@@ -19881,11 +19907,10 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                        by = c -> something(findfirst(==(c), g.checks), typemax(Int)), alg = MergeSort)
         p = Plan(g, first_plan.have, all_wants, Recipe[recipes[r] for r in order],
                  producer, 0.0, Recipe[], checks)
-        # Its gathered row sums are one operation each, as `_jax_plan!`'s are;
-        # the entries keep their checks. A fused recipe keeps its reader's id,
-        # so the entries' selections still name it.
-        fused = _gathered_sum_plan(p)
-        fused === p || (p = Plan(g, p.have, p.want, fused.recipes, fused.producer, 0.0, Recipe[], checks))
+        # Its gathered row sums are one operation each, as `_jax_plan!`'s are.
+        # A fused recipe keeps its reader's id, so the entries' selections
+        # still name it.
+        p = _gathered_sum_plan(p)
         labels = _vector(first, Symbol, group)
         selections = Dict(fname => Set(r.id for r in q.recipes) for (fname, (q, _)) in group)
         demand = Dict(r.id => [fname for fname in labels if r.id in selections[fname]]

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.505
+## 0.2.508
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
   does. Beside a function that can keep state, a processor and a graphics card
@@ -40,6 +40,48 @@ are recorded in the git history only.
 - **Changed:** `storage_bound` refuses a method where two arguments of a
   function are one array on one path only and what the function returns or
   needs depends on it, and names the step.
+
+## 0.2.507
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
+
+## 0.2.506
+
+- **No bytes for passing a function on:** where Julia does not inline the call, the kernels of
+  `prepare`, `prepare_into`, `prepare_batched`, `replica` and `compile_helper` and the prepared
+  derivatives (`ad_gradient`, `ad_value_and_gradient`, pullbacks, pushforwards, Hessian and
+  third-order products) allocate as little as where it does. With a function among the arguments
+  each such call of small kernels took up to 928 bytes more on Julia 1.12. With only numbers and
+  arrays, `replica` and `prepare_batched` took 416 and 544 bytes more. Values are unchanged. The
+  first call of a kernel of `prepare` from the top level with a new function can take about 0.03 s
+  longer; from compiled code it does not.
+
+## 0.2.505
+
+- **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
+  kernel. Until now the check was skipped without a message where the call gave a computed
+  array or an argument without a declared type, and in the cells of a `plate` and the steps
+  of a `scan`. A call with a wrong size there gave a wrong number, and now throws as it does
+  elsewhere. If a program that worked now throws, pass the size the called kernel asks for.
+  A check whose arguments are the same for all cells runs once ahead of the plate or scan.
+  Without a cell or step there is no call and no check. The exports run these checks too.
+  A check that a kernel has of a value it computes itself still runs only where that value
+  is given.
+- **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) could stop with an
+  `EnzymeRuntimeActivityError` on a prepared kernel that reads constant data, such as
+  `sum(w .* a)` with `Const(w)`, or a `scan` over captured data. Julia again compiles a
+  prepared kernel into the code that calls it.
+- **Fixed:** since 0.2.472, a WebGPU shader of a kernel with `logsumexp` was refused, with "never
+  gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
+  on Julia's own arrays, with an allocation for each item. The same held for every function
+  with a method from `@deprecate`.
 
 ## 0.2.504
 

@@ -2676,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args, check.owed))
+        push!(copied, _moved_check(check, input.id, f, args))
     end
     append!(graph.checks, copied)
     true
@@ -3550,7 +3550,8 @@ end
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
          _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
-             GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
+             _function_name(check.f), (a isa Function ? _function_name(a) : a for a in args)...)
+_function_name(f::Function) = GlobalRef(parentmodule(f), nameof(f))
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
@@ -4723,7 +4724,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
+_plate_arm_plan(spec) = _checked_cell_values(_owned_inputs(plan(spec); once = false))
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
@@ -13245,6 +13246,10 @@ function _inline_generated_call(f, args)
     call
 end
 
+# What an `@inline @generated` function returns. An explicit `return` hands Julia this
+# Expr alone, without the function's own `@inline`, so the mark goes into the Expr.
+_inline_body(ex) = Expr(:block, Expr(:meta, :inline), ex)
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
@@ -13340,7 +13345,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
     # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
-    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    return _inline_body(_native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...]))
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -13743,7 +13748,7 @@ struct ReplicatedKernel{B,BT,OT,K,IN,OUT}
     outputs::OUT
 end
 
-@inline function (k::ReplicatedKernel{B})(args...) where {B}
+@inline function (k::ReplicatedKernel{B})(args::Vararg{Any,N}) where {B,N}
     length(args) == length(k.inputs) || throw(MethodError(k, args))
     _replica_call(k, args)
 end
@@ -13890,7 +13895,7 @@ struct GraphReplicatedKernel{B,BT,OT,F,C,O,P,K,IN,OUT}
     outputs::OUT
 end
 
-@inline function (k::GraphReplicatedKernel{B})(args...) where {B}
+@inline function (k::GraphReplicatedKernel{B})(args::Vararg{Any,N}) where {B,N}
     length(args) == length(k.inputs) || throw(MethodError(k, args))
     k.native(k.constants, k.callables, args...)
 end
@@ -14197,7 +14202,7 @@ end
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
     # As in _native_array_body_call, keep the generated call's location.
-    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    return _inline_body(_native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...]))
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(
@@ -14541,12 +14546,6 @@ _nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
     S === Nothing || args isa S || _nonallocating_argument_types_error(k, S, args)
     _nonallocating_call(k, args, Val(N))
 end
-# This method only passes its arguments on, and Julia compiles such a method for any
-# `Function`, not for the one it is given. Wherever the call is not inlined, it then
-# finds the program at run time and allocates, in every call of a kernel that takes a
-# function. This mark, which Base sets on its own `allocated`, has Julia compile the
-# method for the function's type.
-which(Tuple{NonAllocatingKernel,Vararg{Any}}).called = 0xff
 
 @noinline _nonallocating_argument_types_error(k, ::Type{S}, args) where {S} =
     throw(ArgumentError(
