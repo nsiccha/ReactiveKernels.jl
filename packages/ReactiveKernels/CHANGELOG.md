@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- **A logarithm in a dotted term no longer costs extra passes.** With
+  MutatingFunctions loaded, `prepare_nonallocating` runs elementwise steps and
+  their sums in one loop, but a `log`, `log1p` or `exp` inside a term, as in
+  `sum(-0.5 .* z .^ 2 .- log.(s))`, kept the whole term out of it. Now that call
+  alone fills an array in a loop of its own, and the rest of the term joins, if
+  there is another step or a sum to join. Sizes are checked first, and errors
+  stay those of the kernel as written. The total of such a term now adds in the
+  order of the loop, so its last digit can change.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as

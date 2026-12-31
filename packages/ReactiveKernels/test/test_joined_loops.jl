@@ -163,6 +163,53 @@ end
     z = a + h * I
     lp::Float64 = sum(abs2, z) + sum(z .* 2)
 end
+# A logarithm in a step: of data, of a step of the loop before, and of matrices.
+@kernel joined_logs(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
+    z = (y .- q[1]) ./ s
+    lp::Float64 = sum(-0.5 .* z .^ 2 .- log.(s)) + q[2] * sum(z)
+end
+@kernel joined_log_of_step(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = (y .- q[1]) .* q[2]
+    lp::Float64 = sum(z .* y .- log1p.(z .^ 2)) + sum(abs2, z)
+end
+@kernel joined_logs_stored(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
+    rows = (y .- q[1]) .^ 2 .- log.(s .+ q[2])
+    lp::Float64 = 2 * sum(rows) + rows[1]
+end
+@kernel joined_matrix_logs(q::Vector{Float64}, X::Matrix{Float64}, S::Matrix{Float64}) = begin
+    Z = (X .- q[1]) ./ S
+    lp::Float64 = sum(-0.5 .* Z .^ 2 .- log.(S)) + q[2] * sum(Z)
+end
+# Steps that stay whole: a function of the author, and one that no other step or sum joins.
+own_log(x) = log(x)
+@kernel joined_own_log(y::Vector{Float64}, s::Vector{Float64}) = begin
+    lp::Float64 = sum(y .- own_log.(s)) + sum(abs2, y)
+end
+@kernel joined_log_alone(y::Vector{Float64}, s::Vector{Float64}) = begin
+    rows::Vector{Float64} = y .- log.(s)
+end
+@kernel joined_log_beside(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    rows::Vector{Float64} = y .- log.(s)
+    lp::Float64 = sum(abs2, w) + sum(w)
+    out = (rows, lp)
+end
+# Two steps that may each throw, an undotted sum, and a division by an exponential.
+@kernel joined_two_errors(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    a = 2 .* y .- log.(s)
+    b = a .+ y .* w
+    lp::Float64 = sum(a) + sum(b)
+end
+@kernel joined_two_errors_turned(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    b = y .* w
+    a = b .- log.(s)
+    lp::Float64 = sum(a) + sum(b)
+end
+@kernel joined_log_undotted(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    lp::Float64 = sum(y + w .* log.(s)) + sum(w)
+end
+@kernel joined_log_divided(y::Vector{Float64}, s::Vector{Float64}, t::Float64) = begin
+    lp::Float64 = sum(y .- log.(s ./ exp(t))) + sum(abs2, y)
+end
 
 joined_loops(k) = count("_joined_run", string(code_expr(k)))
 close_to(a::Number, b::Number) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
@@ -607,4 +654,87 @@ end
     for (active, at) in ((:v, 1), (:X, 2))
         check(joined_matrix_of_a_vector, (cos.(1.0:12.0), wavy_matrix(3, 4)); active, at)
     end
+end
+
+# What a call gives, or the type of what it throws.
+outcome(f, args...) = try f(args...) catch e; typeof(e) end
+same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
+
+@testset "joined loops: a logarithm in a step runs ahead" begin
+    q, y = [0.3, 0.8], [sin(3i) for i in 1:1500]
+    s = 1.5 .+ cos.(1:1500)
+    for (kernel, loops, args) in ((joined_logs, 2, (q, y, s)), (joined_log_of_step, 3, (q, y)), (joined_logs_stored, 2, (q, y, s)))
+        k, reference = prepare_nonallocating(kernel, args...), prepare(kernel)
+        @test joined_loops(k) == loops
+        # The buffers follow the length, and a length seen before allocates nothing.
+        for n in (1500, 1025, 7, 1, 1500)
+            some = (q, map(v -> v[1:n], Base.tail(args))...)
+            @test close_to(k(some...), reference(some...))
+            @test warm_bytes(k, some...) == 0
+        end
+    end
+    # Sizes are checked before a logarithm is taken, and none is taken for no rows.
+    k, reference = prepare_nonallocating(joined_logs, q, y, s), prepare(joined_logs)
+    a = [1.0, 2.0, 4.0]
+    for (v, t) in ((a, [3.0]), ([1.0], a), ([1.0], [2.0]), (Float64[], Float64[]), (Float64[], [2.0]), (Float64[], [-1.0]),
+                   ([1.0], Float64[]), (a, [1.0, -1.0, 2.0]), (a, [-1.0]), ([1.0], [2.0, -1.0]), ([1.0, 2.0], [-1.0, 1.0, 1.0]),
+                   (a, [0.0, 1.0, 2.0]), (a, [Inf, NaN, 1.0]), (a, a))
+        @test same_outcome(outcome(k, q, v, t), outcome(reference, q, v, t))
+    end
+    @test k(q, Float64[], [-1.0]) === 0.0
+    @test_throws DimensionMismatch k(q, [1.0, 2.0], [-1.0, 1.0, 1.0])
+    @test_throws DomainError k(q, a, [1.0, -1.0, 2.0])
+    X, S = wavy_matrix(50, 40), 2 .+ wavy_matrix(50, 40)
+    k, reference = prepare_nonallocating(joined_matrix_logs, q, X, S), prepare(joined_matrix_logs)
+    @test joined_loops(k) == 2
+    @test close_to(k(q, X, S), reference(q, X, S))
+    @test warm_bytes(k, q, X, S) == 0
+    A, B = X[1:3, 1:4], S[1:3, 1:4]
+    for (V, T) in ((A, B), (A, B[1:1, :]), (A, B[:, 1:1]), (A, fill(2.0, 1, 1)), (A[1:1, :], B), (zeros(0, 4), -B[1:1, :]),
+                   (zeros(3, 0), -B[:, 1:1]), (A, -B), (A, -S[1:4, 1:3]), (A, S[1:2, 1:6]))
+        @test same_outcome(outcome(k, q, V, T), outcome(reference, q, V, T))
+    end
+    # The first of two errors in the order written, with every length of the three.
+    for kernel in (joined_two_errors, joined_two_errors_turned, joined_log_undotted)
+        k, reference = prepare_nonallocating(kernel, a, a, a), prepare(kernel)
+        some = (Float64[], [1.0], [-1.0], [1.0, 2.0], [2.0, -1.0])
+        @test all(args -> same_outcome(outcome(k, args...), outcome(reference, args...)), Iterators.product(some, some, some))
+    end
+    k, reference = prepare_nonallocating(joined_log_divided, y, s, 0.5), prepare(joined_log_divided)
+    for (v, t, x) in ((y, s, 0.5), (y, s, 750.0), (Float64[], [-1.0], 0.5), (Float64[], [-1.0], 750.0), (a, [-1.0], 750.0))
+        @test same_outcome(outcome(k, v, t, x), outcome(reference, v, t, x))
+    end
+    for kernel in (joined_own_log, joined_log_alone)
+        k = prepare_nonallocating(kernel, y, s)
+        @test joined_loops(k) == 0
+        @test close_to(k(y, s), prepare(kernel)(y, s))
+    end
+    k = prepare_nonallocating(joined_log_beside, y, s, a)
+    @test joined_loops(k) == 1
+    @test close_to(k(y, s, a), prepare(joined_log_beside)(y, s, a))
+end
+
+@testset "joined loops: gradients with a logarithm that runs ahead" begin
+    function check(kernel, args, active, at)
+        reference = prepare(kernel; want = :lp)
+        k = prepare_nonallocating(kernel, args...; want = :lp)
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active)
+        g = similar(args[at])
+        value, _ = ad_value_and_gradient!(p, g, args...)
+        @test close_to(value, reference(args...))
+        moved(i, h) = (v = copy(args[at]); v[i] += h; reference(args[1:at-1]..., v, args[at+1:end]...))
+        @test all(i -> isapprox(g[i], (moved(i, 1e-5) - moved(i, -1e-5)) / 2e-5; rtol = 1e-5, atol = 1e-6), first(eachindex(g), 12))
+        gradient!(g, args...) = (ad_value_and_gradient!(p, g, args...); nothing)
+        @test warm_bytes(gradient!, g, args...) == 0
+    end
+    q = [0.3, 0.8]
+    for n in (3, 1100)
+        y, s = [sin(3i) for i in 1:n], 1.5 .+ cos.(1:n)
+        foreach(((active, at),) -> check(joined_logs, (q, y, s), active, at), ((:q, 1), (:y, 2), (:s, 3)))
+        foreach(((active, at),) -> check(joined_log_of_step, (q, y), active, at), ((:q, 1), (:y, 2)))
+        check(joined_logs_stored, (q, y, s), :q, 1)
+    end
+    # One scale for all rows.
+    foreach(((active, at),) -> check(joined_logs, (q, [1.0, 2.0, 4.0], [1.5]), active, at), ((:q, 1), (:s, 3)))
+    foreach(((active, at),) -> check(joined_matrix_logs, (q, wavy_matrix(5, 4), 2 .+ wavy_matrix(5, 4)), active, at), ((:q, 1), (:S, 3)))
 end
