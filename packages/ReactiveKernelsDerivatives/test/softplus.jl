@@ -294,18 +294,19 @@ end
 # benchmark/repro_enzyme_branch_broadcast_ref.jl.
 # Only t is active. The vector used for the comparison depends on x alone.
 # Match the failing instruction and method without depending on LLVM's numbering.
+# Any registered Enzyme may raise these, and our own build may not.
 function branch_activity_error(err, name, route, input)
     input in (:threshold, :equal, :unequal) || return false
-    pkgversion(Enzyme) == v"0.13.242" || return false
     isdefined(Enzyme, :dogfood_libenzyme) && return false
     err isa Enzyme.Compiler.EnzymeRuntimeActivityError || return false
     msg = sprint(showerror, err)
     occursin("Unknown object of type Vector{Float64}", msg) || return false
-    if VERSION == v"1.10.14" && name == "softplus" && route === :direct_reused
+    julia = (VERSION.major, VERSION.minor)
+    if julia == (1, 10) && name == "softplus" && route === :direct_reused
         return occursin("NonAllocatingKernel{", msg) &&
                occursin(r"Mismatched activity for:\s+store \{\} addrspace\(10\)\*", msg)
     end
-    VERSION == v"1.12.7" && name == "logistic" || return false
+    julia == (1, 12) && name == "logistic" || return false
     occursin(r"Mismatched activity for:.* = phi ptr addrspace\(10\)", msg) || return false
     if route === :public_reused
         return occursin("_ADNonAllocatingKernelCall{2, false", msg) &&
