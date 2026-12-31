@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.57
+## 0.1.58
 
 - `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
   also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
@@ -9,6 +9,19 @@
   it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
 - `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
   loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
+
+## 0.1.57
+
+- **Fixed:** `jax_source` now knows the Julia type of an array that a function returns, wherever
+  Julia can infer it, and keeps it when the array is written to: `P[i, j] = x`, `P .= x`, a helper
+  that writes its argument, a branch, a loop. Before, a helper with a separate method for
+  transposed vectors was refused for `fill(x, 2, 2)`, for a matrix after `P[1, 1] = x`, and for
+  the result of a function that is selected by a function argument. A separate method for
+  `transpose(A)` or `A'` is found in the same way.
+  Export still stops where the type decides the method and is not known, for example if one
+  arm of a branch leaves a matrix and the other a transposed vector. It also stops where JAX holds
+  an array of another type than Julia, such as a `Matrix` for a view, and the two select
+  different methods.
 
 ## 0.1.56
 
