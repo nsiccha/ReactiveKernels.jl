@@ -22,6 +22,42 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.500
+
+- **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
+  argument, declared as `f::typeof(g)` or typed by an example, allocates nothing also where
+  Julia does not inline the call. Each such call found its program at run time and took 32 to
+  528 bytes in three small kernels, the same for 40 entries as for 4,000. On Julia 1.12
+  `@allocated` shows it, because it no longer inlines the call it measures. Values are unchanged.
+
+## 0.2.499
+
+- **Fixed** wrong results from concurrent calls to the same prepared
+  kernel. When a function defined a kernel, a statement or argument
+  default could overwrite a variable of that function with the same
+  name. Each call now has its own locals. A statement that only reads
+  the surrounding variable still sees its current value.
+
+## 0.2.498
+
+- `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
+  gives several results and computes a part of them from bound data alone, as
+  in `(s, q) = totals(exp.(x), a)` with `x` bound. It stopped with `plate cell
+  recipe 1 is not its graph's recipe 1`; `prepare` accepted the same kernel.
+  Two regressions on bound data beside any statement with several results were
+  refused in the same way.
+
 ## 0.2.497
 
 - **Fixed** wrong results of `prepare_nonallocating` after a typed local whose

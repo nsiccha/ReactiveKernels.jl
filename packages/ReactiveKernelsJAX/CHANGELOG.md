@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.61
+## 0.1.62
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -21,6 +21,16 @@
 - **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
+
+## 0.1.61
+
+- `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
+  also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
+  views have the new entries afterwards, as in Julia.
+- A plain function, one without `@traceable`, can hand a new array of numbers to a function that fills
+  it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
+- `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
+  loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
 
 ## 0.1.60
 
