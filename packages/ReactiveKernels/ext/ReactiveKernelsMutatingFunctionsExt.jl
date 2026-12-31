@@ -1003,7 +1003,7 @@ end
     cache
 end
 
-# The fresh `zeros`/`ones` array of a fill-and-store update
+# The fresh `zeros`/`ones`/`fill` array of a fill-and-store update
 # (`ReactiveKernels._FillForUpdate`): refilled in place when the dimensions
 # match and no operand the stores read aliases it.
 @inline function MutatingFunctions.apply!!(cache::Array{T,N},
@@ -1011,7 +1011,7 @@ end
     dims = ReactiveKernels._fill_update_dims(Val(N), args)
     size(cache) == dims && !ReactiveKernels._replicated_aliases(cache, args) ||
         return op(args...)
-    fill!(cache, ReactiveKernels._fill_constructor_value(op))
+    fill!(cache, ReactiveKernels._fill_update_value(op, args))
 end
 
 # A comprehension's array (`ReactiveKernels._CollectStep`): the buffer as it
