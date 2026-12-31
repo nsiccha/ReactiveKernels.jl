@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11
+
+- `wgsl_refusals` runs the input checks of a called kernel with the step that makes the
+  checked array. Requires ReactiveKernels 0.2.495.
+
 ## 0.1.10
 
 - `wgsl_source` recognizes constants in Julia 1.14's compiled code. An integer
