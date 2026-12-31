@@ -20,7 +20,7 @@ x = 0.4
 (; value=sine(x), reference=sin(x))
 ```
 
-The rule owns a callable. It does not attach a method to somebody else's primitive or replace a foreign backend rule. An active-input selection determines which partials the adapter needs.
+The rule owns a callable. It does not attach a method to somebody else's primitive or replace a foreign backend rule. `gradient_kernel` takes the derivative from the rule and does not read the function in it. So a function that it refuses, for a `while` loop, a `try` or a call of C, can stay as it is inside a rule. An active-input selection determines which partials the adapter needs.
 
 A rule's graph may call a prepared kernel, for instance as its primal: `y = child(x)`. That kernel may hold bound values natively. `jax_source` and `cpp_source` translate the call when the kernel has none, and refuse bound values as they do in any kernel.
 
