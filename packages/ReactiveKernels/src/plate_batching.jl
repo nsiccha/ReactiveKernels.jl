@@ -580,10 +580,18 @@ function _batch_matrix_product(m, v, row)
     Expr(:call, GlobalRef(Base, :*), v[2], row === nothing ? _batch_transpose(m[2]) : m[2])
 end
 
+# Views whose type alone shows columns without gaps: a range of rows and of
+# columns of a matrix, and a range of a vector reshaped to a matrix.
+const _BatchUnitRange = Union{Base.Slice{Base.OneTo{Int}},Base.OneTo{Int},UnitRange{Int}}
+const _BatchDenseView{S} = Union{
+    SubArray{S,2,Matrix{S},<:Tuple{_BatchUnitRange,_BatchUnitRange}},
+    Base.ReshapedArray{S,2,<:SubArray{S,1,Vector{S},<:Tuple{_BatchUnitRange}},Tuple{}}}
+
 # A matrix product can skip a zero that the cell multiplies by Inf or NaN.
-# Keep the ordinary tile for dense BLAS products, Boolean masks and diagonal
-# scaling. Other matrices, including views and triangular factors, get the
-# check regardless of the strides or the number of stored zeros.
+# Keep the ordinary tile for dense BLAS products, also of a view without gaps,
+# for Boolean masks and for diagonal scaling. Other matrices, including views
+# with gaps, views of other numbers and triangular factors, get the check
+# regardless of the number of stored zeros.
 function _batch_checks_zeros(A, V)
     # An intermediate broadcast can have an unknown element type. Let the
     # actual product choose the method in that case.
@@ -593,6 +601,9 @@ function _batch_checks_zeros(A, V)
     S, T = eltype(A), eltype(V)
     if A <: Union{Matrix{S},Transpose{S,Matrix{S}},Adjoint{S,Matrix{S}}}
         S === Bool && return false
+        S <: LinearAlgebra.BlasReal && T <: LinearAlgebra.BlasReal && return false
+    elseif A <: Union{_BatchDenseView{S},Transpose{S,<:_BatchDenseView{S}},
+                      Adjoint{S,<:_BatchDenseView{S}}}
         S <: LinearAlgebra.BlasReal && T <: LinearAlgebra.BlasReal && return false
     elseif A <: Union{Symmetric{S,Matrix{S}},Hermitian{S,Matrix{S}}}
         S === Bool && return false

@@ -328,6 +328,11 @@ end
             (Diagonal([1, 1]), Float64, false),
             (Matrix{Bool}(D), Float64, false),
             (F, Float32, false),
+            (view(F, :, :), Float64, false),
+            (view([zeros(1, 4); zeros(2, 1) F zeros(2, 1)], 2:3, 2:3), Float64, false),
+            (reshape(view(vec(F), 1:4), 2, 2), Float64, false),
+            (transpose(view(permutedims(F), :, :)), Float64, false),
+            (view(Float32.(F), :, :), Float32, false),
             (Symmetric(F), Float64, false),
             (transpose(F), Float64, false))
         values = [T[1, 2] for _ in 1:32]
