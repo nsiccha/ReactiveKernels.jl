@@ -5718,7 +5718,6 @@ end
 # The global a call's head names in module `mod`: `nothing` for a name in
 # `shadowed` (a local of the source) or one the module does not define.
 function _jax_static_callee(mod::Module, head, shadowed)
-    head isa Function && return head    # in a body read back from lowered code
     head isa QuoteNode && return head.value
     head isa GlobalRef && return isdefined(head.mod, head.name) ? getglobal(head.mod, head.name) : nothing
     head isa Symbol && return head in shadowed || !isdefined(mod, head) ? nothing : getglobal(mod, head)
@@ -14693,11 +14692,12 @@ Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
     source = _lowered_source(f, types; loops = true)
     source isa Tuple && last(source) === nothing || return nothing
     names, body, mod = source
-    names, _jax_spelled_ranges(body), mod
+    names, _jax_spelled_calls(body), mod
 end
-# `1:n`, which lowered code has as a call of the object `:`.
-_jax_spelled_ranges(ex) = ex isa Expr ? Expr(ex.head, Any[ex.head === :call && i == 1 && a === (:) ? :(:) :
-    _jax_spelled_ranges(a) for (i, a) in enumerate(ex.args)]...) : ex
+# Lowered code calls the function objects themselves. `1:n` is spelled as in source, and any other
+# callee is quoted, as elsewhere in a body.
+_jax_spelled_calls(ex) = ex isa Expr ? Expr(ex.head, Any[!(ex.head === :call && i == 1 && a isa Function) ? _jax_spelled_calls(a) :
+    a === (:) ? :(:) : QuoteNode(a) for (i, a) in enumerate(ex.args)]...) : ex
 
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
