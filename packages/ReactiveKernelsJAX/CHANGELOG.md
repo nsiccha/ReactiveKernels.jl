@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.63
+
+- `jax_source` prints a call that writes into an array whose size is written out, such as
+  `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
+  arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
+
+## 0.1.62
+
+- **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was
+  left out without a message when `prepare_data` alone read the input, so data of a wrong
+  size gave a wrong number. `prepare_data` now runs it if it has all that the check reads,
+  and otherwise each function that uses what was prepared from the input does. Regenerate
+  affected modules. An export with `data` now stops if such a check has no JAX translation,
+  as it does without `data`.
+- **Fixed:** a kernel called in a `scan` step failed in the module with a `NameError` if part of
+  its work was the same in every step.
+- The checks of a kernel that another one calls are in the module, also in a plate or scan
+  (ReactiveKernels 0.2.505, which this version requires).
+
+## 0.1.61
+
+- `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
+  also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
+  views have the new entries afterwards, as in Julia.
+- A plain function, one without `@traceable`, can hand a new array of numbers to a function that fills
+  it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
+- `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
+  loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
+
 ## 0.1.60
 
 - **Fixed:** `rows[k]` and `rows[ks]` of rows that the kernel computes, such as

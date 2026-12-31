@@ -221,7 +221,7 @@ function variants(line)
 end
 
 # These lines are refused as they stand.
-const REFUSED_AS_THEY_STAND = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
+const REFUSED_AS_THEY_STAND = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
 # Before the first method is added: Julia 1.10 and 1.11 need not infer a function again as before when its method, of unknown type, is gone.
 @testset "each line as it stands: $line" for line in strip.(NAMED_LINES)

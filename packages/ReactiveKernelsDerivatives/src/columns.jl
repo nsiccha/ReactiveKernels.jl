@@ -30,7 +30,7 @@ how_many!(b::Builder, each) = (d = columns_in(b, each); write!(b, size, only(d.a
 "The columns or rows of which matrix `a` holds, as a statement, or `nothing`."
 function columns_in(b::Builder, a)
     d = a isa Symbol ? get(b.definitions, a, nothing) : nothing
-    d isa Statement && !d.dotted && d.f in (eachcol, eachrow) && atom_type(b, only(d.args)) <: Matrix ? d : nothing
+    d isa Statement && !d.dotted && is_one_of(d.f, (eachcol, eachrow)) && atom_type(b, only(d.args)) <: Matrix ? d : nothing
 end
 
 "Refuse a call that takes all columns or rows of a matrix at once, where the gradient flows through them."

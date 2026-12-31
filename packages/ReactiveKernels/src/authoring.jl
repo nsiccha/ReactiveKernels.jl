@@ -171,9 +171,14 @@ once when the data is bound, or at each call if one of its other arguments is
 given there. Another split plan (a partition's prefix and residual,
 `vectorize`'s shared work, [`data_split`](@ref)) runs the check on the side that
 reads the input, or on the other side if only that one has all arguments. A graph
-derived from this one (a query's cell or partition graph, `compose`, `rename`, a
-call of this kernel inside another) keeps the check on the same value, and runs it
-in each cut that takes that value as an input.
+derived from this one (a query's cell or partition graph, `compose`, `rename`)
+keeps the check on the same value, and runs it in each cut that takes that value as
+an input.
+
+A call of this kernel inside another runs the check on what the call gives `input`,
+computed there or not, at every call: also in each cell of a plate and each step of a
+scan. Where they all give it the same arguments, it runs once ahead of them. A plate or
+scan without cells or steps makes no call and runs no check.
 
 ReactiveKernelsPPL checks that a model's packed point holds its binding's
 packed total: `input_check!(spec, :unconstrained, _ppl_check_packed,
@@ -251,7 +256,7 @@ Base.copy(callable::_KernelSignatureCallable{<:BorrowedBatchedKernel}) =
 Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
     _KernelSignatureCallable(copy(callable.target), callable.signature)
 
-@inline function (callable::_KernelSignatureCallable)(args...; kwargs...)
+@inline function (callable::_KernelSignatureCallable)(args::Vararg{Any,N}; kwargs...) where {N}
     _kernel_signature_invoke(callable, args, NamedTuple(kwargs))
 end
 
@@ -472,6 +477,10 @@ Base.@nospecializeinfer function _kernel_add!(graph::Graph,
                       @nospecialize(ins), @nospecialize(outs), @nospecialize(op),
                       cost, cse_key, effectful,
                       source = _NO_KERNEL_SOURCE, destructured::Bool = false)
+    if op isa _CheckedCells
+        _add_cell_checks!(graph, ins, op)
+        op = op.op
+    end
     destructured && length(outs) == 1 || return _scan_fills_other_type(op, outs) ?
         _kernel_add_converted!(graph, ins, only(outs), op, cost, cse_key, effectful, source) :
         _add_recipe!(graph, ins, outs, op, cost, cse_key, effectful, source)
@@ -1049,7 +1058,7 @@ Base.@nospecializeinfer function _kernel_add!(
     end
     # The child's input checks follow its values: one runs in a cut that takes
     # the caller's actual as an input.
-    _kernel_clone_checks!(graph, cloned, child_graph)
+    _kernel_clone_checks!(graph, cloned, child_graph; called = child_have)
     if guarded
         body = Any[]
         for r in child_graph.recipes, v in r.outputs
@@ -3829,6 +3838,8 @@ function _kernel_authored_plate_expr(rhs, mod,
     operation = Expr(:call, GlobalRef(@__MODULE__, :_kernel_authored_plate),
                      cell.spec,
                      Expr(:call, GlobalRef(Base, :Val), QuoteNode(Tuple(atomic))))
+    numbers = Int[i for i in eachindex(formals) if !(i in atomic) && formals[i] in shared]
+    isempty(numbers) || push!(operation.args, Expr(:call, GlobalRef(Base, :Val), QuoteNode(Tuple(numbers))))
     (; arguments, operation, inferred = cell.inferred, atomic = Tuple(atomic),
        materialized_arguments)
 end
@@ -4070,13 +4081,18 @@ function _kernel_bind_child_arguments!(bindings, ex::Expr, mod, any_child::Bool 
 end
 
 Base.@nospecializeinfer function _kernel_authored_plate(
-        @nospecialize(spec::KernelSpec), @nospecialize(atomic::Val))
+        @nospecialize(spec::KernelSpec), @nospecialize(atomic::Val), @nospecialize(numbers::Val = Val(())))
+    A = _val_parameter(atomic)
+    # A number is the same in every cell, whether the plate passes it with `Ref` or not.
+    shared = union(A, _val_parameter(numbers))
+    spec, checks = _shared_cell_checks(spec, shared)
     # Store the graph's operation boundary explicitly: an expanded nested
     # region can coincidentally have the same table length as its parent DAG.
     # Length equality alone does not establish one operation per recipe.
     p = _plate_cell_plan(plan(spec))
+    p = _checked_cell_values(p, (canon_id(p.graph, p.have[k].id) for k in shared))
     kernel = _prepare(p, _lower_with_ops(p; inline_embedded = false)...)
-    _authored_plate_op(kernel, _val_parameter(atomic))
+    _checked_cells(_authored_plate_op(kernel, A), setdiff(eachindex(p.have), shared), checks)
 end
 
 # The chosen plan of a plate cell, with each multi-output recipe (an authored
@@ -4092,13 +4108,17 @@ function _plate_cell_plan(p::Plan)
     graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
-        if length(r.outputs) == 1
+        # A region is lowered with all its results, and a pass can put one into the plan alone.
+        if length(r.outputs) == 1 || _region_arms(r.op) !== nothing
             push!(recipes, r)
             continue
         end
-        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        # The graph's recipe itself, or one that a pass put in its place in the plan alone:
+        # over copies of its inputs (`_owned_inputs`), or reading the parts of it that bound
+        # data alone gives (`_partial_split_recipes`, `_partial_speculate_recipes`). `root`
+        # takes the inputs that it has in the plan.
         known = get(graph.recipes, r.id, nothing)
-        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
+        known isa Recipe && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,
@@ -4297,8 +4317,13 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _as_inner_program(_scan_split_shared, _prepare_inner(spec), A, H)
-    _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
+    count = length(inputs(spec))
+    # The carry and the outputs so far differ between steps, although they are whole values.
+    shared = Int[i for i in 2:(count - H) if i in A]
+    spec, checks = _shared_cell_checks(spec, shared)
+    kernel = _as_inner_program(_scan_split_shared, _prepare_step(spec, shared), A, H)
+    _checked_cells(_AuthoredScanOp{typeof(kernel),A,I,H}(kernel),
+                   Int[i for i in 2:count if !(i in A)], checks)
 end
 
 # The prepared scan step with each recipe that reads a step-varying value (the
@@ -5482,8 +5507,9 @@ function _kernel_owned_defaults(ex, mod)
     ex isa Expr || return ex
     if ex.head === :->
         parameters, value = ex.args
-        return isempty(parameters.args) || !(value isa Expr) ? ex :
-            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), ex, QuoteNode(ex), QuoteNode(mod))
+        closure = _statement_locals(ex, mod)
+        return isempty(parameters.args) || !(value isa Expr) ? closure :
+            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), closure, QuoteNode(ex), QuoteNode(mod))
     end
     Expr(ex.head, Any[_kernel_owned_defaults(arg, mod) for arg in ex.args]...)
 end
@@ -5497,7 +5523,8 @@ function _kernel_source_functions(ex, mod)
     # A branch arm's graph is complete construction code of its own.
     _kernel_is_branch_arm_graph(ex) && return ex
     ex.head === :-> && return Expr(:call,
-        GlobalRef(@__MODULE__, :_kernel_source_function), ex, QuoteNode(ex), QuoteNode(mod))
+        GlobalRef(@__MODULE__, :_kernel_source_function), _statement_locals(ex, mod),
+        QuoteNode(ex), QuoteNode(mod))
     Expr(ex.head, Any[_kernel_source_functions(arg, mod) for arg in ex.args]...)
 end
 
@@ -8158,7 +8185,9 @@ Recipe metadata uses the compact form
 
     @recipe (cost = 1.2, cse_key = :combined) (a::T, b::T) = combined(u)
 
-All recipe bodies resolve and capture names in the caller's scope. The macro
+Recipe bodies capture names they only read in the caller's scope. A variable
+assigned in a statement or argument default is local to that invocation, even
+when a variable of the same name surrounds the kernel definition. The macro
 only constructs closures and graph metadata; recipe bodies run only when a
 prepared kernel is invoked.
 
@@ -8537,7 +8566,7 @@ _kernel_shaped(::Nothing, kernel) = kernel
 _kernel_shaped(::_KernelWantShape{S,N}, kernel) where {S,N} =
     _ShapedKernel{S,N,typeof(kernel)}(kernel)
 
-@inline (kernel::_ShapedKernel)(args...; kwargs...) =
+@inline (kernel::_ShapedKernel)(args::Vararg{Any,N}; kwargs...) where {N} =
     _kernel_shaped_call(kernel, args, NamedTuple(kwargs))
 @inline _kernel_shaped_call(kernel::_ShapedKernel, args, ::NamedTuple{()}) =
     _kernel_shape_result(kernel, kernel.target(args...))
@@ -9139,12 +9168,13 @@ end
 # A call's check names the values of that call, so a result that `merge`
 # replaced (`old`) stays the call's own.
 function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph,
-                               old::Dict{ValueId,Value} = Dict{ValueId,Value}())
+                               old::Dict{ValueId,Value} = Dict{ValueId,Value}(); called = ())
     for c in source.checks
         f = c.f isa _AuthoredCallCheck ?
             typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
-            map(a -> a isa Value ? mapped[a.id] : a, c.args), c.owed))
+            map(a -> a isa Value ? mapped[a.id] : a, c.args), c.owed,
+            c.called || canon_id(source, c.input) in called))
     end
     graph
 end
@@ -9548,4 +9578,5 @@ _record_field_pair(read) = throw(ArgumentError(
     "a record field is `field => port` or a port name; got $(repr(read))"))
 
 include("constructor_scopes.jl")
+include("statement_locals.jl")
 include("kernel_constructors.jl")
