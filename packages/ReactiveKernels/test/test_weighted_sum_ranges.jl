@@ -338,6 +338,42 @@ end
     end
 end
 
+# The same live values in two weighted totals, over data of their own.
+@kernel two_totals(a::Float64, b::Float64, s::Float64, y::V, x::V, z::V, w::V) = begin
+    mu = a .+ b .* x
+    squares = plate(y, mu, s) do y, m, s
+        ((y - m) / s)^2
+    end
+    first_total::Float64 = sum(squares)
+    nu = a .+ b .* w
+    differences = plate(z, nu, s) do z, m, s
+        5.764607523034235e17 - 0.5 * ((z - m) / s)^2
+    end
+    second_total::Float64 = sum(differences)
+    total::Float64 = first_total + second_total
+end
+
+@testset "two weighted totals, only the second refused" begin
+    n = 256
+    bound = (; data(n)..., z = zeros(n), w = Float64.(1:n))
+    f = prepare(two_totals; bound, type_stability = :error)
+    weighted(region) = [r.op for r in region.fast.recipes if r.op isa RK._LSWeightedTotal]
+    # `_ls_region_program` tests the one total of a region for a refusal.
+    totals = [weighted(r.op) for r in f.plan.recipes if r.op isa RK._LSRegion]
+    @test length.(totals) == [1, 1]
+    of(constant) = only(only(t) for t in totals if only(t).constant == constant)
+    # Both fits hold the same numbers, so either serves both totals.
+    stats = first(v for v in f.constants if v isa RK._LSWeightedStatistics)
+    trial(constant, s) = of(constant)(stats, s, bound.y, bound.x, 1.0, 0.0)
+    @test isfinite(trial(0.0, 1.0)) && isfinite(trial(2.0^59, 1.0))
+    @test isfinite(trial(0.0, 2.0^-30)) && !isfinite(trial(2.0^59, 2.0^-30))
+    rows = prepare(two_totals; bound, bound_statistics = false)
+    for k in (f, prepare_nonallocating(f, 1.0, 0.0, 1.0), rows), s in (1.0, 2.0^-30)
+        # Together each row gives 2^59 + z^2 / 2.
+        check(k, n, 2.0^59, 0.5, 1.0, s)
+    end
+end
+
 @kernel real_with_mean(a::Real, b::Float64, s::Float64, y::V, x::V, w::V) = begin
     scales = w .* s
     mu = a .+ b .* x

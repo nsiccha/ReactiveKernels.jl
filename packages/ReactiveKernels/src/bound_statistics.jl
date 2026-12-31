@@ -2717,7 +2717,10 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         source_ids = literal_ids, value_ids, inline_tag = tag)
     # A weighted total may refuse its result after evaluating the fit. Run
     # that arm once, only after the entry checks, then test just its total:
-    # other producers in the region can have outputs of their own.
+    # other producers in the region can have outputs of their own. There is at
+    # most one such total here. Two are two regions, because the rewrite takes
+    # no range with a second summed plate (`_ls_weighted_rewrite`) and a region
+    # takes in no other marker or region (`_ls_pending_admits`).
     weighted = findfirst(r -> r.op isa _LSWeightedTotal, fast.recipes)
     kept = if weighted === nothing
         Expr(:block, hot...)
