@@ -384,9 +384,12 @@ end
     return total, mu
 end
 
-function mean_bytes(f, a, s)
-    f(a, 0.0, s)
-    @allocated f(a, 0.0, s)
+# The call stays a call and its result is kept. Julia could otherwise leave out
+# an allocation that only the result needs.
+@noinline kept_call(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+function mean_bytes(f::F, a, s) where {F}
+    kept_call(f, a, 0.0, s)
+    @allocated Base.donotdelete(kept_call(f, a, 0.0, s))
 end
 
 @testset "returning the mean in both row arms without allocating" begin
