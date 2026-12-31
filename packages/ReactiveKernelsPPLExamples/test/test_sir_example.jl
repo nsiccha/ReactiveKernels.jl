@@ -106,7 +106,7 @@ end
     end
     @test isfinite(sir_first_use())
     template_value = sir_first_use()
-    full_value = prepare(compose(evaluate_sir_source().model);
+    full_value = prepare(compose(model);
         have = (:unconstrained, :t, :y0, :stoi_hat, :B_hat),
         want = :posterior,
         bound = (; t = SIR_T, y0 = SIR_Y0, stoi_hat = SIR_STOI_HAT,
