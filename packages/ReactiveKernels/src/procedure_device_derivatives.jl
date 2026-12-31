@@ -221,7 +221,9 @@ function _read_on(from::_BoundRead, name)
     _BoundRead(getfield(value, name), (reads..., ProceduresDevice._LiteralRead{T,name}()))
 end
 # What the selected kernel sees of `n` arguments, or `nothing` if that is not settled.
-# Another one of the same type could take its place without a change of the type.
+# Another one of the same type could take its place without a change of the type. That
+# is ruled out for the bound data only: a later getter that gives a kernel of this type
+# from elsewhere is not noticed.
 function _settled_positions(x::_BoundRead, n, seen)
     seen.reads !== nothing && x.reads !== nothing && x.value isa PreparedKernel || return nothing
     _holds_asking_kernel(seen.constants, k -> k isa typeof(x.value) && k !== x.value) && return nothing

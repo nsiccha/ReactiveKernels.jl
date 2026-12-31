@@ -127,6 +127,10 @@ end
 @kernel by_index(q::AbstractVector{Float64}, f) = begin
     out::Float64 = f[1](q)
 end
+@kernel by_ref(q::AbstractVector{Float64}, f) = begin
+    out::Float64 = f[](q)
+end
+adds_up(x) = sum(x)
 call_it(k, q) = k(q)
 @kernel by_helper(q::AbstractVector{Float64}, f) = begin
     out::Float64 = call_it(f.a, q)
@@ -176,7 +180,11 @@ end
     called = (bound_to(by_name, (; a = asker)), bound_to(by_index, (asker, plain)), bound_to(by_name, (; a = inner)))
     # Neither a field without a concrete type nor a helper that gets the kernel settles which one it is.
     loose = NamedTuple{(:a, :spare),Tuple{Any,Any}}((plain, asker))
-    for c in (called..., bound_to(by_name, loose), bound_to(by_helper, (; a = plain, spare = asker)))
+    # The type does not say which of these two asks, so a later getter could swap them unnoticed.
+    quiet, loud = bound_to(by_ref, Ref{Any}(adds_up)).prepared, bound_to(by_ref, Ref{Any}(by_kind)).prepared
+    @test typeof(quiet) === typeof(loud) && !quiet.asks && loud.asks
+    unsettled = (bound_to(by_name, loose), bound_to(by_helper, (; a = plain, spare = asker)), bound_to(by_name, (; a = quiet, spare = loud)))
+    for c in (called..., unsettled...)
         p = replaced(c)
         @test interpret(p, v, w, true) == 9.0
         m = prepare_device(p, 1; storage = [T => 64 for T in PD.storage_types(p)])
