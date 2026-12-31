@@ -30,6 +30,27 @@ function hand_back!(w::Sweep, s::ProductOfEntries)
     give_update!(w, x, add_product_entries!, x, weight)
 end
 
+# Keep one more term for a product on the boundary of the Float64 range.
+# Even when x[i] is ordinary, rounding before division can turn floatmax
+# into Inf. Correct the quotient before restoring the exponent.
+@inline function scaled_partial(fraction, tail, power, a)
+    q = fraction / a
+    error = (fma(-q, a, fraction) + tail) / a
+    value = q + error
+    if -1075 <= power <= -1022
+        # A subnormal has a second rounding. At a tie in units of the
+        # smallest subnormal, use the unrounded side of the midpoint.
+        units = ldexp(value, power + 1074)
+        whole = trunc(units)
+        rest = (q - value) + error
+        if abs(units - whole) == 0.5 && !iszero(rest)
+            away = signbit(rest) == signbit(units)
+            return ldexp(away ? whole + copysign(1.0, units) : whole, -1074)
+        end
+    end
+    ldexp(value, power)
+end
+
 # The partial for i is the product without x[i]. A rounded total can
 # underflow even when its partials are normal. Keep the power of two
 # apart, and leave zero and nonfinite factors out of the division.
@@ -37,6 +58,7 @@ function add_product_entries!(out, x, c)
     # Scale the incoming weight with the factors. The product without
     # x[i] may itself overflow or underflow before multiplication by c.
     fraction, power = iszero(c) || !isfinite(c) ? (copysign(1.0, c), 0) : frexp(c)
+    tail = 0.0
     zeros, infinities, nans = Int(iszero(c)), Int(isinf(c)), Int(isnan(c))
     for v in x
         if iszero(v) || !isfinite(v)
@@ -44,9 +66,14 @@ function add_product_entries!(out, x, c)
             infinities += isinf(v)
             nans += isnan(v)
             fraction = flipsign(fraction, v)
+            tail = flipsign(tail, v)
         else
             a, n = frexp(v)
-            fraction, k = frexp(fraction * a)
+            product = fraction * a
+            error = fma(fraction, a, -product) + tail * a
+            value = product + error
+            fraction, k = frexp(value)
+            tail = ldexp((product - value) + error, -k)
             power += n + k
         end
     end
@@ -60,10 +87,10 @@ function add_product_entries!(out, x, c)
         elseif inf > 0
             copysign(Inf, flipsign(fraction, v))
         elseif iszero(v) || !isfinite(v)
-            ldexp(flipsign(fraction, v), power)
+            scaled_partial(fraction, tail, power, copysign(1.0, v))
         else
             a, n = frexp(v)
-            ldexp(fraction / a, power - n)
+            scaled_partial(fraction, tail, power - n, a)
         end
         out[i] += part
     end

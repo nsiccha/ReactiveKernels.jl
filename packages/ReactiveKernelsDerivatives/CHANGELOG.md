@@ -20,6 +20,10 @@
   `@traceable` when ReactiveKernels can recover the loop from Julia's code.
   This includes the two helpers in the `kronecker_gp` example.
 
+- `gradient_kernel` now accepts `reduce` with `+`, `*` or `max` and calls such as
+  `mapreduce(abs2, +, q)` on a dense vector. It also joins a literal list of vectors,
+  as in `stack([q, r])`, `reduce(hcat, [q, r])` or `reduce(vcat, [q, r])`.
+
 ## 0.1.15
 
 - `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
