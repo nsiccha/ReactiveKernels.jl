@@ -4,7 +4,7 @@
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
   one calls, also in a plate or scan. Like any other, such a check needs a C++ translation,
-  and the export stops without one. Requires ReactiveKernels 0.2.501.
+  and the export stops without one. Requires ReactiveKernels 0.2.505.
 
 ## 0.1.32
 

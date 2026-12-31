@@ -11,6 +11,7 @@ const SITE_PAGES = [
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",
         "Faults of registered Enzyme" => "registered-enzyme.md",
+        "Errors of registered Enzyme" => "registered-enzyme-errors.md",
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
         "Reactive state" => "reactive-state.md",

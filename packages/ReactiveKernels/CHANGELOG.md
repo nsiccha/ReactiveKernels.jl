@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.503
+## 0.2.507
 
 - **Fixed** a wrong sum from a weighted least-squares fit with bound data.
   Squaring a residual before dividing by a small scale could lose the whole
@@ -56,7 +56,18 @@ are recorded in the git history only.
   A product of an integer matrix with a live integer vector is not
   checked yet, so it can still give a wrong sum if it wraps.
 
-## 0.2.502
+## 0.2.506
+
+- **No bytes for passing a function on:** where Julia does not inline the call, the kernels of
+  `prepare`, `prepare_into`, `prepare_batched`, `replica` and `compile_helper` and the prepared
+  derivatives (`ad_gradient`, `ad_value_and_gradient`, pullbacks, pushforwards, Hessian and
+  third-order products) allocate as little as where it does. With a function among the arguments
+  each such call of small kernels took up to 928 bytes more on Julia 1.12. With only numbers and
+  arrays, `replica` and `prepare_batched` took 416 and 544 bytes more. Values are unchanged. The
+  first call of a kernel of `prepare` from the top level with a new function can take about 0.03 s
+  longer; from compiled code it does not.
+
+## 0.2.505
 
 - **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
   kernel. Until now the check was skipped without a message where the call gave a computed
@@ -75,6 +86,37 @@ are recorded in the git history only.
   gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
   on Julia's own arrays, with an allocation for each item. The same held for every function
   with a method from `@deprecate`.
+
+## 0.2.504
+
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
+  or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
+  its entries, as it does for `zeros` and `ones`. The array was made anew in every call, 896
+  bytes at 100 entries. `v` is a plain number: a literal, an argument, or computed from the
+  arguments, and its derivative is part of the gradient. `fill(v, m, n)` and `fill(v, size(x))`
+  are covered too. So the array now belongs to the program: copy it before you keep it.
+- **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
+  runs in every call. Where the array did not leave the helper, only the first call ran it.
+
+## 0.2.503
+
+- **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
+  also in a `plate`. Since 0.2.472 it refused this with "`loggamma` asks for a type".
+  A function that a kernel hands on to a call with plain numbers alone no longer
+  counts as asking for the type of an array. A kernel that does so can also stop
+  allocating on a processor.
+  **Known limit:** the shader computes what it computed in 0.2.471. In 32 bits its
+  result can be off by 1.8e-4 relative to the exact one, as at `a = 255.5` and
+  `m = -0.125`, and by more as `m` comes closer to 0.
+
+## 0.2.502
+
+- A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
+  `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
+  `x` that it reads, in a program that also calls functions of your own. The prepared
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
 
 ## 0.2.501
 

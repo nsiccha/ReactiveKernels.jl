@@ -3,7 +3,7 @@
 ## 0.1.11
 
 - `wgsl_refusals` runs the input checks of a called kernel with the step that makes the
-  checked array. Requires ReactiveKernels 0.2.501.
+  checked array. Requires ReactiveKernels 0.2.505.
 
 ## 0.1.10
 
