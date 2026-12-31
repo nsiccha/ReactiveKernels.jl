@@ -425,7 +425,8 @@ def _rk_map_rows(cell, args, axes, layout, dtypes, sum_rows, domains, vector_rea
                 continue
             if isinstance(idx, tuple):
                 # Positions in the one prepared row. An earlier plate can have stored
-                # it once for every subject.
+                # it once for every subject, always as a dense array: `_rk_collect_rows`
+                # and this function reshape rows of one length. `_RKChainRows` has no width.
                 idx, = idx
                 idx = idx if x.shape[0] == 1 else tags * x.shape[1] + idx
             flat = _rk_flat_values(x)

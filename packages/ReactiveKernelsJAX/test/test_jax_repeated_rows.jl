@@ -93,6 +93,14 @@ end
     end
     total = sum(w .* (1:length(w)))
 end
+# The one prepared row itself beside full rows, which no plate has repeated.
+@kernel prepared_beside(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, u, t
+        v = plate(o, u, Ref(t)) do e, m, f; e * exp(-m^2) * f + m; end
+        sum(v)
+    end
+    total = sum(w .* (1:length(w)))
+end
 # One selected row beside several parameters, and rows selected among repeated ones.
 @kernel repeated_taken(p::V, k::Vector{Int}, a::Rows) = begin
     z = plate(a, Ref(p)) do x, t; t[1] .* x; end
@@ -139,8 +147,9 @@ end
 for (kernel, k, a) in ((repeated_taken, [3], THREE), (repeated_taken, [3, 1, 3], THREE), (taken_repeated, [3, 1], ONE), (taken_repeated, [3, 1], THREE))
     push!(CASES, (; kernel, have = (:p, :k, :a), args = (P3, k, a), layouts = LAYOUTS))
 end
-for (a, y) in ((ONE, [[1.0, 2.0], [0.3, -0.5], [0.6, 0.7]]), ([[0.4]], THREE), ([[0.4]], GAP), (THREE, THREE))
-    push!(CASES, (; kernel = repeated_beside, have = (:p, :a, :y), args = (P3, a, y), layouts = LAYOUTS))
+for kernel in (repeated_beside, prepared_beside),
+    (a, y) in ((ONE, [[1.0, 2.0], [0.3, -0.5], [0.6, 0.7]]), ([[0.4]], THREE), ([[0.4]], GAP), (THREE, THREE))
+    push!(CASES, (; kernel, have = (:p, :a, :y), args = (P3, a, y), layouts = LAYOUTS))
 end
 # An index past the rows that the plate gives, and not past the prepared ones.
 push!(CASES, (; kernel = repeated_read, have = (:p, :k, :a), args = (P3, 3, ONE), layouts = LAYOUTS))
