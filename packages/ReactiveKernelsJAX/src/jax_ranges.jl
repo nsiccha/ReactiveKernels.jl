@@ -165,6 +165,23 @@ function _jax_range_ends(ctx::_JaxContext, seq::_PyVal)
     _JaxBetween(_PyVal(first, Int, true), _PyVal(last, Int, true))
 end
 
+# `first(r)` or `last(r)` of a range, which Julia reads from the range and not from its
+# entries: one without entries has both, as `last(1:0) == 0`. `nothing` where the module
+# holds only the entries, as of a range in `prepare_data` that starts at a variable.
+function _jax_range_end(ctx::_JaxContext, f, r::_PyVal)
+    r.T isa Type && r.T <: AbstractUnitRange{Int} || return nothing
+    if isempty(r.extent) && ctx.host === nothing
+        ends = _jax_range_ends(ctx, r)
+        return ends === nothing ? nothing : f === first ? ends.lo : ends.hi
+    end
+    start = r.T <: Base.OneTo ? "1" : r.origin isa _JaxScanRange ? r.origin.first : ""
+    occursin(r"^-?[0-9]+$", start) || return nothing
+    f === first && return _PyVal(start, Int, true)
+    whole = match(r"^j?np\.arange\(1, (len\([A-Za-z_]\w*\)) \+ 1\)$", r.code)
+    count = !isempty(r.extent) ? r.extent : whole === nothing ? _jax_dim_code(ctx, r, 1) : String(whole[1])
+    _PyVal(start == "1" ? count : _py_infix("-", [_py_infix("+", [start, count]), "1"]), Int, isempty(r.extent))
+end
+
 # `r .+ k` and `r .- k` of a range with known ends and a known integer: a range, as in
 # Julia, whose first index moves with it.
 function _jax_shifted_range(ctx::_JaxContext, f, args::Vector{_PyVal})

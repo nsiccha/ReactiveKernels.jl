@@ -129,7 +129,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     known[:told] = get(known, :told, false) || known[:asks] || _found_at(_names_asking(known, 1), k) !== nothing
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     # A step that writes into what it is given calls its operation on copies, as a constant.
-    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(something(_called_on_copies(r), r).source), k.lowered_recipes)
+    lends = _joins_a_list(k.ast) || _lends_bound_result(k.ast) || any(r -> _joins_a_list(something(_called_on_copies(r), r).source), k.lowered_recipes)
     for r in k.lowered_recipes
         op = _called_on_copies(r)
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
@@ -613,7 +613,7 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-_device_ast(k) = _inline_plate_programs(_lent_bound_return(k.ast); expand = (node, call, declared) -> _inline_plate_program(call, declared))
+_device_ast(k) = _device_bound_copies(_inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared)), k.plan)
 function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.
@@ -857,6 +857,10 @@ end
 
 # A copy that is made for a call to write into is an array of the slot.
 @inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)
+# A new array of a kernel that runs in place (`_device_bound_copy`). A list can have joined
+# its entries from others.
+@inline _new_part(x) = x
+@inline _new_part(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, owned::_OwnedFunction, arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice.called(arena, owned.f, _own_arguments(owned, arguments...)...)
 ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
@@ -921,7 +925,7 @@ function _input_function_asks(@nospecialize(T), known, captured = false)
     push!(seen, T)
     any(S -> _input_function_asks(S, known, captured || T <: Function), fieldtypes(T))
 end
-# A kernel whose joined lists are copied, for a step that writes to its results.
+# A kernel whose joined lists, or parts of stored arrays, are copied, for a step that writes to its results.
 struct _OwnResults{K}
     kernel::K
 end

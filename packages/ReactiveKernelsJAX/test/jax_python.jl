@@ -499,3 +499,13 @@ function plain_reads(text::AbstractString)
     plain = replace(text, _READ_OR_ZERO => s"\g<read>")
     plain == text ? plain : plain_reads(plain)
 end
+
+# The text of the module `source` for a test that looks for a branch or a map. A module with
+# several runtime checks calls JAX's `lax.cond` and `vmap` through `_rk_cond` and `_rk_vmap`,
+# whose definitions name them too, whether the model has a branch or not. So this leaves the
+# definitions out and gives both calls JAX's names.
+function model_code(source)
+    blocks = split(string(source), r"\n(?=\S)")
+    own = filter(b -> !startswith(b, r"def _rk_(?:cond|vmap|check)\("), blocks)
+    replace(join(own, '\n'), "_rk_cond(" => "jax.lax.cond(", "_rk_vmap(" => "jax.vmap(")
+end

@@ -34,6 +34,63 @@ end
     total = sum(totals)
 end
 
+# The loop reads two arrays at its index, so it compares their last indices.
+@kernel group_effects(q::Vector{Float64}, y::Vector{Float64}, group::Vector{Int}) = begin
+    @plate for i in eachindex(y)
+        terms[i] = y[i] * q[group[i]]
+    end
+    total::Float64 = sum(terms)
+end
+# A range without entries has a first and a last index in Julia.
+@traceable range_ends(v) = (first(eachindex(v)), last(eachindex(v)), last(axes(v, 1)),
+                            first(2:length(v)), last(2:length(v)))
+@kernel ends_of_ranges(a::Float64, v::Vector{Float64}) = begin
+    ends = range_ends(v)
+    total::Float64 = a * (ends[1] + 10 * ends[2] + 100 * ends[3] + 1000 * ends[4] + 10000 * ends[5])
+end
+@kernel ends_of_rows(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    ends = plate(rows) do row
+        a * (first(eachindex(row)) + 10 * last(eachindex(row)))
+    end
+    total = sum(ends)
+end
+
+@testset "the first and last index of a range without entries" begin
+    looked_up = [(group_effects, (:y, :group), args) for args in
+                 (([0.5], Float64[], Int[]), (Float64[], Float64[], Int[]), ([0.5, 2.0], [3.0, 4.0], [2, 1]))]
+    ends = [(ends_of_ranges, (:v,), (1.5, v)) for v in (Float64[], [7.0], [7.0, 8.0, 9.0])]
+    rows = [(ends_of_rows, (:rows,), (1.5, rows)) for rows in ([[1.0, 2.0], Float64[]], [Float64[]])]
+    calls = [(; kernel, args, data) for (kernel, names, args) in [looked_up; ends; rows]
+             for data in (kernel === ends_of_rows ? (names,) : ((), names))]
+    sources = [jax_source(c.kernel; want = :total, c.data) for c in calls]
+    # Arrays of different length, and a wrong index, are errors in Julia and in the module.
+    failing = [(([0.5], [1.0], Int[]), "mismatch"), (([0.5], Float64[], [1]), "mismatch"),
+               (([0.5], [1.0], [2]), "BoundsError")]
+    wrong = [(; args, data, message) for (args, message) in failing for data in ((), (:y, :group))]
+    for w in wrong
+        @test_throws Union{DimensionMismatch,BoundsError} prepare(group_effects; want = :total)(w.args...)
+    end
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        got = rk_jax_evaluate_cases([(; src, c.args, grad = true, prepare = !isempty(c.data))
+                                     for (src, c) in zip(sources, calls)])
+        @testset "$(length(c.data)) prepared, $(c.args)" for (c, r) in zip(calls, got)
+            value = prepare(c.kernel; want = :total)(c.args...)
+            slope = c.kernel === group_effects ?
+                [sum(c.args[2][c.args[3] .== g]; init = 0.0) for g in eachindex(c.args[1])] : value / c.args[1]
+            @test get(r, :error, "") == ""
+            @test haskey(r, :value) && r.value ≈ value
+            @test haskey(r, :grad) && r.grad ≈ slope
+        end
+        errors = rk_jax_evaluate_cases([(; src = jax_source(group_effects; want = :total, w.data), w.args,
+                                         grad = false, prepare = !isempty(w.data)) for w in wrong])
+        for (w, r) in zip(wrong, errors)
+            @test occursin(w.message, get(r, :error, ""))
+        end
+    end
+end
+
 @testset "empty JAX rows contribute zero through broadcasts and mapped cells" begin
     # Borrowing 4 from the first row would still divide by zero in the
     # second group, whose offset is 4. Both groups read the shared a.
