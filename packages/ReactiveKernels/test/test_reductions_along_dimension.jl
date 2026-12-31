@@ -226,20 +226,23 @@ stops_in_registered(e, d) = d == 1 && !isdefined(Enzyme, :require_dogfood_repair
     k = prepare_nonallocating(spec, X, m; want = :total)
     for (active, slope) in ((:X, dX), (:m, dm))
         ad = prepare_ad(k, AutoEnzyme(), X, m; active)
-        g = similar(slope)
-        try
-            ad_value_and_gradient!(ad, g, X, m)
-        catch e
-            stops_in_registered(e, d) || rethrow()
-            @test_broken false
-            continue
-        end
+        g, stopped = similar(slope), false
         for _ in 1:2
             fill!(g, NaN)
-            value, _ = ad_value_and_gradient!(ad, g, X, m)
+            value = try
+                first(ad_value_and_gradient!(ad, g, X, m))
+            catch e
+                stops_in_registered(e, d) || rethrow()
+                stopped = true
+                break
+            end
             @test value ≈ sum(sin, s) && g ≈ slope
         end
-        @test gradient_bytes(ad, g, (X, m)) == 0 skip = !ENZYME_REPAIRED
+        if stopped
+            @test_broken false
+        else
+            @test gradient_bytes(ad, g, (X, m)) == 0 skip = !ENZYME_REPAIRED
+        end
     end
 end
 
