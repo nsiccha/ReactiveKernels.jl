@@ -20,9 +20,14 @@ out=$(mktemp -d)
 python3 "$tool/compare.py" "$out/main" "$out/new"
 ```
 
-These are the eight printer files. The package registration check in
-`test_wgsl_package.jl` runs separately in the package suite. For a smaller
-comparison, pass just the file names you need.
+This example selects eight printer files. It excludes
+`test_wgsl_list_aliases.jl`, which always reloads `wgsl_chrome.jl`.
+Reloading it can replace the browser availability flag the recorder uses,
+so Chrome could start with `DEVICE=0` or the recorder could miss a device
+check with `DEVICE=1`.
+
+The package suite checks registration separately in `test_wgsl_package.jl`.
+For a smaller comparison, pass just the file names you need.
 
 ## What a recording covers
 
