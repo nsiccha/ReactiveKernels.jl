@@ -451,18 +451,6 @@ end
 const _AD_INSTABILITY_WARNING =
     "Native reverse-mode AD may refuse the prepared program or return an incorrect gradient."
 
-# `gradient_kernel` refuses a call that writes into an array it is given. Of a field declared
-# with an abstract type it knows only that type, not the methods of the value that stands there.
-const _OPEN_FIELD_WARNING =
-    " A gradient from `gradient_kernel` can be wrong too, without an error: it cannot see which " *
-    "type stands in a field declared with an abstract type, so it can miss a method of that type " *
-    "that writes into an array the kernel reads. Declare the field with its full type, such as " *
-    "`Vector{Float64}`, or with a type parameter of the struct."
-# A field has a name. An entry of a tuple has a number, and a captured variable that is assigned
-# again is the `contents` of a `Core.Box`: for neither is there a field to declare.
-_reads_open_field(f::_CodeFinding) =
-    f.kind === :root && occursin(r"getfield\([^,]+, :(?!contents\))", f.statement)
-
 function _uninferred_value_message(u::_UninferredValue; summarized = nothing, detail_limit = 512)
     # Print types without inferring `string(::Any)` over the untyped vector:
     # LibGit2's `string(::GitShortHash)` invalidates that specialization
@@ -821,8 +809,8 @@ function _code_finding_message(method::String, found; summarized = nothing,
     "ReactiveKernels: $(text(_code_method_description(method))) is not type stable:\n" *
     lines * (following == 0 ? "" : "\n  and $follow from these.") *
     _code_calls_text(first(found).calls; summarized, detail_limit, item_limit) *
-    "\nEvery evaluation pays for the dynamic dispatch. $_AD_INSTABILITY_WARNING" *
-    (any(_reads_open_field, found) ? _OPEN_FIELD_WARNING : "") * " Make that code type stable. " *
+    "\nEvery evaluation pays for the dynamic dispatch. $_AD_INSTABILITY_WARNING " *
+    "Make that code type stable. " *
     "`type_stability_level = :values` checks only the types of the program's values."
 end
 

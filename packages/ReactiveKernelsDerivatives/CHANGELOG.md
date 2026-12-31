@@ -5,11 +5,15 @@
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
-- The warning about a helper that reads a field declared with an abstract type, such as
-  `w::AbstractVector{Float64}`, now says that a gradient from `gradient_kernel` can be
-  wrong there. This happens if the array in the field has a method that writes into an
-  array the kernel reads. The gradient itself is unchanged. Declare the field with its
-  full type or with a type parameter of the struct.
+- **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
+  a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
+  field has a method that writes into an array the kernel reads. The gradient now looks at the
+  type in such a field when it is called, and stops with a `GradientError` that names the call,
+  or its line in the cell of a plate, and the type. It asks once for each type. An array of a
+  package can be refused where nothing is written: declare the field with its full type or with
+  a type parameter of the struct.
+  Not found are an array that a helper takes out of a list or a dictionary, and a method that is
+  defined after a call with the same type was taken.
 
 ## 0.1.15
 

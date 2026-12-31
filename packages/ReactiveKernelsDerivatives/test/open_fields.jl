@@ -1,52 +1,106 @@
-# A helper reads a field declared with an abstract type, and the array that stands there is of another package.
-# If reading that array also writes into an input of the kernel, the generated gradient is wrong. These are known faults.
+# A helper reads a field declared with an abstract type, and what stands there is of another package.
+# The gradient asks at the call whether the helper then may write into an array that it is given.
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 
 module OpenFields
 using ReactiveKernels
 # Two packages, the author's and another: `gradient_kernel` asks the author's own types whether one could stand in the field.
 const MODELS = Core.eval(Base.__toplevel__, :(module OpenFieldModels
+    using LinearAlgebra
     struct Weights; w::AbstractVector{Float64}; data::Vector{Float64}; end
     by_index(m, v) = (m.w[1] * m.data[1] * v)::Float64
-    by_sum(m, c) = (sum(m.w) * c)::Float64
+    by_sum(m, v) = (sum(m.w) * v)::Float64
+    by_products(m, v) = (sum(k -> m.w[k] * m.data[k], eachindex(m.data)) * v)::Float64
+    by_dot(m, v) = (dot(m.w, m.data) * v)::Float64
+    by_tuple(m, v) = (t = (m.w, 1.0); (dot(t[1], m.data) * v)::Float64)
+    by_first(m, v) = (dot(first((m.w,)), m.data) * v)::Float64
 end))
 const ARRAYS = Core.eval(Base.__toplevel__, :(module OpenFieldArrays
+    import LinearAlgebra
+    # Reading an entry writes.
     struct Changes <: AbstractVector{Float64}; a::Vector{Float64}; end
     Base.size(c::Changes) = size(c.a)
     Base.getindex(c::Changes, k::Int) = (c.a[1] = 7.0; c.a[k])
+    # Its entries are harmless, its `dot` writes into the other array.
+    struct Constant <: AbstractVector{Float64}; x::Float64; end
+    Base.size(::Constant) = (2,)
+    Base.getindex(c::Constant, ::Int) = c.x
+    LinearAlgebra.dot(c::Constant, x::Vector{Float64}) = (x[1] = 7.0; c.x)
 end))
-const Weights, by_index, by_sum = MODELS.Weights, MODELS.by_index, MODELS.by_sum
-@kernel product(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
-    first_part::Float64 = sum(y .* q)
-    second_part::Float64 = by_index(m, c)
-    out::Float64 = first_part * second_part
+const Weights = MODELS.Weights
+const HELPERS = (:by_index, :by_sum, :by_products, :by_dot, :by_tuple, :by_first)
+for name in HELPERS
+    helper = getglobal(MODELS, name)
+    @eval const $name = $helper
+    @eval @kernel $(Symbol(:with_, name))(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
+        first_part::Float64 = sum(abs2, y .* q)
+        second_part::Float64 = $name(m, c)
+        out::Float64 = first_part + second_part
+    end
 end
-@kernel total(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
-    first_part::Float64 = sum(abs2, y .* q)
-    second_part::Float64 = by_sum(m, c)
-    out::Float64 = first_part + second_part
+@kernel in_cells(q::Vector{Float64}, m::Weights, cs::Vector{Float64}, y::Vector{Float64}) = begin
+    out::Float64 = sum(plate(cs, y) do c, z
+        e::Float64 = by_index(m, c)
+        e * z * q[1]
+    end)
 end
-plain_product(q, m, c, y) = (first_part = sum(y .* q); first_part * by_index(m, c))
-plain_total(q, m, c, y) = (first_part = sum(abs2, y .* q); first_part + by_sum(m, c))
-only_reads() = (y = [0.5, 0.25]; ([1.0, 2.0], Weights([1.0, 2.0], y), 3.0, y))
-# `y` stands in the field too, and its first entry is 7.0 as soon as the helper has read there.
-writes() = (y = [0.5, 0.25]; ([1.0, 2.0], Weights(ARRAYS.Changes(y), y), 3.0, y))
+end
+
+const O = OpenFields
+kernel(name) = getglobal(O, Symbol(:with_, name))
+# `made(y)` stands in the field and the kernel gets `y` as well.
+operands(made) = (y = [0.5, 0.25]; ([1.0, 2.0], O.Weights(made(y), y), 3.0, y))
+gradient(k) = last(Test.collect_test_logs(() -> prepare(gradient_kernel(k; active = :q, want = :out))))
+same(y) = [1.0, 2.0]
+
+function refused(g, args, words...)
+    before = deepcopy(args)
+    error = try g(args...); nothing catch e; e end
+    @test error isa ReactiveKernelsDerivatives.GradientError
+    text = sprint(showerror, error)
+    foreach(word -> (@test occursin(word, text)), words)
+    @test args[1] == before[1] && args[2].data == before[2].data && args[4] == before[4]
 end
 
 @testset "an array of another package that writes when it is read" begin
-    O = OpenFields
-    prepared(kernel, helper) = @test_logs((:warn, Regex(string(helper, ".*`gradient_kernel` can be wrong too"), "s")), match_mode = :any,
-        prepare(gradient_kernel(kernel; active = :q, want = :out)))
-    g = prepared(O.product, "by_index")
-    @test O.plain_product(O.only_reads()...) == 1.5 && O.plain_product(O.writes()...) == 147.0
-    @test all(g(O.only_reads()...) .≈ (1.5, [0.75, 0.375]))
-    # The gradient gives 1102.5 and [1029.0, 36.75], as it reads `y` again after the helper.
-    @test_broken g(O.writes()...)[1] ≈ 147.0
-    @test_broken g(O.writes()...)[2] ≈ [73.5, 36.75]
-    g = prepared(O.total, "by_sum")
-    @test O.plain_total(O.only_reads()...) == 9.5 && O.plain_total(O.writes()...) == 22.25
-    @test all(g(O.only_reads()...) .≈ (9.5, [0.5, 0.25]))
-    @test g(O.writes()...)[1] ≈ 22.25
-    # The gradient gives [98.0, 0.25].
-    @test_broken g(O.writes()...)[2] ≈ [0.5, 0.25]
+    # As plain Julia the helper changes `y`. The gradient would read it afterwards.
+    args = operands(O.ARRAYS.Changes)
+    @test O.by_sum(args[2], 3.0) == 21.75 && args[4] == [7.0, 0.25]
+    for name in (:by_index, :by_sum, :by_products)
+        g = gradient(kernel(name))
+        plain(args) = sum(abs2, args[4] .* args[1]) + getglobal(O, name)(args[2], args[3])
+        for _ in 1:2
+            @test all(g(operands(same)...) .≈ (plain(operands(same)), [0.5, 0.25]))
+            refused(g, operands(O.ARRAYS.Changes), "`$name`", "Changes", "a field without a full type")
+        end
+    end
+end
+
+@testset "an array of another package that only reads there" begin
+    for name in (:by_index, :by_sum, :by_products)
+        value, slopes = gradient(kernel(name))(operands(y -> O.ARRAYS.Constant(2.0))...)
+        @test value ≈ 0.5 + Dict(:by_index => 3.0, :by_sum => 12.0, :by_products => 4.5)[name]
+        @test slopes ≈ [0.5, 0.25]
+    end
+end
+
+@testset "a method of its package that writes, also behind a tuple" begin
+    for name in (:by_dot, :by_tuple, :by_first)
+        g = gradient(kernel(name))
+        @test all(g(operands(same)...) .≈ (3.5, [0.5, 0.25]))
+        refused(g, operands(y -> O.ARRAYS.Constant(2.0)), "`$name`", "Constant")
+    end
+end
+
+@testset "a helper in the cells of a plate" begin
+    g = gradient(O.in_cells)
+    cells(made) = (y = [0.5, 0.25]; ([1.0, 2.0], O.Weights(made(y), y), [3.0, 4.0], y))
+    @test all(g(cells(same)...) .≈ (1.25, [1.25, 0.0]))
+    refused(g, cells(O.ARRAYS.Changes), "`e`", "Changes")
+end
+
+@testset "the check adds no warning of its own" begin
+    logs, _ = Test.collect_test_logs(() -> prepare(gradient_kernel(O.with_by_index; active = :q, want = :out)))
+    unstable = filter(l -> occursin("is not type stable", string(l.message)), logs)
+    @test length(unstable) == 1 && occursin("by_index", string(only(unstable).message))
 end

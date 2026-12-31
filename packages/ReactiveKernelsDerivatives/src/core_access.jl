@@ -396,3 +396,8 @@ forms of all arrays that were computed before. It is a promise of every method, 
 """
 gives_number!(functions...) = foreach(f -> record_what_is_written(f, (:like, Expr(:..., :read)), 0), functions)
 gives_number!(of_kind)
+"""
+Tell the core that a call of an object of the type `T` is not part of the program that it looks through
+for values without a full type.
+"""
+ends_the_audit!(T) = @eval RK._code_boundary_calls(::Type{<:$T}, ci, statement) = ()

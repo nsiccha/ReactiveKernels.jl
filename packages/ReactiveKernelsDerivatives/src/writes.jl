@@ -913,10 +913,10 @@ function call_writes(f, types, given, veiled, T, asked)
     any(given) || return false, false, false, leaves_open(T, asked) && makes_veiled(types, given, veiled, asked)
     types[1] <: Core.OpaqueClosure && return not_known(asked, " hands an array it is given to a function that is not known")
     # With the real types Julia picks the methods that run, such as one that a package has for its own array.
-    k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && given[k] && stand_in(types[k], asked) != [], eachindex(types))
+    k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && (given[k] || !veiled[k]) && stand_in(types[k], asked) != [], eachindex(types))
     if k !== nothing
         put(list, x) = [list[1:k-1]; x; list[k+1:end]]
-        return any_of(Any[call_writes(f, put(types, Any[S]), put(given, can_be_written(S)), veiled, T, asked) for S in stand_in(types[k], asked)])
+        return any_of(Any[call_writes(f, put(types, Any[S]), put(given, can_be_written(S)), veiled, result_with(put(types, Any[S]), T), asked) for S in stand_in(types[k], asked)])
     end
     shares = can_be_written(T)
     if f === Core._apply_iterate
@@ -969,6 +969,11 @@ function call_writes(f, types, given, veiled, T, asked)
     # Types that are not known here: every method that may be meant.
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found === nothing || isempty(found) ? (true, shares, true, true) : any_of(code_writes(m.method, m.spec_types, given, veiled, asked) for m in found)
+end
+# What the call gives with these types. It was inferred as `T` for open ones, which hides that it is a number.
+function result_with(types, T)
+    R = Core.Compiler.return_type(Tuple{types...}, Base.get_world_counter())
+    R isa DataType && R <: Number && isbitstype(R) && by_convention(home_of(R)) && R <: T ? R : T
 end
 # What an operand of the type `T` can be of all that stands in open places. A wider `T`, such as `Any` for
 # the result of a call, need not come from one of them and is left as open as it is.

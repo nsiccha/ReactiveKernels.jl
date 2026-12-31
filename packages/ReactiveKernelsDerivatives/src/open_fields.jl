@@ -51,7 +51,7 @@ struct NothingThere end
     same = foldr((i, rest) -> :(typeof($(names[i])) === types[$i] && $rest), eachindex(names); init = true)
     deeper = [:(inside[$i] === nothing || inside[$i]($v)) for (i, v) in enumerate(names)]
     quote
-        $(Expr(:meta, :inline))
+        $(Expr(:meta, :noinline))
         $(reads...)
         taken = @atomic :acquire x.taken
         while true
@@ -66,6 +66,8 @@ struct NothingThere end
         end
     end
 end
+# Its fields have no full type, which is what it is for. The core does not report this as a fault of the program.
+ends_the_audit!(LooksInside)
 @noinline function look_again(x::LooksInside, types)
     standing = Any[P => S for (P, S) in zip(x.open, types) if S !== NothingThere]
     why = x.ask(standing)::Union{Nothing,String}
