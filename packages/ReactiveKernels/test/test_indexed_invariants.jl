@@ -662,6 +662,77 @@ end
     total = sum(terms)
 end
 
+# Preparation caches `log(size + m)`. The plate then drops its operand `n`,
+# and the plan the count that no recipe reads. The program still reads `n`.
+@kernel column_beside_sizes(events::Vector{Vector{Bool}}, sizes::Vector{Float64}, n::Int,
+                            p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    shifted = plate(sizes, Ref(n), Ref(p)) do size, m, q
+        weight = log(size + m)
+        weight * q[1, 1]
+    end
+    total = sum(terms) + sum(shifted) + n * p[1, 1]
+end
+@kernel column_of_any_rows(events, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+
+@testset "A later binding computes only the count of its rows" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    rows(n) = push!([Bool[isodd(i >> j) for j in 0:4] for i in 1:19],
+                    Bool[false, false], Bool[j == 1 for j in 1:n])
+    cache = PreparationCache()
+    bind(events) = prepare!(cache, column_of_any_rows; bound=(; events))
+    original = bind(rows(2))
+    # Other row types keep the live counter, in a program of their own.
+    ranges = bind([view(row, :) for row in rows(3)])
+    @test counts_rows(ranges) && isempty(bound_counts(ranges))
+    @test length(ReactiveKernels._bound_constants(ranges.plan)) == 1
+    @test ranges.f !== original.f
+    @test ranges(p) ≈ reference(p[:, 2:2], rows(3), false)
+    k = bind(rows(3))
+    @test k.f === original.f
+    @test only(bound_counts(k)) === 100
+    # The inner-plate pass leaves a plan with distinct rows alone. The last
+    # part of a template's key is its signature, empty for such a plan.
+    entry = only(values(cache.bound))
+    @test length(entry.templates) == 2
+    @test all(key -> last(key.key) === (), keys(entry.templates))
+
+    # A bound integer equal to an unread count must not cost the template. The
+    # programs would still be shared, so the template itself is checked.
+    sizes = [1.0, 2.0, 3.0]
+    for first_n in (99, 7)
+        cache = PreparationCache()
+        beside(events, n) = prepare!(cache, column_beside_sizes; bound=(; events, sizes, n))
+        original = beside(rows(2), first_n)
+        @test only(values(only(values(cache.bound)).templates)) isa ReactiveKernels._BoundTemplate
+        kept = prepare_nonallocating(original, p)
+        for (n, m) in ((2, 99), (3, 99), (3, 100), (2, 7))
+            k = beside(rows(n), m)
+            reused = prepare_nonallocating(k, p)
+            @test k.f === original.f
+            @test reused.f === kept.f
+            expected = reference(p[:, 2:2], rows(n), false) +
+                p[1, 1] * (sum(log.(sizes .+ m)) + m)
+            @test k(p) ≈ reused(p) ≈ expected
+        end
+    end
+end
+
 @testset "A fixed column counts the bound rows once per binding" begin
     p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
     cache = PreparationCache()

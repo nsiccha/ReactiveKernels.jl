@@ -505,39 +505,71 @@ function _indexed_row_total(rows::Vector{<:Union{Vector,BitVector}})
     total
 end
 
-function _bind_indexed_reads!(g, recipes, known, signature, fresh)
-    original = length(recipes)
-    for i in 1:original
-        r = recipes[i]
+# What keeps the live counter: rows it may read more than once, rows of
+# another type, an undefined row or a total that does not fit.
+struct _LiveRowTotal end
+(::_IndexedRowTotal)(rows, domain...) = _LiveRowTotal()
+function (::_IndexedRowTotal)(rows::Vector{<:Union{Vector,BitVector}}, domain...)
+    # A live or broadcast operand can change how often a row is read.
+    _indexed_passive_type(typeof(rows)) &&
+        all(x -> x isa Vector && length(x) == length(rows), domain) || return _LiveRowTotal()
+    total = _indexed_row_total(rows)
+    total === nothing ? _LiveRowTotal() : total
+end
+
+# The totals the plates in `recipes` can use, each once: its source, then the
+# rows and the outer domain, all of which `isbound` accepts.
+function _indexed_row_totals(g, recipes, isbound)
+    totals = Tuple{_IndexedRowTotal,Vector{Value}}[]
+    any(q -> q.effectful, recipes) && return totals
+    for r in recipes
         r.op isa _AuthoredPlateOp && _indexed_has_column(r.source) || continue
-        any(q -> q.effectful, recipes) && return false
         pos = _indexed_fixed_column(r)
-        pos === nothing && continue
-        pos in _plate_atomic_positions(r.op) && continue
-        id = canon_id(g, r.inputs[pos].id)
-        rows = get(known, id, nothing)
-        rows isa Vector{<:Union{Vector,BitVector}} && _indexed_passive_type(typeof(rows)) ||
-            continue
-        domain = _tuple(canon_id(g, v.id) for v in _fold_domain(r))
-        # A live or broadcast operand can change how often a row is read.
-        aligned = all(domain) do cid
-            x = get(known, cid, nothing)
-            x isa Vector && length(x) == length(rows)
-        end
-        aligned || continue
-        column = findfirst(==(id), domain)
+        (pos === nothing || pos in _plate_atomic_positions(r.op)) && continue
+        domain = Value[v for v in _fold_domain(r)]
+        ids = _tuple(canon_id(g, v.id) for v in domain)
+        all(isbound, ids) || continue
+        column = findfirst(==(canon_id(g, r.inputs[pos].id)), ids)
         column === nothing && continue
-        source = _IndexedRowTotal(domain, column)
-        any(j -> recipes[j].source === source, original+1:length(recipes)) && continue
-        total = _indexed_row_total(rows)
-        total === nothing && continue
+        source = _IndexedRowTotal(ids, column)
+        any(t -> first(t) === source, totals) ||
+            push!(totals, (source, Value[r.inputs[pos]; domain]))
+    end
+    totals
+end
+
+# Decide once per prepared plan and leave only the sums to a binding, as
+# `_partial_index_runs` does. No recipe reads a total: `_partial_boundary`
+# hoists it, and the lowering finds it by its source. Plates are fused after
+# the split, so the domains are those of the fused residual.
+function _partial_indexed_reads(p::Plan, bound_values::Vector{Value})
+    any(r -> r.op isa _AuthoredPlateOp && _indexed_has_column(r.source), p.recipes) || return p
+    g = p.graph
+    _, residual, known = _partial_split(p, Set(canon_id(g, v.id) for v in bound_values))
+    fused = _fuse_authored_plate_chains(_partial_subplan(p, p.have, p.want, residual)).recipes
+    totals = _indexed_row_totals(g, fused, in(known))
+    isempty(totals) && return p
+    copied, recipes, fresh = _graph_copy(g), copy(p.recipes), _FreshIds(p.recipes)
+    for (source, arguments) in totals
+        value = value!(copied, Symbol(first(arguments).name, :_row_total), Union{Int,_LiveRowTotal})
+        push!(recipes, Recipe(fresh(), Tuple(arguments), (value,), source, 0.0, nothing, false))
+    end
+    _partial_subplan(Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates),
+                     p.have, p.want, recipes)
+end
+
+# Grouping replaces the rows, so a plan the inner-plate pass has changed
+# counts the rows it has settled on.
+function _bind_indexed_reads!(g, recipes, known, signature, fresh)
+    filter!(r -> !(r.source isa _IndexedRowTotal), recipes)
+    for (source, arguments) in _indexed_row_totals(g, recipes, id -> haskey(known, id))
+        total = source((known[canon_id(g, v.id)] for v in arguments)...)
+        push!(signature, (:indexed_row_total, total isa Int))
+        total isa Int || continue
         value = value!(g, :indexed_row_total, Int)
         push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(total), 0.0, nothing,
                               false, source))
-        known[value.id] = total
-        push!(signature, (:indexed_row_total, i, column))
     end
-    length(recipes) != original
 end
 
 _indexed_unary(x, f) = Meta.isexpr(x, :call, 2) &&
