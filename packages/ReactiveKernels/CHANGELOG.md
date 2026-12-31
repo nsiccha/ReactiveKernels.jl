@@ -45,6 +45,9 @@ are recorded in the git history only.
   cell. Two more checks read Julia's optimized code the same way and work again:
   which values bound data make once, and which arrays the threads of a gradient
   share.
+- On Julia 1.14, a `plate` inside a `plate` over tuples of different lengths, as in
+  `[(0.25, 0.9), (), (0.7,)]`, infers its total as a number again. It was inferred
+  as `Any`, and Enzyme refused the gradient.
 
 ## 0.2.493
 

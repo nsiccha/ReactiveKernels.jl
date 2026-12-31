@@ -6211,6 +6211,13 @@ end
 # for bottom; concrete nonempty lanes keep their ordinary inferred types.
 @inline _plate_coordinate_type(::Type{T}, hint) where {T} = T
 @inline _plate_coordinate_type(::Type{Union{}}, hint) = hint
+# The element type of the value that a nested plate runs over, on Julia 1.14. That
+# version infers `eltype` of a tuple whose length it does not know as `Type`, where
+# Julia 1.13 has `Union{Type{Union{}},Type{Float64}}` for a `Tuple{Vararg{Float64}}`.
+# Asking first whether the tuple is empty gives both types back. The value is that of
+# `eltype`.
+@inline _plate_element_type(x) = eltype(x)
+@inline _plate_element_type(x::Tuple) = x isa Tuple{Any,Vararg} ? eltype(x) : Union{}
 @inline _plate_marker_type(::Tuple{}) = Nothing
 # Inlining each branch of this recursive search expands the broad DataType
 # specialization exponentially before constant propagation selects a marker.
@@ -6919,6 +6926,8 @@ Base.@nospecializeinfer function _plate_cell_types!(
     # uninferrable recipe yields `Any`: the pointwise buffer is a `Vector{Any}`
     # narrowed at runtime by `_narrow_plate_output`, and a total starts from its
     # first cell (`_plate_total_seed`).
+    element_type = VERSION < v"1.14-" || input_type_hints === nothing ?
+        GlobalRef(Base, :eltype) : GlobalRef(@__MODULE__, :_plate_element_type)
     plate_type_exprs = Dict{ValueId,Any}()
     actual_type_exprs = Dict{ValueId,Any}()
     for (position, input) in enumerate(inner.have)
@@ -6926,7 +6935,7 @@ Base.@nospecializeinfer function _plate_cell_types!(
         plate_type_exprs[cid] =
             (position in atomic || valtype(callvalues[position]) <: Number) ?
                 _plate_shared_type(callargs[position], callvalues[position]) :
-                Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
+                Expr(:call, element_type, raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
             _plate_shared_type(callargs[position], callvalues[position]) :
             # Rows the compiler keeps unevaluated have the type of the array
