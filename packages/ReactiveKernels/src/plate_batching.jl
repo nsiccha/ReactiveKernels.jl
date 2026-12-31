@@ -609,6 +609,13 @@ function _plate_batch_checked_product(X, A, row::F) where {F}
     if !(T <: Base.IEEEFloat && S <: Real) || isempty(X) || iszero(sum(x -> x - x, X))
         return _native_mul(X, row === nothing ? transpose(A) : A)
     end
+    _plate_batch_cell_products(X, A, row)
+end
+
+# Inlined into the tile loop, this path costs a gradient one native block for
+# each tile, also when every entry is finite.
+@noinline function _plate_batch_cell_products(X, A, row::F) where {F}
+    S, T = eltype(A), eltype(X)
     R = row === nothing ? Base.promote_op(LinearAlgebra.matprod, S, T) :
                           Base.promote_op(LinearAlgebra.matprod, T, S)
     result = Matrix{R}(undef, size(X, 1), size(A, row === nothing ? 1 : 2))
