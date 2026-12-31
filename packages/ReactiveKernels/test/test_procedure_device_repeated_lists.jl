@@ -31,7 +31,13 @@ end
     ys[1] + ys[2] + i
 end
 @traceable listed(a, b, shared, i) = [x[1] for x in (a, shared ? a : b)]
-@traceable chosen(a, b, shared, i) = [x[i] for x in (a, shared ? a : b)]
+# The index stands beside the list: for `x[i]` Julia's code asks for the type of `i`.
+@traceable chosen(a, b, shared, i) = [x[k] for (x, k) in ((a, i), (shared ? a : b, i))]
+@traceable function copied(a, b, shared, i)
+    parts = [x[1] for x in (a, shared ? a : b)]
+    own = copy(parts[1])
+    sum(own) + length(parts[2]) + i
+end
 # This one has state of its own.
 const own_visits = Ref(0)
 @noinline tallied(i) = (own_visits[] += 1; i)
@@ -57,6 +63,7 @@ end
     passed_on = relayed(a, b, shared, i)
     turned = handed_on(a, b, i)
     list = listed(a, b, shared, i)
+    with_copy = copied(a, b, shared, i)
 end
 @kernel with_state(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
     tally = tallying(a, b, shared, i)
@@ -246,6 +253,12 @@ end
     @test (floats(on_card), floats(on_processor)) == (100, 300)
     @test (integers(on_card), integers(on_processor)) == (10, 6)
     @test all(!=(0), first(launched(two_parts, on_card, true, zeros(2))))
+    # What a kernel makes on its way is in the storage of a card only.
+    p = beside_a_step(given_lists, KernelCallee(lists; want = :with_copy), (:a, :b, :shared, :i))
+    @test interpret(p, inputs...) == 107
+    on_card, on_processor = storage_needed(p, inputs...; to = a_card), storage_needed(p, inputs...)
+    @test (floats(on_card), floats(on_processor)) == (150, 100)
+    @test (integers(on_card), integers(on_processor)) == (6, 2)
 end
 
 @testset "a loop counts the same for any number of passes, for either device" begin
