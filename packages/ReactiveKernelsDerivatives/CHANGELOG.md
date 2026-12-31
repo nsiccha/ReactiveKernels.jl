@@ -6,9 +6,10 @@
   a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
   field has a method that writes into an array the kernel reads. The gradient now looks at the
   type in such a field when it is called, and stops with a `GradientError` that names the call,
-  or its line in the cell of a plate, and the type. It asks once for each type. An array of a
-  package can be refused where nothing is written: declare the field with its full type or with
-  a type parameter of the struct.
+  or its line in the cell of a plate, and the type. It asks once for each type. An array or a number of
+  a package can be refused where nothing is written: put one of Julia's there, such as
+  `collect(w)`. Declaring the field with its full type, or with a type parameter of the struct,
+  helps only where `gradient_kernel` accepts that type.
   Not found are an array that a helper takes out of a list or a dictionary, a string of a
   package's own type, and a method that is defined after a call with the same type was taken.
 
