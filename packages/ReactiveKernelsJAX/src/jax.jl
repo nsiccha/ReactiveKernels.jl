@@ -16259,6 +16259,8 @@ for (f, position) in ((first, 1), (last, 0))
             k = $position == 1 ? 1 : fieldcount(x.T)
             return _jax_tuple_element(ctx, x, _PyVal(string(k), Int, true))
         end
+        of_range = _jax_range_end(ctx, $f, x)
+        of_range === nothing || return of_range
         _jax_is_array(x.T) && ndims(x.T) == 1 && (!_jax_ragged(x.T) || x.origin isa _JaxDenseRows) ||
             return _jax_traceable_or_lowered(ctx, $f, args)
         ctx.host === nothing && _jax_is_tuple(eltype(x.T)) &&
