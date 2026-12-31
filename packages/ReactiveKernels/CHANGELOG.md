@@ -32,6 +32,9 @@ are recorded in the git history only.
   read a row or column directly from its parent array. Matrix products
   can also share a reshaped vector. These reads avoid rebuilding array
   headers in the gradient.
+  For the example kernels `hmm_example`, `iohmm_reg` and `hmm_drive_0` the
+  saving in the gradient needs Enzyme's `dogfood` line. Registered Enzyme
+  0.13.244 raises an error for these three gradients, as it does with 0.2.484.
 - Native `prepare` and `prepare_nonallocating` now compute
   `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
   without storing the matrix of differences. This applies when `X` is a
