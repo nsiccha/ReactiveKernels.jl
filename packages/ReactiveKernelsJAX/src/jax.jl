@@ -5167,6 +5167,7 @@ function _jax_gather_checks!(mod, bodies::Vector{String}, functions)
     # that checks nothing. Threading the caller's flag through such a
     # helper would capture a tracer in its cached jax.checkpoint graph.
     checking = ordered ? _jax_checking_helpers(helpers) : nothing
+    at, definitions = ordered ? _jax_order_rules!(mod, checking) : (1, String[])
     gathered = false
     for texts in (mod.helpers, bodies), i in eachindex(texts)
         texts[i] == rstrip(_JAX_CHECK) && continue
@@ -5188,6 +5189,7 @@ function _jax_gather_checks!(mod, bodies::Vector{String}, functions)
                 (bodies[i] = "@_rk_check_order\n" * bodies[i])
         end
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_ORDERED_CHECKS))
+        splice!(mod.helpers, at:at-1, definitions)
     elseif gathered
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_GATHERED))
     end
