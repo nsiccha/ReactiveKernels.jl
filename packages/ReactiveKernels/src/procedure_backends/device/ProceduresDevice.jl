@@ -264,7 +264,18 @@ _no_partners(@nospecialize(a), @nospecialize(b)) = :(throw(DimensionMismatch($(f
 end
 # A result as it is delivered, after a look at whether it has the size of its
 # destination.
-@inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); value)
+@inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); _holds_no_array(value))
+# A number can hold an array that its type does not name, as one of `struct Open <: Real; c::Any; end`
+# does. In a result it would stay in the slot's storage, which the next item overwrites. The types of
+# other numbers say that they hold none, and nothing is looked at.
+@inline _holds_no_array(value) = value
+@generated function _holds_no_array(value::Union{Number,AbstractArray{<:Number}})
+    held = _of_a_slot(value <: Number ? value : eltype(value), :value)
+    Expr(:block, Expr(:meta, :inline), held === false ? :value : :(_look_into_result(value)))
+end
+@noinline _look_into_result(x::Number) = _holds_one_of_a_slot(x) ?
+    _needs_julias(string("a result is a `", nameof(typeof(x)), "` that holds an array of an item's storage")) : x
+@noinline _look_into_result(a::AbstractArray) = (_reserved(a) || foreach(k -> _look_into_result(_read(a, k)), 1:length(a)); a)
 @inline settle!(arena::Arena, destination, value) = nothing
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.
@@ -416,8 +427,13 @@ function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
     # A retry starts the item again. A Julia function or an open call may
     # keep state, and a write to kept storage may already be visible.
     retry = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+    # That a number which one step gives holds an array of the slot, a run finds only after that
+    # step. Where it cannot start again, the callees get Julia's own arrays from the start.
+    retry || !any(v -> !(v.name in p.inputs) && _may_hold_in_number(v.type), p.variables) || return callees_on_julias(p, externals)
     _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
 end
+_may_hold_in_number(@nospecialize(T)) = T <: Number ? _of_a_slot(T, :x) !== false :
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _may_hold_in_number(eltype(T))
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
 device_callee(c, externals, calls, retry) = device_callee(c, externals)

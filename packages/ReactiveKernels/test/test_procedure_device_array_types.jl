@@ -563,6 +563,76 @@ end
     @test prepare_nonallocating(p)(Q[:, 1], 0.0).value == value
     @test count[] == 1
 end
+# Such a number leaves the kernel: as a result, for a later step, or kept from one launch to the next.
+@kernel gives_number(q::V) = begin; out::Untyped = Untyped(2 .* q); end
+@kernel gives_plain_number(q::V) = begin; out::Untyped = Untyped(q[1]); end
+@kernel gives_several(q::V) = begin; out::Vector{Untyped} = [Untyped(k .* q) for k in 1:2]; end
+@kernel gives_reals(q::V) = begin; out::Vector{Real} = Real[Untyped(2 .* q), 1.0]; end
+@kernel gives_big(q::V) = begin; out::BigFloat = big(q[1]); end
+@kernel makes_another(q::V) = begin; out::V = 3 .* q; end
+@kernel asks_given(x, later::V) = begin; out::Float64 = total_of(x) + 0 * sum(later); end
+@kernel adds_to(kept::Untyped, q::V) = begin; out::Untyped = Untyped(kept.c .+ q); end
+@kernel sum_within(x::Untyped) = begin; out::Float64 = sum(x.c); end
+within(x) = x isa Untyped ? within(x.c) : x isa Array{<:Union{Real,V}} && !(x isa V) ? map(within, x) : x
+in_julia(x) = x isa Untyped ? !(x.c isa AbstractArray) || x.c isa V : !(x isa Array) || all(in_julia, x)
+# Each with and without a step that keeps state, which has to run once for an item.
+function with_state(run, steps, outputs, types)
+    count = Ref(0)
+    tick = Call(:n, FunctionCallee(:tick, x -> (count[] += 1; x)), (:x,))
+    run(Procedure(:alone; inputs = [:q => V], outputs, types, body = steps), (), () -> nothing)
+    run(Procedure(:beside; inputs = [:q => V, :x => Float64], outputs, types = (; n = Float64, types...), body = [tick, steps...]), (0.0,),
+        (times = nothing) -> (times === nothing || @test count[] == times; count[] = 0))
+end
+@testset "A result with a number that holds an array: $T" for (k, T, value) in (
+        (gives_number, Untyped, q -> 2 .* q), (gives_plain_number, Untyped, first), (gives_big, BigFloat, q -> big(q[1])),
+        (gives_several, Vector{Untyped}, q -> [q, 2 .* q]), (gives_reals, Vector{Real}, q -> [2 .* q, 1.0]))
+    with_state([Call(:out, KernelCallee(k), (:q,))], (:out,), (; out = T)) do p, rest, ran
+        many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1], rest...))
+        numbers, results = fill(-1, 3), T <: Vector ? Matrix{eltype(T)}(undef, 2, 3) : Vector{T}(undef, 3)
+        isempty(rest) || ran()
+        launch!(many, numbers, (results,), (Q, rest...))
+        isempty(rest) || ran(3)
+        @test all(iszero, numbers)
+        @test [within(T <: Vector ? results[:, j] : results[j]) for j in 1:3] == [value(q) for q in eachcol(Q)]
+        @test in_julia(results)
+        if T <: Vector
+            one = prepare_nonallocating(p)
+            isempty(rest) || ran()
+            for (runs, q) in enumerate(eachcol(Q))
+                result = one(collect(q), rest...)
+                @test within(result) == value(q)
+                @test in_julia(result)
+                isempty(rest) || ran(1)
+            end
+        else
+            @test_throws "is neither an `Array`, nor plain data" prepare_nonallocating(p)
+        end
+    end
+end
+@testset "A later step asks for the type of an array in a number" begin
+    steps = [Call(:made, KernelCallee(gives_number), (:q,)), Call(:later, KernelCallee(makes_another), (:q,)), Call(:out, KernelCallee(asks_given), (:made, :later))]
+    with_state(steps, (:out,), (; made = Untyped, later = V, out = Float64)) do p, rest, ran
+        one = prepare_nonallocating(p)
+        isempty(rest) || ran()
+        @test one(Q[:, 1], rest...) == 10.0
+        isempty(rest) || ran(1)
+    end
+end
+@testset "A kept number that holds an array" begin
+    p = Procedure(:keeps; inputs = [:from => Untyped, :q => V], outputs = (:to, :out), types = (; to = Untyped, out = Float64),
+        body = [Call(:to, KernelCallee(adds_to), (:from, :q)), Call(:out, KernelCallee(sum_within), (:to,))])
+    none = Untyped(zeros(2))
+    m = prepare_device(p, 3; storage = storage_needed(p, none, Q[:, 1]), keep = (; from = none, to = none))
+    out, from, to = zeros(3), m.kept.from, m.kept.to
+    for launch in 1:3
+        numbers = fill(-1, 3)
+        launch!(m, numbers, (to, out), (from, Q))
+        @test all(iszero, numbers)
+        @test out == launch .* vec(sum(Q; dims = 1))
+        from, to = to, from
+    end
+    @test in_julia(kept(m, :to))
+end
 @testset "Which numbers are looked into" begin
     looked_into(T) = (!ReactiveKernels._holds_none(T), ProceduresDevice._of_a_slot(T, :x) !== false,
         ProceduresDevice._may_hide(T), ProceduresDevice._takes_arrays(T))

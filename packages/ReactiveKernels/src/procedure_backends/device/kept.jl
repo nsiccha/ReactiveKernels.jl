@@ -38,10 +38,10 @@ const KeptNumber{T} = Kept{T,0}
 @inline _clear(k::Kept, value) = false
 @inline _clear(k::Kept, value::SharedArray) = true
 @inline _clear(k::Kept{T}, value::ArenaArray{T}) where {T} = _reserved(value) || _there(k, value) || value.before >= k.all
-@inline ready_result!(arena::Arena, k::KeptNumber, value::Number) = value
+@inline ready_result!(arena::Arena, k::KeptNumber, value::Number) = _holds_no_array(value)
 @inline function ready_result!(arena::Arena, k::Kept, value::AbstractArray)
     _reserved(value) || size(value) == k.dims || fail!(arena, WRONG_SHAPE)
-    _clear(k, value) ? value : _stored_in(arena, value)
+    _holds_no_array(_clear(k, value) ? value : _stored_in(arena, value))
 end
 @inline ready_result!(arena::Arena, s::Several, value::Several) = _ready_each!(arena, s, value)
 @generated function _ready_each!(arena, s::Several, value::Several)

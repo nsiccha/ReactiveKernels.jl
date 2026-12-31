@@ -26,12 +26,16 @@ are recorded in the git history only.
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
-  as in `struct Open <: Real; c::Any; end`. There were two causes:
+  as in `struct Open <: Real; c::Any; end`. There were three causes:
   - A question about that array's type was answered for the array of the slot, not for
     the `Vector` that Julia has. The method now runs such a kernel on Julia's own arrays,
     which allocates.
   - The slot handed on the storage of an array that such a number still held, and the
     next array overwrote it. This needed no question about a type.
+  - A result of a launch, a `Vector` of such numbers from `prepare_nonallocating`, or a number
+    that the slots keep still held the slot's array, so several items got the values of the
+    last one. Such a method now runs on Julia's own arrays, from the start where a step can
+    keep state.
 
   The numbers of Base, `Complex`, `Rational`, and dual numbers with typed fields run as
   before, without a look at their values.
