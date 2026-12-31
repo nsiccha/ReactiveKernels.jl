@@ -661,7 +661,18 @@ end
 # cell with 33 or more operands then computed its element type on every call,
 # allocating about 900 B per plate call. Spelled out positionally, the tuple
 # type folds at compile time for any number of types.
-@inline @generated _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_body(N)
+@static if VERSION < v"1.14-"
+    @inline @generated _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_body(N)
+else
+    # Julia 1.14 tells `Core.TypeEgal{T}`, the type of exactly `T`, from `Type{T}`, and
+    # often infers only the latter. It then writes a generated function's body only if
+    # the generator has at least as many slots as the call has arguments
+    # (`Base.may_invoke_generator`). With the types as separate arguments it has fewer,
+    # and the call was inferred as `Any`. As one tuple they are one argument.
+    @inline _promote_op(f, types::Vararg{Type,N}) where {N} = _promote_op_of(f, types)
+    @inline @generated _promote_op_of(f, types::Tuple{Vararg{Type,N}}) where {N} =
+        _promote_op_body(N)
+end
 
 function (op::_AuthoredPlateOp{K,A})(args...) where {K,A}
     batch = _authored_plate_broadcast(Val(A), args...)
@@ -14326,6 +14337,9 @@ function _mark_prepared_call_recursion!()
         method.recursion_relation = _prepared_call_recursion_well_founded
     end
     which(Tuple{typeof(_promote_op),Any,Vararg{Type}}).recursion_relation = _cell_question_well_founded
+    @static if VERSION >= v"1.14-"
+        only(methods(_promote_op_of)).recursion_relation = _cell_question_well_founded
+    end
     _mark_generated_callfunc_recursion!(@__MODULE__)
     return nothing
 end
