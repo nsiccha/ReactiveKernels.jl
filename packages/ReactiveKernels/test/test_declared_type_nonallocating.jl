@@ -316,6 +316,98 @@ push!(declared_reads, kept_types => function (A, x)
     y
 end)
 
+# The same where a scan fills the typed local, inside a scan's step, for a value
+# whose type Julia cannot infer, and for other conversions than rounding.
+_uninferred(x) = Any[x][1]
+@kernel rounded_scan(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, n)
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan => function (A, x)
+    local h::Vector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_scan_abstract(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::AbstractVector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, n)
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan_abstract => function (A, x)
+    local h::AbstractVector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_scan_uninferred(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = 0.0) do c, t
+        n = c + t / 3
+        (n, _uninferred(n))
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_scan_uninferred => function (A, x)
+    local h::Vector{Float32} = accumulate((c, t) -> c + t / 3, x; init = 0.0)
+    y = cumsum(h)
+    y
+end)
+@kernel rounded_in_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    h::Vector{Float32} = scan(x; init = x) do c, t
+        v::Vector{Float32} = cumsum(c .+ t)
+        w = cumsum(v)
+        n = c .+ cumsum(w) ./ 30
+        (n, Float64(sum(w)))
+    end
+    y = cumsum(h)
+end
+push!(declared_reads, rounded_in_step => function (A, x)
+    c, sums = x, Float64[]
+    for t in x
+        local v::Vector{Float32} = cumsum(c .+ t)
+        w = cumsum(v)
+        c = c .+ cumsum(w) ./ 30
+        push!(sums, sum(w))
+    end
+    local h::Vector{Float32} = sums
+    y = cumsum(h)
+    y
+end)
+@kernel packed_mask(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    b::BitVector = map(a -> a > 0.5, x)
+    y = reverse(b)
+end
+push!(declared_reads, packed_mask => function (A, x)
+    local b::BitVector = map(a -> a > 0.5, x)
+    y = reverse(b)
+    y
+end)
+@kernel complex_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    z::Vector{ComplexF64} = cumsum(x)
+    y = cumsum(z)
+end
+push!(declared_reads, complex_step => function (A, x)
+    local z::Vector{ComplexF64} = cumsum(x)
+    y = cumsum(z)
+    y
+end)
+@kernel converted_chain(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w::Vector{Float64} = cumsum(v)
+    u::Vector{Float32} = cumsum(w)
+    y = cumsum(u)
+end
+push!(declared_reads, converted_chain => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local w::Vector{Float64} = cumsum(v)
+    local u::Vector{Float32} = cumsum(w)
+    y = cumsum(u)
+    y
+end)
+
 @testset "nonallocating: every reader of a typed local gets the converted value" begin
     A = [sin(i + 2j) / 3 + (i == j) for i in 1:4, j in 1:4]
     inputs = ([0.3, 0.7, 1.1, 1.3], [1.7, -0.2, 0.9, 0.4], [0.3, 0.7, 1.1, 1.3])
@@ -324,7 +416,7 @@ end)
         for x in inputs
             y, expected = k(A, x), plain(A, x)
             @test typeof(y) === typeof(expected)
-            @test y ≈ expected rtol = 4eps(real(eltype(expected)))
+            @test y ≈ expected rtol = 4eps(float(real(eltype(expected))))
         end
     end
     # A declaration that changes nothing still lets the matrix be read in place.
