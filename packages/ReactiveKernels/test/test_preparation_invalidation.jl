@@ -167,10 +167,11 @@ end
     # The probe sees RK's own invalidated method instances at all.
     @test occursin("ReactiveKernels._any_of", get(dropped, "control", ""))
     # CategoricalArrays' `similar` matches a call in Julia's own matrix
-    # exponential, and from Julia 1.12 on `_expm_builtin(A) = exp(A)` loses its
-    # code with it. No code of ours calls `similar` there, so none can keep it.
+    # exponential, and on Julia 1.12 `_expm_builtin(A) = exp(A)` loses its code
+    # with it. No code of ours calls `similar` there, so none can keep it.
+    # Julia 1.10 and 1.13 keep it.
     expected = Dict{String,String}()
-    if VERSION >= v"1.12"
+    if v"1.12" <= VERSION < v"1.13-"
         expected["CategoricalArrays similar(A, T, dims)"] = "ReactiveKernels._expm_builtin"
     end
     for (name, methods) in dropped

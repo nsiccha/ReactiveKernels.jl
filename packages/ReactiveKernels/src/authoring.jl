@@ -8057,7 +8057,7 @@ function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::
     parsed_alike = VERSION >= v"1.14-"
     markers = length(body.args) - 1
     markers == 1 || (parsed_alike && markers == 2) || return body
-    all(_kernel_is_line, @view body.args[1:markers]) || return body
+    _all_of(_kernel_is_line, body.args[1:markers]) || return body
     result = last(body.args)
     # No value starts with `@recipe`, so a lone one stands in a `begin` block and is
     # a statement of the graph. A block can be the value: a definition built as an

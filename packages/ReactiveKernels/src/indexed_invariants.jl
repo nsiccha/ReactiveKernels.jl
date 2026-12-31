@@ -449,7 +449,7 @@ end
 _indexed_column_read(x) = Meta.isexpr(x, :ref, 3) && x.args[3] isa Int
 function _indexed_has_column(x)
     x isa Expr && !(x.head in (:quote, :inert)) || return false
-    _indexed_column_read(x) || any(_indexed_has_column, x.args)
+    _indexed_column_read(x) || _any_of(_indexed_has_column, x.args)
 end
 
 # A column read alone does not justify walking the rows. Require a use
@@ -457,7 +457,7 @@ end
 function _indexed_formula_use(x, name)
     x isa Expr && !(x.head in (:quote, :inert)) || return false
     _indexed_worthwhile(_indexed_formula(x, name)) ||
-        any(a -> _indexed_formula_use(a, name), x.args)
+        _any_of(a -> _indexed_formula_use(a, name), x.args)
 end
 function _indexed_column_formula(inner::Plan)
     for read in inner.recipes

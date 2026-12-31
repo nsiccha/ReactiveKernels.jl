@@ -6223,7 +6223,8 @@ _nonalloc_entries_type(T) = T isa DataType &&
 # planned value, has no type of its own: it has the type of the step's buffer.
 function _nonalloc_operand_type(prog, arg, types, definitions, constants, step_types = nothing)
     T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
-    T === nothing && arg isa Symbol || return T
+    T === nothing || return T
+    arg isa Symbol || return nothing
     if haskey(definitions, arg)
         j = _nonalloc_step_index(definitions[arg], length(prog.ops))
         if j !== nothing && prog.caches[j] isa Base.RefValue
@@ -6380,15 +6381,15 @@ end
 function _nonalloc_header_facts(prog, body, ports)
     excluded = Set{Symbol}()
     for port in ports
-        push!(excluded, Meta.isexpr(port, :(::), 2) ? first(port.args) : port)
+        push!(excluded, (Meta.isexpr(port, :(::), 2) ? first(port.args) : port)::Symbol)
     end
     held, aliases = Dict{Symbol,Vector{Any}}(), Tuple{Symbol,Symbol}[]
     note!(given, @nospecialize(x)) = _identical_in(x, given) || push!(given, x)
     _index_run_visit(body) do ex
         if ex.head === :local
             for target in ex.args
-                Meta.isexpr(target, :(::), 2) && first(target.args) isa Symbol &&
-                    push!(excluded, first(target.args))
+                name = Meta.isexpr(target, :(::), 2) ? first(target.args) : nothing
+                name isa Symbol && push!(excluded, name)
             end
         end
         ex.head in _BODY_STORES && length(ex.args) == 2 || return
