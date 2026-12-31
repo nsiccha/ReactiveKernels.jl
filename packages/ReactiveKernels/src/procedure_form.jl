@@ -15,7 +15,9 @@ struct ProcedureError <: Exception
     # packages extend, and a caller with an untyped message is compiled again.
     ProcedureError(message::String) = new(message)
 end
-ProcedureError(parts...) = ProcedureError(string(parts...)::String)
+# The text is built at run time, for printing a tuple of names calls functions that
+# other packages extend (`_text_of` in construction_iteration.jl).
+ProcedureError(@nospecialize(parts...)) = ProcedureError(Base.inferencebarrier(string)(parts...)::String)
 Base.showerror(io::IO, e::ProcedureError) = print(io, "ProcedureError: ", e.message)
 
 """

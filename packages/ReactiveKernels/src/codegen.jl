@@ -881,7 +881,7 @@ end
 _signature_name(name::Symbol) = name
 _signature_name(annotation::Expr) = annotation.head === :(::) ?
     _signature_name(annotation.args[1]) : throw(ArgumentError(
-        "embedded kernel has an unsupported argument form: $annotation"))
+        "embedded kernel has an unsupported argument form: $(_text_of(annotation))"))
 
 function _rewrite_embedded(node, names::Dict{Symbol,Any}, op_offset::Int)
     node isa Symbol && return get(names, node, node)
@@ -3944,9 +3944,9 @@ function _lane_allocation(recycled, eltype, output_axes, allocation)
     allocation isa Expr && allocation.head === :call &&
         length(allocation.args) - 1 in _LANE_ACQUIRE_ARITIES &&
         !any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...),
-             allocation.args) || throw(ArgumentError(
-        "a lane allocation must be a positional call with " *
-        "$(_LANE_ACQUIRE_ARITIES) arguments; got $allocation"))
+             allocation.args) || throw(ArgumentError(_text_of(
+        "a lane allocation must be a positional call with ",
+        _LANE_ACQUIRE_ARITIES, " arguments; got ", allocation)))
     Expr(:call, GlobalRef(@__MODULE__, :_lane_acquire), recycled, eltype,
          output_axes, allocation.args...)
 end
@@ -9137,13 +9137,13 @@ end
 _mentioned_symbols!(found::Set{Symbol}, node) = found
 
 _has_plate_programs(node) = node isa _PlateProgram ||
-    node isa Expr && node.head !== :quote && any(_has_plate_programs, node.args)
+    node isa Expr && node.head !== :quote && _any_of(_has_plate_programs, node.args)
 
 # Only branch_arms = :all retains the axes of a plate's cell program. Read
 # that choice from the prepared body, even outside the keyword's scope.
 _has_all_arm_plates(node::_PlateProgram) = node.axes !== nothing
 _has_all_arm_plates(node) = node isa Expr && node.head !== :quote &&
-    any(_has_all_arm_plates, node.args)
+    _any_of(_has_all_arm_plates, node.args)
 
 _has_inline_plate_programs(node::_PlateProgram) = node.always_inline
 _has_inline_plate_programs(node) = node isa Expr && node.head !== :quote &&
@@ -12180,7 +12180,8 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
     ast = _generated_scope_lines(_single_loop_iterations(_source_markers(ast)))
-    f = RuntimeGeneratedFunction(context, context, ast)
+    # At run time: it writes the whole expression as text for its hash.
+    f = _runtime_call(RuntimeGeneratedFunction, context, context, ast)::RuntimeGeneratedFunction
     image = _image_program(f)
     image === nothing || return image
     cache_module = something(_image_target_module(), context)
@@ -15430,9 +15431,9 @@ Base.@nospecializeinfer function _closure_parameter_names(@nospecialize(f), n)
 end
 
 function _recipe_line(r::Recipe)
-    ins = join([string(v.name) for v in r.inputs], ", ")
+    ins = _join_text(_vector(v -> string(v.name), String, r.inputs), ", ")
     outs = length(r.outputs) == 1 ? string(r.outputs[1].name) :
-           "(" * join([string(v.name) for v in r.outputs], ", ") * ")"
+           "(" * _join_text(_vector(v -> string(v.name), String, r.outputs), ", ") * ")"
     # Synthesized tuple unpacks read as field access, not as accessor calls.
     if length(r.inputs) == 1
         suffix = _unpack_access_suffix(r.op)

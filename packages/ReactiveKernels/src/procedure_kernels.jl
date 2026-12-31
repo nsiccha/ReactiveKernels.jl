@@ -67,7 +67,7 @@ Procedures.callable(c::KernelCallee, externals) = c.prepared
 Procedures.by_value(f::Function, calls) = _owned_function(f, calls)
 function Procedures.output_types(c::KernelCallee, inputs::Tuple)
     length(inputs) == length(c.inputs) || throw(Procedures.ProcedureError("the kernel `", c.name,
-        "` takes ", length(c.inputs), " values (", join(c.inputs, ", "), "), not ", length(inputs)))
+        "` takes ", length(c.inputs), " values (", _join_text(c.inputs, ", "), "), not ", length(inputs)))
     c.results === nothing || return c.results
     Procedures._split_outputs(c.name, Base.promote_op(c.prepared, inputs...), length(c.spec.want_names), inputs)
 end

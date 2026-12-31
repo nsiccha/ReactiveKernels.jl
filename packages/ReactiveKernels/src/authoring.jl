@@ -1152,7 +1152,7 @@ function _kernel_port_decl(ex; typed::Bool = false)
         name isa Symbol && return name, ex.args[2]
     end
     throw(ArgumentError(
-        "kernel ports must be names or typed names such as x::Float64; got $(repr(ex))"))
+        "kernel ports must be names or typed names such as x::Float64; got $(_repr_of(ex))"))
 end
 
 function _kernel_bound_names!(names::Set{Symbol}, ex)
@@ -1997,9 +1997,10 @@ end
 # statement such as `result` as an input declaration, so make the do-block's
 # implicit result explicit before handing it to `_kernel_expand`.
 function _kernel_implicit_plate_result_body(body)
-    body isa Expr && body.head === :block || return body
-    result_index = findlast(
-        index -> !_kernel_is_line(body.args[index]), eachindex(body.args))
+    body isa Expr || return body
+    body.head === :block || return body
+    lines = body.args
+    result_index = findlast(index -> !_kernel_is_line(lines[index]), eachindex(lines))
     result_index === nothing && throw(ArgumentError(
         "plate do-block must produce a scalar result"))
     result = body.args[result_index]
@@ -2630,7 +2631,7 @@ end
 
 # A call as its author reads it, for a message: `f(a = b)`, `f(x; a = b)`.
 function _kernel_call_text(call::Expr)
-    call.head === :call || return string(Base.remove_linenums!(copy(call)))
+    call.head === :call || return _text_of(Base.remove_linenums!(copy(call)))
     callee = call.args[1]
     callee isa Union{GlobalRef,KernelSpec} && (callee = _kernel_inline_callee_name(callee))
     positional, keywords = Any[], Any[]
@@ -2641,7 +2642,7 @@ function _kernel_call_text(call::Expr)
     call = isempty(positional) && _all_of(k -> Meta.isexpr(k, :kw), keywords) || isempty(keywords) ?
         Expr(:call, callee, positional..., keywords...) :
         Expr(:call, callee, Expr(:parameters, keywords...), positional...)
-    string(Base.remove_linenums!(copy(call)))
+    _text_of(Base.remove_linenums!(copy(call)))
 end
 
 # The call that gives by position what `authored` gives by the names of
@@ -2978,7 +2979,7 @@ _kernel_inline_callee_name(callee::Symbol) = callee
 _kernel_inline_callee_name(callee::GlobalRef) = callee.name
 # A spliced kernel (`$child(x)`) has no name in the body.
 _kernel_inline_callee_name(callee::KernelSpec) = :kernel
-_kernel_inline_callee_name(callee) = Symbol(string(callee))
+_kernel_inline_callee_name(callee) = Symbol(_text_of(callee))
 
 # A composed graph called as a strict subexpression is lifted into its own
 # caller port. The port is named for the call under the assignment it occurs
@@ -3182,7 +3183,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                     for name in owner_formals
                         haskey(full, name) || throw(ArgumentError(
                             "unknown kernel object binding :$name for endpoint :$endpoint_name; " *
-                            "available graph ports: $(join(string.(available), ", "))"))
+                            "available graph ports: $(_join_text(available, ", "))"))
                     end
                     endpoint = _kernel_cached_object_extract!(endpoint_cache, object;
                         have = Tuple((owner_formals..., explicit...)),
@@ -3709,8 +3710,8 @@ function _kernel_property_call(ex, mod, ports, unread)
     results === nothing && return Any[_kernel_property_statement(ex)]
     names = Any[name(t) for t in targets]
     missing_names = _unique(Any[n for n in names if !_symbol_in(n, results)])
-    isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
-        "`, but the kernel's results are `", join(results, "`, `"), "`")))
+    isempty(missing_names) || throw(ArgumentError(_text_of("@kernel: `", ex, "` reads `", _join_text(missing_names, "`, `"),
+        "`, but the kernel's results are `", _join_text(results, "`, `"), "`")))
     positions = Int[findfirst(result -> result === n, results)::Int for n in names]
     bound = Any[_kernel_gensym(n) for n in results[1:maximum(positions)]]
     for (k, t) in enumerate(targets)
@@ -4902,7 +4903,7 @@ function _traceable_definition(def, mod::Module)
     usage = "`@traceable f(args...) = body` or `@traceable function f(args...) ... end`"
     def = _traceable_hinted_definition(def)
     def isa Expr && def.head in (:(=), :function) && length(def.args) == 2 ||
-        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
+        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(_text_of(def))`."))
     signature, body = def.args
     wheres = Any[]
     while signature isa Expr && signature.head === :where
@@ -4913,10 +4914,10 @@ function _traceable_definition(def, mod::Module)
     signature isa Expr && signature.head === :(::) && length(signature.args) == 2 &&
         ((signature, result) = signature.args)
     signature isa Expr && signature.head === :call && !isempty(signature.args) ||
-        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
+        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(_text_of(def))`."))
     callee = signature.args[1]
     callee isa Symbol || (callee isa Expr && callee.head === :.) || throw(ArgumentError(
-        "@traceable defines a method of a named function; got the callee `$(callee)`."))
+        "@traceable defines a method of a named function; got the callee `$(_text_of(callee))`."))
     if callee isa Symbol && isdefined(mod, callee) && getglobal(mod, callee) isa Function
         owner = parentmodule(getglobal(mod, callee))
         _module_root(owner) in (Base, Core, @__MODULE__) && throw(ArgumentError(
@@ -5289,9 +5290,9 @@ function _traceable_no_return(ex, signature, owner = "@traceable")
     ex isa Expr || return ex
     ex.head in (:->, :function, :quote, :inert) && return ex
     ex.head === :return && throw(ArgumentError(
-        "$owner cannot normalize this nested `return` in `$(signature)`; " *
+        "$owner cannot normalize this nested `return` in `$(_text_of(signature))`; " *
         "body-level early returns are supported, but returns crossing loops or other expression scopes are not."))
-    foreach(arg -> _traceable_no_return(arg, signature, owner), ex.args)
+    _each(arg -> _traceable_no_return(arg, signature, owner), ex.args)
     ex
 end
 
@@ -6906,7 +6907,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     args = rhs.args[2:end]
     length(args) == length(explicit) || throw(ArgumentError(
         "endpoint application expects $(length(explicit)) explicit argument(s) " *
-        "($(join(_runtime_broadcast(string, explicit), ", "))), got $(length(args))"))
+        "($(_join_text(explicit, ", "))), got $(length(args))"))
     _all_of(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
         "endpoint application arguments must be named caller ports"))
     for name in implicit
@@ -9218,7 +9219,7 @@ and compute the new one from it.
 function Base.merge(base::KernelSpec, fragment::KernelSpec; boundary::Symbol = :base,
                     replace = ())
     boundary in (:base, :fragment) || throw(ArgumentError(
-        "kernel merge boundary must be :base or :fragment, got $(repr(boundary))"))
+        "kernel merge boundary must be :base or :fragment, got $(_repr_of(boundary))"))
     _kernel_merge((base, fragment), boundary === :base ? base : fragment, replace)
 end
 
