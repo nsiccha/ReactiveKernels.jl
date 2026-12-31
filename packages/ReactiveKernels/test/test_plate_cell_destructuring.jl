@@ -1,4 +1,5 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 
 # A destructuring `(a, b, …) = f(x…)` of an opaque call inside an authored
 # plate cell, or inside a kernel the cell calls, binds each element as Julia
@@ -297,6 +298,50 @@ end
             v, g = ad_value_and_gradient(kept, a)
             @test v ≈ first(right(a))
             @test g ≈ last(right(a))
+        end
+    end
+end
+
+# Two regressions on bound data become one region with a result for each sum
+# (`_LSRegion`). Only the plan holds that step, and it is lowered with both its
+# results, also where another statement of the kernel is split into its parts.
+_cd_pair_of(s) = (2s, s * s)
+@kernel _cd_two_fits(X::Matrix{Float64}, y::Vector{Float64}, z::Vector{Float64}, beta::Vector{Float64},
+                     gamma::Vector{Float64}, sigma::Float64) = begin
+    (p, q) = _cd_pair_of(sigma)
+    m1 = X * beta
+    m2 = X * gamma
+    l1 = plate(y, m1) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    l2 = plate(z, m2) do zi, mi
+        normal(mi, sigma).logpdf(zi)
+    end
+    t1::Float64 = sum(l1)
+    t2::Float64 = sum(l2)
+    out::Float64 = t1 * t2 + p + q
+    return out
+end
+
+@testset "a region with two results beside a destructuring" begin
+    n = 400     # with few rows no region forms
+    X, y, z = [sin(1.3k * j) + j for k in 1:n, j in 1:3], [cos(0.7k) for k in 1:n], [sin(0.4k + 1) for k in 1:n]
+    bound, args = (; X, y, z), ([0.3, -0.2, 0.1], [0.1, 0.25, -0.3], 0.9)
+    results(k) = [length(r.outputs) for r in k.plan.recipes if r.op isa ReactiveKernels._LSRegion]
+    plain, kept = prepare(_cd_two_fits; bound), prepare_nonallocating(_cd_two_fits, args...; bound)
+    rows = prepare(_cd_two_fits; bound, bound_statistics = false)
+    @test results(plain) == results(kept) == [2]
+    @test isempty(results(rows))
+    density(y, m, s) = sum(@. -((y - m) / s)^2 / 2 - log(s) - log(2pi) / 2)
+    for (beta, gamma, sigma) in (args, (2 .* args[1], args[2] .- 1, 1.7))
+        right = density(y, X * beta, sigma) * density(z, X * gamma, sigma) + 2sigma + sigma^2
+        @test plain(beta, gamma, sigma) ≈ right
+        @test kept(beta, gamma, sigma) ≈ right
+        for active in (:beta, :gamma, :sigma)
+            gradient(k) = ad_value_and_gradient(prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active), beta, gamma, sigma)
+            value, slopes = gradient(kept)
+            @test value ≈ right
+            @test slopes ≈ last(gradient(rows))
         end
     end
 end

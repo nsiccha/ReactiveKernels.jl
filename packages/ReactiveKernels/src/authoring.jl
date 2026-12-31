@@ -4076,7 +4076,8 @@ function _plate_cell_plan(p::Plan)
     graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
-        if length(r.outputs) == 1
+        # A region is lowered with all its results, and a pass can put one into the plan alone.
+        if length(r.outputs) == 1 || _region_arms(r.op) !== nothing
             push!(recipes, r)
             continue
         end
