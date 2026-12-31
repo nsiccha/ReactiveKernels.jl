@@ -38,7 +38,8 @@ are recorded in the git history only.
   1.12 it gives the one of `hmm_example`, and still allocates in it.
   On Julia 1.10, registered Enzyme raises an `EnzymeRuntimeActivityError` for
   the gradient of products of constant matrices with a shared reshaped
-  vector. For a single such product it does so with 0.2.484 too.
+  vector. For a single such product it does so with 0.2.484 too. For two or
+  more it is new with this version. The `dogfood` line gives these gradients.
 - Native `prepare` and `prepare_nonallocating` now compute
   `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
   without storing the matrix of differences. This applies when `X` is a
