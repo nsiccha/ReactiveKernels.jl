@@ -2338,7 +2338,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         count, row_lengths = _jax_length_pair(sizes)
         # Stored among rows of one length, they are the rows as they stand (`_jax_stored_rows`).
         layout === nothing && all(a -> isempty(a.extent), values) &&
-            (ctx.mod.helper_names[(:literal_rows, name)] = "jnp.stack([" * _jax_args(values) * "])")
+            (ctx.mod.helper_names[(:literal_rows, ctx.scope, name)] = "jnp.stack([" * _jax_args(values) * "])")
         return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
     values = _jax_joined_integers(ctx, values)

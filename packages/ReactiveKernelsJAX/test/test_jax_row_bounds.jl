@@ -183,6 +183,17 @@ end
     end
     rowbounds_total(rows)
 end
+# Two lists that have the same name in Python. JAX knows the lengths of the rows in the first only.
+@traceable function rowbounds_firstlist(x::V, y::V)
+    rows = map(v -> v .* y, x)
+    rows[1:2] = [2 .* y, 3 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_otherlist(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[1:2] = [5 .* y[y .> min(k, 0)], 7 .* y]
+    rowbounds_total(rows)
+end
 @traceable function rowbounds_fill(x::V, k::Int)
     z = 2 .* x
     z[1:k] .= 0.5
@@ -220,6 +231,7 @@ end
     putupto = rowbounds_putupto(x, y, k)
     putfrom = rowbounds_putfrom(x, y, k)
     putone = rowbounds_putone(x, y, ks, use)
+    putlists = rowbounds_firstlist(x, y) + 1000 * rowbounds_otherlist(x, y, k)
     fillupto = rowbounds_fill(x, k)
     viewcolumn = rowbounds_column(x, k)
     viewpart = rowbounds_part(x, k)
@@ -308,7 +320,7 @@ const PROVED = (:each, :eachsome, :mapeach, :mapsome, :doteach, :dotsome, :compe
 const NAMED = (:named, :dotnamed, :compnamed, :given)
 const OTHERS = (:mapx, :before, :odd, :plain, :dotplain, :ends, :oddnamed, :missnamed, :nested, :walksome)
 const WRITES = (:put, :putsome, :putmany, :putsomemany, :putpair, :putother, :putif, :putlane, :putloop,
-    :putupto, :putfrom, :putone, :fillupto, :viewcolumn, :viewpart)
+    :putupto, :putfrom, :putone, :putlists, :fillupto, :viewcolumn, :viewpart)
 const SLICES = (:upto, :from, :uptolength, :uptoif, :uptotal, :gathered)
 const WHOLE = (:puteach, :putagain, :putends, :without1)
 rowbounds_kernel(want) = want in (WRITES..., SLICES..., WHOLE..., :uptosqrt, :uptolog) ? rowbounds_writes : rowbounds_reads

@@ -144,13 +144,23 @@ def _rk_stored_rows(v, a, at, padded=False):
         raise ValueError(f"DimensionMismatch: rows of size {jnp.shape(v)} assigned to rows of size {want}")
     return v
 """
+# The stack of a literal's rows (`Base.vect`) by the name it has in this function.
+function _jax_literal_stack(ctx::_JaxContext, name::AbstractString)
+    scope = ctx.scope
+    while scope !== nothing
+        code = get(ctx.mod.helper_names, (:literal_rows, scope, name), nothing)
+        code === nothing || return code::String
+        scope = scope.parent
+    end
+    nothing
+end
 function _jax_stored_rows(ctx::_JaxContext, target::_PyVal, position::String,
                           indexed::_PyVal, stored::_PyVal, v::_PyVal)
     rows = _py_atom(target.code)
     given = v.extent
     if !isempty(given) && !(v.origin isa _JaxDenseRows)
         # Rows with lengths of their own. A literal of rows whose lengths JAX knows stacks as it is.
-        literal = get(ctx.mod.helper_names, (:literal_rows, v.code), nothing)
+        literal = _jax_literal_stack(ctx, v.code)
         given = literal === nothing && _jax_group_rows(v) ? first(v.field_extents) : ""
         if literal === nothing
             lengths = _py_atom(_jax_row_lengths(v))
