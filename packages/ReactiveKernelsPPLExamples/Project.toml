@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPLExamples"
 uuid = "a4d4be3d-45c5-49cc-80d7-34e606a16bce"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.0"
+version = "0.1.1"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
