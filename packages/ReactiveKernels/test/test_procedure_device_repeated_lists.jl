@@ -202,12 +202,12 @@ end
     @test m(inputs...) == 22
     @test visits[] == 1
     # Only what the inner comprehension runs says so here.
-    p = beside_a_step([:a => VV, :b => VV, :item => Int], KernelCallee(lists; want = :turned), (:a, :b, :i))
+    p = beside_a_step([:a => VV, :b => VV, :shared => Bool, :item => Int], KernelCallee(lists; want = :turned), (:a, :b, :shared, :i))
     m = prepare_nonallocating(p)
     @test on_julias(m) && why(m) == [PARTS]
-    @test interpret(p, two_lists(3)..., 7) == 19
+    @test interpret(p, two_lists(3)..., false, 7) == 19
     visits[] = 0
-    @test m(two_lists(3)..., 7) == 19
+    @test m(two_lists(3)..., false, 7) == 19
     @test visits[] == 1
 end
 
