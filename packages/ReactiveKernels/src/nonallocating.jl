@@ -1212,7 +1212,8 @@ _fill_constructor_value(::_FillConstructorStep{typeof(ones),T}) where {T} = one(
 # helper then fills with indexed stores. The first `N` operands are its
 # dimensions. The rest are the helper's other arguments, which the stores may
 # read: as for `_CopyForUpdate`, they let the destination driver refuse a
-# previous result passed back as one of them.
+# previous result passed back as one of them. The array of `fill(v, …)` in a body
+# (`_decompose_body_array`) has the number `v` between the two.
 struct _FillForUpdate{F,N,T}
     f::F
 end
@@ -1229,6 +1230,12 @@ _FillForUpdate(f::F, ::Val{N}, ::Type{T}) where {F,N,T} = _FillForUpdate{F,N,T}(
     op.f(T, _fill_update_dims(Val(N), args)...)
 _fill_constructor_value(::_FillForUpdate{typeof(zeros),N,T}) where {N,T} = zero(T)
 _fill_constructor_value(::_FillForUpdate{typeof(ones),N,T}) where {N,T} = one(T)
+@inline (op::_FillForUpdate{typeof(fill),N,T})(args::Vararg{Any,M}) where {N,T,M} =
+    fill(_fill_update_value(op, args), _fill_update_dims(Val(N), args)...)
+# The number every entry starts with.
+@inline _fill_update_value(op::_FillForUpdate, args::Tuple) = _fill_constructor_value(op)
+@inline _fill_update_value(::_FillForUpdate{typeof(fill),N,T}, args::Tuple) where {N,T} =
+    getfield(args, N + 1)::T
 
 # The array of a comprehension (`_decompose_comprehension`), given its size and
 # then every array and number its loops read: as for `_CopyForUpdate`, those
@@ -2164,6 +2171,20 @@ function _fill_sizes(args, types, T)
     first(types) === Type{eltype(T)} && ((args, types) = (args[2:end], types[2:end]))
     !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
         T === Array{eltype(T),length(types)} ? (args, types) : nothing
+end
+
+# Whether `fill` of these argument types, with integer sizes or a tuple of them, runs
+# Julia's own methods. An author may have written one for a type of their own, such as a
+# size.
+function _julias_fill(types)
+    length(types) >= 2 && all(t -> t isa Type, types) || return false
+    V, sizes = first(types), Tuple(types[2:end])
+    tupled = length(sizes) == 1 && first(sizes) <: Tuple
+    D = tupled ? first(sizes) : Tuple{sizes...}
+    D <: Tuple{Vararg{Integer}} && isconcretetype(D) || return false
+    ints = NTuple{fieldcount(D),Int}
+    which(fill, Tuple{V,D}) === which(fill, Tuple{Any,ints}) &&
+        (tupled || which(fill, Tuple{V,sizes...}) === which(fill, Tuple{Any,fieldtypes(ints)...}))
 end
 
 # The step of such a call takes no element type. One whose reading could fail, as in
