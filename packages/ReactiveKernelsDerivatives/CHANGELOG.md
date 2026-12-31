@@ -1,18 +1,6 @@
 # Changelog
 
-## Unreleased
-
-- The gradients that `gradient_kernel` makes for `q[1]`, `q[2:3]`, `effect[group]` and for plates
-  and branches with such reads can be printed by `jax_source`. Needs ReactiveKernelsJAX 0.1.54.
-- On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
-  such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
-  observations and weights. It used to report that the helper wrote into its input.
-- The guide of `gradient_kernel` now says for more cases that a value which the result
-  does not use may be left out, and with it the error that it would throw. This can
-  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
-  argument that a helper does not read. The behaviour is the same as before.
-
-## 0.1.16
+## 0.1.17
 
 - `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
@@ -21,6 +9,43 @@
   Julia's own sum stays for a unit triangle, a triangle over a view, other numbers than
   `Float32` and `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the
   zeros too, so there the gradient of a large matrix can take longer than before.
+
+## 0.1.16
+
+- `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
+  vector of floating-point numbers. It also follows left and right folds with
+  `+`, `-` or `*` and no initial value, including a fold of squared entries.
+  A sum can take its entries from `Iterators.map(abs2, q)`, `skipmissing(q)`
+  or `Iterators.take(q, n)` for a named vector and an integer count of type `Int`.
+  A map of distinct vectors can still be refused, since it stops at the shorter one.
+- `gradient_kernel` accepts a write into a vector made at the call, such as
+  `mul!(zeros(n), A, q)`, `copyto!(zeros(n), q)` and `map!(abs2, zeros(n), q)`.
+  It also takes `softmax(q)` and `circshift(q, k)` on dense floating-point vectors.
+  A call that writes into an input or a shared vector is still refused.
+- `gradient_kernel` now takes a function written in the call itself, as in
+  `sum(x -> x^2 * q[1], q)`, `maximum(x -> x^2, q)`, `map(1:3) do i; q[i] * i; end`
+  and `sum(ntuple(i -> q[i]^2, 3))`. It takes one argument and may read values of the
+  code around it. An `ntuple` has to stand in a `sum`, with the number of its parts in the text.
+- The gradients that `gradient_kernel` makes for `q[1]`, `q[2:3]`, `effect[group]` and for plates
+  and branches with such reads can be printed by `jax_source`. Needs ReactiveKernelsJAX 0.1.54.
+- So can the gradients of loops and scans that carry a matrix from pass to pass. Needs
+  ReactiveKernelsJAX 0.1.61.
+- On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
+  such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
+  observations and weights. It used to report that the helper wrote into its input.
+- The guide of `gradient_kernel` now says for more cases that a value which the result
+  does not use may be left out, and with it the error that it would throw. This can
+  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
+  argument that a helper does not read. The behaviour is the same as before.
+- `gradient_kernel` now accepts matrix sums such as `q * q' + y * y' + 2.0 * I`.
+  The diagonal shift can come first, between matrices or last. The sum follows
+  Julia's left-to-right order, including for four or more terms.
+- `gradient_kernel` can now read a `for` loop in an ordinary helper without
+  `@traceable` when ReactiveKernels can recover the loop from Julia's code.
+  This includes the two helpers in the `kronecker_gp` example.
+- `gradient_kernel` now accepts `reduce` with `+`, `*` or `max` and calls such as
+  `mapreduce(abs2, +, q)` on a dense vector. It also joins a literal list of vectors,
+  as in `stack([q, r])`, `reduce(hcat, [q, r])` or `reduce(vcat, [q, r])`.
 
 ## 0.1.15
 

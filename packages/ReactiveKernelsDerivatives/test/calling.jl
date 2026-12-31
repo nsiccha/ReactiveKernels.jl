@@ -212,6 +212,57 @@ end
     lp = picks_method(q[1], k)
 end
 
+# --- loops in plain helpers -----------------------------------------------------------
+
+total_of(x) = (s = zero(eltype(x)); for v in x; s += v; end; s)
+function products(x)
+    a = zeros(length(x), length(x))
+    for j in eachindex(x)
+        for i in 1:j
+            a[i, j] = x[i] * x[j]
+        end
+    end
+    a
+end
+by_place(x) = (s = zero(eltype(x)); for i in 1:length(x); s += x[i] * i; end; s)
+by_horner(x) = (s = x[end]; for i in length(x)-1:-1:1; s = s * x[1] + x[i]; end; s)
+function square_entries(x)
+    for i in eachindex(x)
+        x[i] = x[i]^2
+    end
+    sum(x)
+end
+function total_while(x)
+    i, s = 1, 0.0
+    while i <= length(x)
+        s += x[i]
+        i += 1
+    end
+    s
+end
+@kernel has_a_loop(q::Vector{Float64}) = begin
+    lp = total_of(q)
+end
+@kernel rounded_total(q::V, y::V) = begin
+    n::Int = round(Int, total_of(y .* q))
+    lp = n * q[1]
+end
+@kernel own_matrix(q::Vector{Float64}) = begin
+    lp = sum(products(q))
+end
+@kernel counts_up(q::Vector{Float64}) = begin
+    lp = by_place(q)
+end
+@kernel counts_down(q::Vector{Float64}) = begin
+    lp = by_horner(q)
+end
+@kernel squares_input(q::Vector{Float64}) = begin
+    lp = square_entries(q)
+end
+@kernel has_a_while(q::Vector{Float64}) = begin
+    lp = total_while(q)
+end
+
 # --- helpers that cannot be taken apart ----------------------------------------------
 
 calls_itself(x, n) = n == 0 ? x : calls_itself(x * x, n - 1)
@@ -222,7 +273,6 @@ bits_of(x) = reinterpret(Int64, x)
 bits_two_calls_away(x) = bits_of(x) + 0
 from_far_bits(x) = reinterpret(Float64, bits_two_calls_away(x)) * 2.0
 one_for_each(x) = x * rand()
-total_of(x) = (s = zero(eltype(x)); for v in x; s += v; end; s)
 @kernel recursive(q::Vector{Float64}) = begin
     lp = calls_itself(q[1], 3)
 end
@@ -337,9 +387,6 @@ end
 end
 @kernel draws(q::Vector{Float64}) = begin
     lp = sum(one_for_each.(q))
-end
-@kernel has_a_loop(q::Vector{Float64}) = begin
-    lp = total_of(q)
 end
 
 # --- helpers that write ---------------------------------------------------------------
