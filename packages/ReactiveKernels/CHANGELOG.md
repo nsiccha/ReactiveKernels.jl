@@ -35,6 +35,10 @@ are recorded in the git history only.
   For the example kernels `hmm_example`, `iohmm_reg` and `hmm_drive_0` the
   saving in the gradient needs Enzyme's `dogfood` line. Registered Enzyme
   0.13.244 raises an error for these three gradients, as it does with 0.2.484.
+- On Julia 1.10 with registered Enzyme, a prepared non-allocating kernel now
+  gives the gradient of a product of a constant matrix and a vector that is
+  reshaped or flattened for that product. It raised an
+  `EnzymeRuntimeActivityError` before.
 - Native `prepare` and `prepare_nonallocating` now compute
   `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
   without storing the matrix of differences. This applies when `X` is a

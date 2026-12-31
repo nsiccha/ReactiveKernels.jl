@@ -1177,6 +1177,16 @@ end
     op(A, B)
 end
 
+# Take the two factors by name. The generic `apply_fixed!!` passes them on as
+# one tuple. Julia 1.10 stores that tuple on the stack if a factor is a vector
+# read as a matrix (`_matrix_reader`). Registered Enzyme then finds a constant
+# factor in memory that also holds a differentiated one, and raises
+# `EnzymeRuntimeActivityError`.
+@inline MutatingFunctions.apply_fixed!!(
+        cache::AbstractVecOrMat, op::ReactiveKernels._MatMulStep,
+        A::AbstractVecOrMat, B::AbstractVecOrMat) =
+    MutatingFunctions.apply!!(cache, op, A, B)
+
 # A solve the triangular methods below do not cover: the in-place layer's own
 # form where the cache has the result's shape, else the ordinary result.
 @inline MutatingFunctions.apply!!(cache::AbstractVecOrMat,
