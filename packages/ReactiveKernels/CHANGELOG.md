@@ -58,9 +58,10 @@ are recorded in the git history only.
     `EnzymeRuntimeActivityError` where it worked with 0.2.470, also if the kernel
     returns a number. Both Enzyme versions do for a loop inside a dotted call, as
     in `2.0 .* [w[i] * q[i] for i in 1:n]`, and 0.13.242 does for a `plate` whose
-    bound data choose between branches. `prepare_ad` and `prepare_ad_pullback`
-    differentiate both on the `dogfood` line. On 0.13.242 they differentiate the
-    `plate` and refuse the loop, as before.
+    bound data choose between branches. `prepare_ad_pullback` differentiates that
+    `plate` with both versions. For the loop, `prepare_ad` on its sum and
+    `prepare_ad_pullback` on its vector work on the `dogfood` line and raise the
+    same error on 0.13.242, as before.
   - In a method for a device, two steps that call a kernel returning a view of a
     stored array still get views of the same memory, as before.
   - A method for a device refuses a kernel that passes on such results of another
