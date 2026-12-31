@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.55
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, discarded compiled code of `jax_source` again, and Julia compiled it again
+  when it was next needed. After three small exports it was 957 functions. It is none now. The
+  generated modules are unchanged.
+
 ## 0.1.54
 
 - `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
