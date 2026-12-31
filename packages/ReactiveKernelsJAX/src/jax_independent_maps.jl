@@ -961,7 +961,7 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
         end
         take_step(index) = _jax_with_data_reach(padded) do
             _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
-            recurring && _jax_hide_body_locals!(ctx, body)
+            _jax_hide_body_locals!(ctx, rewritten, _jax_loop_targets(var))
             _jax_statements(ctx, _jax_map_statements(rewritten); value = false)
             _jax_carry_widens(ctx, carried, carry_in)
         end

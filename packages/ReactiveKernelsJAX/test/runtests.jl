@@ -195,6 +195,7 @@ const FILES = [
     "test_jax_integer_widths.jl",
     "test_jax_julia_results.jl",
     "test_jax_local_functions.jl",
+    "test_jax_unassigned_locals.jl",
     "test_jax_typed_locals.jl",
     "test_jax_empty_generators.jl",
     "test_jax_joined_rows.jl",
