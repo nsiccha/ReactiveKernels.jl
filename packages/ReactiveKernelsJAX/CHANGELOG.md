@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.52
+
+- **Fixed:** `jax_source` used the value of another variable where Julia throws `UndefVarError`. After
+  `let a`, `local a`, or above an assignment `a = ...` in the same function, `let`, loop or
+  comprehension, `a` has no value yet. The module read an outer `a` or a global `a` there. Export
+  now stops with "`a` may be read before it is assigned".
+- **Changed:** a local without a value counts as unassigned after a loop that may take no step, such as
+  `for i in eachindex(x)` or any `while`, also where Julia would have assigned it. Before, that
+  exported only if an outer variable had the same name and type. Give the local a value before the loop.
+- **Fixed:** `local b; let; b = x; end; b` and `let a; for i in 1:3; a = x[i]; end; a; end` export. A
+  loop over a range with literal ends assigns its locals.
+
 ## 0.1.51
 
 - **Fixed:** a `@plate for` loop that reads two arrays at its index, as in `y[i] * q[group[i]]`, failed

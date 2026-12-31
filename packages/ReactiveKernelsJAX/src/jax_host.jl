@@ -2412,35 +2412,48 @@ end
 
 function _host_let(ctx::_JaxContext, ex)
     bindings, body = ex.args
-    before, growing = copy(ctx.locals), copy(ctx.host.growing)
+    before, unbound, growing = copy(ctx.locals), copy(ctx.unbound), copy(ctx.host.growing)
     shadowed = Set{Symbol}()
+    # A let binding is a new local, whatever an outer one is called. `let v = v` is one array with that one.
+    function hide!(s)
+        push!(shadowed, s)
+        haskey(ctx.locals, s) || return
+        outer = Symbol(s, " outside the `let`")
+        while haskey(ctx.locals, outer)
+            outer = Symbol(outer, "'")
+        end
+        ctx.locals[outer] = pop!(ctx.locals, s)
+        nothing
+    end
     for binding in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
         binding isa LineNumberNode && continue
-        binding isa Symbol && continue
+        if binding isa Symbol
+            hide!(binding)
+            _jax_unassigned!(ctx, (binding,))
+            continue
+        end
         binding isa Expr && binding.head === :(=) && binding.args[1] isa Symbol ||
             _jax_error("the let binding `", binding, "` has no host translation", _jax_where(ctx))
         s, given = binding.args
         # A name gives the list itself, as in `w = v`: one that grows is not read as an array.
         v = given isa Symbol && haskey(ctx.locals, given) ? ctx.locals[given] : _jax_expr(ctx, given)
-        # A let binding is a new local, whatever an outer one is called. `let v = v` is one array with that one.
-        outer = Symbol(s, " outside the `let`")
-        while haskey(ctx.locals, outer)
-            outer = Symbol(outer, "'")
-        end
-        haskey(ctx.locals, s) && (ctx.locals[outer] = ctx.locals[s])
-        delete!(ctx.locals, s)
-        push!(shadowed, s)
+        hide!(s)
         # One that grows elsewhere is another vector.
         delete!(ctx.host.growing, s)
         _host_bind!(ctx, s, v)
     end
+    own = _jax_own_locals(ctx, body, shadowed)
+    _each(hide!, own)
+    _jax_unassigned!(ctx, own)
     result = _jax_bind!(ctx, :let_value, _jax_expr(ctx, body))
+    assigned = _jax_newly_assigned(ctx, unbound, shadowed)
+    ctx.unbound = unbound
     _each(s -> s in growing ? push!(ctx.host.growing, s) : delete!(ctx.host.growing, s), sort!(collect(shadowed)))
     for (s, v) in before
         ctx.locals[s] = s in shadowed ? v : get(ctx.locals, s, v)
     end
     for s in collect(keys(ctx.locals))
-        haskey(before, s) || delete!(ctx.locals, s)
+        haskey(before, s) || s in assigned || delete!(ctx.locals, s)
     end
     result
 end
@@ -2719,16 +2732,18 @@ end
 _jax_defines_function(ex) = ex isa Expr && (ex.head === :function || ex.head === :(=) && Meta.isexpr(ex.args[1], (:call, :where)) ||
     ex.head === :(=) && Meta.isexpr(ex.args[2], :->) || _any_of(_jax_defines_function, ex.args))
 # Returns the locals at each `break` and `continue` of this loop (`_host_jump`).
-function _host_loop_body!(ctx::_JaxContext, body)
-    outer = ctx.host.jumped
+# `targets` are the names its header gives values.
+function _host_loop_body!(ctx::_JaxContext, body, targets = ())
+    outer, unbound = ctx.host.jumped, copy(ctx.unbound)
     ctx.host.jumped = Dict{Symbol,_PyVal}[]
     try
-        _jax_hide_body_locals!(ctx, body)
+        _jax_hide_body_locals!(ctx, body, targets)
         _host_body!(ctx, body)
         _host_check_rows!(ctx, nothing; owned = true)
         ctx.host.jumped
     finally
         ctx.host.jumped = outer
+        ctx.unbound = unbound
     end
 end
 
@@ -2781,7 +2796,9 @@ function _host_for(ctx::_JaxContext, ex, wanted::Set{Tuple{Symbol,Symbol}}, inne
             ctx.scope.indent += 1
         end
         push!(ctx.host.loops, loop)
-        _host_loop_body!(ctx, body)
+        targets = Set{Symbol}()
+        _each(spec -> _jax_binder_names!(targets, spec.args[1]), specs)
+        _host_loop_body!(ctx, body, targets)
     finally
         filter!(l -> l !== loop, ctx.host.loops)
         ctx.scope.indent, ctx.host.passed = indent, copied
@@ -2996,8 +3013,15 @@ _host_inline_or_function(ctx::_JaxContext, hint, bound::Vector{Symbol}, ex) =
     _host_inline_or_function(() -> _jax_expr(ctx, ex), ctx, hint, bound, ex)
 # `build` translates it: `ex`, or a call that has no expression of its own.
 function _host_inline_or_function(build, ctx::_JaxContext, hint, bound::Vector{Symbol}, ex = nothing)
-    locals, known = copy(ctx.locals), _host_remember(ctx.host)
-    v, lines = _host_capture(build, ctx)
+    locals, known, unbound = copy(ctx.locals), _host_remember(ctx.host), copy(ctx.unbound)
+    own = _jax_own_locals(ctx, ex, bound)
+    function element()
+        _jax_unassigned!(ctx, own)
+        build()
+    end
+    v, lines = _host_capture(element, ctx)
+    ctx.unbound = unbound
+    _each(n -> haskey(locals, n) && (ctx.locals[n] = locals[n]), own)
     _jax_one_type(ctx, _jax_python_value(ctx, v))
     isempty(lines) && return v.code, v.T
     empty!(ctx.locals); merge!(ctx.locals, locals)
@@ -3013,10 +3037,7 @@ function _host_inline_or_function(build, ctx::_JaxContext, hint, bound::Vector{S
     end
     names = [ctx.locals[s].code for s in bound]
     types = Any[ctx.locals[s].T for s in bound]
-    fname, T = _host_nested_function!(ctx, hint, bound, types, () -> begin
-        _each(s -> s in bound || delete!(ctx.locals, s), _jax_declared_locals!(Set{Symbol}(), ex))
-        build()
-    end)
+    fname, T = _host_nested_function!(ctx, hint, bound, types, element)
     fname * "(" * join(names, ", ") * ")", T
 end
 
@@ -4365,6 +4386,7 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
             _host_note_names!(inner, body, arguments; live = arguments)
             union!(h.unclear, unclear)
             # A list it ends with (`unique!(sort!(v))`) leaves as an array.
+            _jax_unassigned!(inner, _jax_own_locals(inner, body, arguments))
             v = _host_read(inner, _jax_expr(inner, body))
             settled = copy(owned)
             for (p, k) in h.copied
