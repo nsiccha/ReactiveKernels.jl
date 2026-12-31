@@ -2676,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args, check.owed))
+        push!(copied, _moved_check(check, input.id, f, args))
     end
     append!(graph.checks, copied)
     true
@@ -3550,7 +3550,8 @@ end
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
          _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
-             GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
+             _function_name(check.f), (a isa Function ? _function_name(a) : a for a in args)...)
+_function_name(f::Function) = GlobalRef(parentmodule(f), nameof(f))
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
@@ -4723,7 +4724,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
+_plate_arm_plan(spec) = _checked_cell_values(_owned_inputs(plan(spec); once = false))
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
@@ -13245,6 +13246,10 @@ function _inline_generated_call(f, args)
     call
 end
 
+# What an `@inline @generated` function returns. An explicit `return` hands Julia this
+# Expr alone, without the function's own `@inline`, so the mark goes into the Expr.
+_inline_body(ex) = Expr(:block, Expr(:meta, :inline), ex)
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
@@ -13340,7 +13345,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
     # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
-    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    return _inline_body(_native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...]))
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -14197,7 +14202,7 @@ end
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
     # As in _native_array_body_call, keep the generated call's location.
-    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    return _inline_body(_native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...]))
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(

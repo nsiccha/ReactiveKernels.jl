@@ -212,6 +212,9 @@ end
 end
 ReactiveKernels.input_check!(js_checked, :x, js_check_three, :x)
 
+# A called kernel checks what each call gives it.
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures", "called_input_checks.jl"))
+
 # An immutable exception is still a JuliaError. Its inner constructor can
 # use Julia message formatting that the record translator doesn't support.
 struct WindowSizeError <: Exception
@@ -390,6 +393,20 @@ end
         else
             @test_skip "no node on the PATH"
         end
+    end
+
+    @testset "every call of a kernel runs its input checks" begin
+        (; X, n, ts) = CalledInputChecks.data
+        for (name, (spec, _)) in pairs(CalledInputChecks.kernels)
+            source = ReactiveKernels.js_source(spec; want = :y, name)
+            NODE || continue
+            cases = [(X, n, ts), (X, n + 6, ts), ([X; 4.0], n, ts)]
+            name === :straight || push!(cases, (X, n + 6, Float64[]))
+            @testset "$name" begin
+                check_against(prepare(spec; want = :y), source, name, cases)
+            end
+        end
+        NODE || @test_skip "no node on the PATH"
     end
 
     @testset "vector literals and concatenation" begin

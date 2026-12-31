@@ -30,6 +30,35 @@ js_merged_b(a, b, c) = js_merge3(a, b, c).b
     return total
 end
 
+# Calls that give a value known without them, and are run for their error: one that is
+# handed splatted arguments, by a function that returns it or by a local; one whose
+# arguments are a tuple computed at run time; and one that names its method.
+js_sized(x, n) = (length(x) == n || throw(DimensionMismatch("`x` has the wrong length")); nothing)
+js_splatted(f::F, xs...) where {F} = f(xs...)
+js_marked(x, n) = (js_sized(x, n); 1.0)
+js_named(x, n) = invoke(js_marked, Tuple{Any,Any}, x, n)
+js_in_a_local(x, n) = (args = (x, n); r = js_marked(args...); r)
+js_ends(x) = (x[1], x[end])
+js_ordered(a, b) = (a <= b || throw(DomainError(a, "not in order")); 2.0)
+js_of_a_tuple(x, n) = js_ordered(js_ends(x)...) + 0 * n
+js_by_name(f::F, x, n) where {F} = (f(x, n); sum(x))
+js_returned(x, n) = js_splatted(js_sized, x, n)
+@kernel js_fn_returned(x::Vector{Float64}, n::Int) = begin
+    y::Float64 = js_by_name(js_returned, x, n)
+end
+@kernel js_fn_marked(x::Vector{Float64}, n::Int) = begin
+    y::Float64 = sum(x) * js_splatted(js_marked, x, n)
+end
+@kernel js_fn_named(x::Vector{Float64}, n::Int) = begin
+    y::Float64 = sum(x) * js_named(x, n)
+end
+@kernel js_fn_in_a_local(x::Vector{Float64}, n::Int) = begin
+    y::Float64 = sum(x) * js_in_a_local(x, n)
+end
+@kernel js_fn_of_a_tuple(x::Vector{Float64}, n::Int) = begin
+    y::Float64 = js_of_a_tuple(x, n)
+end
+
 # Helpers that call themselves: with larger types at every call, over an array
 # and over a view; with the same types; with a tuple that loses an entry; and
 # with a position that counts up to the tuple's length.
@@ -545,6 +574,23 @@ end
             r = only(ReactiveKernels.js_run(source, :total, [(x,)]))
             @test r.error === nothing && r.value == prepare(kernel)(x)
         end
+    end
+
+    @testset "a call whose value is known keeps its error: $name" for (name, kernel) in (
+            (:returned, js_fn_returned), (:marked, js_fn_marked),
+            (:in_a_local, js_fn_in_a_local), (:of_a_tuple, js_fn_of_a_tuple))
+        source = ReactiveKernels.js_source(kernel; name = :f)
+        NODE || continue
+        right, short, turned = ReactiveKernels.js_run(source, :f, [([1.0, 2.0], 2), ([1.0, 2.0], 3), ([2.0, 1.0], 2)])
+        native(args...) = try prepare(kernel)(args...) catch e; nameof(typeof(e)) end
+        for (r, expected) in ((right, native([1.0, 2.0], 2)), (short, native([1.0, 2.0], 3)), (turned, native([2.0, 1.0], 2)))
+            @test expected isa Symbol ? occursin(string(expected), string(r.error)) : r.error === nothing && r.value == expected
+        end
+    end
+
+    @testset "such a call without a translation is refused, not left out" begin
+        e = try ReactiveKernels.js_source(js_fn_named; name = :f) catch err; err end
+        @test e isa ReactiveKernels.JSEmissionError && occursin("`invoke`", e.message)
     end
 
     @testset "a predicate that is not a Bool is named" begin
