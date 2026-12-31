@@ -13,7 +13,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 by_type(s::Int) = 3.0
 by_type(s::Float64) = 5.0
 squared_and_twice(a) = (a^2, 2a)
-# These have a loop, so they are recorded.
+whole_start(x) = (s = 0; for v in x; s += v; end; s)
+# Helpers with recorded source.
 @traceable function squares(x)
     out = zeros(length(x))
     for i in eachindex(x); out[i] = x[i]^2; end
@@ -106,6 +107,15 @@ end
     @test_throws MethodError plain([0.5, -0.8], Float64[])
 end
 const GOES_BY_TYPE = r"a step that goes by the type of (`[a-z]`|`s` or `t`|a number), where Julia can have an? `(Int|Float32)` and the gradient has a `Float64`"
+@testset "a whole number at the start of a loop in a plain helper" begin
+    inputs = [([0.5], [2.0, 3.0]), ([0.5], Float64[])]
+    check_behind(behind("whole_start(y .* q[1]) * q[1]"), inputs)
+    kernel, plain = behind("by_type(whole_start(y .* q[1])) * q[1]")
+    # With no pass, Julia dispatches on Int instead of Float64.
+    @test plain(inputs[1]...) == 2.5
+    @test plain(inputs[2]...) == 1.5
+    @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
 @testset "a step that goes by the type behind a loop: $line" for line in (
         "s isa Int ? 3 * q[2] : s * q[2]", "by_type(s) * q[2]", "typeof(s) === Int ? q[2] : q[1]", "s === 1 ? q[1] : q[2]", "zero(s) isa Int ? q[1] : q[2]",
         "begin; r = s + 1; r isa Int ? q[1] : q[2]; end", "begin; r = 0.0; for i in 1:2; r += by_type(s) * q[i]; end; r; end",

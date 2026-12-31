@@ -270,7 +270,7 @@ function source_of(f, types)
     source = RK._provided_source(f, types)
     source !== nothing && length(source) < 7 &&
         return (; names = source[1], body = without_macros(source[3], source[2]), module_ = source[3], trailing = nothing, recorded = false)
-    source = RK._lowered_source(f, types)
+    source = RK._lowered_source(f, types; loops = true)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
 end
@@ -281,8 +281,12 @@ function lowered_as_written(f, types)
     source isa Tuple && source[4] === nothing ? RK.TraceableSource(source[1:3]...) : nothing
 end
 
+"The name of the function `f` in its own module. `nameof(:)` is `Colon`, the name of its type."
+name_at_home(f::Function) = GlobalRef(parentmodule(f), nameof(f))
+name_at_home(::Colon) = GlobalRef(Base, :(:))
 "The global name of the function `f`, or `nothing` when it has none."
 function_name(f) = RK._const_call_ref(f)
+function_name(f::Colon) = name_at_home(f)
 function_name(f::Type) = RK._const_type_ref(f)
 
 "The graph of a kernel that is called like a function, or `nothing` for anything else."

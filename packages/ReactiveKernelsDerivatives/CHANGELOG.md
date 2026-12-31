@@ -9,6 +9,10 @@
   The diagonal shift can come first, between matrices or last. The sum follows
   Julia's left-to-right order, including for four or more terms.
 
+- `gradient_kernel` can now read a `for` loop in an ordinary helper without
+  `@traceable` when ReactiveKernels can recover the loop from Julia's code.
+  This includes the two helpers in the `kronecker_gp` example.
+
 ## 0.1.15
 
 - `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
