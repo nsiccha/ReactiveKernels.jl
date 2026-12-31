@@ -225,6 +225,15 @@ end
     m = prepare_device(p, 1; storage = storage_needed(p, v, w, true))
     launched(out = [NaN]) = (launch!(m, [-1], (out,), (Shared(v), Shared(w), true)); only(out))
     @test one(v, w, true) == launched() == 9.0
+    # A card has no arrays of Julia's to start again with.
+    cards = map(((replaced(bound_to(by_name, f)), (Shared(v), Shared(w), true), 9.0), (as_given(bound_to(by_name, f)), (Shared(v), true), 6.0))) do (p, given, want)
+        card = prepare_device(p, 1; storage = [T => 64 for T in PD.storage_types(p)], derivatives = true, to = a_card)
+        run(numbers, out) = launch!(card, numbers, (out,), given)
+        numbers, out = [-1], [NaN]
+        run(numbers, out)
+        @test numbers == [0] && out == [want]
+        run
+    end
     @eval Base.getproperty(x::$(typeof(f)), n::Symbol) = getfield(x, n === :a ? :spare : n)
     Base.invokelatest() do
         for run in (() -> one(v, w, true), launched, () -> prepare_nonallocating(p)(v, w, true))
@@ -233,6 +242,12 @@ end
         # Where nothing is copied, the kernel that is called now gets the caller's own array.
         visits[] = 0
         @test held(v, true) == 6.0 && visits[] == 1
+        for run in cards
+            numbers, out = [-1], [NaN]
+            visits[] = 0
+            @test_throws PD.NeedsJulias run(numbers, out)
+            @test numbers == [-1] && isnan(only(out)) && visits[] == 0
+        end
         @test prepare_nonallocating(other)(v, w, true) == 9.0
     end
 end
