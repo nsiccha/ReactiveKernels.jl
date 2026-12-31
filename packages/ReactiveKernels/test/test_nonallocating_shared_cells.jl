@@ -43,9 +43,20 @@ const beta_law = ReactiveKernelsDistributionKernels.DistributionKernelSources.be
     total = sum(lp)
     return total
 end
-# The same questions for a lane beside a matrix, which some cells leave where it
-# was. Over vectors alone every cell moves, and a plate asks nothing.
+# A lane beside a matrix. A lane known to be a vector moves at every cell, so the
+# plate asks nothing of it.
 @kernel scheduled_rows(u::Float64, x::Vector{Float64}, y::Matrix{Float64}) = begin
+    a = u .+ 2.0 .* x
+    lp = plate(y, a) do yi, ai
+        less = ai - 1
+        less * log(yi)
+    end
+    total = sum(lp)
+    return total
+end
+# The same without declared types: the plate cannot know that the lane is a vector,
+# and asks at every cell whether it moved.
+@kernel undeclared_rows(u, x, y) = begin
     a = u .+ 2.0 .* x
     lp = plate(y, a) do yi, ai
         less = ai - 1
@@ -249,6 +260,14 @@ end
 # Beta with a logit mean stay entries the plate computes, as in the allocating
 # program. Counted as readers they were stored, one more pass and one buffer
 # per shape on every call.
+const LANE_QUERIES = (GlobalRef(ReactiveKernels, :_plate_dependency_changed),
+    GlobalRef(ReactiveKernels, :_authored_plate_is_axis),
+    GlobalRef(ReactiveKernels, :_plate_unconditional_root))
+lane_query(ex) = Meta.isexpr(ex, :call) && first(ex.args) in LANE_QUERIES
+lane_queries(ex, lane) = ex isa Expr ?
+    (lane_query(ex) && last(ex.args) === lane) + sum(a -> lane_queries(a, lane), ex.args; init=0) : 0
+without_queries(ex) = lane_query(ex) ? true :
+    ex isa Expr ? Expr(ex.head, map(without_queries, ex.args)...) : ex
 @testset "a plate's scheduling queries of a lane are not its readers" begin
     F = SharedCellFixture
     x, y, kappa = [0.0, 0.5, -0.25], [0.2, 0.7, 0.4], 5.0
@@ -257,13 +276,27 @@ end
     @test !occursin("_plate_dependency_changed", code)
     @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", code)
     @test occursin(r"\bb = ReactiveKernels\._cell_array_broadcast", code)
-    # Beside a matrix the queries are there, and the lane is still no buffer.
+    backend = AutoEnzyme(; mode=Enzyme.Reverse)
+    # Beside a matrix a vector still moves at every cell: no queries, no buffer.
+    # Without declared types the queries are there.
     Y = [0.2 0.7; 0.4 0.6; 0.9 0.3]
-    rows = prepare_nonallocating(F.scheduled_rows)
-    rowcode = string(code_expr(rows))
-    @test occursin("_plate_dependency_changed", rowcode)
-    @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", rowcode)
-    @test rows(0.3, x, Y) ≈ sum((0.3 .+ 2 .* x .- 1) .* log.(Y)) rtol=1e-13
+    rows, undeclared = prepare_nonallocating(F.scheduled_rows), prepare_nonallocating(F.undeclared_rows)
+    @test !occursin("_plate_dependency_changed", string(code_expr(rows)))
+    for r in (rows, undeclared)
+        @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", string(code_expr(r)))
+        for x in (x, [0.5])
+            @test r(0.3, x, Y) ≈ sum((0.3 .+ 2 .* x .- 1) .* log.(Y)) rtol=1e-13
+            dr = prepare_ad(r, backend, 0.3, x, Y; active=:u)
+            @test ad_gradient(dr, 0.3, x, Y) ≈ sum(log, Y) rtol=1e-12
+        end
+    end
+    # No kernel shows the count by its buffers: a lane of unknown type is never stored,
+    # and one of a known type is not asked. So the count itself, over the same program
+    # with the plate's loop in place, as it stands when the readers are counted.
+    program = ReactiveKernels._inline_plate_programs(code_expr(undeclared))
+    @test lane_queries(program, :a) == 3
+    @test ReactiveKernels._nonalloc_entry_reads(program, Set([:a])) ==
+        ReactiveKernels._nonalloc_entry_reads(without_queries(program), Set([:a])) > 0
     # Only the three-level operand of `a` exceeds the fusion limit.
     @test occursin(r"\bmu = __cache_apply__\(", code)
     @test count("_cell_broadcast_recipe", code) == 1
@@ -271,7 +304,6 @@ end
         @allocated k(u, x, y, kappa))
     @test scheduled_bytes(k, 0.3, x, y, kappa) == 0
     allocating = prepare(F.scheduled_lanes)
-    backend = AutoEnzyme(; mode=Enzyme.Reverse)
     for u in (-0.4, 0.0, 0.3)
         @test k(u, x, y, kappa) ≈ allocating(u, x, y, kappa) rtol=1e-13
         dk = prepare_ad(k, backend, u, x, y, kappa; active=:u)

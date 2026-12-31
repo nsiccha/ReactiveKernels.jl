@@ -42,6 +42,7 @@ const FILES = [
     "test_startup_initialization.jl",
     "test_ppl_workflow.jl",
     "test_eight_schools_example.jl",
+    "changelog.jl",
     "test_sum_to_zero_example.jl",
     "test_mnist_logistic_example.jl",
     "test_linear_regression_example.jl",

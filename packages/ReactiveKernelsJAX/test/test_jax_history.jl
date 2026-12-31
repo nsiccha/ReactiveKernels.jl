@@ -285,7 +285,7 @@ end
         prepared = jax_source(kernel; have, want = :total, data = data(first(datasets)))
         @test occursin("compact_history = False", src.text) == (kernel === ragged_path)
         @test count("jax.lax.scan(", src.text) == 1
-        @test occursin("jax.lax.cond(live", src.text) == (kernel !== ragged_prefix)
+        @test occursin("jax.lax.cond(live", model_code(src)) == (kernel !== ragged_prefix)
         for (x, h) in datasets
             @test prepared.text == jax_source(kernel; have, want = :total, data = data((x, h))).text
             value = native(a, x, h)
@@ -329,7 +329,7 @@ end
         @test occursin("compact_history = False", src.text) == (kernel === ragged_feedback)
         # Each row's steps stay one scan whose skipped steps are a lazy branch.
         @test count("jax.lax.scan(", src.text) == 1
-        @test occursin("jax.lax.cond(live", src.text)
+        @test occursin("jax.lax.cond(live", model_code(src))
         for rows in datasets
             # Row counts and lengths are data: they never specialize the source.
             @test prepared.text == jax_source(kernel; have, want = :total,

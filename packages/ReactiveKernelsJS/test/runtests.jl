@@ -32,6 +32,7 @@ const FILES = [
     "test_js_reshape.jl",
     "test_js_complex.jl",
     "test_js_names.jl",
+    "test_js_unassigned_locals.jl",
     "test_js_evaluation.jl",
     "test_js_work.jl",
     "test_js_owned_inputs.jl",

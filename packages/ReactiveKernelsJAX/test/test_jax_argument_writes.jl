@@ -389,9 +389,9 @@ end
     for spec in (jax_write_in_loop, jax_write_in_nested_loops, jax_write_in_branch,
                  jax_write_in_while, jax_write_short_circuit)
         src = jax_write_parity(spec, (:x, :w0), weights)
-        # The authored loop stays one runtime loop, beside the helper's own.
+        # The authored loop stays one runtime loop; the helper's own adds to all entries at once.
         spec in (jax_write_in_loop, jax_write_in_while) &&
-            @test count("jax.lax.fori_loop(", string(src)) == 2
+            @test count("jax.lax.fori_loop(", string(src)) == 1 && count("].add(", string(src)) == 1
     end
     src = jax_write_parity(jax_write_nested_pointwise, (:x, :indices, :y, :w0),
         [([1, 2, 3], [0.2, 0.7], [0.0, -0.5, 0.3]),
