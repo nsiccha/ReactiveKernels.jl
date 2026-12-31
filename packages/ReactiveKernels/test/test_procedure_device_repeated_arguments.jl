@@ -2,6 +2,7 @@ module ProcedureDeviceRepeatedArgumentTests
 
 # A callee that needs Julia's own arrays gets a converted copy of each argument. Arguments
 # that the steps of the method prove to be one array are one there too, as for `===`.
+# An input that a kernel can see as a view is not replaced by a copy without an error.
 
 using ReactiveKernels
 using ReactiveKernels.Procedures
@@ -109,6 +110,97 @@ end
         body = [Call(:flag, FunctionCallee(:front, identity), :on), Assign(:u, :q), Call(:a, c, (:q, :u))])
     args = (Shared(view([3.0, 4.0, 9.0], 1:2)), true)
     @test all(last.(storage_bound(p, args...)) .>= last.(storage_needed(p, args...)))
+end
+
+# A kernel bound to several kernels sees what the one that it calls sees. `by_kind` gives
+# another number for an `Array` than for a view, so a copy in place of the view would show.
+@traceable by_kind(x) = x isa SubArray ? sum(x) : -sum(x)
+@kernel total(q::AbstractVector{Float64}) = begin
+    out = sum(q)
+end
+@kernel kind_of(q::AbstractVector{Float64}) = begin
+    out = by_kind(q)
+end
+@kernel by_name(q::AbstractVector{Float64}, f) = begin
+    out::Float64 = f.a(q)
+end
+@kernel by_index(q::AbstractVector{Float64}, f) = begin
+    out::Float64 = f[1](q)
+end
+call_it(k, q) = k(q)
+@kernel by_helper(q::AbstractVector{Float64}, f) = begin
+    out::Float64 = call_it(f.a, q)
+end
+struct NoGetter end
+struct LaterGetter end
+const visits = Ref(0)
+const counted = FunctionCallee(:counted, x -> (visits[] += 1; x))
+const v, w = view([3.0, 3.0, 7.0], 1:2), view([5.0, 4.0, 8.0], 1:2)
+const plain = KernelCallee(total).prepared
+const asker = prepare(kind_of; have = (:q,), want = :out, exemplars = (v,))
+bound_to(spec, f) = KernelCallee(spec; have = (:q,), want = :out, bound = (; f), results = (Float64,))
+# The branch can replace the view, so the method needs an array of its own for `q`.
+replaced(c) = Procedure(:replaced; inputs = [:q => typeof(v), :other => typeof(w), :on => Bool], outputs = (:a,),
+    types = (; a = Float64, flag = Bool), body = [Call(:flag, counted, :on), If(:flag, [Assign(:q, :other)]), Call(:a, c, :q)])
+refused(f) = (visits[] = 0; try f(); "" catch e; e isa ProcedureError ? sprint(showerror, e) : rethrow() end)
+const NEEDS_A_COPY = "needs its own copy of input `q`"
+
+@testset "a kernel that is bound and not called does not count" begin
+    inner = bound_to(by_name, (; a = plain, spare = asker)).prepared
+    for c in (bound_to(by_name, (; a = plain, spare = asker)), bound_to(by_index, (plain, asker)), bound_to(by_name, (; a = inner)))
+        p = replaced(c)
+        one = prepare_nonallocating(p)
+        m = prepare_device(p, 1; storage = storage_bound(p, v, w, true))
+        for (on, want) in ((true, 9.0), (false, 6.0))
+            args = (v, w, on)
+            @test interpret(p, args...) == want
+            visits[] = 0
+            @test one(args...) == want && visits[] == 1
+            numbers, out = [-1], [NaN]
+            visits[] = 0
+            launch!(m, numbers, (out,), (Shared(v), Shared(w), on))
+            @test numbers == [0] && out == [want] && visits[] == 1
+        end
+        @test all(last.(storage_bound(p, v, w, true)) .>= last.(storage_needed(p, v, w, true)))
+        # The check is settled when the method is compiled.
+        copied = last(PD._observed_inputs(p, PD._own_names(p), PD._updated_inputs(p)))
+        @test haskey(copied, :q) && all(!isempty, values(copied))
+        code = string(only(code_typed(PD._as_prepared, Tuple{typeof(only(copied[:q]))})))
+        @test !occursin("return_type", code) && occursin("return true", code)
+    end
+end
+
+# Where `asker` is called, `interpret` gives 9.0 and a copy would give -9.0.
+@testset "a kernel that can be called still counts" begin
+    inner = bound_to(by_name, (; a = asker)).prepared
+    called = (bound_to(by_name, (; a = asker)), bound_to(by_index, (asker, plain)), bound_to(by_name, (; a = inner)))
+    # Neither a field without a concrete type nor a helper that gets the kernel settles which one it is.
+    loose = NamedTuple{(:a, :spare),Tuple{Any,Any}}((plain, asker))
+    for c in (called..., bound_to(by_name, loose), bound_to(by_helper, (; a = plain, spare = asker)))
+        p = replaced(c)
+        @test interpret(p, v, w, true) == 9.0
+        m = prepare_device(p, 1; storage = [T => 64 for T in PD.storage_types(p)])
+        for run in (() -> prepare_nonallocating(p)(v, w, true), () -> launch!(m, [-1], ([NaN],), (Shared(v), Shared(w), true)))
+            @test occursin(NEEDS_A_COPY, refused(run)) && visits[] == 0
+        end
+        @test occursin(NEEDS_A_COPY, refused(() -> storage_bound(p, v, w, true)))
+    end
+end
+
+@testset "a getter that is defined later is noticed" begin
+    f = (; a = plain, spare = asker, mark = LaterGetter())
+    p, other = replaced(bound_to(by_name, f)), replaced(bound_to(by_name, (; a = plain, spare = asker, mark = NoGetter())))
+    one = prepare_nonallocating(p)
+    m = prepare_device(p, 1; storage = storage_needed(p, v, w, true))
+    launched(out = [NaN]) = (launch!(m, [-1], (out,), (Shared(v), Shared(w), true)); only(out))
+    @test one(v, w, true) == launched() == 9.0
+    @eval Base.getproperty(x::$(typeof(f)), n::Symbol) = getfield(x, n === :a ? :spare : n)
+    Base.invokelatest() do
+        for run in (() -> one(v, w, true), launched, () -> prepare_nonallocating(p)(v, w, true))
+            @test occursin(NEEDS_A_COPY, refused(run)) && visits[] == 0
+        end
+        @test prepare_nonallocating(other)(v, w, true) == 9.0
+    end
 end
 
 @kernel dots(q::V, r::V) = begin
