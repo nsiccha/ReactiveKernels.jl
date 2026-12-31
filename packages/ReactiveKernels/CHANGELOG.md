@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.506
+
+- **Fixed:** on Julia 1.14, `jax_source` and `cpp_source` read a plain function with an
+  `@inbounds for` loop, or with a `for` loop as its last statement, back from its lowered
+  code again, as on earlier versions. They refused it with "has loops or branches" or
+  "has loops or exception handlers", and `jax_source` so refused the gradient of a loop
+  that carries a matrix.
+
 ## 0.2.505
 
 - **Fixed:** a kernel with a check from `input_check!` runs it at every call from another

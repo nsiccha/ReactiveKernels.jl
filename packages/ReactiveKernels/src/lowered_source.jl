@@ -15,16 +15,17 @@
 # jump goes back or a reachable statement enters or leaves an exception
 # handler; whether a reachable statement writes an array (`materialize!`).
 # Lowering can leave a jump after a return, so only reachable statements count.
-function _lowered_control(ci::Core.CodeInfo)
+_lowered_control(ci::Core.CodeInfo) = _lowered_control(ci.code)
+function _lowered_control(code::Vector{Any})
     pending, visited = [1], Set{Int}()
     cyclic_or_exceptional = false
     writes = false
     while !isempty(pending)
         i = pop!(pending)
         i in visited && continue
-        1 <= i <= length(ci.code) || continue
+        1 <= i <= length(code) || continue
         push!(visited, i)
-        st = ci.code[i]
+        st = code[i]
         call = Meta.isexpr(st, :(=)) ? st.args[2] : st
         writes |= Meta.isexpr(call, :call) && call.args[1] isa GlobalRef &&
                   call.args[1].name === :materialize!
@@ -124,6 +125,48 @@ function _lowered_destructuring(code, sparams)
     any(reads, rewritten) ? code : rewritten
 end
 
+# The value of a `for` is `nothing`, unless a `break` gives another. From Julia 1.14 on, code that
+# keeps the value has these statements behind the loop, where Julia 1.13 has `nothing`:
+#
+#     %a = (v = nothing);  goto %c                         the exit of the test behind a pass
+#     %b = (v = nothing)                                   the exit of the test in front of the loop
+#     %c = v;  w = %c
+#     %d = $(Expr(:isdefined, w));  goto %e if not %d;  goto %f
+#     %e = (w = nothing)
+#     %f = w
+#
+# `code` where both tests leave the loop at `%b` and `%f` is `nothing`, as on Julia 1.13. A `break`
+# goes to `%d`. Where another jump reaches one of these statements, or anything but a declaration
+# (`NewvarNode`) names `v` or `w`, the code stays as it is, and `_lowered_loops` refuses it.
+function _lowered_loop_values(code)
+    sets_nothing(st) = Meta.isexpr(st, :(=)) && st.args[1] isa Core.SlotNumber && st.args[2] === nothing
+    jump(st) = st isa Core.GotoNode ? Int(st.label) : st isa Core.GotoIfNot ? Int(st.dest) : 0
+    mentions(x, slot) = x === slot || x isa Expr && any(y -> mentions(y, slot), x.args) ||
+        x isa Core.GotoIfNot && mentions(x.cond, slot) ||
+        x isa Core.ReturnNode && isdefined(x, :val) && mentions(x.val, slot)
+    rewritten = code
+    for a in 1:length(code)-9
+        b, c, d, e, f = a + 2, a + 3, a + 5, a + 8, a + 9
+        sets_nothing(code[a]) && code[a] == code[b] && jump(code[a+1]) == c || continue
+        v, set = code[a].args[1], code[c+1]
+        code[c] === v && Meta.isexpr(set, :(=)) && set.args[2] === Core.SSAValue(c) || continue
+        w = set.args[1]
+        Meta.isexpr(code[d], :isdefined, 1) && code[d].args[1] === w && code[d+1] isa Core.GotoIfNot &&
+            code[d+1].cond === Core.SSAValue(d) && jump(code[d+1]) == e && code[d+2] isa Core.GotoNode &&
+            jump(code[d+2]) == f && sets_nothing(code[e]) && code[e].args[1] === w && code[f] === w || continue
+        outside = [i for i in eachindex(code) if !(a <= i <= f)]
+        into = [i for i in outside if a <= jump(code[i]) <= f]
+        length(into) == 2 && all(i -> code[i] isa Core.GotoIfNot, into) &&
+            sort!([jump(code[i]) for i in into]) == [a, b] || continue
+        any(i -> mentions(code[i], v) || mentions(code[i], w), outside) && continue
+        rewritten === code && (rewritten = copy(code))
+        behind = only(i for i in into if jump(code[i]) == a)
+        rewritten[behind] = Core.GotoIfNot(code[behind].cond, b)
+        rewritten[a:f] .= nothing
+    end
+    rewritten
+end
+
 # Julia lowers `for x in xs … end` to
 #
 #          @s = Base.iterate(%xs);       %1 = @s === nothing;  %2 = Base.not_int(%1);  goto exit if not %2
@@ -150,6 +193,9 @@ end
 #
 # `_lowered_simd` reads the two as `for x in r`, one of the orders that `@simd`
 # allows. Any other `while` stays refused.
+#
+# From Julia 1.14 on, a loop whose value is kept (`@inbounds for …`, or a `for` that ends a
+# function) has an exit for each of its two tests; `_lowered_loop_values` makes them one.
 #
 # It gives the variable's number where a pass sets a name that has to be set in
 # front of the loop, and `nothing` where a reachable jump goes back in any other way, a
@@ -382,7 +428,6 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
     control.cyclic_or_exceptional && !loops &&
         return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
-    reachable = control.visited
     captured = _lowered_captures(f)
     nargs = length(types) - length(captured)
     nfixed = m.isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
@@ -393,6 +438,8 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
         Core.svec()
     end
     code = _lowered_destructuring(ci.code, sparams)
+    control.cyclic_or_exceptional && (code = _lowered_loop_values(code))
+    reachable = control.cyclic_or_exceptional ? _lowered_control(code).visited : control.visited
     fors = control.cyclic_or_exceptional ? _lowered_loops(code, reachable, sparams, Int(m.nargs)) :
         Dict{Int,Any}()
     fors === nothing &&
