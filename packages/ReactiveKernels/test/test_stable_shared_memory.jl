@@ -281,6 +281,47 @@ end
     end
 end
 
+# The pass names the computed argument of a stored logistic. The name holds a
+# broadcast that is not computed yet: what counts is the array or number it reads.
+@kernel read_computed_argument(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* r)
+        x[1] = 3.0
+        t + x[1] + sum(log.(p))
+    end
+end
+@kernel read_computed_number(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* s)
+        x[1] = 3.0
+        t + x[1] + log.(p)
+    end
+end
+# This argument reads the array that is written.
+@kernel read_written_argument(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* x)
+        x[1] = 3.0
+        t + x[1] + sum(log.(p))
+    end
+end
+
+@testset "a computed argument of a logistic before a write" begin
+    stable(x) = LogExpFunctions.loglogistic(x)
+    for prepared in PREPARERS
+        r, s = [-400.0, 1.0], -400.0
+        @test prepared(read_computed_argument)(copy(r), s) ≈ 2sum(r) + 3 + sum(stable, 2r)
+        @test prepared(read_computed_number)(copy(r), s) ≈ 2sum(r) + 3 + stable(2s)
+        @test prepared(read_written_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 4Q)
+    end
+end
+
 # --- the pass itself: each body against the same statements run by Julia -------
 
 struct Holder

@@ -2956,6 +2956,13 @@ function _rw_reads_names!(names, x, bound::Vector{Symbol}, ctx, env)
     if x isa Symbol
         x in bound && return true
         haskey(env, x) || x in ctx.params || return _rw_resolve(x, @__MODULE__) isa Number
+        # The pass itself can name the dotted argument of a stored logistic
+        # (`_rw_logistic_argument`). That broadcast is not computed yet, so ask
+        # about what it reads, as where it stands inside the call.
+        if _rw_is_operand_name(x)
+            d = _rw_before(get(env, x, nothing))
+            _rw_fused(d) && return _rw_reads_names!(names, d, Symbol[], ctx, env)
+        end
         push!(names, x)
         return true
     end
