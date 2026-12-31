@@ -95,6 +95,97 @@ end
     @test held(zeros(0, 3))::Matrix{Bool} == falses(0, 1)
 end
 
+# Forced bounds checks can change the SIMD rounding of short columns on Julia 1.10.
+function same_square_sums(actual, expected)
+    if Base.JLOptions().check_bounds == 1
+        return size(actual) == size(expected) && isapprox(actual, expected; rtol = 1e-13)
+    end
+    isequal(actual, expected)
+end
+
+@kernel vector_column_squares(X::M, m::V) = begin
+    s = sum(abs2, X .- m; dims = 1)
+end
+@testset "column sums with one offset per row" begin
+    p = prepare(vector_column_squares)
+    q = prepare_nonallocating(vector_column_squares, ones(5, 60), ones(5))
+    for n in (5, 9, 12, 16, 17)
+        X = [sin(i * j) for i in 1:n, j in 1:60]
+        m = cos.(1:n)
+        expected = sum(abs2, X .- m; dims = 1)
+        @test same_square_sums(p(X, m), expected)
+        @test same_square_sums(q(X, m), expected)
+        @test allocated(q, (X, m)) == 0
+    end
+end
+
+# The offset can be declared first. A comma and a semicolon both introduce dims.
+@kernel column_squares(m::M, X::M) = begin
+    s = sum(abs2, X .- m, dims = 1)
+end
+@kernel row_squares(m::V, X::M) = begin
+    s = sum(abs2, X .- m; dims = 2)
+end
+@testset "squared differences along dimension $d" for (d, spec) in ((1, column_squares), (2, row_squares))
+    sample(n, k) = (d == 1 ? [cos(j) for _ in 1:1, j in 1:k] : cos.(1:n),
+                    [sin(i * j) for i in 1:n, j in 1:k])
+    p = prepare(spec)
+    q = prepare_nonallocating(spec, sample(10, 5)...)
+    # Base changes the order of addition above 16 rows and again above 1024.
+    for n in (0, 1, 2, 5, 15, 16, 17, 1024, 1025)
+        m, X = sample(n, 29)
+        for offset in (m, d == 1 ? reverse(X) : m[1:min(1, n)])
+            expected = sum(abs2, X .- offset; dims = d)
+            @test same_square_sums(p(offset, X), expected)
+            @test same_square_sums(q(offset, X), expected)
+            @test allocated(q, (offset, X)) == 0
+        end
+    end
+    # One row of X expands against all rows of m.
+    X = [sin(j * 1.1) for _ in 1:1, j in 1:60]
+    for n in (4, 8, 12, 16, 17)
+        m = d == 1 ? [cos(i * j) for i in 1:n, j in 1:60] : cos.(1:n)
+        expected = sum(abs2, X .- m; dims = d)
+        @test same_square_sums(p(m, X), expected)
+        @test same_square_sums(q(m, X), expected)
+        @test allocated(q, (m, X)) == 0
+    end
+    m, X = sample(23, 0)
+    @test same_square_sums(q(m, X), sum(abs2, X .- m; dims = d))
+    m, X = sample(23, 6)
+    bad = d == 1 ? m[:, 1:2] : m[1:2]
+    @test_throws DimensionMismatch p(bad, X)
+    @test_throws DimensionMismatch q(bad, X)
+    # Stress the alias check on both inputs with the kernel's own buffer.
+    a = q(m, X)
+    old = copy(a)
+    @test same_square_sums(q(m, a), sum(abs2, old .- m; dims = d))
+    @test isequal(a, old)
+    a = q(m, X)
+    offset = d == 1 ? a : vec(a)
+    old = copy(offset)
+    @test same_square_sums(q(offset, X), sum(abs2, X .- old; dims = d))
+    @test isequal(offset, old)
+end
+
+@kernel single_row_squares(X::M, m::M) = begin
+    s = sum(abs2, X .- m; dims = 2)
+end
+@testset "a singleton on either side of one row" begin
+    p = prepare(single_row_squares)
+    q = prepare_nonallocating(single_row_squares, ones(1, 60), ones(1, 1))
+    for k in (0, 1, 15, 16, 17, 60, 1023, 1024, 1025, 2050)
+        X = [sin(j * 1.1) for _ in 1:1, j in 1:k]
+        m = [cos(j) for _ in 1:1, j in 1:k]
+        for (x, b) in ((X, fill(cos(1.0), 1, 1)), (fill(sin(1.1), 1, 1), m))
+            expected = sum(abs2, x .- b; dims = 2)
+            @test same_square_sums(p(x, b), expected)
+            @test same_square_sums(q(x, b), expected)
+            @test allocated(q, (x, b)) == 0
+        end
+    end
+end
+
 @kernel lowest_squares(x::M) = begin
     (low, at) = findmin(x; dims = 2)
     out = sum(abs2, low)

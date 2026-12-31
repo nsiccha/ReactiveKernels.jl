@@ -1573,6 +1573,9 @@ end
     cache
 end
 
+@inline MutatingFunctions.apply!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
+        X::Matrix, m::Union{Vector,Matrix}) = ReactiveKernels._difference_sums(cache, op.dims, X, m)
+
 # `any` and `all` over a mask, or over a broadcast read entry by entry. The
 # result is a `BitArray` where the mask is one, as in Base.
 @inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
