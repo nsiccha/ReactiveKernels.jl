@@ -1,9 +1,12 @@
 # Reference-element vectors need an assignment bitmap as well as numerical
 # storage. Both are leaves of the loop/branch carry, so `isassigned` observes
 # the writes that actually ran. No Julia values are inspected to size a row.
+# `known_array` says that the array has the type `Array` in Julia too (`_jax_array_type`).
 mutable struct _JaxRowShape
     dims::Tuple{Vararg{Int}}
     stored::Bool
+    known_array::Bool
+    _JaxRowShape(dims, stored, known_array = true) = new(dims, stored, known_array)
 end
 struct _JaxRowView end
 mutable struct _JaxSlotLayout
