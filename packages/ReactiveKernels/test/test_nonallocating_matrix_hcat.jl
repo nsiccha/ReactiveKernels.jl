@@ -8,6 +8,24 @@ include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 const RK = ReactiveKernels
 const native_join = RK._ConcatenateStep(RK._native_hcat)
 
+# Registered Enzyme 0.13.244 refuses the gradient of a join of a matrix, a vector and a
+# transpose in Base's `_typed_hcat`, and allocates in the gradient of a join of slices. Both
+# also happen in 0.2.484, with more bytes. Enzyme's `dogfood` line with its own native library
+# has to give both gradients, in 0 bytes. A gradient that is given is checked with either Enzyme.
+const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
+# The value of the first gradient call, or `nothing` where registered Enzyme refuses it.
+function first_gradient!(ad, g, args)
+    try
+        first(ad_value_and_gradient!(ad, g, args...))
+    catch e
+        !ENZYME_REPAIRED && e isa Enzyme.Compiler.IllegalTypeAnalysisException || rethrow()
+        nothing
+    end
+end
+value_bytes(k::K, args::T) where {K,T} = (k(args...); @allocated k(args...))
+gradient_bytes(ad::A, g, args::T) where {A,T} =
+    (ad_value_and_gradient!(ad, g, args...); @allocated ad_value_and_gradient!(ad, g, args...))
+
 @testset "native matrix hcat fills a matching, independent destination" begin
     for n in (2, 18, 33, 40, 200)
         parts = ntuple(i -> fill(Float64(i), 3, 1 + iseven(i)), n)
@@ -48,12 +66,6 @@ end
     squares = sum(abs2, joined)
 end
 
-function column_bytes(k::K, ad::A, g, x, w) where {K,A}
-    k(x, w)
-    ad_value_and_gradient!(ad, g, x, w)
-    (@allocated k(x, w)), (@allocated ad_value_and_gradient!(ad, g, x, w))
-end
-
 @testset "native hcat reads a matrix, a vector and a transpose" begin
     x = [0.25i - 0.5j for i in 1:5, j in 1:3]
     w = [0.5i + 0.25j for i in 1:2, j in 1:4]
@@ -67,10 +79,18 @@ end
         ref[2:end, :] .= 2 .* tail
         ref[2:end, 1] .+= 2 .* a[2:end, 1]
         @test k(a, b) == expected
+        @test value_bytes(k, (a, b)) == 0
         g = fill(NaN, size(a))
+        found = first_gradient!(ad, g, (a, b))
+        if found === nothing
+            @test_broken false
+            continue
+        end
+        @test found == expected && g == ref
+        fill!(g, NaN)
         value, dest = ad_value_and_gradient!(ad, g, a, b)
         @test value == expected && dest === g && g == ref
-        @test column_bytes(k, ad, g, a, b) == (0, 0)
+        @test gradient_bytes(ad, g, (a, b)) == 0
         @test g == ref
     end
 end
@@ -102,12 +122,6 @@ end
     squares = sum(abs2, joined)
     prefixes = cumsum(joined; dims = 2)
     total = sum(prefixes)
-end
-
-function warm_bytes(k::K, ad::A, g, x) where {K,A}
-    k(x)
-    ad_value_and_gradient!(ad, g, x)
-    (@allocated k(x)), (@allocated ad_value_and_gradient!(ad, g, x))
 end
 
 nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
@@ -145,7 +159,8 @@ nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
             g = fill(NaN, size(a))
             value, dest = ad_value_and_gradient!(ad, g, a)
             @test value == expected && dest === g && g == ref
-            @test warm_bytes(k, ad, g, a) == (0, 0)
+            @test value_bytes(k, (a,)) == 0
+            @test gradient_bytes(ad, g, (a,)) == 0 skip = !ENZYME_REPAIRED
             @test g == ref && a == before
         end
         for a in (x[1:1, :], x[:, 1:1], repeat(x, 4, 3), x)
