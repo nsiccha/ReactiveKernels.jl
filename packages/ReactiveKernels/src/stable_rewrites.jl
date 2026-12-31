@@ -559,9 +559,10 @@ struct _RwContext
     program::Any                # the whole body's assignment and read counts and its
                                 # `local` declarations, before rewriting; those that
                                 # can round their value (`rounding`), the names
-                                # defined as such a local so far (`rounded`), and
-                                # whether the program asks for matrices, or the types
-                                # of its names (`asks`)
+                                # defined as such a local so far (`rounded`), whether
+                                # the program asks for matrices, or the types of its
+                                # names (`asks`), and the parameters to which it gives
+                                # one other value (`reassigned`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -1157,13 +1158,12 @@ function _rw_invalidate_rounded!(scope, raw::Symbol, rhs)
     end
 end
 
-function _rw_drop_stale!(scope, assigned)
+function _rw_drop_stale!(scope, ctx, assigned)
     since = _rw_since(scope.writes, assigned)
     since == typemax(Int) || _rw_drop_definitions!(scope, since)
     isempty(scope.readers) && return
-    # One assignment is enough: the name can be a parameter.
     for name in assigned
-        _rw_invalidate!(scope, name)
+        (get(ctx.counts, name, 0) >= 2 || name in ctx.program.reassigned::Set{Symbol}) && _rw_invalidate!(scope, name)
     end
 end
 
@@ -2523,7 +2523,7 @@ function _rw_enter_loop!(scope, ctx, assigned, hoisted)
             _rw_set!(scope, name, _RwOuter())
         end
     else
-        _rw_drop_stale!(scope, assigned)
+        _rw_drop_stale!(scope, ctx, assigned)
     end
 end
 
@@ -2878,7 +2878,7 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     for st in ex.args
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
-        _rw_drop_stale!(scope, _rw_assigned(scope.writes, st))
+        _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st))
         new = _rw_expr(st, ctx, scope)
         parts = _rw_name_operands(new, ctx, env)
         for part in (parts isa Tuple ? parts : copy(parts))
@@ -3843,11 +3843,16 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     scope = _RwScope()
     _rw_find_writes!(scope.writes, ast.args[2], _rw_binds!(Symbol[], ast.args[1]), recipes)
     counts = _rw_count!(Dict{Symbol,Int}(), ast.args[2], scope.writes)
-    params = Set{Symbol}()
+    # A parameter that the body assigns once has two values as well. A `let` that
+    # binds a parameter's name has a variable of its own.
+    params, reassigned = Set{Symbol}(), Set{Symbol}()
     for arg in ast.args[1].args
         name = arg isa Symbol ? arg :
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
-        name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
+        name === nothing && continue
+        assignments = _symbol_get(counts, name, 0)
+        assignments == 0 && push!(params, name)
+        assignments == 1 && _rw_rebinds(scope.writes.found, name, ast.args[2]) && push!(reassigned, name)
     end
     declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2])
     if asks isa Dict{Symbol,Any}
@@ -3859,7 +3864,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         asks = _RwTypes(ast.args[2], inputs)
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks,
+               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks, reassigned,
                origins = _RwOrigins(ast.args[1], ast.args[2]))
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)

@@ -79,6 +79,15 @@ const KEPT = [
     "a definition of the scope" => _block(A, :(let; local e; e = exp(a); log(e); end)),
 ]
 
+# The same for definitions that the caller supplies, here `held = exp(a)` and `a = given` of the
+# parameters: they hold until the program assigns that `a`, not the `a` of a scope.
+const SUPPLIED = [
+    (-800.0, "after a `let` that binds the name", _block(:(r = let a = 7.0; a; end), :(log(held) + 0 * r))),
+    (-800.0, "after a `let` with a `local a = 7`", _block(:(r = let; local a = 7.0; a; end), :(log(held) + 0 * r))),
+    (-Inf, "after `a = 7`", _block(:(a = 7.0), :(log(held) + 0 * a))),
+    (-Inf, "after a `catch a`", _block(:(try; throw(7.0); catch a; end), :(log(held)))),
+]
+
 _function(names, body) = :($(Expr(:tuple, names...)) -> $(deepcopy(body)))
 function _rewritten(names, body)
     view = RK._stable_view(Base.remove_linenums!(deepcopy(body)), collect(names), @__MODULE__)
@@ -100,6 +109,11 @@ end
     x = [-800.0, 1.0]
     @test _value(_function((:q,), body), x) == -Inf
     @test _value(_rewritten((:q,), body), x) == -800.0
+end
+
+@testset "the pass: a supplied definition: $name" for (value, name, body) in SUPPLIED
+    program = RK._stable_rewrites(_function((:a, :held), body), (), Dict{Symbol,Any}(:held => :(exp(a)), :a => :given))
+    @test Base.invokelatest(Core.eval(@__MODULE__, program), -800.0, exp(-800.0)) == value
 end
 
 # The non-allocating program is tested where its extension is loaded
