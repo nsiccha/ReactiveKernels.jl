@@ -29,6 +29,10 @@ are recorded in the git history only.
   name of that kernel. If a kernel object `D` with an endpoint `logpdf`, or a
   module `Mod` with a `@kernel child`, was also in scope, the call ran that
   kernel instead of the function in the given value. Recompute such results.
+  A kernel that has a value with the name of a distribution and also calls that
+  distribution, such as an input `beta` and `beta(a, b).logpdf(x)`, worked before
+  and now stops with a `MethodError`. Rename the value, or write the distribution
+  with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
 - **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
   or called through its module, as in `r = Mod.child(q)`, now gives the same
   program as a call by its name alone.** Before, the caller held it as an
