@@ -639,6 +639,39 @@ function _indexed_enough(loop, reads, entries, break_even)
             enough))
 end
 
+# Replacing an assignment stops _index_run_replace before it reaches
+# assignments in its arms. Use an already matched let in the unchanged arm
+# only under the same scalar guard. Leave the fallback and the input tree
+# alone, including any effects before a later assignment.
+function _indexed_arm_reads!(transformed, replacements)
+    for (parent, fast) in transformed
+        original = parent.args[2]
+        Meta.isexpr(original, :if, 3) && Meta.isexpr(fast, :if, 3) || continue
+        fast.args[1] === original.args[1] || continue
+        guard = replacements[parent].args[2].args[1]
+        Meta.isexpr(guard, :call, 3) && guard.args[1] == GlobalRef(Core, :isa) &&
+            guard.args[2] isa Symbol || continue
+        for i in (2, 3)
+            arm = fast.args[i]
+            Meta.isexpr(arm, :block) && arm === original.args[i] || continue
+            j = findfirst(x -> !(x isa LineNumberNode), arm.args)
+            j === nothing && continue
+            child = arm.args[j]
+            haskey(transformed, child) || continue
+            Meta.isexpr(child.args[2], :let) || continue
+            nested_guard = replacements[child].args[2].args[1]
+            isequal(guard, nested_guard) || continue
+            block = Expr(:block, arm.args...)
+            block.args[j] = Expr(:(=), child.args[1], transformed[child])
+            fast = Expr(:if, fast.args...)
+            fast.args[i] = block
+            transformed[parent] = fast
+            replacements[parent].args[2].args[2] = fast
+        end
+    end
+    nothing
+end
+
 function _indexed_loop(loop, available, definitions, statements, recipes, data_guard,
                        lanes)
     loop.head === :for && length(loop.args) == 2 || return nothing
@@ -756,6 +789,7 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
         transformed[statement] = rewritten
     end
     isempty(replacements) && return nothing
+    _indexed_arm_reads!(transformed, replacements)
     for (argument, (gather, keys, root)) in gathers
         original = statements[argument]
         bindings = Any[Expr(:(=), key, index) for (key, index) in _zip(keys, gather.args[2:end])]
