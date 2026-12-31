@@ -108,6 +108,11 @@ reports(text) = count("_rk_check(", text)
         @test native(-2.0, Float64[], [1.0]) ≈ log(2.0)
     end
     @test jax_has_checks(source)
+    # Other files look for a branch or a map in the model alone (`model_code`).
+    text, own = string(source), model_code(source)
+    @test occursin("\ndef _rk_vmap(", text) && occursin("\ndef _rk_cond(", text)
+    @test occursin("jax.vmap(", own) && occursin("jax.lax.cond(", own)
+    @test !occursin(r"_rk_(vmap|cond)\(|jax\.vmap\(cell, in_axes|jax\.lax\.cond\(predicate, ", own)
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
     else

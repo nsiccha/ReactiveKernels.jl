@@ -2,9 +2,26 @@
 
 ## Unreleased
 
+- The gradients that `gradient_kernel` makes for `q[1]`, `q[2:3]`, `effect[group]` and for plates
+  and branches with such reads can be printed by `jax_source`. Needs ReactiveKernelsJAX 0.1.54.
+- So can the gradients of loops and scans that carry a matrix from pass to pass. Needs
+  ReactiveKernelsJAX 0.1.61.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- The guide of `gradient_kernel` now says for more cases that a value which the result
+  does not use may be left out, and with it the error that it would throw. This can
+  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
+  argument that a helper does not read. The behaviour is the same as before.
+
+## 0.1.15
+
+- `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
+  solve with `.U` when `K` is data. It infers the type of the property from its
+  literal name, so assigning the triangle to a separate variable is optional.
+- When a getter on data can return several types, a branch on `typeof(h.weight)`
+  now sees the type the getter returned. Assuming the type of the stored field
+  could reverse the signs of both the value and the slope.
 
 ## 0.1.14
 

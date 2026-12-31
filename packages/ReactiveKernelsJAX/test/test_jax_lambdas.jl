@@ -661,14 +661,14 @@ end
                              (CallableTuples.with_colon, s),
                              (CallableTuples.two_recipes, abs(s)),
                              (CallableTuples.in_cells, sum(abs, xs) + 2s),
-                             (CallableTuples.in_helper, abs(s)))
+                             (CallableTuples.in_helper, abs(s)),
+                             (CallableTuples.called_in_place, abs(s)))
         source = jax_source(spec; have = :xs, want = :total)
         @test !occursin(r"<(function|type|record|tuple)", string(source))
         @test prepare(spec)(xs) ≈ expected
         rk_jax_available() &&
             @test rk_jax_evaluate(source, :kernel, (xs,)).value ≈ expected
     end
-    @test_throws "t[1]" jax_source(CallableTuples.called_in_place; have = :xs, want = :total)
 end
 
 end # module JAXLambdaTests

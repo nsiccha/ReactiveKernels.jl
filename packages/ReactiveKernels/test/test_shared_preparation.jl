@@ -360,7 +360,7 @@ end
 end
 
 module FirstRebindingFixture
-using ReactiveKernels
+using ReactiveKernels, Test
 square(data) = data .^ 2
 @kernel warm(data, q) = begin
     b = square(data)
@@ -372,6 +372,33 @@ end
     scaled = 2 .* b
     total = sum(scaled .* q)
     return total
+end
+
+# The result vector is also in the storage table. The box for an immutable
+# table can disappear while its mutable contents are still reachable.
+function binding_refs(kernel)
+    refs = WeakRef[]
+    for value in kernel.constants
+        value === nothing && continue
+        push!(refs, WeakRef(value))
+        if value isa ReactiveKernels._BoundStorage
+            push!(refs, WeakRef(value.groups), WeakRef(value.arrays))
+            append!(refs, WeakRef(x) for x in value.arrays)
+        end
+    end
+    refs
+end
+
+function check_released(cache, refs)
+    @test !isempty(refs)
+    GC.@preserve cache begin
+        GC.gc()
+        GC.gc()
+        @test length(cache) > 0
+        for ref in refs
+            @test ref.value === nothing
+        end
+    end
 end
 end
 
@@ -405,16 +432,15 @@ end
     # Neither a template nor an entry keeps the values of the binding it was
     # built from: a dropped kernel's hoisted data is collectable while the
     # cache lives on.
-    function first_binding_hoisted(cache)
+    @noinline function first_binding_hoisted(cache)
         kernel = prepare!(cache, F.fresh; have = (:data, :q), want = :scaled,
                           bound = (; data = [4.0, 5.0]))
-        WeakRef(only(value for value in kernel.constants if value !== nothing))
+        F.binding_refs(kernel)
     end
     hoisted = first_binding_hoisted(cache)
     @test prepare!(cache, F.fresh; have = (:data, :q), want = :scaled,
                    bound = (; data = [1.0, 1.0]))(q) == [2.0, 2.0]
-    GC.gc(); GC.gc()
-    @test hoisted.value === nothing
+    F.check_released(cache, hoisted)
 end
 
 module PrefixProgramsFixture
@@ -655,16 +681,17 @@ end
     @test h.preparations === nothing
 
     # Rebinding through the graph keeps no binding's data either.
-    function plain_first_binding_hoisted()
+    @noinline function plain_first_binding_hoisted()
         kernel = prepare(FirstRebindingFixture.fresh; have = (:data, :q),
                          want = :scaled, bound = (; data = [6.0, 7.0]))
-        WeakRef(only(value for value in kernel.constants if value !== nothing))
+        FirstRebindingFixture.binding_refs(kernel)
     end
     hoisted = plain_first_binding_hoisted()
+    graph_cache = FirstRebindingFixture.fresh.graph.preparations.cache
     @test prepare(FirstRebindingFixture.fresh; have = (:data, :q), want = :scaled,
                   bound = (; data = [1.0, 2.0]))([0.0, 0.0]) == [2.0, 8.0]
-    GC.gc(); GC.gc()
-    @test hoisted.value === nothing
+    FirstRebindingFixture.check_released(graph_cache, hoisted)
+    @test FirstRebindingFixture.fresh.graph.preparations.cache === graph_cache
 end
 
 module DeclaredBoundFixture

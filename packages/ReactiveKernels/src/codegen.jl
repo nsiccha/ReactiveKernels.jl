@@ -3077,15 +3077,22 @@ end
 # asked for only where a check alone reads an operand.
 function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[];
                                       value_types = nothing)
-    changed = false
+    replaced = Recipe[]
     for (index, r) in enumerate(recipes)
         r === nothing && continue
         trimmed = _plate_without_unread_operands(g, r; value_types)
         trimmed === nothing && continue
         recipes[index] = trimmed
-        changed = true
+        push!(replaced, r)
     end
-    changed || return false
+    isempty(replaced) && return false
+    # A bound constant that no recipe read before stays: a later step finds it in
+    # the plan (`_own_bound_return!`). All other work that nothing reads goes, also
+    # what an earlier pass left behind.
+    reads = Set{ValueId}()
+    for r in Iterators.flatten((recipes, replaced))
+        r === nothing || union!(reads, _operand_ids(g, r.inputs))
+    end
     read = Set(canon_id(g, v.id) for v in want)
     produced = _output_ids(g, recipes)
     checked = Dict{ValueId,Vector{InputCheck}}()
@@ -3100,7 +3107,8 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     for index in reverse(eachindex(recipes))
         r = recipes[index]
         r === nothing && continue
-        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs))
+        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs)) ||
+                r.op isa _BoundConstant && !_any_of(in(reads), _operand_ids(g, r.outputs))
             union!(read, _operand_ids(g, r.inputs))
             for v in r.outputs
                 foreach(read_arguments!, get(checked, canon_id(g, v.id), InputCheck[]))
@@ -9558,11 +9566,12 @@ end
 # it (`_nonallocating_program`). Any other plate allocates its output.
 # `results` and `excluded`: those of `_plate_lane_values`.
 function _plate_lane_types(p::Plan, have_types; results::Bool = false, excluded = ())
-    types = _nonalloc_value_types(p, have_types)
+    computed = Dict{ValueId,Any}()
+    types = _nonalloc_value_types(p, have_types, computed)
     laned = Pair{ValueId,Pair{Symbol,Type}}[]
     for v in _plate_lane_values(p; results, excluded)
         cid = canon_id(p.graph, v.id)
-        A = get(types, cid, Any)
+        A = get(computed, cid, get(types, cid, Any))
         A isa Type && A <: Array && isconcretetype(A) || continue
         push!(laned, cid => (gensym(Symbol(v.name, :_plate_lane)) => A))
     end
@@ -14913,7 +14922,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
-    _own_bound_return!(native_ast, recipes)
+    _own_bound_return!(native_ast, recipes, lowered_plan)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)

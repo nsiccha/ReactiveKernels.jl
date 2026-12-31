@@ -417,7 +417,7 @@ end
 # Leave questions about the representation and further user calls to Julia.
 function _plain_array_method(@nospecialize(f), method, known)
     S = method.sig
-    guard = _TracedMethod{S,0}(_AsksFor{false}())
+    guard = _TracedMethod{S,0}(_Unmarked())
     Base.issingletontype(typeof(f)) && isconcretetype(S) && !Base.hasgenerator(method) || return guard
     types = Base.tail(fieldtypes(S))
     any(T -> T <: Array, types) && all(T -> T <: Union{Number,Array{<:Number}}, types) || return guard
@@ -461,7 +461,7 @@ end
 _with_keywords(@nospecialize(f), known) = _sources_of(f, known, _traceable_keyword_source).methods
 _all_methods(@nospecialize(f), known) = Any[_sources_of(f, known).methods; _with_keywords(f, known)]
 function _device_source(names, body, mod, signature, given, more, result, call = nothing)
-    body = _plain_macros(body)
+    body = _plain_macros(_record_types(body, mod))
     read = _read_source(body, mod, names, given, signature)
     (; names, body, mod, signature, given, more, result, read, call)
 end
@@ -606,6 +606,7 @@ _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol
 # In place of the code of a method that asks for a type and has no code for the arena: with an
 # array of one it needs Julia's own.
 struct _AsksFor{Entries} end
+struct _Unmarked end
 _name_count(m) = m.more ? -length(m.names) : length(m.names)
 _asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signature,_name_count(m)}(asks, m.call))
 # What a method asks where its code stays as it is: 0 nothing, 1 the type of the entries of an
@@ -649,8 +650,21 @@ end
 # The mention of such a function that code for the arena has left as it was, as in `f(; x = q)` and
 # `g(f, q)`: there it runs as in Julia, on what the slot has.
 _still_asks(code, mod, own, captures, known) = _found_in_code(_names_asking(known), _without_traced(code), mod, own, captures)
-_without_traced(ex) = !(ex isa Expr) ? ex : Meta.isexpr(ex, :call) && any(f -> ex.args[1] == GlobalRef(@__MODULE__, f), (:_call_traced, :_bound_traced)) ?
-    Expr(:call, ex.args[1:3]..., nothing, map(_without_traced, ex.args[5:end])...) : Expr(ex.head, map(_without_traced, ex.args)...)
+function _without_traced(ex)
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :call) && !isempty(ex.args)
+        if any(f -> ex.args[1] == GlobalRef(@__MODULE__, f), (:_call_traced, :_bound_traced))
+            return Expr(:call, ex.args[1:3]..., nothing, map(_without_traced, ex.args[5:end])...)
+        end
+        # julias_applicable checks the method table with Julia's types.
+        # It never calls the named function. Still scan all computations.
+        if ex.args[1] == GlobalRef(ProceduresDevice, :julias_applicable) && length(ex.args) >= 2 &&
+                (ex.args[2] isa Union{Symbol,GlobalRef,Function} || ex.args[2] isa QuoteNode && ex.args[2].value isa Function)
+            return Expr(:call, ex.args[1], nothing, map(_without_traced, ex.args[3:end])...)
+        end
+    end
+    Expr(ex.head, map(_without_traced, ex.args)...)
+end
 # With `Entries`, it asks for the type of the entries only, by a name that `where` binds.
 @inline _asks_of(::_AsksFor{false}, arguments) = _given_ours(arguments)
 @inline _asks_of(::_AsksFor{true}, arguments) = _have_ours(typeof(arguments))
@@ -713,6 +727,10 @@ _only_julias(signature, has = _has_julias) = any(has, Base.unwrap_unionall(signa
 @inline function (t::_TracedFunction)(arena, arguments::Vararg{Any,N}) where {N}
     method = _method_called(t, arguments...)
     method === nothing && return ProceduresDevice.called(arena, t.f, arguments...)
+    if method.code isa _Unmarked
+        _given_ours(arguments) && ProceduresDevice._needs_julias("a plain function asks for a type of an array in an item's storage. To give its code to the kernel, mark that function `@traceable`")
+        return ProceduresDevice.called(arena, t.f, arguments...)
+    end
     method.code isa _AsksFor && return _asks_of(method.code, arguments) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
     given = (_type_arguments(t.f, method, arguments...)..., _formals(method, arguments)...)
     # What Base has for a `Vector` only fails for sure with another array. Where a plain call

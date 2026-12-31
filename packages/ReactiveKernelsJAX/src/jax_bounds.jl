@@ -8,10 +8,13 @@
 
 # Whether integer `indices` lie in `A`, one test per index: each against its
 # axis, or one index against the length, as it counts the entries in
-# column-major order. `f` is the function an error names.
+# column-major order. `f` is the function an error names. An index of `checkbounds`
+# can also be a range with ends that are known (`_jax_range_end`).
 function _jax_bounds_tests(ctx::_JaxContext, f, A::_PyVal, indices::Vector{_PyVal})
     T = _jax_argument_type(A)
-    for i in indices
+    ends = _vector(i -> f === checkbounds ? _jax_index_ends(ctx, i) : nothing, Any, indices)
+    for (i, e) in _zip(indices, ends)
+        e === nothing || continue
         i.T === Bool && _jax_bool_index_error(ctx, i.code)
         i.T isa Type && i.T <: Integer ||
             _jax_error("`", f, "` of a `", T, "` with an index of type `", _jax_argument_type(i),
@@ -23,16 +26,29 @@ function _jax_bounds_tests(ctx::_JaxContext, f, A::_PyVal, indices::Vector{_PyVa
     _vector(Tuple{_PyVal,_PyVal}, enumerate(indices)) do (d, i)
         n = length(indices) == 1 ? _jax_call(ctx, length, _PyVal[A]) :
             _jax_call(ctx, size, _PyVal[A, _jax_literal(d)])
+        if ends[d] !== nothing
+            # Julia looks at the two ends. A range without entries lies in every array.
+            lo, hi = ends[d]
+            return _PyVal("((" * hi.code * " < " * lo.code * ") | ((" * lo.code * " >= 1) & (" * hi.code * " <= " *
+                          n.code * ")))", Bool, lo.static && hi.static && n.static), n
+        end
         at = _jax_tested_index(ctx, i).code
         _PyVal("((" * at * " >= 1) & (" * at * " <= " * n.code * "))", Bool, i.static && n.static), n
     end
+end
+# The first and the last index of the range `r`, or `nothing`.
+function _jax_index_ends(ctx::_JaxContext, r::_PyVal)
+    r.T isa Type && r.T <: AbstractUnitRange || return nothing
+    lo, hi = _jax_range_end(ctx, first, r), _jax_range_end(ctx, last, r)
+    lo === nothing || hi === nothing ? nothing : (lo, hi)
 end
 _jax_all_tests(tests) = length(tests) == 1 ? first(only(tests)) :
     _PyVal("(" * join((t.code for (t, _) in tests), " & ") * ")", Bool, all(t.static for (t, _) in tests))
 
 # Indices that a test and a read both use.
 _jax_bound_indices!(ctx::_JaxContext, indices) =
-    _PyVal[_jax_int_literal(i) ? i : _jax_bind!(ctx, :index, _jax_tested_index(ctx, i)) for i in indices]
+    _PyVal[_jax_int_literal(i) || i.T isa Type && i.T <: AbstractUnitRange ? i :
+           _jax_bind!(ctx, :index, _jax_tested_index(ctx, i)) for i in indices]
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(checkbounds), args::Vector{_PyVal})
     length(args) >= 3 && _jax_type_of_value(first(args)) === Bool && _jax_is_array(args[2].T) ||

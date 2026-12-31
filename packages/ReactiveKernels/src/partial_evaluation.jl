@@ -1855,6 +1855,23 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     (; inner, selected, residual, frontier, types, readable, keys, shared)
 end
 
+# When the residual checks a child call, it already reads the child's
+# cached result through the entry marker. Rebuild both identities there
+# instead of storing a second column for the exit. A typed assignment
+# can convert its input, so it must keep its own result.
+function _partial_cached_call_entry(inner, exit, owned, frontier_ids)
+    _call_exit(exit) && exit.op === identity || return nothing
+    _assigned_type(only(exit.outputs)) === Any || return nothing
+    g = inner.graph
+    marker = canon_id(g, only(exit.inputs).id)
+    marker in owned && return nothing
+    entry = get(inner.producer, marker, nothing)
+    entry === nothing && return nothing
+    _kernel_call_boundary(entry) && entry.cse_key[2] === :entry &&
+        entry.op === identity && _assigned_type(only(entry.outputs)) === Any || return nothing
+    canon_id(g, only(entry.inputs).id) in frontier_ids ? entry : nothing
+end
+
 # Everything `_partial_plate_recipe` decides before it evaluates a cell
 # recipe: the split and speculated cell (`inner`, `speculative`, `readable`),
 # the cell recipes run at bind time (`selected`) and their cell types, the
@@ -1954,6 +1971,13 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         for r in selected
             cid = canon_id(inner.graph, only(r.outputs).id)
             T = cell_types[cid]
+            if cid in frontier_ids && cid != want_id
+                entry = _partial_cached_call_entry(inner, r, owned, frontier_ids)
+                if entry !== nothing
+                    push!(uncached, entry.id, r.id)
+                    continue
+                end
+            end
             # A written literal can feed a cached computation and still be
             # inlined in the live cell without reading a cache slot.
             if cid in frontier_ids && cid != want_id && _partial_written_literal(r) &&
@@ -3520,7 +3544,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             end
             _check_bound_inputs(q, boundary, hoisted)
             residual = last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
-            return _bound_result_plan(residual, value_tuple)
+            return _bound_result_plan(residual, value_tuple, q)
         end
     end
 end
