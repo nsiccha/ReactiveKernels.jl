@@ -158,6 +158,8 @@ function see_all!(found, m, g)
 end
 "Whether a method for `f` with operands of these `types` would take the place of Julia's own, which does not come back afterwards before Julia 1.12."
 takes_julias_place(f, types) = VERSION < v"1.12" && hasmethod(f, Tuple{types...}) && which(f, Tuple{types...}).sig == Tuple{typeof(f),types...}
+"Whether `@kernel` refused a write into `q`. A `copy` of the author's may give the array itself, so what it gives is not written into."
+refuses_a_write(e) = e isa ArgumentError && startswith(e.msg, "@kernel: ") && occursin("` writes into `q`, an input of the kernel.", e.msg)
 "Every variant of `line` with its verdict. The line as it stands is no variant."
 function variants(line)
     m = a_module()
@@ -175,7 +177,11 @@ function variants(line)
         # `nameof(:)` is `Colon`, a type of Julia's, and `Colon(xs...) = …` alone adds a constructor to that from Julia 1.12 on, which stays.
         try Core.eval(own, :(function $name end)); Core.eval(own, :($name(xs...) = $other($f(xs...)))); Core.eval(own, :(using LinearAlgebra)); name === :sin || Core.eval(own, :(by_entry(x) = sin(x) * x)) catch; continue end
         late(getglobal, own, name) === f && error("this module has no `", name, "` of its own, but a method for Julia's")
-        k, p = a_kernel(own, line)
+        k, p = try a_kernel(own, line) catch e
+            name === :copy && refuses_a_write(e) || rethrow()
+            push!(rows, "own `copy`" => :refused)
+            continue
+        end
         push!(rows, "own `$name`" => verdict(k, p))
     end
     g = try gradient_of(kernel) catch e
