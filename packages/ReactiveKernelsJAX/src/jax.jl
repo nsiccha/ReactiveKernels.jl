@@ -2003,14 +2003,16 @@ function _jax_own_locals(ctx::_JaxContext, ex, bound = ())
     own = filter!(_jax_scope_assigned!(Set{Symbol}(), ex)) do n
         !haskey(ctx.locals, n) && !_jax_has_capture(ctx, n) && _jax_unbound_reason(ctx, n) === nothing
     end
-    setdiff!(_jax_declared_locals!(own, ex), bound)
+    _jax_declared_locals!(own, ex)
+    _each(n -> delete!(own, n), bound)
+    own
 end
 # `names` start without a value. An outer local, a capture and a global of the
 # same name are other variables, which the scope does not see.
 const _JAX_UNASSIGNED = "may be read before it is assigned, where Julia raises UndefVarError. " *
     "Give it a value where it is declared, or before the conditional or loop that assigns it"
 function _jax_unassigned!(ctx::_JaxContext, names)
-    for n in names
+    _each(names) do n
         delete!(ctx.locals, n)
         push!(ctx.unbound, _JaxUnbound(n, ctx.scope, _JAX_UNASSIGNED))
     end
