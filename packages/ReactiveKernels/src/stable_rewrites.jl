@@ -3146,8 +3146,9 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
             # A rounding local goes with the definition of the value that it got.
-            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition, T === nothing ? nothing : value) :
-                _rw_define!(scope, a[1], kept.definition, value)
+            arguments = _rw_argument_reads(value, ctx)
+            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition, T === nothing ? arguments : value) :
+                _rw_define!(scope, a[1], kept.definition, arguments === nothing ? value : Expr(:tuple, value, arguments))
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end
@@ -3664,6 +3665,26 @@ function _rw_logistic_argument(ex, ctx::_RwContext)
     length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
 end
 
+# What `value` reads through such names, or `nothing` where it has none. The name can
+# hold a broadcast that is not computed yet, or a view, so a write into an array that
+# its own definition reads ends the definition of `value` too.
+function _rw_argument_reads(value, ctx::_RwContext)
+    isempty(ctx.program.arguments::Set{Symbol}) && return nothing
+    reads = _rw_argument_reads!(Any[], value, ctx, false)
+    isempty(reads) ? nothing : Expr(:tuple, reads...)
+end
+function _rw_argument_reads!(reads, ex, ctx::_RwContext, inside::Bool)
+    if ex isa Symbol
+        inside && push!(reads, ex)
+        # An operand of the argument can have a name of the pass as well.
+        (inside ? _rw_is_operand_name(ex) : ex in ctx.program.arguments::Set{Symbol}) || return reads
+        foreach(v -> _rw_argument_reads!(reads, v, ctx, true), get(_rw_origins(ctx).values, ex, ()))
+    elseif ex isa Expr && !(ex.head in (:quote, :inert, :meta))
+        foreach(a -> _rw_argument_reads!(reads, a, ctx, inside), ex.args)
+    end
+    reads
+end
+
 # Whether `ex` holds an undotted call of one of the rules' inner functions over
 # an operand that is neither a literal nor a name.
 function _rw_hides_operand(ex, ctx::_RwContext)
@@ -3799,6 +3820,7 @@ function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     bc = _rw_logistic_argument(ex, ctx)
     if bc !== nothing
         x = _rw_name!(group, bc.args[3], ctx)
+        push!(ctx.program.arguments::Set{Symbol}, x)
         return Expr(:call, ex.args[1:end-1]..., Expr(:call, bc.args[1], bc.args[2], x))
     end
     # A step that fills a reused array keeps its places in the program's tables:
@@ -4292,7 +4314,8 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     end
     typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks,
+               declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(),
+               arguments = Set{Symbol}(), asks,
                origins, dense)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)

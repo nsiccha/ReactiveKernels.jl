@@ -322,6 +322,62 @@ end
     end
 end
 
+# Only `x` names the array here, so the write ends just the definitions that read `x`.
+# The name of the argument holds a broadcast over `x` or shares its storage.
+const WRITTEN_ARGUMENTS = (
+    (:product, :(logistic.(2 .* x))), (:view, :(logistic.(view(x, 1:2)))),
+    (:same, :(logistic.(identity(x)))), (:vec, :(logistic.(vec(x)))),
+    (:bound_view, :(let u = view(x, 1:2); logistic.(2 .* u); end)),
+)
+for (name, stored) in WRITTEN_ARGUMENTS, (kind, last) in ((:log, :(sum(log.(p)))), (:complement, :(sum(log.(1 .- p)))))
+    @eval @kernel $(Symbol(:written_, name, :_, kind))(q::Vector{Float64}) = begin
+        y = begin
+            x = 2 .* q
+            p = $(deepcopy(stored))
+            x[1] = 3.0
+            $(deepcopy(last))
+        end
+    end
+end
+# A definition over the stored logistic, and a typed one.
+@kernel written_minus(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        m = 1 .- logistic.(2 .* x)
+        p = logistic.(2 .* x)
+        n = 1 .- p
+        x[1] = 3.0
+        sum(log.(m)) + sum(log.(n))
+    end
+end
+@kernel written_typed(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        local p::Vector{Float64}
+        p = logistic.(2 .* x)
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+
+@testset "a write into the array that a stored logistic's argument reads" begin
+    lp(x) = log(logistic(x))
+    lc(x) = log(1 - logistic(x))
+    for (name, _) in WRITTEN_ARGUMENTS
+        x = (name in (:product, :bound_view) ? 4 : 2) .* Q
+        @testset "$name" begin
+            for (kind, f) in ((:log, lp), (:complement, lc)), prepared in PREPARERS
+                k = getfield(@__MODULE__, Symbol(:written_, name, :_, kind))
+                @test prepared(k)(copy(Q)) ≈ sum(f, x) rtol = 1e-14
+            end
+        end
+    end
+    for prepared in PREPARERS
+        @test prepared(written_minus)(copy(Q)) ≈ 2sum(lc, 4Q) rtol = 1e-14
+        @test prepared(written_typed)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
+    end
+end
+
 # --- the pass itself: each body against the same statements run by Julia -------
 
 struct Holder
