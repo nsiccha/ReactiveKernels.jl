@@ -258,7 +258,7 @@ end
     end
 end
 
-# The advice for other writes, `y = begin a = copy(x); … end`, is what these authors wrote.
+# These authors wrote `b = copy(x)`, so the advice has to name the function, not only a new array.
 module ReassignableNames
 using ReactiveKernels
 copy = Base.copy
