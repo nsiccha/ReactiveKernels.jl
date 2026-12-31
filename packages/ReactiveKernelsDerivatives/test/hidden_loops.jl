@@ -246,14 +246,18 @@ ReactiveKernels.@traceable waves(x, y) = (sc = sincos(y); sc[1] * x + sc[2] * x^
 end
 end # module
 
-# `prepare_nonallocating` of the core throws ("deepcopy of Modules") for the gradients of
-# the kernels here that call `poly`: it cannot copy the power `yi^j`, whose exponent is a
-# variable. `check` calls it as well, so these are compared with `prepare` alone.
+# Up to core 0.2.346 `prepare_nonallocating` threw ("deepcopy of Modules") for the gradients of
+# the kernels here that call `poly`: it could not copy the power `yi^j`, whose exponent is a
+# variable. Unlike `check`, this one goes on where the Enzyme of the run refuses a kernel.
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 same_as_enzyme(kernel, q, y; name, active = :q) = @testset "$name" begin
-    value, slopes = prepare(gradient_kernel(kernel; active, want = :lp))(q, y)
+    slope = gradient_kernel(kernel; active, want = :lp)
+    value, slopes = prepare(slope)(q, y)
     density = prepare(extract(kernel; want = :lp))
     @test isapprox(value, density(q, y); atol = 1e-13) && size(slopes) == size(active === :q ? q : y)
+    reusing = prepare_nonallocating(slope)
+    @test isequal(reusing(q, y), (value, slopes))
+    @test allocated(reusing, (q, y)) == 0
     true_ones = difference((a...) -> density(a...), (q, y), active === :q ? 1 : 2)
     @test close_to(slopes, true_ones; tolerance = 1e-8)
     theirs = ask_enzyme(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp), q, y)

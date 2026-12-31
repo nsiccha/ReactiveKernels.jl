@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.18
+
+- `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
+  `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
+  Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
+
+## 0.1.17
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
 ## 0.1.16
 
 - `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
