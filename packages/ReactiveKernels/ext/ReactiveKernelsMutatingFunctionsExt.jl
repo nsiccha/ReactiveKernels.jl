@@ -1587,6 +1587,11 @@ end
 
 @inline MutatingFunctions.apply!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
         X::Matrix, m::Union{Vector,Matrix}) = ReactiveKernels._difference_sums(cache, op.dims, X, m)
+# Take the two arrays by name, as for `_MatMulStep`. The generic `apply_fixed!!`
+# passes them on as one tuple, which a gradient on Julia 1.10 allocates on
+# every call: 64 bytes with a vector `m`, 96 with a matrix.
+@inline MutatingFunctions.apply_fixed!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
+        X::Matrix, m::Union{Vector,Matrix}) = MutatingFunctions.apply!!(cache, op, X, m)
 
 # `any` and `all` over a mask, or over a broadcast read entry by entry. The
 # result is a `BitArray` where the mask is one, as in Base.

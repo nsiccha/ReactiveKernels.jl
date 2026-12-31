@@ -186,6 +186,51 @@ end
     end
 end
 
+@kernel vector_total_1(X::M, m::V) = begin
+    s = sum(abs2, X .- m; dims = 1)
+    total = sum(sin, s)
+end
+@kernel vector_total_2(X::M, m::V) = begin
+    s = sum(abs2, X .- m; dims = 2)
+    total = sum(sin, s)
+end
+@kernel matrix_total_1(X::M, m::M) = begin
+    s = sum(abs2, X .- m; dims = 1)
+    total = sum(sin, s)
+end
+@kernel matrix_total_2(X::M, m::M) = begin
+    s = sum(abs2, X .- m; dims = 2)
+    total = sum(sin, s)
+end
+# The slopes are checked with either Enzyme, the bytes with its `dogfood` line and own library.
+const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
+gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient!(ad, g, args...)
+@testset "gradient of squared differences along dimension $d, $name" for (name, spec, d, m) in (
+        ("a vector", vector_total_1, 1, cos.(1:17)),
+        ("a vector", vector_total_2, 2, cos.(1:17)),
+        ("one row", matrix_total_1, 1, [cos(j) for _ in 1:1, j in 1:5]),
+        ("one row", matrix_total_2, 2, [cos(j) for _ in 1:1, j in 1:5]),
+        ("a full matrix", matrix_total_1, 1, [cos(i + 2j) for i in 1:17, j in 1:5]),
+        ("a full matrix", matrix_total_2, 2, [cos(i + 2j) for i in 1:17, j in 1:5]))
+    X = [sin(i * j) for i in 1:17, j in 1:5]
+    D = X .- m
+    s = sum(abs2, D; dims = d)
+    dX = 2 .* D .* cos.(s)
+    # An entry of `m` that stands for several entries collects their slopes.
+    dm = m isa Vector ? -vec(sum(dX; dims = 2)) : size(m) == size(X) ? -dX : -sum(dX; dims = 1)
+    k = prepare_nonallocating(spec, X, m; want = :total)
+    for (active, slope) in ((:X, dX), (:m, dm))
+        ad = prepare_ad(k, AutoEnzyme(), X, m; active)
+        g = similar(slope)
+        for _ in 1:2
+            fill!(g, NaN)
+            value, _ = ad_value_and_gradient!(ad, g, X, m)
+            @test value ≈ sum(sin, s) && g ≈ slope
+        end
+        @test gradient_bytes(ad, g, (X, m)) == 0 skip = !ENZYME_REPAIRED
+    end
+end
+
 @kernel lowest_squares(x::M) = begin
     (low, at) = findmin(x; dims = 2)
     out = sum(abs2, low)
