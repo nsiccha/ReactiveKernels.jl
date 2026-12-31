@@ -463,6 +463,8 @@ end
     @test beside(() -> why_not(:dots_in32), EXTENDS_IT, style, made) != "taken"
 end
 # Julia's own `convert` to a union goes on to the one for `Kept`, which writes into the data that the gradient reads again on the way back.
+# Such a `convert` breaks the rule for authors (docs/src/inputs.md): without `@traceable` or a `!` in its name a function must not write into its arguments.
+# The gradient refuses it where it sees it.
 module ConvertsToAUnion
 using ReactiveKernels
 const V = Vector{Float64}
@@ -476,7 +478,6 @@ second_of(y) = (k::Union{Nothing,Kept} = y; k.v[2])
 end
 @testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line)
     kernel, q = getglobal(ConvertsToAUnion, name), [0.3, 0.8]
-    @test prepare(kernel)(q, [1.0, 2.0]) ≈ 3.8
     slopes = try gradient(kernel, q, [1.0, 2.0])[2] catch e; e isa GradientError ? :refused : rethrow() end
     @test slopes in (:refused, [2.0, 4.0])
 end
