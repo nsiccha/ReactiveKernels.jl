@@ -36,6 +36,10 @@ are recorded in the git history only.
 - **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) stopped with an
   `EnzymeRuntimeActivityError` on a function that captures the data of a kernel with a
   `scan`. Julia again compiles such a kernel into the code that calls it.
+- **Fixed:** since 0.2.472, a WebGPU shader of a kernel with `logsumexp` was refused, with "never
+  gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
+  on Julia's own arrays, with an allocation for each item. The same held for every function
+  with a method from `@deprecate`.
 
 ## 0.2.494
 
