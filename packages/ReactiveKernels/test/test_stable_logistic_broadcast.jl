@@ -636,14 +636,22 @@ end
     end
 end
 
+# Julia compiles a prepared kernel into its caller, and there an array whose only
+# reader is a dropped result can vanish. So each call stays one and its result is kept.
+@noinline kept_call(k::K, x) where {K} = k(x)
+@noinline function kept_calls(k::K, x, n) where {K}
+    for _ in 1:n
+        Base.donotdelete(kept_call(k, x))
+    end
+end
 function reused_bytes(k::K, x) where {K}
-    k(x)
-    k(x)
-    @allocated k(x)
+    kept_calls(k, x, 2)
+    @allocated kept_calls(k, x, 10)
 end
 @testset "the ordinary reused array needs no allocations" begin
     for n in (8, 1000)
         x = fill(-2.0, n)
+        @test reused_bytes(x -> sum(logistic.(x)), x) >= 10 * sizeof(x)
         @test reused_bytes(prepare_nonallocating(log_probability, x), x) == 0
     end
 end
