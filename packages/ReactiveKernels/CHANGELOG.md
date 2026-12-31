@@ -27,8 +27,9 @@ are recorded in the git history only.
 - A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
   `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
   `x` that it reads, in a program that also calls functions of your own. The prepared
-  program stopped with an `UndefVarError` where some cells were outside the law's
-  support and others inside, and `type_stability = :error` refused its gradient.
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
 
 ## 0.2.495
 

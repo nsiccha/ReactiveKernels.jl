@@ -1891,5 +1891,35 @@ end
     @test gradient ≈ slopes
     @test gradient ≈ [1 / 3, 1 / 3, -1.3, -0.6, -1.5]
 end
+# Two arms that each take such a logarithm: here the name had no value at any input.
+@kernel copied_in_arms(u::AbstractVector{Float64}, levels::Vector{String}) = begin
+    first::Int = length(levels) + 1
+    last::Int = first + 2
+    a::Float64 = per_level(u[1], first)
+    b::Float64 = per_level(u[2], first)
+    lp = plate(view(u, first:last)) do c
+        t = exp(c)
+        if c > 0.2
+            v = log(t)
+            -0.5 * v^2 - v
+        else
+            w = log(t)
+            -0.125 * (w - 0.5)^2 - w
+        end
+    end
+    total::Float64 = a + b + sum(lp)
+    return total
+end
+@testset "two arms each have the copy that their stable form reads" begin
+    k, literal = (prepare(copied_in_arms; bound = (; levels = ["a", "b"]), simplify) for simplify in (true, false))
+    u = [0.1, 0.2, 0.3, -0.4, 0.5]
+    @test isempty(findings(k, (Vector{Float64},)))
+    @test k(u) ≈ literal(u) ≈ 0.1 - 0.345 + 0.29875 - 0.625
+    ad, reference = (prepare_ad(p, AutoEnzyme(; mode = Enzyme.Reverse), u; active = :u) for p in (k, literal))
+    @test isempty(ad_call_findings(ad, u))
+    _, gradient = ad_value_and_gradient(ad, u)
+    _, slopes = ad_value_and_gradient(reference, u)
+    @test gradient ≈ slopes ≈ [1 / 3, 1 / 3, -1.3, -0.775, -1.5]
+end
 
 end
