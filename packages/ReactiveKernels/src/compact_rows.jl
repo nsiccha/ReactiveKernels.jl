@@ -412,7 +412,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         if split
             g.recipes[r.id] = replacement
         else
-            replacements[r.id] = [g.recipes[before + 1:end]; replacement]
+            replacements[r.id] = push!(g.recipes[before + 1:end], replacement)
         end
     end
     g === nothing && return p

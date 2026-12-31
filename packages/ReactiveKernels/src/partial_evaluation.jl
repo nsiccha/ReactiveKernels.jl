@@ -108,7 +108,7 @@ function _prefix_plan(p, have, outputs, recipes, speculative)
         Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
-    _kept_subplan(private, Value[context; have], outputs, wrapped)
+    _kept_subplan(private, _push_each!(Value[context], have), outputs, wrapped)
 end
 
 # The program of the part of `p`'s data prefix that computes `outputs` by

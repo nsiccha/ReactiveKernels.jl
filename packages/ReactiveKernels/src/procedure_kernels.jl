@@ -228,7 +228,7 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     start = something(findfirst(s -> !(s isa Procedures.Copy && s.source === s.destination && s.source in written), p.body),
         length(p.body) + 1)
     procedure = Procedures.with_body(p, p.body[start:end])
-    target = Procedures.JuliaTarget(k -> names[k], [names; :result; written])
+    target = Procedures.JuliaTarget(k -> names[k], _push_each!(push!(copy(names), :result), written))
     arguments, body, result = Procedures.julia_parts(target, procedure)
     for (k, n) in enumerate(procedure.inputs)
         own, T = arguments[k].args

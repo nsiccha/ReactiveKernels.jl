@@ -5775,7 +5775,11 @@ function _slurping_statements(lhs, value::Symbol)
         _slurps(target) ? append!(later, _slurping_statements(target, slot)) :
             push!(later, Expr(:(=), target, slot))
     end
-    Any[locals; Expr(:(=), Expr(:tuple, targets...), value); later]
+    # Pushed: `Any[a; b; c]` of an `Expr` and lists reaches Base's `cat`, which
+    # asks for `axes`, and SparseArrays adds a method for them. Julia 1.12 then
+    # drops the stored code of every caller, the whole lowering with it.
+    push!(locals, Expr(:(=), Expr(:tuple, targets...), value))
+    return _push_each!(locals, later)
 end
 # The names that a loop, a `let` or `local` declares for `lhs`: Julia declares
 # no slurped name. Such a name is the enclosing scope's where that has one. A

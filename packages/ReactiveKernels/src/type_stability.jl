@@ -777,14 +777,14 @@ function _code_calls_text(calls; summarized = nothing, detail_limit = 512,
     isempty(calls) && return ""
     text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     lines = _diagnostic_join(calls, "calls", summarized; limit = item_limit) do call
-        join(["  - in $(text(lowercasefirst(_code_method_description(call.method)))): " *
-              "`$(text(call.statement))`";
-              _code_call_values(call; summarized, detail_limit, item_limit);
-              isempty(call.arguments) ? String[] :
-                  ["      called with `$(text(call.arguments))`"];
-              isempty(call.location) ? String[] :
-                  [_diagnostic_join(frame -> "      at $(text(frame))", call.location,
-                                    "source frames", summarized; limit = item_limit)]], "\n")
+        shown = String["  - in $(text(lowercasefirst(_code_method_description(call.method)))): " *
+                       "`$(text(call.statement))`"]
+        _push_each!(shown, _code_call_values(call; summarized, detail_limit, item_limit))
+        isempty(call.arguments) || push!(shown, "      called with `$(text(call.arguments))`")
+        isempty(call.location) ||
+            push!(shown, _diagnostic_join(frame -> "      at $(text(frame))", call.location,
+                                          "source frames", summarized; limit = item_limit))
+        join(shown, "\n")
     end
     "\nThe prepared program reaches it through these calls, outermost first:\n" *
     lines

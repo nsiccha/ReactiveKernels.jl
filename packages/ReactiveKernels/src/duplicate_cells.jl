@@ -776,7 +776,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # or not: its rows run only where the fit is refused.
     marker !== nothing && _ls_pending_replaces(g, have, recipes, pending, known, marker,
         recipe, total, length(lanes)) && return nothing
-    indices(q) = view(index_data(q), lanes)
+    # At run time: the column's type is unknown here, and SparseArrays adds a
+    # method to the `axes` that a `view` of it asks for.
+    indices(q) = _runtime_call(view, index_data(q), lanes)
     # A run partial adds cells before the total sees them. Neither a
     # log-sum-exp nor a sum that needs the original row order can use it.
     ordered = !log_mass && !_cell_weight_proven(recipe) do v
