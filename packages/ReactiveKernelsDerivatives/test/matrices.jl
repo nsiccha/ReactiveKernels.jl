@@ -214,6 +214,88 @@ has_joined_loop(k) = occursin("_joined_run", string(code_expr(k)))
 same_sum(a, b) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
 same_slopes(a, b, joined) = joined ? size(a) == size(b) && all(map(same_sum, a, b)) : isequal(a, b)
 
+module MatrixShifts
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel last_shift(q::V, y::V) = begin
+    S = q * q' + y * y' + 2.0 * I
+    lp::Float64 = sum(abs2, S)
+end
+@kernel first_shift(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, 2.0 * I + q * q' + y * y')
+end
+@kernel middle_shift(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, q * q' + 2.0 * I + y * y')
+end
+@kernel four_terms(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, Symmetric(q * q') + q[1] * I + y * y' + I)
+end
+@kernel mixed(A::M, B::Matrix{Int}) = begin
+    lp::Float64 = sum(abs2, A + B + I)
+end
+@kernel in_loop(A::M, B::M, w::V) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(w)
+            t += sum(A + B + I) * w[i]
+        end
+        t
+    end
+end
+@kernel two_shifts(q::V, A::M) = begin
+    lp::Float64 = sum(q[1] * I + q[2] * I + A)
+end
+
+# The first binary + has a method of the author's.
+struct Twice <: AbstractMatrix{Float64} end
+Base.size(::Twice) = (2, 2)
+Base.getindex(::Twice, i::Int, j::Int) = 2.0
+Base.:+(A::M, ::Twice) = 2 .* A
+@kernel own(A::M, B::Twice) = begin
+    lp::Float64 = sum(A + B + I)
+end
+end
+
+@testset "a diagonal shift in a sum of three or more matrices" begin
+    for (kernel, f) in ((MatrixShifts.last_shift, (q, y) -> sum(abs2, q * q' + y * y' + 2.0 * I)),
+                        (MatrixShifts.first_shift, (q, y) -> sum(abs2, 2.0 * I + q * q' + y * y')),
+                        (MatrixShifts.middle_shift, (q, y) -> sum(abs2, q * q' + 2.0 * I + y * y')),
+                        (MatrixShifts.four_terms, (q, y) -> sum(abs2, Symmetric(q * q') + q[1] * I + y * y' + I)))
+        g = gradient_kernel(kernel; active = (:q, :y))
+        run = prepare(g)
+        for n in (1, 3)
+            _, q, y = points_of(n)
+            value, dq, dy = run(q, y)
+            @test value ≈ f(q, y)
+            @test close_to(dq, difference(f, (q, y), 1); tolerance = 1e-8)
+            @test close_to(dy, difference(f, (q, y), 2); tolerance = 1e-8)
+        end
+    end
+    g = gradient_kernel(MatrixShifts.mixed; active = :A)
+    mixed = prepare(g)
+    # (1e16 - 1e16) + 1 gives 1. Adding 1 to the second term first gives 0.
+    A, B = fill(1e16, 1, 1), fill(-10^16, 1, 1)
+    @test mixed(A, B) == (1.0, fill(2.0, 1, 1))
+    @test mixed(zeros(0, 0), zeros(Int, 0, 0)) == (0.0, zeros(0, 0))
+    @test_throws DimensionMismatch zeros(2, 3) + zeros(Int, 2, 3) + I
+    @test_throws DimensionMismatch mixed(zeros(2, 3), zeros(Int, 2, 3))
+
+    A, B = matrix_of(2), ones(2, 2)
+    loop = prepare(gradient_kernel(MatrixShifts.in_loop; active = :A))
+    for w in (Float64[], [0.5], [2.0, -0.5, 1.0])
+        value, slope = loop(A, B, w)
+        f(X) = sum((sum(X + B + I) * wi for wi in w); init = 0.0)
+        @test value ≈ f(A)
+        @test close_to(slope, difference(f, (A,), 1); tolerance = 1e-8)
+    end
+    # Julia's three-argument + can pass A to the author's binary method.
+    # Keep the check for writes to an input described in gradient_kernel.
+    @test A + MatrixShifts.Twice() + I == 2 .* A + I
+    @test_throws "`+` gets an array beside a `Twice`" gradient_kernel(MatrixShifts.own; active = :A)
+    # Until the reverse can read a combined active shift, it must not discard either slope.
+    @test_throws "a multiple of `I` that is not written as `s * I`" gradient_kernel(MatrixShifts.two_shifts; active = :q)
+end
+
 @testset "properties in an expression" begin
     for (inline, named) in ((Matrices.lower_inline, Matrices.lower_named),
                             (Matrices.upper_inline, Matrices.upper_named),

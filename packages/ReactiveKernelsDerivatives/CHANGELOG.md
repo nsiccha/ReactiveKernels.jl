@@ -5,6 +5,9 @@
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- `gradient_kernel` now accepts matrix sums such as `q * q' + y * y' + 2.0 * I`.
+  The diagonal shift can come first, between matrices or last. The sum follows
+  Julia's left-to-right order, including for four or more terms.
 
 ## 0.1.15
 
