@@ -523,8 +523,10 @@ struct _LSPendingStatistics
 end
 _LSPendingStatistics(guard, fast, output, factor) =
     _LSPendingStatistics(guard, fast, output, factor, Value[])
-# A marker no binding closed computes nothing the program reads.
-(::_LSPendingStatistics)(stats, live) = false
+# A marker no binding closed computes nothing the program reads. Behind the fit
+# and a live value, its inputs are the tables that only the statistics arm still
+# reads after their rows were joined (`_keep_fitted_tables`).
+(::_LSPendingStatistics)(stats, live, tables...) = false
 
 function _ls_weighted_recipes(g, w, id)
     output = only(w.total.outputs)
@@ -769,12 +771,13 @@ function _ls_pending_replaces(g::Graph, have, recipes::Vector{Recipe}, pending::
     _ls_pending_unready(g, have, recipes, known, at, op) !== nothing
 end
 
-# Remove an open marker and the fit only it read: the plan without the rewrite.
+# Remove an open marker and the fit and the tables only it read: the plan without
+# the rewrite.
 function _ls_pending_abandon!(g::Graph, recipes::Vector{Recipe}, pending::Vector{Recipe},
                               want, marker::Recipe)
     at = findfirst(r -> r === marker, recipes)
     at === nothing || deleteat!(recipes, at)
-    stale = Set{ValueId}((canon_id(g, first(marker.inputs).id),))
+    stale = Set{ValueId}(canon_id(g, marker.inputs[i].id) for i in eachindex(marker.inputs) if i != 2)
     _cell_group_drop_unread!(g, recipes, pending, want, stale)
     :rows
 end

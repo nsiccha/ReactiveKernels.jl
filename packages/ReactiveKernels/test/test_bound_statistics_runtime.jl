@@ -356,4 +356,142 @@ end
     end
 end
 
-end # module
+# A table written row by row has equal rows, which a binding joins for the sums
+# that need them. A sum with a stored fit reads no row: it is found first.
+const TABLES = (
+    dotted = quote
+        X = sin.(x .* transpose(v))
+    end,
+    entries = quote
+        X = [sin(e * f) for e in x, f in v]
+    end,
+    stacked = quote
+        rows = plate(1:length(x)) do i
+            values = plate(1:length(v)) do j
+                return sin(x[i] * v[j])
+            end
+            return values
+        end
+        X = isempty(rows) ? zeros(0, length(v)) : stack(rows; dims = 1)
+    end)
+const TABLE_SUMS = (
+    shared = quote
+        mu = X * beta
+        total::Float64 = sum(plate(y, mu) do yi, mi
+            normal(mi, sigma).logpdf(yi)
+        end)
+    end,
+    scaled = quote
+        mu = X * beta
+        scales = sigma .* w
+        total::Float64 = sum(plate(y, mu, scales) do yi, mi, si
+            normal(mi, si).logpdf(yi)
+        end)
+    end,
+    # The rows are there in every call: as a result, and for another sum.
+    wanted = quote
+        mu = X * beta
+        total::Float64 = sum(plate(y, mu) do yi, mi
+            normal(mi, sigma).logpdf(yi)
+        end)
+        return (total, mu)
+    end,
+    twice = quote
+        mu = X * beta
+        first_total::Float64 = sum(plate(y, mu) do yi, mi
+            normal(mi, sigma).logpdf(yi)
+        end)
+        second_total::Float64 = sum(plate(w, mu) do wi, mi
+            wi * mi - exp(sigma * mi)
+        end)
+        total::Float64 = first_total + second_total
+    end,
+    counts = quote
+        mu = X * beta
+        total::Float64 = sum(plate(w, mu) do wi, mi
+            wi * mi - exp(sigma * mi)
+        end)
+    end)
+const TABLE_KERNELS = Dict{Tuple{Symbol,Symbol},Any}()
+for (form, table) in pairs(TABLES), (law, body) in pairs(TABLE_SUMS)
+    name = Symbol(:table_, form, :_, law)
+    @eval @kernel $name(x::Vector{Float64}, v::Vector{Float64}, y::Vector{Float64},
+                        w::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
+        $(table.args...)
+        $(body.args...)
+    end
+    TABLE_KERNELS[(form, law)] = @eval $name
+end
+# `distinct` different rows, each `repeats` times. Sines of whole multiples over
+# one period make columns that differ well, as long as there are enough rows.
+function table_data(distinct, repeats; columns = 4)
+    x = repeat([2pi * mod(0.618 * i, 1) for i in 1:distinct], repeats)
+    n = length(x)
+    (; x, v = collect(1.0:columns), y = [cos(0.37i) for i in 1:n], w = [1.0 + i % 3 for i in 1:n])
+end
+table_fits(k) = [c isa RK._LSWeightedStatistics ? c.fit : c for c in k.constants
+                 if c isa Union{RK._LSStatistics,RK._LSWeightedStatistics}]
+table_rows(k) = sort!([size(c, 1) for c in k.constants if c isa Matrix])
+same_fit(a, b) = all(f -> isequal(getfield(a, f), getfield(b, f)), fieldnames(typeof(a)))
+function table_gradient(k, beta, sigma)
+    g = similar(beta)
+    value = ad_value_and_gradient!(prepare_ad(k, backend, beta, sigma; active = :beta), g, beta, sigma)
+    first(value), g
+end
+table_bytes(k, beta, sigma) = (k(beta, sigma); k(beta, sigma); @allocated k(beta, sigma))
+table_code(k) = replace(string(code_expr(k)), r"#\d+" => "#")
+
+@testset "a table written row by row keeps the stored fit: $form, $law" for
+        form in (:entries, :stacked), law in (:shared, :scaled)
+    beta, sigma = [0.3, -0.2, 0.1, 0.4], 0.8
+    cache = PreparationCache()
+    programs = map(((60, 1), (6, 10), (30, 4))) do (distinct, repeats)
+        bound = table_data(distinct, repeats)
+        k = prepare!(cache, TABLE_KERNELS[(form, law)]; bound)
+        dotted = prepare(TABLE_KERNELS[(:dotted, law)]; bound)
+        @test same_fit(only(table_fits(k)), only(table_fits(dotted))) && only(table_fits(k)).usable
+        @test k(beta, sigma) === dotted(beta, sigma)
+        @test table_gradient(k, beta, sigma) == table_gradient(dotted, beta, sigma)
+        @test table_bytes(k, beta, sigma) == 0
+        @test isempty(findings(k, typeof((beta, sigma))))
+        # The arm with the fit computes neither the rows nor the product of the joined ones.
+        region = only(r.op for r in k.plan.recipes if r.op isa RK._LSRegion)
+        joined(q) = any(r -> any(v -> v.name === :X_compact, r.inputs), q.recipes)
+        @test !joined(region.fast) && joined(region.literal)
+        reused = prepare_nonallocating(k, beta, sigma)
+        @test count(r -> r.op isa RK._LSRegion, reused.plan.recipes) == 1
+        @test reused(beta, sigma) === k(beta, sigma) && table_bytes(reused, beta, sigma) == 0
+        k.f
+    end
+    @test allequal(programs)
+end
+
+@testset "without a usable fit the joined rows answer: $form, $law" for
+        form in (:entries, :stacked), law in (:shared, :scaled)
+    beta, sigma = [0.3, -0.2, 0.1, 0.4], 0.8
+    # Fewer different rows than columns, and a scale that the fit's sum refuses.
+    for ((distinct, repeats), scale) in (((3, 20), sigma), ((6, 10), 1e-170))
+        bound = table_data(distinct, repeats)
+        k = prepare(TABLE_KERNELS[(form, law)]; bound)
+        rows = prepare(TABLE_KERNELS[(form, law)]; bound, bound_statistics = false)
+        @test distinct in table_rows(k) && table_rows(rows) == [distinct]
+        @test isequal(k(beta, scale), rows(beta, scale))
+        @test isequal(table_gradient(k, beta, scale), table_gradient(rows, beta, scale))
+        reused = prepare_nonallocating(k, beta, scale)
+        @test isequal(reused(beta, scale), rows(beta, scale))
+        # A binding that drops the fit of a scaled sum keeps no full table for it.
+        law === :scaled && distinct == 3 && @test table_rows(k) == [distinct]
+    end
+end
+
+@testset "rows that every call needs are joined as without a fit: $form, $law" for
+        form in (:entries, :stacked), law in (:wanted, :twice, :counts)
+    bound = table_data(6, 10)
+    k = prepare(TABLE_KERNELS[(form, law)]; bound)
+    rows = prepare(TABLE_KERNELS[(form, law)]; bound, bound_statistics = false)
+    @test isempty(table_fits(k)) && table_rows(k) == [6]
+    @test table_code(k) == table_code(rows)
+    @test k([0.3, -0.2, 0.1, 0.4], 0.8) == rows([0.3, -0.2, 0.1, 0.4], 0.8)
+end
+
+end
