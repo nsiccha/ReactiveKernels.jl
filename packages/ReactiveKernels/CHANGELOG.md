@@ -31,6 +31,10 @@ are recorded in the git history only.
   call, 896 bytes at 100 entries. The marks stay in the code, and a helper called between
   them keeps its own bounds checks. Marks that do not close in the block they stand in
   leave the statement as it was.
+- **Fixed:** with `prepare_nonallocating`, a kernel called under `@inbounds` in a
+  `@traceable` helper, as in `@inbounds v[i] = entry(x, i + 1)`, lost the bounds checks of
+  its own reads. An index outside the array then read other memory and gave a wrong value.
+  It throws a `BoundsError` again, as with `prepare`.
 
 ## 0.2.484
 

@@ -187,6 +187,39 @@ for (name, source) in (
             $ML_OFF
             v
         end),
+        # Scopes in each other, with marks of their own.
+        :nested_scopes => :(begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $ML_ON
+                let a = x[i]
+                    $ML_ON
+                    v[i] = a * q
+                    $ML_OFF
+                end
+                $ML_OFF
+            end
+            v
+        end),
+        # Around a branch, and in one of its arms.
+        :branches => :(begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $ML_ON
+                if x[i] > 0
+                    v[i] = q * x[i]
+                else
+                    v[i] = -x[i]
+                end
+                $ML_OFF
+                if v[i] > 0
+                    $ML_ON
+                    v[i] += x[i]
+                    $ML_OFF
+                end
+            end
+            v
+        end),
         # An array in every pass, made and read between the marks.
         :array_in_a_pass => :(begin
             v = zeros(length(x))
@@ -216,7 +249,7 @@ end
 # How often a program turns bounds checks off.
 ml_unchecked(ex) = ex isa Expr ? (ex == ML_ON) + sum(ml_unchecked, ex.args; init = 0) : 0
 
-@testset "statements between the marks of @inbounds: $name" for name in (:store, :let_copy, :expanded, :around, :array_in_a_pass, :skips)
+@testset "statements between the marks of @inbounds: $name" for name in (:store, :let_copy, :expanded, :around, :nested_scopes, :branches, :array_in_a_pass, :skips)
     kernel = getglobal(@__MODULE__, Symbol(:mi_, name))
     reference, kept = prepare(kernel), prepare_nonallocating(kernel)
     for n in (1000, 7, 1000, 1, 0), q in (0.7, -0.3)
@@ -245,19 +278,121 @@ end
         v
     end
 end
-@eval @kernel mi_open(x::Vector{Float64}) = begin
+# After the closing mark a read is checked again.
+@eval @kernel mi_after(x::Vector{Float64}, k::Int) = begin
     y::Vector{Float64} = begin
         v = zeros(length(x))
         for i in 1:length(x)
-            $ML_OFF
+            $ML_ON
             v[i] = 2 * x[i]
+            $ML_OFF
+            v[i] += x[i+k]
         end
         v
     end
 end
+# Marks without a partner in the block they stand in.
+for (name, before, arm, after) in ((:stray_pop, ML_OFF, nothing, nothing), (:stray_true, ML_ON, nothing, nothing),
+                                   (:closed_outside, nothing, ML_ON, ML_OFF),
+                                   (:checks_on, ML_ON, Expr(:inbounds, false), ML_OFF))
+    @eval @kernel $(Symbol(:mi_, name))(x::Vector{Float64}) = begin
+        y::Vector{Float64} = begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $before
+                if x[i] > 0
+                    $arm
+                    v[i] = 2 * x[i]
+                else
+                    $arm
+                    v[i] = 2 * x[i]
+                end
+                $after
+            end
+            v
+        end
+    end
+end
+# What the macro leaves around a value, as a statement before another value: by hand, and
+# as Base writes it.
+const ML_VALUE = Expr(:block, ML_ON, Expr(:local, Expr(:(=), :t, :x)), ML_OFF, :t)
+for (name, value) in ((:mi_value_by_hand, ML_VALUE), (:mi_value_expanded, macroexpand(Base, :(@inbounds x))))
+    @eval @kernel $name(x::Vector{Float64}) = begin
+        y::Vector{Float64} = $(Expr(:block, value, :x))
+    end
+end
+# A kernel called between the marks keeps the checks of its own reads: with marks in the
+# statement, and with the macro in a helper, wherever the call stands.
+@kernel mi_entry(x::Vector{Float64}, k::Int) = begin
+    e::Float64 = x[k]
+end
+@eval @kernel mi_called(x::Vector{Float64}, k::Int) = begin
+    y::Vector{Float64} = begin
+        v = zeros(length(x))
+        for i in 1:length(x)
+            $ML_ON
+            v[i] = mi_entry(x, i + k)
+            $ML_OFF
+        end
+        v
+    end
+end
+for (name, st) in ((:stored, :(v[i] = mi_entry(x, i + k))), (:scaled, :(v[i] = 2 * mi_entry(x, i + k))),
+                   (:second, :(v[i] = mi_entry(x, i) + mi_entry(x, i + k))),
+                   (:decides, :(if mi_entry(x, i + k) > 0; v[i] = 1.0; end)))
+    helper = Symbol(:mi_calls_, name)
+    @eval @traceable function $helper(x::Vector{Float64}, k::Int)
+        v = zeros(length(x))
+        for i in 1:length(x)
+            @inbounds $st
+        end
+        v
+    end
+    @eval @kernel $(Symbol(:mi_called_, name))(x::Vector{Float64}, k::Int) = begin
+        y::Vector{Float64} = $helper(x, k)
+    end
+end
+@testset "a kernel called between the marks of @inbounds" begin
+    x = ml_inputs(10)[1]
+    for kernel in (mi_called, mi_called_stored, mi_called_scaled, mi_called_second, mi_called_decides)
+        kept, fresh = prepare_nonallocating(kernel), prepare(kernel)
+        @test isequal(kept(x, 0), fresh(x, 0))
+        @test_throws BoundsError fresh(x, 1)
+        @test_throws BoundsError kept(x, 1)
+    end
+end
 @testset "marks of @inbounds that change nothing else" begin
     x = ml_inputs(10)[1]
-    @test prepare_nonallocating(mi_helper)(x, 0) == x
-    @test_throws BoundsError prepare_nonallocating(mi_helper)(x, 1)
-    @test prepare_nonallocating(mi_open)(x) == 2 .* x
+    for (kernel, inside) in ((mi_helper, x), (mi_after, 3 .* x))
+        kept = prepare_nonallocating(kernel)
+        @test kept(x, 0) ≈ inside
+        @test_throws BoundsError kept(x, 1)
+    end
+    for kernel in (mi_stray_pop, mi_stray_true, mi_closed_outside, mi_checks_on)
+        @test prepare_nonallocating(kernel)(x) == 2 .* x
+    end
+    for kernel in (mi_value_by_hand, mi_value_expanded)
+        @test prepare_nonallocating(kernel)(x) == x
+    end
+end
+
+# Only the pair of marks closed in a block makes that block a value of `@inbounds`.
+@testset "the call of @inbounds in place of its marks" begin
+    folded(ex) = Base.remove_linenums!(ReactiveKernels._body_inbounds_calls(ex))
+    # Julia versions differ in whether that takes the line of a macro's call too.
+    same(ex, want) = folded(ex) == Base.remove_linenums!(want)
+    call(ex) = Expr(:macrocall, GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0), ex)
+    @test same(ML_VALUE, call(:x))
+    @test same(Expr(:block, ML_VALUE, :x), Expr(:block, call(:x), :x))
+    # Another macro with statements of the same shape stays as it is.
+    other = Expr(:macrocall, Symbol("@other"), LineNumberNode(0), Expr(:block, Expr(:local, Expr(:(=), :t, :(f(x))))))
+    marked = Expr(:block, ML_ON, :(v[1] = 1), ML_OFF)
+    @test same(Expr(:block, Expr(:block, other, :t), marked),
+        Expr(:block, Expr(:block, other, :t), Expr(:block, call(Expr(:block, :(v[1] = 1))))))
+    # The local is read again after the value, so it stays.
+    again = Expr(:block, ML_VALUE, :(s += t))
+    @test same(again, Expr(:block, Expr(:block, call(Expr(:block, ML_VALUE.args[2])), :t), :(s += t)))
+    for ex in (Expr(:block, ML_ON, :x), Expr(:block, ML_OFF, :x), Expr(:block, Expr(:inbounds, false), :x, ML_OFF))
+        @test same(ex, ex)
+    end
 end

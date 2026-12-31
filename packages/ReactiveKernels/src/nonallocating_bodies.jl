@@ -182,25 +182,27 @@ function _body_inbounds_calls(ex::Expr, counts)
     _body_has_marks(ex) && ex.head !== :inbounds || return ex
     args = Any[_body_inbounds_calls(a, counts) for a in ex.args]
     ex.head === :block || return Expr(ex.head, args...)
-    out, open = Any[], Int[]
+    # `closed` holds the statements of the last pair of marks that this block closes.
+    out, open, closed = Any[], Int[], nothing
     for a in args
         if Meta.isexpr(a, :inbounds, 1) && only(a.args) !== :pop
             push!(open, length(out) + 1)
         elseif Meta.isexpr(a, :inbounds, 1) && !isempty(open)
             first_mark = pop!(open)
             if only(out[first_mark].args) === true
-                marked = Expr(:block, @view(out[first_mark+1:end])...)
+                closed = Expr(:block, @view(out[first_mark+1:end])...)
                 resize!(out, first_mark - 1)
-                a = _body_inbounds_call(marked)
+                a = _body_inbounds_call(closed)
             end
         end
         push!(out, a)
     end
-    # `@inbounds value` leaves `local x = value` between the marks and then `x`.
+    # `@inbounds value` leaves `local x = value` between the marks and then `x`. Only the
+    # pair closed in this very block counts, not another macro's call or a nested pair.
     lines = filter(a -> !(a isa LineNumberNode), out)
-    if length(lines) == 2 && lines[2] isa Symbol && counts[lines[2]] == 2 &&
-       Meta.isexpr(lines[1], :macrocall, 3)
-        marked = filter(a -> !(a isa LineNumberNode), lines[1].args[3].args)
+    if closed !== nothing && length(lines) == 2 && lines[2] isa Symbol && counts[lines[2]] == 2 &&
+       Meta.isexpr(lines[1], :macrocall, 3) && lines[1].args[3] === closed
+        marked = filter(a -> !(a isa LineNumberNode), closed.args)
         if length(marked) == 1 && Meta.isexpr(marked[1], :local, 1) &&
            Meta.isexpr(marked[1].args[1], :(=), 2) && marked[1].args[1].args[1] === lines[2]
             return _body_inbounds_call(marked[1].args[1].args[2])
@@ -576,8 +578,11 @@ function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, sc
     source = _body_inbounds_calls(source)
     lines = _nonalloc_straight_line(source)
     lines === nothing && return false
-    inner = _body_own_statements!(out, own, source, lines[1], inner, formals)
-    inner !== nothing && _body_assign!(out, own, name, lines[2], inner)
+    called = Any[]
+    inner = _body_own_statements!(called, own, source, lines[1], inner, formals)
+    inner !== nothing && _body_assign!(called, own, name, lines[2], inner) || return false
+    push!(out, Expr(:body_called, called...))
+    true
 end
 
 # The value of `ex` (`_body_value`), after the statements of the blocks and operations
@@ -711,6 +716,12 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         push!(out, Expr(:inbounds, true))
         all(a -> _body_emit!(out, a, env, true), ex.args) || return false
         push!(out, Expr(:inbounds, :pop))
+        return true
+    elseif ex.head === :body_called
+        # An `@inbounds` around the call of a kernel does not reach into the kernel.
+        inbounds && push!(out, Expr(:inbounds, false))
+        all(a -> _body_emit!(out, a, env, false), ex.args) || return false
+        inbounds && push!(out, Expr(:inbounds, :pop))
         return true
     elseif ex.head === :if
         condition = _body_emit_value!(out, ex.args[1], env, inbounds)
