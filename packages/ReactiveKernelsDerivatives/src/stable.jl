@@ -38,7 +38,7 @@ function define!(asked::Asked, b::Builder, a::Symbol, depth)
     foreach(x -> define!(asked, b, x, depth - 1), s.args)
     in_place(x) = x
     in_place(x::Symbol) = (call = get(asked.definitions, x, x); call isa Expr && (asked.made[call] = x); call)
-    asked.definitions[a] = core_spelling(s.ref, s.f in READ_IN_PLACE ? map(in_place, s.args) : s.args, s.dotted)
+    asked.definitions[a] = core_spelling(s.ref, is_one_of(s.f, READ_IN_PLACE) ? map(in_place, s.args) : s.args, s.dotted)
     nothing
 end
 
@@ -93,7 +93,7 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
     here(a) = a isa Symbol ? meaning[a] : a
     for s in steps
         T, x = cell.types[s.name], here(last(s.args))
-        meaning[s.name] = !(s.f in (float, convert)) ? call!(b, same_function(s.f, s.ref)..., Any[here(a) for a in s.args];
+        meaning[s.name] = !is_one_of(s.f, (float, convert)) ? call!(b, same_function(s.f, s.ref)..., Any[here(a) for a in s.args];
                 dotted, base = s.name === result ? base : :v, as_written = true, by_entry = true) :
             entry(x) === T ? x : with_entries!(b, T, x)
     end

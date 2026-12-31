@@ -1,10 +1,12 @@
 # Changelog
 
-## 0.1.17
+## 0.1.21
 
 - On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
   functions a type of yours whose constructor writes into an array, such as
   `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
+  It also refuses again a conversion of data to a union with a type of yours, such as
+  `convert(Union{Nothing,Mine}, y)`, whose own `convert` may write into the data.
 - On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
   a function or a type of yours and a data array. It now takes such a call as on
   earlier versions.
@@ -12,6 +14,33 @@
   of a number, a matrix and a vector follow the order that Julia has from 1.14 on. It
   shows only for small whole numbers that leave their range, such as `Int8`, where the
   value and the slope were those of the other order.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
+## 0.1.19
+
+- `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
+  `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
+  Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
+
+## 0.1.18
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
+## 0.1.17
+
+- `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
+  `transpose(m) * w` for a matrix `m` that a loop carries, and of `Symmetric(A) * x`. Before, it stopped at the
+  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.63.
 
 ## 0.1.16
 

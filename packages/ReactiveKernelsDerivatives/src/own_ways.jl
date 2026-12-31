@@ -6,7 +6,7 @@
 
 # The functions that Julia or its `Iterators` export are known by name: those that these calls go through, and those for
 # what is run over. `zip`, `enumerate` and `Iterators.map` are asked about where they stand.
-const ADDING_UP = Set{Any}(Any[sum, prod, maximum, minimum, extrema, count, any, all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
+const ADDING_UP = identity_table(Any[sum, prod, maximum, minimum, extrema, count, any, all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
 const COLLECTING = Set{Any}(Any[map, collect])
 const RUNNING_OVER = Set{Any}(Any[iterate, length, size, axes, ndims, eltype, isempty, eachindex, firstindex, lastindex, keys,
     IndexStyle, LinearIndices, CartesianIndices, Iterators.rest, getindex, view, first, last, similar, setindex!, copyto!, push!])
