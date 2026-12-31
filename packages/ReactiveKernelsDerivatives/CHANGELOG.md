@@ -7,6 +7,10 @@
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- The guide of `gradient_kernel` now says for more cases that a value which the result
+  does not use may be left out, and with it the error that it would throw. This can
+  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
+  argument that a helper does not read. The behaviour is the same as before.
 - On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
   functions a type of yours whose constructor writes into an array, such as
   `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
