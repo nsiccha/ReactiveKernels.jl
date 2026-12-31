@@ -67,7 +67,7 @@ end
 @testset "a required indexed read bounds the generator" begin
     have = (:x, :b, :m, :n, :lag)
     source = jax_source(blocks; have, want = :total)
-    @test occursin("jax.vmap(", source.text)
+    @test occursin("jax.vmap(", model_code(source))
     @test occursin("jnp.sum(", source.text)
     @test count("jax.lax.fori_loop(", source.text) == 1
     cases = NamedTuple[]

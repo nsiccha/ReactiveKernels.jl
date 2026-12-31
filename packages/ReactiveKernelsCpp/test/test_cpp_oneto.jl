@@ -6,6 +6,7 @@ module CppOneToTests
 # Enzyme plugin and clang++-21 and opt-21 are found.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, cpp_header
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel oneto_loop(theta::Float64, n::Int64) = result = begin
     s = 0.0
@@ -118,7 +119,7 @@ const COUNTS = (-3, 0, 1, 2, 17)
             flags = runtime === :portable ? ["-fno-exceptions"] : String[]
             run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $source -o $library`)
             # Clang refuses a narrowing endpoint that GCC only warns about.
-            clang = Sys.which("clang++")
+            clang = cpp_compiler("clang++")
             clang === nothing || run(`$clang -std=c++17 -fsyntax-only $flags $source`)
             handle = Libdl.dlopen(library)
             try

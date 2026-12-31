@@ -246,12 +246,15 @@ end
 
 vector_sum(x) = (s = 0.0; @inbounds @simd for i in eachindex(x); s += ReactiveKernels._vector_softplus(x[i]); end; s)
 scalar_sum(x) = (s = 0.0; @inbounds @simd for i in eachindex(x); s += rk_log1pexp(x[i]); end; s)
-function _loop_llvm(f)
+function _loop_llvm(f, types = Tuple{Vector{Float64}})
     io = IOBuffer()
-    code_llvm(io, f, Tuple{Vector{Float64}}; debuginfo = :none)
+    code_llvm(io, f, types; debuginfo = :none)
     String(take!(io))
 end
-_has_vector_doubles(f) = occursin(r"<\d+ x double>", _loop_llvm(f))
+# Whether bounds checks are forced on and the compiled loop still holds one.
+_forced_bounds_error(code) = Base.JLOptions().check_bounds == 1 &&
+    occursin(r"\b(?:call|invoke)\b[^@\n]*@\w*bounds_?error\w*\(", code)
+_has_vector_doubles(code) = occursin(r"<\d+ x double>", code)
 _loop_width(code) = maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code)); init = 1)
 _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
 
@@ -279,10 +282,13 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test ReactiveKernels._vector_log1pexp(big"0.5") == log1pexp(big"0.5")
     @test ReactiveKernels._vector_log1pexp(0.5) === vs(0.5) === ReactiveKernels._vector_rk_log1pexp(0.5)
 
-    # The vector rule's summed loop holds vector arithmetic; the owned
-    # softplus's does not, which is why a vector loop swaps it.
-    @test _has_vector_doubles(vector_sum)
-    @test !_has_vector_doubles(scalar_sum)
+    # Forced bounds checks can leave an error path in the indexed loop
+    # and keep even the vector rule scalar. Require evidence of that path.
+    vector_code = _loop_llvm(vector_sum)
+    scalar_code = _loop_llvm(scalar_sum)
+    @test !isempty(vector_code) && !isempty(scalar_code)
+    @test _has_vector_doubles(vector_code) || _forced_bounds_error(vector_code)
+    @test !_has_vector_doubles(scalar_code)
 
     # The swap needs a CPU whose vectors hold at least four doubles: with two
     # the vector softplus would be level with the source's at best.
@@ -291,7 +297,7 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test twin(log1pexp, 4) === :_vector_log1pexp && twin(rk_log1pexp, 8) === :_vector_rk_log1pexp
     @test twin(exp, 8) === nothing && twin(logistic, 8) === nothing
     # The width is read from the loop this process compiles, not from the CPU.
-    compiled = _loop_width(_loop_llvm(vector_sum))
+    compiled = _loop_width(vector_code)
     @test ReactiveKernels._vector_doubles() == compiled
     wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
     @test twin(log1pexp) === (wide ? :_vector_log1pexp : nothing)
@@ -773,8 +779,8 @@ log_sum(x) = (s = 0.0; @inbounds @simd for i in eachindex(x); s += log(abs2(x[i]
     s += $(Expr(:call, ^, :(x[i]), 2)); end; s)
 # Vector code as the package reads it: vectors as wide as a softplus loop's
 # and no call left.
-function _vector_loop(f)
-    code = _loop_llvm(f)
+function _vector_loop(f, types = Tuple{Vector{Float64}})
+    code = _loop_llvm(f, types)
     any(l -> occursin(r"\b(?:call|invoke)\b", l) && !occursin("@llvm.", l), eachline(IOBuffer(code))) && return false
     doubles = ReactiveKernels._vector_doubles()
     doubles >= 2 && _loop_width(code) >= doubles
@@ -816,7 +822,8 @@ _twins(kernel) = sort!(unique!([String(m.match) for m in eachmatch(r"_vector_\w+
     @test compiles(:($(ref(@__MODULE__, :smooth_term))(z))) == _vector_loop(function_sum)
     @test !compiles(:($(ref(Base, :sqrt))(z)))                      # its domain check can throw
     @test !compiles(:($(ref(Base, :log))(z)))                       # a call that stays a call
-    @test compiles(:($(ref(Base, :log))(2.0)))                      # a constant
+    # Even a constant is eligible only when the softplus probe is vector code.
+    @test compiles(:($(ref(Base, :log))(2.0))) == (ReactiveKernels._vector_doubles() >= 2)
     @test !compiles(:(f(z)))                                        # a callee it cannot name
     @test !compiles(:($(ref(Base, :abs2))(data[i])))                # an indexed read
     @test !compiles(:($(ref(Base, :abs2))(__constants__[2])))       # a table read of unknown type
@@ -996,6 +1003,9 @@ end
     total::Float64 = sum(cells)
     return total
 end
+# The square in `inline_scale`, summed as the package asks the compiler about it:
+# each name the call reads, the row's value and the shared exponential, is a vector.
+scaled_square_sum(xs) = (s = 0.0; @inbounds @simd for i in eachindex(xs[1]); s += (xs[1][i] * xs[2][i])^2; end; s)
 
 @testset "a plate invariant's exponential is called where the cells run one at a time" begin
     # Beside a cell that calls a function (Base's `log1p`) the exponential is
@@ -1006,8 +1016,13 @@ end
     text(k) = string(code_expr(k))
     @test count("_plate_invariant_exp", text(called)) == 1
     @test !occursin("_native_exp(", text(called)) && !occursin("_native_scalar_exp(", text(called))
-    vectors = _vector_loop(square_sum)
+    pair = Tuple{NTuple{2,Vector{Float64}}}
+    vectors = _vector_loop(scaled_square_sum, pair)
     @test occursin("_plate_invariant_exp", text(inline)) == !vectors
+    # The loop runs over the first vector. With bounds checks forced on, the check
+    # of the second can remain as a call, and the package then calls the exponential.
+    # Only that may set this loop apart from the square of a single vector.
+    @test vectors == _vector_loop(square_sum) || _forced_bounds_error(_loop_llvm(scaled_square_sum, pair))
     r = exp(-ls)
     @test called(ls, x) ≈ sum(xi -> log1p(abs2(xi * r)), x) rtol = 1e-14
     @test inline(ls, x) ≈ sum(xi -> 2 * abs2(xi * r), x) rtol = 1e-14

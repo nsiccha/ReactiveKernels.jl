@@ -1664,7 +1664,10 @@ _ad_scan_with(b::_ADScanBuffers, m, n, a) =
 # the steps its call reaches: a step on a branch that call does not take keeps
 # its buffer, and computes a fresh result whenever a later call at the same
 # sizes takes that branch, as preparation leaves the steps its exemplar does
-# not reach (`_ad_na_seed!`).
+# not reach (`_ad_na_seed!`). The counted bytes are a hint, and the kernel's
+# run is the check. Bytes that no step allocated, such as those of a C
+# callback's first call after a new definition on Julia 1.12, cost one renewal
+# that finds every buffer to fit and keeps the table and the preparation.
 mutable struct _ADRenewing{K,P,T}
     key::K
     previous::K

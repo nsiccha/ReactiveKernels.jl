@@ -30,6 +30,18 @@ end
     negative = x === -NaN
 end
 
+# One output, whose type is a whole tuple or named tuple.
+@kernel js_named(w::Matrix{Float64}, k::Int) = begin
+    twice = k .* w
+    return (; twice, above = w .> 1, shape = size(twice), n = k, flat = vec(w))
+end
+@kernel js_nested(x::Vector{Float64}, m::Matrix{Int}, flag::Bool) = begin
+    return (m, (; flags = x .> 0, inner = (length(x), flag, (; m, x))), sum(x))
+end
+@kernel js_long(k::Int, x::Float64) = begin
+    return (; counts = (k, k + 1, k + 2, k + 3), tail = (x, k, k, k, k), one = (k,))
+end
+
 # Hand-written modules for the runner's own contract, beside the emitted ones.
 const ECHO = """
 export class JuliaError extends Error {
@@ -88,6 +100,44 @@ export function spin(x) { for (;;) {} }
                     @test typeof(o.value) == typeof(expected) && isequal(o.value, expected)
                 end
             end
+        end
+
+        @testset "a returned tuple or named tuple has the native types" begin
+            matrices = ([1.0 2.0; 3.0 -0.0], [NaN 1.5], zeros(0, 3), zeros(2, 0), zeros(0, 0))
+            cases = ["matrices" => (js_named, [(w, 2) for w in matrices]),
+                     "nested" => (js_nested, [(x, Int.(isfinite.(w)), flag) for w in matrices
+                                              for (x, flag) in ((Float64[], true), ([1.0, -2.0], false))]),
+                     "long" => (js_long, [(3, 0.5), (-1, Inf)])]
+            @testset "$name" for (name, (kernel, inputs)) in cases
+                source, native = ReactiveKernels.js_source(kernel), prepare(kernel)
+                for vectors in (:array, :float64array), (c, o) in zip(inputs, js_run(source, :kernel, inputs; vectors))
+                    expected = native(c...)
+                    @test o.error === nothing
+                    @test typeof(o.value) == typeof(expected) && isequal(o.value, expected)
+                end
+            end
+        end
+
+        @testset "a type `js_run` does not know leaves the whole output untyped" begin
+            declared(type, value) = only(js_run("""
+                export const INPUTS = [], OUTPUTS = [{ name: "y", type: $(repr(type)) }], RETURNS = "y";
+                export function f() { return $value; }
+                """, :f, [()])).value
+            @test declared("Tuple{Int64, Matrix{Float64}}", "[1, [[2, 3]]]") == (1, [2.0 3.0])
+            spaced = NamedTuple{(Symbol("a b"), :end, Symbol("a β")),Tuple{Int64,Bool,Int64}}
+            @test declared(string(spaced), "{ \"a b\": 1, end: true, \"a β\": 2 }") === spaced((1, true, 2))
+            for type in ("Tuple{Int64, Rational{Int64}}", "Tuple{Int64, Vararg{Int64}}", "Tuple{Int64, Any}")
+                @test isequal(declared(type, "[1, 2]"), [1.0, 2.0])
+            end
+            for type in ("@NamedTuple{a::Int64, b::Rational{Int64}}", "@NamedTuple{a::Int64, b}")
+                value = declared(type, "{ a: 1, b: [[2], [3]] }")
+                @test value.a === 1.0 && value.b isa Vector{Any} && value.b == [[2.0], [3.0]]
+            end
+            # A value that is not of its declared type is an error, as for one output.
+            @test_throws ReactiveKernels.JSRunError declared("Tuple{Int64, Int64}", "[1]")
+            @test_throws ReactiveKernels.JSRunError declared("Tuple{Int64, Int64}", "[1, 2, 3]")
+            @test_throws ReactiveKernels.JSRunError declared("@NamedTuple{a::Int64}", "{ b: 1 }")
+            @test_throws ReactiveKernels.JSRunError declared("@NamedTuple{a::Int64}", "{ a: 1, b: 2 }")
         end
 
         @testset "numbers cross exactly, nonfinite ones and -0.0 included" begin

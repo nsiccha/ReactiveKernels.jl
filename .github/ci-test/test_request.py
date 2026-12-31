@@ -1,4 +1,4 @@
-# plan.py and run.py on a small repository made here, with a stand-in for Julia that prints what one_side.jl prints.
+# plan.py, run.py and check_pinned.py on a small repository made here, with a stand-in for Julia that prints what one_side.jl prints.
 #   python3 -B .github/ci-test/test_request.py
 import json, os, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__)); failed = 0; done = 0
@@ -132,6 +132,38 @@ x = A'; c = '#'; s = "$(repr("#="))"; include("test_inner.jl") # no final newlin
     commit("only the comparison imports the C++ package")
     code, text, out = planned(f'compare_with = "{cpp}"\n' + F("test_a"))
     check("prepare the comparison runner's packages too", code == 0 and out["packages"] == required, text)
+    # ReactiveKernelsPPL has its own repository, so no Project.toml here says that it needs DistributionKernels.
+    # `Extra` has a runner of its own: the core runner's rule for imports does not hide a missing dependency there.
+    ppl = "ReactiveKernels ReactiveKernelsDistributionKernels ReactiveKernelsPPL"
+    put("packages/Extra/Project.toml", 'name = "Extra"\n')
+    put("packages/ReactiveKernelsUser/Project.toml", 'name = "ReactiveKernelsUser"\n[deps]\nReactiveKernelsPPL = "1"\n')
+    put(f"{core}/test/test_a.jl", 'probe = raw"""\n# ReactiveKernelsPPL adds methods\n"""')
+    put(f"{core}/test/test_b.jl", "using ReactiveKernels")
+    put("packages/Extra/test/test_added.jl", "using ReactiveKernelsPPL")
+    put("packages/Extra/test/test_user.jl", "using ReactiveKernelsUser")
+    pinned = commit("loads of a package from another repository")
+    for what, name, packages in (("a name in a string", "ReactiveKernels/test_a", ppl), ("an import", "Extra/test_added", f"Extra {ppl}"),
+            ("a dependency of a package here", "Extra/test_user", f"Extra {ppl} ReactiveKernelsUser"), ("nothing", "ReactiveKernels/test_b", "ReactiveKernels")):
+        code, text, out = planned(f'files = ["{name}"]'); check(f"the pinned PPL brings the packages here that it needs: {what}", code == 0 and out["packages"] == packages, text)
+    put("packages/Extra/test/test_added.jl", "using Test")
+    commit("only the comparison loads the pinned PPL")
+    code, text, out = planned(f'compare_with = "{pinned}"\nfiles = ["Extra/test_added"]')
+    check("the comparison's load of the pinned PPL brings them too", code == 0 and out["packages"] == f"Extra {ppl}", text)
+    put("packages/ReactiveKernelsPPL/Project.toml", 'name = "ReactiveKernelsPPL"\n[deps]\nReactiveKernelsHelp = "1"\n')
+    commit("a checkout that still holds the PPL")
+    code, text, out = planned(F("test_a")); check("the PPL of an older checkout says itself what it needs", code == 0 and out["packages"] == "ReactiveKernels ReactiveKernelsHelp ReactiveKernelsPPL", text)
+    # check_pinned.py, with a repository made here in place of the pinned one.
+    def pinned_needs(project, rev=None):
+        there = f"{d}/ppl"; shutil.rmtree(there, ignore_errors=True); os.makedirs(there); open(f"{there}/Project.toml", "w").write('name = "ReactiveKernelsPPL"\n' + project)
+        git = lambda *a: subprocess.run(["git", "-C", there, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q"); git("add", "-A"); git("commit", "-qm", "pinned"); rev = rev or git("rev-parse", "HEAD")
+        put("packages/Project.toml", f'[sources.Elsewhere]\nurl = "{d}/nowhere"\nrev = "main"\n[sources.ReactiveKernels]\npath = "ReactiveKernels"\n[sources.ReactiveKernelsPPL]\nurl = "{there}"\nrev = "{rev}"\n')
+        r = subprocess.run([sys.executable, "-B", f"{repo}/.github/ci-test/check_pinned.py"], capture_output=True, text=True); return r.returncode, r.stdout + r.stderr
+    two = '[deps]\nReactiveKernels = "1"\nReactiveKernelsDistributionKernels = "1"\nTest = "1"\n'
+    code, text = pinned_needs(two + '[weakdeps]\nReactiveKernelsHelp = "1"\n'); check("the table names what the pin needs; a weak dependency does not count", code == 0 and "ok: PINNED names" in text, text)
+    code, text = pinned_needs(two + 'ReactiveKernelsHelp = "1"\n')
+    check("a pin that needs a third package is refused by name", code == 1 and "needs ReactiveKernelsHelp of this repository" in text and 'PINNED["ReactiveKernelsPPL"] in .github/ci-test/plan.py' in text, text)
+    code, text = pinned_needs(two, "1" * 40); check("a pin that cannot be read is no verdict on the table", code == 1 and "UNKNOWN" in text and "MISSING" not in text and "Traceback" not in text, text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):
