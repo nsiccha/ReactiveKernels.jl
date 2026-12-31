@@ -6184,6 +6184,17 @@ Base.@nospecializeinfer function _plate_body_type!(
     Any[types[canon_id(plan.graph, v.id)] for v in plan.want]
 end
 
+# The type `T` that a value of type `X` must be, where `X` says so, or `nothing`.
+# Inference gives `Type{T}` for it, and from Julia 1.14 on `Core.TypeEgal{T}`. The
+# latter is neither a `DataType` nor `===` to the former. `Core.Typeof(Union{})` has
+# no parameter there.
+Base.@nospecializeinfer function _type_value(@nospecialize(X))
+    X === Core.Typeof(Union{}) && return Union{}
+    Base.isType(X) || return nothing
+    T = X.parameters[1]
+    T isa Type ? T : nothing
+end
+
 @inline _plate_argument_type(::Type{T}, atomic) where {T} =
     atomic || T <: Number ? T : eltype(T)
 # An empty tuple has no coordinate type of its own. Its enclosing collection
@@ -6212,7 +6223,7 @@ end
     # promote_op leaves runtime inference once Julia's tuple-splat limit is hit.
     # An operand inferred as bottom has no axes to type: it comes from the cell
     # of an empty plate, whose element access can only throw.
-    _any_of(j -> !(j in A) && args[j] === Type{Union{}}, 1:N) && return :(Any)
+    _any_of(j -> !(j in A) && _type_value(args[j]) === Union{}, 1:N) && return :(Any)
     batched = Any[]
     for j in 1:N
         j in A || push!(batched, :(getfield(args, $j)))
@@ -7088,7 +7099,7 @@ Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, c
     F = typeof(identity)
     if length(call.args) == 3
         F = _plate_sum_type(lanes, p, inputs, call.args[2])
-        F isa DataType && (isconcretetype(F) || F <: Type) || return false
+        F isa Type && (isconcretetype(F) || _type_value(F) !== nothing) || return false
     end
     V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
     picked(types...) = Base._which(Tuple{types...}; raise = false)

@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.486
+
+- On Julia 1.14, `prepare_nonallocating` reuses its arrays again where a kernel
+  makes them with `zeros(eltype(x), n)` or in a `plate` inside a loop. It
+  allocated one at every call or every step. `prepare_into` writes a dotted
+  result straight into the destination again (`writes_directly`). Values were
+  right in both cases.
+
 ## 0.2.485
 
 - On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
