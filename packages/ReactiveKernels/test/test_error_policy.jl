@@ -132,5 +132,6 @@ end
     julias(T) = ReactiveKernels._module_root(home(T)) in (Base, Core)
     @test all(julias, (F.Numbers, F.Entries, VecOrMat, StridedVecOrMat, Union{Missing,T} where T))
     @test all(T -> home(T) === F, (F.Lengths, Union{F.Meters,Int}, Union{Missing,Int,F.Meters},
-                                   Union{Missing,T} where T<:F.Meters))
+                                   Union{Missing,T} where T<:F.Meters,
+                                   Union{ReactiveKernels.LinearAlgebra.UniformScaling{Int},F.Meters}))
 end
