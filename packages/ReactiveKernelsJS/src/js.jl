@@ -529,6 +529,23 @@ function _rk_gather(x, index) {
   for (let k = 0; k < index.length; k++) y[k] = x[Number(index[k]) - 1];
   return y;
 }""", [:JuliaError]),
+    :_rk_gather_matrix => ("""
+function _rk_gather_matrix(x, index) {
+  const rows = index.length, cols = _rk_ncols(index), z = new Array(rows);
+  for (let i = 0; i < rows; i++) {
+    const at = index[i], row = new Array(cols);
+    for (let j = 0; j < cols; j++) {
+      const k = at[j];
+      if (!(k >= 1 && k <= x.length))
+        throw new JuliaError("BoundsError", "attempt to access " + x.length + "-element array at index [[" +
+          index.map((r) => Array.from(r).join(" ")).join("; ") + "]]");
+      row[j] = x[k - 1];
+    }
+    z[i] = row;
+  }
+  if (rows === 0) z.cols = cols;
+  return z;
+}""", [:JuliaError, :_rk_ncols]),
     :_rk_extremum => ("""
 function _rk_extremum(pick, x, empty) {
   if (x.length === 0) throw empty();
@@ -3155,6 +3172,13 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # `x[index]` for a vector of indices: a new vector, every index checked first.
         r = _js_fcall(ir, _js_use!(mod, :_rk_gather), args, T; pure = false)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = false, prec = r.prec, bigint = true) : r
+    elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_positions_of_matrix(args[2]) &&
+           (_js_ismatrix_type(T) || T === BitMatrix)
+        # `x[M]` for a matrix of indices: a new matrix of the shape of `M`.
+        _js_isbigint(args[1]) && _js_error(mod, "a vector of 64-bit results from `random_fold` or `random_index` ",
+                                           "is read at one position or a vector of them, not at a matrix")
+        M = _js_rowlike(args[2]) ? _js_row_matrix(mod, args[2]) : args[2]
+        return _js_fcall(ir, _js_use!(mod, :_rk_gather_matrix), Any[args[1], M], T; pure = false)
     elseif f === view && length(args) == 2 && _js_isanyvector(args[1]) && _js_isrange(args[2])
         # `@view x[a:b]`, read where it is used (`sum`, `length`, `getindex`).
         x, r = _js_simple!(ir, args[1], "x"), _js_range!(ir, args[2])
@@ -4441,7 +4465,8 @@ ordinary kernel recipes, broadcasts (fused, with Julia's length rules),
 into one loop per arm (`prepare(...; bound)`), arithmetic and comparisons, `Base.Math`
 functions with Julia's domain errors, checked 1-based indexing (of a matrix:
 `m[i, j]`, `m[k]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), `get(A, i, default)`
-and `checkbounds(Bool, A, i...)` with integer indices, vector literals and
+and `checkbounds(Bool, A, i...)` with integer indices, a vector read at a
+vector or matrix of integers (`x[M]` has the shape of `M`), vector literals and
 matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
 `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}` (including an empty
 vector, which gives `-Inf`), as used by the `categorical_logit` and
