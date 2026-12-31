@@ -1858,4 +1858,38 @@ end
     name in (:one_call_twice, :beside_a_term, :two_shared_guards) && @test _factored(prepare(spec))
 end
 
+# `log(t)` of `t = exp(c)` is `c`. Where the program also calls functions that may write over what they
+# gave, the cell reads a copy of `c` under a name of its own. The plate's own loop, which runs where a cell
+# is outside the law's support, lost that name's value: `UndefVarError`, and no concrete type for reverse mode
+# (snag eaec1cfa).
+per_level(x, n) = x / n
+@kernel copied_entries(u::AbstractVector{Float64}, levels::Vector{String}) = begin
+    first::Int = length(levels) + 1
+    last::Int = first + 2
+    a::Float64 = per_level(u[1], first)
+    b::Float64 = per_level(u[2], first)
+    lp = plate(view(u, first:last)) do c
+        t = exp(c)
+        lognormal(0.0, 1.0).logpdf(t)
+    end
+    total::Float64 = a + b + sum(lp)
+    return total
+end
+@testset "the plate's own loop has the copies that its stable forms read" begin
+    k, literal = (prepare(copied_entries; bound = (; levels = ["a", "b"]), simplify) for simplify in (true, false))
+    u = [0.1, 0.2, 0.3, -0.4, 0.5]
+    outside = [0.1, 0.2, 0.3, -800.0, 0.5]    # exp(-800) == 0
+    @test _factored(k)
+    @test isempty(findings(k, (Vector{Float64},)))
+    @test k(u) ≈ literal(u)
+    @test k(outside) == literal(outside) == -Inf
+    ad, reference = (prepare_ad(p, AutoEnzyme(; mode = Enzyme.Reverse), u; active = :u) for p in (k, literal))
+    @test isempty(ad_call_findings(ad, u))
+    value, gradient = ad_value_and_gradient(ad, u)
+    expected, slopes = ad_value_and_gradient(reference, u)
+    @test value ≈ expected
+    @test gradient ≈ slopes
+    @test gradient ≈ [1 / 3, 1 / 3, -1.3, -0.6, -1.5]
+end
+
 end
