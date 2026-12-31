@@ -749,6 +749,8 @@ end
         result = _apply_fixed_operands!!(nothing, op, args)
         return _keep_result!(slot, cache, op, result, args)
     end
+    cache isa ReactiveKernels._ADNoBuffer &&
+        return _apply_fixed_operands!!(nothing, op, args)
     # As in cache_apply!, refine a cell's untyped slot before dispatch.
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && !(cache isa R) &&
