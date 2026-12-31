@@ -6191,7 +6191,8 @@ end
 Base.@nospecializeinfer function _type_value(@nospecialize(X))
     X === Core.Typeof(Union{}) && return Union{}
     Base.isType(X) || return nothing
-    T = X.parameters[1]
+    # The `parameters` of such a type are deprecated from Julia 1.14 on.
+    T = isdefined(Base, :type_parameter) ? Base.type_parameter(X) : X.parameters[1]
     T isa Type ? T : nothing
 end
 
