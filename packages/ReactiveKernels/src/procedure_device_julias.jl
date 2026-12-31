@@ -338,6 +338,8 @@ function _lowered_names(m::Method)
         if _lowered_handler(x) || Meta.isexpr(x, :static_parameter, 1) && variables[x.args[1]] in bound
             push!(named, x)
         elseif x isa Expr
+            # Later versions of Julia call `setglobal!` here.
+            Meta.isexpr(x, :(=), 2) && x.args[1] isa GlobalRef && push!(named, setglobal!)
             foreach(look, x.args)
         elseif x isa Core.GotoIfNot
             look(x.cond)
@@ -362,60 +364,67 @@ _lowered_asks(@nospecialize(f), known) = _held_question(f, known) !== nothing
 _type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :static_parameter) || _is_firm(x) || x === sizeof || x === isa, named)
 # A write to a global or a captured value is visible even if the slot
 # abandons its own arrays. In particular a counter can be a Ref in a closure.
-_writes_state(named, T) = any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
+# A second start would also draw other random numbers.
+_writes_state(named, T) = any(_always_state, named) || any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
     (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
+_always_state(@nospecialize(x)) = x === setglobal! || _any_of(draw -> draw === x, _DRAWS)
 _fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
-# A comprehension, or zeros with a matching local declaration. A
-# conversion to an arbitrary declared type could return a borrowed array.
-function _fresh_array_name(stmt, m, bound)
-    Meta.isexpr(stmt, :(=), 2) || return nothing
-    lhs, rhs = stmt.args
-    _sized_comprehension(rhs) && return lhs
-    fixed(x) = _fixed_global(x isa Symbol && !(x in bound) ? GlobalRef(m.mod, x) : x)
-    Meta.isexpr(rhs, :call, 3) && fixed(rhs.args[1]) === zeros || return nothing
-    Meta.isexpr(lhs, :(::), 2) || return lhs
-    decl = lhs.args[2]
-    Meta.isexpr(decl, :curly, 2) && fixed(decl.args[1]) === Vector &&
-        decl.args[2] isa Symbol && decl.args[2] === rhs.args[2] && decl.args[2] in m.given || return nothing
-    lhs.args[1]
-end
 # DataType itself is mutable. A result declaration or the type of a
 # comprehension's closure can therefore look like state. Check every
-# indexed write against the current marked source before allowing retry.
-function _only_local_writes(named, T, method, known)
-    Base.issingletontype(T) || return false
-    any(x -> x === setproperty! || x === setfield! || _user_function(x) ||
-        !(x isa Type) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
-    methods = _sources_of(T.instance, known).methods
-    k = findfirst(m -> m.signature == method.sig, methods)
-    k === nothing && return false
-    m = methods[k]
-    # A separate `local y::T` can convert a later allocation to borrowed storage.
-    Meta.isexpr(m.body, :block) && !_found_in(e -> e.head in (:global, :local, :macrocall), m.body) || return false
-    bound = _kernel_binders!(Symbol[m.names..., m.given...], m.body, true)
-    fresh = Set{Symbol}()
-    for stmt in m.body.args
-        lhs = _fresh_array_name(stmt, m, bound)
-        lhs isa Symbol && count(==(lhs), bound) == 1 && push!(fresh, lhs)
-    end
-    isempty(fresh) && return false
-    # Account for every setindex! by its actual destination, including
-    # the extra read of the slot Julia 1.12 puts in a temporary.
-    ir = Base.uncompressed_ir(method)
-    remaining = count(x -> x === setindex!, named)
-    for st in ir.code
-        Meta.isexpr(st, :call) && length(st.args) >= 2 && _value_named(st.args[1], nothing) === setindex! || continue
-        dest = st.args[2]
-        dest isa Core.SSAValue && (dest = ir.code[dest.id])
-        dest isa Core.SlotNumber && dest.id > method.nargs && ir.slotnames[dest.id] in fresh || return false
+# write against Julia's lowered code before allowing retry.
+function _only_local_writes(named, method)
+    any(x -> _always_state(x) || _user_function(x) ||
+        !(x isa Type || Meta.isexpr(x, :static_parameter)) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
+    code, remaining = Base.uncompressed_ir(method).code, count(_writes_first, named)
+    for st in code
+        Meta.isexpr(st, :call) && length(st.args) >= 2 || continue
+        f = st.args[1]
+        _writes_first(_value_named(f isa Core.SSAValue ? code[f.id] : f, nothing)) || continue
+        _made_here(st.args[2], code, method.nargs) || return false
         remaining -= 1
     end
     remaining == 0
 end
+# By Julia's convention a function that writes into its first argument has a name that ends in `!`.
+_writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
+# Whether every way to `x` in lowered code is an array that the method makes itself: by `zeros`, a
+# comprehension or `stack` of one, also where a declaration as a `Vector{T}` converts it. The
+# conversion to another declared type could return a borrowed array. A variable that a closure
+# takes can be in a `Core.Box`.
+function _made_here(x, code, nargs, seen = Int[])
+    x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
+    if x isa Core.SlotNumber
+        x.id > nargs || return false
+        x.id in seen && return true
+        push!(seen, x.id)
+        given = [st.args[2] for st in code if Meta.isexpr(st, :(=), 2) && st.args[1] == x]
+        return !isempty(given) && all(v -> _made_here(v, code, nargs, seen), given)
+    end
+    called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
+    f = called(x)
+    f === zeros || f === Core.Box && length(x.args) == 1 ||
+        (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
+        f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
+        f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
+end
+# Julia 1.12 reads a global in a statement of its own.
+_fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)
+function _is_array_type(x, code)
+    x isa Core.SSAValue && (x = code[x.id])
+    Meta.isexpr(x, :call) && _fixed(x.args[1], code) === Core.apply_type && (x = x.args[2])
+    T = _fixed(x, code)
+    T isa Type && T <: Array
+end
+# The type of a closure, as a comprehension makes one for its entries.
+function _closure_type(@nospecialize(T))
+    U = T isa Type ? Base.unwrap_unionall(T) : nothing
+    U isa DataType && U <: Function && !_ours_or_julias(parentmodule(U))
+end
 function _in_methods(test, @nospecialize(F), known)
     answers = get!(() -> IdDict{Any,Bool}(), known, test)
     get!(answers, F) do
-        seen, open = Base.IdSet{Any}(), Any[F]
+        # `inside` has the closures of a function that writes only to its own arrays, and theirs.
+        seen, open, inside = Base.IdSet{Any}(), Any[F], Base.IdSet{Any}()
         while !isempty(open)
             T = pop!(open)
             T in seen && continue
@@ -430,9 +439,12 @@ function _in_methods(test, @nospecialize(F), known)
             end
             for match in matches
                 named = _lowered_names(match.method)
-                test(named, T) && !(test === _writes_state && _only_local_writes(named, T, match.method, known)) && return true
+                found = test(named, T)
+                found && !(test === _writes_state && _only_local_writes(named, match.method)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
+                    # A closure can still write to something outside.
+                    (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
                 end
             end
         end
