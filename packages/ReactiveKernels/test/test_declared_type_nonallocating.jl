@@ -187,4 +187,151 @@ _converted_bytes(k::K, args::Vararg{Any,N}) where {K,N} = (k(args...); k(args...
     result = v(u)
     @test result !== u && (result[1] = 9.0; u[2] === 2.0)
 end
+
+# An author's array types. Each converts with methods of its own, which halve
+# the entries, so a value that skips the conversion is wrong by a factor. Only
+# one of them has a method for arrays other than the `Vector` Julia passes, and
+# that method quarters them.
+struct _Halved <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+struct _Either <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+struct _HalvedMatrix <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+end
+const _Author = Union{_Halved,_Either,_HalvedMatrix}
+Base.size(p::_Author) = size(p.data)
+Base.getindex(p::_Author, i::Int...) = p.data[i...]
+Base.convert(::Type{_Halved}, x::Vector{Float64}) = _Halved(x ./ 2)
+Base.convert(::Type{_Either}, x::Vector{Float64}) = _Either(x ./ 2)
+Base.convert(::Type{_Either}, x::AbstractVector{Float64}) = _Either(x ./ 4)
+Base.convert(::Type{_HalvedMatrix}, x::Matrix{Float64}) = _HalvedMatrix(x ./ 2)
+# A number type of the author in an ordinary `Vector`, whose own method again
+# takes the `Vector` Julia passes.
+struct _HalvedNumber <: Real
+    value::Float64
+end
+Base.convert(::Type{_HalvedNumber}, x::Float64) = _HalvedNumber(x)
+Base.convert(::Type{Vector{_HalvedNumber}}, x::Vector{Float64}) = _HalvedNumber.(x ./ 2)
+Base.Float64(x::_HalvedNumber) = x.value
+
+# Each statement as a kernel and as the literal Julia function, with `map` for
+# `plate`.
+_as_map(x) = x === :plate ? :map : x isa Expr ? Expr(x.head, map(_as_map, x.args)...) : x
+const _AUTHOR_CASES = Pair{Any,Any}[]
+macro _author_case(definition)
+    name = definition.args[1].args[1]
+    julia = _as_map(definition)
+    julia.args[1].args[1] = plain = Symbol(name, :_julia)
+    esc(quote
+        @kernel $definition
+        $julia
+        push!(_AUTHOR_CASES, $name => $plain)
+    end)
+end
+const _logistic = ReactiveKernels.LogExpFunctions.logistic
+@_author_case _author_read(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = _logistic.(x)
+    y = p[1]
+end
+@_author_case _author_method(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Either = _logistic.(x)
+    y = p[1] + p[2]
+end
+@_author_case _author_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Either = _logistic.(x)
+    y = log(p[1])
+end
+@_author_case _author_complement(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = _logistic.(x)
+    y = sum(1 .- p)
+end
+@_author_case _author_alias(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    q = _logistic.(x)
+    p::_Either = q
+    y = p[1] + q[1]
+end
+@_author_case _author_number(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{_HalvedNumber} = _logistic.(x)
+    y = Float64(p[1])
+end
+@_author_case _strided_read(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::StridedVector{Float64} = _logistic.(x)
+    y = p[1]
+end
+@_author_case _author_argument(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = x
+    y = sum(p .+ 1)
+end
+@_author_case _author_row(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = A[2, :]
+    y = sum(p .+ 1)
+end
+@_author_case _author_product(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = A * x
+    y = sum(p .+ 1)
+end
+@_author_case _author_matrix(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_HalvedMatrix = A * A'
+    y = sum(p .+ 1)
+end
+@_author_case _author_chain(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = exp.(x)
+    q::_Halved = p .+ 1
+    y = sum(log.(q)) + q[1]
+end
+@_author_case _author_cells(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    y = plate(1:3) do i
+        p::_Either = _logistic.(x .+ i)
+        log(p[2])
+    end
+end
+@_author_case _single_sum(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = log.(x .+ 3)
+    y = sum(p .+ 1)
+end
+@_author_case _single_chain(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = exp.(x)
+    q = p .* 1.1f0
+    y = q .+ p
+end
+@_author_case _integer_sum(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Int} = round.(x .* 4)
+    y = sum(p .+ 1)
+end
+# A selection of a column: the one form whose arguments differ.
+@kernel _author_column(A::Matrix{Float64}, rows::Vector{Int}, k::Int) = begin
+    p::_Either = A[rows, k]
+    y = sum(p .+ 1)
+end
+function _author_column_julia(A, rows, k)
+    p::_Either = A[rows, k]
+    sum(p .+ 1)
+end
+
+@testset "a typed local gets Julia's conversion" begin
+    A = [0.1 0.4 -0.7; 1.1 -0.2 0.3; 0.9 0.8 0.5]
+    inputs = ([0.5, 1.0, -2.0], [-0.3, 0.0, 1.5])
+    @testset "$(nameof(plain))" for (kernel, plain) in _AUTHOR_CASES
+        for simplify in (true, false),
+            f in (prepare(kernel; simplify), prepare_nonallocating(kernel, first(inputs), A; simplify))
+            # The second call finds the first one's buffers.
+            for x in inputs
+                y, expected = f(x, A), plain(x, A)
+                @test typeof(y) === typeof(expected)
+                @test y ≈ expected rtol = 8eps(float(eltype(expected)))
+            end
+        end
+    end
+    A = reshape(collect(1.0:12.0), 4, 3) ./ 7
+    @testset "a selected column" for simplify in (true, false),
+        f in (prepare(_author_column; simplify),
+              prepare_nonallocating(_author_column, A, [1, 3], 2; simplify))
+        for (rows, k) in (([1, 3], 2), ([4, 2, 2], 3), (Int[], 1))
+            @test f(A, rows, k) ≈ _author_column_julia(A, rows, k) rtol = 1e-14
+        end
+    end
+end
 end

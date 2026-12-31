@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- A local declared with an array type of a package or an author, such as
+  `p::Probabilities = logistic.(x)`, gets the conversion Julia makes. The
+  type's `convert` method could receive an internal lazy array, which gave a
+  `MethodError` or, with a second method for `AbstractVector`, a silently
+  wrong number. A simplified `log(p[1])` or `1 .- p`, and a sum in a
+  non-allocating kernel, could also skip the conversion. The same holds for
+  a `convert` method for `Vector{T}` of an author's number type `T`, and for
+  a local declared `StridedVector`.
+- In a non-allocating kernel, `sum(p .+ 1)` of a `p::Vector{Float32}` or
+  `p::Vector{Int}` computed from `Float64` entries sums the converted entries
+  in their own type.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as
