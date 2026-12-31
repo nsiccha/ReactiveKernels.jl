@@ -210,9 +210,14 @@ end
 @kernel repeats_one_entry(q::Vector{Float64}, y::Vector{Float64}) = begin
     lp = -sum(abs2, y .- q[1:1])
 end
+@testset "a plain helper that adds the squares" begin
+    given = prepare(gradient_kernel(calls_a_loop; active = :q))
+    for q in ([0.5, -0.75], Float64[])
+        @test given(q) == (-sum(abs2, q), -2 .* q)
+    end
+end
 @testset "4. what has no reverse is refused by name" begin
-    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"),
-            (through_a_tuple, "extrema"))
+    for (kernel, named) in ((sums_a_generator, "generator"), (through_a_tuple, "extrema"))
         message = try
             gradient_kernel(kernel; active = :q)
             "no error"
