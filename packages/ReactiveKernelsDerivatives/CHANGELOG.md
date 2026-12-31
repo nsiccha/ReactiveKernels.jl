@@ -4,7 +4,7 @@
 
 - `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
   `transpose(m) * w` for a matrix `m` that a loop carries, and of `Symmetric(A) * x`. Before, it stopped at the
-  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.62.
+  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.63.
 
 ## 0.1.16
 
