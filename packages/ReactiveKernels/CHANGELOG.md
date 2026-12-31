@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.499
+
+- A plate of 16 or more cells that multiplies a shared matrix by each cell's
+  vector gives Julia's result where the vector holds `NaN` or `Inf`. On Julia
+  1.12 an integer matrix, or a view with gaps such as every second row, could
+  lose the entry at a zero coefficient and return an ordinary number. On Julia
+  1.10 and 1.12 a triangular matrix returned `NaN` also in rows that do not
+  read the entry. These plates now check the entries first: in 30 measured
+  cases the middle one executes 1.4 % more instructions on Julia 1.12.7 and
+  2.0 % more on 1.10.12, a matrix with one row up to 14 % and 31 %. A
+  `Matrix{Float64}` or `Matrix{Float32}` with vectors of the same number type
+  keeps its product.
+- `dot(x, u)` in such a plate, with a shared `u::Vector{Bool}`, leaves out the
+  entries of `x` under a `false`, as Julia does. It returned `NaN` where such
+  an entry was `NaN` or `Inf`.
+
 ## 0.2.498
 
 - `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
