@@ -33,9 +33,10 @@ are recorded in the git history only.
   Without a cell or step there is no call and no check. The exports run these checks too.
   A check that a kernel has of a value it computes itself still runs only where that value
   is given.
-- **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) stopped with an
-  `EnzymeRuntimeActivityError` on a function that captures the data of a kernel with a
-  `scan`. Julia again compiles such a kernel into the code that calls it.
+- **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) could stop with an
+  `EnzymeRuntimeActivityError` on a prepared kernel that reads constant data, such as
+  `sum(w .* a)` with `Const(w)`, or a `scan` over captured data. Julia again compiles a
+  prepared kernel into the code that calls it.
 - **Fixed:** since 0.2.472, a WebGPU shader of a kernel with `logsumexp` was refused, with "never
   gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
   on Julia's own arrays, with an allocation for each item. The same held for every function
