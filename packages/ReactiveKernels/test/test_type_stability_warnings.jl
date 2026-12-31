@@ -71,6 +71,31 @@ end
           RK._code_finding_message(first(within_budget).method, within_budget)
 end
 
+module OpenFields
+struct Weights; w::AbstractVector{Float64}; end
+struct Typed{W<:AbstractVector{Float64}}; w::W; end
+@noinline first_weight(m, v) = (m.w[1] * v)::Float64
+either(flag) = flag ? 1 : 2.0
+@noinline one_of_two(flag, v) = (Base.inferencebarrier(either(flag)) * v)::Float64
+end
+
+@testset "a field of an abstract type is named as a way to a wrong generated gradient" begin
+    M = OpenFields
+    ask(f, types...) = RK._code_findings(f, types; recurse = RK._rk_or_generated(M))
+    said(found) = RK._code_finding_message(first(found).method, found)
+    open = ask(M.first_weight, M.Weights, Float64)
+    message = said(open)
+    @test occursin("gradient from `gradient_kernel` can be wrong too", message)
+    @test occursin("writes into an array the kernel reads", message)
+    @test occursin("with its full type", message) && occursin("type parameter of the struct", message)
+    # Both ways out that it names leave nothing to warn about.
+    @test isempty(ask(M.first_weight, M.Typed{Vector{Float64}}, Float64))
+    # Another call that is not type stable has no such field.
+    other = ask(M.one_of_two, Bool, Float64)
+    @test !isempty(other) && !occursin("gradient_kernel", said(other))
+    @test_logs (:warn, r"`gradient_kernel` can be wrong too") RK._report_type_stability((), open, :warn)
+end
+
 struct HugeInferredType end
 Base.show(io::IO, ::Type{HugeInferredType}) = print(io, "Huge{", repeat("α", 20_000), "}")
 
