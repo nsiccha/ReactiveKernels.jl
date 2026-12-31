@@ -38,8 +38,10 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     over = Any[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && !is_number(atom_type(b, a))]
     length(over) == 1 && is_array(atom_type(b, only(over))) && shaped_like!(b, name, only(over))
     inputs = Any[whole!(b, a) for a in inputs]
+    looks = look_inside!(b, r, inputs)
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
     made_as_a_whole!(b, r, inputs, name)
+    values[canon_id(p.graph, only(r.outputs).id)] = checked!(b, name, looks)
     push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     true
 end
@@ -322,9 +324,11 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     args = entries_of_ranges!(b, r.op, args, types)
     types = Type[a isa Symbol ? atom_type(b, a) : T for (a, T) in zip(args, types)]
     refuse_dots_of_the_authors(b, r.op, types)
+    looks = look_inside!(b, r, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = Base.promote_op(with_dots, Core.Typeof(r.op), types...)
     push!(b.steps, Written(name, Expr(:., op, Expr(:tuple, args...)), true))
+    name = checked!(b, name, looks)
     push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     Any[one_per_cell!(b, name, inputs)]
 end

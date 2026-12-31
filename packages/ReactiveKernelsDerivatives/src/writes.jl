@@ -148,6 +148,7 @@ end
 # One of Julia's arrays can hold an array or a number of the author's, as a view does, and
 # one of its other types anything.
 function may_be_own(T, asked)
+    asked.anything && return true
     held = T <: Number ? Number : T <: AbstractArray ? Union{AbstractArray,Number} : Any
     any(N -> N <: held, own_types(asked))
 end
@@ -313,17 +314,19 @@ numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `un
 writes_into_operands(sig) = why_it_writes(sig) !== nothing
 """
 What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
-in code of the modules `around.modules`, whose types may be what an open type hides.
+in code of the modules `around.modules`, whose types may be what an open type hides. So
+may be those in `standing`, or any type with `ANYTHING`.
 """
-function why_it_writes(sig, around = NOWHERE)
+function why_it_writes(sig, around = NOWHERE, standing = ())
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
-    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel)
+    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel, standing === ANYTHING)
     writes = try
         foreach(m -> is_from(asked, m), around.modules)
         foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
+        standing === ANYTHING || stands_there!(asked, standing)
         # What follows calls itself in a circle. Julia infers it once from here, and not again
         # and again for each caller that does not know `sig`, which took minutes.
         first(Base.inferencebarrier(call_writes)(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))::Bool
@@ -334,6 +337,16 @@ function why_it_writes(sig, around = NOWHERE)
     !writes ? nothing : isempty(asked.why) ? SURELY_WRITES : asked.why
 end
 const SURELY_WRITES = " writes into an array it is given"
+const ANYTHING = :anything
+# Of a package that is in `asked` for no other reason only these types count.
+function stands_there!(asked, standing)
+    own = unique!(reduce(vcat, map(own_data_in, standing); init = Any[]))
+    new = Set{Module}()
+    for N in own, m in (home_of(N), Base.moduleroot(home_of(N)))
+        haskey(asked.from, m) || (push!(new, m); asked.from[m] = Any[])
+        m in new && push!(asked.from[m], N)
+    end
+end
 # The answers so far, what is not known about a call, where that is why one is a yes, and
 # the modules of the author's code read so far, with their top modules. Each has the types
 # in it that hold something, once they were asked for.
@@ -345,6 +358,8 @@ mutable struct WriteAnswers
     tries::Bool
     # The top modules that the kernel's own can be.
     kernel::Vector{Module}
+    # Whether an open type counts as the author's, whoever has a type that can stand there.
+    anything::Bool
 end
 is_from(asked, m::Module) = by_convention(m) || foreach(M -> get!(asked.from, M, nothing), (m, Base.moduleroot(m)))
 function own_types(asked)
