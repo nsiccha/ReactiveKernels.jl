@@ -235,6 +235,8 @@ end
 @testset "A subject plate publishes record fields on separate event and observation schedules" begin
     have = (:a, :events, :visits)
     src = jax_source(jax_subject_reads; have, want = :total, data = (:events, :visits), plate_layout = :chains)
+    # The readout checks its index after the scan.
+    @test jax_has_checks(src) && first(jax_requirements(src)) == "jax"
     native = prepare(jax_subject_reads; have, want = :total)
     if rk_jax_available()
         for (events, visits) in (([[2,-1,3], Int[], [7]], [[3,1,3,2], Int[], [1]]),
@@ -374,6 +376,8 @@ end
     have = (:x, :indices)
     src = jax_source(jax_prefixed_gather; have, functions = (; scores = :scores, total = :total),
                      data = (:indices,), plate_layout = :chains)
+    # The packed helpers include a collector that this gather never calls.
+    @test first(jax_requirements(src)) == "jax"
     if rk_jax_available()
         native = prepare(jax_prefixed_gather; have, want = :total)
         native_scores = prepare(jax_prefixed_gather; have, want = :scores)
@@ -426,6 +430,58 @@ end
     return total
 end
 
+@testset "A checked scan inside a subject checkpoint needs the JAX gradient fix" begin
+    have = (:gain, :weights, :samples, :indices, :visits, :kinds)
+    emit_checks(; kw...) = jax_source(jax_subject_weighted_history; have, want = :total,
+                                     data = Base.tail(have), plate_layout = :chains, kw...)
+    fork = ReactiveKernels._JAX_FORK
+    marker = ReactiveKernels._JAX_CHECKED_SCAN
+    guard = ReactiveKernels._JAX_CHECKIFY_GUARD
+    src = emit_checks()
+    @test occursin(marker, src.text) && !occursin(guard, src.text)
+    @test jax_requirements(src) == [fork, "numpy", "scipy", "equinox"]
+    for mode in (:checkify, :nan, :debug_check)
+        other = emit_checks(; runtime_checks = mode, (mode === :nan ? (; rejecting = (:kernel,)) : (;))...)
+        @test !occursin(marker, other.text)
+        @test occursin(guard, other.text) == (mode !== :debug_check)
+        @test first(jax_requirements(other)) == (mode === :debug_check ? "jax" : fork)
+    end
+
+    # A saved module has the same local calls, even with other authored names.
+    saved = replace(src.text, marker * "\n" => "", "results_cell" => "worker", "history_step" => "advance_one")
+    @test jax_requirements(JAXSource(saved, src.functions)) == jax_requirements(src)
+
+    # Reusing local names must not join an unchecked scan in a collected
+    # cell to a checked step in a different function. The report checks
+    # only a layout after all subjects have run.
+    helpers = """
+    def _rk_collect_rows(cell, args, report):
+        return jax.checkpoint(run_subject)(cell, args)
+    def _rk_check(valid, message):
+        jax.debug.callback(check, report)
+    """
+    collected = """
+    def collect(xs):
+        def cell(x):
+            def step(i, y):
+                return i + y
+            return _rk_local_scan(step, 0, x)
+        return _rk_collect_rows(cell, xs, report=lambda ok: _rk_check(ok, "layout"))
+    """
+    separate = """
+    def other(xs):
+        def cell(x):
+            def step(i, y):
+                _rk_check(y > 0, "positive")
+                return i + y
+            return _rk_local_scan(step, 0, x)
+        return cell(xs)
+    """
+    for body in (collected, separate * collected, collected * separate)
+        @test first(jax_requirements(JAXSource(helpers * body, JAXFunction[]))) == "jax"
+    end
+end
+
 @testset "A checked subject table, scan and readout keep Julia's failure order" begin
     have = (:gain, :weights, :samples, :indices, :visits, :kinds)
     native = prepare(jax_subject_weighted_history; have, want = :total)
@@ -457,6 +513,29 @@ end
         bad_shape = (0.5, zeros(3, 1), args[2:end]...)
         @test_throws DimensionMismatch native(bad_shape...)
         @test_throws "two weight rows required" rk_jax_evaluate(src, "kernel", bad_shape; prepare = :arguments)
+        # With `runtime_checks = :nan` the module's own gradient works too, and a wrong index is NaN.
+        nan = jax_source(jax_subject_weighted_history; have, want = :total, data = Base.tail(have),
+                         plate_layout = :chains, runtime_checks = :nan, rejecting = (:kernel,))
+        @test occursin("return _rk_status_chains(", nan.text)
+        mktempdir() do dir
+            write(joinpath(dir, "history.py"), nan)
+            write(joinpath(dir, "good.py"), _rk_jax_args(Any[0.5, args...], nan))
+            write(joinpath(dir, "bad.py"), _rk_jax_args(Any[0.5, w, [[1.0], [2.0]], [[2], [1]], [[1], [1]], [[1], [1]]], nan))
+            write(joinpath(dir, "driver.py"), raw"""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            import history, numpy as np, jax.numpy as jnp
+            def bound(name):
+                scope = {"np": np}
+                exec(open(f"{sys.argv[1]}/{name}.py").read(), scope)
+                prepared = history.prepare_data(**scope["raw_data"](scope["ARGS"][1:]))
+                return history.bind_gradient(history.kernel, prepared)(jnp.array([0.5, 1.0]))
+            half, whole = map(float, sys.argv[2:])
+            np.testing.assert_allclose(bound("good"), ([half, whole], [whole, whole]))
+            assert np.isnan(bound("bad")[0]).all()
+            """)
+            @test rk_jax_passes(`$(joinpath(dir, "driver.py")) $dir $(native(0.5, args...)) $(native(1.0, args...))`)
+        end
     else
         @test_skip "RK_JAX_PYTHON not set"
     end

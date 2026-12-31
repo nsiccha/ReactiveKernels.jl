@@ -356,10 +356,12 @@ function _jax_scan_index_proof(ctx, rows, r, guards, extent, limit)
         ")[0].shape[0])"
 end
 
+# Return whether any row read needs a check and whether a check stays in
+# the step. A check moved before the scan is outside its dynamic loop.
 function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pure;
                                sequence = v -> _jax_scan_sequence(v, width), gather_rows = nothing,
                                subject_rows = nothing, position = "")
-    isempty(rows.reads) && return false
+    isempty(rows.reads) && return false, false
     body = join(inner.lines, "\n")
     tokens = Set(m.match for m in eachmatch(_JAX_HISTORY_TOKENS, body))
     reads = filter(r -> r.token in tokens, rows.reads::Vector{_JaxScanRowRead})
@@ -459,7 +461,8 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
     # A retained checked read (`_jax_scan_plate_read`) can raise in its step.
     retained = count(r -> r.checked_fallback && replacements[r.token] == r.fallback, reads)
     _JAX_EFFECTS[] += retained + in_step
-    retained > 0 || in_step > 0 || !isempty(checks)
+    checked_step = retained > 0 || in_step > 0
+    (checked_step || !isempty(checks), checked_step)
 end
 
 # --- work that every step of a scan would repeat -------------------------------
@@ -487,7 +490,8 @@ function _jax_fixed_work!(ctx, p::Plan, fixed::_JaxFixedWork)
         for r in p.recipes
             (r.effectful || isempty(r.inputs) || length(r.outputs) != 1) && continue
             all(v -> id(v) in known, r.inputs) || continue
-            _jax_plan_recipe!(ctx, p, r)
+            # The step checks a call that also takes a value of the step.
+            _jax_plan_recipe!(ctx, p, r, known)
             push!(known, id(only(r.outputs)))
             push!(done, r.id)
         end

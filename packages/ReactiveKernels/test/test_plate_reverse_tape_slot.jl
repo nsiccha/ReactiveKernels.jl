@@ -283,8 +283,20 @@ end
 # and one for the in-place product), each made at preparation. A shadow whose
 # vector is shorter than the slot's is written past its end by the next call
 # through its preparation, which no bounds check sees.
-@testset "a Hessian-vector operator's tape slot and its shadows hold vectors of one length, $n cells" for (n, run) in
+#
+# Registered Enzyme can refuse the derivative of the rule. Version 0.13.244 does on
+# Julia 1.10, where the rule stores a constant operand in active memory, and on 1.13
+# and 1.14, at a choice between a constant and an active number, but not on 1.12.
+# Preparation then warns and differentiates the plate without the rule, so no slot is
+# left to check, and the values must be right all the same. Enzyme's `dogfood` line
+# keeps the rule on 1.10, 1.12 and 1.13. The repair below is the one for Julia 1.10
+# and tells the two lines apart.
+const HVP_KEEPS_RULE = isdefined(Enzyme, :has_dogfood_repair) &&
+    Enzyme.has_dogfood_repair(:constant_argument_stores)
+@testset "a Hessian-vector operator's tape slot and its shadows hold vectors of one length, $n cells" for (n, grouped_run) in
         ((128, 32), (257, 16))
+    # Offer the rule on backends that cannot read run metadata, as above.
+    run = RK._PR_INDEX_RUN_REFUSAL[] === nothing ? grouped_run : 1
     q, direction = [.1, -.4, .3], [.2, -.7, 1.1]
     idx = [mod1(div(i - 1, run) + 1, 3) for i in 1:n]
     x = [sin(i / 3) / 2 for i in 1:n]
@@ -298,10 +310,12 @@ end
     prepared = with_plate_reverse() do
         prepare_ad_hvp(kernel, backend, (direction,), q, 1.2; active = :q)
     end
-    owned = only(tape_slots(prepared))
+    owned = tape_slots(prepared)
+    @test length(owned) == 1 || !HVP_KEEPS_RULE && isempty(owned)
     lengths() = [length(slot.tape) for slot in reachable_tape_slots(prepared)]
-    @test any(slot -> slot === owned, reachable_tape_slots(prepared))
-    @info "tape slots of a Hessian-vector operator" n lengths = lengths()
+    @test isempty(owned) ? isempty(lengths()) :
+        any(slot -> slot === only(owned), reachable_tape_slots(prepared))
+    @info "tape slots of a Hessian-vector operator" n rule_kept = !isempty(owned) lengths = lengths()
     @test allequal(lengths())
     # With a shorter shadow the calls below would overwrite its neighbours.
     if allequal(lengths())

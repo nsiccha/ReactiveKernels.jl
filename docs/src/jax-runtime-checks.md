@@ -62,8 +62,8 @@ meets first.
   `jax.value_and_grad`, and not where the value is computed alone. One that
   only an array rule's reverse branch runs, after the value is known, makes
   the gradient NaN instead.
-- The gradient at either failure is unspecified. Check the density before
-  using its gradient.
+- The gradient at either failure is unspecified. Check the density first.
+  With `:chains`, [plain `jax.grad` can fail](jax-install.md#When-plain-gradients-fail).
 
 A failed plate cell or loop step affects the whole evaluation. When
 `jax.vmap` batches evaluations across chains, only the failing chains get
