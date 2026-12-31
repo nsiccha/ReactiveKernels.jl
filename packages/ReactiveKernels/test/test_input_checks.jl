@@ -427,6 +427,56 @@ end
     @test tried == 32
 end
 
+# A binding can store what a statement makes of the checked value, so that no statement of
+# the kernel reads the value itself: a least-squares fit in place of the product, and the
+# number of equal cells in place of the gathered index. The check runs all the same.
+@kernel _input_check_times(X::Matrix{Float64}, n::Int, v::Vector{Float64}) = begin
+    r = X * v
+end
+RK.input_check!(_input_check_times, :X, input_check_rows, :X, :n)
+@kernel _input_check_fit(X::Matrix{Float64}, y::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    T = 2 .* X
+    mu = _input_check_times(T, n, v)
+    terms = plate(y, mu) do yi, mi
+        -abs2((yi - mi) / s) / 2 - log(s)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel _input_check_gather(v::Vector{Float64}, g::Vector{Int}, n::Int) = begin
+    r = ReactiveKernels._readonly_gather(v, g)
+end
+RK.input_check!(_input_check_gather, :g, input_check_length, :g, :n)
+@kernel _input_check_counts(g::Vector{Int}, x::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    h::Vector{Int} = g .+ 0
+    a = _input_check_gather(v, h, n)
+    terms = plate(a, s, x) do ai, si, xi
+        -log1p(exp(ai + si * xi))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@testset "a check runs where a binding stores what reads its value" begin
+    N = 60
+    X = [sin(i * (j + 0.3)) for i in 1:N, j in 1:2]
+    y, g, x = cos.(1.7 .* (1:N)), repeat(1:2, inner = N ÷ 2), repeat([0.1, 0.5, 0.9], N ÷ 3)
+    v, s = [0.3, -0.2], 0.7
+    fit(k) = any(r -> r.op isa RK._LSRegion, k.plan.recipes)
+    counts(k) = any(r -> any(o -> o.name === :terms_multiplicity, r.outputs), k.plan.recipes)
+    for (spec, data, stored) in ((_input_check_fit, (; X, y), fit), (_input_check_counts, (; g, x), counts))
+        expected = prepare(spec; want = :total)(data..., v, s, N)
+        @test_throws DimensionMismatch prepare(spec; want = :total)(data..., v, s, N + 1)
+        live = prepare(spec; want = :total, bound = data)
+        @test stored(live)
+        @test live(v, s, N) ≈ expected
+        @test_throws DimensionMismatch live(v, s, N + 1)
+        given(n) = prepare(spec; want = :total, bound = (; data..., n))
+        @test stored(given(N))
+        @test given(N)(v, s) ≈ expected
+        @test_throws DimensionMismatch given(N + 1)(v, s)
+    end
+end
+
 # What a check costs, counted: the cells share its work where they share its arguments,
 # and work that they share stays outside the cells beside a check of each cell.
 const input_check_calls, input_check_sums = Ref(0), Ref(0)
