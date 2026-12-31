@@ -88,6 +88,20 @@ zeros and NaN payloads. Compaction also applies to a matrix built by
 rows, including inside nested plates. A row that depends on the position
 itself or on a varying input stays as written.
 
+From ReactiveKernels 0.2.485 and ReactiveKernelsCpp 0.1.31, the matrix may
+also take steps between that table and the product, as long as each row
+follows from the same row of the table and from data:
+
+- a broadcast such as `table .- transpose(centre)` or `mask .* table`,
+- `hcat` of such values, and
+- a branch between them, `centred ? table .- transpose(centre) : table`.
+
+Data with one entry per row, such as `mask`, also decides which rows are
+equal: a row that is masked in one place and not in another is prepared
+twice. The steps run on the distinct rows only. A table written as
+`x .* transpose(v)` counts too. A step that reads all rows, such as
+`table .- sum(table)`, keeps every row.
+
 For `vec(sum(f .* weights[groups, :]; dims = 2))` with fixed group indices,
 the split prepares distinct pairs of row and group. The varying kernel
 uses a matrix product for a complete grid and otherwise computes the

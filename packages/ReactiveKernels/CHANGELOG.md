@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- `data_split`, and preparation with bound data, keep repeated rows of a data
+  table together when row-wise steps follow it. Before, a step such as
+  `table .- a`, `mask .* table` or `hcat(cos.(angles), sin.(angles))` stored
+  every row. The prepared fields of such a matrix `basis` are now
+  `basis_compact` and `basis_index` in place of `basis`: regenerate a caller
+  that lists them, or pass `compact_rows = false`. `cpp_data_split` needs
+  ReactiveKernelsCpp 0.1.31.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as

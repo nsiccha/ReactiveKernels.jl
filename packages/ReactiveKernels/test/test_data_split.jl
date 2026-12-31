@@ -366,6 +366,102 @@ end
     @test runwith(g, weights[:, 1:1]) ≈ vec(sum(full .* weights[g, 1:1]; dims = 2))
 end
 
+# Steps between a table and its product that compute each row from the same
+# row: with data for all rows (`a`, `c`, `s`), with data of the row's own (`k`,
+# `x`, `g`), under a branch, and without a plate. `spread` reads all rows.
+@kernel stepped_rows(x::Vector{Float64}, m::Int, a::Matrix{Float64}, c::Vector{Float64}, k::Vector{Float64},
+                     s::Vector{Float64}, C::Matrix{Float64}, g::Vector{Int}, t::Float64, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        values = plate(1:m) do j
+            return sin(x[i] * j)
+        end
+        return values
+    end
+    table = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+    shifted = table .- a
+    masked = k .* (table .- transpose(c))
+    centred = table .- transpose(c)
+    axis = x .- c[1]
+    sloped = t > 0 ? centred .- axis .* transpose(s) : centred
+    levelled = table .- transpose(C[:, g])
+    keep = k .> 0
+    chosen = ifelse.(keep, shifted, 0.0)
+    harmonics = Float64.(1:m)
+    angles = x .* transpose(harmonics)
+    waves = hcat(cos.(angles), sin.(angles))
+    spread = table .- sum(table) / length(table)
+    by_shifted = shifted * w
+    by_masked = masked * w
+    by_sloped = sloped * w
+    by_levelled = levelled * w
+    by_chosen = chosen * w
+    both = vcat(w, w)
+    by_waves = waves * both
+    by_spread = spread * w
+end
+const STEPPED = (:shifted, :masked, :sloped, :levelled, :chosen, :waves)
+
+@testset "row-wise steps after a table keep repeated rows together" begin
+    data = (:x, :m, :a, :c, :k, :s, :C, :g, :t)
+    want = Tuple(Symbol(:by_, name) for name in STEPPED)
+    split = data_split(stepped_rows; data, want)
+    make, predict = prepare(split.data; type_stability = :error), prepare(split.varying; type_stability = :error)
+    whole = prepare(stepped_rows; want)
+    full = prepare(stepped_rows; want = STEPPED)
+    for name in STEPPED
+        @test Symbol(name, :_compact) in split.prepared && name ∉ split.prepared
+    end
+    m, w = 2, [0.3, -0.8]
+    x = repeat([0.1, 0.4, 0.7]; outer = 4)
+    a, c, s = [0.5 0.25], [0.5, 0.25], [0.1, 0.2]
+    C, one = [0.5 0.1; 0.25 0.3], ones(Int, 12)
+    values(x, a, k, g, t) = (x, m, a, c, k, s, C, g, t)
+    function check(args; sizes = nothing)
+        prepared = make(args...)
+        fields = NamedTuple{Tuple(split.prepared)}(prepared)
+        for (i, (name, table)) in enumerate(zip(STEPPED, full(args..., w)))
+            compact, index = fields[Symbol(name, :_compact)], fields[Symbol(name, :_index)]
+            @test compact[index, :] == table
+            sizes === nothing || @test size(compact, 1) == sizes[i]
+        end
+        @test all(predict(args..., w, prepared...) .≈ whole(args..., w))
+        @test all(prepare(stepped_rows; want, bound = NamedTuple{data}(args))(w) .≈ whole(args..., w))
+    end
+    # A mask that follows `x` adds no row; one that does not splits its rows.
+    check(values(x, a, Float64.(x .> 0.2), one, 1.0); sizes = (3, 3, 3, 3, 3, 3))
+    check(values(x, a, repeat([1.0, 0.0]; inner = 6), one, 1.0); sizes = (3, 6, 3, 3, 6, 3))
+    check(values(x, a, [1.0; zeros(11)], repeat([1, 2]; inner = 6), -1.0); sizes = (3, 4, 3, 6, 4, 3))
+    # The operand's shape is known only here: one entry, one per row, or all.
+    check(values(x, fill(0.5, 1, 1), ones(12), one, 1.0); sizes = (3, 3, 3, 3, 3, 3))
+    check(values(x, repeat([1.0, 2.0]; inner = 6)[:, :], ones(12), one, 1.0); sizes = (6, 3, 3, 3, 6, 3))
+    check(values(x, [i / j for i in 1:12, j in 1:2], [0.5], [1], 1.0); sizes = (12, 3, 3, 3, 12, 3))
+    # Signed zeros stay apart, as for the table itself. `chosen` reads `k .> 0`.
+    check(values(x, a, repeat([0.0, -0.0]; inner = 6), one, 1.0); sizes = (3, 6, 3, 3, 3, 3))
+    check(values(collect(1.0:12.0), a, ones(12), one, 1.0); sizes = fill(12, 6))
+    # One row that a step repeats has more rows than `x`. No row, and one.
+    check(values([0.4], a, [1.0, 0.0, 1.0], [1, 2, 1, 2], 1.0))
+    check(values([0.4], [i / j for i in 1:3, j in 1:2], ones(3), [1], -1.0))
+    check(values([0.4], a, [1.0], [1], 1.0); sizes = ones(Int, 6))
+    check(values([0.4], a, Float64[], Int[], 1.0))
+    check(values(Float64[], a, Float64[], Int[], 1.0); sizes = zeros(Int, 6))
+    check(values(Float64[], a, [1.0], [1], 1.0); sizes = zeros(Int, 6))
+    # Operands that do not fit are refused as in the whole kernel.
+    for args in (values(x, ones(5, 2), ones(12), one, 1.0), values(x, a, ones(5), one, 1.0),
+                 values(x, a, ones(12), ones(Int, 5), 1.0), values(x, ones(1, 3), ones(12), one, 1.0))
+        @test_throws DimensionMismatch whole(args..., w)
+        @test_throws DimensionMismatch make(args...)
+    end
+    @test_throws BoundsError make(values(x, a, ones(12), fill(3, 12), 1.0)...)
+    # A step that reads every row runs on every row.
+    @test :spread in data_split(stepped_rows; data, want = :by_spread).prepared
+    # So does one with an operand that varies, which is then no data.
+    @test :table in data_split(stepped_rows; data = (:x, :m), want = :by_shifted).prepared
+    @test :shifted in data_split(stepped_rows; data, want = :by_shifted, compact_rows = false).prepared
+    # The table itself can still be requested; the step reads its own rows.
+    kept = data_split(stepped_rows; data, want = (:table, :by_shifted)).prepared
+    @test :table in kept && :shifted_compact in kept && :shifted ∉ kept
+end
+
 # The child unpacks a single settings record and the caller unpacks the
 # varying weights. The type of each field matters on both sides of the cut.
 @kernel axis_table(x, settings) = begin
@@ -441,6 +537,46 @@ end
         @test size(fields.basis_compact) == (3, 2)
         @test prepare(split.varying)(x, w, prepared...) == expected
     end
+end
+
+# The steps run in called kernels with typed arguments, one of which takes the
+# table, and return with another value.
+@kernel masked_table(table::Matrix{Float32}, mask::Vector{Float64}) = begin
+    masked = mask .* table
+    return masked
+end
+@kernel anchored_table(x::Vector{Float64}, m::Int, anchor::Vector{Float64}, mask::Vector{Float64}) = begin
+    raw = [v^j for v in x, j in 1:m]
+    shifted::Matrix{Float32} = raw .- transpose(anchor)
+    table = masked_table(shifted, mask)
+    scales = Float64.(1:m)
+    return (table, scales)
+end
+@kernel anchored_terms(x::Vector{Float64}, m::Int, anchor::Vector{Float64}, mask::Vector{Float64},
+                       w::Vector{Float64}, groups::Vector{Int}, weights::Matrix{Float64}) = begin
+    basis, scales = anchored_table(x, m, anchor, mask)
+    shared = basis * (scales .* w)
+    grouped = vec(sum(basis .* weights[groups, :]; dims = 2))
+    return (shared, grouped)
+end
+
+@testset "steps in a called kernel, with a converted value between them" begin
+    data = (:x, :m, :anchor, :mask, :groups)
+    split = data_split(anchored_terms; data)
+    @test :basis_compact in split.prepared && :basis ∉ split.prepared
+    # The check of `masked_table` reads the short table, so no full one is made.
+    @test !any(v.name in (:raw, :shifted) || endswith(string(v.name), ".shifted")
+               for r in prepare(split.data).plan.recipes for v in r.outputs)
+    x, m, anchor, mask = [1.0, 3.0, 1.0, 5.0, 3.0], 2, [0.1, 0.7], [1.0, 1.0, 1.0, 0.0, 1.0]
+    w, groups, weights = [2.0, 0.5], [1, 2, 1, 2, 1], [1.0 2.0; 3.0 4.0]
+    prepared = prepare(split.data)(x, m, anchor, mask, groups)
+    fields = NamedTuple{Tuple(split.prepared)}(prepared)
+    expected = mask .* Float32.([x x .^ 2] .- [0.1 0.7])
+    @test size(fields.basis_compact) == (3, 2) && fields.basis_compact[fields.basis_index, :] == expected
+    args = (x, m, anchor, mask, w, groups, weights)
+    @test all(prepare(split.varying)(args..., prepared...) .≈ prepare(anchored_terms)(args...))
+    @test all(prepare(anchored_terms; bound = (; x, m, anchor, mask, groups))(w, weights) .≈
+              prepare(anchored_terms)(args...))
 end
 
 # A method added to a Julia function can change an input even when the
