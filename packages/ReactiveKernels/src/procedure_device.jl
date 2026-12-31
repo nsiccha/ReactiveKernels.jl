@@ -626,7 +626,8 @@ function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     get(known, :asks, false) && (ast = _with_answers(_plain_answers(ast, k.lowered_recipes), nothing))
     around = _Surroundings(known, length(callables), _type_names(ast, nothing))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
-    _leave!(known, _still_asks(code, nothing, Set{Symbol}(), (;), known))
+    asks(code) = _still_asks(code, nothing, Set{Symbol}(), (;), known)
+    asks(code) === nothing || _leave!(known, asks(_without_plain_calls(code, k, known)))
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
     native = compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
@@ -929,6 +930,7 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
         processor && !retry && T === Any &&
             return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state", true)
     end
+    known[:calls] = processor ? [call.types for call in calls] : calls
     _device_binding(c, _with_called!(known, c), retry)
 end
 function _input_function_asks(@nospecialize(T), known, captured = false)

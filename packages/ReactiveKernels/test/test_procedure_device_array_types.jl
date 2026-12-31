@@ -446,4 +446,73 @@ end
     end
 end
 
+# A function that a call hands on can ask about an array only where one comes to it. An array is
+# never stored inline, so none comes to a call that is given plain numbers alone. A number can
+# hold one, however the kernel came by it.
+struct Poly{T<:AbstractVector} <: Real; c::T end
+struct Bag{T}; c::T end
+Base.abs(b::Bag) = Poly(b.c)
+struct Maker end
+Maker(x) = Poly(x)
+struct KeepsOne{F} <: Function; f::F end
+struct HidesOne; f::Function end
+total_of(x::Number) = typeof(x.c) == V ? sum(x.c) : -1.0
+sign_of(x::Number) = typeof(x) === Float64 ? x : -x
+hand_on(f, x) = f(x)
+hand_by_name(f, y = 0.0; x = 1.0) = f(x) + y
+open_up(h, x) = h.f(x)
+sum_of(x) = typeof(x) == V ? sum(x) : -1.0
+# These have code for the slot, so that an array that they make is the slot's own.
+@traceable fills_beside(f, a) = f(a) + sum(fill(a, 2))
+@traceable fills_for(f, a) = f(fill(a, 3))
+@traceable fills_within(f, a) = fills_for(f, 2a) + sum(fill(a, 2))
+@traceable fills_in_turn(f, a) = sum(1:3) do n
+    f(fill(a, n))
+end
+@traceable passes_on(args...) = fills_for(args...)
+@traceable to_itself(f, a::Float64) = f(f, fill(a, 3))
+to_itself(f, x::AbstractVector) = typeof(x) == V ? sum(x) : -1.0
+hand_two(g, f, x) = g(f, x)
+@traceable writes_one(f, a) = hand_two((h, b) -> fills_for(h, b), f, a)
+@traceable calls_one(f, a) = (g = (h, b) -> fills_for(h, b); g(f, a))
+@traceable folds(f, a) = foldl(fills_for, (f, a))
+@kernel handed_on(q::V) = begin
+    numbers::Float64 = hand_on(sign_of, q[1]) + hand_on(sign_of, q[2])
+    direct::Float64 = total_of(Poly(2 .* q))
+    handed::Float64 = hand_on(total_of, Poly(2 .* q))
+    constructed::Float64 = hand_on(total_of, Maker(2 .* q))
+    of_julias::Float64 = hand_on(total_of, abs(Bag(2 .* q)))
+    mapped::Float64 = sum(map(total_of, (Poly(2 .* q), Poly(3 .* q))))
+    both::Float64 = hand_on(sign_of, q[1]) + hand_on(total_of, Poly(2 .* q))
+    by_name::Float64 = hand_by_name(sign_of, q[1]) + hand_by_name(total_of; x = Poly(2 .* q))
+    splat::Float64 = hand_on(sign_of, q[1]) + hand_on(total_of, (Poly(2 .* q),)...)
+    kept::Float64 = open_up(KeepsOne(total_of), Poly(2 .* q))
+    hidden::Float64 = open_up(HidesOne(total_of), Poly(2 .* q))
+    beside::Float64 = fills_beside(sign_of, q[2])
+    made::Float64 = fills_for(sum_of, q[2])
+    within::Float64 = fills_within(sum_of, q[2])
+    in_turn::Float64 = fills_in_turn(sum_of, q[2])
+    passed::Float64 = passes_on(sum_of, q[2])
+    itself::Float64 = to_itself(to_itself, q[2])
+    written::Float64 = writes_one(sum_of, q[2])
+    called::Float64 = calls_one(sum_of, q[2])
+    folded::Float64 = folds(sum_of, q[2])
+end
+@testset "A function that a call hands on: $want" for want in handed_on.want_names
+    # The first column is [1, 4].
+    value = (; numbers = 5.0, direct = 10.0, handed = 10.0, constructed = 10.0, of_julias = 10.0, mapped = 25.0,
+        both = 11.0, by_name = 12.0, splat = 11.0, kept = 10.0, hidden = 10.0,
+        beside = 12.0, made = 12.0, within = 32.0, in_turn = 24.0,
+        passed = 12.0, itself = 12.0, written = 12.0, called = 12.0, folded = 12.0)[want]
+    @test first(check(handed_on, want; in_storage = want in (:numbers, :beside))) == value
+    # A step that keeps state runs once.
+    count = Ref(0)
+    tick = FunctionCallee(:tick, x -> (count[] += 1; x))
+    p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value), types = (; n = Float64, value = Float64),
+        body = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(handed_on; want), (:q,))])
+    one = prepare_nonallocating(p)
+    @test one(Q[:, 1], 0.0).value == value
+    @test count[] == 1
+end
+
 end
