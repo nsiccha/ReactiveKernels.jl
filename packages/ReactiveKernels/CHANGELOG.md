@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.486
+
+- **No bytes per call:** with `prepare_nonallocating`, `copy` of a matrix, of an array of
+  any other rank or of a view of one fills the array of the last call, as that of a vector
+  did. It made a new array in every call, 896 bytes for a 10 × 10 matrix. Another size
+  makes a new array once. An adjoint, a `Diagonal` and a `Symmetric` matrix are still
+  copied anew.
+- The non-allocating extension now requires MutatingFunctions 0.1.16. `copy` of a matrix
+  into a buffer came with its 0.1.14. Since 0.1.10 it also solves with triangular matrices
+  as accurately as Julia, no longer reads a buffer that it has begun to overwrite, as in
+  `sort`, `cumsum`, `quantile` or `*`, and gives a broadcast of numbers back as a number:
+  [changelog](https://github.com/nsiccha/MutatingFunctions.jl/blob/main/CHANGELOG.md).
+
 ## 0.2.485
 
 - **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over

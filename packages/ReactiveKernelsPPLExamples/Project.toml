@@ -19,7 +19,7 @@ SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
 LogExpFunctions = "0.3, 1.0.2"
-MutatingFunctions = "0.1.10"
+MutatingFunctions = "0.1.16"
 OrdinaryDiffEqBDF = "2.4"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PosteriorDB = "0.6, 0.7"
@@ -48,4 +48,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 test = ["DifferentiationInterface", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsCpp", "ReactiveKernelsJAX", "ReactiveKernelsJS", "Statistics", "Test"]
 
 [sources]
-MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "03397c5280e7bd27169d1f6eb2119a702b7d9340"}
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "5f87cfd65561ce9bfdd771f8b9dd75f82fd31457"}
