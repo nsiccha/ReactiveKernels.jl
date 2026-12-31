@@ -8011,9 +8011,10 @@ function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::
     markers == 1 || (parsed_alike && markers == 2) || return body
     all(_kernel_is_line, @view body.args[1:markers]) || return body
     result = last(body.args)
-    # No value starts with `@recipe` and none is a block of its own, so these
-    # stand in a `begin` block and are statements of the graph.
-    parsed_alike && (_kernel_recipe_wrapper(result) || Meta.isexpr(result, :block)) && return body
+    # No value starts with `@recipe`, so a lone one stands in a `begin` block and is
+    # a statement of the graph. A block can be the value: a definition built as an
+    # expression has one where it interpolates its body.
+    parsed_alike && _kernel_recipe_wrapper(result) && return body
     # Preserve the pre-existing compact graph forms `f(x) = (y = rhs)` and
     # `f(x) = (x::T)`. Expression-result sugar applies to value expressions.
     result isa Expr && (result.head === :(=) || result.head === :return ||

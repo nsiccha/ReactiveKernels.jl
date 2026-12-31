@@ -430,16 +430,16 @@ end
         @kernel block_recipe_on_a_line(x::Float64) = begin @recipe block_out = 2x end
         for spec in (block_recipe, block_recipe_on_a_line, KernelSpec(:(f(x::Float64) = begin
                 @recipe block_out = 2x
-            end)))
+            end); mod = @__MODULE__))
             @test Tuple(v.name for v in outputs(spec)) == (:block_out,)
             @test @inferred(prepare(spec)(1.5)) == 3.0
         end
-        # So is a block of its own there, which no version takes.
-        @test_throws "unsupported @kernel statement" KernelSpec(:(f(x) = begin
-            begin
-                y = x
-            end
-        end))
+        # A block interpolated into a definition is its value, on the next line too.
+        block = Expr(:block, :(y = 2x), :(return y + 1))
+        for definition in (:(f(x::Float64) = $block), :(f(x::Float64) =
+                $block))
+            @test @inferred(prepare(KernelSpec(definition; mod = @__MODULE__))(1.5)) == 4.0
+        end
 
         # Block bodies retain their graph-shaped implicit-sink contract.
         @kernel block_sinks(x) = begin
