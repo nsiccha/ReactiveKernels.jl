@@ -1,4 +1,4 @@
-using ReactiveKernels, Test
+using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 
 module ErrorPolicyFixture
 using ReactiveKernels
@@ -59,9 +59,11 @@ struct Meters <: Real
 end
 const Numbers = Union{Int,Float64}
 const Lengths = Union{Float64,Meters}
+const Entries = Union{Float64,ComplexF64}
 @kernel union_dotted(X) = sum(Numbers.(X))
 @kernel union_called(x) = 2 * Numbers(x)
 @kernel own_union_dotted(X) = sum(Lengths.(X))
+@kernel base_union_dotted(X) = sum(Entries.(X))
 opaque(x) = (x > 0 || throw(ArgumentError("opaque")); x * x)
 @kernel opaque_score(x) = opaque(x)
 @kernel bound_score(x, data) = begin
@@ -109,13 +111,26 @@ end
     @test prepare(F.union_dotted; on_error)([1, 2]) === 3
     @test prepare(F.union_called; on_error)(1.5) === 3.0
     @test prepare(F.own_union_dotted; on_error)([1.5, 2.0]) === 3.5
+    @test prepare(F.base_union_dotted; on_error)([1.5, 2.0]) === 3.5
+    @test prepare(F.base_union_dotted; on_error)([1.5, 2.0 + 1im]) === 3.5 + 1im
+end
+
+@testset "reused arrays and a gradient behind a union of types" begin
+    F = ErrorPolicyFixture
+    X = [1.5, 2.0]
+    for kernel in (prepare(F.union_dotted), prepare_nonallocating(prepare(F.union_dotted), X))
+        @test kernel(X) === 3.5 && kernel(2 .* X) === 7.0
+        gradient = prepare_ad(kernel, AutoEnzyme(; mode = Enzyme.Reverse), X; active = :X)
+        @test ad_value_and_gradient(gradient, X) == (3.5, [1.0, 1.0])
+        @test ad_value_and_gradient(gradient, 2 .* X) == (7.0, [1.0, 1.0])
+    end
 end
 
 @testset "the module of a union of types" begin
     F = ErrorPolicyFixture
     home = ReactiveKernels._parentmodule
     julias(T) = ReactiveKernels._module_root(home(T)) in (Base, Core)
-    @test all(julias, (F.Numbers, VecOrMat, StridedVecOrMat, Union{Missing,T} where T))
+    @test all(julias, (F.Numbers, F.Entries, VecOrMat, StridedVecOrMat, Union{Missing,T} where T))
     @test all(T -> home(T) === F, (F.Lengths, Union{F.Meters,Int}, Union{Missing,Int,F.Meters},
                                    Union{Missing,T} where T<:F.Meters))
 end
