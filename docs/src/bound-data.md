@@ -119,7 +119,9 @@ would otherwise cost digits in each residual.
 The design can be computed from bound data in any form: `sin.(x .* transpose(v))`,
 `[sin(e * f) for e in x, f in v]` and the `stack` of a `plate` over the rows store
 the same statistics. Where the rows of a table of the last two forms are read
-after all, equal rows are computed once.
+after all, equal rows are computed once. No statistics are stored for such a
+table if every call computes the rows of `mu` anyway, as a result or for another
+sum.
 
 The live vector can itself be computed. For example, `X * (s .* z)` and
 `w = s .* z` followed by `X * w` use the same eligibility checks. Only the

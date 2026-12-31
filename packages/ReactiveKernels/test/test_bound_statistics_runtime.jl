@@ -494,4 +494,58 @@ end
     @test k([0.3, -0.2, 0.1, 0.4], 0.8) == rows([0.3, -0.2, 0.1, 0.4], 0.8)
 end
 
+# A part of a branch is computed at the binding. Where it throws there, the binding
+# is made a second time and leaves it in its branch.
+@kernel table_second_attempt(x::Vector{Float64}, v::Vector{Float64}, y::Vector{Float64}, c::Vector{Float64},
+                             beta::Vector{Float64}, sigma::Float64, checked::Bool) = begin
+    extra::Float64 = checked ? sum(log.(c)) : 0.0
+    X = [sin(e * f) for e in x, f in v]
+    mu = X * beta
+    total::Float64 = extra + sum(plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end)
+end
+@testset "a binding made a second time keeps the fit and the joined rows, cached=$cached" for cached in (false, true)
+    beta, sigma = [0.3, -0.2, 0.1, 0.4], 0.8
+    (; x, v, y) = table_data(6, 10)
+    function made(c)
+        bound = (; x, v, y, c)
+        cached ? prepare!(PreparationCache(), table_second_attempt; bound) : prepare(table_second_attempt; bound)
+    end
+    first_time, second_time = made([1.0, 2.0]), made([1.0, -2.0])
+    for k in (first_time, second_time)
+        @test only(table_fits(k)).usable && 6 in table_rows(k)
+        @test k(beta, sigma, false) === first_time(beta, sigma, false)
+    end
+    @test first_time(beta, sigma, true) ≈ first_time(beta, sigma, false) + log(2.0)
+    @test_throws DomainError second_time(beta, sigma, true)
+end
+
+# An index of a row that does not exist: an error where the table is read, and none
+# where a call does not reach it.
+@kernel table_of_rows(Z::Matrix{Float64}, idx::Vector{Int}, beta::Vector{Float64}) = begin
+    X = [sin(Z[i, j]) for i in idx, j in axes(Z, 2)]
+    mu = X * beta
+    total::Float64 = sum(mu)
+end
+@kernel table_in_branch(Z::Matrix{Float64}, idx::Vector{Int}, beta::Vector{Float64}, reached::Bool) = begin
+    mu::Vector{Float64} = begin
+        if reached
+            X = [sin(Z[i, j]) for i in idx, j in axes(Z, 2)]
+            X * beta
+        else
+            zeros(length(idx))
+        end
+    end
+    total::Float64 = sum(mu)
+end
+@testset "a row that does not exist" begin
+    Z, beta = [1.0i + j for i in 1:4, j in 1:3], [1.0, 2.0, 3.0]
+    @test table_rows(prepare(table_of_rows; bound = (; Z, idx = [1, 2, 1, 2, 1, 2]))) == [2]
+    @test_throws BoundsError prepare(table_of_rows; bound = (; Z, idx = [1, 2, 1, 2, 1, 9]))
+    k = prepare(table_in_branch; bound = (; Z, idx = [1, 2, 1, 2, 1, 9]))
+    @test k(beta, false) == 0.0
+    @test_throws BoundsError k(beta, true)
+end
+
 end
