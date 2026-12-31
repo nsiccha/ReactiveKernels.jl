@@ -61,7 +61,7 @@ function _cell_row_plan(refuse, p::Plan, types)
     end
     by_id = Dict(r.id => r for r in recipes)
     producer = Dict(id => by_id[r.id] for (id, r) in q.producer)
-    Plan(q.graph, q.have, q.want, recipes, producer, q.cost, q.candidates, q.checks)
+    Plan(q.graph, q.have, q.want, recipes, producer, q.cost, q.candidates, p.checks)
 end
 
 # Whether a target can read a producer of this form at one row by applying its

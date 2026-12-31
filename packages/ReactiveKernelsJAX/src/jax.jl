@@ -16170,6 +16170,8 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
         escape && writable && (buffers[v.code] = (current, false))
         current
     end
+    # Whether `x` is a new array that nothing else reads: `zeros(n)` in `fill!(zeros(n), 1.0)`.
+    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code[x.id])
     function region(start)
         i = start
         while i <= length(ci.code)
@@ -16200,13 +16202,13 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
                 hint = _jax_slot_hint(ci, id)
                 # An expression a single-read call left unbound is bound here.
                 v = _jax_bind!(ctx, hint, value_of_rhs(ctx, st.args[2], value, reference,
-                                                       buffers, splats, fields; hint))
+                                                       buffers, splats, fields; hint, made))
                 slots[id] = v
                 delete!(splats, id)
                 ssa[i] = v
             elseif st isa Expr && st.head === :call
                 ssa[i] = value_of_rhs(ctx, st, value, reference, buffers, splats, fields;
-                                      hint = uses[i] == 1 ? nothing : :t)
+                                      hint = uses[i] == 1 ? nothing : :t, made)
                 _jax_lowered_fields!(fields, i, st, value)
             elseif st isa Expr && st.head in (:meta, :code_coverage_effect, :inbounds, :boundscheck)
                 ssa[i] = nothing
@@ -16221,7 +16223,21 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     end
     region(1)
 end
-function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t)
+# Whether the lowered statement `st` makes a new array.
+function _jax_lowered_new_array(st)
+    Meta.isexpr(st, :call) && st.args[1] isa GlobalRef && isdefined(st.args[1].mod, st.args[1].name) || return false
+    f = getglobal(st.args[1].mod, st.args[1].name)
+    any(g -> g === f, (zeros, ones, fill, similar, copy))
+end
+# The call `f(args...)` in lowered code, whose arguments are `given` there. A function that writes into
+# a new array which only this call has needs no name of it to hand the entries back to (`_jax_writeback!`).
+# That holds for numbers: `copy(rows)` and `fill(row, n)` have the same rows as before.
+Base.@nospecializeinfer function _jax_lowered_call(ctx::_JaxContext, @nospecialize(f), args, given, made)
+    new = Bool[made(a) && v.T isa Type && v.T <: AbstractArray{<:Number} for (a, v) in _zip(given, args)]
+    any(new) || return _jax_call(ctx, f, args)
+    _jax_with_call_arguments(() -> _jax_call(ctx, f, args), ctx, f, Any[n ? Expr(:vect) : nothing for n in new])
+end
+function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t, made = Returns(false))
     rhs isa Expr && rhs.head === :call || return reference(rhs)
     callee = rhs.args[1]
     # In a method with `where T`, Julia can put the static parameter directly
@@ -16236,7 +16252,8 @@ function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, 
         return bind(_jax_lowered_splat(ctx, rhs.args[2:end], value, splats, fields))
     g === Core.kwcall &&
         return bind(_jax_lowered_kwcall(ctx, rhs.args[2:end], value, fields))
-    buffers === nothing && return bind(_jax_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]]))
+    buffers === nothing &&
+        return bind(_jax_lowered_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]], rhs.args[2:end], made))
     if g === Base.materialize! && length(rhs.args) == 3
         dest = reference(rhs.args[2])
         entry = get(buffers, dest.code, nothing)
@@ -16250,7 +16267,7 @@ function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, 
     # These reads compute values without retaining an alias to the buffer.
     escape = !any(f -> f === g, (Base.broadcasted, length, size, eltype, typeof, sum, similar))
     args = _PyVal[value(a, escape) for a in rhs.args[2:end]]
-    result = bind(_jax_call(ctx, g, args))
+    result = bind(_jax_lowered_call(ctx, g, args, rhs.args[2:end], made))
     if ctx.host === nothing && result.T isa Type && result.T <: Array{<:Real} &&
        (any(f -> f === g, (similar, zeros, ones, fill)) ||
         g isa Type && g <: Array && !isempty(args) && args[1].T === UndefInitializer)
@@ -16731,13 +16748,17 @@ _jax_check_ready(ctx::_JaxContext, g::Graph, c::InputCheck) =
 # Each emitted recipe is on `ctx.mod.path` while it is emitted; an emission
 # error records the path where it was raised, innermost recipe last, so the
 # caller can tell a plate cell's recipe from its plate (`_jax_cell_failure`).
-function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe)
+#
+# `known` are the values that the recipe's place can read, if the scope also holds others
+# (`_jax_fixed_work!`).
+function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe, known = nothing)
     # Region emission may select recipes individually instead of walking
     # `_jax_plan!`; invocation checks still precede their child body.
     for c in p.checks
         c.f isa _AuthoredCallCheck || continue
         _any_of(v -> _any_of(o -> canon_id(p.graph, o.id) == canon_id(p.graph, v.id), recipe.outputs), c.f.body) || continue
-        _jax_check_ready(ctx, p.graph, c) && _jax_input_check!(ctx, p.graph, c)
+        ready = known === nothing ? _jax_check_ready(ctx, p.graph, c) : _check_given(p.graph, c, known)
+        ready && _jax_input_check!(ctx, p.graph, c)
     end
     path = ctx.mod.path
     push!(path, (p, recipe))
@@ -16895,6 +16916,9 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_KernelDestructureEleme
     _jax_destructure_elements(ctx, only(inputs), (I,))
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::typeof(_kernel_destructure_first), inputs) =
     _jax_destructure_elements(ctx, only(inputs), (1,))
+# The same read as a call, where a loop read back from lowered code has `for (i, x) in …`.
+_jax_call_positional(ctx::_JaxContext, ::_KernelDestructureElement{I}, args::Vector{_PyVal}) where {I} =
+    only(_jax_destructure_elements(ctx, only(args), (I,)))
 
 # A bare function identity (`+`, `sum`, `log`): its call on the inputs.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Function, inputs)
@@ -19131,13 +19155,15 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
     cells = Dict{Int,Set{Int}}()
     cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}()
     host_constants = Set{Int}()
+    # The input checks of data that only the functions can run.
+    unhosted = Set{Int}()
     # The prepared integer scalars a use needs while tracing (`_JaxStaticScalars`).
     static_scalars = Set{String}()
     while true
         try
             return _jax_module_text(plans, types, constants, docstring,
                                     _JaxPreparation(data, excluded, defs, untranslated, keep, reasons,
-                                     promoted, cells, cell_reasons, definitions_module, host_constants);
+                                     promoted, cells, cell_reasons, definitions_module, host_constants, unhosted);
                                     function_docs, source_regions, rejecting, layout, static_scalars)
         catch e
             if e isa _JaxStaticScalars
@@ -19148,6 +19174,8 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
             elseif e isa _HostUnsupported && !(e.recipe in excluded)
                 push!(excluded, e.recipe)
                 reasons[e.recipe] = e.error
+            elseif e isa _HostUnsupportedCheck && !(e.check in unhosted)
+                push!(unhosted, e.check)
             elseif e isa _JaxPromote && !issubset(e.recipes, promoted)
                 # A cover downstream of the failing recipe is promoted only
                 # when each of its recipes reads data alone.
@@ -19359,6 +19387,7 @@ struct _JaxPreparation
     cell_reasons::Dict{Tuple{Int,Int},JAXEmissionError}
     definitions_module::Module
     host_constants::Set{Int}
+    unhosted::Set{Int}
 end
 Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), constants, docstring::String,
                           prepare::Union{Nothing,_JaxPreparation};
@@ -19430,14 +19459,14 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         end
         _jax_functions!(mod, bodies, functions, plans, types; function_docs, rejecting)
     else
-        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants) = prepare
+        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants, unhosted) = prepare
         mod.definitions_module = prepare.definitions_module
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
         meta = _jax_prepared_functions!(mod, bodies, functions, plans, types, data, excluded,
                                         defs, untranslated; keep, function_docs, promoted, cells,
-                                        rejecting, host_constants)
+                                        rejecting, host_constants, unhosted)
         # The module's own metadata takes the place of a constant of its name.
         own = Dict{Symbol,Any}(meta)
         constants = Pair{Symbol,Any}[Pair{Symbol,Any}(key, pop!(own, key, value)) for (key, value) in constants]
@@ -19543,7 +19572,8 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
                                   excluded, defs::_JaxGivenDefinitions = nothing,
                                   untranslated = Dict{Symbol,JAXEmissionError}(); keep = Symbol[],
                                   function_docs = Dict{Symbol,Any}(), promoted = Set{Int}(),
-                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}())
+                                  cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}(),
+                                  unhosted = Set{Int}())
     ports = _symbol_set(_jax_data_names(data))
     # A promoted recipe's values (`_JaxPromote`) are data inputs of every
     # function, which its definitions give: the recipe is not run.
@@ -19573,7 +19603,7 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
-                               helper_names = mod.helper_names)
+                               helper_names = mod.helper_names, unhosted)
     mod.host_graph = split.plan.graph
     # A host prefix can replace a group of rows with their concatenation.
     # Remember which public results read that nested port in the program as it was before
@@ -19861,11 +19891,10 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                        by = c -> something(findfirst(==(c), g.checks), typemax(Int)), alg = MergeSort)
         p = Plan(g, first_plan.have, all_wants, Recipe[recipes[r] for r in order],
                  producer, 0.0, Recipe[], checks)
-        # Its gathered row sums are one operation each, as `_jax_plan!`'s are;
-        # the entries keep their checks. A fused recipe keeps its reader's id,
-        # so the entries' selections still name it.
-        fused = _gathered_sum_plan(p)
-        fused === p || (p = Plan(g, p.have, p.want, fused.recipes, fused.producer, 0.0, Recipe[], checks))
+        # Its gathered row sums are one operation each, as `_jax_plan!`'s are.
+        # A fused recipe keeps its reader's id, so the entries' selections
+        # still name it.
+        p = _gathered_sum_plan(p)
         labels = _vector(first, Symbol, group)
         selections = Dict(fname => Set(r.id for r in q.recipes) for (fname, (q, _)) in group)
         demand = Dict(r.id => [fname for fname in labels if r.id in selections[fname]]

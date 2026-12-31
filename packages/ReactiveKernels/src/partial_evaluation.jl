@@ -206,9 +206,10 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
     foreach(need, b.constants)
     # The checks of this data. The program below runs those whose input it reads.
     # The others' readers are stored, or are not in the prefix (`b.checks`).
+    computed = keys(producer)
     checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
-        haskey(known, canon_id(p.graph, c.input)) && !(c in b.checks) &&
-        _check_given(p.graph, c, union(Set(keys(known)), keys(producer)))]
+        _check_input_in(p.graph, c, keys(known), computed) && !(c in b.checks) &&
+        _check_given(p.graph, c, union(Set(keys(known)), computed))]
     for c in checks, a in c.args
         a isa Value && need(a)
     end
@@ -345,28 +346,32 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     constants
 end
 
+# Whether a part of a plan has the value that check `c` checks: one of its `inputs`, or
+# for the check of a called kernel also a value that it `computes`.
+_check_input_in(g::Graph, c::InputCheck, inputs, computes) =
+    (id = canon_id(g, c.input); id in inputs || c.called && id in computes)
 # Whether every argument of check `c` is in `known`.
 _check_given(g::Graph, c::InputCheck, known) =
     _all_of(a -> !(a isa Value) || canon_id(g, a.id) in known, c.args)
 
 # The plan `p`, divided at its inputs `first` (canonical ids), with each check
-# marked as owed (`InputCheck.owed`) that reads one of them and also a value outside
-# `known`, those that the part with `first` alone has. That part cannot run such a
-# check, and the other part may not read the input. The marks are in a copy of the
-# graph, from which every later pass builds its plans.
+# marked as owed (`InputCheck.owed`) whose value is in the part with `first` alone, and
+# that also reads a value outside `known`, those that this part has. That part cannot run
+# such a check, and the other part may not read the input. The marks are in a copy of
+# the graph, from which every later pass builds its plans.
 function _owe_checks(p::Plan, first::Set{ValueId}, known = nothing)
     g = p.graph
     checks = InputCheck[c for c in p.checks if !_authored_check(c.f) && !c.owed &&
-                                               canon_id(g, c.input) in first]
+                                               (c.called || canon_id(g, c.input) in first)]
     isempty(checks) && return p
     known === nothing && (known = last(_partial_split(p, first)))
-    filter!(c -> !_check_given(g, c, known), checks)
+    filter!(c -> _check_input_in(g, c, first, known) && !_check_given(g, c, known), checks)
     _mark_checks(p, checks, true)
 end
 # `p` with the mark of `checks` set to `owed`, in a copy of its graph.
 function _mark_checks(p::Plan, checks::Vector{InputCheck}, owed::Bool)
     isempty(checks) && return p
-    marked = InputCheck[c in checks ? InputCheck(c.input, c.f, c.args, owed) : c for c in p.graph.checks]
+    marked = InputCheck[c in checks ? InputCheck(c.input, c.f, c.args, owed, c.called) : c for c in p.graph.checks]
     Plan(_graph_copy(p.graph; checks = marked), p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
 end
 # `p`, about to be bound at its inputs `bound`, and the checks an earlier binding owes
@@ -416,6 +421,11 @@ function _partial_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vecto
     cost = sum(r.cost for r in recipes; init = 0.0)
     Plan(g, have, want, recipes, producer, cost, recipes)
 end
+
+# `p` running `checks` instead of those that its graph selects: a pass that rewrites a
+# plan's recipes keeps the plan's own checks, which a split may have divided.
+_with_checks(p::Plan, checks::Vector{InputCheck}) =
+    Plan(p.graph, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates, checks)
 
 _partial_prefix_values(want::Vector{Value}, result) =
     length(want) == 1 ? (result,) : result
@@ -3757,19 +3767,20 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value}, due = InputChec
     prefix, residual, prefix_owned = _partial_split(p, bound_ids)
     _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
-    for c in due, a in c.args
-        a isa Value || continue
-        id = canon_id(g, a.id)
-        any(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
-    end
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
     prefix = Recipe[_shared_data_plate(g, r, r.op, kept, one_object) for r in prefix]
     reads = _SelectionReads(g, prefix).read
     checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
-        canon_id(g, c.input) in bound_ids && !(canon_id(g, c.input) in reads) &&
+        _check_input_in(g, c, bound_ids, prefix_owned) && !(canon_id(g, c.input) in reads) &&
         _check_given(g, c, prefix_owned)]
     append!(checks, due)
+    # They run on the hoisted values.
+    for c in checks, a in c.args
+        a isa Value || continue
+        id = canon_id(g, a.id)
+        any(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
+    end
     _PartialBoundary(bound_values, remaining, prefix, residual, constants,
                      _partial_plate_slots(g, residual, constants), one_object, checks)
 end
