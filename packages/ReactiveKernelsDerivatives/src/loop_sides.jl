@@ -5,11 +5,14 @@
 
 """
 What `definitions` says of the position of a loop over all entries of `arrays`, whose
-passes may run in any order.
+passes may run in any order. `in_pairs` are arrays that the loop fills and whose `sum` Julia
+adds up in pairs: it stays that `sum`, and is no running total in the loop.
 """
 struct AnyOrder
     arrays::Vector{Symbol}
+    in_pairs::Vector{Symbol}
 end
+AnyOrder(arrays) = AnyOrder(arrays, Symbol[])
 """
 What `definitions` says of an array of zeros that the gradient makes itself: it has an entry
 for each one of the array `other`, or for each of `other` passes.

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.500
+## 0.2.505
 
 - **Breaking:** `@kernel` now refuses more writes into inputs and shared
   values. Both `@kernel` and `statement_writes` follow tuple assignments,
@@ -33,6 +33,56 @@ are recorded in the git history only.
   `similar`, the kernel checks at definition that the name is bound to
   Julia's function and cannot be reassigned. Use `Base.copy` or `Base.similar`
   to select it explicitly.
+
+## 0.2.504
+
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
+  or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
+  its entries, as it does for `zeros` and `ones`. The array was made anew in every call, 896
+  bytes at 100 entries. `v` is a plain number: a literal, an argument, or computed from the
+  arguments, and its derivative is part of the gradient. `fill(v, m, n)` and `fill(v, size(x))`
+  are covered too. So the array now belongs to the program: copy it before you keep it.
+- **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
+  runs in every call. Where the array did not leave the helper, only the first call ran it.
+
+## 0.2.503
+
+- **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
+  also in a `plate`. Since 0.2.472 it refused this with "`loggamma` asks for a type".
+  A function that a kernel hands on to a call with plain numbers alone no longer
+  counts as asking for the type of an array. A kernel that does so can also stop
+  allocating on a processor.
+  **Known limit:** the shader computes what it computed in 0.2.471. In 32 bits its
+  result can be off by 1.8e-4 relative to the exact one, as at `a = 255.5` and
+  `m = -0.125`, and by more as `m` comes closer to 0.
+
+## 0.2.502
+
+- A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
+  `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
+  `x` that it reads, in a program that also calls functions of your own. The prepared
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
+
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.500
+
+- **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
+  argument, declared as `f::typeof(g)` or typed by an example, allocates nothing also where
+  Julia does not inline the call. Each such call found its program at run time and took 32 to
+  528 bytes in three small kernels, the same for 40 entries as for 4,000. On Julia 1.12
+  `@allocated` shows it, because it no longer inlines the call it measures. Values are unchanged.
 
 ## 0.2.499
 
