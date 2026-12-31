@@ -1736,8 +1736,18 @@ function _jax_fresh_array(ctx::_JaxContext, ex)
     f isa Union{Symbol,GlobalRef,QuoteNode} || Meta.isexpr(f, (:., :curly)) || return false
     f = _jax_resolve(ctx, f)
     f isa Type && return f <: Array
-    any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) ||
-        length(arguments) > 1 && any(g -> g === f, (+, -, *, /))
+    any(g -> g === f, (zeros, ones, fill, similar, copy, deepcopy, collect, zero, vcat, hcat)) && return true
+    length(arguments) > 1 && any(g -> g === f, (+, -, *, /)) && return true
+    k = _jax_gives_back(f, arguments)
+    k != 0 && _jax_fresh_array(ctx, arguments[k])
+end
+# Which argument a call of `f` writes alone and gives back, or 0: 1 for `add!(add!(zeros(2), a), b)`.
+function _jax_gives_back(@nospecialize(f), arguments)
+    f isa Function && !isempty(arguments) && !_any_of(a -> Meta.isexpr(a, (:kw, :parameters, :...)), arguments) || return 0
+    effect = _call_effect(f, Any[Any for _ in arguments], 0, (), _StoreMemo())
+    (effect.loose || !isempty(effect.maybe) || isempty(effect.own)) && return 0
+    k = first(first(effect.own))
+    _all_of(p -> p === (k, 0), effect.own) && _all_of(p -> p === (k, 0), effect.written) ? k : 0
 end
 # The type of a local, or of a field of one; `nothing` where source does not tell.
 function _jax_source_type(ctx::_JaxContext, ex)
@@ -4679,6 +4689,8 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped = @something(_jax_mapped_rows(ctx, var, body, lo, hi),
                             _jax_recurring_rows(ctx, var, body, lo, hi), Some(nothing))
         mapped === nothing || return mapped
+        added = _jax_added_entries(ctx, var, body, lo, hi)
+        added === nothing || return added
     end
     _jax_sequential_range(ctx, var, body, lo, hi; running)
 end
@@ -5845,17 +5857,23 @@ Base.@nospecializeinfer _jax_written_position(@nospecialize(f)) = f === filter! 
 Base.@nospecializeinfer function _jax_may_write(@nospecialize(f), k::Int, memo::Dict{Tuple{Any,Int},Bool};
                                                  perhaps = false, returned = nothing, call = nothing)
     k == _jax_written_position(f) && return true
+    # What a package says of all methods of its function (`_traceable_form` with `Val{:writes}`).
+    said = _rw_said(f, 1:k)
+    said === nothing || return _any_of(p -> first(p) == k, said.written)
     # What no method writes, this call does not.
     call === nothing || _jax_may_write(f, k, memo; perhaps, returned) || return false
     key = (call === nothing ? typeof(f) : call, perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
     sources = _jax_recorded_sources(f)
-    call === nothing || (sources = filter(s -> _jax_may_select(s, call), sources))
     # A caller's other callees can reach this same function. Their analysis
     # needs the same summaries of its returned aliases and stores.
     returned = returned === nothing ? _AnyTable() : _jax_function_facts(returned)
-    written = any(sources) do (names, body, mod, vararg, captures)
+    # Asked in this loop: `filter` of a list whose type inference does not know calls `similar`,
+    # which other packages extend.
+    written = _any_of(sources) do source
+        call === nothing || _jax_may_select(source, call) || return false
+        names, body, mod, vararg, captures = source
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
@@ -12122,7 +12140,7 @@ end
 # `T` without what is not known of an array: a view, a range, a `BitVector` and a `Vector` are
 # all one array in JAX, and `T` can name another of them than Julia has.
 function _jax_any_array(@nospecialize(T))
-    T isa Union && return Union{map(_jax_any_array, Base.uniontypes(T))...}
+    T isa Union && return Union{_vector(_jax_any_array, Any, Base.uniontypes(T))...}
     T isa UnionAll && return T.var.ub isa Type && _jax_any_array(T.var.ub) !== T.var.ub ? Base.typename(T).wrapper : T
     if Base.isType(T)    # no `DataType` from Julia 1.14 on
         P = _jax_type_parameter(T)
@@ -14720,7 +14738,8 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
     names, body, mod, inputs = source
     # A closure over the callee would be of a type of its own for each.
     held = Ref{Any}(callee)
-    _jax_inside_call(ctx, callee, args, Any[_jax_argument_type(a) for a in args]) do
+    types = Any[_jax_argument_type(a) for a in args]
+    translate() = _jax_inside_call(ctx, held[], args, types) do
         f = held[]
         ctx.host === nothing ||
             return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
@@ -14734,6 +14753,12 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
             inputs = _PyVal[inputs..., _PyVal("True", Bool)]
         end
         _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
+    end
+    try
+        return translate()
+    catch e
+        e isa JAXEmissionError && isempty(kw) && _jax_read_back(callee, types) || rethrow()
+        _jax_unread_loops(callee, e)
     end
 end
 
@@ -14764,9 +14789,13 @@ Base.@nospecializeinfer function _jax_open_parameters(@nospecialize(f), args, ty
     found = _jax_selected_methods(f, types)
     length(found) == 1 || return Any[]
     sig = (only(found)::Core.MethodMatch).method.sig
-    parameters(given) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), Tuple{_jax_callable_type(f),given...}, sig)[2]
-    Any[P for (P, S) in _zip(parameters(types), parameters(bounds)) if P isa Type && P !== S]
+    F = _jax_callable_type(f)
+    assumed, certain = _jax_method_parameters(Tuple{F,types...}, sig), _jax_method_parameters(Tuple{F,bounds...}, sig)
+    Any[P for (P, S) in _zip(assumed, certain) if P isa Type && P !== S]
 end
+# What the `where` parameters of the method signature `sig` are in the call `call`.
+Base.@nospecializeinfer _jax_method_parameters(@nospecialize(call), @nospecialize(sig)) =
+    ccall(:jl_type_intersection_with_env, Any, (Any, Any), call, sig)[2]
 
 # Each registry sees only some methods of `f`. A positional call can select
 # either kind of record, or a more specific method with no record at all.
@@ -14790,6 +14819,32 @@ Base.@nospecializeinfer function _jax_recorded_source(@nospecialize(f), types, k
     nothing
 end
 
+# The source of a plain function with a `for` loop, read back from its lowered code, or `nothing`.
+# `_jax_lowered_call` translates one without a loop, statement by statement.
+Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
+    f isa Function && Base.issingletontype(typeof(f)) && !_record_library_module(_parentmodule(f)) || return nothing
+    infos = try _jax_lowered_code(f, types) catch; return nothing end
+    length(infos) == 1 && _lowered_control(only(infos)).cyclic_or_exceptional || return nothing
+    source = _lowered_source(f, types; loops = true)
+    source isa Tuple && last(source) === nothing || return nothing
+    source[1:3]
+end
+# Whether the source of `f` is that one, and the error where its translation stopped: it names `f`
+# and what to do, as for lowered code that is not read, and the innermost such function only.
+Base.@nospecializeinfer _jax_read_back(@nospecialize(f), types) = _jax_recorded_source(f, types, ()) === nothing &&
+    _provided_source(f, types) === nothing && _jax_loop_source(f, types) !== nothing
+Base.@nospecializeinfer _jax_unread_loops(@nospecialize(f), e::JAXEmissionError) =
+    occursin("has loops or branches", e.message) ? throw(e) :
+    _jax_error("the function `", f, "` has loops or branches, and what was read back from its lowered code ",
+               "is not translated: ", e.message, ". ", _JAX_SOURCE_ADVICE)
+const _JAX_SOURCE_ADVICE = "Define it with `@traceable` (its authored body is translated), author it as a kernel, " *
+    "or give it a `ReactiveKernelsJAX.translate_call` method; for a method a package generates, the package " *
+    "supplies its source with `ReactiveKernels.register_source_provider!`"
+# A provider and `_jax_loop_source` read lowered code, which calls the function objects themselves.
+# `1:n` is spelled as in source, and any other callee is quoted, as elsewhere in a body.
+_jax_spelled_calls(ex) = ex isa Expr ? Expr(ex.head, Any[!(ex.head === :call && i == 1 && a isa Function) ? _jax_spelled_calls(a) :
+    a === (:) ? :(:) : QuoteNode(a) for (i, a) in enumerate(ex.args)]...) : ex
+
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
 Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal},
@@ -14804,10 +14859,13 @@ Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecia
     # types alone, so a keyword call asks the same question; only a source
     # that declares keyword formals binds the call's keywords. Without them
     # the call keeps its translation from lowered code.
+    recorded = source !== nothing
     source === nothing && (source = _provided_source(f, types))
+    source === nothing && isempty(kw) && (source = _jax_loop_source(f, types))
     source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
+    recorded || (body = _jax_spelled_calls(body))
     length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
     # A Vararg source's last formal is the tuple of the trailing arguments.
     inputs = _traceable_arguments(source, args, rest -> _jax_call_positional(ctx, tuple, rest))
@@ -15899,11 +15957,7 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     (; cyclic_or_exceptional, writes) = _lowered_control(ci)
     cyclic_or_exceptional &&
         _jax_error("the function `", f, "` has loops or branches, so its lowered code is ",
-                   "not translated", _jax_where(ctx), ". Define it with `@traceable` (its ",
-                   "authored body is translated), author it as a kernel, or give it a ",
-                   "`ReactiveKernelsJAX.translate_call` method; for a method ",
-                   "a package generates, the package supplies its source with ",
-                   "`ReactiveKernels.register_source_provider!`")
+                   "not translated", _jax_where(ctx), ". ", _JAX_SOURCE_ADVICE)
     ssa = Vector{Any}(undef, length(ci.code))
     # A call whose value is read once stays an expression at that read, as an
     # authored body composes it (`level + trend * t`, not three temporaries); a
@@ -16165,6 +16219,8 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(tuple), args::Vector{_P
     # through `_jax_call`; a prepared scalar in one (a shape `(n,)`, a range
     # end) is needed while tracing.
     args = _jax_static_scalars!(ctx, args)
+    # `(throw(e), x)` never has a value.
+    _any_of(a -> a.T === Union{}, args) && return _PyVal("None", Union{}, true)
     _jax_record_value(args, Tuple{(_jax_field_type(a) for a in args)...})
 end
 # A shape tuple may carry a padded vector's length through a local or helper.
@@ -16734,6 +16790,8 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
+    stable === nothing && _jax_names_operation(op, recipe) &&
+        return _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
     # A recipe's whole source is bound to its one output's name.
     target = length(recipe.outputs) == 1 ? (out = only(recipe.outputs);
         get(ctx.scope.hints, canon_id(p.graph, out.id), out.name)) : nothing
@@ -16746,6 +16804,16 @@ Base.@nospecializeinfer function _jax_source_recipe(ctx::_JaxContext, p::Plan, r
         _jax_source_expr(ctx, stable.expr, stable.names, stable.values, stable.mod,
                          _jax_source_captures(op))
     _jax_split_outputs(ctx, recipe, v)
+end
+
+# Whether the source of a recipe only calls its operation, by a name that nothing defines: a kernel
+# made from another (`gradient_kernel`) calls the operations of that one.
+Base.@nospecializeinfer function _jax_names_operation(@nospecialize(op::_KernelSourceOp), recipe::Recipe)
+    source = recipe.source
+    Meta.isexpr(source, :call) && source.args[1] isa Symbol || return false
+    name, captures = source.args[1]::Symbol, _jax_source_captures(op)
+    !Base.isoperator(name) && !(name in _recipe_source_names(recipe)) && !(captures isa NamedTuple && haskey(captures, name)) &&
+        !isdefined(_jax_source_module(op), name)
 end
 
 Base.@nospecializeinfer _jax_source_module(@nospecialize(op::_KernelSourceOp)) =
@@ -18469,8 +18537,8 @@ right shape and a check that fails where the function runs. The same holds for
 `findmax(x)` and `findmin(x)`. One case still stops the trace of an empty `x`:
 such an extremum in a module with `runtime_checks = :nan` or `:checkify` that
 has no other check, as a check would make it need the JAX fork named below.
-`first(x)`, `last(x)` and `rows[1]` of rows the kernel computes do bring a
-check, so there they need that fork.
+`first(x)`, `last(x)`, and `rows[1]` or `rows[end]` of rows the kernel computes
+do bring a check, so for an empty array they need that fork there.
 
 Set `runtime_checks = :debug_check` where the checks must not slow down a
 compiled loop. A check, of a numerical failure too, is then a
@@ -18485,8 +18553,16 @@ Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
 `checkify` (numerical failures, or a runtime check in the modes `:nan` and
 `:checkify`). No JAX release has them. [`jax_requirements`](@ref) gives the
-commit of our fork that does. The module checks for `has_error` on import. See also
+commit of our fork that does. The module checks for `has_error` on import and
+raises an `ImportError` without it. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
+A module whose only checks are those of `first(x)`, `last(x)`, `rows[1]` and
+`rows[end]` above imports on a JAX release too. There it runs without
+`checkify`, and raises that error where JAX traces such a read of an empty
+array, also in an arm that is not taken. The refusal on import stays where such a
+read is in a custom derivative rule, whose check runs through `checkify` in the
+rule, for a procedure, for a row read in an arm of the kernel itself, and for the
+rows of the entries that a mask selects, which may be none.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.
 
@@ -19248,7 +19324,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     end
     push!(lines, header)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
-    _jax_checkified(mod) && _jax_checkify_helpers!(mod)
+    _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
     _each(_jax_check_placeholders, mod.helpers)
@@ -19672,6 +19748,7 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
                 Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(q.want, wants)])
         end
     end
+    _jax_end_access_report!(mod)
     _jax_empty_reduction_report!(mod)
     for b in blocks
         push!(bodies, b isa String ? b : _jax_entry_text(mod, b, rejecting))

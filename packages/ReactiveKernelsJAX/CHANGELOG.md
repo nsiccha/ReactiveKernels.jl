@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.1.56
+
+- **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,
+  `last(x)` or the first or last row the kernel computes, such as `rows[1]`,
+  refused every JAX release on import. A module that has no other check imports
+  again and runs there for arrays with entries.
+- **Changed:** such a module raises the `ImportError` that names our JAX fork
+  when JAX traces one of these reads of an empty array, also in a branch that is
+  not taken. `jax_has_checks` stays `true` and `jax_requirements` still names
+  the fork, which the empty case needs.
+- **Unchanged:** every other module that has a check still refuses on import. So
+  do a checked custom derivative rule, also with only `first(x)` in it, a
+  procedure, `rows[1]` in a branch of the kernel itself, and `rows[1]` of the rows
+  of `x[x .> 0]`, which may be none.
+- **Changed:** in a module with `first(x) + maximum(y)`, an empty `y` raises this
+  `ImportError` on a JAX release. 0.1.40 raised the message about the empty maximum.
+
+## 0.1.55
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, discarded compiled code of `jax_source` again, and Julia compiled it again
+  when it was next needed. After three small exports it was 957 functions. It is none now. The
+  generated modules are unchanged.
+
+## 0.1.54
+
+- `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
+  `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
+  was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
+- A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
+  `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
+  Where such a loop does not translate, the error names the function and what stopped it. `@traceable`
+  can still help there: it translates the function as you wrote it.
+- A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
+  a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
+  which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
+  Where every step has an entry of its own, as in `out[k] += x[k]`, it is one operation on a CPU too.
+- **Fixed:** a kernel made by `gradient_kernel` from one with a plate over grouped rows was refused with
+  "`whole_...` is not defined".
+- **Fixed:** since 0.1.47 the export compiled one method anew for every further function that is
+  called with an array.
+- **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
+  export with "Tuple field type cannot be Union{}".
+
 ## 0.1.53
 
 - **Fixed:** under `jax.jit`, the gradient of some modules failed with `UnexpectedTracerError`. They

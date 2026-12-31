@@ -288,7 +288,7 @@ struct _JoinedContext
     type_of::Function
     # The types of names, which `type_of` reads; the pass adds its totals.
     typed::Dict{Symbol,Any}
-    # `v = step` names a step's value a second time.
+    # `v = step` names a step's value a second time, unless `local v::T` converts it.
     same::Dict{Symbol,Symbol}
     # The step that now holds the buffer of a stored one.
     moved::Dict{Int,Int}
@@ -537,10 +537,17 @@ function _joined_context(prog, types, recipes, constants, body, definitions; who
     _index_run_visit(body) do ex
         ex.head === :(=) && ex.args[1] isa Symbol && push!(assigned, ex.args[1])
     end
+    type_of = ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops)
+    # A typed local whose assignment converts holds a value of its own.
+    function keeps(name, value)
+        T = get(prog.declared, name, nothing)
+        T === nothing && return true
+        S = type_of(value)
+        T isa Type && S isa Type && S <: T
+    end
     same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions
-        if value isa Symbol && (haskey(definitions, value) || !(value in assigned)))
-    _JoinedContext(prog, recipes,
-        ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}(), Set{Symbol}(),
+        if value isa Symbol && (haskey(definitions, value) || !(value in assigned)) && keeps(name, value))
+    _JoinedContext(prog, recipes, type_of, typed, same, Dict{Int,Int}(), Set{Symbol}(),
         _joined_apart(prog, body.args, same), Dict{Symbol,Int}(), whole)
 end
 

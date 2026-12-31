@@ -6,6 +6,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = {"commit": "", "compare_with": "", "compare": "red", "julia": ["1.10"], "files": [], "alone": [], "jobs": 1, "at_once": 2, "minutes": 160, "packages": [], "extra": []}
 MEASURES = re.compile(r"@elapsed|@belapsed|@benchmark|@timed|\btime_ns\(\)")
 CORE = "ReactiveKernels"
+# The packages that packages/Project.toml pins in a repository of their own, with the packages of this repository that they need. The plan cannot read
+# their Project.toml: a pin whose [deps] name another package of this repository needs it here too.
+PINNED = {"ReactiveKernelsPPL": {CORE, "ReactiveKernelsDistributionKernels"}}
 
 class Refused(Exception): pass
 def git(*args, check=True):
@@ -112,7 +115,7 @@ CORE_IMPORT = re.compile(r"^[ \t]*(?:using|import)\s(?:[^\n#:]*,[ \t]*\n)*[^\n#:
 
 def needed(commit, names, more):
     "The packages of the repository that these test files load, with those that they need themselves."
-    here = commit.packages(); todo = set(more) | {CORE}; found = set()
+    here = commit.packages(); known = here | PINNED.keys(); todo = set(more) | {CORE}; found = set()
     tested = {n.split("/")[0] for n in names}
     for name in names:
         # A package whose runner runs one of the files brings what its own tests load.
@@ -123,13 +126,14 @@ def needed(commit, names, more):
         # Prepare what runtests.jl would otherwise develop while other files run.
         if run == f"packages/{CORE}/test/runtests.jl" and CORE_IMPORT.search(text):
             loads.add("ReactiveKernelsDistributionKernels")
-        todo |= loads & (here | {"ReactiveKernelsPPL"})
+        todo |= loads & known
     todo |= tested
     while todo:
         p = todo.pop(); found.add(p)
         project = tomllib.loads(commit.text(f"packages/{p}/Project.toml"))
         loads = set(project.get("deps", {})) | (set(project.get("targets", {}).get("test", [])) if p in tested else set())
-        todo |= {d for d in loads if d in here or d == "ReactiveKernelsPPL"} - found
+        if p not in here: loads |= PINNED.get(p, set())
+        todo |= loads & known - found
     return sorted(found)
 
 def declared(commit, path):

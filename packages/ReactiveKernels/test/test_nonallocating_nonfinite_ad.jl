@@ -78,7 +78,10 @@ same_bits(a, b) = a[1] === b[1] && all(map(===, a[2], b[2]))
             ordinary = nf_gradients(spec, active, bound, good, bad;
                                     nonallocating = false)
             @test same_bits(ordinary[3], ordinary[1])
-            @test initial[1] == ordinary[1][1]
+            # The two kernels add the same squares in differently written loops,
+            # so the sums may round differently: seen one step apart in the
+            # last place on Julia 1.12, as on 1.10.
+            @test initial[1] ≈ ordinary[1][1] rtol = 4eps(Float64)
             @test initial[2] ≈ ordinary[1][2]
         end
     end
