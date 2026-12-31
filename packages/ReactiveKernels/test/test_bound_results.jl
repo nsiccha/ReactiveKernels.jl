@@ -552,7 +552,8 @@ end
     q, twice = [1.0, 0.5, -2.0, 0.25], repeat(exp.(INNER.y0), 2)
     for name in (:direct, :stepped, :by_keyword)
         f = prepare(times_repeated; want = name, bound = (; y0 = copy(INNER.y0)))
-        @test !occursin("_own_bound_result", string(code_expr(f)))
+        # 0 leaves a result as the call made it, and -1 would look it up.
+        @test occursin("Val{(0,)}()", string(code_expr(f)))
         @test f(q) == twice .* q
         @test slope(q -> sum(f(q)), q) ≈ twice
     end

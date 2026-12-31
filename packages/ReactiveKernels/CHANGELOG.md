@@ -31,6 +31,7 @@ are recorded in the git history only.
   **Known limit:** when a statement in a `plate` cell reads `x` again after
   such a write, it now gets the value from before the write, where plain Julia
   gives the written one. A helper that is given `x` itself already behaved so.
+
 ## 0.2.488
 
 - **Fixed** two errors since 0.2.471 for kernels with bound data that return an
