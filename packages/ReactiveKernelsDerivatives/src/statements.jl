@@ -376,9 +376,10 @@ function spelled(b::Builder, s::Statement, args)
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
     # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]`, and for the matrix
-    # that `x[M]` gives, in this form only.
+    # that `x[M]` gives at positions `M`, in this form only.
+    at_positions(T) = T <: AbstractMatrix && eltype(T) !== Bool
     s.f === getindex && !s.dotted && is_array(b.types[s.name]) &&
-        (length(args) > 2 || length(args) == 2 && atom_type(b, s.args[2]) <: AbstractMatrix) && return Expr(:ref, args...)
+        (length(args) > 2 || length(args) == 2 && at_positions(atom_type(b, s.args[2]))) && return Expr(:ref, args...)
     if s.f === unless_zero
         x, root = args
         call(name, args...) = called(spelled(b, GlobalRef(Base, name)), args, s.dotted)

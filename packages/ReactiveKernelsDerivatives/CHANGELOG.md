@@ -11,6 +11,8 @@
 - `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
   `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
   Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
 
 ## 0.1.14
 
