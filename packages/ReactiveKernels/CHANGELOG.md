@@ -25,13 +25,13 @@ are recorded in the git history only.
 ## 0.2.490
 
 - **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
-  each ordinary call, for a kernel with bound data that returns a dotted call over an
-  array read at an array of positions or flags, as in `s .* q[rows]` or
-  `x[group] .* 2.0`. 0.2.488 did not name this limit. Still looked up, and refused by
-  Enzyme:
-  - the same where the indexed array and the positions are both bound and another operand
-    is not, as in `s .* x[group]` for a parameter `s`,
-  - an indexed array returned as it is, as in `x[group]`,
+  each ordinary call, for a kernel with bound data that returns an array read at an array
+  of positions or flags, or a dotted call over one, as in `x[group]`, `s .* x[group]`,
+  `s .* q[rows]` or `s .* S[rows, k]`. 0.2.488 did not name this limit. Still looked up,
+  and refused by Enzyme:
+  - the same where the indexed array is computed in the kernel without a declared type and
+    another operand is not bound, as in `s .* w[group]` after `w = exp.(x)`. Declare it,
+    as in `w::Vector{Float64} = exp.(x)`,
   - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
 
 ## 0.2.489

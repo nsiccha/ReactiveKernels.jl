@@ -616,6 +616,60 @@ spoil_all!(x) = foreach(spoil_all!, x)
     @test slope(q -> (r = summed(q, s, live...); sum(r[1]) * q[2] + r[2]), q) ≈ [2.0, 1.0 + 4.0 * w[2]]
 end
 
+# `x[i]` copies the entries of an array of numbers. Those of a list are stored arrays, and a
+# `Shelf` gives the one that it holds.
+struct Shelf <: AbstractVector{Float64}
+    held::Vector{Float64}
+end
+Base.size(x::Shelf) = size(x.held)
+Base.getindex(x::Shelf, i::Int) = x.held[i]
+Base.getindex(x::Shelf, ::Vector{Int}) = x.held
+@kernel copies(q::Vector{Float64}, s::Float64, x::Vector{Float64}, S::Matrix{Float64}, flags::BitVector, rows::Vector{Int},
+               span::UnitRange{Int}, k::Int) = begin
+    w = exp.(x)
+    lists::Vector{Vector{Float64}} = [2 .* x, 3 .* x]
+    shelf::Shelf = Shelf(4 .* x)
+    declared::Vector{Float64} = exp.(x)
+    scaled = s .* x[rows]
+    of_declared = s .* declared[rows]
+    column = s .* S[rows, k]
+    both = q[rows] .* x[rows]
+    alone = x[rows]
+    flagged = s .* x[flags]
+    spanned = s .* x[span]
+    of_list = lists[rows]
+    one_of_list = lists[k]
+    of_shelf = shelf[rows]
+    over_shelf = identity.(shelf[rows])
+end
+@testset "an indexed array of numbers is a copy" begin
+    data() = (; x = [0.5, 1.5], S = [0.7 0.2; -0.4 1.1], flags = BitVector([false, true]), rows = [2, 2], span = 1:2, k = 1)
+    q, s, given = [1.0, 0.5], 3.0, data()
+    marks(want) = match(r"Val\{\(([^)]*)\)\}\(\)", string(code_expr(prepare(copies; want, bound = data()))))[1]
+    for (name, value, slope_q, slope_s) in (
+            (:scaled, [4.5, 4.5], [0.0, 0.0], 3.0), (:of_declared, 3 .* exp.([1.5, 1.5]), [0.0, 0.0], 2exp(1.5)),
+            (:column, 3 .* [-0.4, -0.4], [0.0, 0.0], -0.8), (:both, [0.75, 0.75], [0.0, 3.0], 0.0),
+            (:alone, [1.5, 1.5], [0.0, 0.0], 0.0), (:flagged, [4.5], [0.0, 0.0], 1.5), (:spanned, [1.5, 4.5], [0.0, 0.0], 2.0))
+        @test marks((:w, name)) == (name === :alone ? "1, 2" : "1, 0")
+        f = prepare(copies; want = name, bound = given)
+        a, b = f(q, s), f(q, s)
+        @test a == b == value
+        @test !any(x -> Base.mightalias(x...), ((a, b), (a, q), (a, given.x), (a, given.S)))
+        fill!(a, NaN)
+        @test b == f(q, s) == value
+        @test slope(q -> sum(f(q, s)), q) ≈ slope_q
+        @test only(slope(s -> sum(f(q, s[1])), [s])) ≈ slope_s
+    end
+    for (name, value) in ((:of_list, [[1.5, 4.5], [1.5, 4.5]]), (:one_of_list, [1.0, 3.0]), (:of_shelf, [2.0, 6.0]), (:over_shelf, [2.0, 6.0]))
+        @test marks((:w, name)) == "1, -1"
+        f = prepare(copies; want = name, bound = data())
+        result = f(q, s)
+        @test result == value
+        spoil_all!(result)
+        @test f(q, s) == value
+    end
+end
+
 @testset "reverse derivatives through results that may be stored" begin
     q, w, A = [1.0, 0.5], exp.(INNER.y0), exp.(INNER.S)
     two, chain = inner((:w, :A)), inner((:x, :chain))

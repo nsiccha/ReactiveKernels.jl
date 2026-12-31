@@ -41,12 +41,22 @@ function _makes_new(p::Plan, r::Recipe, seen)
 end
 # What the form of the step says, where `spreads` tells which inputs are arrays with a
 # dimension. A dotted call and a plate over one fill an array of their own. Without a
-# dimension both give what their only cell gives, which can be a stored array.
+# dimension both give what their only cell gives, which can be a stored array. Indexing an
+# array of numbers with an array copies them.
 function _fills_array(r::Recipe, @nospecialize(spreads))
     r.op isa _LaneAssemble && return true
     r.op isa _AuthoredPlateLike && return _any_of(spreads, _shape_arguments(r))
     _makes_new_container(r, spreads) ||
-        r.op isa _KernelSourceOp && _dotted_operands(r.source) !== nothing && _has_dimension(r, spreads)
+        r.op isa _KernelSourceOp && (_dotted_operands(r.source) !== nothing || _indexes_numbers(r)) && _has_dimension(r, spreads)
+end
+# Whether the step is `x[i...]` of an input declared as Julia's own array of numbers. Entries
+# of a tuple or of a list of arrays can be stored arrays, and another array type can have an
+# indexing of its own.
+function _indexes_numbers(r::Recipe)
+    Meta.isexpr(r.source, :ref) || return false
+    _any_of(_zip(_recipe_source_names(r), r.inputs)) do (name, v)
+        name === r.source.args[1] && valtype(v) <: Union{Array,BitArray} && _numeric_array(valtype(v))
+    end
 end
 # The arguments of a plate that each cell gets whole say nothing about its shape.
 _shape_arguments(r::Recipe) = (whole = _plate_atomic(r.op); Value[v for (i, v) in enumerate(r.inputs) if !(i in whole)])
