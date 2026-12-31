@@ -8,18 +8,19 @@
   A sum can take its entries from `Iterators.map(abs2, q)`, `skipmissing(q)`
   or `Iterators.take(q, n)` for a named vector and an integer count of type `Int`.
   A map of distinct vectors can still be refused, since it stops at the shorter one.
-
+- `gradient_kernel` accepts a write into a vector made at the call, such as
+  `mul!(zeros(n), A, q)`, `copyto!(zeros(n), q)` and `map!(abs2, zeros(n), q)`.
+  It also takes `softmax(q)` and `circshift(q, k)` on dense floating-point vectors.
+  A call that writes into an input or a shared vector is still refused.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
 - `gradient_kernel` now accepts matrix sums such as `q * q' + y * y' + 2.0 * I`.
   The diagonal shift can come first, between matrices or last. The sum follows
   Julia's left-to-right order, including for four or more terms.
-
 - `gradient_kernel` can now read a `for` loop in an ordinary helper without
   `@traceable` when ReactiveKernels can recover the loop from Julia's code.
   This includes the two helpers in the `kronecker_gp` example.
-
 - `gradient_kernel` now accepts `reduce` with `+`, `*` or `max` and calls such as
   `mapreduce(abs2, +, q)` on a dense vector. It also joins a literal list of vectors,
   as in `stack([q, r])`, `reduce(hcat, [q, r])` or `reduce(vcat, [q, r])`.

@@ -6,7 +6,7 @@
 const RK = ReactiveKernels
 const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
-using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
+using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic, softmax, softmax!
 
 # `exp` by the name that the core puts into a kernel itself and that all its printers know. That
 # of a number is written out where it is called, so that a loop with it can run several entries at a
