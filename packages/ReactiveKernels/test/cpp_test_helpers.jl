@@ -6,6 +6,18 @@ cpp_registered_rules(source) = unique([m.captures[1] for m in
     eachmatch(r"\b__enzyme_register_gradient_(\w+)\[3\]", source)
     if !endswith(m.captures[1], "_emit")])
 
+# The C++ compiler `name` of this host, or `nothing`. A clang for the MSVC target
+# does not count: it refuses `-fPIC`, the libraries it links export no entry unless
+# told its name, and Visual Studio's headers refuse a clang older than they want.
+function cpp_compiler(name)
+    path = Sys.which(name)
+    path === nothing && return nothing
+    Sys.iswindows() && occursin("msvc", readchomp(`$path -dumpmachine`)) ? nothing : path
+end
+
+# Each distinct C++ compiler of this host among `c++` and `clang++`.
+cpp_compilers() = unique(realpath, filter(!isnothing, cpp_compiler.(["c++", "clang++"])))
+
 # The header that emitted code includes for `digamma`, and so for the derivative
 # of `loggamma` and for `logrising`.
 const DIGAMMA_HEADER = "boost/math/special_functions/digamma.hpp"

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.485
+## 0.2.488
 
 - **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
   or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
@@ -32,6 +32,39 @@ are recorded in the git history only.
   are covered too. So the array now belongs to the program: copy it before you keep it.
 - **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
   runs in every call. Where the array did not leave the helper, only the first call ran it.
+
+## 0.2.487
+
+- **No bytes per call:** with `prepare_nonallocating`, `copy` of a matrix, of an array of
+  any other rank or of a view of one fills the array of the last call, as that of a vector
+  did. It made a new array in every call, 896 bytes for a 10 × 10 matrix. Another size
+  makes a new array once. An adjoint, a `Diagonal` and a `Symmetric` matrix are still
+  copied anew.
+- The non-allocating extension now requires MutatingFunctions 0.1.16. `copy` of a matrix
+  into a buffer came with its 0.1.14. Since 0.1.10 it also solves with triangular matrices
+  as accurately as Julia, no longer reads a buffer that it has begun to overwrite, as in
+  `sort`, `cumsum`, `quantile` or `*`, and gives a broadcast of numbers back as a number:
+  [changelog](https://github.com/nsiccha/MutatingFunctions.jl/blob/main/CHANGELOG.md).
+
+## 0.2.486
+
+- The Enzyme extension now checks gradient destinations against bound data
+  without allocating. With more than 32 bound values, this check could
+  allocate on every `ad_value_and_gradient!` call.
+
+## 0.2.485
+
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the marks that `@inbounds` leaves,
+  `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements, as generated
+  source writes them. Such a statement was called whole and made the array anew in every
+  call, 896 bytes at 100 entries. The marks stay in the code, and a helper called between
+  them keeps its own bounds checks. Marks that do not close in the block they stand in
+  leave the statement as it was.
+- **Fixed:** with `prepare_nonallocating`, a kernel called under `@inbounds` in a
+  `@traceable` helper, as in `@inbounds v[i] = entry(x, i + 1)`, lost the bounds checks of
+  its own reads. An index outside the array then read other memory and gave a wrong value.
+  It throws a `BoundsError` again, as with `prepare`.
 
 ## 0.2.484
 

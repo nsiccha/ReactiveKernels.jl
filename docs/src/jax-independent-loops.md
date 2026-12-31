@@ -56,6 +56,11 @@ Any other loop keeps its order, one step after another. That includes a
 running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
 through an index vector, and an array that a caller passes in.
 
+A loop that only adds to one entry in each step, `out[group[i]] += x[i]`, may add
+to an entry more than once. From ReactiveKernelsJAX 0.1.54 a GPU adds all terms
+in one operation, so the last digits of a sum can differ there. A CPU adds them
+in order, which is as fast there or faster.
+
 Such a loop still need not carry an array it stores (since 0.2.317). For each
 array that meets the first three points, it carries only the entries that a
 step reads. A step may read a fixed number of steps back: `out[i - 1]`, or

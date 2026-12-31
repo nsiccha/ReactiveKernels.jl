@@ -97,6 +97,44 @@ const checked_pivot_slope = scalar_derivative_rule(checked_pivot_slope_graph; pr
     earlier = checked_shared_root(a) + checked_root(a)
     array = checked_norm(a .* xs)
 end
+# A rule whose function checks in the arms of a branch, as the log of a normal probability does.
+@traceable checked_sides(x) = x < 1 ? log(x) : log1p(x - 1)
+@kernel checked_sides_graph(x::Float64) = begin
+    y::Float64 = checked_sides(x)
+    dy::Float64 = inv(x)
+    return y, dy
+end
+const checked_log_sides = scalar_derivative_rule(checked_sides_graph; primal = :y, partials = (x = :dy,),
+                                                 name = :checked_log_sides)
+@kernel checked_branches(a::Float64, xs::Vector{Float64}) = begin
+    root = checked_shared_root(a)
+    alone = checked_log_sides(a)
+    # The parameter decides whether the rule is called.
+    decided = a < 2 ? checked_log_sides(a) : 0.0
+    cells = plate(xs, Ref(a)) do x, t
+        t < 2 ? checked_log_sides(x * x * t) : 0.0
+    end
+    decided_cells = sum(cells)
+    chosen = plate(xs, Ref(a)) do x, t
+        x > 0 ? checked_log_sides(x * t) : 0.0
+    end
+    masked = sum(chosen)
+    # Both parts fail for a negative `a`: the one that runs first is reported.
+    log_first = masked + checked_shared_root(a)
+    root_first = root + decided_cells
+    # The same for a rule of an array.
+    array = a < 2 ? checked_norm(a .* xs) : 0.0
+    array_cells = plate(xs, Ref(a), Ref(xs)) do x, t, v
+        checked_norm(x * x * t .* v)
+    end
+    arrays = sum(array_cells)
+    array_first = arrays + checked_shared_root(a)
+    root_before_array = root + array
+end
+const BRANCH_WANTS = (:alone, :decided, :decided_cells, :masked, :log_first, :root_first,
+                      :array, :arrays, :array_first, :root_before_array)
+branch_source() = jax_source(checked_branches; have = (:a, :xs),
+                             functions = NamedTuple{BRANCH_WANTS}(BRANCH_WANTS))
 # The default `runtime_checks = :raise` runs a module with a numerical failure
 # through checkify too.
 @kernel checked_rejections(a::Float64) = begin
@@ -225,6 +263,68 @@ const checked_sum = derivative_rule(sum_graph; primal = :y, covector = :bar,
 end
 @kernel checked_density(x::Vector{Float64}) = begin
     lp = checked_total(x)
+end
+
+@testset "a derivative rule that checks in a branch, under jit" begin
+    xs = [1.0, -0.5, 2.0]
+    slope = (alone = a -> 1 / a, decided = a -> 1 / a, decided_cells = a -> 3 / a, masked = a -> 2 / a,
+             log_first = a -> 2 / a + 0.5 / sqrt(a), root_first = a -> 0.5 / sqrt(a) + 3 / a,
+             array = a -> 1 / a, arrays = a -> 3 / a, array_first = a -> 3 / a + 0.5 / sqrt(a),
+             root_before_array = a -> 0.5 / sqrt(a) + 1 / a)
+    native = NamedTuple{BRANCH_WANTS}(map(
+        want -> prepare(checked_branches; have = (:a, :xs), want), BRANCH_WANTS))
+    # Julia's own error for a negative `a` names the function that fails first.
+    message(want) = try native[want](-1.5, xs); "" catch e; sprint(showerror, e) end
+    parts = ("sqrt" => "sqrt of a negative", "log" => "log of a negative", "must be" => "must be positive")
+    first_failure = map(BRANCH_WANTS) do want
+        text = message(want)
+        only(last(p) for p in parts if occursin(first(p), text))
+    end
+    @test first_failure == map(BRANCH_WANTS) do want
+        want in (:root_first, :root_before_array) ? "sqrt of a negative" :
+            occursin("array", string(want)) ? "must be positive" : "log of a negative"
+    end
+    source = branch_source()
+    # A rule that checks takes the flag of the earlier checks as an argument.
+    @test occursin("@_RKOrderedJVP\ndef _checked_log_sides", source.text)
+    @test occursin("return _rk_ordered_derivative_rule(_checked_norm", source.text)
+    # One that does not keeps JAX's decorator.
+    @test occursin("@jax.custom_jvp\ndef _plain_cube(", checked_source().text)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            write(joinpath(dir, "branches.py"), source)
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                spec = importlib.util.spec_from_file_location('branches', $(_rk_py(joinpath(dir, "branches.py"))))
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                xs = jnp.array($(_rk_py(xs)))
+
+                def check(name, value, slope, message):
+                    f = lambda a: getattr(m, name)(a, xs)
+                    both = jax.value_and_grad(f)
+                    for run in (both, jax.jit(both), jax.jit(lambda a: jax.jvp(f, (a,), (1.0,)))):
+                        np.testing.assert_allclose(run(1.5), (value, slope), rtol=1e-12, err_msg=name)
+                    v, g = jax.jit(jax.vmap(both))(jnp.array([1.5, 1.5]))
+                    np.testing.assert_allclose((v[1], g[1]), (value, slope), rtol=1e-12, err_msg=name)
+                    for run in (jax.jit(f), jax.jit(both), jax.jit(jax.vmap(both))):
+                        try:
+                            jax.block_until_ready(run(jnp.array([-1.5, -1.5]) if run.__wrapped__ not in (f, both) else -1.5))
+                            jax.effects_barrier()
+                        except Exception as e:
+                            assert message in str(e), (name, str(e))
+                        else:
+                            raise AssertionError(name + ' did not raise')
+
+                """ * join("check($(_rk_py(string(want))), $(_rk_py(native[want](1.5, xs))), " *
+                           "$(_rk_py(slope[want](1.5))), $(_rk_py(first_failure[i])))\n"
+                           for (i, want) in enumerate(BRANCH_WANTS))
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
 end
 
 @testset "keep the first checked failure when discarding a proposal" begin

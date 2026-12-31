@@ -33,5 +33,8 @@ The artifact `logs-…` holds the whole logs of both sides, `change` and `main` 
 
 ## Changing the scripts
 
+`plan.py` reads what the packages here need from their `Project.toml`. For ReactiveKernelsPPL, which `packages/Project.toml` pins in its own repository, `PINNED`
+in `plan.py` says it. When a new pin needs another package of this repository, add it there.
+
 `python3 -B .github/ci-test/test_request.py` and `python3 -B -I .github/ci-test/test_beside.py` test the request and comparison without Julia.
 Run `julia --startup-file=no .github/ci-test/test_one_side.jl` on each Julia version to check the test counts and process exit codes. It uses only the standard library.
