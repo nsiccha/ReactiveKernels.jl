@@ -22,6 +22,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.512
+
+- On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
+  Julia parses that form differently from 1.14 on, and it was refused with
+  `unsupported @kernel statement`. A bare name there, as in `f(x) =` and `x` on
+  the next line, silently gave a kernel without a result. On 1.14 a `begin` block
+  that holds one value and nothing else is that value too, because Julia parses
+  the two alike. Up to 1.13 it is still refused: write `return`, or drop the
+  `begin`.
+- On Julia 1.14, a kernel that captures a type and gives it parameters, as in
+  `M{1,2}(x, y)` with `M = SMatrix`, infers its result again. It was inferred as
+  `Any`: the values were right, but every call dispatched at run time and
+  `type_stability = :error` refused it.
+- On Julia 1.14, `prepare_nonallocating` reuses its arrays again where a kernel
+  makes them with `zeros(eltype(x), n)` or in a `plate` inside a loop. It
+  allocated one at every call or every step. `prepare_into` writes a dotted
+  result straight into the destination again (`writes_directly`). Values were
+  right in both cases.
+- On Julia 1.14, a `plate` that hands a row or block of a matrix, as in
+  `f(X[i, :], b)`, to a function that only reads it no longer copies it in every
+  cell. Two more checks read Julia's optimized code the same way and work again:
+  which values bound data make once, and which arrays the threads of a gradient
+  share.
+- On Julia 1.14, a `plate` inside a `plate` over tuples of different lengths, as in
+  `[(0.25, 0.9), (), (0.7,)]`, infers its total as a number again. It was inferred
+  as `Any`, and Enzyme refused the gradient.
+
 ## 0.2.511
 
 - **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
