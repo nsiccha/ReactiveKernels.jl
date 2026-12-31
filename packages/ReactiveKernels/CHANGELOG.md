@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.494
+## 0.2.498
 
 - **A logarithm in a dotted term no longer costs extra passes.** With
   MutatingFunctions loaded, `prepare_nonallocating` runs elementwise steps and
@@ -30,11 +30,47 @@ are recorded in the git history only.
   `sum(-0.5 .* z .^ 2 .- log.(s))`, kept the whole term out of it. Now that call
   alone fills an array in a loop of its own, and the rest of the term joins, if
   there is another step or a sum to join. A term with an `exp` stays whole, as
-  before. An empty term still takes no
-  logarithm. If several steps of one loop are wrong, the first one written still
-  throws. A statement that stands between two such steps can now throw before
-  both, as it already could beside steps without a logarithm. The total of such a
-  term now adds in the order of the loop, so its last digit can change.
+  before. An empty term still takes no logarithm. If several steps of one loop
+  are wrong, the first one written still throws. A statement that stands between
+  two such steps can now throw before both, as it already could beside steps
+  without a logarithm. The total of such a term now adds in the order of the loop,
+  so its last digit can change.
+
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
+
+## 0.2.494
+
+- **Recompute results of kernels in which a `let` binds a name to a value
+  computed from that same name**, as `let a = exp(a); log(a); end` or
+  `let x = exp.(x); sum(log.(x)); end`, and export such kernels again.
+  `prepare`, `js_source`, `jax_source` and `cpp_source` gave `exp(a)` where
+  Julia gives `a`, without an error. The rewrites that keep such pairs
+  accurate took the inner `a` for the outer one. A bare `let a` or `local a`
+  around a read of an outer `exp(a)` stopped with an `UndefVarError` or was
+  refused by an exporter, or it gave a number where Julia stops.
+  `prepare(k; simplify = false)` was right.
 
 ## 0.2.493
 

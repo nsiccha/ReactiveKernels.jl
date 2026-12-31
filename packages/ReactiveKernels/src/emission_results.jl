@@ -95,7 +95,47 @@ jax_has_checks(src::JAXSource) = _jax_text_checks(src.text)
 
 # Recognize the import guard, since a saved module can quote an older pin.
 const _JAX_CHECKIFY_GUARD = "if not hasattr(checkify.Error, \"has_error\"):"
-const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4"
+const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@25d5e1f6bcac5be69a49c5928c5b4e9958435177"
+const _JAX_CHECKED_SCAN = "# Gradients of this checked subject scan need the JAX checkpoint fix."
+
+# In older exports each call names a local function defined in the same
+# block. Stop at a dedent: another function can reuse both local names.
+function _jax_called_local(test, lines, call)
+    for (i, line) in pairs(lines)
+        m = match(call, line)
+        m === nothing && continue
+        indent, name = m.captures
+        header = indent * "def " * name * "("
+        for j in i-1:-1:1
+            isempty(lines[j]) && continue
+            startswith(lines[j], indent) || break
+            startswith(lines[j], header) || continue
+            k = j + 1
+            while k < i && (isempty(lines[k]) || startswith(lines[k], indent * " "))
+                k += 1
+            end
+            test(view(lines, j+1:k-1)) && return true
+            break
+        end
+    end
+    false
+end
+function _jax_checked_subject_scan(text)
+    occursin(_JAX_CHECKED_SCAN, text) || occursin("jax.checkpoint(run_subject)", text) || return false
+    code = replace(text, r"\"\"\".*?\"\"\""s => "")
+    occursin("\n" * _JAX_CHECKED_SCAN * "\n", code) && return true
+    # Saved modules have no marker. Follow the collector to its cell and
+    # the local scan to its step. The helper definitions alone occur even
+    # in modules that only gather rows. A layout report is outside the step.
+    occursin("jax.debug.callback(check, ", code) || return false
+    lines = split(replace(code, r"\"(?:[^\"\\]|\\.)*\"|#.*" => ""), '\n')
+    _jax_called_local(lines, r"^( +).*\b_rk_collect_rows\((\w+),") do cell
+        _jax_called_local(cell, r"^( +).*\b_rk_local_scan\((\w+),") do step
+            any(line -> occursin(r"\b_rk_check\(", line), step)
+        end
+    end
+end
+
 """
     jax_requirements(src::JAXSource) -> Vector{String}
 
@@ -112,6 +152,14 @@ also the requirement of a module that needs the fork only for empty arrays, as
 one whose only check is that of `first(x)`: that module imports on a released
 JAX and refuses the empty array.
 
+With default checks a subject can run a scan whose step checks a table
+index. When JAX checkpoints that subject, its gradient needs the fork too.
+The module still imports on released JAX. For older saved modules,
+`jax_requirements` recognizes the generated cell's direct call to a local
+scan with a check in its step. It does not follow indirect Python calls.
+If the check runs through an indirect call, select the same fork in the
+requirements file. The saved Python can stay as it is.
+
 The list holds the packages ReactiveKernels itself writes imports for: `jax`,
 `numpy`, `scipy`, `diffrax` and `equinox`. Add those your own translations import.
 On a GPU with JAX 0.12.2 or later, `jax-triton` and `triton` make ODE solves and
@@ -122,7 +170,8 @@ loops with an early exit faster. The module runs without them.
 jax_requirements(src::JAXSource) = _jax_text_requirements(src.text)
 function _jax_text_requirements(text::AbstractString)
     imports(name) = occursin(Regex("^\\s*(?:import|from) \\Q$name\\E\\b", "m"), text)
-    [occursin(_JAX_CHECKIFY_GUARD, text) ? _JAX_FORK : "jax";
+    fork = occursin(_JAX_CHECKIFY_GUARD, text) || _jax_checked_subject_scan(text)
+    [fork ? _JAX_FORK : "jax";
      filter(imports, ["numpy", "scipy", "diffrax", "equinox"])]
 end
 
