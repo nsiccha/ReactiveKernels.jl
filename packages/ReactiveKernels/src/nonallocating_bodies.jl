@@ -835,9 +835,10 @@ Base.@nospecializeinfer function _decompose_body!(
         @nospecialize(statics))
     S = f === nothing ? nothing : _static_type(f, types...)
     f === nothing || S isa Type && isconcretetype(S) || return nothing
-    translated = _body_code(ctx, statements, result, statics)
+    fused = ctx.guards === nothing && f isa _KernelSourceOp && kernel_sourceop_form(f) === :fused
+    translated = _body_code(ctx, statements, result, statics, fused)
     translated === nothing && return nothing
-    code, env, value, guards = translated
+    code, env, value, guards, declared = translated
     f === nothing && (S = env[value])
     S isa Type && isconcretetype(S) || return nothing
     nested = ctx.guards !== nothing
@@ -852,14 +853,54 @@ Base.@nospecializeinfer function _decompose_body!(
         resize!(ctx.caches, marks[2])
         return nothing
     end
+    # The assignment has the declared type already. Keep Julia's declaration
+    # on its translated name, outside the two passes over the buffer steps.
+    declared === nothing || push!(ctx.stmts, Expr(:local, Expr(:(::), declared, Vector{Float64})))
     append!(ctx.stmts, out)
     (value, S)
+end
+
+# Resolve only simple constant names. A formal or a local, even one whose
+# spelling is a constant in the author's module, has its own binding.
+function _body_constant(ctx, scope, name, @nospecialize(expected))
+    name isa GlobalRef || name isa Symbol && !haskey(scope, name) || return false
+    binding = _nonalloc_resolve_function(ctx.mod, name)
+    binding !== nothing && first(binding) === expected
+end
+
+# Expose a stored probability to the stable log rule. Only this complete
+# straight-line body rules out another assignment or a write through an alias
+# between the definition and the read. The caller also checks the type the
+# assignment actually produces before accepting the declaration.
+function _body_probability_local(ctx, scope, statements, result)
+    length(statements) == 2 || return nothing
+    decl, store = statements
+    Meta.isexpr(decl, :local, 1) || return nothing
+    slot = only(decl.args)
+    Meta.isexpr(slot, :(::), 2) || return nothing
+    p, typ = slot.args
+    p isa Symbol && Meta.isexpr(store, :(=), 2) && store.args[1] === p || return nothing
+    typ === Vector{Float64} ||
+        (Meta.isexpr(typ, :curly, 2) && _body_constant(ctx, scope, typ.args[1], Vector) &&
+         _body_constant(ctx, scope, typ.args[2], Float64)) || return nothing
+    rhs = store.args[2]
+    Meta.isexpr(rhs, :., 2) && Meta.isexpr(rhs.args[2], :tuple, 1) &&
+        _body_constant(ctx, scope, rhs.args[1], LogExpFunctions.logistic) || return nothing
+    x = only(rhs.args[2].args)
+    x isa Symbol && x !== p && get(ctx.argmap, x, nothing) isa Symbol &&
+        get(ctx.argtypes, x, nothing) === Vector{Float64} || return nothing
+    Meta.isexpr(result, :call, 2) && _body_constant(ctx, scope, result.args[1], sum) || return nothing
+    logged = result.args[2]
+    Meta.isexpr(logged, :., 2) && Meta.isexpr(logged.args[2], :tuple, 1) &&
+        only(logged.args[2].args) === p && _body_constant(ctx, scope, logged.args[1], log) ||
+        return nothing
+    get(scope, p, nothing)
 end
 
 # A body's translation, the types of its names and the name of its result, or
 # `nothing` for a body outside the grammar.
 Base.@nospecializeinfer function _body_code(
-        ctx::_FusedDecomposition, statements, result, @nospecialize(statics))
+        ctx::_FusedDecomposition, statements, result, @nospecialize(statics), fused::Bool = false)
     guards = ctx.guards !== nothing ? copy(ctx.guards) : Tuple{Any,Any}[]
     scope, env = Dict{Symbol,Any}(), Dict{Symbol,Any}()
     for (name, value) in pairs(statics)
@@ -886,11 +927,15 @@ Base.@nospecializeinfer function _body_code(
     any(name -> haskey(ctx.argmap, name), _body_declared!(Set{Symbol}(), body)) && return nothing
     formals = Set{Symbol}(keys(ctx.argmap))
     scope, own = _body_inner_scope(scope, body)
+    declared = fused && _simplify() ? _body_probability_local(ctx, scope, statements, result) : nothing
+    declared === nothing || (statements = statements[2:end])
     scope = _body_statements!(code, b, statements, scope, union!(own, formals), formals)
     scope === nothing && return nothing
     value = gensym(:result)
     _body_assign!(code, b, value, result, scope) || return nothing
-    _update_types_settled!(env, code) ? (code, env, value, guards) : nothing
+    _update_types_settled!(env, code) || return nothing
+    declared === nothing || get(env, declared, nothing) === Vector{Float64} || return nothing
+    (code, env, value, guards, declared)
 end
 
 # The inputs an array of type `T` is checked against, which the body makes with

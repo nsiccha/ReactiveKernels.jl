@@ -37,6 +37,16 @@ are recorded in the git history only.
   such as `sum(x)` from a new array `x = 2 .* r`. If the kernel saves
   `e = exp.(r)` and then writes to `x`, `log.(e)` now recovers the finite
   values of `r` even when the exponential overflows or underflows.
+- `prepare` and `prepare_nonallocating` now respect custom `Base.broadcasted`
+  methods for `logistic` and the outer `log` in `log.(logistic.(x))`. With
+  `p = logistic.(x)` followed by `log.(p)`, the constructor runs once and
+  the log respects the stored value and any assignment conversion. Recompute
+  affected results.
+- For a `Vector{Float64}` input, a reused call that sums `log.(p)` after a
+  local `p::Vector{Float64}` stores `logistic.(x)` now keeps the finite log
+  at −800. A pointwise plate taking `log` of each such probability keeps
+  that tail in both preparations. With `simplify=false`, both expressions
+  still take the log of the rounded zero and return `-Inf`.
 
 ## 0.2.484
 

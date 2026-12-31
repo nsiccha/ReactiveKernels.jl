@@ -116,6 +116,57 @@ _cell_array_plain_operand(::_RwFn) = true
 @_record_source @inline _rk_log_of(::typeof(LogExpFunctions.logistic), x::Real) =
     LogExpFunctions.loglogistic(x)
 
+# A dotted logistic may return another function, or the same function on
+# different operands. The outer log can have its own method too. Ask both
+# before fusing and read the operand from the call they actually returned.
+const _RwUnaryStyle = Union{Broadcast.DefaultArrayStyle,Broadcast.Style{Tuple}}
+@inline _rw_default_unary(bc, f) = false
+@inline _rw_default_unary(bc::Broadcast.Broadcasted{S,Nothing}, f) where {S<:_RwUnaryStyle} =
+    bc.f === f && length(bc.args) == 1
+@inline function _native_broadcasted(helper::typeof(_rk_log_of),
+                                    f::_RwFn{typeof(LogExpFunctions.logistic)}, x)
+    outer = Base.broadcasted(log, Base.broadcasted(f[], x))
+    _rw_default_unary(outer, log) || return outer
+    inner = only(outer.args)
+    _rw_default_unary(inner, f[]) || return outer
+    Broadcast.Broadcasted(outer.style, helper, (f, only(inner.args)), nothing)
+end
+
+# After p = logistic.(x), log sees the materialized p. A method for the
+# lazy logistic belongs only to a nested call. Ordinary inputs still use
+# x directly, even where p has underflowed to zero.
+struct _RwStoredLogistic{X,P}
+    x::X
+    p::P
+end
+# Stable evaluation is useful even for a range whose materialization
+# was kept. The check for dropping that materialization is stricter.
+@inline _rw_log_input(x) = _rw_plain_entries(x)
+@inline _rw_log_input(::Union{BitArray,Base.OneTo{<:Base.BitInteger},
+    UnitRange{<:_NativeBroadcastReal},StepRange{<:_NativeBroadcastReal,<:_NativeBroadcastReal},
+    Base.StepRangeLen{<:_NativeBroadcastReal},LinRange{<:_NativeBroadcastReal}}) = true
+@inline _rw_log_input(x::Union{Transpose,Adjoint}) = _rw_log_input(parent(x))
+# The operands of a sum or product have fixed positions in the call,
+# as in _native_broadcast_operands. Only their types matter here.
+@inline @generated function _rw_log_arguments(args::Tuple)
+    foldr((i, rest) -> :(_rw_log_input(getfield(args, $i)) && $rest),
+          1:fieldcount(args); init=true)
+end
+# Even a product of ordinary numbers can have its own broadcast style.
+# Its logistic constructor may have returned a different operation.
+@inline _rw_log_input(::Broadcast.Broadcasted) = false
+@inline function _rw_log_input(b::Broadcast.Broadcasted{S,Nothing}) where {S<:_RwUnaryStyle}
+    a = b.args
+    valid = b.f === (+) || b.f === (*) || b.f === _native_mul ||
+            length(a) == 1 && _rw_never_throws(b.f, a[1]) ||
+            length(a) == 2 && _rw_never_throws(b.f, a[1], a[2])
+    valid && _rw_log_arguments(a)
+end
+@inline function _native_broadcasted(helper::typeof(_rk_log_of),
+                                    f::_RwFn{typeof(LogExpFunctions.logistic)}, a::_RwStoredLogistic)
+    _rw_log_input(a.x) ? Base.broadcasted(helper, f, a.x) : Base.broadcasted(log, a.p)
+end
+
 # `log(c * f(x))` with `c` a literal one: RKPPL's `Float64` port of a law's
 # argument (`_float64_port`, `1.0 * s` for `s = exp(a)`), which converts the
 # value without changing it. The stable methods convert as the product would.
@@ -896,12 +947,31 @@ end
 _rw_keeps_elements(T) = T isa Type && T <: AbstractArray &&
     (eltype(T) === Float64 || (T isa UnionAll && eltype(T) === Any))
 
-# The definition a name holds in `env`, through names bound to names; any other
-# expression as it is. A name without a live definition gives `nothing`.
-function _rw_named_value(x, env)
+# Only a name gives us the original without replaying it. Compare each
+# conversion with that name, even through a copy or a cell declaration.
+function _rw_log_binding!(checks, name, raw)
+    push!(checks, name isa Symbol && raw isa Symbol ?
+          Expr(:call, GlobalRef(Core, :(===)), name, raw) : false)
+end
+_rw_cell_conversion(ex) = Meta.isexpr(ex, :call, 3) &&
+    _rw_resolve(ex.args[1], @__MODULE__) === _cell_array_as
+
+function _rw_named_value(name::Symbol, ctx, env, checks)
+    x = get(env, name, nothing)
+    if checks !== nothing && name in (ctx.program.typed::Set{Symbol}) &&
+            _rw_rounding_type(ctx, name) === nothing && !_rw_cell_conversion(x)
+        _rw_log_binding!(checks, name, x)
+    end
+    x
+end
+# The view of a live definition through aliases, retaining the name
+# whose assignment can contain the cell conversion.
+function _rw_named_view(x, ctx, env, checks)
+    name = nothing
     for _ in 1:64
-        x isa Symbol || return x
-        x = get(env, x, nothing)
+        x isa Symbol || return _rw_view(x, ctx, env, checks, name)
+        name = x
+        x = _rw_named_value(name, ctx, env, checks)
     end
     nothing
 end
@@ -911,7 +981,7 @@ _rw_wrapper(f) = f === _native_broadcast_materialize || f === Base.Broadcast.mat
     f === _cell_array_broadcast || f === _cell_array_materialize || f === _cell_array_as
 
 # The call `ex` makes, or `nothing`.
-function _rw_view(ex, ctx::_RwContext, env)
+function _rw_view(ex, ctx::_RwContext, env, checks = nothing, name = nothing)
     ex isa Expr || return nothing
     if ex.head === :block
         parts = _rw_read_parts(ex)
@@ -919,7 +989,7 @@ function _rw_view(ex, ctx::_RwContext, env)
     end
     if ex.head === :let
         peeled = _rw_peel_let(ex, ctx, env)
-        return peeled === nothing ? nothing : _rw_view(peeled, ctx, env)
+        return peeled === nothing ? nothing : _rw_view(peeled, ctx, env, checks, name)
     end
     ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
@@ -928,27 +998,28 @@ function _rw_view(ex, ctx::_RwContext, env)
     slot === nothing || return _rw_table_view(ctx, slot, args)
     # A copy that a non-allocating step makes, and a broadcast one materializes into its buffer.
     callee === _CACHE_APPLY_ARG && _rw_copied(ex, ctx) !== nothing &&
-        return _rw_view(_rw_named_value(last(args), env), ctx, env)
+        return _rw_named_view(last(args), ctx, env, checks)
     _rw_materialize_step(ex, ctx) &&
-        return (inner = _rw_view(last(args), ctx, env);
+        return (inner = _rw_view(last(args), ctx, env, checks);
                 inner !== nothing && inner.broadcast ? inner : nothing)
     f = _rw_resolve(callee, @__MODULE__)
     f === nothing && return nothing
     # A copy holds the values of what it copies (`reused_storage.jl`).
     _rw_is_copy(f) && !isempty(args) &&
-        return _rw_view(_rw_named_value(args[1], env), ctx, env)
+        return _rw_named_view(args[1], ctx, env, checks)
     # A materialized or lazy cell array of a broadcast holds its entries as
     # they are (`_cell_array_materialize` of a `Broadcasted` keeps each one).
     # The non-allocating step program materializes a dotted call that needs no
     # buffer, such as one over a scalar, with Base's own `materialize`.
     if (f === _native_broadcast_materialize || f === Base.Broadcast.materialize ||
         f === _cell_array_broadcast || f === _cell_array_materialize) && length(args) == 1
-        inner = _rw_view(args[1], ctx, env)
+        inner = _rw_view(args[1], ctx, env, checks)
         return inner !== nothing && inner.broadcast ? inner : nothing
     elseif f === _cell_array_as && length(args) == 2 && _rw_keeps_elements(args[1])
         # A declaration of a named value (`mu::AbstractVector = m`) reads that
         # name's live definition.
-        inner = _rw_view(_rw_named_value(args[2], env), ctx, env)
+        checks === nothing || _rw_log_binding!(checks, name, args[2])
+        inner = _rw_named_view(args[2], ctx, env, checks)
         return inner !== nothing && inner.broadcast ? inner : nothing
     elseif _rw_is_broadcasted(f) && !isempty(args)
         g = _rw_resolve(args[1], @__MODULE__)
@@ -960,21 +1031,23 @@ end
 # The call an argument makes: inline, or through the definition of the name it
 # is. An inline call's operands move with it; a definition's operands must be
 # readable at the site (`movable`).
-function _rw_operand(a, ctx::_RwContext, env)
+function _rw_operand(a, ctx::_RwContext, env, conversions = nothing)
     named = false
     for _ in 1:64
         # A name bound to another name (an inlined source's `let var"#x#opk" = x`)
         # reads that name's definition.
         hops = 0
+        name = nothing
         while a isa Symbol
             haskey(env, a) || return (nothing, false)
-            value = env[a]
+            name = a
+            value = _rw_named_value(name, ctx, env, conversions)
             a = value
             value isa Symbol || (named = true; break)
             (hops += 1) > 64 && return (nothing, false)
         end
         a isa Symbol && return (nothing, false)
-        view = _rw_view(a, ctx, env)
+        view = _rw_view(a, ctx, env, conversions, name)
         named |= _rw_reads_named(a)
         # An inlined call's boundary (`sigma.checked_call`, the call's checks
         # stay at their own statements) is `identity` of the value it passes
@@ -1569,6 +1642,19 @@ function _rw_index_type(x, ctx::_RwContext, env)
     _rw_type(Expr(:call, view.f, view.args...), origins.types)
 end
 
+# Guard only the log reader that substitutes x for a stored probability.
+# A changed value must go to the original log, including its broadcast
+# constructor. Keep the two branches lazy so an index is read only once.
+_rw_log_conversions(ctx) = ctx.parts ? Any[] : nothing
+@inline _rw_log_stored(x) = log(x)
+@inline _rw_log_stored_dotted(x) = Base.broadcasted(log, x)
+function _rw_checked_log(guards, outer, a, stable)
+    (guards === nothing || isempty(guards)) && return stable
+    any(g -> g === false, guards) && return nothing
+    f = outer.broadcast ? :_rw_log_stored_dotted : :_rw_log_stored
+    Expr(:if, foldr((a, b) -> Expr(:&&, a, b), guards), stable, Expr(:call, _rw_helper(f), a))
+end
+
 # log(p[i]) or log.(p[I]) where p = logistic.(x). Keep the index, including
 # the native gather's bounds check, at the reader and use the same live
 # operand as log.(p). Only ordinary dense vectors and integer indices are
@@ -1583,7 +1669,8 @@ function _rw_log_index(outer::_RwView, a::Expr, ctx::_RwContext, env)
     end
     base, index = a.args[end-1], a.args[end]
     base isa Symbol || return nothing
-    inner, def = _rw_operand(base, ctx, env)
+    guards = _rw_log_conversions(ctx)
+    inner, def = _rw_operand(base, ctx, env, guards)
     inner !== nothing && inner.broadcast && inner.f === LogExpFunctions.logistic &&
         length(inner.args) == 1 || return nothing
     x = only(inner.args)
@@ -1601,7 +1688,8 @@ function _rw_log_index(outer::_RwView, a::Expr, ctx::_RwContext, env)
             _rw_index_type(call.args[2], ctx, env) in (Vector{Int}, UnitRange{Int}) || return nothing
     end
     read = a.head === :ref ? Expr(:ref, x, index) : Expr(:call, a.args[1], x, index)
-    _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), read)
+    stable = _rw_emit(ctx, outer, :_rk_log_of, _rw_ref(inner.f), read)
+    _rw_checked_log(guards, outer, a, stable)
 end
 
 # `log(…)`.
@@ -1622,7 +1710,8 @@ function _rw_rule_log(outer::_RwView, ctx, env)
             end
         end
     end
-    inner, def = _rw_operand(a, ctx, env)
+    guards = _rw_log_conversions(ctx)
+    inner, def = _rw_operand(a, ctx, env, guards)
     inner === nothing && return nothing
     _rw_fits(outer, inner) || return nothing
     if inner.f === (+) && length(inner.args) == 2
@@ -1682,6 +1771,21 @@ function _rw_rule_log(outer::_RwView, ctx, env)
     elseif length(inner.args) == 1 && _rw_exp_or_logistic(inner.f)
         x = only(inner.args)
         _rw_movable(x, def, ctx, env) || return nothing
+        if ctx.parts && outer.broadcast && inner.broadcast && inner.f === LogExpFunctions.logistic &&
+           (def || !_rw_fused(a))
+            # An inlined reader can bind an argument to a name (`let q = p`).
+            # Use its live source so that the last read walk sees all uses of p.
+            # A typed alias can convert that source at its own assignment.
+            _rw_site_operand(x) || return nothing
+            p = a
+            while p isa Symbol && get(env, p, nothing) isa Symbol
+                p in (ctx.program.typed::Set{Symbol}) && break
+                p = env[p]
+            end
+            x = Expr(:call, _rw_helper(:_RwStoredLogistic), _rw_fresh(ctx, x), p)
+            stable = _rw_emit_of(ctx, outer, inner, :_rk_log_of, (), x, ())
+            return _rw_checked_log(guards, outer, a, stable)
+        end
         return _rw_emit_of(ctx, outer, inner, :_rk_log_of, (), x, ())
     end
     nothing
@@ -2894,6 +2998,112 @@ function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
     ast === program.ast ? program : _PlateProgram(ast, program.axes, program.always_inline)
 end
 
+# A pointwise plate keeps its marker p for similar(p, ...). It cannot turn
+# p into a lazy cell array. For an ordinary dense probability with no other
+# readers the scalar log can still read the original argument at this index.
+function _rw_plate_probability(p::Symbol, ctx, env)
+    get(ctx.program.reads, p, 0) == 2 || return nothing
+    declared = false
+    for (name, slot) in ctx.program.declared
+        name === p || continue
+        !declared && Meta.isexpr(slot, :(::), 2) && slot.args[2] === Vector{Float64} ||
+            return nothing
+        declared = true
+    end
+    declared || return nothing
+    rhs = get(env, p, nothing)
+    # A cached step, or the name the stable pass gave the unconverted RHS.
+    if rhs isa Symbol
+        any(d -> first(d) === rhs, ctx.program.declared) && return nothing
+        get(ctx.program.reads, rhs, 1) == 1 || return nothing
+        rhs = get(env, rhs, nothing)
+    end
+    rhs isa Expr || return nothing
+    if Meta.isexpr(rhs, :let, 2)
+        rhs = _rw_peel_let(rhs, y -> y isa Symbol && y in ctx.params)
+        _index_run_call(rhs, _rw_helper(:_native_broadcast_materialize), 1) || return nothing
+        bc = rhs.args[2]
+        _index_run_call(bc, _rw_helper(:_native_broadcasted), 2) || return nothing
+    else
+        _rw_materialize_step(rhs, ctx) &&
+            _nonalloc_step_index(rhs, length(ctx.recipes)) !== nothing || return nothing
+        bc = rhs.args[4]
+        _index_run_call(bc, GlobalRef(Base.Broadcast, :broadcasted), 2) || return nothing
+    end
+    f, x = bc.args[2], bc.args[3]
+    f isa GlobalRef && _rw_resolve(f, @__MODULE__) === LogExpFunctions.logistic &&
+        x isa Symbol && x in ctx.params && !haskey(env, x) &&
+        get(_rw_origins(ctx).types, x, nothing) === Vector{Float64} || return nothing
+    x
+end
+
+# Passing a borrowed output back as x can give the read and the store the
+# same array. Each cell reads its entry first. Protect other overlapping
+# storage once, before the loop writes its first entry.
+@inline _rw_plate_log_source(x, z) = x !== z && _shares_storage(x, z) ? copy(x) : x
+
+# Recognize the marked native loop while its allocation and finishing call
+# are still adjacent. The surrounding walk has already applied the write
+# barriers to env. Leave reductions, other uses of the marker, and other
+# functions of a materialized value alone.
+function _rw_pointwise_log(block, before, after, ctx, env)
+    length(block.args) == 2 && Meta.isexpr(block.args[2], :for, 2) || return block
+    loop = _rw_plate_loop(block.args[2])
+    loop === nothing && return block
+    alloc, finish = _rw_assignment(before), _rw_assignment(after)
+    alloc !== nothing && finish !== nothing || return block
+    z, call = alloc
+    z === finish[1] && !(z in ctx.params) && loop.axes isa Symbol || return block
+    reuse = _index_run_call(call, _rw_helper(:_lane_acquire), 7)
+    if reuse
+        call.args[2] isa Symbol && call.args[3] === call.args[7] &&
+            call.args[4] === loop.axes && call.args[5] == _rw_helper(:_plate_similar_output) ||
+            return block
+    else
+        _index_run_call(call, _rw_helper(:_plate_similar_output), 3) || return block
+    end
+    marker = call.args[end-2]
+    marker isa Symbol && get(ctx.program.reads, marker, 0) == 2 && last(call.args) === loop.axes &&
+        finish[2] == Expr(:call, _rw_helper(:_plate_finish_output), marker, z) || return block
+    p = get(env, marker, nothing)
+    p isa Symbol || return block
+    body = only(loop.bodies)
+    Meta.isexpr(body, :block, 2) && Meta.isexpr(body.args[1], :(=), 2) || return block
+    store = _rw_assignment(body.args[1])
+    store === nothing && return block
+    value, logged = store
+    index = loop.index
+    body.args[2] == _inbounds_expr(Expr(:(=), Expr(:ref, z, index), value)) || return block
+    Meta.isexpr(logged, :call, 2) || return block
+    k = _callable_slot(logged.args[1])
+    k !== nothing && 1 <= k <= length(ctx.recipes) || return block
+    recipe = ctx.recipes[k]
+    recipe isa Recipe && _recipe_table_entry(recipe) === log && length(recipe.inputs) == 1 ||
+        return block
+    parts = _rw_read_parts(logged.args[2])
+    parts !== nothing && _index_run_call(parts[2], _rw_helper(:_plate_read), 2) || return block
+    arg = parts[2].args[2]
+    arg isa Symbol && get(ctx.program.reads, arg, 0) == 3 && parts[2].args[3] === index &&
+        get(env, arg, nothing) == Expr(:call, GlobalRef(Base, :broadcastable), p) || return block
+    for (name, slot) in ctx.program.declared
+        name in (arg, marker, z, value, index) && slot isa Expr && return block
+    end
+    shape = Expr(:call, _rw_helper(:_plate_require_axes), _plate_combined_axes_expr((arg,)))
+    get(env, loop.axes, nothing) == shape || return block
+    x = _rw_plate_probability(p, ctx, env)
+    x === nothing && return block
+    source = reuse ? Symbol("#stable_plate_input#", ctx.reads[] += 1) : x
+    entry = Expr(:call, _rw_helper(:_plate_read), source, index)
+    read = Expr(:block, Expr(:inbounds, true), Expr(:local, Expr(:(=), parts[1], entry)),
+                Expr(:inbounds, :pop), parts[1])
+    stable = Expr(:call, _rw_helper(:_rk_log_of), _rw_ref(LogExpFunctions.logistic), _rw_fresh(ctx, read))
+    cell = Expr(:block, Expr(:(=), value, stable), body.args[2])
+    out = Expr(:block, block.args[1])
+    reuse && push!(out.args, Expr(:(=), source, Expr(:call, _rw_helper(:_rw_plate_log_source), x, z)))
+    push!(out.args, loop.replace(Any[cell]))
+    out
+end
+
 # A block's statements in order, each after the definitions before it.
 function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     mark = _rw_mark(scope)
@@ -2901,11 +3111,16 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     out = Expr(:block)
     reads = _rw_read_parts(ex) !== nothing
     dense = ex === _rw_origins(ctx).body ? ctx.program.dense : nothing
-    for st in ex.args
+    native = ctx.parts && ctx.vectorize_cells && ctx.program.asks === true &&
+        !ctx.hoisted && ex === _rw_origins(ctx).body && !_rw_origins(ctx).inner
+    for (i, st) in pairs(ex.args)
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
         _rw_drop_stale!(scope, ctx, _rw_assigned(scope.writes, st), st)
         new = _rw_expr(st, ctx, scope)
+        if native && _is_plate_block(new) && 1 < i < length(ex.args)
+            new = _rw_pointwise_log(new, ex.args[i-1], ex.args[i+1], ctx, env)
+        end
         parts = _rw_name_operands(new, ctx, env)
         for part in (parts isa Tuple ? parts : copy(parts))
             kept = reads ? nothing : _rw_keep_operands(part, parts, ctx, env)
@@ -3386,18 +3601,32 @@ end
 function _rw_name_operands(st, ctx::_RwContext, env)
     st isa Expr && st.head === :(=) && st.args[1] isa Symbol &&
         _symbol_get(ctx.counts, st.args[1], 0) == 1 || return (st,)
-    _rw_rounding_type(ctx, st.args[1]) === nothing || return _rw_name_rounded(st, ctx, env)
+    name = st.args[1]
+    _rw_rounding_type(ctx, name) === nothing || return _rw_name_rounded(st, ctx, env)
+    # Keep a typed probability's original value for _rw_checked_log.
+    # A bare alias already names the value on its right.
+    rhs = st.args[2]
+    cell = ctx.parts && _rw_cell_conversion(rhs) && _rw_keeps_elements(rhs.args[2])
+    if ctx.parts && rhs isa Expr && (cell || name in (ctx.program.typed::Set{Symbol}))
+        inner, _ = _rw_operand(rhs, ctx, env)
+        inner !== nothing && inner.broadcast && inner.f === LogExpFunctions.logistic &&
+            return _rw_name_rounded(st, ctx, env, cell)
+    end
     _rw_lift_definition(st, ctx, env)
 end
-function _rw_name_rounded(st, ctx::_RwContext, env)
-    rhs = st.args[2]
+function _rw_name_rounded(st, ctx::_RwContext, env, cell = false)
+    value = st.args[2]
+    # Cell lowering can put the conversion inside the assignment. Keep
+    # the value before it, as for a separate declaration.
+    rhs = cell ? value.args[3] : value
     rhs isa Expr && rhs.head in (:call, :let) || return (st,)
     raw = Symbol("#stable_unrounded#", length(ctx.named) + 1)
     ctx.counts[raw] = 1
     lifted = _rw_lift_definition(Expr(:(=), raw, rhs), ctx, env)
     # One group: the operands' names and the value's are kept or go together.
     names = lifted isa Tuple ? Symbol[] : pop!(ctx.named).names
-    statements = Any[lifted..., Expr(:(=), st.args[1], raw)]
+    converted = cell ? Expr(:call, value.args[1], value.args[2], raw) : raw
+    statements = Any[lifted..., Expr(:(=), st.args[1], converted)]
     push!(ctx.named, _RwNamed(statements, Symbol[names..., raw], st))
     statements
 end
@@ -3415,11 +3644,25 @@ function _rw_lift_definition(st, ctx::_RwContext, env)
     group.statements
 end
 
+# A stored logistic can use a dotted operation whose constructor has an
+# effect of its own. Keep the actual argument at the assignment. A nested
+# logistic stays in the broadcast it is part of.
+function _rw_logistic_argument(ex, ctx::_RwContext)
+    ctx.parts && Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    bc = last(ex.args)
+    _rw_dotted_inner(bc) && _rw_resolve(bc.args[2], @__MODULE__) === LogExpFunctions.logistic &&
+        !_rw_site_operand(bc.args[3]) || return nothing
+    _rw_materialize_step(ex, ctx) && return bc
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
+end
+
 # Whether `ex` holds an undotted call of one of the rules' inner functions over
 # an operand that is neither a literal nor a name.
 function _rw_hides_operand(ex, ctx::_RwContext)
     ex isa Expr || return false
     (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
+    _rw_logistic_argument(ex, ctx) !== nothing && return true
     if ex.head === :call && length(ex.args) == 2
         _rw_exp_or_logistic(_rw_resolve(ex.args[1], @__MODULE__)) &&
             !(ex.args[2] isa Union{Number,Symbol}) && return true
@@ -3546,6 +3789,11 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
 function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     _rw_hides_operand(ex, ctx) || return ex
     _rw_plain_call(ex) || return nothing
+    bc = _rw_logistic_argument(ex, ctx)
+    if bc !== nothing
+        x = _rw_name!(group, bc.args[3], ctx)
+        return Expr(:call, ex.args[1:end-1]..., Expr(:call, bc.args[1], bc.args[2], x))
+    end
     # A step that fills a reused array keeps its places in the program's tables:
     # by them the rules know it (`_rw_materialize_step`).
     if _rw_materialize_step(ex, ctx)
@@ -3637,22 +3885,28 @@ end
 # --- removing what nothing reads ---------------------------------------------------
 
 # Reads of each name in `ex`: every occurrence but an assignment's target and a
-# declaration.
-function _rw_reads!(reads::Dict{Symbol,Int}, ex)
+# declaration. On the final pass count the reads that only need a stored
+# probability for a custom array separately, in `stored`.
+function _rw_reads!(reads::Dict{Symbol,Int}, ex, stored = nothing)
     if ex isa Symbol
         reads[ex] = get(reads, ex, 0) + 1
     elseif ex isa Expr
         ex.head in (:quote, :inert, :meta) && return reads
         if ex.head === :(=) && ex.args[1] isa Symbol
-            _rw_reads!(reads, ex.args[2])
+            _rw_reads!(reads, ex.args[2], stored)
         elseif ex.head === :local
             for a in ex.args
                 a isa Symbol && continue
                 a isa Expr && a.head === :(::) && a.args[1] isa Symbol && continue
-                _rw_reads!(reads, a)
+                _rw_reads!(reads, a, stored)
             end
         else
-            foreach(a -> _rw_reads!(reads, a), ex.args)
+            if stored !== nothing && Meta.isexpr(ex, :call, 3) &&
+               ex.args[1] isa GlobalRef && ex.args[1] == _rw_helper(:_RwStoredLogistic) && ex.args[3] isa Symbol
+                p = ex.args[3]
+                stored[p] = get(stored, p, 0) + 1
+            end
+            foreach(a -> _rw_reads!(reads, a, stored), ex.args)
         end
     end
     reads
@@ -3814,15 +4068,30 @@ function _rw_pure(rhs, ctx::_RwContext)
     end
     _rw_exp_or_logistic(f) && all(simple, rhs.args[2:end])
 end
+# Where the only uses of p are the fallback reads above, keep its constructor
+# at the assignment, even if a branch skips every read. A custom constructor
+# can return an ordinary descriptor, so check the source operand too.
+@inline _rw_skip_logistic(x, bc) = _rw_log_input(x) && _rw_plain_entries(x) &&
+    _rw_default_unary(bc, LogExpFunctions.logistic) && (axes(bc); true)
+function _rw_stored_logistic(rhs::Expr, ctx::_RwContext)
+    bc = last(rhs.args)
+    _rw_dotted_inner(bc) && _rw_resolve(bc.args[2], @__MODULE__) === LogExpFunctions.logistic || return nothing
+    x, arg = _rw_twice(ctx, bc.args[3])
+    value, again = _rw_twice(ctx, Expr(:call, bc.args[1], bc.args[2], arg))
+    materialize = Expr(:call, rhs.args[1:end-1]..., again)
+    Expr(:if, Expr(:call, _rw_helper(:_rw_skip_logistic), x, value), nothing, materialize)
+end
+
 # An unread `exp.(w)`, `logistic.(w)` or `1 ./ (1 .+ exp.(w))` needs only a
 # size check where the types say no entry can throw. Otherwise keep the
-# original materialization, for instance for `logistic` of a matrix.
-function _rw_unread_broadcast(rhs, ctx::_RwContext)
+# original materialization, for instance for `logistic` of a matrix. With
+# `stored`, only the fallback for a stored probability reads the value.
+function _rw_unread_broadcast(rhs, ctx::_RwContext, stored::Bool = false)
     ctx.parts && rhs isa Expr || return nothing
     if rhs.head === :let && length(rhs.args) == 2
         inner = Meta.isexpr(rhs.args[2], :block) ? Any[s for s in rhs.args[2].args if !(s isa LineNumberNode)] : Any[rhs.args[2]]
         length(inner) == 1 || return nothing
-        unread = _rw_unread_broadcast(only(inner), ctx)
+        unread = _rw_unread_broadcast(only(inner), ctx, stored)
         return unread === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, unread))
     end
     rhs.head === :call || return nothing
@@ -3830,6 +4099,7 @@ function _rw_unread_broadcast(rhs, ctx::_RwContext)
         f = _rw_resolve(rhs.args[1], @__MODULE__)
         (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) && length(rhs.args) == 2 || return nothing
     end
+    stored && return _rw_stored_logistic(rhs, ctx)
     bc = last(rhs.args)
     called = _rw_dotted_call(bc)
     called === nothing && return nothing
@@ -3874,8 +4144,8 @@ _rw_dotted_call(ex) = _rw_fused(ex) && length(ex.args) >= 2 ? (_rw_resolve(ex.ar
 # Remove pure statements whose names nothing reads. The outer block is fresh,
 # but the walk can reuse an assignment target, loop header or callee from the
 # input, including blocks inside them such as the index in `y[(p = logistic(v); 1)]`.
-function _rw_drop_dead!(body::Expr, ctx::_RwContext, reads::Dict{Symbol,Int})
-    args = _rw_kept_args(body, ctx, reads, true)
+function _rw_drop_dead!(body::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, stored = nothing)
+    args = _rw_kept_args(body, ctx, reads, true, stored)
     args === body.args && return false
     body.args = args
     true
@@ -3886,7 +4156,7 @@ end
 # `used` says whether the value of `ex` is read: the value of a block is that of
 # its last statement, so an assignment that goes from the end of a block whose
 # value is read leaves its right side (`y = begin t = x end`).
-function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool)
+function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool, stored)
     args = ex.args
     (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return args
     # An inlined source's binding of a name its body no longer reads (the
@@ -3925,9 +4195,12 @@ function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used:
                 end
                 continue
             end
-            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0
-                unread = _rw_unread_broadcast(a[2], ctx)
-                unread === nothing || (changed = true; st = unread)
+            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1
+                n = _symbol_get(reads, a[1], 0)
+                if n == 0 || (stored !== nothing && n == _symbol_get(stored, a[1], 0))
+                    rhs = _rw_unread_broadcast(a[2], ctx, n > 0)
+                    rhs === nothing || (changed = true; st = n == 0 ? rhs : Expr(:(=), a[1], rhs))
+                end
             end
             push!(keep, st)
             i == last && (kept_last = length(keep))
@@ -3948,7 +4221,7 @@ function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used:
                 head === :let ? i == 2 && used :
                 head === :while ? i == 1 :
                 head === :for ? false : true
-        kept = _rw_kept_args(child, ctx, reads, inner)
+        kept = _rw_kept_args(child, ctx, reads, inner, stored)
         kept === child.args && continue
         args === ex.args && (args = copy(args))
         replacement = Expr(child.head)
@@ -4010,8 +4283,9 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         end
         asks = _RwTypes(ast.args[2], inputs)
     end
+    typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks,
+               declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks,
                origins, dense)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
@@ -4026,14 +4300,16 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     for group in ctx.named, name in (group::_RwNamed).names
         counts[name] = 1
     end
+    stored = Dict{Symbol,Int}()
     while true
-        reads = _rw_reads!(Dict{Symbol,Int}(), body)
+        reads = _rw_reads!(Dict{Symbol,Int}(), body, empty!(stored))
         # A declaration on a separate line still converts at assignment.
         # Neither dropping the RHS nor checking only its axes performs it.
-        for (name, declaration) in declared
-            Meta.isexpr(declaration, :(::), 2) && (reads[name] = get(reads, name, 0) + 1)
+        for name in typed
+            reads[name] = get(reads, name, 0) + 1
+            delete!(stored, name)
         end
-        _rw_drop_dead!(body, ctx, reads) || break
+        _rw_drop_dead!(body, ctx, reads, stored) || break
     end
     Expr(ast.head, ast.args[1], body)
 end
