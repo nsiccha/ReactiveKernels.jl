@@ -1637,7 +1637,7 @@ _gathers(name::Symbol, types::Vector{Any}) = name === :broadcast ? _any_of(_spre
 function _repeat_counted(types, n, splat, names)
     n >= 2 && (splat == 0 || splat > 2) && return true
     # Options that follow can set the count to `nothing` again.
-    :... in names && return false
+    _any_of(name -> name === :..., names) && return false
     for (i, name) in pairs(names)
         name === :inner || name === :outer || continue
         T = types[n + i]

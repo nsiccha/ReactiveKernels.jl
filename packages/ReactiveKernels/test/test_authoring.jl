@@ -389,6 +389,58 @@ end
         @test Tuple(v.name for v in outputs(answer)) == (:answer,)
         @test @inferred(prepare(answer)()) == 42
 
+        # A body on the line after `=` is the same result. Julia 1.14 puts a
+        # second line marker before it (refused before 0.2.485).
+        @kernel next_line_call(x) =
+            x * x
+        @test keys(next_line_call) == (:x, :next_line_call)
+        @test @inferred(prepare(next_line_call)(3)) == 9
+        @kernel next_line_do(xs::Vector{Float64}) =
+            map(xs) do x
+                y = 2x
+                y + 1
+            end
+        @test Tuple(v.name for v in outputs(next_line_do)) == (:next_line_do,)
+        @test @inferred(prepare(next_line_do)([1.0, 2.0])) == [3.0, 5.0]
+        @kernel next_line_plate(xs::Vector{Float64}) =
+            plate(xs) do x
+                2x
+            end
+        @test Tuple(v.name for v in outputs(next_line_plate)) == (:next_line_plate,)
+        @test @inferred(prepare(next_line_plate)([1.0, 2.0])) == [2.0, 4.0]
+        @kernel next_line_scan(xs::Vector{Float64}) =
+            scan(xs; init = 0.0) do carry, x
+                (carry + x, carry + x)
+            end
+        @test Tuple(v.name for v in outputs(next_line_scan)) == (:next_line_scan,)
+        @test @inferred(prepare(next_line_scan)([1.0, 2.0])) == [1.0, 3.0]
+        @kernel next_line_name(x::Int) =
+            x
+        @test isempty(kernel_graph(next_line_name).recipes)
+        @test ReactiveKernels.valtype(next_line_name.next_line_name) === Int
+        @test @inferred(prepare(next_line_name)(13)) == 13
+        @kernel next_line_assignment(x) =
+            next_line_out = x + 1
+        @test Tuple(v.name for v in outputs(next_line_assignment)) == (:next_line_out,)
+        @test @inferred(prepare(next_line_assignment)(2)) == 3
+        # A `begin` block of one recipe is a graph and no value, on one line too.
+        @kernel block_recipe(x::Float64) = begin
+            @recipe (cost = 3) block_out::Float64 = 2x
+        end
+        @kernel block_recipe_on_a_line(x::Float64) = begin @recipe block_out = 2x end
+        for spec in (block_recipe, block_recipe_on_a_line, KernelSpec(:(f(x::Float64) = begin
+                @recipe block_out = 2x
+            end); mod = @__MODULE__))
+            @test Tuple(v.name for v in outputs(spec)) == (:block_out,)
+            @test @inferred(prepare(spec)(1.5)) == 3.0
+        end
+        # A block interpolated into a definition is its value, on the next line too.
+        block = Expr(:block, :(y = 2x), :(return y + 1))
+        for definition in (:(f(x::Float64) = $block), :(f(x::Float64) =
+                $block))
+            @test @inferred(prepare(KernelSpec(definition; mod = @__MODULE__))(1.5)) == 4.0
+        end
+
         # Block bodies retain their graph-shaped implicit-sink contract.
         @kernel block_sinks(x) = begin
             left = x + 1
