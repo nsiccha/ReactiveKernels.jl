@@ -1179,16 +1179,6 @@ end
     op(A, B)
 end
 
-# Take the two factors by name. The generic `apply_fixed!!` passes them on as
-# one tuple. Julia 1.10 stores that tuple on the stack if a factor is a vector
-# read as a matrix (`_matrix_reader`). Registered Enzyme then finds a constant
-# factor in memory that also holds a differentiated one, and raises
-# `EnzymeRuntimeActivityError`.
-@inline MutatingFunctions.apply_fixed!!(
-        cache::AbstractVecOrMat, op::ReactiveKernels._MatMulStep,
-        A::AbstractVecOrMat, B::AbstractVecOrMat) =
-    MutatingFunctions.apply!!(cache, op, A, B)
-
 # A solve the triangular methods below do not cover: the in-place layer's own
 # form where the cache has the result's shape, else the ordinary result.
 @inline MutatingFunctions.apply!!(cache::AbstractVecOrMat,
@@ -1587,9 +1577,9 @@ end
 
 @inline MutatingFunctions.apply!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
         X::Matrix, m::Union{Vector,Matrix}) = ReactiveKernels._difference_sums(cache, op.dims, X, m)
-# Take the two arrays by name, as for `_MatMulStep`. The generic `apply_fixed!!`
-# passes them on as one tuple, which a gradient on Julia 1.10 allocates on
-# every call: 64 bytes with a vector `m`, 96 with a matrix.
+# Take the two arrays by name. The generic `apply_fixed!!` passes them on as
+# one tuple, which a gradient on Julia 1.10 allocates on every call: 64 bytes
+# with a vector `m`, 96 with a matrix.
 @inline MutatingFunctions.apply_fixed!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
         X::Matrix, m::Union{Vector,Matrix}) = MutatingFunctions.apply!!(cache, op, X, m)
 

@@ -36,15 +36,16 @@ are recorded in the git history only.
   `hmm_drive_0` need Enzyme's `dogfood` line for this. Registered Enzyme
   0.13.244 raises an error for them, as it does with 0.2.484. Only on Julia
   1.12 it gives the one of `hmm_example`, and still allocates in it.
-- On Julia 1.10 with registered Enzyme, a prepared non-allocating kernel now
-  gives the gradient of a product of a constant matrix and a vector that is
-  reshaped or flattened for that product. It raised an
-  `EnzymeRuntimeActivityError` before.
+  On Julia 1.10, registered Enzyme raises an `EnzymeRuntimeActivityError` for
+  the gradient of products of constant matrices with a shared reshaped
+  vector. For a single such product it does so with 0.2.484 too.
 - Native `prepare` and `prepare_nonallocating` now compute
   `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
   without storing the matrix of differences. This applies when `X` is a
   `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
   A separate assignment such as `D = X .- m` still computes the matrix.
+  In a prepared non-allocating kernel, registered Enzyme 0.13.244 raises an
+  `EnzymeRuntimeActivityError` for some gradients of it with `dims = 1`.
 
 ## 0.2.505
 
