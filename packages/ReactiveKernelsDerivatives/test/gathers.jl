@@ -201,7 +201,7 @@ end
     f = prepare(extract(Gathers.in_a_loop_over; want = :lp))
     value, slopes = prepare(g)(q, u, M)
     @test value ≈ f(q, u, M) rtol = 1e-13
-    @test slopes ≈ prepare(theirs)(q, u, M)[2] rtol = 1e-13
+    @test slopes ≈ theirs(q, u, M)[2] rtol = 1e-13
     @test slopes ≈ differences(x -> f(x, u, M), q) rtol = 1e-7 atol = 1e-7
     # Without a pass nothing is read, so a wrong position is not looked at.
     wrong = [1 2 5; 3 2 1]
@@ -216,7 +216,7 @@ end
     value, slopes = prepare(g)(A, w, M, rest...)
     @test value ≈ f(A, w, M, rest...) rtol = 1e-13
     @test slopes isa Matrix{Float64}
-    @test slopes ≈ prepare(theirs)(A, w, M, rest...)[2] rtol = 1e-13
+    @test slopes ≈ theirs(A, w, M, rest...)[2] rtol = 1e-13
     @test vec(slopes) ≈ differences(x -> f(x, w, M, rest...), A) rtol = 1e-7 atol = 1e-7
     @test_throws BoundsError prepare(g)(A, w, [1 2 5; 3 2 1], rest...)
 end
