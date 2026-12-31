@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the marks that `@inbounds` leaves,
+  `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements, as generated
+  source writes them. Such a statement was called whole and made the array anew in every
+  call, 896 bytes at 100 entries. The marks stay in the code, and a helper called between
+  them keeps its own bounds checks. Marks that do not close in the block they stand in
+  leave the statement as it was.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as

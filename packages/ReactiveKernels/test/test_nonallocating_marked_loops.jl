@@ -141,3 +141,123 @@ ml_inputs(n) = ([sin(3i) + i / 4 for i in 1:n], cos.(1:n), [cos(i * j) for i in 
     @test ml_marks("julia.simdloop", fresh, args) > ml_marks("julia.simdloop", prepare_nonallocating(plain), args)
     @test ml_marks("julia.ivdep", fresh, args) == ml_marks("julia.ivdep", prepare_nonallocating(plain), args)
 end
+
+# The marks that `@inbounds` leaves around statements, as generated source writes them.
+# `prepare_nonallocating` runs these over reused buffers too, and the marks stay.
+const ML_ON, ML_OFF = Expr(:inbounds, true), Expr(:inbounds, :pop)
+ml_entry(v::Vector{Float64}, i::Int) = v[i]
+for (name, source) in (
+        # Around the store alone.
+        :store => :(begin
+            v = zeros(Float64, length(x))
+            for i in 1:length(x)
+                $ML_ON
+                v[i] = q * x[i]
+                $ML_OFF
+            end
+            v
+        end),
+        :let_copy => :(let v = copy(x)
+            for i in 1:length(x)
+                $ML_ON
+                v[i] = q * v[i]
+                $ML_OFF
+            end
+            v
+        end),
+        # What the macro itself leaves, around a store and around a value.
+        :expanded => :(begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $(macroexpand(Base, :(@inbounds v[i] = q * x[i])))
+                v[i] += $(macroexpand(Base, :(@inbounds x[i])))
+            end
+            v
+        end),
+        # Around the whole loop, and once more inside it.
+        :around => :(begin
+            v = zeros(length(x))
+            $ML_ON
+            for i in 1:length(x)
+                $ML_ON
+                v[i] = q * x[i]
+                $ML_OFF
+                v[i] += 1.0
+            end
+            $ML_OFF
+            v
+        end),
+        # An array in every pass, made and read between the marks.
+        :array_in_a_pass => :(begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $ML_ON
+                row = x .* q
+                v[i] = row[i] + row[1]
+                $ML_OFF
+            end
+            v
+        end),
+        # Some passes leave the marked statements early.
+        :skips => :(begin
+            v = zeros(length(x))
+            for i in 1:length(x)
+                $ML_ON
+                x[i] > 0 || continue
+                v[i] = q * x[i]
+                $ML_OFF
+            end
+            v
+        end))
+    @eval @kernel $(Symbol(:mi_, name))(q::Float64, x::Vector{Float64}) = begin
+        y::Vector{Float64} = $source
+    end
+end
+# How often a program turns bounds checks off.
+ml_unchecked(ex) = ex isa Expr ? (ex == ML_ON) + sum(ml_unchecked, ex.args; init = 0) : 0
+
+@testset "statements between the marks of @inbounds: $name" for name in (:store, :let_copy, :expanded, :around, :array_in_a_pass, :skips)
+    kernel = getglobal(@__MODULE__, Symbol(:mi_, name))
+    reference, kept = prepare(kernel), prepare_nonallocating(kernel)
+    for n in (1000, 7, 1000, 1, 0), q in (0.7, -0.3)
+        x = ml_inputs(n)[1] .- 100
+        given = copy(x)
+        @test isequal(kept(q, x), reference(q, x))
+        @test x == given
+    end
+    fresh, x = prepare_nonallocating(kernel), ml_inputs(1000)[1]
+    @test ml_bytes(fresh, 0.7, x) == 0
+    @test ml_unchecked(ReactiveKernels.code_expr(fresh)) >= 1
+    # A result that comes back as the input is not written over before it is read.
+    @test isequal(fresh(0.5, fresh(0.7, x)), reference(0.5, reference(0.7, x)))
+end
+
+# A helper called between the marks keeps its own bounds checks, and marks that do not
+# close leave the statement as it is.
+@eval @kernel mi_helper(x::Vector{Float64}, k::Int) = begin
+    y::Vector{Float64} = begin
+        v = zeros(length(x))
+        for i in 1:length(x)
+            $ML_ON
+            v[i] = ml_entry(x, i + k)
+            $ML_OFF
+        end
+        v
+    end
+end
+@eval @kernel mi_open(x::Vector{Float64}) = begin
+    y::Vector{Float64} = begin
+        v = zeros(length(x))
+        for i in 1:length(x)
+            $ML_OFF
+            v[i] = 2 * x[i]
+        end
+        v
+    end
+end
+@testset "marks of @inbounds that change nothing else" begin
+    x = ml_inputs(10)[1]
+    @test prepare_nonallocating(mi_helper)(x, 0) == x
+    @test_throws BoundsError prepare_nonallocating(mi_helper)(x, 1)
+    @test prepare_nonallocating(mi_open)(x) == 2 .* x
+end
