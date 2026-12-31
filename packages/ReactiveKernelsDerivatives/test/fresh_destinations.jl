@@ -20,7 +20,20 @@ const CASES = (
     appended = :(sum(append!([1.0], q))),
     pushed = :(sum(push!([1.0], q[1]))),
 )
-for (name, expression) in pairs(CASES)
+first_times_sum(x) = x[1] * sum(x)
+# The array goes on to another of these calls, or to a function of the author's.
+const HANDED_ON = (
+    rotated_first = :(sum(softmax(circshift(q, 1)) .* q)),
+    normalized_first = :(sum(mul!(zeros(2), X, softmax(q)))),
+    product_first = :(sum(abs2, softmax(mul!(zeros(2), X, q)))),
+    copied_first = :(sum(lmul!(2.0, copy(copyto!(zeros(4), q))) .^ 2)),
+    to_a_function = :(first_times_sum(circshift(q, 1))),
+    product_to_a_function = :(first_times_sum(mul!(zeros(2), X, q))),
+    scaled_then_added = :(first_times_sum(axpy!(2.0, lmul!(2.0, copy(q)), copy(q)))),
+    scaled_on_the_right = :(sum(mul!(zeros(2), X, rmul!(copy(q), q[1])))),
+    mapped_first = :(sum(mul!(zeros(2), X, map!(abs2, zeros(3), q)))),
+)
+for (name, expression) in pairs(merge(CASES, HANDED_ON))
     @eval @kernel $name(q::V) = begin
         lp::Float64 = $expression
     end
@@ -61,6 +74,10 @@ overwrite(x) = sum(fill!(x, 1.0))
 @kernel supplied(q::V) = begin
     lp::Float64 = overwrite(q)
 end
+# The array is new, but `overwrite` writes into what it is given.
+@kernel handed_over(q::V) = begin
+    lp::Float64 = overwrite(circshift(q, 1))
+end
 struct Count
     data::V
 end
@@ -77,7 +94,7 @@ end
 
 @testset "an array made at the call" begin
     F = FreshDestinations
-    for (name, expression) in pairs(F.CASES)
+    for (name, expression) in pairs(merge(F.CASES, F.HANDED_ON))
         @testset "$name" begin
             f = Core.eval(F, :(q -> $expression))
             kernel = getfield(F, name)
@@ -182,7 +199,7 @@ end
 
 @testset "the destination must belong to this call" begin
     for kernel in (FreshDestinations.shared, FreshDestinations.supplied, FreshDestinations.borrowed,
-                   FreshDestinations.different_map)
+                   FreshDestinations.different_map, FreshDestinations.handed_over)
         @test_throws GradientError gradient_kernel(kernel; active = :q)
     end
 end

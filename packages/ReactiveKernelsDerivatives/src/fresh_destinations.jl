@@ -99,6 +99,14 @@ function check_vector_storage(b::Builder, V)
     refuse_an_own_method(b, fill!, Any[V, eltype(V)])
 end
 
+# The step is one of this package's, so it does not say which type Julia has for the array.
+# The author's call does, and that has to stand at the step: `checked!` gives a name that asks it.
+function filled!(b::Builder, f, args, step, operands...)
+    value = write!(b, step, operands...)
+    keep_maker!(b, value, MadeBy(f, copy(args), false))
+    value
+end
+
 function on_fresh_array!(b::Builder, s::Scope, f, text, args)
     any(a -> a isa Union{Column,Each,Parts,LawMethod} || never(b, a), args) && return nothing
     types = Type[atom_type(b, a) for a in args]
@@ -114,7 +122,7 @@ function on_fresh_array!(b::Builder, s::Scope, f, text, args)
             types[2] === Int || return nothing
             refuse_an_own_method(b, circshift!, Any[V, V, Tuple{Int}])
             refuse_an_own_method(b, circshift, Any[V, Tuple{Int}])
-            return write!(b, rotated, x, args[2])
+            return filled!(b, f, args, rotated, x, args[2])
         end
         refuse_an_own_method(b, similar, Any[V, Type{eltype(V)}])
         refuse_an_own_method(b, softmax!, Any[V, V])
@@ -124,7 +132,7 @@ function on_fresh_array!(b::Builder, s::Scope, f, text, args)
             refuse_an_own_method(b, g, Any[V])
             refuse_an_own_way(b, g, typeof(identity), Any[V])
         end
-        return write!(b, probabilities, x)
+        return filled!(b, f, args, probabilities, x)
     end
 
     length(args) == (f in (mul!, map!, ADD_SCALED, clamp!) ? 3 : 2) || return nothing
@@ -141,14 +149,14 @@ function on_fresh_array!(b::Builder, s::Scope, f, text, args)
         if f === mul!
             types[2] === Matrix{Float64} && types[3] === V || return nothing
             refuse_an_own_method(b, mul!, Any[types; Bool; Bool])
-            value = write!(b, product_into_zeros, seed, args[2], args[3])
+            value = filled!(b, f, args, product_into_zeros, seed, args[2], args[3])
         elseif f === copyto!
             types[2] === V || return nothing
             refuse_an_own_method(b, copyto!, Any[V, Int, V, Int, Int])
-            value = write!(b, copied_into_zeros, seed, args[2])
+            value = filled!(b, f, args, copied_into_zeros, seed, args[2])
         elseif f === map!
             types[1] === typeof(abs2) && types[3] === V || return nothing
-            value = write!(b, squares_into_zeros, seed, args[3])
+            value = filled!(b, f, args, squares_into_zeros, seed, args[3])
         else
             types[2] === Float64 || return nothing
             value = write_instead!(b, fill, args[2], seed)
@@ -162,11 +170,11 @@ function on_fresh_array!(b::Builder, s::Scope, f, text, args)
     atom_type(b, seed) === V || return nothing
     if f === ADD_SCALED
         types[1] === eltype(V) && types[2] === V || return nothing
-        value = write!(b, added_to_copy, args[1], args[2], seed)
+        value = filled!(b, f, args, added_to_copy, args[1], args[2], seed)
         return checked!(b, value, value)
     elseif f === clamp!
         refuse("`clamp!` on a copy needs a slope for `clamp` at each entry")
     end
     types[3-k] === eltype(V) || return nothing
-    f === SCALE_LEFT ? write!(b, scaled_on_left, args[1], seed) : write!(b, scaled_on_right, seed, args[2])
+    f === SCALE_LEFT ? filled!(b, f, args, scaled_on_left, args[1], seed) : filled!(b, f, args, scaled_on_right, seed, args[2])
 end

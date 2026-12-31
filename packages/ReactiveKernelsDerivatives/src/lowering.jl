@@ -368,7 +368,11 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
     if !dotted && b.forward && writes_fresh(f)
         value = on_fresh_array!(b, s, f, args, atoms)
-        value === nothing || return value
+        if value !== nothing
+            # `apply!` keeps this for every other call: a later one can ask which type Julia has for the array.
+            keep_types!(b, f, ref, atoms, dotted, value, false)
+            return value
+        end
     end
     apply!(b, f, ref, atoms, dotted)
 end
