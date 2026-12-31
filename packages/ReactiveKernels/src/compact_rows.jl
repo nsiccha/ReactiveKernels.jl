@@ -459,6 +459,9 @@ function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{Va
     push!(seen, id)
     r = get(p.producer, id, nothing)
     r === nothing && return nothing
+    # The check of a called kernel reads the shape of the whole table.
+    any(c -> c.called && !(c.f isa _AuthoredCallCheck) && canon_id(p.graph, c.input) == id, p.checks) &&
+        return nothing
     before(v, held) = _row_definition(p, canon_id(p.graph, v.id), fixed, held, data, ctx, split, seen)
     if r.op === identity
         length(r.inputs) == length(r.outputs) == 1 || return nothing

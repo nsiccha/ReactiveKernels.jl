@@ -515,6 +515,25 @@ function ds_stepped(handle, split, x, a, k, counts)
     @test all(results .≈ prepare(ds_steps)(x, m, a, k, w))
 end
 
+# A called kernel's check of a table with repeated rows.
+ds_width(X, n) = size(X, 2) == n ? nothing : throw(DimensionMismatch("X must have n columns"))
+@kernel ds_checked_product(X::Matrix{Float64}, w::Vector{Float64}, n::Int) = begin
+    out = X * w
+    return out
+end
+ReactiveKernels.input_check!(ds_checked_product, :X, ds_width, :X, :n)
+@kernel ds_checked(x::Vector{Float64}, m::Int, n::Int, w::Vector{Float64}) = begin
+    table = [cos(v * j) for v in x, j in 1:m]
+    result = ds_checked_product(table, w, n)
+end
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(ds_width), args)
+    C = ReactiveKernelsCpp
+    X, n = args
+    same = C.call(ctx, ==, Any[C.call(ctx, size, Any[X, C.literal(ctx, 2)]), n])
+    C.call(ctx, ReactiveKernels._runtime_check,
+           Any[same, C.call(ctx, DimensionMismatch, Any[C.literal(ctx, "X must have n columns")])])
+end
+
 @testset "the compiled entries" begin
     # Select the child's inputs before composing it. The original interface
     # (including the unused typed training column) remains available.
@@ -543,6 +562,10 @@ end
     @test occursin("D_compact", string(cpp_wasm_bindings(entries)))
     steps = cpp_data_split(ds_steps; data = (:x, :m, :a, :k))
     @test steps.prepared == [:basis_compact, :waves_index, :waves_compact, :basis_index]
+    checked = cpp_data_split(ds_checked; data = (:x, :m, :n), want = :result)
+    @test checked.prepared == [:table]
+    checks = [cpp_entry(checked.data; types = checked.types, name = :checked_data),
+              cpp_entry(checked.varying; types = checked.types, name = :checked_varying)]
     stepped = [cpp_entry(steps.data; types = steps.types, name = :step_data),
                cpp_entry(steps.varying; types = steps.types, name = :step_varying)]
     compiler = Sys.which("c++")
@@ -551,7 +574,7 @@ end
     else
         mktempdir() do dir
             file, library = joinpath(dir, "split.cpp"), joinpath(dir, "split." * Libdl.dlext)
-            write(file, source(), entry.source, (e.source for e in [entries; stepped])...)
+            write(file, source(), entry.source, (e.source for e in [entries; stepped; checks])...)
             run(`$compiler -std=c++17 -O1 -fPIC -fno-exceptions -shared $include_eigen $file -o $library`)
             handle = Libdl.dlopen(library)
             try
@@ -568,6 +591,20 @@ end
                 ds_stepped(handle, steps, [2.], [0.5 0.25], [1., 0., 1.], (3, 1))
                 ds_stepped(handle, steps, [2.], [0.5 0.25], [1.], (1, 1))
                 ds_stepped(handle, steps, Float64[], [0.5 0.25], Float64[], (0, 0))
+                # One of the two halves refuses a wrong size.
+                for (n, refused) in ((2, 0), (3, 1))
+                    table, w, result = zeros(4, 2), [0.3, -0.8], zeros(4)
+                    GC.@preserve x table w result begin
+                        data = ccall(Libdl.dlsym(handle, :checked_data), Cint,
+                            (Ref{Tuple{DsVector,Int64,Int64}}, Ref{Tuple{DsMatrixOut}}),
+                            (DsVector(x), 2, n), Ref((DsMatrixOut(table),)))
+                        varying = data != 0 ? data : ccall(Libdl.dlsym(handle, :checked_varying), Cint,
+                            (Ref{Tuple{DsVector,Int64,Int64,DsVector,DsMatrix}}, Ref{Tuple{Tuple{Ptr{Float64},Int64,Int64}}}),
+                            (DsVector(x), 2, n, DsVector(w), DsMatrix(table)), Ref(((pointer(result), 4, 0),)))
+                        @test varying == refused
+                    end
+                    refused == 0 && @test result ≈ [cos(v * j) for v in x, j in 1:2] * w
+                end
                 scaled = Libdl.dlsym(handle, :ds_scaled)
                 for x in (Float64[], [1.0, 2.0, 3.0])
                     result = Ref{Float64}()

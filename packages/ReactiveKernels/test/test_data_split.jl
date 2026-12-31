@@ -617,6 +617,42 @@ end
               prepare(anchored_terms)(args...))
 end
 
+# Called kernels that check their table: one takes the table of a product, one
+# the table before a step.
+split_width(X, n) = size(X, 2) == n ? nothing : throw(DimensionMismatch("the table must have n columns"))
+@kernel checked_product(X::Matrix{Float64}, w::Vector{Float64}, n::Int) = begin
+    out = X * w
+    return out
+end
+ReactiveKernels.input_check!(checked_product, :X, split_width, :X, :n)
+@kernel checked_step(X::Matrix{Float64}, a::Matrix{Float64}, n::Int) = begin
+    out = X .- a
+    return out
+end
+ReactiveKernels.input_check!(checked_step, :X, split_width, :X, :n)
+@kernel checked_tables(x::Vector{Float64}, m::Int, a::Matrix{Float64}, n::Int, w::Vector{Float64}) = begin
+    table = [sin(v * j) for v in x, j in 1:m]
+    shifted = table .- a
+    direct = checked_product(table, w, n)
+    after = checked_product(shifted, w, n)
+    basis = checked_step(table, a, n)
+    before = basis * w
+end
+
+@testset "a called kernel's check of a table with repeated rows runs" begin
+    x, a, w = repeat([0.1, 0.4], 3), [0.5 0.25], [0.3, -0.8]
+    for want in (:direct, :after, :before)
+        whole = prepare(checked_tables; want)
+        split = data_split(checked_tables; data = (:x, :m, :a, :n), want)
+        run(n) = (data = (x, 2, a, n); prepare(split.varying)(data..., w, tupled(prepare(split.data)(data...))...))
+        bound(n) = prepare(checked_tables; want, bound = (; x, m = 2, a, n))(w)
+        @test run(2) ≈ bound(2) ≈ whole(x, 2, a, 2, w)
+        for f in (n -> whole(x, 2, a, n, w), run, bound)
+            @test_throws DimensionMismatch f(3)
+        end
+    end
+end
+
 # A method added to a Julia function can change an input even when the
 # function's name has no bang. The first and third entries start equal,
 # but only the first entry changes before the row reads it.

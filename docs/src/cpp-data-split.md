@@ -100,7 +100,8 @@ Data with one entry per row, such as `mask`, also decides which rows are
 equal: a row that is masked in one place and not in another is prepared
 twice. The steps run on the distinct rows only. A table written as
 `x .* transpose(v)` counts too. A step that reads all rows, such as
-`table .- sum(table)`, keeps every row.
+`table .- sum(table)`, keeps every row. So does a table whose size a called
+kernel checks with `input_check!`.
 
 For `vec(sum(f .* weights[groups, :]; dims = 2))` with fixed group indices,
 the split prepares distinct pairs of row and group. The varying kernel

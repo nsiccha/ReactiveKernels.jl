@@ -32,6 +32,10 @@ are recorded in the git history only.
   `cpp_data_split` needs ReactiveKernelsCpp 0.1.34.
 - **Fixed:** the data half of `data_split` was not type stable when the rows of
   a data table read columns of different types, such as a vector and a matrix.
+- **Fixed:** the size check of a called kernel (`input_check!`) also runs when the
+  table it checks has repeated rows, in `data_split`, `cpp_data_split` and a
+  binding. Such a table is kept whole. Before, the product read the joined rows
+  and a wrong size raised no error.
 
 ## 0.2.505
 
