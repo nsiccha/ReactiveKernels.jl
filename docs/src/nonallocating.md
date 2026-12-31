@@ -86,6 +86,8 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
+Helpers may also make such arrays with `ones`, `copy`, or `fill(v, n)` of a number `v`.
+
 [Loops reuse buffers](derivative-kernels.md) too.
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.

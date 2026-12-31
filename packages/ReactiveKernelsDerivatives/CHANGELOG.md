@@ -1,10 +1,23 @@
 # Changelog
 
-## 0.1.17
+## 0.1.19
 
 - `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
   when a loaded package has a method for a union of types, as CategoricalArrays does for
   `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
+## 0.1.18
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
+## 0.1.17
+
+- `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
+  `transpose(m) * w` for a matrix `m` that a loop carries, and of `Symmetric(A) * x`. Before, it stopped at the
+  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.63.
 
 ## 0.1.16
 

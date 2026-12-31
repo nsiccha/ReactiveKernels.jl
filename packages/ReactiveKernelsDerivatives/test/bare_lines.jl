@@ -501,4 +501,40 @@ end
     @test why(Union{Type{Kept},Type{Other}}) !== nothing
     @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
+
+# The callable has the same name as LinearAlgebra.norm, and compares equal to sum.
+# Neither of those is what the author wrote.
+module SameName
+using ReactiveKernels
+const calls = zeros(Int, 3)
+struct norm <: Function end
+(::norm)(x) = 2.0 * sum(x)
+Base.:(==)(a::norm, f::Function) = (calls[1] += 1; a === f || f === sum)
+Base.:(==)(f::Function, a::norm) = a == f
+Base.:(==)(a::norm, b::norm) = (calls[1] += 1; a === b)
+Base.isequal(a::norm, f::Function) = (calls[2] += 1; a === f || f === sum)
+Base.isequal(f::Function, a::norm) = isequal(a, f)
+Base.isequal(a::norm, b::norm) = (calls[2] += 1; a === b)
+Base.hash(::norm, h::UInt) = (calls[3] += 1; hash(sum, h))
+const twice = norm()
+@kernel on_data(q::Vector{Float64}, x::Vector{Float64}) = begin
+    s = twice(x)
+    lp::Float64 = q[1] * s
+end
+end
+
+@testset "a function is recognized by identity alone" begin
+    f = SameName.twice
+    @test nameof(f) === nameof(LinearAlgebra.norm) && f !== LinearAlgebra.norm
+    @test f !== sum && f == sum && isequal(f, sum) && hash(f) == hash(sum)
+    q, x = [2., 3.], [3., 4.]
+    k = SameName.on_data
+    @test k(q, x) == 28
+    fill!(SameName.calls, 0)
+    g = gradient_kernel(k; active = :q)
+    @test all(iszero, SameName.calls)
+    prepared = prepare(g)
+    @test prepared(q, x) == (28., [14., 0.])
+    @test prepared(q, [1., 2.]) == (12., [6., 0.])
+end
 end

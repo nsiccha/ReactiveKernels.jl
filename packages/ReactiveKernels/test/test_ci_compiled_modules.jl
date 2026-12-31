@@ -57,11 +57,11 @@ end
     parts = [parse.(Int, (m[1], m[2])) for m in eachmatch(r"\"core --shard=(\d+)/(\d+)\"", all_shards)]
     @test length(parts) > 1
     @test parts == [(part, length(parts)) for part in eachindex(parts)]
-    # The KB starts each option of `part` but `all`: one for each core shard, and one for
-    # everything else. What no part runs would not be tested at night.
+    # The KB starts each option except `all`. The extra Julia 1.12 run has its own part.
     options = match(r"(?m)^        options: \[(.*)\]$", workflow)
     @test options !== nothing && strip.(split(options[1], ','), Ref([' ', '\''])) ==
-        ["all"; string.(eachindex(parts)); "rest"]
+        ["all"; string.(eachindex(parts)); "rest"; "derivatives-1.12"]
+    @test occursin("\n    if: \${{ inputs.part != 'derivatives-1.12' }}\n", package_matrix)
     @test occursin("format('[\"core --shard={0}/$(length(parts))\"]', inputs.part)", one)
     acceptance = "\"acceptance-runtime\", \"acceptance-benchmarks\""
     @test occursin("inputs.part == 'rest' && '[$acceptance]'", rest) && occursin(acceptance, all_shards)
@@ -72,10 +72,22 @@ end
     end
     # The example packages take two jobs, which together leave none out. The one that names
     # no package also runs the checks of all packages.
-    examples = match(r"(?ms)^  example-packages:\n.*?(?=^  all-tests:)", workflow)
+    examples = match(r"(?ms)^  example-packages:\n.*?(?=^  [\w-]+:)", workflow)
     @test examples !== nothing && occursin(
         "        packages: [ReactiveKernelsDerivatives, --exclude=ReactiveKernelsDerivatives]\n", examples.match) &&
         occursin("packages/test.jl \${{ matrix.packages }}\n", examples.match)
+    # A failing shard must leave the other three running on the same commit.
+    nightly = match(r"(?ms)^  derivatives-1-12:\n.*?(?=^  [\w-]+:|\z)", workflow)
+    @test nightly !== nothing
+    isnothing(nightly) && return
+    derivatives = nightly.match
+    @test occursin("\n    if: \${{ inputs.part == 'derivatives-1.12' }}\n", derivatives)
+    @test occursin("\n    runs-on: ubuntu-latest\n", derivatives)
+    @test occursin("\n      fail-fast: false\n", derivatives)
+    @test occursin("\n        shard: ['1/4', '2/4', '3/4', '4/4']\n", derivatives)
+    @test occursin("ref: \${{ inputs.commit }}\n", derivatives)
+    @test occursin("version: '1.12'\n", derivatives)
+    @test occursin("packages/test.jl ReactiveKernelsDerivatives --shard=\${{ matrix.shard }}\n", derivatives)
     # Every part of a day tests the same commit, and none cancels another.
     @test count("ref: \${{ inputs.commit }}\n", workflow) == count("uses: actions/checkout@", workflow)
     @test occursin("  group: \${{ github.workflow }}-\${{ github.ref }}-\${{ inputs.part }}\n", workflow)
@@ -110,8 +122,8 @@ end
     @test occursin("Pkg.precompile(; strict=true)", smoke)
     @test occursin("using ReactiveKernels", smoke)
 
-    # GitHub requires one stable check after every test job. A skipped
-    # dependent job would let a failed prerequisite satisfy that check.
+    # The required check covers every job that runs on a pull request or on `all`.
+    # Including the nightly-only job would make its skipped result fail that check.
     jobs = [m[1] for m in eachmatch(r"(?m)^  ([\w-]+):$", split(workflow, "\njobs:\n")[2])]
     section = match(r"(?ms)^  all-tests:\n.*?(?=^  [\w-]+:|\z)", workflow)
     @test section !== nothing
@@ -122,7 +134,7 @@ end
     @test occursin("\n    if: always() && (!inputs.part || inputs.part == 'all')\n", gate)
     needs = match(r"(?m)^    needs: \[([^\]]+)\]$", gate)
     @test needs !== nothing &&
-        Set(strip.(split(needs[1], ','))) == setdiff(Set(jobs), ["all-tests"])
+        Set(strip.(split(needs[1], ','))) == setdiff(Set(jobs), ["all-tests", "derivatives-1-12"])
     @test occursin("RESULTS: \${{ toJSON(needs) }}", gate)
     @test occursin("jq -e 'length > 0 and all(.[]; .result == \"success\")' <<< \"\$RESULTS\"", gate)
 end

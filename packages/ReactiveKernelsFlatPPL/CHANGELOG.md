@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.33
+
+- `flatppl_source` runs an input check (`input_check!`) of an array that the kernel computes,
+  such as one it gives to a kernel that it calls. A wrong size stops the export.
+
 ## 0.1.32
 
 - A helper that fills a vector can sum over a range of its own for each
