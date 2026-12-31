@@ -26,10 +26,11 @@ are recorded in the git history only.
 
 - **A logarithm in a dotted term no longer costs extra passes.** With
   MutatingFunctions loaded, `prepare_nonallocating` runs elementwise steps and
-  their sums in one loop, but a `log`, `log1p` or `exp` inside a term, as in
+  their sums in one loop, but a `log` or `log1p` inside a term, as in
   `sum(-0.5 .* z .^ 2 .- log.(s))`, kept the whole term out of it. Now that call
   alone fills an array in a loop of its own, and the rest of the term joins, if
-  there is another step or a sum to join. An empty term still takes no
+  there is another step or a sum to join. A term with an `exp` stays whole, as
+  before. An empty term still takes no
   logarithm. If several steps of one loop are wrong, the first one written still
   throws. A statement that stands between two such steps can now throw before
   both, as it already could beside steps without a logarithm. The total of such a

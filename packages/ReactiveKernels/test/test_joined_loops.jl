@@ -180,7 +180,11 @@ end
     Z = (X .- q[1]) ./ S
     lp::Float64 = sum(-0.5 .* Z .^ 2 .- log.(S)) + q[2] * sum(Z)
 end
-# Steps that stay whole: a function of the author, and one that no other step or sum joins.
+# Steps that stay whole: an `exp`, a function of the author, and one that no other step or sum joins.
+@kernel joined_exp_of_step(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = y .* q[1] .+ q[2]
+    lp::Float64 = sum(z .* y .- exp.(z)) + sum(abs2, z)
+end
 own_log(x) = log(x)
 @kernel joined_own_log(y::Vector{Float64}, s::Vector{Float64}) = begin
     lp::Float64 = sum(y .- own_log.(s)) + sum(abs2, y)
@@ -730,6 +734,9 @@ same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
     for (v, t, x) in ((y, s, 0.5), (y, s, 750.0), (Float64[], [-1.0], 0.5), (Float64[], [-1.0], 750.0), (a, [-1.0], 750.0))
         @test same_outcome(outcome(k, v, t, x), outcome(reference, v, t, x))
     end
+    k = prepare_nonallocating(joined_exp_of_step, q, y)
+    @test joined_loops(k) == 1
+    @test close_to(k(q, y), prepare(joined_exp_of_step)(q, y))
     for kernel in (joined_own_log, joined_log_alone)
         k = prepare_nonallocating(kernel, y, s)
         @test joined_loops(k) == 0

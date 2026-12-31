@@ -13,7 +13,7 @@
 #   (`_JOINED_ARITHMETIC`) over vectors of floats, and `sum` and `dot` of
 #   vectors. An `exp` or a function of the author keeps its own loop: one call
 #   that does not vectorize would slow all the others down. Where only a part of
-#   a step is a `log`, `log1p` or `exp` of floats (`_JOINED_AHEAD`), that part
+#   a step is a `log` or `log1p` of floats (`_JOINED_AHEAD`), that part
 #   alone keeps its own loop, just before the one that the rest joins, and has a
 #   buffer: `-z .^ 2 ./ 2 .- log.(s)` and its sum are one loop after that of the
 #   logarithms. A step that would then join nothing stays whole. The undotted `x + y`,
@@ -250,7 +250,9 @@ const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, mu
     _rk_div_by_half_of, _rk_div_by_unit_half_of])
 # Calls that a step's loop does not take but may read the entries of: functions
 # of Base on floats, which have no effect that a call more or less would show.
-const _JOINED_AHEAD = (log, log1p, exp, _native_exp, _native_scalar_exp)
+# No `exp`: a loop over a whole term with one can take several rows at a time, and
+# Enzyme's gradient of `y .* z .- exp.(z)` took 30 % more instructions in two loops.
+const _JOINED_AHEAD = (log, log1p)
 _joined_ahead(f) = any(g -> g === f, _JOINED_AHEAD)
 const _JoinedVector = Union{Vector{<:_JoinedNumber},
     SubArray{<:_JoinedNumber,1,<:Vector,<:Tuple{AbstractUnitRange{Int}},true}}
@@ -395,11 +397,21 @@ function _joined_split!(calls, ctx::_JoinedContext, ex)
     Expr(:call, ex.args[1:2]..., (k in operands ? _joined_split!(calls, ctx, ex.args[k]) : ex.args[k]
                                   for k in 3:length(ex.args))...)
 end
+# `ex` for the question what type it has. The `Val(2)` of a power is a call there,
+# of which inference knows no type: its value stands in for it.
+_joined_valued(ctx::_JoinedContext, ex) = ex
+function _joined_valued(ctx::_JoinedContext, ex::Expr)
+    call = _joined_call(ctx, ex)
+    call === nothing && return ex
+    args = _vector(x -> _joined_valued(ctx, x), Any, ex.args)
+    first(call) === Base.literal_pow && _joined_power(ctx, ex) && (args[5] = QuoteNode(Val(ex.args[5].args[2])))
+    Expr(:call, args...)
+end
 function _joined_made_ahead(ctx::_JoinedContext, ex)
     vectors, reads = Symbol[], Set{Symbol}()
     _joined_operand!(vectors, reads, ctx, ex; ahead = true) && !isempty(vectors) &&
         all(v -> eltype(ctx.type_of(v)) <: Base.IEEEFloat, vectors) || return nothing
-    A = ctx.type_of(Expr(:call, GlobalRef(Base.Broadcast, :materialize), ex))
+    A = ctx.type_of(Expr(:call, GlobalRef(Base.Broadcast, :materialize), _joined_valued(ctx, ex)))
     A isa DataType && A <: Union{Vector{<:Base.IEEEFloat},Matrix{<:Base.IEEEFloat}} && isconcretetype(A) ||
         return nothing
     name = gensym(:joined_ahead)
