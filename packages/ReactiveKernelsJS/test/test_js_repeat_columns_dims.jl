@@ -93,8 +93,17 @@ function stored(W, v, j)
     out[:, 1] .= 2
     return out
 end
+# Source and destination overlap: Julia reads the source as it was before the store.
+function overlapping(W)
+    out = copy(W)
+    @views out[1, :] .= out[:, 1]
+    @views out[:, 2] .= out[:, 1] .+ out[:, 2]
+    out[:, 1] .*= out[1, 1]
+    return out
+end
 @kernel written(W::Matrix{Float64}, v::Vector{Float64}, j::Int) = begin
     scaled = centered(W)
+    moved = overlapping(W)
     changed = stored(W, v, j)
 end
 
@@ -164,7 +173,7 @@ const NO_INTS = zeros(Int, 0, 3)
          [([1.0 2; 3 4], [1.0, 2, 3], K, p) for K in ([1 2; 2 1], NO_INTS, zeros(Int, 3, 0)) for p in ([2, 2, 1], Int[])]),
         ((read_at, want, [([1.0 2; 3 4], [1.0, 2, 3], [1 5], [3]), ([1.0 2; 3 4], [1.0, 2, 3], [0 1], [0])])
          for want in (:entries, :across, :window, :window_matrix, :column))...,
-        (written, (:scaled, :changed), [(W, v, 2) for W in ([1.0 2; 3 5],) for v in ([7.0, 8.0], [9.0])]),
+        (written, (:scaled, :changed, :moved), [(W, v, 2) for W in ([1.0 2; 3 5],) for v in ([7.0, 8.0], [9.0])]),
         (written, :changed, [([1.0 2; 3 5], v, j) for (v, j) in (([1.0, 2, 3], 1), ([1.0, 2.0], 3))]),
         (written, :scaled, [(M, [1.0], 1) for M in (zeros(2, 0), zeros(0, 2))]),
         (counted, (:from_zero, :from_two, :shifted, :halves), [(n, y) for n in (-1, 0, 1, 2, 7) for y in ([4, 5], Int[])]),
