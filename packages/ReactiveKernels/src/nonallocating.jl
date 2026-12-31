@@ -6303,6 +6303,17 @@ function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definiti
     nothing, nothing
 end
 
+# Whether `name` holds the buffer of step `j` itself once it is assigned. A declaration
+# that converts gives it an array of its own: `v::Vector{Float32} = A * x` of `Float64`
+# factors. The buffer's type would make a second one, `W::Matrix{Float64} = reshape(v, 2, :)`,
+# look like no conversion at all.
+function _nonalloc_holds_buffer(prog, name, j)
+    slot = prog.caches[j]
+    slot isa Base.RefValue || return true
+    T = _nonalloc_slot_value(eltype(slot))
+    _nonalloc_local_type(prog, name, T) === T
+end
+
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
     name isa Symbol || return Any
@@ -6696,10 +6707,9 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             block, at, _ = declared[name]
             block.args[at] = Expr(:local, name)
         end
-        if step !== nothing
-            owners[name] = step
-        elseif rhs isa Symbol && haskey(owners, rhs)
-            owners[name] = owners[rhs]
+        owner = step !== nothing ? step : rhs isa Symbol ? get(owners, rhs, nothing) : nothing
+        if owner !== nothing
+            _nonalloc_holds_buffer(prog, name, owner) ? (owners[name] = owner) : delete!(owners, name)
         end
     end
 end

@@ -115,6 +115,75 @@ end
     end
 end
 
+# A reshape of a typed local is read from the array the declaration made. Where the
+# reshape has a declared type too, both conversions run: `Float32` entries here, and
+# products of them in `Float64`.
+@kernel rounded_product(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+@kernel rounded_dotted(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = 0.1 .* (A * x)
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+@kernel rounded_twice(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    p = W .* W
+    y = p .+ W .* W
+end
+@kernel rounded_renamed(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    u = v
+    W::Matrix{Float64} = reshape(u, 2, :)
+    y = W .* W
+end
+@kernel rounded_row(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    r::Matrix{Float64} = permutedims(v)
+    y = r .* r
+end
+@kernel rounded_column(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    M::Matrix{Float32} = A .* x
+    c::Vector{Float64} = vec(M)
+    y = c .* c
+end
+@kernel rounded_once(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W = reshape(v, 2, :)
+    y = W .* W
+end
+@kernel kept_types(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float64} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+
+@testset "nonallocating: a reshape of a converted local converts as declared" begin
+    x, A = [0.3, 0.7, 1.1, 1.3], [sin(i + 2j) / 3 for i in 1:4, j in 1:4]
+    squares(W) = W .* W
+    rounded(v, shape...) = Float64.(reshape(Float32.(v), shape...))
+    for (kernel, expected) in ((rounded_product, squares(rounded(A * x, 2, :))),
+                               (rounded_dotted, squares(rounded(0.1 .* (A * x), 2, :))),
+                               (rounded_twice, 2 .* squares(rounded(A * x, 2, :))),
+                               (rounded_renamed, squares(rounded(A * x, 2, :))),
+                               (rounded_row, squares(rounded(A * x, 1, :))),
+                               (rounded_column, squares(rounded(A .* x, :))),
+                               (rounded_once, squares(reshape(Float32.(A * x), 2, :))),
+                               (kept_types, squares(reshape(A * x, 2, :))))
+        k = prepare_nonallocating(kernel, A, x; have = (:A, :x), want = :y)
+        for _ in 1:2
+            y = k(A, x)
+            @test typeof(y) === typeof(expected) && y == expected
+        end
+    end
+    # A declaration that changes nothing still lets the matrix be read in place.
+    k = prepare_nonallocating(kept_types, A, x; have = (:A, :x), want = :y)
+    @test occursin("_matrix_reader", string(code_expr(k)))
+end
+
 # A recipe with a declared type converts where the name is an input too
 # (`test_typed_recipes_of_inputs.jl`), and the caller's own value is checked.
 @kernel _nonallocating_typed_recipe(u::Vector{Float64}, W::Matrix{Float64}, x::Vector{Float64}) = begin
