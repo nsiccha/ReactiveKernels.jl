@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
+  vector of floating-point numbers. It also follows left and right folds with
+  `+`, `-` or `*` and no initial value, including a fold of squared entries.
+  A sum can take its entries from `Iterators.map(abs2, q)`, `skipmissing(q)`
+  or `Iterators.take(q, n)` for a named vector and an integer count of type `Int`.
+  A map of distinct vectors can still be refused, since it stops at the shorter one.
+
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.

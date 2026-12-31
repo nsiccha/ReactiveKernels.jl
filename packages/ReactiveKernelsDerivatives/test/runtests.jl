@@ -28,6 +28,7 @@ const FILES = [
     "what_is_written.jl",
     "static.jl",
     "run_over.jl",
+    "iterators.jl",
     "as_julia.jl",
     "declared_types.jl",
     "sums_of_parts.jl",
