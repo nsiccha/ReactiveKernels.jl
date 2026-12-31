@@ -477,6 +477,41 @@ end
     end
 end
 
+# A scan whose steps call a kernel with a check, assigned to a local of an author's array
+# type: the check runs, and the local still gets that type's conversion.
+struct _InputCheckHalves <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::_InputCheckHalves) = size(x.data)
+Base.getindex(x::_InputCheckHalves, i::Int) = x.data[i]
+Base.convert(::Type{_InputCheckHalves}, x::Vector{Float64}) = _InputCheckHalves(x ./ 2)
+const _input_check_weighted = Called.weighted
+@kernel _input_check_steps_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do total, t
+        next = total + _input_check_weighted(X, n, t)
+        (next, next)
+    end
+end
+@kernel _input_check_carried_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do last_value, t
+        next = _input_check_weighted(X .+ last_value, n, t)
+        (next, next)
+    end
+end
+@testset "a checked scan keeps the conversion of the local it is assigned to" begin
+    names = keys(Called.data)
+    for (spec, like) in ((_input_check_steps_halved, :steps), (_input_check_carried_halved, :carried)), bits in 0:7
+        ports = Tuple(k for (i, k) in enumerate(names) if isodd(bits >> (i - 1)))
+        function run(n)
+            values = merge(Called.data, (; n))
+            prepare(spec; want = :y, bound = values[ports])((values[k] for k in names if !(k in ports))...)
+        end
+        y = run(3)
+        @test y isa _InputCheckHalves && y == Called.kernels[like][2] ./ 2
+        @test_throws DimensionMismatch run(9)
+    end
+end
+
 # What a check costs, counted: the cells share its work where they share its arguments,
 # and work that they share stays outside the cells beside a check of each cell.
 const input_check_calls, input_check_sums = Ref(0), Ref(0)
