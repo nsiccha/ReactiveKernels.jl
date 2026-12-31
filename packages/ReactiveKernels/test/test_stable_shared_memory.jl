@@ -428,6 +428,24 @@ end
         s
     end
 end
+# So are the entries of a range up to the end and of a mask.
+@kernel written_to_the_end(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(x[2:end])
+        x[2] = 0.0
+        sum(log.(p))
+    end
+end
+@kernel written_masked(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        m = q .< 0
+        p = logistic.(x[m])
+        x[2] = 0.0
+        sum(log.(p))
+    end
+end
 # An author's method of `cumsum` may give its argument back, so the write ends `p`.
 @kernel written_cumsum(q::Vector{Float64}) = begin
     y = begin
@@ -469,6 +487,8 @@ end
         @test prepared(written_getindex)(copy(Q)) ≈ 1.0 rtol = 1e-14
         r = [-400.0, 1.0]
         @test prepared(written_entries)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, 2r) rtol = 1e-14
+        @test prepared(written_to_the_end)([1.0, -400.0]) == -800.0
+        @test prepared(written_masked)([1.0, -400.0]) == -800.0
         @test prepared(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
     end
 end

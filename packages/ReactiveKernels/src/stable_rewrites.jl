@@ -3702,8 +3702,9 @@ function _rw_argument_reads!(reads, ex, ctx::_RwContext, env, inside::Bool, inde
         if called !== nothing && called[1] === getindex
             before = length(reads.entries)
             foreach(a -> _rw_argument_reads!(reads, a, ctx, env, true, true), called[2])
-            length(reads.entries) > before && length(called[2]) > 1 &&
-                _all_of(i -> _rw_plain_index(i, ctx, env), called[2][2:end]) &&
+            # `x[end]` is the entry at `lastindex(x)`.
+            indices = ex.head === :ref ? _kernel_ref_indices(called[2][1], called[2][2:end]) : called[2][2:end]
+            length(reads.entries) > before && !isempty(indices) && _all_of(i -> _rw_plain_index(i, ctx, env), indices) &&
                 resize!(reads.entries, before)
             return nothing
         end
@@ -3727,14 +3728,16 @@ function _rw_undotted_call(ex::Expr, ctx::_RwContext)
     f = _rw_resolve(callee, @__MODULE__)
     f === nothing || _rw_is_broadcasted(f) ? nothing : (f, operands)
 end
-# Whether `x[i]` is an entry of `x`, or an array of its own with some of them: `i` is a
-# number, `:`, a range or an `Array` of integers. Any other index can be the author's.
+# Whether `x[i]` is an entry of `x`, or an array of its own with some of them: `i` is an
+# integer of Julia's, `:`, a range or an array of them, or a mask. Any other index can be
+# the author's.
 function _rw_plain_index(i, ctx::_RwContext, env)
     (i isa Number || i === :(:)) && return true
     # The index of a plate has no definition.
     i isa Symbol && get(env, i, _RwAbsent()) === nothing && return true
     T = _rw_type(i, ctx.program.types::_RwTypes)
-    T !== nothing && T <: Union{Number,Colon,Base.AbstractCartesianIndex,AbstractRange{<:Number},Array{<:Integer}}
+    T !== nothing && T <: Union{Base.BitInteger,Colon,Base.AbstractCartesianIndex,AbstractRange{<:Base.BitInteger},
+                                Array{<:Union{Bool,Base.BitInteger}},BitArray}
 end
 # Whether a write into the arrays that `ex` reads leaves its value as it is, as `sum(x)`
 # and `2 * x`. A dotted call that is not computed yet reads them later, and an author's
