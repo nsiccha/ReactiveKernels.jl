@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.63
+
+- **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
+  module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules. A write to a range whose
+  length is data, as in `rows[1:k] = vs` or `x[1:k] .= 0`, still stops under `jax.jit`, and
+  without it an end outside the array can write other entries.
+- **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
+  under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
+  the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
+  The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+- A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
+  Before, the export was refused.
+- **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
+  traced it, and so did `rows[ks[ks .> 0]]`.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with such a write or slice
+  now has a check, so it needs our JAX fork and refuses other JAX on import. It needs neither
+  if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
+  has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
+  only for a table without rows.
+
 ## 0.1.62
 
 - **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was
