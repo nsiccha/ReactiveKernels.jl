@@ -333,4 +333,62 @@ end
     @test launch_bytes(m, numbers, results, inputs) == 0
 end
 
+# A declaration and a comprehension name mutable type objects even though
+# the only writes go to a new array. The return still converts the entries.
+@traceable function converted_entries(x::AbstractVector{T})::Vector{Float64} where {T}
+    y::Vector{T} = zeros(T, length(x))
+    for k in eachindex(x)
+        y[k] = x[k]
+    end
+    y
+end
+@traceable function maybe_borrowed(x, use_x)
+    y = zeros(Float64, length(x))
+    use_x && (y = x)
+    y[1] += 1
+    y
+end
+@traceable function supplied_constructor(zeros, n)
+    y = zeros(Float64, n)
+    y[1] += 1
+    y
+end
+@traceable function counted_entries(x)
+    y = [2v for v in x]
+    y[1] += 1
+    ticks[] += 1
+    y
+end
+const type_query = Core.Typeof
+real_query(x) = type_query(x) === V
+only_vector(x::V) = real_query(x)
+@kernel checks_helpers(x::Vector{Float32}) = begin
+    made::Float64 = applicable(only_vector, converted_entries(x)) ? 1.0 : -1.0
+    original::Float64 = applicable(only_vector, x) ? 1.0 : -1.0
+    counted::Float64 = real_query(counted_entries(converted_entries(x))) ? 1.0 : -1.0
+end
+@testset "A method lookup, a real type query and writes in a helper" begin
+    R = ReactiveKernels
+    writes(f) = R._in_methods(R._writes_state, typeof(f), IdDict{Any,Any}())
+    @test !writes(converted_entries)
+    @test writes(maybe_borrowed)
+    @test writes(supplied_constructor)
+    @test writes(counted_entries)
+    @test R._lowered_asks(real_query, IdDict{Any,Any}())
+    @test R._lowered_asks(only_vector, IdDict{Any,Any}())
+    for (want, expected) in ((:made, 1.0), (:original, -1.0), (:counted, 1.0))
+        c = KernelCallee(checks_helpers; want)
+        p = Procedure(:helpers; inputs = [:x => Vector{Float32}], outputs = (:out,),
+            types = (; out = Float64), body = [Call(:out, c, (:x,))])
+        one = prepare_nonallocating(p)
+        ticks[] = 0
+        for (i, x) in enumerate((Float32[1, 2], Float32[-2, 4, 3]))
+            before = copy(x)
+            @test one(x) == expected
+            @test x == before
+            @test ticks[] == (want === :counted ? i : 0)
+        end
+    end
+end
+
 end

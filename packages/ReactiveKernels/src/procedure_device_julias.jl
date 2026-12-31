@@ -305,6 +305,22 @@ function _default_asks(@nospecialize(f), known = nothing, has = _has_julias)
     _any_of(x -> _is_firm(x) || x === sizeof || known !== nothing && _asks_by_name(x, known, 2), named) ||
         _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && has(x), named)
 end
+_fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
+# Base.@deprecate reads Core.Typeof(f).name for the warning. Julia 1.10
+# puts Core.Typeof in a temporary. Keep it if anything else uses it.
+function _function_metadata(code, i)
+    i < length(code) || return false
+    temp, call = Core.SSAValue(i), code[i + 1]
+    Meta.isexpr(call, :call, 2) && call.args[1] === temp || return false
+    _fixed_global(call.args[2]) isa Function || return false
+    for (j, st) in pairs(code)
+        j == i + 1 && continue
+        rhs = Meta.isexpr(st, :(=)) ? st.args[2] : st
+        rhs === temp && return false
+        Core.Compiler.any(r -> Core.Compiler.getindex(r) === temp, Core.Compiler.userefs(rhs)) && return false
+    end
+    true
+end
 # The names in one method, including the code Julia makes for a default argument. A
 # `catch` in code we cannot rewrite could take the signal to start again as its own.
 function _lowered_names(m::Method)
@@ -348,7 +364,13 @@ function _lowered_names(m::Method)
             v === nothing || push!(named, v)
         end
     end
-    Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing || foreach(look, Base.uncompressed_ir(m).code)
+    (Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing) && return named
+    code = Base.uncompressed_ir(m).code
+    for (i, st) in pairs(code)
+        st isa GlobalRef && _value_named(st, nothing) === Core.Typeof &&
+            _global_isconst(st.mod, st.name) && _function_metadata(code, i) && continue
+        look(st)
+    end
     named
 end
 _named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
@@ -364,6 +386,52 @@ _type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :stati
 # abandons its own arrays. In particular a counter can be a Ref in a closure.
 _writes_state(named, T) = any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
     (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
+# A comprehension, or zeros with a matching local declaration. A
+# conversion to an arbitrary declared type could return a borrowed array.
+function _fresh_array_name(stmt, m, bound)
+    Meta.isexpr(stmt, :(=), 2) || return nothing
+    lhs, rhs = stmt.args
+    _sized_comprehension(rhs) && return lhs
+    fixed(x) = _fixed_global(x isa Symbol && !(x in bound) ? GlobalRef(m.mod, x) : x)
+    Meta.isexpr(rhs, :call, 3) && fixed(rhs.args[1]) === zeros || return nothing
+    Meta.isexpr(lhs, :(::), 2) || return lhs
+    decl = lhs.args[2]
+    Meta.isexpr(decl, :curly, 2) && fixed(decl.args[1]) === Vector &&
+        decl.args[2] isa Symbol && decl.args[2] === rhs.args[2] && decl.args[2] in m.given || return nothing
+    lhs.args[1]
+end
+# DataType itself is mutable. A result declaration or the type of a
+# comprehension's closure can therefore look like state. Check every
+# indexed write against the current marked source before allowing retry.
+function _only_local_writes(named, T, method, known)
+    Base.issingletontype(T) || return false
+    any(x -> x === setproperty! || x === setfield! || _user_function(x) ||
+        !(x isa Type) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
+    methods = _sources_of(T.instance, known).methods
+    k = findfirst(m -> m.signature == method.sig, methods)
+    k === nothing && return false
+    m = methods[k]
+    Meta.isexpr(m.body, :block) && !_found_in(e -> e.head in (:global, :macrocall), m.body) || return false
+    bound = _kernel_binders!(Symbol[m.names..., m.given...], m.body, true)
+    fresh = Set{Symbol}()
+    for stmt in m.body.args
+        lhs = _fresh_array_name(stmt, m, bound)
+        lhs isa Symbol && count(==(lhs), bound) == 1 && push!(fresh, lhs)
+    end
+    isempty(fresh) && return false
+    # Account for every setindex! by its actual destination, including
+    # the extra read of the slot Julia 1.12 puts in a temporary.
+    ir = Base.uncompressed_ir(method)
+    remaining = count(x -> x === setindex!, named)
+    for st in ir.code
+        Meta.isexpr(st, :call) && length(st.args) >= 2 && _value_named(st.args[1], nothing) === setindex! || continue
+        dest = st.args[2]
+        dest isa Core.SSAValue && (dest = ir.code[dest.id])
+        dest isa Core.SlotNumber && dest.id > method.nargs && ir.slotnames[dest.id] in fresh || return false
+        remaining -= 1
+    end
+    remaining == 0
+end
 function _in_methods(test, @nospecialize(F), known)
     answers = get!(() -> IdDict{Any,Bool}(), known, test)
     get!(answers, F) do
@@ -382,7 +450,7 @@ function _in_methods(test, @nospecialize(F), known)
             end
             for match in matches
                 named = _lowered_names(match.method)
-                test(named, T) && return true
+                test(named, T) && !(test === _writes_state && _only_local_writes(named, T, match.method, known)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
                 end
