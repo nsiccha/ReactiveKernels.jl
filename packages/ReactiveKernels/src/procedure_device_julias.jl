@@ -189,9 +189,9 @@ function _found_in_step(asks, f, r)
     op === nothing || return _found_at(asks, op)
     found = _found_at(asks, f)
     found === nothing && f === nothing && r.op isa Function && (found = _found_at(asks, r.op))
-    found === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module || return found
+    found === nothing && _hasproperty(r.op, :mod) && r.op.mod isa Module || return found
     # A branch has no callable of its own: its operation holds what it reads.
-    captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
+    captures = merge(_captured(f), _hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
     found = _found_in_code(asks, r.source, r.op.mod, Set{Symbol}(_recipe_source_names(r)), captures)
     found === nothing ? _found_at(asks, captures) : found
 end
@@ -206,7 +206,8 @@ function _found_in_code(asks, ex, mod, own, captures = (;))
         return held isa Union{Symbol,Function,Nothing} ? nothing : _found_at(asks, held)
     end
     ex.head in (:quote, :inert) && return nothing
-    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
+    own = _symbol_set(own)
+    _push_each!(own, _bound_by(ex)); _push_each!(own, _locals(ex, true)); _push_each!(own, _own_functions(ex))
     asks(ex, value) && return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode && !(first(ex.args).value isa Function)
     for (k, a) in pairs(ex.args)

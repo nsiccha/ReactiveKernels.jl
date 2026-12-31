@@ -266,7 +266,7 @@ function _code_statement_text(statement)
         mi = _code_method_instance(statement)
         mi === nothing || return "invoke " * _code_signature_text(mi.specTypes)
     end
-    sprint(Base.show_unquoted, statement)
+    _runtime_call(sprint, Base.show_unquoted, statement)::String
 end
 
 function _code_signature_text(@nospecialize(tt))
@@ -452,7 +452,7 @@ end
 
 function _code_outgrows(new::Vector{IdDict{Any,Int}}, old::Vector{IdDict{Any,Int}})
     more = false
-    for i in eachindex(new, old)
+    for i in _shared_indices(new, old)
         for (label, n) in old[i]
             get(new[i], label, 0)::Int >= n || return false
         end

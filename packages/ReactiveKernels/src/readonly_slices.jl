@@ -711,9 +711,10 @@ _readonly_keeps_copy(q::Recipe, why::String; detail...) =
 
 # Each frame that refused the proof, innermost first: its signature, the argument
 # the walk followed, and the statement of its optimized code it refused at.
-_readonly_refusals_text(frames) = join((string("argument ", frame.position, " of ",
-    frame.sig, ": ", frame.at isa String ? frame.at :
-        string(frame.at.statement, " = ", frame.at.code)) for frame in frames), "\n")
+_readonly_refusals_text(frames) = _join_text(_vector(String, frames) do frame
+    _text_of("argument ", frame.position, " of ", frame.sig, ": ", frame.at isa String ? frame.at :
+        _text_of(frame.at.statement, " = ", frame.at.code))
+end, "\n")
 
 # Whether `reader`, an authored call or an exact bare call (whose operation is the
 # function itself), only reads the value `slice` over `viewed`, cannot tell it from

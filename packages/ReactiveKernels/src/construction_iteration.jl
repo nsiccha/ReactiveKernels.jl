@@ -336,6 +336,28 @@ _slice(x, idx) = x[idx]
 """`f(args...)`, dispatched at run time."""
 _runtime_call(f, args...) = Base.inferencebarrier(f)(args...)
 
+# Julia prints an expression, a tuple of names or a list of lines through
+# functions that widen a list with `similar`, which CategoricalArrays extends.
+# A message that shows one would take its caller's compiled code with it, and the
+# caller is often the lowering itself. So such text is built at run time.
+
+"""`string(parts...)`, dispatched at run time."""
+_text_of(@nospecialize(parts...)) = Base.inferencebarrier(string)(parts...)::String
+
+"""`repr(x)`, dispatched at run time."""
+_repr_of(@nospecialize(x)) = Base.inferencebarrier(repr)(x)::String
+
+"""`join(parts, delim)`, dispatched at run time."""
+_join_text(@nospecialize(parts), delim::String) = Base.inferencebarrier(join)(parts, delim)::String
+
+"""`eachindex(a, b)` of two vectors. Julia's own prints a list of lengths where they differ."""
+function _shared_indices(a::AbstractVector, b::AbstractVector)
+    at = eachindex(a)
+    at == eachindex(b) || throw(DimensionMismatch(_text_of(
+        "two vectors must have the same indices, got ", at, " and ", eachindex(b))))
+    return at
+end
+
 """`which(f, types)`, dispatched at run time: without a method it prints an
 error, and that printing calls functions that many packages extend."""
 _method_of(@nospecialize(f), @nospecialize(types)) = Base.inferencebarrier(which)(f, types)::Method
@@ -411,3 +433,6 @@ _nameof(@nospecialize(x)) = Base.inferencebarrier(nameof)(x)::Symbol
 
 """`parentmodule(x)`, dispatched at run time."""
 _parentmodule(@nospecialize(x)) = Base.inferencebarrier(parentmodule)(x)::Module
+
+"""`hasproperty(x, name)`, dispatched at run time. StructUtils extends `hasproperty`."""
+_hasproperty(@nospecialize(x), name::Symbol) = Base.inferencebarrier(hasproperty)(x, name)::Bool

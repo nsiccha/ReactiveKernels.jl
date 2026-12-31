@@ -15,7 +15,9 @@ struct ProcedureError <: Exception
     # packages extend, and a caller with an untyped message is compiled again.
     ProcedureError(message::String) = new(message)
 end
-ProcedureError(parts...) = ProcedureError(string(parts...)::String)
+# The text is built at run time, for printing a tuple of names calls functions that
+# other packages extend (`_text_of` in construction_iteration.jl).
+ProcedureError(@nospecialize(parts...)) = ProcedureError(Base.inferencebarrier(string)(parts...)::String)
 Base.showerror(io::IO, e::ProcedureError) = print(io, "ProcedureError: ", e.message)
 
 """
@@ -584,7 +586,9 @@ function callees(p::Procedure)
     found = Callee[]
     walk(block) = for s in block
         s isa Call && !any(c -> c === s.callee, found) && push!(found, s.callee)
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found
@@ -605,7 +609,9 @@ function argument_types(p::Procedure, callee::Callee)
             k = findfirst(known -> length(known) == length(types), found)
             k === nothing ? push!(found, types) : (found[k] = Any[typejoin(found[k][i], types[i]) for i in eachindex(types)])
         end
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found
@@ -648,7 +654,9 @@ function error_sites(p::Procedure)
     found = ErrorSite[]
     walk(block) = for s in block
         append!(found, sites(s))
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found

@@ -3046,11 +3046,12 @@ function _bind_traced_fields!(ctx::_FusedDecomposition, names, value)
     T = d[2]
     T isa DataType && T <: Tuple && isconcretetype(T) &&
         fieldcount(T) == length(names) || return false
-    if d[1] isa Expr && d[1].head === :tuple && length(d[1].args) == length(names)
+    built = d[1]
+    if built isa Expr && built.head === :tuple && length(built.args) == length(names)
         # A tuple built right here (a traced helper's `return z, l, lr`): its
         # values, each evaluated once in order, with no tuple in between.
-        values = [_traced_value!(ctx, (v, fieldtype(T, i)))
-                  for (i, v) in enumerate(d[1].args)]
+        values = Any[_traced_value!(ctx, (v, fieldtype(T, i)))
+                     for (i, v) in enumerate(built.args)]
         for (name, value) in _zip(names, values)
             name === :_ && continue
             ctx.argmap[name], ctx.argtypes[name] = value
@@ -3316,8 +3317,8 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     # axes, even when other expands the result or makes it empty. Only let
     # a scale join this dotted tree if no sibling can change its axes.
     if fuse_scale && length(rawargs) > 1
-        fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
-                           rawargs) <= 1
+        fuse_scale = _count_of(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
+                               rawargs) <= 1
     end
     for raw in rawargs
         d = _decompose_broadcast_operand(ctx, raw, fuse_scale)

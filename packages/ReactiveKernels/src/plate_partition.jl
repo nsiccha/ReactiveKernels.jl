@@ -1090,8 +1090,11 @@ end
 function _footprint_outputs_return(p::Plan, groups, reads, names, cidof, recipes, ops)
     sets = Symbol("##footprint_sets") # no program value; the same for every binding
     calls = Any[]
-    layout = _FootprintLayout(length(p.want), Vector{Int}[], [Int[] for _ in 1:groups.count])
-    filled = falses(groups.count)
+    # With a known type: a list over `1:count` of an unknown one goes through Julia's `grow_to!`,
+    # whose compiled code is lost beside a package with a dictionary type of its own, as LMDB.
+    count = groups.count::Int
+    layout = _FootprintLayout(length(p.want), Vector{Int}[], [Int[] for _ in 1:count])
+    filled = falses(count)
     call!(f, args...) = push!(calls, Expr(:call, GlobalRef(@__MODULE__, f), sets, args...))
     for (k, port) in enumerate(p.have)
         cid = cidof(port)

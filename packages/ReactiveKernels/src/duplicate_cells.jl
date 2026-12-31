@@ -730,9 +730,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
     end
     index_data(q) = known[canon_id(g, q.inputs[2].id)]
     bound_data(v) = known[canon_id(g, v.id)]
-    n = max(maximum((length(last(c)) for c in columns); init = 0),
-            maximum((length(index_data(last(q))) for q in gathers); init = 0),
-            maximum((length(bound_data(v)) for v in sources.leaves); init = 0))
+    n = _runtime_call(max, maximum((length(last(c)) for c in columns); init = 0),
+                      maximum((length(index_data(last(q))) for q in gathers); init = 0),
+                      maximum((length(bound_data(v)) for v in sources.leaves); init = 0))
     n == 0 && return nothing
     # A bound singleton broadcasts to every cell: it is shared, not a column.
     filter!(c -> !(length(last(c)) == 1 && n != 1), columns)

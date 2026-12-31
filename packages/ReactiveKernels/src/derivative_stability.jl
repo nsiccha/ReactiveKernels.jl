@@ -398,7 +398,7 @@ function _derivative_finding_line(finding)
         push!(lines, "      at $(frame.func) @ $(frame.file):$(frame.line)")
     end
     # Enzyme's dogfood repair `derivative_report_call_sites` adds the field.
-    hasproperty(finding, :call_sites) &&
+    _hasproperty(finding, :call_sites) &&
         _derivative_call_site_lines!(lines, finding.call_sites, "      ", Base.IdSet{Any}())
     join(lines, "\n")
 end

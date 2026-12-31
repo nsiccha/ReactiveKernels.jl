@@ -1384,10 +1384,10 @@ function _rw_plain_writes!(writes, ex, label::Bool = false)
         return _rw_plain_writes!(writes, ex.args[2])
     elseif ex.head === :local
         # `local x::T` converts what `x` is assigned, so `x` is unknown, as `x::T` is.
-        foreach(a -> Meta.isexpr(a, :(::)) && a.args[1] isa Symbol && push!(writes, a.args[1] => a), ex.args)
+        _each(a -> Meta.isexpr(a, :(::)) && a.args[1] isa Symbol && push!(writes, a.args[1] => a), ex.args)
     end
     ex.head === :(=) && !label && ex.args[1] isa Symbol && push!(writes, ex.args[1] => ex.args[2])
-    foreach(a -> _rw_plain_writes!(writes, a, _symbol_in(ex.head, (:tuple, :parameters))), ex.args)
+    _each(a -> _rw_plain_writes!(writes, a, _symbol_in(ex.head, (:tuple, :parameters))), ex.args)
     writes
 end
 
@@ -2055,7 +2055,7 @@ function _rw_plate_expr(ex, plate, ctx, scope)
     _rw_restore!(scope, mark)
     pop!(ctx.loops)
     # Before the cell's vector forms are chosen: they read its final statements.
-    foreach(body -> _rw_restore_named!(body, ctx), rewritten)
+    _each(body -> _rw_restore_named!(body, ctx), rewritten)
     if ctx.vectorize_cells && plate.simd
         # Native tables hold each recipe's callable; the nonallocating
         # lowering also appends its decomposition steps as callables directly.
@@ -2435,7 +2435,7 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
             s isa Expr && s.head === :(=) || continue
             foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], s.args[1]))
             # `for x[(y = 2; 1)] in xs` computes a part of its left side too.
-            foreach(a -> _rw_count!(counts, a, writes), s.args)
+            _each(a -> _rw_count!(counts, a, writes), s.args)
         end
     elseif ex.head in _RW_CLOSURES
         # A closure can assign a name of the enclosing body (a boxed capture):
@@ -2914,18 +2914,18 @@ function _rw_collect_assigned!(x::_RwOrigins, ex, entry::Bool = false)
         else
             # `(a, b) = x` and `for a in x` read entries of `x`.
             (entry || Meta.isexpr(left, :tuple)) && (value = Expr(:call, GlobalRef(Base, :getindex), value))
-            foreach(name -> assigned!(name, value), _kernel_assignment_names!(Set{Symbol}(), left))
+            _each(name -> assigned!(name, value), _kernel_assignment_names!(Set{Symbol}(), left))
         end
     elseif Meta.isexpr(ex, :(.=), 2)
         into = Meta.isexpr(ex.args[1], :ref) ? ex.args[1].args[1] : ex.args[1]
         into isa Symbol && stored!(into, ex.args[2])
     elseif ex.head === :call && !isempty(ex.args) && _rw_writer(ex.args[1])
         # `push!(us, x)`: any of its arguments can be the array.
-        foreach(a -> a isa Symbol && stored!(a, ex), @view ex.args[2:end])
+        _each(a -> a isa Symbol && stored!(a, ex), @view ex.args[2:end])
     end
     heads = ex.head === :for ? (1:1) : ex.head === :generator ? (2:length(ex.args)) : (1:0)
     for (k, a) in enumerate(ex.args)
-        k in heads && Meta.isexpr(a, :block) ? foreach(b -> _rw_collect_assigned!(x, b, true), a.args) :
+        k in heads && Meta.isexpr(a, :block) ? _each(b -> _rw_collect_assigned!(x, b, true), a.args) :
             _rw_collect_assigned!(x, a, k in heads)
     end
 end
@@ -2984,7 +2984,8 @@ function _rw_put_names(ex, named)
     for (x, name) in named
         _same_source(x, ex) && return name
     end
-    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert, :meta) && return ex
     Expr(ex.head, Any[_rw_put_names(a, named) for a in ex.args]...)
 end
 _rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside || f === _owned_entries || f === _owned_beside_axes
@@ -3246,7 +3247,7 @@ function _rw_count_calls(ex, ctx::_RwContext)::Int
     ex isa _PlateProgram && return (_rw_origins(ctx).certain[] = true; 2)
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return 0
     n = 0
-    foreach(a -> n += _rw_count_calls(a, ctx), ex.args)
+    _each(a -> n += _rw_count_calls(a, ctx), ex.args)
     n + (ex.head === :call && !isempty(ex.args) && _rw_calls_other(ex, ctx))
 end
 function _rw_calls_other(ex::Expr, ctx::_RwContext)

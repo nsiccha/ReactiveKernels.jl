@@ -142,7 +142,7 @@ function _kernel_extract_method(stmt, form)
     body = stmt.args[2]
     name = call.args[1]
     name isa Symbol || throw(ArgumentError(
-        "stateful @kernel method must have a plain name; got $(repr(name))"))
+        "stateful @kernel method must have a plain name; got $(_repr_of(name))"))
     formals = call.args[2:end]
     # Julia places a keyword `:parameters` block BEFORE the positional formals.
     kwparams = Any[]
@@ -164,12 +164,12 @@ function _kernel_extract_method(stmt, form)
                 "stateful @kernel method :$name has more than one positional vararg"))
             n = _kernel_arg_name(a)
             n isa Symbol || throw(ArgumentError(
-                "stateful @kernel method :$name has an unsupported positional vararg $(repr(a))"))
+                "stateful @kernel method :$name has an unsupported positional vararg $(_repr_of(a))"))
             vararg = n
         else
             n = _kernel_arg_name(a)
             n === nothing && throw(ArgumentError(
-                "stateful @kernel method :$name has an unsupported argument $(repr(a))"))
+                "stateful @kernel method :$name has an unsupported argument $(_repr_of(a))"))
             push!(argnames, n)
         end
     end
@@ -180,12 +180,12 @@ function _kernel_extract_method(stmt, form)
                 "stateful @kernel method :$name has more than one keyword splat"))
             n = _kernel_arg_name(a)
             n isa Symbol || throw(ArgumentError(
-                "stateful @kernel method :$name has an unsupported keyword splat $(repr(a))"))
+                "stateful @kernel method :$name has an unsupported keyword splat $(_repr_of(a))"))
             kwargs_splat = n
         else
             n = _kernel_arg_name(a)
             n === nothing && throw(ArgumentError(
-                "stateful @kernel method :$name has an unsupported keyword $(repr(a))"))
+                "stateful @kernel method :$name has an unsupported keyword $(_repr_of(a))"))
             push!(argnames, n)
         end
     end

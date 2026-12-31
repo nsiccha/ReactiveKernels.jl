@@ -881,7 +881,7 @@ end
 _signature_name(name::Symbol) = name
 _signature_name(annotation::Expr) = annotation.head === :(::) ?
     _signature_name(annotation.args[1]) : throw(ArgumentError(
-        "embedded kernel has an unsupported argument form: $annotation"))
+        "embedded kernel has an unsupported argument form: $(_text_of(annotation))"))
 
 function _rewrite_embedded(node, names::Dict{Symbol,Any}, op_offset::Int)
     node isa Symbol && return get(names, node, node)
@@ -1319,7 +1319,7 @@ end
 _asks_beside(ex) = Meta.isexpr(ex, :call) && ex.args[1] == GlobalRef(@__MODULE__, :_owned_copy_beside)
 function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
     _any_of(_rw_is_operand_name, moved) || return ast
-    signature, body = ast.args
+    signature, body = ast.args[1]::Expr, ast.args[2]::Expr
     params = Symbol[_signature_name(p) for p in signature.args[3:end]]
     there = union!(Set{Symbol}(moved), (params[i] for i in _scan_shared_parameters(op)))
     types = _given_types(op, given)
@@ -3758,11 +3758,11 @@ Base.@nospecializeinfer function _plate_hoist_guard_call(
         callargs, callvalues, prepared_arguments, atomic, output_axes)
     visible = Set{Symbol}((_CALLABLES_ARG, _CONSTANTS_ARG))
     output_axes isa Symbol && push!(visible, output_axes)
-    foreach(a -> a isa Symbol && push!(visible, a), prepared_arguments)
-    foreach(a -> a isa Symbol && push!(visible, a), callargs)
+    _each(a -> a isa Symbol && push!(visible, a), prepared_arguments)
+    _each(a -> a isa Symbol && push!(visible, a), callargs)
     union!(visible, values(entered))
     # The preparation reads the plate's arguments as the body binds them.
-    foreach(a -> a isa Symbol && push!(visible, a), raw_arguments)
+    _each(a -> a isa Symbol && push!(visible, a), raw_arguments)
     for block in (computed, work)
         preparation = deferred === nothing ? Any[] : _needed_deferred(deferred, block)
         prepend!(block.args, preparation)
@@ -3944,9 +3944,9 @@ function _lane_allocation(recycled, eltype, output_axes, allocation)
     allocation isa Expr && allocation.head === :call &&
         length(allocation.args) - 1 in _LANE_ACQUIRE_ARITIES &&
         !any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...),
-             allocation.args) || throw(ArgumentError(
-        "a lane allocation must be a positional call with " *
-        "$(_LANE_ACQUIRE_ARITIES) arguments; got $allocation"))
+             allocation.args) || throw(ArgumentError(_text_of(
+        "a lane allocation must be a positional call with ",
+        _LANE_ACQUIRE_ARITIES, " arguments; got ", allocation)))
     Expr(:call, GlobalRef(@__MODULE__, :_lane_acquire), recycled, eltype,
          output_axes, allocation.args...)
 end
@@ -4961,13 +4961,13 @@ end
 
 # Whether some arm among `form`s runs work at its first taking cell.
 _plate_lane_form_runs_once(::Nothing) = false
-_plate_lane_form_runs_once(form) = hasproperty(form, :plan) ? !form.embedded :
+_plate_lane_form_runs_once(form) = _hasproperty(form, :plan) ? !form.embedded :
     _plate_lane_form_runs_once(form.then_arm) || _plate_lane_form_runs_once(form.else_arm)
 
 function _plate_lane_branch_slots!(runtime_ops, runtime_recipes, forms)
     side(form) = if form === nothing
         nothing
-    elseif !hasproperty(form, :plan)
+    elseif !_hasproperty(form, :plan)
         _plate_lane_branch_slots!(runtime_ops, runtime_recipes, form)
     else
         armplan = form.plan
@@ -5022,7 +5022,7 @@ end
 
 function _native_plate_inline_arm(entry, by_name, declarations)
     armplan = entry.plan
-    if hasproperty(entry, :ast)
+    if _hasproperty(entry, :ast)
         result = gensym(:arm_result)
         args = Any[first(by_name[port.name]) for port in armplan.have]
         return Expr(:block, _embedded_statements(entry.ast, args, result, entry.offset)...,
@@ -7566,7 +7566,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         if !isempty(own)
             append!(ahead, own)
             statements = Expr(:block)
-            foreach(i -> lower_head!(statements, i, false), own)
+            _each(i -> lower_head!(statements, i, false), own)
             # A guard evaluates operations: of a run that holds a plate or scan,
             # those ahead of it.
             called = Int[i for i in Iterators.takewhile(
@@ -7587,7 +7587,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 push!(invariants.args, Expr(:if, repeatable, statements))
             end
         end
-        region === nothing ? foreach(i -> lower_head!(invariants, i, true), run) :
+        region === nothing ? _each(i -> lower_head!(invariants, i, true), run) :
             lower_region!(invariants, nested.regions[region])
     end
 
@@ -7708,7 +7708,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     for (_, slot) in slotted
         push!(released, slot)
     end
-    nested === nothing || foreach(region -> append!(released, region.slots), nested.regions)
+    nested === nothing || _each(region -> append!(released, region.slots), nested.regions)
     # A plate that stores its cells with tables (`stores_cells`, above) gives
     # each slot of a value computed at every cell a table
     # (`_lane_cell_take!`, `_lane_cell_release!`): cell `k` of the next position
@@ -9137,13 +9137,13 @@ end
 _mentioned_symbols!(found::Set{Symbol}, node) = found
 
 _has_plate_programs(node) = node isa _PlateProgram ||
-    node isa Expr && node.head !== :quote && any(_has_plate_programs, node.args)
+    node isa Expr && node.head !== :quote && _any_of(_has_plate_programs, node.args)
 
 # Only branch_arms = :all retains the axes of a plate's cell program. Read
 # that choice from the prepared body, even outside the keyword's scope.
 _has_all_arm_plates(node::_PlateProgram) = node.axes !== nothing
 _has_all_arm_plates(node) = node isa Expr && node.head !== :quote &&
-    any(_has_all_arm_plates, node.args)
+    _any_of(_has_all_arm_plates, node.args)
 
 _has_inline_plate_programs(node::_PlateProgram) = node.always_inline
 _has_inline_plate_programs(node) = node isa Expr && node.head !== :quote &&
@@ -9913,7 +9913,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     for r in p.recipes
         owner = get(regions, r.id, 0)
         (owner == 0 || r.op isa _AuthoredPlateCellOp) && continue
-        foreach(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
+        _each(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
     end
     placed_regions = Set{Int}()
     region_members(k) = k > 0 ? Int[k] : region_sets[k]
@@ -10495,7 +10495,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     recording === nothing || (recording.guard = nothing)
     _all_of(((group, pending),) -> length(pending) == length(group), cell_pending) ||
         error("internal: a group of plate cells was not lowered completely")
-    foreach(place_check!, pending_checks)
+    _each(place_check!, pending_checks)
     for (c, check_keys) in guarded_checks
         check_guard = foldl((a, b) -> Expr(:&&, a, b),
                             (copy(region_guards[k]) for k in check_keys))
@@ -12180,7 +12180,8 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
     ast = _generated_scope_lines(_single_loop_iterations(_source_markers(ast)))
-    f = RuntimeGeneratedFunction(context, context, ast)
+    # At run time: it writes the whole expression as text for its hash.
+    f = _runtime_call(RuntimeGeneratedFunction, context, context, ast)::RuntimeGeneratedFunction
     image = _image_program(f)
     image === nothing || return image
     cache_module = something(_image_target_module(), context)
@@ -15430,9 +15431,9 @@ Base.@nospecializeinfer function _closure_parameter_names(@nospecialize(f), n)
 end
 
 function _recipe_line(r::Recipe)
-    ins = join([string(v.name) for v in r.inputs], ", ")
+    ins = _join_text(_vector(v -> string(v.name), String, r.inputs), ", ")
     outs = length(r.outputs) == 1 ? string(r.outputs[1].name) :
-           "(" * join([string(v.name) for v in r.outputs], ", ") * ")"
+           "(" * _join_text(_vector(v -> string(v.name), String, r.outputs), ", ") * ")"
     # Synthesized tuple unpacks read as field access, not as accessor calls.
     if length(r.inputs) == 1
         suffix = _unpack_access_suffix(r.op)

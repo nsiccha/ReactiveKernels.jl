@@ -112,7 +112,8 @@ _constructor_end_in_function(ex) = ex isa Expr && !(ex.head in (:quote, :inert))
     (ex.head in (:->, :do, :generator) ? _footprint_free_end(ex) :
      _any_of(_constructor_end_in_function, ex.head === :ref ? _slice(ex.args, 1:1) : ex.args))
 function _constructor_spell_ends(ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     ex.head === :ref && _constructor_moves_end(ex) && return _footprint_spell_ends(ex)
     Expr(ex.head, Any[_constructor_spell_ends(a) for a in ex.args]...)
 end

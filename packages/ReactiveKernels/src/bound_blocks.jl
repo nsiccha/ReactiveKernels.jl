@@ -153,7 +153,8 @@ function _with_data(x::_BlockParts, ex, data)
         value = get(data, ex, ex)
         return value isa Symbol ? value : _new_part!(x, value)
     end
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     args = copy(ex.args)
     # The name of a keyword stays.
     for k in (ex.head === :kw ? 2 : 1):length(args)
@@ -243,7 +244,7 @@ function _take_block_parts!(x::_BlockParts, ex, data)
     elseif head === :let && length(args) == 2
         inner = copy(data)
         # `let a` makes a new `a` without a value.
-        foreach(b -> b isa Symbol && delete!(inner, b), _body_let_bindings(ex))
+        _each(b -> b isa Symbol && delete!(inner, b), _body_let_bindings(ex))
         taken = Expr(:let, _take_block_parts!(x, args[1], inner), _take_block_parts!(x, args[2], inner))
         _forget!(data, ex)
         return taken
@@ -258,7 +259,7 @@ function _take_block_parts!(x::_BlockParts, ex, data)
         _forget!(data, ex)
         return Expr(head, condition, args[2:end]...)
     elseif head === :local
-        foreach(a -> a isa Symbol && delete!(data, a), args)
+        _each(a -> a isa Symbol && delete!(data, a), args)
         return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? _take_block_parts!(x, a, data) : a for a in args]...)
     elseif (_write_updating(head) || _write_dotted(head)) && length(args) == 2
         # `x[i] += v` reads its left side first.
@@ -342,7 +343,7 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
     memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), _items(r.inputs))
     fixed = Set{Symbol}()
     assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
-    count, refused = length(names), Set{Any}(refused)
+    count, refused = length(names), _runtime_call(Set{Any}, refused)::Set{Any}
     while true
         x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
             Dict{_ExactSource,Symbol}(), Dict{Symbol,Any}(), Dict{Symbol,Set{Symbol}}())
