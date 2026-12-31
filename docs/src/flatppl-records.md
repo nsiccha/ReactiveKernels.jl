@@ -197,7 +197,8 @@ whether the check passes, translation stops. Bind again for new sizes.
 
 For a full loop over `1:n`, each arm must write `y[i]` exactly once.
 Independent entries translate like a comprehension. An inner loop over
-`1:m` can accumulate a real number in order. A guarded read of `y[i-j]`
+`1:m` can accumulate a real number in order, and can hold another such
+loop with a sum of its own. A guarded read of `y[i-j]`
 for inner index `j` uses a window of `m` entries. The guard must exclude
 positions before the first entry. The lengths must be positive. RK refuses
 unproved writes and reads, and general `while` loops.
@@ -207,3 +208,76 @@ inside a scan. Older FlatPPL compilers can confuse the two scans'
 arguments and report `record has no field` during StableHLO compilation.
 The [FlatPPL Rust scope fix](https://github.com/nsiccha/flatppl-rust/commit/30eea4520b2c41e042f8dc354e6c4a773cb4f4ba)
 keeps the two argument lists separate.
+
+### Sum over a range of its own for each entry
+
+The range of an inner loop can differ between the entries. Here each record
+adds up the days `first[i]:last[i]` of a delayed series.
+
+```@example flatpplrecords
+function interval_totals(x, w, first, last)
+    y = Vector{Float64}(undef, length(first))
+    for i in 1:length(first)
+        total = 0.0
+        for t in first[i]:last[i]
+            delayed = 0.0
+            for lag in 1:length(w)
+                if t - lag >= 0
+                    delayed += w[lag] * x[t - lag + 1]
+                end
+            end
+            total += delayed
+        end
+        y[i] = total
+    end
+    y
+end
+@kernel totals(x, w, first, last) = y = interval_totals(x, w, first, last)
+data = (x=[1.0, 2.0, 4.0], w=[0.5, 0.25], first=[1, 2, 3], last=[1, 3, 2])
+@assert interval_totals(data...) == [0.5, 3.75, 0.0]
+print(flatppl_source(totals, data))
+```
+
+One scan takes the steps of all records in order and starts afresh at each
+record. Ranges can overlap, repeat or be empty, as `3:2` is here. FlatPPL needs
+the number of steps before it runs, so give each end as an integer vector with
+one entry per record, read as `first[i]`, or as one number for all records. To
+use a computed end, compute that vector first and pass it to the kernel.
+An empty range must stop right before it starts, such as `3:2` or `0:-1`.
+It can stop anywhere below only if the helper itself starts it at a positive
+number, as in `2:last[i]`.
+
+RK checks the reads of the steps that Julia runs, so translate again for new
+ranges. For more than 1048576 steps in total it knows only the first and last
+position, and refuses a read that needs its guard. FlatPPL Rust compiles up to
+65535 steps in total.
+
+RK refuses such a loop inside a conditional arm or another inner loop, and
+beside a read of an earlier entry. Nested loops and such a read cannot share
+a helper either.
+
+## Copy matrix rows in a helper
+
+Two nested loops can fill a fresh `Matrix{Float64}` by copying whole
+rows. Here the last row comes first and appears twice.
+
+```@example flatpplrecords
+function copy_rows(x, rows)
+    y = Matrix{Float64}(undef, length(rows), size(x, 2))
+    for i in 1:length(rows)
+        for j in 1:size(x, 2)
+            y[i, j] = x[rows[i], j]
+        end
+    end
+    y
+end
+@kernel selected(x, rows) = y = copy_rows(x, rows)
+data = (x=[1.0 2.0; 3.0 4.0], rows=[2, 1, 2])
+@assert copy_rows(data.x, data.rows) == [3.0 4.0; 1.0 2.0; 3.0 4.0]
+print(flatppl_source(selected, data))
+```
+
+The program selects `x[rows, :]` once. The row count must come from
+`length(rows)` or `size(rows, 1)` and the width from `size(x, 2)`.
+Use the same sizes for the allocation and the loops. RK checks the
+one-based integer indices when it translates. Translate again for new data.

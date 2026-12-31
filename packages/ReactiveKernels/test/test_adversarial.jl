@@ -142,6 +142,15 @@ using Test
         p = plan(g; have = (u,), want = (v,))
         # the indirect route can never beat the direct one: pruned, not searched
         @test [r.id for r in p.candidates] == [1, 3]
+        # A display names it all the same, and says that it was not searched.
+        shown = explain(p)
+        @test occursin("v = log(x)  (cost 1.0, not searched)", shown)
+        @test occursin("x = exp(u)  (cost 1.0)", shown)
+        @test count("v = exp(u)", shown) == 1
+        with_alternatives = dot_source(p; alternatives = true)
+        @test count("not selected · not searched · cost 1.0 · recipe 2", with_alternatives) == 1
+        @test count("not selected · cost 1.0 · recipe 3", with_alternatives) == 1
+        @test !occursin("not selected", dot_source(p))
         @test length(p.recipes) == 1 && p.recipes[1].op === exp
         @test prepare(p)(1.0) == exp(1.0)
     end
@@ -181,6 +190,9 @@ using Test
         p = plan(g; have = (u,), want = (v,))
         @test [r.id for r in p.candidates] == [1]
         @test prepare(p)(1.0) == exp(1.0)
+        @test count("not searched", explain(p)) == 1
+        # What is supplied has no alternatives.
+        @test !occursin("Alternatives", explain(plan(g; have = (v,), want = (v,))))
     end
 end
 

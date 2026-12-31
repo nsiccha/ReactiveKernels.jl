@@ -2679,7 +2679,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     branch_read = _cell_bound_capture_check(p, producers, static_type, known, outlined)
     # An input-backed view's output is read like a HAVE port: at rows as a view.
     views = _cell_input_views(p; types)
-    fixed = Set(cidof(v) for v in Iterators.flatten((p.have, p.want)))
+    fixed = Set(cidof(v) for v in Iterators.flatten((p.have, _wanted_and_checked(p))))
     union!(fixed, views)
     forms = Dict{Int,_CellForm}()
     # What an index program of a body with captured functions may read: `k` is an
@@ -2991,10 +2991,8 @@ end
 function _cell_outline(p::Plan, outlines::Dict{Int,Any})
     isempty(outlines) && return p, Set{Int}()
     g = p.graph
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-                   g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(p.recipes)
     recipes = Recipe[]
     outlined = Set{Int}()
     readable = Dict{Int,Any}()
@@ -3027,10 +3025,8 @@ function _cell_expand_selected(p::Plan, blocked, types)
         _all_of(q -> !q.effectful, r.op.plate.kernel.plan.recipes))
     isempty(selected) && return p
     old = p.graph
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
-    freshid() = (id = next_id[]; next_id[] -= 1; id)
+    g = _graph_copy(old)
+    freshid = _FreshIds(p.recipes)
     recipes = Recipe[]
     for r in p.recipes
         if !(r.id in selected)
@@ -3222,10 +3218,9 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
     q, outlined = _cell_outline(p, outlines)
     # Copy even without an outline: a literal index needs a new graph value.
     old = q.graph
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_copy(old)
     types = _cell_value_types(q; argument_types, outlined)
-    next_id = minimum((r.id for r in q.recipes); init = 0) - 1
+    fresh = _FreshIds(q.recipes)
     recipes = Recipe[]
     changed = !isempty(outlined)
     # The identity cell of one read, its output `output`. The original cells
@@ -3236,16 +3231,14 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
         i = read.index
         if !(i isa Value)
             i = value!(g, Symbol(stem, :_index), read.type)
-            push!(recipes, Recipe(next_id, (), (i,), _BoundConstant(read.index),
+            push!(recipes, Recipe(fresh(), (), (i,), _BoundConstant(read.index),
                                   0.0, nothing, false, read.index))
-            next_id -= 1
         end
         array = read.array
         if !isempty(read.tail)
             array = value!(g, Symbol(stem, :_column), Any)
-            push!(recipes, Recipe(next_id, (read.array,), (array,),
+            push!(recipes, Recipe(fresh(), (read.array,), (array,),
                                   _CellColumnRead(read.tail), cost, nothing, false, nothing))
-            next_id -= 1
         end
         push!(recipes, Recipe(id, (i, array), output, _cell_index_op(:ignore),
                               cost, nothing, false, source))
@@ -3269,8 +3262,7 @@ function _cell_scalar_reads(p::Plan; argument_types = nothing)
         values = Value[]
         for (k, (ex, part)) in enumerate(parts.reads)
             value = value!(g, Symbol(only(r.outputs).name, :_read, k), Any)
-            read_cell!(part, next_id, (value,), r.cost, ex)
-            next_id -= 1
+            read_cell!(part, fresh(), (value,), r.cost, ex)
             push!(values, value)
         end
         push!(recipes, Recipe(r.id, (parts.inputs..., values...), r.outputs, parts.op,
@@ -3310,7 +3302,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     complete && length(partitions) == 1 && return p
     cells = _cell_pushdowns(p; argument_types, outlined, captured)
     types = cells.types
-    boundary = Set{ValueId}(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set{ValueId}(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     # Checks read scalar arguments at their authored call boundary. Keep those
     # arguments scalar; their checks cannot consume the lifted one-row arrays.
     checked = Set(cid(a) for c in p.checks for a in c.args if a isa Value)
@@ -3363,8 +3355,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
         !isempty(rs) && all(q -> accepts(q, id), rs) && push!(lifted, id)
     end
     isempty(lifted) && return p
-    g = Graph(copy(p.graph.values), copy(p.graph.recipes), copy(p.graph.producers),
-        copy(p.graph.aliases), p.graph.version, nothing, copy(p.graph.checks))
+    g = _graph_copy(p.graph)
     # This is a new vector representation. The original scalar declaration
     # belongs to its inner result assignment below, not to this outer array.
     replacements = Dict(id => Value{AbstractVector{types[id]}}(id, g.values[id].name)
@@ -3374,10 +3365,9 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     end
     mapped(v) = get(replacements, cid(v), v)
     recipes = Recipe[]
-    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    fresh = _FreshIds(p.recipes)
     singleton = value!(g, :_cell_scalar_axis, UnitRange{Int})
-    push!(recipes, Recipe(next_id, (), (singleton,), _BoundConstant(1:1), 0.0, nothing, false, nothing))
-    next_id -= 1
+    push!(recipes, Recipe(fresh(), (), (singleton,), _BoundConstant(1:1), 0.0, nothing, false, nothing))
     for r in p.recipes
         inputs = Tuple(_input_list(mapped, r.inputs))
         outputs = Tuple(_input_list(mapped, r.outputs))
@@ -3389,9 +3379,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 index_type = get(types, cid(first(r.inputs)), Int)
                 index = value!(g, Symbol(only(outputs).name, :_indices), Vector{index_type})
                 index_op = _partial_source_op(:cell_scalar, :indices, [:i], :(vcat(i)), @__MODULE__)
-                push!(recipes, Recipe(next_id, (inputs[1],), (index,),
+                push!(recipes, Recipe(fresh(), (inputs[1],), (index,),
                     index_op, 0.0, nothing, false, :(vcat(i))))
-                next_id -= 1
                 i = value!(inner, :i, index_type)
                 x = value!(inner, :x, get(types, cid(r.inputs[2]), Any))
                 result = value!(inner, :result, get(types, cid(only(r.outputs)), Any);
@@ -3449,7 +3438,7 @@ end
 # The outputs of the plates read only by several cells, other than `pushed`.
 function _cell_shared_producers(p::Plan, pushed)
     g = p.graph
-    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
+    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, _wanted_and_checked(p)))
     readers = Dict{ValueId,Vector{Recipe}}()
     for r in p.recipes, cid in _runtime_call(unique, _operand_ids(g, r.inputs))::Vector
         push!(get!(readers, cid, Recipe[]), r)
@@ -3480,7 +3469,7 @@ end
 function _cell_split_tuple_plates(p::Plan)
     old = p.graph
     cid(v) = canon_id(old, v.id)
-    boundary = Set(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     splits = Dict{Int,Any}()
     positions = _recipe_readers_if_plates(old, p.recipes)
     for producer in p.recipes
@@ -3497,9 +3486,8 @@ function _cell_split_tuple_plates(p::Plan)
         splits[producer.id] = (; parts, readers, group = [findfirst(==(read), groups) for read in reads])
     end
     isempty(splits) && return p
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
-    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    g = _graph_copy(old)
+    fresh = _FreshIds(p.recipes)
     # The part each reader of a split plate reads instead, by reader and plate output.
     finals = Dict{Tuple{Int,ValueId},Value}()
     recipes = Recipe[]
@@ -3515,9 +3503,8 @@ function _cell_split_tuple_plates(p::Plan)
         values = Value[]
         for (i, part) in enumerate(split.parts.parts)
             value = value!(g, Symbol(output.name, :_part, i), Any)
-            recipe = Recipe(next_id, (inputs..., values[part.lanes]...), (value,), part.draft,
+            recipe = Recipe(fresh(), (inputs..., values[part.lanes]...), (value,), part.draft,
                             part.cost, nothing, false, r.source)
-            next_id -= 1
             push!(recipes, _built_plate_recipe(something(_plate_without_unread_operands(g, recipe), recipe)))
             push!(values, value)
         end
@@ -3850,7 +3837,7 @@ function _cell_partition_regions(p::Plan, cells, groups)
     sets = Dict{Int,Vector{Int}}()
     cells === nothing && return Dict{Int,Int}(), sets
     cid(v) = canon_id(p.graph, v.id)
-    boundary = Set(cid(v) for v in vcat(p.have, p.want))
+    boundary = Set(cid(v) for v in vcat(p.have, _wanted_and_checked(p)))
     readers = Dict{ValueId,Vector{Int}}()
     for r in p.recipes, v in r.inputs
         push!(get!(readers, cid(v), Int[]), r.id)

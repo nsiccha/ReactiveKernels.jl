@@ -387,7 +387,12 @@ end
 
 # The raw scalar fold that the cell loop can accumulate. A finalizer or an
 # explicit seed is lowered separately, before the sum passes see the plan.
-_plate_total_consumer_fold(recipe::Recipe) = _plate_raw_reducer(_plate_fold_description(recipe))
+function _plate_total_consumer_fold(recipe::Recipe)
+    # The grouped reduction streams but cannot be reassociated like a plain
+    # sum. In particular its cells are not eligible for index-run partials.
+    recipe.op === _plate_repeated_sum && return _plate_repeated_sum
+    _plate_raw_reducer(_plate_fold_description(recipe))
+end
 
 function _plate_raw_reducer(fold)
     fold === nothing && return nothing
@@ -571,6 +576,15 @@ end
 # (`_plate_direct_read_loop`).
 @inline _plate_spans_axis(output_axes, arg::AbstractArray) = axes(arg) == output_axes
 @inline _plate_spans_axis(output_axes, arg) = false
+
+# A dense array stores its length separately from its dimensions. With bounds
+# checks enabled, LLVM needs their equality to see that every linear read is
+# in bounds. Check it once per array before entering the direct loop.
+@inline function _plate_spans_axis(output_axes::NTuple{N,Base.OneTo{Int}},
+                                   arg::Array{T,N}) where {T,N}
+    axes(arg) == output_axes || return false
+    N < 2 || length(arg) == length(only(_plate_linear_axes(output_axes)))
+end
 
 # A cell's read of such an array: its entry at the cell's own coordinate.
 # Base's `_broadcast_getindex` of an array is `A[newindex(A, I)]`, which still
@@ -1954,7 +1968,7 @@ function _authored_scan_sum_consumer(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(scan_recipe.op) || _scan_has_history(scan_recipe.op)) &&
         return nothing
     output_id = canon_id(p.graph, only(scan_recipe.outputs).id)
-    any(w -> canon_id(p.graph, w.id) == output_id, p.want) && return nothing
+    any(w -> canon_id(p.graph, w.id) == output_id, _wanted_and_checked(p)) && return nothing
     consumers = filter(p.recipes) do recipe
         output_id in _operand_ids(p.graph, recipe.inputs)
     end
@@ -2013,7 +2027,7 @@ function _authored_scan_column_projections(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     rows_id = canon_id(g, only(scan_recipe.outputs).id)
-    _any_of(v -> canon_id(g, v.id) == rows_id, vcat(p.want, p.have)) && return nothing
+    _any_of(v -> canon_id(g, v.id) == rows_id, vcat(_wanted_and_checked(p), p.have)) && return nothing
     columns = Any[]
     for recipe in p.recipes
         rows_id in _operand_ids(g, recipe.inputs) || continue
@@ -2079,7 +2093,7 @@ function _authored_scan_terminal_minima(p::Plan, scan_recipe::Recipe)
     _scan_terminal_eltype(valtype(scan_value)) === nothing && return nothing
     g = p.graph
     scan_id = canon_id(g, scan_value.id)
-    any(w -> canon_id(g, w.id) == scan_id, p.want) && return nothing
+    any(w -> canon_id(g, w.id) == scan_id, _wanted_and_checked(p)) && return nothing
     scan_index = findfirst(==(scan_recipe), p.recipes)
     available = Set(canon_id(g, v.id) for v in p.have)
     for r in p.recipes[1:scan_index-1], v in r.outputs
@@ -2101,7 +2115,7 @@ function _authored_scan_terminal_minima(p::Plan, scan_recipe::Recipe)
         declared = valtype(only(reader.outputs))
         declared === Any || _scan_terminal_eltype(declared) !== nothing || return nothing
         transform_id = canon_id(g, only(reader.outputs).id)
-        any(w -> canon_id(g, w.id) == transform_id, p.want) && return nothing
+        any(w -> canon_id(g, w.id) == transform_id, _wanted_and_checked(p)) && return nothing
         names = _recipe_source_names(reader)
         scalar_names, scan_names = Dict{Symbol,Any}(), Set{Symbol}()
         for (name, v) in zip(names, reader.inputs)
@@ -2155,7 +2169,7 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
     _any_of(r -> r.effectful, step.recipes) && return nothing
     g = p.graph
     scan_id = canon_id(g, only(scan_recipe.outputs).id)
-    _any_of(w -> canon_id(g, w.id) == scan_id, p.want) && return nothing
+    _any_of(w -> canon_id(g, w.id) == scan_id, _wanted_and_checked(p)) && return nothing
     readers = [r for r in p.recipes if scan_id in _operand_ids(g, r.inputs)]
     length(readers) == 1 || return nothing
     reader = only(readers)
@@ -2259,7 +2273,7 @@ function _authored_scan_strip_region(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     cid(v) = canon_id(g, v.id)
-    outside = Set(cid(v) for v in vcat(p.want, p.have))
+    outside = Set(cid(v) for v in vcat(_wanted_and_checked(p), p.have))
     producer = Dict{ValueId,Recipe}()
     for r in p.recipes, output in r.outputs
         producer[cid(output)] = r
@@ -2662,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args))
+        push!(copied, InputCheck(input.id, f, args, check.owed))
     end
     append!(graph.checks, copied)
     true
@@ -2888,7 +2902,7 @@ end
 # statements only unread entries need leave the cell. Effectful work stays.
 function _drop_unread_plate_entries(p::Plan)
     g = p.graph
-    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
+    boundary = Set(canon_id(g, v.id) for v in vcat(p.have, _wanted_and_checked(p)))
     recipes = collect(p.recipes)
     # A sliced plate keeps its inputs, so the readers stay current.
     readers = _recipe_readers_if_plates(g, recipes)
@@ -3053,9 +3067,10 @@ end
 # unused formals after their own planning, so they need the same pruning.
 #
 # The plan's input checks (`checks`) read values too. A check of a HAVE input
-# runs wherever the plan reads that input, so the values it names stay; the
-# check of a computed value (a call's result, a produced formal) runs where
-# that value is computed, so its arguments stay with the recipe computing it.
+# runs wherever the plan reads that input, so the values it names stay, as do
+# those of a check left to this plan (`InputCheck.owed`); the check of a computed
+# value (a call's result, a produced formal) runs where that value is computed, so
+# its arguments stay with the recipe computing it.
 # A check whose argument left the plan would leave the plan's checks with it
 # (`_plan_checks`): a bound size read only by `input_check!` (todo `0r7gp8k`).
 # `value_types()`: the types of the plan's values (`_plate_contract_value_types`),
@@ -3079,7 +3094,7 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     end
     for c in checks
         input = canon_id(g, c.input)
-        input in produced ? push!(get!(Vector{InputCheck}, checked, input), c) :
+        input in produced && !c.owed ? push!(get!(Vector{InputCheck}, checked, input), c) :
             read_arguments!(c)
     end
     for index in reverse(eachindex(recipes))
@@ -3182,8 +3197,7 @@ function _graph_without_check_arguments(g::Graph, dropped::Set{ValueId})
         changed = true
     end
     changed || return g
-    Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-          g.version, nothing, checks)
+    _graph_copy(g; checks)
 end
 
 # Whether a plate several cells read (`consumers`, cell recipes) is left for the
@@ -3223,7 +3237,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
                                      have_types = nothing)
     p = _drop_unread_plate_entries(original)
     recipes = Union{Nothing,Recipe}[p.recipes...]
-    boundary = Set(canon_id(p.graph, v.id) for v in vcat(p.have, p.want))
+    boundary = Set(canon_id(p.graph, v.id) for v in vcat(p.have, _wanted_and_checked(p)))
     changed = p !== original
     # Declaration-only value types of the selected plan, inferred on the first
     # composition that needs them. Composition rewrites recipes but keeps every
@@ -3329,9 +3343,72 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
     Plan(p.graph, p.have, p.want, selected, producer, p.cost, p.candidates)
 end
 
+# When both assignments are selected, the untyped one can provide the
+# original value to a typed local. Only the local converts. Sharing any
+# earlier would let a supplied value of one port bypass the other call.
+function _share_local_calls(p::Plan)
+    eligible(r) = !r.effectful && length(r.outputs) == 1 && r.cse_key !== nothing &&
+        !_authored_key(r.cse_key) && !_kernel_call_boundary(r)
+    typed(r) = eligible(r) && _assigned_type(only(r.outputs)) !== Any
+    any(typed, p.recipes) || return p
+
+    # Neither call may move ahead of its own check. Do not extend the
+    # lifetime of an array that a later call could overwrite, either.
+    g = p.graph
+    protected = Set{ValueId}()
+    for c in p.checks
+        if c.f isa _AuthoredCallCheck
+            union!(protected, _operand_ids(g, c.f.body))
+        else
+            push!(protected, canon_id(g, c.input))
+        end
+    end
+    key(r) = (r.cse_key, _operand_ids(g, r.inputs))
+    raw = Dict{Any,Int}()
+    for (i, r) in enumerate(p.recipes)
+        eligible(r) || continue
+        v = only(r.outputs)
+        v.declaration === nothing && _holds_no_array(valtype(v)) &&
+            !(canon_id(g, v.id) in protected) && (raw[key(r)] = i)
+    end
+    isempty(raw) && return p
+
+    sources = Dict{Int,Recipe}()
+    for (i, r) in enumerate(p.recipes)
+        typed(r) && !(canon_id(g, only(r.outputs).id) in protected) || continue
+        j = get(raw, key(r), 0)
+        j == 0 && continue
+        # A later input check can narrow an untyped result's apparent
+        # type. A call in between could reuse its storage even then.
+        between = @view p.recipes[min(i,j)+1:max(i,j)-1]
+        any(q -> q.effectful || _calls_others(q) || !isempty(_asked_inputs(q)), between) && continue
+        sources[r.id] = p.recipes[j]
+    end
+    isempty(sources) && return p
+    selected = Recipe[]
+    emitted = Set{Int}()
+    for r in p.recipes
+        r.id in emitted && continue
+        source = get(sources, r.id, nothing)
+        if source !== nothing
+            # Compute the common expression where it first occurs.
+            if !(source.id in emitted)
+                push!(selected, source)
+                push!(emitted, source.id)
+            end
+            v = only(source.outputs)
+            r = Recipe(r.id, (v,), r.outputs, identity, 0.0, nothing, false,
+                       Expr(:call, GlobalRef(Base, :identity), v.name))
+        end
+        push!(selected, r)
+        push!(emitted, r.id)
+    end
+    Plan(g, p.have, p.want, selected, _producers(g, selected), p.cost, p.candidates, p.checks)
+end
+
 # Both backend products keep plate boundaries until lowering. Shared cell work
 # belongs inside its plate's nonempty-domain guard, not in the enclosing plan.
-_lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
+_lowering_plan(p::Plan) = _fuse_authored_plate_chains(_share_local_calls(p))
 
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
@@ -4676,10 +4753,8 @@ Base.@nospecializeinfer function _plate_type_selected_variant(inner::Plan, argum
             Any[get(types, canon_id(g, v.id), Any) for v in r.inputs])
     end
     all(isnothing, selections) && return nothing
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(inner.recipes)
     recipes = Recipe[]
     for (r, selected) in zip(inner.recipes, selections)
         if selected === nothing
@@ -5648,10 +5723,8 @@ Base.@nospecializeinfer function _plate_branch_arm_kernel(
     g = inner.graph
     # A shallow structural copy keeps the cell's values and operations; only its
     # registry gains the arm's values.
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
-    next_id = Ref(minimum((q.id for q in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    copied = _graph_copy(g)
+    fresh = _FreshIds(inner.recipes)
     replacement = if spec === nothing
         token, form = kernel_sourceop_token(r.op), kernel_sourceop_form(r.op)
         arm_op = _KernelSourceOp(Val(Symbol(token, :_, side)), Val(form),
@@ -9896,9 +9969,16 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
+            # A cell can read only some of the varying arguments in one
+            # recipe (p = logistic(ai)), then all of them in the next
+            # (bi * log(p)). Use the contract's vector evidence here too:
+            # the first recipe then runs at every index and its definition
+            # reaches the second, just as when the author declared a vector.
             if _plate_checks_authored(r.op.kernel.plan) ||
                     (length(r.op.kernel.plan.recipes) > 1 &&
-                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                     _any_of(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs) ||
+                         (length(r.inputs) > 1 &&
+                          _static_plate_axis_class(valtype(_plate_argument(r.inputs, j))) === :ambiguous),
                          eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
@@ -9975,7 +10055,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             if total_fold !== sum && (haskey(pending_scans, r.id) || r.id in strip_members)
                 total_recipe, total_fold = nothing, sum
             end
-            pointwise_needed = pointwise_id in Set(canon_id(g, w.id) for w in p.want) ||
+            pointwise_needed = pointwise_id in Set(canon_id(g, w.id) for w in _wanted_and_checked(p)) ||
                 _any_of(candidate -> candidate !== total_recipe &&
                     pointwise_id in _operand_ids(g, candidate.inputs), p.recipes)
             pointwise_lhs = pointwise_needed ? nm(pointwise) : nothing
@@ -11010,6 +11090,8 @@ function _replicated_parts(p::Plan, analysis)
     kept_cells = Set{Int}()
     p = _replicated_shared_cells(p, shared, kept_cells)
     prefix, residual, prefix_owned = _partial_split(p, shared)
+    p = _owe_checks(p, shared, prefix_owned)
+    g = p.graph
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     prefix_want = Value[v for v in constants if !(canon_id(g, v.id) in have_ids)]
@@ -12076,6 +12158,14 @@ function _program_expression(@nospecialize(f))
     Expr(ex.head, ex.args[1], body.args[2])
 end
 
+# The program's own source location. The calls of plate programs below are
+# generated before the statement marker code in ad_cost.jl is loaded.
+const _SOURCE_MARKER_PREFIX = "rk:"
+const _SOURCE_MARKER_PROGRAM = "(other statements)"
+const _SOURCE_SCOPE_LINE = 1
+const _SOURCE_PROGRAM_LINE = LineNumberNode(_SOURCE_SCOPE_LINE,
+    Symbol(_SOURCE_MARKER_PREFIX, _SOURCE_MARKER_PROGRAM))
+
 # `compile` with the body's global names resolved in `context` instead of RK.
 # `native_context` names a macro defined in `context` that returns its argument
 # unchanged, as `@_native_context` below does: its hygiene qualifies the globals.
@@ -12089,7 +12179,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     ast = _compilable(ast, context, native_context; vector_tails)
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
-    ast = _single_loop_iterations(_source_markers(ast))
+    ast = _generated_scope_lines(_single_loop_iterations(_source_markers(ast)))
     f = RuntimeGeneratedFunction(context, context, ast)
     image = _image_program(f)
     image === nothing || return image
@@ -12332,23 +12422,17 @@ end
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}();
+                           preserve_labels::Bool = true)
     function canonical(s::Symbol)
+        _lowering_gensym(s) || return s
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
         end
     end
-    function walk(node)
-        node isa Symbol && return _lowering_gensym(node) ? canonical(node) : node
-        node isa Expr || return node
-        node.head === :quote && return node
-        # `Any[...]`, not `map`: `map` collects into an array of the first
-        # argument's type and widens it at each argument of another, which
-        # over a body's embedded plate calls (`_PlateCall`) took a fifth of a
-        # large program's preparation.
-        Expr(node.head, Any[walk(arg) for arg in node.args]...)
-    end
-    walk(ast)
+    # A generated keyword or field name is data, even when the value on
+    # its right reads a local with the very same spelling.
+    _rename_variables(canonical, ast, preserve_labels)
 end
 
 # A body embeds objects: a composed call splices the source operations of the
@@ -12811,6 +12895,62 @@ end
 
 const _LOADED_IMAGE_PROGRAMS = _LoadedImagePrograms(_ImagePrograms[], ReentrantLock())
 
+# A build can look up hundreds of programs. Order the tables once for the
+# calling task, and again only if Julia loads another package during the build.
+const _IMAGE_PROGRAM_ORDER = gensym(:image_program_order)
+mutable struct _ImageProgramOrder
+    const preferred::Module
+    registered::Vector{_ImagePrograms}
+    ordered::Vector{_ImagePrograms}
+    found::Bool
+end
+
+"""
+    ReactiveKernels.with_image_programs(f, mod::Module)
+    ReactiveKernels.with_image_programs(MyPackage) do ... end
+
+Run `f()` in the current task, looking first for compiled functions and
+closures saved by package `mod`. Pass the loaded package's root module.
+For a missing or unusable entry (or a package with no registered programs),
+the usual search in package load order still applies.
+
+When two packages precompile the same inner function, each can compile a
+different outer function with its own copy. Wrap the whole build so the
+inner functions already come from the preferred package when the outer
+function is looked up.
+
+For example, include both `graph = MyPackage.build_graph(data)` and
+`prepare(graph)` in the block. Calling the resulting reader needs no
+preference. A nested call temporarily replaces the preference, which is
+restored even if the build throws.
+"""
+function with_image_programs(f, mod::Module)
+    order = _ImageProgramOrder(mod, _ImagePrograms[], _ImagePrograms[], false)
+    task_local_storage(f, _IMAGE_PROGRAM_ORDER, order)
+end
+
+function _image_program_tables()
+    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+    isempty(tables) && return tables, false
+    order = get(task_local_storage(), _IMAGE_PROGRAM_ORDER, nothing)
+    order isa _ImageProgramOrder || return tables, false
+    order.registered === tables && return order.ordered, order.found
+    mod = order.preferred
+    preferred = isdefined(mod, _IMAGE_PROGRAMS) ? getglobal(mod, _IMAGE_PROGRAMS) : nothing
+    i = findfirst(t -> t === preferred, tables)
+    # Never touch the published vector. Move only a registered table, keeping
+    # all other packages (including dependencies of mod) in their usual order.
+    ordered = tables
+    if i !== nothing && i != 1
+        ordered = copy(tables)
+        pushfirst!(deleteat!(ordered, i), tables[i])
+    end
+    order.ordered = ordered
+    order.registered = tables
+    order.found = i !== nothing
+    ordered, order.found
+end
+
 # Its argument names and body id. These helpers read type parameters rather
 # than dispatch on them, and the key has one type for every argument count, so
 # they compile once, not once per program.
@@ -12826,7 +12966,7 @@ end
 
 # The generated function a loaded image compiled for the program `f` names.
 Base.@nospecializeinfer function _image_program(@nospecialize(f::RuntimeGeneratedFunction))
-    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+    tables, _ = _image_program_tables()
     isempty(tables) && return nothing
     key = _image_program_key(f)
     for table in tables
@@ -12854,7 +12994,7 @@ Base.@nospecializeinfer function _record_image_program!(target::Module,
 end
 
 # Record, in the image being generated, a closure type `_kernel_shared_closure`
-# shares, and find the one a loaded image recorded for a closure of `home`.
+# shares, and find the one a loaded image recorded for the same scope.
 Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospecialize(key),
                                                         @nospecialize(entry))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
@@ -12867,11 +13007,17 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
     nothing
 end
 
-Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), home::Module,
-                                                       names::Set{Symbol})
-    tables = @atomic :acquire _LOADED_IMAGE_PROGRAMS.tables
+Base.@nospecializeinfer function _image_shared_closure(@nospecialize(key), scope::Vector{Any},
+                                                       @nospecialize(T::DataType))
+    tables, scoped = _image_program_tables()
     for table in tables, entry in get(table.functions, key, ())
-        _kernel_same_scope(first(entry), home, names) && return entry
+        _kernel_same_scope(first(entry), scope) || continue
+        S = _kernel_closure_type(T, last(entry))
+        S === nothing || return S
+        # A preferred package can store a capture in a box where the caller
+        # stores it directly. Keep looking for a compatible layout. Outside
+        # a preference the first scope match still decides, as before.
+        scoped || return T
     end
     nothing
 end
@@ -13081,23 +13227,39 @@ function _literal_marked(ex)
     false
 end
 
+# Julia 1.14 keeps one source file per generated operation. The statement
+# owns that file in the body, and the program owns the call into the body.
+# Give the existing @inline call its source without adding a call boundary.
+function _inline_generated_call(f, args)
+    call = :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc($f, $(args...)))
+    VERSION >= v"1.14-" && (call.args[2] = _SOURCE_PROGRAM_LINE)
+    call
+end
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
         return :($(GlobalRef(@__MODULE__, :_literal_body_call))($f, $(args...)))
     if F <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction
-        return :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-            $f, $(args...)))
+        return _inline_generated_call(f, args)
     elseif F <: _PrecompileWarmFunction
         # Enter the wrapped generated body directly wherever its context
         # method is visible (`_warm_visible`, folded by inference), and
         # cross to the latest world only where it is not yet.
-        direct = :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-            getfield($f, :f), $(args...)))
+        direct = _inline_generated_call(:(getfield($f, :f)), args)
         return :($(GlobalRef(@__MODULE__, :_warm_visible))(getfield($f, :f), $(args...)) ?
                  $direct : $f($(args...)))
     end
     :($f($(args...)))
+end
+
+# Set the location on the whole definition as well as the @inline call.
+# On 1.14, @eval masks the call's file. With only the call marked, a method
+# frame at line zero can lose the first statement in a live backtrace and
+# leave the last one attributed to the preceding statement.
+function _define_body_call(method::Expr)
+    VERSION >= v"1.14-" && (method = Expr(:block, _SOURCE_PROGRAM_LINE, method))
+    Core.eval(@__MODULE__, method)
 end
 
 # The `_PlateCall` methods, one per operand count and program type. Each
@@ -13109,8 +13271,9 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} =
-            $(_native_body_call_expr(F, :(getfield(call, :program)), arguments))
+        local body = _native_body_call_expr(F, :(getfield(call, :program)), arguments)
+        _define_body_call(
+            :(@noinline (call::_PlateCall{<:$F})($(typed...)) where {$(types...)} = $body))
     end
 end
 
@@ -13141,8 +13304,9 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
     local types = Any[Symbol("Argument", index) for index in 1:count]
     local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
     for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
-        @eval @noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} =
-            $(_native_body_call_expr(F, :f, arguments; boundary = false))
+        local body = _native_body_call_expr(F, :f, arguments; boundary = false)
+        _define_body_call(
+            :(@noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} = $body))
     end
 end
 @noinline _literal_body_call(f::G, args::Vararg{Any,N}) where {G,N} = f(args...)
@@ -13158,8 +13322,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(@nospecialize(F::Type), f
     _native_body_call_expr(F, f, args)
 Base.@nospecializeinfer _differentiated_body_call_expr(
         @nospecialize(F::Type{<:_PrecompileWarmFunction}), f, args) =
-    :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-        getfield($f, :f), $(args...)))
+    _inline_generated_call(:(getfield($f, :f)), args)
 
 # Enter the existing generated body with positional operands. Together with
 # the inline prepared call, this keeps captured readonly operations out of a
@@ -13167,7 +13330,8 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
 @inline @generated function _native_array_body_call(f::F, constants, callables,
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
-    _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
+    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -13196,7 +13360,7 @@ end
     end
     public_args = Any[
         :(getfield(args, $index)) for index in 1:public_count]
-    _native_body_call_expr(
+    return _native_body_call_expr(
         F, :(getfield(call, :f)),
         Any[Expr(:tuple, constants...), :(getfield(call, :callables)), public_args...])
 end
@@ -14023,7 +14187,8 @@ end
 @inline @generated function _prepared_call(
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
-    _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    # As in _native_array_body_call, keep the generated call's location.
+    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(
@@ -14213,8 +14378,9 @@ Registered allocating operations such as `copy` normally seed fresh
 kernel-retained storage, but aliasing operations may retain caller-owned
 inputs, and a no-recipe plan returns its `have` value directly. Treat mutable
 results as borrowed values that may alias inputs or be overwritten by later
-calls. A kernel instance is therefore neither reentrant nor safe for concurrent
-calls; prepare one instance per independent caller.
+calls. Writing into one can also change the data a later call reads. Copy
+it first. A kernel instance is neither reentrant nor safe for concurrent
+calls. Prepare one instance per independent caller.
 
 A kernel prepared from exemplar arguments (`prepare_nonallocating(spec,
 args...)`) is typed for exactly those argument types (`S`, a `Tuple` type);
@@ -14308,7 +14474,7 @@ _native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args) where {F} =
     primal = _native_body_call_expr(F, :(k.f), Any[:(k.tables), positional...])
     differentiated = _differentiated_body_call_expr(F, :(k.f),
         Any[:($(GlobalRef(@__MODULE__, :_nonalloc_differentiated_tables))(k)), positional...])
-    :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
+    return :($(GlobalRef(EnzymeCore, :within_autodiff))() ? $differentiated : $primal)
 end
 
 # A plate lane: the kernel-owned buffer of a plate computed inside another
@@ -14474,10 +14640,21 @@ remaining HAVE ports positionally (in their original relative order); the
 hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
+When an ordinary native call returns a stored array computed from bound
+data, you get a copy. Outputs that use one stored array share its copy
+within one call. A matrix and a view of it that a function returned while
+binding are stored as separate arrays.
+Returning a view can copy its entire parent. A returned input or a view
+of one can still share your storage.
+This covers arrays returned directly, through views, in lists and
+immutable records, and inside a `Ref` cell. Other mutable objects can
+still expose the arrays they hold.
+
 Preparing a `Graph` (or an authored `KernelSpec`) with a non-empty `bound`
 reuses the plan and the compiled data-only prefix from earlier bindings of the
 same graph version, HAVE/WANT boundary, bound port set and passes, and the
-compiled residual of an earlier binding that gave it values of the same types,
+compiled residual of an earlier binding with the same types and the same
+distinction between supplied and computed arrays in the returned values,
 exactly as [`prepare!`](@ref) does with a [`PreparationCache`](@ref), which also
 names the residuals that are lowered at every binding. Otherwise a binding of
 new values costs the prefix's execution, not a fresh planning, lowering and
@@ -14736,6 +14913,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
+    _own_bound_return!(native_ast, recipes)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)
@@ -14853,8 +15031,10 @@ guarantee.
 Every selected recipe must have exactly one output. A no-recipe plan returns
 its input directly, and a directly called operation's result may alias an
 input. Treat mutable results as borrowed values that may alias inputs or be
-overwritten by the next call; a prepared instance is not reentrant or
-thread-safe.
+overwritten by the next call. Writing into a borrowed array or view can
+change a value computed once from bound data, affecting every later call.
+Use `copy(result)` for a writable array of numbers. A prepared instance
+is neither reentrant nor thread-safe.
 
 Preparation checks the non-allocating program as [`prepare`](@ref) checks its
 own, with the same `type_stability` and `type_stability_level` keywords and
@@ -15279,7 +15459,9 @@ _authored_names(text) = replace(text, r"var\"#+([^#\"]+)#\d+\"" => s"\1", r"##+(
 
 Human-readable account of the plan: the have/want boundary, the selected
 recipes with costs, the total cost, and the backward-reachable alternatives
-that were not selected (gist §16).
+that were not selected (gist §16). An alternative marked `not searched` is one the
+planner ruled out before it compared costs, because it can never be better than
+another recipe for the same value.
 """
 function explain(p::Plan)
     io = IOBuffer()
@@ -15297,12 +15479,12 @@ function explain(p::Plan)
             println(io, "  ", rpad(l, w + 2), "cost ", r.cost)
         end
     end
-    selected = Set(r.id for r in p.recipes)
-    unused = [r for r in p.candidates if !(r.id in selected)]
+    unused, unsearched = _plan_alternatives(p)
     if !isempty(unused)
         println(io, "Alternatives not selected:")
         for r in unused
-            println(io, "  ", rpad(_recipe_line(r), 0), "  (cost ", r.cost, ")")
+            println(io, "  ", _recipe_line(r), "  (cost ", r.cost,
+                    r.id in unsearched ? ", not searched)" : ")")
         end
     end
     print(io, "Total graph cost: ", p.cost)

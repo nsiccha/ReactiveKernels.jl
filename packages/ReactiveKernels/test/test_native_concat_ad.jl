@@ -1,10 +1,8 @@
 module NativeConcatADTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 
-# Constant data concatenated with parameter-dependent arrays.  Base's dense
-# concatenation methods fail native Reverse static activity analysis on these
-# (`benchmark/repro_enzyme_mixed_activity_concat.jl`); the native body's
-# companions keep each operand's copy separate.
+# Constant data concatenated with parameter-dependent arrays.  Compare with
+# Base's methods in `benchmark/repro_enzyme_mixed_activity_concat.jl`.
 @kernel design(a, x, ones_col, w) = begin
     v = exp.(a .* x)
     X = hcat(ones_col, x, v)
@@ -203,10 +201,36 @@ end
     end
 end
 
+# 32 columns, views of parameters and of data in turn.
+@eval @kernel joined_views(u, y, w) = begin
+    X = hcat($((:(view($(isodd(i) ? :u : :y), $(3i - 2):$(3i))) for i in 1:32)...))
+    v = vcat($((:(view($(isodd(i) ? :u : :y), $(3i - 2):$(3i))) for i in 1:32)...))
+    r = X * w
+    out = sum(r .* r) + sum(v .* v .* v)
+end
+
+@testset "native Reverse through 32 joined views" begin
+    u, y, w = [sin(i) for i in 1:96], [cos(i) for i in 1:96], [i / 32 for i in 1:32]
+    saved = deepcopy((u, y, w))
+    of_u = repeat([true, true, true, false, false, false], 16)
+    joined = ifelse.(of_u, u, y)
+    r = reshape(joined, 3, 32) * w
+    expected = ifelse.(of_u, vec(2 .* r .* w') .+ 3 .* joined .^ 2, 0.0)
+    for bound in ((;), (; y, w))
+        k = prepare(joined_views; have = (:u, :y, :w), want = :out, bound)
+        args = isempty(bound) ? (u, y, w) : (u,)
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active = :u)
+        value, gradient = ad_value_and_gradient(ad, args...)
+        @test value ≈ sum(abs2, r) + sum(x -> x^3, joined)
+        @test gradient ≈ expected
+        @test (u, y, w) == saved
+    end
+end
+
 # A scalar seed concatenated before a vector computed from bound data, the
 # trajectory `@rkppl` builds for a scan (`vcat([seed], rest)`).  On Julia 1.12
-# and 1.13 a dense copy here failed native Reverse with `EnzymeNoTypeError`
-# ("Cannot deduce type of copy" of a `memmove`).
+# and 1.13 a dense copy here failed native Reverse in October 2026 with
+# `EnzymeNoTypeError` ("Cannot deduce type of copy" of a `memmove`).
 @kernel seeded_scan(u, y) = begin
     m = u[1]
     phi = u[2]

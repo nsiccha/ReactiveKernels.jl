@@ -70,7 +70,9 @@ storing(x) = (BUFFER .= 2 .* view(x, 1:2); BUFFER)
 # A generator changes with each draw.
 @block_case bb_generator [Int] let r = q; g = Xoshiro(round(Int, sum(S))); for i in 1:n; r = r .+ randn(g, 2); end; r end
 
-constants(kernel) = Any[r.op.value for r in kernel.plan.recipes if r.op isa ReactiveKernels._BoundConstant]
+# Without the table that says which arrays the return has to copy.
+constants(kernel) = Any[r.op.value for r in kernel.plan.recipes if
+    r.op isa ReactiveKernels._BoundConstant && !(r.op.value isa ReactiveKernels._BoundStorage)]
 const Q = [1.0, 2.0]
 const S2 = [2.0 0.3; 0.3 1.5]
 

@@ -103,6 +103,27 @@ _own_numbers(n::Int) = 4n
 end
 
 @inline status(a::Arena) = _count(a, 1)
+
+# The slot's first counter holds a negative failure or, on a processor, the
+# number of enclosing try bodies with a catch. All arrays of this slot see
+# that counter, including those passed to another function. A failure wins:
+# running out of storage can itself leave an array with no entries.
+const _ProcessorArena = Arena{<:Tuple{Vararg{Array}},<:OwnCounters}
+@inline status(a::_ProcessorArena) = min(0, _count(a, 1))
+@inline _handlers!(::Arena, change) = nothing
+@inline function _handlers!(a::_ProcessorArena, change)
+    depth = _count(a, 1)
+    depth >= 0 && _count!(a, 1, depth + change)
+    nothing
+end
+@inline _catching(::Arena) = false
+@inline _catching(a::_ProcessorArena) = _count(a, 1) > 0
+@inline function _bad_index(a, index)
+    arena = _arena(a)
+    _catching(arena) && Base.throw_boundserror(a, index)
+    fail!(arena, OUT_OF_RANGE)
+end
+
 @inline function fail!(a::Arena, code::Int)
     status(a) == 0 && _count!(a, 1, code)
     nothing
@@ -183,11 +204,11 @@ Base.IndexStyle(::Type{<:StoredArray}) = IndexLinear()
     (unsafe_store!(p, value, 1, Val(Base.datatype_alignment(T))); nothing)
 
 Base.@propagate_inbounds function Base.getindex(a::StoredArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))
     _read(a, i)
 end
 Base.@propagate_inbounds function Base.setindex!(a::StoredArray{T}, value, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return a)
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return a)
     _write!(a, value, i)
     a
 end
@@ -202,9 +223,16 @@ Base.@propagate_inbounds write_in!(a, value, at) = (a[at] = value)
     rest = _linear(Base.tail(dims), Base.tail(index))
     1 <= first(index) <= first(dims) && rest > 0 ? first(index) + first(dims) * (rest - 1) : 0
 end
-Base.@propagate_inbounds Base.getindex(a::StoredArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(a.dims, index)]
+# An invalid cartesian index becomes 0 for the linear access. The handler
+# needs the original indices.
+Base.@propagate_inbounds function _linear_index(a, index)
+    i = _linear(size(a), index)
+    @boundscheck i == 0 && _catching(_arena(a)) && Base.throw_boundserror(a, index)
+    i
+end
+Base.@propagate_inbounds Base.getindex(a::StoredArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]
 Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,N}, value, index::Vararg{Int,N}) where {T,N} =
-    a[_linear(a.dims, index)] = value
+    a[_linear_index(a, index)] = value
 # One index into a vector is both of the above.
 Base.@propagate_inbounds Base.getindex(a::StoredArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{StoredArray{T},Int}, a, i)
 Base.@propagate_inbounds Base.setindex!(a::StoredArray{T,1}, value, i::Int) where {T} =
@@ -223,16 +251,30 @@ end
 Base.size(a::SharedArray) = size(a.array)
 Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(a) || (fail!(a.arena, OUT_OF_RANGE); return _blank(T))
+    @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))
     _get(a.array, i)
 end
-Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear(size(a), index)]
+Base.@propagate_inbounds Base.getindex(a::SharedArray{T,N}, index::Vararg{Int,N}) where {T,N} = a[_linear_index(a, index)]
 Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = invoke(getindex, Tuple{SharedArray{T},Int}, a, i)
 @inline _read(a::SharedArray, i::Int) = _get(a.array, i)
 @inline Base.copy(a::SharedArray{T}) where {T} = store_all!(allocate(a.arena, T, size(a)), a)
 @inline Base.similar(a::SharedArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
 include("unstored.jl")
-include("lists.jl")
+
+# Row belongs to DeviceArray, which the list generators need through DeviceVector.
+"""
+    Row{T}
+
+One vector of an [`ArrayList`](@ref): `dims` entries of `whole` after the first
+`before`. It is read where it stands. `copy` gives an array of its own.
+"""
+struct Row{T,N,X<:Union{ArenaArray{T,N},SharedArray{T,N}},A<:Arena} <: AbstractArray{T,N}
+    arena::A
+    whole::X
+    before::Int
+    dims::NTuple{N,Int}
+end
+
 """
     Within{T,N}
 
@@ -260,8 +302,10 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
 const _Flipped{T} = Union{LinearAlgebra.Adjoint{T,<:DeviceArray}, LinearAlgebra.Transpose{T,<:DeviceArray}}
 const Wrapped = Union{_Viewed, _Flipped}
+const DeviceVector{T} = Union{DeviceArray{T,1}, _Viewed{T,1}}
 @inline _arena(x::DeviceArray) = x.arena
 @inline _arena(x::Wrapped) = _arena(parent(x))
+include("lists.jl")
 include("within.jl")
 
 @inline Base.similar(a::StoredArray, ::Type{T}, dims::Dims{N}) where {T,N} = _like(a.arena, T, dims)
@@ -307,6 +351,20 @@ end
 @inline own_copy(a::StoredArray) = _reserved(a) ? a : copy(a)
 
 # --- broadcasts -----------------------------------------------------------------
+
+# The generator for _arena_of must see every leaf type when it is defined.
+"""
+    Positions{N}
+
+The positions `argmin(a; dims)` gives, a `CartesianIndex{N}` each. Only the place
+along the reduced axis is stored. The other numbers of a position follow from
+where it stands.
+"""
+struct Positions{N,M,A<:DeviceArray{Int,M}} <: AbstractArray{CartesianIndex{N},M}
+    places::A
+    dims::NTuple{N,Int}
+    axis::Int
+end
 
 struct ArenaStyle <: Broadcast.BroadcastStyle end
 Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped,ArrayList}}) = ArenaStyle()
@@ -577,8 +635,8 @@ end
     end
     _fold(f, op, a, f(_first(a)), 2)
 end
-@inline _first(a::DeviceArray) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[1]
-@inline _first(a::Wrapped) = length(a) == 0 ? _blank(eltype(a)) : @inbounds a[first(eachindex(a))]
+@inline _first(a::DeviceArray) = length(a) == 0 ? _blank(a.arena, eltype(a)) : @inbounds a[1]
+@inline _first(a::Wrapped) = length(a) == 0 ? _blank(_arena(a), eltype(a)) : @inbounds a[first(eachindex(a))]
 # The sum of one item's entries in any order, as `sum` of an `Array` takes it.
 @inline function _fold(f, op::Union{typeof(+),typeof(Base.add_sum)}, a::SingleArray, total, from)
     @simd for i in from:length(a)
@@ -651,10 +709,17 @@ end
 @inline read_slice(a::DeviceArray{T,1}, position::Int, ::Val{1}) where {T} = a[position]
 @inline function read_slice(a::DeviceArray{T,N}, position::Int, ::Val{D}) where {T,N,D}
     out = allocate(a.arena, T, _without(size(a), Val(D)))
+    1 <= position <= size(a, D) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(a.arena, T)))
     if D == N
         # Along the last axis a slice is one block of neighbours.
-        1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, _blank(T)))
         return _store_each!(out, Stretch(a, (position - 1) * length(out)))
+    elseif D == 1
+        # Along the first axis the stride is the first extent at every rank.
+        # The checked position and the length of the fresh output bound every read.
+        for i in 1:length(out)
+            _write!(out, _read(a, position + (i - 1) * size(a, 1)), i)
+        end
+        return out
     end
     i = 0
     for index in CartesianIndices(out.dims)
@@ -712,7 +777,8 @@ arrays of `values` made since then move down to the mark, in their order, and
 the returned tuple names them where they are now; two names of one array stay
 two names of one array.
 """
-@inline compact(arena::Arena, marks::Tuple, values) = _compact(arena, marks, values, _move_down!)
+# A position stored in a record can still name an array that _placed cannot see.
+@inline compact(arena::Arena, marks::Tuple, values) = can_move(values) ? _compact(arena, marks, values, _move_down!) : values
 @generated function _compact(arena::Arena{B}, marks::Tuple, values, move!) where {B}
     # The new positions are worked out as plain numbers, and only entries move.
     # Array values that move through a loop would go through the stack.
@@ -770,11 +836,13 @@ end
     ArenaArray{T}(arena, -1, ntuple(_ -> 0, rank))
 
 # Whether an array of type `A` has no array of an arena in it.
-_keeps_no_array(@nospecialize(A)) = A <: StoredArray || A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+_keeps_no_array(@nospecialize(A)) = A <: StoredArray ? !_array_record(eltype(A)) :
+    A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
 # Whether a value of type `T` may hold an array that its type does not show, as a
 # `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
 # value says how many arrays there are.
 function _may_hide(@nospecialize(T), above = ())
+    T <: RecordArray && return _array_record(eltype(T))
     T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
     T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
@@ -876,6 +944,7 @@ end
 # Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
 # of arrays on Julia's heap, or a value with one of them in it.
 function _takes_arrays(@nospecialize(T), above = ())
+    T <: RecordArray && return _array_record(eltype(T))
     T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) || return false

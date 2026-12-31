@@ -65,6 +65,46 @@ using Test
     @test k([0.5, 2.0], [1.0, -1.0, 3.0]) == sum(abs2, 0.5 .+ 2.0 .* [1.0, -1.0, 3.0])
 end
 
+@testset "statement file names count bytes, including rk:" begin
+    RK = ReactiveKernels
+    file(name) = String(RK._source_scope(name).args[2])
+    limit = RK._SOURCE_SCOPE_BYTES
+    fits = "a"^(limit - ncodeunits("rk:"))
+    @test file(fits) == "rk:" * fits
+    @test ncodeunits(file(fits * "b")) <= limit
+
+    # Fewer characters than the limit, but more bytes. A cut through a λ
+    # must leave valid UTF-8, and distinct statements must keep distinct names.
+    prefix = "λ"^140
+    label = file(prefix * "a")
+    @test startswith(label, "rk:λ") && occursin("…", label)
+    @test isvalid(label) && ncodeunits(label) <= limit <= 255
+    @test label == file(prefix * "a")
+    @test label != file(prefix * "b")
+end
+
+_profile_components(x) = (x^2, 2x, 3x, 4x, 5x, 6x, 7x, 8x)
+
+@testset "reverse gradient with a long statement label" begin
+    # The eight names and their separators exceed 255 bytes together.
+    spec = @kernel long_statement(x) = begin
+        (first_component_before_scaling, second_component_before_scaling,
+         third_component_before_scaling, fourth_component_before_scaling,
+         fifth_component_before_scaling, sixth_component_before_scaling,
+         seventh_component_before_scaling, eighth_component_before_scaling) =
+            _profile_components(x)
+        total = first_component_before_scaling + second_component_before_scaling +
+                third_component_before_scaling + fourth_component_before_scaling +
+                fifth_component_before_scaling + sixth_component_before_scaling +
+                seventh_component_before_scaling + eighth_component_before_scaling
+    end
+    k = prepare(spec; have = (:x,), want = :total)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), 2.0; active = :x)
+    for x in (2.0, -1.0)
+        @test ad_value_and_gradient(ad, x) == (x^2 + 35x, 2x + 35)
+    end
+end
+
 @testset "sampling budget counts running observations of the calling thread" begin
     # Each retry appends whole blocks so that their stack frames can be read
     # once. A sleeping stack and a running stack on another thread count zero.
@@ -179,6 +219,46 @@ end
     @test RK._sample_label(second_frames) == "second_frames"
 end
 
+@testset "leaving a nested assignment restores the enclosing statement" begin
+    RK = ReactiveKernels
+    ast = :((a, b) -> begin
+        outer = let x = a - b
+            inner = $traced_frames(x)
+            (inner, $traced_frames(x + b))
+        end
+        adjacent = $traced_frames(a * b)
+        (outer..., adjacent, $traced_frames(b))
+    end)
+    # Keep the original line nodes, including the ones between assignments.
+    marked = RK._generated_scope_lines(RK._source_markers(ast))
+    @test RK._strip_source_markers(marked) == ast
+    f = RK._compile_as_written(ast)
+    @test RK._program_expression(f) == RK._strip_source_markers(RK._stored_expression(f))
+    @test !RK._has_source_markers(RK._program_expression(f))
+    results = f(3.0, 2.0)
+    @test last.(results) == (1.0, 3.0, 6.0, 2.0)
+    @test map(r -> RK._sample_label(first(r)), results) ==
+          ("inner", "outer", "adjacent", "(other statements)")
+end
+
+@testset "plate and literal calls keep the first and last live locations" begin
+    RK = ReactiveKernels
+    f = RK._compile_as_written(:(a -> begin
+        one = $traced_frames(a)
+        two = $traced_frames(a + 1)
+        (one, two, $traced_frames(a + 2))
+    end))
+    for results in (RK._PlateCall(f)(3.0), RK._literal_body_call(f, 3.0))
+        @test last.(results) == (3.0, 4.0, 5.0)
+        @test map(r -> RK._sample_label(first(r)), results) ==
+              ("one", "two", "(other statements)")
+        for (r, name) in zip(results, ("one", "two"))
+            @test [(RK._marker_label(fr), fr.line) for fr in first(r)
+                   if RK._marker_label(fr) !== nothing] == [(name, 1), ("(other statements)", 1)]
+        end
+    end
+end
+
 @testset "samples spent managing memory, collecting and in called functions" begin
     RK = ReactiveKernels
     frame(func, file; c = false) =
@@ -219,6 +299,15 @@ end
                            frame("cache_fill!", joinpath(dirname(RK._RK_SOURCE), "ext",
                                                          "ReactiveKernelsMutatingFunctionsExt.jl")),
                            marker("step")]) == ("step", false, "model_helper (model.jl)")
+    # An unassigned child call can cross two program frames on Julia 1.14.
+    # Only the generated entry of RuntimeGeneratedFunctions is transparent.
+    @test RK._sample_info([frame("model_helper", "/pkg/Model/src/model.jl"),
+                           marker("(other statements)"),
+                           frame("generated_callfunc", pathof(RK.RuntimeGeneratedFunctions)),
+                           marker("(other statements)"), marker("child")]) ==
+        ("child", false, "model_helper (model.jl)")
+    @test RK._sample_info([frame("generated_callfunc", "/pkg/Model/src/model.jl"),
+                           marker("child")]) == ("child", false, "generated_callfunc (model.jl)")
     # The display names a callee only when it holds at least half of the part.
     callee(name, g) = (; name, primal_seconds = 0.0, gradient_seconds = g)
     part(callees) = RK.ADCostPart("p", 1.0, 1.0, 1, 1, 0.0, 0.0, 0.0, 0.0, callees)
@@ -362,10 +451,15 @@ end
     @test sum(part.gradient_seconds for part in p.parts) ≈ p.gradient_seconds
     @test sum(part.primal_seconds for part in p.parts) ≈ p.primal_seconds
     @test sum(part.gradient_samples for part in p.parts) == p.gradient_samples
-    # Five transcendental calls per cell dominate both passes.
-    @test first(p.parts).name == "plate_heavy"
+    @test sum(part.primal_samples for part in p.parts) == p.primal_samples
+    # Even garbage collection can come first. A part's share of the time
+    # should match its share of the samples in each pass.
+    @test all(part -> part.primal_seconds / p.primal_seconds ≈
+                      part.primal_samples / p.primal_samples, p.parts)
+    @test all(part -> part.gradient_seconds / p.gradient_seconds ≈
+                      part.gradient_samples / p.gradient_samples, p.parts)
     heavy = only(filter(part -> part.name == "plate_heavy", p.parts))
-    @test heavy.primal_seconds > 0.3 * p.primal_seconds
+    @test heavy.primal_samples > 0 && heavy.gradient_samples > 0
     @test all(part -> part.gradient_bytes >= 0 && part.primal_bytes >= 0, p.parts)
     @test occursin("plate_heavy", sprint(show, MIME"text/plain"(), p))
     # Profiling does not change the program.

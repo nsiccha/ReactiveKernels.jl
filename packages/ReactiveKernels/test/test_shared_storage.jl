@@ -182,6 +182,31 @@ end
     @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
 end
 
+# The source of a program names globals. From Julia 1.12 on, the binding of a global lists
+# the compiled code of other modules that reads it, and a search that went on from there
+# into the tables of the compiler crashed.
+module Named
+used_elsewhere(x) = x + 1
+varied = [1.0, 2.0]
+const kept = [3.0]
+end
+reads_named(x) = Named.used_elsewhere(x) + sum(Named.varied) + sum(Named.kept)
+@testset "the globals that code names" begin
+    @test reads_named(1.0) == 8.0
+    code(name) = Expr(:call, GlobalRef(Named, name), :x)
+    for name in (:used_elsewhere, :never_defined)
+        @test !RK._into_aliases(zeros(2), code(name)) && !RK._any_storage_shared([zeros(2)], [code(name)])
+        @test isempty(RK._storage_ids!(Set{UInt}(), code(name).args[1], Base.IdSet{Any}()))
+    end
+    # The array of a global is still found, and code itself holds none.
+    for (name, array) in ((:varied, Named.varied), (:kept, Named.kept))
+        @test RK._into_aliases(array, code(name)) && !RK._into_aliases(copy(array), code(name))
+        @test RK._any_storage_shared([array], [code(name)]) && !RK._any_storage_shared([copy(array)], [code(name)])
+    end
+    method = only(methods(reads_named))
+    @test !RK._into_aliases(zeros(2), Any[method]) && !RK._any_storage_shared([zeros(2)], Any[method])
+end
+
 # The search for the destination in nested data notes what it has seen, in a table, unless
 # the type of the entries bounds what it can find there.
 struct Tree

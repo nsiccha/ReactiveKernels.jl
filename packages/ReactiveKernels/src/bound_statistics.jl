@@ -2059,10 +2059,9 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     end
     isempty(rewrites) && isempty(weighted) && isempty(deferred) && return original
     graph = p.graph
-    copied = Graph(copy(graph.values), copy(graph.recipes), copy(graph.producers),
-                   copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph)
     recipes = Recipe[]
-    fresh = minimum((r.id for r in p.recipes); init = 0) - 1
+    fresh = _first_fresh_id(p.recipes)
     # A binding-chosen candidate keeps its recipes; its fit and marker precede
     # the first of them (`_LSPendingStatistics`). Three ids each: the fit, the
     # marker, and one recipe of the statistics arm.
@@ -2338,7 +2337,7 @@ function _ls_class_residual(p::Plan, residual::Vector{Recipe})
     regions === nothing && return _ls_select_residual(p.graph, residual, false)
     out = Recipe[]
     start = 1
-    fresh = minimum((r.id for r in residual); init = 0) - 1
+    fresh = _first_fresh_id(residual)
     for region in regions
         append!(out, residual[start:first(region)-1])
         push!(out, _ls_region_recipe(p, residual, region, fresh))

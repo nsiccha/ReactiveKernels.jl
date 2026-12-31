@@ -9,7 +9,7 @@
 # vector, a matrix or a range: `f` of every entry in order, combined by `max`
 # or `min`, which propagate a NaN and order -0.0 below 0.0 as Julia's do. An
 # empty collection has no extremum. Julia throws before calling `f`
-# (MethodError on Julia 1.10, ArgumentError on 1.13), here status 10.
+# (MethodError on Julia 1.10, ArgumentError from 1.11 on), here status 10.
 # The exception is that Julia's `maximum(abs, x)` and `maximum(abs2, x)` of no entries
 # is `f` of zero (`Base.mapreduce_empty`), which `_cpp_maximum_or_zero` keeps.
 const _CPP_EMPTY_REDUCTION =

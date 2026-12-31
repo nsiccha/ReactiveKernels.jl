@@ -10,6 +10,15 @@
 const _ElementStorage = @static isdefined(Core, :GenericMemory) ?
     Union{Array,Core.GenericMemory} : Array
 
+# Names, and what Julia keeps about code. A walk over the objects that a value holds
+# stops here: none of these stores an array of a call. From Julia 1.12 on, the binding
+# of a global lists the compiled code that reads it. That leads into the tables of the
+# compiler, where a field can hold what is no Julia object, and a walk that reads it
+# crashes. A `GlobalRef`, as in the source of a program, stands for the value of the
+# global: a walk goes on there, and not through the binding.
+const _CodeObject = Union{Module,Type,Symbol,String,Method,Core.MethodInstance,
+                          Core.CodeInstance,Core.MethodTable,Core.TypeName,Core.Binding}
+
 # Every `Value` has an identity independent of its name or of any particular
 # graph. Identity must not depend solely on the name (gist §5), so two values
 # may share a name yet remain distinct.
@@ -933,15 +942,10 @@ end
     dest
 end
 
-# Native concatenation.  Base's methods for dense arrays of one element type,
-# `hcat`/`vcat` of `Vector{T}`s and the `typed_hcat`/`typed_vcat`/
-# `typed_hvcat` loops behind `hcat`, `vcat` and `hvcat` of `Vector{T}` and
-# `Matrix{T}` operands, read each operand from their vararg tuple at a runtime
-# index.  When the operands mix constant data with active arrays, native
-# Enzyme reverse joins their activities at that load and fails static activity
-# analysis with `EnzymeRuntimeActivityError`, although the arguments' activity
-# is fixed (`benchmark/repro_enzyme_mixed_activity_concat.jl` reproduces it
-# without ReactiveKernels).  Scalar and mixed scalar/array operands, as in
+# Native concatenation.  For `hcat` of dense vectors of the result's element
+# type, one block copy per column avoids Base's element loop.  Keeping the
+# operands separate also avoids iterating over a tuple of different types
+# when a view sits beside an array.  Scalar and mixed scalar/array operands, as in
 # the literals `[-a 0.0; a -b]` and `[M v; 0.0 1.0]`, reach whichever generic
 # method claims them: SparseArrays, which Enzyme loads, extends `hcat`, `vcat`
 # and `hvcat` to every list of `Number` and `AbstractVecOrMat{<:Number}`
@@ -961,17 +965,11 @@ end
 # that call is asserted to keep the result inferred.  A layout `hvcat`
 # rejects (unequal heights or widths, or block-row counts that do not
 # describe the operands) throws the companion's own `DimensionMismatch` or
-# `ArgumentError`, worded as Base's, and never calls Base: native Enzyme
-# reverse on Julia 1.12 cannot compile Base's `hvcat` of mixed scalar and
-# array operands even on a path that never runs
-# (`benchmark/repro_enzyme_mixed_scalar_hvcat.jl`), and Julia 1.10's `hvcat`
-# silently drops operands beyond its block-row counts.
+# `ArgumentError`.  Julia 1.10's `hvcat` silently drops operands beyond
+# its block-row counts.
 # A contiguous range view of a `Vector` (such as a parameter block read in
 # place from a packed vector) stores its elements as the vector does, and so
 # does that view reshaped to a matrix: both are dense column-major operands.
-# Base concatenates them beside arrays through a loop over a `Union` of
-# operand types, which native Enzyme reverse rejects
-# (`IllegalTypeAnalysisException` in `_typed_vcat`).
 const _NativeVectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
 
 # A non-escaping vec of a dense matrix. The consumer sees one column and
@@ -1060,46 +1058,32 @@ end
     end
     out
 end
-# A dense operand of the output's element type is copied with
-# `unsafe_copyto!` on Julia 1.10 only.  There, native Enzyme reverse
-# differentiates the copy, while the element loop above fails static activity
-# analysis on an empty fresh operand (the empty-allocation branch of
-# `reactivekernels-use` §7ai; `test_native_concat_ad.jl`'s zero-row cases).
-# From Julia 1.11, Enzyme differentiates `unsafe_copyto!` of array memory as
-# an untyped `memmove` (its `myunsafe_copyto!` override), and native reverse
-# fails with `EnzymeNoTypeError` ("Cannot deduce type of copy") whenever type
-# analysis cannot recover the element type elsewhere: measured on Julia 1.12
-# and 1.13 for `vcat([a], v)` in a kernel prepared with `bound=` data, the
-# trajectory `@rkppl` builds for a scan
-# (`test_native_concat_ad.jl`, "bound operands").  The typed element loop
-# differentiates there, empty operands included.
-@static if VERSION < v"1.11.0-"
-    @inline function _native_cat_block!(out::Array{T}, stride, row, column,
-                                        a::_LinearColumn{T}) where {T}
-        Base.unsafe_copyto!(out, column * stride + row + 1, a.data, 1, length(a))
-        out
-    end
-    @inline function _native_cat_block!(out::Array{T}, stride, row, column,
-                                        a::Array{T}) where {T}
-        height = size(a, 1)
-        if height == stride
-            # Whole columns of `out` (then `row == 0`): one contiguous block.
-            Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
-        elseif height == 1
-            # A row block has one element per column. A fixed copy length
-            # lets Julia inline each copy while the column loop stays runtime.
-            for j in 1:_native_cat_width(a)
-                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
-                                    a, j, 1)
-            end
-        else
-            for j in 1:_native_cat_width(a)
-                Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
-                                    a, (j - 1) * height + 1, height)
-            end
+# A dense operand of the output's element type is copied in blocks.
+@inline function _native_cat_block!(out::Array{T}, stride, row, column,
+                                    a::_LinearColumn{T}) where {T}
+    Base.unsafe_copyto!(out, column * stride + row + 1, a.data, 1, length(a))
+    out
+end
+@inline function _native_cat_block!(out::Array{T}, stride, row, column,
+                                    a::Array{T}) where {T}
+    height = size(a, 1)
+    if height == stride
+        # Whole columns of `out` (then `row == 0`): one contiguous block.
+        Base.unsafe_copyto!(out, column * stride + 1, a, 1, length(a))
+    elseif height == 1
+        # A row block has one element per column. A fixed copy length
+        # lets Julia inline each copy while the column loop stays runtime.
+        for j in 1:_native_cat_width(a)
+            Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                a, j, 1)
         end
-        out
+    else
+        for j in 1:_native_cat_width(a)
+            Base.unsafe_copyto!(out, (column + j - 1) * stride + row + 1,
+                                a, (j - 1) * height + 1, height)
+        end
     end
+    out
 end
 
 @inline _native_hcat(args::Vararg{Any,N}) where {N} = _operands_call(hcat, args)
@@ -2893,12 +2877,18 @@ packed parameter vector whose length is not its binding's packed total
 depends on it and no read analysis (footprints, partitions, cells, activity)
 sees it, so it must read its input's shape alone, never its entries. Register
 one with `input_check!`.
+
+A plan divided into parts can leave a check to a later one: `input` is known
+before, but another argument is not. Such a check is `owed`, and every plan that
+has all of its arguments runs it, whether it reads `input` or not (`_owe_checks`).
 """
 struct InputCheck
     input::ValueId
     f::Any
     args::Tuple
+    owed::Bool
 end
+InputCheck(input, f, args) = InputCheck(input, f, args, false)
 
 # Authored argument contracts are distinct from the shape-only public
 # InputCheck API. The planner retains these even for unused selected formals.
@@ -3065,6 +3055,33 @@ Graph(values, recipes, producers, aliases, version, preparations) =
     Graph(values, recipes, producers, aliases, version, preparations, InputCheck[])
 Graph() = Graph(Dict{ValueId,Value}(), Recipe[], Dict{ValueId,Vector{Int}}(),
                 Dict{ValueId,ValueId}(), 0)
+
+# A copy of `g` that a pass may change: its values, recipes, aliases, checks and
+# record of definitions are its own, and it keeps no preparations. Its lists of
+# producers are those of `g`, read-only, unless `own_producers`: a caller that adds
+# recipes to the copy (`_add_recipe!`) changes them.
+function _graph_copy(g::Graph; recipes = copy(g.recipes), checks = copy(g.checks),
+                     own_producers::Bool = false)
+    producers = own_producers ?
+        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers) :
+        copy(g.producers)
+    Graph(copy(g.values), recipes, producers, copy(g.aliases), g.version, nothing,
+          checks, copy(g.definitions))
+end
+# The values of `g` with their aliases and checks, for a caller that adds the
+# recipes. What its recipes recorded about definitions goes with them.
+_graph_without_recipes(g::Graph; checks = copy(g.checks)) =
+    Graph(copy(g.values), Recipe[], Dict{ValueId,Vector{Int}}(), copy(g.aliases),
+          g.version, nothing, checks)
+
+# The ids of the recipes a pass adds to those of a plan, one at each call: below
+# every id in the plan, so that none is the position of a recipe in the graph.
+mutable struct _FreshIds
+    next::Int
+end
+_FreshIds(recipes::Vector{Recipe}) = _FreshIds(_first_fresh_id(recipes))
+_first_fresh_id(recipes) = minimum((r.id for r in recipes); init = 0) - 1
+(ids::_FreshIds)() = (id = ids.next; ids.next -= 1; id)
 
 # One method for every value type: a cached plate rewrite registers its cache
 # values, whatever their types, at every rebinding (`_partial_plate_recipe`).
@@ -3375,7 +3392,7 @@ Base.@nospecializeinfer function _cse_recipe(g::Graph, @nospecialize(cse_key),
         r = recipes[index]
         r.effectful && continue
         r.cse_key === nothing && continue
-        isequal(r.cse_key, cse_key) || continue
+        _same_recipe_key(g, r.cse_key, cse_key) || continue
         length(r.outputs) == nfields(outs) || continue
         _canonical_ids_equal(g, r.inputs, canon_ins) || continue
         _authored_key(cse_key) || _assigned_alike(r.outputs, outs) || continue
@@ -3392,13 +3409,13 @@ Base.@nospecializeinfer function _authored_key(@nospecialize(key))
     kind = getfield(key, 1)
     !(kind === :kernel_lowered_call || kind === :kernel_plain_op || kind === :authored_call_boundary)
 end
-# A recipe with a type converts what it gives an input. Without one the value is checked, so
-# the two stay apart. A typed local converts too and shares the call.
+# Sharing a call also shares its assignments. A typed local can share a
+# conversion with a typed recipe of an input, but an untyped expression
+# must still give its original value to any later argument check.
 Base.@nospecializeinfer function _assigned_alike(@nospecialize(a::Tuple), @nospecialize(b::Tuple))
     for i in 1:nfields(a)
         x, y = getfield(a, i)::Value, getfield(b, i)::Value
-        _input_assignment(x) && !_converts(y.declaration) && return false
-        _input_assignment(y) && !_converts(x.declaration) && return false
+        _assigned_type(x) === _assigned_type(y) || return false
     end
     true
 end

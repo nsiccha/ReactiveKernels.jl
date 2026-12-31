@@ -408,6 +408,17 @@ function _js_iter_call(ir::_JsIR, f, args, T)
     elseif f in (sum, maximum, minimum) && n == 1 && (_js_isiterstruct(args[1]) || _js_isiterstatic(args[1]) ||
                                                       _js_isrange(args[1])) && _js_iterchain(args[1]) !== nothing
         return _js_reduce_iter!(ir, f, args[1], T)
+    elseif f === sum && n == 1 && _js_type(args[1]) <: Union{Tuple,NamedTuple}
+        S = _js_type(args[1])
+        isconcretetype(S) && fieldcount(S) > 0 && all(t -> t <: _JsNumber, fieldtypes(S)) || return nothing
+        # A child call in a branch can return a named tuple. Evaluate it
+        # once in that arm, then fold its fields in declaration order.
+        _js_flush!(ir)
+        t = _js_settle!(ir, args[1], "t")
+        fields = t isa _JsTuple ? t.items :
+            Any[_js_function_call(ir, Core.getfield, Any[t, _js_static(k)], fieldtype(S, k))
+                for k in 1:fieldcount(S)]
+        return _js_function_call(ir, Base.afoldl, Any[_js_static(Base.add_sum), fields...], T)
     elseif f in (count, any, all) && n in (1, 2) && _js_istuple(args[n]) && !(_js_type(args[n]) <: NamedTuple)
         return _js_tuple_count!(ir, f, n == 1 ? nothing : args[1], args[n])
     elseif f in (count, any, all) && n in (1, 2) && _js_iterchain(args[n]) !== nothing
@@ -421,6 +432,22 @@ function _js_iter_call(ir::_JsIR, f, args, T)
         return _js_collect_iter!(ir, _JsStruct(Base.Iterators.Filter, Any[args[1], args[2]], Nothing), T)
     elseif f === Base.Iterators.filter && n == 2 && _js_iterchain(args[2]) !== nothing
         return _JsStruct(Base.Iterators.Filter, Any[args...], T)
+    elseif f === Core.kwcall && n == 4 && _js_stagefn(args[2]) === reduce &&
+           _js_type(args[4]) === Vector{Float64} && T === Tuple{Float64,Float64} &&
+           _js_type(args[1]) === NamedTuple{(:init,),Tuple{T}} &&
+           _js_stagefn(args[3]) === ReactiveKernels.LogExpFunctions._logsumexp_onepass_op
+        # Keep LogExpFunctions' own step and final log1p. Its accumulator
+        # stores the maximum separately from the remaining exponential mass.
+        init = _js_function_call(ir, Core.getfield, Any[args[1], _js_static(:init)], T)
+        _js_flush!(ir)
+        acc = _js_local!(ir.fn, "state")
+        _js_line!(ir.fn, "let " * acc * " = " * _js_runtime(mod, init).code * ";")
+        state = _js_rt(acc, T; ref = true)
+        _js_iterloop!(ir, args[4], e -> begin
+            step = _js_call!(ir, _js_stagefn(args[3]), Any[state, e], T)
+            _js_line!(ir.fn, acc * " = " * _js_runtime(mod, step).code * ";")
+        end)
+        return state
     elseif f === Core.kwcall && n == 3 && args[2] isa _JsVal && args[2].static &&
            args[2].value in (sum, maximum, minimum) && _js_type(args[1]) <: NamedTuple &&
            isconcretetype(_js_type(args[1])) && fieldnames(_js_type(args[1])) === (:init,) &&

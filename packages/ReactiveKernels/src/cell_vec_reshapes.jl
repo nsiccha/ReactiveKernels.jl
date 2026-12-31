@@ -84,9 +84,8 @@ function _cell_vec_reshapes(p::Plan; argument_types = nothing, outlined = Set{In
         t === nothing || (found[r.id] = t)
     end
     isempty(found) && return p
-    g = Graph(copy(old.values), copy(old.recipes), copy(old.producers),
-              copy(old.aliases), old.version, nothing, copy(old.checks))
-    next_id = minimum((r.id for r in p.recipes); init = 0) - 1
+    g = _graph_copy(old)
+    fresh = _FreshIds(p.recipes)
     rewritten = Recipe[]
     for r in p.recipes
         t = get(found, r.id, nothing)
@@ -98,16 +97,15 @@ function _cell_vec_reshapes(p::Plan; argument_types = nothing, outlined = Set{In
         dims = _runtime_map(enumerate(parts)) do (k, part)
             part isa _CellInputLiteral && return q.inputs[part.input]
             value = value!(g, Symbol(only(r.outputs).name, :_dim, k), Int)
-            push!(rewritten, Recipe(next_id, (), (value,), _BoundConstant(part), 0.0,
+            push!(rewritten, Recipe(fresh(), (), (value,), _BoundConstant(part), 0.0,
                                     nothing, false, part))
-            next_id -= 1
             value
         end
         push!(rewritten, Recipe(r.id, (v, dims...), r.outputs, _cell_vec_of_reshape,
                                 r.cost, nothing, false, r.source))
     end
     # A reshape read only by the `vec`s rewritten above is no longer computed.
-    wanted = Set(cidof(v) for v in p.want)
+    wanted = Set(cidof(v) for v in _wanted_and_checked(p))
     read = Set(cidof(v) for r in rewritten for v in r.inputs)
     recipes = Recipe[r for r in rewritten if !(any(t -> t[1] === r, values(found)) &&
         all(o -> !(cidof(o) in read) && !(cidof(o) in wanted), r.outputs))]

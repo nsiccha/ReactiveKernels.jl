@@ -12,9 +12,13 @@
 # Julia's `BoundsError` wherever the access runs, and its value stands in for
 # the access: a write leaves the array unchanged and a read is a zero of the
 # read's shape. Every access that reaches that value raises, so the module
-# never computes with it (CONTRIBUTING.md, "Lazy branches"). Code that runs
-# wherever the module does keeps its plain access: an empty axis there fails
-# while tracing, as Julia's access fails on every call.
+# never computes with it (CONTRIBUTING.md, "Lazy branches").
+#
+# A caller may put a whole module function in an arm of its own `jax.lax.cond`,
+# so code that runs wherever its function does needs the same. The index check
+# beside an access reports the empty axis there, as no index is within one. The
+# rest of the translation reads code as text, so the access stays plain until
+# its function is complete (`_jax_note_access!`, `_jax_closed_lines`).
 #
 # A padded array (a plate cell's row of a ragged table, a matrix padded per
 # cell) has the same form without a check of its own. Its stored axis has no
@@ -65,9 +69,9 @@ end
 # The condition an empty-axis check holds for where the code being emitted
 # runs, as a throw's (`_jax_check_held`): the negation of the data guards it
 # runs under, or `False` in a loop body under none. `nothing` where an access
-# needs no empty-axis form: host code, which runs no step it does not take;
-# code that runs wherever the module does; and code whose guards it cannot
-# read, a helper translated under none of its callers' guards.
+# takes no such form: host code, which runs no step it does not take; code that
+# runs wherever its function does (`_jax_access_form`); and code whose guards it
+# cannot read, a helper translated under none of its callers' guards.
 function _jax_empty_axis_held(ctx::_JaxContext)
     ctx.host === nothing || return nothing
     branched = ctx.traced_branches > 0
@@ -86,15 +90,32 @@ struct _JaxEmptyAxisAccess
     axes::Vector{Int}
     scalar::Bool
     held::Union{Nothing,String}
+    # Whether the access stays plain until its function is complete.
+    noted::Bool
+    # Those of `axes` that an index array reads.
+    gathered::Vector{Int}
+end
+_JaxEmptyAxisAccess(axes, scalar, held, noted) = _JaxEmptyAxisAccess(axes, scalar, held, noted, Int[])
+# The form of such an access. `check` says what reports an empty axis beside it:
+# an `:index` check, which may move before a branch, a check of the `:length`
+# of padded storage, or `:none`.
+function _jax_access_form(ctx::_JaxContext, axes::Vector{Int}, scalar::Bool, check::Symbol)
+    held = _jax_empty_axis_held(ctx)
+    held === nothing || return _JaxEmptyAxisAccess(axes, scalar, check === :length ? nothing : held, false)
+    ctx.host === nothing && ctx.traced_branches == 0 && _JAX_DATA_REACH[] == 0 || return nothing
+    check === :none || return _JaxEmptyAxisAccess(axes, scalar, nothing, true)
+    isempty(_JAX_GUARDS) && return _JaxEmptyAxisAccess(axes, scalar, "False", true)
+    all(g -> _jax_scope_within(ctx.scope, first(g)), _JAX_GUARDS) || return nothing
+    _JaxEmptyAxisAccess(axes, scalar, _jax_check_held(ctx, nothing), false)
 end
 
 # Dense rows and ragged rows both index the leading axis. A table with
-# rows but no columns still has valid row indices.
+# rows but no columns still has valid row indices. The index of a dense row
+# has no check beside it.
 function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal)
     !x.static && x.T isa Type && x.T <: AbstractVector{<:AbstractArray{<:Number}} || return nothing
-    held = _jax_empty_axis_held(ctx)
-    held === nothing && return nothing
-    _JaxEmptyAxisAccess([1], false, _jax_group_rows(x) ? nothing : held)
+    _jax_access_form(ctx, [1], false, _jax_group_rows(x) ? :length :
+                                      x.origin isa _JaxDenseRows ? :none : :index)
 end
 
 # Scalar indices beside literal colons and written ranges, no index arrays.
@@ -106,14 +127,29 @@ function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
     axes = [d for d in eachindex(keeps) if keeps[d] == 0]
     isempty(axes) && return nothing
     all(d -> keeps[d] == 0 || values[d] === nothing, eachindex(keeps)) || return nothing
-    held = _jax_empty_axis_held(ctx)
-    held === nothing && return nothing
-    _JaxEmptyAxisAccess(axes, length(axes) == length(keeps), isempty(x.extent) ? held : nothing)
+    _jax_access_form(ctx, axes, length(axes) == length(keeps), isempty(x.extent) ? :index : :length)
+end
+# The gather `v`, a read of the plain array `x` at `parts` with an index array
+# among them. JAX cannot trace one from an axis without entries either, unless
+# the index array has none. The index check beside it reports the empty axis
+# wherever the gather runs, so it needs only the stand-in, in an arm too. A
+# mask's positions lie on the axis (`_jax_mask_part`), and a padded array's
+# gather has a form of its own (`_jax_gather_result`).
+function _jax_empty_gather_read(ctx::_JaxContext, x::_PyVal, parts, values, keeps, v::_PyVal)
+    ctx.host === nothing && !x.static && isempty(x.extent) && x.T isa Type && !_jax_ragged(x.T) &&
+        eltype(x.T) <: Number || return v
+    index_array(d) = (i = values[d]; i !== nothing && _jax_is_array(i.T) && eltype(i.T) <: Integer)
+    gathered = [d for d in eachindex(parts) if index_array(d) && parts[d] != values[d].code]
+    isempty(gathered) && return v
+    axes = [d for d in eachindex(parts) if keeps[d] == 0 || d in gathered]
+    _jax_note_read!(ctx, x, _JaxEmptyAxisAccess(axes, false, nothing, true, gathered), parts, v.code)
+    v
 end
 # The access whose own check stands in for the index checks beside it on an
 # empty axis (`_jax_array_bounds!`): none of a padded array's.
 _jax_empty_axis_reports(::Nothing) = nothing
-_jax_empty_axis_reports(access::_JaxEmptyAxisAccess) = access.held === nothing ? nothing : access
+_jax_empty_axis_reports(access::_JaxEmptyAxisAccess) =
+    access.held === nothing || access.noted ? nothing : access
 
 const _JAX_EMPTY_ACCESS = """
 def _rk_empty_access(value: Any, valid: ArrayLike, message: str) -> Any:
@@ -148,14 +184,20 @@ end
 
 # The zero standing in for a read `source[parts]` where a scalar-indexed axis
 # is empty: the array's dtype, and the read's shape, which the same parts read
-# from zeros with one entry along each scalar-indexed axis.
+# from zeros with one entry along each indexed axis.
 function _jax_empty_axis_zero(source::AbstractString, access::_JaxEmptyAxisAccess, parts)
     dtype = "dtype=" * source * ".dtype"
     access.scalar && return "jnp.zeros((), " * dtype * ")"
+    if length(parts) == 1 && !isempty(access.gathered)
+        name = match(r"^([A-Za-z_]\w*) - 1$", only(parts))
+        shape = name === nothing ? "jnp.shape(" * only(parts) * ")" : name[1] * ".shape"
+        return "jnp.zeros(" * shape * ", " * dtype * ")"
+    end
     length(parts) == 1 && return "jnp.zeros(" * source * ".shape[1:], " * dtype * ")"
     shape = [d in access.axes ? "1" : source * ".shape[" * string(d - 1) * "]"
              for d in eachindex(parts)]
-    at = [d in access.axes ? "0" : parts[d] for d in eachindex(parts)]
+    at = [d in access.gathered ? "0 * " * _py_atom(parts[d]) : d in access.axes ? "0" : parts[d]
+          for d in eachindex(parts)]
     "jnp.zeros((" * join(shape, ", ") * ",), " * dtype * ")[" * join(at, ", ") * "]"
 end
 
@@ -167,6 +209,11 @@ function _jax_empty_ragged_row(ctx, x, parts, code, lengths, extent)
     access = _jax_empty_row_access(ctx, x)
     access === nothing && return code, extent
     source = _py_atom(x.code)
+    if access.noted
+        _jax_note_read!(ctx, x, access, parts, code)
+        _jax_note_read!(ctx, _PyVal(lengths, Vector{Int}, false, x.extent), access, parts, extent)
+        return code, extent
+    end
     if access.held !== nothing
         check = _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
         message = _jax_empty_axis_message(x.T)
@@ -201,6 +248,7 @@ end
 function _jax_empty_axis_read(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
                               access::Union{Nothing,_JaxEmptyAxisAccess})
     access === nothing && return v
+    access.noted && (_jax_note_read!(ctx, x, access, parts, v.code); return v)
     v.code == _py_atom(x.code) * "[" * join(parts, ", ") * "]" || return v
     source = occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", x.code) ? x.code :
         _jax_bind!(ctx, :indexed, x).code
@@ -209,12 +257,23 @@ function _jax_empty_axis_read(ctx::_JaxContext, x::_PyVal, parts, v::_PyVal,
                                   _jax_empty_axis_zero(source, access, parts))
     _PyVal(code, v.T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
+# The entry of the vector `x` at the Python index `at`, for `first` and `last`,
+# which check only the length of a padded vector (`_jax_nonempty_check!`), and
+# for `findmax` and `findmin`, which have checked the length (`checked`).
+function _jax_end_entry(ctx::_JaxContext, x::_PyVal, at::AbstractString; checked::Bool = false)
+    v = _PyVal(_py_atom(x.code) * "[" * at * "]", eltype(x.T))
+    (x.static || checked && !isempty(x.extent)) && return v
+    access = !(eltype(x.T) <: Number) ? _jax_empty_row_access(ctx, x) :
+        _jax_access_form(ctx, [1], true, isempty(x.extent) && !checked ? :none : :length)
+    _jax_empty_axis_read(ctx, x, [at], v, access)
+end
 
 # The position of a write (`_jax_index` with `target`), carrying its
 # empty-axis access where it has one, for `_jax_empty_axis_write`.
 _jax_empty_axis_target(v::_PyVal, ::Nothing) = v
 _jax_empty_axis_target(v::_PyVal, access::_JaxEmptyAxisAccess) =
-    _PyVal(v.code, v.T, false, v.extent, "", v.padded, access)
+    access.noted ? _PyVal(v.code, v.T, v.static, v.extent, v.limit, v.padded, access, v.field_extents) :
+                   _PyVal(v.code, v.T, false, v.extent, "", v.padded, access)
 
 # The update `update` of `target` (`A.at[...].set(v)`) at the position
 # `indexed`, in its empty-axis form where the position carries one.
@@ -223,5 +282,163 @@ function _jax_empty_axis_write(ctx::_JaxContext, target::_PyVal, indexed::_PyVal
     access = indexed.origin
     access isa _JaxEmptyAxisAccess || return update
     source = _py_atom(target.code)
+    if access.noted
+        _jax_note_access!(ctx, target, source, update,
+                          ["(", update, " if " * _jax_empty_axis_nonempty(source, access) * " else " * source * ")"])
+        return update
+    end
     _jax_empty_axis_select(ctx, source, access, target.T, update, source)
+end
+
+# --- the largest and smallest entry of an array that may be empty --------------------
+
+# A reduction of an array without entries, as `_rk_empty_access` is for an
+# access. Any function may take the largest entry of an array, so this check
+# has a name of its own: the module does not count it where the number of its
+# checks decides how they are reported (`_jax_gather_checks!`,
+# `_jax_failures`), and arrays with entries keep their JAX program.
+const _JAX_EMPTY_REDUCTION = """
+def _rk_empty_reduction(value: Any, valid: ArrayLike, message: str) -> Any:
+    # A reduction of an array without entries, which JAX cannot trace: `value`
+    # stands in for it, and the module raises `message` wherever the
+    # reduction runs (`valid` is false).
+    _rk_check(valid, message)
+    return value
+"""
+# The same where nothing can report it: in a module with `runtime_checks = :nan`
+# or `:checkify` and no other check. A check would run its functions through
+# `checkify`, which changes their programs for arrays with entries and needs
+# our JAX fork, so there JAX's trace of an empty array stops, as `jnp.max` does.
+const _JAX_EMPTY_REDUCTION_STOPS = """
+def _rk_empty_reduction(value: Any, valid: ArrayLike, message: str) -> Any:
+    # A reduction of an array without entries, which JAX cannot trace. This
+    # module has no runtime check, so nothing would report it later.
+    raise ValueError(message)
+"""
+# Which of the two the module's helper is, once all its functions are
+# translated: any of them may bring a check, in any order.
+function _jax_empty_reduction_report!(mod)
+    haskey(mod.helper_names, (:helper, "_rk_empty_reduction")) || return nothing
+    if _jax_runtime_checks() in (:nan, :checkify) && !_jax_checkified(mod)
+        replace!(mod.helpers, rstrip(_JAX_EMPTY_REDUCTION) => rstrip(_JAX_EMPTY_REDUCTION_STOPS))
+    else
+        _jax_module_helper!(mod, "_rk_check", _JAX_CHECK)
+    end
+    nothing
+end
+function _jax_empty_reduction!(ctx::_JaxContext, value::AbstractString, held::AbstractString,
+                               message::AbstractString)
+    name = _jax_helper!(ctx, "_rk_empty_reduction", _JAX_EMPTY_REDUCTION)
+    name * "(" * value * ", " * held * ", " * repr(message) * ")"
+end
+
+# `reduce(operand)`, `jnp.max` or `jnp.min` of the entries of the plain device
+# array `x`, in the form that JAX can trace without entries. As for a read,
+# code that runs wherever its function does keeps the call until that is complete.
+function _jax_extremum(ctx::_JaxContext, x::_PyVal, reduce::AbstractString, operand::AbstractString)
+    code = reduce * "(" * operand * ")"
+    !x.static && _jax_is_array(x.T) || return code
+    access = _jax_access_form(ctx, Int[], true, :none)
+    access === nothing && return code
+    named = occursin(r"^[A-Za-z_]\w*$", operand)
+    array = named ? operand : _jax_fresh(ctx, :entries)
+    form = " if " * array * ".size != 0 else " *
+        _jax_empty_reduction!(ctx, "jnp.zeros((), dtype=" * array * ".dtype)", access.held,
+                              "reducing over an empty collection is not allowed") * ")"
+    pieces = named ? ["(", code, form] :
+        ["(lambda " * array * ": " * reduce * "(" * array * ")" * form * "(", operand, ")"]
+    access.noted || return join(pieces)
+    _jax_note_access!(ctx, x, operand, code, pieces; checks = true)
+    code
+end
+
+# The position from one of an extreme entry of the vector `x`, from `code`, its
+# position from zero, for `argmax` and `argmin`. An `x` without entries raises
+# `message` where the code runs, and JAX cannot trace `code` for it.
+function _jax_extreme_position(ctx::_JaxContext, x::_PyVal, code::AbstractString, message::AbstractString)
+    access = ctx.traced_branches > 0 || x.static || !isempty(x.extent) ? nothing :
+        _jax_access_form(ctx, Int[], true, :none)
+    if access === nothing
+        n = _jax_function_call(ctx, length, [x])
+        _jax_call(ctx, _runtime_check, [_jax_call(ctx, >, [n, _jax_literal(0)]),
+                                        _PyVal(repr(message), ArgumentError)])
+        return ctx.traced_branches > 0 ? _py_conditional(code * " + 1", "len(" * x.code * ")", "1") : code * " + 1"
+    end
+    # The function can still raise, for `_jax_reduction_entries`.
+    ctx.mod.trace_raises += 1
+    pieces = ["(", code, " if len(" * x.code * ") != 0 else " *
+              _jax_empty_reduction!(ctx, "0", access.held, message) * ")"]
+    access.noted || return join(pieces) * " + 1"
+    _jax_note_access!(ctx, x, x.code, code, pieces; checks = true)
+    code * " + 1"
+end
+
+# --- accesses of code that runs wherever its function does --------------------------
+
+# Note the read `code` of `x` at `parts`: its form in the complete function.
+function _jax_note_read!(ctx::_JaxContext, x::_PyVal, access::_JaxEmptyAxisAccess, parts,
+                         code::AbstractString)
+    source = _py_atom(x.code)
+    index = "[" * join(parts, ", ") * "]"
+    code == source * index || return nothing
+    named = occursin(r"^[A-Za-z_]\w*(?:\[\d+\])*$", source)
+    array = named ? source : _jax_fresh(ctx, :indexed)
+    zero = _jax_empty_axis_zero(array, access, parts)
+    if access.held !== nothing
+        _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+        zero = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS) * "(" * zero * ", " *
+               access.held * ", " * _jax_empty_axis_message(x.T) * ")"
+    end
+    # In another function inside this one the name may be a tuple's.
+    nonempty = length(parts) == 1 ? "len(" * array * ") != 0" : _jax_empty_axis_nonempty(array, access)
+    form = " if " * nonempty * " else " * zero
+    _jax_note_access!(ctx, x, source, code, named ? ["(", code, form, ")"] :
+        ["(lambda " * array * ": " * array * index * form * ")(", source, ")"]; checks = access.held !== nothing)
+end
+# A row of a `:chains` module is no array, and has no size to ask for.
+function _jax_note_access!(ctx::_JaxContext, x::_PyVal, source::AbstractString, code::AbstractString,
+                           pieces::Vector{String}; checks::Bool = false)
+    ctx.mod.layout === :chains && !isempty(x.extent) && return nothing
+    noted = ctx.scope.noted_accesses
+    checks || !haskey(noted, code) || return nothing
+    noted[code] = (; source = String(source), pieces)
+    nothing
+end
+
+# The lines of the complete function whose outermost scope is `scope`, with each
+# noted access in its form: `(x[0] if len(x) != 0 else jnp.zeros((), dtype=x.dtype))`.
+function _jax_closed_lines(scope::_JaxScope, lines::Vector{String})
+    isempty(scope.noted_accesses) && return lines
+    # By the name or bracket they begin with, the longest first.
+    starts = Dict{String,Vector{String}}()
+    for code in keys(scope.noted_accesses)
+        push!(get!(Vector{String}, starts, match(r"^\w+|^.", code).match), code)
+    end
+    foreach(codes -> sort!(codes; by = ncodeunits, rev = true), values(starts))
+    String[_jax_with_forms(scope.noted_accesses, starts, line, typemax(Int)) for line in lines]
+end
+const _PY_ACCESS_START = Regex(_PY_QUOTED.pattern * raw"|(?<![\w.])(?:[A-Za-z_]\w*|\()")
+# `text` with each noted access shorter than `below` in its form.
+function _jax_with_forms(noted, starts, text::AbstractString, below::Int)
+    out = IOBuffer()
+    copied, from = 1, 1
+    while (m = match(_PY_ACCESS_START, text, from)) !== nothing
+        rest = SubString(text, m.offset)
+        codes = get(starts, m.match, nothing)
+        k = codes === nothing ? nothing :
+            findfirst(code -> ncodeunits(code) < below && startswith(rest, code), codes)
+        from = m.offset + ncodeunits(m.match)
+        k === nothing && continue
+        code = codes[k]
+        (; source, pieces) = noted[code]
+        after = SubString(rest, ncodeunits(code) + 1)
+        # An arm of the function has given it its form already.
+        startswith(after, " if " * source * ".s") && continue
+        print(out, SubString(text, copied, prevind(text, m.offset)))
+        foreach(piece -> print(out, _jax_with_forms(noted, starts, piece, ncodeunits(code))), pieces)
+        copied = from = m.offset + ncodeunits(code)
+    end
+    copied == 1 && return String(text)
+    print(out, SubString(text, copied))
+    String(take!(out))
 end
