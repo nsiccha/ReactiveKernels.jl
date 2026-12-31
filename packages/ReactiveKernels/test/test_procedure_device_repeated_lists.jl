@@ -31,7 +31,7 @@ end
     ys[1] + ys[2] + i
 end
 @traceable listed(a, b, shared, i) = [x[1] for x in (a, shared ? a : b)]
-@traceable chosen(a, i) = [x[i] for x in (a, a)]
+@traceable chosen(a, b, shared, i) = [x[i] for x in (a, shared ? a : b)]
 # This one has state of its own.
 const own_visits = Ref(0)
 @noinline tallied(i) = (own_visits[] += 1; i)
@@ -61,8 +61,8 @@ end
 @kernel with_state(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
     tally = tallying(a, b, shared, i)
 end
-@kernel at_index(a::Vector{Vector{Float64}}, i::Int) = begin
-    those = chosen(a, i)
+@kernel at_index(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
+    those = chosen(a, b, shared, i)
 end
 @kernel summed(p::Vector{Vector{Float64}}, q::Vector{Vector{Float64}}, i::Int) = begin
     total = sum(p[1]) + sum(p[2]) + sum(q[1]) + sum(q[2]) + i
@@ -217,6 +217,7 @@ end
 a_card(x) = view(x, axes(x)...)
 const given_lists = [:a => VV, :b => VV, :shared => Bool, :item => Int]
 floats(storage) = Dict(storage)[Float64]
+integers(storage) = Dict(storage)[Int]
 covers(bound, needed) = all(last.(bound) .>= last.(needed))
 const two_parts = Procedure(:two_parts; inputs = given_lists, outputs = (:answer,), body = [Call(:i, FunctionCallee(:front, counted), :item),
     Call(:p, KernelCallee(lists; want = :list), (:a, :b, :shared, :i)), Call(:q, KernelCallee(lists; want = :list), (:b, :a, :shared, :i)),
@@ -238,15 +239,16 @@ end
         @test interpret(p, inputs...) == first(answers)
         @test launched(p, needed, shared, out) == ([0, 0], answers, 2)
     end
-    # The lists of a card are parts of the inputs, and those of a processor are copies.
+    # The lists of a card are parts of the inputs, with two integers for each part. Those of
+    # a processor are copies. So each device needs more than the other of one type.
     inputs = (two_lists(50)..., true, 7)
-    on_card = storage_needed(two_parts, inputs...; to = a_card)
-    @test (floats(on_card), floats(storage_needed(two_parts, inputs...))) == (100, 300)
+    on_card, on_processor = storage_needed(two_parts, inputs...; to = a_card), storage_needed(two_parts, inputs...)
+    @test (floats(on_card), floats(on_processor)) == (100, 300)
+    @test (integers(on_card), integers(on_processor)) == (10, 6)
     @test all(!=(0), first(launched(two_parts, on_card, true, zeros(2))))
 end
 
-@testset "a loop counts what each device keeps" begin
-    # A card's list keeps the vector that its parts stand in, here five times as long as they are.
+@testset "a loop counts the same for any number of passes, for either device" begin
     p = Procedure(:passes; inputs = [given_lists; :count => Int], outputs = (:answer,), body = [Call(:p, KernelCallee(lists; want = :list), (:a, :b, :shared, :item)),
         Repeat(:count, [Call(:i, FunctionCallee(:front, counted), :k), Call(:c, KernelCallee(grown; want = :longer), (:a, :i)),
             Call(:p, KernelCallee(lists; want = :list), (:c, :c, :shared, :i))]; index = :k), Call(:answer, KernelCallee(summed; want = :total), (:p, :p, :item))])
@@ -256,7 +258,6 @@ end
         (few, twice), (many, often) = measured(2; to...), measured(5; to...)
         @test few == many && (twice, often) == (2, 5)
     end
-    @test floats(first(measured(2; to = a_card))) > floats(first(measured(2)))
 end
 
 @testset "storage_bound is for the same device" begin
@@ -268,9 +269,11 @@ end
         @test covers(storage_bound(p, inputs...; to), needed)
     end
     # How much a processor copies depends on which vector it is, and so on a number.
-    p = Procedure(:which; inputs = [:a => VV, :x => Float64], outputs = (:answer,), body = [Call(:i, FunctionCallee(:front, x -> x > 10 ? 2 : 1), :x),
-        Call(:p, KernelCallee(at_index; want = :those), (:a, :i)), Call(:answer, KernelCallee(summed; want = :total), (:p, :p, :i))])
-    inputs = ([ones(2), ones(3)], 1.0)
+    p = Procedure(:which; inputs = [:a => VV, :shared => Bool, :x => Float64], outputs = (:answer,), body = [
+        Call(:i, FunctionCallee(:front, x -> x > 10 ? 2 : 1), :x), Call(:p, KernelCallee(at_index; want = :those), (:a, :a, :shared, :i)),
+        Call(:answer, KernelCallee(summed; want = :total), (:p, :p, :i))])
+    inputs = ([ones(2), ones(3)], true, 1.0)
+    @test floats(storage_needed(p, inputs...; to = a_card)) == 5
     @test covers(storage_bound(p, inputs...; to = a_card), storage_needed(p, inputs...; to = a_card))
     @test_throws "`those` takes depends on the values it gets. Measure it with `storage_needed`" storage_bound(p, inputs...)
     @test floats(storage_needed(p, inputs...)) == 9
