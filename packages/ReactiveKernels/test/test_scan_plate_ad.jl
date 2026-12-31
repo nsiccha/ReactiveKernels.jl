@@ -142,6 +142,17 @@ end
 # `readonly_loop_stores`) differentiate the call below. `prepare_ad` passes data
 # as `Constant` contexts. `Const(f)` and a `Const` data argument differentiate the
 # same call exactly.
+@kernel scaled_total(a::Float64, w::Vector{Float64}) = begin
+    s = sum(w .* a)
+end
+@testset "plain Enzyme over a small kernel with a constant array" begin
+    k = prepare(scaled_total; want=:s)
+    for w in ([1.0, 2.0, 3.0], [2.0], Float64[])
+        slope = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Active(0.7), Enzyme.Const(w))
+        @test slope[1][1] == sum(w)
+    end
+end
+
 @testset "plain Enzyme over a closure capturing the sequence" begin
     gain = 0.7
     xs = sin.(1:5)
