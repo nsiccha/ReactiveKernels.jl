@@ -490,7 +490,7 @@ function _prepare_into(k::PreparedKernel, bound, exemplars)
 end
 
 @inline function (callable::_KernelSignatureCallable{<:_IntoWriter})(
-        dst::AbstractArray, args...; kwargs...)
+        dst::AbstractArray, args::Vararg{Any,N}; kwargs...) where {N}
     write = (resolved...) -> callable.target(dst, resolved...)
     _kernel_signature_invoke(_KernelSignatureCallable(write, callable.signature), args, NamedTuple(kwargs))
 end
@@ -750,7 +750,8 @@ function prepare_into(k::_KernelSignatureCallable{<:Union{GraphReplicatedKernel,
     _KernelSignatureCallable(prepare_into(k.target), k.signature)
 end
 
-@inline function (callable::_KernelSignatureCallable{<:_IntoBatchWriter})(dst, args...; kwargs...)
+@inline function (callable::_KernelSignatureCallable{<:_IntoBatchWriter})(
+        dst, args::Vararg{Any,N}; kwargs...) where {N}
     write = (resolved...) -> callable.target(dst, resolved...)
     _kernel_signature_invoke(_KernelSignatureCallable(write, callable.signature), args, NamedTuple(kwargs))
 end
@@ -781,7 +782,7 @@ function _batch_write(k::BorrowedBatchedKernel, slots, args)
 end
 _batch_write(k::_ScheduledBatchedKernel, slots, args) = _scheduled_read(k, slots, args)
 
-function (w::_IntoBatchWriter)(dst, args...)
+function (w::_IntoBatchWriter)(dst, args::Vararg{Any,N}) where {N}
     leaves = _batch_leaves(dst)
     _check_batch_leaves(leaves, (args, scalar_kernel(w.template)))
     n = length(outputs(w.template))
