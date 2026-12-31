@@ -195,12 +195,14 @@ function _statement_flatten!(ex)
         isempty(bindings) && continue
         names = _kernel_mentioned_names!(Set{Symbol}(), generator)
         i = 1
-        patterns = [b.args[1] for b in bindings]
-        items = Symbol[]
+        # Not a comprehension: over elements of unknown type it widens its
+        # result with `similar` (construction_iteration.jl).
+        patterns, items = Any[], Symbol[]
         for b in bindings
             while Symbol("##iteration#", i) in names
                 i += 1
             end
+            push!(patterns, b.args[1])
             b.args[1] = Symbol("##iteration#", i)
             push!(items, b.args[1])
             i += 1
