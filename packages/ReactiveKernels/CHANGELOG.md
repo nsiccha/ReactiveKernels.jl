@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.507
+## 0.2.508
 
 - **Fixed** a wrong sum from a weighted least-squares fit with bound data.
   Squaring a residual before dividing by a small scale could lose the whole
@@ -55,6 +55,17 @@ are recorded in the git history only.
   checks do not affect floating-point inputs.
   A product of an integer matrix with a live integer vector is not
   checked yet, so it can still give a wrong sum if it wraps.
+
+## 0.2.507
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
 
 ## 0.2.506
 
