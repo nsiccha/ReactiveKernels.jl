@@ -115,6 +115,223 @@ end
     end
 end
 
+# Every reader of a typed local gets what its declaration made of the value: the
+# next step (`cumsum(v)`) as much as a reshape with a declared type of its own.
+# With reused arrays the first call could be right and the second wrong.
+declared_reads = Pair{Any,Any}[]
+@kernel rounded_product(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_product => function (A, x)
+    local v::Vector{Float32} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_dotted(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = 0.1 .* (A * x)
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_dotted => function (A, x)
+    local v::Vector{Float32} = 0.1 .* (A * x)
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_running(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_running => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_twice(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    p = W .* W
+    y = p .+ W .* W
+end
+push!(declared_reads, rounded_twice => function (A, x)
+    local v::Vector{Float32} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    p = W .* W
+    y = p .+ W .* W
+    y
+end)
+@kernel rounded_renamed(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    u = v
+    W::Matrix{Float64} = reshape(u, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_renamed => function (A, x)
+    local v::Vector{Float32} = A * x
+    u = v
+    local W::Matrix{Float64} = reshape(u, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_row(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    r::Matrix{Float64} = permutedims(v)
+    y = r .* r
+end
+push!(declared_reads, rounded_row => function (A, x)
+    local v::Vector{Float32} = A * x
+    local r::Matrix{Float64} = permutedims(v)
+    y = r .* r
+    y
+end)
+@kernel rounded_column(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    M::Matrix{Float32} = A .* x
+    c::Vector{Float64} = vec(M)
+    y = c .* c
+end
+push!(declared_reads, rounded_column => function (A, x)
+    local M::Matrix{Float32} = A .* x
+    local c::Vector{Float64} = vec(M)
+    y = c .* c
+    y
+end)
+@kernel rounded_abstract(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::AbstractVector{Float32} = cumsum(x)
+    W::AbstractMatrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_abstract => function (A, x)
+    local v::AbstractVector{Float32} = cumsum(x)
+    local W::AbstractMatrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_once(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    W = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, rounded_once => function (A, x)
+    local v::Vector{Float32} = A * x
+    W = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+@kernel rounded_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    y = cumsum(v)
+end
+push!(declared_reads, rounded_step => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    y = cumsum(v)
+    y
+end)
+@kernel rounded_steps(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w = cumsum(v)
+    y = cumsum(w)
+end
+push!(declared_reads, rounded_steps => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    w = cumsum(v)
+    y = cumsum(w)
+    y
+end)
+@kernel rounded_product_steps(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = A * x
+    w = cumsum(v)
+    y = cumsum(w)
+end
+push!(declared_reads, rounded_product_steps => function (A, x)
+    local v::Vector{Float32} = A * x
+    w = cumsum(v)
+    y = cumsum(w)
+    y
+end)
+@kernel rounded_total(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    y = sum(cumsum(v))
+end
+push!(declared_reads, rounded_total => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    y = sum(cumsum(v))
+    y
+end)
+@kernel rounded_sorted(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = sort(x)
+    y = reverse(v)
+end
+push!(declared_reads, rounded_sorted => function (A, x)
+    local v::Vector{Float32} = sort(x)
+    y = reverse(v)
+    y
+end)
+@kernel rounded_copy(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = reverse(x)
+    y = copy(v)
+end
+push!(declared_reads, rounded_copy => function (A, x)
+    local v::Vector{Float32} = reverse(x)
+    y = copy(v)
+    y
+end)
+@kernel rounded_plate(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    p::Vector{Float32} = plate(v, x) do a, b
+        a * b
+    end
+    y = cumsum(p)
+end
+push!(declared_reads, rounded_plate => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local p::Vector{Float32} = v .* x
+    y = cumsum(p)
+    y
+end)
+@kernel widened_step(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float32} = cumsum(x)
+    w::Vector{Float64} = v
+    y = cumsum(w)
+end
+push!(declared_reads, widened_step => function (A, x)
+    local v::Vector{Float32} = cumsum(x)
+    local w::Vector{Float64} = v
+    y = cumsum(w)
+    y
+end)
+@kernel kept_types(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    v::Vector{Float64} = A * x
+    W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+end
+push!(declared_reads, kept_types => function (A, x)
+    local v::Vector{Float64} = A * x
+    local W::Matrix{Float64} = reshape(v, 2, :)
+    y = W .* W
+    y
+end)
+
+@testset "nonallocating: every reader of a typed local gets the converted value" begin
+    A = [sin(i + 2j) / 3 + (i == j) for i in 1:4, j in 1:4]
+    inputs = ([0.3, 0.7, 1.1, 1.3], [1.7, -0.2, 0.9, 0.4], [0.3, 0.7, 1.1, 1.3])
+    for (kernel, plain) in declared_reads
+        k = prepare_nonallocating(kernel, A, first(inputs); have = (:A, :x), want = :y)
+        for x in inputs
+            y, expected = k(A, x), plain(A, x)
+            @test typeof(y) === typeof(expected)
+            @test y ≈ expected rtol = 4eps(real(eltype(expected)))
+        end
+    end
+    # A declaration that changes nothing still lets the matrix be read in place.
+    k = prepare_nonallocating(kept_types, A, first(inputs); have = (:A, :x), want = :y)
+    @test occursin("_matrix_reader", string(code_expr(k)))
+end
+
 # A recipe with a declared type converts where the name is an input too
 # (`test_typed_recipes_of_inputs.jl`), and the caller's own value is checked.
 @kernel _nonallocating_typed_recipe(u::Vector{Float64}, W::Matrix{Float64}, x::Vector{Float64}) = begin
