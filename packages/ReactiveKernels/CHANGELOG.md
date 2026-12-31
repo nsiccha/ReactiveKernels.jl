@@ -42,6 +42,10 @@ are recorded in the git history only.
   `p = logistic.(x)` followed by `log.(p)`, the constructor runs once and
   the log respects the stored value and any assignment conversion. Recompute
   affected results.
+  **Known limit:** where `x` is an array of another package, such as a static
+  array, or holds numbers that are not Julia's machine numbers, such as dual
+  numbers, `log.(p)` now takes the log of the rounded `p`. At −800 it gives
+  `-Inf`, where 0.2.491 gave −800. Use `loglogistic.(x)` there.
 - For a `Vector{Float64}` input, a reused call that sums `log.(p)` after a
   local `p::Vector{Float64}` stores `logistic.(x)` now keeps the finite log
   at −800. A pointwise plate taking `log` of each such probability keeps
