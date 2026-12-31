@@ -90,12 +90,16 @@ end
 """
 The check of what stands in the open places of the operands `args`, or `nothing` where all types are
 known. `ask(standing)` is `why_it_writes` for that call. It stands also where no method that would
-write is there yet: a package that is loaded later can bring one with its type.
+write is there yet: a package that is loaded later can bring one with its type. A call whose code
+meets nothing open gets none, as one that reads only the other fields: in a loop a check costs more
+than such a read, and it would say the same for every type.
 """
 function look_inside!(b::Builder, ask, call, args)
     atoms, ways = open_places(b, args)
     isempty(ways) && return nothing
     open = Any[type_at(atom_type(b, atoms[first(way)]), way[2:end]) for way in ways]
+    meets = MeetsOpen(open)
+    ask((), meets) === nothing && !meets.found && return nothing
     looks = bound!(b, :types_that_stand_there, LooksInside(ways, open, ask, call))
     name = fresh!(b, :check)
     b.types[name] = Nothing
@@ -123,10 +127,10 @@ function look_inside!(b::Builder, f, args, dotted::Bool)
     # What Julia's own functions are given has a type that is known, or the call is refused.
     is_read(f isa Type ? f : Core.Typeof(f)) || runs_an_own_method(b, f, types) || return nothing
     callee, around = Tuple{Core.Typeof(f),types...}, code_around(b)
-    look_inside!(b, standing -> why_it_writes(callee, around, standing), string(f isa Function ? nameof(f) : f), args)
+    look_inside!(b, (standing, meets = nothing) -> why_it_writes(callee, around, standing, meets), string(f isa Function ? nameof(f) : f), args)
 end
 function look_inside!(b::Builder, r::Recipe, inputs)
     isempty(last(open_places(b, inputs))) && return nothing
     types, around = Type[atom_type(b, a) for a in inputs], code_around(b)
-    look_inside!(b, standing -> why_it_writes(r, types, around, standing), string(only_name(r)), inputs)
+    look_inside!(b, (standing, meets = nothing) -> why_it_writes(r, types, around, standing, meets), string(only_name(r)), inputs)
 end

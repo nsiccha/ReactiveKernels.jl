@@ -9,6 +9,12 @@ const MODELS = Core.eval(Base.__toplevel__, :(module OpenFieldModels
     using LinearAlgebra
     struct Weights; w::AbstractVector{Float64}; data::Vector{Float64}; end
     by_index(m, v) = (m.w[1] * m.data[1] * v)::Float64
+    by_data(m, v) = (m.data[1] * v)::Float64
+    # Reads only the other field too, with a loop and a function that another helper is handed.
+    applied(f, xs) = (s = 0.0; for x in xs; s += f(x); end; s)
+    by_all_data(m, v) = (applied(k -> m.data[k] * v, eachindex(m.data)) + sum(m.data))::Float64
+    # Reads the open field where the other one says so.
+    by_either(m, v) = (m.data[1] > 0.0 ? m.data[2] * v : m.w[1])::Float64
     by_sum(m, v) = (sum(m.w) * v)::Float64
     by_products(m, v) = (sum(k -> m.w[k] * m.data[k], eachindex(m.data)) * v)::Float64
     by_dot(m, v) = (dot(m.w, m.data) * v)::Float64
@@ -18,6 +24,13 @@ const MODELS = Core.eval(Base.__toplevel__, :(module OpenFieldModels
         s = 0.0
         for k in eachindex(q)
             s += q[k]^2 * by_index(m, 1.0)
+        end
+        s
+    end
+    function data_in_passes(q, m)
+        s = 0.0
+        for k in eachindex(q)
+            s += q[k]^2 * by_data(m, 1.0)
         end
         s
     end
@@ -35,7 +48,7 @@ const ARRAYS = Core.eval(Base.__toplevel__, :(module OpenFieldArrays
     LinearAlgebra.dot(c::Constant, x::Vector{Float64}) = (x[1] = 7.0; c.x)
 end))
 const Weights = MODELS.Weights
-const HELPERS = (:by_index, :by_sum, :by_products, :by_dot, :by_tuple, :by_first)
+const HELPERS = (:by_index, :by_sum, :by_products, :by_dot, :by_tuple, :by_first, :by_data, :by_all_data, :by_either)
 for name in HELPERS
     helper = getglobal(MODELS, name)
     @eval const $name = $helper
@@ -60,6 +73,12 @@ const in_passes = MODELS.in_passes
 @kernel in_a_loop(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
     first_part::Float64 = sum(abs2, y .* q)
     second_part::Float64 = c * in_passes(q, m)
+    out::Float64 = first_part + second_part
+end
+const data_in_passes = MODELS.data_in_passes
+@kernel data_in_a_loop(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
+    first_part::Float64 = sum(abs2, y .* q)
+    second_part::Float64 = c * data_in_passes(q, m)
     out::Float64 = first_part + second_part
 end
 @kernel in_cells(q::Vector{Float64}, m::Weights, cs::Vector{Float64}, y::Vector{Float64}) = begin
@@ -133,6 +152,22 @@ end
         @test all(g(operands(y -> O.ARRAYS.Constant(2.0))...) .≈ right(2.0))
         refused(g, operands(O.ARRAYS.Changes), "`by_index`", "Changes")
     end
+end
+
+@testset "a helper that never reads the open field gets no check" begin
+    checks(g) = count(r"types_that_stand_there(_\d+)?(#op\d+)?\"?\(|\bcheck(_\d+)? = \(__callables__", string(code_expr(g)))
+    for (k, right) in ((kernel(:by_data), (2.0, [0.5, 0.25])), (kernel(:by_all_data), (3.5, [0.5, 0.25])), (O.data_in_a_loop, (8.0, [3.5, 6.25])))
+        g = gradient(k)
+        @test checks(g) == 0
+        # What stands in the other field is not touched, so there is nothing to refuse.
+        for made in (same, O.ARRAYS.Changes, y -> O.ARRAYS.Constant(2.0))
+            args = operands(made)
+            @test all(g(args...) .≈ right) && args[4] == [0.5, 0.25]
+        end
+    end
+    # One that reads it in one arm only has a check, as has a loop that reads it.
+    @test checks(gradient(kernel(:by_index))) == checks(gradient(kernel(:by_either))) == checks(gradient(O.in_a_loop)) == 1
+    refused(gradient(kernel(:by_either)), operands(O.ARRAYS.Changes), "`by_either`", "Changes")
 end
 
 @testset "the check adds no warning of its own" begin
