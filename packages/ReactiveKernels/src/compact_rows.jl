@@ -384,8 +384,9 @@ function _row_product(step, types)
 end
 
 # Whether a recipe could compute a table's rows, before any type is known.
-function _row_table_source(r)
+function _row_table_source(r, split)
     (r.op isa _AuthoredPlateOp || Meta.isexpr(r.source, :comprehension)) && return true
+    split || return false
     native = _cell_native(r; branches = true)
     native !== nothing && _row_mentions_turn(native[1])
 end
@@ -448,13 +449,17 @@ end
 #
 # `held` values keep their rows, so a product reads them as they are. A step
 # reads the value before it from a clone, which changes no other reader.
+#
+# Without `split` only a table that the product reads itself counts. A binding
+# can store the least-squares fit of `y .- X * b` and then reads no row at all,
+# but it does not see `X` through an index.
 function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{ValueId}, data::Set{ValueId}, ctx,
-                         seen = Set{ValueId}())
+                         split::Bool, seen = Set{ValueId}())
     (id in fixed || id in held || id in seen) && return nothing
     push!(seen, id)
     r = get(p.producer, id, nothing)
     r === nothing && return nothing
-    before(v, held) = _row_definition(p, canon_id(p.graph, v.id), fixed, held, data, ctx, seen)
+    before(v, held) = _row_definition(p, canon_id(p.graph, v.id), fixed, held, data, ctx, split, seen)
     if r.op === identity
         length(r.inputs) == length(r.outputs) == 1 || return nothing
         valtype(only(r.outputs)) === Any || return nothing
@@ -470,6 +475,7 @@ function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{Va
     end
     form = _row_producer(p, r, ctx)
     form === nothing || return (; form, steps = [], checks = InputCheck[])
+    split || return nothing
     step = _row_step(r, ctx)
     step === nothing && return nothing
     for slot in step.tables
@@ -578,7 +584,7 @@ end
 
 function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[], split = false)
     (isempty(bound) || any(r -> r.effectful, p.recipes)) && return p
-    any(_row_table_source, p.recipes) || return p
+    any(r -> _row_table_source(r, split), p.recipes) || return p
     cid(v) = canon_id(p.graph, v.id)
     fixed = Set{ValueId}(cid(v) for v in bound)
     _, residual, data = _partial_split(p, fixed)
@@ -603,7 +609,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         a = r.inputs[slot]
         id = cid(a)
         id in data || continue
-        definition = _row_definition(p, id, fixed, held, data, ctx)
+        definition = _row_definition(p, id, fixed, held, data, ctx, split)
         definition === nothing && continue
         computed = Recipe[definition.form.producer; [s.r for s in definition.steps]]
         any(q -> _row_may_write(q, memo) ||

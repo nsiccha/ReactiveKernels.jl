@@ -421,6 +421,15 @@ end
     by_waves = waves * both
     by_spread = spread * w
 end
+@kernel stepped_regression(x::Vector{Float64}, v::Vector{Float64}, y::Vector{Float64},
+                           b::Vector{Float64}, sigma::Float64) = begin
+    angles = x .* transpose(v)
+    X = sin.(angles)
+    mu = X * b
+    return sum(plate(y, mu) do yi, mi
+        return -log(sigma) - 0.5 * ((yi - mi) / sigma)^2
+    end)
+end
 const STEPPED = (:shifted, :masked, :sloped, :levelled, :chosen, :waves)
 
 @testset "row-wise steps after a table keep repeated rows together" begin
@@ -479,6 +488,13 @@ const STEPPED = (:shifted, :masked, :sloped, :levelled, :chosen, :waves)
     # So does one with an operand that varies, which is then no data.
     @test :table in data_split(stepped_rows; data = (:x, :m), want = :by_shifted).prepared
     @test :shifted in data_split(stepped_rows; data, want = :by_shifted, compact_rows = false).prepared
+    # A binding keeps the full matrix, so it can still store a regression's fit.
+    y, sigma = sin.(1.0:40.0), 0.9
+    bound = (; x = collect(1.0:40.0) ./ 7, v = [1.0, 2.0], y)
+    regression = prepare(stepped_regression; bound)
+    @test count(r -> r.op isa ReactiveKernels._LSRegion, regression.plan.recipes) == 1
+    @test regression(w, sigma) ≈ prepare(stepped_regression)(bound.x, bound.v, y, w, sigma)
+    @test :X_compact in data_split(stepped_regression; data = (:x, :v, :y)).prepared
     # The table itself can still be requested; the step reads its own rows.
     kept = data_split(stepped_rows; data, want = (:table, :by_shifted)).prepared
     @test :table in kept && :shifted_compact in kept && :shifted ∉ kept
