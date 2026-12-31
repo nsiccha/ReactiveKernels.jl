@@ -1256,7 +1256,7 @@ end
 @generated function _ls_response_exact(::Val{offsets}, response, data, b) where {offsets}
     isempty(offsets) && _ls_float64_holds(eltype(response)) && return true
     parts = Any[_ls_fraction_expr(c) for c in offsets]
-    any(isnothing, parts) && return false
+    _any_of(isnothing, parts) && return false
     value = foldl((a, x) -> :(_ls_fraction(-, $a, $x)), parts; init = :(_ls_fraction(response[i])))
     quote
         for i in eachindex(b)

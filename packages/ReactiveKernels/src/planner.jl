@@ -75,8 +75,8 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
         cid in have_ids && continue
         haskey(producer, cid) || continue
         # A recipe with that type converts its value itself (`_kernel_typed_output!`).
-        any(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
-            producer[cid].outputs) && continue
+        _any_of(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
+                producer[cid].outputs) && continue
         # Composition can produce another fragment's formal at an internal
         # boundary. It checks the produced value; it does not convert it.
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))

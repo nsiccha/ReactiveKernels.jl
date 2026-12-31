@@ -254,7 +254,7 @@ _cell_representatives(data, lanes) =
 # A helper can be redefined after preparation. Inference on today's method
 # cannot justify discarding the row order permanently. Besides an explicit
 # result contract, trust only scalar arithmetic on built-in numeric inputs.
-_cell_arithmetic(f) = any(op -> f === op, _KERNEL_FOLD_ARITHMETIC) ||
+_cell_arithmetic(f) = _any_of(op -> f === op, _KERNEL_FOLD_ARITHMETIC) ||
     f === (^) || f === LogExpFunctions.log1pexp || f === rk_log1pexp
 
 function _cell_arithmetic_expr(x, op, names)
