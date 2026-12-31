@@ -314,8 +314,8 @@ writes_into_operands(sig) = why_it_writes(sig) !== nothing
 """
 What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
 in code of the modules `around.modules`, whose types may be what an open type hides. Where the
-gradient is called, `standing` has the types of all that then stands in open places, Julia's too:
-an operand of an open type has one of these.
+gradient is called, `standing` has for each open place the type of the field and the type of what
+then stands there, Julia's too: an operand of the field's type has that one.
 """
 function why_it_writes(sig, around = NOWHERE, standing = ())
     types = Any[sig.parameters...]
@@ -339,7 +339,7 @@ end
 const SURELY_WRITES = " writes into an array it is given"
 # Of a package that is in `asked` for no other reason only these types count.
 function stands_there!(asked, standing)
-    own = unique!(reduce(vcat, map(own_data_in, standing); init = Any[]))
+    own = unique!(reduce(vcat, (own_data_in(S) for (_, S) in standing); init = Any[]))
     new = Set{Module}()
     for N in own, m in (home_of(N), Base.moduleroot(home_of(N)))
         haskey(asked.from, m) || (push!(new, m); asked.from[m] = Any[])
@@ -357,7 +357,7 @@ mutable struct WriteAnswers
     tries::Bool
     # The top modules that the kernel's own can be.
     kernel::Vector{Module}
-    # The types that stand in the open places when the gradient is called, or none while it is written.
+    # Pairs of a field's open type and the type that stands there when the gradient is called, or none while it is written.
     standing::Vector{Any}
 end
 is_from(asked, m::Module) = by_convention(m) || foreach(M -> get!(asked.from, M, nothing), (m, Base.moduleroot(m)))
@@ -970,8 +970,10 @@ function call_writes(f, types, given, veiled, T, asked)
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found === nothing || isempty(found) ? (true, shares, true, true) : any_of(code_writes(m.method, m.spec_types, given, veiled, asked) for m in found)
 end
-# What an operand of the type `T` can be of all that stands in open places.
-stand_in(T, asked) = isconcretetype(T) || T isa Type && T <: Type ? Any[] : filter(S -> S <: T, asked.standing)
+# What an operand of the type `T` can be of all that stands in open places. A wider `T`, such as `Any` for
+# the result of a call, need not come from one of them and is left as open as it is.
+stand_in(T, asked) = isconcretetype(T) || T isa Type && T <: Type ? Any[] :
+    unique!(Any[S for (P, S) in asked.standing if S <: T && (T <: P || T isa Union && P <: T)])
 any_of(answers) = reduce((a, b) -> a .| b, answers; init = (false, false, false, false))
 # The same for a call that is handed nothing from outside: only what it gives matters.
 function makes_veiled(types, given, veiled, asked)

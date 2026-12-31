@@ -5,32 +5,40 @@
 """
 The ways to the values in one of type `T` whose own type `T` leaves open, each as the numbers of the
 fields that lead there. One way is empty where `T` itself is open. What an array or a dictionary
-holds is not looked for, nor what stands in an object that is only found when the gradient is called.
+holds is not looked for.
 """
 function ways_to_open(T, way = Int[], inside = Any[], found = Vector{Int}[])
-    isconcretetype(T) || return leaves_open(T) ? push!(found, way) : found
+    isconcretetype(T) || return is_open(T) ? push!(found, way) : found
     (T <: Union{Function,Type,Module,Symbol,String,Task,AbstractDict,IO} || isprimitivetype(T) || T in inside) && return found
     T <: Array && return found
     foreach(k -> ways_to_open(fieldtype(T, k), [way; k], Any[inside; T], found), 1:fieldcount(T))
     found
 end
+# An abstract type of the author's is open here too: a package can bring a type for it.
+is_open(T) = T isa Union ? is_open(T.a) || is_open(T.b) : leaves_open(T) || T isa Type && !isconcretetype(T) && !(T <: Union{Type,Function}) && of_the_author(T)
+type_at(T, way) = foldl(fieldtype, way; init = T)
 
 # The types that stood in the open places at one call and were taken, and those of the calls before.
+# `inside` has a check of its own for each of them that has an open place itself.
 struct Taken
     types::Core.SimpleVector
+    inside::Union{Nothing,Vector{Any}}
     before::Union{Nothing,Taken}
 end
 """
 A call of this gives `nothing`, or refuses the operands. `Ways` are the ways to the open places, the
-number of the operand first. `ask(types)` says why the call may write into an operand where these
-types stand there, or `nothing`. After a yes it is not asked again for the same types.
+number of the operand first, and `open` has the types of the fields there. `ask(standing)` says why
+the call may write into an operand where these types stand there, or `nothing`. After a yes it is
+not asked again for the same types. `around` has the types of the objects that this one stands in.
 """
 mutable struct LooksInside{Ways}
     const ask::Any
     const call::String
+    const open::Vector{Any}
+    const around::Vector{Any}
     @atomic taken::Union{Nothing,Taken}
 end
-LooksInside(ways, ask, call) = LooksInside{Tuple(map(Tuple, ways))}(ask, call, nothing)
+LooksInside(ways, open, ask, call, around = Any[]) = LooksInside{Tuple(map(Tuple, ways))}(ask, call, open, around, nothing)
 Base.show(io::IO, x::LooksInside) = print(io, "look at the types in the open fields that `", x.call, "` reads")
 
 # A field that has no value yet.
@@ -41,29 +49,40 @@ struct NothingThere end
     names = [Symbol(:v, i) for i in eachindex(Ways)]
     reads = [:($v = $(foldl((y, k) -> :(field_of($y, $(Val(k)))), Base.tail(way); init = :(args[$(first(way))])))) for (v, way) in zip(names, Ways)]
     same = foldr((i, rest) -> :(typeof($(names[i])) === types[$i] && $rest), eachindex(names); init = true)
+    deeper = [:(inside[$i] === nothing || inside[$i]($v)) for (i, v) in enumerate(names)]
     quote
         $(Expr(:meta, :inline))
         $(reads...)
         taken = @atomic :acquire x.taken
-        while taken !== nothing
+        while true
+            taken === nothing && (taken = look_again(x, Core.svec($((:(typeof($v)) for v in names)...))))
             types = taken.types
-            $same && return nothing
+            if $same
+                inside = taken.inside
+                inside === nothing || $(Expr(:block, deeper...))
+                return nothing
+            end
             taken = taken.before
         end
-        look_again(x, Core.svec($((:(typeof($v)) for v in names)...)))
     end
 end
 @noinline function look_again(x::LooksInside, types)
-    standing = unique!(Any[T for T in types if T !== NothingThere])
+    standing = Any[P => S for (P, S) in zip(x.open, types) if S !== NothingThere]
     why = x.ask(standing)::Union{Nothing,String}
     if why !== nothing
-        others = filter(T -> !by_convention(home_of(T)), standing)
-        refuse("`", x.call, "`", why, ". It reads a field without a full type, where this call has ", join(map(a_type, isempty(others) ? standing : others), " or "),
+        there = unique!(Any[S for (_, S) in standing])
+        others = filter(S -> !by_convention(home_of(S)), there)
+        refuse("`", x.call, "`", why, ". It reads a field without a full type, where this call has ", join(map(a_type, isempty(others) ? there : others), " or "),
             isempty(others) ? "" : ". Put an array or a number of Julia's there, or declare the field with its full type and call `gradient_kernel` again, which then reads that type's methods")
     end
+    # What stands there can have an open field too. A list that goes on in objects of one type is followed once.
+    inside = Any[nothing for _ in types]
+    for (k, S) in enumerate(types)
+        ways = S in x.around ? Vector{Int}[] : ways_to_open(S)
+        isempty(ways) || (inside[k] = LooksInside([[1; way] for way in ways], Any[type_at(S, way) for way in ways], more -> x.ask(Any[standing; more]), x.call, Any[x.around; S]))
+    end
     # Two calls at once can lose one of the two. It is asked again then.
-    @atomic :release x.taken = Taken(types, @atomic :acquire x.taken)
-    nothing
+    @atomic :release x.taken = Taken(types, all(isnothing, inside) ? nothing : inside, @atomic :acquire x.taken)
 end
 
 """
@@ -74,7 +93,8 @@ write is there yet: a package that is loaded later can bring one with its type.
 function look_inside!(b::Builder, ask, call, args)
     atoms, ways = open_places(b, args)
     isempty(ways) && return nothing
-    looks = bound!(b, :types_that_stand_there, LooksInside(ways, ask, call))
+    open = Any[type_at(atom_type(b, atoms[first(way)]), way[2:end]) for way in ways]
+    looks = bound!(b, :types_that_stand_there, LooksInside(ways, open, ask, call))
     name = fresh!(b, :check)
     b.types[name] = Nothing
     push!(b.steps, Written(name, Expr(:call, looks, atoms...), false))
