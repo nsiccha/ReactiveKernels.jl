@@ -2194,6 +2194,7 @@ function _host_loop_locals(ctx::_JaxContext, before, jumped, body, specs = ())
         # The condition that chose the type belongs to a step, and there may be none.
         after[n] === v || (after[n] = _jax_without_choice(after[n]))
         for w in _PyVal[v; _PyVal[_jax_without_choice(left[n]) for left in jumped if haskey(left, n) && !(n in own)]]
+            _jax_is_array(after[n].T) && (after[n] = _jax_array_join(after[n], after[n], w))
             _jax_types_within(w, after[n]) || (after[n] = _host_local_of_types(ctx, n, after[n], w))
         end
     end
@@ -2211,7 +2212,10 @@ function _host_settled_types(translate, ctx::_JaxContext)
         lines = length(ctx.scope.lines)
         result = translate()
         changed = Dict{Symbol,_PyVal}(n => ctx.locals[n] for (n, v) in locals if !_jax_types_within(ctx.locals[n], v))
-        isempty(changed) && return result
+        # Nor may a later step read the type of an array that this one replaces by another.
+        replaced = Symbol[n for (n, v) in locals if _jax_array_type(v) !== nothing &&
+                          _jax_array_type(ctx.locals[n]) !== _jax_array_type(v)]
+        isempty(changed) && isempty(replaced) && return result
         empty!(ctx.locals); merge!(ctx.locals, locals)
         _host_go_back!(ctx.host, known)
         empty!(ctx.scope.values); merge!(ctx.scope.values, values)
@@ -2219,6 +2223,7 @@ function _host_settled_types(translate, ctx::_JaxContext)
         for (n, left) in changed
             ctx.locals[n] = _host_local_of_types(ctx, n, locals[n], left)
         end
+        _each(n -> ctx.locals[n] = _jax_without_array_type(ctx.locals[n]), replaced)
     end
 end
 
