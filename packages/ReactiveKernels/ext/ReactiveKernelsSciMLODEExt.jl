@@ -1,7 +1,7 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, ODESolveFailure, _require_loaded_enzyme_repairs
+    _native_ode_controller, _rate_times, ODESolveFailure, _require_loaded_enzyme_repairs
 using ReactiveKernels: EnzymeCore
 using SciMLBase
 using SciMLSensitivity: ForwardDiffSensitivity
@@ -228,7 +228,7 @@ function _with_rates(sol, prob, budget, opts)
     rates = map(zero, states)
     foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
     # A slope that nothing confirms is `NaN` and concerns that output's time only
-    # (`_moved`). At the start it would move the whole solution, so `_moving_start`
+    # (`_rate_times`). At the start it would move the whole solution, so `_moving_start`
     # fails there.
     _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1,
         opts.abstol, opts.reltol)
@@ -285,18 +285,6 @@ function _rates_beside!(rates, sol, prob, budget, opts)
         end
     end
     rates
-end
-
-# The state `x` of an output, moved with the output's own time by `d` at `rate`. `d` is
-# zero, so this is `x`, and its derivative in `d` is `rate`. If that is `NaN`, the state
-# has no slope in this time. `x + d * NaN` would lose the value too, so `d` is then
-# multiplied by numbers whose product is not defined: a derivative overflows to
-# infinity in the first or the last three factors and is `NaN` at the zero between them,
-# in both modes. A loss that does not read this state keeps the derivative zero.
-function _moved(x, d, rate)
-    isnan(rate) || return x + d * rate
-    huge = floatmax(d)
-    x + d * huge * huge * huge * zero(d) * huge * huge * huge
 end
 
 # The states of the solution at the times `around`. This solve does not end a step
@@ -636,10 +624,14 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     for i in eachindex(ts)
         u = saved_u[_saved_index(saved_t, times[i])]
         if EnzymeCore.within_autodiff()
-            u = _moved.(u, Float64(ts[i]) - nodes[i], rates[i])
-        end
-        for j in eachindex(u)
-            result[i, j] = u[j]
+            d, rate = Float64(ts[i]) - nodes[i], rates[i]
+            for j in eachindex(u, rate)
+                result[i, j] = u[j] + _rate_times(d, rate[j])
+            end
+        else
+            for j in eachindex(u)
+                result[i, j] = u[j]
+            end
         end
     end
     result

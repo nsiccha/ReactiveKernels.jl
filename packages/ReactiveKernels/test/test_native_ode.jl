@@ -187,6 +187,28 @@ function _ode_calls(f, types, names...)
     invoked, dynamic
 end
 
+# The product that moves an output with its own time. A state without a slope has the rate
+# `NaN`, which must reach the slope of the time only if the loss reads that state.
+_ode_moved_output(times::T, d, rate, w) where {T} = w[1] * (1.0 + times(d[1], rate[1]))
+@testset "a rate times zero, weight $w" for w in (0.0, 1.0, -2.0, 5e-324)
+    times = ReactiveKernels._rate_times
+    function slopes(times, d, rate)
+        dd, dr = [0.0], [0.0]
+        value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, _ode_moved_output, Enzyme.Active,
+            Enzyme.Const(times), Enzyme.Duplicated([d], dd), Enzyme.Duplicated([rate], dr),
+            Enzyme.Const([w]))[2]
+        (value, dd[1], dr[1])
+    end
+    @test isequal(slopes(times, 0.0, NaN), (w, w == 0 ? 0.0 : NaN, 0.0))
+    for d in (0.0, 0.3)
+        @test all(slopes(times, d, 0.5) .≈ slopes(*, d, 0.5))
+    end
+    along(d, rate, dd, dr) = Enzyme.autodiff(Enzyme.Forward, times,
+        Enzyme.Duplicated(d, dd), Enzyme.Duplicated(rate, dr))[1]
+    @test isequal(along(0.0, NaN, w, 0.0), w == 0 ? 0.0 : NaN)
+    @test along(0.3, 0.5, w, 1.0) ≈ 0.5 * w + 0.3
+end
+
 @testset "native standard Julia ODE bridge: $(nameof(solve)) ($(nameof(typeof(alg))))" for
         (solve, alg, extension) in _ODE_ENTRIES
     @test Base.get_extension(ReactiveKernels, extension) !== nothing
@@ -314,11 +336,13 @@ end
         @test got.dp[2] ≈ (loss(k) - sum(decay)) / k - sum(ts .* decay) rtol=1e-5
         @test got.du ≈ [length(ts), sum(decay) / 1.3] rtol=3e-6
     end
-    # The first state has no slope at 0.73, but the loss reads only the second one.
+    # The first state has no slope at 0.73, but the loss reads only the second one. A
+    # loss that reads both gets `NaN`, so the outputs do meet that time.
     @testset "a state without a slope that the loss does not use, last=$last" for
             last in (false, true)
-        u, p, ts = [0.0, 1.3], [0.0, 0.7], last ? [0.31, 0.73] : [0.31, 0.73, 1.37]
+        u, p, ts = [0.0, 1.3], [0.0, 0.7], last ? [0.31, 0.73] : [0.31, 0.73, 1.9]
         dt = zero(ts)
+        @test isnan(_ode_saved_gradient(solve, _ode_beside, u, p, ts, Val(:log)).dt[2])
         Enzyme.autodiff(Enzyme.Reverse, _ode_second_loss, Enzyme.Active, Enzyme.Const(solve),
             Enzyme.Const(_ode_beside), Enzyme.Duplicated(u, zero(u)),
             Enzyme.Duplicated(p, zero(p)), Enzyme.Duplicated(ts, dt), Enzyme.Const(Val(:log)))
