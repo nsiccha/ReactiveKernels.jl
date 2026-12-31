@@ -42,7 +42,14 @@ also in the one that is not taken. If your arrays can be empty, install the fork
 
 These still refuse to import: a checked custom derivative rule, also with only
 `first(x)` in it, a [procedure](procedures.md), `rows[1]` in a branch of the
-kernel itself, and `rows[1]` of rows that may be none, as those of `x[x .> 0]`.
+kernel itself, `rows[1]` of rows that may be none, as those of `x[x .> 0]`, and a
+computed index such as `rows[k]` or `rows[ks]`.
+
+`rows[i]` needs no check in a loop, a `map`, a broadcast or a comprehension over
+`eachindex(rows)`. With `ids = eachindex(rows)` this holds too, except for a loop
+`for i in ids` where a mask selects the rows. That loop keeps a check, as do
+`rows[ids]`, a `map` over `collect(ids)`, and a `map` over `1:length(rows)` where a
+mask selects the rows. A module with one of these needs the fork.
 
 For a checked density with a Gamma CDF in a plate, install the revision
 listed by `jax_requirements` from ReactiveKernels 0.2.380 or later. Older

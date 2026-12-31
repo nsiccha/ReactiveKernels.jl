@@ -127,6 +127,7 @@ const FILES = [
     "test_jax_data_ranges.jl",
     "test_jax_oneto.jl",
     "test_jax_empty_axes.jl",
+    "test_jax_row_bounds.jl",
     "test_jax_scan_bounds.jl",
     "test_jax_scan_fixed_work.jl",
     "test_jax_scan_plate_reads.jl",

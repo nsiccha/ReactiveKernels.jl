@@ -1,0 +1,261 @@
+module JAXRowBoundsTests
+using ReactiveKernels, Test
+include("jax_python.jl")
+
+# A read `rows[k]` of the rows that a kernel computes has Julia's bounds check.
+# JAX clamps an index past the end and counts a negative one from the end, so
+# without the check another row's values come back.
+const V = Vector{Float64}
+@traceable function rowbounds_loop(rows::Vector{Vector{Float64}})
+    s = 0.0
+    for i in eachindex(rows)
+        s += sum(rows[i])
+    end
+    s
+end
+@traceable function rowbounds_live(rows::Vector{Vector{Float64}}, k::Int)
+    s = 0.0
+    for _ in 1:3
+        s += sum(rows[k])
+    end
+    s
+end
+# Indices that a function receives.
+@traceable rowbounds_given(s::V, w::V, ids) = sum(map(i -> sqrt(s[i]) * w[i], ids))
+@traceable function rowbounds_walk(rows::Vector{Vector{Float64}}, ids)
+    s = 0.0
+    for i in ids
+        s += sum(rows[i])
+    end
+    s
+end
+@kernel rowbounds_reads(x::V, y::V, k::Int, ks::Vector{Int}, use::Bool) = begin
+    rows = map(v -> v .* y, x)
+    # As many rows as entries are positive: a number that is data.
+    some = map(v -> v .* y, x[x .> 0])
+    rowk = sum(rows[k])
+    row2 = sum(rows[2])
+    getk = sum(getindex(rows, k))
+    armk = use ? sum(rows[k]) : -1.0
+    livek = rowbounds_live(rows, k)
+    somek = sum(some[k])
+    some1 = sum(some[1])
+    someend = sum(some[end])
+    rowks = sum(map(sum, rows[ks]))
+    getks = sum(map(sum, getindex(rows, ks)))
+    armks = use ? sum(map(sum, rows[ks])) : -1.0
+    someks = sum(map(sum, some[ks]))
+    # Two checks with different messages: the first that fails is reported.
+    early = y[k] + sum(map(sum, some[ks]))
+    late = sum(map(sum, some[ks])) + y[k]
+    # Every index names a row.
+    each = rowbounds_loop(rows)
+    eachsome = rowbounds_loop(some)
+    mapeach = sum(map(i -> sum(rows[i]), eachindex(rows)))
+    mapsome = sum(map(i -> sum(some[i]), eachindex(some)))
+    doteach = sum((i -> sum(rows[i])).(eachindex(rows)))
+    dotsome = sum((i -> sum(some[i])).(eachindex(some)))
+    compeach = sum([sum(rows[i]) for i in eachindex(rows)])
+    compsome = sum([sum(some[i]) for i in eachindex(some)])
+    nestsome = sum(map(i -> sum([sum(some[i]) * sum(some[j]) for j in eachindex(some)]), eachindex(some)))
+    # Another index of such a map can miss, and its last elements repeat one that Julia reads.
+    before = sum(map(i -> i > 1 ? sum(some[i - 1]) : 0.0, eachindex(some)))
+    odd = sum(map(i -> sum(rows[2 * i - 1]), eachindex(some)))
+    entries = x[x .> 0]
+    plain = sum(map(i -> entries[i], eachindex(entries)))
+    dotplain = sum((i -> entries[i]).(eachindex(entries)))
+    # Indices with a name. `short` can have fewer entries than `entries` stores.
+    ids = eachindex(entries)
+    idr = eachindex(some)
+    idf = eachindex(rows)
+    short = y[1:2]
+    named = sum(map(i -> sqrt(entries[i]) * short[i], ids)) + sum(map(i -> entries[i]^2, ids))
+    dotnamed = sum((i -> sqrt(entries[i]) * short[i]).(ids)) + sum(ids)
+    compnamed = sum([sqrt(entries[i]) * short[i] for i in ids]) + sum(ids)
+    given = rowbounds_given(entries, short, ids) + rowbounds_given(entries, short, eachindex(entries))
+    oddnamed = sum(map(i -> x[2 * i - 1], ids)) + sum(ids)
+    missnamed = sum(map(i -> sum(some[i + 1]), idr)) + sum(idr)
+    rowsnamed = sum(map(i -> sum(some[i]), idr)) + sum([sum(some[i]) for i in idr]) + sum((i -> sum(some[i])).(idr))
+    fullnamed = sum(map(i -> sum(rows[i]), idf)) + sum([sum(rows[i]) for i in idf]) + sum((i -> sum(rows[i])).(idf))
+    walked = rowbounds_walk(rows, idf)
+    walksome = rowbounds_walk(some, idr)
+    # The inner `i` is another index.
+    nested = sum(map(i -> sum([sum(rows[i]) for i in ks]) + sum(rows[i]), idf))
+    # The indices of another array.
+    mapx = sum(map(i -> sum(rows[i]), eachindex(x)))
+    ends = sum(rows[1]) + sum(rows[end]) + sum(rows[begin])
+end
+const HAVE = (:x, :y, :k, :ks, :use)
+const CHECKED = (:rowk, :row2, :getk, :armk, :livek, :somek, :some1, :someend, :rowks, :getks, :armks, :someks, :early, :late)
+const PROVED = (:each, :eachsome, :mapeach, :mapsome, :doteach, :dotsome, :compeach, :compsome, :nestsome, :rowsnamed, :fullnamed, :walked)
+const NAMED = (:named, :dotnamed, :compnamed, :given)
+const OTHERS = (:mapx, :before, :odd, :plain, :dotplain, :ends, :oddnamed, :missnamed, :nested, :walksome)
+rowbounds_source(mode, want) = mode === :chains ?
+    jax_source(rowbounds_reads; have = HAVE, functions = (; density = want), plate_layout = :chains) :
+    jax_source(rowbounds_reads; have = HAVE, functions = (; density = want), runtime_checks = mode,
+        (mode === :nan ? (; rejecting = (:density,)) : (;))...)
+# The checks of the module's own functions, without those of its helpers.
+index_checks(src) = count("\"BoundsError: index outside", src.text)
+
+@testset "an index that can miss has one check, one that cannot has none" begin
+    for want in CHECKED
+        src = rowbounds_source(:raise, want)
+        @test (want, index_checks(src), jax_has_checks(src)) == (want, want in (:early, :late) ? 2 : 1, true)
+    end
+    for want in PROVED
+        src = rowbounds_source(:raise, want)
+        @test (want, index_checks(src), jax_has_checks(src)) == (want, 0, false)
+    end
+    # That of `walksome` is of the position in `ids`, not of the row.
+    for want in (:mapx, :oddnamed, :missnamed, :nested, :walksome)
+        @test (want, index_checks(rowbounds_source(:raise, want))) == (want, 1)
+    end
+    # The first and the last row are missing only from a table without rows.
+    src = rowbounds_source(:raise, :ends)
+    @test index_checks(src) == 0 && jax_has_checks(src)
+    # A JAX without our fork imports that module, and none that checks an index.
+    for mode in (:nan, :checkify)
+        @test !occursin("\n    raise ImportError(", rowbounds_source(mode, :ends).text)
+        @test occursin("\n    raise ImportError(", rowbounds_source(mode, :rowks).text)
+    end
+end
+
+const DRIVER = raw"""
+import importlib, logging, math, sys
+import jax, jax.numpy as jnp, numpy as np
+jax.config.update("jax_enable_x64", True)
+from jax.experimental import checkify
+sys.path.insert(0, sys.argv[1])
+# JAX logs each error of a callback before it raises it.
+logging.disable(logging.CRITICAL)
+from cases import CASES
+
+
+def raised(call):
+    # The call's value, or None where it raises the error of an index.
+    try:
+        value = jax.block_until_ready(call())
+        jax.effects_barrier()
+    except Exception as e:
+        assert "BoundsError" in str(e), e
+        return None
+    return value
+
+
+def outcome(module, mode, f, args):
+    # The value, or None for the error of an index as this mode reports it.
+    if mode in ("raise", "chains"):
+        value = raised(lambda: f(*args))
+        assert value is None or not math.isnan(value)
+        return None if value is None else float(value)
+    if mode == "nan":
+        value, _, status = f(*args)
+        if int(status) == 0:
+            return float(value)
+        assert math.isnan(value) and int(status) > 0, (value, status)
+        try:
+            module.raise_failed(int(status))
+        except RuntimeError as e:
+            assert "BoundsError: " in str(e), e
+            return None
+        raise AssertionError(f"status {status} has no error")
+    error, value = f(*args)
+    message = error.get()
+    assert message is None or "BoundsError" in message, message
+    return float(value) if message is None else None
+
+
+def callee(module, mode):
+    if mode == "nan":
+        return module.checked_value_and_grad(module.density)
+    return module.density if mode in ("raise", "chains") else checkify.checkify(module.density)
+
+
+wrong = []
+for name, mode, cases in CASES:
+    module = importlib.import_module(f"{name}_{mode}")
+    f = callee(module, mode)
+    jitted = jax.jit(f)
+    for (x, y, k, ks, use), want in cases:
+        args = (jnp.array(x, float), jnp.array(y, float), k, jnp.array(ks, int), use)
+        for g in (f, jitted) if mode == "raise" and name in ("rowk", "rowks", "someks") else (jitted,):
+            got = outcome(module, mode, g, args)
+            if not (got is None if want is None else got is not None and abs(got - want) < 1e-12):
+                wrong.append((name, mode, "jit" if g is jitted else "eager", x, y, k, ks, use, got, want))
+assert not wrong, "\n".join(map(str, wrong))
+
+# An entry that the mask leaves out reaches no gradient: it is that of the others alone.
+x, y, ks = jnp.array([2.0, -1.0, 3.0]), jnp.array([0.5, 2.0, 1.0]), jnp.array([1, 1])
+for name in ("named", "dotnamed", "compnamed", "given"):
+    slope = jax.grad(importlib.import_module(f"{name}_raise").density)
+    few = slope(x[jnp.array([0, 2])], y, 1, ks, True)
+    np.testing.assert_allclose(slope(x, y, 1, ks, True), [few[0], 0.0, few[1]], err_msg=name)
+    np.testing.assert_array_equal(slope(-abs(x), y, 1, ks, True), jnp.zeros(3), err_msg=name)
+
+# One lane of a map misses; the others keep their values, and valid indices their gradients.
+x, y, ks = jnp.array([2.0, 2.5, -7.0]), jnp.array([0.5, 2.0, 1.0]), jnp.array([1, 3])
+rowk, rowks = (importlib.import_module(f"{name}_nan") for name in ("rowk", "rowks"))
+value, grads, status = jax.jit(jax.vmap(lambda k: rowk.checked_value_and_grad(rowk.density)(x, y, k, ks, True)))(jnp.array([1, 0, 3, 4]))
+np.testing.assert_allclose(value, [7.0, np.nan, -24.5, np.nan])
+assert [int(s) != 0 for s in status] == [False, True, False, True], status
+value, grads, status = jax.jit(jax.vmap(lambda k: rowks.checked_value_and_grad(rowks.density)(x, y, 1, k, True)))(jnp.array([[1, 3], [1, 0], [2, 2], [4, 1]]))
+np.testing.assert_allclose(value, [-17.5, np.nan, 17.5, np.nan])
+assert [int(s) != 0 for s in status] == [False, True, False, True], status
+for k in (1, 2, 3):
+    np.testing.assert_allclose(jax.grad(rowk.density)(x, y, k, ks, True), 3.5 * np.eye(3)[k - 1])
+np.testing.assert_allclose(jax.grad(rowks.density)(x, y, 1, ks, True), [3.5, 0.0, 3.5])
+# Both indices miss: the error is that of the read Julia runs first.
+for name, first in (("early", "outside array axis 1"), ("late", "outside selected row")):
+    f = importlib.import_module(f"{name}_raise").density
+    for g in (f, jax.jit(f)):
+        try:
+            jax.block_until_ready(g(x, y, 0, jnp.array([0, 1]), True)), jax.effects_barrier()
+        except Exception as e:
+            assert first in str(e), (name, e)
+        else:
+            raise AssertionError(name)
+print("row bounds as in Julia")
+"""
+python(x::Bool) = x ? "True" : "False"
+python(::Nothing) = "None"
+python(x::Real) = repr(x)
+python(x::AbstractVector) = "[" * join(map(python, x), ", ") * "]"
+python(x::Tuple) = "(" * join(map(python, x), ", ") * ",)"
+if !rk_jax_available()
+    @test_skip "RK_JAX_PYTHON not set"
+else
+    @testset "each index as in Julia" begin
+        tables = ([2.0, 2.5, -7.0], [-2.0, -2.5, -7.0], [2.0], Float64[])
+        indices = [(k, ks) for (k, ks) in ((1, [1, 1]), (2, [2, 1]), (3, [1, 3]), (0, [1, 0]), (-1, [-1, 1]), (4, [4, 1]), (1, Int[]))]
+        mktempdir() do dir
+            lines = String[]
+            for want in (CHECKED..., PROVED..., NAMED..., OTHERS...)
+                f = prepare(rowbounds_reads; have = HAVE, want)
+                cases = String[]
+                # Each shape compiles once more: rows without entries and no indices where they matter.
+                for x in tables, y in (want in (:rowk, :rowks) ? ([0.5, 2.0, 1.0], Float64[]) : ([0.5, 2.0, 1.0],)),
+                    (k, ks) in indices, use in (want in (:armk, :armks) ? (true, false) : (true,))
+                    isempty(ks) && !(want in (:rowks, :getks, :armks, :someks)) && continue
+                    value = try
+                        f(x, y, k, ks, use)
+                    catch e
+                        e isa BoundsError || rethrow()
+                        nothing
+                    end
+                    push!(cases, "(" * python((x, y, k, ks, use)) * ", " * python(value) * ")")
+                end
+                for mode in (want in (:somek, :someks) ? (:raise, :nan, :chains, :checkify, :debug_check) :
+                             want in (:rowk, :rowks) ? (:raise, :nan, :checkify, :debug_check) :
+                             want === :some1 ? (:raise, :nan, :chains) :
+                             want in (CHECKED..., :before, :odd) ? (:raise, :nan) : (:raise,))
+                    write(joinpath(dir, "$(want)_$mode.py"), rowbounds_source(mode, want))
+                    push!(lines, "(\"$want\", \"$mode\", [" * join(cases, ", ") * "]),")
+                end
+            end
+            write(joinpath(dir, "cases.py"), "CASES = [\n" * join(lines, "\n") * "\n]\n")
+            write(joinpath(dir, "driver.py"), DRIVER)
+            @test rk_jax_passes(`$(joinpath(dir, "driver.py")) $dir`)
+        end
+    end
+end
+end

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.59
+
+- **Fixed:** `rows[k]` and `rows[ks]` of rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raise `BoundsError` for an index outside them. Before,
+  the module read another row or gave zero. Where a mask selects the rows, as those of
+  `x[x .> 0]`, the selected ones count. Writes `rows[k] = v` and slices `rows[1:k]`
+  still have no such check. Regenerate affected modules.
+- **Fixed:** with `s = x[x .> 0]`, a read `s[i]` in a `map`, a broadcast, a comprehension or
+  `sum(f, eachindex(s))` over `eachindex(s)` or `axes(s, 1)` raised `BoundsError` though
+  every index exists. This also holds where the indices have a name or a function gets them.
+- **Fixed:** with `plate_layout = :chains`, a read of such selected rows failed while JAX
+  traced it where `x` is empty, also in a branch that is not taken.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module whose only read is
+  `rows[ks]` now has a check, so it needs our JAX fork and refuses other JAX on import. A
+  module whose only reads of rows are `rows[i]` in a loop, a `map`, a broadcast or a
+  comprehension over `eachindex(rows)` has none any more and imports there. With
+  `ids = eachindex(rows)` this holds too, except for a loop `for i in ids` where a mask
+  selects the rows. That loop, `rows[ids]`, a `map` over `collect(ids)`, and a `map` over
+  `1:length(rows)` where a mask selects the rows keep a check that always holds, and with
+  it the need for the fork.
+
 ## 0.1.58
 
 - `jax_source` records when a subject checkpoint contains a scan with a
