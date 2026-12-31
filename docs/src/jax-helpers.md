@@ -14,8 +14,7 @@ normally explicit arguments; a helper carrying loop bounds or reading scan
 history stays nested to preserve bounds and history analysis. Nested plate
 cells and scan steps are named after the authored values they compute.
 
-A helper translates from recorded source when available: `@traceable` records
-it; trailing Vararg arguments (`args...`, `args::Vararg{T,N}`) read as a
+`@traceable` records a helper's source; trailing Vararg arguments (`args...`, `args::Vararg{T,N}`) read as a
 tuple, folded by `sum`/`prod(f, t; init)` over their fixed length; `for`
 becomes `jax.lax.fori_loop`, `if` becomes `jax.lax.cond`, and `A[i] = v`
 becomes `A.at[i].set(v)`, converting `v` to `A`'s element type. Loops and
@@ -25,12 +24,12 @@ values (`s == 0 && x == m ? 1.0 : s`) is `jnp.where`, while any arm that
 computes stays lazy. Trace-time conditions (shape or literal tests) become
 Python's `if`, so `n == k || throw(...)` reads `if not (n == k): raise
 ValueError(...)`. A conditional opens no scope, so a local first assigned in
-its arms is defined after it (0.1.621 and later): every arm that completes
+its arms is defined after it: every arm that completes
 assigns it, and the branch returns it with the outer locals its arms assign.
 Reading one that some path leaves unassigned, where Julia raises
 `UndefVarError`, raises `JAXEmissionError`. Plain lowered helpers support
-straight-line code, terminal forward branches, size guards, immutable closures
-and `Base.afoldl`.
+straight-line code, terminal forward branches, size guards, immutable closures,
+`Base.afoldl` and `for` loops without `break` or `return` (ReactiveKernelsJAX 0.1.54).
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 `prepare_data` uses the same translation.
 

@@ -14914,7 +14914,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
-    _own_bound_return!(native_ast, recipes)
+    _own_bound_return!(native_ast, recipes, lowered_plan)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)

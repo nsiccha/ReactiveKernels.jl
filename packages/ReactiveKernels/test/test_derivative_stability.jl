@@ -84,6 +84,19 @@ end
     total::Float64 = sum(abs2, view(A, 1:2:5, :) * z)
 end
 
+# The cells of one tile times a shared integer matrix.
+@kernel integer_plate(q::Vector{Vector{Float64}}, A::Matrix{Int}, θ::Vector{Float64}) = begin
+    total::Float64 = sum(plate(q) do x
+        sum(A * (θ .* x))
+    end)
+end
+
+@kernel integer_products(X::Matrix{Float64}, A) = begin
+    left = X * transpose(A)
+    right = transpose(A) * transpose(X)
+    total::Float64 = sum(abs2, left) + sum(abs2, right)
+end
+
 @kernel quadratic(q::Vector{Float64}, scale::Float64) = begin
     total::Float64 = scale * sum(abs2, q) / 2
     return total
@@ -488,6 +501,43 @@ end
         expected[1:2:5, :] = 2 * (rows * z) * transpose(z)
         @test gradient[1] ≈ expected
         @test gradient[2] ≈ 2 * transpose(rows) * (rows * z)
+    end
+end
+
+# On Julia 1.10 Base's product of two dense matrices of element types BLAS
+# does not take, such as numbers times integers, dispatches its inner call at
+# run time, and the strict check refused the gradient (snag
+# `reverse-gradient-eb4c27d8`: a batched plate's tile, the cells' vectors times
+# a shared integer matrix). RK makes the product itself, in the native body and
+# in a NonAllocatingKernel's step.
+@testset "strict gradient of a matrix product with integers" begin
+    rounded(n) = [Float64[(3i + 5r) % 7 - 3 for i in 1:n] for r in 1:40]
+    # A shared dimension of more than one block of 36, and a cell shape of 3.
+    for n in (3, 40)
+        A = [(i + 2j) % 3 - 1 for i in 1:n, j in 1:n]
+        θ, q = Float64[isodd(j) ? 2 : -1 for j in 1:n], rounded(n)
+        kernel = prepare(integer_plate; exemplars = (q, A, θ))
+        @test ReactiveKernels._runs_batched_plates(kernel)
+        prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, q, A, θ;
+            active = :θ, type_stability = :error)
+        @test isempty(ad_derivative_report(prepared, q, A, θ).unstable)
+        value, gradient = ad_value_and_gradient(prepared, q, A, θ)
+        # Whole numbers: no sum is rounded.
+        @test value == sum(sum(A * (θ .* x)) for x in q)
+        @test gradient == vec(sum(A; dims = 1)) .* sum(q)
+    end
+    X = [sin(i + 2j) for i in 1:5, j in 1:3]
+    allocating = prepare(integer_products; want = :total)
+    for A in ([1 0 2; 0 -1 1; 3 1 0], BitMatrix([1 0 1; 0 1 1; 1 1 0])),
+        kernel in (allocating, prepare_nonallocating(allocating, X, A))
+
+        left, right = X * transpose(A), transpose(A) * transpose(X)
+        prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, X, A;
+            active = :X, type_stability = :error)
+        @test isempty(ad_derivative_report(prepared, X, A).unstable)
+        value, gradient = ad_value_and_gradient(prepared, X, A)
+        @test value ≈ sum(abs2, left) + sum(abs2, right)
+        @test gradient ≈ 2 * left * A + 2 * transpose(A * right)
     end
 end
 
