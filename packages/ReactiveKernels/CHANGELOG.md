@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.514
+
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slopes in
+  the start time and in every output time where the right-hand side jumps at a
+  fixed time. The slopes in the start time and the last output time were wrong
+  there, without an error. They now come from the right-hand side at those times.
+  At the start and at the last output its limit from inside the solve counts.
+- One call for value and gradient of these solves returns the value of the plain
+  call, and every slope that exists, where the right-hand side is not finite at an
+  output, such as `(t^2 - c^2) / (t - c)` at `t = c`. It returned `NaN` or threw.
+- An output time in which the solution has no slope, or none that the values beside
+  it confirm, has the slope `NaN`. The value and all other slopes are right. At the
+  start time the gradient throws `ReactiveKernels.ODESolveFailure` with the return
+  code `:UnconfirmedSlope` instead.
+
 ## 0.2.513
 
 - **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
