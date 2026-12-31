@@ -49,7 +49,24 @@ function value_in_place!(b::Builder, g::InPlace, x)
     T <: g.type || refuse("it takes a ", g.type, " and gets a ", T)
     names = copy(g.scope.names)
     names[g.argument] = x
-    lower!(b, Scope(names, g.scope.mod, g.body, Symbol[], copy(g.scope.hidden)), g.body)
+    before = length(b.steps)
+    value = lower!(b, Scope(names, g.scope.mod, g.body, Symbol[], copy(g.scope.hidden)), g.body)
+    results = Any[whole(a) for a in leaves(value) if a isa Union{Symbol,Each,Column}]
+    loses_an_error(b, b.steps[before+1:end], results) && refuse("it works out something that can throw and that nobody reads")
+    value
+end
+"Whether one of `steps` can throw and is dropped, as `results` do not need it. Julia runs it, and throws."
+function loses_an_error(b::Builder, steps, results)
+    kept = Dict{Symbol,Any}(n => s for s in live(Block(steps, results)) for n in results_of(s))
+    any(steps) do s
+        # What is noted beside another step runs nothing of its own.
+        s isa KnownStep && return false
+        k = findfirst(n -> haskey(kept, n), results_of(s))
+        k === nothing && return can_throw(b, s)
+        s isa Choice || return false
+        now = kept[results_of(s)[k]]
+        loses_an_error(b, s.yes.steps, now.yes.results) || loses_an_error(b, s.no.steps, now.no.results)
+    end
 end
 """
 What the names in the body of `g` stand for in the code around it, each value once. Refused where the gradient flows through
@@ -106,12 +123,14 @@ function each_in_a_loop!(b::Builder, g::InPlace, x)
         passes, entry = each_entry!(inner, x)
         array = Ref{Any}(nothing)
         loop!(inner, passes, Symbol[], Any[]) do body, k, _
-            body.definitions[k] = AnyOrder(Symbol[x])
+            filled = Symbol[]
+            body.definitions[k] = AnyOrder(Symbol[x], filled)
             value = value_in_place!(body, g, entry(body, k, :entry))
             T = atom_type(body, value)
             T <: AbstractFloat && isconcretetype(T) || refuse("it gives a ", T)
             refuse_own_entries(b, Vector{T}, "for what " * IN_PLACE * " gives")
             array[] = write_instead!(inner, fill, zero(T), passes)
+            push!(filled, array[])
             store!(body, array[], value, Any[k])
             Any[]
         end
@@ -125,17 +144,19 @@ The call of `head` with `args`, of which one is a function written in place. Jul
 function, which no method of the author's can name. One for any `Function` can run, so these are asked about, as `own_way`
 has it, with `identity` in its place.
 """
-function call_in_place!(b::Builder, s::Scope, head, args, keywords, dotted::Bool)
+function call_in_place!(b::Builder, s::Scope, head, args, keywords, dotted::Bool; summed::Bool = false)
     here = string("the call of `", head, "` with ", IN_PLACE)
     G = typeof(identity)
     ex = first(args)
     !dotted && isempty(keywords) && length(args) == 2 && Meta.isexpr(ex, :->) && !Meta.isexpr(args[2], :->) || refuse(here)
     # The result of a branch, as in `f = ok ? sum : error()`, is no function that `callee` knows, whatever its type is.
     f, ref = callee(b, s, head)
-    f in (sum, maximum, minimum, map, ntuple) || refuse(here)
+    any(g -> f === g, (sum, maximum, minimum, map, ntuple)) || refuse(here)
     ref isa GlobalRef && !isconst(ref.mod, ref.name) && refuse(here, ", where `", head, "` is a global variable and no constant")
     in_step(s, args[2]) === nothing || refuse(here, " over a `", nameof(in_step(s, args[2])), "`")
     try
+        # Julia works out each part, also one that nobody reads. The gradient would drop that part, with the error it throws.
+        f === ntuple && !summed && refuse("it is taken inside `sum(...)` alone, which reads each part")
         f === ntuple && return ntuple_in_place!(b, s, ex, args[2], G)
         b.in_cells && refuse("it stands in the cell of a plate")
         x = named_array!(b, lower!(b, s, args[2]))
@@ -174,23 +195,17 @@ function ntuple_in_place!(b::Builder, s::Scope, ex, count, G)
     refuse_an_own_way(b, ntuple, G, Any[N])
     g = function_in_place(b, s, ex)
     captured(b, g, n)
-    all_or_none!(b, Any[value_in_place!(b, g, k) for k in 1:n])
+    Parts(Any[value_in_place!(b, g, k) for k in 1:n])
 end
-"""
-The tuple of `values`, where Julia works out each of them before any is read. A step that nobody reads is dropped, and with it
-the error it throws: of `ntuple(i -> q[i], 3)[1]` for a `q` with two entries. So each part waits for those that can throw.
-"""
-function all_or_none!(b::Builder, values)
-    ends = findfirst(v -> never(b, v), values)
-    ends === nothing || return values[ends]
-    check = nothing
-    for a in leaves(Parts(values))
-        a isa Union{Symbol,Each,Column} || continue
-        # What was written outside of this branch, or is an input, is not asked about.
-        steps = live(Block(b.steps, Any[whole(a)]))
-        isempty(steps) || any(step -> can_throw(b, step), steps) || continue
-        a isa Symbol || refuse_without_loop("a part of a tuple that can fail, in the cell of a plate")
-        check = check === nothing ? a : write!(b, after, a, check; base = :check)
-    end
-    Parts(Any[v === check ? v : checked!(b, v, check) for v in values])
+"The call of `ntuple` with a function written in place that `x` is, without its `do`, or `nothing`."
+function tuple_in_place(s::Scope, x)
+    call = Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) ? without_do(x) : x
+    Meta.isexpr(call, :call) && named_function(s, call.args[1]) === ntuple && any(a -> Meta.isexpr(a, :->), call.args) ? call : nothing
+end
+"`sum(ntuple(g, n))`, which reads each part."
+function sum_of_tuple!(b::Builder, s::Scope, head, call)
+    args, keywords, _ = by_keyword(call.args[1], call.args[2:end])
+    parts = call_in_place!(b, s, call.args[1], args, keywords, false; summed = true)
+    f, ref = callee(b, s, head)
+    apply!(b, f, ref, Any[parts], false)
 end

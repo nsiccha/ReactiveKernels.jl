@@ -5,11 +5,14 @@
 
 """
 What `definitions` says of the position of a loop over all entries of `arrays`, whose
-passes may run in any order.
+passes may run in any order. `filled` are arrays of the gradient's own with an entry for each
+pass, which it did not make with `zeros`.
 """
 struct AnyOrder
     arrays::Vector{Symbol}
+    filled::Vector{Symbol}
 end
+AnyOrder(arrays) = AnyOrder(arrays, Symbol[])
 """
 What `definitions` says of an array of zeros that the gradient makes itself: it has an entry
 for each one of the array `other`, or for each of `other` passes.
@@ -78,8 +81,9 @@ end
 has_positions_from_one(T) = T <: Vector || T <: SubArray{<:Any,1,<:Vector,<:Tuple{UnitRange{Int}}}
 has_each_pass(b::Builder, l::Loop, x) = x in b.definitions[l.position].arrays || made_for_each_pass(b, l, x)
 function made_for_each_pass(b::Builder, l::Loop, x)
+    x in b.definitions[l.position].filled && return true
     made = get(b.definitions, x, nothing)
-    made isa Statement && return made.f in (zeros, fill) && !made.dotted && length(made.args) == 2 && last(made.args) === l.passes
+    made isa Statement && return made.f === zeros && !made.dotted && length(made.args) == 2 && last(made.args) === l.passes
     made isa AsLongAs && (made.other === l.passes || made.other isa Symbol && has_each_pass(b, l, made.other))
 end
 # With an error that C++ can say as well.

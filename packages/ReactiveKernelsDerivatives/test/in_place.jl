@@ -31,15 +31,15 @@ const OTHERS = [
     :(begin; c = 2.0 * q[1]; a = sum(t -> t * c, x); c = 3.0; a * c; end), :(begin; c = q[1]; c = c * q[2]; sum(t -> t * c, x); end),
     # Names of its own.
     :(sum(t -> (u = t^2; u * x[1]), q)), :(sum(t -> (t = 2.0 * t; t * q[1]), q)), :(sum(t -> let u = t * q[2]; u^2; end, q)),
-    :(sum((t::Float64) -> t * q[1], q)), :(sum(i::Int -> q[i] * x[i], 1:3)), :(sum(_ -> q[1], x)), :(sum(t -> 2.0, x) * q[1]),
+    :(sum((t::Float64) -> t * q[1], q)), :(sum(i::Int -> q[i] * x[i], 1:3)), :(sum(_ -> q[1], x)),
     # A side that throws for the entries that do not take it.
     :(sum(t -> t > 0 ? log(t) * q[1] : t, x)), :(sum(t -> t > 0 ? log(t) : t, q)),
     :(sum(i -> q[i] * WEIGHTS[i], eachindex(q))), :(sum(i -> q[4 - i] * q[i], 1:3)), :(sum(i -> q[i] * x[i], 2:3)), :(sum(t -> t * q[1], view(q, 2:3))),
     :(minimum(t -> t * q[1], q)), :(maximum(i -> q[i] * x[i], 1:3)), :(minimum(t -> -abs(t), q)),
     :(sum(map(t -> t, q) .* x)), :(sum(map(t -> t * q[2], x) .* q)), :(sum(abs2, map(t -> t * q[2], q))), :(sum(map(t -> exp(t) / x[1], q))),
     :(begin; v = map(t -> t * q[3], q); sum(v) * v[2]; end), :(sum(q) do t; t * q[1]; end),
-    :(sum(ntuple(i -> q[i] * x[i], Val(3)))), :(begin; p = ntuple(i -> q[i]^i, 2); p[1] * p[2]; end), :(sum(abs2, ntuple(i -> q[i] * x[1], 3))),
-    :(sum(t -> t * q[1], q) + sum(t -> t * q[2], q) * sum(t -> t^2, x)), :(x[1] > 0 ? sum(t -> t^2, q) : q[1]),
+    :(sum(ntuple(i -> q[i] * x[i], Val(3)))), :(sum(ntuple(3) do i; q[i]^i; end)), :(sum(ntuple(i -> i == 2 ? q[i] * x[1] : q[1], 3))), :(sum(t -> sum(ntuple(i -> t^i, 3)), q)),
+    :(sum(t -> t * q[1], q) + sum(t -> t * q[2], q) * sum(t -> t^2, q)), :(x[1] > 0 ? sum(t -> t^2, q) : q[1]),
 ]
 const POINTS = (([0.5, -0.8, 1.5], [0.3, 0.7, -0.2]), ([-2.0, 0.25, 0.5], [0.4, -0.1, 1.1]), ([0.5, -0.8, 1.5], [0.3, 0.7, -0.2]))
 
@@ -92,8 +92,8 @@ end
     none, one_ = Float64[], [2.0]
     # Julia has no sum of nothing for such a function, also where that reads an array without an entry.
     for line in (:(sum(t -> t^2, q)), :(sum(t -> t^2 * q[1], q)), :(maximum(t -> t^2, q))), run in (prepare(gradient_in(Named, line)), prepare_nonallocating(gradient_in(Named, line), one_, one_))
-        @test_throws Exception plain_in(Named, line)(none, one_)
-        @test_throws Exception Base.invokelatest(run, none, one_)
+        @test_throws ArgumentError plain_in(Named, line)(none, one_)
+        @test_throws ArgumentError Base.invokelatest(run, none, one_)
         @test isfinite(first(Base.invokelatest(run, one_, one_)))
     end
     @test_throws "reducing over an empty collection" Base.invokelatest(prepare(gradient_in(Named, :(sum(t -> t^2 * q[1], q)))), none, one_)
@@ -107,25 +107,27 @@ end
 end
 
 # What Julia works out before it calls, or beside what is read, can throw. A gradient that drops the step gives a number there.
-@testset "an error that Julia throws is not lost: $line" for (line, good, bad) in (
-        (:(begin; y = x[1] > 0 ? q : error("op"); sum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
-        (:(begin; y = x[1] > 0 ? q : error("op"); maximum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
-        (:(begin; x[1] > 0 || error("op"); f = sum; f(t -> t^2, q); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
-        (:(length(map(t -> log(t), q)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0])),
-        (:(length(map(t -> log(t) * q[2], x)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
-        (:(begin; p = ntuple(i -> q[i], 3); p[1]; end), ([0.5, 2.0, 1.0], [1.0]), ([0.5, 2.0], [1.0])),
-        (:(begin; p = ntuple(i -> i == 1 ? q[1] : log(x[1]), 2); p[1]; end), ([0.5], [1.0]), ([0.5], [-1.0])),
-        (:(begin; c = log(x[1]); p = ntuple(i -> i == 1 ? q[1] : c, 2); p[1]; end), ([0.5], [1.0]), ([0.5], [-1.0])),
-        (:(sum(t -> ntuple(i -> i == 1 ? t : log(t), 2)[1], q)), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0])))
+@testset "an error that Julia throws is not lost: $line" for (line, good, bad, E) in (
+        (:(begin; y = x[1] > 0 ? q : error("op"); sum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
+        (:(begin; y = x[1] > 0 ? q : error("op"); maximum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
+        (:(begin; x[1] > 0 || error("op"); f = sum; f(t -> t^2, q); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
+        (:(length(map(t -> log(t), q)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0]), DomainError),
+        (:(length(map(t -> log(t) * q[2], x)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), DomainError),
+        # On a line of its own a call throws, though nobody reads it.
+        (:(begin; map(t -> log(t), q); q[1]; end), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0]), DomainError),
+        (:(begin; map(q) do t; log(t); end; q[1]; end), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0]), DomainError),
+        (:(begin; sum(ntuple(i -> q[i], 3)); q[1]; end), ([0.5, 2.0, 1.0], [1.0]), ([0.5, 2.0], [1.0]), BoundsError),
+        (:(sum(ntuple(i -> q[i], 3))), ([0.5, 2.0, 1.0], [1.0]), ([0.5, 2.0], [1.0]), BoundsError))
     f, g = plain_in(Named, line), gradient_in(Named, line)
-    @test_throws Exception f(bad...)
+    @test_throws E f(bad...)
     for run in (prepare(g), prepare_nonallocating(g, good...))
         value, slopes = Base.invokelatest(run, good...)
+        kept = (value, copy(slopes))
         @test value ≈ f(good...) && close_to(slopes, difference(f, good, 1); tolerance = 1e-8)
-        @test_throws Exception Base.invokelatest(run, bad...)
-        @test isequal(Base.invokelatest(run, good...), (value, slopes))
+        @test_throws E Base.invokelatest(run, bad...)
+        @test isequal(Base.invokelatest(run, good...), kept)
     end
-    @test_throws Exception Base.invokelatest(prepare(g; want = :q_bar), bad...)
+    @test_throws E Base.invokelatest(prepare(g; want = :q_bar), bad...)
 end
 
 @testset "what stays refused: $line" for (line, words) in (
@@ -142,7 +144,13 @@ end
         # How many parts there are would be data.
         :(sum(ntuple(i -> q[i]^2, length(q)))) => "it is taken for a number that stands there", :(sum(ntuple(i -> q[i]^2, 0))) => "it is taken for a number that stands there",
         :(sum((t::Int) -> t * 1.0, q)) => "it takes a Int64 and gets a Float64", :(sum(((a, b),) -> a, q)) => "it is read where it takes one name",
-        :(q[1] * sum(t -> t^2, x)) => "put it on a line of its own", :(sum(t -> t * q[1], q * q')) => "for the entries of a Matrix",
+        # A part that nobody reads can throw, and Julia works it out.
+        :(begin; p = ntuple(i -> q[i], 3); p[1]; end) => "it is taken inside `sum(...)` alone", :(length(ntuple(i -> q[i], 3)) * q[1]) => "it is taken inside `sum(...)` alone",
+        :(begin; p = ntuple(i -> q[i], 3); q[1]; end) => "it is taken inside `sum(...)` alone", :(sum(abs2, ntuple(i -> q[i], 3))) => "it is taken inside `sum(...)` alone",
+        # The same inside the function.
+        :(sum(t -> (u = log(t); 2.0 * t), q)) => "can throw and that nobody reads", :(sum(t -> t > 0 ? (u = log(t); t) : 2.0 * t, q)) => "can throw and that nobody reads",
+        :(sum(t -> (u = log(t); t * q[1]), x)) => "can throw and that nobody reads", :(sum(ntuple(i -> (u = log(x[i]); i == 1 ? u * q[1] : q[2]), 2))) => "can throw and that nobody reads",
+        :(q[1] * sum(t -> t^2, x)) => "put it on a line of its own", :(sum(t -> 2.0, x) * q[1]) => "put it on a line of its own", :(sum(t -> t * q[1], q * q')) => "for the entries of a Matrix",
         :(begin; s = 0.0; for k in 1:2; s += sum(t -> t * q[k], q); end; s; end) => "inside a loop", :(x[1] > 0 ? sum(t -> t * q[1], q) : q[1]) => "in a branch")
     @test_throws words gradient_in(Named, line)
 end
