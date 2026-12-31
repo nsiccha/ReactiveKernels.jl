@@ -94,6 +94,28 @@ _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
     _direct_operands(dest, ax, x.args)
 @inline _direct_operand(dest, ax, x) = false
 
+# A vector read as a matrix (`_matrix_reader`). Base's loop goes over a matrix
+# column by column, so over one row it starts again at every entry, and this
+# reader turns each pair of indices back into a place in the vector: a value of
+# `permutedims(v) .+ t` over 999 entries took 1.5 times as long as with an array
+# header. Where every operand has the destination's axes, the entries are read in
+# the same order by their place alone, in one vector loop.
+const _VectorAsMatrix = Base.ReshapedArray{<:Base.IEEEFloat,2,<:Vector,Tuple{}}
+@inline _prefer_direct(::_VectorAsMatrix) = true
+@inline _direct_indices(dest, bc) = _reads_vector_as_matrix(bc) && _reads_by_place(dest) &&
+    _reads_by_place(bc) ? eachindex(IndexLinear(), dest) : eachindex(bc)
+@inline _reads_vector_as_matrix(::_VectorAsMatrix) = true
+@inline _reads_vector_as_matrix(x::Base.Broadcast.Broadcasted) = _reads_vector_as_matrix(x.args)
+@inline _reads_vector_as_matrix(args::Tuple) =
+    _reads_vector_as_matrix(first(args)) || _reads_vector_as_matrix(Base.tail(args))
+@inline _reads_vector_as_matrix(x) = false
+@inline _reads_vector_as_matrix(::Tuple{}) = false
+@inline _reads_by_place(x::Base.Broadcast.Broadcasted) = _reads_by_place(x.args)
+@inline _reads_by_place(args::Tuple) = _reads_by_place(first(args)) && _reads_by_place(Base.tail(args))
+@inline _reads_by_place(::Tuple{}) = true
+@inline _reads_by_place(x::AbstractArray) = IndexStyle(x) === IndexLinear()
+@inline _reads_by_place(x) = true
+
 # A cell's calls with its scalar operands read once, before the loop, as Base
 # reads a `Ref` or a zero-dimensional array whatever the index.
 struct _DirectCall{F,A<:Tuple}
@@ -126,9 +148,9 @@ Base.@propagate_inbounds _direct_at(x::AbstractArray, I) = x[I]
 # scalar code (a toy Binomial-logit density took 246 ns there, 138 ns with
 # this barrier, before folding).
 @noinline function _materialize_direct!(dest, bc::Base.Broadcast.Broadcasted)
-    cell = _direct_hoist(bc)
-    _VECTOR_FOLDS[] == 1 ? _direct_fill_folded!(dest, cell, eachindex(bc)) :
-        _direct_fill!(dest, cell, eachindex(bc))
+    cell, indices = _direct_hoist(bc), _direct_indices(dest, bc)
+    _VECTOR_FOLDS[] == 1 ? _direct_fill_folded!(dest, cell, indices) :
+        _direct_fill!(dest, cell, indices)
 end
 @inline function _direct_fill!(dest, cell, indices)
     @inbounds @simd for I in indices

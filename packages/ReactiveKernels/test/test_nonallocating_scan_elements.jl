@@ -179,6 +179,55 @@ halving_reference(x, u) = sum(0.5^i * sum(x) + length(x) * u[i] for i in eachind
     @test k(x, u) != halving_reference(x, u)
 end
 
+# The row or matrix that such a step reads in place is read in one pass over the
+# vector where every operand has the result's axes. Base's loop, which starts again
+# in every column, stays for the rest.
+fill_bytes(dest, step, bc) = (MutatingFunctions.apply!!(dest, step, bc); @allocated MutatingFunctions.apply!!(dest, step, bc))
+@testset "a vector read as a matrix is read by its places alone" begin
+    BC, step = Base.Broadcast, RK._MaterializeStep()
+    direct(dest, bc) = RK._direct_broadcast(dest, BC.instantiate(bc))
+    linear(dest, bc) = RK._direct_indices(dest, BC.instantiate(bc)) isa AbstractUnitRange
+    v = [0.5, -0.0, NaN, 3.0, -Inf, 1.0e-300, 7.0, -2.5, 0.1, 4.0, 5.0, -6.0]
+    m = reshape(collect(1.0:12.0), 3, 4)
+    row, matrix = RK._matrix_reader(v, 1, Colon()), RK._matrix_reader(v, 3, 4)
+    one_pass = Any[
+        (row, BC.broadcasted(+, row, 0.25)),
+        (row, BC.broadcasted(*, 2.0, BC.broadcasted(-, row, transpose(v)))),
+        (matrix, BC.broadcasted(+, matrix, 0.25)),
+        (matrix, BC.broadcasted(muladd, matrix, m, fill(0.5))),
+        (matrix, BC.broadcasted(-, view(m, :, :), BC.broadcasted(abs, matrix))),
+        (matrix, BC.broadcasted(Base.literal_pow, RK._BroadcastConstant(^), matrix, RK._BroadcastConstant(Val(2)))),
+    ]
+    empty_row = RK._matrix_reader(Float64[], 1, Colon())
+    push!(one_pass, (empty_row, BC.broadcasted(+, empty_row, 1.0)))
+    single = RK._matrix_reader(Float32[1, 2, 3], 1, Colon())
+    push!(one_pass, (single, BC.broadcasted(+, single, 0.5f0)))
+    for (reader, bc) in one_pass
+        ready = BC.instantiate(bc)
+        expected = copyto!(similar(ready, eltype(reader)), ready)   # Base's loop
+        dest = similar(expected)
+        @test direct(dest, bc) && linear(dest, bc)
+        @test MutatingFunctions.apply!!(dest, step, bc) === dest
+        @test isequal(dest, expected)
+        @test fill_bytes(dest, step, bc) == 0
+    end
+    # An operand without linear indices, read in one loop at the result's own index.
+    turned = BC.broadcasted(+, matrix, transpose(reshape(collect(1.0:12.0), 4, 3)))
+    dest = zeros(3, 4)
+    @test direct(dest, turned) && !linear(dest, turned)
+    @test isequal(MutatingFunctions.apply!!(dest, step, turned), reshape(v, 3, 4) .+ transpose(reshape(1.0:12.0, 4, 3)))
+    # A stretched row keeps Base's loop, and so does one that is read while it is written.
+    wide = BC.broadcasted(+, RK._matrix_reader([1.0, 2.0, 3.0, 4.0], 1, Colon()), m)
+    @test !direct(zeros(3, 4), wide)
+    @test MutatingFunctions.apply!!(zeros(3, 4), step, wide) == [1.0 2.0 3.0 4.0] .+ m
+    data = collect(1.0:6.0)
+    shared = BC.broadcasted(+, RK._matrix_reader(data, 2, 3), 1.0)
+    @test !direct(reshape(data, 2, 3), shared)
+    @test MutatingFunctions.apply!!(reshape(data, 2, 3), step, shared) == reshape(2.0:7.0, 2, 3)
+    # Without such a reader nothing changes.
+    @test !direct(zeros(3, 4), BC.broadcasted(+, m, 1.0))
+end
+
 @testset "a name has a type when all its assignments agree" begin
     type(body, name; types = Dict{Symbol,Any}(:u => Vector{Float64}, :n => Int, :w => Vector{Int})) =
         RK._nonalloc_static_type(name, types, RK._nonalloc_all_definitions(body), (), ())
