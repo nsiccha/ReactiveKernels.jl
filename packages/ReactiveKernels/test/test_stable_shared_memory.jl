@@ -350,6 +350,27 @@ end
         sum(log.(m)) + sum(log.(n))
     end
 end
+# The same, where a `let` binds the definition.
+@kernel written_minus_in_let(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(2 .* x)
+        let n = 1 .- p
+            x[1] = 3.0
+            sum(log.(n))
+        end
+    end
+end
+@kernel written_alias_in_let(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(2 .* x)
+        let z = p
+            x[1] = 3.0
+            sum(log.(z))
+        end
+    end
+end
 @kernel written_typed(q::Vector{Float64}) = begin
     y = begin
         x = 2 .* q
@@ -375,6 +396,8 @@ end
     for prepared in PREPARERS
         @test prepared(written_minus)(copy(Q)) ≈ 2sum(lc, 4Q) rtol = 1e-14
         @test prepared(written_typed)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
+        @test prepared(written_minus_in_let)(copy(Q)) ≈ sum(lc, 4Q) rtol = 1e-14
+        @test prepared(written_alias_in_let)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
     end
 end
 

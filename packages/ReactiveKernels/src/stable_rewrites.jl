@@ -1182,15 +1182,17 @@ end
 
 # `authored` is the value with the names that the program gives its operands. `value` can read them
 # under names of their own (`_rw_keep_operands`), which hold the same arrays where no copy is needed.
-function _rw_define!(scope, name::Symbol, value, authored = nothing)
+function _rw_define!(scope, ctx::_RwContext, name::Symbol, value, authored = nothing)
+    arguments = _rw_argument_reads(ctx, value isa _RwRounding ? value.rhs : value, authored)
     # A name that a function of the body assigns can change with any call.
     unsteady = scope.writes.unsteady
     isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value) ||
-                           _rw_reads_any(unsteady, authored)) ||
+                           _rw_reads_any(unsteady, authored) || _rw_reads_any(unsteady, arguments)) ||
         (value = _RwOuter())
     _rw_set!(scope, name, value)
     _rw_index_reads!(scope, name, value, value isa _RwRounding ? value.rhs : value)
     _rw_index_reads!(scope, name, value, authored)
+    _rw_index_reads!(scope, name, value, arguments)
 end
 _rw_reads_any(names, ex) = ex isa Symbol ? ex in names :
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) && _any_of(a -> _rw_reads_any(names, a), ex.args)
@@ -2709,7 +2711,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
             # A definition reading an outer name the binding shadows no
             # longer reads what that name means inside.
             _rw_invalidate!(scope, name)
-            _rw_define!(scope, name, value, value isa _RwRounding ? value.raw : nothing)
+            _rw_define!(scope, ctx, name, value, value isa _RwRounding ? value.raw : nothing)
             value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
         end
         since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
@@ -3146,9 +3148,8 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
             # A rounding local goes with the definition of the value that it got.
-            arguments = _rw_argument_reads(value, ctx)
-            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition, T === nothing ? arguments : value) :
-                _rw_define!(scope, a[1], kept.definition, arguments === nothing ? value : Expr(:tuple, value, arguments))
+            kept === nothing || T !== nothing ? _rw_define!(scope, ctx, a[1], definition, T === nothing ? nothing : value) :
+                _rw_define!(scope, ctx, a[1], kept.definition, value)
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end
     end
@@ -3665,12 +3666,12 @@ function _rw_logistic_argument(ex, ctx::_RwContext)
     length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
 end
 
-# What `value` reads through such names, or `nothing` where it has none. The name can
-# hold a broadcast that is not computed yet, or a view, so a write into an array that
-# its own definition reads ends the definition of `value` too.
-function _rw_argument_reads(value, ctx::_RwContext)
+# What a definition reads through such names, or `nothing` where it has none. The name
+# can hold a broadcast that is not computed yet, or a view, so a write into an array
+# that its own definition reads ends each definition over that name too (`_rw_define!`).
+function _rw_argument_reads(ctx::_RwContext, value, authored)
     isempty(ctx.program.arguments::Set{Symbol}) && return nothing
-    reads = _rw_argument_reads!(Any[], value, ctx, false)
+    reads = _rw_argument_reads!(_rw_argument_reads!(Any[], value, ctx, false), authored, ctx, false)
     isempty(reads) ? nothing : Expr(:tuple, reads...)
 end
 function _rw_argument_reads!(reads, ex, ctx::_RwContext, inside::Bool)
@@ -4320,7 +4321,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions
-        _rw_define!(scope, name, value)
+        _rw_define!(scope, ctx, name, value)
     end
     body = _rw_expr(ast.args[2], ctx, scope)
     body isa Expr && body.head === :block || return ast
