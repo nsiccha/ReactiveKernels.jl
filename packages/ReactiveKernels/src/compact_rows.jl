@@ -26,7 +26,8 @@ _row_keys(x::AbstractMatrix, domain) = view(eachrow(x), domain)
 _row_projection(x::AbstractVector) = _bound_value_projection(x)
 _row_projection(x::AbstractMatrix) = _bound_array_contents
 
-function (::_DistinctRows{:indices})(domain, columns...)
+# Compiled for each column's type: a plate can read a vector and a matrix.
+function (::_DistinctRows{:indices})(domain, columns::Vararg{Any,N}) where {N}
     # An out-of-range position might not actually be read (a guard, or an
     # empty inner plate). Leave the check to the original cell, in order.
     if !all(x -> checkbounds(Bool, axes(x, 1), domain), columns)

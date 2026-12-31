@@ -366,6 +366,28 @@ end
     @test runwith(g, weights[:, 1:1]) ≈ vec(sum(full .* weights[g, 1:1]; dims = 2))
 end
 
+# A row can read data columns of different types.
+@kernel mixed_columns(x::Vector{Float64}, A::Matrix{Float64}, k::Vector{Int}, m::Int, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        values = plate(1:m) do j
+            return x[i] * A[i, j] + k[i]
+        end
+        return values
+    end
+    table = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+    result = table * w
+end
+
+@testset "rows that read columns of different types are type stable" begin
+    split = data_split(mixed_columns; data = (:x, :A, :k, :m), want = :result)
+    make = prepare(split.data; type_stability = :error)
+    x, A, k, w = [1.0, 2.0, 1.0, 1.0], [1.0 2.0; 3.0 4.0; 1.0 2.0; 1.0 2.0], [1, 1, 1, 2], [0.5, -1.0]
+    prepared = make(x, A, k, 2)
+    fields = NamedTuple{Tuple(split.prepared)}(prepared)
+    @test fields.table_index == [1, 2, 1, 3] && size(fields.table_compact) == (3, 2)
+    @test prepare(split.varying)(x, A, k, 2, w, prepared...) ≈ (x .* A .+ k) * w
+end
+
 # Steps between a table and its product that compute each row from the same
 # row: with data for all rows (`a`, `c`, `s`), with data of the row's own (`k`,
 # `x`, `g`), under a branch, and without a plate. `spread` reads all rows.

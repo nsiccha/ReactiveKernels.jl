@@ -31,6 +31,8 @@ are recorded in the git history only.
   `basis_compact` and `basis_index` in place of `basis`: regenerate a caller
   that lists them, or pass `compact_rows = false`. `cpp_data_split` needs
   ReactiveKernelsCpp 0.1.31.
+- **Fixed:** the data half of `data_split` was not type stable when the rows of
+  a data table read columns of different types, such as a vector and a matrix.
 
 ## 0.2.484
 
