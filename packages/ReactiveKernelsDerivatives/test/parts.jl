@@ -243,6 +243,71 @@ total_with(p, x) = p.a * x + p.b
     end
     lp::Float64 = sum(known) * q[1] + sum(known .* q[2])
 end
+# A plate over a tuple has a cell for each entry. As RKPPL writes the priors of several
+# parameters, beside vectors of constants.
+@kernel over_a_tuple(q::V, y::V) = begin
+    ab = (q[1], exp(q[2]))
+    location, scale = Float64[0.5, -1.0], Float64[10.0, 2.0]
+    cells = plate(ab, location, scale) do v, l, d
+        -((v - l) / d)^2 / 2 - log(d)
+    end
+    lp::Float64 = sum(cells) + sum(ab[1] .* y)
+end
+@kernel over_a_tuple_alone(q::V, y::V) = begin
+    cells = plate((q[1], q[2] * q[1], 2.0, q[1])) do v
+        v^3 / 2
+    end
+    lp::Float64 = sum(cells) * cells[2] + sum(y)
+end
+# A tuple of data: written here, and one that the call is given.
+@kernel tuple_of_constants(q::V, y::V) = begin
+    m = (0.5, 1.5)
+    cells = plate(q, m) do v, l
+        -(v - l)^2 / 2
+    end
+    lp::Float64 = sum(cells) + sum(y) * q[1]
+end
+@kernel tuple_from_the_call(q::V, t::NTuple{2,Float64}) = begin
+    cells = plate(q, t) do v, l
+        exp(v) * l
+    end
+    lp::Float64 = sum(cells)
+end
+# Each cell decides for itself, so the cells are the passes of a loop.
+@kernel tuple_with_a_branch(q::V, y::V) = begin
+    cells = plate((q[1], -q[2], q[1] * q[2])) do v
+        v > 0 ? log(v) * q[2] : v^2
+    end
+    lp::Float64 = sum(cells) + sum(y)
+end
+@kernel tuple_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        inner = plate((yi * q[1], q[2])) do v
+            v^2 * q[1]
+        end
+        sum(inner)
+    end
+    lp::Float64 = sum(cells)
+end
+# What a plate over a tuple does not take.
+@kernel tuple_of_two_types(q::V, y::V) = begin
+    cells = plate((q[1], 2)) do v
+        v^2
+    end
+    lp::Float64 = sum(cells) + sum(y)
+end
+@kernel three_beside_two(q::V, t::NTuple{3,Float64}) = begin
+    cells = plate(q, t) do v, l
+        v * l
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel tuple_of_singles(q::Vector{Float32}, k::Int32) = begin
+    cells = plate((q[1], q[2]), (2.0f0, 0.5f0)) do v, l
+        v^2 * l
+    end
+    lp::Float32 = sum(cells) * k
+end
 # A loop reads what a plate gives, and a plate what a loop gives.
 @kernel plate_and_loop(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -361,6 +426,12 @@ const CASES = [
     (K.handed_on_active, (series(5), Float64[], series(1))),
     (K.in_a_cell, (series(5), Float64[], series(1))),
     (K.whole_in_a_plate_of_data, (series(5), Float64[])),
+    (K.over_a_tuple, (series(5), Float64[])),
+    (K.over_a_tuple_alone, (series(2),)),
+    (K.tuple_of_constants, (series(2),)),
+    (K.tuple_from_the_call, ((0.5, -1.5),)),
+    (K.tuple_with_a_branch, (series(2),)),
+    (K.tuple_in_a_cell, (series(5), Float64[], series(1))),
     (K.plate_and_loop, (series(5), Float64[], series(1))),
     (K.all_of_it, (series(3),)),
     (K.nested_from_a_loop, (series(5), Float64[], series(1))),
@@ -483,8 +554,10 @@ end
 @testset "tuples: other number types and JavaScript" begin
     value, slope = prepare(gradient_kernel(K.of_singles; active = :q))(Float32[3, 5], Int32(4))
     @test (value, slope) === (46.0f0, slope) && slope == Float32[24, 2] && slope isa Vector{Float32}
+    value, slope = prepare(gradient_kernel(K.tuple_of_singles; active = :q))(Float32[3, 5], Int32(4))
+    @test (value, slope) === (122.0f0, slope) && slope == Float32[48, 20] && slope isa Vector{Float32}
     if ReactiveKernelsJS.default_node() !== nothing
-        for (kernel, other) in ((K.parameters_by_name, series(3)), (K.chosen_tuple, 2), (K.inside_a_statement, series(2)))
+        for (kernel, other) in ((K.over_a_tuple, series(3)), (K.parameters_by_name, series(3)), (K.chosen_tuple, 2), (K.inside_a_statement, series(2)))
             g = gradient_kernel(kernel; active = :q, want = :lp)
             value, slope = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(Q, other)])).value
             @test near(value, prepare(g)(Q, other)[1], 1e-13) && near(slope, prepare(g)(Q, other)[2], 1e-13)
@@ -502,6 +575,8 @@ end
     for kernel in (K.first_of_each, K.sum_of_each, K.compared_each)
         @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
     end
+    @test_throws "a plate over a Tuple{Float64, Int64}" gradient_kernel(K.tuple_of_two_types; active = :q, want = :lp)
+    @test_throws DimensionMismatch prepare(gradient_kernel(K.three_beside_two; active = :q, want = :lp))(Q, (1.0, 2.0, 3.0))
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
     @test_throws "one expression with several results" gradient_kernel(K.an_array_of_a_function; active = :q, want = :lp)
     @test_throws ReactiveKernelsDerivatives.GradientError gradient_kernel(LinesOfTwoNames.sum_of_the_first; active = :q, want = :lp)
