@@ -24,7 +24,7 @@ ReactiveKernels.@traceable largest_from_zero(x) = isempty(x) ? zero(eltype(x)) :
 ReactiveKernels.@traceable largest_from_zero_of_rows(A) = maximum(A; dims = 2, init = zero(eltype(A)))
 ReactiveKernels.@traceable largest_from_zero_of_columns(A) = maximum(A; dims = 1, init = zero(eltype(A)))
 "What `maximum(f, x)` is of `f.(x)`; `extremum` is `maximum` or another function."
-largest_of(extremum, f) = extremum === maximum && f in (abs, abs2) ? largest_from_zero : extremum
+largest_of(extremum, f) = extremum === maximum && is_one_of(f, (abs, abs2)) ? largest_from_zero : extremum
 # `c` at the entry of `x` that is the extremum `m`. Of several equal ones it is the first for
 # `maximum` and the last for `minimum`, as with Enzyme.
 add_at_maximum!(out, x, m, c) = add_at_extremum!(out, x, m, c, false)
@@ -271,7 +271,7 @@ end
 # The cotangent of the row `x`, which is that of the vector it lies over.
 function give_row!(w::Sweep, x, c)
     d = get(w.b.definitions, x, nothing)
-    d isa Statement && d.f in (adjoint, transpose) || refuse("a row that is not written as `x'`")
+    d isa Statement && is_one_of(d.f, (adjoint, transpose)) || refuse("a row that is not written as `x'`")
     v, T = only(d.args), atom_type(w.b, c)
     is_number(T) || T <: AbstractVector ? give!(w, v, c) : give_update!(w, v, add_in_order!, c)
 end
@@ -309,7 +309,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     axis, rest = taken
     f, _ = callee(b, s, head)
     g = nothing
-    if f in (sum, maximum, minimum) && length(rest) == 2
+    if is_one_of(f, (sum, maximum, minimum)) && length(rest) == 2
         g, gref = callee(b, s, rest[1])
         x = lower!(b, s, rest[2])
         of = x
@@ -390,7 +390,7 @@ function array_rule!(w::Sweep, f::Beside, s::Statement, c)
     b, axis = w.b, f === hcat ? 2 : 1
     # A part of `c'` would be made anew each time.
     d = atom_type(b, c) <: Union{Adjoint,Transpose} ? get(b.definitions, c, nothing) : nothing
-    d isa Statement && d.f in (adjoint, transpose) && atom_type(b, only(d.args)) <: Matrix && (c = write!(b, permutedims, only(d.args)))
+    d isa Statement && is_one_of(d.f, (adjoint, transpose)) && atom_type(b, only(d.args)) <: Matrix && (c = write!(b, permutedims, only(d.args)))
     plus(m, n) = m === 0 ? n : m isa Int && n isa Int ? m + n : write!(b, +, m, n)
     before = 0
     for x in s.args
