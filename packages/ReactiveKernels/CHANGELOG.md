@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.505
+
+- **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
+  kernel. Until now the check was skipped without a message where the call gave a computed
+  array or an argument without a declared type, and in the cells of a `plate` and the steps
+  of a `scan`. A call with a wrong size there gave a wrong number, and now throws as it does
+  elsewhere. If a program that worked now throws, pass the size the called kernel asks for.
+  A check whose arguments are the same for all cells runs once ahead of the plate or scan.
+  Without a cell or step there is no call and no check. The exports run these checks too.
+  A check that a kernel has of a value it computes itself still runs only where that value
+  is given.
+- **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) could stop with an
+  `EnzymeRuntimeActivityError` on a prepared kernel that reads constant data, such as
+  `sum(w .* a)` with `Const(w)`, or a `scan` over captured data. Julia again compiles a
+  prepared kernel into the code that calls it.
+- **Fixed:** since 0.2.472, a WebGPU shader of a kernel with `logsumexp` was refused, with "never
+  gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
+  on Julia's own arrays, with an allocation for each item. The same held for every function
+  with a method from `@deprecate`.
+
 ## 0.2.504
 
 - **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
