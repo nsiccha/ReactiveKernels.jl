@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.63
+## 0.1.64
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -23,6 +23,14 @@
 - **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
+
+## 0.1.63
+
+- `jax_source` prints a call that writes into an array whose size is written out, such as
+  `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
+  arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
 
 ## 0.1.62
 
