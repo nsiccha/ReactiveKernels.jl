@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.492
+
+- **Fixed** wrong results after a caller changed an array that a kernel with bound
+  data had returned. Later calls returned the changed values, without an error.
+  Since 0.2.471 an ordinary call returns a copy of an array computed at binding,
+  but it still returned the stored array where binding also made an argument of a
+  `plate` unnecessary, as `n` in `log(x + n) * p[1]` with `x` and `n` bound.
+- **Known limit:** the limits listed under 0.2.488 now hold for these kernels too.
+  Enzyme's reverse mode or a method for a device can refuse one that it took
+  before, also where the gradient was right. Declare the type of the result and
+  return a copy, as described there. Kernels whose results are declared as
+  numbers, or are arrays that the plan shows to be new, are not affected.
+- `vectorize` of a kernel rebound through a `PreparationCache` reuses its program
+  also when bound rows repeat. It was built again for every binding.
+
 ## 0.2.491
 
 - A local declared with an array type of a package or an author, such as
