@@ -12,6 +12,10 @@
   helps only where `gradient_kernel` accepts that type.
   Not found are an array that a helper takes out of a list or a dictionary, a string of a
   package's own type, and a method that is defined after a call with the same type was taken.
+- **Fixed, wrong gradient without an error:** a helper calls Julia's `x in v`, the entries of `v` are
+  of a type such as `Union{A{T},B{T}} where T`, and your own `==` writes into `x`. `gradient_kernel`
+  now refuses the call, as it did for `Union{A{Float64},B{Float64}}`. It also refuses it where your
+  method only reads.
 
 ## 0.1.20
 
