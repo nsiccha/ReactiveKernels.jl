@@ -67,7 +67,7 @@ An item needs room for what one pass of a loop makes and for what later passes r
 storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)
 ```
 
-Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
+Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. After `If(:shared, [Assign(:b, :a)])`, `a` and `b` are one array on one path and can be two on the other, so a function that gets both is tried both ways. The method is refused as well if what the function returns or leaves in use differs between the two, or if the function fails in one of them. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
 
 ## State that stays between launches
 

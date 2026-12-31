@@ -81,14 +81,14 @@ function _room!(w::_Walk, k::Int, entries::Int)
     fill!(resize!(shadow, entries), 0)
     nothing
 end
-function _try_step(run, w::_Walk, s)
+function _try_step(run, w::_Walk, s; when = "on a path that the examples do not take")
     try
         _measured(run, w)
     catch e
         e isa ProcedureError && rethrow()
         why = _why_julias(e)
         why === nothing || _no_bound(w, _step_name(s), " needs Julia's own arrays (", why, ")")
-        _no_bound(w, _step_name(s), " fails on a path that the examples do not take (", first(sprint(showerror, e), 200), ")")
+        _no_bound(w, _step_name(s), " fails ", when, " (", first(sprint(showerror, e), 200), ")")
     end
 end
 # Take the step: count what it used, and give its result a name.
@@ -197,28 +197,33 @@ end
 # together are not tried.
 function _each_way!(most, w::_Walk, s::Call, call, first_use, pairs, run, given, results, left)
     start, fixed = _in_use(w), fill(true, length(results))
-    apart = copy(given)
+    apart, parted = copy(given), similar(pairs, 0)
     for (j, i) in pairs
         g = apart[i]
-        apart[j].value === g.value && (apart[i] = _Held(first(_measured(() -> _own_value(g.value), w)), g.made, g.places, g.fixed))
+        apart[j].value === g.value || continue
+        apart[i] = _Held(first(_measured(() -> _own_value(g.value), w)), g.made, g.places, g.fixed)
+        push!(parted, (j, i))
     end
     copied = _in_use(w)
-    function try_way(first_use)
+    # `changed` are the pairs that are not as the examples have them.
+    function try_way(first_use, changed, are)
         now = [apart[k] for k in first_use]
-        value, left_now, most_now = _try_step(run(Tuple(g.value for g in now)), w, s)
+        names = join(("`$(s.inputs[j])` and `$(s.inputs[i])`" for (j, i) in changed), " or ")
+        value, left_now, most_now = _try_step(run(Tuple(g.value for g in now)), w, s; when = "if $names are $are")
         ours = length(results) > 1 ? Tuple(value) : (value,)
-        left_now == left && _sizes(ours) == _sizes(results) || _no_bound(w, "the size of what ", _step_name(s),
-            " gives depends on whether ", join(("`$(s.inputs[j])` and `$(s.inputs[i])`" for (j, i) in pairs), " or "), " are one array")
+        left_now == left && _sizes(ours) == _sizes(results) || _no_bound(w, "what ", _step_name(s),
+            " returns or leaves in use depends on whether ", names, " are one array")
         alike = _look_again(w, s, call, first_use, run, now, ours, left_now, most_now)
         foreach(k -> fixed[k] &= alike[k] && isequal(ours[k], results[k]), eachindex(fixed))
         most .= max.(most, most_now)
         foreach(k -> _count!(w.arena, k + 1, copied[k]), eachindex(copied))
     end
-    try_way(first_use)
+    try_way(first_use, isempty(parted) ? pairs : parted, "two arrays")
     for (j, i) in pairs
         x, y = apart[j].value, apart[i].value
         # Otherwise no path gives them as one array.
-        typeof(x) === typeof(y) && _sizes(x) == _sizes(y) && try_way(map(k -> k == i ? j : k, first_use))
+        typeof(x) === typeof(y) && _sizes(x) == _sizes(y) &&
+            try_way(map(k -> k == i ? j : k, first_use), [(j, i)], "one array")
     end
     foreach(k -> _count!(w.arena, k + 1, start[k]), eachindex(start))
     fixed
@@ -413,8 +418,10 @@ entries.
 The steps are walked with these inputs, every arm of a branch too, and each
 callee runs on what reaches it, then with several other sets of numbers. If what
 it takes changes, or if it fails for all of them, that is a `ProcedureError` that
-names the step, and so is a loop whose arrays grow. Measure the storage with
-`storage_needed` then.
+names the step, and so is a loop whose arrays grow. A callee whose two arguments
+are one array on some paths only is tried both ways. If what it returns or leaves
+in use differs between them, or if it fails in one, that is an error too. Measure
+the storage with `storage_needed` then.
 
 The method's own branches and loops are followed through its steps. A branch
 inside a callee, `h > 1 ? f(x) : g(x)`, is not: if none of the numbers tried

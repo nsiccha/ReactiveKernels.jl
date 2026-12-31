@@ -43,10 +43,24 @@ end
 end
 @traceable longer_as_one(a, b) = fill(1.0, a === b ? 2 * length(a) : length(a))
 @traceable longer_if_unequal(a, b) = fill(1.0, a == b ? length(a) : 2 * length(a))
+@traceable function refuses_one(a, b)
+    if a === b
+        throw(ArgumentError("one array"))
+    end
+    a .+ b
+end
+@traceable function refuses_two(a, b)
+    if !(a === b)
+        throw(ArgumentError("two arrays"))
+    end
+    a .+ b
+end
 @kernel sized(a::AbstractVector{Float64}, b::AbstractVector{Float64}, shared::Bool, i::Int) = begin
     by_place = longer_as_one(a, b)
     by_entries = longer_if_unequal(a, b)
     same_size = a .+ b
+    only_two = refuses_one(a, b)
+    only_one = refuses_two(a, b)
 end
 @kernel numbers(xs::Vector{Float64}, i::Int) = begin
     scale = scaled(xs, i)
@@ -134,12 +148,15 @@ end
     x = [1.0, 2.0]
     bounded(want) = one_path(KernelCallee(sized; want), Vector{Float64}, Vector{Float64})
     for shared in (true, false)
-        @test_throws "are one array" storage_bound(bounded(:by_place), x, copy(x), shared, 7)
+        @test_throws "`sized` returns or leaves in use depends on whether `a` and `b` are one array" storage_bound(bounded(:by_place), x, copy(x), shared, 7)
         # The entries are equal on both paths of these examples, but need not be.
         @test_throws "does not follow from the sizes" storage_bound(bounded(:by_entries), x, copy(x), shared, 7)
         p = bounded(:same_size)
         @test all(last.(storage_bound(p, x, copy(x), shared, 7)) .>= last.(storage_needed(p, x, copy(x), shared, 7)))
     end
+    # A callee that fails on the path that the examples do not take.
+    @test_throws "`sized` fails if `a` and `b` are one array" storage_bound(bounded(:only_two), x, copy(x), false, 7)
+    @test_throws "`sized` fails if `a` and `b` are two arrays" storage_bound(bounded(:only_one), x, copy(x), true, 7)
 end
 
 @testset "a helper within the iterator of a comprehension collects rows too" begin
