@@ -64,6 +64,10 @@ const CASES = [
     (:smallest_entry, smallest_entry, (; x = [2.0, 0.0, -0.0, 7.0]), (:at, :top)),
 ]
 allocated(f, args) = (f(args...); f(args...); @allocated f(args...))
+# A result that nobody reads can vanish with its bytes, so the count keeps it, and the call stays a call.
+@noinline kept_call(f::F, args::T) where {F,T} = f(args...)
+value_bytes(f::F, args::T) where {F,T} =
+    (f(args...); f(args...); @allocated Base.donotdelete(kept_call(f, args)))
 
 @testset "buffers of reductions along a dimension" begin
     @testset "$name" for (name, kernel, given, want) in CASES
@@ -115,7 +119,7 @@ end
         expected = sum(abs2, X .- m; dims = 1)
         @test same_square_sums(p(X, m), expected)
         @test same_square_sums(q(X, m), expected)
-        @test allocated(q, (X, m)) == 0
+        @test value_bytes(q, (X, m)) == 0
     end
 end
 
@@ -138,7 +142,7 @@ end
             expected = sum(abs2, X .- offset; dims = d)
             @test same_square_sums(p(offset, X), expected)
             @test same_square_sums(q(offset, X), expected)
-            @test allocated(q, (offset, X)) == 0
+            @test value_bytes(q, (offset, X)) == 0
         end
     end
     # One row of X expands against all rows of m.
@@ -148,7 +152,7 @@ end
         expected = sum(abs2, X .- m; dims = d)
         @test same_square_sums(p(m, X), expected)
         @test same_square_sums(q(m, X), expected)
-        @test allocated(q, (m, X)) == 0
+        @test value_bytes(q, (m, X)) == 0
     end
     m, X = sample(23, 0)
     @test same_square_sums(q(m, X), sum(abs2, X .- m; dims = d))
@@ -181,7 +185,7 @@ end
             expected = sum(abs2, x .- b; dims = 2)
             @test same_square_sums(p(x, b), expected)
             @test same_square_sums(q(x, b), expected)
-            @test allocated(q, (x, b)) == 0
+            @test value_bytes(q, (x, b)) == 0
         end
     end
 end
@@ -204,8 +208,6 @@ end
 end
 # The slopes are checked with either Enzyme, the bytes with its `dogfood` line and own library.
 const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
-# A result that nobody reads can vanish with its bytes, so the count keeps it, and the call stays a call.
-@noinline kept_call(f::F, args::T) where {F,T} = f(args...)
 gradient_bytes(ad::A, g, args::T) where {A,T} =
     @allocated Base.donotdelete(kept_call(ad_value_and_gradient!, (ad, g, args...)))
 # With registered Enzyme 0.13.244 on Julia 1.10.12 and 1.12.7 some gradients along dimension 1

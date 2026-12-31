@@ -535,7 +535,7 @@ end
         if Base.JLOptions().check_bounds != 1
             @test least_ratio(k, plain, X, m) < LIMIT
         end
-        @test (@allocated called(k, X, m)) < sizeof(X)
+        @test (@allocated Base.donotdelete(called(k, X, m))) < sizeof(X)
     end
 end
 
