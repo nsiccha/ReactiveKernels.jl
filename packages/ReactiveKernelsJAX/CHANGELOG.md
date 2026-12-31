@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.51
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, discarded compiled code of `jax_source` again, and Julia compiled it again
+  when it was next needed. After three small exports it was 957 functions. It is none now. The
+  generated modules are unchanged.
+
 ## 0.1.50
 
 - **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
