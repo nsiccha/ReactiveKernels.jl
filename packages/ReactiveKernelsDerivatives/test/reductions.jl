@@ -132,7 +132,9 @@ end
     for x in ([2.0, 1.0, 2.0], [-0.0, 0.0, -1.0])
         value, slope = largest(x)
         @test value === reduce(max, x)
-        @test slope == last(reference(x))
+        @test slope == [i == findfirst(isequal(reduce(max, x)), x) for i in eachindex(x)]
+        # On Julia 1.12 Enzyme gives the slope to the other of the two zeros (see axes.jl).
+        VERSION >= v"1.12-" && any(iszero, x) || @test slope == last(reference(x))
     end
     @test prepare(gradient_of(VR.optional))(Float64[], false) == (0.0, Float64[])
 end
