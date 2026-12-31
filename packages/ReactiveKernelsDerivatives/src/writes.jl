@@ -2,7 +2,7 @@
 # say what each value is, not when, so such a write would be lost or come too late.
 
 # Functions of Julia's that write only into the first of their operands, see `written_by`.
-const WRITES_FIRST = Set{Any}(Any[setindex!, setproperty!, Core.setfield!, copyto!, fill!, push!, pushfirst!, append!, prepend!,
+const WRITES_FIRST = identity_table(Any[setindex!, setproperty!, Core.setfield!, copyto!, fill!, push!, pushfirst!, append!, prepend!,
     insert!, resize!, sizehint!, empty!, pop!, popfirst!, deleteat!, splice!, get!, delete!, merge!, union!, sort!, reverse!,
     Base.materialize!, Base.unsafe_store!, Base.unsafe_copyto!, LinearAlgebra.mul!, sum!, prod!, cumsum!, cumprod!])
 """
@@ -21,22 +21,22 @@ function written_by(f, types)
         typeintersect(types[2], Union{Function,Type}) === Union{} ? (2:2) : 2:length(types)
 end
 # Functions of Julia's whose result is a new array. What it holds is not new.
-const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter,
+const MAKES_NEW = identity_table(Any[copy, deepcopy, collect, similar, zeros, ones, fill, trues, falses, map, filter,
     +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, inv,
     accumulate, mapslices, Base.vect, Base.collect_similar, Base.copymutable])
 "Whether a call of Julia's function `f` gives, as its result of type `T`, an array that shares nothing with an operand."
 is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
     # With one operand these hand it back, and `repeat` may with keywords.
-    f in (*, repeat) && length(types) > 2 && !(types[end] <: NamedTuple) ||
+    is_one_of(f, (*, repeat)) && length(types) > 2 && !(types[end] <: NamedTuple) ||
     # Of a vector alone this is a `reshape`, the same memory.
     f === permutedims && (length(types) > 2 || typeintersect(types[2], AbstractVector) === Union{}) ||
     # This computes a dot, and hands back a plain array.
     f === Base.materialize && types[2] <: Base.Broadcast.Broadcasted || f === getindex && only_numbers_in(types[2]))
 # These give text or a number, also where the compiler does not say so, as 1.11 does for a message.
-const HOLDS_NOTHING = Set{Any}(Any[string, repr, summary, join, length, ndims, isempty, hash, nameof])
+const HOLDS_NOTHING = identity_table(Any[string, repr, summary, join, length, ndims, isempty, hash, nameof])
 only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
 # These call a function they are handed with the entries of an array, not with the array.
-const CALLS_WITH_ENTRIES = Set{Any}(Any[map, foreach, sum, prod, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, filter, any, all,
+const CALLS_WITH_ENTRIES = identity_table(Any[map, foreach, sum, prod, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr, filter, any, all,
     count, findall, findfirst, findlast, maximum, minimum, extrema, argmax, argmin, accumulate, broadcast, Base.broadcasted, Base.Generator])
 # With these Julia makes a closure, from 1.12 on, where it was `typeof` before.
 const TYPE_OF_CAPTURED = known_names(Core, (:_typeof_captured_variable, :Typeof))
@@ -155,7 +155,7 @@ end
 # These look at what stands there, and call no method of the author's for it.
 const LOOKS_ONLY = union(ONLY_LOOKS, Any[tuple, identity, ifelse], TYPE_OF_CAPTURED)
 # The last ones take keywords apart.
-const LOOKS_INTO_JULIAS = Set{Any}(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last,
+const LOOKS_INTO_JULIAS = identity_table(Any[getindex, iterate, Base.indexed_iterate, length, size, axes, eachindex, firstindex, lastindex, first, last,
     keys, values, pairs, isempty, haskey, Base.structdiff])
 # A list, a tuple or a `Ref` holds what it is given, unless that has to be converted first,
 # which an author's method for `convert` may do.
@@ -175,7 +175,7 @@ const CALLS_WITH_ONE = union(setdiff(CALLS_WITH_ENTRIES, Any[reduce, foldl, fold
 # These hand on the entries of what they are given one by one, and the whole of it to nobody.
 const HANDS_ENTRIES = union(CALLS_WITH_ONE, Any[Base.materialize, zip, enumerate, iterate])
 # What the function gives, these only put away. `sum` hands it to `+`.
-const KEEPS_RESULTS = Set{Any}(Any[map, foreach, filter, Base.Generator, Base.Iterators.filter, Base.Iterators.Filter])
+const KEEPS_RESULTS = identity_table(Any[map, foreach, filter, Base.Generator, Base.Iterators.filter, Base.Iterators.Filter])
 """
 The type of the entries that Julia's code takes out of a value of type `T`, one by one, or
 `Any` if that is not known. A lazy one, such as a generator, gives what its function gives.
@@ -207,7 +207,7 @@ function meets_entries(f, types, given)
     f === Base.materialize! && return length(types) == 3 && types[2] <: Array && meets(types[3])
     # Julia's code takes the entries out of each operand by the operand's own methods.
     asked(ks) = all(k -> meets(types[k]) || !given[k] && isempty(own_data_in(types[k])), ks)
-    if f in (broadcast, Base.broadcasted)
+    if is_one_of(f, (broadcast, Base.broadcasted))
         # An object without a `Ref` can bring its own way to run the dots, which gets all of it.
         made = Core.Compiler.return_type(Tuple{typeof(Base.broadcasted),types[2:end]...})
         return made isa DataType && made <: Base.Broadcast.Broadcasted && meets(made) && asked((length(types) > 2 && is_read(types[2]) ? 3 : 2):length(types))
@@ -236,7 +236,7 @@ function called_with(F, f, types, k)
     F === types[k] || return (found = Any[]; entries_for!(found, F, types[k]); length(found) == 1 ? only(found) : Any)
     f === ntuple && k == 2 && return Int
     # Keywords stand behind, but `map(f, xs, ys)` takes a named tuple as `ys`.
-    f in CALLS_WITH_ONE && k == 2 && (length(types) == 3 || length(types) == 4 && types[4] <: NamedTuple && !(f in (map, foreach, broadcast, Base.broadcasted))) ?
+    f in CALLS_WITH_ONE && k == 2 && (length(types) == 3 || length(types) == 4 && types[4] <: NamedTuple && !is_one_of(f, (map, foreach, broadcast, Base.broadcasted))) ?
         entry_type(types[3]) : Any
 end
 # One for each place in `T` where `F` stands.
@@ -441,7 +441,7 @@ function why_beside_memory(f, types, given, kernel)
     for (k, T) in enumerate(types)
         why = given[k] ? why_held_beside(T, kernel) : nothing
         why === nothing || return why
-        f in (broadcast, Base.broadcasted) && continue
+        is_one_of(f, (broadcast, Base.broadcasted)) && continue
         any(j -> j != k && given[j] && !(types[j] <: Function), eachindex(types)) || continue
         for N in named_in(T)
             is_own_array(N, kernel) && return string(" gets an array beside a `", name_of_type(N), "`, and Julia's code may hand both to another method of yours. Write the call with dots, or give it `Array(…)` of the `", name_of_type(N), "`")
@@ -847,7 +847,7 @@ function may_run_an_own_method(b::Builder, s::Statement, types)
     f, over = by_julia(s.f, s.args, types)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
     runs_an_own_method(b, f, map(entry, over)) || has_own_dots(b, f, over) || own_inside(b, s.f, types, s.dotted, true) !== nothing ||
-        f in (sum, maximum, minimum) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing ||
+        is_one_of(f, (sum, maximum, minimum)) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing ||
         !s.dotted && f in ADDING_UP && has_an_own_way(b, f, typeof(identity), over) || s.dotted && own_way(b, broadcast, Core.Typeof(f), over; inner = true) !== nothing
 end
 """
@@ -876,7 +876,7 @@ function write_instead!(b::Builder, f, args...)
     any(a -> never(b, a), args) && refuse("an operand of `", nameof(f), "` always throws")
     refuse_an_own_method(b, f, Any[atom_type(b, a) for a in args])
     # `call!` takes a `sum` of data for one that the author wrote.
-    f in (sum, maximum, minimum) && length(args) == 1 && refuse_an_own_fold(b, f, typeof(identity), only(args))
+    is_one_of(f, (sum, maximum, minimum)) && length(args) == 1 && refuse_an_own_fold(b, f, typeof(identity), only(args))
     f in ADDING_UP && length(args) == 1 && refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))])
     write_asked!(b, f, args...)
 end
@@ -1028,12 +1028,12 @@ function julias_writes(f, types, given, veiled, T, asked)
         answer = code_writes(method.method, styled, Bool[false; false; given[2:end]], Bool[false; false; veiled[2:end]], asked)
         first(answer) && return answer
     end
-    if f in (Base.broadcasted, broadcast) && length(types) > 2
+    if is_one_of(f, (Base.broadcasted, broadcast)) && length(types) > 2
         why = why_not_by_a_method_for_the_dots(types[2], types[3:end])
         why === nothing || return not_known(asked, why)
     end
     if any(X -> is_read(X) && is_without_memory(X), types)
-        why = f in (getindex, view) ? why_what_reads_it_writes(types[2:end], NOWHERE) :
+        why = is_one_of(f, (getindex, view)) ? why_what_reads_it_writes(types[2:end], NOWHERE) :
             why_not_by_its_style(f === Base.broadcasted ? types[3:end] : filter(X -> X <: AbstractArray, types))
         why === nothing || return not_known(asked, why)
     end
