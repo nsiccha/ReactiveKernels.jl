@@ -250,7 +250,7 @@ end
 
 @testset "jax_source: enumerate over a padded row runs no body past its end" begin
     src = jax_source(enumerated_rows; have = (:x, :R), want = :total)
-    @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", string(src))
+    @test occursin("jax.lax.cond(kept, step_body, lambda c: c, carry)", model_code(src))
     if rk_jax_available()
         f = prepare(enumerated_rows; have = (:x, :R), want = :total)
         for R in ([[1.0, 2.0, 3.0], [4.0], [5.0, 6.0]], [[0.5, 1.5], Float64[], [2.5]])

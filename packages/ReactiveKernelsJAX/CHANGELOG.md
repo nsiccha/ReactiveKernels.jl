@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.1.54
+
+- `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
+  `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
+  was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
+- A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
+  `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
+  Where such a loop does not translate, the error names the function and what stopped it. `@traceable`
+  can still help there: it translates the function as you wrote it.
+- A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
+  a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
+  which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
+  Where every step has an entry of its own, as in `out[k] += x[k]`, it is one operation on a CPU too.
+- **Fixed:** a kernel made by `gradient_kernel` from one with a plate over grouped rows was refused with
+  "`whole_...` is not defined".
+- **Fixed:** since 0.1.47 the export compiled one method anew for every further function that is
+  called with an array.
+- **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
+  export with "Tuple field type cannot be Union{}".
+
+## 0.1.53
+
+- **Fixed:** under `jax.jit`, the gradient of some modules failed with `UnexpectedTracerError`. They
+  call a function that has a derivative rule of its own and runs a runtime check, in a branch that a
+  parameter decides or, for a function of an array, in the cells of a plate. Censored and truncated
+  distributions are such cases. The gradient without `jit` was right. Export these modules again.
+- **Fixed:** where such a function and another statement both fail a check, the module reports the one
+  that Julia reaches first.
+
+## 0.1.52
+
+- **Fixed:** `jax_source` used the value of another variable where Julia throws `UndefVarError`. After
+  `let a`, `local a`, or above an assignment `a = ...` in the same function, `let`, loop or
+  comprehension, `a` has no value yet. The module read an outer `a` or a global `a` there. Export
+  now stops with "`a` may be read before it is assigned".
+- **Changed:** a local without a value counts as unassigned after a loop that may take no step, such as
+  `for i in eachindex(x)` or any `while`, also where Julia would have assigned it. Before, that
+  exported only if an outer variable had the same name and type. Give the local a value before the loop.
+- **Fixed:** `local b; let; b = x; end; b` and `let a; for i in 1:3; a = x[i]; end; a; end` export. A
+  loop over a range with literal ends assigns its locals.
+
+## 0.1.51
+
+- **Fixed:** a `@plate for` loop that reads two arrays at its index, as in `y[i] * q[group[i]]`, failed
+  without observations. The result is 0, as in Julia. `first(r)` and `last(r)` of a range without
+  entries now give Julia's indices, as in `last(1:0) == 0`.
+
 ## 0.1.50
 
 - **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
