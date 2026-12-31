@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.496
+## 0.2.497
 
 - **Faster on Julia 1.12 beside Enzyme and SparseArrays.** Loading either
   package, before or after this one, made Julia discard the compiled lowering
@@ -31,6 +31,14 @@ are recorded in the git history only.
   meets two vectors with different indices, the `DimensionMismatch` now says
   "two vectors must have the same indices, got … and …". It was Julia's own
   text for `eachindex(a, b)`.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
 
 ## 0.2.495
 
