@@ -118,6 +118,8 @@ function own_data_in(T, found = Any[])
     T isa Type && !(T <: Type) || return found
     named = Base.unwrap_unionall(T)
     of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || T in found ? found : push!(found, T)
+    # `Union{A{T},B{T}} where T`: each part with its own `where`.
+    named isa Union && return (own_data_in(Base.rewrap_unionall(named.a, T), found); own_data_in(Base.rewrap_unionall(named.b, T), found))
     named isa DataType || return found
     called = named <: Base.Broadcast.Broadcasted && length(named.parameters) == 4 && is_called(named.parameters[3]) ? 3 : 0
     foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
