@@ -824,6 +824,20 @@ end
             @test k(p) ≈ reused(p) ≈ expected
         end
     end
+
+    # A vectorized product is kept only if its table holds every constant of
+    # the plan, the count included.
+    batch = cat(p, 0.9 .* p; dims=3)
+    for (spec, extra) in ((one_column_choices, (;)), (column_beside_sizes, (; sizes, n=99))),
+        reuse in (false, true)
+
+        cache = PreparationCache()
+        for n in (2, 3)
+            k = prepare!(cache, spec; bound=(; events=rows(n), extra...))
+            @test vectorize(k; batched=:p, reuse)(batch) ≈ [k(p), k(0.9 .* p)]
+            @test length(k.rebinding.products) == 1
+        end
+    end
 end
 
 @testset "A fixed column counts the bound rows once per binding" begin
