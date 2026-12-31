@@ -513,4 +513,47 @@ end
     @test_throws "part `b` of a tuple without it" gradient_kernel(K.no_such_part; active = :q, want = :lp)
     @test_throws "a loop in which `p` is a" gradient_kernel(K.changes_names; active = :q, want = :lp)
 end
+
+# A value that the result does not use is not computed, also not for its error: the docstring of `gradient_kernel` says so.
+module Unread
+using ReactiveKernels
+const V = Vector{Float64}
+square_of_the_first(a, b) = a^2
+@kernel by_place(q::V) = begin
+    p = (q[1], log(q[2]))
+    lp::Float64 = p[1]^2
+end
+@kernel by_name(q::V) = begin
+    p = (; a = q[1], b = log(q[2]))
+    lp::Float64 = p.a^2
+end
+@kernel of_a_pair(q::V) = begin
+    p = q[1] => log(q[2])
+    lp::Float64 = p.first^2
+end
+@kernel an_argument(q::V) = begin
+    lp::Float64 = square_of_the_first(q[1], log(q[2]))
+end
+@kernel a_line(q::V) = begin
+    lp::Float64 = begin
+        t = log(q[2])
+        q[1]^2
+    end
+end
+end
+
+@testset "tuples: what the result does not use: $name" for name in (:by_place, :by_name, :of_a_pair, :an_argument, :a_line)
+    kernel = getglobal(Unread, name)
+    g, density = gradient_kernel(kernel; active = :q, want = :lp), prepare(kernel; want = :lp)
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    defined, undefined = [0.5, 2.0], [0.5, -1.0]
+    @test density(defined) == 0.25
+    @test last(enzyme(defined)) == [1.0, 0.0]
+    @test_throws DomainError density(undefined)
+    @test_throws DomainError enzyme(undefined)
+    for q in (defined, undefined)
+        @test prepare(g)(q) == (0.25, [1.0, 0.0])
+        @test prepare(g; want = :q_bar)(q) == [1.0, 0.0]
+    end
+end
 end

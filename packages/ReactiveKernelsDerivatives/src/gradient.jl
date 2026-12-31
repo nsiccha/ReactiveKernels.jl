@@ -106,10 +106,12 @@ arrays of one plate and of one dotted call of a function. In an expression a vec
 `maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
 
-An assignment that nobody reads is not run, also not for the error it would throw: with
-a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a negative
-`q[1]`, where the kernel throws, and Enzyme with it. A call on a line of its own, such as
-`sqrt(q[1])`, throws here too.
+A value that the result does not use is not computed, also not for the error it would
+throw. With a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a
+negative `q[1]`, where the kernel throws, and Enzyme with it. The same holds for a part of a
+tuple, of a named tuple or of a pair, such as `sqrt(q[1])` in `p = (q[2], sqrt(q[1]))` where
+only `p[1]` is read, and for an argument that a helper does not read. A call on a line of its
+own, such as `sqrt(q[1])`, throws here too.
 
 Where the slope of a function is infinite or undefined at a single point and Enzyme
 gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
