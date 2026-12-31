@@ -30,17 +30,27 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
 
     # Stan's O(K) pivot-coordinate transform, inlined because it is new to this
     # example. It maps K - 1 free coordinates to K effects with zero sum.
-    # Vectorized: `w[i] = y[i] / sqrt(i (i + 1))`, the running sum from the
-    # top is the suffix sum `sum(w) - cumsum(w) + w`, and each
-    # `constrained[i + 1]` is the running sum at `i` minus `(i + 1) w[i]`;
-    # the last entry is the tail of that rule and the first is the full sum.
+    # Each weight shifts the preceding effects by w and its own effect by
+    # -i*w. Work backwards so a large prefix cannot hide a small suffix.
     effects_s2z::AbstractVector{Float64} = let
         nfree = length(effects_free)
-        index = 1:nfree
-        w = effects_free ./ sqrt.(index .* (index .+ 1))
-        running = sum(w) .- cumsum(w) .+ w
-        tail = running .- (index .+ 1) .* w
-        vcat(running[1], tail)
+        constrained = zeros(nfree + 1)
+        running = 0.0
+        correction = 0.0
+        for i in nfree:-1:1
+            w = effects_free[i] / sqrt(i * (i + 1))
+            constrained[i + 1] = (running - i * w) + correction
+
+            # TwoSum recovers the rounding error when adding this weight.
+            # Keep it separate until after the next subtraction, where two
+            # large terms can cancel and leave just the correction.
+            total = running + w
+            increment = total - running
+            correction += (running - (total - increment)) + (w - increment)
+            running = total
+        end
+        constrained[1] = running + correction
+        constrained
     end
 
     # Orthonormality makes the intrinsic volume adjustment exactly zero. Keep
