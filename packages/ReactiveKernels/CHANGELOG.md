@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.503
+## 0.2.505
 
 - **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
   each ordinary call, for a kernel with bound data that returns an array read at an array
@@ -33,6 +33,28 @@ are recorded in the git history only.
     another operand is not bound, as in `s .* w[group]` after `w = exp.(x)`. Declare it,
     as in `w::Vector{Float64} = exp.(x)`,
   - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
+
+## 0.2.504
+
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
+  or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
+  its entries, as it does for `zeros` and `ones`. The array was made anew in every call, 896
+  bytes at 100 entries. `v` is a plain number: a literal, an argument, or computed from the
+  arguments, and its derivative is part of the gradient. `fill(v, m, n)` and `fill(v, size(x))`
+  are covered too. So the array now belongs to the program: copy it before you keep it.
+- **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
+  runs in every call. Where the array did not leave the helper, only the first call ran it.
+
+## 0.2.503
+
+- **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
+  also in a `plate`. Since 0.2.472 it refused this with "`loggamma` asks for a type".
+  A function that a kernel hands on to a call with plain numbers alone no longer
+  counts as asking for the type of an array. A kernel that does so can also stop
+  allocating on a processor.
+  **Known limit:** the shader computes what it computed in 0.2.471. In 32 bits its
+  result can be off by 1.8e-4 relative to the exact one, as at `a = 255.5` and
+  `m = -0.125`, and by more as `m` comes closer to 0.
 
 ## 0.2.502
 
