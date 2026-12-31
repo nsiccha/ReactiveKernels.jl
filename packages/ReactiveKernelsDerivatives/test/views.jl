@@ -137,6 +137,115 @@ end
     end
 end
 
+# The effect of a group in every row, `q[group]`, as the models of RKPPL and BRM read it, and beside each the same with `view`.
+for (reads, read) in ((:gathered, :(ReactiveKernels._readonly_gather)), (:viewed, :view))
+    named(name) = Symbol(name, :_, reads)
+    @eval begin
+        @kernel $(named(:added))(q::V, group::Vector{Int}, y::V) = begin
+            effect = $read(q, group)
+            lp::Float64 = sum(effect)
+        end
+        @kernel $(named(:in_a_plate))(q::V, group::Vector{Int}, y::V) = begin
+            effect = $read(q, group)
+            cells = plate(effect, y) do e, yi
+                -(yi - e)^2 / 2
+            end
+            lp::Float64 = sum(cells)
+        end
+        @kernel $(named(:branch_in_a_plate))(q::V, group::Vector{Int}, y::V) = begin
+            effect = $read(q, group)
+            cells = plate(effect, y) do e, yi
+                d::Float64 = if yi > 0
+                    -(yi - e)^2 / 2
+                else
+                    -exp(e)
+                end
+                d
+            end
+            lp::Float64 = sum(cells)
+        end
+        # Standard normal effects, times their scale, in a matrix with one column.
+        @kernel $(named(:scaled))(q::V, group::Vector{Int}, y::V) = begin
+            scale = exp.(view(q, 2:2))
+            z = reshape(view(q, 3:5), 3, 1)
+            effects = z .* scale[1]
+            column = view(effects, :, 1)
+            effect = $read(column, group)
+            mu = plate(q[1], effect) do a, e
+                a + e
+            end
+            cells = plate(y, mu) do yi, m
+                d::Float64 = if yi > 0
+                    -(yi - m)^2 / 2
+                else
+                    -exp(m)
+                end
+                d
+            end
+            lp::Float64 = sum(cells) - sum(abs2, z) / 2
+        end
+        @kernel $(named(:of_a_part))(q::V, group::Vector{Int}, y::V) = begin
+            effects = view(q, 3:5)
+            effect = $read(effects, group)
+            lp::Float64 = sum(effect .* y) + sum($read(effects, 2:3)) * q[1]
+        end
+        # Without a list of places in `q` made at every call, as `view(view(q, 3:5), group)` makes one.
+        @kernel $(named(:part_in_a_plate))(q::V, group::Vector{Int}, y::V) = begin
+            effects = view(q, 3:5)
+            effect = $read(effects, group)
+            cells = plate(effect, y) do e, yi
+                d::Float64 = if yi > 0
+                    -(yi - e)^2 / 2
+                else
+                    -exp(e)
+                end
+                d
+            end
+            lp::Float64 = sum(cells) - sum(abs2, effects) / 2
+        end
+        @kernel $(named(:of_data))(q::V, group::Vector{Int}, y::V) = begin
+            known = $read([0.3, -0.7, 1.1], group)
+            lp::Float64 = sum(known .* y .* q[1]) + q[2]
+        end
+        @kernel $(named(:inside_a_cell))(q::V, group::Vector{Int}, y::V) = begin
+            cells = plate(y, Ref(q), Ref(group)) do yi, all, rows
+                yi * sum($read(all, rows))
+            end
+            lp::Float64 = sum(cells)
+        end
+    end
+end
+# A column, a row and a block of a part of `q` that is seen as a matrix.
+@kernel of_a_reshaped_part(q::V, group::Vector{Int}, y::V) = begin
+    z = reshape(view(q, 2:5), 2, 2)
+    lp::Float64 = sum(sin, view(z, :, 1)) + 2.0 * sum(abs2, view(z, 2, :)) + sum(z[:, 2]) * q[1] + sum(exp, view(z, 1:2, [2, 2]))
+end
+@kernel column_of_a_part(q::V, group::Vector{Int}, y::V) = begin
+    effect = ReactiveKernels._readonly_gather(view(reshape(view(q, 3:5), 3, 1), :, 1), group)
+    lp::Float64 = sum(effect .* y)
+end
+@kernel column_of_a_part_in_a_plate(q::V, group::Vector{Int}, y::V) = begin
+    column = view(reshape(view(q, 2:5), 2, 2), :, 1)
+    cells = plate(column) do e
+        d::Float64 = if e > 0
+            -e^2 / 2
+        else
+            -exp(e)
+        end
+        d
+    end
+    lp::Float64 = sum(cells) * q[1]
+end
+@kernel at_one_place(q::V) = begin
+    lp::Float64 = ReactiveKernels._readonly_gather(q, 2)^2 * q[1]
+end
+@kernel gathered_by_mask(q::V, those::Vector{Bool}) = begin
+    lp::Float64 = sum(ReactiveKernels._readonly_gather(q, those))
+end
+@kernel gathered_by_small_numbers(q::V, group::Vector{Int32}) = begin
+    lp::Float64 = sum(abs2, ReactiveKernels._readonly_gather(q, group))
+end
+
 # Sizes that follow from the values of `q`.
 @kernel by_mask(q::V) = begin
     lp::Float64 = begin
@@ -185,6 +294,9 @@ const VIEWS = [
         (VW.scale_in_cell, :q), (VW.scanned, :q), (VW.scanned, :y)))...,
     ((kernel, :q, n -> ([0.2i - 0.3j for i in 1:max(n, 3), j in 1:3], Float64[])) for kernel in
         (VW.over_a_column, VW.over_a_row, VW.over_a_block))...,
+    ((kernel, :q, n -> ([0.4, -0.2, 0.3, -0.6, 0.8], [mod(2j, 3) + 1 for j in 1:n], [sin(0.7j) + 0.1 for j in 1:n])) for kernel in
+        (VW.added_gathered, VW.in_a_plate_gathered, VW.branch_in_a_plate_gathered, VW.scaled_gathered, VW.of_a_part_gathered, VW.part_in_a_plate_gathered,
+        VW.of_data_gathered, VW.inside_a_cell_gathered, VW.of_a_reshaped_part, VW.column_of_a_part, VW.column_of_a_part_in_a_plate))...,
 ]
 views_moved(x, i, h) = (x = copy(x); x[i] += h; x)
 views_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
@@ -214,6 +326,21 @@ views_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args..
         @test views_near(again, value, 1e-13) && views_near(slopes, slope, 1e-12)
         @test views_bytes(reused, args) == 0
     end
+end
+
+@testset "views: a gather gives what `view` gives, $name" for name in (:added, :in_a_plate, :branch_in_a_plate, :scaled, :of_a_part, :part_in_a_plate, :of_data, :inside_a_cell)
+    gathered, viewed = (prepare(gradient_kernel(getfield(VW, Symbol(name, :_, reads)); active = :q, want = :lp)) for reads in (:gathered, :viewed))
+    q, y = [0.4, -0.2, 0.3, -0.6, 0.8], [0.5, -0.3, 1.2, 0.7]
+    for group in ([2, 1, 3, 2], [1, 1, 1, 1])
+        @test gathered(q, group, y) == viewed(q, group, y)
+    end
+    name === :of_data || @test_throws BoundsError gathered(q, [2, 1, 6, 2], y)
+end
+@testset "views: other places of a gather" begin
+    of(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+    @test of(VW.at_one_place)([2.0, 3.0, 5.0]) == (18.0, [9.0, 12.0, 0.0])
+    @test of(VW.gathered_by_small_numbers)([2.0, 3.0, 5.0], Int32[3, 1, 3]) == (54.0, [4.0, 0.0, 20.0])
+    @test_throws GradientError gradient_kernel(VW.gathered_by_mask; active = :q, want = :lp)
 end
 
 @testset "views: 32 bits, a `NaN`, and too few entries" begin

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.17
+
+- `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
+  BayesianRegressionModels get the effect of a group in every row,
+  `ReactiveKernels._readonly_gather(effect, group)`. It was refused with "no reverse is written
+  for `SubArray`", or with "a loop whose number of passes depends on an input" where a plate
+  with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
+  Where `effect` is itself a part of the input, such as `view(q, 3:5)`, this read allocates
+  nothing in a repeated call, and `view(effect, group)` still does.
+- It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
+  `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+
 ## 0.1.16
 
 - `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense

@@ -702,7 +702,7 @@ function array_rule!(w::Sweep, ::Union{typeof(adjoint),typeof(transpose)}, s::St
     give!(w, s.args[1], is_number(atom_type(w.b, c)) ? c : write!(w.b, transpose, c))
 end
 
-function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statement, c)
+function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view),typeof(readonly_gather)}, s::Statement, c)
     b = w.b
     x, index = s.args[1], s.args[2:end]
     is_active(b, x) || refuse("an array written as `T[…]`")
@@ -714,7 +714,7 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
     elseif is_columns(b, x) && length(types) == 3 || length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
             types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
-            length(types) == 2 && atom_type(b, x) <: Matrix &&
+            length(types) == 2 && (T = atom_type(b, x); T <: Union{Matrix,SubArray{<:Any,2},Base.ReshapedArray{<:Any,2}} && is_plain(T)) &&
             all(T -> single(T) || T === Colon || T <: AbstractVector{<:Integer} && eltype(T) !== Bool, types)
         give_entry!(w, x, c, index)
     else

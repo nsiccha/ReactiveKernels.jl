@@ -503,6 +503,17 @@ const ZEROS_OF_SEVENS = :(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n))
     @test verdict(kernel, plain) === :right
     @test_broken beside_methods(() -> verdict(kernel, plain), m, f, () -> Core.eval(m, method)) in (:right, :refused)
 end
+# By this the models of RKPPL and BRM read the effect of a group in every row. Of a `Vector` it makes the view itself and runs no method for `view`.
+# Of every other entry of one it calls `view`.
+@testset "the core's gather beside a method of the author's for `view`: $line" for (line, T, with_method) in (
+        ("sum(ReactiveKernels._readonly_gather(q, [1, 3, 1])) * q[2]", :(Vector{Float64}), :right),
+        ("(y = [1.1, 0.4, 0.6]; sum(ReactiveKernels._readonly_gather(y, [1, 3, 1]) .* q))", :(Vector{Float64}), :right),
+        ("sum(ReactiveKernels._readonly_gather(view(q, 1:2:3), [1, 2, 1])) * q[2]", :(SubArray{Float64,1}), :refused))
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test beside_methods(() -> verdict(kernel, plain), m, view, () -> Core.eval(m, :(Base.view(x::$T, i::Vector{Int}) = 7 .* x[i]))) === with_method
+end
 # Beside a method for the first, each of the others gives something else in Julia. All of them have a rule for their slope.
 const RUNS_ANOTHER = [cosh => ("sech(q[1])",), sinh => ("csch(q[1])",), tanh => ("coth(q[1])",), acosh => ("asech(q[1])",), asinh => ("acsch(q[1])",), atanh => ("acoth(q[1] + 1)",),
     asin => ("acsc(q[1] + 1)", "asind(q[1])", "acscd(q[1] + 1)"), acos => ("asec(q[1] + 1)", "acosd(q[1])", "asecd(q[1] + 1)"), atan => ("acot(q[1])", "atand(q[1])", "acotd(q[1])"),

@@ -507,7 +507,7 @@ it is and not for its type, and those that are computed with take one type first
 const SAME_FOR_WHOLE = Any[+, -, *, /, ^, muladd, abs, abs2, inv, sqrt, exp, expm1, log, log1p, log2, log10, sin, cos, tan, sinpi, cospi, asin,
     acos, atan, sinh, cosh, tanh, sech, asinh, acosh, atanh, zero, one, min, max, clamp, sign, signbit, floor, ceil, round, trunc, ==, !=, <, <=,
     >, >=, isless, isequal, iszero, isone, isnan, isinf, isfinite, isinteger, !, ifelse, identity, float, convert, sum, prod, dot, maximum, minimum,
-    logsumexp, logaddexp, fill, copy, Base.vect, vcat, hcat, getindex, view, length, size, eachindex, vec, adjoint, transpose, only]
+    logsumexp, logaddexp, fill, copy, Base.vect, vcat, hcat, getindex, view, readonly_gather, length, size, eachindex, vec, adjoint, transpose, only]
 same_for_whole(f, narrow, args) = any(g -> g === f, SAME_FOR_WHOLE) || is_conversion(f) ||
     any(g -> g === f, (after, with_one_size, with_rows_of, with_columns_of)) ||
     f === of_kind && !haskey(narrow, first(args))
@@ -742,7 +742,7 @@ function each_entry!(b::Builder, each)
         return passes, (inner, k, base) -> write!(inner, +, k, before; base)
     end
     # Of a part of an array too: what goes to its entries goes on to that array.
-    T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
+    T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1} && is_plain(T) || refuse("a loop over a ", T)
     passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
@@ -775,7 +775,7 @@ function size_reads_active(b::Builder, a, seen)
     # is the size, but `call!` makes a dot over numbers alone an ordinary call.
     s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     s.f === axes && return sizes(s.args)
-    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
+    (s.f === getindex || is_a_view(s.f)) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
         entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     # `reshape(x, m, n)` has the size it is given, where `:` is what the size of `x` leaves.
