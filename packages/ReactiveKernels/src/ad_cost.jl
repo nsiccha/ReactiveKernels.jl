@@ -47,9 +47,11 @@
 # the scopes: displays, the JAX emitter and the AD slot analysis see what they
 # saw before the scopes existed.
 
-# Julia stores the scope name as a file name. Tools such as GPUCompiler call
-# isfile on it, which can throw ENAMETOOLONG above 255 bytes per component.
-# Leave room for the prefix and cut only at a UTF-8 character boundary.
+# A label only says which statement a sample or a message belongs to, so it stays
+# short. Julia stores it as a file name, and registered GPUCompiler 2.33.0 to 2.33.3
+# cannot compile code with a file name of 256 bytes or more (`isfile` throws
+# ENAMETOOLONG; repaired on Enzyme's dogfood line). Cut only at a UTF-8 character
+# boundary.
 const _SOURCE_SCOPE_BYTES = 240
 function _source_scope(name::AbstractString)
     budget = _SOURCE_SCOPE_BYTES - ncodeunits(_SOURCE_MARKER_PREFIX)

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.33
+
+- The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
+  one calls, also in a plate or scan. Like any other, such a check needs a C++ translation,
+  and the export stops without one. Requires ReactiveKernels 0.2.505.
+
+## 0.1.32
+
+- **Fixed:** on Windows, the C++ from `cpp_source` for `logabsgamma` and `logabsbeta` of `Float32`
+  operands gives the right value for a negative number close to zero. Compiled with MinGW it gave
+  infinity, without an error, for a negative number closer to zero than about 2.6e-23, because
+  MinGW's `lgammaf` does. Print the C++ again with `cpp_source` to get the repair. `Float64`
+  operands, Linux and macOS were not affected.
+
 ## 0.1.31
 
 - On Windows, `cpp_source` of a kernel with a Fourier transform or `erfcx` works from a git

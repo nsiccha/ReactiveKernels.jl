@@ -111,7 +111,7 @@ end
     end
     @test isfinite(soil_first_use())
     template_value = soil_first_use()
-    full_value = prepare(compose(evaluate_soil_incubation_source().model);
+    full_value = prepare(compose(model);
         have = (:unconstrained, :ts, :total_c_t0, :eco2_mean),
         want = :posterior,
         bound = (; ts = SOIL_TS, total_c_t0 = SOIL_TOTAL_C_T0,

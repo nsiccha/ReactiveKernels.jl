@@ -1657,7 +1657,12 @@ function _js_foldable(fv, args)
     # Int64s (beyond JS Number's 2^53 limit), and literal calls emit the
     # Threefry runtime consistently with `cpp_source` and `jax_source`.
     _js_random_primitive(f) && return false
-    f isa Core.Builtin && return true
+    # These hand their arguments to a function, whose effects are theirs.
+    f === Core._apply_iterate && return length(args) >= 2 &&
+        (items = _js_splatted(args[3:end]); items !== nothing && _js_foldable(args[2], items))
+    f === invoke && return length(args) >= 2 && _js_foldable(args[1], args[3:end])
+    f isa Core.Builtin && return f === applicable ||
+        Core.Compiler.is_effect_free(Base.infer_effects(f, Tuple{map(_js_argtype, args)...}))
     f isa Type && return true
     types = Any[a isa _JsVal && a.static ? Core.Typeof(a.value) : _js_argtype(a) for a in args]
     effects = try
@@ -1666,6 +1671,24 @@ function _js_foldable(fv, args)
         return false
     end
     Core.Compiler.is_removable_if_unused(effects)
+end
+
+# The entries of splatted `args`, for their types alone: those of a tuple computed at run
+# time have no code. `nothing` if an argument has another number of entries at each call.
+function _js_splatted(args)
+    items = Any[]
+    for a in args
+        if a isa _JsTuple
+            append!(items, a.items)
+        elseif a isa _JsVal && a.static && a.value isa Tuple
+            append!(items, (_js_static(x) for x in a.value))
+        elseif a isa _JsVal && !a.static && a.T <: Tuple && isconcretetype(a.T)
+            append!(items, (_js_rt("", T) for T in fieldtypes(a.T)))
+        else
+            return nothing
+        end
+    end
+    items
 end
 
 # A call of a known function on known arguments that Julia's compiler may

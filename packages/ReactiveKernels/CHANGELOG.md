@@ -22,7 +22,107 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.489
+## 0.2.507
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
+
+## 0.2.506
+
+- **No bytes for passing a function on:** where Julia does not inline the call, the kernels of
+  `prepare`, `prepare_into`, `prepare_batched`, `replica` and `compile_helper` and the prepared
+  derivatives (`ad_gradient`, `ad_value_and_gradient`, pullbacks, pushforwards, Hessian and
+  third-order products) allocate as little as where it does. With a function among the arguments
+  each such call of small kernels took up to 928 bytes more on Julia 1.12. With only numbers and
+  arrays, `replica` and `prepare_batched` took 416 and 544 bytes more. Values are unchanged. The
+  first call of a kernel of `prepare` from the top level with a new function can take about 0.03 s
+  longer; from compiled code it does not.
+
+## 0.2.505
+
+- **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
+  kernel. Until now the check was skipped without a message where the call gave a computed
+  array or an argument without a declared type, and in the cells of a `plate` and the steps
+  of a `scan`. A call with a wrong size there gave a wrong number, and now throws as it does
+  elsewhere. If a program that worked now throws, pass the size the called kernel asks for.
+  A check whose arguments are the same for all cells runs once ahead of the plate or scan.
+  Without a cell or step there is no call and no check. The exports run these checks too.
+  A check that a kernel has of a value it computes itself still runs only where that value
+  is given.
+- **Fixed:** since 0.2.478, plain Enzyme (without `prepare_ad`) could stop with an
+  `EnzymeRuntimeActivityError` on a prepared kernel that reads constant data, such as
+  `sum(w .* a)` with `Const(w)`, or a `scan` over captured data. Julia again compiles a
+  prepared kernel into the code that calls it.
+- **Fixed:** since 0.2.472, a WebGPU shader of a kernel with `logsumexp` was refused, with "never
+  gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
+  on Julia's own arrays, with an allocation for each item. The same held for every function
+  with a method from `@deprecate`.
+
+## 0.2.504
+
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a `@traceable` helper,
+  or of a `begin … end` block in a `@kernel`, that makes it with `fill(v, n)` and then writes
+  its entries, as it does for `zeros` and `ones`. The array was made anew in every call, 896
+  bytes at 100 entries. `v` is a plain number: a literal, an argument, or computed from the
+  arguments, and its derivative is part of the gradient. `fill(v, m, n)` and `fill(v, size(x))`
+  are covered too. So the array now belongs to the program: copy it before you keep it.
+- **Fixed:** in such a helper an author's own method of `fill`, for example for a size type,
+  runs in every call. Where the array did not leave the helper, only the first call ran it.
+
+## 0.2.503
+
+- **Fixed:** `wgsl_source` makes a shader of `loggamma(a + m) - loggamma(a)` again,
+  also in a `plate`. Since 0.2.472 it refused this with "`loggamma` asks for a type".
+  A function that a kernel hands on to a call with plain numbers alone no longer
+  counts as asking for the type of an array. A kernel that does so can also stop
+  allocating on a processor.
+  **Known limit:** the shader computes what it computed in 0.2.471. In 32 bits its
+  result can be off by 1.8e-4 relative to the exact one, as at `a = 255.5` and
+  `m = -0.125`, and by more as `m` comes closer to 0.
+
+## 0.2.502
+
+- A plate whose cells take the logarithm of `exp(x)` for an entry `x`, as a
+  `lognormal` law of an exponentiated entry does, keeps the definition of the copy of
+  `x` that it reads, in a program that also calls functions of your own. The prepared
+  program stopped with an `UndefVarError`: with such a law where some cells were
+  outside its support and others inside, and at every input where two arms of a branch
+  each took such a logarithm. `type_stability = :error` refused its gradient.
+
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
+## 0.2.500
+
+- **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
+  argument, declared as `f::typeof(g)` or typed by an example, allocates nothing also where
+  Julia does not inline the call. Each such call found its program at run time and took 32 to
+  528 bytes in three small kernels, the same for 40 entries as for 4,000. On Julia 1.12
+  `@allocated` shows it, because it no longer inlines the call it measures. Values are unchanged.
+
+## 0.2.499
+
+- **Fixed** wrong results from concurrent calls to the same prepared
+  kernel. When a function defined a kernel, a statement or argument
+  default could overwrite a variable of that function with the same
+  name. Each call now has its own locals. A statement that only reads
+  the surrounding variable still sees its current value.
+
+## 0.2.498
 
 - `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
   gives several results and computes a part of them from bound data alone, as
@@ -30,6 +130,99 @@ are recorded in the git history only.
   recipe 1 is not its graph's recipe 1`; `prepare` accepted the same kernel.
   Two regressions on bound data beside any statement with several results were
   refused in the same way.
+
+## 0.2.497
+
+- **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
+  declaration converts the value, without an error. After
+  `v::Vector{Float32} = cumsum(x)` with `Float64` entries in `x`, a later call
+  returned `cumsum(v)` as a `Vector{Float64}`, and `sum(cumsum(v))` had other
+  digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
+  in `Float32`. Every reader of a typed local now gets the converted value, as
+  in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
+
+## 0.2.494
+
+- **Recompute results of kernels in which a `let` binds a name to a value
+  computed from that same name**, as `let a = exp(a); log(a); end` or
+  `let x = exp.(x); sum(log.(x)); end`, and export such kernels again.
+  `prepare`, `js_source`, `jax_source` and `cpp_source` gave `exp(a)` where
+  Julia gives `a`, without an error. The rewrites that keep such pairs
+  accurate took the inner `a` for the outer one. A bare `let a` or `local a`
+  around a read of an outer `exp(a)` stopped with an `UndefVarError` or was
+  refused by an exporter, or it gave a number where Julia stops.
+  `prepare(k; simplify = false)` was right.
+
+## 0.2.493
+
+- **Fixed** a kernel changing the caller's array when a helper wrote into
+  `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
+  now makes a private copy before writing, including when a splat is empty
+  or a keyword sets the count to `nothing`.
+  **Known limit:** when a statement in a `plate` cell reads `x` again after
+  such a write, it now gets the value from before the write, where plain Julia
+  gives the written one. A helper that is given `x` itself already behaved so.
+
+## 0.2.492
+
+- **Fixed** wrong results after a caller changed an array that a kernel with bound
+  data had returned. Later calls returned the changed values, without an error.
+  Since 0.2.471 an ordinary call returns a copy of an array computed at binding,
+  but it still returned the stored array where binding also made an argument of a
+  `plate` unnecessary, as `n` in `log(x + n) * p[1]` with `x` and `n` bound.
+- **Known limit:** the limits listed under 0.2.488 now hold for these kernels too.
+  Enzyme's reverse mode or a method for a device can refuse one that it took
+  before, also where the gradient was right. Declare the type of the result and
+  return a copy, as described there. Kernels whose results are declared as
+  numbers, or are arrays that the plan shows to be new, are not affected.
+- `vectorize` of a kernel rebound through a `PreparationCache` reuses its program
+  also when bound rows repeat. It was built again for every binding.
+
+## 0.2.491
+
+- A local declared with an array type of a package or an author, such as
+  `p::Probabilities = logistic.(x)`, gets the conversion Julia makes. The
+  type's `convert` method could receive an internal lazy array, which gave a
+  `MethodError` or, with a second method for `AbstractVector`, a silently
+  wrong number. A simplified `log(p[1])` or `1 .- p`, and a sum in a
+  non-allocating kernel, could also skip the conversion. The same holds for
+  a `convert` method for `Vector{T}` of an author's number type `T`, and for
+  a local declared `StridedVector`.
+- `p::Probabilities = scan(...)` converts the finished array. The scan wrote
+  its entries into a `Probabilities` directly, which failed for a type without
+  `setindex!` and skipped the conversion for one that has it.
+- In a non-allocating kernel, `sum(p .+ 1)` of a `p::Vector{Float32}` or
+  `p::Vector{Int}` computed from `Float64` entries sums the converted entries
+  in their own type.
+
+## 0.2.490
+
+- `jax_requirements` also names our JAX fork for a module that needs it only
+  for empty arrays. With ReactiveKernelsJAX 0.1.56 such a module imports on a
+  released JAX (see its changelog). The function is unchanged.
+
+## 0.2.489
+
+- On Julia 1.10 the gradient of a kernel that multiplies two matrices of
+  element types BLAS does not take, such as numbers times a shared
+  `Matrix{Int}` or a `BitMatrix`, is type stable: `type_stability = :error`
+  accepts it, and the default check no longer warns. Julia's own product chose
+  its inner method at run time there. Values are Julia's, bit for bit, and the
+  product takes less time and memory. Later Julia versions keep Julia's product.
 
 ## 0.2.488
 

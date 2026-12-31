@@ -97,7 +97,7 @@ function undone(b::Builder, T::Type, c, p)
     x === nothing ? without(b, T, p, c) : x
 end
 # Whether `s` is `x * y` or `x / y`, entry by entry. The number `x' * y` has no factor `y`.
-by_entries(b::Builder, s) = s isa Statement && s.f in (*, /) && length(s.args) == 2 &&
+by_entries(b::Builder, s) = s isa Statement && is_one_of(s.f, (*, /)) && length(s.args) == 2 &&
     (s.dotted || all(a -> is_number(atom_type(b, a)), s.args))
 # `x * y` where `x` is a quotient by `y`, or a product or a quotient of one: `((c / y) * z) * y`
 # is `c * z`. `nothing` where it is none.
@@ -262,7 +262,7 @@ function rule_of(s::Statement)
     stand_in(x) = x
     stand_in(x::Symbol) = (name = Symbol("#", length(names) + 1); names[name] = x; name)
     result = stand_in(s.name)
-    Rule(show_call(s.ref, s.dotted), names, s.f in (/, inv) ? result : nothing), scalar_partials(s.f, result, Any[stand_in(a) for a in s.args])
+    Rule(show_call(s.ref, s.dotted), names, is_one_of(s.f, (/, inv)) ? result : nothing), scalar_partials(s.f, result, Any[stand_in(a) for a in s.args])
 end
 
 # A function in an expression of the table: named there, a name of Base, or the
@@ -530,10 +530,10 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
     # `in_each.(like, value)` has the entries of `value`; of `like` it has only the size.
     # So has `of_kind.(like, value)`, which is what `x .= value` makes of one number.
-    s.f in (in_each, of_kind) && return hand_entries!(w, s, s.args[2], c)
+    is_one_of(s.f, (in_each, of_kind)) && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
-    kept = s.f === convert ? s.args[2] : s.f in (after, identity) ? s.args[1] : nothing
+    kept = s.f === convert ? s.args[2] : is_one_of(s.f, (after, identity)) ? s.args[1] : nothing
     kept === nothing || return is_active(b, kept) ? hand_entries!(w, s, kept, c) : nothing
     rule, partials = rule_of(with_its_exponent(b, s))
     partials === nothing && refuse("no derivative is known for ", rule.call)
@@ -614,7 +614,7 @@ function counted_by(b::Builder, c, counts = nothing)
     s.f === unless_empty && return s.args[2]
     s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args), counts)
     s.f === unless_zero && return counted_by(b, first(s.args), counts)
-    if s.f in (+, -) && length(s.args) == 2 && !(c in b.own)
+    if is_one_of(s.f, (+, -)) && length(s.args) == 2 && !(c in b.own)
         all(a -> a isa Symbol, s.args) || return nothing
         # A partial sum can feed both sides. Visit each such sum once per search,
         # even when one of its terms has no count.
@@ -627,7 +627,7 @@ function counted_by(b::Builder, c, counts = nothing)
             n === m ? n : write!(b, max, n, m)
         end
     end
-    s.f in (*, /) && length(s.args) == 2 || return nothing
+    is_one_of(s.f, (*, /)) && length(s.args) == 2 || return nothing
     x, y = s.args
     known_factor(b, y) ? counted_by(b, x, counts) : s.f === (*) && known_factor(b, x) ? counted_by(b, y, counts) : nothing
 end
@@ -648,7 +648,7 @@ function zero_without_entries(b::Builder, c, count)
     s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
     s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
     s.f === unless_zero && return zero_without_entries(b, first(s.args), count)
-    s.f in (*, /) && length(s.args) == 2 || return false
+    is_one_of(s.f, (*, /)) && length(s.args) == 2 || return false
     x, y = s.args
     known_factor(b, y) && zero_without_entries(b, x, count) || s.f === (*) && known_factor(b, x) && zero_without_entries(b, y, count)
 end
@@ -713,7 +713,7 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
         give!(w, x, c)
     elseif is_columns(b, x) && length(types) == 3 || length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
-            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
+            types[1] <: AbstractVecOrMat{<:Integer} && eltype(types[1]) !== Bool ||
             length(types) == 2 && atom_type(b, x) <: Matrix &&
             all(T -> single(T) || T === Colon || T <: AbstractVector{<:Integer} && eltype(T) !== Bool, types)
         give_entry!(w, x, c, index)

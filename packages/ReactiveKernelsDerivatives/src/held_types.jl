@@ -131,7 +131,7 @@ function type_given(b::Builder, m::MadeBy, own)
         return one_of(Ts -> type_as_a_whole(m.f, Any[Ts...], own), Iterators.product(each...))
     end
     f, over = by_julia(m.f, m.args, types)
-    k = f in (getproperty, getfield, getindex) && length(m.args) == 2 && !m.dotted ? last(m.args) : nothing
+    k = is_one_of(f, (getproperty, getfield, getindex)) && length(m.args) == 2 && !m.dotted ? last(m.args) : nothing
     called = m.dotted ? Tuple{typeof(with_dots),Core.Typeof(f),over...} :
         k isa QuoteNode || k isa Int && !is_array(types[1]) ? Tuple{ReadBy{k isa Int ? k : k.value},Core.Typeof(f),types[1]} : Tuple{Core.Typeof(f),over...}
     R = Core.Compiler.return_type(called)

@@ -15,6 +15,7 @@ const CALLS = Dict{Symbol,Vector{Tuple}}(
     # Keep the argument types distinct. Both BigInts are mutable.
     :of_kind => Tuple[(1.0f0, 0.125), (1.0, -0.0f0), (big(7), big(-3))],
     :add_at! => [(v(4), 2.0, 3), (m(3, 4), 2.0, 2, 3), (v(4), v(3), [1, 1, 4]), (v(4), v(2), 2:3), (v(4), 2.0, [1, 1, 3]),
+        (v(4), m(2, 3), [1 1 4; 3 2 1]), (v(4), 2.0, [1 1; 4 3]),
         (m(3, 4), m(2, 2), [1, 3], 2:3), (m(3, 4), v(3), :, 2), (m(3, 4), v(4), 2, :), (m(3, 4), m(3, 4), :, :), (zeros(3, 4, 2), v(3), :, 2, 1)],
     :add_if! => [(v(4), true, 2.0, 3), (m(3, 4), true, 2.0, 2, 3)],
     :add_all! => [(m(3, 4), m(3, 4)), (m(3, 4), 2.0)],
@@ -46,7 +47,13 @@ const CALLS = Dict{Symbol,Vector{Tuple}}(
     :add_inverse! => [((zeros(n, n), cholesky(Symmetric(spd(n), uplo)), -1) for n in (3, 110), uplo in (:U, :L))..., (zeros(3, 3), LowerTriangular(spd(3)), -1)],
     :factor_back! => [((m(n, n), cholesky(Symmetric(spd(n), uplo))) for n in (3, 70), uplo in (:U, :L))..., (m(3, 3), LowerTriangular(spd(3)))],
     :solve_both_sides! => [(cholesky(spd(3)).U, m(3, 3)), (UpperTriangular(spd(3)), m(3, 3))],
-    :add_entry! => [(v(4), 3, 2.0)], :set_entry! => [(v(4), 3, 2.0)])
+    :add_entry! => [(v(4), 3, 2.0)], :set_entry! => [(v(4), 3, 2.0)],
+    # The source of `put_copy!` is no `v(3)`: `v(4)` begins with the same entries, and a copy would change nothing.
+    :put_product! => [(v(3), m(3, 4), v(4))], :put_copy! => [(v(4), 2 * v(3))], :put_squares! => [(v(4), v(3))],
+    :add_scaled_vector! => [(v(4), 0.5, v(4), v(4))], :scale_left! => [(v(4), 0.5, v(4))], :scale_right! => [(v(4), v(4), 0.5)],
+    :put_probabilities! => [(v(4), v(4))], :put_rotation! => [(v(4), v(4), 1)],
+    :add_prefix! => [(v(4), v(3), 3), (v(4), 2.0, 3)], :add_squares_prefix! => [(v(4), v(3), 3, v(4)), (v(4), 2.0, 3, v(4))],
+    :add_product_entries! => [(v(3), v(3), 2.0)])
 
 "Bit for bit the same, also inside of a triangle or a factorization."
 same(a, b) = typeof(a) === typeof(b) && (a isa Array ? size(a) == size(b) && all(k -> same(a[k], b[k]), eachindex(a)) :

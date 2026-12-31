@@ -78,11 +78,13 @@ function _step_refusal(p::Plan, steps, reads, values)
     end
     inputs, outputs = names[1:length(reads)], Tuple(names[length(reads)+1:end])
     ids = Set(id(v) for v in reads)
+    made_here = Set(id(o) for s in steps for o in s.outputs)
     try
         # The checks of an input that the step does not read belong to other steps.
         alone = Plan(p.graph, collect(Value, reads), collect(Value, r.outputs), collect(Recipe, steps),
             Dict{ValueId,Recipe}(id(o) => s for s in steps for o in s.outputs), sum(s -> s.cost, steps), Recipe[],
-            filter(c -> canon_id(p.graph, c.input) in ids && all(x -> !(x isa Value) || id(x) in ids, c.args), p.checks))
+            filter(c -> (canon_id(p.graph, c.input) in ids || c.called && canon_id(p.graph, c.input) in made_here) &&
+                        all(x -> !(x isa Value) || id(x) in ids || id(x) in made_here, c.args), p.checks))
         kinds = [typeof(values[id(v)]) for v in r.outputs]
         # A view goes on as an array with its entries, for which the item has storage.
         own = findall(T -> _owned_type(T) !== T, kinds)

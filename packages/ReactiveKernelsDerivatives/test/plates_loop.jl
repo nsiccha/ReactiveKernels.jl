@@ -891,7 +891,7 @@ const MEAN_AS_AN_ARRAY = (mean_read_twice = MEAN_IN_THE_LOOP.mean_of_three, part
     end
 end
 # With all the data bound, the loop reads bound arrays and numbers alone, and what it takes from the arrays only,
-# their common length, is computed once at preparation. The core refused that before 0.2.489 where a program keeps
+# their common length, is computed once at preparation. The core refused that before 0.2.498 where a program keeps
 # its arrays between the calls.
 @testset "the mean of each row, with bound data: $name" for (name, data_of) in pairs(MEAN_IN_THE_LOOP)
     g, q = gradient(getglobal(LoopedPlates, name)), [0.7, -0.4, 0.9, 1.3, 0.2]

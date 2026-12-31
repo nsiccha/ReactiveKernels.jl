@@ -352,6 +352,35 @@ end
     m::Matrix{Float64} = permutedims(x)
     s::Float64 = bump(m, 100.0) + sum(x)
 end
+# With no count, repeat returns its input. Exercise both a local name in
+# a helper and a separate producer whose only consumer writes to the array.
+@traceable zero_repeated(x) = (y = repeat(x); y[1] = 0.0; sum(y))
+@traceable zero_outer(x, n) = (y = repeat(x; outer = n); y[1] = 0.0; sum(y) + sum(x))
+@traceable zero_options(x, o) = (y = repeat(x; outer = 2, o...); y[1] = 0.0; sum(y) + sum(x))
+@traceable zero_splat(x, k) = (y = repeat(x, k...); y[1] = 0.0; sum(y) + sum(x))
+@traceable write_repeated(x, v) = (y = repeat(x); y[1] = v; sum(y))
+@kernel repeated_input(x::V) = s::Float64 = zero_repeated(x)
+@kernel repeated_matrix(x::Matrix{Float64}) = s::Float64 = zero_repeated(x)
+@kernel repeated_outer(x::V, n) = s::Float64 = zero_outer(x, n)
+@kernel repeated_options(x::V, o) = s::Float64 = zero_options(x, o)
+@kernel repeated_splat(x::V, k) = s::Float64 = zero_splat(x, k)
+@kernel repeated_step(x::V) = begin
+    y::V = repeat(x)
+    s::Float64 = bump(y, 1.0)
+end
+@kernel repeated_keyword(x::V) = begin
+    y::V = repeat(x; outer = nothing)
+    s::Float64 = bump(y, 1.0)
+end
+@kernel repeated_args(x::V, k) = begin
+    y::V = repeat(x, k...)
+    s::Float64 = bump(y, 1.0)
+end
+@kernel repeated_cell(x::V, v::V) = begin
+    s::V = plate(v, Ref(x)) do vi, xs
+        write_repeated(xs, vi)
+    end
+end
 @traceable replaces_large(x) = replace!(v -> v > 2 ? 0.0 : v, x)
 @kernel by_function_first(x::V) = begin y::V = replaces_large(x) end
 # Several rows by one index, a macro that stands for a store, an array that only
@@ -1475,6 +1504,24 @@ end
 
 @testset "inputs stay as they are" begin
 
+@testset "repeat with and without a count: $name" for (name, form) in FORMS
+    x = [1.0, 2.0, 4.0]
+    @test keeps(form(repeated_input), 6.0, x)
+    @test keeps(form(repeated_matrix), 6.0, [1.0 2.0 4.0])
+    @test keeps(form(repeated_outer), 12.0, x, nothing)
+    @test keeps(form(repeated_outer), 13.0, x, 1)
+    @test keeps(form(repeated_options), 12.0, x, (; outer = nothing))
+    @test keeps(form(repeated_options), 20.0, x, (;))
+    @test keeps(form(repeated_splat), 12.0, x, ())
+    @test keeps(form(repeated_splat), 13.0, x, (1,))
+    @test keeps(form(repeated_step), 8.0, x)
+    @test keeps(form(repeated_keyword), 8.0, x)
+    @test keeps(form(repeated_args), 8.0, x, ())
+    @test keeps(form(repeated_cell), [6.0, 9.0], x, [0.0, 3.0])
+    @test keeps(form(repeated_cell; bound = (; x)), [6.0, 9.0], [0.0, 3.0])
+    @test x == [1.0, 2.0, 4.0]
+end
+
 @testset "however the call is written: $name" for (name, form) in FORMS
     x = [3.0, 1.0, 2.0]
     @testset "$how" for (how, (k, expected)) in REACHED
@@ -1954,6 +2001,10 @@ end
 
 # The derivative is that of the values as given.
 @testset "reverse derivatives: $name" for (name, form) in FORMS
+    values = [1.0, 2.0, 4.0]
+    slope = prepare_ad(form(repeated_input), AutoEnzyme(), values; active = :x)
+    @test ad_value_and_gradient(slope, values) == (6.0, [0.0, 1.0, 1.0])
+    @test values == [1.0, 2.0, 4.0]
     x, v = [3.0, 1.0, 2.0], [1.0, 10.0, 100.0]
     @test keeps(form(squares_step), (20.0, [7.0, 3.0, 5.0]), x)
     @test keeps(form(cells_step), (129.0, [3.0, 3.0, 3.0]), x, v)
