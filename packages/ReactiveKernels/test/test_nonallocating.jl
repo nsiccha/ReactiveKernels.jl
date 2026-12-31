@@ -448,8 +448,12 @@ const UNTYPED = @kernel port_untyped(f, x::Vector{Float64}, keep::Vector{Int}) =
 end
 end
 
-# Specialized on the function argument, which the caller only passes on.
+# Specialized on the function argument, which the caller only passes on. Julia 1.10
+# inlines the kernel here, and the `@allocated` of 1.12 does not.
 port_allocations(k, f::F, x, y) where {F} = (k(f, x, y); @allocated k(f, x, y))
+# The kernel compiled apart from its caller, on every version.
+port_allocations_apart(k, f::F, x, y) where {F} =
+    (k(f, x, y); @allocated @noinline k(f, x, y))
 
 # Composed children whose formals are not the caller's argument names. The
 # const binding shares the name of a formal, which shadows it in the child.
@@ -2498,6 +2502,16 @@ include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
 @testset "a non-allocating kernel's check can read any value" begin
     InputCheckAnywhere.input_check_everywhere(prepare_nonallocating)
 end
+include(joinpath(@__DIR__, "fixtures", "called_input_checks.jl"))
+@testset "a non-allocating kernel runs the input checks of its calls" begin
+    (; X, n, ts) = CalledInputChecks.data
+    for (spec, expected) in CalledInputChecks.kernels
+        reused = prepare_nonallocating(prepare(spec; want = :y), X, n, ts)
+        @test reused(X, n, ts) ≈ expected
+        @test_throws DimensionMismatch reused(X, n + 6, ts)
+        @test reused(X, n, ts) ≈ expected
+    end
+end
 
 function materialize_allocations(cache, bc)
     MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)
@@ -2676,9 +2690,11 @@ end
     @test F.select_exp in called_ops(nested)
     @test F.select_exp in called_ops(by_exemplar)
     @test kernel_allocations(by_name, xs[2], keeps[2]) == 0
-    @test port_allocations(by_port, F.select_exp, xs[2], keeps[2]) == 0
-    @test port_allocations(nested, F.select_exp, xs[2], keeps[2]) == 0
-    @test port_allocations(by_exemplar, F.select_exp, xs[2], keeps[2]) == 0
+    for bytes in (port_allocations, port_allocations_apart)
+        @test bytes(by_port, F.select_exp, xs[2], keeps[2]) == 0
+        @test bytes(nested, F.select_exp, xs[2], keeps[2]) == 0
+        @test bytes(by_exemplar, F.select_exp, xs[2], keeps[2]) == 0
+    end
     # A port whose type does not name its function keeps the plain call.
     @test !(F.select_exp in called_ops(untyped))
     @test !(F.select_exp in called_ops(captured))

@@ -820,8 +820,13 @@ function _ad_split_available(has_repair, version)
         has_repair(:reverse_only_array_shadows)
 end
 
+_lacks_enzyme_repair(repair::Symbol) =
+    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(repair))
+
 # These answers depend on the loaded Enzyme source and native library.
 function __init__()
+    ReactiveKernels._LS_PERMUTATION_LOST[] =
+        v"1.12-" <= VERSION < v"1.13-" && _lacks_enzyme_repair(:float_stack_slot)
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
     ReactiveKernels._PR_INDEX_RUN_REFUSAL[] = _index_run_refusal()
@@ -1207,7 +1212,7 @@ end
 # both modes. Ask the loaded package once, outside differentiated code.
 function _new_array_lost()
     v"1.12-" <= VERSION < v"1.13-" || return false
-    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
+    _lacks_enzyme_repair(:noinline_replaced_calls)
 end
 
 # A generated plate reverse scheduled by index runs (src/plate_reverse_runs.jl)

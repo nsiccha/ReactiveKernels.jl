@@ -67,6 +67,7 @@ const FILES = [
     "test_nonallocating_plate_steps.jl",
     "test_nonallocating_shared_cells.jl",
     "test_cell_dotted_sums.jl",
+    "test_fit_slopes.jl",
     "test_nonallocating_throwing_exemplar.jl",
     "test_nonallocating_exemplar_run.jl",
     "test_nonallocating_plate_record.jl",
@@ -94,6 +95,9 @@ const FILES_PER_PROCESS = 8
 # Forced bounds checks keep every loop scalar, so the check for vector code
 # needs a run without them.
 const VECTOR_CHECK = "test_nonallocating.jl:a materialize step reads unextruded operands"
+# These run without them only: what registered Enzyme does to a loop can depend on them.
+const WITHOUT_FORCED_CHECKS = ("test_fit_slopes.jl",)
+@assert WITHOUT_FORCED_CHECKS ⊆ basename.(FILES)
 
 const HERE = "--here" in ARGS
 const ARGUMENTS = filter(!=("--here"), ARGS)
@@ -110,7 +114,8 @@ end
 using Pkg
 include(joinpath(@__DIR__, "..", "..", "..", "deps", "source_dependencies.jl"))
 
-const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions")
+const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions",
+                  "LogExpFunctions")
 function install()
     root = normpath(joinpath(@__DIR__, "..", "..", ".."))
     # test_batched_nonallocating.jl exercises the reverse-mode gradient path, so
@@ -119,6 +124,7 @@ function install()
     # test_nonallocating_plate_reverse.jl write `@rkppl` models.
     # test_stable_rewrites_nonallocating.jl runs test_stable_rewrites.jl, whose
     # BigFloat oracles call SpecialFunctions.
+    # test_nonallocating_scan_elements.jl loads LogExpFunctions by its own name.
     Pkg.add(collect(PACKAGES))
     # MutatingFunctions comes from the PPL examples' source pin, the revision
     # every setup entrypoint uses.
@@ -143,8 +149,10 @@ julia(flags) = `$(Base.julia_cmd()) --startup-file=no $flags --project=$(Base.ac
 
 function run_all()
     alone(c) = basename(c.path) in OWN_PROCESS
+    unforced(c) = basename(c.path) in WITHOUT_FORCED_CHECKS
     processes = [[([c], TEST_FLAGS) for c in CHOSEN if alone(c)];
-                 [(collect(part), TEST_FLAGS) for part in Iterators.partition(filter(!alone, CHOSEN), FILES_PER_PROCESS)]]
+                 [(collect(part), TEST_FLAGS) for part in Iterators.partition(filter(c -> !alone(c) && !unforced(c), CHOSEN), FILES_PER_PROCESS)];
+                 [([c], DEFAULT_FLAGS) for c in CHOSEN if unforced(c)]]
     vector = only(choose([VECTOR_CHECK]))
     runs_it(c) = c.path == vector.path && (isempty(c.words) || RunFiles.matches(c.words, only(vector.words)))
     any(runs_it, CHOSEN) && push!(processes, ([vector], DEFAULT_FLAGS))

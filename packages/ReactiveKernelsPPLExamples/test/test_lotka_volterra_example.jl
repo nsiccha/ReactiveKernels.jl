@@ -106,7 +106,7 @@ end
     end
     @test isfinite(lotka_first_use())
     template_value = lotka_first_use()
-    full_value = prepare(compose(evaluate_lotka_volterra_source().model);
+    full_value = prepare(compose(model);
         have = (:unconstrained, :ts, :y_init, :y), want = :posterior,
         bound = (; ts = LOTKA_TS, y_init = LOTKA_Y_INIT, y = LOTKA_Y))(q)
     @test template_value == full_value

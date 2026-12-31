@@ -845,6 +845,48 @@ end
     end
 end
 
+# The stored count reads the rows ahead of the plate, so the binding's own
+# program runs a check of the rows (`_partial_boundary`).
+checked_row_number(events, m) = (length(events) == m ||
+    throw(DimensionMismatch("$(length(events)) rows, not $m")); nothing)
+@kernel checked_choices(events::Vector{Vector{Bool}}, m::Int, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+ReactiveKernels.input_check!(checked_choices, :events, checked_row_number, :events, :m)
+
+@testset "A check of the bound rows runs beside their stored count" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    rows(n) = push!([Bool[isodd(i >> j) for j in 0:4] for i in 1:19],
+                    Bool[false, false], Bool[j == 1 for j in 1:n])
+    cache = PreparationCache()
+    bind(events; number...) = prepare!(cache, checked_choices; bound=(; events, number...))
+    # The first binding, before the cache holds a program, and later ones.
+    @test_throws DimensionMismatch bind(rows(2); m=20)
+    for n in (2, 3)
+        k = bind(rows(n); m=21)
+        @test only(bound_counts(k)) === 97 + n
+        @test k(p) ≈ reference(p[:, 2:2], rows(n), false)
+        @test_throws DimensionMismatch bind(rows(n); m=20)
+        @test_throws DimensionMismatch bind(rows(n)[1:20]; m=21)
+    end
+    # Without the number the binding cannot check its rows, so each call does.
+    for n in (2, 3)
+        k = bind(rows(n))
+        for reader in (k, prepare_nonallocating(k, 21, p))
+            @test only(bound_counts(reader)) === 97 + n
+            @test reader(21, p) ≈ reference(p[:, 2:2], rows(n), false)
+            @test_throws DimensionMismatch reader(20, p)
+        end
+    end
+end
+
 @testset "A fixed column counts the bound rows once per binding" begin
     p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
     cache = PreparationCache()
