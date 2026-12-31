@@ -46,6 +46,7 @@ are recorded in the git history only.
 - On Julia 1.12 Enzyme stops with an error at two of these gradients with reused
   arrays, where the slope was wrong: through a scaled `Diagonal`, as in
   `2.0 .* Diagonal(u)`, and through `Diagonal(u) .+ c` in a call with `c = 0.0`.
+  Written as `Diagonal(2.0 .* u)` the first one is right.
 
 ## 0.2.501
 
