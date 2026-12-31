@@ -66,7 +66,7 @@ function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     x in shadows.passing && refuse("a write into `", x, "`, or a read of its entries, where a loop makes the array anew in every pass")
     # A triangle or a symmetric matrix has a plain matrix for its cotangent, and any part of
     # an array a plain array, also one picked by a list of indices.
-    T <: Union{StridedArray,SubArray{<:Number,<:Any,<:Array}} || is_structured(T) || refuse("a loop that reads entries of a ", T)
+    T <: StridedArray || T <: SubArray{<:Number} && is_plain(T) || is_structured(T) || refuse("a loop that reads entries of a ", T)
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
     refuse_own_entries(b, b.types[name], FOR_SLOPES)
@@ -735,7 +735,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     function runs_again(s::Statement)
         # What the pass has written into since is no longer what this step gave.
         s.name in written && return false
-        (s.f === getindex || s.f === view) && return stays_readable(w, s)
+        (s.f === getindex || is_a_view(s.f)) && return stays_readable(w, s)
         any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)

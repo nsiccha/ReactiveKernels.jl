@@ -17,6 +17,11 @@ const native_exp = RK._native_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_exp)
 # What the core writes for `*` in the operations of a graph that it has built.
 const native_mul = RK._native_mul
+# The view of a vector at several places, by which the models of RKPPL and BRM read the effect of its
+# group in every row. Nothing writes into it. For a part of a vector, `view(q, 3:5)`, Julia's `view` would
+# work out all the places in `q` in every call, in a new array, and this looks into the part instead.
+const readonly_gather = RK._readonly_gather
+is_a_view(f) = f === view || f === readonly_gather
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =

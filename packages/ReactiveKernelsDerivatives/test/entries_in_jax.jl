@@ -24,6 +24,14 @@ end
     lp::Float64 = sum(l)
 end
 @kernel gathered(q::Vector{Float64}, y::Vector{Float64}, group::Vector{Int}) = begin lp::Float64 = -sum(abs2, y .- q[group]) / 2 + q[4] end
+# As the models of RKPPL and BRM read the effect of a group.
+@kernel read_as_a_model(q::Vector{Float64}, y::Vector{Float64}, group::Vector{Int}) = begin
+    effect = ReactiveKernels._readonly_gather(view(q, 2:4), group)
+    l = plate(effect, y) do e, yi
+        -(yi - e)^2 / 2
+    end
+    lp::Float64 = sum(l) - q[1]^2 + sum(ReactiveKernels._readonly_gather(q, group))
+end
 @kernel guarded_cells(q::Vector{Float64}, y::Vector{Float64}, group::Vector{Int}) = begin
     @plate for i in eachindex(y)
         l[i] = y[i] > 0 ? -(y[i] - q[group[i]])^2 : y[i] * q[4]
@@ -59,7 +67,7 @@ end
 
 const Q, Y, GROUP = [0.3, -0.2, 0.7, 1.1], [0.5, 1.5, -1.0, 2.0, 0.1], [3, 1, 3, 2, 3]
 const CASES = ((one_entry, :q, (Q, Y)), (two_entries, :q, (Q, Y)), (branch_of_entries, :q, (Q, Y)), (branch_of_entries, :q, (-Q, Y)), (range_of_entries, :q, (Q, Y)),
-    (groups, :q, (Q, Y, GROUP)), (gathered, :q, (Q, Float64[], Int[])), (gathered, :q, (Q, Y, GROUP)), (guarded_cells, :q, (Q, Y, GROUP)),
+    (groups, :q, (Q, Y, GROUP)), (gathered, :q, (Q, Float64[], Int[])), (gathered, :q, (Q, Y, GROUP)), (read_as_a_model, :q, (Q, Y, GROUP)), (guarded_cells, :q, (Q, Y, GROUP)),
     (far_out, (:q, :y), ([800.0, 801.0], [1e300, 2e300])), (entry_or_failure, :q, (Q, Y)), (entries_of_a_matrix, :A, ([0.5 -0.3; 1.2 0.8], Y)),
     (products_added, :A, ([0.5 -0.3; 1.2 0.8], [0.4, -0.7])), (symmetric_products, :A, ([0.5 -0.3; 1.2 0.8], [0.4, -0.7])),
     (beside_the_unit_matrix, :A, ([0.5 -0.3; 1.2 0.8], [0.4, 0.7])), (beside_the_unit_matrix, :y, ([0.5 -0.3; 1.2 0.8], [0.4, 0.7])),

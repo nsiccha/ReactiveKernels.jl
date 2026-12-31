@@ -43,7 +43,7 @@ const TYPE_OF_CAPTURED = known_names(Core, (:_typeof_captured_variable, :Typeof)
 # These call nothing that they are handed.
 const NEVER_CALLS = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, /, \, ^, ==, !=, <, <=, >, >=, isless, isequal, max, min, muladd, copy,
     deepcopy, collect, similar, zeros, ones, fill, trues, falses, vcat, hcat, cat, repeat, Base.vect, Base.materialize, iterate,
-    Base.indexed_iterate, first, last, zero, one, oneunit, eltype, isempty, in, dot, convert, oftype, promote, vec, reshape, view,
+    Base.indexed_iterate, first, last, zero, one, oneunit, eltype, isempty, in, dot, convert, oftype, promote, vec, reshape, view, readonly_gather,
     adjoint, transpose, zip, enumerate, haskey, string, throw, Base.structdiff], TYPE_OF_CAPTURED)
 # All of Julia's functions that write into nothing they are handed. A function that they
 # are handed may, and is asked by itself. Julia proves many of these too, but not on every
@@ -753,7 +753,7 @@ const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isf
 # `x^-1` in the text `inv`. Which one calls which differs between the versions of Julia.
 const INSIDE_JULIAS = Any[conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
 # These come to none of them. A product of two arrays can.
-const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, reshape, vec, transpose])
+const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, readonly_gather, reshape, vec, transpose])
 const JULIAS_NUMBERS = Base.uniontypes(Union{Base.IEEEFloat,Base.BitInteger,Bool})
 "With which operands Julia calls the function `f` of these two lists for a number of the type `T`."
 operands_inside(f, T) = f in (copysign, flipsign, max, min, ==, !=, <, <=, >, >=, +, *, /) ? ((T, T),) : f === (-) ? ((T,), (T, T)) : f in (muladd, fma) ? ((T, T, T),) :
@@ -996,7 +996,7 @@ function julias_writes(f, types, given, veiled, T, asked)
         why === nothing || return not_known(asked, why)
     end
     if any(X -> is_read(X) && is_without_memory(X), types)
-        why = is_one_of(f, (getindex, view)) ? why_what_reads_it_writes(types[2:end], NOWHERE) :
+        why = f === getindex || is_a_view(f) ? why_what_reads_it_writes(types[2:end], NOWHERE) :
             why_not_by_its_style(f === Base.broadcasted ? types[3:end] : filter(X -> X <: AbstractArray, types))
         why === nothing || return not_known(asked, why)
     end
