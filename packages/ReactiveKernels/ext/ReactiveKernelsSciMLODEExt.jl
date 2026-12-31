@@ -170,12 +170,13 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
     any(open) || return .!open
     # `jump` is what the time alone changes on the way to the two states, without the
     # part that shrinks with the distance. A limit from a first pass is not `own`: the
-    # right-hand side does not have that value at the time.
+    # right-hand side does not have that value at the time. Neither does an infinite
+    # value stay, for which every difference is within the limit.
     h, own, beside = last(_RATE_DISTANCES), moved(0, time), similar(u)
     prob.f(beside, _nudge.(u, inward .* slope), p, time)
     jump = 2 .* (moved(h, time) .- near) .- (moved(2h, time) .- next)
-    open .&= .!((rate .== own) .& (abs.(beside .- own) .<= limit.(rate)) .&
-        (abs.(jump) .<= limit.(rate)))
+    open .&= .!(isfinite.(rate) .& (rate .== own) .&
+        (abs.(beside .- own) .<= limit.(rate)) .& (abs.(jump) .<= limit.(rate)))
     gaps, closer, replaced = fill(Inf, length(rate)), isfinite.(rate), fill(false, length(rate))
     for h in _RATE_DISTANCES
         any(open) || break
@@ -291,7 +292,7 @@ end
 # has no slope in this time. `x + d * NaN` would lose the value too, so `d` is then
 # multiplied by numbers whose product is not defined: a derivative overflows to
 # infinity in the first or the last three factors and is `NaN` at the zero between them,
-# in both modes. A loss that does not use this state keeps the derivative zero.
+# in both modes. A loss that does not read this state keeps the derivative zero.
 function _moved(x, d, rate)
     isnan(rate) || return x + d * rate
     huge = floatmax(d)

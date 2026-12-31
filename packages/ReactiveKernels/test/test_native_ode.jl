@@ -402,6 +402,18 @@ end
         @test check(slope) && slope == [-0.7 / 3]
         @test !check([1.0])
     end
+    @testset "a state that is zero at the last output and that another one reads" begin
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        for (g, right) in ((log, NaN), (v -> 1 / v, NaN), (v -> 1 / sqrt(v), NaN), (v -> v / v, 1.0))
+            rhs!(du, u, p, t) = (du[1] = -1.0; du[2] = g(u[1]); nothing)
+            prob = SciMLBase.ODEProblem(rhs!, [1.0, 0.0], (0.0, 1.0), Float64[])
+            u, slope = [0.0, 0.9], zeros(2)
+            prob.f(slope, u, prob.p, 1.0)
+            @test ext._end_rate!(slope, prob, u, prob.p, 1.0, -1, 1e-9, 1e-9) == !isnan(right)
+            @test slope[1] == -1.0
+            @test isequal(slope[2], right)
+        end
+    end
     @testset "a start that saturates at once, $k and $c" for (k, c, ts) in
             ((15.0, (1e-6, 0.0), [0.5, 1.0, 2.0]), (15.0, (1e-6, 0.5), [0.5, 1.0, 2.0]),
                 (150.0, (3.6e-5, 0.0), [1.0, 6.0, 24.0]))
