@@ -1418,13 +1418,12 @@ end
     end
 end
 
-# Each pass adds to its own layer of an array: `add_at!(view(out, :, :, k), …)`. `shifts_rows` is not
-# among them, as the slope of its product calls BLAS, which `jax_source` does not print.
+# Each pass adds to its own layer of an array: `add_at!(view(out, :, :, k), …)`.
 @testset "slopes of loops that carry a matrix, in JAX" begin
-    kernels = (VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_a_matrix)
+    kernels = (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_a_matrix)
     cases = Any[(k, active, args(3, 2)) for (k, active, args) in VECTORS if k in kernels]
     push!(cases, (VK.matrix_of_another_size, :q, ([0.5, 0.2], [1.0, 2.0, -0.4], [3.0 4.0; 0.5 1.5; -1.0 2.0])))
-    @test length(cases) == 11
+    @test length(cases) == 14
     wants = [(:lp, Symbol(active, :_bar)) for (_, active, _) in cases]
     gradients = [gradient_kernel(k; active) for (k, active, _) in cases]
     sources = [ReactiveKernels.jax_source(g; want) for (g, want) in zip(gradients, wants)]
