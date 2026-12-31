@@ -177,29 +177,58 @@ end
 # Follow arguments only as far as a call through bound data. A separate
 # call in the same expression can use other inputs. Rebinding may change
 # the value without changing the source or the original recipe.
-_holds_asking_kernel(x) = x isa PreparedKernel && getfield(x, :asks)
-_holds_asking_kernel(x::Union{Tuple,NamedTuple}) = any(i -> _holds_asking_kernel(getfield(x, i)), 1:nfields(x))
+# One that is bound to a kernel that asks can call it.
+_holds_asking_kernel(x, counts = Returns(true)) = x isa PreparedKernel && counts(x) && (x.asks || _holds_asking_child(x))
+_holds_asking_kernel(x::Union{Tuple,NamedTuple}, counts = Returns(true)) = any(i -> _holds_asking_kernel(getfield(x, i), counts), 1:nfields(x))
 function _holds_asking_child(k)
     any(i -> getfield(k.lowered_recipes, i).op isa _BoundConstant && _holds_asking_kernel(getfield(k.constants, i)),
         1:min(nfields(k.constants), nfields(k.lowered_recipes)))
 end
-function _held_input_positions(c)
-    k = c.prepared
+# With `reads`, a call of the kernel that literal reads of the bound data select
+# sees what that kernel does, and these reads are added.
+function _held_input_positions(k, n, reads = nothing)
+    k.asks && return nothing
     _holds_asking_child(k) || return ()
     ast = k.ast
     Meta.isexpr(ast, :function, 2) || return nothing
     signature, body = ast.args
-    Meta.isexpr(signature, :tuple) && length(signature.args) == length(c.inputs) + 2 &&
+    Meta.isexpr(signature, :tuple) && length(signature.args) == n + 2 &&
         signature.args[1:2] == [_CONSTANTS_ARG, _CALLABLES_ARG] || return nothing
     Meta.isexpr(body, :block) || return nothing
-    names = Dict{Symbol,Union{BitSet,Symbol}}()
+    names = Dict{Symbol,Union{BitSet,_BoundRead}}()
     for (i, port) in enumerate(@view signature.args[3:end])
         name = _scope_name(port)
         name isa Symbol && !haskey(names, name) || return nothing
         names[name] = BitSet((i,))
     end
-    seen = (; positions = BitSet(), prior_call = Ref(false))
-    _held_block(body, names, seen; outer = true) isa BitSet ? seen.positions : nothing
+    seen = (; positions = BitSet(), prior_call = Ref(false), reads = reads === nothing ? nothing : Any[], k.constants)
+    _held_block(body, names, seen; outer = true) isa BitSet || return nothing
+    reads === nothing || append!(reads, seen.reads)
+    seen.positions
+end
+
+# What reads of the bound data come to, and these reads. They are `nothing` where one is
+# not a literal read of a field with a concrete type, whose change would show in that type.
+struct _BoundRead
+    value::Any
+    reads::Union{Nothing,Tuple}
+end
+function _read_on(from::_BoundRead, name)
+    (; value, reads) = from
+    T = typeof(value)
+    reads !== nothing && value isa Union{Tuple,NamedTuple} && name in fieldnames(T) && isconcretetype(fieldtype(T, name)) ||
+        return _BoundRead(nothing, nothing)
+    _BoundRead(getfield(value, name), (reads..., ProceduresDevice._LiteralRead{T,name}()))
+end
+# What the selected kernel sees of `n` arguments, or `nothing` if that is not settled.
+# Another one of the same type could take its place without a change of the type.
+function _settled_positions(x::_BoundRead, n, seen)
+    seen.reads !== nothing && x.reads !== nothing && x.value isa PreparedKernel || return nothing
+    _holds_asking_kernel(seen.constants, k -> k isa typeof(x.value) && k !== x.value) && return nothing
+    within = Any[]
+    at = _held_input_positions(x.value, n, within)
+    at === nothing || append!(seen.reads, x.reads, within)
+    at
 end
 
 # Accept straight-line definitions only. A reassignment could change the
@@ -229,14 +258,17 @@ function _held_block(body, names, seen; outer = false)
     result
 end
 
-# A BitSet names positions in the emitted signature. :holder denotes a
+# A BitSet names positions in the emitted signature. A _BoundRead denotes a
 # possible asking child and nothing denotes a flow we cannot rule out.
 # Even literal table and field reads can dispatch differently after
-# preparation. Do not select a child by running or inspecting a getter.
+# preparation. Do not select a child by running or inspecting a getter:
+# one that literal reads select counts only with `seen.reads`, which the
+# start of the method checks.
 function _held_sources(ex, names, seen)
     ex isa Symbol && return get(names, ex, nothing)
     ex isa Expr || return BitSet()
-    _constant_slot(ex) === nothing || return :holder
+    slot = _constant_slot(ex)
+    slot === nothing || return _read_on(_BoundRead(seen.constants, ()), slot)
     _callable_slot(ex) === nothing || return BitSet()
     if Meta.isexpr(ex, :block)
         return _held_block(ex, names, seen)
@@ -254,29 +286,31 @@ function _held_sources(ex, names, seen)
     elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
            Meta.isexpr(ex, :ref, 2) && ex.args[2] isa Int
         base = _held_sources(ex.args[1], names, seen)
+        base isa _BoundRead && return _read_on(base, ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2])
         # A getter on an input is also a call on that input.
-        base === :holder || (seen.prior_call[] = true)
+        seen.prior_call[] = true
         return base
     end
     Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
     f = first(ex.args)
     target = _held_sources(f, names, seen)
-    target === :holder || f isa Union{GlobalRef,Function,Type} || _callable_slot(f) !== nothing || return nothing
-    from = BitSet()
+    target isa _BoundRead || f isa Union{GlobalRef,Function,Type} || _callable_slot(f) !== nothing || return nothing
+    from, given = BitSet(), BitSet[]
     for a in @view ex.args[2:end]
         arg = _held_sources(a, names, seen)
         # A helper receiving the holder itself can call it on any input.
         arg isa BitSet || return nothing
+        push!(given, arg)
         union!(from, arg)
     end
-    if target === :holder
+    at = target isa _BoundRead ? something(_settled_positions(target, length(given), seen), eachindex(given)) : ()
+    if !isempty(at)
         # A previous helper can have stored another input in a container
         # that reaches this call, even if it returned nothing.
         seen.prior_call[] && return nothing
-        union!(seen.positions, from)
-    elseif !_into_type_check(ex)
-        seen.prior_call[] = true
+        foreach(i -> union!(seen.positions, given[i]), at)
     end
+    target isa _BoundRead && length(at) == length(given) || _into_type_check(ex) || (seen.prior_call[] = true)
     from
 end
 

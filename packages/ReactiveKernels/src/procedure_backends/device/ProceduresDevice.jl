@@ -185,8 +185,8 @@ function _device_function(p::Procedure, sliced)
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
-        if n in copied
-            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
+        if haskey(copied, n)
+            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n), copied[n]...)
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
@@ -703,13 +703,36 @@ _asks_input(c::Mapped) = _asks_input(c.callee)
 # Positions in the call, or nothing when any input can be observed.
 _observed_positions(c) = _asks_input(c) ? nothing : ()
 _observed_positions(c::Mapped) = _observed_positions(c.callee)
+# The same as long as each literal read of bound data selects what it did at
+# preparation. Those that this relies on are added to `reads`.
+_positions_as_prepared(c, reads) = _observed_positions(c)
+_positions_as_prepared(c::Mapped, reads) = _positions_as_prepared(c.callee, reads)
+
+# A read `x.a` or `x[1]` of bound data of type `T`. Julia infers what it gives when it
+# compiles the method, and again once a later definition changes that. So the check is
+# a constant in a run, and it runs no getter.
+struct _LiteralRead{T,K} end
+@inline _read_literally(::_LiteralRead{T,K}, x) where {T,K} = K isa Symbol ? getproperty(x, K) : getindex(x, K)
+@inline _as_prepared(read::_LiteralRead{T,K}) where {T,K} =
+    Core.Compiler.return_type(_read_literally, Tuple{typeof(read),T}) === fieldtype(T, K)
+@inline _as_prepared(::Tuple{}) = true
+@inline _as_prepared(reads::Tuple) = _as_prepared(first(reads)) && _as_prepared(Base.tail(reads))
+
+# The inputs that a kernel can see, and those of them that the method copies. For a
+# copied one that is seen only if a literal read has changed, those reads are given.
+function _observed_inputs(p, own, updated)
+    observed, copied = _observed_from(_observed_positions, p, own, updated)
+    reads = Any[]
+    always = isempty(copied) ? copied : last(_observed_from(c -> _positions_as_prepared(c, reads), p, own, updated))
+    observed, Dict{Symbol,Tuple}(n => n in always ? () : (Tuple(unique(reads)),) for n in copied)
+end
 # A question in a separate call does not constrain a joined input. Follow
 # names that can refer to the same array, including parallel assignments and
 # loop-carried names. A call may return any one of its arguments.
-function _observed_inputs(p, own, updated)
+function _observed_from(seen_by, p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    positions = IdDict{Procedures.Callee,Any}(c => _observed_positions(c) for c in callees(p))
+    positions = IdDict{Procedures.Callee,Any}(c => seen_by(c) for c in callees(p))
     isempty(functions) && all(x -> x !== nothing && isempty(x), values(positions)) && return observed, Set{Symbol}()
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
@@ -754,6 +777,7 @@ function _follow_sources!(p, names, sources; same_type = false)
 end
 # A loop or branch that joins this name requires a single owned representation.
 # Refuse a copy that would change the answer before the first step runs.
+@inline _check_copy(arena, x, name, reads) = _as_prepared(reads) ? x : _check_copy(arena, x, name)
 @inline _check_copy(arena, x, name) = x
 @inline _check_copy(arena, x::Several, name) = (_entries((a, y) -> _check_copy(a, y, name), arena, x); x)
 @inline _check_copy(arena::_ProcessorArena, w::Shared, name) =

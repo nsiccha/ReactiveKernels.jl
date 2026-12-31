@@ -898,7 +898,8 @@ end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
-ProceduresDevice._observed_positions(c::KernelCallee) = c.prepared.asks ? nothing : _held_input_positions(c)
+ProceduresDevice._observed_positions(c::KernelCallee) = _held_input_positions(c.prepared, length(c.inputs))
+ProceduresDevice._positions_as_prepared(c::KernelCallee, reads) = _held_input_positions(c.prepared, length(c.inputs), reads)
 ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
 function _may_write_state(k)
     known = IdDict{Any,Any}()

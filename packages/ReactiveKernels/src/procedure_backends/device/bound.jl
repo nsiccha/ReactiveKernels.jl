@@ -449,7 +449,7 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
         for (name, x) in zip(p.inputs, inputs)
             T, start = type_of(p, name), _in_use(w)
             # As the device function loads it. What a slot keeps is an array of the slot.
-            given = name in copied && !(name in keep) ? _check_copy(arena, _whole(x), name) : _whole(x)
+            given = haskey(copied, name) && !(name in keep) ? _check_copy(arena, _whole(x), name, copied[name]...) : _whole(x)
             loaded = name in own || name in updated ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
             value, left, most = _measured(w) do
                 name in read || !_can_reserve(T) ? loaded(arena, given) : _nothing_of(arena, T)
