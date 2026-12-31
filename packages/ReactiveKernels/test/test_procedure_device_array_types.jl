@@ -426,6 +426,7 @@ end
 to_itself(f, x::AbstractVector) = typeof(x) == V ? sum(x) : -1.0
 hand_two(g, f, x) = g(f, x)
 @traceable writes_one(f, a) = hand_two((h, b) -> fills_for(h, b), f, a)
+@traceable calls_one(f, a) = (g = (h, b) -> fills_for(h, b); g(f, a))
 @traceable folds(f, a) = foldl(fills_for, (f, a))
 @kernel handed_on(q::V) = begin
     numbers::Float64 = hand_on(sign_of, q[1]) + hand_on(sign_of, q[2])
@@ -446,6 +447,7 @@ hand_two(g, f, x) = g(f, x)
     passed::Float64 = passes_on(sum_of, q[2])
     itself::Float64 = to_itself(to_itself, q[2])
     written::Float64 = writes_one(sum_of, q[2])
+    called::Float64 = calls_one(sum_of, q[2])
     folded::Float64 = folds(sum_of, q[2])
 end
 @testset "A function that a call hands on: $want" for want in handed_on.want_names
@@ -453,7 +455,7 @@ end
     value = (; numbers = 5.0, direct = 10.0, handed = 10.0, constructed = 10.0, of_julias = 10.0, mapped = 25.0,
         both = 11.0, by_name = 12.0, splat = 11.0, kept = 10.0, hidden = 10.0,
         beside = 12.0, made = 12.0, within = 32.0, in_turn = 24.0,
-        passed = 12.0, itself = 12.0, written = 12.0, folded = 12.0)[want]
+        passed = 12.0, itself = 12.0, written = 12.0, called = 12.0, folded = 12.0)[want]
     @test first(check(handed_on, want; in_storage = want in (:numbers, :beside))) == value
     # A step that keeps state runs once.
     count = Ref(0)
