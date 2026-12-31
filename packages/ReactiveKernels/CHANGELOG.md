@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+
 ## 0.2.500
 
 - **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
