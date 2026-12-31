@@ -1,5 +1,6 @@
 module TriangleSums
 using Test, LinearAlgebra, ReactiveKernels, ReactiveKernelsDerivatives
+include("differences.jl")
 
 # This sum can cancel exactly when Julia walks the triangle in order, yet leave 1.0 in a dense reduction.
 @kernel active_triangle(q::Vector{Float64}, K::Matrix{Float64}) = begin
@@ -82,6 +83,10 @@ end
 @kernel upper_mapped(K::Matrix{Float64}) = begin; lp::Float64 = sum(identity, UpperTriangular(K)); end
 @kernel lower_single(K::Matrix{Float32}) = begin; lp::Float32 = sum(LowerTriangular(K)); end
 @kernel diagonal_single(v::Vector{Float32}) = begin; lp::Float32 = sum(identity, Diagonal(v)); end
+@kernel turned_upper(K::Matrix{Float64}) = begin; lp::Float64 = sum(transpose(UpperTriangular(K))); end
+@kernel lower_of_turned(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(K')); end
+@kernel lower_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).L); end
+@kernel upper_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).U); end
 @kernel unit_total(K::Matrix{Float64}) = begin; lp::Float64 = sum(UnitLowerTriangular(K)); end
 
 # `-0.0 == 0.0`, and a `NaN` equals nothing.
@@ -103,21 +108,38 @@ const COMPARED = VERSION < v"1.11-" || v"1.12" <= VERSION < v"1.13-"
         ("sum(identity, L)", lower_mapped, Float64, identity, LowerTriangular, D -> sum(identity, D)),
         ("sum(identity, U)", upper_mapped, Float64, identity, UpperTriangular, D -> sum(identity, D)),
         ("sum(identity, D)", mapped_diagonal, Float64, diag, Diagonal, D -> sum(identity, D)),
+        ("sum(transpose(U))", turned_upper, Float64, identity, K -> transpose(UpperTriangular(K)), sum),
+        ("sum(LowerTriangular(K'))", lower_of_turned, Float64, identity, K -> LowerTriangular(K'), sum),
         ("sum(L) of Float32", lower_single, Float32, identity, LowerTriangular, sum),
         ("sum(identity, D) of Float32", diagonal_single, Float32, diag, Diagonal, D -> sum(identity, D)))
     g = gradient_kernel(kernel; active = structure === Diagonal ? :v : :K, want = :lp)
     @test stored_form(g) == COMPARED
     fresh, reuse = prepare(g), prepare_nonallocating(g, input(zeros(T, 9, 9)))
     for n in (0, 1, 2, 9, 1)
-        ones_ = input(collect(structure(input(ones(T, n, n)))))
+        # The sum is linear, so the slope of an entry is the sum where that entry is 1 and the others are 0.
+        nothing_there = input(zeros(T, n, n))
+        slopes = reshape(T[total(structure((x = copy(nothing_there); x[k] = 1; x))) for k in eachindex(nothing_there)], size(nothing_there))
         @test all(telling(T, n)) do A
             x = input(A)
             before, right = copy(x), total(structure(x))
             all((fresh, reuse)) do f
                 value, slope = f(x)
-                same_bits(value, right) && slope == ones_ && isequal(x, before)
+                same_bits(value, right) && slope == slopes && isequal(x, before)
             end
         end
+    end
+end
+
+@testset "the triangle of a factorization: $name" for (name, kernel, total) in (
+        ("L", lower_factor_total, S -> sum(cholesky(Symmetric(S)).L)), ("U", upper_factor_total, S -> sum(cholesky(Symmetric(S)).U)))
+    g = gradient_kernel(kernel; active = :S, want = :lp)
+    @test stored_form(g) == COMPARED
+    fresh, reuse = prepare(g), prepare_nonallocating(g, Matrix(1.0I, 9, 9))
+    for n in (1, 2, 9, 2), f in (fresh, reuse)
+        S = [i == j ? n + 1.0 : 1 / (i + 2j) for i in 1:n, j in 1:n]
+        value, slope = f(S)
+        @test value ≈ total(S)
+        @test close_to(slope, difference(total, (S,), 1); tolerance = 1e-8)
     end
 end
 

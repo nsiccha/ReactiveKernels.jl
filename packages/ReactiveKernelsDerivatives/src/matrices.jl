@@ -48,8 +48,9 @@ function diagonal_sum(A)
 end
 # What Julia's `sum(identity, D)` gives, bit for bit, from the entries that `D` stores. Julia walks the whole matrix column by
 # column and adds one entry after the other. What is not stored is a zero, which changes a total only where that is `-0.0`.
-# The first zero makes it `0.0`, and no later entry makes it `-0.0` again.
-const StoredEntries{T} = Union{LowerTriangular{T,Matrix{T}},UpperTriangular{T,Matrix{T}},Diagonal{T,Vector{T}}}
+# The first zero makes it `0.0`, and no later entry makes it `-0.0` again. The `L` of a factorization is held as the other triangle, turned.
+const PlainOrTurned{T} = Union{Matrix{T},Transpose{T,Matrix{T}},Adjoint{T,Matrix{T}}}
+const StoredEntries{T} = Union{LowerTriangular{T,<:PlainOrTurned{T}},UpperTriangular{T,<:PlainOrTurned{T}},Diagonal{T,Vector{T}}}
 function stored_sum(L::LowerTriangular)
     A, n = L.data, size(L.data, 1)
     n == 0 && return zero(eltype(A))
