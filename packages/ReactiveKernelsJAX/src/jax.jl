@@ -1966,6 +1966,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
             row, rows = stored.code, _py_atom(target.code)
             stored = _PyVal(_jax_rank(v.T) == 1 ? "jnp.reshape(" * row * ", " * rows * ".shape[1:])" :
                 "jnp.concatenate((" * _py_atom(row) * "[None], " * rows * "[:0]))[0]", stored.T)
+        elseif dense && _jax_ragged(v.T) && !_jax_is_scalar(indexed.T)
+            position, stored = _jax_stored_rows(ctx, target, position, indexed, stored, v)
         elseif !dense && !dotted
             position, stored = _jax_assigned(ctx, target, position, lhs, indexed, stored)
         end
@@ -2334,6 +2336,9 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         lengths = join((isempty(a.extent) ? "None" : a.extent for a in values), ", ")
         _jax_emit!(ctx, name * ", " * sizes * " = " * stack * "([" * _jax_args(values) * "], [" * lengths * "])")
         count, row_lengths = _jax_length_pair(sizes)
+        # Stored among rows of one length, they are the rows as they stand (`_jax_stored_rows`).
+        layout === nothing && all(a -> isempty(a.extent), values) &&
+            (ctx.mod.helper_names[(:literal_rows, name)] = "jnp.stack([" * _jax_args(values) * "])")
         return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
     values = _jax_joined_integers(ctx, values)
@@ -3136,8 +3141,9 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
             # Ends that are data without a bound of their own, read from a
             # vector or from computed rows: the slice lies within them, and
             # their stored size bounds it (`_jax_window`).
-            if !target && (x.T isa Type && x.T <: AbstractVector{<:Number} || x.origin isa _JaxDenseRows)
+            if x.T isa Type && x.T <: AbstractVector{<:Number} || x.origin isa _JaxDenseRows
                 i = _jax_window(ctx, x, lo, hi)
+                target && return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
                 positions = _py_infix("-", [i.code, "1"])
                 x.origin isa _JaxDenseRows || return (positions, 1, i)
                 # The window's check covers each position, as a mask's does (`_jax_array_bounds!`).

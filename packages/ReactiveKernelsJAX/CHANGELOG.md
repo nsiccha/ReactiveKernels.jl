@@ -5,9 +5,13 @@
 - **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
   `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
   module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
-  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules. A write to a range whose
-  length is data, as in `rows[1:k] = vs` or `x[1:k] .= 0`, still stops under `jax.jit`, and
-  without it an end outside the array can write other entries.
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules.
+- **Fixed:** a write to a range whose length is data, as in `rows[1:k] = vs`, `x[1:k] .= 0` or
+  `add!(view(x, 1:k), c)`, works under `jax.jit`, where it stopped for every `k`, and raises
+  `BoundsError` for an end outside the array. Without `jit`, such an end could write other entries.
+  Columns of a matrix, as in `a[:, 1:k] .= 0`, still have both faults.
+- **Fixed:** fewer rows than places, as in `rows[1:2] = [v]`, raise `DimensionMismatch`. Before, the
+  module repeated the row. A row of another length than the others in such a list stops with a message.
 - **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
   under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
   the rows. Without `jit`, a negative end read other rows and an end too large was cut off.

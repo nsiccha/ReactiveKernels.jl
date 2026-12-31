@@ -128,3 +128,54 @@ function _jax_assigned(ctx::_JaxContext, target::_PyVal, position::String, lhs,
     position, _PyVal(helper * "(" * join(arguments, ", ") * ")", stored.T, false, indexed.extent, "",
                      _jax_padded_axes(indexed))
 end
+
+# The rows `v` that `rows[...] = v` stores at the positions `at` of the dense rows `a`: as many
+# as the positions, and each as long as the others. `.set` would repeat one row, or one entry.
+const _JAX_STORED_ROWS = raw"""
+def _rk_stored_rows(v, a, at, padded=False):
+    want = jax.eval_shape(lambda a: a[at], a).shape
+    if jnp.shape(v)[1:] != want[1:]:
+        raise ValueError("a store cannot replace a row by one of another length in JAX")
+    if padded:
+        # Their numbers have been compared, and what pads either is not stored.
+        n = jnp.shape(v)[0]
+        v = jnp.pad(v[:want[0]], [(0, max(want[0] - n, 0))] + [(0, 0)] * (jnp.ndim(v) - 1))
+    if jnp.shape(v) != want:
+        raise ValueError(f"DimensionMismatch: rows of size {jnp.shape(v)} assigned to rows of size {want}")
+    return v
+"""
+function _jax_stored_rows(ctx::_JaxContext, target::_PyVal, position::String,
+                          indexed::_PyVal, stored::_PyVal, v::_PyVal)
+    rows = _py_atom(target.code)
+    given = v.extent
+    if !isempty(given) && !(v.origin isa _JaxDenseRows)
+        # Rows with lengths of their own. A literal of rows whose lengths JAX knows stacks as it is.
+        literal = get(ctx.mod.helper_names, (:literal_rows, v.code), nothing)
+        given = literal === nothing && _jax_group_rows(v) ? first(v.field_extents) : ""
+        if literal === nothing
+            lengths = _py_atom(_jax_row_lengths(v))
+            same = lengths * " == " * rows * ".shape[1]"
+            isempty(given) || (same = "(" * same * ") | (jnp.arange(" * lengths * ".shape[0]) >= " * given * ")")
+            _jax_masked_check(ctx, _PyVal("jnp.all(" * same * ")", Bool),
+                              repr("a store cannot replace a row by one of another length in JAX"))
+        else
+            stored = _jax_stored(ctx, _jax_eltype(target.T), _PyVal(literal, v.T))
+        end
+    end
+    at = _jax_fresh(ctx, :entries)
+    _jax_emit!(ctx, at * " = jnp.s_" * position)
+    arguments = [stored.code, target.code, at]
+    # Numbers that JAX knows stop the trace where they differ. A store that runs only under a
+    # condition checks them where it runs.
+    if !(isempty(given) && isempty(indexed.extent)) || !isempty(_JAX_GUARDS) || !isempty(_jax_lanes(ctx))
+        n = isempty(given) ? "jnp.shape(" * stored.code * ")[0]" : given
+        m = !isempty(indexed.extent) ? indexed.extent :
+            _py_top_level_colon(chop(position; head = 1)) ? "len(range(" * rows * ".shape[0])[" * at * "])" :
+            "jnp.shape(" * at * ")[0]"
+        n == m || _jax_masked_check(ctx, _PyVal("(" * n * " == " * m * ")", Bool),
+                                    repr("DimensionMismatch: another number of rows than the entries they are assigned to"))
+        push!(arguments, "padded=True")
+    end
+    helper = _jax_helper!(ctx, "_rk_stored_rows", _JAX_STORED_ROWS)
+    "[" * at * "]", _PyVal(helper * "(" * join(arguments, ", ") * ")", stored.T)
+end

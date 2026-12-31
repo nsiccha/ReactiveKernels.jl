@@ -164,6 +164,41 @@ end
     rows[end] = 3 .* y
     rowbounds_total(rows)
 end
+# Writes to as many entries as `k` says, and through a view that a function is given.
+@traceable function rowbounds_putupto(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[1:k] = map(r -> 3 .* r, rows[1:k])
+    rowbounds_total(rows)
+end
+# One row is not enough for several places.
+@traceable function rowbounds_putfrom(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[k:end] = [2 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putone(x::V, y::V, ks::Vector{Int}, use::Bool)
+    rows = map(v -> v .* y, x)
+    if use
+        rows[ks] = [2 .* y]
+    end
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_fill(x::V, k::Int)
+    z = 2 .* x
+    z[1:k] .= 0.5
+    sum(z .* z)
+end
+@traceable rowbounds_shift!(out, c) = (out .+= c; out)
+@traceable function rowbounds_column(x::V, k::Int)
+    a = hcat(x, 2 .* x)
+    rowbounds_shift!(view(a, :, k), 1.5)
+    sum(a .* a) + 3 * sum(a[:, 1])
+end
+@traceable function rowbounds_part(x::V, k::Int)
+    z = 2 .* x
+    rowbounds_shift!(view(z, 1:k), 1.5)
+    sum(z .* z)
+end
 @kernel rowbounds_writes(x::V, y::V, k::Int, ks::Vector{Int}, use::Bool) = begin
     rows = map(v -> v .* y, x)
     put = rowbounds_put(x, y, k)
@@ -182,6 +217,12 @@ end
     from = sum(map(sum, rows[k:end]))
     uptolength = 1.0 * length(rows[1:k])
     uptoif = use ? sum(map(sum, rows[1:k])) : -1.0
+    putupto = rowbounds_putupto(x, y, k)
+    putfrom = rowbounds_putfrom(x, y, k)
+    putone = rowbounds_putone(x, y, ks, use)
+    fillupto = rowbounds_fill(x, k)
+    viewcolumn = rowbounds_column(x, k)
+    viewpart = rowbounds_part(x, k)
     # A function that is given several of the rows, whose number is data.
     uptotal = rowbounds_total(rows[1:k])
     gathered = rowbounds_total(rows[ks[ks .> 0]])
@@ -266,7 +307,8 @@ const CHECKED = (:rowk, :row2, :getk, :armk, :livek, :somek, :some1, :someend, :
 const PROVED = (:each, :eachsome, :mapeach, :mapsome, :doteach, :dotsome, :compeach, :compsome, :nestsome, :rowsnamed, :fullnamed, :walked)
 const NAMED = (:named, :dotnamed, :compnamed, :given)
 const OTHERS = (:mapx, :before, :odd, :plain, :dotplain, :ends, :oddnamed, :missnamed, :nested, :walksome)
-const WRITES = (:put, :putsome, :putmany, :putsomemany, :putpair, :putother, :putif, :putlane, :putloop)
+const WRITES = (:put, :putsome, :putmany, :putsomemany, :putpair, :putother, :putif, :putlane, :putloop,
+    :putupto, :putfrom, :putone, :fillupto, :viewcolumn, :viewpart)
 const SLICES = (:upto, :from, :uptolength, :uptoif, :uptotal, :gathered)
 const WHOLE = (:puteach, :putagain, :putends, :without1)
 rowbounds_kernel(want) = want in (WRITES..., SLICES..., WHOLE..., :uptosqrt, :uptolog) ? rowbounds_writes : rowbounds_reads
@@ -435,13 +477,16 @@ logging.disable(logging.CRITICAL)
 from cases import CASES
 
 
+ERRORS = ("BoundsError: ", "DimensionMismatch: ")
+
+
 def raised(call):
     # The call's value, or None where it raises the error of an index.
     try:
         value = jax.block_until_ready(call())
         jax.effects_barrier()
     except Exception as e:
-        assert "BoundsError" in str(e), e
+        assert any(error in str(e) for error in ERRORS), e
         return None
     return value
 
@@ -460,12 +505,12 @@ def outcome(module, mode, f, args):
         try:
             module.raise_failed(int(status))
         except RuntimeError as e:
-            assert "BoundsError: " in str(e), e
+            assert any(error in str(e) for error in ERRORS), e
             return None
         raise AssertionError(f"status {status} has no error")
     error, value = f(*args)
     message = error.get()
-    assert message is None or "BoundsError" in message, message
+    assert message is None or any(error in message for error in ERRORS), message
     return float(value) if message is None else None
 
 
@@ -549,12 +594,12 @@ else
                 cases = String[]
                 # Each shape compiles once more: rows without entries and no indices where they matter.
                 for x in tables, y in (want in (:rowk, :rowks, :put, :upto) ? ([0.5, 2.0, 1.0], Float64[]) : ([0.5, 2.0, 1.0],)),
-                    (k, ks) in indices, use in (want in (:armk, :armks, :putif, :uptoif) ? (true, false) : (true,))
+                    (k, ks) in indices, use in (want in (:armk, :armks, :putif, :putone, :uptoif) ? (true, false) : (true,))
                     isempty(ks) && !(want in (:rowks, :getks, :armks, :someks)) && continue
                     value = try
                         f(x, y, k, ks, use)
                     catch e
-                        e isa BoundsError || rethrow()
+                        e isa Union{BoundsError,DimensionMismatch} || rethrow()
                         nothing
                     end
                     push!(cases, "(" * python((x, y, k, ks, use)) * ", " * python(value) * ")")
