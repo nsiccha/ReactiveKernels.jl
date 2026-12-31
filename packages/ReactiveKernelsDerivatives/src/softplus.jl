@@ -29,7 +29,7 @@ end
 
 # Alone in its loop, a call of these runs several entries at a time in 64 bits. In 32
 # bits the core has no such loop, but then the rest of the loop it was in is one.
-runs_alone(f) = f in (log1pexp, loglogistic, log1mlogistic)
+runs_alone(f) = is_one_of(f, (log1pexp, loglogistic, log1mlogistic))
 
 # `logaddexp.(x, y)` as the larger of the two and a `log1pexp` in a loop of its own.
 # The value and both slopes depend on how far `x` and `y` are apart, which is computed

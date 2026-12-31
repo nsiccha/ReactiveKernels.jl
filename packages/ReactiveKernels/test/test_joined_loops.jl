@@ -401,6 +401,28 @@ end
     end
 end
 
+# A declaration that changes the entries of an undotted step: half of each here. The
+# sum and the slopes follow the converted array, not the entries of the step.
+struct JoinedHalved <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::JoinedHalved) = size(p.data)
+Base.getindex(p::JoinedHalved, i::Int) = p.data[i]
+Base.convert(::Type{JoinedHalved}, x::Vector{Float64}) = JoinedHalved(x ./ 2)
+@kernel joined_converted(q::Vector{Float64}, y::Vector{Float64}) = begin
+    p::JoinedHalved = q + y
+    lp::Float64 = 2 * sum(p) + sum(q)
+end
+@testset "joined loops: gradients where a declaration converts a step" begin
+    q, y = [0.1, 1.7, -0.6], [0.25, 1.5, 0.7]
+    k = prepare_nonallocating(joined_converted, q, y; want = :lp)
+    p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q, y; active = :q)
+    g = similar(q)
+    value, _ = ad_value_and_gradient!(p, g, q, y)
+    @test close_to(value, 2 * sum(q) + sum(y))
+    @test close_to(g, [2.0, 2.0, 2.0])
+end
+
 @testset "joined loops: gradients where a vector of length 1 repeats" begin
     x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
     reference = prepare(joined_repeats; want = :lp)

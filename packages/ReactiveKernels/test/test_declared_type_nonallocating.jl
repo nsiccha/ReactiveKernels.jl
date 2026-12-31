@@ -622,6 +622,67 @@ end
     p::Vector{Float32} = 2 .* x .- log.(x .+ 3)
     y = sum(p) + sum(z)
 end
+# A call of plain names, such as `x + z` or `cumsum(z)`, is written under the declared
+# name itself (`p = step`), anything composed under a name of its own first. A sum that
+# reads `p` takes the converted entries, and adds them in their type.
+@_author_case _author_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 3 .* x
+    p::_Halved = x + z
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _single_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 0.3 .* x
+    p::Vector{Float32} = x + z
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _single_minus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 0.3 .* x
+    p::Vector{Float32} = x - z
+    q = p .* 2.0
+    y = sum(q) + sum(p)
+end
+@_author_case _single_negated(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 0.3 .* x
+    p::Vector{Float32} = -z
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _single_matrix(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    B = 0.3 .* A
+    P::Matrix{Float32} = A + B
+    y = sum(P) + sum(A .* A)
+end
+@_author_case _single_scan(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 0.3 .* x
+    p::Vector{Float32} = cumsum(z)
+    q = p .* 2
+    y = sum(q) + sum(p)
+end
+@_author_case _single_sort(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 0.3 .* x
+    p::Vector{Float32} = sort(z)
+    q = p .* 2
+    y = sum(q) + sum(p)
+end
+@_author_case _author_scanned(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::_Halved = cumsum(x)
+    q = p .* 2
+    y = sum(q) + sum(p)
+end
+@_author_case _composed_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    p::Vector{Float32} = x - 0.3 * x
+    y = 2 * sum(p) + sum(x)
+end
+# These declarations change nothing, so the step and its sum stay one loop.
+@_author_case _same_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 3 .* x
+    p::Vector{Float64} = x + z
+    y = 2 * sum(p) + sum(x)
+end
+@_author_case _wide_plus(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = 3 .* x
+    p::AbstractVector = x + z
+    y = 2 * sum(p) + sum(x)
+end
 # A selection of a column: the one form whose arguments differ.
 @kernel _author_column(A::Matrix{Float64}, rows::Vector{Int}, k::Int) = begin
     p::_Either = A[rows, k]
@@ -680,6 +741,11 @@ end
     for kernel in (_author_joined_log, _single_joined_log)
         k = prepare_nonallocating(kernel, first(inputs), A)
         @test count("_joined_run!", string(code_expr(k))) == 2
+    end
+    # Sums and elementwise steps over an ordinary array join after its conversion.
+    for kernel in (_same_plus, _wide_plus, _single_scan)
+        k = prepare_nonallocating(kernel, first(inputs), A)
+        @test count("_joined_run!", string(code_expr(k))) == 1
     end
     A = reshape(collect(1.0:12.0), 4, 3) ./ 7
     @testset "a selected column" for simplify in (true, false),

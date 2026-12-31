@@ -434,6 +434,9 @@ function _joined_step(ctx::_JoinedContext, statement)
     name, call = statement.args
     j = _nonalloc_step_index(call, length(ctx.prog.ops))
     j !== nothing && _joined_op(ctx.prog.ops[j]) && ctx.prog.caches[j] isa Base.RefValue || return nothing
+    # The loop has the entries of the step's buffer. A typed local whose assignment
+    # converts them has others: `p::Vector{Float32} = x + w` of `Float64` entries.
+    _nonalloc_holds_buffer(ctx.prog, name, j) || return nothing
     value = _joined_value(ctx, ctx.prog.ops[j], @view call.args[4:end])
     value === nothing && return nothing
     A = _nonalloc_slot_value(eltype(ctx.prog.caches[j]))
@@ -543,7 +546,7 @@ function _joined_context(prog, types, recipes, constants, body, definitions; who
         j = _nonalloc_step_index(value, length(prog.ops))
         j !== nothing && prog.caches[j] isa Base.RefValue || continue
         T = _nonalloc_slot_value(eltype(prog.caches[j]))
-        T isa Type && isconcretetype(T) && (typed[name] = T)
+        T isa Type && isconcretetype(T) && (typed[name] = _nonalloc_local_type(prog, name, T))
     end
     assigned = Set{Symbol}()
     _index_run_visit(body) do ex

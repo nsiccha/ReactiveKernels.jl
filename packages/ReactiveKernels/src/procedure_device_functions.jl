@@ -490,6 +490,7 @@ function _device_source_callee(c, calls, externals)
         end
     else
         _device_source_kernel!(known, seen, _device_prepared(f), calls)
+        known[:calls] = calls
     end
     _device_binding(f, known)
 end
@@ -665,6 +666,70 @@ function _without_traced(ex)
     end
     Expr(ex.head, map(_without_traced, ex.args)...)
 end
+# The code of a kernel without the functions that a call hands on where no array of the slot can
+# come to them. Julia never stores an array inline, so there is none in a call whose arguments all
+# are of types that it stores so (`isbitstype`), as in `f(loggamma, 8.5, 0.5)`. An array that `f`
+# makes itself is Julia's own, unless `f` has code for the slot: there the same has to hold for
+# each call that gets the function. `known[:calls]` are the types of the kernel's arguments, where
+# the procedure has said them.
+function _without_plain_calls(code, k::PreparedKernel, known)
+    # The code is a function itself; one within it has calls that Julia's code for the kernel does not show.
+    haskey(known, :calls) && !_found_in(_runs_later, code.args[2]) || return code
+    typed = _typed_kernel_calls(k, known[:calls])
+    function stays(callee, handed)
+        calls = filter(types -> first(types) === typeof(callee), typed)
+        !isempty(calls) && all(types -> _gets_no_array(typeof(handed), types, known), calls)
+    end
+    function go(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+        at = Meta.isexpr(ex, :call) && !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), ex.args) ? (ex.args[1] == GlobalRef(@__MODULE__, :_call_traced) ? 4 : 1) : 0
+        callee = at == 0 ? nothing : _value_named(ex.args[at], nothing)
+        plain(n, a) = callee isa Function && n > at && (f = _value_named(a, nothing); f isa Function && Base.issingletontype(typeof(f)) && stays(callee, f))
+        Expr(ex.head, (plain(n, a) ? nothing : go(a) for (n, a) in enumerate(ex.args))...)
+    end
+    go(code)
+end
+# The calls in the code of a kernel as Julia types them before it inlines one: for each the types
+# of the function and its arguments, and last that of the result.
+function _typed_kernel_calls(k, calls)
+    native = _native_generated_function(_compile_as_written(_device_ast(k)))
+    GC.@preserve native reduce(vcat, (_typed_calls(Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
+        (typeof(native), typeof(k.constants), typeof(k.callables), types...))) for types in calls); init = Any[])
+end
+function _typed_calls(signature)
+    entries = _code_typed_by_type(signature; optimize = false)
+    code = length(entries) == 1 ? first(only(entries)) : nothing
+    # What Julia does not show could be anything.
+    code isa Core.CodeInfo || return Any[Any[Any, Any]]
+    inferred(x) = Core.Compiler.widenconst(_pr_ir_value(code, x))
+    calls = Any[]
+    for (i, stmt) in pairs(code.code)
+        ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
+        ex isa Expr && ex.head in (:call, :new, :splatnew) && push!(calls, Any[map(inferred, ex.args); inferred(Core.SSAValue(i))])
+    end
+    calls
+end
+# Whether a call of these `types` gives a function of the type `F` no array of the slot.
+function _gets_no_array(F, types, known, seen = Set{Any}())
+    types in seen && return true
+    push!(seen, types)
+    all(T -> isbitstype(T) && !ProceduresDevice._names_ours(T), types) && last(types) <: Number || return false
+    G, handed = first(types), _function_types!(Any[], Tuple{types[2:end-1]...})
+    # What runs as in Julia: `F` that is given no function, and a function without code for the slot
+    # that is given no other than `F`. Any other could have such code, also one that is written there.
+    (G === F ? isempty(handed) : handed == [F] && _is_global(G) && _traced_function(G.instance, known) === nothing) && return true
+    all(inner -> !any(T -> _can_be(F, T), inner) || _gets_no_array(F, inner, known, seen), _typed_calls(Tuple{types[1:end-1]...}))
+end
+# The types of the functions that a value of the type `T` is or holds, as far as `T` says.
+function _function_types!(found, @nospecialize(T))
+    T <: Function && push!(found, T)
+    T isa DataType && foreach(P -> P isa Type && _function_types!(found, P), T.parameters)
+    found
+end
+# Whether this is the type of a function that its module has under its name, not of one written within another.
+_is_global(@nospecialize(G)) = G <: Function && Base.issingletontype(G) && _value_named(GlobalRef(parentmodule(G), nameof(G.instance)), nothing) === G.instance
+# Whether a value of the type `T` can be one of the type `F` or hold one, as far as `T` says.
+_can_be(F, @nospecialize(T)) = F <: T || T isa Union && (_can_be(F, T.a) || _can_be(F, T.b)) || T isa DataType && any(P -> P isa Type && _can_be(F, P), T.parameters)
 # With `Entries`, it asks for the type of the entries only, by a name that `where` binds.
 @inline _asks_of(::_AsksFor{false}, arguments) = _given_ours(arguments)
 @inline _asks_of(::_AsksFor{true}, arguments) = _have_ours(typeof(arguments))
