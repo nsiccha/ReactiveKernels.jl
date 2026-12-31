@@ -5,6 +5,7 @@ using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using LinearAlgebra: Symmetric
 using SparseArrays: sparse
+using Statistics
 using Test
 
 const V = Vector{Float64}
@@ -171,6 +172,66 @@ end
     @test check(deprecated_method, :spreads; in_storage = true) == [6, 6, 6]
     @test check(deprecated_method, :named; in_storage = true) == [10, 14, 18]
     @test check(deprecated_method, :both; on_julias = true) == [10, 14, 18]
+end
+
+# What a function does in a closure or a callable struct that it makes is part of what it does.
+struct CallsType{A}; held::A; end
+(f::CallsType)(v) = f.held isa Vector ? v * f.held[1] : -1.0
+struct CallsEntry{A}; held::A; end
+(f::CallsEntry)(v) = v * f.held[1]
+struct CallsGiven <: Function end
+(::CallsGiven)(a) = a isa Vector ? a[1] : -1.0
+by_type(a) = a isa Vector ? 1.0 : -1.0
+type_in_map(x, a) = sum(map(v -> typeof(a) === V ? v * a[1] : -1.0, x))
+isa_in_map(x, a) = sum(map(v -> a isa Vector ? v * a[1] : -1.0, x))
+in_comprehension(x, a) = sum([a isa Vector ? v * a[1] : -1.0 for v in x])
+in_generator(x, a) = sum(a isa Vector ? v * a[1] : -1.0 for v in x)
+in_closure_of_closure(x, a) = sum(map(v -> sum(map(w -> a isa Vector ? w * a[1] : -1.0, x)), x))
+in_helper_of_closure(x, a) = sum(map(v -> v * by_type(a), x))
+in_struct(x, a) = sum(map(CallsType(a), x))
+of_argument(x, a) = sum(map(b -> b isa Vector ? b[1] : -1.0, (a, x)))
+of_struct_argument(x, a) = sum(map(CallsGiven(), (a, x)))
+entry_in_closure(x, a) = sum(v -> v * a[1], x)
+entry_in_struct(x, a) = sum(CallsEntry(a), x)
+two_entries_in_closure(x, a) = sum(v -> v * a[1] + x[2], x)
+@kernel asks_in_closures(q) = begin
+    twice = 2 .* q
+    typed::Float64 = type_in_map(q, twice)
+    tested::Float64 = isa_in_map(q, twice)
+    listed::Float64 = in_comprehension(q, twice)
+    generated::Float64 = in_generator(q, twice)
+    nested::Float64 = in_closure_of_closure(q, twice)
+    helped::Float64 = in_helper_of_closure(q, twice)
+    struck::Float64 = in_struct(q, twice)
+    given::Float64 = of_argument(q, twice)
+    given_struct::Float64 = of_struct_argument(q, twice)
+end
+@kernel reads_in_closures(q) = begin
+    twice = 2 .* q
+    entry::Float64 = entry_in_closure(q, twice)
+    struck::Float64 = entry_in_struct(q, twice)
+    two::Float64 = two_entries_in_closure(q, twice)
+end
+@testset "A question in a closure or a callable struct that a function makes" begin
+    asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
+    for f in (type_in_map, isa_in_map, in_comprehension, in_generator, in_closure_of_closure, in_helper_of_closure, in_struct, of_argument, of_struct_argument)
+        @test asks(f)
+    end
+    for want in asks_in_closures.want_names
+        want === :twice || @test all(>(0), check(asks_in_closures, want; on_julias = true))
+    end
+    # Julia 1.10 asks for the type of what a closure captures to make it, which is no question of the author's.
+    for f in (entry_in_closure, entry_in_struct, two_entries_in_closure)
+        @test !asks(f)
+    end
+    for want in reads_in_closures.want_names
+        want === :twice || check(reads_in_closures, want; in_storage = true)
+    end
+end
+@testset "Statistics is Julia's own library, also from the registry" begin
+    @test ReactiveKernels._julia_own_module(Statistics) && ReactiveKernels._record_julia_module(Statistics)
+    @test !any(ReactiveKernels._user_function, (quantile, median, mean))
+    @test !ReactiveKernels._julia_own_module(@__MODULE__) && !ReactiveKernels._julia_own_module(ReactiveKernels)
 end
 
 @testset "Plain functions, defaults and functions passed as values" begin

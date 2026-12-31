@@ -359,10 +359,44 @@ function _lowered_names(m::Method)
             v === nothing || push!(named, v)
         end
     end
-    foreach(x -> constant(x) || look(x), code)
+    own = _asked_for_closures(code)
+    foreach(((k, x),) -> constant(x) || k in own || look(x), enumerate(code))
     named
 end
-_named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
+# To make a closure, Julia 1.10 asks for the type of each value it captures. A later version has
+# a function of its own for that. A `typeof` that the author wrote is a name in the author's module.
+function _asked_for_closures(code)
+    asked = BitSet()
+    called(x, name) = Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, name)
+    for x in code
+        Meta.isexpr(x, :(=), 2) && (x = x.args[2])
+        Meta.isexpr(x, :new) && x.args[1] isa Core.SSAValue && called(code[x.args[1].id], :apply_type) || continue
+        for y in code[x.args[1].id].args
+            y isa Core.SSAValue && called(code[y.id], :typeof) && push!(asked, y.id)
+        end
+    end
+    asked
+end
+# A closure, or a callable struct of the author's, is named by its type where a method makes one.
+# What it does when it is called is part of what that method does.
+function _made_callable(@nospecialize(x))
+    D = x isa Type ? Base.unwrap_unionall(x) : nothing
+    D isa DataType && !isabstracttype(D) && !(D <: Type) && !_ours_or_julias(parentmodule(D))
+end
+function _call_methods(@nospecialize(T))
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+    matches isa Vector ? Method[match.method for match in matches] : nothing
+end
+function _named_in_default(@nospecialize(f))
+    named, seen = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[]), Base.IdSet{Any}()
+    # The names of a closure are added to those that are still to be looked at.
+    for x in named
+        _made_callable(x) && !(x in seen) || continue
+        push!(seen, x)
+        foreach(m -> append!(named, _lowered_names(m)), something(_call_methods(x), ()))
+    end
+    named
+end
 
 # Follow calls outside Julia and this package, including positional defaults and the
 # bodies of keyword functions. Only finished searches are cached: a recursive call
@@ -434,16 +468,17 @@ function _in_methods(test, @nospecialize(F), known)
             get(answers, T, false) && return true
             haskey(answers, T) && continue
             # A procedure input can name a closure's type without an instance.
-            matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
-            matches isa Vector || continue
-            if test === _type_question && length(matches) > 1
-                _different_methods(Any[m.method.sig for m in matches], _specific_array) && return true
+            methods = _call_methods(T)
+            methods === nothing && continue
+            if test === _type_question && length(methods) > 1
+                _different_methods(Any[m.sig for m in methods], _specific_array) && return true
             end
-            for match in matches
-                named = _lowered_names(match.method)
-                test(named, T) && !(test === _writes_state && _only_local_writes(named, T, match.method, known)) && return true
+            for method in methods
+                named = _lowered_names(method)
+                test(named, T) && !(test === _writes_state && _only_local_writes(named, T, method, known)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
+                    test === _type_question && _made_callable(x) && push!(open, x)
                 end
             end
         end
