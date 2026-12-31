@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.16
 
 - `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
   vector of floating-point numbers. It also follows left and right folds with

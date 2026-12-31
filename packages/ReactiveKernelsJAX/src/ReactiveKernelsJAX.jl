@@ -63,7 +63,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     rk_ode_rk45_tol, rk_try_cholesky_lower, rk_try_triangular_solve, seldom, valtype, value!,
     _AliasInputs, _AnyKey, _AnyTable, _ArrayFunction, _AuthoredCallCheck, _AuthoredInputCheck,
     _AuthoredPlateOp, _AuthoredScanOp, _CellProducer, _CellSelection, _CellSum, _CompiledHelper,
-    _EXECUTION_PLAN, _GatheredRowSum, _HoistedPlateOp, _JAX_CHECKIFY_GUARD, _JAX_FORK,
+    _EXECUTION_PLAN, _GatheredRowSum, _HoistedPlateOp, _JAX_CHECKED_SCAN, _JAX_CHECKIFY_GUARD, _JAX_FORK,
     _KERNEL_DEFAULT_BOUNDARY, _KERNEL_PLATE_VALUE_PORT, _KERNEL_SPLIT_CHEAP, _KernelBranch,
     _KernelDestructureElement, _KernelObjectSkeleton, _KernelPreparedChild, _KernelRecord,
     _KernelReduction, _KernelSignatureCallable, _KernelSource, _KernelSourceOp, _KernelSplit,

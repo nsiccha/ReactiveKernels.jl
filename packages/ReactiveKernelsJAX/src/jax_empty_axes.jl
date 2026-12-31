@@ -94,34 +94,47 @@ struct _JaxEmptyAxisAccess
     noted::Bool
     # Those of `axes` that an index array reads.
     gathered::Vector{Int}
+    # Whether nothing but the array's size decides its check (`_jax_end_check!`).
+    ends::Bool
 end
-_JaxEmptyAxisAccess(axes, scalar, held, noted) = _JaxEmptyAxisAccess(axes, scalar, held, noted, Int[])
+_JaxEmptyAxisAccess(axes, scalar, held, noted, gathered = Int[]; ends::Bool = false) =
+    _JaxEmptyAxisAccess(axes, scalar, held, noted, gathered, ends)
 # The form of such an access. `check` says what reports an empty axis beside it:
 # an `:index` check, which may move before a branch, a check of the `:length`
-# of padded storage, or `:none`.
-function _jax_access_form(ctx::_JaxContext, axes::Vector{Int}, scalar::Bool, check::Symbol)
+# of padded storage, or `:none`. `ends` marks a read of the first or last entry,
+# which an array with entries always has (`_jax_end_check!`).
+function _jax_access_form(ctx::_JaxContext, axes::Vector{Int}, scalar::Bool, check::Symbol; ends::Bool = false)
     held = _jax_empty_axis_held(ctx)
-    held === nothing || return _JaxEmptyAxisAccess(axes, scalar, check === :length ? nothing : held, false)
+    held === nothing || return _JaxEmptyAxisAccess(axes, scalar, check === :length ? nothing : held, false; ends)
     ctx.host === nothing && ctx.traced_branches == 0 && _JAX_DATA_REACH[] == 0 || return nothing
     check === :none || return _JaxEmptyAxisAccess(axes, scalar, nothing, true)
-    isempty(_JAX_GUARDS) && return _JaxEmptyAxisAccess(axes, scalar, "False", true)
+    isempty(_JAX_GUARDS) && return _JaxEmptyAxisAccess(axes, scalar, "False", true; ends)
     all(g -> _jax_scope_within(ctx.scope, first(g)), _JAX_GUARDS) || return nothing
-    _JaxEmptyAxisAccess(axes, scalar, _jax_check_held(ctx, nothing), false)
+    _JaxEmptyAxisAccess(axes, scalar, _jax_check_held(ctx, nothing), false; ends)
 end
 
 # Dense rows and ragged rows both index the leading axis. A table with
 # rows but no columns still has valid row indices. The index of a dense row
 # has no check beside it.
-function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal)
+function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal; ends::Bool = false)
     !x.static && x.T isa Type && x.T <: AbstractVector{<:AbstractArray{<:Number}} || return nothing
     _jax_access_form(ctx, [1], false, _jax_group_rows(x) ? :length :
-                                      x.origin isa _JaxDenseRows ? :none : :index)
+                                      x.origin isa _JaxDenseRows ? :none : :index; ends)
 end
+
+# Whether the index `i` of the rows `x` is written as `1`, `begin` or `end`.
+# Nothing checks another index of rows that a `map` in the kernel computes. A
+# padded table, such as the rows of the entries a mask selects, can have no row
+# though it stores some. In an arm of the kernel, a row's check and so the
+# refusal of other JAX on import are older than those of `first` and `last`, and stay.
+_jax_end_position(ctx::_JaxContext, x::_PyVal, i::Union{Nothing,_PyVal}) =
+    i !== nothing && isempty(x.extent) && i.code in ("1", _jax_dim_code(ctx, x, 1)) &&
+        _jax_empty_axis_held(ctx) === nothing
 
 # Scalar indices beside literal colons and written ranges, no index arrays.
 function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
     x.origin isa _JaxDenseRows && length(keeps) == 1 && only(keeps) == 0 &&
-        return _jax_empty_row_access(ctx, x)
+        return _jax_empty_row_access(ctx, x; ends = _jax_end_position(ctx, x, only(values)))
     (x.static || !(x.T isa Type) || _jax_ragged(x.T) || !(eltype(x.T) <: Number)) &&
         return nothing
     axes = [d for d in eachindex(keeps) if keeps[d] == 0]
@@ -160,6 +173,30 @@ def _rk_empty_access(value: Any, valid: ArrayLike, message: str) -> Any:
     return value
 """
 
+# The check that `_rk_empty_access` calls. `:nan` and `:checkify` report one
+# through `checkify`, which needs our JAX fork. `first`, `last` and the first
+# or last row that the kernel computes reach theirs only where the array has no
+# entries, which Python knows while JAX traces, so a module with no other check can run
+# without the fork until then (`_JAX_WITHOUT_FORK`). Such an access therefore
+# leaves the check out here, and `_jax_end_access_report!` adds it once every
+# function is translated. Any other check has registered it by then.
+_jax_end_check!(ctx::_JaxContext, access::_JaxEmptyAxisAccess) =
+    access.ends && _jax_runtime_checks() in (:nan, :checkify) ? "_rk_check" :
+        _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+_jax_checks_ends(mod) = haskey(mod.helper_names, :checks_ends)
+function _jax_end_access_report!(mod)
+    at = findfirst(==(rstrip(_JAX_EMPTY_ACCESS)), mod.helpers)
+    at === nothing && return nothing
+    if !haskey(mod.helper_names, (:helper, "_rk_check"))
+        _jax_rejects(mod) || (mod.helper_names[:checks_ends] = true)
+        _jax_module_helper!(mod, "_rk_check", _JAX_CHECK)
+    end
+    # `_rk_check` stands before the function that calls it.
+    check = findfirst(==(rstrip(_JAX_CHECK)), mod.helpers)
+    check === nothing || check < at || insert!(mod.helpers, at, popat!(mod.helpers, check))
+    nothing
+end
+
 # Whether the scalar-indexed axes of `source` all have entries, which Python
 # decides while JAX traces.
 _jax_empty_axis_nonempty(source::AbstractString, access::_JaxEmptyAxisAccess) =
@@ -176,7 +213,7 @@ function _jax_empty_axis_select(ctx::_JaxContext, source::AbstractString,
                                 code::AbstractString, value::AbstractString)
     nonempty = _jax_empty_axis_nonempty(source, access)
     access.held === nothing && return _py_conditional(code, nonempty, value)
-    _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+    _jax_end_check!(ctx, access)
     name = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS)
     message = _jax_empty_axis_message(T)
     _py_conditional(code, nonempty, name * "(" * value * ", " * access.held * ", " * message * ")")
@@ -263,8 +300,8 @@ end
 function _jax_end_entry(ctx::_JaxContext, x::_PyVal, at::AbstractString; checked::Bool = false)
     v = _PyVal(_py_atom(x.code) * "[" * at * "]", eltype(x.T))
     (x.static || checked && !isempty(x.extent)) && return v
-    access = !(eltype(x.T) <: Number) ? _jax_empty_row_access(ctx, x) :
-        _jax_access_form(ctx, [1], true, isempty(x.extent) && !checked ? :none : :length)
+    access = !(eltype(x.T) <: Number) ? _jax_empty_row_access(ctx, x; ends = true) :
+        _jax_access_form(ctx, [1], true, isempty(x.extent) && !checked ? :none : :length; ends = true)
     _jax_empty_axis_read(ctx, x, [at], v, access)
 end
 
@@ -385,7 +422,7 @@ function _jax_note_read!(ctx::_JaxContext, x::_PyVal, access::_JaxEmptyAxisAcces
     array = named ? source : _jax_fresh(ctx, :indexed)
     zero = _jax_empty_axis_zero(array, access, parts)
     if access.held !== nothing
-        _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+        _jax_end_check!(ctx, access)
         zero = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS) * "(" * zero * ", " *
                access.held * ", " * _jax_empty_axis_message(x.T) * ")"
     end

@@ -199,6 +199,7 @@ const FILES = [
     "test_jax_unassigned_locals.jl",
     "test_jax_typed_locals.jl",
     "test_jax_empty_generators.jl",
+    "test_jax_without_fork.jl",
     "test_jax_joined_rows.jl",
     "test_jax_named_conditions.jl",
     "test_jax_row_statements.jl",

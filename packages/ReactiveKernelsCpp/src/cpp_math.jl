@@ -147,6 +147,27 @@ _cpp_erfcx_runtime() = "#ifndef REACTIVEKERNELS_CPP_ERFCX_HPP\n#define REACTIVEK
     _cpp_faddeeva_notice() * "#include <cmath>\nnamespace rk_cpp {\nnamespace faddeeva {\nusing std::exp;\n\n" *
     _cpp_faddeeva_erfcx() * "\n}\n}\n#endif\n"
 
+# MinGW's own `lgammaf` returns infinity for a negative operand closer to zero
+# than about 2.6e-23: the product in its reflection formula underflows, and it
+# takes the operand for a pole. There the value is `-log(-x)` to the last digit
+# of a `Float32`. Its `lgamma` uses that formula only below -34. `loggamma`
+# needs no such case, since the gamma function is negative on (-1, 0).
+_cpp_lgammaf_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_LGAMMAF_HPP
+#define REACTIVEKERNELS_CPP_LGAMMAF_HPP
+#include <cmath>
+namespace rk_cpp {
+inline float lgammaf(float x) {
+#ifdef __MINGW32__
+  // MinGW's function returns infinity for the smallest of these.
+  if (x < 0 && x > -1e-20f) return -std::log(-x);
+#endif
+  return std::lgamma(x);
+}
+}
+#endif
+"""
+
 # SpecialFunctions.logabsgamma(x) returns `(log(abs(gamma(x))), sign)`. The C
 # library's `lgamma` is the first; its sign, which C hands back through a
 # global that threads share, is computed here. SpecialFunctions gives the
@@ -162,7 +183,11 @@ function _cpp_logabsgamma(ctx, args)
     # As for `loggamma`, a gradient entry supplies the `digamma` Enzyme calls.
     push!(ctx.features, Symbol(:loggamma_, value.T))
     sign = _cpp_value(ctx, _cpp_call(ctx, _gamma_sign, Any[_CppValue(name, value.T)]))
-    _cpp_tuple(Any[_CppValue("std::lgamma($name)", value.T), sign])
+    value.T === Float32 && get!(ctx.helpers.cache, :lgammaf_runtime) do
+        push!(ctx.helpers.definitions, _cpp_lgammaf_runtime())
+        true
+    end
+    _cpp_tuple(Any[_CppValue((value.T === Float32 ? "rk_cpp::lgammaf" : "std::lgamma") * "($name)", value.T), sign])
 end
 # gamma changes sign at each nonpositive integer: it is negative on (-1, 0),
 # positive on (-2, -1), and so on.
