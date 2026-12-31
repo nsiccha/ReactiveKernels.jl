@@ -423,6 +423,11 @@ def _rk_map_rows(cell, args, axes, layout, dtypes, sum_rows, domains, vector_rea
                 # Every subject's own row of an array that stores the repeated one.
                 events.append((x if idx is None else x[:, idx]).reshape(-1))
                 continue
+            if isinstance(idx, tuple):
+                # Positions in the one prepared row. An earlier plate can have stored
+                # it once for every subject.
+                idx, = idx
+                idx = idx if x.shape[0] == 1 else tags * x.shape[1] + idx
             flat = _rk_flat_values(x)
             flat = flat if idx is None else flat[idx]
             events.append(flat if size == n else jnp.tile(flat, size))
