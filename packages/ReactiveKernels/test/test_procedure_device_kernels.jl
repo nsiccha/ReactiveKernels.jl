@@ -117,6 +117,21 @@ end
     q = logistic.(2 .* x)
     scaled = sum(log.(q))
 end
+# The storage that a name for an exponential or a logistic takes, against none.
+@kernel log_in_one(x::Vector{Float64}, w::Vector{Float64}) = y = sum(log.(logistic.(x .+ w)))
+@kernel log_in_two(x::Vector{Float64}, w::Vector{Float64}) = begin
+    p = logistic.(x .+ w)
+    y = sum(log.(p))
+end
+@kernel scaled_in_one(x::Vector{Float64}, w::Vector{Float64}) = y = sum(x ./ exp.(w))
+@kernel scaled_in_two(x::Vector{Float64}, w::Vector{Float64}) = begin
+    e = exp.(w)
+    y = sum(x ./ e)
+end
+@kernel unread_share(x::Vector{Float64}, w::Vector{Float64}) = y = begin
+    p = logistic.(x .+ w)
+    w[1]
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -303,6 +318,18 @@ end
     x = [-800.0 1.0; 2.0 -1000.0]
     @test all(isfinite, interpret(p, x[:, 1]))
     check(p, 2, (x,))
+
+    x, w = [-800.0 1.0; 2.0 -1000.0], [0.5 -1.0; 1.0 2.0]
+    of(k) = Procedure(:total; inputs = [:x => V, :w => V], outputs = :y, body = [Call(:y, KernelCallee(k), (:x, :w))])
+    numbers(k) = Dict(storage_needed(of(k), x[:, 1], w[:, 1]))[Float64]
+    @test numbers(log_in_two) == numbers(log_in_one)
+    @test numbers(scaled_in_two) == numbers(scaled_in_one)
+    foreach(k -> check(of(k), 2, (x, w)), (log_in_one, log_in_two, scaled_in_one, scaled_in_two, unread_share))
+    # Lengths that do not meet still fail the item, also where nothing reads the result.
+    for k in (log_in_two, unread_share)
+        m = prepare_device(of(k), 2; storage = [Float64 => 24, Int => 0, Bool => 0])
+        @test all(!iszero, launch!(m, fill(-1, 2), (zeros(2),), (x, ones(3, 2))))
+    end
 end
 
 @testset "locals declared as arrays" begin
