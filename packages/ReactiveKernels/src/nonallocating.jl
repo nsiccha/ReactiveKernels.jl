@@ -1966,7 +1966,7 @@ end
 # The step of such a call takes no element type. One whose reading could fail, as in
 # `zeros(typeof(x[1]), n)`, is read by a statement of its own before the step.
 _fill_type!(ctx::_FusedDecomposition, args, types, T) =
-    first(types) !== Type{eltype(T)} || _fill_type_operand(first(args)) ||
+    _type_value(first(types)) !== eltype(T) || _fill_type_operand(first(args)) ||
     _traced_value!(ctx, (first(args), first(types)))
 
 # A type, a name, or `eltype` or `typeof` of names and their fields.
