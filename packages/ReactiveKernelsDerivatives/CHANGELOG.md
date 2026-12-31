@@ -10,9 +10,9 @@
   loop that uses it, and adds up the slopes of `a` and `b` there. It used to keep the
   means and their slopes in two arrays and to go over the rows once more for each sum.
   A scale of each row, as in `s .* z`, is computed there in the same way. This is done
-  for 64-bit means and scales made of sums, differences, products and quotients of at
-  most four columns of data that nothing else reads. Where slopes nearly cancel, their
-  last digits can differ from before.
+  for 64-bit means and scales made of sums, differences, products and quotients, of
+  together at most four columns of data, that nothing else reads. Where slopes nearly
+  cancel, their last digits can differ from before.
 
 ## 0.1.15
 

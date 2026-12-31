@@ -35,6 +35,11 @@ end
     mean = q[1] .+ q[2] .* y
     lp::Float64 = sum(plate(y, mean) do yi, m; yi > 0 ? log(yi) * m : m^2 * yi; end) * q[3]
 end
+# The same of single numbers, for JAX: it refuses a gradient that adds to several single entries of one vector.
+@kernel mean_of_numbers(a::Float64, b::Float64, s::Float64, y::V) = begin
+    mean = a .+ b .* y
+    lp::Float64 = sum(plate(y, mean) do yi, m; yi > 0 ? log(yi) * m : m^2 * yi; end) * s
+end
 @kernel one_size(q::V, y::V) = begin
     lp = -sum(abs2, y .- q) / 2
 end
@@ -1414,15 +1419,16 @@ end
 end
 
 # JAX changes an array in a loop only where it sees which one a call changes.
-@testset "a plate as one loop in JAX: $name" for (name, q) in ((:own_entries, [0.1, 0.2, 0.4]), (:one_array, [0.1, -0.2, 0.4]), (:mean_of_a_row, [0.1, -0.2, 0.4]))
-    g, y = gradient_kernel(getglobal(Shorter, name); active = :q), [0.7, -0.2, 0.5]
-    @test occursin("add_entry!", source_of(g)) == (name !== :mean_of_a_row)
+@testset "a plate as one loop in JAX: $name" for (name, active, inputs) in ((:own_entries, :q, ([0.1, 0.2, 0.4],)), (:one_array, :q, ([0.1, -0.2, 0.4],)),
+        (:mean_of_numbers, (:a, :b, :s), (0.1, -0.2, 0.4)))
+    g, y = gradient_kernel(getglobal(Shorter, name); active), [0.7, -0.2, 0.5]
+    @test occursin("for ", source_of(g)) && occursin("add_entry!", source_of(g)) == (name !== :mean_of_numbers)
     jax, python = string(ReactiveKernels.jax_source(g; name = :slope)), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
     python === nothing || mktempdir() do folder
-        file = joinpath(folder, "plate.py")
+        file, given = joinpath(folder, "plate.py"), join((x isa Number ? x : "jnp.array($x)" for x in (inputs..., y)), ", ")
         write(file, jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
-            "value, slopes = slope(jnp.array($q), jnp.array($y))\nprint(float(value), *slopes.tolist())\n")
-        @test parse.(Float64, split(read(`$python $file`, String))) ≈ reduce(vcat, prepare(g)(q, y))
+            "print(*(float(v) for x in jax.tree_util.tree_leaves(slope($given)) for v in jnp.ravel(x)))\n")
+        @test parse.(Float64, split(read(`$python $file`, String))) ≈ collect(Iterators.flatten(prepare(g)(inputs..., y)))
     end
 end
 
