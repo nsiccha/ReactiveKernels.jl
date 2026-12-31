@@ -890,6 +890,23 @@ const MEAN_AS_AN_ARRAY = (mean_read_twice = MEAN_IN_THE_LOOP.mean_of_three, part
         @test_throws DimensionMismatch g(q, args...)
     end
 end
+# With all the data bound, the loop reads bound arrays and numbers alone, and what it takes from the arrays only,
+# their common length, is computed once at preparation. The core refused that before 0.2.485 where a program keeps
+# its arrays between the calls.
+@testset "the mean of each row, with bound data: $name" for (name, data_of) in pairs(MEAN_IN_THE_LOOP)
+    g, q = gradient(getglobal(LoopedPlates, name)), [0.7, -0.4, 0.9, 1.3, 0.2]
+    free, names = prepare(g), Tuple(v.name for v in inputs(g))[2:end]
+    for n in (0, 7, 1000)
+        data = (toy(n, 0.7), data_of(n)...)
+        for given in (1:length(data), 1:1, 2:length(data))     # all of it, the response, the columns
+            bound, rest = NamedTuple{names[given]}(data[given]), data[setdiff(1:length(data), given)]
+            for f in (prepare(g; bound), prepare_nonallocating(g, q, rest...; bound)), at in (q, 1.1q, q)
+                (value, slopes), (wanted, by) = f(at, rest...), free(at, data...)
+                @test isapprox(value, wanted; rtol = 1e-13) && isapprox(slopes, by; rtol = 1e-11)
+            end
+        end
+    end
+end
 @testset "the mean of each row, a scale of 0" begin
     a, b, q = [1.0, 2.0, 4.0], [2.0, 0.0, 8.0], [0.5, 0.25, 0.5, 1.0, -Inf]
     for (name, mean) in ((:mean_of_three, q[1] .+ q[2] .* a .+ q[3] .* b .+ q[4] .* (a .* b)), (:mean_in_front, q[1] .+ q[2] .* a .- q[3] .* b ./ q[4]))
