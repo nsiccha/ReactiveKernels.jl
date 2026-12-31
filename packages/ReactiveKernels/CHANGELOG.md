@@ -29,7 +29,8 @@ are recorded in the git history only.
   calculates, in any order. `wgsl_source` refused this as "an array chosen from
   several of different types". It also works for transposed, reshaped and
   triangular matrices, ranges, more than 32 arrays, and in a function that a
-  kernel calls. ReactiveKernelsWGSL needs no new version.
+  kernel calls. On Julia 1.12 and 1.13, with SparseArrays loaded, a shader of
+  such a function needs ReactiveKernelsWGSL 0.1.11.
 - `prepare_nonallocating(::Procedure)` allocates nothing for `[a b; c d]`, nor
   for a `vcat` or `hcat` of four or more matrices, when a kernel's own code
   joins them.
