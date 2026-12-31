@@ -1,0 +1,152 @@
+# A function that stands in the call: `sum(t -> t^2 * q[1], q)`, `map(1:3) do i ... end`, `ntuple(i -> q[i]^2, 3)`.
+# Each line stands against the same text run by Julia, its slopes against differences, then against Enzyme's.
+module InPlaceCalls
+using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
+
+"What the lines can name. The methods of an author stand in modules of their own below."
+module Named
+using ReactiveKernels
+const V = Vector{Float64}
+const WEIGHTS = [0.5, -1.5, 2.0]
+end
+plain_in(m, line) = (f = Core.eval(m, :((q, x) -> $(deepcopy(line)))); (args...) -> Base.invokelatest(f, args...))
+kernel_in(m, line) = Core.eval(m, :(@kernel $(gensym(:in_place))(q::Vector{Float64}, x::Vector{Float64}) = begin; lp::Float64 = $line; end))
+gradient_in(m, line) = Base.invokelatest(gradient_kernel, kernel_in(m, line); active = :q, want = :lp)
+allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+
+# The five calls that this began with.
+const FIVE = [:(sum(map(t -> t^2 * q[1], q))), :(sum(map(1:3) do i; q[i] * i; end)), :(sum(ntuple(i -> q[i]^2, 3))),
+    :(sum(t -> t^2 * q[1], q)), :(maximum(t -> t^2, q))]
+const OTHERS = [
+    # The name of the argument hides that of the code around it.
+    :(sum(q -> q^2, q) * q[1]), :(sum(q -> q^2 * x[1], q)), :(sum(x -> x * q[2], x)),
+    # A number from around it that moves, in a branch: its slope is that of each entry together.
+    :(begin; s = q[2]; sum(t -> t > 0.2 ? t * s : t - s^2, x); end), :(begin; s = q[2]; sum(t -> t > s ? t * s : t^2, q); end),
+    :(begin; s = q[1] * q[2]; r = q[3]; sum(t -> t * s + r, x) * r; end), :(begin; p = (q[1], x[2]); sum(t -> t * p[1] + p[2], q); end),
+    # Julia takes the value that a name has when the call runs.
+    :(begin; c = 2.0 * q[1]; a = sum(t -> t * c, x); c = 3.0; a * c; end), :(begin; c = q[1]; c = c * q[2]; sum(t -> t * c, x); end),
+    # Names of its own.
+    :(sum(t -> (u = t^2; u * x[1]), q)), :(sum(t -> (t = 2.0 * t; t * q[1]), q)), :(sum(t -> let u = t * q[2]; u^2; end, q)),
+    :(sum((t::Float64) -> t * q[1], q)), :(sum(i::Int -> q[i] * x[i], 1:3)), :(sum(_ -> q[1], x)), :(sum(t -> 2.0, x) * q[1]),
+    # A side that throws for the entries that do not take it.
+    :(sum(t -> t > 0 ? log(t) * q[1] : t, x)), :(sum(t -> t > 0 ? log(t) : t, q)),
+    :(sum(i -> q[i] * WEIGHTS[i], eachindex(q))), :(sum(i -> q[4 - i] * q[i], 1:3)), :(sum(i -> q[i] * x[i], 2:3)), :(sum(t -> t * q[1], view(q, 2:3))),
+    :(minimum(t -> t * q[1], q)), :(maximum(i -> q[i] * x[i], 1:3)), :(minimum(t -> -abs(t), q)),
+    :(sum(map(t -> t, q) .* x)), :(sum(map(t -> t * q[2], x) .* q)), :(sum(abs2, map(t -> t * q[2], q))), :(sum(map(t -> exp(t) / x[1], q))),
+    :(begin; v = map(t -> t * q[3], q); sum(v) * v[2]; end), :(sum(q) do t; t * q[1]; end),
+    :(sum(ntuple(i -> q[i] * x[i], Val(3)))), :(begin; p = ntuple(i -> q[i]^i, 2); p[1] * p[2]; end), :(sum(abs2, ntuple(i -> q[i] * x[1], 3))),
+    :(sum(t -> t * q[1], q) + sum(t -> t * q[2], q) * sum(t -> t^2, x)), :(x[1] > 0 ? sum(t -> t^2, q) : q[1]),
+]
+const POINTS = (([0.5, -0.8, 1.5], [0.3, 0.7, -0.2]), ([-2.0, 0.25, 0.5], [0.4, -0.1, 1.1]), ([0.5, -0.8, 1.5], [0.3, 0.7, -0.2]))
+
+@testset "with a function written in place: $line" for line in [FIVE; OTHERS]
+    f, kernel = plain_in(Named, line), kernel_in(Named, line)
+    g = Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)
+    fresh, reusing = prepare(g), prepare_nonallocating(g, first(POINTS)...)
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    for args in POINTS
+        before = deepcopy(args)
+        value, slopes = Base.invokelatest(fresh, args...)
+        @test value ≈ f(args...) rtol = 4eps()
+        true_ones = difference(f, args, 1)
+        @test close_to(slopes, true_ones; tolerance = 1e-8)
+        @test same_with_reused(Base.invokelatest(reusing, args...), (value, slopes))
+        @test Base.invokelatest(allocated, reusing, args...) == 0
+        @test args == before
+        theirs = Base.invokelatest(ask_enzyme, enzyme, args...)
+        theirs === nothing || like_enzyme((slopes,), (last(theirs),), (true_ones,); known = 1e-8)
+    end
+end
+
+@testset "a kept program with arrays of other lengths: $line" for line in (:(sum(t -> t^2 * q[1], q)), :(sum(map(t -> t * x[1], q))),
+        :(maximum(t -> t^2, q)), :(sum(t -> t > 0.2 ? t * x[1] : t, q)))
+    f, g = plain_in(Named, line), gradient_in(Named, line)
+    reusing, x = prepare_nonallocating(g, [0.5, -0.8, 1.5], [0.3]), [0.3]
+    for n in (3, 40, 2, 1, 3)
+        q = [sin(k) + 0.01k for k in 1:n]
+        value, slopes = Base.invokelatest(reusing, q, x)
+        @test value ≈ f(q, x) rtol = 8eps()
+        @test close_to(slopes, difference(f, (q, x), 1); tolerance = 1e-7)
+    end
+end
+
+# From the left `2^53 + 1` is `2^53`, and the sum is 0. Julia adds in pairs of blocks here, where the 1 comes to `1 - 2^53` first.
+@testset "the order in which Julia adds: $line" for line in (:(sum(t -> t * x[1], q)), :(sum(map(t -> t * x[1], q))), :(sum(t -> 1.0 * t, q)),
+        :(sum(t -> t < -1e9 ? log(-t) * 0.0 + t : t, q)), :(begin; v = map(t -> t * x[1], q); sum(v); end))
+    q, x = zeros(4096), [1.0]
+    q[1], q[3000], q[4000] = 2.0^53, 1.0, -2.0^53
+    f, g = plain_in(Named, line), gradient_in(Named, line)
+    @test f(q, x) === 1.0
+    for run in (prepare(g), prepare_nonallocating(g, q, x))
+        value, slopes = Base.invokelatest(run, q, x)
+        @test value === 1.0
+        @test slopes == ones(4096)
+    end
+end
+
+@testset "without an entry" begin
+    none, one_ = Float64[], [2.0]
+    # Julia has no sum of nothing for such a function, also where that reads an array without an entry.
+    for line in (:(sum(t -> t^2, q)), :(sum(t -> t^2 * q[1], q)), :(maximum(t -> t^2, q))), run in (prepare(gradient_in(Named, line)), prepare_nonallocating(gradient_in(Named, line), one_, one_))
+        @test_throws Exception plain_in(Named, line)(none, one_)
+        @test_throws Exception Base.invokelatest(run, none, one_)
+        @test isfinite(first(Base.invokelatest(run, one_, one_)))
+    end
+    @test_throws "reducing over an empty collection" Base.invokelatest(prepare(gradient_in(Named, :(sum(t -> t^2 * q[1], q)))), none, one_)
+    # `map` gives an array without an entry, and reads nothing.
+    line = :(sum(map(t -> t * q[1], x)))
+    for run in (prepare(gradient_in(Named, line)), prepare_nonallocating(gradient_in(Named, line), one_, one_))
+        @test Base.invokelatest(run, none, none) == (0.0, none) && Base.invokelatest(run, one_, none) == (0.0, [0.0]) && Base.invokelatest(run, one_, one_) == (4.0, [2.0])
+    end
+    # A read behind the end throws in both.
+    @test_throws BoundsError Base.invokelatest(prepare(gradient_in(Named, FIVE[2])), one_, one_)
+end
+
+@testset "what stays refused: $line" for (line, words) in (
+        :(sum(broadcast(q) do t; t^2; end)) => "the call of `broadcast` with a function written in place",
+        :(sum(t -> t[1] * t[2], zip(x, q))) => "a function written in place", :(foldl((a, t) -> a + t, q)) => "a function written in place",
+        :(sum(t -> t^2, q; init = 0.0)) => "a function written in place", :(sum(map((a, t) -> a * t, q, x))) => "a function written in place",
+        :(begin; c = q[1]; a = sum(t -> (c = t; c), q); a * c; end) => "that sets `c` of the code around it",
+        :(begin; a = sum(t -> (c = t; c), q); c = 2.0; a * c; end) => "that sets `c` of the code around it",
+        :(begin; v = zeros(3); sum(t -> (v[1] = t; t), q) + v[1]; end) => "writes into an array",
+        :(sum(t -> (s = 0.0; for k in 1:2; s += t; end; s), q)) => "has a loop",
+        # How many parts there are would be data.
+        :(sum(ntuple(i -> q[i]^2, length(q)))) => "it is taken for a number that stands there", :(sum(ntuple(i -> q[i]^2, 0))) => "it is taken for a number that stands there",
+        :(sum((t::Int) -> t * 1.0, q)) => "it takes a Int64 and gets a Float64", :(sum(((a, b),) -> a, q)) => "it is read where it takes one name",
+        :(q[1] * sum(t -> t^2, x)) => "put it on a line of its own", :(sum(t -> t * q[1], q * q')) => "for the entries of a Matrix",
+        :(begin; s = 0.0; for k in 1:2; s += sum(t -> t * q[k], q); end; s; end) => "inside a loop", :(x[1] > 0 ? sum(t -> t * q[1], q) : q[1]) => "in a branch")
+    @test_throws words gradient_in(Named, line)
+end
+# On its own line nothing moves, and the call stays the one that the author wrote.
+@kernel of_data(q::Vector{Float64}, x::Vector{Float64}) = begin
+    w = map(t -> t^2, x)
+    lp::Float64 = sum(w .* q)
+end
+@testset "a line of data alone" begin
+    q, x = first(POINTS)
+    @test prepare(gradient_kernel(of_data; active = :q, want = :lp))(q, x) == (of_data(q, x), x .^ 2)
+end
+
+# Julia runs a method of the author's for any function, and one for `identity` alone never.
+@testset "a method of yours: $method" for (line, method) in (
+        FIVE[4] => :(Base.sum(f::Function, q::Vector{Float64}) = 7.0), FIVE[4] => :(Base.mapreduce(f::Function, op, q::Vector{Float64}) = 7.0),
+        FIVE[4] => :(Base.mapreduce_impl(f, op, q::Vector{Float64}, i::Integer, j::Integer) = 7.0), FIVE[5] => :(Base.maximum(f::Function, q::Vector{Float64}) = 7.0),
+        FIVE[1] => :(Base.map(f::Function, q::Vector{Float64}) = [7.0]), FIVE[2] => :(Base.map(f::Function, r::UnitRange{Int}) = [7.0]),
+        FIVE[1] => :(Base.sum(q::Vector{Float64}) = 7.0), FIVE[3] => :(Base.ntuple(f::Function, n::Int) = (7.0,)))
+    m = Module()
+    Core.eval(m, :(using ReactiveKernels))
+    before = Set(methods(Core.eval(m, method.args[1].args[1])))
+    Core.eval(m, method)
+    added = setdiff(Set(methods(Core.eval(m, method.args[1].args[1]))), before)
+    try
+        @test length(added) == 1
+        @test_throws GradientError gradient_in(m, line)
+    finally
+        foreach(Base.delete_method, added)
+    end
+    @test gradient_in(m, line) isa ReactiveKernels.KernelSpec
+end
+end

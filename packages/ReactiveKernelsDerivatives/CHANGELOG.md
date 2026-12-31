@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `gradient_kernel` now takes a function written in the call itself, as in
+  `sum(x -> x^2 * q[1], q)`, `maximum(x -> x^2, q)`, `map(1:3) do i; q[i] * i; end`
+  and `ntuple(i -> q[i]^2, 3)`. It takes one argument and may read values of the
+  code around it. The number of parts of an `ntuple` has to stand in the text.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.

@@ -79,7 +79,7 @@ has_positions_from_one(T) = T <: Vector || T <: SubArray{<:Any,1,<:Vector,<:Tupl
 has_each_pass(b::Builder, l::Loop, x) = x in b.definitions[l.position].arrays || made_for_each_pass(b, l, x)
 function made_for_each_pass(b::Builder, l::Loop, x)
     made = get(b.definitions, x, nothing)
-    made isa Statement && return made.f === zeros && !made.dotted && length(made.args) == 2 && last(made.args) === l.passes
+    made isa Statement && return made.f in (zeros, fill) && !made.dotted && length(made.args) == 2 && last(made.args) === l.passes
     made isa AsLongAs && (made.other === l.passes || made.other isa Symbol && has_each_pass(b, l, made.other))
 end
 # With an error that C++ can say as well.
