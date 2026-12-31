@@ -323,34 +323,43 @@ end
 end
 
 # Only `x` names the array here, so the write ends just the definitions that read `x`.
-# The name of the argument holds a broadcast over `x` or shares its storage.
-const WRITTEN_ARGUMENTS = (
-    (:product, :(logistic.(2 .* x))), (:view, :(logistic.(view(x, 1:2)))),
-    (:same, :(logistic.(identity(x)))), (:vec, :(logistic.(vec(x)))),
-    (:bound_view, :(let u = view(x, 1:2); logistic.(2 .* u); end)),
+# The pass names an operand of the stored value. That name holds a broadcast over `x`
+# which is not computed yet, or shares its storage.
+const WRITTEN_OPERANDS = (
+    (:product, :(2 .* x)), (:view, :(view(x, 1:2))), (:same, :(identity(x))), (:vec, :(vec(x))),
 )
-for (name, stored) in WRITTEN_ARGUMENTS, (kind, last) in ((:log, :(sum(log.(p)))), (:complement, :(sum(log.(1 .- p)))))
-    @eval @kernel $(Symbol(:written_, name, :_, kind))(q::Vector{Float64}) = begin
-        y = begin
-            x = 2 .* q
-            p = $(deepcopy(stored))
-            x[1] = 3.0
-            $(deepcopy(last))
+const WRITTEN_VALUES = (
+    (:logistic, a -> :(logistic.($a)), :(sum(log.(p)))),
+    (:complement, a -> :(logistic.($a)), :(sum(log.(1 .- p)))),
+    (:minus, a -> :(1 .- logistic.($a)), :(sum(log.(p)))),
+    (:exponential, a -> :(exp.($a)), :(sum(log.(p)))),
+    (:written_out, a -> :(1 ./ (1 .+ exp.($a))), :(sum(log.(p)))),
+    (:bound, a -> :(let u = $a; logistic.(2 .* u); end), :(sum(log.(p)))),
+)
+for (operand, a) in WRITTEN_OPERANDS, (value, make, last) in WRITTEN_VALUES
+    before = Any[:(x = 2 .* q), :(p = $(make(a)))]
+    @eval begin
+        @kernel $(Symbol(:written_, operand, :_, value))(q::Vector{Float64}) = begin
+            y = begin
+                $(deepcopy(before)...)
+                x[1] = 3.0
+                $(deepcopy(last))
+            end
         end
+        # The statements of the body without the write, run by Julia.
+        $(Symbol(:unwritten_, operand, :_, value))(q) = ($(deepcopy(before)...); $(deepcopy(last)))
     end
 end
-# A definition over the stored logistic, and a typed one.
-@kernel written_minus(q::Vector{Float64}) = begin
+@kernel written_typed(q::Vector{Float64}) = begin
     y = begin
         x = 2 .* q
-        m = 1 .- logistic.(2 .* x)
+        local p::Vector{Float64}
         p = logistic.(2 .* x)
-        n = 1 .- p
         x[1] = 3.0
-        sum(log.(m)) + sum(log.(n))
+        sum(log.(p))
     end
 end
-# The same, where a `let` binds the definition.
+# The write stands inside the `let` that binds the definition.
 @kernel written_minus_in_let(q::Vector{Float64}) = begin
     y = begin
         x = 2 .* q
@@ -371,33 +380,52 @@ end
         end
     end
 end
-@kernel written_typed(q::Vector{Float64}) = begin
+@kernel written_by_update(q::Vector{Float64}) = begin
     y = begin
         x = 2 .* q
-        local p::Vector{Float64}
-        p = logistic.(2 .* x)
+        e = exp.(view(x, 1:2))
+        x .+= 1.0
+        sum(log.(e))
+    end
+end
+# An author's method of `cumsum` may give its argument back, so the write ends `p`.
+@kernel written_cumsum(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(cumsum(x))
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+# `sum(x)` is a number by the time of the write, so `log.(p)` keeps its stable form.
+@kernel written_after_sum(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(sum(x) .* q)
         x[1] = 3.0
         sum(log.(p))
     end
 end
 
-@testset "a write into the array that a stored logistic's argument reads" begin
-    lp(x) = log(logistic(x))
-    lc(x) = log(1 - logistic(x))
-    for (name, _) in WRITTEN_ARGUMENTS
-        x = (name in (:product, :bound_view) ? 4 : 2) .* Q
-        @testset "$name" begin
-            for (kind, f) in ((:log, lp), (:complement, lc)), prepared in PREPARERS
-                k = getfield(@__MODULE__, Symbol(:written_, name, :_, kind))
-                @test prepared(k)(copy(Q)) ≈ sum(f, x) rtol = 1e-14
+@testset "a write into the array that a named operand reads" begin
+    for (operand, _) in WRITTEN_OPERANDS, (value, _, _) in WRITTEN_VALUES
+        @testset "$operand $value" begin
+            right = getfield(@__MODULE__, Symbol(:unwritten_, operand, :_, value))(Q)
+            for prepared in PREPARERS
+                k = prepared(getfield(@__MODULE__, Symbol(:written_, operand, :_, value)))
+                @test k(copy(Q)) ≈ right rtol = 1e-14
             end
         end
     end
+    lp(x) = log(logistic(x))
     for prepared in PREPARERS
-        @test prepared(written_minus)(copy(Q)) ≈ 2sum(lc, 4Q) rtol = 1e-14
         @test prepared(written_typed)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
-        @test prepared(written_minus_in_let)(copy(Q)) ≈ sum(lc, 4Q) rtol = 1e-14
+        @test prepared(written_minus_in_let)(copy(Q)) ≈ sum(x -> log(1 - logistic(x)), 4Q) rtol = 1e-14
         @test prepared(written_alias_in_let)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
+        @test prepared(written_by_update)(copy(Q)) ≈ sum(2Q) rtol = 1e-14
+        @test prepared(written_cumsum)(copy(Q)) ≈ sum(lp, cumsum(2Q)) rtol = 1e-14
+        r = [-400.0, 1.0]
+        @test prepared(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
     end
 end
 
@@ -473,6 +501,21 @@ _rewritten(body) = _rewrite_checked(_program(body, :q))
 _value(ast) = Base.invokelatest(Core.eval(@__MODULE__, ast), copy(Q))
 # Whether a rewrite of a logarithm stands in `ast`.
 _joined(ast) = occursin("_rk_log_of", string(ast))
+
+@testset "another value for a name leaves what was computed from it" begin
+    # `x` is written in place and `a` only gets another value.
+    body = quote
+        x = 2 .* q
+        a = 1600 * q[1]
+        e = exp(identity(a))
+        a = 2.0
+        x[1] = a
+        log(e) + sum(x)
+    end
+    ast = RK._stable_rewrites(_program(body, :q), ())
+    @test _joined(ast)
+    @test _value(ast) ≈ 800
+end
 
 @testset "removing an unused assignment in an index leaves the input intact" begin
     # Dropping r makes p unread on the next sweep. The original still reads p.

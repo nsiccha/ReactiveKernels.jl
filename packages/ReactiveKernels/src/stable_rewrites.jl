@@ -3666,24 +3666,63 @@ function _rw_logistic_argument(ex, ctx::_RwContext)
     length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
 end
 
-# What a definition reads through such names, or `nothing` where it has none. The name
-# can hold a broadcast that is not computed yet, or a view, so a write into an array
-# that its own definition reads ends each definition over that name too (`_rw_define!`).
+# The arrays that a definition reads through names the pass gave to its operands, or
+# `nothing`. Such a name can hold a broadcast that is not computed yet, or a view, so a
+# write into an array that its value reads ends each definition over the name too
+# (`_rw_define!`). Only the arrays that the body writes in place count: another value
+# for the name `x` changes nothing that was computed from `x` before.
 function _rw_argument_reads(ctx::_RwContext, value, authored)
-    isempty(ctx.program.arguments::Set{Symbol}) && return nothing
+    isempty(ctx.program.written::Dict{Symbol,Int}) && return nothing
     reads = _rw_argument_reads!(_rw_argument_reads!(Any[], value, ctx, false), authored, ctx, false)
     isempty(reads) ? nothing : Expr(:tuple, reads...)
 end
 function _rw_argument_reads!(reads, ex, ctx::_RwContext, inside::Bool)
     if ex isa Symbol
-        inside && push!(reads, ex)
-        # An operand of the argument can have a name of the pass as well.
-        (inside ? _rw_is_operand_name(ex) : ex in ctx.program.arguments::Set{Symbol}) || return reads
+        inside && haskey(ctx.program.written::Dict{Symbol,Int}, ex) && push!(reads, ex)
+        _rw_is_operand_name(ex) || return reads
         foreach(v -> _rw_argument_reads!(reads, v, ctx, true), get(_rw_origins(ctx).values, ex, ()))
     elseif ex isa Expr && !(ex.head in (:quote, :inert, :meta))
+        inside && _rw_reads_by_value(ex, ctx) && return reads
         foreach(a -> _rw_argument_reads!(reads, a, ctx, inside), ex.args)
     end
     reads
+end
+# Whether a write into the arrays that `ex` reads leaves its value as it is: an entry,
+# `sum(x)`, `2 * x`. A dotted call that is not computed yet reads them later, and an
+# author's function can give its argument back (`_rw_holds`), as can a copy that is made
+# only where the types ask for one.
+function _rw_reads_by_value(ex::Expr, ctx::_RwContext)
+    ex.head === :ref && return true
+    ex.head === :call && !isempty(ex.args) || return false
+    callee, operands = ex.args[1], Any[ex.args[2:end]...]
+    _rw_copied(ex, ctx) === nothing ||
+        return callee === _CACHE_APPLY_ARG || _rw_resolve(callee, @__MODULE__) === _owned_copy
+    if _rw_materialize_step(ex, ctx)
+        called = _rw_dotted_call(last(operands))
+        return called !== nothing && _rw_new_value(called...)
+    end
+    slot = _callable_slot(callee)
+    if slot !== nothing
+        view = _rw_table_view(ctx, slot, operands)
+        return view !== nothing && (_rw_holds(view.f) != _RW_HELD || _rw_new_value(view.f, operands))
+    end
+    # A name of the body is a value, not the function of that name.
+    callee isa Symbol && (haskey(ctx.counts, callee) || callee in ctx.params) && return false
+    f = _rw_resolve(callee, @__MODULE__)
+    (f === nothing || _rw_is_broadcasted(f)) && return false
+    if _rw_materializes(f) && length(operands) == 1
+        called = _rw_dotted_call(only(operands))
+        return called !== nothing && _rw_new_value(called...)
+    end
+    _rw_holds(f) != _RW_HELD || _rw_new_value(f, operands)
+end
+# The names that `ex` writes in place somewhere, as `x` in `x[1] = 3`.
+function _rw_written_in_place!(names::Dict{Symbol,Int}, found, ex)
+    ex isa Expr && !(ex.head in _RW_OPAQUE) || return names
+    _rw_mutated!(names, ex, nothing)
+    foreach(name -> names[name] = 2, _rw_written_names(found, ex.head === :do ? ex.args[1] : ex))
+    foreach(a -> _rw_written_in_place!(names, found, a), ex.args)
+    names
 end
 
 # Whether `ex` holds an undotted call of one of the rules' inner functions over
@@ -3821,7 +3860,6 @@ function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     bc = _rw_logistic_argument(ex, ctx)
     if bc !== nothing
         x = _rw_name!(group, bc.args[3], ctx)
-        push!(ctx.program.arguments::Set{Symbol}, x)
         return Expr(:call, ex.args[1:end-1]..., Expr(:call, bc.args[1], bc.args[2], x))
     end
     # A step that fills a reused array keeps its places in the program's tables:
@@ -4316,7 +4354,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(),
-               arguments = Set{Symbol}(), asks,
+               written = _rw_written_in_place!(Dict{Symbol,Int}(), scope.writes.found, ast.args[2]), asks,
                origins, dense)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
