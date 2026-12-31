@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.508
+
+- **Fewer instructions per call, more per binding:** a `plate` that reads a costly function
+  such as `log` of one fixed column, as in `log(p[j, 2])`, first counts these reads to see
+  whether a table of its values pays. With bound rows the number is now counted once at
+  binding, not in every call. In small examples a call needs 1 to 2 percent fewer
+  instructions, and each later binding 0.6 to 1.5 percent more, and more memory. Times were
+  not measured. Results are the same.
+
 ## 0.2.507
 
 - Binding another sparse matrix of the same type to a `plate_cell` that
