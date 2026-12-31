@@ -88,7 +88,7 @@ zeros and NaN payloads. Compaction also applies to a matrix built by
 rows, including inside nested plates. A row that depends on the position
 itself or on a varying input stays as written.
 
-From ReactiveKernels 0.2.506 and ReactiveKernelsCpp 0.1.34, the matrix may
+From ReactiveKernels 0.2.508 and ReactiveKernelsCpp 0.1.34, the matrix may
 also take steps between that table and the product, as long as each row
 follows from the same row of the table and from data:
 

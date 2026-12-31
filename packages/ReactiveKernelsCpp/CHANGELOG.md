@@ -4,7 +4,7 @@
 
 - `cpp_data_split` stores each distinct row once when row-wise steps follow a
   data table, such as `table .- a` or `mask .* table`, as `data_split` of
-  ReactiveKernels 0.2.506 does. The prepared fields of such a matrix `basis`
+  ReactiveKernels 0.2.508 does. The prepared fields of such a matrix `basis`
   are `basis_compact` and `basis_index` in place of `basis`, so the C records
   change: regenerate both entries and their bindings together, or pass
   `compact_rows = false`.

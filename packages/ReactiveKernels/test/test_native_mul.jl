@@ -62,6 +62,7 @@ _bytes(args...) = (RK._native_mul(args...); @allocated RK._native_mul(args...))
         end
         # A mismatched shared dimension throws Base's error.
         @test _same_as_base(Z, _matrix(T, 3, 3))
+        @test _same_as_base(_matrix(T, 3, 3), Z)
         @test _same_as_base(Z, _values(T, 3, 0))
         @test u.data == _values(T, 24, 0)
     end
