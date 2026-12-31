@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.18
+## 0.1.19
 
 - `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
   `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
