@@ -15,6 +15,9 @@ const MODELS = Core.eval(Base.__toplevel__, :(module OpenFieldModels
     by_all_data(m, v) = (applied(k -> m.data[k] * v, eachindex(m.data)) + sum(m.data))::Float64
     # Reads the open field where the other one says so.
     by_either(m, v) = (m.data[1] > 0.0 ? m.data[2] * v : m.w[1])::Float64
+    # Never reads `w`, but a list of matrices whose type is open too, and which `w` cannot hold.
+    struct Listed; w::AbstractVector{Float64}; data::Vector{Float64}; list::Vector{AbstractMatrix{Float64}}; end
+    by_list(m, v) = (sum(m.list[1]) * v)::Float64
     by_sum(m, v) = (sum(m.w) * v)::Float64
     by_products(m, v) = (sum(k -> m.w[k] * m.data[k], eachindex(m.data)) * v)::Float64
     by_dot(m, v) = (dot(m.w, m.data) * v)::Float64
@@ -73,6 +76,12 @@ const in_passes = MODELS.in_passes
 @kernel in_a_loop(q::Vector{Float64}, m::Weights, c::Float64, y::Vector{Float64}) = begin
     first_part::Float64 = sum(abs2, y .* q)
     second_part::Float64 = c * in_passes(q, m)
+    out::Float64 = first_part + second_part
+end
+const Listed, by_list = MODELS.Listed, MODELS.by_list
+@kernel with_by_list(q::Vector{Float64}, m::Listed, c::Float64, y::Vector{Float64}) = begin
+    first_part::Float64 = sum(abs2, y .* q)
+    second_part::Float64 = by_list(m, c)
     out::Float64 = first_part + second_part
 end
 const data_in_passes = MODELS.data_in_passes
@@ -168,6 +177,11 @@ end
     # One that reads it in one arm only has a check, as has a loop that reads it.
     @test checks(gradient(kernel(:by_index))) == checks(gradient(kernel(:by_either))) == checks(gradient(O.in_a_loop)) == 1
     refused(gradient(kernel(:by_either)), operands(O.ARRAYS.Changes), "`by_either`", "Changes")
+    # So has one that reads a matrix of an open type out of a list: what stands in `w` says which package's types to ask for.
+    listed(made) = (y = [0.5, 0.25]; ([1.0, 2.0], O.Listed(made(y), y, [[1.0 2.0]]), 3.0, y))
+    g = gradient(O.with_by_list)
+    @test checks(g) == 1 && all(g(listed(same)...) .≈ (9.5, [0.5, 0.25]))
+    refused(g, listed(O.ARRAYS.Changes), "`by_list`", "Changes")
 end
 
 @testset "the check adds no warning of its own" begin
