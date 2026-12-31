@@ -323,6 +323,20 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# Beside data whose length the call decides. An axis of length one is not repeated, neither the
+# tuple's nor that of the data.
+@kernel tuple_beside_data(q::V, y::V) = begin
+    cells = plate((q[1], exp(q[2])), y) do v, yi
+        -(v - yi)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_beside_data(q::V, y::V) = begin
+    cells = plate((q[1] * q[2],), y) do v, yi
+        -(v - yi)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel tuple_of_singles(q::Vector{Float32}, k::Int32) = begin
     cells = plate((q[1], q[2]), (2.0f0, 0.5f0)) do v, l
         v^2 * l
@@ -428,10 +442,17 @@ central(f, x::Vector) = map(eachindex(x)) do i
     down[i] -= h
     (f(up) - f(down)) / (up[i] - down[i])
 end
-bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
+# Each call stays a call, and its result is kept. The core compiles a kernel into its caller,
+# and Julia can leave out work there whose result nobody reads.
+@noinline once(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+kept(f::F, args::Vararg{Any,N}) where {F,N} = (Base.donotdelete(once(f, args...)); nothing)
+bytes(f::F, args::Vararg{Any,N}) where {F,N} = (kept(f, args...); @allocated kept(f, args...))
 near(a, b, tol) = all(isapprox.(a, b; rtol = tol, atol = tol))
 series(n) = [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
 const Q = [0.4, 0.7]
+@testset "tuples: the count of bytes sees an array" begin
+    @test bytes(copy, Q) >= sizeof(Q)
+end
 const CASES = [
     (K.parameters_by_name, (series(5), Float64[], series(1))),
     (K.in_an_array, (series(2),)),
@@ -453,6 +474,8 @@ const CASES = [
     (K.tuple_from_the_call, ((0.5, -1.5),)),
     (K.tuple_with_a_branch, (series(2),)),
     (K.data_tuple_in_a_cell, (series(5), Float64[], series(1))),
+    (K.tuple_beside_data, (series(2), -series(2))),
+    (K.one_beside_data, (series(1),)),
     (K.plate_and_loop, (series(5), Float64[], series(1))),
     (K.all_of_it, (series(3),)),
     (K.nested_from_a_loop, (series(5), Float64[], series(1))),
@@ -605,6 +628,11 @@ end
     @test_throws "where a loop makes the array anew in every pass" gradient_kernel(K.tuple_in_a_cell; active = :q, want = :lp)
     @test_throws "a plate over a Tuple{Float64, Int64}" gradient_kernel(K.tuple_of_two_types; active = :q, want = :lp)
     @test_throws DimensionMismatch prepare(gradient_kernel(K.three_beside_two; active = :q, want = :lp))(Q, (1.0, 2.0, 3.0))
+    beside_data = prepare(gradient_kernel(K.tuple_beside_data; active = :q, want = :lp))
+    for n in (0, 1, 3)
+        @test_throws DimensionMismatch beside_data(Q, series(n))
+    end
+    @test_throws DimensionMismatch prepare(gradient_kernel(K.one_beside_data; active = :q, want = :lp))(Q, series(3))
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
     @test_throws "one expression with several results" gradient_kernel(K.an_array_of_a_function; active = :q, want = :lp)
     @test_throws ReactiveKernelsDerivatives.GradientError gradient_kernel(LinesOfTwoNames.sum_of_the_first; active = :q, want = :lp)
