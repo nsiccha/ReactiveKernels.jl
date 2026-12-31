@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.65
+
+- **Fixed:** on Julia 1.10, loading a package such as NLopt or CategoricalArrays after an export discarded
+  up to 11 compiled functions of `jax_source`, since 0.1.54. Julia compiled them again when they were next
+  needed. It is none now. ReactiveKernels 0.2.513 repairs the same fault in the core. The generated
+  modules are unchanged.
+
+## 0.1.64
+
+- **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
+  function that fills it, such as `solve(x, f) = solve!(zeros(size(x)), x, f)`. It prints there now, as on
+  Julia 1.10. On every version the array can also come from a qualified name, as in `Base.zeros(n)`.
+
+## 0.1.63
+
+- `jax_source` prints a call that writes into an array whose size is written out, such as
+  `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
+  arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
+
 ## 0.1.62
 
 - **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was

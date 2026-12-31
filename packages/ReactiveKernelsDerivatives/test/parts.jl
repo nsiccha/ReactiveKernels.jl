@@ -452,6 +452,8 @@ series(n) = [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
 const Q = [0.4, 0.7]
 @testset "tuples: the count of bytes sees an array" begin
     @test bytes(copy, Q) >= sizeof(Q)
+    # Julia can leave a small result out if nobody keeps it.
+    @test bytes(q -> Ref(q[1]), Q) > 0
 end
 const CASES = [
     (K.parameters_by_name, (series(5), Float64[], series(1))),

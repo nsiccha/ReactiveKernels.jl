@@ -986,6 +986,10 @@ Base.unaliascopy(x::_LinearColumn) = _LinearColumn(Base.unaliascopy(x.data))
 const _NativeVector = Union{Vector,_NativeVectorView,_LinearColumn}
 const _NativeMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_NativeVectorView}}
 const _NativeCatOperand = Union{Number,_NativeVector,_NativeMatrix}
+# A destination can also receive a transpose. The block copy reads its
+# entries in logical column order, as for a matrix.
+const _BufferedHcatOperand = Union{_NativeCatOperand,
+    LinearAlgebra.Transpose{<:Any,<:_NativeMatrix}}
 const _NativeColumnOperand = Union{Number,_NativeVector}
 
 @inline _native_cat_width(a::_NativeColumnOperand) = 1
@@ -1227,13 +1231,15 @@ end
     @static if isdefined(LinearAlgebra, :matmul_size_check_error)
         LinearAlgebra.matmul_size_check_error(size(A), size(B))
     else
-        # Julia 1.10's generic matvec and matmat methods report these separately.
+        # The generic matvec and matmat methods of Julia 1.10 and 1.11 report
+        # these separately, and the matmat method of 1.11 names the axes.
         m, n = size(A)
         B isa AbstractVector && throw(DimensionMismatch(
             lazy"matrix A has dimensions ($m,$n), vector B has length $(length(B))"))
         k, p = size(B)
-        throw(DimensionMismatch(
-            lazy"matrix A has dimensions ($m,$n), matrix B has dimensions ($k,$p)"))
+        throw(DimensionMismatch(@static VERSION < v"1.11-" ?
+            lazy"matrix A has dimensions ($m,$n), matrix B has dimensions ($k,$p)" :
+            lazy"matrix A has axes ($(axes(A, 1)),$(axes(A, 2))), matrix B has axes ($(axes(B, 1)),$(axes(B, 2)))"))
     end
 end
 
