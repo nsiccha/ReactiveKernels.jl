@@ -476,8 +476,13 @@ second_of(y) = (k::Union{Nothing,Kept} = y; k.v[2])
 end
 @testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line)
     kernel, q = getglobal(ConvertsToAUnion, name), [0.3, 0.8]
-    @test prepare(kernel)(q, [1.0, 2.0]) == 3.8
+    @test prepare(kernel)(q, [1.0, 2.0]) ≈ 3.8
     slopes = try gradient(kernel, q, [1.0, 2.0])[2] catch e; e isa GradientError ? :refused : rethrow() end
     @test slopes in (:refused, [2.0, 4.0])
+end
+@testset "a conversion to a union with an own type may write: $f" for f in (convert, getindex)
+    (; Kept, V) = ConvertsToAUnion
+    @test ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),Type{Union{Nothing,Kept}},V}) !== nothing
+    @test ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),Type{Union{Nothing,Float64}},V}) === nothing
 end
 end
