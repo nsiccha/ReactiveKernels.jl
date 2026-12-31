@@ -2134,11 +2134,11 @@ end
 function _called_traceable_source(@nospecialize(f), types)
     for registry in (_traceable_source, _traceable_default_source)
         source = _recorded_source(registry, f, types)
-        (source === nothing || source === missing) && continue
+        # A record written by hand can hold less, as that of a FourierTools plan does.
+        source isa Tuple && length(source) >= 4 || continue
         world = _task_world()
         signature = Tuple{typeof(f),types...}
-        found = Base._methods_by_ftype(signature, -1, world)
-        found !== nothing && length(found) == 1 || Base.isdispatchtuple(signature) || return nothing
+        Base.isdispatchtuple(signature) || _one_method(signature, world) || return nothing
         called = Base._which(signature; world, raise = false)
         called === nothing && return nothing
         called.method.sig == source[4] || continue
@@ -2147,6 +2147,15 @@ function _called_traceable_source(@nospecialize(f), types)
         return called.method, source
     end
     nothing
+end
+
+# Whether every call of `signature`, whose types are not all known, reaches one method:
+# no other one takes some of its values, and for none are two ambiguous.
+function _one_method(@nospecialize(signature), world)
+    ambiguous = Ref{Int32}(0)
+    found = Base._methods_by_ftype(signature, nothing, -1, world, false,
+                                   Ref(typemin(UInt)), Ref(typemax(UInt)), ambiguous)
+    found !== nothing && length(found) == 1 && iszero(ambiguous[])
 end
 
 # How many defaults the method Julia made for a shorter call computes before it calls `f`
@@ -2163,7 +2172,8 @@ end
 # arguments given and passed on to `f`, as the method Julia made does. Each is computed in a
 # scope of its own, so a name one assigns is not seen by the next. The call runs as written
 # where a default is an array or anything else that can be written into, since the helper
-# may return it, and where its type is not known.
+# may return it, and where its type is not known. So it does where a default reads a `where`
+# parameter that has no value, or whose value the types known here do not say.
 function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
     names, _, mod, _, statics, _, defaults = source
     count = _defaults_passed(method, length(names))
@@ -2171,28 +2181,34 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
     left_out = first.(defaults)
     # Julia computes these together, where the names of the others are globals.
     count > 1 && any(d -> any(name -> _kernel_mentions(last(d), name), left_out), defaults) && return nothing
+    known = Base.isdispatchtuple(Tuple{typeof(f),types...})
+    parameters = Dict{Symbol,Any}(name => value for (name, value) in pairs(statics)
+                                  if any(d -> _kernel_mentions(last(d), name), defaults[1:count]))
+    all(value -> known && (value isa Type || isbits(value) && value !== nothing), values(parameters)) || return nothing
     marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
     given = Any[first(_traced_value!(ctx, (arg, T))) for (arg, T) in zip(args, types)]
-    values, value_types = copy(given), collect(Any, types)
+    passed, passed_types = copy(given), collect(Any, types)
+    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
+    named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
     d = nothing
     for k in 1:count+1
         if k > count
-            d = _decompose_traceable(ctx, f, values, value_types)
+            d = _decompose_traceable(ctx, f, passed, passed_types)
             break
         end
         inner = _FusedDecomposition(mod, _named_values(names, given), _named_values(names, types),
                                     ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
                                     ctx.cache_apply, ctx.guards, ctx.active)
-        for (name, value) in pairs(statics)
-            inner.argmap[name], inner.argtypes[name] = value, Core.Typeof(value)
+        default = last(defaults[k])
+        for (name, value) in parameters
+            _kernel_mentions(default, name) || continue
+            inner.argmap[name] = value isa Type ? value : named(value)
+            inner.argtypes[name] = Core.Typeof(value)
         end
-        default = _decompose(inner, last(defaults[k]), false)
+        default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
-        # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
-        value = gensym(:default)
-        push!(ctx.stmts, Expr(:(=), value, default[1]))
-        push!(values, value)
-        push!(value_types, default[2])
+        push!(passed, named(default[1]))
+        push!(passed_types, default[2])
     end
     if d === nothing
         resize!(ctx.stmts, marks[1])

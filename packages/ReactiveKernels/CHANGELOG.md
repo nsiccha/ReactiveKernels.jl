@@ -39,8 +39,9 @@ are recorded in the git history only.
 - **Fixed:** a kernel of `prepare_nonallocating` runs the method of a `@traceable` helper that
   Julia calls. It ran the recorded source of another one where a plain method had replaced the
   recorded one, and where the type of an argument is not known before the call and its value
-  chooses the method. Such a call now runs as written. Where two recorded methods fit equally
-  well and a third one is called, `prepare_nonallocating` threw a `MethodError`.
+  chooses the method, or fits two methods equally well, which Julia refuses. Such a call now
+  runs as written. Where two recorded methods fit equally well and a third one is called,
+  `prepare_nonallocating` threw a `MethodError`.
 
 ## 0.2.505
 

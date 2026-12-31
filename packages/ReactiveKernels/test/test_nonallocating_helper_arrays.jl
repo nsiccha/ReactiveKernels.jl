@@ -979,6 +979,78 @@ end
     @test_throws DomainError prepare_nonallocating(ha_method_power_kernel, [2, 3])([2, 3])
 end
 
+# Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only
+# when the kernel is called, and a parameter without a value.
+@traceable ha_parameter_symbol(::Val{S}, x, m = S) where {S} = m === :neg ? -x[1] : x[1]
+@traceable ha_parameter_power(::Val{P}, x, v = x[1]^P) where {P} = v
+@traceable ha_parameter_type(v::T, S = T) where {T} = S === Float64 ? 1.0 : 2.0
+@traceable ha_parameter_unbound(x::Union{Nothing,Vector{T}}, S = T) where {T} = S === nothing ? 0.0 : 1.0
+@traceable function ha_parameter_array(x::Vector{T}, n = sizeof(T)) where {T}
+    out = zeros(T, n)
+    for i in 1:n
+        out[i] = 2 * x[i]
+    end
+    out
+end
+@kernel ha_parameter_symbol_kernel(v::Val{:neg}, x::Vector{Float64}) = begin
+    y = ha_parameter_symbol(v, x)
+end
+@kernel ha_parameter_power_kernel(p::Val{-1}, x::Vector{Int}) = begin
+    y = ha_parameter_power(p, x)
+end
+@kernel ha_parameter_type_kernel(v) = begin
+    y = ha_parameter_type(v)
+end
+@kernel ha_parameter_unbound_kernel(x::Nothing) = begin
+    y = ha_parameter_unbound(x)
+end
+@kernel ha_parameter_array_kernel(x::Vector{Float64}) = begin
+    y = ha_parameter_array(x)
+end
+# Two methods that are ambiguous for a whole number, called with an argument of any type.
+@traceable ha_method_ambiguous(x, y::Int) = 1.0
+ha_method_ambiguous(x::Int, y) = 2.0
+@kernel ha_method_ambiguous_kernel(v) = begin
+    y = ha_method_ambiguous(v, 1)
+end
+# A record of three entries, as the FourierTools extension writes it.
+ha_method_short(x) = 2 .* x
+ReactiveKernels._traceable_source(::Type{typeof(ha_method_short)}, ::Type{<:AbstractVector}) =
+    ((:x,), :(2 .* x), @__MODULE__)
+@kernel ha_method_short_kernel(x::Vector{Float64}) = begin
+    y = ha_method_short(x)
+end
+@traceable function ha_default_symbol(x, kind = :square)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = kind === :square ? x[i]^2 : x[i]
+    end
+    out
+end
+@kernel ha_default_symbol_kernel(x::Vector{Float64}) = begin
+    y = ha_default_symbol(x)
+end
+
+@testset "what a default argument reads" begin
+    x = [2.0, 3.0]
+    @test prepare_nonallocating(ha_parameter_symbol_kernel)(Val(:neg), x) === -2.0
+    @test_throws DomainError ha_parameter_power(Val(-1), [2, 3])
+    @test_throws DomainError prepare_nonallocating(ha_parameter_power_kernel)(Val(-1), [2, 3])
+    kept = prepare_nonallocating(ha_parameter_type_kernel)
+    @test (kept(1.0), kept(1), kept(1.0)) === (1.0, 2.0, 1.0)
+    @test_throws UndefVarError ha_parameter_unbound(nothing)
+    @test_throws UndefVarError prepare_nonallocating(ha_parameter_unbound_kernel)(nothing)
+    kept = prepare_nonallocating(ha_parameter_array_kernel)
+    eight = collect(1.0:8.0)
+    @test kept(eight) == ha_parameter_array(eight) == 2 .* eight
+    @test ha_allocations(kept, (eight,)) == 0
+    kept = prepare_nonallocating(ha_method_ambiguous_kernel)
+    @test kept(1.0) === 1.0
+    @test_throws MethodError kept(1)
+    @test prepare_nonallocating(ha_method_short_kernel)(x) == 2 .* x
+    @test prepare_nonallocating(ha_default_symbol_kernel)(x) == x .^ 2
+end
+
 @testset "a helper with a default argument in a local scope" begin
     @traceable ha_local_default(x, n = 2) = n .* x
     @test ha_local_default([1.0]) == [2.0]
