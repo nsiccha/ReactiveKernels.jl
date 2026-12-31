@@ -388,4 +388,47 @@ end
     end
 end
 
+# A called kernel checks what each call gives it, in the cells of a plate or the steps of
+# a scan too.
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures", "called_input_checks.jl"))
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(CalledInputChecks.called_length), args)
+    X, n = args
+    C = ReactiveKernelsCpp
+    same = C.call(ctx, ==, Any[C.call(ctx, length, Any[X]), n])
+    error = C.call(ctx, DimensionMismatch, Any[C.literal(ctx, "X must have n entries")])
+    C.call(ctx, ReactiveKernels._runtime_check, Any[same, error])
+end
+@testset "C++ runs the input checks of every called kernel" begin
+    (; X, n, ts) = CalledInputChecks.data
+    sources = [cpp_source(spec; want = :y, name, runtime = :portable)
+               for (name, (spec, _)) in pairs(CalledInputChecks.kernels)]
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted functions"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "called.cpp"), joinpath(dir, "called." * Libdl.dlext)
+            write(file, join(sources, "\n"))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for (name, (_, expected)) in pairs(CalledInputChecks.kernels)
+                    y, count = fill(7.0, 2), Ref{Int64}(-1)
+                    status(X, n, ts) = ccall(Libdl.dlsym(handle, name), Cint,
+                        (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Int64}),
+                        X, length(X), n, ts, length(ts), y, length(y), count)
+                    @testset "$name" begin
+                        @test status(X, n + 6, ts) == status([X; 4.0], n, ts) == 1
+                        @test y == [7.0, 7.0]
+                        @test status(X, n, ts) == 0 && count[] == 2 && y ≈ expected
+                        name === :straight || @test status(X, n + 6, Float64[]) == 0 && count[] == 0
+                    end
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
 end
