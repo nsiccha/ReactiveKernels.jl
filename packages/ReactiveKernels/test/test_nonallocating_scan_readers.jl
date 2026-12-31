@@ -144,20 +144,27 @@ end
     @test calls(code_expr(k), :_matrix_reader) > 0
     @test calls(code_expr(k), :_array_header!) == 0
     lse(y) = log(sum(exp, y))
+    weights(y) = exp.(y) ./ sum(exp, y)
     # z[i,j] = a[i] + d[j], so a new column is one number of the carry plus d[j].
     function expected(y, steps)
-        carry, value = y, 0.0
+        # The carry depends on b through the last step's emission and through `common`,
+        # the slope in b of the number that all its entries share.
+        carry, value, last, common, db = y, 0.0, 0.0, zero(b), zero(b)
         for t in steps
             value += sum(0.5 * c + e * t + t for e in b, c in carry)
-            carry = lse(carry + a) .+ d .+ b .* t .+ t
+            db += length(y) * t .+ 0.5 * length(b) * (length(y) * common .+ last)
+            common += last * weights(carry + a)
+            carry, last = lse(carry + a) .+ d .+ b .* t .+ t, t
             value += lse(carry)
+            db += common + t * weights(carry)
         end
         # Every entry of a later carry has the slope `p` in y, and so has its logsumexp.
-        n, p = length(steps), exp.(y + a) ./ sum(exp, y + a)
-        value, n .* p .+ 0.5 * length(y) .+ (n - 1) * 0.5 * length(y)^2 .* p
+        n, p = length(steps), weights(y + a)
+        value, (n .* p .+ 0.5 * length(y) .+ (n - 1) * 0.5 * length(y)^2 .* p, db)
     end
+    # With b fixed, the gradient would make each step's emission anew.
     for steps in (u[1:1], u[1:2], u, repeat(u, 6))
-        ad = prepare_ad(k, backend, x, z, b, steps; active = :x)
+        ad = prepare_ad(k, backend, x, z, b, steps; active = (:x, :b))
         for y in (x, -x)
             check(k, ad, (y, z, b, steps), expected(y, steps)...; known = true)
         end
