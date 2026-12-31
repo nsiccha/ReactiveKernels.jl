@@ -68,16 +68,34 @@ end
 value_bytes(k::K, args::A) where {K,A} = @allocated k(args...)
 gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient!(ad, g, args...)
 
-function check(k, ad, args, (expected, slope))
+# With `z` constant beside the active carry, `carry .+ z` stops registered Enzyme with an
+# EnzymeRuntimeActivityError, also where every step makes its headers (Julia 1.10.14, Enzyme
+# 0.13.243). Only this error at a known call counts as a broken check. On the development
+# line we require the gradient.
+function is_given(ad, g, args; known)
+    try
+        ad_value_and_gradient!(ad, g, args...)
+    catch e
+        known && !isdefined(Enzyme, :require_dogfood_repairs) && e isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+        return false
+    end
+    true
+end
+
+function check(k, ad, args, (expected, slope); known = false)
     before, g = deepcopy(args), similar(first(args))
+    given = is_given(ad, g, args; known)
     for _ in 1:3
         @test k(args...) ≈ expected
+        given || continue
         fill!(g, NaN)
         value, dest = ad_value_and_gradient!(ad, g, args...)
         @test value ≈ expected
         @test dest === g && g ≈ slope
     end
     @test value_bytes(k, args) == 0
+    @test args == before
+    given || return @test_broken false
     @test gradient_bytes(ad, g, args) == 0
     @test g ≈ slope && args == before
 end
@@ -99,7 +117,7 @@ end
         rad = prepare_ad(r, backend, x, steps; active = :x)
         sad = prepare_ad(s, backend, x, steps; active = :x)
         for y in (x, -x)
-            check(c, cad, (y, z, steps), columns_reference(y, a, b, steps))
+            check(c, cad, (y, z, steps), columns_reference(y, a, b, steps); known = true)
             check(r, rad, (y, steps), rows_reference(y, steps))
             check(s, sad, (y, steps), rows_reference(y, 2 .* steps .+ 1))
         end
