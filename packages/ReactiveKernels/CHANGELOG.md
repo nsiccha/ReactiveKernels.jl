@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.501
+
+- **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
+  kernel. Until now the check was skipped without a message where the call gave a computed
+  array or an argument without a declared type, and in the cells of a `plate` and the steps
+  of a `scan`. A call with a wrong size there gave a wrong number, and now throws as it does
+  elsewhere. If a program that worked now throws, pass the size the called kernel asks for.
+  A check whose arguments are the same for all cells runs once ahead of the plate or scan.
+  Without a cell or step there is no call and no check. The exports run these checks too.
+  A check that a kernel has of a value it computes itself still runs only where that value
+  is given.
+
 ## 0.2.500
 
 - **No bytes per call:** a kernel from `prepare_nonallocating` that takes a function as an
