@@ -205,6 +205,11 @@ end
 # The slopes are checked with either Enzyme, the bytes with its `dogfood` line and own library.
 const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
 gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient!(ad, g, args...)
+# With registered Enzyme 0.13.244 on Julia 1.10.12 some gradients along dimension 1 stop with this
+# error. Only this error, there and with registered Enzyme, counts as a broken check. The `dogfood`
+# line has to give every gradient.
+stops_in_registered(e, d) = d == 1 && !isdefined(Enzyme, :require_dogfood_repairs) &&
+    e isa Enzyme.Compiler.EnzymeRuntimeActivityError
 @testset "gradient of squared differences along dimension $d, $name" for (name, spec, d, m) in (
         ("a vector", vector_total_1, 1, cos.(1:17)),
         ("a vector", vector_total_2, 2, cos.(1:17)),
@@ -222,6 +227,13 @@ gradient_bytes(ad::A, g, args::T) where {A,T} = @allocated ad_value_and_gradient
     for (active, slope) in ((:X, dX), (:m, dm))
         ad = prepare_ad(k, AutoEnzyme(), X, m; active)
         g = similar(slope)
+        try
+            ad_value_and_gradient!(ad, g, X, m)
+        catch e
+            stops_in_registered(e, d) || rethrow()
+            @test_broken false
+            continue
+        end
         for _ in 1:2
             fill!(g, NaN)
             value, _ = ad_value_and_gradient!(ad, g, X, m)
