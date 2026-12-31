@@ -635,7 +635,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
             for c in definition.checks
                 # A call's check reads types alone, which the short form shares.
                 args = map(v -> get(clones, cid(v), v), c.args)
-                push!(g.checks, InputCheck(table.id, c.f, args, c.owed))
+                push!(g.checks, _moved_check(c, table.id, c.f, args))
             end
             (table, index)
         end

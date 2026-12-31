@@ -5,10 +5,10 @@ on:
       part:
         # Once a day the KB starts each part but `all`, where agents' tests leave runners
         # free. Together the parts run every job once, at most 7 jobs in each.
-        description: The part to test, a core shard or the rest
+        description: Choose the regular suite (all), a core shard, the rest, or Derivatives on Julia 1.12
         type: choice
         default: all
-        options: [all, '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', rest]
+        options: [all, '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', rest, derivatives-1.12]
       commit:
         description: The commit to test; empty for the tip of the branch
         type: string
@@ -28,6 +28,8 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 jobs:
   test:
+    # Only numbered parts select a single core shard.
+    if: ${{ inputs.part != 'derivatives-1.12' }}
     name: test (${{ matrix.julia-version }}, ${{ matrix.os }}, ${{ matrix.test-shard }})
     runs-on: ${{ matrix.os }}
     # Allow for setup and uneven file runtimes. Moving a file in the list
@@ -184,6 +186,33 @@ jobs:
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
         run: julia --startup-file=no --project=packages packages/test.jl ${{ matrix.packages }}
+
+  # The nightly uses the same commit for this part and the Julia 1.10 examples.
+  # Pull requests and the regular suite keep their existing coverage.
+  derivatives-1-12:
+    if: ${{ inputs.part == 'derivatives-1.12' }}
+    name: Derivatives (Julia 1.12, shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/4', '2/4', '3/4', '4/4']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+      - name: Configure git for source dependencies
+        run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v3
+      - name: Boost's headers, which emitted C++ includes for special functions
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libboost-dev
+      - name: Resolve nested example packages
+        run: julia --startup-file=no --project=packages packages/setup.jl
+      - name: Test ReactiveKernelsDerivatives
+        run: julia --startup-file=no --project=packages packages/test.jl ReactiveKernelsDerivatives --shard=${{ matrix.shard }}
 
   # Branch protection requires this name. Keep it independent of the matrix
   # and run even after a failure, since a skipped check can allow a merge.
