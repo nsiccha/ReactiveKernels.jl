@@ -353,6 +353,12 @@ end
     y[1] += 1
     y
 end
+@traceable function separate_declaration(storage, n)
+    local y::storage
+    y = zeros(Float64, n)
+    y[1] += 1
+    y
+end
 @traceable function counted_entries(x)
     y = [2v for v in x]
     y[1] += 1
@@ -373,6 +379,7 @@ end
     @test !writes(converted_entries)
     @test writes(maybe_borrowed)
     @test writes(supplied_constructor)
+    @test writes(separate_declaration)
     @test writes(counted_entries)
     @test R._lowered_asks(real_query, IdDict{Any,Any}())
     @test R._lowered_asks(only_vector, IdDict{Any,Any}())

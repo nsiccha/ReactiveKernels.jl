@@ -390,7 +390,8 @@ function _only_local_writes(named, T, method, known)
     k = findfirst(m -> m.signature == method.sig, methods)
     k === nothing && return false
     m = methods[k]
-    Meta.isexpr(m.body, :block) && !_found_in(e -> e.head in (:global, :macrocall), m.body) || return false
+    # A separate `local y::T` can convert a later allocation to borrowed storage.
+    Meta.isexpr(m.body, :block) && !_found_in(e -> e.head in (:global, :local, :macrocall), m.body) || return false
     bound = _kernel_binders!(Symbol[m.names..., m.given...], m.body, true)
     fresh = Set{Symbol}()
     for stmt in m.body.args
