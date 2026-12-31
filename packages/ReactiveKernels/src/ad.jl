@@ -608,6 +608,12 @@ end
     end
 end
 
+# What a slot holds for a step whose first result is no plain array but a
+# `Diagonal`, a triangular or sparse matrix, a range or the like. Filled again, a
+# dense copy would reach the later statements as a `Matrix` or a `Vector`, and
+# they could take another method. Such a step makes its result anew in every call.
+struct _ADNoBuffer end
+
 @inline function _ad_na_plate_loop!(
         slot::Base.RefValue, kernel, ::Val{A}, args...) where {A}
     wrapped = _authored_plate_arguments(Val(A), args...)
@@ -710,6 +716,11 @@ end
 # A method of its own: a test of the style in the loop above ran in every call
 # of the differentiated program and made the type it compares with each time.
 @inline _ad_na_materialize_loop!(slot::Base.RefValue, bc::Base.Broadcast.Broadcasted) =
+    Base.@noinline Base.Broadcast.materialize(bc)
+# A slot that never had a buffer. There is no filling arm here that could stand in
+# for the new array, so nothing is refused (`_ad_refuse_new_array`).
+@inline _ad_na_materialize_loop!(slot::Base.RefValue{_ADNoBuffer},
+        bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
     Base.@noinline Base.Broadcast.materialize(bc)
 
 # Set by the Enzyme extension at load time. An affected derivative can lose
@@ -1441,12 +1452,6 @@ end
 # particular, collect(::BitArray) would change dispatch on a comparison
 # mask, even though its axes and element type stay the same.
 const _ADBufferArray = Union{Array,BitArray}
-
-# What a slot holds for a step whose first result is no plain array but a
-# `Diagonal`, a triangular or sparse matrix, a range or the like. Filled again, a
-# dense copy would reach the later statements as a `Matrix` or a `Vector`, and
-# they could take another method. Such a step makes its result anew in every call.
-struct _ADNoBuffer end
 
 # The fallbacks that return their argument are not specialized: called for a
 # slot of unknown type, each was compiled again for every type of value a

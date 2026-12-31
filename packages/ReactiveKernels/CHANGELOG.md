@@ -36,10 +36,12 @@ are recorded in the git history only.
   input decides the type. `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a
   `Diagonal` for `c = 0.0`. In the other order it stopped with an error, and so
   did a broadcast over a `Bidiagonal` whose side, `:U` or `:L`, had changed.
-- Such a matrix is now made anew in every call, so these kernels and gradients
-  allocate where they did not before, or more. The gradient of
-  `sum(Diagonal(u) .+ 1.0)` takes 256 bytes per call at three entries, before
-  it took none. Broadcasts over plain arrays reuse their buffers as before.
+- A matrix whose type the values decide, and a `Bidiagonal`, is now made anew
+  in every call of the kernel. In a gradient that holds for every matrix that
+  is not a plain one, except inside the cells of a plate. So these calls
+  allocate where they did not before, or more. The gradient of `sum(Diagonal(u) .+ 1.0)` takes 256 bytes per call at
+  three entries, before it took none. Broadcasts over plain arrays, and in a
+  kernel all whose type is known, reuse their buffers as before.
 
 ## 0.2.486
 

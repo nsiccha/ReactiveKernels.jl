@@ -141,9 +141,17 @@ end
     F = E * Diagonal(x)
     total::Float64 = read_two(F, x)
 end
+# `F` has no buffer when the kernel is prepared at `c = 0.0`, and is a plain broadcast at `c = 1.0`.
+@kernel shifted_then_dotted(u::V, x::V, c::Float64) = begin
+    E = Diagonal(u) .+ c
+    F = 2.0 .* E
+    total::Float64 = read_two(F, x) + E[1, 1]
+end
 @testset "a value decides about the type: $name, prepared at c = $(first(order))" for (name, kernel, f) in (
             ("sum", shifted, (u, x, c) -> read_two(Diagonal(u) .+ c, x)),
-            ("sum, then product", shifted_and_scaled, (u, x, c) -> read_two((Diagonal(u) .+ c) * Diagonal(x), x))),
+            ("sum, then product", shifted_and_scaled, (u, x, c) -> read_two((Diagonal(u) .+ c) * Diagonal(x), x)),
+            ("sum, then a dotted call", shifted_then_dotted,
+             (u, x, c) -> read_two(2.0 .* (Diagonal(u) .+ c), x) + u[1] + c)),
         order in ((1.0, 0.0, 1.0), (0.0, 1.0, 0.0))
     u, x = [0.4, -0.3, 0.7, 1.1], copy(x0)
     k = prepare_nonallocating(prepare(kernel; want = :total), u, x, first(order))
@@ -152,6 +160,46 @@ end
         want = f(u, x, c)
         @test right(k(u, x, c), want)
         @test right((first(ad_value_and_gradient!(ad, g, u, x, c)), g), (want, slope(v -> f(v, x, c), u)))
+    end
+end
+
+# The cells of a plate share their buffers where the sizes are the same. These differ in the type.
+@kernel kinds_by_cell(u::V, x::V) = begin
+    rows = plate(x) do t
+        E = Diagonal(u) .+ t
+        kind(E) .* u
+    end
+    total::Float64 = sum(sum, rows)
+end
+@kernel products_by_cell(u::V, x::V) = begin
+    rows = plate(x) do t
+        E = Diagonal(u) .+ t
+        F = 2.0 .* E
+        kind(F) .* (F * u)
+    end
+    total::Float64 = sum(sum, rows)
+end
+@kernel sides_by_cell(u::V, x::V) = begin
+    rows = plate(x) do t
+        B = Bidiagonal(u, u[1:2], t > 0.0 ? :U : :L)
+        E = abs2.(B)
+        (E[1, 2] + 10.0 * E[2, 1]) .* u
+    end
+    total::Float64 = sum(sum, rows)
+end
+@testset "a value decides in each cell: $name, prepared at $(first(order))" for (name, kernel, cell) in (
+            ("type", kinds_by_cell, (u, t) -> kind(Diagonal(u) .+ t) .* u),
+            ("type, then a product", products_by_cell, (u, t) -> (F = 2.0 .* (Diagonal(u) .+ t); kind(F) .* (F * u))),
+            ("side", sides_by_cell, (u, t) -> (t > 0.0 ? 1.0 : 10.0) * abs2(u[1]) .* u)),
+        order in (([1.0, 0.0, 2.0], [0.0, 1.0, 0.0]), ([0.0, 1.0, 0.0], [1.0, 0.0, 2.0]))
+    u = [0.4, -0.3, 0.7]
+    f(u, x) = sum(sum(cell(u, t)) for t in x)
+    k = prepare_nonallocating(prepare(kernel; want = :total), u, first(order))
+    ad, g = prepare_ad(k, REV, u, first(order); active = :u), zero(u)
+    for x in (order..., first(order))
+        want = f(u, x)
+        @test right(k(u, x), want)
+        @test right((first(ad_value_and_gradient!(ad, g, u, x)), g), (want, slope(v -> f(v, x), u)))
     end
 end
 

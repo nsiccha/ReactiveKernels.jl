@@ -644,14 +644,18 @@ end
 function _cache_apply!(slot::Base.RefValue{S}, op::F, args::Tuple) where {S,F}
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
-    cache = _type_by_value(op, args) ? nothing : slot[]
-    result = _apply_operands!!(cache, op, args)
+    cache = slot[]
+    result = _apply_operands!!(_stands_for(cache, R === nothing, op, args) ? cache : nothing, op, args)
     _keep_result!(slot, cache, op, result, args)
 end
 
-# Whether the values decide what the result of a step is, where Julia cannot tell
-# its type: `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a `Diagonal` for
-# `c = 0.0`. The array of an earlier call cannot stand for it.
+# Whether the array of an earlier call can stand for the result of this one. With
+# another style than Julia's for plain arrays the values can decide the type:
+# `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a `Diagonal` for `c = 0.0`.
+# So the array serves only where the type is `known`. The side of a `Bidiagonal`
+# is a value, which its type does not tell.
+@inline _stands_for(cache, known::Bool, op, args) =
+    !_type_by_value(op, args) || (known && !(cache isa LinearAlgebra.Bidiagonal))
 @inline _type_by_value(op, args) = false
 @inline _type_by_value(::ReactiveKernels._MaterializeStep, ::Tuple{Base.Broadcast.Broadcasted}) = true
 @inline _type_by_value(::ReactiveKernels._MaterializeStep,
@@ -671,7 +675,7 @@ end
 @inline function _cache_apply_as!(slot::Base.RefValue, ::Type{R}, op,
                                   args::Tuple) where {R}
     cache = slot[]
-    result = cache isa R ? _apply_operands!!(cache, op, args) :
+    result = cache isa R && _stands_for(cache, true, op, args) ? _apply_operands!!(cache, op, args) :
         _apply_operands!!(nothing, op, args)
     _keep_result!(slot, cache, op, result, args)
 end
@@ -753,8 +757,11 @@ end
         return _apply_fixed_operands!!(nothing, op, args)
     # As in cache_apply!, refine a cell's untyped slot before dispatch.
     R = _operands_step_type(S, op, args)
-    R isa Type && isconcretetype(R) && !(cache isa R) &&
+    known = R === nothing || R isa Type && isconcretetype(R)
+    R isa Type && known && !(cache isa R) &&
         return _apply_fixed_operands!!(nothing, op, args)
+    # The cells of a plate whose buffers have the same sizes share them.
+    _stands_for(cache, known, op, args) || return _apply_fixed_operands!!(nothing, op, args)
     result = _apply_fixed_operands!!(cache, op, args)
     # A packed row belongs to its readers alone. Keep a fresh row for the
     # next cell without resizing the old row or any of its shadows.
