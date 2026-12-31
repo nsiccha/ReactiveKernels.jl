@@ -3078,15 +3078,22 @@ end
 # asked for only where a check alone reads an operand.
 function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[];
                                       value_types = nothing)
-    changed = false
+    replaced = Recipe[]
     for (index, r) in enumerate(recipes)
         r === nothing && continue
         trimmed = _plate_without_unread_operands(g, r; value_types)
         trimmed === nothing && continue
         recipes[index] = trimmed
-        changed = true
+        push!(replaced, r)
     end
-    changed || return false
+    isempty(replaced) && return false
+    # A bound constant that no recipe read before stays: a later step finds it in
+    # the plan (`_own_bound_return!`). All other work that nothing reads goes, also
+    # what an earlier pass left behind.
+    reads = Set{ValueId}()
+    for r in Iterators.flatten((recipes, replaced))
+        r === nothing || union!(reads, _operand_ids(g, r.inputs))
+    end
     read = Set(canon_id(g, v.id) for v in want)
     produced = _output_ids(g, recipes)
     checked = Dict{ValueId,Vector{InputCheck}}()
@@ -3101,7 +3108,8 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     for index in reverse(eachindex(recipes))
         r = recipes[index]
         r === nothing && continue
-        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs))
+        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs)) ||
+                r.op isa _BoundConstant && !_any_of(in(reads), _operand_ids(g, r.outputs))
             union!(read, _operand_ids(g, r.inputs))
             for v in r.outputs
                 foreach(read_arguments!, get(checked, canon_id(g, v.id), InputCheck[]))
