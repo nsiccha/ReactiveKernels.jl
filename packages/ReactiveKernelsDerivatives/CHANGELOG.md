@@ -7,6 +7,15 @@
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- With `mean = a .+ b .* x` read by one plate whose cells have a branch, as in the
+  log density of a normal law, the gradient now computes the mean of each row in the
+  loop that uses it, and adds up the slopes of `a` and `b` there. It used to keep the
+  means and their slopes in two arrays and to go over the rows once more for each sum.
+  A scale of each row, as in `s .* z`, is computed there in the same way. This is done
+  for 64-bit means and scales made of sums, differences, products and quotients, of
+  together at most four columns of data, that nothing else reads. Where slopes nearly
+  cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.489, which
+  prepares such a loop with bound data for reusable storage.
 
 ## 0.1.15
 
