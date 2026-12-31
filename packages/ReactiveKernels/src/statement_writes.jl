@@ -69,7 +69,8 @@ function _check_statement_writes(statement, mod, values, holder;
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && !Meta.isexpr(assignment.args[1], (:ref, :., :call, :where)) ?
         assignment.args[2] : assignment
-    new_array(name) = string("Make the array and write into it in one statement, for example `y = begin a = copy(",
+    # `Base.copy`, because the author's module may have a `copy` of its own.
+    new_array(name) = string("Make the array and write into it in one statement, for example `y = begin a = Base.copy(",
         name, "); a[1] = 0.0; sum(a) end`.")
     message(name, advice) = string(
         "@kernel: `", _kernel_shown_statement(assignment), "` writes into `", name, "`, ", holder(name),

@@ -287,6 +287,12 @@ end
     @test occursin("Write `Base.$f` in place of `$f`.", message)
     @test !occursin("Make the array and write into it", message)
 end
+@testset "the advice where the module's `copy` is known to return its argument" begin
+    message = refusal(() -> Core.eval(ObjectBindings, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end)))
+    @test occursin("for example `y = begin a = Base.copy(x); a[1] = 0.0; sum(a) end`.", message)
+end
 
 @testset "refused: $(name)" for (name, written, whose, definition) in (
     ("a write between two reads", :buf, "another statement makes", :(@kernel k(w::V) = begin
