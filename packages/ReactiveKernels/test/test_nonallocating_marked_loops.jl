@@ -278,19 +278,6 @@ end
         v
     end
 end
-# After the closing mark a read is checked again.
-@eval @kernel mi_after(x::Vector{Float64}, k::Int) = begin
-    y::Vector{Float64} = begin
-        v = zeros(length(x))
-        for i in 1:length(x)
-            $ML_ON
-            v[i] = 2 * x[i]
-            $ML_OFF
-            v[i] += x[i+k]
-        end
-        v
-    end
-end
 # Marks without a partner in the block they stand in.
 for (name, before, arm, after) in ((:stray_pop, ML_OFF, nothing, nothing), (:stray_true, ML_ON, nothing, nothing),
                                    (:closed_outside, nothing, ML_ON, ML_OFF),
@@ -319,6 +306,19 @@ const ML_VALUE = Expr(:block, ML_ON, Expr(:local, Expr(:(=), :t, :x)), ML_OFF, :
 for (name, value) in ((:mi_value_by_hand, ML_VALUE), (:mi_value_expanded, macroexpand(Base, :(@inbounds x))))
     @eval @kernel $name(x::Vector{Float64}) = begin
         y::Vector{Float64} = $(Expr(:block, value, :x))
+    end
+end
+# After the closing mark a read is checked again.
+@eval @kernel mi_after(x::Vector{Float64}, k::Int) = begin
+    y::Vector{Float64} = begin
+        v = zeros(length(x))
+        for i in 1:length(x)
+            $ML_ON
+            v[i] = 2 * x[i]
+            $ML_OFF
+            v[i] += x[i+k]
+        end
+        v
     end
 end
 # A kernel called between the marks keeps the checks of its own reads: with marks in the
@@ -352,6 +352,21 @@ for (name, st) in ((:stored, :(v[i] = mi_entry(x, i + k))), (:scaled, :(v[i] = 2
         y::Vector{Float64} = $helper(x, k)
     end
 end
+# How many entries of `x` a program reads where the marks switch the checks off. The errors
+# below cannot tell: under `--check-bounds=yes` every read is checked, whatever the marks.
+ml_unchecked(ex, off = false) = first(ml_unchecked!(ex, Bool[off]))
+ml_unchecked!(ex, off) = (0, off)
+function ml_unchecked!(ex::Expr, off)
+    ex.head === :inbounds && return 0, ex.args[1] === :pop ? off[1:end-1] : [off; ex.args[1]]
+    ex.head in (:quote, :inert) && return 0, off
+    reads = Int(last(off) && ex.head === :ref && ex.args[1] === :x)
+    inner = off
+    for a in ex.args
+        n, inner = ml_unchecked!(a, inner)
+        reads += n
+    end
+    reads, ex.head === :block ? off : inner
+end
 @testset "a kernel called between the marks of @inbounds" begin
     x = ml_inputs(10)[1]
     for kernel in (mi_called, mi_called_stored, mi_called_scaled, mi_called_second, mi_called_decides)
@@ -359,7 +374,12 @@ end
         @test isequal(kept(x, 0), fresh(x, 0))
         @test_throws BoundsError fresh(x, 1)
         @test_throws BoundsError kept(x, 1)
+        @test ml_unchecked(ReactiveKernels.code_expr(kept)) == 0
     end
+    # The count sees a read between the marks, and none after them or under a `false` one.
+    @test ml_unchecked(Expr(:block, ML_ON, :(e = x[k]), :(v[i] = e), ML_OFF, :(e = x[k]))) == 1
+    @test ml_unchecked(Expr(:block, ML_ON, Expr(:inbounds, false), :(e = x[k]), ML_OFF, :(v[i] = x[i]), ML_OFF)) == 1
+    @test ml_unchecked(ReactiveKernels.code_expr(prepare_nonallocating(mi_after))) == 1
 end
 @testset "marks of @inbounds that change nothing else" begin
     x = ml_inputs(10)[1]
