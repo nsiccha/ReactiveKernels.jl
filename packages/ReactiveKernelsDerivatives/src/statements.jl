@@ -253,7 +253,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
-    N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
+    N = Base.isType(T) && T <: Type{<:Number} ? only(T.parameters) : nothing
     N isa DataType && isempty(N.parameters) && pure_nothrow(g, over) && return type_name(N)
     isconcretetype(T) || T === Union{} || only_read_one_at_a_time(b, ref, dotted, args)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),

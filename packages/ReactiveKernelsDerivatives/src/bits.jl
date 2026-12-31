@@ -251,7 +251,7 @@ Whether `T` names a type of the author's, also inside of a type that is itself t
 `Tuple{Mine}` is in `convert(Tuple{Mine}, xs)`: Julia's code makes a `Mine` there.
 """
 of_the_author_inside(T) = any(named_in(T, Any[], true)) do N
-    of_the_author(N) || N isa DataType && N <: Type && any(of_the_author_inside, N.parameters)
+    of_the_author(N) || Base.isType(N) && any(of_the_author_inside, N.parameters)
 end
 """
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
@@ -264,7 +264,8 @@ function named_in(T, found = Any[], fields = false)
     T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found, fields)
     # No value has the type `Union{}`, which stands in the type of empty keywords, and it is below
     # every other type: asked whether it may be a function, it would say yes.
-    T isa Type && T !== Union{} && !(T in found) || return found
+    # `T in found` fails on Julia 1.14.0-rc2 for a `Type{A{T}}` that leaves `T` open.
+    T isa Type && T !== Union{} && !any(X -> X == T, found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
     # `Union{A{T},B{T}} where T`
@@ -282,9 +283,14 @@ of_julia(m::Module) = Base.moduleroot(m) in (Base, Core, THE_COMPILER)
 "Whether nothing is left of a function but a value that the compiler has found, as Julia writes it from 1.11 on."
 is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa Core.ReturnNode &&
     !(isdefined(only(code.code), :val) && only(code.code).val isa Union{Core.SSAValue,Core.Argument,Core.SlotNumber})
+"""
+Whether `T` has parameters of its own, which a `Union`, a `UnionAll` and a `TypeVar` do not. Up to Julia 1.13 that is every `DataType`. From 1.14 on
+the types of types are none: `Type{Int}` is a `TypeEq`, and `Core.Typeof(Int)` a `Core.TypeEgal`. `Base.isType` is true for both.
+"""
+has_parameters(T) = T isa DataType || Base.isType(T)
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
 function of_the_author(T)
-    T isa DataType && T <: Type && length(T.parameters) == 1 && (T = only(T.parameters))
+    Base.isType(T) && (T = only(T.parameters))
     # One of two, as in `(c ? f : g)(x)`: the compiler takes such a call apart, so the bits' way does not stop at it.
     T isa Union && return any(of_the_author, Base.uniontypes(T))
     T = Base.unwrap_unionall(T)

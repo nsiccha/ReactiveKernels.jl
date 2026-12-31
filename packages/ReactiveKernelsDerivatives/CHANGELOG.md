@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.16
 
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
+  functions a type of yours whose constructor writes into an array, such as
+  `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
+- On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
+  a function or a type of yours and a data array. It now takes such a call as on
+  earlier versions.
 
 ## 0.1.15
 
