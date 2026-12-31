@@ -572,7 +572,13 @@ end
 @kernel makes_another(q::V) = begin; out::V = 3 .* q; end
 @kernel asks_given(x, later::V) = begin; out::Float64 = total_of(x) + 0 * sum(later); end
 @kernel adds_to(kept::Untyped, q::V) = begin; out::Untyped = Untyped(kept.c .+ q); end
-@kernel sum_within(x::Untyped) = begin; out::Float64 = sum(x.c); end
+function crossed(kept, q)
+    made = similar(q)
+    for i in eachindex(q); made[i] = kept.c[length(q) + 1 - i] + q[i]; end
+    Untyped(made)
+end
+@kernel adds_crossed(kept::Untyped, q::V) = begin; out::Untyped = crossed(kept, q); end
+@kernel first_and_last(x::Untyped) = begin; out::Float64 = x.c[1] + 10 * x.c[2]; end
 within(x) = x isa Untyped ? within(x.c) : x isa Array{<:Union{Real,V}} && !(x isa V) ? map(within, x) : x
 in_julia(x) = x isa Untyped ? !(x.c isa AbstractArray) || x.c isa V : !(x isa Array) || all(in_julia, x)
 # Each with and without a step that keeps state, which has to run once for an item.
@@ -618,20 +624,27 @@ end
         isempty(rest) || ran(1)
     end
 end
-@testset "A kept number that holds an array" begin
+@testset "A kept number that holds an array: $name" for (name, kernel, next) in (
+        ("read in the order in which it is written", adds_to, (c, q) -> c .+ q),
+        ("read in another order", adds_crossed, (c, q) -> reverse(c) .+ q))
     p = Procedure(:keeps; inputs = [:from => Untyped, :q => V], outputs = (:to, :out), types = (; to = Untyped, out = Float64),
-        body = [Call(:to, KernelCallee(adds_to), (:from, :q)), Call(:out, KernelCallee(sum_within), (:to,))])
+        body = [Call(:to, KernelCallee(kernel), (:from, :q)), Call(:out, KernelCallee(first_and_last), (:to,))])
     none = Untyped(zeros(2))
     m = prepare_device(p, 3; storage = storage_needed(p, none, Q[:, 1]), keep = (; from = none, to = none))
-    out, from, to = zeros(3), m.kept.from, m.kept.to
-    for launch in 1:3
+    # The start value differs between the slots and between the entries.
+    expected = [[0.25k, 100.0k] for k in 1:3]
+    keep!(m, :from, [Untyped(copy(c)) for c in expected])
+    out, from, to, name_of_to = zeros(3), m.kept.from, m.kept.to, :to
+    for launch in 1:4
         numbers = fill(-1, 3)
         launch!(m, numbers, (to, out), (from, Q))
+        expected = [next(expected[k], Q[:, k]) for k in 1:3]
         @test all(iszero, numbers)
-        @test out == launch .* vec(sum(Q; dims = 1))
-        from, to = to, from
+        @test out == [c[1] + 10 * c[2] for c in expected]
+        @test in_julia(kept(m, name_of_to))
+        @test [x.c for x in kept(m, name_of_to)] == expected
+        from, to, name_of_to = to, from, name_of_to === :to ? :from : :to
     end
-    @test in_julia(kept(m, :to))
 end
 @testset "Which numbers are looked into" begin
     looked_into(T) = (!ReactiveKernels._holds_none(T), ProceduresDevice._of_a_slot(T, :x) !== false,
