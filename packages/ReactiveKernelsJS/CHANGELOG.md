@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15
+
+- `js_run` gives a returned tuple or named tuple the native types. A kernel that ends in
+  `return (; a, b)` has one output of a named tuple's type, and a matrix in it came back as a
+  vector of rows, an integer as a `Float64`. An output with an element of a type that
+  `js_run` does not know still comes back untyped as a whole.
+
 ## 0.1.14
 
 - `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.

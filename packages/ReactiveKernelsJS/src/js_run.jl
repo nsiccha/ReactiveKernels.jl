@@ -208,14 +208,50 @@ const _JS_RUN_TYPES = Dict{String,Any}(string(T) => T for T in
 function _js_run_type(name)
     T = get(_JS_RUN_TYPES, name, nothing)
     T === nothing || return T
-    # Parse only the supported nested-vector grammar, never evaluate module text.
-    startswith(name, "Vector{") && endswith(name, "}") || return nothing
+    # Parse only the supported vector and tuple grammar, never evaluate module text.
+    endswith(name, "}") || return nothing
+    startswith(name, "@NamedTuple{") && return _js_run_named_tuple_type(name)
+    (startswith(name, "Tuple{") || startswith(name, "NTuple{")) && return _js_run_tuple_type(name)
+    startswith(name, "Vector{") || return nothing
     # A nonreturning plate cell or scan step can still yield an empty buffer.
     element = name[8:end-1]
     element == "Any" && return Vector{Any}
     element == "Union{}" && return Vector{Union{}}
     E = _js_run_type(element)
     E === nothing || !_js_isvector_type(E) ? nothing : Vector{E}
+end
+# The parameters of a printed type: `Tuple{Int64, @NamedTuple{a::Bool, b::Bool}}` has two.
+function _js_run_parameters(name)
+    parameters, depth, start = String[], 0, 0
+    for i in eachindex(name)
+        c = name[i]
+        c == '{' && (depth += 1) == 1 && (start = i + 1)
+        if depth == 1 && (c == ',' || c == '}')
+            part = strip(name[start:prevind(name, i)])
+            isempty(part) || push!(parameters, part)
+            start = i + 1
+        end
+        c == '}' && (depth -= 1)
+    end
+    parameters
+end
+# A tuple with an element of another type has no type here, and is read as before.
+function _js_run_tuple_type(name)
+    # More than three equal types at the end print as `NTuple{4, T}` or `Tuple{A, Vararg{T, 4}}`.
+    all_equal = match(r"^NTuple\{(\d+), (.*)\}$", name)
+    parameters = all_equal === nothing ? _js_run_parameters(name) : fill(all_equal[2], parse(Int, all_equal[1]))
+    tail = isempty(parameters) ? nothing : match(r"^Vararg\{(.*), (\d+)\}$", last(parameters))
+    tail === nothing || (parameters = [parameters[1:end-1]; fill(tail[1], parse(Int, tail[2]))])
+    types = map(_js_run_type, parameters)
+    nothing in types ? nothing : Tuple{types...}
+end
+function _js_run_named_tuple_type(name)
+    fields = [split(p, "::"; limit = 2) for p in _js_run_parameters(name)]
+    all(f -> length(f) == 2, fields) || return nothing
+    types = map(f -> _js_run_type(f[2]), fields)
+    # Julia 1.12 prints a name that is no identifier as `var"a b"`, and 1.10 as `a b`.
+    names = [startswith(f[1], "var\"") ? unescape_string(f[1][5:end-1]) : f[1] for f in fields]
+    nothing in types ? nothing : NamedTuple{Tuple(Symbol.(names)),Tuple{types...}}
 end
 
 function _js_run_outcome(r::Dict, types, returns)
@@ -273,6 +309,12 @@ function _js_run_value(::Type{Matrix{T}}, x::Vector) where {T}
     end
     m
 end
+_js_run_value(::Type{T}, x) where {T<:Tuple} = x isa Vector && length(x) == fieldcount(T) ?
+    ntuple(i -> _js_run_value(fieldtype(T, i), x[i]), fieldcount(T)) :
+    throw(JSRunError("the module returned $(repr(x)) where a $T was expected"))
+_js_run_value(::Type{T}, x) where {T<:NamedTuple} = x isa Dict && all(n -> haskey(x, String(n)), fieldnames(T)) ?
+    T(ntuple(i -> _js_run_value(fieldtype(T, i), x[String(fieldname(T, i))]), fieldcount(T))) :
+    throw(JSRunError("the module returned $(repr(x)) where a $T was expected"))
 # Without a declared type: numbers as Float64, arrays element by element.
 _js_run_value(::Nothing, x::Union{Real,String}) = x isa Bool ? x : _js_run_number(x)
 _js_run_value(::Nothing, x::Vector) = isempty(x) ? Float64[] : all(e -> e isa Bool, x) ? Bool[x...] :
