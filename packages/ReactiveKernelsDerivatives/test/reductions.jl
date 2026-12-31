@@ -41,6 +41,13 @@ end
 @kernel data_only(q::V, x::V) = begin
     lp::Float64 = q[1] * (sum(stack([x, x])) + sum(reduce(vcat, [x, x])))
 end
+@kernel once(q::V, x::V) = begin
+    lp::Float64 = begin
+        t = 0.0
+        A = stack([(t = t + 1.0; x), x])
+        q[1] * sum(A) + t
+    end
+end
 end
 
 const VR = VectorReductions
@@ -111,4 +118,5 @@ end
     @test_throws DimensionMismatch beside(q, [7.0])
     @test prepare(gradient_of(VR.scalars))(q) == (7.0, [1.0, 1.0])
     @test prepare(gradient_of(VR.data_only))(q, x) == (144.0, [72.0, 0.0])
+    @test prepare(gradient_of(VR.once))(q, x) == (73.0, [36.0, 0.0])
 end
