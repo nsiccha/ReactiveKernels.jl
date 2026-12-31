@@ -87,7 +87,6 @@ end
 @kernel lower_of_turned(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(K')); end
 @kernel lower_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).L); end
 @kernel upper_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).U); end
-@kernel unit_total(K::Matrix{Float64}) = begin; lp::Float64 = sum(UnitLowerTriangular(K)); end
 
 # `-0.0 == 0.0`, and a `NaN` equals nothing.
 same_bits(x, y) = typeof(x) === typeof(y) && (isnan(x) ? isnan(y) : x === y)
@@ -143,8 +142,7 @@ end
     end
 end
 
-@testset "Julia's own sum stays for a unit triangle, and where a method of the author's may run" begin
-    @test !stored_form(gradient_kernel(unit_total; active = :K, want = :lp))
+@testset "Julia's own sum stays where a method of the author's may run" begin
     for (method, kernels) in (
             :(Base.getindex(L::LowerTriangular{Float64,Matrix{Float64}}, i::Int, j::Int) = i < j ? 0.0 : 2 * L.data[i, j]) => (lower_total, lower_mapped),
             :(Base.mapfoldl(::typeof(identity), ::typeof(Base.add_sum), U::UpperTriangular{Float64,Matrix{Float64}}) = 7.0) => (upper_total, upper_mapped))

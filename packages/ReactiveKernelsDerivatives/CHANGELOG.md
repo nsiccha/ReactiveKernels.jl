@@ -6,9 +6,9 @@
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
   change a cancellation, select the other branch and give a different slope.
   The gradient reads only the entries that are stored and adds them in Julia's order.
-  Julia's own sum stays for a unit triangle, a triangle over a view, other numbers than
-  `Float32` and `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the
-  zeros too, so there the gradient of a large matrix can take longer than before.
+  Julia's own sum stays for a triangle over a view, other numbers than `Float32` and
+  `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the zeros too, so
+  there the gradient of a large matrix can take longer than before.
 
 ## 0.1.16
 
