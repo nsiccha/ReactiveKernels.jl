@@ -89,9 +89,9 @@ const SUPPLIED = [
 ]
 
 _function(names, body) = :($(Expr(:tuple, names...)) -> $(deepcopy(body)))
-function _rewritten(names, body)
+function _rewritten(names, body; parts = true)
     view = RK._stable_view(Base.remove_linenums!(deepcopy(body)), collect(names), @__MODULE__)
-    RK._stable_rewrites(Expr(:->, Expr(:tuple, names...), RK._stable_lazy(view)), ())
+    RK._stable_rewrites(Expr(:->, Expr(:tuple, names...), RK._stable_lazy(view)), (); parts)
 end
 _value(f, x) = Base.invokelatest(Core.eval(@__MODULE__, f), copy(x))
 
@@ -114,6 +114,19 @@ end
 @testset "the pass: a supplied definition: $name" for (value, name, body) in SUPPLIED
     program = RK._stable_rewrites(_function((:a, :held), body), (), Dict{Symbol,Any}(:held => :(exp(a)), :a => :given))
     @test Base.invokelatest(Core.eval(@__MODULE__, program), -800.0, exp(-800.0)) == value
+end
+
+# The programs that the exporters translate (`js_source`, `jax_source`, `cpp_source`).
+@testset "the pass for the exporters" begin
+    for (port, input, blocks) in ((:q, Q, HIDDEN), (:a, 0.5, PARAMETER)), (name, body) in blocks
+        value = _value(_rewritten((port,), body; parts = false), input)
+        julia = _value(_function((port,), body), input)
+        value ≈ julia || @info "The exporters' program differs from Julia" port name value julia
+        @test value ≈ julia rtol = 1e-14
+    end
+    for (name, body) in KEPT
+        @test _value(_rewritten((:q,), body; parts = false), [-800.0, 1.0]) == -800.0
+    end
 end
 
 # The non-allocating program is tested where its extension is loaded
