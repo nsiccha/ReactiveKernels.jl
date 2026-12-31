@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.18
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
 ## 0.1.17
 
 - `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
