@@ -354,15 +354,15 @@ for (name, st) in ((:stored, :(v[i] = mi_entry(x, i + k))), (:scaled, :(v[i] = 2
 end
 # How many entries of `x` a program reads where the marks switch the checks off. The errors
 # below cannot tell: under `--check-bounds=yes` every read is checked, whatever the marks.
-ml_unchecked(ex, off = false) = first(ml_unchecked!(ex, Bool[off]))
-ml_unchecked!(ex, off) = (0, off)
-function ml_unchecked!(ex::Expr, off)
+ml_unchecked_reads(ex) = first(ml_unchecked_reads!(ex, Bool[false]))
+ml_unchecked_reads!(ex, off) = (0, off)
+function ml_unchecked_reads!(ex::Expr, off)
     ex.head === :inbounds && return 0, ex.args[1] === :pop ? off[1:end-1] : [off; ex.args[1]]
     ex.head in (:quote, :inert) && return 0, off
     reads = Int(last(off) && ex.head === :ref && ex.args[1] === :x)
     inner = off
     for a in ex.args
-        n, inner = ml_unchecked!(a, inner)
+        n, inner = ml_unchecked_reads!(a, inner)
         reads += n
     end
     reads, ex.head === :block ? off : inner
@@ -374,12 +374,12 @@ end
         @test isequal(kept(x, 0), fresh(x, 0))
         @test_throws BoundsError fresh(x, 1)
         @test_throws BoundsError kept(x, 1)
-        @test ml_unchecked(ReactiveKernels.code_expr(kept)) == 0
+        @test ml_unchecked_reads(ReactiveKernels.code_expr(kept)) == 0
     end
     # The count sees a read between the marks, and none after them or under a `false` one.
-    @test ml_unchecked(Expr(:block, ML_ON, :(e = x[k]), :(v[i] = e), ML_OFF, :(e = x[k]))) == 1
-    @test ml_unchecked(Expr(:block, ML_ON, Expr(:inbounds, false), :(e = x[k]), ML_OFF, :(v[i] = x[i]), ML_OFF)) == 1
-    @test ml_unchecked(ReactiveKernels.code_expr(prepare_nonallocating(mi_after))) == 1
+    @test ml_unchecked_reads(Expr(:block, ML_ON, :(e = x[k]), :(v[i] = e), ML_OFF, :(e = x[k]))) == 1
+    @test ml_unchecked_reads(Expr(:block, ML_ON, Expr(:inbounds, false), :(e = x[k]), ML_OFF, :(v[i] = x[i]), ML_OFF)) == 1
+    @test ml_unchecked_reads(ReactiveKernels.code_expr(prepare_nonallocating(mi_after))) == 1
 end
 @testset "marks of @inbounds that change nothing else" begin
     x = ml_inputs(10)[1]
