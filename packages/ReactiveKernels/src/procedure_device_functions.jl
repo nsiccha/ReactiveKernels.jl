@@ -703,10 +703,12 @@ function _collects_plain_data(signature::Type, known, seen)
     end
     true
 end
-# What a generator runs for each entry.
+# What a generator runs for each entry. The iterator can be another generator, as in
+# `[y for y in (f(x) for x in xs)]`, whose function runs here too.
 function _runs_plain_data(@nospecialize(G), known, seen)
     isconcretetype(G) || return false
     I, F = G.parameters
+    _holds_others_function(I) && return false
     _others_function(F) || return !_holds_others_function(F)
     entry = eltype(I)
     _is_certain(entry) && _collects_plain_data(Tuple{F,entry}, known, seen)

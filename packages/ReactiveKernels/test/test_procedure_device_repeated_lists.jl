@@ -16,6 +16,11 @@ const VV = Vector{Vector{Float64}}
     parts = [x[1] for x in (a, shared ? a : b)]
     length(parts[1]) + length(parts[2]) + i + (a === b ? 100 : 0)
 end
+# The outer comprehension only passes on what the helper in the inner one gives.
+@traceable function relayed(a, b, shared, i)
+    ys = [y for y in (identified(a, b, shared, k) for k in 1:2)]
+    ys[1] + ys[2] + i
+end
 @traceable function scaled(xs, i)
     ys = [2x for x in xs]
     ys[1] + ys[end] + i
@@ -30,6 +35,7 @@ end
 end
 @kernel lists(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
     observed = identified(a, b, shared, i)
+    passed_on = relayed(a, b, shared, i)
 end
 @kernel numbers(xs::Vector{Float64}, i::Int) = begin
     scale = scaled(xs, i)
@@ -81,6 +87,17 @@ end
         @test interpret(p, inputs...) == [13, 14] .+ more
         @test m(inputs...) == [13, 14] .+ more
     end
+end
+
+@testset "a helper within the iterator of a comprehension collects rows too" begin
+    p = beside_a_step([:a => VV, :b => VV, :shared => Bool, :item => Int], KernelCallee(lists; want = :passed_on), (:a, :b, :shared, :i))
+    m = prepare_nonallocating(p)
+    @test on_julias(m)
+    inputs = (two_lists(3)..., false, 7)
+    @test interpret(p, inputs...) == 22
+    visits[] = 0
+    @test m(inputs...) == 22
+    @test visits[] == 1
 end
 
 @testset "only entries that are proven to hold no array stay in the storage" begin
