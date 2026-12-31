@@ -1042,6 +1042,28 @@ Base.getindex(::_LogInput, ::Vector{Int}) = error("only the broadcast result is 
     y = sum(log.(p[ix]))
 end
 
+# The operand is a line that the cell names, entries of it, or a reshaped matrix.
+@kernel stable_log_named_line(a::Float64, x::Vector{Float64}, s::Vector{Float64}) = begin
+    y = plate(s) do si
+        eta = a .+ si .* x
+        p = logistic.(eta)
+        sum(log.(p))
+    end
+end
+@kernel stable_log_gathered_line(a::Float64, x::Vector{Float64}, s::Vector{Float64}, ix::Vector{Int}) = begin
+    y = plate(s) do si
+        eta = a .+ si .* x
+        g = eta[ix]
+        p = logistic.(g)
+        sum(log.(p))
+    end
+end
+@kernel stable_log_wrapped(X::Matrix{Float64}) = begin
+    v = vec(X')
+    p = logistic.(v)
+    y = sum(log.(p))
+end
+
 # The second call overwrites the first call's storage.
 const _log_storage = zeros(2)
 _log_buffered(x) = copyto!(_log_storage, x)
@@ -1051,6 +1073,17 @@ _log_buffered(x) = copyto!(_log_storage, x)
     v = _log_buffered(x)
     b = logistic.(v)
     y = sum(log.(a[ix])) + sum(log.(b[ix]))
+end
+
+@testset "which operands of a stored logistic are read in its place" begin
+    X = [1.0 2.0; 3.0 4.0]
+    for x in (X, vec(X'), vec(view(X, :, 1:2)), PermutedDimsArray(X, (2, 1)), view(X', :, 1), view(X, :, [2, 1]))
+        @test RK._rw_log_input(x)
+    end
+    own = _LogInput([1.0, 2.0])
+    for x in (own, view(own, 1:2), reshape(own, 2, 1))
+        @test !RK._rw_log_input(x)
+    end
 end
 
 @testset "log of logistic through plates, calls and indices" begin
@@ -1074,6 +1107,11 @@ end
             @test isempty(k(w, Float64[], [0]))
             @test_throws BoundsError k(w, x, [0])
         end
+        a, s = 0.5, [1.0, 2.0]
+        lines = [_log_sigmoid.(a .+ si .* w) for si in s]
+        @test all(_close.(prep(stable_log_named_line)(a, w, s), sum.(lines)))
+        @test all(_close.(prep(stable_log_gathered_line)(a, w, s, ix), [sum(l[ix]) for l in lines]))
+        @test _close(prep(stable_log_wrapped)(permutedims(w)), sum(logs))
         @test _close(prep(stable_log_custom)(_LogInput(x), ix), sum(_log_sigmoid, x[ix]))
         @test _close(prep(stable_log_saved)(w, x, ix), sum(logs[ix]) + sum(_log_sigmoid, x[ix]))
         signed = Float32[-800, -1, -0.0, 0.0, 3, 110]

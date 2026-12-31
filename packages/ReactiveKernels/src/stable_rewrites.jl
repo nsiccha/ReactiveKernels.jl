@@ -148,6 +148,9 @@ end
 @inline _rw_log_input(x::Union{Transpose,Adjoint}) = _rw_log_input(parent(x))
 # `x[I]`, which `prepare_nonallocating` reads through `I` where it is used.
 @inline _rw_log_input(g::Union{_IndexGather,_GatheredRows}) = _rw_log_input(g.x)
+# A vector that a plate's cell names, as `eta = a .+ s .* x`. It reads Julia's own arrays only.
+@inline _rw_log_input(::_CellArray) = true
+@inline _rw_log_input(x::Union{Base.ReshapedArray,PermutedDimsArray}) = _rw_log_input(parent(x))
 # The operands of a sum or product have fixed positions in the call,
 # as in _native_broadcast_operands. Only their types matter here.
 @inline @generated function _rw_log_arguments(args::Tuple)
@@ -4237,6 +4240,7 @@ end
 @inline _rw_never_throws(f, args...) = false
 const _RwPlainIndex = Union{Base.BitInteger,Base.OneTo{Int},Base.Slice{Base.OneTo{Int}},UnitRange{<:Base.BitInteger},
                             StepRange{<:Base.BitInteger,<:Base.BitInteger},Vector{Int}}
+@inline _rw_log_input(x::SubArray{<:Any,<:Any,<:Any,<:Tuple{Vararg{_RwPlainIndex}}}) = _rw_log_input(parent(x))
 @inline _rw_plain_entries(::Union{_RwPlainNumber,Bool,Tuple{Vararg{Union{_RwPlainNumber,Bool}}}}) = true
 @inline _rw_plain_entries(::Union{Array{T},SubArray{T,<:Any,<:Array,<:Tuple{Vararg{_RwPlainIndex}}},Base.RefValue{T}}) where {T} =
     _rw_plain_type(T)
