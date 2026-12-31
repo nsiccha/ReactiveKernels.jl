@@ -102,7 +102,7 @@ source(k; data = (:y, :lo)) = jax_source(k; have = (:u, :y, :lo), want = :total,
 @testset "cells are sorted by the named condition of $k" for k in (:named, :named_chain, :from_named_numbers, :guarded)
     text = source(getfield(@__MODULE__, k))
     @test occursin("values_lane_order", text)
-    @test !occursin("jax.lax.cond(", last(split(text, "\ndef kernel("; limit = 2)))
+    @test !occursin("jax.lax.cond(", model_code(last(split(text, "\ndef kernel("; limit = 2))))
 end
 @testset "$k is decided when the program runs" for k in (:on_a_parameter, :declared)
     @test !occursin("values_lane_order", source(getfield(@__MODULE__, k)))

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.15
+
+- **Fixed:** a module throws `UndefVarError` where Julia does, for a local that the path taken has not
+  assigned: only one arm of an `if` assigns it, or only a loop that took no step. In
+  `if x < 0; b = 1.0; end; b + x` the module used `1.0` for every `x`. Other forms gave
+  `NaN` or `undefined`. Regenerate the modules of kernels with such a local.
+- **Fixed:** `@isdefined(b)` of such a local is `false` where it has no value. It was always `true`.
+
 ## 0.1.14
 
 - `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.
