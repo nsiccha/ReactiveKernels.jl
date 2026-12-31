@@ -14657,9 +14657,13 @@ Base.@nospecializeinfer function _jax_open_parameters(@nospecialize(f), args, ty
     found = _jax_selected_methods(f, types)
     length(found) == 1 || return Any[]
     sig = (only(found)::Core.MethodMatch).method.sig
-    parameters(given) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), Tuple{_jax_callable_type(f),given...}, sig)[2]
-    Any[P for (P, S) in _zip(parameters(types), parameters(bounds)) if P isa Type && P !== S]
+    F = _jax_callable_type(f)
+    assumed, certain = _jax_method_parameters(Tuple{F,types...}, sig), _jax_method_parameters(Tuple{F,bounds...}, sig)
+    Any[P for (P, S) in _zip(assumed, certain) if P isa Type && P !== S]
 end
+# What the `where` parameters of the method signature `sig` are in the call `call`.
+Base.@nospecializeinfer _jax_method_parameters(@nospecialize(call), @nospecialize(sig)) =
+    ccall(:jl_type_intersection_with_env, Any, (Any, Any), call, sig)[2]
 
 # Each registry sees only some methods of `f`. A positional call can select
 # either kind of record, or a more specific method with no record at all.
