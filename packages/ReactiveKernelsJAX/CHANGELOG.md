@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.57
+
+- `jax_source` records when a subject checkpoint contains a scan with a
+  runtime check in its step. With default checks, `jax_requirements` then
+  selects a JAX that can compute the gradient. The module still imports on
+  released JAX. Requires ReactiveKernels 0.2.491.
+
 ## 0.1.56
 
 - **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,

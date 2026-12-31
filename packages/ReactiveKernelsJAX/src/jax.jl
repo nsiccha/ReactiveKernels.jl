@@ -17451,6 +17451,11 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             end
             call = "_rk_collect_rows(" * join((cell, _jax_chain_tuple(args), axes_text,
                                                 layouts, dtypes), ", ") * report * ")"
+            # Only this collector checkpoints the subject. Its optional
+            # layout report runs after the subjects, outside their scans.
+            if haskey(ctx.mod.helper_names, (:checked_local_scan, cell_scope))
+                ctx.mod.helper_names[(:checked_subject_scan,)] = true
+            end
         else
             empty!(row_layouts)
         end
@@ -18032,7 +18037,8 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         _jax_subject_scan_lengths(ctx, inputs[first(iterated)]) : nothing
     subject_rows = lengths_key === nothing ? nothing : (lengths = lengths_key, reads = Tuple{Int,String}[])
     base_count = length(seqs)
-    gathered = if local_rows && !isempty(scan_rows.reads)
+    step_checks = _JAX_EFFECTS[] - effects_before > _JAX_STATIC_EFFECTS[] - static_before
+    gathered, checked_read = if local_rows && !isempty(scan_rows.reads)
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         sequence = v -> _jax_scan_sequence(_PyVal("_rk_row_values(" * v.code * ")", v.T), width)
         gather_rows = (g, table, index, mask, limit) -> g * "(jax.tree.map(_rk_row_values, " *
@@ -18141,6 +18147,15 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     end
     if dtypes !== nothing
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        if step_checks || checked_read
+            # Binding by scope keeps equal cell names in different functions
+            # independent, even when the scan is inside a branch of a cell.
+            scope = outer
+            while scope !== nothing
+                ctx.mod.helper_names[(:checked_local_scan, scope)] = true
+                scope = scope.parent
+            end
+        end
         cols = [inputs[i].code for i in iterated]
         capacity = width === nothing ? _py_atom(first(cols)) * ".shape[0]" : width
         localcols = _jax_chain_tuple([cols; "jnp.arange(" * capacity * ")"; seqs[base_count+1:end]])
@@ -19323,6 +19338,10 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         header = "from contextvars import ContextVar as _ContextVar\n" * header
     end
     push!(lines, header)
+    if _jax_runtime_checks() === :raise && !_jax_checkified(mod) &&
+       haskey(mod.helper_names, (:checked_subject_scan,))
+        push!(lines, _JAX_CHECKED_SCAN)
+    end
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
     _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
