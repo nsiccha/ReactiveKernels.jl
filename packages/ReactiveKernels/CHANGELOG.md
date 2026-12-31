@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.510
+
+- `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
+  dense numeric matrices and vectors, including joins with numbers,
+  transposed matrices and reshaped parameter blocks. The value and its
+  gradient each own their storage.
+- In a prepared non-allocating kernel, numeric broadcasts in a scan can
+  read a row or column directly from its parent array. Matrix products
+  can also share a reshaped vector. These reads avoid rebuilding array
+  headers in the gradient.
+  The gradients of the example kernels `hmm_example`, `iohmm_reg` and
+  `hmm_drive_0` need Enzyme's `dogfood` line for this. Registered Enzyme
+  0.13.244 raises an error for them, as it does with 0.2.484. Only on Julia
+  1.12 it gives the one of `hmm_example`, and still allocates in it.
+  On Julia 1.10, registered Enzyme raises an `EnzymeRuntimeActivityError` for
+  the gradient of products of constant matrices with a shared reshaped
+  vector. For a single such product it does so with 0.2.484 too. For two or
+  more it is new with this version. The `dogfood` line gives these gradients.
+- Native `prepare` and `prepare_nonallocating` now compute
+  `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
+  without storing the matrix of differences. This applies when `X` is a
+  `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
+  A separate assignment such as `D = X .- m` still computes the matrix.
+  In a prepared non-allocating kernel, registered Enzyme 0.13.244 raises an
+  `EnzymeRuntimeActivityError` for some gradients of it with `dims = 1`.
+
 ## 0.2.509
 
 - **Fewer instructions per call, more per binding:** a `plate` that reads a costly function
