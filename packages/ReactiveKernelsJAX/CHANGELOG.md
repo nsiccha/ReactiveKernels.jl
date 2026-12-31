@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.57
+
+- **Fixed:** `jax_source` now knows the Julia type of an array that a function returns, wherever
+  Julia can infer it, and keeps it when the array is written to: `P[i, j] = x`, `P .= x`, a helper
+  that writes its argument, a branch, a loop. Before, a helper with a separate method for
+  transposed vectors was refused for `fill(x, 2, 2)`, for a matrix after `P[1, 1] = x`, and for
+  the result of a function that is selected by a function argument. A separate method for
+  `transpose(A)` or `A'` is found in the same way.
+  Export still stops where the type decides the method and is not known, for example if one
+  arm of a branch leaves a matrix and the other a transposed vector. It also stops where JAX holds
+  an array of another type than Julia, such as a `Matrix` for a view, and the two select
+  different methods.
+
+## 0.1.56
+
+- **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,
+  `last(x)` or the first or last row the kernel computes, such as `rows[1]`,
+  refused every JAX release on import. A module that has no other check imports
+  again and runs there for arrays with entries.
+- **Changed:** such a module raises the `ImportError` that names our JAX fork
+  when JAX traces one of these reads of an empty array, also in a branch that is
+  not taken. `jax_has_checks` stays `true` and `jax_requirements` still names
+  the fork, which the empty case needs.
+- **Unchanged:** every other module that has a check still refuses on import. So
+  do a checked custom derivative rule, also with only `first(x)` in it, a
+  procedure, `rows[1]` in a branch of the kernel itself, and `rows[1]` of the rows
+  of `x[x .> 0]`, which may be none.
+- **Changed:** in a module with `first(x) + maximum(y)`, an empty `y` raises this
+  `ImportError` on a JAX release. 0.1.40 raised the message about the empty maximum.
+
 ## 0.1.55
 
 - **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
