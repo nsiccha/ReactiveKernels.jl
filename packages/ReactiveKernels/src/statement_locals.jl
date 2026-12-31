@@ -154,7 +154,10 @@ end
 # Both headers are a sequence of nested scopes. Each RHS is evaluated
 # *before* introducing that binding, in the scope of the previous binding.
 function _statement_header!(scopes, scope, ex)
-    bindings = filter(x -> !(x isa LineNumberNode), _scope_let_bindings(ex))
+    # Not `filter`: inference loses the type of the list, and `insert!` into it is then
+    # compiled for an index of unknown type, whose conversion CEnum extends.
+    bindings = Any[]
+    _each(x -> x isa LineNumberNode || push!(bindings, x), _scope_let_bindings(ex))
     value(b) = Meta.isexpr(b, :(=), 2) && !_kernel_is_method_signature(b.args[1])
     # A bare binding has no RHS in which to declare a preceding rest.
     if Meta.isexpr(ex, :let) && length(bindings) > 1
