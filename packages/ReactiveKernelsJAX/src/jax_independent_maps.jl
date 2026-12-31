@@ -209,8 +209,7 @@ end
 function _jax_plain_copy_array(ctx, value)
     value !== nothing && value.T isa Type && value.T <: Array &&
         eltype(value.T) <: _JaxBranchReal &&
-        isempty(value.extent) && !_jax_slots(value) && !(value.origin isa _JaxRowView ||
-        value.origin isa _JaxRowShape && (value.origin.stored || _jax_borrowed_buffer(ctx, value)))
+        isempty(value.extent) && !_jax_slots(value) && !(value.origin isa _JaxRowView || _jax_stored_row(value))
 end
 
 # A read-only reshape of a dense array still reads later writes to its
