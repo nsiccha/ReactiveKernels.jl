@@ -260,7 +260,15 @@ end
     end
     for _ in 1:2, (bound, k) in zip(data, kernels), i in g
         term, w = k(b, i)
-        @test term == -(bound.Z * b)[i]^2 / 2
+        expected = -(bound.Z * b)[i]^2 / 2
+        # The row index adds as SparseArrays does, to the last digit. A
+        # non-allocating cell adds its row in a loop that rounds every product,
+        # which SparseArrays no longer does since Julia 1.12.
+        if ordinary
+            @test term == expected
+        else
+            @test term ≈ expected
+        end
         @test w == exp.(bound.d)
         # An ordinary call gives the caller an array of its own. A
         # non-allocating one lends the stored array.
