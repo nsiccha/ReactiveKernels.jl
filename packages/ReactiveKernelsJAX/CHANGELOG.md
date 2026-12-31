@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.54
+
+- `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
+  `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
+  was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
+- A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
+  `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
+  Where such a loop does not translate, the error names the function and what stopped it. `@traceable`
+  can still help there: it translates the function as you wrote it.
+- A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
+  a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
+  which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
+  Where every step has an entry of its own, as in `out[k] += x[k]`, it is one operation on a CPU too.
+- **Fixed:** a kernel made by `gradient_kernel` from one with a plate over grouped rows was refused with
+  "`whole_...` is not defined".
+- **Fixed:** since 0.1.47 the export compiled one method anew for every further function that is
+  called with an array.
+- **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
+  export with "Tuple field type cannot be Union{}".
+
 ## 0.1.53
 
 - **Fixed:** under `jax.jit`, the gradient of some modules failed with `UnexpectedTracerError`. They

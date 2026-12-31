@@ -15,6 +15,7 @@ const FILES = [
     "test_jax_dotted_comparisons.jl",
     "test_jax_dotted_keywords.jl",
     "test_jax_keyword_order.jl",
+    "test_jax_added_entries.jl",
     "test_jax_tuple_broadcasts.jl",
     "test_jax_source.jl",
     "test_jax_packed_matrices.jl",

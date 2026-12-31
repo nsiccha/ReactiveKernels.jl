@@ -2064,6 +2064,8 @@ end
         end
         @test err isa JAXEmissionError
         @test occursin("the function `jax_spliced_levels` has loops or branches", err.message)
+        # It says where the translation of the helper stopped.
+        @test occursin("constructing a `Dict{Int64, Int64}` has no JAX translation", err.message)
         @test occursin("`prepare_data` does not compute it on the host either", err.message)
     end
 end
