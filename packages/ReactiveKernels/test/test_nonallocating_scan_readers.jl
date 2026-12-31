@@ -122,6 +122,48 @@ end
     end
 end
 
+# A column and a row in one step, each beside an emission of that step and the number
+# from the sequence itself. `test_nonallocating_scan_elements.jl` has the number alone.
+@kernel both(x::Vector{Float64}, z::Matrix{Float64}, b::Vector{Float64}, u::Vector{Float64}) = begin
+    history::Vector{Float64} = scan(u; init = x) do carry, t
+        emit = b .* t
+        M = carry .+ z
+        v = 0.5 .* carry
+        entries = permutedims(v) .+ emit .+ t
+        state = vec(logsumexp(M; dims = 1)) .+ emit .+ t
+        (state, logsumexp(state) + sum(entries))
+    end
+    total = sum(history)
+end
+
+@testset "a column and a row beside an emission and the scan's number" begin
+    x, a, d, b = [0.2, -0.3, 0.6], [0.25, 0.5, -0.5], [-0.5, 0.3, 0.1], [0.4, -0.2, 0.7]
+    z, u = a .+ transpose(d), [0.125, -0.25, 0.5]
+    k = prepare_nonallocating(both, x, z, b, u; have = (:x, :z, :b, :u), want = :total)
+    @test calls(code_expr(k), :_LinearColumn) > 0
+    @test calls(code_expr(k), :_matrix_reader) > 0
+    @test calls(code_expr(k), :_array_header!) == 0
+    lse(y) = log(sum(exp, y))
+    # z[i,j] = a[i] + d[j], so a new column is one number of the carry plus d[j].
+    function expected(y, steps)
+        carry, value = y, 0.0
+        for t in steps
+            value += sum(0.5 * c + e * t + t for e in b, c in carry)
+            carry = lse(carry + a) .+ d .+ b .* t .+ t
+            value += lse(carry)
+        end
+        # Every entry of a later carry has the slope `p` in y, and so has its logsumexp.
+        n, p = length(steps), exp.(y + a) ./ sum(exp, y + a)
+        value, n .* p .+ 0.5 * length(y) .+ (n - 1) * 0.5 * length(y)^2 .* p
+    end
+    for steps in (u[1:1], u[1:2], u, repeat(u, 6))
+        ad = prepare_ad(k, backend, x, z, b, steps; active = :x)
+        for y in (x, -x)
+            check(k, ad, (y, z, b, steps), expected(y, steps)...; known = true)
+        end
+    end
+end
+
 @kernel products(x::Vector{Float64}, a::Matrix{Float64}, b::Matrix{Float64}) = begin
     v::Vector{Float64} = x[2:length(x)]
     w::Matrix{Float64} = reshape(v, 2, :)
