@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## Unreleased
+## 0.2.485
 
 - **Fixed** a kernel changing the caller's array when a helper wrote into
   `repeat(x)`. Julia returns `x` itself when no count is supplied. The kernel
