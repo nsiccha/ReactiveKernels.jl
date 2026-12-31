@@ -28,6 +28,28 @@ It depends on the number because Julia looks for a fraction of whole numbers up 
 
 A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope, with `prepare` and with `prepare_nonallocating`. In the script, the `dogfood` line of Enzyme is right in every case (`e990d16e` with library `22b9389b`). [The repair](https://github.com/nsiccha/Enzyme.jl/commit/612fb5707e702f29010f9a21baed38bead7d7d5a) gives Enzyme a rule for such ranges.
 
+## Loops over a triangle
+
+On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, c in r:k`, can be wrong without an error. We saw it where the loop reads a tuple and the program compares the tuple's length with `k` first, so that the compiler knows how often the loops run. **Your own code can have such a loop.** `benchmark/repro_enzyme_triangle_of_known_length.jl` shows it with Enzyme alone, for a sum over `r` of (a sum over `c`)²:
+
+- **What is wrong:** the value is right. The slopes miss exactly the contributions with `c >= r + 2`.
+- **At which length:** at single ones, with right ones on both sides. Of 1 to 10, the loop over `x[p[c]] - h[p[c]]` failed at 6, the same with weights at 5, and the form of our stored fit at 4.
+- **Versions:** wrong with registered Enzyme 0.13.239, 0.13.240 and 0.13.242 on Julia 1.12.7. Everything was right on Julia 1.10, with 0.13.240 on 1.10.12 and with 0.13.242 on 1.10.14, and with Enzyme's `dogfood` line at `450d6d98` on Julia 1.10.12 and 1.12.7.
+- **It does not show with `--check-bounds=yes`,** which `Pkg.test` sets: with that flag the same file was right at every length on Julia 1.12.7 with 0.13.242. Test such a loop without the flag.
+- **If your code has such a loop:** run that file with your versions, and compare each slope of your loop with exact ones at every length that you use, as `slopes` does there. For the form of our stored fit, two changes gave right slopes at every length from 1 to 10: no comparison of the length in front, or every number looked up once in front of the loops.
+
+The previous implementation of a stored fit for a normal density with four separate coefficients had this fault. In 2,000 bound rows one slope was off by 0.4 %. The revised dense fit reads each separate coefficient once. With at most 16 distances of one type it writes out the triangle. Larger fits, mixed distances, vectors and gathered coefficients (`b[group]`) beside shared ones use loops.
+
+`test_fit_slopes.jl` checks slopes for 1 to 32 coefficients separately or in a vector, five longer reversed tuples and 13 combinations of gathered and shared coefficients.
+
+## Reordering a long tuple
+
+On Julia 1.12.7 with registered Enzyme 0.13.240, `benchmark/repro_enzyme_permuted_squares.jl` reverses 64 distances and sums their squares. The value was right, but the first two slopes were zero instead of 1/64 and 2/64. A `Float64` centre gives `Float64` distances even for `Float32` inputs.
+
+In `benchmark/repro_enzyme_long_permutation.jl` a triangular product follows the permutation. In reverse order all 79 slopes were right at length 79. At 80 one was zero instead of 1371. At 101, 22 were zero. Enzyme’s `dogfood` line at `ec4822d26` with library `566631ff6` got all 340 slopes of this second example right.
+
+On Julia 1.12, differentiating with Enzyme raises an error if a dense fit reorders 64 or more distances of one type and Enzyme does not report the `float_stack_slot` repair. Use Enzyme’s `dogfood` line. This precaution includes lengths where the test gave correct slopes. Plain values are unaffected.
+
 ## Plate cells that find their indices with a passed function
 
 On Julia 1.10, the gradient of some plate cells throws with registered Enzyme 0.13.238 and 0.13.239. Their values are right, and no gradient came out wrong. Two errors occur:
