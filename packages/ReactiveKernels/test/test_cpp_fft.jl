@@ -244,6 +244,12 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
             flagged = r"^_?(abort|exit|_exit|printf|__printf_chk|fprintf|__fprintf_chk|puts|putchar|sprintf|__sprintf_chk|vprintf|vsprintf|stderr|stdout|__stderrp|__stdoutp|rand|srand)$"
             for runtime in (:portable, :exceptions)
                 library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
+                if Sys.iswindows()
+                    # A DLL lists no undefined symbols, but the object file it is linked from does.
+                    library = joinpath(dir, "fft_$runtime.o")
+                    flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                    run(`$compiler -std=c++17 -O2 $flags -c $(joinpath(dir, "fft_$runtime.cpp")) -o $library`)
+                end
                 names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
                 # macOS writes each C name with one more underscore in front.
                 Sys.isapple() && (names = chopprefix.(names, "_"))
@@ -256,7 +262,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
                 # constructed a `std::runtime_error` on every failure path.
                 # glibc itself defines `__cxa_finalize`, `__cxa_atexit` and
                 # `__cxa_thread_atexit_impl`, which every shared library refers to.
-                cxx_runtime(name) = startswith(name, "_Z") || name == "__gxx_personality_v0" ||
+                cxx_runtime(name) = startswith(name, "_Z") || startswith(name, "__gxx_personality_") ||
                     (startswith(name, "__cxa_") && name ∉ ("__cxa_finalize", "__cxa_atexit", "__cxa_thread_atexit_impl"))
                 # The library with exceptions does refer to it, so the check sees it.
                 if runtime === :portable
