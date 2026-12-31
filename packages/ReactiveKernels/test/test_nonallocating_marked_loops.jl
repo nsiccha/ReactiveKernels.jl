@@ -114,7 +114,11 @@ function ml_marks(mark, types::Type, depth = 4)
     for (code, _) in Base.code_typed_by_type(types), line in code.code
         st = Meta.isexpr(line, :(=)) ? line.args[2] : line
         Meta.isexpr(st, :loopinfo) && (marks += count(==(mark), st.args))
-        Meta.isexpr(st, :invoke) && depth > 0 && (marks += ml_marks(mark, first(st.args).specTypes, depth - 1))
+        Meta.isexpr(st, :invoke) && depth > 0 || continue
+        callee = first(st.args)
+        # From Julia 1.12 on it is the compiled code of the method instance.
+        callee isa Core.CodeInstance && (callee = callee.def)
+        marks += ml_marks(mark, callee.specTypes, depth - 1)
     end
     marks
 end
