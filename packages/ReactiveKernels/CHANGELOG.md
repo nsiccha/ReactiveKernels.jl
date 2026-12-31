@@ -22,17 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.506
+## 0.2.510
 
 - **Fixed** a wrong value without an error where a kernel calls `D.logpdf(z)`,
   `D(a).logpdf(z)` or `Mod.child(x)`, and `D` or `Mod` is an input or a local
   name of that kernel. If a kernel object `D` with an endpoint `logpdf`, or a
   module `Mod` with a `@kernel child`, was also in scope, the call ran that
   kernel instead of the function in the given value. Recompute such results.
-  A kernel that has a value with the name of a distribution and also calls that
-  distribution, such as an input `beta` and `beta(a, b).logpdf(x)`, worked before
-  and now stops with a `MethodError`. Rename the value, or write the distribution
-  with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
+  **Breaking:** a kernel that has a value with the name of a distribution and also
+  calls that distribution, such as an input `beta` and `beta(a, b).logpdf(x)`,
+  worked before and now stops with a `MethodError`. Rename the value, or write the
+  distribution with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
+  Models of ReactiveKernelsPPL with such a parameter need its version 0.2.188.
 - **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
   or called through its module, as in `r = Mod.child(q)`, now gives the same
   program as a call by its name alone.** Before, the caller held it as an
@@ -49,6 +50,53 @@ are recorded in the git history only.
   differ from the plan's labels`. `partition_plan` and
   `partition_plan_kernel(kernel)` were not affected. A plan shares arrays
   with the kernel's stored data, so only read it.
+
+## 0.2.509
+
+- **Fewer instructions per call, more per binding:** a `plate` that reads a costly function
+  such as `log` of one fixed column, as in `log(p[j, 2])`, first counts these reads to see
+  whether a table of its values pays. With bound rows the number is now counted once at
+  binding, not in every call. In small examples a call needs 1 to 2 percent fewer
+  instructions, and each later binding 0.6 to 1.5 percent more, and more memory. Times were
+  not measured. Results are the same.
+
+## 0.2.508
+
+- **Fixed** wrong results of `prepare_nonallocating`, with MutatingFunctions
+  loaded, where a declaration converts an array and a sum reads it, without an
+  error. After `p::Vector{Float32} = x + w` of `Float64` vectors,
+  `2 * sum(p) + sum(w)` added the `Float64` entries. After `p::Halved = x + w`,
+  with an author's array type whose `convert` changes the entries, the value and
+  Enzyme's gradient were those of the unconverted array. After
+  `p::Vector{Float32} = cumsum(x)`, a sum of `p` beside `p .* 2` was added in
+  `Float64`. Only a call of plain names was affected, such as `x + w`, `x - w`,
+  `-x`, `x / s`, `cumsum(x)` or `sort(x)`, for vectors and matrices. Kernels made
+  with `prepare` were right.
+  A step or sum whose declared array converts can now take a loop of its own. A
+  declaration that converts nothing, such as `p::AbstractVector = x + w`, keeps
+  the single loop.
+
+## 0.2.507
+
+- Binding another sparse matrix of the same type to a `plate_cell` that
+  reads `L * w` can reuse the ordinary and non-allocating programs again.
+  Preparation builds the row index from the new matrix. Earlier bindings
+  keep their own rows.
+- In an ordinary kernel, a cell of a sparse product uses the same multiply
+  and add as SparseArrays. On Julia 1.12 and later this uses `muladd`,
+  correcting last-digit differences from the full product. A cell of a
+  non-allocating kernel can still differ from it in the last digit there.
+
+## 0.2.506
+
+- **No bytes for passing a function on:** where Julia does not inline the call, the kernels of
+  `prepare`, `prepare_into`, `prepare_batched`, `replica` and `compile_helper` and the prepared
+  derivatives (`ad_gradient`, `ad_value_and_gradient`, pullbacks, pushforwards, Hessian and
+  third-order products) allocate as little as where it does. With a function among the arguments
+  each such call of small kernels took up to 928 bytes more on Julia 1.12. With only numbers and
+  arrays, `replica` and `prepare_batched` took 416 and 544 bytes more. Values are unchanged. The
+  first call of a kernel of `prepare` from the top level with a new function can take about 0.03 s
+  longer; from compiled code it does not.
 
 ## 0.2.505
 
