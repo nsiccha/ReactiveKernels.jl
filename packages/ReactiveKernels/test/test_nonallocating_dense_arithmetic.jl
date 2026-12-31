@@ -95,8 +95,9 @@ dc_input(dims...) = reshape([sin(3i) + 1.5 for i in 1:prod(dims)], dims...)
     x = dc_input(4, 3)
     y = buffered(x)
     @test y isa Matrix{Float64} && !Base.mightalias(y, x)
-    @test buffered(y) == x
-    @test y == x
+    z = buffered(y)
+    @test z == x && y == x
+    @test !Base.mightalias(z, y)
     changed = buffered(2 .* x)
     @test changed == 2 .* x
     for (kernel, input) in ((dc_adjoint, dc_input(4, 3)'), (dc_diagonal, LinearAlgebra.Diagonal(dc_input(4))),
