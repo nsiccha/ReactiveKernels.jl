@@ -256,7 +256,7 @@ Base.copy(callable::_KernelSignatureCallable{<:BorrowedBatchedKernel}) =
 Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
     _KernelSignatureCallable(copy(callable.target), callable.signature)
 
-@inline function (callable::_KernelSignatureCallable)(args...; kwargs...)
+@inline function (callable::_KernelSignatureCallable)(args::Vararg{Any,N}; kwargs...) where {N}
     _kernel_signature_invoke(callable, args, NamedTuple(kwargs))
 end
 
@@ -8566,7 +8566,7 @@ _kernel_shaped(::Nothing, kernel) = kernel
 _kernel_shaped(::_KernelWantShape{S,N}, kernel) where {S,N} =
     _ShapedKernel{S,N,typeof(kernel)}(kernel)
 
-@inline (kernel::_ShapedKernel)(args...; kwargs...) =
+@inline (kernel::_ShapedKernel)(args::Vararg{Any,N}; kwargs...) where {N} =
     _kernel_shaped_call(kernel, args, NamedTuple(kwargs))
 @inline _kernel_shaped_call(kernel::_ShapedKernel, args, ::NamedTuple{()}) =
     _kernel_shape_result(kernel, kernel.target(args...))

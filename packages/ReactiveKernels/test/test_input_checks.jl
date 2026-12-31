@@ -427,6 +427,91 @@ end
     @test tried == 32
 end
 
+# A binding can store what a statement makes of the checked value, so that no statement of
+# the kernel reads the value itself: a least-squares fit in place of the product, and the
+# number of equal cells in place of the gathered index. The check runs all the same.
+@kernel _input_check_times(X::Matrix{Float64}, n::Int, v::Vector{Float64}) = begin
+    r = X * v
+end
+RK.input_check!(_input_check_times, :X, input_check_rows, :X, :n)
+@kernel _input_check_fit(X::Matrix{Float64}, y::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    T = 2 .* X
+    mu = _input_check_times(T, n, v)
+    terms = plate(y, mu) do yi, mi
+        -abs2((yi - mi) / s) / 2 - log(s)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel _input_check_gather(v::Vector{Float64}, g::Vector{Int}, n::Int) = begin
+    r = ReactiveKernels._readonly_gather(v, g)
+end
+RK.input_check!(_input_check_gather, :g, input_check_length, :g, :n)
+@kernel _input_check_counts(g::Vector{Int}, x::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    h::Vector{Int} = g .+ 0
+    a = _input_check_gather(v, h, n)
+    terms = plate(a, s, x) do ai, si, xi
+        -log1p(exp(ai + si * xi))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@testset "a check runs where a binding stores what reads its value" begin
+    N = 60
+    X = [sin(i * (j + 0.3)) for i in 1:N, j in 1:2]
+    y, g, x = cos.(1.7 .* (1:N)), repeat(1:2, inner = N ÷ 2), repeat([0.1, 0.5, 0.9], N ÷ 3)
+    v, s = [0.3, -0.2], 0.7
+    fit(k) = any(r -> r.op isa RK._LSRegion, k.plan.recipes)
+    counts(k) = any(r -> any(o -> o.name === :terms_multiplicity, r.outputs), k.plan.recipes)
+    for (spec, data, stored) in ((_input_check_fit, (; X, y), fit), (_input_check_counts, (; g, x), counts))
+        expected = prepare(spec; want = :total)(data..., v, s, N)
+        @test_throws DimensionMismatch prepare(spec; want = :total)(data..., v, s, N + 1)
+        live = prepare(spec; want = :total, bound = data)
+        @test stored(live)
+        @test live(v, s, N) ≈ expected
+        @test_throws DimensionMismatch live(v, s, N + 1)
+        given(n) = prepare(spec; want = :total, bound = (; data..., n))
+        @test stored(given(N))
+        @test given(N)(v, s) ≈ expected
+        @test_throws DimensionMismatch given(N + 1)(v, s)
+    end
+end
+
+# A scan whose steps call a kernel with a check, assigned to a local of an author's array
+# type: the check runs, and the local still gets that type's conversion.
+struct _InputCheckHalves <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::_InputCheckHalves) = size(x.data)
+Base.getindex(x::_InputCheckHalves, i::Int) = x.data[i]
+Base.convert(::Type{_InputCheckHalves}, x::Vector{Float64}) = _InputCheckHalves(x ./ 2)
+const _input_check_weighted = Called.weighted
+@kernel _input_check_steps_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do total, t
+        next = total + _input_check_weighted(X, n, t)
+        (next, next)
+    end
+end
+@kernel _input_check_carried_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do last_value, t
+        next = _input_check_weighted(X .+ last_value, n, t)
+        (next, next)
+    end
+end
+@testset "a checked scan keeps the conversion of the local it is assigned to" begin
+    names = keys(Called.data)
+    for (spec, like) in ((_input_check_steps_halved, :steps), (_input_check_carried_halved, :carried)), bits in 0:7
+        ports = Tuple(k for (i, k) in enumerate(names) if isodd(bits >> (i - 1)))
+        function run(n)
+            values = merge(Called.data, (; n))
+            prepare(spec; want = :y, bound = values[ports])((values[k] for k in names if !(k in ports))...)
+        end
+        y = run(3)
+        @test y isa _InputCheckHalves && y == Called.kernels[like][2] ./ 2
+        @test_throws DimensionMismatch run(9)
+    end
+end
+
 # What a check costs, counted: the cells share its work where they share its arguments,
 # and work that they share stays outside the cells beside a check of each cell.
 const input_check_calls, input_check_sums = Ref(0), Ref(0)
