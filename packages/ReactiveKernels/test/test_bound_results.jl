@@ -393,6 +393,26 @@ end
     @test b == STORED(q) == exp.(INNER.y0)
 end
 
+# Interpolated, `$child(q)`, a prepared kernel is the one that its name gives: one program, whose
+# results the caller owns.
+@eval @kernel spliced_live(q::Vector{Float64}) = begin; r = $LIVE(q); lp::Float64 = sum(r) + sum(q); end
+@eval @kernel spliced_stored(q::Vector{Float64}) = begin; r = $STORED(q); lp::Float64 = sum(r .* q); end
+@eval @kernel spliced_both(q::Vector{Float64}) = begin; (r, s) = $BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+@testset "an interpolated kernel gives the program of its name" begin
+    q, backend = [1.0, 0.5], AutoEnzyme(; mode = Enzyme.Reverse, function_annotation = Enzyme.Const)
+    written(kernel) = replace(string(code_expr(prepare(kernel))), r"#\d+" => "#")
+    for (named, spliced) in ((reads_live, spliced_live), (reads_stored, spliced_stored), (reads_both, spliced_both))
+        @test written(spliced) == written(named)
+        f, expected = prepare(spliced; want = (:r, :lp)), prepare(named; want = (:r, :lp))(q)
+        r, lp = f(q)
+        @test (r, lp) == expected
+        fill!(r, NaN)
+        @test f(q) == expected && STORED(q) == exp.(INNER.y0)
+        gradient(kernel) = ad_value_and_gradient_kernel(kernel, backend; active = :q, want = :lp)(q)
+        @test gradient(spliced) == gradient(named)
+    end
+end
+
 @kernel counts_hidden(q::Vector{Float64}, y0::Vector{Float64}, none::Tuple) = begin
     w = exp.(y0)
     same_kw = repeat(w; inner = nothing, outer = nothing)

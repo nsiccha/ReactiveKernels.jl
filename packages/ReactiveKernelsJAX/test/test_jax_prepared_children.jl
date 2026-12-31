@@ -205,6 +205,29 @@ for m in (sole, collected):
     end
 end
 
+# Interpolated, `$child(x, s)`, a prepared kernel exports as its name does.
+@eval @kernel spliced_direct(x::Float64, s::Float64) = begin
+    a::Float64 = $literal(x, s)
+    b::Float64 = $simplified(x, s)
+    y::Float64 = a + b
+end
+@eval @kernel spliced_sole(x::Vector{Float64}, c::Float64) = begin
+    y::Float64 = $batched(x, c)
+end
+@testset "an interpolated child exports as its name does" begin
+    for (named, spliced, have, inputs) in ((direct, spliced_direct, (:x, :s), (0.3, 1.7)), (sole, spliced_sole, (:x, :c), ([0.5, 2.0], 1.5)))
+        source = jax_source(spliced; have, want = :y)
+        @test string(source) == string(jax_source(named; have, want = :y))
+        if rk_jax_available()
+            native = prepare(named; have, want = :y)
+            got = rk_jax_evaluate(source, :kernel, inputs; grad = :joint)
+            @test got.joint_value ≈ native(inputs...) && got.grad ≈ native_gradient(native, inputs...)
+        else
+            @test_skip "JAX Python unavailable"
+        end
+    end
+end
+
 # Two children read one input: a literal increment `loggamma(x + n) -
 # loggamma(x)`, whose two partials cancel exactly at x = 2^62 (x + n == x),
 # and the stable one, whose partial n/x is below their rounding. Natively the
