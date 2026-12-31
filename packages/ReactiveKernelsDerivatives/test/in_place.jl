@@ -90,13 +90,15 @@ end
 
 @testset "without an entry" begin
     none, one_ = Float64[], [2.0]
-    # Julia has no sum of nothing for such a function, also where that reads an array without an entry.
+    # Julia has no sum of nothing for such a function, also where that reads an array without an entry. It throws a `MethodError`
+    # on 1.10 and an `ArgumentError` on 1.12, with one text. The gradient of a `sum` has an `ArgumentError` on both, as for a function with a name.
+    thrown(run, args...) = try; Base.invokelatest(run, args...); nothing; catch e; typeof(e); end
     for line in (:(sum(t -> t^2, q)), :(sum(t -> t^2 * q[1], q)), :(maximum(t -> t^2, q))), run in (prepare(gradient_in(Named, line)), prepare_nonallocating(gradient_in(Named, line), one_, one_))
-        @test_throws ArgumentError plain_in(Named, line)(none, one_)
-        @test_throws ArgumentError Base.invokelatest(run, none, one_)
+        @test_throws "reducing over an empty collection" plain_in(Named, line)(none, one_)
+        @test_throws "reducing over an empty collection" Base.invokelatest(run, none, one_)
+        @test thrown(run, none, one_) === (line.args[1] === :sum ? ArgumentError : thrown(plain_in(Named, line), none, one_))
         @test isfinite(first(Base.invokelatest(run, one_, one_)))
     end
-    @test_throws "reducing over an empty collection" Base.invokelatest(prepare(gradient_in(Named, :(sum(t -> t^2 * q[1], q)))), none, one_)
     # `map` gives an array without an entry, and reads nothing.
     line = :(sum(map(t -> t * q[1], x)))
     for run in (prepare(gradient_in(Named, line)), prepare_nonallocating(gradient_in(Named, line), one_, one_))
@@ -135,7 +137,7 @@ end
         :(sum(t -> t[1] * t[2], zip(x, q))) => "a function written in place", :(foldl((a, t) -> a + t, q)) => "a function written in place",
         # The value of `f` has the type of `sum`, and Julia throws before it calls it.
         :(begin; f = x[1] > 0 ? sum : error("op"); f(t -> t^2, q); end) => "a call of `f`, which is not a function known",
-        :(no_constant(t -> t^2, q)) => "is a global variable and no constant",
+        :(no_constant(t -> t^2, q)) => "is a global variable and no constant", :(no_constant(ntuple(i -> q[i], 3))) => "it is taken inside `sum(...)` alone",
         :(sum(t -> t^2, q; init = 0.0)) => "a function written in place", :(sum(map((a, t) -> a * t, q, x))) => "a function written in place",
         :(begin; c = q[1]; a = sum(t -> (c = t; c), q); a * c; end) => "that sets `c` of the code around it",
         :(begin; a = sum(t -> (c = t; c), q); c = 2.0; a * c; end) => "that sets `c` of the code around it",
@@ -150,6 +152,12 @@ end
         # The same inside the function.
         :(sum(t -> (u = log(t); 2.0 * t), q)) => "can throw and that nobody reads", :(sum(t -> t > 0 ? (u = log(t); t) : 2.0 * t, q)) => "can throw and that nobody reads",
         :(sum(t -> (u = log(t); t * q[1]), x)) => "can throw and that nobody reads", :(sum(ntuple(i -> (u = log(x[i]); i == 1 ? u * q[1] : q[2]), 2))) => "can throw and that nobody reads",
+        # One that was worked out before too, or that the function names and does not need.
+        :(begin; u = log(x[1]); a = sum(ntuple(i -> (v = log(x[1]); q[i]), 2)); a * u; end) => "can throw and that nobody reads",
+        :(begin; u = log(x[1]); a = sum(t -> (v = log(x[1]); t * q[1]), q); a * u; end) => "can throw and that nobody reads",
+        :(begin; u = log(x[1]); sum(ntuple(i -> (v = log(x[1]); q[i]), 2)); end) => "can throw and that nobody reads",
+        :(begin; c = log(x[1]); sum(t -> (v = c; t), q); end) => "it names `c` and does not need it",
+        :(begin; c = log(x[1]); sum(ntuple(i -> i == 3 ? c : q[i], 2)); end) => "it names `c` and does not need it",
         :(q[1] * sum(t -> t^2, x)) => "put it on a line of its own", :(sum(t -> 2.0, x) * q[1]) => "put it on a line of its own", :(sum(t -> t * q[1], q * q')) => "for the entries of a Matrix",
         :(begin; s = 0.0; for k in 1:2; s += sum(t -> t * q[k], q); end; s; end) => "inside a loop", :(x[1] > 0 ? sum(t -> t * q[1], q) : q[1]) => "in a branch")
     @test_throws words gradient_in(Named, line)

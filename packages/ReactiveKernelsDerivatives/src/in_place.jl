@@ -2,12 +2,16 @@
 # is read with the names of the code around it, as Julia's closure has them when the call runs it.
 # The call runs it at once and keeps nothing of it.
 
-"A function written in place, of one argument, in the scope `scope`. `type` is what is written behind `::`, or `Any`."
+"""
+A function written in place, of one argument, in the scope `scope`. `type` is what is written behind `::`, or `Any`. `needed` has the
+names that its values were found to read.
+"""
 struct InPlace
     argument::Symbol
     type::Any
     body::Any
     scope::Scope
+    needed::Set{Symbol}
 end
 const IN_PLACE = "a function written in place"
 
@@ -32,7 +36,7 @@ function function_in_place(b::Builder, s::Scope, ex::Expr)
     for n in assigned_names!(Symbol[], body)
         n in own || !(n in outside) || refuse(IN_PLACE, " that sets `", n, "` of the code around it")
     end
-    InPlace(name, type, body, s)
+    InPlace(name, type, body, s, Set{Symbol}())
 end
 "The names that `x` sets anywhere, those of a `let` or a loop in it too, but not what a function written there sets."
 sets_somewhere!(names, x) = names
@@ -49,11 +53,25 @@ function value_in_place!(b::Builder, g::InPlace, x)
     T <: g.type || refuse("it takes a ", g.type, " and gets a ", T)
     names = copy(g.scope.names)
     names[g.argument] = x
+    # A step from before is not found again here. It would not show below that this body has it too.
+    forget!(b.calls)
     before = length(b.steps)
     value = lower!(b, Scope(names, g.scope.mod, g.body, Symbol[], copy(g.scope.hidden)), g.body)
-    results = Any[whole(a) for a in leaves(value) if a isa Union{Symbol,Each,Column}]
-    loses_an_error(b, b.steps[before+1:end], results) && refuse("it works out something that can throw and that nobody reads")
+    steps, results = b.steps[before+1:end], Any[whole(a) for a in leaves(value) if a isa Union{Symbol,Each,Column}]
+    loses_an_error(b, steps, results) && refuse("it works out something that can throw and that nobody reads")
+    read = Dict{Symbol,Int}()
+    foreach(a -> count_names!(read, a), Any[results; live(Block(steps, results))])
+    union!(g.needed, keys(read))
     value
+end
+"Refused where `g` names a value of the code around it and never needs it: the step that gives it may be dropped, with the error it throws."
+function refuse_unneeded(b::Builder, g::InPlace)
+    for n in unique(named_within!(Symbol[], g.body))
+        n !== g.argument && haskey(g.scope.names, n) && !(g.scope.names[n] isa Unreadable) || continue
+        given = Symbol[whole(a) for a in pieces(g.scope.names[n]) if a isa Union{Symbol,Each,Column}]
+        filter!(a -> !haskey(b.bindings, a), given)
+        isempty(given) || any(in(g.needed), given) || refuse("it names `", n, "` and does not need it. Julia works `", n, "` out all the same, which can throw")
+    end
 end
 "Whether one of `steps` can throw and is dropped, as `results` do not need it. Julia runs it, and throws."
 function loses_an_error(b::Builder, steps, results)
@@ -102,6 +120,7 @@ function entries_in_place!(b::Builder, g::InPlace, x)
     catch e
         e isa GradientError && e.try_a_loop || rethrow()
         take_back!(b, before)
+        empty!(g.needed)
         try
             each_in_a_loop!(b, g, x)
         catch second
@@ -166,7 +185,9 @@ function call_in_place!(b::Builder, s::Scope, head, args, keywords, dotted::Bool
         runs_an_own_method(b, f, Any[G, T]) && refuse("`", nameof(f), "` runs a method of yours here, which the gradient does not take")
         refuse_an_own_way(b, f, G, Any[T])
         f === map || refuse_an_own_fold(b, f, G, x)
-        entries = entries_in_place!(b, function_in_place(b, s, ex), x)
+        g = function_in_place(b, s, ex)
+        entries = entries_in_place!(b, g, x)
+        refuse_unneeded(b, g)
         E = atom_type(b, entries)
         is_array(E) && eltype(E) <: Number && isconcretetype(eltype(E)) && ndims(E) == ndims(T) || refuse("its values are a ", E)
         if f === map
@@ -188,19 +209,21 @@ function call_in_place!(b::Builder, s::Scope, head, args, keywords, dotted::Bool
 end
 "`ntuple(g, n)` for an `n` that stands in the text, as `3` or `Val(3)`. How many parts it has is known, and each is a value of its own."
 function ntuple_in_place!(b::Builder, s::Scope, ex, count, G)
-    n = Meta.isexpr(count, :call, 2) && named_function(s, count.args[1]) === Val ? count.args[2] : count
+    n = Meta.isexpr(count, :call, 2) && named_constant(s, count.args[1]) === Val ? count.args[2] : count
     n isa Int && n > 0 || refuse("`ntuple` with `", count, "` parts; it is taken for a number that stands there")
     N = n === count ? Int : Val{n}
     runs_an_own_method(b, ntuple, Any[G, N]) && refuse("`ntuple` runs a method of yours here, which the gradient does not take")
     refuse_an_own_way(b, ntuple, G, Any[N])
     g = function_in_place(b, s, ex)
     captured(b, g, n)
-    Parts(Any[value_in_place!(b, g, k) for k in 1:n])
+    values = Any[value_in_place!(b, g, k) for k in 1:n]
+    refuse_unneeded(b, g)
+    Parts(values)
 end
 "The call of `ntuple` with a function written in place that `x` is, without its `do`, or `nothing`."
 function tuple_in_place(s::Scope, x)
     call = Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) ? without_do(x) : x
-    Meta.isexpr(call, :call) && named_function(s, call.args[1]) === ntuple && any(a -> Meta.isexpr(a, :->), call.args) ? call : nothing
+    Meta.isexpr(call, :call) && named_constant(s, call.args[1]) === ntuple && any(a -> Meta.isexpr(a, :->), call.args) ? call : nothing
 end
 "`sum(ntuple(g, n))`, which reads each part."
 function sum_of_tuple!(b::Builder, s::Scope, head, call)

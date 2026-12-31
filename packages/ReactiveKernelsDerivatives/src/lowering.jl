@@ -295,7 +295,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     summed === nothing || return summed
     args, keywords, given = by_keyword(head, args)
     any(a -> Meta.isexpr(a, :->), args) && return call_in_place!(b, s, head, args, keywords, dotted)
-    in_place = !dotted && isempty(keywords) && length(args) == 1 && named_function(s, head) === sum ? tuple_in_place(s, only(args)) : nothing
+    in_place = !dotted && isempty(keywords) && length(args) == 1 && named_constant(s, head) === sum ? tuple_in_place(s, only(args)) : nothing
     in_place === nothing || return sum_of_tuple!(b, s, head, in_place)
     name = head isa Symbol ? head : head isa GlobalRef ? head.name : nothing
     if name isa Symbol && !(head isa Symbol && haskey(s.names, head))
