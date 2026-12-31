@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13
+
+- On Julia 1.12 and 1.13, loading SparseArrays could prevent export of a
+  function that a kernel calls and that joins a `shared` array, such as
+  `f(a, b) = vcat(a, b)`. The same holds for `hcat` and `[a b; c d]`.
+
 ## 0.1.12
 
 - `wgsl_source` could report failure −9 for an item that Julia evaluates
