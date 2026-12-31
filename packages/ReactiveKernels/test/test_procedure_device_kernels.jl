@@ -213,8 +213,10 @@ const STORED_AND_LIVE, STORED_ALONE, STORED_HEAD = stored_part((:x, :w)), stored
 @noinline overlap(a, b) = Base.mightalias(a, b) ? 1.0 : 0.0
 @kernel around_stored(q::V) = begin; (x, w) = STORED_AND_LIVE(q); lp = sum(x .* w) + sum(q); end
 @kernel gives_stored(q::V) = begin; r = STORED_ALONE(q); return r; end
-# Interpolated, it is the kernel that its name gives.
+# Interpolated, or called through its module, it is the kernel that its name gives.
 @eval @kernel gives_spliced(q::V) = begin; r = $STORED_ALONE(q); return r; end
+module KeptKernels; import ..STORED_ALONE; end
+@kernel gives_of_module(q::V) = begin; r = KeptKernels.STORED_ALONE(q); return r; end
 @kernel two_stored(q::V) = begin; a = STORED_ALONE(q); b = STORED_ALONE(q); s::Float64 = alike(a, b) + sum(a .* b); end
 @kernel head_stays(q::V) = begin; (w, h) = STORED_HEAD(q); s::Float64 = sum(w) + 10 * h[1]; end
 @kernel gives_head(q::V) = begin; (w, h) = STORED_HEAD(q); return w, h; end
@@ -257,7 +259,7 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         @test only(results) == [10.0, 10.0]
     end
     # A step that writes to the result leaves the stored array as it was, also for the next launch.
-    for first in (KernelCallee(gives_stored), KernelCallee(gives_spliced), bound)
+    for first in (KernelCallee(gives_stored), KernelCallee(gives_spliced), KernelCallee(gives_of_module), bound)
         p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = (:t, :u), types = (; t = Float64, u = Float64),
             body = [Literal(:i, 1), Call(:a, first, :q), Call(:t, FunctionCallee(:head_of, a -> a[1]), (:a,)),
                     ReplaceSlice(:a, :a, :i, :z; dimension = 1, in_place = true), Call(:u, FunctionCallee(:head_of, a -> a[1]), (:a,))])

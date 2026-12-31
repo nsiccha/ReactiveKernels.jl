@@ -6209,10 +6209,13 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
             _runtime_expansion() !== nothing && return resolved
             return generated_spec === nothing ? callee : generated_spec
         end
-        # An interpolated prepared kernel, `$child(x)`, is that kernel, as its name would be.
-        # As the source of a call it hid its program and its stored arrays from the caller.
+        # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
+        # that kernel, as its name alone would be. As the source of a call they hid its program
+        # and its stored arrays from the caller. Where `Mod` names an input, the call goes
+        # through that value.
         named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
-        if (named || callee isa PreparedKernel) &&
+        if (named || callee isa PreparedKernel ||
+            resolved isa PreparedKernel && !_native_callee_shadowed(callee, known)) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&
            length(args) == length(deps) &&

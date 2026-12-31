@@ -25,14 +25,15 @@ are recorded in the git history only.
 ## 0.2.497
 
 - **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
-  now gives the same program as a call by its name.** Before, the caller held
-  it as an opaque call. A device method that replaced an entry in the array
+  or called through its module, as in `r = Mod.child(q)`, now gives the same
+  program as a call by its name alone.** Before, the caller held it as an
+  opaque call. A device method that replaced an entry in the array
   that such a child had computed at binding stopped with
   `MethodError: no method matching write_slice!(::Vector{Float64}, …)`, and a
   kernel of `prepare_nonallocating` allocated the child's results in each
   call. An interpolated kernel definition already worked this way since 0.1.587.
   In a device method this error remains for a new array that is computed in
-  the same expression as the call, `r = child(q) .+ q[1]`, in both forms.
+  the same expression as the call, `r = child(q) .+ q[1]`, in all these forms.
   Give the call a statement of its own there.
 
 ## 0.2.496

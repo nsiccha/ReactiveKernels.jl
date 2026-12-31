@@ -393,15 +393,26 @@ end
     @test b == STORED(q) == exp.(INNER.y0)
 end
 
-# Interpolated, `$child(q)`, a prepared kernel is the one that its name gives: one program, whose
-# results the caller owns.
+# Interpolated, `$child(q)`, or called through its module, `Mod.child(q)`, a prepared kernel is the
+# one that its name gives: one program, whose results the caller owns.
 @eval @kernel spliced_live(q::Vector{Float64}) = begin; r = $LIVE(q); lp::Float64 = sum(r) + sum(q); end
 @eval @kernel spliced_stored(q::Vector{Float64}) = begin; r = $STORED(q); lp::Float64 = sum(r .* q); end
 @eval @kernel spliced_both(q::Vector{Float64}) = begin; (r, s) = $BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
-@testset "an interpolated kernel gives the program of its name" begin
+module Kept
+    import ..STORED, ..BOTH
+    module Inner; import ..STORED; end
+end
+@kernel module_stored(q::Vector{Float64}) = begin; r = Kept.STORED(q); lp::Float64 = sum(r .* q); end
+@kernel inner_stored(q::Vector{Float64}) = begin; r = Kept.Inner.STORED(q); lp::Float64 = sum(r .* q); end
+@kernel module_both(q::Vector{Float64}) = begin; (r, s) = Kept.BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+# Here `Kept` is the input, and the call goes through its field.
+struct HasStored; STORED::Function; end
+@kernel input_stored(Kept::HasStored) = begin; r = Kept.STORED(Kept); return r; end
+@testset "an interpolated kernel, or one of a module, gives the program of its name" begin
     q, backend = [1.0, 0.5], AutoEnzyme(; mode = Enzyme.Reverse, function_annotation = Enzyme.Const)
     written(kernel) = replace(string(code_expr(prepare(kernel))), r"#\d+" => "#")
-    for (named, spliced) in ((reads_live, spliced_live), (reads_stored, spliced_stored), (reads_both, spliced_both))
+    for (named, spliced) in ((reads_live, spliced_live), (reads_stored, spliced_stored), (reads_both, spliced_both),
+                             (reads_stored, module_stored), (reads_stored, inner_stored), (reads_both, module_both))
         @test written(spliced) == written(named)
         f, expected = prepare(spliced; want = (:r, :lp)), prepare(named; want = (:r, :lp))(q)
         r, lp = f(q)
@@ -411,6 +422,7 @@ end
         gradient(kernel) = ad_value_and_gradient_kernel(kernel, backend; active = :q, want = :lp)(q)
         @test gradient(spliced) == gradient(named)
     end
+    @test prepare(input_stored)(HasStored(_ -> 7.0)) == 7.0
 end
 
 @kernel counts_hidden(q::Vector{Float64}, y0::Vector{Float64}, none::Tuple) = begin
