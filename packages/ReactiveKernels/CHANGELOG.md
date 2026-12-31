@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.495
+## 0.2.497
 
 - **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
   now gives the same program as a call by its name.** Before, the caller held
@@ -34,6 +34,20 @@ are recorded in the git history only.
   In a device method this error remains for a new array that is computed in
   the same expression as the call, `r = child(q) .+ q[1]`, in both forms.
   Give the call a statement of its own there.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
+
+## 0.2.495
+
+- `@kernel` takes a union of types as the function of a call, such as `U.(x)`
+  with `const U = Union{Int,Float64}`. Such a kernel could not be defined before:
+  `@kernel` stopped with a `MethodError` for `parentmodule`. No value was wrong.
 
 ## 0.2.494
 
