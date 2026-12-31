@@ -117,6 +117,26 @@ end
     total = sum(scores)
     return total
 end
+# A numerical failure in the step, or one before the scan where an index in it misses too.
+@traceable function rowbounds_pivot(p)
+    p > 0 || throw(ReactiveKernels.FactorizationFailure("the pivot is not positive"))
+    sqrt(p)
+end
+@kernel function rowbounds_pivots(gain::Float64, x::V, w::V, steps::VI)
+    scale = rowbounds_pivot(4.0 - gain)
+    rows = map(v -> (gain * v) .* w, x)
+    histories = plate(steps, Ref(rows), Ref(gain), Ref(scale)) do ks, table, g, c
+        scan(ks, Ref(table), Ref(g), Ref(c); init = 0.0) do carry, i, t, a, b
+            n = carry + b * rowbounds_pivot(sum(t[ifelse(a > 4.0, i + 1, i)]) + 1.0)
+            (n, n)
+        end
+    end
+    scores = plate(histories) do h
+        sum(h)
+    end
+    total = sum(scores)
+    return total
+end
 @traceable function rowbounds_step(rows::Vector{Vector{Float64}}, ks)
     s = 0.0
     for i in ks
@@ -207,7 +227,7 @@ end
 # Python literals
 python(x::Bool) = x ? "True" : "False"
 python(::Nothing) = "None"
-python(x::Real) = repr(x)
+python(x::Real) = isfinite(x) ? repr(x) : "float(\"$x\")"
 python(x::AbstractVector) = "[" * join(map(python, x), ", ") * "]"
 python(x::Tuple) = "(" * join(map(python, x), ", ") * ",)"
 const SCAN_DRIVER = raw"""
@@ -217,26 +237,31 @@ jax.config.update("jax_enable_x64", True)
 sys.path.insert(0, sys.argv[1])
 from cases import CASES
 for name, (x, w, steps), good, bad in CASES:
-    module = importlib.import_module(name)
-    prepared = module.prepare_data(x=np.array(x), w=np.array(w), steps=[np.array(s, int) for s in steps])
-    bound = module.bind_gradient(module.kernel, prepared)
+    module, default = (importlib.import_module(name + layout) for layout in ("", "_default"))
+    data = dict(x=np.array(x), w=np.array(w), steps=[np.array(s, int) for s in steps])
+    prepared = module.prepare_data(**data)
     checked = module.checked_value_and_grad(module.kernel)
     for q, value, slope in good:
         got = jax.jit(checked)(q, **prepared)
         np.testing.assert_allclose(got[:2], (value, slope), rtol=1e-6, err_msg=name)
         assert int(got[2]) == 0, (name, got)
-        np.testing.assert_allclose(bound(jnp.array([q])), ([value], [slope]), rtol=1e-6, err_msg=name)
-    # A chain that misses leaves the others as they are.
-    chains = [good[0], *((q, math.nan, None) for q in bad), *good[1:]]
-    values, slopes = bound(jnp.array([c[0] for c in chains]))
-    np.testing.assert_allclose(values, [c[1] for c in chains], rtol=1e-6, err_msg=name)
+    for q, value in bad:
+        assert (int(checked(q, **prepared)[2]) > 0) == math.isnan(value), (name, q)
+    # Each chain reports its own failure and leaves the others as they are, also through
+    # the caller's own function of the density, and as without the checkpoint.
+    chains = [good[0], *((q, value, None) for q, value in bad), *good[1:]]
     kept = np.array([c[2] is not None for c in chains])
-    np.testing.assert_allclose(slopes[kept], [c[2] for c in chains if c[2] is not None], rtol=1e-6, err_msg=name)
-    for q in bad:
-        assert int(checked(q, **prepared)[2]) > 0, name
-    # The caller's own function of the density binds too.
-    twice = module.bind_gradient(lambda q, **data: 2 * module.kernel(q, **data), prepared)
-    np.testing.assert_allclose(twice(jnp.array([good[0][0]])), 2 * np.array([good[0][1:]]).T, rtol=1e-6, err_msg=name)
+    for sign in (1, -1):
+        def signed(m):
+            return m.kernel if sign == 1 else lambda q, **p: -m.kernel(q, **p)
+        bound = module.bind_gradient(signed(module), prepared)
+        reference = default.bind_gradient(signed(default), default.prepare_data(**data))
+        np.testing.assert_allclose(bound(jnp.array([good[0][0]])), ([sign * good[0][1]], [sign * good[0][2]]), rtol=1e-6, err_msg=name)
+        positions = jnp.array([c[0] for c in chains])
+        values, slopes = bound(positions)
+        np.testing.assert_allclose(values, [sign * c[1] for c in chains], rtol=1e-6, err_msg=name)
+        np.testing.assert_allclose(values, reference(positions)[0], rtol=1e-6, err_msg=name)
+        np.testing.assert_allclose(slopes[kept], [sign * c[2] for c in chains if c[2] is not None], rtol=1e-6, err_msg=name)
     # Plain `jax.grad` names what works.
     try:
         jax.grad(lambda q: module.kernel(q, **prepared))(good[0][0])
@@ -251,13 +276,14 @@ print("scans bind")
     emit(kernel; kw...) = jax_source(kernel; have, want = :total, data = Base.tail(have), kw...)
     nan = (; runtime_checks = :nan, rejecting = (:kernel,))
     named = "Use this module's checked_value_and_grad"
+    @test occursin("return _rk_status_chains(", emit(rowbounds_pivots; plate_layout = :chains, nan...).text)
     for kernel in (rowbounds_visits, rowbounds_moved)
         # The check of the computed row is the only one, and it selects the fork.
         src = emit(kernel; plate_layout = :chains)
         @test index_checks(src) == 1 && occursin(ReactiveKernels._JAX_CHECKED_SCAN, src.text)
         @test first(jax_requirements(src)) == ReactiveKernels._JAX_FORK
         text = emit(kernel; plate_layout = :chains, nan...).text
-        @test occursin("return _rk_status_chains(jax.value_and_grad(", text) && occursin(named, text)
+        @test occursin("return _rk_status_chains(lambda p: density(p, **data), positions)", text) && occursin(named, text)
         # Without a checkpoint the binding is JAX's own gradient.
         text = emit(kernel; nan...).text
         @test !occursin("_rk_status_chains", text) && !occursin(named, text)
@@ -265,13 +291,19 @@ print("scans bind")
     if rk_jax_available()
         x, w = [0.7, -0.4, 1.3], [0.5, 1.1]
         mktempdir() do dir
-            cases = map((("visits", rowbounds_visits, [[2, 0, 3], Int[], [3, 3]], Float64[]),
-                         ("moved", rowbounds_moved, [[2, 1, 3], Int[], [3, 3]], [1.2]))) do (name, kernel, steps, bad)
+            cases = map((("visits", rowbounds_visits, [[2, 0, 3], Int[], [3, 3]], ()),
+                         ("moved", rowbounds_moved, [[2, 1, 3], Int[], [3, 3]], (1.2,)),
+                         ("pivots", rowbounds_pivots, [[2, 1, 3], Int[], [3, 3]], (2.0, 4.5)))) do (name, kernel, steps, failing)
                 write(joinpath(dir, name * ".py"), emit(kernel; plate_layout = :chains, nan...))
+                write(joinpath(dir, name * "_default.py"), emit(kernel; nan...))
                 f = prepare(kernel; have, want = :total)
                 good = [(q, f(q, x, w, steps), only(rk_fd_gradient(v -> f(v[1], x, w, steps), [q]))) for q in (0.6, 0.8)]
-                foreach(q -> (@test_throws BoundsError f(q, x, w, steps)), bad)
-                "(\"$name\", " * python((x, w, steps)) * ", " * python(good) * ", " * python(bad) * "),"
+                bad = map(failing) do q
+                    e = try f(q, x, w, steps) catch e; e end
+                    @test e isa Union{BoundsError,ReactiveKernels.FactorizationFailure}
+                    (q, e isa BoundsError ? NaN : -Inf)
+                end
+                "(\"$name\", " * python((x, w, steps)) * ", " * python(good) * ", " * python(collect(Any, bad)) * "),"
             end
             write(joinpath(dir, "cases.py"), "CASES = [\n" * join(cases, "\n") * "\n]\n")
             write(joinpath(dir, "driver.py"), SCAN_DRIVER)

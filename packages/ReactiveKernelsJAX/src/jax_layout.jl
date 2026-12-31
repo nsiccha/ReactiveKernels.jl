@@ -542,15 +542,19 @@ def _rk_checked_result(failed, error, result):
 """
 
 # In a `runtime_checks = :nan` module with a check in a scan that a subject's
-# checkpoint contains, the gradient runs that check again, outside the density's own
-# `checkify`. Collect it around each chain's gradient; the value reports it as there.
+# checkpoint contains, the pass for the gradient runs that check outside the density's own
+# `checkify`. The value of a failed chain is then an ordinary number, or NaN where the
+# density gives -inf. So the density alone reports for the failed chains. It is evaluated
+# only where a chain failed. A failure that only the derivative has makes the value NaN.
 const _JAX_STATUS_CHAINS = """
-def _rk_status_chains(gradient, positions):
-    def chain(position):
-        error, (value, grad) = checkify.checkify(gradient)(position)
-        failed = jnp.where(_rk_first_failure_rejects(error), -jnp.inf, jnp.nan)
-        return jnp.where(error.has_error(), failed, value), grad
-    return jax.vmap(chain)(positions)
+def _rk_status_chains(density, positions):
+    error, (values, grads) = jax.vmap(checkify.checkify(jax.value_and_grad(density)))(positions)
+    failed = error.has_error()
+    def reported():
+        alone = jax.vmap(density)(positions)
+        derivative = jnp.where(jnp.isfinite(values), jnp.nan, values)
+        return jnp.where(failed, jnp.where(jnp.isfinite(alone), derivative, alone), values)
+    return jax.lax.cond(jnp.any(failed), reported, lambda: values), grads
 """
 
 function _jax_gradient_binding!(mod, bodies, functions, layout)
@@ -565,7 +569,7 @@ function _jax_gradient_binding!(mod, bodies, functions, layout)
     elseif _jax_runtime_checks() === :nan && _jax_checkified(mod) &&
            haskey(mod.helper_names, (:checked_subject_scan,))
         _jax_module_helper!(mod, "_rk_status_chains", _JAX_STATUS_CHAINS)
-        batched = "_rk_status_chains(" * per_chain * ", positions)"
+        batched = "_rk_status_chains(lambda p: density(p, **data), positions)"
     end
     push!(bodies, rstrip(replace(_JAX_BIND_GRADIENT, "def bind_gradient(" => "def " * name * "(",
         "_BATCHED_GRADIENT(positions)" => batched, "_BOUND_RESULT" => result,

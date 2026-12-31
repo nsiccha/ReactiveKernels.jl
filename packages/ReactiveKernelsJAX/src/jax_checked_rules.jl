@@ -314,8 +314,8 @@ def _rk_checked_chains(gradient, positions):
     return False, None, jax.vmap(gradient)(positions)
 """
 const _JAX_WITHOUT_FORK_STATUS_CHAINS = """
-def _rk_status_chains(gradient, positions):
-    return jax.vmap(gradient)(positions)
+def _rk_status_chains(density, positions):
+    return jax.vmap(jax.value_and_grad(density))(positions)
 """
 # A method has checks of its own beside its kernels', so it keeps the refusal.
 const _JAX_METHOD_KERNEL_KEY = :reactivekernels_jax_method_kernel
