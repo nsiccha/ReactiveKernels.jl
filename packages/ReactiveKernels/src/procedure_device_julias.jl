@@ -305,22 +305,6 @@ function _default_asks(@nospecialize(f), known = nothing, has = _has_julias)
     _any_of(x -> _is_firm(x) || x === sizeof || known !== nothing && _asks_by_name(x, known, 2), named) ||
         _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && has(x), named)
 end
-_fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
-# Base.@deprecate reads Core.Typeof(f).name for the warning. Julia 1.10
-# puts Core.Typeof in a temporary. Keep it if anything else uses it.
-function _function_metadata(code, i)
-    i < length(code) || return false
-    temp, call = Core.SSAValue(i), code[i + 1]
-    Meta.isexpr(call, :call, 2) && call.args[1] === temp || return false
-    _fixed_global(call.args[2]) isa Function || return false
-    for (j, st) in pairs(code)
-        j == i + 1 && continue
-        rhs = Meta.isexpr(st, :(=)) ? st.args[2] : st
-        rhs === temp && return false
-        Core.Compiler.any(r -> Core.Compiler.getindex(r) === temp, Core.Compiler.userefs(rhs)) && return false
-    end
-    true
-end
 # The names in one method, including the code Julia makes for a default argument. A
 # `catch` in code we cannot rewrite could take the signal to start again as its own.
 function _lowered_names(m::Method)
@@ -364,13 +348,7 @@ function _lowered_names(m::Method)
             v === nothing || push!(named, v)
         end
     end
-    (Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing) && return named
-    code = Base.uncompressed_ir(m).code
-    for (i, st) in pairs(code)
-        st isa GlobalRef && _value_named(st, nothing) === Core.Typeof &&
-            _global_isconst(st.mod, st.name) && _function_metadata(code, i) && continue
-        look(st)
-    end
+    Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing || foreach(look, Base.uncompressed_ir(m).code)
     named
 end
 _named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
@@ -386,6 +364,7 @@ _type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :stati
 # abandons its own arrays. In particular a counter can be a Ref in a closure.
 _writes_state(named, T) = any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
     (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
+_fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
 # A comprehension, or zeros with a matching local declaration. A
 # conversion to an arbitrary declared type could return a borrowed array.
 function _fresh_array_name(stmt, m, bound)
