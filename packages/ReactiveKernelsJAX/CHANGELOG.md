@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.58
+
+- `jax_source` records when a subject checkpoint contains a scan with a
+  runtime check in its step. With default checks, `jax_requirements` then
+  selects a JAX that can compute the gradient. The module still imports on
+  released JAX. Requires ReactiveKernels 0.2.496.
+
 ## 0.1.57
 
 - **Fixed:** `jax_source` now knows the Julia type of an array that a function returns, wherever
