@@ -274,3 +274,56 @@ end
         @test gradient ≈ differences rtol = 1e-6
     end
 end
+
+# A dotted call in the loop of a block makes its array in every pass of the source. Over
+# reused buffers it allocates nothing, unless something keeps the array of a pass.
+const LB_SUMS = :(let s = 0.0
+    for i in 1:3
+        y = x .* i
+        s += isempty(y) ? 1.0 : y[1] * y[end]
+    end
+    s
+end)
+const LB_HANDED_ON = :(let r = x
+    for i in 1:3
+        r = r .* i .+ 1.0
+    end
+    r
+end)
+const LB_LISTED = :(let l = Vector{Float64}[]
+    for i in 1:3
+        y = x .* i
+        push!(l, y)
+    end
+    l
+end)
+for (name, T, source) in ((:lb_dotted_sum, Float64, LB_SUMS), (:lb_dotted_next, Vector{Float64}, LB_HANDED_ON),
+                          (:lb_dotted_kept, Vector{Vector{Float64}}, LB_LISTED))
+    @eval @kernel $name(x::Vector{Float64}) = begin
+        total::$T = $source
+    end
+    @eval $(Symbol(name, :_julia))(x) = $source
+end
+@testset "a dotted call in the loop of a block: $name" for (name, reused) in
+        ((:lb_dotted_sum, true), (:lb_dotted_next, true), (:lb_dotted_kept, false))
+    kernel, julia = getglobal(@__MODULE__, name), getglobal(@__MODULE__, Symbol(name, :_julia))
+    kept = prepare_nonallocating(kernel)
+    # Another length at the next call, and an empty vector between two others.
+    for n in (100, 7, 0, 100, 1)
+        x = [sin(3i) + 1.5 for i in 1:n]
+        given = copy(x)
+        @test isequal(kept(x), prepare(kernel)(x))
+        @test isequal(kept(x), julia(x))
+        @test x == given
+    end
+    x = [sin(3i) + 1.5 for i in 1:100]
+    reused && @test lb_bytes(prepare_nonallocating(kernel), x) == 0
+    # The result of a call that comes back as the input.
+    name === :lb_dotted_next && @test isequal(kept(kept(x)), julia(julia(x)))
+    if name === :lb_dotted_kept
+        first_call = kept(x)
+        @test allunique(objectid, first_call)
+        kept(-x)
+        @test isequal(first_call, julia(x))
+    end
+end

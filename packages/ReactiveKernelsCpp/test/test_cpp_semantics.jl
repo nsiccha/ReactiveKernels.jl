@@ -1,6 +1,7 @@
 module CppSemanticsTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel float_division(x::Float32, y::Float32) = begin
     result = x / y
@@ -449,7 +450,7 @@ end
                 write(file, source)
                 flags = runtime === :portable ? ["-fno-exceptions"] : String[]
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
-                clang = Sys.which("clang++")
+                clang = cpp_compiler("clang++")
                 if clang !== nothing && Sys.ARCH === :x86_64
                     ir = joinpath(dir, "rounding.ll")
                     run(`$clang -std=c++17 -O2 -S -emit-llvm $flags $file -o $ir`)
