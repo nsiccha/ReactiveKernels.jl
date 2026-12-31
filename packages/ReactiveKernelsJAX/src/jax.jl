@@ -14691,11 +14691,10 @@ Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
     length(infos) == 1 && _lowered_control(only(infos)).cyclic_or_exceptional || return nothing
     source = _lowered_source(f, types; loops = true)
     source isa Tuple && last(source) === nothing || return nothing
-    names, body, mod = source
-    names, _jax_spelled_calls(body), mod
+    source[1:3]
 end
-# Lowered code calls the function objects themselves. `1:n` is spelled as in source, and any other
-# callee is quoted, as elsewhere in a body.
+# A provider and `_jax_loop_source` read lowered code, which calls the function objects themselves.
+# `1:n` is spelled as in source, and any other callee is quoted, as elsewhere in a body.
 _jax_spelled_calls(ex) = ex isa Expr ? Expr(ex.head, Any[!(ex.head === :call && i == 1 && a isa Function) ? _jax_spelled_calls(a) :
     a === (:) ? :(:) : QuoteNode(a) for (i, a) in enumerate(ex.args)]...) : ex
 
@@ -14713,11 +14712,13 @@ Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecia
     # types alone, so a keyword call asks the same question; only a source
     # that declares keyword formals binds the call's keywords. Without them
     # the call keeps its translation from lowered code.
+    recorded = source !== nothing
     source === nothing && (source = _provided_source(f, types))
     source === nothing && isempty(kw) && (source = _jax_loop_source(f, types))
     source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
+    recorded || (body = _jax_spelled_calls(body))
     length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
     # A Vararg source's last formal is the tuple of the trailing arguments.
     inputs = _traceable_arguments(source, args, rest -> _jax_call_positional(ctx, tuple, rest))
