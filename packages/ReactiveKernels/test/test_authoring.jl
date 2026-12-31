@@ -423,6 +423,23 @@ end
             next_line_out = x + 1
         @test Tuple(v.name for v in outputs(next_line_assignment)) == (:next_line_out,)
         @test @inferred(prepare(next_line_assignment)(2)) == 3
+        # A `begin` block of one recipe is a graph and no value, on one line too.
+        @kernel block_recipe(x::Float64) = begin
+            @recipe (cost = 3) block_out::Float64 = 2x
+        end
+        @kernel block_recipe_on_a_line(x::Float64) = begin @recipe block_out = 2x end
+        for spec in (block_recipe, block_recipe_on_a_line, KernelSpec(:(f(x::Float64) = begin
+                @recipe block_out = 2x
+            end)))
+            @test Tuple(v.name for v in outputs(spec)) == (:block_out,)
+            @test @inferred(prepare(spec)(1.5)) == 3.0
+        end
+        # So is a block of its own there, which no version takes.
+        @test_throws "unsupported @kernel statement" KernelSpec(:(f(x) = begin
+            begin
+                y = x
+            end
+        end))
 
         # Block bodies retain their graph-shaped implicit-sink contract.
         @kernel block_sinks(x) = begin

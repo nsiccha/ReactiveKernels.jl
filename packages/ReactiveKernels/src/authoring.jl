@@ -8006,10 +8006,14 @@ function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::
     # one value parses to the same `Expr` there, so it is the result as well.
     short_form || return body
     body isa Expr && body.head === :block || return body
+    parsed_alike = VERSION >= v"1.14-"
     markers = length(body.args) - 1
-    markers == 1 || (VERSION >= v"1.14-" && markers == 2) || return body
+    markers == 1 || (parsed_alike && markers == 2) || return body
     all(_kernel_is_line, @view body.args[1:markers]) || return body
     result = last(body.args)
+    # No value starts with `@recipe` and none is a block of its own, so these
+    # stand in a `begin` block and are statements of the graph.
+    parsed_alike && (_kernel_recipe_wrapper(result) || Meta.isexpr(result, :block)) && return body
     # Preserve the pre-existing compact graph forms `f(x) = (y = rhs)` and
     # `f(x) = (x::T)`. Expression-result sugar applies to value expressions.
     result isa Expr && (result.head === :(=) || result.head === :return ||
