@@ -472,18 +472,33 @@ struct Kept
     v::V
 end
 Base.convert(::Type{Kept}, y::V) = (y[1] = 7.0; Kept(y))
+struct Other
+    v::V
+end
+struct Holds
+    k::Kept
+end
 second_of(y) = (k::Union{Nothing,Kept} = y; k.v[2])
+# From Julia 1.12 on the constructor hands `convert` a variable that is a `Kept` or a vector.
+in_its_field(y) = Holds(y).k.v[2]
+one_of_two(y) = (T = y[1] > 0 ? Kept : Other; convert(T, y).v[2])
 @kernel in_a_helper(q::V, y::V) = begin; s = sum(q .* y); c = second_of(y); lp::Float64 = s * c; end
 @kernel in_the_line(q::V, y::V) = begin; s = sum(q .* y); k = convert(Union{Nothing,Kept}, y); lp::Float64 = s * k.v[2]; end
+@kernel in_a_field(q::V, y::V) = begin; s = sum(q .* y); c = in_its_field(y); lp::Float64 = s * c; end
+@kernel to_one_of_two(q::V, y::V) = begin; s = sum(q .* y); c = one_of_two(y); lp::Float64 = s * c; end
 end
-@testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line)
+@testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line, :in_a_field, :to_one_of_two)
     kernel, q = getglobal(ConvertsToAUnion, name), [0.3, 0.8]
     slopes = try gradient(kernel, q, [1.0, 2.0])[2] catch e; e isa GradientError ? :refused : rethrow() end
     @test slopes in (:refused, [2.0, 4.0])
 end
 @testset "a conversion to a union with an own type may write: $f" for f in (convert, getindex)
-    (; Kept, V) = ConvertsToAUnion
-    @test ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),Type{Union{Nothing,Kept}},V}) !== nothing
-    @test ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),Type{Union{Nothing,Float64}},V}) === nothing
+    (; Kept, Other, V) = ConvertsToAUnion
+    why(T) = ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),T,V})
+    @test why(Type{Union{Nothing,Kept}}) !== nothing
+    @test why(Type{Union{Nothing,Float64}}) === nothing
+    # One of two types.
+    @test why(Union{Type{Kept},Type{Other}}) !== nothing
+    @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
 end

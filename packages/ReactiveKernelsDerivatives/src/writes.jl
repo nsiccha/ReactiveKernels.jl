@@ -124,7 +124,9 @@ function own_data_in(T, found = Any[])
     found
 end
 # Julia's own `convert(Union{Nothing,Mine}, x)` goes on to the author's `convert(Mine, x)`. So do `Union{Nothing,Mine}[x]` and a variable declared so.
-names_an_own_union(T) = T isa DataType && T <: Type && length(T.parameters) == 1 && Base.unwrap_unionall(only(T.parameters)) isa Union && is_read(T)
+# So does `convert(T, x)` where `T` is one of two types. The type of such a `T` is `Union{Type{Mine},Type{Other}}`.
+names_an_own_union(T) = T isa Union ? any(P -> P <: Type && any(N -> !isempty(own_data_in(N)), Base.unwrap_unionall(P).parameters), Base.uniontypes(T)) :
+    T isa DataType && T <: Type && length(T.parameters) == 1 && Base.unwrap_unionall(only(T.parameters)) isa Union && is_read(T)
 # Nothing can be written into such an array or through it, and Julia's code hands it alone to
 # the methods that read it.
 is_without_memory(T) = T <: AbstractArray && !can_be_written(T)
