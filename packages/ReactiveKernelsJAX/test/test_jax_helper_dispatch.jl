@@ -117,7 +117,7 @@ end
 @traceable function multiplied(a, b)
     P = fill(a, 2, 2)
     for i in 1:3
-        P = P * [a b; b a]
+        P = P * rates(a, b)
     end
     plain(P)
 end
@@ -133,7 +133,7 @@ end
     plain(P)
 end
 filled(a, b) = plain(fill(a * b, 2, 2))
-# Julia has a `Transpose` of a matrix here, and JAX a matrix. Both take the first method of `plain`.
+# A `Transpose` of a matrix takes the first method of `plain`, as a matrix does.
 turned(a, b) = transpose(rates(a, b))
 pick(::typeof(rates), a, b) = turned(a, b)
 picked(a, b) = plain(pick(rates, a, b))
@@ -145,13 +145,20 @@ for name in keys(FORMS)
         P = $name(a, b)
         total = P[1, 1] + 2 * P[2, 1] + 3 * P[1, 2]
     end
+    @eval @kernel $(Symbol(:prepared_, name))(x::Float64, a::Float64, b::Float64) = begin
+        P = $name(a, b)
+        total = x * (P[1, 1] + 2 * P[2, 1] + 3 * P[1, 2])
+    end
 end
 
 @testset "Julia dispatch on an array that is written to, or that a call gives" begin
     @test turned(1.0, 2.0) isa Transpose{Float64,Matrix{Float64}}
-    rk_jax_test_cases([(; name = "$name at b = $b", kernel = getfield(@__MODULE__, Symbol(:k_, name)),
-                          args = (0.5, b), have = (:a, :b), data, want = :total, grad = isempty(data))
-                       for name in keys(FORMS) for (b, data) in ((1.5, ()), (-1.5, ()), (1.5, (:a, :b)))])
+    of(prefix, name) = getfield(@__MODULE__, Symbol(prefix, name))
+    rk_jax_test_cases([
+        [(; name = "$name at b = $b", kernel = of(:k_, name), args = (0.5, b), have = (:a, :b),
+            data = (), want = :total, grad = true) for name in keys(FORMS) for b in (1.5, -1.5)];
+        [(; name = "$name of prepared data at b = $b", kernel = of(:prepared_, name), args = (2.0, 0.5, b),
+            have = (:x, :a, :b), data = (:a, :b), want = :total, grad = true) for name in keys(FORMS) for b in (1.5, -1.5)]])
 end
 
 # Each call of `kind` names the method that it took.
@@ -159,6 +166,8 @@ kind(x) = 1.0
 kind(x::Transpose{<:Any,<:AbstractVector}) = 2.0
 own(x) = 1.0
 own(x::Transpose) = 2.0
+own(x::SubArray) = 3.0
+viewed(a, b) = view(rates(a, b), :, 1:2)
 @traceable function replaced(v, n)
     P = fill(0.0, 1, 2)
     s = 0.0
@@ -177,8 +186,10 @@ end
     end
     kind(P)
 end
-@traceable own_turned(v, n) = own(turned(v[1], v[2]))
-for name in (:replaced, :replaced_in_one_arm, :own_turned)
+@traceable own_turned(v, n) = n * own(turned(v[1], v[2]))
+@traceable own_viewed(v, n) = own(viewed(v[1], v[2]))
+@traceable plain_viewed(v, n) = n * sum(plain(viewed(v[1], v[2])))
+for name in (:replaced, :replaced_in_one_arm, :own_turned, :own_viewed, :plain_viewed)
     @eval @kernel $(Symbol(:k_, name))(v::Vector{Float64}, n::Int) = (total = $name(v, n))
 end
 
@@ -186,12 +197,18 @@ end
     # The first step finds a matrix and the second a transposed vector.
     @test replaced([1.0, 2.0], 2) == 3.0
     @test replaced_in_one_arm([1.0, 2.0], 1) == 1.0 && replaced_in_one_arm([1.0, 2.0], 2) == 2.0
-    # JAX holds the matrix for which the first method was written.
-    @test own_turned([1.0, 2.0], 1) == 2.0
-    for (kernel, f) in ((k_replaced, "kind"), (k_replaced_in_one_arm, "kind"), (k_own_turned, "own")),
+    # Julia has a view here and JAX a matrix, for which another method was written.
+    @test own_viewed([1.0, 2.0], 1) == 3.0
+    for (kernel, f) in ((k_replaced, "kind"), (k_replaced_in_one_arm, "kind"), (k_own_viewed, "own")),
         data in ((:n,), (:v, :n))
         @test_throws "which method of `$f`" jax_source(kernel; have = (:v, :n), want = :total, data)
     end
+    @test own_turned([1.0, 2.0], 1) == 2.0
+    rk_jax_test_cases([
+        (; name = "the method for a transposed matrix", kernel = k_own_turned, args = ([1.0, 2.0], 3),
+           have = (:v, :n), data = (:n,), want = :total, grad = false),
+        (; name = "one method for a view and a matrix", kernel = k_plain_viewed, args = ([0.5, 1.5], 3),
+           have = (:v, :n), data = (:n,), want = :total, grad = true)])
 end
 
 @testset "caller-supplied array types on unannotated ports" begin

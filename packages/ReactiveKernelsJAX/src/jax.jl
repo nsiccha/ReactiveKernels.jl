@@ -8473,8 +8473,8 @@ end
 # itself return a transposed vector, and a helper an `SMatrix`. A dense JAX result alone
 # cannot prove it was an Array. What the translation of the body found has to agree.
 Base.@nospecializeinfer function _jax_computed_array(@nospecialize(f), args, result)
-    result isa _PyVal && result.T isa DataType && result.T <: Array{<:Number} && isconcretetype(result.T) &&
-        (result.origin === nothing || _jax_notes_array(result)) || return result
+    result isa _PyVal && result.T isa DataType && result.T <: AbstractArray{<:Number} && isconcretetype(result.T) &&
+        !(result.T <: AbstractRange) && (result.origin === nothing || _jax_notes_array(result)) || return result
     # A capture's type is that of its JAX array, which Julia's need not be.
     f isa _JaxClosure && !isempty(f.captures) && return result
     T = _jax_return_type(f, _vector(_jax_isa_type, Any, args))
