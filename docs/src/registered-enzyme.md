@@ -26,7 +26,7 @@ With registered Enzyme 0.13.244, the slope of a range times a number can be 0 wi
 
 It depends on the number because Julia looks for a fraction of whole numbers up to 2^24 that equals `a`. If there is one, Julia makes the range from these whole numbers, and Enzyme loses the slope. So numbers written by hand are often affected, a start at zero too, and numbers from a sampler seldom.
 
-A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope, with `prepare` and with `prepare_nonallocating`. In the script, the `dogfood` line of Enzyme is right in every case (`e990d16e` with library `22b9389b`). [The repair](https://github.com/nsiccha/Enzyme.jl/commit/612fb5707e702f29010f9a21baed38bead7d7d5a) gives Enzyme a rule for such ranges.
+A kernel that reads entries of `u[1] .* (1:4)` got the same wrong slope at `0.4`, with `prepare` and with `prepare_nonallocating`. **Write `u[1] .* collect(1:4)` instead:** this kernel had the right slope at `0.4` and `pi / 10`, with both and on both Julia versions. In the script, the `dogfood` line of Enzyme is right in every case (`e990d16e` with library `22b9389b`). [The repair](https://github.com/nsiccha/Enzyme.jl/commit/612fb5707e702f29010f9a21baed38bead7d7d5a) gives Enzyme a rule for such ranges.
 
 ## Loops over a triangle
 
