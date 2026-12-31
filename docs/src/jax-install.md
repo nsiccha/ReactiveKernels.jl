@@ -81,6 +81,16 @@ write("requirements.txt", join(jax_requirements(source), "\n"))
 Installing the fork needs `git`. A package that depends on a Git commit cannot be
 published on PyPI. A container image or an environment can use it.
 
+## When plain gradients fail
+
+This section is about modules exported with `runtime_checks = :nan` and
+`plate_layout = :chains`. JAX computes a subject's scan again for the
+gradient. If the scan checks an index in its step, plain `jax.grad` or
+`jax.value_and_grad` of the density fails while JAX traces it, also for valid
+data and with the fork. This happens where the prepared indices do not prove that
+every read exists, for example where `0` marks no visit. Take the gradient with
+`model.checked_value_and_grad` or `model.bind_gradient` instead.
+
 ## On a GPU
 
 An [ODE solve](jax-ode.md) and a loop with an early exit run as Triton kernels on
