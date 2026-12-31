@@ -229,6 +229,15 @@ struct Subject
     table::Vector{Vector{Float64}}
 end
 const Record = @NamedTuple{h::Float64, density::Float64}
+# Two array types of the same fields. No other test may ask about one before its view here.
+for Table in (:Table, :WholeTable)
+    @eval struct $Table <: AbstractMatrix{Float64}
+        starts::Vector{Int}
+        data::Vector{Float64}
+    end
+    @eval Base.size(::$Table) = (2, 2)
+    @eval Base.getindex(t::$Table, i::Int, j::Int) = t.data[t.starts[j] + i]
+end
 walk(d, x) = RK._into_aliases(d, x)
 walk_bytes(d, x) = (walk(d, x); walk(d, x); @allocated walk(d, x))
 walk_findings(d, x) = RK._level_code_findings(:all, walk, (typeof(d), typeof(x)))
@@ -237,12 +246,12 @@ struct Compared
     n::Base.RefValue{Int}
 end
 RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
-# A destination that keeps the table the search holds at each vector it reaches.
+# A destination that keeps the table the search holds at each vector of vectors.
 struct Handed
     tables::Vector{Any}
 end
 RK._into_storage_overlap(::Handed, ::AbstractArray) = false
-RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); false)
+RK._into_aliases(h::Handed, ::Vector{Vector{Float64}}, seen) = (push!(h.tables, seen); false)
 @testset "the search in nested data" begin
     @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Float64},
         Tuple{Vector{Float64},Vector{Float64},String}, Union{Nothing,Vector{Int}}))
@@ -254,6 +263,13 @@ RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); f
     rows = ([[3.0], d], (; a = [[3.0]], b = [[4.0], d]), [(; row = [3.0]), (; row = d)])
     deeper = ([[[3.0]], [[4.0], d]], Labelled([[3.0], d], "a"),
               [Labelled([[3.0]], "a"), Labelled([d], "b")], [Subject([[3.0]]), Subject([d])])
+    # Whether a view of a table or the table itself comes first, as with a sparse matrix.
+    viewed, whole = Table([0, 2], [3.0, 4.0, 5.0, 6.0]), WholeTable([0, 2], [3.0, 4.0, 5.0, 6.0])
+    for value in (view(viewed, :, 1:2), viewed, whole, view(whole, :, 1:2))
+        kept = RK._ComparedArray(d)
+        @test isempty(walk_findings(kept, value))
+        @test !walk(kept, value) && walk(RK._ComparedArray(value isa SubArray ? parent(value).data : value.data), value)
+    end
     for value in (rows..., deeper...)
         apart = deepcopy(value)
         @test walk(d, value) && !walk(d, apart)
@@ -264,7 +280,7 @@ RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); f
     end
     # Mutable entries are noted in one table, not in one each.
     handed = Handed([])
-    @test !walk(handed, [Ref([Float64(i)]) for i in 1:8])
+    @test !walk(handed, [Ref([[Float64(i)]]) for i in 1:8])
     @test length(handed.tables) == 8 && first(handed.tables) isa Base.IdSet
     @test all(t -> t === first(handed.tables), handed.tables)
     # An entry that was never set holds no array.
