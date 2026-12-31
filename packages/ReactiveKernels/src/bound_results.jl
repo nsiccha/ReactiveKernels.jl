@@ -41,12 +41,22 @@ function _makes_new(p::Plan, r::Recipe, seen)
 end
 # What the form of the step says, where `spreads` tells which inputs are arrays with a
 # dimension. A dotted call and a plate over one fill an array of their own. Without a
-# dimension both give what their only cell gives, which can be a stored array.
+# dimension both give what their only cell gives, which can be a stored array. Indexing an
+# array of numbers with an array copies them.
 function _fills_array(r::Recipe, @nospecialize(spreads))
     r.op isa _LaneAssemble && return true
     r.op isa _AuthoredPlateLike && return _any_of(spreads, _shape_arguments(r))
     _makes_new_container(r, spreads) ||
-        r.op isa _KernelSourceOp && _dotted_operands(r.source) !== nothing && _has_dimension(r, spreads)
+        r.op isa _KernelSourceOp && (_dotted_operands(r.source) !== nothing || _indexes_numbers(r)) && _has_dimension(r, spreads)
+end
+# Whether the step is `x[i...]` of an input declared as Julia's own array of numbers. Entries
+# of a tuple or of a list of arrays can be stored arrays, and another array type can have an
+# indexing of its own.
+function _indexes_numbers(r::Recipe)
+    Meta.isexpr(r.source, :ref) || return false
+    _any_of(_zip(_recipe_source_names(r), r.inputs)) do (name, v)
+        name === r.source.args[1] && valtype(v) <: Union{Array,BitArray} && _numeric_array(valtype(v))
+    end
 end
 # The arguments of a plate that each cell gets whole say nothing about its shape.
 _shape_arguments(r::Recipe) = (whole = _plate_atomic(r.op); Value[v for (i, v) in enumerate(r.inputs) if !(i in whole)])
@@ -57,13 +67,15 @@ function _spreads_as_made(p::Plan, v::Value, seen)
     r isa Recipe && r.op isa _KernelSourceOp && _makes_new(p, r, seen) &&
         _has_dimension(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen))
 end
-# A dotted call has the dimensions of its operands, and a comprehension those of its loops.
+# A dotted call has the dimensions of its operands, a comprehension those of its loops, and
+# `x[i]` those of its indices: one where `i` is an array, none where it is a number.
 _has_dimension(r::Recipe, @nospecialize(spreads)) =
     _has_dimension(r.source, _kernel_endpoint_source_module(r.op), Symbol[n for (n, v) in _zip(_recipe_source_names(r), r.inputs) if spreads(v)::Bool])
 function _has_dimension(ex, mod::Module, arrays::Vector{Symbol})
     ex isa Symbol && return ex in arrays
     operands = _dotted_operands(ex)
     operands === nothing || return _any_of(a -> _has_dimension(a, mod, arrays), operands)
+    Meta.isexpr(ex, :ref) && return _any_of(i -> _has_dimension(i, mod, arrays), ex.args[2:end])
     Meta.isexpr(ex, :comprehension) && Meta.isexpr(ex.args[1], :generator) || return false
     _any_of(ex.args[1].args[2:end]) do loop
         x = last(loop.args)

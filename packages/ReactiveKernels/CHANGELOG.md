@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.511
+
+- **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
+  each ordinary call, for a kernel with bound data that returns an array read at an array
+  of positions or flags, or a dotted call over one, as in `x[group]`, `s .* x[group]`,
+  `s .* q[rows]` or `s .* S[rows, k]`. 0.2.488 did not name this limit. Still looked up,
+  and refused by Enzyme:
+  - the same where the indexed array is computed in the kernel without a declared type and
+    another operand is not bound, as in `s .* w[group]` after `w = exp.(x)`. Declare it,
+    as in `w::Vector{Float64} = exp.(x)`,
+  - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
+- **Fixed:** two steps of a method from `prepare_device` that call the same kernel got one and
+  the same array for its result `x[group]` or `2 .* x[group]`, with `x` and `group` bound. So
+  `a === b` was `true` between them, and is `false` now as in ordinary Julia.
+- **More storage on a device:** each step that gets such an array now has a copy in the storage
+  of its slot, as it already did for `exp.(x)`: 1,000 numbers for 1,000 entries. Before, it read
+  the kernel's array in place. Return from the kernel what the step needs, such as the sum.
+
 ## 0.2.510
 
 - `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
