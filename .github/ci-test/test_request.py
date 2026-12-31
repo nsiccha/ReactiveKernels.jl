@@ -132,6 +132,26 @@ x = A'; c = '#'; s = "$(repr("#="))"; include("test_inner.jl") # no final newlin
     commit("only the comparison imports the C++ package")
     code, text, out = planned(f'compare_with = "{cpp}"\n' + F("test_a"))
     check("prepare the comparison runner's packages too", code == 0 and out["packages"] == required, text)
+    # ReactiveKernelsPPL has its own repository, so no Project.toml here says that it needs DistributionKernels.
+    # `Extra` has a runner of its own: the core runner's rule for imports does not hide a missing dependency there.
+    ppl = "ReactiveKernels ReactiveKernelsDistributionKernels ReactiveKernelsPPL"
+    put("packages/Extra/Project.toml", 'name = "Extra"\n')
+    put("packages/ReactiveKernelsUser/Project.toml", 'name = "ReactiveKernelsUser"\n[deps]\nReactiveKernelsPPL = "1"\n')
+    put(f"{core}/test/test_a.jl", 'probe = raw"""\n# ReactiveKernelsPPL adds methods\n"""')
+    put(f"{core}/test/test_b.jl", "using ReactiveKernels")
+    put("packages/Extra/test/test_added.jl", "using ReactiveKernelsPPL")
+    put("packages/Extra/test/test_user.jl", "using ReactiveKernelsUser")
+    pinned = commit("loads of a package from another repository")
+    for what, name, packages in (("a name in a string", "ReactiveKernels/test_a", ppl), ("an import", "Extra/test_added", f"Extra {ppl}"),
+            ("a dependency of a package here", "Extra/test_user", f"Extra {ppl} ReactiveKernelsUser"), ("nothing", "ReactiveKernels/test_b", "ReactiveKernels")):
+        code, text, out = planned(f'files = ["{name}"]'); check(f"the pinned PPL brings the packages here that it needs: {what}", code == 0 and out["packages"] == packages, text)
+    put("packages/Extra/test/test_added.jl", "using Test")
+    commit("only the comparison loads the pinned PPL")
+    code, text, out = planned(f'compare_with = "{pinned}"\nfiles = ["Extra/test_added"]')
+    check("the comparison's load of the pinned PPL brings them too", code == 0 and out["packages"] == f"Extra {ppl}", text)
+    put("packages/ReactiveKernelsPPL/Project.toml", 'name = "ReactiveKernelsPPL"\n[deps]\nReactiveKernelsHelp = "1"\n')
+    commit("a checkout that still holds the PPL")
+    code, text, out = planned(F("test_a")); check("the PPL of an older checkout says itself what it needs", code == 0 and out["packages"] == "ReactiveKernels ReactiveKernelsHelp ReactiveKernelsPPL", text)
     # The files of a job, on both commits.
     os.makedirs(f"{d}/bin"); open(f"{d}/bin/julia", "w").write(JULIA); os.chmod(f"{d}/bin/julia", 0o755)
     def ran(text, *args, plan=None, at_once=2):
