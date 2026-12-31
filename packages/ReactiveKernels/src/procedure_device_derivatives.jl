@@ -174,77 +174,97 @@ function _with_julias!(around, form)
     form
 end
 
-# At preparation, only a Base tuple projection can establish that a
-# different field is called. Never execute a getter to find a child.
-function _plain_projection(x, f, key)
-    family = x isa NamedTuple ? NamedTuple{fieldnames(typeof(x))} : NTuple{nfields(x),Any}
-    matches = Base._methods_by_ftype(Tuple{typeof(f),family,typeof(key)}, 1, _task_world())
-    matches !== nothing && length(matches) == 1 && only(matches).fully_covers && only(matches).method.module === Base
-end
-function _held_projection(ex, name, holder)
-    ex === name && return holder
-    Meta.isexpr(ex, (:., :ref), 2) || return nothing
-    x = _held_projection(ex.args[1], name, holder)
-    key = ex.args[2]
-    if ex.head === :.
-        x isa NamedTuple && key isa QuoteNode && key.value isa Symbol && isdefined(x, key.value) || return nothing
-        return _plain_projection(x, getproperty, key.value) ? getfield(x, key.value) : nothing
-    end
-    x isa Union{Tuple,NamedTuple} && key isa Int && 1 <= key <= nfields(x) || return nothing
-    _plain_projection(x, getindex, key) ? getfield(x, key) : nothing
-end
-
-# Inspect the emitted body, including inlined sources. The only use of
-# the holder in the let must bind the local that selects the callee.
-function _calls_other_child(stmt, name, holder)
-    Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol && stmt.args[1] !== name || return false
-    rhs = stmt.args[2]
-    Meta.isexpr(rhs, :let, 2) && _mention_count(rhs, name) == 1 || return false
-    bindings = filter(b -> Meta.isexpr(b, :(=), 2) && b.args[2] === name, _scope_let_bindings(rhs))
-    length(bindings) == 1 || return false
-    localname, call = only(bindings).args[1], rhs.args[2]
-    localname isa Symbol && Meta.isexpr(call, :call) && _mention_count(rhs, localname) == 2 || return false
-    child = _held_projection(first(call.args), localname, holder)
-    child isa PreparedKernel && !getfield(child, :asks)
-end
+# Follow arguments only as far as a call through bound data. A separate
+# call in the same expression can use other inputs. Rebinding may change
+# the value without changing the source or the original recipe.
 _holds_asking_kernel(x) = x isa PreparedKernel && getfield(x, :asks)
 _holds_asking_kernel(x::Union{Tuple,NamedTuple}) = any(i -> _holds_asking_kernel(getfield(x, i)), 1:nfields(x))
-# Only literal reads of other table entries can be ignored. A splice in
-# quoted code could also use the holder, hidden from _mention_count.
-function _other_constants(ex, i)
-    Meta.isexpr(ex, :$) && return false
-    slot = _constant_slot(ex)
-    slot === nothing || return slot != i
-    ex !== _CONSTANTS_ARG && (!(ex isa Expr) || all(a -> _other_constants(a, i), ex.args))
-end
-# A child can inspect an input even when the parent never does. Its Julia
-# entry also checks exemplars, after the procedure has loaded its inputs.
-# Use the current binding. Ignore a spare asking child if the only calls
-# select other kernels.
-function _bound_input_asks(parent)
-    for i in 1:min(nfields(parent.constants), nfields(parent.lowered_recipes))
-        getfield(parent.lowered_recipes, i).op isa _BoundConstant || continue
-        x = getfield(parent.constants, i)
-        _holds_asking_kernel(x) || continue
-        _uses_other_children(parent, i, x) || return true
+function _held_input_positions(c)
+    k = c.prepared
+    any(i -> getfield(k.lowered_recipes, i).op isa _BoundConstant && _holds_asking_kernel(getfield(k.constants, i)),
+        1:min(nfields(k.constants), nfields(k.lowered_recipes))) || return ()
+    ast = k.ast
+    Meta.isexpr(ast, :function, 2) || return nothing
+    signature, body = ast.args
+    Meta.isexpr(signature, :tuple) && length(signature.args) == length(c.inputs) + 2 &&
+        signature.args[1:2] == [_CONSTANTS_ARG, _CALLABLES_ARG] || return nothing
+    Meta.isexpr(body, :block) || return nothing
+    names = Dict{Symbol,Union{BitSet,Symbol}}()
+    for (i, port) in enumerate(@view signature.args[3:end])
+        name = _scope_name(port)
+        name isa Symbol && !haskey(names, name) || return nothing
+        names[name] = BitSet((i,))
     end
-    false
+    seen = BitSet()
+    _held_block(body, names, seen; outer = true) isa BitSet ? seen : nothing
 end
-function _uses_other_children(parent, i, x)
-    length(parent.ast.args) == 2 || return false
-    body = parent.ast.args[2]
-    Meta.isexpr(body, :block) && _plain_projection(parent.constants, getindex, i) || return false
-    at = findfirst(s -> Meta.isexpr(s, :(=), 2) && _constant_slot(s.args[2]) === i, body.args)
-    at === nothing && return false
-    name = body.args[at].args[1]
-    name isa Symbol || return false
-    for (j, stmt) in pairs(body.args)
-        j == at && continue
-        _other_constants(stmt, i) || return false
-        _mentions_symbol(stmt, name) || continue
-        j > at && _calls_other_child(stmt, name, x) || return false
+
+# Accept straight-line definitions only. A reassignment could change the
+# meaning of a later reference even outside a nested scope.
+function _held_block(body, names, seen; outer = false)
+    result = BitSet()
+    for (i, stmt) in pairs(body.args)
+        stmt isa LineNumberNode && continue
+        if Meta.isexpr(stmt, :local, 1)
+            decl = only(stmt.args)
+            name = _scope_name(decl)
+            name isa Symbol && !haskey(names, name) || return nothing
+            decl isa Symbol || decl.args[2] isa Union{GlobalRef,Type} || return nothing
+            result = BitSet()
+        elseif Meta.isexpr(stmt, :(=), 2)
+            name, rhs = stmt.args
+            name isa Symbol && !haskey(names, name) || return nothing
+            result = _held_sources(rhs, names, seen)
+            result === nothing && return nothing
+            names[name] = result
+        else
+            value = outer && i == length(body.args) && Meta.isexpr(stmt, :return, 1) ? only(stmt.args) : stmt
+            result = _held_sources(value, names, seen)
+            result === nothing && return nothing
+        end
     end
-    true
+    result
+end
+
+# A BitSet names positions in the emitted signature. :holder denotes a
+# possible asking child and nothing denotes a flow we cannot rule out.
+# Even literal table and field reads can dispatch differently after
+# preparation. Do not select a child by running or inspecting a getter.
+function _held_sources(ex, names, seen)
+    ex isa Symbol && return get(names, ex, nothing)
+    ex isa Expr || return BitSet()
+    _constant_slot(ex) === nothing || return :holder
+    _callable_slot(ex) === nothing || return BitSet()
+    if Meta.isexpr(ex, :block)
+        return _held_block(ex, names, seen)
+    elseif Meta.isexpr(ex, :let, 2)
+        inner = copy(names)
+        for binding in _scope_let_bindings(ex)
+            Meta.isexpr(binding, :(=), 2) || return nothing
+            name, rhs = binding.args
+            name isa Symbol || return nothing
+            from = _held_sources(rhs, inner, seen)
+            from === nothing && return nothing
+            inner[name] = from
+        end
+        return _held_sources(ex.args[2], inner, seen)
+    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
+           Meta.isexpr(ex, :ref, 2) && ex.args[2] isa Int
+        return _held_sources(ex.args[1], names, seen)
+    end
+    Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
+    f = first(ex.args)
+    target = _held_sources(f, names, seen)
+    target === :holder || f isa Union{GlobalRef,Function,Type} || _callable_slot(f) !== nothing || return nothing
+    from = BitSet()
+    for a in @view ex.args[2:end]
+        arg = _held_sources(a, names, seen)
+        # A helper receiving the holder itself can call it on any input.
+        arg isa BitSet || return nothing
+        union!(from, arg)
+    end
+    target === :holder && union!(seen, from)
+    from
 end
 
 # One that asks for the type of an array gets Julia's own. The code around may write into

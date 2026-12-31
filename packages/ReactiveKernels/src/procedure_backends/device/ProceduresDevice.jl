@@ -610,19 +610,28 @@ end
 # just as for one array shared by several slots.
 _asks_input(c) = false
 _asks_input(c::Mapped) = _asks_input(c.callee)
+# Positions in the call, or nothing when any input can be observed.
+_observed_positions(c) = _asks_input(c) ? nothing : ()
+_observed_positions(c::Mapped) = _observed_positions(c.callee)
 # A question in a separate call does not constrain a joined input. Follow
 # names that can refer to the same array, including parallel assignments and
 # loop-carried names. A call may return any one of its arguments.
 function _observed_inputs(p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
+    positions = IdDict{Procedures.Callee,Any}(c => _observed_positions(c) for c in callees(p))
+    isempty(functions) && all(x -> x !== nothing && isempty(x), values(positions)) && return observed, Set{Symbol}()
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
         for s in steps
             if s isa Call
-                if _asks_input(s.callee) || any(in(functions), s.inputs)
+                at = positions[s.callee]
+                if at === nothing || any(in(functions), s.inputs)
                     union!(observed, s.inputs)
+                else
+                    for i in at
+                        push!(observed, s.inputs[i])
+                    end
                 end
                 for n in s.outputs
                     append!(get!(Vector{Symbol}, sources, n), s.inputs)
