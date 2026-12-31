@@ -245,6 +245,8 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
             for runtime in (:portable, :exceptions)
                 library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
                 names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
+                # macOS writes each C name with one more underscore in front.
+                Sys.isapple() && (names = chopprefix.(names, "_"))
                 @test !isempty(names) && filter(name -> occursin(flagged, name), names) == String[]
                 # Nor does the portable library refer to the C++ runtime, so C
                 # exported from it needs only the C library (todo 0aiokqj):
@@ -270,7 +272,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
     # refuses. pocketfft divided its twiddle angle in it, for every transform
     # of either precision (snag cpp-fft-cbe-long-312f9ae7).
     @testset "no long double arithmetic" begin
-        clang = Sys.which("clang++")
+        clang = cpp_compiler("clang++")
         if clang === nothing || Sys.ARCH !== :x86_64
             @test_skip "the long double check needs clang++ on x86_64"
         else
