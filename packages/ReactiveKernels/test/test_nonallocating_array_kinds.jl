@@ -98,6 +98,23 @@ const KNOWN = Dict{Tuple{String,String},String}([
     [("Symmetric * number", "value, prepared at $from, called at $to") => PRODUCTS for from in "UL" for to in "UL"];
     [("Bidiagonal * number", "value, prepared at $from, called at $to") => PRODUCTS for (from, to) in ("UL", "LU")]])
 
+# Registered Enzyme (0.13.244, Julia 1.12.7) does not give the gradients listed here. It stops with this
+# error, or its slope of `u[1] .* (1:4)` is 0. Only that at the listed place counts as a broken check.
+# Enzyme's repair line `dogfood` with its own native library has to give every gradient.
+const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
+const WAYS = ("plain", "bound", "reused", "reused and bound")
+stops_with(T) = found -> found isa T
+no_slope(found) = found isa Tuple && iszero(last(found))
+const TYPES, ACTIVITY = Enzyme.Compiler.IllegalTypeAnalysisException, Enzyme.Compiler.EnzymeRuntimeActivityError
+const REGISTERED = Dict{Tuple{String,String},Function}([
+    [("active range", "gradient, $way") => no_slope for way in WAYS];
+    [("Diagonal in cells", "gradient, $way") => stops_with(TYPES) for way in WAYS];
+    [(name, "gradient, $way") => stops_with(T) for way in WAYS[3:4] for (name, T) in (
+        ("active Diagonal", TYPES), ("active triangular", ACTIVITY),
+        ("active static vector", Enzyme.Compiler.EnzymeRuntimeException))];
+    [(name, "gradient") => stops_with(TYPES) for name in ("sum", "sum, then product", "sum, then a dotted call")];
+    [(name, "gradient") => stops_with(ConcurrencyViolationError) for name in ("type", "type, then a product", "side")]])
+
 # The slope of plain Julia, by central differences. The kernels are polynomials of low degree.
 slope(f, u) = [(f(u .+ 1e-5 .* (eachindex(u) .== i)) - f(u .- 1e-5 .* (eachindex(u) .== i))) / 2e-5 for i in eachindex(u)]
 function gradient_of(k, u, args)
@@ -106,9 +123,21 @@ function gradient_of(k, u, args)
     # A second call, as the first fills what the later ones reuse.
     first(ad_value_and_gradient!(ad, g, u, args...)), g
 end
+# One prepared gradient at `u` for other arguments. An error of the preparation comes at every call.
+function prepared(k, u, exemplars...)
+    ad, g = try prepare_ad(k, REV, u, exemplars...; active = :u) catch e; e end, zero(u)
+    (args...) -> ad isa Exception ? throw(ad) : (first(ad_value_and_gradient!(ad, g, u, args...)), g)
+end
 right(value, want) = isapprox(value, want; rtol = 1e-7, atol = 1e-9)
 right(got::Tuple, want::Tuple) = right(got[1], want[1]) && isapprox(got[2], want[2]; rtol = 1e-6, atol = 1e-7)
 function check(name, what, got, want)
+    known = ENZYME_REPAIRED ? nothing : get(REGISTERED, (name, what), nothing)
+    if known !== nothing
+        found = try got() catch e; e end
+        known(found) || return @test right(found isa Exception ? throw(found) : found, want)
+        println("registered Enzyme | ", name, " | ", what)
+        return @test_broken false
+    end
     row = get(KNOWN, (name, what), nothing)
     row === nothing && return @test right(got(), want)
     println("known, ", row, " | ", name, " | ", what)
@@ -120,9 +149,9 @@ function check_ways(name, kernel, data::NamedTuple, f)
     want = f(u, x)
     by = slope(v -> f(v, x), u)
     free, bound = prepare(kernel; want = :total), prepare(kernel; want = :total, bound = data)
-    for (way, k, args) in (("plain", free, (x,)), ("bound", bound, ()),
-                           ("reused", prepare_nonallocating(free, u, x), (x,)),
-                           ("reused and bound", prepare_nonallocating(bound, u), ()))
+    ways = ((free, (x,)), (bound, ()), (prepare_nonallocating(free, u, x), (x,)),
+            (prepare_nonallocating(bound, u), ()))
+    for (way, (k, args)) in zip(WAYS, ways)
         check(name, "value, $way", () -> (k(u, args...); k(u, args...)), want)
         check(name, "gradient, $way", () -> gradient_of(k, u, args), (want, by))
     end
@@ -155,11 +184,11 @@ end
         order in ((1.0, 0.0, 1.0), (0.0, 1.0, 0.0))
     u, x = [0.4, -0.3, 0.7, 1.1], copy(x0)
     k = prepare_nonallocating(prepare(kernel; want = :total), u, x, first(order))
-    ad, g = prepare_ad(k, REV, u, x, first(order); active = :u), zero(u)
+    gradient = prepared(k, u, x, first(order))
     for c in order
         want = f(u, x, c)
         @test right(k(u, x, c), want)
-        @test right((first(ad_value_and_gradient!(ad, g, u, x, c)), g), (want, slope(v -> f(v, x, c), u)))
+        check(name, "gradient", () -> gradient(x, c), (want, slope(v -> f(v, x, c), u)))
     end
 end
 
@@ -195,11 +224,11 @@ end
     u = [0.4, -0.3, 0.7]
     f(u, x) = sum(sum(cell(u, t)) for t in x)
     k = prepare_nonallocating(prepare(kernel; want = :total), u, first(order))
-    ad, g = prepare_ad(k, REV, u, first(order); active = :u), zero(u)
+    gradient = prepared(k, u, first(order))
     for x in (order..., first(order))
         want = f(u, x)
         @test right(k(u, x), want)
-        @test right((first(ad_value_and_gradient!(ad, g, u, x)), g), (want, slope(v -> f(v, x), u)))
+        check(name, "gradient", () -> gradient(x), (want, slope(v -> f(v, x), u)))
     end
 end
 
