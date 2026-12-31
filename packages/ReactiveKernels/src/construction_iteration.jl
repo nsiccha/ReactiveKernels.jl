@@ -411,3 +411,6 @@ _nameof(@nospecialize(x)) = Base.inferencebarrier(nameof)(x)::Symbol
 
 """`parentmodule(x)`, dispatched at run time."""
 _parentmodule(@nospecialize(x)) = Base.inferencebarrier(parentmodule)(x)::Module
+
+"""`hasproperty(x, name)`, dispatched at run time. StructUtils extends `hasproperty`."""
+_hasproperty(@nospecialize(x), name::Symbol) = Base.inferencebarrier(hasproperty)(x, name)::Bool

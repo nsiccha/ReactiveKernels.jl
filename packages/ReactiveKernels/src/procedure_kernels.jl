@@ -199,7 +199,7 @@ function _replaced_inputs(p::Procedures.Procedure)
     found = Symbol[]
     walk(block) = for s in block
         s isa Procedures.ReplaceSlice && s.destination in p.inputs && !(s.destination in found) && push!(found, s.destination)
-        foreach(walk, Procedures.blocks(s))
+        _each(walk, Procedures.blocks(s))
     end
     walk(p.body)
     found

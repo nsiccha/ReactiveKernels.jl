@@ -6906,7 +6906,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     args = rhs.args[2:end]
     length(args) == length(explicit) || throw(ArgumentError(
         "endpoint application expects $(length(explicit)) explicit argument(s) " *
-        "($(join(string.(explicit), ", "))), got $(length(args))"))
+        "($(join(_runtime_broadcast(string, explicit), ", "))), got $(length(args))"))
     _all_of(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
         "endpoint application arguments must be named caller ports"))
     for name in implicit

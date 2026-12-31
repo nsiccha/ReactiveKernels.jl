@@ -552,7 +552,7 @@ _type_stability_choices(::Val{:unbound_names}) = (:warn, :error)
 function _type_stability_choice(setting::Val{S}, value) where {S}
     choices = _type_stability_choices(setting)
     value isa Symbol && value in choices && return value
-    throw(ArgumentError("`$S` must be one of $(join(repr.(choices), ", ")); " *
+    throw(ArgumentError("`$S` must be one of $(join(_runtime_broadcast(repr, choices), ", ")); " *
                         "got $(repr(value))"))
 end
 
@@ -580,7 +580,7 @@ function _type_stability_preference(setting::Val{S}) where {S}
         value = _load_preference(string(S), first(choices))
         value in choices || throw(ArgumentError(
             "the ReactiveKernels preference `$S` must be one of " *
-            "$(join(repr.(choices), ", ")); got $(repr(value))"))
+            "$(join(_runtime_broadcast(repr, choices), ", ")); got $(repr(value))"))
         Symbol(value)
     end
 end

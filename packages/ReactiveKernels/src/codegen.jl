@@ -3758,11 +3758,11 @@ Base.@nospecializeinfer function _plate_hoist_guard_call(
         callargs, callvalues, prepared_arguments, atomic, output_axes)
     visible = Set{Symbol}((_CALLABLES_ARG, _CONSTANTS_ARG))
     output_axes isa Symbol && push!(visible, output_axes)
-    foreach(a -> a isa Symbol && push!(visible, a), prepared_arguments)
-    foreach(a -> a isa Symbol && push!(visible, a), callargs)
+    _each(a -> a isa Symbol && push!(visible, a), prepared_arguments)
+    _each(a -> a isa Symbol && push!(visible, a), callargs)
     union!(visible, values(entered))
     # The preparation reads the plate's arguments as the body binds them.
-    foreach(a -> a isa Symbol && push!(visible, a), raw_arguments)
+    _each(a -> a isa Symbol && push!(visible, a), raw_arguments)
     for block in (computed, work)
         preparation = deferred === nothing ? Any[] : _needed_deferred(deferred, block)
         prepend!(block.args, preparation)
@@ -4961,13 +4961,13 @@ end
 
 # Whether some arm among `form`s runs work at its first taking cell.
 _plate_lane_form_runs_once(::Nothing) = false
-_plate_lane_form_runs_once(form) = hasproperty(form, :plan) ? !form.embedded :
+_plate_lane_form_runs_once(form) = _hasproperty(form, :plan) ? !form.embedded :
     _plate_lane_form_runs_once(form.then_arm) || _plate_lane_form_runs_once(form.else_arm)
 
 function _plate_lane_branch_slots!(runtime_ops, runtime_recipes, forms)
     side(form) = if form === nothing
         nothing
-    elseif !hasproperty(form, :plan)
+    elseif !_hasproperty(form, :plan)
         _plate_lane_branch_slots!(runtime_ops, runtime_recipes, form)
     else
         armplan = form.plan
@@ -5022,7 +5022,7 @@ end
 
 function _native_plate_inline_arm(entry, by_name, declarations)
     armplan = entry.plan
-    if hasproperty(entry, :ast)
+    if _hasproperty(entry, :ast)
         result = gensym(:arm_result)
         args = Any[first(by_name[port.name]) for port in armplan.have]
         return Expr(:block, _embedded_statements(entry.ast, args, result, entry.offset)...,
@@ -7566,7 +7566,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         if !isempty(own)
             append!(ahead, own)
             statements = Expr(:block)
-            foreach(i -> lower_head!(statements, i, false), own)
+            _each(i -> lower_head!(statements, i, false), own)
             # A guard evaluates operations: of a run that holds a plate or scan,
             # those ahead of it.
             called = Int[i for i in Iterators.takewhile(
@@ -7587,7 +7587,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 push!(invariants.args, Expr(:if, repeatable, statements))
             end
         end
-        region === nothing ? foreach(i -> lower_head!(invariants, i, true), run) :
+        region === nothing ? _each(i -> lower_head!(invariants, i, true), run) :
             lower_region!(invariants, nested.regions[region])
     end
 
@@ -7708,7 +7708,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     for (_, slot) in slotted
         push!(released, slot)
     end
-    nested === nothing || foreach(region -> append!(released, region.slots), nested.regions)
+    nested === nothing || _each(region -> append!(released, region.slots), nested.regions)
     # A plate that stores its cells with tables (`stores_cells`, above) gives
     # each slot of a value computed at every cell a table
     # (`_lane_cell_take!`, `_lane_cell_release!`): cell `k` of the next position
@@ -9913,7 +9913,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     for r in p.recipes
         owner = get(regions, r.id, 0)
         (owner == 0 || r.op isa _AuthoredPlateCellOp) && continue
-        foreach(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
+        _each(v -> value_regions[canon_id(g, v.id)] = owner, r.outputs)
     end
     placed_regions = Set{Int}()
     region_members(k) = k > 0 ? Int[k] : region_sets[k]
@@ -10495,7 +10495,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     recording === nothing || (recording.guard = nothing)
     _all_of(((group, pending),) -> length(pending) == length(group), cell_pending) ||
         error("internal: a group of plate cells was not lowered completely")
-    foreach(place_check!, pending_checks)
+    _each(place_check!, pending_checks)
     for (c, check_keys) in guarded_checks
         check_guard = foldl((a, b) -> Expr(:&&, a, b),
                             (copy(region_guards[k]) for k in check_keys))

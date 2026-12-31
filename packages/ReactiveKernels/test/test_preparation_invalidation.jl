@@ -9,7 +9,8 @@ using ReactiveKernels, Test
 # components (`Function`s) a `nameof` and a `parentmodule`. StaticArrays extends
 # `convert` to a `Vector`, FillArrays `all`, and CategoricalArrays `isequal`
 # between a level and a plain value. Tables extends `endswith` for its column
-# references. Each invalidated
+# references. JSON extends `foreach` and `lastindex`, StructUtils
+# `hasproperty`, and LMDB `mergewith!` and `merge!`. Each invalidated
 # lowering, `build_kernel` and gradient preparation from RK's image, so a
 # first small BRM model took minutes to its first gradient (snag
 # rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
@@ -126,6 +127,16 @@ shapes = Any[
         struct GuardColumn end
         Base.endswith(::GuardColumn, ::AbstractString) = false
     end,
+    "JSON foreach" => quote
+        struct GuardLazy end
+        Base.foreach(f, ::GuardLazy) = nothing
+    end,
+    "JSON lastindex" => :(Base.lastindex(::GuardLazy) = 0),
+    "StructUtils hasproperty" => :(Base.hasproperty(::GuardLazy, ::Symbol) = false),
+    "LMDB mergewith!" =>
+        :(Base.mergewith!(combine, d::GuardDict{K,V}, others::AbstractDict...) where {K,V} = d),
+    "LMDB merge!" =>
+        :(Base.merge!(d::GuardDict{K,V}, others::AbstractDict...) where {K,V} = d),
     # ReactiveKernels' own functions that its extensions, ReactiveKernelsPPL
     # and ReactiveKernelsDistributionKernels add methods to.
     ("ReactiveKernels " * String(f) =>
@@ -152,7 +163,7 @@ end
         _, name, methods = split(line, '\t')
         dropped[name] = methods
     end
-    @test length(dropped) == 24
+    @test length(dropped) == 29
     # The probe sees RK's own invalidated method instances at all.
     @test occursin("ReactiveKernels._any_of", get(dropped, "control", ""))
     for (name, methods) in dropped

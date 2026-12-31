@@ -89,10 +89,10 @@ function _pr_source_constants(x)
             _pr_source_literal(ref) === nothing || return ref
         end
     elseif x.head === :curly
-        literals = map(_pr_source_literal, args)
-        if all(!isnothing, literals) && something(first(literals)) isa UnionAll
+        literals = _vector(_pr_source_literal, Any, args)
+        if _all_of(!isnothing, literals) && something(first(literals)) isa UnionAll
             try
-                return QuoteNode(Core.apply_type(map(something, literals)...))
+                return QuoteNode(Core.apply_type(_vector(something, Any, literals)...))
             catch err
                 err isa Union{TypeError,ArgumentError} || rethrow()
             end

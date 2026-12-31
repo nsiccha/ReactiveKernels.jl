@@ -584,7 +584,9 @@ function callees(p::Procedure)
     found = Callee[]
     walk(block) = for s in block
         s isa Call && !any(c -> c === s.callee, found) && push!(found, s.callee)
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found
@@ -605,7 +607,9 @@ function argument_types(p::Procedure, callee::Callee)
             k = findfirst(known -> length(known) == length(types), found)
             k === nothing ? push!(found, types) : (found[k] = Any[typejoin(found[k][i], types[i]) for i in eachindex(types)])
         end
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found
@@ -648,7 +652,9 @@ function error_sites(p::Procedure)
     found = ErrorSite[]
     walk(block) = for s in block
         append!(found, sites(s))
-        foreach(walk, blocks(s))
+        for inside in blocks(s)
+            walk(inside)
+        end
     end
     walk(p.body)
     found

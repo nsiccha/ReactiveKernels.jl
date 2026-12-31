@@ -1103,7 +1103,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(values, value)
         end
         available = (r.inputs..., values...)
-        inputs = hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
+        inputs = _hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
         root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
@@ -1482,7 +1482,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
                     arm.cost, arm.candidates)
     flag_values = Value[flags[q.id] for q in residual if haskey(held, q.id)]
-    cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)..., flag_values...],
+    cut = _partial_subplan(template, Value[arm.have..., _vector(mapped, Value, frontier)..., flag_values...],
                           Value[mapped(v) for v in arm.want], recipes)
     native = _partial_arm_function(cut)
     slots = _vector(v -> positions[v.name::Symbol], Int, arm.have)
@@ -1901,7 +1901,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         bound_types, excluded, readable, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
-    merge!(speculative, nested_speculative, literal_nodes)
+    merge!(speculative::Dict{Int,Any}, nested_speculative, literal_nodes)
     # What the step of a scan in the cell computes from bound data.
     inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)

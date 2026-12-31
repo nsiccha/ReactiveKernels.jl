@@ -106,7 +106,7 @@ function _scoped_names!(found::Set{Symbol}, node)
             scoped === nothing || _scoped_target!(found, first(scoped))
         end
     end
-    foreach(arg -> _scoped_names!(found, arg), node.args)
+    _each(arg -> _scoped_names!(found, arg), node.args)
     found
 end
 _scoped_target!(found::Set{Symbol}, statement::Expr) =
