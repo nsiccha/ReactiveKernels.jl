@@ -8,6 +8,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
 import ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module In64
 const T = Float64
@@ -100,7 +101,7 @@ end
 end
 
 # One call of a gradient in the form that runs on a GPU, and what a second one allocates.
-@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(g, q::V, k::Int) where {T,V<:Vector{T}}
     once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :k => Int], outputs = (:lp, :slope),
         body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :k))])

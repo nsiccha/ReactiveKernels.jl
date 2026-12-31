@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module In64
 const T = Float64
@@ -84,7 +85,7 @@ end
 end
 
 # One call of a gradient in the form that runs on a GPU, and what a second one allocates.
-@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(kernel, q::V, data) where {T,V<:Vector{T}}
     g = slope_of(kernel, data)
     second = kernel.have_names[2]

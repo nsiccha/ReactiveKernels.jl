@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions, ReactiveKernelsJS
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 # In a module, since it has an `allocated` of its own.
 module Differences
 using Test
@@ -45,7 +46,7 @@ function compare(kernel, q::Vector{T}, data...; step = cbrt(eps(T))) where {T}
         like_enzyme((given,), (last(theirs),), (true_ones,); tolerance = 64eps(T), known)
 end
 
-allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+allocated(f, args...) = kept_bytes(f, args...)
 
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
         :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :all_keywords_given, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
@@ -62,7 +63,7 @@ end
 end
 
 # One call of a gradient in the form that runs on a GPU, and what a second one allocates.
-@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(g, q::V, y::Y) where {V,Y}
     once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => Y], outputs = (:lp, :slope),
         body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))])

@@ -127,8 +127,6 @@ end
 
 # The value and a copy of the gradient: both ways write into memory they use again.
 outcome_of(f, args) = (r = Base.invokelatest(f, args...); (r[1], copy(r[2])))
-used(r::Tuple) = @inbounds r[1] + r[2][1]
-used(r::Number) = r
 
 # --- is it right --------------------------------------------------------------------------
 
@@ -157,15 +155,15 @@ end
 
 # --- how fast ---------------------------------------------------------------------------------
 
-const SINK = Ref(0.0)
+include("../test/kept_bytes.jl")     # a call that stays a call, and its bytes, both with the result kept
 @noinline function block(f::F, args::A, calls) where {F,A}
     t = time_ns()
     for _ in 1:calls
-        SINK[] += used(f(args...))
+        Base.donotdelete(kept_call(f, args))
     end
     (time_ns() - t) / calls
 end
-bytes(f::F, args::A) where {F,A} = (f(args...); f(args...); @allocated f(args...))
+bytes(f, args) = kept_bytes(f, args...)
 function in_turn(fs, args; seconds = 0.6)
     foreach(f -> block(f, args, 1), fs)
     # The best of several, as one bad estimate would give blocks that are too short.
