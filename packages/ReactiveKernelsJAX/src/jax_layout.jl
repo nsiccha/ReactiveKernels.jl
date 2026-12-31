@@ -596,8 +596,9 @@ function _jax_layout_arguments(ctx::_JaxContext, inputs, mapped, ragged)
         if ragged[i]
             if mapped[i] && _jax_ragged(v.T) && !_jax_tuple_valued(v.T) && eltype(eltype(v.T)) <: Number
                 key = _jax_rows_key(ctx, v.extent::String)
-                if key === nothing
-                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, v.extent), nothing)
+                for rows in _jax_row_names(ctx, v.extent)
+                    key === nothing || break
+                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, rows), nothing)
                 end
                 push!(found, (position, key))
             end

@@ -249,8 +249,8 @@ end
 # The prepared (lengths, selector) pairs whose broadcast gives the row lengths
 # `extent` of a plate's output, as that plate recorded them, or `nothing`.
 function _jax_row_sources(ctx, extent::AbstractString)
-    for scope in _jax_scope_chain(ctx.scope)
-        sources = get(ctx.mod.helper_names, (:row_sources, scope, extent), nothing)
+    for rows in _jax_row_names(ctx, extent), scope in _jax_scope_chain(ctx.scope)
+        sources = get(ctx.mod.helper_names, (:row_sources, scope, rows), nothing)
         sources === nothing || return sources
     end
     nothing
@@ -277,16 +277,19 @@ end
 # Rows a plate computed are read as the row layout `prepare_data` builds from
 # the prepared rows they broadcast.
 function _jax_selected_row_operands(ctx, extent::AbstractString)
-    selected = get(ctx.scope.selected_lengths, extent, nothing)
-    if selected === nothing
-        m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", extent)
-        m === nothing && return nothing
-        selected = (String(m.captures[1]), String(m.captures[2]), "")
+    for name in _jax_row_names(ctx, extent)
+        selected = get(ctx.scope.selected_lengths, name, nothing)
+        if selected === nothing
+            m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", name)
+            m === nothing && continue
+            selected = (String(m.captures[1]), String(m.captures[2]), "")
+        end
+        rows, index, _ = selected
+        lengths = _jax_padded_row_key(ctx, rows)
+        indices = get(ctx.scope.prepared_keys, index, nothing)
+        lengths === nothing || indices === nothing || return [lengths, indices]
     end
-    rows, index, _ = selected
-    lengths = _jax_padded_row_key(ctx, rows)
-    indices = get(ctx.scope.prepared_keys, index, nothing)
-    lengths === nothing || indices === nothing ? nothing : [lengths, indices]
+    nothing
 end
 
 # A padded value gathered by a one-based row selector (`x[index - 1]`) is

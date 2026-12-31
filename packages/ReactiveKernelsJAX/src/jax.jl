@@ -17853,6 +17853,12 @@ end
 # Rows of a plate that repeats a one-entry argument are recorded with the row lengths
 # they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
 _jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+# The names under which the rows of `extent` are recorded: their own, and that of the row
+# lengths which a plate only repeats in them.
+function _jax_row_names(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    length(rows) == 1 && only(rows) != extent ? String[extent, only(rows)] : String[extent]
+end
 # The prepared lengths of the rows of `extent`, or of the one row that a plate repeats
 # in them.
 function _jax_rows_key(ctx, extent::AbstractString)

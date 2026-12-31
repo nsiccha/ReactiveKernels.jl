@@ -326,8 +326,10 @@ end
     @test src.text == emit(larger).text
     @test occursin(" = _rk_ragged_lane_sum(", src.text)
     # The sum reads the selected rows' lengths as the projected field's,
-    # which the subject plate computes.
-    @test occursin(r"jnp\.broadcast_arrays\(\w+, plate_lengths\w*\[1\]\[which - 1\]\)", plain_reads(src.text))
+    # which the subject plate computes. The next plate gives every cell its own,
+    # as it could repeat one of them.
+    @test occursin(r"plate_rows = _rk_broadcast_cell_axis\(plate_lengths\w*\[1\], \w+\)", src.text)
+    @test occursin(r"jnp\.broadcast_arrays\(\w+, plate_rows\[which - 1\]\)", plain_reads(src.text))
     # `prepare_data` builds those rows' layout from the prepared rows they
     # broadcast and proves the sum's lengths from it.
     @test occursin(r"= _rk_prepare_row_layout\(_rk_prepared\[\"base_lengths\"\], _rk_prepared\[\"subject\"\], _rk_prepared\[\"t_lengths\"\], _rk_prepared\[\"subject\"\]\)", src.text)
