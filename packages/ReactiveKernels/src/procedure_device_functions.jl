@@ -537,7 +537,7 @@ function _device_source_callee(c, calls, externals)
     else
         _device_source_kernel!(known, seen, _device_prepared(f), calls)
     end
-    _device_binding(f, known)
+    _device_binding(f, _with_called!(known, c))
 end
 function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
     # The type of a call names a derivative rule, but not the plan of its loops.

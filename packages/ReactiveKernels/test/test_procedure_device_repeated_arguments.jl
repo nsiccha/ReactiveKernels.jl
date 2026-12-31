@@ -135,6 +135,9 @@ call_it(k, q) = k(q)
 @kernel by_helper(q::AbstractVector{Float64}, f) = begin
     out::Float64 = call_it(f.a, q)
 end
+@kernel beside_numbers(q::AbstractVector{Float64}, y::AbstractVector{Float64}, k::Int, f) = begin
+    out::Float64 = f.a(q) + k * sum(y)
+end
 struct NoGetter end
 struct LaterGetter end
 const visits = Ref(0)
@@ -146,13 +149,23 @@ bound_to(spec, f) = KernelCallee(spec; have = (:q,), want = :out, bound = (; f),
 # The branch can replace the view, so the method needs an array of its own for `q`.
 replaced(c) = Procedure(:replaced; inputs = [:q => typeof(v), :other => typeof(w), :on => Bool], outputs = (:a,),
     types = (; a = Float64, flag = Bool), body = [Call(:flag, counted, :on), If(:flag, [Assign(:q, :other)]), Call(:a, c, :q)])
+# This one needs no copy.
+as_given(c) = Procedure(:as_given; inputs = [:q => typeof(v), :on => Bool], outputs = (:a,),
+    types = (; a = Float64, flag = Bool), body = [Call(:flag, counted, :on), Call(:a, c, :q)])
+# What `prepare_device` takes for a graphics card: it gives no `Array`.
+a_card(x) = view(x, axes(x)...)
+on_julias(p) = any(f -> f isa PD.OnJulias, PD.device_callees(p))
 refused(f) = (visits[] = 0; try f(); "" catch e; e isa ProcedureError ? sprint(showerror, e) : rethrow() end)
 const NEEDS_A_COPY = "needs its own copy of input `q`"
 
 @testset "a kernel that is bound and not called does not count" begin
     inner = bound_to(by_name, (; a = plain, spare = asker)).prepared
-    for c in (bound_to(by_name, (; a = plain, spare = asker)), bound_to(by_index, (plain, asker)), bound_to(by_name, (; a = inner)))
+    # These numbers add nothing.
+    numbers_too = KernelCallee(beside_numbers; have = (:q,), want = :out, bound = (; y = [0.5, -0.5], k = 2, f = (; a = plain, spare = asker)), results = (Float64,))
+    for c in (bound_to(by_name, (; a = plain, spare = asker)), bound_to(by_index, (plain, asker)), bound_to(by_name, (; a = inner)), numbers_too)
         p = replaced(c)
+        # The kernel stays in the slot's storage, so it takes nothing from the heap and runs on a card.
+        @test !on_julias(p) && !on_julias(as_given(c))
         one = prepare_nonallocating(p)
         m = prepare_device(p, 1; storage = storage_bound(p, v, w, true))
         for (on, want) in ((true, 9.0), (false, 6.0))
@@ -164,6 +177,14 @@ const NEEDS_A_COPY = "needs its own copy of input `q`"
             visits[] = 0
             launch!(m, numbers, (out,), (Shared(v), Shared(w), on))
             @test numbers == [0] && out == [want] && visits[] == 1
+            given = (Shared(v), Shared(w), on)
+            bytes(one, args), launch_bytes(m, numbers, (out,), given)
+            @test bytes(one, args) == 0 && launch_bytes(m, numbers, (out,), given) == 0
+            # With `derivatives`, both sets of buffers are views.
+            card = prepare_device(p, 1; storage = storage_bound(p, v, w, true), derivatives = true, to = a_card)
+            numbers, out = [-1], [NaN]
+            launch!(card, numbers, (out,), given)
+            @test numbers == [0] && out == [want]
         end
         @test all(last.(storage_bound(p, v, w, true)) .>= last.(storage_needed(p, v, w, true)))
         # The check is settled when the method is compiled.
@@ -185,6 +206,7 @@ end
     @test typeof(quiet) === typeof(loud) && !quiet.asks && loud.asks
     unsettled = (bound_to(by_name, loose), bound_to(by_helper, (; a = plain, spare = asker)), bound_to(by_name, (; a = quiet, spare = loud)))
     for c in (called..., unsettled...)
+        @test on_julias(as_given(c))
         p = replaced(c)
         @test interpret(p, v, w, true) == 9.0
         m = prepare_device(p, 1; storage = [T => 64 for T in PD.storage_types(p)])
@@ -198,7 +220,8 @@ end
 @testset "a getter that is defined later is noticed" begin
     f = (; a = plain, spare = asker, mark = LaterGetter())
     p, other = replaced(bound_to(by_name, f)), replaced(bound_to(by_name, (; a = plain, spare = asker, mark = NoGetter())))
-    one = prepare_nonallocating(p)
+    one, held = prepare_nonallocating(p), prepare_nonallocating(as_given(bound_to(by_name, f)))
+    @test held(v, true) == 6.0
     m = prepare_device(p, 1; storage = storage_needed(p, v, w, true))
     launched(out = [NaN]) = (launch!(m, [-1], (out,), (Shared(v), Shared(w), true)); only(out))
     @test one(v, w, true) == launched() == 9.0
@@ -207,6 +230,9 @@ end
         for run in (() -> one(v, w, true), launched, () -> prepare_nonallocating(p)(v, w, true))
             @test occursin(NEEDS_A_COPY, refused(run)) && visits[] == 0
         end
+        # Where nothing is copied, the kernel that is called now gets the caller's own array.
+        visits[] = 0
+        @test held(v, true) == 6.0 && visits[] == 1
         @test prepare_nonallocating(other)(v, w, true) == 9.0
     end
 end

@@ -19,6 +19,7 @@ struct OnJulias{F}
     by_place::Bool
 end
 OnJulias(f, why) = OnJulias(f, why, false)
+@inline _check_form(f::OnJulias, reads) = nothing
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
 # The conversion of argument `i`, unless it is one that is converted already.
 function _converted(names, pairs, i)

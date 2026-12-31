@@ -183,6 +183,10 @@ function _device_function(p::Procedure, sliced)
     observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
+    for (k, c) in enumerate(callees(p))
+        reads = _form_reads(c)
+        reads === nothing || push!(body, Expr(:call, _own(:_check_form), Expr(:ref, :callees, k), reads))
+    end
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
         if haskey(copied, n)
@@ -717,6 +721,13 @@ struct _LiteralRead{T,K} end
     Core.Compiler.return_type(_read_literally, Tuple{typeof(read),T}) === fieldtype(T, K)
 @inline _as_prepared(::Tuple{}) = true
 @inline _as_prepared(reads::Tuple) = _as_prepared(first(reads)) && _as_prepared(Base.tail(reads))
+
+# The literal reads that a callee's code for the arena relies on, or `nothing`. Before the first
+# step, a method whose reads have changed since starts again with Julia's own arrays.
+_form_reads(c) = nothing
+_form_reads(c::Mapped) = _form_reads(c.callee)
+@inline _check_form(f, reads) = _as_prepared(reads) ? nothing : _needs_julias("a kernel that is bound to one that asks for the type of an array can call it since a later definition")
+@inline _check_form(f::MappedFunction, reads) = _check_form(f.f, reads)
 
 # The inputs that a kernel can see, and those of them that the method copies. For a
 # copied one that is seen only if a literal read has changed, those reads are given.

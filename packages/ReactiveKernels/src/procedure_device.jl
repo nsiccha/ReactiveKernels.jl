@@ -896,7 +896,7 @@ function _kernel_binding(k, original, known, retry)
     form
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
-ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
+ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c, _with_called!(IdDict{Any,Any}(), c))
 ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
 ProceduresDevice._observed_positions(c::KernelCallee) = _held_input_positions(c.prepared, length(c.inputs))
 ProceduresDevice._positions_as_prepared(c::KernelCallee, reads) = _held_input_positions(c.prepared, length(c.inputs), reads)
@@ -925,7 +925,7 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
         processor && !retry && T === Any &&
             return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state", true)
     end
-    _device_binding(c, known, retry)
+    _device_binding(c, _with_called!(known, c), retry)
 end
 function _input_function_asks(@nospecialize(T), known, captured = false)
     if T <: Function

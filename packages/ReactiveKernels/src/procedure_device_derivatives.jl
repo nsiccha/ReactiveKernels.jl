@@ -185,8 +185,10 @@ function _holds_asking_child(k)
         1:min(nfields(k.constants), nfields(k.lowered_recipes)))
 end
 # With `reads`, a call of the kernel that literal reads of the bound data select
-# sees what that kernel does, and these reads are added.
-function _held_input_positions(k, n, reads = nothing)
+# sees what that kernel does, and these reads are added. `calls` gets the kernels
+# that are called so, and whether one that asks can be called.
+_calls_of_held() = (; kernels = Base.IdSet{Any}(), asking = Ref(false))
+function _held_input_positions(k, n, reads = nothing, calls = _calls_of_held())
     k.asks && return nothing
     _holds_asking_child(k) || return ()
     ast = k.ast
@@ -201,7 +203,7 @@ function _held_input_positions(k, n, reads = nothing)
         name isa Symbol && !haskey(names, name) || return nothing
         names[name] = BitSet((i,))
     end
-    seen = (; positions = BitSet(), prior_call = Ref(false), reads = reads === nothing ? nothing : Any[], k.constants)
+    seen = (; positions = BitSet(), prior_call = Ref(false), reads = reads === nothing ? nothing : Any[], calls, k.constants)
     _held_block(body, names, seen; outer = true) isa BitSet || return nothing
     reads === nothing || append!(reads, seen.reads)
     seen.positions
@@ -228,9 +230,29 @@ function _settled_positions(x::_BoundRead, n, seen)
     seen.reads !== nothing && x.reads !== nothing && x.value isa PreparedKernel || return nothing
     _holds_asking_kernel(seen.constants, k -> k isa typeof(x.value) && k !== x.value) && return nothing
     within = Any[]
-    at = _held_input_positions(x.value, n, within)
-    at === nothing || append!(seen.reads, x.reads, within)
+    at = _held_input_positions(x.value, n, within, seen.calls)
+    at === nothing && return nothing
+    append!(seen.reads, x.reads, within)
+    push!(seen.calls.kernels, x.value)
     at
+end
+# The held kernels that `k` calls, where it holds one that asks and calls none that does,
+# or `nothing`. That is so as long as the literal reads that are added give the same.
+function _called_beside_asking(k, n, reads)
+    !k.asks && _holds_asking_child(k) || return nothing
+    calls = _calls_of_held()
+    _held_input_positions(k, n, reads, calls) === nothing || calls.asking[] ? nothing : calls.kernels
+end
+# Such a kernel can run in the arena: the start of a method checks the reads (`_check_form`).
+# So only the callee of a method gets this, and not a density or a called child.
+function _with_called!(known, c)
+    called = c isa KernelCallee ? _called_beside_asking(c.prepared, length(c.inputs), Any[]) : nothing
+    called === nothing || (known[_called_beside_asking] = called)
+    known
+end
+function ProceduresDevice._form_reads(c::KernelCallee)
+    reads = Any[]
+    _called_beside_asking(c.prepared, length(c.inputs), reads) === nothing ? nothing : Tuple(unique(reads))
 end
 
 # Accept straight-line definitions only. A reassignment could change the
@@ -300,12 +322,18 @@ function _held_sources(ex, names, seen)
     from, given = BitSet(), BitSet[]
     for a in @view ex.args[2:end]
         arg = _held_sources(a, names, seen)
+        # Bound numbers hold no kernel.
+        if arg isa _BoundRead && arg.reads !== nothing && seen.reads !== nothing && arg.value isa Union{Number,AbstractArray{<:Number}}
+            append!(seen.reads, arg.reads)
+            arg = BitSet()
+        end
         # A helper receiving the holder itself can call it on any input.
         arg isa BitSet || return nothing
         push!(given, arg)
         union!(from, arg)
     end
-    at = target isa _BoundRead ? something(_settled_positions(target, length(given), seen), eachindex(given)) : ()
+    at = target isa _BoundRead ? _settled_positions(target, length(given), seen) : ()
+    at === nothing && (seen.calls.asking[] = true; at = eachindex(given))
     if !isempty(at)
         # A previous helper can have stored another input in a container
         # that reaches this call, even if it returned nothing.
@@ -320,6 +348,12 @@ end
 # the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
     known = _known_within(around)
+    beside = called ? nothing : get(around, _called_beside_asking, nothing)
+    if beside !== nothing
+        # One that the kernel around never calls has no say in its form.
+        !(k in beside) && _holds_asking_kernel(k) && return nothing
+        known[_called_beside_asking] = beside
+    end
     form = _DeviceKernel(k, known)
     _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
     if !_asks_for_types(k)
