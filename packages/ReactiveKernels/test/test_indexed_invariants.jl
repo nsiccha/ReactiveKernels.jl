@@ -613,25 +613,33 @@ end
     end
 end
 
-# Check the number actually read by the threshold comparison, including in
-# the body of a retained plate. An unused constant would not suffice.
-function bound_counts!(counts, constants, x)
-    x isa ReactiveKernels._PlateProgram && return bound_counts!(counts, constants, x.ast)
-    x isa Expr && !(x.head in (:quote, :inert)) || return counts
-    if Meta.isexpr(x, :call, 3) && first(x.args) == GlobalRef(Base, :>=)
+# A retained plate can receive the count and the table buffers as arguments.
+# Resolve those arguments on a copy for inspection.
+function table_body(k)
+    body = ReactiveKernels._inline_plate_programs(k.ast;
+        expand = (node, call, declared) -> ReactiveKernels._inline_plate_program(call, declared))
+    @test !ReactiveKernels._has_plate_programs(body)
+    body
+end
+
+function bound_counts(k)
+    counts = Any[]
+    comparisons = 0
+    ReactiveKernels._index_run_visit(table_body(k)) do x
+        ReactiveKernels._index_run_call(x, GlobalRef(Base, :>=), 2) || return
+        comparisons += 1
         slot = ReactiveKernels._constant_slot(x.args[2])
-        slot === nothing || push!(counts, constants[slot])
+        slot === nothing || push!(counts, k.constants[slot])
     end
-    foreach(a -> bound_counts!(counts, constants, a), x.args)
+    @test comparisons > 0
     counts
 end
-bound_counts(k) = bound_counts!(Any[], k.constants, k.ast)
 counts_rows(k) = occursin("indexed_reads#", sprint(show, code_expr(k; cells=true)))
 
 # On a new non-allocating reader each table slot starts empty. After one
 # call only the tables that were filled have a buffer.
 function table_buffer_sizes(k)
-    definitions = ReactiveKernels._nonalloc_table_definitions(k.ast)
+    definitions = ReactiveKernels._nonalloc_table_definitions(table_body(k))
     sizes = Int[]
     for expr in values(definitions)
         ReactiveKernels._index_run_call(expr, GlobalRef(ReactiveKernels, :_indexed_map), 3) ||
@@ -672,7 +680,7 @@ end
         @test reused.f === kept.f
         expected, slope = reference_gradient(p[:, 2:2], events, false)
         for reader in (k, reused)
-            @test bound_counts(reader) == [total]
+            @test only(bound_counts(reader)) === total
             @test !counts_rows(reader)
             @test ReactiveKernels._indexed_data_safe((reader.constants, p))
             @test table_depths!(Int[], reader.ast) == [0, 0]
@@ -684,7 +692,7 @@ end
         actual, gradient = ad_value_and_gradient(ad, p)
         @test actual ≈ expected
         @test gradient ≈ hcat(zero(slope), slope)
-        @test bound_counts(original) == bound_counts(kept) == [99]
+        @test only(bound_counts(original)) === only(bound_counts(kept)) === 99
         @test original(p) ≈ reference(p[:, 2:2], a, false)
         @test kept(p) ≈ original(p)
     end
@@ -697,7 +705,7 @@ end
         reused = prepare_nonallocating(grouped, p)
         value, slope = reference_gradient(p[:, 2:2], events, false)
         for reader in (grouped, reused)
-            @test bound_counts(reader) == [5n]
+            @test only(bound_counts(reader)) === 5n
             @test !counts_rows(reader)
             @test ReactiveKernels._indexed_data_safe((reader.constants, p))
             @test reader(p) ≈ value
