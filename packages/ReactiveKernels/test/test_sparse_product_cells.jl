@@ -38,6 +38,26 @@ end
     return terms
 end
 
+@kernel two_products(b::AbstractVector{Float64}, c::AbstractVector{Float64}, Z,
+                     g::Vector{Int}) = begin
+    left = Z * b
+    right = Z * c
+    terms = plate(g) do i
+        -(left[i] - right[i])^2 / 2
+    end
+    return terms
+end
+
+# `w` is computed once at binding and kept with the kernel, beside the factor's row index.
+@kernel stored_beside(b::AbstractVector{Float64}, Z, d::Vector{Float64}, g::Vector{Int}) = begin
+    w = exp.(d)
+    mu = Z * b
+    terms = plate(g) do i
+        -mu[i]^2 / 2
+    end
+    return terms, w
+end
+
 # The product inside a larger expression keeps its row form and reads whole.
 @kernel dotted_effects(b::AbstractVector{Float64}, Z, a::Float64, g::Vector{Int},
                        y::Vector{Float64}) = begin
@@ -174,12 +194,117 @@ end
     cache = PreparationCache()
     kernels = [ready(cache, spec, eta; have = (:eta, :L, :cell, :y, :i), want = :terms_cell,
                      bound = (; L, cell, y)) for L in factors]
+    for k in (2, 3, 5)
+        @test kernels[k].ast === first(kernels).ast
+        @test kernels[k].f === first(kernels).f
+    end
+    # Neither the dimensions nor the stored pattern belong to the program.
+    wide = sparse([1, 6, 8], [2, 1, 7], [1.0, 3.0, 2.0], 8, 7)
+    x = vcat(eta, ones(1, 4))
+    changed = ready(cache, spec, x; have = (:eta, :L, :cell, :y, :i), want = :terms_cell,
+                    bound = (; L = wide, cell, y))
+    @test changed.ast === first(kernels).ast
+    for i in eachindex(cell)
+        @test changed(x, i) ≈ -((wide * x)[cell[i]] - y[i])^2 / 2
+    end
     for (L, kernel) in zip(factors, kernels), i in eachindex(cell)
         @test kernel(eta, i) ≈ -((L * eta)[cell[i]] - y[i])^2 / 2
     end
+    if first(kernels) isa PreparedKernel
+        for j in (1, 2, 3, 5)
+            kernel = kernels[j]
+            row = only(r for r in kernel.lowered_recipes if
+                       r.op isa ReactiveKernels._BoundConstant &&
+                       r.op.value isa ReactiveKernels._CellSparseRows)
+            @test row.op.value.matrix === factors[j]
+            @test any(v -> v === row.op.value, kernel.constants)
+        end
+        @test partition_footprint(changed, x, 1).eta == [2, 9, 16, 23]
+    end
+end
+
+@testset "two products share one row index per binding" begin
+    RK = ReactiveKernels
+    cache = PreparationCache()
+    spec = plate_cell(two_products, :terms; index = :i, locality = :error)
+    b, c = [0.1, 0.2, 0.3, 0.4], [1.0, -0.5, 0.3, -0.1]
+    g = collect(1:4)
+    factors = (sparse(blocks(4)), spdiagm(1 => [2.0, -3.0, 4.0]))
+    kernels = [prepare!(cache, spec; have = (:b, :c, :Z, :g, :i), want = :terms_cell,
+                        bound = (; Z, g)) for Z in factors]
+    @test kernels[1].ast === kernels[2].ast
+    for (Z, k) in zip(factors, kernels)
+        @test only(v for v in k.constants if v isa RK._CellSparseRows).matrix === Z
+        for i in g
+            @test k(b, c, i) == -((Z * b)[i] - (Z * c)[i])^2 / 2
+        end
+    end
+end
+
+@testset "a result stored at binding beside a sparse factor: $way" for (way, ready) in (
+        ("ordinary", identity), ("non-allocating", k -> prepare_nonallocating(k, ones(4), 1)))
+    RK = ReactiveKernels
+    cache = PreparationCache()
+    spec = plate_cell(stored_beside, :terms; index = :i)
+    b, g = [0.1, 0.2, 0.3, 0.4], collect(1:4)
+    data = ((; Z = sparse(blocks(4)), d = [1.0, 2.0], g),
+            (; Z = spdiagm(1 => [2.0, -3.0, 4.0]), d = [3.0, 4.0, 5.0], g))
+    kernels = [ready(prepare!(cache, spec; have = (:b, :Z, :d, :g, :i),
+                              want = (:terms_cell, :w), bound)) for bound in data]
+    @test kernels[2].ast === kernels[1].ast
+    @test kernels[2].f === kernels[1].f
+    ordinary = first(kernels) isa PreparedKernel
+    for k in kernels
+        @test any(v -> v isa RK._BoundStorage, k.constants)
+        ordinary && @test any(v -> v isa RK._CellSparseRows, k.constants)
+    end
+    for _ in 1:2, (bound, k) in zip(data, kernels), i in g
+        term, w = k(b, i)
+        expected = -(bound.Z * b)[i]^2 / 2
+        # The row index adds as SparseArrays does, to the last digit. A
+        # non-allocating cell adds its row in a loop that rounds every product,
+        # which SparseArrays no longer does since Julia 1.12.
+        if ordinary
+            @test term == expected
+        else
+            @test term ≈ expected
+        end
+        @test w == exp.(bound.d)
+        # An ordinary call gives the caller an array of its own. A
+        # non-allocating one lends the stored array.
+        ordinary && fill!(w, NaN)
+    end
+end
+
+@testset "a derived constant needs its own binding computation" begin
+    RK = ReactiveKernels
+    matrix = sparse(blocks(4))
+    rows = RK._cell_sparse_rows(matrix)
+    input = RK.Recipe(-1, (), (RK.value(:L, typeof(matrix)),), RK._BoundConstant(matrix),
+                      0.0, nothing, false)
+    output = RK.value(:rows, typeof(rows))
+    # The old lowering left the first binding's rows in both tables.
+    stale = RK.Recipe(-2, (), (output,), RK._BoundConstant(rows), 0.0, nothing, false, rows)
+    @test RK._bound_tables((stale,), (rows,), [input]) === nothing
+    derived = RK._derived_constant(-2, output, input, RK._cell_sparse_rows, rows)
+    @test RK._bound_tables((derived,), (rows,), RK.Recipe[]) === nothing
+    kept = RK._bound_tables((derived,), (rows,), [input])
+    @test kept.values.fixed == [nothing]
+    @test kept.lowered.fixed == [nothing]
 end
 
 @testset "a sparse product's operand and its edge cases" begin
+    @testset "the last multiply and add round as in SparseArrays" begin
+        # A separately rounded product gives 1.0, a fused accumulation
+        # preserves the small remainder after cancellation with -1.0.
+        d = 2.0^-27
+        Z = sparse([1, 1], [1, 2], [-1.0, 1.0 + d], 1, 2)
+        b = [1.0, 1.0 - d]
+        rows = ReactiveKernels._cell_sparse_rows(Z)
+        for w in (b, hcat(b, b))
+            @test ReactiveKernels._cell_sparse_product(rows, [1], [1, 2], w) == Z * w
+        end
+    end
     @testset "a vector port is read at the stored columns" begin
         Z = sparse([1, 1, 2, 4], [1, 3, 2, 4], [0.5, 2.0, 1.5, -1.0], 4, 4)
         b = [0.1, 0.2, 0.3, 0.4]
