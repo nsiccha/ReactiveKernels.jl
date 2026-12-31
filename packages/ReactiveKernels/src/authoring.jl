@@ -4080,9 +4080,12 @@ function _plate_cell_plan(p::Plan)
             push!(recipes, r)
             continue
         end
-        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        # The graph's recipe itself, or one that a pass put in its place in the plan alone:
+        # over copies of its inputs (`_owned_inputs`), or reading the parts of it that bound
+        # data alone gives (`_partial_split_recipes`, `_partial_speculate_recipes`). `root`
+        # takes the inputs that it has in the plan.
         known = get(graph.recipes, r.id, nothing)
-        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
+        known isa Recipe && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,
