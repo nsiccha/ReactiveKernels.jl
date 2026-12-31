@@ -158,10 +158,12 @@ _another(x) = nothing
 _another(x::SubArray{<:Any,<:Any,<:Array}) = (y = view(copy(parent(x)), parentindices(x)...); typeof(y) === typeof(x) ? y : nothing)
 # Other arguments for a call. Those that are one array stay one.
 function _other_arguments(w::_Walk, s::Call, call::_Occurrence, given, look)
-    others = Any[]
+    others, first_use = Any[], _repeats(call) ? call.first_use : eachindex(given)
     for (i, g) in enumerate(given)
-        k = _repeats(call) ? call.first_use[i] : i
-        x = k < i ? others[k] : g.fixed ? g.value : _sees_type(call, i) ? _other_given(g.value, look) : _other_argument(g.value, look)
+        k = first_use[i]
+        # The callee can see the type of an array at any place that it has in the call.
+        seen = any(l -> first_use[l] == i && _sees_type(call, l), eachindex(given))
+        x = k < i ? others[k] : g.fixed ? g.value : seen ? _other_given(g.value, look) : _other_argument(g.value, look)
         x === nothing && _no_bound(w, _step_name(s), " can see the type of `", s.inputs[i], "`, and there are no other values of that type to try")
         push!(others, x)
     end
