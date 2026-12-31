@@ -388,6 +388,46 @@ end
         sum(log.(e))
     end
 end
+# An index of the author's gives a view of `x`, which the pass names.
+struct FirstEntry end
+Base.getindex(x::Vector{Float64}, ::FirstEntry) = view(x, 1:1)
+@kernel written_index_exp(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        e = exp.(x[FirstEntry()])
+        x[1] = 3.0
+        sum(log.(e))
+    end
+end
+@kernel written_index_logistic(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(x[FirstEntry()])
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+@kernel written_getindex(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        e = exp.(getindex(x, FirstEntry()))
+        x[1] = 3.0
+        sum(log.(e))
+    end
+end
+# The entry is a number, so `log(p)` keeps its stable form.
+@kernel written_entries(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        s = 0.0
+        for i in 1:2
+            p = logistic(x[i])
+            x[i] = 0.0
+            s += log(p)
+        end
+        s
+    end
+end
 # An author's method of `cumsum` may give its argument back, so the write ends `p`.
 @kernel written_cumsum(q::Vector{Float64}) = begin
     y = begin
@@ -424,7 +464,11 @@ end
         @test prepared(written_alias_in_let)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
         @test prepared(written_by_update)(copy(Q)) ≈ sum(2Q) rtol = 1e-14
         @test prepared(written_cumsum)(copy(Q)) ≈ sum(lp, cumsum(2Q)) rtol = 1e-14
+        @test prepared(written_index_exp)(copy(Q)) ≈ 1.0 rtol = 1e-14
+        @test prepared(written_index_logistic)(copy(Q)) ≈ lp(1.0) rtol = 1e-14
+        @test prepared(written_getindex)(copy(Q)) ≈ 1.0 rtol = 1e-14
         r = [-400.0, 1.0]
+        @test prepared(written_entries)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, 2r) rtol = 1e-14
         @test prepared(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
     end
 end
@@ -1112,6 +1156,10 @@ const NUMBERS = [
         :(log(c))), [800.0, 1.0], 800.0),
     "in a loop that writes" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(t = 0.0),
         :(for i in 1:2; y[i] = 3.0; t += log(e); end), :(t)), [-800.0, 1.0], -1600.0),
+    "an entry read by an index of any type" => (_block(:(x = 2 .* q), :(i = q[2] > 0 ? 1 : 2), :(p = logistic(x[i])), :(x[i] = 0.0),
+        :(log(p))), [-400.0, 1.0], -800.0),
+    "an entry read in the loop that writes it" => (_block(:(x = 2 .* q), :(t = 0.0),
+        :(for i in 1:2; p = logistic(x[i]); x[i] = 0.0; t += log(p); end), :(t)), [-400.0, 400.0], -800.0),
     "a typed local that rounds nothing" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0f0),
         :(c = 1.0f0 + e), :(log(c))), Float32[100, 1], 100.0f0),
 ]
@@ -1124,6 +1172,7 @@ const ONLY_JULIA = [
     "an array that a function gives back" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [-0.5, 1.0]),
     "an array that it copies" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [0.5, -400.0]),
     "an entry of the array written" => (_block(:(x = 2 .* q), :(e = exp(x[1])), :(y = given(x)), :(y[1] = 3.0), :(log(e))), [0.5, 1.0]),
+    "a view by an index of the author's" => (_block(:(x = 2 .* q), :(e = exp.(x[FirstView()])), :(x[1] = 3.0), FIN), [0.5, 1.0]),
     # The name of a number that gets another value.
     "a number assigned again" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(a = 7.0), :(log(e) + a)), [0.5, 1.0]),
     "a number that a function assigns" => (_block(:(a = q[1]), :(e = exp(a)), :(g() = (a = 7.0)), :(y = given(q)), :(y[1] = 3.0),

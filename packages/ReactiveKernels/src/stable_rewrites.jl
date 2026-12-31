@@ -1145,6 +1145,11 @@ end
 # source's `let` can leave its scope without copying all earlier definitions.
 struct _RwAbsent end  # `nothing` is a valid binding (a plate index)
 const _RwReaders = Vector{Tuple{Symbol,Any}}
+# A definition that reads the array through an index alone. An entry that is a number
+# is no part of the array any more, but an author's index can give a view of it.
+struct _RwIndexed
+    value::Any
+end
 struct _RwScope
     writes::_RwWrites
     defs::Dict{Symbol,Any}
@@ -1183,16 +1188,18 @@ end
 # `authored` is the value with the names that the program gives its operands. `value` can read them
 # under names of their own (`_rw_keep_operands`), which hold the same arrays where no copy is needed.
 function _rw_define!(scope, ctx::_RwContext, name::Symbol, value, authored = nothing)
-    arguments = _rw_argument_reads(ctx, value isa _RwRounding ? value.rhs : value, authored)
+    arguments = _rw_argument_reads(ctx, scope.defs, value isa _RwRounding ? value.rhs : value, authored)
     # A name that a function of the body assigns can change with any call.
     unsteady = scope.writes.unsteady
     isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value) ||
-                           _rw_reads_any(unsteady, authored) || _rw_reads_any(unsteady, arguments)) ||
+                           _rw_reads_any(unsteady, authored) || _any_of(in(unsteady), arguments.arrays) ||
+                           _any_of(in(unsteady), arguments.entries)) ||
         (value = _RwOuter())
     _rw_set!(scope, name, value)
     _rw_index_reads!(scope, name, value, value isa _RwRounding ? value.rhs : value)
     _rw_index_reads!(scope, name, value, authored)
-    _rw_index_reads!(scope, name, value, arguments)
+    foreach(x -> _rw_index_reads!(scope, name, value, x), arguments.arrays)
+    foreach(x -> _rw_index_reads!(scope, name, _RwIndexed(value), x), arguments.entries)
 end
 _rw_reads_any(names, ex) = ex isa Symbol ? ex in names :
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) && _any_of(a -> _rw_reads_any(names, a), ex.args)
@@ -1210,12 +1217,19 @@ end
 
 # The reader's own value stays readable. Only its definition goes away,
 # and only if it is still the definition we indexed (it may be shadowed).
+# One that read the array by an index still holds if it is of numbers.
 function _rw_invalidate!(scope, name)
     list = pop!(scope.readers, name, nothing)
     list === nothing && return
     push!(scope.edges, (name, list))
     for (reader, value) in list
         now = get(scope.defs, reader, _RwAbsent())
+        if value isa _RwIndexed
+            (now isa _RwBeforeWrite ? now.value : now) === value.value && !(value.value isa _RwOuter) || continue
+            scope.before_write[] = true
+            _rw_set!(scope, reader, _RwBeforeWrite(value.value, nothing))
+            continue
+        end
         (now isa _RwBeforeWrite ? now.value : now) === value || continue
         _rw_set!(scope, reader, _RwOuter())
         _rw_invalidate_rounded!(scope, reader, value)
@@ -3666,55 +3680,76 @@ function _rw_logistic_argument(ex, ctx::_RwContext)
     length(ex.args) == 2 && (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) ? bc : nothing
 end
 
-# The arrays that a definition reads through names the pass gave to its operands, or
-# `nothing`. Such a name can hold a broadcast that is not computed yet, or a view, so a
-# write into an array that its value reads ends each definition over the name too
-# (`_rw_define!`). Only the arrays that the body writes in place count: another value
-# for the name `x` changes nothing that was computed from `x` before.
-function _rw_argument_reads(ctx::_RwContext, value, authored)
-    isempty(ctx.program.written::Dict{Symbol,Int}) && return nothing
-    reads = _rw_argument_reads!(_rw_argument_reads!(Any[], value, ctx, false), authored, ctx, false)
-    isempty(reads) ? nothing : Expr(:tuple, reads...)
-end
-function _rw_argument_reads!(reads, ex, ctx::_RwContext, inside::Bool)
-    if ex isa Symbol
-        inside && haskey(ctx.program.written::Dict{Symbol,Int}, ex) && push!(reads, ex)
-        _rw_is_operand_name(ex) || return reads
-        foreach(v -> _rw_argument_reads!(reads, v, ctx, true), get(_rw_origins(ctx).values, ex, ()))
-    elseif ex isa Expr && !(ex.head in (:quote, :inert, :meta))
-        inside && _rw_reads_by_value(ex, ctx) && return reads
-        foreach(a -> _rw_argument_reads!(reads, a, ctx, inside), ex.args)
-    end
+# The arrays that a definition reads through names the pass gave to its operands. Such
+# a name can hold a broadcast that is not computed yet, or a view, so a write into an
+# array that its value reads ends each definition over the name too (`_rw_define!`).
+# `entries` are those that it reads by an index alone (`_RwIndexed`). Only the arrays
+# that the body writes in place count: another value for the name `x` changes nothing
+# that was computed from `x` before.
+function _rw_argument_reads(ctx::_RwContext, env, value, authored)
+    reads = (; arrays = Symbol[], entries = Symbol[])
+    isempty(ctx.program.written::Dict{Symbol,Int}) && return reads
+    foreach(ex -> _rw_argument_reads!(reads, ex, ctx, env, false, false), (value, authored))
     reads
 end
-# Whether a write into the arrays that `ex` reads leaves its value as it is: an entry,
-# `sum(x)`, `2 * x`. A dotted call that is not computed yet reads them later, and an
-# author's function can give its argument back (`_rw_holds`), as can a copy that is made
-# only where the types ask for one.
-function _rw_reads_by_value(ex::Expr, ctx::_RwContext)
-    ex.head === :ref && return true
-    ex.head === :call && !isempty(ex.args) || return false
-    callee, operands = ex.args[1], Any[ex.args[2:end]...]
-    _rw_copied(ex, ctx) === nothing ||
-        return callee === _CACHE_APPLY_ARG || _rw_resolve(callee, @__MODULE__) === _owned_copy
-    if _rw_materialize_step(ex, ctx)
-        called = _rw_dotted_call(last(operands))
-        return called !== nothing && _rw_new_value(called...)
+function _rw_argument_reads!(reads, ex, ctx::_RwContext, env, inside::Bool, indexed::Bool)
+    if ex isa Symbol
+        inside && haskey(ctx.program.written::Dict{Symbol,Int}, ex) && push!(indexed ? reads.entries : reads.arrays, ex)
+        _rw_is_operand_name(ex) || return nothing
+        foreach(v -> _rw_argument_reads!(reads, v, ctx, env, true, indexed), get(_rw_origins(ctx).values, ex, ()))
+    elseif ex isa Expr && !(ex.head in (:quote, :inert, :meta))
+        called = inside ? _rw_undotted_call(ex, ctx) : nothing
+        if called !== nothing && called[1] === getindex
+            before = length(reads.entries)
+            foreach(a -> _rw_argument_reads!(reads, a, ctx, env, true, true), called[2])
+            length(reads.entries) > before && length(called[2]) > 1 &&
+                _all_of(i -> _rw_plain_index(i, ctx, env), called[2][2:end]) &&
+                resize!(reads.entries, before)
+            return nothing
+        end
+        inside && _rw_reads_by_value(ex, called, ctx) && return nothing
+        foreach(a -> _rw_argument_reads!(reads, a, ctx, env, inside, indexed), ex.args)
     end
+    nothing
+end
+# The function that `ex` calls without a dot and its operands, or `nothing` where that is
+# not known. A name of the body is a value, not the function of that name.
+function _rw_undotted_call(ex::Expr, ctx::_RwContext)
+    ex.head === :ref && return (getindex, ex.args)
+    ex.head === :call && !isempty(ex.args) || return nothing
+    callee, operands = ex.args[1], Any[ex.args[2:end]...]
     slot = _callable_slot(callee)
     if slot !== nothing
         view = _rw_table_view(ctx, slot, operands)
-        return view !== nothing && (_rw_holds(view.f) != _RW_HELD || _rw_new_value(view.f, operands))
+        return view === nothing ? nothing : (view.f, operands)
     end
-    # A name of the body is a value, not the function of that name.
-    callee isa Symbol && (haskey(ctx.counts, callee) || callee in ctx.params) && return false
+    callee isa Symbol && (haskey(ctx.counts, callee) || callee in ctx.params) && return nothing
     f = _rw_resolve(callee, @__MODULE__)
-    (f === nothing || _rw_is_broadcasted(f)) && return false
-    if _rw_materializes(f) && length(operands) == 1
-        called = _rw_dotted_call(only(operands))
-        return called !== nothing && _rw_new_value(called...)
+    f === nothing || _rw_is_broadcasted(f) ? nothing : (f, operands)
+end
+# Whether `x[i]` is an entry of `x`, or an array of its own with some of them: `i` is a
+# number, `:`, a range or an `Array` of integers. Any other index can be the author's.
+function _rw_plain_index(i, ctx::_RwContext, env)
+    (i isa Number || i === :(:)) && return true
+    # The index of a plate has no definition.
+    i isa Symbol && get(env, i, _RwAbsent()) === nothing && return true
+    T = _rw_type(i, ctx.program.types::_RwTypes)
+    T !== nothing && T <: Union{Number,Colon,Base.AbstractCartesianIndex,AbstractRange{<:Number},Array{<:Integer}}
+end
+# Whether a write into the arrays that `ex` reads leaves its value as it is, as `sum(x)`
+# and `2 * x`. A dotted call that is not computed yet reads them later, and an author's
+# function can give its argument back (`_rw_holds`), as can a copy that is made only
+# where the types ask for one. `called` is what `ex` calls (`_rw_undotted_call`).
+function _rw_reads_by_value(ex::Expr, called, ctx::_RwContext)
+    _rw_copied(ex, ctx) === nothing ||
+        return ex.args[1] === _CACHE_APPLY_ARG || _rw_resolve(ex.args[1], @__MODULE__) === _owned_copy
+    dotted = _rw_materialize_step(ex, ctx) ? last(ex.args) :
+        called !== nothing && _rw_materializes(called[1]) && length(called[2]) == 1 ? only(called[2]) : nothing
+    if dotted !== nothing
+        applied = _rw_dotted_call(dotted)
+        return applied !== nothing && _rw_new_value(applied...)
     end
-    _rw_holds(f) != _RW_HELD || _rw_new_value(f, operands)
+    called !== nothing && (_rw_holds(called[1]) != _RW_HELD || _rw_new_value(called...))
 end
 # The names that `ex` writes in place somewhere, as `x` in `x[1] = 3`.
 function _rw_written_in_place!(names::Dict{Symbol,Int}, found, ex)
@@ -4343,18 +4378,17 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     dense = parts && asks === true ? _rw_dense_inputs(origins.types, params) :
         !parts && asks isa Dict{Symbol,Any} ? _rw_dense_inputs(asks, params) : nothing
     declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2], dense)
-    if asks isa Dict{Symbol,Any}
-        # A parameter without a type is unknown, also where the body assigns it.
-        inputs = copy(asks)
-        for arg in ast.args[1].args, name in _kernel_assignment_names!(Set{Symbol}(), arg)
-            get!(inputs, name, nothing)
-        end
-        asks = _RwTypes(ast.args[2], inputs)
+    # A parameter without a type is unknown, also where the body assigns it.
+    inputs = copy(asks isa Dict{Symbol,Any} ? asks : origins.types)
+    for arg in ast.args[1].args, name in _kernel_assignment_names!(Set{Symbol}(), arg)
+        get!(inputs, name, nothing)
     end
+    types = _RwTypes(ast.args[2], inputs)
+    asks isa Dict{Symbol,Any} && (asks = types)
     typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(),
-               written = _rw_written_in_place!(Dict{Symbol,Int}(), scope.writes.found, ast.args[2]), asks,
+               written = _rw_written_in_place!(Dict{Symbol,Int}(), scope.writes.found, ast.args[2]), asks, types,
                origins, dense)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
