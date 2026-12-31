@@ -239,6 +239,15 @@ end
         @test (what, v) in ((what, :right), (what, :refused), (what, :throws))
     end
 end
+# The way out for an author whose own `copy` makes `@kernel` refuse such a line: they name Julia's.
+@testset "a kernel that writes into `Base.copy(q)`, in a module with its own `copy`" begin
+    own = Module(:Named)
+    Core.eval(own, :(import ReactiveKernels: @kernel))
+    Core.eval(own, :(function copy end))
+    Core.eval(own, :(copy(xs...) = $other($copy(xs...))))
+    Core.eval(own, :(using LinearAlgebra))
+    @test verdict(a_kernel(own, "(x = Base.copy(q); x .+= q; x .*= 2.0; sum(x .* q))")...) === :right
+end
 
 # Julia's own functions call these: `cosh` runs `exp`, and `x^-1` in the text `inv`. A method of the author's for one of them changes what
 # others give, and no line names it. Which one calls which differs between the versions of Julia, so each line is tried beside each of them.
