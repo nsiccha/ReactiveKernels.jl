@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.17
+## 0.1.19
 
 - `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
   BayesianRegressionModels get the effect of a group in every row,
@@ -11,6 +11,19 @@
   nothing in a repeated call, and `view(effect, group)` still does.
 - It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
   `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+
+## 0.1.18
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
+## 0.1.17
+
+- `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
+  `transpose(m) * w` for a matrix `m` that a loop carries, and of `Symmetric(A) * x`. Before, it stopped at the
+  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.63.
 
 ## 0.1.16
 

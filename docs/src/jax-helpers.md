@@ -130,7 +130,7 @@ A source `ntuple(j -> expression, Val(N))` records its authored field count, wit
 
 A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. Sizes such as `isempty(ids) ? 0 : maximum(ids)` use bounds from prepared integer data (including ragged cells); allocation and iteration stay runtime array operations. Assignment state travels with storage through loops and branches; missing references and invalid indices raise on read (`isassigned` returns false).
 
-Fixed-width rows accept fresh authored shapes (`[a, b, c]`, `zeros(3)`). Variable row shapes need a ragged representation, and mutating stored row aliases or a helper's buffer/row argument raises `JAXEmissionError`. Buffers are consumed inside the program by indexing or plates, not as direct public outputs.
+Fixed-width rows accept fresh authored shapes (`[a, b, c]`, `zeros(3)`). Variable row shapes need a ragged representation, and mutating stored row aliases or a helper's buffer argument raises `JAXEmissionError`. Buffers are consumed inside the program by indexing or plates, not as direct public outputs.
 
 ## Prepared kernels a kernel calls
 

@@ -258,7 +258,7 @@ kernel calls. `own_way_for` asks about the functions of `Base` that Julia's code
 function gets_no_own_view(b::Builder, s::Statement)
     types = Any[atom_type(b, a) for a in s.args]
     given = map(or_a_view, types)
-    over_an_axis = findfirst(over -> s.f in over, OVER_AN_AXIS)
+    over_an_axis = findfirst(over -> is_one_of(s.f, over), OVER_AN_AXIS)
     over_an_axis === nothing || return !any(T -> runs_an_own_reduction(b, over_an_axis, T), (only(types), only(given)))
     arrays = filter(T -> T <: AbstractArray, given)
     if s.f === (*) && length(arrays) > 1
@@ -294,7 +294,7 @@ function read_in_place!(b::Builder, steps, results)
     also!(list) = union!(handed_on, Symbol[a for a in list if a isa Symbol])
     each_step(steps) do s
         if s isa Statement
-            s.dotted || only_reads(s.f) && does_as_named(b, s) && gets_no_own_view(b, s) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
+            s.dotted || only_reads(s.f) && does_as_named(b, s) && gets_no_own_view(b, s) || also!(is_one_of(s.f, (with_one_size, with_rows_of, with_columns_of)) ? s.args[1:1] : s.args)
         elseif s isa Written
             union!(handed_on, handed(s.expression))
         elseif s isa Loop
@@ -373,7 +373,7 @@ writes_first!(copy_entries!)
 function is_costly(b::Builder, made, a)
     s = a isa Symbol ? get(made, a, nothing) : nothing
     s isa Statement && is_array(b.types[a]) || return false
-    any(f -> f === s.f, AGAIN) || s.f in (getindex, view, readonly_gather, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd) ||
+    any(f -> f === s.f, AGAIN) || is_one_of(s.f, (getindex, view, readonly_gather, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd)) ||
         return true
     any(x -> is_costly(b, made, x), s.args)
 end
@@ -560,7 +560,7 @@ end
 # `Symmetric(X)` reads what stands above the diagonal of `X`, and Julia writes that of a column after all that reads it.
 function reads_above(b::Builder, a, array)
     d = get(b.definitions, a, nothing)
-    d isa Statement && d.f in (LinearAlgebra.Symmetric, LinearAlgebra.Hermitian) && first(d.args) === array && all(==(QuoteNode(:U)), d.args[2:end])
+    d isa Statement && is_one_of(d.f, (LinearAlgebra.Symmetric, LinearAlgebra.Hermitian)) && first(d.args) === array && all(==(QuoteNode(:U)), d.args[2:end])
 end
 # Julia writes into the array that `name` had before it computed what is written.
 still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||
@@ -713,7 +713,7 @@ function memory(b::Builder, a, found = Set{Symbol}())
     if d isa Union{Choice,Region}
         k = findfirst(==(a), d.names)
         foreach(x -> memory(b, x, found), d isa Choice ? (d.yes.results[k], d.no.results[k]) : (d.results[k],))
-    elseif d isa Statement && d.f in (with_one_size, with_rows_of, with_columns_of)
+    elseif d isa Statement && is_one_of(d.f, (with_one_size, with_rows_of, with_columns_of))
         # What checks a size hands on its first argument.
         memory(b, first(d.args), found)
     else
@@ -730,7 +730,7 @@ function makes_new(b::Builder, d::Statement)
     only_numbers_in(b.types[d.name]) || return false
     d.dotted && return true
     # `+x` is `x`. So is `sum([x])`, and an entry of a list or a tuple of arrays is one of them.
-    d.f in (+, *) && length(d.args) == 1 && return false
+    is_one_of(d.f, (+, *)) && length(d.args) == 1 && return false
     all(a -> holds_no_array(atom_type(b, a)), d.args) || return false
     (only_reads(d.f) || d.f in MAKES_NEW || any(f -> f === d.f, OWN_MEMORY) || any(f -> f === d.f, MAKES_ARRAY)) && does_as_named(b, d)
 end
