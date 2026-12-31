@@ -288,16 +288,67 @@ function _jax_order_rules!(mod, checking)
     isempty(rules) ? 1 : first(rules), needed
 end
 
+# A module whose only checks are those of `first`, `last` and a computed row
+# (`_jax_end_access_report!`) reaches one only while JAX traces an array without
+# entries. A JAX without our fork therefore imports it and runs its functions as
+# they are, without `checkify`, which that JAX differentiates wrongly after a
+# check. A check that is reached asks for the fork, in an arm that is not taken
+# too: JAX traces both arms, and nothing else could report it. With the fork
+# the module is the one that refuses other JAX on import (`_JAX_CHECKIFY_NEEDED`).
+const _JAX_WITHOUT_FORK = """
+$_JAX_CHECKIFY_GUARD
+    # A JAX release's checkify differentiates a custom_vjp wrongly or not at
+    # all after a check, and has no has_error. This module reaches a check only
+    # for an array without entries, so its functions run without checkify here.
+    def _rk_check(valid: ArrayLike, message: str) -> None:
+        raise ImportError(
+            message + ": to trace this access, the module needs a JAX whose checkify has "
+            "Error.has_error and differentiates custom_jvp and custom_vjp after a check: "
+            "pip install '$_JAX_FORK'")
+
+    def _rk_unchecked(f, /, *args, **kwargs):
+        return f(*args, **kwargs)
+"""
+const _JAX_WITHOUT_FORK_CHAINS = """
+def _rk_checked_chains(gradient, positions):
+    return False, None, jax.vmap(gradient)(positions)
+"""
+# A method has checks of its own beside its kernels', so it keeps the refusal.
+const _JAX_METHOD_KERNEL_KEY = :reactivekernels_jax_method_kernel
+function _jax_without_fork!(mod, bodies)
+    _jax_checks_ends(mod) && !get(task_local_storage(), _JAX_METHOD_KERNEL_KEY, false) || return nothing
+    # No other text may call a check, wherever it came from.
+    calls = r"(?<!def )\b_rk_(?:check|reject)\(|\bcheckify\.(?:debug_)?check\("
+    own = rstrip.((_JAX_CHECK_CHECKIFIED, _JAX_EMPTY_ACCESS, _JAX_EMPTY_REDUCTION))
+    any(text -> !(text in own) && occursin(calls, text), Iterators.flatten((mod.helpers, bodies))) && return nothing
+    has(name) = haskey(mod.helper_names, (:helper, name))
+    runs(name) = any(h -> occursin("def " * name * "(", h), mod.helpers)
+    text = rstrip(_JAX_WITHOUT_FORK)
+    for name in ("_rk_rejecting", "_rk_raising", "_rk_in_band", "_rk_carrying", "_rk_carrying_rejecting")
+        runs(name) && (text *= "\n    " * name * " = _rk_unchecked")
+    end
+    for (name, plain) in (("_rk_checked_gradient", _JAX_UNCHECKED_GRADIENT), ("_rk_checked_chains", _JAX_WITHOUT_FORK_CHAINS))
+        runs(name) && (text *= "\n\n" * replace(rstrip(plain), r"^(?=.)"m => "    "))
+    end
+    if has("_rk_checkify_needed")
+        filter!(!=(rstrip(_JAX_CHECKIFY_NEEDED)), mod.helpers)
+    else
+        map!(h -> chopprefix(h, _JAX_CHECKIFY_NEEDED * "\n\n"), mod.helpers, mod.helpers)
+    end
+    push!(mod.helpers, text)
+    nothing
+end
+
 # The helpers of a module whose functions run through `checkify`: its checks
 # are checkify's, and a custom derivative rule that runs one reports it
 # through its value.
-function _jax_checkify_helpers!(mod)
+function _jax_checkify_helpers!(mod, bodies)
     replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_CHECKIFIED))
-    any(k -> k isa Tuple && first(k) === :checked_rule, keys(mod.helper_names)) || return nothing
+    any(k -> k isa Tuple && first(k) === :checked_rule, keys(mod.helper_names)) || return _jax_without_fork!(mod, bodies)
     checking = _jax_checking_helpers(mod.helpers)
     rules = [i for (i, text) in enumerate(mod.helpers)
              if checking[i] && haskey(mod.helper_names, (:checked_rule, text))]
-    isempty(rules) && return nothing
+    isempty(rules) && return _jax_without_fork!(mod, bodies)
     for i in rules
         mod.helpers[i] = mod.helper_names[(:checked_rule, mod.helpers[i])]
     end

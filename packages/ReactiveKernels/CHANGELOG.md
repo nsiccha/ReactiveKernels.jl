@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.490
+
+- `jax_requirements` also names our JAX fork for a module that needs it only
+  for empty arrays. With ReactiveKernelsJAX 0.1.56 such a module imports on a
+  released JAX (see its changelog). The function is unchanged.
+
 ## 0.2.489
 
 - On Julia 1.10 the gradient of a kernel that multiplies two matrices of
