@@ -437,8 +437,13 @@ function refuse_own_ways_inside(b::Builder, f, args)
     f in ADDING_UP && length(args) == 1 || return
     b.forward && !is_active(b, only(args)) && return
     V = atom_type(b, only(args))
-    scalar_sum = f === sum && (V === Vector{Float64} || V === Vector{Float32})
-    refuse_an_own_way(b, f, typeof(identity), Any[V]; scalar_sum)
+    refuse_an_own_way(b, f, typeof(identity), Any[V]; scalar_sum = is_scalar_sum(f, V))
+end
+is_scalar_sum(f, V) = f === sum && (V === Vector{Float64} || V === Vector{Float32})
+# The same question for `sum(x)`, before a loop that fills `x` adds it up instead (`sum_in_the_loop!`).
+function may_sum_in_an_own_way(b::Builder, x)
+    V = atom_type(b, x)
+    own_way(b, sum, typeof(identity), Any[V]; scalar_sum = is_active(b, x) && is_scalar_sum(sum, V)) !== nothing
 end
 has_an_own_way(b::Builder, f, g, types) = own_way(b, f, g, types) !== nothing
 """

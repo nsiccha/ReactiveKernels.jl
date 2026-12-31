@@ -182,7 +182,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol &&
-            own_fold(b, sum, typeof(identity), only(args)) === nothing && !has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, only(args))])
+            own_fold(b, sum, typeof(identity), only(args)) === nothing && !may_sum_in_an_own_way(b, only(args))
         total = sum_in_the_loop!(b, only(args))
         total === nothing || return total
     end
