@@ -2193,9 +2193,12 @@ function _owned_value(p::Plan, r::Recipe, k::Int, bound)
     # A recipe without inputs runs once at preparation where data are bound.
     isempty(fixed) || _reads_live(p, ValueId[canon_id(g, v.id) for v in producer.inputs], fixed)
 end
-function _makes_new_array(r::Recipe)
+_makes_new_array(r::Recipe) = _holds_no_array(eltype(valtype(only(r.outputs)))) &&
+    _makes_new_container(r, v -> _spreads(valtype(v)))
+# The same of the array alone: what it holds can still be arrays of others. `spreads`
+# says of an input whether a dotted call goes through its elements.
+function _makes_new_container(r::Recipe, @nospecialize(spreads))
     f = _direct_function(r)
-    _holds_no_array(eltype(valtype(only(r.outputs)))) || return false
     if f === nothing
         r.op isa _KernelSourceOp && r.source isa Expr || return false
         source = r.source
@@ -2203,7 +2206,7 @@ function _makes_new_array(r::Recipe)
         operands = _dotted_operands(source)
         if operands !== nothing
             names = _recipe_source_names(r)
-            arrays = Symbol[n for (n, v) in _zip(names, r.inputs) if _spreads(valtype(v))]
+            arrays = Symbol[n for (n, v) in _zip(names, r.inputs) if spreads(v)::Bool]
             return _spreads_over(operands, arrays)
         end
         Meta.isexpr(source, :call) || return false
