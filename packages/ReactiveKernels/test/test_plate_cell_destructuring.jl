@@ -197,6 +197,13 @@ end
     out = s + q
     return out
 end
+# One of the results comes from `x` alone.
+_cd_beside(u, a) = (sum(u) * a, sum(abs2, u))
+@kernel _cd_top_beside(x, a) = begin
+    (s, q) = _cd_beside(exp.(x), a)
+    out = s * q
+    return out
+end
 # A block that computes something from `x` alone, as the loop of a gradient does.
 @kernel _cd_top_block(x::Vector{Float64}, a::Float64) = begin
     (s, q) = begin
@@ -258,6 +265,9 @@ end
     @test prepare_nonallocating(_cd_top_gathered, v; bound = (; rows))(v) ≈ sum(exp.(v[rows])) * sum(v)
     @test prepare(_cd_top_block; bound = (; x))(0.7) ≈ reference(x, 0.7)
     @test prepare_nonallocating(_cd_top_block, 0.7; bound = (; x))(0.7) ≈ reference(x, 0.7)
+    for f in (prepare(_cd_top_beside; bound = (; x)), prepare_nonallocating(_cd_top_beside, 0.7; bound = (; x))), a in (0.7, -0.4)
+        @test f(a) ≈ sum(exp.(x)) * a * sum(abs2, exp.(x))
+    end
     kept_branch = prepare_nonallocating(_cd_top_branch, 0.7; bound = (; x))
     @test kept_branch(0.7) ≈ sum(exp.(x)) * 0.7 + 0.7^2
     @test kept_branch(-0.7) == 1.0
@@ -276,4 +286,17 @@ end
     v, g = ad_value_and_gradient(bound, 0.7)
     @test v ≈ sum(exp.(x)) * 0.7 + 0.7^2
     @test g ≈ sum(exp.(x)) + 2 * 0.7
+    # The same with storage kept between the calls, prepared once for both values of `a`:
+    # the second takes the other arm of the branch.
+    total, squares = sum(exp.(x)), sum(abs2, exp.(x))
+    square(a) = (total * a + a^2, total + 2a)
+    for (kernel, right) in ((_cd_top, square), (_cd_top_density, square), (_cd_top_branch, a -> a > 0 ? square(a) : (1.0, 0.0)),
+                            (_cd_top_beside, a -> (total * a * squares, total * squares)))
+        kept = prepare_ad(prepare_nonallocating(kernel, 0.7; bound = (; x)), backend, 0.7; active = :a)
+        for a in (0.7, -0.4, 0.7)
+            v, g = ad_value_and_gradient(kept, a)
+            @test v ≈ first(right(a))
+            @test g ≈ last(right(a))
+        end
+    end
 end
