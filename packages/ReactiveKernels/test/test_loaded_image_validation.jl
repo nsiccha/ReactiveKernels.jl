@@ -53,7 +53,7 @@ end
 
 @testset "cached code beside other packages" begin
 # On both Julia versions. The limits come from a count on 0.2.489, before the
-# repair in 0.2.496, with SparseArrays and with Enzyme as the other package:
+# repair, with SparseArrays and with Enzyme as the other package:
 #
 #     functions of ours without usable code   Julia 1.12.7      Julia 1.10.14
 #     compiled                                11,567            11,241
