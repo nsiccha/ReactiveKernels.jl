@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.502
+## 0.2.503
 
 - **Fixed** a wrong sum from a weighted least-squares fit with bound data.
   Squaring a residual before dividing by a small scale could lose the whole
@@ -54,7 +54,7 @@ are recorded in the git history only.
   A product of an integer matrix with a live integer vector is not
   checked yet, so it can still give a wrong sum if it wraps.
 
-## 0.2.501
+## 0.2.502
 
 - **Fixed:** a kernel with a check from `input_check!` runs it at every call from another
   kernel. Until now the check was skipped without a message where the call gave a computed
@@ -73,6 +73,17 @@ are recorded in the git history only.
   gets to its results" or "`logsumexp` asks for a type", and `prepare_device` ran such a kernel
   on Julia's own arrays, with an allocation for each item. The same held for every function
   with a method from `@deprecate`.
+
+## 0.2.501
+
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
 
 ## 0.2.500
 
