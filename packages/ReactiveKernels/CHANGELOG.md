@@ -27,14 +27,20 @@ are recorded in the git history only.
 - **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with
   default arguments, such as `f(x, s, n = length(x))`, as it does for one without. Such a helper
   made its array anew in every call, 112 bytes at 6 entries. A default is computed once per call,
-  and a shorter method that you write yourself still runs as written. A helper that also declares
-  the type of its result, or has keywords, still allocates. The array now belongs to the program:
-  copy it before you keep it.
+  and a method that you write yourself for fewer arguments still runs as written. A helper that
+  also declares the type of its result, or has keywords, still allocates, and so does a call that
+  leaves out a default that is itself an array. The array now belongs to the program: copy it
+  before you keep it.
 - **Fixed:** the result of a `@traceable` helper with a declared result type, such as
   `f(x)::Vector{Float32}` or `f(x)::Int`, is converted to it in a kernel of
   `prepare_nonallocating` too. The kernel left the conversion out, so it returned the body's own
   type and digits, and no error where the conversion throws one. A helper whose result needs the
   conversion now allocates.
+- **Fixed:** a kernel of `prepare_nonallocating` runs the method of a `@traceable` helper that
+  Julia calls. It ran the recorded source of another one where a plain method had replaced the
+  recorded one, and where the type of an argument is not known before the call and its value
+  chooses the method. Such a call now runs as written. Where two recorded methods fit equally
+  well and a third one is called, `prepare_nonallocating` threw a `MethodError`.
 
 ## 0.2.504
 

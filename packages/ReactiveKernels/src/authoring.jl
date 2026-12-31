@@ -5131,11 +5131,10 @@ function _traceable_arguments(source, args, group)
 end
 
 # The records (`_traceable_default_source`) of a method with default arguments: one for
-# the method with all its arguments, and one for each shorter call Julia adds a method for.
-# That one computes the defaults left out, in order, and calls the function with them. A
-# shorter call without a record runs as Julia compiled it: where a default names its own
-# argument or a later one, which Julia reads as a global, where a `where` parameter is
-# not in the arguments left, and where an argument hides the function.
+# the method with all its arguments, and one for each shorter call Julia adds a method for,
+# which ends with the defaults of the arguments left out. How many of them the shorter
+# method computes itself is for Julia to say (`_defaults_passed`). A shorter call has no
+# record where a `where` parameter is not in the arguments left.
 function _traceable_default_methods(callee, formals, wheres, body, mod)
     first_default = findfirst(a -> Meta.isexpr(a, :kw, 2), formals)
     (first_default === nothing || any(a -> Meta.isexpr(a, :parameters), formals)) && return Any[]
@@ -5144,16 +5143,11 @@ function _traceable_default_methods(callee, formals, wheres, body, mod)
     records = _traceable_source_method(callee, plain, wheres, body, mod; registry)
     isempty(records) && return records
     fixed = length(plain) - (_traceable_vararg(last(plain), length(plain)) !== nothing)
-    names = Symbol[_traceable_formal_name(plain[k], k) for k in 1:fixed]
-    any(name -> _kernel_mentions(callee, name), names) && return records
-    default(k) = formals[k].args[2]
     for count in first_default-1:fixed-1
-        any(k -> any(j -> _kernel_mentions(default(k), names[j]), k:fixed), count+1:fixed) && continue
         given = Expr(:tuple, plain[1:count]...)
         all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
-        call = Expr(:block, (Expr(:(=), names[k], default(k)) for k in count+1:fixed)...,
-                    Expr(:call, callee, names...))
-        append!(records, _traceable_source_method(callee, plain[1:count], wheres, call, mod; registry))
+        defaults = Tuple((_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed)
+        append!(records, _traceable_source_method(callee, plain[1:count], wheres, nothing, mod; registry, defaults))
     end
     records
 end
@@ -5273,14 +5267,19 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
         push!(statics, Expr(:(=), parameter,
                             Expr(:if, Expr(:isdefined, parameter), parameter, nothing)))
     end
-    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, held,
+    # A definition with defaults may stand in a local scope (a `let`, a `@testset`), where
+    # Julia allows no constant. Its record makes the type, under `where` names of its own.
+    constant = registry !== :_traceable_default_source
+    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, constant ? held : method_type,
                   Expr(:tuple, statics...), vararg)
+    constant || isempty(defaults) || push!(record.args, QuoteNode(defaults))
     if keywords !== nothing
         # A type annotation can be a call. Reading the record must not
         # evaluate it again. Prefix the already recorded positional signature.
         keyword_type = Expr(:call, GlobalRef(@__MODULE__, :_traceable_keyword_signature), held)
         append!(record.args, (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
     end
+    constant || return Any[Expr(:(=), signature, record)]
     Any[Expr(:const, Expr(:(=), held, method_type)), Expr(:(=), signature, record)]
 end
 

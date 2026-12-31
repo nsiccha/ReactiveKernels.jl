@@ -2109,35 +2109,101 @@ function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}
     n
 end
 
-# Whether a call of `f(x)::T` converts the result of its body, of type `R`, which the
+# Whether a call of `f(x)::T` can convert the result of its body, of type `R`, which the
 # recorded body does not say: the call then runs as written.
 _converts_result(@nospecialize(f), types, @nospecialize(R)) =
-    _traceable_result(typeof(f), types...) !== nothing && R !== _static_type(f, types...)
+    _recorded_source(_traceable_result, f, types) !== nothing &&
+    !(R isa Type && isconcretetype(R) && R === _static_type(f, types...))
+
+# What `registry` holds for the arguments' types: `nothing` without a record, `missing`
+# where two records fit and neither is more specific. The method called may be one that
+# has no record.
+_recorded_source(registry, @nospecialize(f), types) = try
+    registry(typeof(f), types...)
+catch err
+    err isa MethodError && err.f === registry ? missing : rethrow()
+end
 
 # The method that arguments of `types` call and its recorded source, or `nothing`.
-# The source is the `@traceable` method's. A more specific plain method
-# (a `Float64` specialization, say) is the one these arguments call, so
-# the source stands for the call only when its method is the one called.
-function _called_traceable_source(f, types)
-    called = try
-        which(f, Tuple{types...})
-    catch
-        return nothing
+# The source is the `@traceable` method's, and stands for the call only when that method is
+# the one called:
+# - A more specific plain method (a `Float64` specialization, say) can be.
+# - So can another method for the values of an argument whose type is not known.
+# - An author can define a method anew, also the shorter one that Julia makes for a default
+#   argument: a record that is older than the method belongs to one that this has replaced.
+function _called_traceable_source(@nospecialize(f), types)
+    for registry in (_traceable_source, _traceable_default_source)
+        source = _recorded_source(registry, f, types)
+        (source === nothing || source === missing) && continue
+        world = _task_world()
+        signature = Tuple{typeof(f),types...}
+        found = Base._methods_by_ftype(signature, -1, world)
+        found !== nothing && length(found) == 1 || Base.isdispatchtuple(signature) || return nothing
+        called = Base._which(signature; world, raise = false)
+        called === nothing && return nothing
+        called.method.sig == source[4] || continue
+        record = Base._which(Tuple{typeof(registry),Type{typeof(f)},(Type{T} for T in types)...}; world, raise = false)
+        record !== nothing && record.method.primary_world >= called.method.primary_world || continue
+        return called.method, source
     end
-    source = _traceable_source(typeof(f), types...)
-    source !== nothing && called.sig == source[4] && return called, source
-    # A method with default arguments. An author can write the shorter call as a method
-    # of its own, with the signature of the one Julia made: a record that is older than
-    # the method called belongs to one that this has replaced.
-    record = try
-        which(_traceable_default_source, Tuple{Type{typeof(f)},(Type{T} for T in types)...})
-    catch
-        return nothing
-    end
-    record.primary_world >= called.primary_world || return nothing
-    source = _in_latest_world(_traceable_default_source, typeof(f), types...)
-    source !== nothing && called.sig == source[4] ? (called, source) : nothing
+    nothing
 end
+
+# How many defaults the method Julia made for a shorter call computes before it calls `f`
+# again: all that are left, or the next one only when a default reads another argument that
+# is left out. That call then takes another method. `0` where the method is not of this form.
+function _defaults_passed(method::Method, given::Int)
+    isdefined(method, :source) && method.source !== nothing || return 0
+    code = Base.uncompressed_ast(method).code
+    k = findlast(st -> Meta.isexpr(st, :call) && first(st.args) === Core.SlotNumber(1), code)
+    k === nothing ? 0 : length(code[k].args) - 1 - given
+end
+
+# A shorter call of a helper with default arguments: the defaults are computed from the
+# arguments given and passed on to `f`, as the method Julia made does. Each is computed in a
+# scope of its own, so a name one assigns is not seen by the next. The call runs as written
+# where a default is an array or anything else that can be written into, since the helper
+# may return it, and where its type is not known.
+function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
+    names, _, mod, _, statics, _, defaults = source
+    count = _defaults_passed(method, length(names))
+    1 <= count <= length(defaults) || return nothing
+    left_out = first.(defaults)
+    # Julia computes these together, where the names of the others are globals.
+    count > 1 && any(d -> any(name -> _kernel_mentions(last(d), name), left_out), defaults) && return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    given = Any[first(_traced_value!(ctx, (arg, T))) for (arg, T) in zip(args, types)]
+    values, value_types = copy(given), collect(Any, types)
+    d = nothing
+    for k in 1:count+1
+        if k > count
+            d = _decompose_traceable(ctx, f, values, value_types)
+            break
+        end
+        inner = _FusedDecomposition(mod, _named_values(names, given), _named_values(names, types),
+                                    ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
+                                    ctx.cache_apply, ctx.guards, ctx.active)
+        for (name, value) in pairs(statics)
+            inner.argmap[name], inner.argtypes[name] = value, Core.Typeof(value)
+        end
+        default = _decompose(inner, last(defaults[k]), false)
+        default !== nothing && _default_type(default[2]) || break
+        # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
+        value = gensym(:default)
+        push!(ctx.stmts, Expr(:(=), value, default[1]))
+        push!(values, value)
+        push!(value_types, default[2])
+    end
+    if d === nothing
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+    end
+    d
+end
+# The types a default may have: known, and nothing of it can be written into.
+_default_type(@nospecialize(T)) = T isa DataType &&
+    (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
 
 function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     found = _called_traceable_source(f, types)
@@ -2145,6 +2211,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     called, source = found
     names, body, mod = source
     _traceable_outgrown!(ctx.active, called) && return nothing
+    length(source) >= 7 && return _decompose_default_call(ctx, f, called, source, args, types)
     formal_types = _traceable_arguments(source, types, rest -> Tuple{rest...})
     formal_types === nothing && return nothing
     lines = _nonalloc_straight_line(body)

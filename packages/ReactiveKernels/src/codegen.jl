@@ -15017,9 +15017,11 @@ each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
 written, and a default argument that the call leaves out is computed as in the
-call. A helper with keywords, with a default argument and a declared result
-type, or with a declared result type its body does not have already, is called
-as written and allocates its arrays. An array still read in the
+call. A helper is called as written and allocates its arrays if it has keywords,
+if it has a default argument and a declared result type, if its body does not
+have the declared result type already, if a default left out is an array or has
+a type that is not known, or if the types of the arguments do not say which of
+its methods is called. An array still read in the
 next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
