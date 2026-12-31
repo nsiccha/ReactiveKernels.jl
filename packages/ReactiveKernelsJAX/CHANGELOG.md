@@ -13,6 +13,9 @@
   It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
   gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of
   `x^0.5` at 0 stays infinite, as in Julia. Export a module again to have this.
+- **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
+  `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
+  function.
 
 ## 0.1.58
 

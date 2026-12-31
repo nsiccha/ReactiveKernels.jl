@@ -23,7 +23,7 @@ end
     tg = jax_source(jax_trigamma_edges; have = (:x,), want = (:values, :total))
     bi = jax_source(jax_besseli_edges; have = (:x, :n), want = (:values, :total))
     @test occursin("_rk_trigamma(x)", string(tg))
-    @test occursin("_rk_besseli(n, x)", string(bi))
+    @test occursin("def _rk_besselix_value(", string(bi))
     if !rk_jax_available()
         @test_skip false
     else
@@ -76,6 +76,25 @@ end
         @test all(isapprox.(result.grad, reference; rtol = 2e-12, atol = 1e-14))
         @test all(iszero, result.grad[(n .== 0) .& iszero.(x)])
         @test all(==(0.5), result.grad[(abs.(n) .== 1) .& iszero.(x)])
+
+        # Second derivatives in every mode, at both signed zeros and on both sides.
+        orders, points = [-3, -2, -1, 0, 1, 2, 3, 24, 25, 30], [0.0, -0.0, 1e-3, -1e-3, 1.0, -4.0, 40.0]
+        second = [(besseli(k - 2, z) + 2besseli(k, z) + besseli(k + 2, z)) / 4 for k in orders for z in points]
+        mktempdir() do dir
+            write(joinpath(dir, "rk_module.py"), src)
+            program = """
+                import sys
+                sys.path.insert(0, $(_rk_py(dir)))
+                import jax, numpy as np, rk_module as m
+                n, x = map(np.ravel, np.meshgrid($(_rk_py(orders)), $(_rk_py(points)), indexing='ij'))
+                f = lambda x, n: m.kernel(x[None], n[None])
+                for outer in (jax.grad, jax.jacfwd):
+                    for inner in (jax.grad, jax.jacfwd):
+                        got = jax.jit(jax.vmap(outer(inner(f))))(x, n)
+                        np.testing.assert_allclose(got, $(_rk_py(second)), rtol=1e-11, atol=1e-12)
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
 
         # Empty broadcasts retain empty outputs and gradients.
         empty = rk_jax_evaluate(src, "kernel", (Float64[], Int[]); grad = true)
