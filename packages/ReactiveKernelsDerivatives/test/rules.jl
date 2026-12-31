@@ -84,7 +84,7 @@ end
     @test last(prepare(slope_of(M.rising_of_all, [1]))(M.T[], Int[])) == M.T[]
 end
 
-# One call of a gradient in the form that runs on a GPU, and what a second one allocates.
+# One call of a gradient in the form that runs on a GPU, and what a later one allocates.
 bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(kernel, q::V, data) where {T,V<:Vector{T}}
     g = slope_of(kernel, data)

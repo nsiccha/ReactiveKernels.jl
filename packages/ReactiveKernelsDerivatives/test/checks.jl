@@ -121,13 +121,10 @@ end
     end
 end
 
-# What is computed is added up, so that none of it can be left out.
-used(value::Number) = value
-used(both) = first(both) + sum(last(Tuple(both)))
-const USED = Ref(0.0)
+# Each call stays a call and its result is kept, so that Julia can neither leave work out nor do it once for all calls.
 @noinline function seconds(f::F, args::A) where {F,A}
     (@elapsed for _ in 1:200
-        USED[] += used(f(args...))
+        Base.donotdelete(kept_call(f, args))
     end) / 200
 end
 # Timed in turn, as a busy machine runs slower for a while and then faster again.

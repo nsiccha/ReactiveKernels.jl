@@ -62,7 +62,7 @@ end
     @test chosen(Int32(3)) == [9.0, 0.0]
 end
 
-# One call of a gradient in the form that runs on a GPU, and what a second one allocates.
+# One call of a gradient in the form that runs on a GPU, and what a later one allocates.
 bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(g, q::V, y::Y) where {V,Y}
     once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => Y], outputs = (:lp, :slope),
