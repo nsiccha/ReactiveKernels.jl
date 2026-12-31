@@ -252,7 +252,7 @@ end
 # or the layout of such rows selected by a prepared one-based row index.
 _jax_padded_row_key(ctx, v::_PyVal) = _jax_padded_row_key(ctx, v.extent)
 function _jax_padded_row_key(ctx, extent::AbstractString)
-    key = get(ctx.scope.prepared_keys, extent, nothing)
+    key = _jax_rows_key(ctx, extent)
     key === nothing || return key
     sources = _jax_row_sources(ctx, extent)
     sources === nothing || return _jax_prepared_bound!(ctx, :row_layout, sources...)
@@ -314,6 +314,16 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
         rows = first[1] if isinstance(first, tuple) else first
         return jnp.zeros(rows.shape[0], dtype=dtype)
     counts, owners, columns, selections, bound_columns = schedule
+    stored = [(value[1] if isinstance(value, tuple) else value).shape[:1]
+              for value, axis in zip(args, axes) if axis != "shared"]
+    rows, = np.broadcast_shapes(counts.shape, *stored)
+    if rows != counts.shape[0]:
+        # The prepared rows are one row, and other arguments have more entries.
+        def every(x):
+            return jnp.tile(x, rows)
+        columns, selections, bound_columns = jax.tree.map(every, (columns, selections, bound_columns))
+        owners = jnp.repeat(jnp.arange(rows), owners.shape[0], total_repeat_length=rows * owners.shape[0])
+        counts = jnp.broadcast_to(counts, (rows,))
     if not owners.shape[0]:
         return jnp.zeros(counts.shape[0], dtype=dtype)
     operands = iter(zip(selections, bound_columns))
@@ -326,8 +336,12 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
                 row, col = (owners, columns) if selection is None else selection
                 # Each entry reads its own position, in order, unless its
                 # rows broadcast or select rows of a source, which can repeat.
-                direct = selection is None and not isinstance(value, tuple)
-                if isinstance(value, tuple):
+                direct = selection is None and not isinstance(value, tuple) and value.shape[0] == rows
+                if not isinstance(value, tuple):
+                    # The rows as the array stores them: a plate can have repeated the
+                    # one row that was prepared, and one stored row serves every cell.
+                    row = owners if value.shape[0] == rows else jnp.zeros_like(owners)
+                else:
                     # Read the selected rows of the source itself.
                     value, selector = value
                     row = jnp.take(selector, row, axis=0) - 1
@@ -340,6 +354,8 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
             batch_axes.append(0)
         elif axis == "row":
             # One value per row: each entry reads its own row's.
+            if value.shape[0] != rows:
+                value = jnp.broadcast_to(value, (rows,) + value.shape[1:])
             values.append(jnp.take(value, owners, axis=0))
             batch_axes.append(0)
         else:

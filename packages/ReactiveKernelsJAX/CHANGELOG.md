@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.59
+
+- **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
+  others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
+  `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
+  had the entries of the first cell only, and its sum and gradient were wrong without an
+  error. A later plate over `z` stopped with an error about sizes, and so did a plate with
+  cells `vcat(x, y)` where one of the two repeats. Modules whose plate arguments all have
+  the same number of entries do not change. Export the others again.
+
 ## 0.1.58
 
 - `jax_source` records when a subject checkpoint contains a scan with a

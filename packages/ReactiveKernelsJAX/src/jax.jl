@@ -400,6 +400,21 @@ def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
         return x if x.shape[:rank] == shape else jnp.broadcast_to(x, shape + x.shape[rank:])
     return jax.tree.map(widen, value)
 """
+# A plate argument with one entry repeats over the cells of the others, and so do the
+# rows it gives the cells. What is known of its rows before the plate (their total, the
+# positions of their entries) is known of one row, and holds `_rk_row_repeats` times.
+const _JAX_ROW_REPEATS = """
+def _rk_row_repeats(shape, *rows):
+    # `rows` are the shapes of the row lengths that a plate of `shape` cells broadcasts.
+    return 1 if np.broadcast_shapes(*rows) == tuple(shape) else shape[0]
+"""
+const _JAX_REPEATED_POSITIONS = """
+def _rk_repeated_positions(positions, width, repeats):
+    # The positions of one row's entries, for that row stored `repeats` times.
+    if repeats == 1:
+        return positions
+    return (positions + width * jnp.arange(repeats)[:, None]).ravel()
+"""
 const _JAX_SAME_WIDTH = """
 def _rk_same_width(rows, lengths, stretch=False):
     # Padded rows whose stored widths differ: each is widened to the widest,
@@ -12550,6 +12565,7 @@ def _rk_located_entries(rows, positions, width):
 """) * "(" * padded.code * ", " * positions * ", " * width * ")", Vector{E})
     # The rows have the lengths of a prepared input, whose entries it has located.
     exact && !isempty(flat.positions) && return located_entries(flat.positions, flat.width)
+    repeats = _jax_row_repeats(ctx, x.extent)
     # `prepare_data` can locate the entries of rows whose lengths follow from several
     # inputs, or that it selected.
     key = grouped || in_cell || ctx.mod.layout === :chains ? nothing : _jax_padded_row_key(ctx, x.extent)
@@ -12557,7 +12573,7 @@ def _rk_located_entries(rows, positions, width):
         located = _jax_prepared_bound!(ctx, :row_positions, _jax_prepared_bound!(ctx, :row_layout, key, ""))
         _jax_call(ctx, _runtime_check, [_PyVal(located * "[1] > 0", Bool, true),
             _PyVal(repr("reduce(vcat, cells): the cells' rows are missing or do not fit together"), ArgumentError)])
-        return located_entries(located * "[0]", located * "[1]")
+        return located_entries(_jax_repeated_positions(ctx, located * "[0]", located * "[1]", repeats), located * "[1]")
     end
     flat === nothing && !grouped && !in_cell && _jax_error("flattening a ragged value whose lengths are not those of a ",
         "prepared ragged input (`prepare_data`) has no JAX translation", _jax_where(ctx))
@@ -17425,11 +17441,12 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     shapes = [_py_atom(_jax_mapped_array(v)) * ".shape[:" * string(R) * "]"
               for (i, v) in enumerate(inputs) if mapped[i]]
     call_args, widen = args, ""
+    several = length(shapes) > 1 && isempty(chain_counts)
     # Chain-counted rows broadcast their logical lengths, checked above in
     # subject order. Their storage capacities can be incompatible even when
     # each subject broadcasts correctly; validating those shapes while
     # tracing would also hide an earlier subject's failure.
-    if length(shapes) > 1 && isempty(chain_counts)
+    if several
         # Every authored plate uses Julia's broadcast domain. A mapped
         # singleton repeats on that domain, including an empty one. Broadcast
         # only the mapped axes; a cell's stored trailing dimensions stay put.
@@ -17530,18 +17547,33 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     for shape in Iterators.drop(shapes, 1)
         empty *= " and " * shape * " == " * first(shapes)
     end
+    # Row lengths in the plate's own names: one for each cell, also those of an argument
+    # with one entry.
+    repeated = Dict{String,String}()
+    function cell_rows(source, lengths)
+        source === nothing && return lengths
+        several && !isempty(source) || return source
+        get!(() -> _jax_repeat_rows!(ctx, source, first(shapes)), repeated, source)
+    end
+    # What is known of the rows of `sources`, whose broadcast has the lengths `rows`.
+    function record_flat!(rows, flat, sources)
+        several && sources !== nothing || return (ctx.scope.flat_positions[rows] = flat; nothing)
+        get!(ctx.mod.helper_names, (:base_rows, ctx.scope, rows), sources)
+        ctx.scope.flat_positions[rows] = _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, first(shapes), sources))
+        nothing
+    end
     function result_extent(extent::String, lengths)
         outer(e; shared::Bool = false) = _jax_outer_extent(e, cell_params, args, axes; field_lengths, shared)
         if haskey(row_layouts, extent)
-            size_key = something(outer(extent), lengths)
+            size_key = cell_rows(outer(extent), lengths)
             ctx.scope.chain_layouts[size_key] = row_layouts[extent]
-            get!(ctx.scope.prepared_keys, size_key, row_layouts[extent])
-            ctx.scope.flat_positions[size_key] = _JaxFlatRows(row_layouts[extent] * "[3]", 0)
+            several || get!(ctx.scope.prepared_keys, size_key, row_layouts[extent])
+            record_flat!(size_key, _JaxFlatRows(row_layouts[extent] * "[3]", 0), [row_layouts[extent] * "[0]"])
             return size_key
         end
         if haskey(cell_scope.joined_lengths, extent)
             total = _jax_joined_cells_total!(ctx, cell_scope.joined_lengths[extent], lengths, outer,
-                                             cell_scope, cell_params, args, axes)
+                                             cell_scope, cell_params, args, axes; repeats = several)
             total === nothing || (ctx.scope.flat_positions[lengths] = total)
             return lengths
         end
@@ -17553,16 +17585,19 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             keys = _jax_row_length_keys(ctx, something(parts, [extent]), cell_scope, cell_params, args, axes;
                                         layouts = true)
             if keys !== nothing
-                key = parts === nothing ? something(outer(extent), lengths) : lengths
+                key = parts === nothing ? cell_rows(outer(extent), lengths) : lengths
                 ctx.mod.helper_names[(:row_sources, ctx.scope, key)] = keys
+                sources = several ? _jax_key_rows(ctx, something(parts, [extent]), cell_scope, cell_params, args) : nothing
+                sources === nothing || get!(ctx.mod.helper_names, (:base_rows, ctx.scope, key), sources)
             end
         end
         if parts !== nothing
             total = _jax_broadcast_total!(ctx, parts, cell_scope, cell_params, args, axes)
-            total === nothing || (ctx.scope.flat_positions[lengths] = _JaxFlatRows(total, 0))
+            total === nothing || record_flat!(lengths, _JaxFlatRows(total, 0),
+                                              _jax_key_rows(ctx, parts, cell_scope, cell_params, args))
             return lengths
         end
-        outer_length = something(outer(extent), lengths)
+        outer_length = cell_rows(outer(extent), lengths)
         # The next plate can trim a computed row when its length came from
         # an indexed prepared row, even though its values depend on parameters.
         if _jax_plate_layout() === :groups && haskey(cell_scope.selected_lengths, extent)
@@ -17654,7 +17689,7 @@ function _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes; layout
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(source), params)
         i === nothing && return nothing
-        lengths = get(ctx.scope.prepared_keys, args[i], nothing)
+        lengths = isempty(selector) ? _jax_rows_key(ctx, args[i]) : get(ctx.scope.prepared_keys, args[i], nothing)
         lengths === nothing && layouts && (lengths = _jax_padded_row_key(ctx, args[i]))
         lengths === nothing && return nothing
         if isempty(selector)
@@ -17674,20 +17709,86 @@ function _jax_broadcast_total!(ctx, parts, cell_scope, params, args, axes; kind 
     keys = _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes)
     keys === nothing ? nothing : _jax_prepared_bound!(ctx, kind, keys...)
 end
+# The row lengths in this scope whose broadcast the prepared `keys` of `parts` describe
+# (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
+function _jax_key_rows(ctx, parts, cell_scope, params, args)
+    rows = String[]
+    for part in parts
+        source, selector = get(cell_scope.selected_lengths, part, (part, ""))
+        i = findfirst(==(isempty(selector) ? source : selector), params)
+        i === nothing && return nothing
+        append!(rows, isempty(selector) ? _jax_base_rows(ctx, args[i]) : [args[i]])
+    end
+    rows
+end
+# Rows of a plate that repeats a one-entry argument are recorded with the row lengths
+# they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
+function _jax_base_rows(ctx, extent::AbstractString)
+    for scope in _jax_scope_chain(ctx.scope)
+        rows = get(ctx.mod.helper_names, (:base_rows, scope, String(extent)), nothing)
+        rows === nothing || return rows::Vector{String}
+    end
+    String[extent]
+end
+# The prepared lengths of the rows of `extent`, or of the one row that a plate repeats
+# in them.
+function _jax_rows_key(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    length(rows) == 1 ? get(ctx.scope.prepared_keys, only(rows), nothing) : nothing
+end
+_jax_repeats(ctx, shape::AbstractString, rows) = _jax_helper!(ctx, "_rk_row_repeats", _JAX_ROW_REPEATS) *
+    "(" * shape * ", " * join((_py_atom(r) * ".shape" for r in rows), ", ") * ")"
+# How often the rows that are known before the plate stand in the rows of `extent`, as
+# code, or "" for rows that no plate repeats.
+function _jax_row_repeats(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    rows == [extent] ? "" : _jax_repeats(ctx, _py_atom(extent) * ".shape", rows)
+end
+_jax_repeated_positions(ctx, positions, width, repeats) = isempty(repeats) ? positions :
+    _jax_helper!(ctx, "_rk_repeated_positions", _JAX_REPEATED_POSITIONS) *
+        "(" * positions * ", " * width * ", " * repeats * ")"
+function _jax_repeated_flat(ctx, flat::_JaxFlatRows, repeats)
+    (isempty(repeats) || flat == _JAX_FULL_ROWS) && return flat
+    positions = isempty(flat.positions) ? "" : _jax_repeated_positions(ctx, flat.positions, flat.width, repeats)
+    _JaxFlatRows(_py_infix("*", ["(" * flat.total * ")", repeats]), flat.prefix, positions, flat.width)
+end
+# The lengths of a plate's rows from those of an argument, `source`: one per cell, also
+# where the argument has one entry and `shape`, the plate's cells, more.
+function _jax_repeat_rows!(ctx, source::AbstractString, shape::AbstractString)
+    widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
+    rows = _jax_fresh(ctx, :plate_rows)
+    _jax_emit!(ctx, rows * " = " * widen * "(" * source * ", " * shape * ")")
+    ctx.mod.helper_names[(:base_rows, ctx.scope, rows)] = _jax_base_rows(ctx, source)
+    # Of rows that `source` only selects, the total of the rows it selects from is kept as
+    # it is, and not the positions of their entries.
+    flat = get(ctx.scope.flat_positions, source, nothing)
+    if flat === nothing
+        flat = _jax_flat_positions(ctx, source)
+        flat === nothing || flat == _JAX_FULL_ROWS || (flat = _JaxFlatRows(flat.total, flat.prefix))
+    end
+    flat === nothing || (ctx.scope.flat_positions[rows] =
+        _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, shape, [source])))
+    rows
+end
 # The static total of a plate's joined cells (`vcat` of padded rows), whose
 # lengths are `lengths`, from the plate's own operands: a row's from the
 # prepared input it is a row of, or as `prepare_data` counts the rows a prepared
 # index selects or a broadcast of rows gives. `outer` writes a cell's length as
 # the plate's.
-function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer, cell_scope, params, args, axes)
+function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer, cell_scope, params, args, axes;
+                                  repeats::Bool)
+    # Each part has the rows of its own arguments, which the plate can repeat.
+    each_cell(flat, rows) = !repeats || flat === nothing || rows === nothing ? flat :
+        _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, _py_atom(lengths) * ".shape", rows))
     function total(row)
         parts = get(ctx.mod.helper_names, (:broadcast_length, row), nothing)
         if parts !== nothing || haskey(cell_scope.selected_lengths, row)
             bound = _jax_broadcast_total!(ctx, something(parts, [row]), cell_scope, params, args, axes)
-            bound === nothing || return _JaxFlatRows(bound, 0)
+            bound === nothing || return each_cell(_JaxFlatRows(bound, 0),
+                _jax_key_rows(ctx, something(parts, [row]), cell_scope, params, args))
         end
         source = outer(row)
-        source === nothing ? nothing : _jax_flat_positions(ctx, source)
+        source === nothing ? nothing : each_cell(_jax_flat_positions(ctx, source), [source])
     end
     # A vector each cell receives whole has one length; one it receives as its
     # row of equal rows has their width.
