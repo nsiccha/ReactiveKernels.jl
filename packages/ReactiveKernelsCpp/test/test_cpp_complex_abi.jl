@@ -1,5 +1,6 @@
 module CppComplexABITests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel complex_parts(z, x) = begin
     result = (z, copy(x), nothing)
@@ -100,7 +101,7 @@ end
     types = (Int64, Int32, UInt32, UInt64)
     sources = [cpp_source(kernel; types=(UnitRange{E},), want=:result, name=Symbol(name, :_, E), runtime=:portable)
                for E in types for (name, kernel) in pairs((; range_total, range_second, range_pass))]
-    compilers = unique(realpath, filter(!isnothing, Sys.which.(["c++", "clang++"])))
+    compilers = cpp_compilers()
     isempty(compilers) && @test_skip "C++ compiler is needed for range C ABI checks"
     for compiler in compilers
         mktempdir() do dir

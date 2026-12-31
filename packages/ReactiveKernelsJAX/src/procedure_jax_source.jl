@@ -134,7 +134,9 @@ function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)
     length(have) == length(use.types) || throw(Procedures.ProcedureError("a kernel with the inputs ", have, " is called with ", length(use.types), " values"))
     fixed = Tuple(n for (n, k) in zip(have, use.known) if k)
     want = Tuple(spec.want_names)
-    source = jax_source(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
+    source = task_local_storage(_JAX_METHOD_KERNEL_KEY, true) do
+        jax_source(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
+    end
     # A `from __future__` line is legal only at the start of a file.
     replace(source.text, r"^from __future__ import .*\n"m => "")
 end

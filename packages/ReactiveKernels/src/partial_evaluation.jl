@@ -3556,7 +3556,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             end
             _check_bound_inputs(q, boundary, hoisted)
             residual = last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
-            return _bound_result_plan(residual, value_tuple)
+            return _bound_result_plan(residual, value_tuple, q)
         end
     end
 end
