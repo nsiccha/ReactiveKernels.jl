@@ -2568,7 +2568,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
     elseif head === :let
         length(ex.args) == 2 || return ex
         bare = Set{Symbol}()
-        foreach(b -> union!(bare, _rw_bare_names(b)), Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]])
+        _each(b -> union!(bare, _rw_bare_names(b)), Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]])
         return _rw_with_own_names(_rw_let_expr, ex, ctx, scope, bare)
     elseif head in (:if, :elseif, :&&, :||)
         args = Any[_rw_expr(ex.args[1], ctx, scope)]
@@ -2646,7 +2646,7 @@ function _rw_let_expr(ex::Expr, ctx::_RwContext, scope::_RwScope)
     bound = Tuple{Symbol,Any}[]
     for b in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
         a = _rw_assignment(b)
-        a === nothing ? foreach(name -> push!(bound, (name, _RwAbsent())), _rw_bare_names(b)) :
+        a === nothing ? _each(name -> push!(bound, (name, _RwAbsent())), _rw_bare_names(b)) :
             push!(bound, (a[1], _rw_same_name(a[2], env)))
     end
     mark = _rw_mark(scope)
