@@ -630,3 +630,40 @@ end
         check(joined_matrix_of_a_vector, (cos.(1.0:12.0), wavy_matrix(3, 4)); active, at)
     end
 end
+
+# Which calls join is asked by identity: no `==` and no `hash` of an author's callable
+# runs, and one that equals `abs` or `abs2` keeps a loop of its own.
+module EqualToJulias
+const ASKED = Ref(0)
+struct Twice <: Function end
+(::Twice)(x) = 2x
+struct Unhashed <: Function end
+(::Unhashed)(x) = 3x
+for (T, f) in ((Twice, abs), (Unhashed, abs2))
+    @eval Base.:(==)(::$T, ::typeof($f)) = (ASKED[] += 1; true)
+    @eval Base.:(==)(::typeof($f), ::$T) = (ASKED[] += 1; true)
+end
+Base.hash(::Twice, h::UInt) = (ASKED[] += 1; hash(abs, h))
+Base.hash(::Unhashed, ::UInt) = error("the author's `hash` runs")
+const twice, unhashed = Twice(), Unhashed()
+end
+using .EqualToJulias: twice, unhashed
+@kernel joined_equal_to_abs(x::Vector{Float64}) = begin
+    z = twice.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w)
+end
+@kernel joined_equal_to_abs2(x::Vector{Float64}) = begin
+    z = unhashed.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w) + sum(unhashed, w)
+end
+@testset "an author's callable that equals one of Julia's" begin
+    x = [0.3, -1.2, 2.5, -0.7, 1.1]
+    EqualToJulias.ASKED[] = 0
+    z = 2 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs, x)(x) ≈ sum(z) + sum(z .* x)
+    z = 3 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs2, x)(x) ≈ sum(z) + 4 * sum(z .* x)
+    @test EqualToJulias.ASKED[] == 0
+end
