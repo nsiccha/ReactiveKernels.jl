@@ -147,7 +147,7 @@ function _code_stable(@nospecialize(T))
     T === Union{} && return true
     if T isa Union
         members = Base.uniontypes(T)
-        return length(members) <= _CODE_FINDINGS_MAX_UNION && all(_code_stable, members)
+        return length(members) <= _CODE_FINDINGS_MAX_UNION && _all_of(_code_stable, members)
     end
     T isa DataType || return false
     T <: Type && return true

@@ -201,7 +201,7 @@ _spf_scale(c, t) = c === nothing ? t : (c == -1 ? _spf_call(:-, t) : _spf_call(:
 # Whether a shared expression reads a value (a name), rather than being a
 # literal arithmetic of constants such as `-0.5 * log(2pi)`.
 _spf_reads_value(x) = x isa Symbol ||
-    (x isa Expr && x.head !== :quote && any(a -> _spf_reads_value(a), x.head === :call ? x.args[2:end] : x.args))
+    (x isa Expr && x.head !== :quote && _any_of(a -> _spf_reads_value(a), x.head === :call ? x.args[2:end] : x.args))
 
 # --- terms --------------------------------------------------------------------
 

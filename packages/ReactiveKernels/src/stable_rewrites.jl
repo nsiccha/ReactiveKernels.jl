@@ -762,7 +762,7 @@ function _rw_table_view(ctx::_RwContext, k::Int, args::Vector{Any})
     length(args) == length(r.inputs) == length(source.args) - 1 || return nothing
     names = _recipe_source_names(r)
     length(names) == length(args) || return nothing
-    all(i -> source.args[i+1] === names[i], eachindex(names)) || return nothing
+    _all_of(i -> source.args[i+1] === names[i], eachindex(names)) || return nothing
     g = _rw_resolve(source.args[1], mod)
     g === nothing ? nothing : _RwView(g, args, false)
 end
@@ -3354,7 +3354,7 @@ function _rw_hides_operand(ex, ctx::_RwContext)
     _rw_dotted_inner(ex) && _rw_hides_call(ex.args[3]) && return true
     exponent = _rw_written_exponent(ex)
     exponent !== nothing && _any_of(_rw_makes_array, _rw_dotted_leaves(exponent)) && return true
-    ex.head in (:call, :let, :block, :(=)) && any(a -> _rw_hides_operand(a, ctx), ex.args)
+    ex.head in (:call, :let, :block, :(=)) && _any_of(a -> _rw_hides_operand(a, ctx), ex.args)
 end
 
 # A dotted call of one of the rules' inner functions.

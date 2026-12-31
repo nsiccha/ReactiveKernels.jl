@@ -275,7 +275,7 @@ function _strip_source_markers(ex::Expr)
 end
 _has_source_markers(x) = _is_named_scope_line(x)
 _has_source_markers(ex::Expr) = _is_source_scope(ex) ||
-    (ex.head !== :quote && any(_has_source_markers, ex.args))
+    (ex.head !== :quote && _any_of(_has_source_markers, ex.args))
 
 # --- profiling ---------------------------------------------------------------
 

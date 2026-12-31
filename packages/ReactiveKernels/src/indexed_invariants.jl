@@ -274,7 +274,7 @@ function _indexed_bound(x, definitions, recipes, seen=Set{Symbol}())
     slot === nothing || return recipes[slot].op isa _BoundConstant
     if x.head === :call
         return _cell_array_function(first(x.args)) !== nothing &&
-            all(a -> _indexed_bound(a, definitions, recipes, copy(seen)), x.args[2:end])
+            _all_of(a -> _indexed_bound(a, definitions, recipes, copy(seen)), x.args[2:end])
     end
     false
 end
@@ -346,7 +346,7 @@ function _indexed_coordinate_varies(x, outer, inner, definitions, inside,
             (axes, eachindex, length, size)
         return false
     end
-    any(a -> _indexed_coordinate_varies(a, outer, inner, definitions, inside,
+    _any_of(a -> _indexed_coordinate_varies(a, outer, inner, definitions, inside,
                                         copy(seen)), x.args)
 end
 

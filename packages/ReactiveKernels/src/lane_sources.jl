@@ -286,7 +286,7 @@ function _lane_expand_dot(ex, mod::Module)
 end
 
 _lane_has_macro(ex) = ex isa Expr &&
-    (ex.head === :macrocall || any(_lane_has_macro, ex.args))
+    (ex.head === :macrocall || _any_of(_lane_has_macro, ex.args))
 
 struct _LaneSourceContext
     mod::Module
@@ -672,12 +672,12 @@ _lane_reduce_vcat_call(ctx::_LaneSourceContext, node) =
 function _lane_array_syntax(ctx::_LaneSourceContext, node)
     node isa Expr || return false
     node.head in (:if, :elseif) && length(node.args) == 3 &&
-        return any(arm -> _lane_array_syntax(ctx, arm), node.args[2:3])
+        return _any_of(arm -> _lane_array_syntax(ctx, arm), node.args[2:3])
     _lane_materialize_call(node) && return true
     _lane_fill_call(ctx, node) === nothing || return true
     node.head === :ref || return false
     colon(f) = f === :(:) || f isa GlobalRef && f.name === :(:)
-    any(node.args[2:end]) do index
+    _any_of(node.args[2:end]) do index
         colon(index) || index isa Expr && index.head === :call &&
             !isempty(index.args) && colon(index.args[1])
     end

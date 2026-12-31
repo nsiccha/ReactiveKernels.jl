@@ -98,15 +98,15 @@ function _call_check_proven(g::Graph, selected, at::Int, bodies, runs)
     anchor = canon_id(g, c.input)
     # A selected check that runs, of a call whose body holds this call's
     # boundary, checks its own arguments before that body does.
-    asserted(a::Value, T) = any(get(bodies, anchor, ())) do k
+    asserted(a::Value, T) = _any_of(get(bodies, anchor, ())) do k
         k != at && runs[k] || return false
         o = selected[k]
         otypes = _call_check_types(o)
-        any(zip(o.args, otypes)) do (b, U)
+        _any_of(zip(o.args, otypes)) do (b, U)
             b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
         end
     end
-    all(zip(c.args, types)) do (a, T)
+    _all_of(zip(c.args, types)) do (a, T)
         a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
     end
 end

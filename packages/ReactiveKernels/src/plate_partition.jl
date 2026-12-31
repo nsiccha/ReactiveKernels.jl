@@ -2228,7 +2228,7 @@ function _plan_let_eligible(ex, data, ops)
     end
     body = ex.args[2]
     statements = Meta.isexpr(body, :block) ? body.args : Any[body]
-    all(st -> st isa LineNumberNode || _plan_eligible(st, scoped, ops), statements)
+    _all_of(st -> st isa LineNumberNode || _plan_eligible(st, scoped, ops), statements)
 end
 
 # Whether `ex` reads nothing that varies per call: no data symbol (an unbound
@@ -2250,15 +2250,15 @@ function _plan_eligible(ex, data::Set{Symbol}, ops)
         slot = _callable_slot(ex.args[1])
         if slot !== nothing
             _plan_eligible_op(ops[slot]) || return false
-            return all(a -> _plan_eligible(a, data, ops), ex.args[2:end])
+            return _all_of(a -> _plan_eligible(a, data, ops), ex.args[2:end])
         end
-        return all(a -> _plan_eligible(a, data, ops), ex.args)
+        return _all_of(a -> _plan_eligible(a, data, ops), ex.args)
     end
     slot = _constant_slot(ex)
     slot === nothing || return _plan_eligible_op(ops[slot])
     ex.head in (:tuple, :ref, :., :kw, :parameters, :vect, :quote, :&&, :||, :comparison,
                 :(::), :curly, :if) || return false
-    all(a -> _plan_eligible(a, data, ops), ex.args)
+    _all_of(a -> _plan_eligible(a, data, ops), ex.args)
 end
 
 const _PLAN_TYPE_CALLS = Set{Symbol}([:typeof, :eltype, :promote_type, :_promote_op,
@@ -2302,9 +2302,9 @@ function _plan_shape_eligible(ex, data::Set{Symbol}, ops)
     if ex.head === :call
         name = _plan_call_name(ex.args[1])
         _symbol_in(name, _PLAN_SHAPE_HELPERS) || return false
-        return all(a -> _plan_shape_eligible(a, data, ops), ex.args[2:end])
+        return _all_of(a -> _plan_shape_eligible(a, data, ops), ex.args[2:end])
     end
-    ex.head === :tuple && return all(a -> _plan_shape_eligible(a, data, ops), ex.args)
+    ex.head === :tuple && return _all_of(a -> _plan_shape_eligible(a, data, ops), ex.args)
     false
 end
 

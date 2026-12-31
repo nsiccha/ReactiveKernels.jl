@@ -220,7 +220,7 @@ function _inline_contains_return(ex)
     ex isa Expr || return false
     ex.head === :return && return true
     ex.head in (:->, :function) && return false
-    any(_inline_contains_return, ex.args)
+    _any_of(_inline_contains_return, ex.args)
 end
 
 # Every name `ex` binds anywhere (one flat set), and in `scoped` those bound by

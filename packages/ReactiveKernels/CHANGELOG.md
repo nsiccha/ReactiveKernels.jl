@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.485
+
+- **Faster on Julia 1.12 beside SparseArrays, which Enzyme loads.** Loading
+  both packages, in either order, made Julia discard the compiled lowering of
+  the package image. The first kernel of each session compiled it again.
+
 ## 0.2.484
 
 - `prepare_ad` on a non-allocating kernel keeps a comparison mask such as

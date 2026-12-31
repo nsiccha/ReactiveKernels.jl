@@ -3615,7 +3615,7 @@ function _kernel_mutating_callee(callee)
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
-    ex isa Expr && any(_kernel_reads_index_bound, ex.args)
+    ex isa Expr && _any_of(_kernel_reads_index_bound, ex.args)
 
 function _kernel_collect_symbols!(names::Set{Symbol}, ex)
     if ex isa Symbol
@@ -3996,10 +3996,10 @@ function _kernel_plate_arm_value(ex, mod)
             arguments = ex.args[2:end]
             return _kernel_inline_signature_supported(child.call_signature) &&
                 length(arguments) == length(inputs(child)) &&
-                length(outputs(child)) == 1 && all(arg -> arg isa Symbol, arguments)
+                length(outputs(child)) == 1 && _all_of(arg -> arg isa Symbol, arguments)
         end
     end
-    all(arg -> _kernel_plate_arm_value(arg, mod), ex.args)
+    _all_of(arg -> _kernel_plate_arm_value(arg, mod), ex.args)
 end
 
 # A top-level arm with each computed argument of a call of a region-holding
@@ -4776,12 +4776,12 @@ function _kernel_fold_term_escapes(ex)
     if ex.head === :kw && length(ex.args) == 2
         return _kernel_fold_term_escapes(ex.args[2])
     elseif ex.head === :generator || ex.head === :filter
-        return any(ex.args) do arg
+        return _any_of(ex.args) do arg
             arg isa Expr && arg.head === :(=) && length(arg.args) == 2 ?
                 _kernel_fold_term_escapes(arg.args[2]) : _kernel_fold_term_escapes(arg)
         end
     end
-    any(_kernel_fold_term_escapes, ex.args)
+    _any_of(_kernel_fold_term_escapes, ex.args)
 end
 
 # A `let` whose header only binds names to plain values and whose body is a
@@ -4793,7 +4793,7 @@ function _kernel_fold_plain_let(ex::Expr)
     length(ex.args) == 2 || return false
     bindings = ex.args[1]
     list = Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings]
-    all(binding -> Meta.isexpr(binding, :(=)) && length(binding.args) == 2 &&
+    _all_of(binding -> Meta.isexpr(binding, :(=)) && length(binding.args) == 2 &&
                    binding.args[1] isa Symbol &&
                    !_kernel_fold_term_escapes(binding.args[2]), list) &&
         !_kernel_fold_term_escapes(ex.args[2])
@@ -5260,7 +5260,7 @@ end
 function _traceable_has_return(ex)
     ex isa Expr || return false
     ex.head in (:->, :function, :quote, :inert) && return false
-    ex.head === :return || any(_traceable_has_return, ex.args)
+    ex.head === :return || _any_of(_traceable_has_return, ex.args)
 end
 
 function _traceable_return_continuation(ex, tail, signature, owner)
@@ -5625,7 +5625,7 @@ _exact_equal(x, y) = _exact_equal(===, x, y)
 # The same with `leaf` for what stands in the tree.
 _exact_equal(leaf::F, x::Expr, y::Expr) where {F} = x.head === y.head &&
     length(x.args) == length(y.args) &&
-    all(i -> _exact_equal(leaf, x.args[i], y.args[i]), eachindex(x.args))
+    _all_of(i -> _exact_equal(leaf, x.args[i], y.args[i]), eachindex(x.args))
 _exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf, x.value, y.value)
 _exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
 
@@ -5647,7 +5647,7 @@ function _exact_unique(same::F, sources::Vector{T}) where {F,T}
     kept
 end
 
-_has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
+_has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || _any_of(_has_macrocall, ex.args))
 
 # `(; a, b) = x` binds `a = x.a` and `b = x.b`, evaluating `x` once, and its
 # value is `x`. A target may declare a type: `(; a::T) = x`. Julia's macro
@@ -5673,7 +5673,7 @@ _property_reads(lhs, slot) = Any[Expr(:(=), t, Expr(:., slot, QuoteNode(t isa Sy
                                  for t in _property_targets(lhs)]
 _property_names(lhs) = Set{Symbol}(t isa Symbol ? t : t.args[1] for t in _property_targets(lhs))
 _destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (_property_binding(ex) || any(_destructures_properties, ex.args))
+    (_property_binding(ex) || _any_of(_destructures_properties, ex.args))
 
 # The statements of `(; a, b) = x`, the last one its value.
 function _property_statements(ex)
@@ -5755,7 +5755,7 @@ end
 _slurps(lhs) = Meta.isexpr(lhs, :tuple) && _any_of(t -> Meta.isexpr(t, :..., 1) || _slurps(t), lhs.args)
 _slurping_binding(ex) = Meta.isexpr(ex, :(=), 2) && _slurps(ex.args[1])
 _has_slurping(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (_slurping_binding(ex) || any(_has_slurping, ex.args))
+    (_slurping_binding(ex) || _any_of(_has_slurping, ex.args))
 
 # The statements of `lhs = value` for a slurping `lhs` and the name `value`. From
 # the first target that slurps, each takes its value from a local, in order: a
@@ -6141,7 +6141,7 @@ function _kernel_source_native_scope(ex)
         end
         signature isa Expr && signature.head === :call && return true
     end
-    any(_kernel_source_native_scope, ex.args)
+    _any_of(_kernel_source_native_scope, ex.args)
 end
 
 # Only a stable callable binding establishes the same lowered call across
@@ -6298,7 +6298,7 @@ end
 
 # A tree of calls and qualified names has no local bindings or control flow.
 _kernel_call_tree(x) = !(x isa Expr) ||
-    (x.head in (:call, :.) && all(_kernel_call_tree, x.args))
+    (x.head in (:call, :.) && _all_of(_kernel_call_tree, x.args))
 
 # One part of a branch recipe as a construction expression, plus the recipe
 # arguments it consumes: a leaf is a closure over its own free ports (in
@@ -6585,7 +6585,7 @@ function _kernel_split_unique!(seen::Base.IdSet{Any}, ex)
     ex isa Expr || return true
     ex in seen && return false
     push!(seen, ex)
-    all(arg -> _kernel_split_unique!(seen, arg), ex.args)
+    _all_of(arg -> _kernel_split_unique!(seen, arg), ex.args)
 end
 
 _cell_sum_source(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
@@ -6840,7 +6840,7 @@ function _kernel_fold_arithmetic(ex::Expr, mod::Module, known::Set{Symbol})
     end
     operands = ex.head === :ref ? ex.args :
                ex.head === :call ? ex.args[2:end] : return false
-    any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...), operands) &&
+    _any_of(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...), operands) &&
         return false
     if ex.head === :call
         callee = ex.args[1]
@@ -6850,10 +6850,10 @@ function _kernel_fold_arithmetic(ex::Expr, mod::Module, known::Set{Symbol})
             length(operands) == 2 && operands[2] isa Int && -2 <= operands[2] <= 3 ||
                 return false
         else
-            any(g -> f === g, _KERNEL_FOLD_ARITHMETIC) || return false
+            _any_of(g -> f === g, _KERNEL_FOLD_ARITHMETIC) || return false
         end
     end
-    all(arg -> _kernel_fold_arithmetic(arg, mod, known), operands)
+    _all_of(arg -> _kernel_fold_arithmetic(arg, mod, known), operands)
 end
 
 # The first `get(A, K, D)` call of Base's `get` in `term` that every evaluation
@@ -6883,7 +6883,7 @@ _kernel_is_base_get(callee, mod::Module) =
 
 _kernel_mentions(ex, name::Symbol) = ex === name ||
     (ex isa Expr && !(ex.head in (:quote, :inert)) &&
-     any(arg -> _kernel_mentions(arg, name), ex.args))
+     _any_of(arg -> _kernel_mentions(arg, name), ex.args))
 
 function _kernel_replace_at(ex, path::Tuple, replacement)
     isempty(path) && return replacement
@@ -6932,7 +6932,7 @@ _kernel_is_node_macro(m) =
 _kernel_has_node_marker(x) =
     x isa Expr && (
         (x.head === :macrocall && !isempty(x.args) && _kernel_is_node_macro(x.args[1])) ||
-        any(_kernel_has_node_marker, x.args))
+        _any_of(_kernel_has_node_marker, x.args))
 
 # Resolve a callee/macro-head AST (`name`, `Mod.name`, `Mod.Sub.name`, or a `GlobalRef`) to its
 # BINDING VALUE in `mod`, or `nothing`. A qualified name resolves its owner first, at any depth.

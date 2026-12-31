@@ -355,7 +355,7 @@ function _lowered_reads_through_interface(code::Core.CodeInfo, slot::Int,
         @nospecialize(viewed), @nospecialize(copied), seen::Set{Any})
     derived = Set{Any}((Core.SlotNumber(slot),))
     is_derived(x) = x in derived
-    mentions(ex) = is_derived(ex) || ex isa Expr && any(mentions, ex.args)
+    mentions(ex) = is_derived(ex) || ex isa Expr && _any_of(mentions, ex.args)
     function read_ok(call::Expr)
         args = call.args
         callee = _readonly_lowered_callee(code, args[1])
@@ -364,7 +364,7 @@ function _lowered_reads_through_interface(code::Core.CodeInfo, slot::Int,
             _reads_through_interface(callee, k - 1, length(args) - 1, viewed, copied, seen) ||
                 return false
         end
-        !any(k -> args[k] isa Expr && mentions(args[k]), 2:length(args))
+        !_any_of(k -> args[k] isa Expr && mentions(args[k]), 2:length(args))
     end
     # Aliases are found in statement order, which a lowered body assigns in;
     # a second pass covers an alias read before its assignment in a loop.
@@ -376,12 +376,12 @@ function _lowered_reads_through_interface(code::Core.CodeInfo, slot::Int,
                 if is_derived(value)
                     push!(derived, target)
                 elseif value isa Expr && value.head === :call
-                    any(mentions, @view value.args[2:end]) && !read_ok(value) && return false
+                    _any_of(mentions, @view value.args[2:end]) && !read_ok(value) && return false
                 elseif mentions(value)
                     return false
                 end
             elseif statement isa Expr && statement.head === :call
-                any(mentions, @view statement.args[2:end]) && !read_ok(statement) && return false
+                _any_of(mentions, @view statement.args[2:end]) && !read_ok(statement) && return false
                 mentions(statement.args[1]) && return false
             elseif statement isa Core.ReturnNode
                 isdefined(statement, :val) && is_derived(statement.val) && return false
@@ -423,7 +423,7 @@ function _source_reads_through_interface(ex, name::Symbol, mod,
     !_readonly_source_holds(ex, name)
 end
 _readonly_source_holds(ex, name) = ex === name ||
-    ex isa Expr && any(a -> _readonly_source_holds(a, name), ex.args)
+    ex isa Expr && _any_of(a -> _readonly_source_holds(a, name), ex.args)
 
 struct _ReadOnlyIndexExpr
     expr::Any

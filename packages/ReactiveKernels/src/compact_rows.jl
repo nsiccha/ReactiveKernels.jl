@@ -93,7 +93,7 @@ function _row_may_write(r, memo)
     r.effectful && return true
     if r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}
         body = r.op.kernel.plan
-        return !(body isa Plan) || any(cell -> _row_may_write(cell, memo), body.recipes)
+        return !(body isa Plan) || _any_of(cell -> _row_may_write(cell, memo), body.recipes)
     end
     _operation_may_store(r, memo)
 end

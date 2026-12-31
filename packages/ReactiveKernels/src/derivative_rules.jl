@@ -275,7 +275,7 @@ function _owned_by_julia(op)
     record !== nothing && _source_native(record) !== nothing
 end
 _calls_prepared(ex) = ex isa QuoteNode ? _enclosed_plan(ex.value) !== nothing :
-    ex isa Expr && any(_calls_prepared, ex.args)
+    ex isa Expr && _any_of(_calls_prepared, ex.args)
 
 # Whether the lowering splices this operation's body into its caller's. A
 # literal child stays one call of the table (`_literal_body_call`).

@@ -3217,14 +3217,14 @@ function _shared_cell_producer(g::Graph, producer::Recipe, consumers)
     roots = ValueId[canon_id(inner.graph, v.id) for v in inner.have]
     length(roots) == length(producer.inputs) && allunique(roots) || return false
     atomic = _plate_atomic(producer.op)
-    any(k -> !(k in atomic), eachindex(producer.inputs)) || return false
+    _any_of(k -> !(k in atomic), eachindex(producer.inputs)) || return false
     cid = canon_id(g, only(producer.outputs).id)
     rows = first(consumers).op.rows
-    all(consumers) do c
+    _all_of(consumers) do c
         c.op isa _AuthoredPlateCellLike && c.op.rows === rows || return false
         shared = _plate_atomic(c.op.plate)
         canon_id(g, first(c.inputs).id) != cid &&
-            all(k -> canon_id(g, c.inputs[k].id) != cid || !(k - 1 in shared),
+            _all_of(k -> canon_id(g, c.inputs[k].id) != cid || !(k - 1 in shared),
                 2:length(c.inputs))
     end
 end
@@ -3557,7 +3557,7 @@ function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid;
         consumer.op.plate, consumer.cost, nothing, false, consumer.source) : consumer
     plate.op isa _AuthoredPlateLike || return nothing
     atomic = _plate_atomic(plate.op)
-    any(position -> position in atomic && canon_id(g, plate.inputs[position].id) == cid,
+    _any_of(position -> position in atomic && canon_id(g, plate.inputs[position].id) == cid,
         eachindex(plate.inputs)) && return nothing
     composed = _compose_authored_plates(g, producer, plate; value_types)
     composed === nothing && return nothing
@@ -4524,7 +4524,7 @@ Base.@nospecializeinfer function _plate_arm_in_place(
     brought = view(variant.recipes,
                    index:index + length(variant.recipes) - length(inner.recipes))
     single && length(brought) != 1 && return nothing
-    all(q -> batched(g, values, positions, only(q.outputs)) == expected, brought) ||
+    _all_of(q -> batched(g, values, positions, only(q.outputs)) == expected, brought) ||
         return nothing
     reads(graph, taken, inputs) = ValueId[canon_id(graph, v.id) for v in inputs
         if (position = get(taken, canon_id(graph, v.id), nothing);
@@ -4534,7 +4534,7 @@ Base.@nospecializeinfer function _plate_arm_in_place(
         (typeof(getfield(r.op, :f))::DataType).parameters[side === :then ? 2 : 3])
     called = reads(inner.graph, root_positions, Value[r.inputs[i] for i in order])
     reads(g, positions, first(brought).inputs) == called || return nothing
-    any(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
+    _any_of(q -> !isempty(reads(g, positions, q.inputs)), Iterators.drop(brought, 1)) &&
         return nothing
     _plate_variant_reads_every_recipe(variant, inner, index, decided) || return nothing
     kernel
@@ -5622,7 +5622,7 @@ end
 # the checks its graph declares, without planning it.
 function _plate_checks_authored(p::Plan)
     isempty(p.checks) || return true
-    any(q -> _plate_branch_operation(q.op) && _plate_branch_checks(getfield(q.op, :f)),
+    _any_of(q -> _plate_branch_operation(q.op) && _plate_branch_checks(getfield(q.op, :f)),
         p.recipes)
 end
 Base.@nospecializeinfer function _plate_branch_checks(@nospecialize(arm))
@@ -6981,7 +6981,7 @@ _plate_inline_exp_callee(callee) =
     (callee.name === :_native_exp || callee.name === :_native_scalar_exp)
 _plate_holds_inline_exp(ex) = ex isa Expr &&
     (ex.head === :call && !isempty(ex.args) && _plate_inline_exp_callee(ex.args[1]) ||
-     any(_plate_holds_inline_exp, ex.args))
+     _any_of(_plate_holds_inline_exp, ex.args))
 function _plate_invariant_exp_calls!(ex)
     ex isa Expr || return ex
     ex.head === :call && !isempty(ex.args) && _plate_inline_exp_callee(ex.args[1]) &&
@@ -8717,7 +8717,7 @@ _plate_block(block::Expr, condition = nothing, axes = nothing) =
 _is_plate_block(node) = node isa Expr && node.head === :block &&
     !isempty(node.args) && first(node.args) isa _PlateBlock
 _has_plate_block(node) = _is_plate_block(node) ||
-    node isa Expr && node.head !== :quote && any(_has_plate_block, node.args)
+    node isa Expr && node.head !== :quote && _any_of(_has_plate_block, node.args)
 
 # The children of `node` that evaluate. A named-tuple field's or a keyword's name
 # is a label, neither read nor bound: a cell's `(location = m, scale = s)` assigns
@@ -9126,7 +9126,7 @@ _substitute_symbols(node::Expr, mapping) = node.head === :quote ? node :
 _substitute_symbols(node, mapping) = node
 _mentions_symbol(node::Symbol, name::Symbol) = node === name
 _mentions_symbol(node::Expr, name::Symbol) =
-    node.head !== :quote && any(arg -> _mentions_symbol(arg, name), node.args)
+    node.head !== :quote && _any_of(arg -> _mentions_symbol(arg, name), node.args)
 _mentions_symbol(node, name::Symbol) = false
 _mentioned_symbols!(found::Set{Symbol}, node::Symbol) = push!(found, node)
 function _mentioned_symbols!(found::Set{Symbol}, node::Expr)
@@ -9147,7 +9147,7 @@ _has_all_arm_plates(node) = node isa Expr && node.head !== :quote &&
 
 _has_inline_plate_programs(node::_PlateProgram) = node.always_inline
 _has_inline_plate_programs(node) = node isa Expr && node.head !== :quote &&
-    any(_has_inline_plate_programs, node.args)
+    _any_of(_has_inline_plate_programs, node.args)
 _inline_native_plate_program(node, call, declared) =
     (first(call.args)::_PlateProgram).always_inline ?
         _inline_plate_program(call, declared) : node
@@ -9199,7 +9199,7 @@ end
     getfield(element, :program)(getfield(element, :captures), x)
 
 _has_generator(node) = node isa Expr && node.head !== :quote &&
-    (node.head === :generator || any(_has_generator, node.args))
+    (node.head === :generator || _any_of(_has_generator, node.args))
 
 # Heads whose arguments the lift leaves as written at function scope: a new
 # scope (whose locals the lift does not track), quoted or macro syntax, and
@@ -9345,7 +9345,7 @@ function _comprehension_captures!(found::Vector{Symbol}, node, visible::Set{Symb
     elseif head === :kw
         return walk(node.args[2])
     elseif head === :tuple
-        return all(arg -> Meta.isexpr(arg, :(=), 2) ? walk(arg.args[2]) : walk(arg),
+        return _all_of(arg -> Meta.isexpr(arg, :(=), 2) ? walk(arg.args[2]) : walk(arg),
                    node.args)
     elseif head === :. && length(node.args) == 2 && node.args[2] isa QuoteNode
         return walk(node.args[1])
@@ -9354,7 +9354,7 @@ function _comprehension_captures!(found::Vector{Symbol}, node, visible::Set{Symb
                     :typed_comprehension)
         return false
     end
-    all(walk, node.args)
+    _all_of(walk, node.args)
 end
 
 # A source-typed recipe output is a Julia typed local in every native body.
@@ -15261,7 +15261,7 @@ function _readable_free_uses(ex, name::Symbol)
 end
 
 _readable_mentions(ex, name::Symbol) =
-    ex === name || ex isa Expr && any(arg -> _readable_mentions(arg, name), ex.args)
+    ex === name || ex isa Expr && _any_of(arg -> _readable_mentions(arg, name), ex.args)
 
 # Simultaneous substitution of the free names in `subst`, at the positions
 # `_readable_free_uses` counts.

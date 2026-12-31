@@ -98,7 +98,7 @@ Base.@nospecializeinfer function _replicated_split_plate(
     inner = kernel.plan
     positions = Int[j for (j, v) in enumerate(recipe.inputs)
                     if canon_id(g, v.id) in owned]
-    any(j -> !(j in atomic), positions) || return nothing
+    _any_of(j -> !(j in atomic), positions) || return nothing
     shared = Set(canon_id(inner.graph, inner.have[j].id) for j in positions)
     varying = Set(canon_id(inner.graph, inner.have[j].id) for j in positions
                   if !(j in atomic))
@@ -115,7 +115,7 @@ Base.@nospecializeinfer function _replicated_split_plate(
     moved = Set{Int}()
     produced = Set{ValueId}()
     for q in prefix
-        any(v -> canon_id(ig, v.id) in varying, q.inputs) || continue
+        _any_of(v -> canon_id(ig, v.id) in varying, q.inputs) || continue
         cid = canon_id(ig, only(q.outputs).id)
         push!(moved, q.id)
         push!(varying, cid)

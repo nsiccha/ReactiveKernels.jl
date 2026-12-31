@@ -351,7 +351,7 @@ function _kernel_endpoint_has_mutation(x)
     elseif x.head === :call && !isempty(x.args)
         _kernel_endpoint_is_bang(x.args[1]) && return true
     end
-    any(_kernel_endpoint_has_mutation, x.args)
+    _any_of(_kernel_endpoint_has_mutation, x.args)
 end
 
 _kernel_endpoint_candidate(m::_KernelMethod, mod::Module) =
@@ -787,7 +787,7 @@ _kernel_endpoint_lazy_child(x::Expr, i::Int) =
 _kernel_endpoint_reads(x, names::Set{Symbol}) =
     x isa Symbol ? x in names :
     x isa Expr && !(x.head in (:quote, :inert)) &&
-        any(arg -> _kernel_endpoint_reads(arg, names), x.args)
+        _any_of(arg -> _kernel_endpoint_reads(arg, names), x.args)
 
 # An endpoint call left at its position. The object's builder binds the
 # callee's graph, prepared once, to a local the call reads

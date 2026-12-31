@@ -2636,7 +2636,7 @@ function _ls_reads_rows(ex, locations, root; functions::Bool = true)
     ex.head in (:quote, :inert) && return false
     !functions && ex.head in (:function, :->) && return false
     _index_run_read(ex) && ex.args[2] isa Symbol && _symbol_in(root(ex.args[2]), locations) && return true
-    any(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
+    _any_of(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
 end
 _ls_row_loop(ex::Expr) = ex.head === :for ?
     Meta.isexpr(ex.args[1], :(=), 2) &&

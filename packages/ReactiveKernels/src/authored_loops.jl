@@ -122,7 +122,7 @@ end
 # field write (`out[i] = …`, `out[i]::T = …`) or a method definition.
 _kernel_binds_names(lhs) = lhs isa Symbol ||
     (lhs isa Expr && lhs.head === :(::) && length(lhs.args) == 2 && lhs.args[1] isa Symbol) ||
-    (lhs isa Expr && lhs.head === :tuple && all(_kernel_binds_names, lhs.args))
+    (lhs isa Expr && lhs.head === :tuple && _all_of(_kernel_binds_names, lhs.args))
 
 function _kernel_loop_variables(spec)
     spec isa Expr && spec.head === :(=) || return Set{Symbol}()
@@ -224,7 +224,7 @@ end
 # computes its captures.
 function _kernel_desugar_loops(statements, mod)
     # Bodies without loop syntax are returned as they are.
-    any(st -> _kernel_has_loop_macro(st, mod), statements) || return statements
+    _any_of(st -> _kernel_has_loop_macro(st, mod), statements) || return statements
     result = Any[]
     line = nothing
     for statement in statements
@@ -245,7 +245,7 @@ end
 _kernel_has_loop_macro(ex, mod) =
     ex isa Expr && ex.head !== :quote &&
     (_kernel_is_plate_loop(mod, ex) || _kernel_is_scan_loop(mod, ex) ||
-     any(arg -> _kernel_has_loop_macro(arg, mod), ex.args))
+     _any_of(arg -> _kernel_has_loop_macro(arg, mod), ex.args))
 
 function _kernel_desugar_nested_loops(ex, mod)
     _kernel_has_loop_macro(ex, mod) || return ex
@@ -398,7 +398,7 @@ function _kernel_plate_loop_plate(own, index, domain, name, local_name, mapping,
 
     # The loop's domain is a plate argument unless the cells only read the one
     # array the domain iterates.
-    uses_index = any(st -> _kernel_loop_uses(st, index), cell)
+    uses_index = _any_of(st -> _kernel_loop_uses(st, index), cell)
     single = !uses_index && length(zipped) == 1 && _kernel_is_eachindex_of(domain, zipped[1])
     operands = Any[]
     formals = Symbol[]
@@ -506,12 +506,12 @@ function _kernel_loop_uses(ex, index)
     ex.head === :quote && return false
     if _kernel_loop_rebinds(ex, index)
         if ex.head in (:generator, :comprehension, :for)
-            return any(arg -> arg isa Expr && arg.head === :(=) &&
+            return _any_of(arg -> arg isa Expr && arg.head === :(=) &&
                               _kernel_loop_uses(arg.args[2], index), ex.args)
         end
         return false
     end
-    any(arg -> _kernel_loop_uses(arg, index), ex.args)
+    _any_of(arg -> _kernel_loop_uses(arg, index), ex.args)
 end
 
 # Names a loop body reads other than at the loop index (`X` in `X[i]`).

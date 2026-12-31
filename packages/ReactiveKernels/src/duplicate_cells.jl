@@ -262,7 +262,7 @@ function _cell_arithmetic_expr(x, op, names)
     x isa Symbol && return x in names
     Meta.isexpr(x, :call) || return false
     _cell_arithmetic(_plate_fold_binding(op, first(x.args), names)) &&
-        all(arg -> _cell_arithmetic_expr(arg, op, names), @view x.args[2:end])
+        _all_of(arg -> _cell_arithmetic_expr(arg, op, names), @view x.args[2:end])
 end
 
 function _cell_weight_proven(type_of, plate)

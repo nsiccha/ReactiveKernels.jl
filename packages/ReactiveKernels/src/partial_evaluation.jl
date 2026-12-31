@@ -444,7 +444,7 @@ _partial_plate_record(::Type) = false
 function _partial_plate_record(T::DataType)
     isconcretetype(T) && fieldcount(T) > 0 &&
         (T <: Union{Tuple,NamedTuple} || _bound_record_type(T)) &&
-        all(1:fieldcount(T)) do i
+        _all_of(1:fieldcount(T)) do i
             F = fieldtype(T, i)
             _partial_plate_cacheable(F) || _partial_plate_record(F)
         end
@@ -905,7 +905,7 @@ end
 # comparisons, with no name of its own that another part could read.
 _condition_separable(ex) = !(ex isa Expr) ||
     _symbol_in(ex.head, (:call, :comparison, :&&, :||, :ref, :.)) &&
-    all(_condition_separable, ex.args) ||
+    _all_of(_condition_separable, ex.args) ||
     ex.head === :block && _kernel_branch_unwrap(ex) !== ex &&
     _condition_separable(_kernel_branch_unwrap(ex))
 
@@ -2688,7 +2688,7 @@ function _partition_native_test(ex, mod, names::Vector{Symbol})
     _kernel_constant_callable(mod, callee) || return false
     f = _runtime_call(_metadata_callable, callee, mod, names)
     f isa Function && parentmodule(typeof(f)) in (Base, Core) || return false
-    all(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
+    _all_of(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
 end
 
 # Numbers written in the cell stay in its graph, without bound input slots.
