@@ -799,7 +799,7 @@ function _follow_call!(found, call, block, mod, values, scope)
         # An intervening call can change both rank and element type. In
         # particular permutedims(reshape(x, m, n)) gives a new matrix.
         arg = call.args[2]
-        _symbol_in(arg, values) && !haskey(scope.arrays, arg) || return Symbol[]
+        arg isa Symbol && arg in values && !haskey(scope.arrays, arg) || return Symbol[]
         op = _nameof(f)
         alias = _PossibleAlias(arg, op, callee isa Symbol ? callee : GlobalRef(Base, op))
         return Symbol[_alias_mark!(scope.marks, alias)]
