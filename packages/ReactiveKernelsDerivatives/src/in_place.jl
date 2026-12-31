@@ -130,8 +130,10 @@ function call_in_place!(b::Builder, s::Scope, head, args, keywords, dotted::Bool
     G = typeof(identity)
     ex = first(args)
     !dotted && isempty(keywords) && length(args) == 2 && Meta.isexpr(ex, :->) && !Meta.isexpr(args[2], :->) || refuse(here)
-    f, _ = callee(b, s, head)
+    # The result of a branch, as in `f = ok ? sum : error()`, is no function that `callee` knows, whatever its type is.
+    f, ref = callee(b, s, head)
     f in (sum, maximum, minimum, map, ntuple) || refuse(here)
+    ref isa GlobalRef && !isconst(ref.mod, ref.name) && refuse(here, ", where `", head, "` is a global variable and no constant")
     in_step(s, args[2]) === nothing || refuse(here, " over a `", nameof(in_step(s, args[2])), "`")
     try
         f === ntuple && return ntuple_in_place!(b, s, ex, args[2], G)
@@ -172,5 +174,23 @@ function ntuple_in_place!(b::Builder, s::Scope, ex, count, G)
     refuse_an_own_way(b, ntuple, G, Any[N])
     g = function_in_place(b, s, ex)
     captured(b, g, n)
-    Parts(Any[value_in_place!(b, g, k) for k in 1:n])
+    all_or_none!(b, Any[value_in_place!(b, g, k) for k in 1:n])
+end
+"""
+The tuple of `values`, where Julia works out each of them before any is read. A step that nobody reads is dropped, and with it
+the error it throws: of `ntuple(i -> q[i], 3)[1]` for a `q` with two entries. So each part waits for those that can throw.
+"""
+function all_or_none!(b::Builder, values)
+    ends = findfirst(v -> never(b, v), values)
+    ends === nothing || return values[ends]
+    check = nothing
+    for a in leaves(Parts(values))
+        a isa Union{Symbol,Each,Column} || continue
+        # What was written outside of this branch, or is an input, is not asked about.
+        steps = live(Block(b.steps, Any[whole(a)]))
+        isempty(steps) || any(step -> can_throw(b, step), steps) || continue
+        a isa Symbol || refuse_without_loop("a part of a tuple that can fail, in the cell of a plate")
+        check = check === nothing ? a : write!(b, after, a, check; base = :check)
+    end
+    Parts(Any[v === check ? v : checked!(b, v, check) for v in values])
 end

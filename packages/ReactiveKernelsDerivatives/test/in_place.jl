@@ -11,6 +11,7 @@ module Named
 using ReactiveKernels
 const V = Vector{Float64}
 const WEIGHTS = [0.5, -1.5, 2.0]
+no_constant = sum
 end
 plain_in(m, line) = (f = Core.eval(m, :((q, x) -> $(deepcopy(line)))); (args...) -> Base.invokelatest(f, args...))
 kernel_in(m, line) = Core.eval(m, :(@kernel $(gensym(:in_place))(q::Vector{Float64}, x::Vector{Float64}) = begin; lp::Float64 = $line; end))
@@ -105,9 +106,34 @@ end
     @test_throws BoundsError Base.invokelatest(prepare(gradient_in(Named, FIVE[2])), one_, one_)
 end
 
+# What Julia works out before it calls, or beside what is read, can throw. A gradient that drops the step gives a number there.
+@testset "an error that Julia throws is not lost: $line" for (line, good, bad) in (
+        (:(begin; y = x[1] > 0 ? q : error("op"); sum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
+        (:(begin; y = x[1] > 0 ? q : error("op"); maximum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
+        (:(begin; x[1] > 0 || error("op"); f = sum; f(t -> t^2, q); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
+        (:(length(map(t -> log(t), q)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0])),
+        (:(length(map(t -> log(t) * q[2], x)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0])),
+        (:(begin; p = ntuple(i -> q[i], 3); p[1]; end), ([0.5, 2.0, 1.0], [1.0]), ([0.5, 2.0], [1.0])),
+        (:(begin; p = ntuple(i -> i == 1 ? q[1] : log(x[1]), 2); p[1]; end), ([0.5], [1.0]), ([0.5], [-1.0])),
+        (:(begin; c = log(x[1]); p = ntuple(i -> i == 1 ? q[1] : c, 2); p[1]; end), ([0.5], [1.0]), ([0.5], [-1.0])),
+        (:(sum(t -> ntuple(i -> i == 1 ? t : log(t), 2)[1], q)), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0])))
+    f, g = plain_in(Named, line), gradient_in(Named, line)
+    @test_throws Exception f(bad...)
+    for run in (prepare(g), prepare_nonallocating(g, good...))
+        value, slopes = Base.invokelatest(run, good...)
+        @test value ≈ f(good...) && close_to(slopes, difference(f, good, 1); tolerance = 1e-8)
+        @test_throws Exception Base.invokelatest(run, bad...)
+        @test isequal(Base.invokelatest(run, good...), (value, slopes))
+    end
+    @test_throws Exception Base.invokelatest(prepare(g; want = :q_bar), bad...)
+end
+
 @testset "what stays refused: $line" for (line, words) in (
         :(sum(broadcast(q) do t; t^2; end)) => "the call of `broadcast` with a function written in place",
         :(sum(t -> t[1] * t[2], zip(x, q))) => "a function written in place", :(foldl((a, t) -> a + t, q)) => "a function written in place",
+        # The value of `f` has the type of `sum`, and Julia throws before it calls it.
+        :(begin; f = x[1] > 0 ? sum : error("op"); f(t -> t^2, q); end) => "a call of `f`, which is not a function known",
+        :(no_constant(t -> t^2, q)) => "is a global variable and no constant",
         :(sum(t -> t^2, q; init = 0.0)) => "a function written in place", :(sum(map((a, t) -> a * t, q, x))) => "a function written in place",
         :(begin; c = q[1]; a = sum(t -> (c = t; c), q); a * c; end) => "that sets `c` of the code around it",
         :(begin; a = sum(t -> (c = t; c), q); c = 2.0; a * c; end) => "that sets `c` of the code around it",
