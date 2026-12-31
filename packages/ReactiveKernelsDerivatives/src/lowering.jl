@@ -339,7 +339,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         return literal_vectors!(b, s, f, ref, args)
     end
     # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
-    if f in (maximum, minimum) && !dotted && length(args) == 2
+    if is_one_of(f, (maximum, minimum)) && !dotted && length(args) == 2
         x = lower!(b, s, args[2])
         is_active(b, x) || return apply!(b, f, ref, Any[lower!(b, s, args[1]), x], false)
         g, gref = callee(b, s, args[1])
@@ -425,7 +425,7 @@ A part of a value that is known when the gradient is written, such as the data t
 a function closed over: it is known too. `nothing` for any other call.
 """
 function of_known!(b::Builder, f, args)
-    f in (getfield, getproperty, getindex) && length(args) == 2 || return nothing
+    is_one_of(f, (getfield, getproperty, getindex)) && length(args) == 2 || return nothing
     whole, k = known_value(b, args[1]), args[2] isa QuoteNode ? args[2].value : args[2]
     has_it = whole isa Function ? f !== getindex && k isa Symbol :
         whole isa Union{Tuple,NamedTuple} && k isa Union{Int,Symbol}
@@ -587,7 +587,7 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
-            if row isa Statement && row.f in (adjoint, transpose) && all(T -> T <: AbstractVector,
+            if row isa Statement && is_one_of(row.f, (adjoint, transpose)) && all(T -> T <: AbstractVector,
                     (atom_type(b, only(row.args)), types[2]))
                 return write_instead!(b, dot, only(row.args), args[2])
             end

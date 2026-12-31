@@ -4593,6 +4593,20 @@ function _cpp_input_check(ctx, f, args)
     nothing
 end
 
+# The check of a plate's or scan's cells that runs ahead of them: not where one of the
+# arguments they run over, those in front of `Val(:cells)`, has no entries.
+function _cpp_external_call(ctx, ::typeof(_check_nonempty_cells), args)
+    at = findfirst(a -> a isa Val{:cells}, args)::Int
+    empty = [_cpp_boolean(ctx, _cpp_call(ctx, isempty, Any[a])) for a in args[2:at-1]]
+    child = _cpp_subcontext(ctx)
+    _cpp_input_check(child, first(args), args[at+1:end])
+    isempty(child.lines) && return _CppValue("", Nothing)
+    _cpp_line!(ctx, "if (!(" * join(empty, " || ") * ")) {")
+    append!(ctx.lines, "  " .* child.lines)
+    _cpp_line!(ctx, "}")
+    _CppValue("", Nothing)
+end
+
 # Every plan lowers its gathered row sums as one operation each
 # (`_gathered_sum_plan`, lane_sources.jl), a loop that reads the table's rows
 # in place (`_cpp_call` of a `_GatheredRowSum`, cpp_arrays.jl).

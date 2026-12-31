@@ -478,7 +478,7 @@ function step_stays_same!(results::Vector{Type}, b::Builder, narrow, some, s::St
         is_conversion(f) || all(a -> !fewer_bits(a) || mixes_with(b, s, a, some), args)) || return false
     # A sum or product of several numbers is computed from left to right.
     result = nothing
-    for n in (f in (+, *) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
+    for n in (is_one_of(f, (+, *)) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
         now, then = Base.promote_op(f, small[1:n]...), Base.promote_op(f, wide[1:n]...)
         result = now === then ? nothing : whole && may_be_whole(now, then) ? now : return false
     end
@@ -575,7 +575,7 @@ goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
     d isa Statement && d.f isa ByType && any(a -> any(x -> haskey(narrow, x), pieces(a)), d.args) || return false
     f = d.f.f
     # Of a tuple with such a number no type is made up here.
-    (f in (typeof, eltype) || any(a -> !(a isa Symbol) && any(x -> haskey(narrow, x), pieces(a)), d.args)) && return true
+    (is_one_of(f, (typeof, eltype)) || any(a -> !(a isa Symbol) && any(x -> haskey(narrow, x), pieces(a)), d.args)) && return true
     entry(T) = d.f.dotted && T <: AbstractArray ? eltype(T) : T
     of(type) = Base._which(Tuple{Core.Typeof(f),(entry(type(a)) for a in d.args)...}; raise = false)
     then, choices = of(a -> atom_type(b, a)), each_choice(narrow, d.args)
@@ -592,7 +592,7 @@ is_zero(b::Builder, x) = x isa Number ? iszero(x) :
 "Whether the first number that the step `s` takes together with `a` makes the type of `a` of it, although `a` has the type in `some`. Julia goes from left to right."
 function mixes_with(b::Builder, s::Statement, a::Symbol, some)
     k = findall(==(a), s.args)
-    s.f in (+, -, *, /) && length(k) == 1 && length(s.args) > 1 || return false
+    is_one_of(s.f, (+, -, *, /)) && length(k) == 1 && length(s.args) > 1 || return false
     number(V) = V <: AbstractArray ? eltype(V) : V
     types = Type[number(get(some, x, atom_type(b, x))) for x in s.args]
     all(V -> V <: Number, types) || return false
@@ -775,7 +775,7 @@ function size_reads_active(b::Builder, a, seen)
     # is the size, but `call!` makes a dot over numbers alone an ordinary call.
     s.dotted && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     s.f === axes && return sizes(s.args)
-    s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
+    is_one_of(s.f, (getindex, view)) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
         entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
     # `reshape(x, m, n)` has the size it is given, where `:` is what the size of `x` leaves.
@@ -783,7 +783,7 @@ function size_reads_active(b::Builder, a, seen)
         any(x -> has_colon(atom_type(b, x)), s.args[2:end]) && size_reads_active(b, first(s.args), seen)
     s.f === convert && return size_reads_active(b, last(s.args), seen)
     # These check the sizes of the others and hand on the first.
-    s.f in (with_one_size, with_rows_of, with_columns_of) && return size_reads_active(b, first(s.args), seen)
+    is_one_of(s.f, (with_one_size, with_rows_of, with_columns_of)) && return size_reads_active(b, first(s.args), seen)
     # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
     s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
@@ -843,7 +843,7 @@ function shows_nowhere(b::Builder, name, array; but = nothing)
             d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
         # What checks a size hands on its first argument.
         reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY) && does_as_named(b, d) ||
-                d.f in (with_one_size, with_rows_of, with_columns_of) && first(d.args) !== array)) &&
+                is_one_of(d.f, (with_one_size, with_rows_of, with_columns_of)) && first(d.args) !== array)) &&
             refuse("a write into `", name, "`, which another value may share")
     end
 end
@@ -905,9 +905,9 @@ end
 # and what was computed from it before is a value of its own: no step may stand for that
 # call again. Only the number of entries is what it was.
 earlier(xs...) = nothing
-is_sum(s::Statement) = s.f in (sum, stored_sum, dot) || s.f === earlier && !s.dotted
+is_sum(s::Statement) = is_one_of(s.f, (sum, stored_sum, dot)) || s.f === earlier && !s.dotted
 is_read_from(name, s, array) =
-    s isa Statement && (s.dotted || s.f in (sum, stored_sum)) && s.f !== earlier && (name === array || array in s.args)
+    s isa Statement && (s.dotted || is_one_of(s.f, (sum, stored_sum))) && s.f !== earlier && (name === array || array in s.args)
 function out_of_date!(b::Builder, array::Symbol)
     for (name, s) in collect(b.definitions)
         is_read_from(name, s, array) || continue
