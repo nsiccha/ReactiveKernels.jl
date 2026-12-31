@@ -4948,7 +4948,7 @@ function _traceable_definition(def, mod::Module)
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
-    result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
+    result === nothing || _any_of(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
     esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
@@ -5052,7 +5052,7 @@ _traceable_keyword_source(@nospecialize(args...)) = nothing
 # arguments the definition writes into.
 function _traceable_form end
 function _traceable_form_method(callee, formals, wheres, body, mod, source)
-    isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
+    isempty(source) || _any_of(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
     signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
         Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
         Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))

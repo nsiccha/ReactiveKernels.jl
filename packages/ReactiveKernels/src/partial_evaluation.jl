@@ -2167,7 +2167,7 @@ function _partial_plate_checks(analysis, arguments, recipe, atomic)
     pending = false
     for c in inner.checks
         c.f isa _AuthoredCallCheck || continue
-        any(v -> canon_id(g, v.id) in selected, c.f.body) || continue
+        _any_of(v -> canon_id(g, v.id) in selected, c.f.body) || continue
         types = _call_check_types(c)
         types === nothing && return nothing
         for (i, arg) in enumerate(c.args)
@@ -3805,7 +3805,7 @@ function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, 
     checks = copy(plan.checks)
     for c in p.checks
         types = _call_check_types(c)
-        (types === nothing || c in plan.checks || !any(made, c.f.body)) && continue
+        (types === nothing || c in plan.checks || !_any_of(made, c.f.body)) && continue
         given = Int[k for (k, a) in enumerate(c.args) if a isa Value &&
             (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
         isempty(given) && continue
