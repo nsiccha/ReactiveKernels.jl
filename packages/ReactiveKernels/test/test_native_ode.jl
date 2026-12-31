@@ -12,6 +12,49 @@ _ode_time_rhs(t, u, k) = (-k * t) .* u
 _ode_bad_rhs(t, u) = [u[1], u[1]]
 # This is t + c, and 0/0 at t = c only.
 _ode_gap(t, u, c) = [(t^2 - c^2) / (t - c)]
+function _ode_saved_loss(solve::S, f::F, u, p, ts, c) where {S,F}
+    sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c))
+end
+function _ode_saved_loss_gradient!(solve::S, f::F, u, p, ts, c, du = zero(u), dp = zero(p),
+        dt = zero(ts)) where {S,F}
+    Enzyme.autodiff(Enzyme.ReverseWithPrimal, _ode_saved_loss, Enzyme.Active,
+        Enzyme.Const(solve), Enzyme.Const(f), Enzyme.Duplicated(u, du),
+        Enzyme.Duplicated(p, dp), Enzyme.Duplicated(ts, dt), Enzyme.Const(c))[2]
+end
+# Value and slopes in one call, or `NaN` where the solve throws.
+function _ode_saved_gradient(solve::S, f::F, u, p, ts, c) where {S,F}
+    du, dp, dt = zero(u), zero(p), zero(ts)
+    value = try
+        _ode_saved_loss_gradient!(solve, f, u, p, ts, c, du, dp, dt)
+    catch err
+        err isa ReactiveKernels.ODESolveFailure || rethrow()
+        foreach(d -> fill!(d, NaN), (du, dp, dt))
+        NaN
+    end
+    (; value, du, dp, dt)
+end
+# Finite everywhere, with a jump at t = c or a pulse there that DP5 steps over.
+# The start state decays, so its slope and the start time's are not constants.
+_ode_jump(t, u, k, c) = [(t < c ? k : k / 4) - 1.3 * u[1]]
+_ode_pulse(t, u, k, c) = [k * exp(-((t - c) / 1e-3)^2) - 1.3 * u[1]]
+# The value at the start, 0.1, or at the last output, 1.9, is not the one next to it,
+# also not at the end of a bend.
+_ode_odd(t, u, k, start::Bool) =
+    [k * (t == (start ? 0.1 : 1.9) ? 1.0 : 0.25) - 1.3 * u[1]]
+_ode_odd_bend(t, u, k, start::Bool) = (d = start ? t - 0.1 : 1.9 - t;
+    [k * (d > 0 ? sqrt(d) : 5.0) - 1.3 * u[1]])
+# 0/0 at the start or at the last output, with the right number filled in.
+function _ode_filled(t, u, k, start::Bool)
+    d = start ? t - 0.1 : 1.9 - t
+    [k * (d == 0 ? 1.0 : (1 - exp(-d)) / d) - 1.3 * u[1]]
+end
+# No number is the slope at that end: the right-hand side goes to infinity.
+_ode_infinite(t, u, k, start::Bool) = (d = start ? t - 0.1 : 1.9 - t;
+    [k * (d > 0 ? 1 / sqrt(d) : 0.0) - 1.3 * u[1]])
+# The start state moves with the start time.
+function _ode_moving_loss(solve::S, p, ts) where {S}
+    sum(solve(_ode_time_rhs, [sin(3 * p[1]) + 1], p[1], ts, 1e-9, 1e-9, 10000, p[2]))
+end
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -152,6 +195,64 @@ end
         ts = [0.5, 1.0, 1.5, 2.0]
         out = solve(_ode_gap, [0.0], 0.0, ts, 1e-9, 1e-9, 10000, ts[k])
         @test out[:, 1] ≈ ts .^ 2 ./ 2 .+ ts[k] .* ts rtol=2e-7
+    end
+    @testset "slopes in every time, $f at $c" for f in (_ode_jump, _ode_pulse), c in (0.73, 1.0)
+        u, p, ts, a = [0.9], [0.1, 0.7], [0.31, 0.73, 1.37, 1.9], 1.3
+        got = _ode_saved_gradient(solve, f, u, p, ts, c)
+        states = solve(f, u, p[1], ts, 1e-9, 1e-9, 10000, p[2], c)
+        shrink = sum(exp.(-a .* (ts .- p[1])))
+        @test got.value == sum(states)
+        @test got.du[1] ≈ shrink rtol=3e-6
+        @test got.dp[1] ≈ -shrink * f(p[1], u, p[2], c)[1] rtol=3e-6
+        for i in eachindex(ts)
+            @test got.dt[i] ≈ f(ts[i], states[i, :], p[2], c)[1] rtol=3e-6 atol=1e-8
+        end
+    end
+    @testset "the value at one end only, $f, start=$start" for f in (_ode_odd, _ode_odd_bend,
+            _ode_filled), start in (true, false)
+        u, p, ts, a = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9], 1.3
+        got = _ode_saved_gradient(solve, f, u, p, ts, start)
+        states = solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], start)
+        # The right-hand side next to a time, seen from inside the solve.
+        limit = f === _ode_odd ? 0.25 * p[2] : 0.0
+        inside(t, y) = f !== _ode_filled && t == (start ? 0.1 : 1.9) ? limit - a * y :
+            f(t, [y], p[2], start)[1]
+        shrink = sum(exp.(-a .* (ts .- p[1])))
+        @test got.value == sum(states)
+        @test got.dp[1] ≈ -shrink * inside(p[1], u[1]) rtol=3e-6
+        for i in eachindex(ts)
+            @test got.dt[i] ≈ inside(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
+        end
+    end
+    @testset "no slope at one end, start=$start" for start in (true, false)
+        u, p, ts = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9]
+        @test isfinite(_ode_saved_loss(solve, _ode_infinite, u, p, ts, start))
+        failure = try
+            _ode_saved_loss_gradient!(solve, _ode_infinite, u, p, ts, start)
+        catch err
+            err
+        end
+        @test failure isa ReactiveKernels.ODESolveFailure
+    end
+    @testset "a slope at the start is checked along the state" begin
+        # `v' = -2v / t - k` from the centre of a ball: v = 0 and v' = -k / 3 there. At
+        # the fixed state v = 0 the right-hand side would be -k next to the start.
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        rhs!(dv, v, p, t) = (dv[1] = -2 * v[1] / t - p[1]; nothing)
+        prob = SciMLBase.ODEProblem(rhs!, [0.0], (0.0, 1.0), [0.7])
+        check(slope) = ext._end_rate!([slope], prob, prob.u0, prob.p, 0.0, 1,
+            ext.OutputBudget(alg, [1.0], 10000), 1e-9, 1e-9)
+        @test check(-0.7 / 3) == [-0.7 / 3]
+        @test_throws ReactiveKernels.ODESolveFailure check(1.0)
+    end
+    @testset "a start state that moves with the start time" begin
+        p, ts = [0.15, 0.7], [0.4, 1.6]
+        dp, dt = zero(p), zero(ts)
+        Enzyme.autodiff(Enzyme.Reverse, _ode_moving_loss, Enzyme.Active, Enzyme.Const(solve),
+            Enzyme.Duplicated(p, dp), Enzyme.Duplicated(ts, dt))
+        shrink = sum(exp.(-p[2] .* (ts .^ 2 .- p[1]^2) ./ 2))
+        y0 = sin(3 * p[1]) + 1
+        @test dp[1] ≈ shrink * (3 * cos(3 * p[1]) + p[2] * p[1] * y0) rtol=3e-6
     end
     @testset "an output that falls on the start" begin
         # On the solver's own scale the first time is zero.
@@ -320,7 +421,7 @@ end
         @test dynamic == 0
         @test !isempty(invoked) && all(Base.isdispatchtuple, invoked)
         invoked, dynamic = _ode_calls(ReactiveKernels._native_ode_tol,
-            (typeof(alg), arguments...), :_sample)
+            (typeof(alg), arguments...), :_saved_index)
         @test dynamic == 0
         @test all(Base.isdispatchtuple, invoked)
     end
