@@ -1,18 +1,25 @@
+# A choice between a function and an error has the type of the function.
+# Replacing the call on that evidence alone can lose the error.
+reduction_function(b::Builder, a) = known_value(b, a)
+reduction_function(::Builder, a::GlobalRef) =
+    isdefined(a.mod, a.name) && isconst(a.mod, a.name) ? getglobal(a.mod, a.name) : nothing
+
 # A reduction of an active dense vector. The caller has checked the outer
 # method and writes. Julia implements reduce(op, x) by mapreduce(identity, op, x).
 function reduce_vector!(b::Builder, f, ref, args, types)
     x, T = last(args), last(types)
     x isa Symbol && T === Vector{Float64} || return nothing
-    G = f === reduce ? typeof(identity) : first(types)
-    Op = types[end-1]
-    add = Op === typeof(+) && (G === typeof(identity) || G === typeof(abs2))
-    multiply = Op === typeof(*) && (G === typeof(identity) || G === typeof(sin))
-    largest = Op === typeof(max) && G === typeof(identity)
+    g = f === reduce ? identity : reduction_function(b, first(args))
+    op = reduction_function(b, args[end-1])
+    add = op === (+) && (g === identity || g === abs2)
+    multiply = op === (*) && (g === identity || g === sin)
+    largest = op === max && g === identity
     add || multiply || largest || return nothing
+    G, Op = typeof(g), typeof(op)
     refuse_an_own_method(b, mapreduce, Any[G, Op, T])
     refuse_an_own_way(b, mapreduce, G, Any[Op, T])
-    refuse_an_own_method(b, G.instance, Any[eltype(T)])
-    refuse_an_own_method(b, Op.instance, Any[eltype(T), eltype(T)])
+    refuse_an_own_method(b, g, Any[eltype(T)])
+    refuse_an_own_method(b, op, Any[eltype(T), eltype(T)])
     # Both maximum and reduce(max, x) call mapreduce(identity, max, x).
     largest && return write_instead!(b, maximum, x)
 
@@ -22,7 +29,7 @@ function reduce_vector!(b::Builder, f, ref, args, types)
     before = length(b.steps)
     value = call!(quiet(b), f, ref, args)
     value = own_name!(b, value, before)
-    entries = G === typeof(identity) ? x : apply!(b, G.instance, first(args), Any[x], true)
+    entries = g === identity ? x : apply!(b, g, first(args), Any[x], true)
     multiply && return product_of_entries!(b, entries, value)
     # Each mapped entry receives the full cotangent of the sum.
     known!(b, value, ref, Any[entries], Any[1])
@@ -40,12 +47,12 @@ function literal_vectors!(b::Builder, s::Scope, f, ref, args)
     parts = Any[]
     for a in literal.args
         x = lower!(b, s, a)
-        b.in_an_arm && never(b, x) && return x
+        # An earlier operand may throw first, as in [q[1], error("later")].
+        never(b, x) && refuse("an operand of `vect` always throws")
         push!(parts, x)
     end
-    join = f === stack || atom_type(b, op) === typeof(hcat) ? hcat :
-        atom_type(b, op) === typeof(vcat) ? vcat : nothing
-    if join === nothing || !any(a -> is_active(b, a), parts) ||
+    join = f === stack ? hcat : reduction_function(b, op)
+    if !(join === hcat || join === vcat) || !any(a -> is_active(b, a), parts) ||
             !all(a -> a isa Symbol && atom_type(b, a) === Vector{Float64}, parts)
         vs = write_asked!(b, Base.vect, parts...)
         return apply!(b, f, ref, f === stack ? Any[vs] : Any[op, vs], false)

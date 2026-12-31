@@ -35,6 +35,33 @@ end
 @kernel optional(q::V, take::Bool) = begin
     lp::Float64 = take ? mapreduce(sin, *, q) : sum(q)
 end
+@kernel repeated(q::V) = begin
+    lp::Float64 = reduce(*, q) + reduce(*, q)
+end
+@kernel earlier(q::V, take::Bool) = begin
+    lp::Float64 = take ? reduce(+, [q[1], error("later")]) : sum(q)
+end
+@kernel chosen_max(q::V, ok::Bool) = begin
+    lp::Float64 = reduce((ok ? max : error("op")), q)
+end
+@kernel assigned_max(q::V, ok::Bool) = begin
+    lp::Float64 = begin
+        op = ok ? max : error("op")
+        reduce(op, q)
+    end
+end
+@kernel chosen_map(q::V, ok::Bool) = begin
+    lp::Float64 = mapreduce((ok ? identity : error("map")), max, q)
+end
+@kernel chosen_join(q::V, ok::Bool) = begin
+    lp::Float64 = sum(reduce((ok ? hcat : error("op")), [q, q]))
+end
+@kernel assigned_join(q::V, ok::Bool) = begin
+    lp::Float64 = begin
+        op = ok ? hcat : error("op")
+        sum(reduce(op, [q, q]))
+    end
+end
 @kernel scalars(q::V) = begin
     lp::Float64 = reduce(+, [q[1], q[2]])
 end
@@ -77,6 +104,7 @@ gradient_of(k) = gradient_kernel(k; active = :q, want = :lp)
         err = try f(Float64[]) catch e; e end
         @test err isa Exception
         @test_throws typeof(err) ordinary(Float64[])
+        @test_throws typeof(err) prepare(g; want = :q_bar)(Float64[])
     else
         @test ordinary(Float64[]) == (f(Float64[]), Float64[])
     end
@@ -97,6 +125,7 @@ end
         @test all(isapprox.(slope, [prod(x[j] for j in eachindex(x) if i != j) for i in eachindex(x)]))
     end
     @test last(prepare(gradient_of(VR.sines))([0.0, 0.5])) ≈ [sin(0.5), 0.0]
+    @test prepare(gradient_of(VR.repeated))([2.0, 3.0]) == (12.0, [6.0, 4.0])
     largest = prepare(gradient_of(VR.largest))
     reference = ad_value_and_gradient_kernel(VR.largest, AutoEnzyme(); active = :q, want = :lp)
     for x in ([2.0, 1.0, 2.0], [-0.0, 0.0, -1.0])
@@ -105,6 +134,27 @@ end
         @test slope == last(reference(x))
     end
     @test prepare(gradient_of(VR.optional))(Float64[], false) == (0.0, Float64[])
+end
+
+@testset "a computed function and the order of the operands" begin
+    for k in (VR.earlier, VR.chosen_max, VR.assigned_max, VR.chosen_map, VR.chosen_join, VR.assigned_join)
+        g = try gradient_of(k) catch e; e isa GradientError ? e : rethrow() end
+        if g isa GradientError
+            k === VR.earlier && @test occursin("always throws", sprint(showerror, g))
+            continue
+        end
+        call = prepare(g)
+        q = [2.0, 5.0]
+        if k === VR.earlier
+            @test call(Float64[], false) == (0.0, Float64[])
+            @test_throws BoundsError call(Float64[], true)
+            @test_throws ErrorException call(q, true)
+        else
+            @test_throws ErrorException call(q, false)
+            @test call(q, true) == (k === VR.chosen_max || k === VR.assigned_max || k === VR.chosen_map ?
+                (5.0, [0.0, 1.0]) : (14.0, [2.0, 2.0]))
+        end
+    end
 end
 
 @testset "columns and unequal lengths" begin
