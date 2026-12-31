@@ -33,6 +33,7 @@ const FILES = [
     "as_julia.jl",
     "declared_types.jl",
     "sums_of_parts.jl",
+    "in_place.jl",
     "array_rules.jl",
     "plain_julia.jl",
     "behind_loops.jl",

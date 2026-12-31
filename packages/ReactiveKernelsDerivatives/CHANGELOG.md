@@ -12,6 +12,10 @@
   `mul!(zeros(n), A, q)`, `copyto!(zeros(n), q)` and `map!(abs2, zeros(n), q)`.
   It also takes `softmax(q)` and `circshift(q, k)` on dense floating-point vectors.
   A call that writes into an input or a shared vector is still refused.
+- `gradient_kernel` now takes a function written in the call itself, as in
+  `sum(x -> x^2 * q[1], q)`, `maximum(x -> x^2, q)`, `map(1:3) do i; q[i] * i; end`
+  and `sum(ntuple(i -> q[i]^2, 3))`. It takes one argument and may read values of the
+  code around it. An `ntuple` has to stand in a `sum`, with the number of its parts in the text.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.

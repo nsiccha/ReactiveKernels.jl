@@ -148,6 +148,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         write_asked!(b, string, (lower!(b, s, a) for a in args)...)
     elseif head === :meta || head === :inbounds
         nothing
+    elseif head === :do
+        lower!(b, s, without_do(ex))
     elseif head in LOOPS
         refuse("a loop (`", head, "`)")
     else
@@ -292,7 +294,9 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     summed = dotted ? nothing : over_one_axis!(b, s, head, args)
     summed === nothing || return summed
     args, keywords, given = by_keyword(head, args)
-    any(a -> Meta.isexpr(a, :->), args) && refuse("the call of `", head, "` with a function written in place")
+    any(a -> Meta.isexpr(a, :->), args) && return call_in_place!(b, s, head, args, keywords, dotted)
+    in_place = !dotted && isempty(keywords) && length(args) == 1 && named_constant(s, head) === sum ? tuple_in_place(s, only(args)) : nothing
+    in_place === nothing || return sum_of_tuple!(b, s, head, in_place)
     name = head isa Symbol ? head : head isa GlobalRef ? head.name : nothing
     if name isa Symbol && !(head isa Symbol && haskey(s.names, head))
         text = String(name)
@@ -395,7 +399,11 @@ function if_it_has_entries!(b::Builder, g, x, added, total)
     T = atom_type(b, x)
     is_array(T) && Base.promote_op(Base.mapreduce_empty, Core.Typeof(g), typeof(Base.add_sum), Type{eltype(T)}) === Union{} || return total
     # Not the length of `x`: with a second reader `x` would be an array of its own, and not a part of the one loop that makes `added`.
-    n = apply!(b, length, GlobalRef(Base, :length), Any[is_array(atom_type(b, added)) ? added : x], false)
+    once_it_has_entries!(b, is_array(atom_type(b, added)) ? added : x, total)
+end
+"`total`, once the array `x` is known to have an entry."
+function once_it_has_entries!(b::Builder, x, total)
+    n = apply!(b, length, GlobalRef(Base, :length), Any[x], false)
     n isa Integer && n > 0 ? total : checked!(b, total, write!(b, has_entries, n; base = :check))
 end
 
