@@ -416,23 +416,12 @@ end
         shift = sin(x)
         lp::Float64 = dot(y .- shift, y)
     end
-    # The loop adds up what it would store, with such a package too.
-    @kernel sum_of_a_loop(q::Vector{Float64}) = begin
-        cells = begin
-            x = zeros(length(q))
-            for i in eachindex(q)
-                x[i] = sin(q[i])
-            end
-            x
-        end
-        lp::Float64 = sum(cells)
-    end
     # The names in a program end in numbers that go on from one program to the next.
     function numbered(text)
         seen = Dict{String,Int}()
         replace(text, r"#\d+\b" => n -> "#$(get!(seen, String(n), length(seen) + 1))")
     end
-    program() = numbered(string(code_expr(gradient_kernel(sum_of_a_loop; active = :q, want = :lp))))
+    program() = numbered(string(code_expr(gradient_kernel(BesideAPackage.with_a_scan; active = :q, want = :lp))))
     alone = program()
     axis = Union{Integer,Base.OneTo,UnitRange{Int}}
     shape = Tuple{axis,Vararg{axis}}
@@ -466,6 +455,7 @@ end
         @test value ≈ own.plate_with_do(q, y)
         @test slope ≈ [sum(y .- q[1]) - q[1]]
         @test gradient(sum_in_reverse, [0.0], y) == (5.0, [-3.0])
+        # The loop adds up what it would store, with such a package too.
         @test program() == alone && !contains(alone, r"\bsum\(")
     end
     wins = similar => :(Base.similar(::Type{Vector{Float64}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
