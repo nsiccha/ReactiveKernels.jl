@@ -137,8 +137,8 @@ function entries_in_place!(b::Builder, g::InPlace, x)
     end
 end
 """
-The same as one loop that fills an array. It is made with `fill`: Julia adds up the entries of an array in pairs, and of one made
-with `zeros` `sum_in_the_loop!` would make a running total.
+The same as one loop that fills an array. Julia adds up the entries of an array in pairs, so the loop notes that no running total
+may stand for their sum.
 """
 function each_in_a_loop!(b::Builder, g::InPlace, x)
     b.apart && refuse("it reads an array, inside a loop or a statement that writes")
@@ -149,14 +149,14 @@ function each_in_a_loop!(b::Builder, g::InPlace, x)
         passes, entry = each_entry!(inner, x)
         array = Ref{Any}(nothing)
         loop!(inner, passes, Symbol[], Any[]) do body, k, _
-            filled = Symbol[]
-            body.definitions[k] = AnyOrder(Symbol[x], filled)
+            in_pairs = Symbol[]
+            body.definitions[k] = AnyOrder(Symbol[x], in_pairs)
             value = value_in_place!(body, g, entry(body, k, :entry))
             T = atom_type(body, value)
             T <: AbstractFloat && isconcretetype(T) || refuse("it gives a ", T)
             refuse_own_entries(b, Vector{T}, "for what " * IN_PLACE * " gives")
-            array[] = write_instead!(inner, fill, zero(T), passes)
-            push!(filled, array[])
+            array[] = write_instead!(inner, zeros, type_name(T), passes)
+            push!(in_pairs, array[])
             store!(body, array[], value, Any[k])
             Any[]
         end

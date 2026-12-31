@@ -58,7 +58,7 @@ const POINTS = (([0.5, -0.8, 1.5], [0.3, 0.7, -0.2]), ([-2.0, 0.25, 0.5], [0.4, 
         @test Base.invokelatest(allocated, reusing, args...) == 0
         @test args == before
         theirs = Base.invokelatest(ask_enzyme, enzyme, args...)
-        theirs === nothing || like_enzyme((slopes,), (last(theirs),), (true_ones,); known = 1e-8)
+        theirs === nothing || (@test first(theirs) ≈ value rtol = 4eps(); like_enzyme((slopes,), (last(theirs),), (true_ones,); known = 1e-8))
     end
 end
 
@@ -110,8 +110,8 @@ end
 
 # What Julia works out before it calls, or beside what is read, can throw. A gradient that drops the step gives a number there.
 @testset "an error that Julia throws is not lost: $line" for (line, good, bad, E) in (
-        (:(begin; y = x[1] > 0 ? q : error("op"); sum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
-        (:(begin; y = x[1] > 0 ? q : error("op"); maximum(_ -> q[1], y); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
+        (:(begin; y = x[1] > 0 ? x : error("op"); sum(_ -> q[1], y); end), ([0.5, 2.0], [1.0, 3.0]), ([0.5, 2.0], [-1.0, 3.0]), ErrorException),
+        (:(begin; y = x[1] > 0 ? x : error("op"); maximum(_ -> q[1], y); end), ([0.5, 2.0], [1.0, 3.0]), ([0.5, 2.0], [-1.0, 3.0]), ErrorException),
         (:(begin; x[1] > 0 || error("op"); f = sum; f(t -> t^2, q); end), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), ErrorException),
         (:(length(map(t -> log(t), q)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, -2.0], [1.0]), DomainError),
         (:(length(map(t -> log(t) * q[2], x)) * q[1]), ([0.5, 2.0], [1.0]), ([0.5, 2.0], [-1.0]), DomainError),
@@ -135,6 +135,7 @@ end
 @testset "what stays refused: $line" for (line, words) in (
         :(sum(broadcast(q) do t; t^2; end)) => "the call of `broadcast` with a function written in place",
         :(sum(t -> t[1] * t[2], zip(x, q))) => "a function written in place", :(foldl((a, t) -> a + t, q)) => "a function written in place",
+        :(begin; y = x[1] > 0 ? q : error("op"); sum(_ -> q[1], y); end) => "number of passes depends on an input",
         # The value of `f` has the type of `sum`, and Julia throws before it calls it.
         :(begin; f = x[1] > 0 ? sum : error("op"); f(t -> t^2, q); end) => "a call of `f`, which is not a function known",
         :(no_constant(t -> t^2, q)) => "is a global variable and no constant", :(no_constant(ntuple(i -> q[i], 3))) => "it is taken inside `sum(...)` alone",
@@ -177,7 +178,8 @@ end
         FIVE[4] => :(Base.sum(f::Function, q::Vector{Float64}) = 7.0), FIVE[4] => :(Base.mapreduce(f::Function, op, q::Vector{Float64}) = 7.0),
         FIVE[4] => :(Base.mapreduce_impl(f, op, q::Vector{Float64}, i::Integer, j::Integer) = 7.0), FIVE[5] => :(Base.maximum(f::Function, q::Vector{Float64}) = 7.0),
         FIVE[1] => :(Base.map(f::Function, q::Vector{Float64}) = [7.0]), FIVE[2] => :(Base.map(f::Function, r::UnitRange{Int}) = [7.0]),
-        FIVE[1] => :(Base.sum(q::Vector{Float64}) = 7.0), FIVE[3] => :(Base.ntuple(f::Function, n::Int) = (7.0,)))
+        # Not one for an `Int`: Julia itself and the package run through that.
+        :(sum(ntuple(i -> q[1] * i, Val(7)))) => :(Base.ntuple(f::Function, ::Val{7}) = (7.0,)))
     m = Module()
     Core.eval(m, :(using ReactiveKernels))
     before = Set(methods(Core.eval(m, method.args[1].args[1])))
@@ -190,5 +192,20 @@ end
         foreach(Base.delete_method, added)
     end
     @test gradient_in(m, line) isa ReactiveKernels.KernelSpec
+end
+# The sum of what `map` gives is a call of its own. A method of yours for it is taken apart.
+@testset "a method of yours for the sum of a map" begin
+    m, (q, x) = Module(), first(POINTS)
+    Core.eval(m, :(using ReactiveKernels))
+    before = Set(methods(sum))
+    Core.eval(m, :(Base.sum(q::Vector{Float64}) = 7.0 * q[1]))
+    added = setdiff(Set(methods(sum)), before)
+    try
+        @test length(added) == 1
+        value, slopes = Base.invokelatest(prepare(gradient_in(m, FIVE[1])), q, x)
+        @test value ≈ plain_in(m, FIVE[1])(q, x) && close_to(slopes, difference(plain_in(m, FIVE[1]), (q, x), 1); tolerance = 1e-8)
+    finally
+        foreach(Base.delete_method, added)
+    end
 end
 end
