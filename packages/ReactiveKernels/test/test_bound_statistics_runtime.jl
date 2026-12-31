@@ -475,10 +475,16 @@ end
         k = prepare(TABLE_KERNELS[(form, law)]; bound)
         rows = prepare(TABLE_KERNELS[(form, law)]; bound, bound_statistics = false)
         @test distinct in table_rows(k) && table_rows(rows) == [distinct]
-        @test isequal(k(beta, scale), rows(beta, scale))
-        @test isequal(table_gradient(k, beta, scale), table_gradient(rows, beta, scale))
+        # The fit's row arm is a call of its own (`_ls_arm_block`). Both programs add
+        # the same row terms, all of one sign, under `@simd`, so each compilation
+        # chooses the order: Julia 1.10 on GitHub's machines gave another last digit.
+        near(a, b) = isapprox(a, b; rtol = length(bound.y) * eps())
+        @test near(k(beta, scale), rows(beta, scale))
+        (value, slopes), (row_value, row_slopes) = table_gradient(k, beta, scale), table_gradient(rows, beta, scale)
+        @test near(value, row_value)
+        @test isequal(slopes, row_slopes)
         reused = prepare_nonallocating(k, beta, scale)
-        @test isequal(reused(beta, scale), rows(beta, scale))
+        @test near(reused(beta, scale), rows(beta, scale))
         # A binding that drops the fit of a scaled sum keeps no full table for it.
         law === :scaled && distinct == 3 && @test table_rows(k) == [distinct]
     end
