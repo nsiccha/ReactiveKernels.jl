@@ -21,6 +21,24 @@ end
     ys = [y for y in (identified(a, b, shared, k) for k in 1:2)]
     ys[1] + ys[2] + i
 end
+# So does this one, and Julia's code for it asks for no type.
+@traceable function picked(t)
+    parts = [x[1] for x in t]
+    length(parts[1]) + length(parts[2])
+end
+@traceable function handed_on(a, b, i)
+    ys = [y for y in (picked(t) for t in ((a, b), (b, a)))]
+    ys[1] + ys[2] + i
+end
+@traceable listed(a, b, shared, i) = [x[1] for x in (a, shared ? a : b)]
+@traceable chosen(a, i) = [x[i] for x in (a, a)]
+# This one has state of its own.
+const own_visits = Ref(0)
+@noinline tallied(i) = (own_visits[] += 1; i)
+@traceable function tallying(a, b, shared, i)
+    parts = [x[1] for x in (a, shared ? a : b)]
+    length(parts[1]) + length(parts[2]) + tallied(i)
+end
 @traceable function scaled(xs, i)
     ys = [2x for x in xs]
     ys[1] + ys[end] + i
@@ -37,6 +55,20 @@ end
 @kernel lists(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
     observed = identified(a, b, shared, i)
     passed_on = relayed(a, b, shared, i)
+    turned = handed_on(a, b, i)
+    list = listed(a, b, shared, i)
+end
+@kernel with_state(a::Vector{Vector{Float64}}, b::Vector{Vector{Float64}}, shared::Bool, i::Int) = begin
+    tally = tallying(a, b, shared, i)
+end
+@kernel at_index(a::Vector{Vector{Float64}}, i::Int) = begin
+    those = chosen(a, i)
+end
+@kernel summed(p::Vector{Vector{Float64}}, q::Vector{Vector{Float64}}, i::Int) = begin
+    total = sum(p[1]) + sum(p[2]) + sum(q[1]) + sum(q[2]) + i
+end
+@kernel grown(a::Vector{Vector{Float64}}, k::Int) = begin
+    longer = [k .* x for x in a]
 end
 @traceable reads_type(x) = x[1:end] isa eltype(x) ? 0.0 : 2 * sum(x)
 @kernel asks_itself(a::AbstractVector{Float64}, b::AbstractVector{Float64}, shared::Bool, i::Int) = begin
@@ -169,6 +201,88 @@ end
     visits[] = 0
     @test m(inputs...) == 22
     @test visits[] == 1
+    # Only what the inner comprehension runs says so here.
+    p = beside_a_step([:a => VV, :b => VV, :item => Int], KernelCallee(lists; want = :turned), (:a, :b, :i))
+    m = prepare_nonallocating(p)
+    @test on_julias(m) && why(m) == [PARTS]
+    @test interpret(p, two_lists(3)..., 7) == 19
+    visits[] = 0
+    @test m(two_lists(3)..., 7) == 19
+    @test visits[] == 1
+end
+
+# --- storage --------------------------------------------------------------------------
+
+# What `prepare_device` takes for a graphics card: it gives no `Array`.
+a_card(x) = view(x, axes(x)...)
+const given_lists = [:a => VV, :b => VV, :shared => Bool, :item => Int]
+floats(storage) = Dict(storage)[Float64]
+covers(bound, needed) = all(last.(bound) .>= last.(needed))
+const two_parts = Procedure(:two_parts; inputs = given_lists, outputs = (:answer,), body = [Call(:i, FunctionCallee(:front, counted), :item),
+    Call(:p, KernelCallee(lists; want = :list), (:a, :b, :shared, :i)), Call(:q, KernelCallee(lists; want = :list), (:b, :a, :shared, :i)),
+    Call(:answer, KernelCallee(summed; want = :total), (:p, :q, :i))])
+function launched(p, storage, shared, out)
+    lists_of(n) = SlotLists([[ones(n)], [ones(n)]])
+    visits[] = 0
+    failures = launch!(prepare_device(p, 2; storage), fill(-1, 2), (out,), (lists_of(50), lists_of(50), fill(shared, 2), [7, 8]))
+    (failures, out, visits[])
+end
+
+@testset "the measured storage is enough for a launch on a processor" begin
+    number = beside_a_step(given_lists, KernelCallee(lists; want = :observed), (:a, :b, :shared, :i))
+    for shared in (true, false), (p, out, answers) in ((number, zeros(Int, 2), [107, 108]), (two_parts, zeros(2), [207.0, 208.0]))
+        inputs = (two_lists(50)..., shared, 7)
+        visits[] = 0
+        needed = storage_needed(p, inputs...)
+        @test visits[] == 1
+        @test interpret(p, inputs...) == first(answers)
+        @test launched(p, needed, shared, out) == ([0, 0], answers, 2)
+    end
+    # The lists of a card are parts of the inputs, and those of a processor are copies.
+    inputs = (two_lists(50)..., true, 7)
+    on_card = storage_needed(two_parts, inputs...; to = a_card)
+    @test (floats(on_card), floats(storage_needed(two_parts, inputs...))) == (100, 300)
+    @test all(!=(0), first(launched(two_parts, on_card, true, zeros(2))))
+end
+
+@testset "a loop counts what each device keeps" begin
+    # A card's list keeps the vector that its parts stand in, here five times as long as they are.
+    p = Procedure(:passes; inputs = [given_lists; :count => Int], outputs = (:answer,), body = [Call(:p, KernelCallee(lists; want = :list), (:a, :b, :shared, :item)),
+        Repeat(:count, [Call(:i, FunctionCallee(:front, counted), :k), Call(:c, KernelCallee(grown; want = :longer), (:a, :i)),
+            Call(:p, KernelCallee(lists; want = :list), (:c, :c, :shared, :i))]; index = :k), Call(:answer, KernelCallee(summed; want = :total), (:p, :p, :item))])
+    ten() = [ones(8) for _ in 1:10]
+    measured(passes; to...) = (visits[] = 0; needed = storage_needed(p, ten(), ten(), true, 7, passes; to...); (needed, visits[]))
+    for to in ((;), (; to = a_card))
+        (few, twice), (many, often) = measured(2; to...), measured(5; to...)
+        @test few == many && (twice, often) == (2, 5)
+    end
+    @test floats(first(measured(2; to = a_card))) > floats(first(measured(2)))
+end
+
+@testset "storage_bound is for the same device" begin
+    p = beside_a_step([:a => VV, :shared => Bool, :item => Int], KernelCallee(lists; want = :list), (:a, :a, :shared, :i))
+    inputs = ([ones(50)], true, 7)
+    for (to, entries) in ((identity, 150), (a_card, 50))
+        needed = storage_needed(p, inputs...; to)
+        @test floats(needed) == entries
+        @test covers(storage_bound(p, inputs...; to), needed)
+    end
+    # How much a processor copies depends on which vector it is, and so on a number.
+    p = Procedure(:which; inputs = [:a => VV, :x => Float64], outputs = (:answer,), body = [Call(:i, FunctionCallee(:front, x -> x > 10 ? 2 : 1), :x),
+        Call(:p, KernelCallee(at_index; want = :those), (:a, :i)), Call(:answer, KernelCallee(summed; want = :total), (:p, :p, :i))])
+    inputs = ([ones(2), ones(3)], 1.0)
+    @test covers(storage_bound(p, inputs...; to = a_card), storage_needed(p, inputs...; to = a_card))
+    @test_throws "`those` takes depends on the values it gets. Measure it with `storage_needed`" storage_bound(p, inputs...)
+    @test floats(storage_needed(p, inputs...)) == 9
+end
+
+@testset "a kernel with state of its own is measured in one run" begin
+    p = beside_a_step(given_lists, KernelCallee(with_state; want = :tally), (:a, :b, :shared, :i))
+    own_visits[] = visits[] = 0
+    needed = storage_needed(p, two_lists(50)..., true, 7)
+    @test own_visits[] == visits[] == 1
+    @test launched(p, needed, true, zeros(Int, 2)) == ([0, 0], [107, 108], 2)
+    @test own_visits[] == 3
 end
 
 @testset "only entries that are proven to hold no array stay in the storage" begin
