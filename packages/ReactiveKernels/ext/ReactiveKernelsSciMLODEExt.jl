@@ -46,10 +46,19 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
     prob = R ? _moving_start(prob, budget; kwargs...) : prob
     stops = _native_ode_steps_to_outputs(budget.alg) ? budget.times : ()
     integrator = SciMLBase.__init(prob, budget; tstops = stops, kwargs...)
+    # Only the sensitivity solves, whose state holds dual numbers, may give up a
+    # stop. The ordinary solve keeps its steps, and so its values.
+    primal = eltype(prob.u0) <: AbstractFloat
+    releases = !primal && _native_ode_steps_to_outputs(budget.alg)
+    failures, checked = integrator.stats.nnonlinconvfail, first(prob.tspan)
     for output in budget.times
         previous = integrator.stats.naccept
         while integrator.t < output
             step!(integrator)
+            if releases && integrator.stats.nnonlinconvfail > failures
+                failures = integrator.stats.nnonlinconvfail
+                checked = _release_stop!(integrator, prob, checked)
+            end
             integrator.stats.naccept - previous <= budget.limit ||
                 _failed(budget, :MaxIters, integrator.t)
             code = integrator.sol.retcode
@@ -58,8 +67,23 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
         end
     end
     solve!(integrator)
-    R && eltype(prob.u0) <: AbstractFloat ?
-        _with_rates(integrator.sol, prob, budget, integrator.opts) : integrator.sol
+    R && primal ? _with_rates(integrator.sol, prob, budget, integrator.opts) : integrator.sol
+end
+
+# A step cannot end where the right-hand side, or its derivative, is not finite:
+# the solver approaches such a stop in ever shorter steps until it fails. After
+# a failed nonlinear solve this gives up the next stop if it is such a point.
+# The solver then steps over it and saves the output by interpolation. Each stop
+# is evaluated at most once. The last one is the end of the solve and stays.
+function _release_stop!(integrator, prob, checked)
+    SciMLBase.has_tstop(integrator) || return checked
+    stop = SciMLBase.first_tstop(integrator)
+    checked < stop < last(prob.tspan) || return checked
+    du = similar(integrator.u)
+    prob.f(du, integrator.u, integrator.p, stop)
+    # The solver's norm of a dual number counts its partials.
+    isfinite(integrator.opts.internalnorm(du, stop)) || SciMLBase.pop_tstop!(integrator)
+    stop
 end
 
 # The slope of a solution in its start time. Starting later by `dt` from the same
@@ -173,9 +197,80 @@ function _with_rates(sol, prob, budget, opts)
     foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
     _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1, budget,
         opts.abstol, opts.reltol)
+    all(rate -> all(isfinite, rate), rates) || _rates_beside!(rates, sol, prob, budget, opts)
     foreach(rate -> rate ./= budget.span, rates)
     SciMLBase.build_solution(prob, sol.alg, sol.t, sol.u; sol.retcode, sol.stats,
         interp = SciMLBase.HermiteInterpolation(budget.outputs, states, rates))
+end
+
+# Where the right-hand side is not finite, as `(t^2 - c^2) / (t - c)` at `c`, the
+# solution can still have a rate. It is then the mean of the right-hand side just
+# before and just after the output, if a second, doubled distance confirms it:
+# - The means at both distances must agree. They differ where the right-hand side
+#   varies fast, or is infinite.
+# - `2d(h) - d(2h)`, with `d` the difference between the two sides, cancels a
+#   smooth change and keeps a jump, at which the solution has no rate.
+# Both must stay within ten times the solve's tolerance for the rate. The size of
+# the state must not count: a large one would hide a jump. An accepted rate is then
+# off by at most 10 / (sqrt(2) - 1), or 24, times the tolerance where the
+# right-hand side has a bend no sharper than `sqrt(abs(t - c))`. Distances that
+# fail are reduced a few times. A rate that none confirms is `NaN`, which the
+# value and the gradient then show.
+#
+# Both sides are taken on the solution's own path, from a second solve that saves
+# the states there. The state at the output is not enough: for `y / t` at zero it
+# gives the rate zero, whatever the slope with which the solution passes.
+function _rates_beside!(rates, sol, prob, budget, opts)
+    start, stop = prob.tspan
+    unknown = [s for (s, rate) in zip(budget.times, rates) if !all(isfinite, rate)]
+    around = sort!([s + k * h for s in unknown for h in _RATE_DISTANCES for k in (-2, -1, 1, 2)])
+    filter!(t -> start <= t <= stop, unique!(around))
+    path = _path(sol, prob, budget, opts, unknown, around)
+    sides = ntuple(_ -> similar(first(rates)), 4)
+    for (s, rate) in zip(budget.times, rates)
+        open = map(!isfinite, rate)
+        rate[open] .= NaN
+        for h in _RATE_DISTANCES
+            any(open) || break
+            _path_rates!(sides, prob, path, (s - 2h, s - h, s + h, s + 2h)) || continue
+            before2, before, after, after2 = sides
+            for i in eachindex(rate)
+                open[i] || continue
+                mean = (before[i] + after[i]) / 2
+                change = (before2[i] + after2[i]) / 2 - mean
+                jump = 2 * (after[i] - before[i]) - (after2[i] - before2[i])
+                limit = 10 * (opts.abstol + opts.reltol * abs(mean))
+                if abs(change) <= limit && abs(jump) <= limit
+                    rate[i] = mean
+                    open[i] = false
+                end
+            end
+        end
+    end
+    rates
+end
+
+# The states of the solution at the times `around`. This solve does not end a step
+# at the outputs in `unknown`, so that ordinary steps lead past them.
+function _path(sol, prob, budget, opts, unknown, around)
+    stops = _native_ode_steps_to_outputs(budget.alg) ? filter(!in(unknown), budget.times) : ()
+    integrator = SciMLBase.__init(prob, budget; tstops = stops, saveat = around,
+        save_start = false, save_end = false, save_everystep = false,
+        reltol = opts.reltol, abstol = opts.abstol,
+        maxiters = 1000 + 10 * (sol.stats.naccept + sol.stats.nreject))
+    solve!(integrator)
+    integrator.sol
+end
+
+# The right-hand side on the path at `times`, or `false` if the path has no state
+# at one of them.
+function _path_rates!(sides, prob, path, times)
+    for (side, time) in zip(sides, times)
+        j = searchsortedfirst(path.t, time)
+        j <= length(path.t) && path.t[j] == time || return false
+        prob.f(side, path.u[j], prob.p, time)
+    end
+    true
 end
 
 # The entry's step-size controller (`_native_ode_controller`). DP5's is its

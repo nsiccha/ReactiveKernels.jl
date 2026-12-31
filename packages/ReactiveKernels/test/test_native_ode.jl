@@ -12,6 +12,11 @@ _ode_time_rhs(t, u, k) = (-k * t) .* u
 _ode_bad_rhs(t, u) = [u[1], u[1]]
 # This is t + c, and 0/0 at t = c only.
 _ode_gap(t, u, c) = [(t^2 - c^2) / (t - c)]
+_ode_scaled_gap(t, u, k, c) = [k * (t^2 - c^2) / (t - c)]
+_ode_two_gaps(t, u, k, c) = [k * ((t^2 - c[1]^2) / (t - c[1]) +
+    (t^2 - c[2]^2) / (t - c[2]))]
+# Finite at c. Differentiating cbrt at zero can still produce 0/0.
+_ode_scaled_cbrt(t, u, k, c) = [cbrt(k * (t - c)^3)]
 function _ode_saved_loss(solve::S, f::F, u, p, ts, c) where {S,F}
     sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c))
 end
@@ -32,6 +37,15 @@ function _ode_saved_gradient(solve::S, f::F, u, p, ts, c) where {S,F}
         NaN
     end
     (; value, du, dp, dt)
+end
+# Not finite at t = 0.73 in the first state only, in the way `kind` names. The
+# second state is an ordinary decay.
+function _ode_beside(t, u, k, ::Val{kind}) where {kind}
+    d = t - 0.73
+    g = kind === :fast ? sin(1e3 * t) : kind === :pulse ? exp(-(d / 1e-4)^2) :
+        kind === :jump ? sign(d) / 2 : kind === :bend ? sqrt(abs(d)) :
+        kind === :log ? log(abs(d)) : 1 / sqrt(abs(d))
+    [k * g * (d / d), -k * u[2]]
 end
 # Finite everywhere, with a jump at t = c or a pulse there that DP5 steps over.
 # The start state decays, so its slope and the start time's are not constants.
@@ -55,6 +69,12 @@ _ode_infinite(t, u, k, start::Bool) = (d = start ? t - 0.1 : 1.9 - t;
 function _ode_moving_loss(solve::S, p, ts) where {S}
     sum(solve(_ode_time_rhs, [sin(3 * p[1]) + 1], p[1], ts, 1e-9, 1e-9, 10000, p[2]))
 end
+# `y = t` passes through the bad point t = 0. Next to it the right-hand side is
+# 1.5 at the state y = 0, and 1 on the path. (`t / t` keeps the point bad when
+# rounding leaves the state beside zero.)
+_ode_path(t, u, k, c) = [k * (t / t + (u[1] - t)^2 / (t^2 + (u[1] - t)^2))]
+# Any slope fits at t = 0; the path has the slope it came with.
+_ode_ray(t, u, k, c) = [k * u[1] / t]
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -196,6 +216,83 @@ end
         out = solve(_ode_gap, [0.0], 0.0, ts, 1e-9, 1e-9, 10000, ts[k])
         @test out[:, 1] ≈ ts .^ 2 ./ 2 .+ ts[k] .* ts rtol=2e-7
     end
+    @testset "saved states under Reverse, $f at $c, start=$start" for (f, c, start) in
+            ((_ode_scaled_gap, 1.1, false), (_ode_scaled_gap, 1.0, false),
+             (_ode_scaled_cbrt, 1.0, false),
+             (_ode_two_gaps, (0.5, 1.0), false), (_ode_two_gaps, (0.5, 1.5), false),
+             (_ode_scaled_gap, 1.0, true))
+        # With the first time at nextfloat(0.0), it rounds to the start on
+        # the solver's scale. The solver saves the start only once.
+        u, p = [0.0], [0.0, 0.7]
+        ts = [start ? nextfloat(0.0) : 0.5, 1.0, 1.5, 2.0]
+        before = (copy(u), copy(p), copy(ts))
+        t0, k = p
+        # The continuous extension in each case is scale * (a*t + b).
+        root = f === _ode_scaled_cbrt
+        a, b = f === _ode_two_gaps ? (2, sum(c)) : (1, root ? -c : c)
+        scale = root ? cbrt(k) : k
+        integral = sum(t -> a * (t^2 - t0^2) / 2 + b * (t - t0), ts)
+        expected = scale * integral
+        dk = root ? expected / (3k) : integral
+        dt0 = -length(ts) * scale * (a * t0 + b)
+        times = scale .* (a .* ts .+ b)
+        plain = _ode_saved_loss(solve, f, u, p, ts, c)
+        du, dp, dt = zero(u), zero(p), zero(ts)
+        _, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, _ode_saved_loss, Enzyme.Active,
+            Enzyme.Const(solve), Enzyme.Const(f), Enzyme.Duplicated(u, du),
+            Enzyme.Duplicated(p, dp), Enzyme.Duplicated(ts, dt), Enzyme.Const(c))
+        @test plain ≈ expected rtol=2e-6
+        @test value == plain
+        @test du[1] ≈ length(ts) rtol=2e-6
+        @test dp[1] ≈ dt0 rtol=3e-6
+        @test dp[2] ≈ dk rtol=3e-6
+        for i in eachindex(ts)
+            @test dt[i] ≈ times[i] rtol=3e-6 atol=1e-8
+        end
+        @test (u, p, ts) == before
+    end
+    @testset "a rate beside a bad output, verified" begin
+        u, p, ts = [0.0, 1.3], [0.0, 0.7], [0.31, 0.73, 1.37, 1.9]
+        k = p[2]
+        decay = 1.3 .* exp.(-k .* ts)
+        got = _ode_saved_gradient(solve, _ode_beside, u, p, ts, Val(:fast))
+        @test got.value == _ode_saved_loss(solve, _ode_beside, u, p, ts, Val(:fast))
+        @test got.dt ≈ k .* sin.(1e3 .* ts) .- k .* decay atol=2e-5
+        @test got.dp[1] ≈ k * sum(decay) atol=2e-5
+    end
+    # No verified rate gives `NaN` for the value and that output's slope. Every
+    # other slope is right.
+    @testset "one bad output, $kind" for (kind, limit) in
+            ((:pulse, 1.0), (:jump, NaN), (:bend, NaN), (:log, NaN), (:root, NaN))
+        u, p, ts = [0.0, 1.3], [0.0, 0.7], [0.31, 0.73, 1.37, 1.9]
+        k = p[2]
+        g(t) = _ode_beside(t, u, 1.0, Val(kind))[1]
+        decay = 1.3 .* exp.(-k .* ts)
+        right = k .* [g(ts[1]), limit, g(ts[3]), g(ts[4])] .- k .* decay
+        got = _ode_saved_gradient(solve, _ode_beside, u, p, ts, Val(kind))
+        plain = _ode_saved_loss(solve, _ode_beside, u, p, ts, Val(kind))
+        @test isfinite(plain)
+        @test isequal(got.value, isnan(limit) ? NaN : plain)
+        @test isnan(got.dt[2]) == isnan(limit)
+        for i in eachindex(ts)
+            i == 2 && isnan(limit) && continue
+            @test got.dt[i] ≈ right[i] atol=2e-5
+        end
+        @test got.dp[1] ≈ k * (sum(decay) - length(ts) * g(p[1])) atol=2e-5
+        @test got.du ≈ [length(ts), sum(decay) / 1.3] rtol=3e-6
+    end
+    # A large state must not make a jump or a bend look smooth.
+    @testset "a rate is checked against its own size, $kind from $y0" for (kind, y0) in
+            ((:jump, 1e6), (:bend, 100.0))
+        ts, ext = [0.31, 0.73, 1.37, 1.9], Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        times = ts ./ 1.9
+        rhs!(du, u, p, s) = (du .= 1.9 .* _ode_beside(1.9 * s, u, 0.7, Val(kind)); nothing)
+        prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [y0, 1.3], (0.0, 1.0), Float64[])
+        sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, ts, 10000, 0.0, 1.9);
+            saveat = times, save_everystep = false, reltol = 1e-6, abstol = 1e-6)
+        @test isnan(sol.interp.du[2][1])
+        @test sol.interp.du[2][2] ≈ -0.7 * 1.3 * exp(-0.7 * 0.73) rtol=1e-4
+    end
     @testset "slopes in every time, $f at $c" for f in (_ode_jump, _ode_pulse), c in (0.73, 1.0)
         u, p, ts, a = [0.9], [0.1, 0.7], [0.31, 0.73, 1.37, 1.9], 1.3
         got = _ode_saved_gradient(solve, f, u, p, ts, c)
@@ -253,6 +350,30 @@ end
         shrink = sum(exp.(-p[2] .* (ts .^ 2 .- p[1]^2) ./ 2))
         y0 = sin(3 * p[1]) + 1
         @test dp[1] ≈ shrink * (3 * cos(3 * p[1]) + p[2] * p[1] * y0) rtol=3e-6
+    end
+    # At the fixed state of the output, both sides would agree on 1.5 and on 0.
+    @testset "a slope that only the path decides, $f" for (f, y0, slope) in
+            ((_ode_path, -1.0, 1.0), (_ode_ray, -0.8, 0.8))
+        ts = [-0.5, 0.0, 0.6, 1.0]
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        rhs!(du, u, p, s) = (du .= 2 .* f(2s - 1, u, 1.0, nothing); nothing)
+        prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [y0], (0.0, 1.0), Float64[])
+        times = (ts .+ 1) ./ 2
+        sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, ts, 10000, -1.0, 2.0);
+            saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
+        rate = sol.interp.du[2][1]
+        # Any slope fits the second one at 0, and FBDF leaves the point with another.
+        given = f === _ode_path || !(alg isa FBDF)
+        @test given ? isapprox(rate, slope; rtol = 3e-6) : isnan(rate)
+        # `_ode_path` has no slope in the start state: solutions beside `y = t` leave
+        # the bad point 38 times as far from it on one side, and 1/38 on the other.
+        # So only its rate is tested, not a gradient call. FBDF throws there. DP5
+        # returns a number for the slope that does not exist: its steps lie on
+        # `y = t` to rounding, and there the right-hand side has slope 0 in the state.
+        f === _ode_path && continue
+        got = _ode_saved_gradient(solve, f, [y0], [-1.0, 1.0], ts, nothing)
+        @test given ? isapprox(got.dt[2], slope; rtol = 3e-6) : isnan(got.dt[2])
+        given && @test got.du[1] ≈ -sum(ts) rtol=3e-6
     end
     @testset "an output that falls on the start" begin
         # On the solver's own scale the first time is zero.
