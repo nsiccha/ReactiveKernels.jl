@@ -460,9 +460,56 @@ const IRT_KEYS = Set([
     "irt_2pl-irt_2pl", "fims_Aus_Jpn_irt-2pl_latent_reg_irt",
     "sat-hier_2pl", "timssAusTwn_irt-gpcm_latent_reg_irt"])
 
-# Combined incremental-batch exclusion for the default sweep: every post-82 batch lands here,
-# so the selector stays one set. all80_validate.jl still checks all 90 structurally
-# (inventory 90 == registry 90).
-const BATCH_KEYS = union(BATCH1_KEYS, IRT_KEYS)
+# ---------------- data for the gradient checks ----------------
+# `packages/ReactiveKernelsDerivatives/bench/check_examples.jl` takes a model's data from this
+# registry. Build functions, ports and bindings of these eight are those of the gate files beside
+# this one, which compare value and gradient with Stan (`off_rk = 0`). They were never compared with
+# Turing, so nobody derived that offset: `off_tu = nothing`.
+_no_turing(gate) = "off_rk=0: $gate compares the value with Stan. No comparison with Turing, so no off_tu."
+reg!("garch-garch11"; mod = :GARCH11Example, build = :build_garch11_graph,
+    have = (:unconstrained, :y, :sigma1), bind = d -> (y = F(d, "y"), sigma1 = Float64(d["sigma1"])),
+    off_tu = nothing, off_reason = _no_turing("seq_batch_gate.jl"))
+reg!("hmm_gaussian_simulated-hmm_gaussian"; mod = :HmmGaussianExample, build = :build_hmm_gaussian_graph,
+    have = (:unconstrained, :y, :K), bind = d -> (y = F(d, "y"), K = Is(d, "K")),
+    off_tu = nothing, off_reason = _no_turing("seq_batch_gate.jl"))
+reg!("gp_pois_regr-gp_pois_regr"; mod = :GPPoisRegrExample, build = :build_gp_pois_regr_graph,
+    have = (:unconstrained, :x, :k), bind = d -> (x = F(d, "x"), k = Iv(d, "k")),
+    off_tu = nothing, off_reason = _no_turing("gp_gate.jl"))
+const _accel_gp_slambda = ReactiveKernelsPPLExamples.AccelGPExample._accel_gp_slambda_vector
+reg!("mcycle_gp-accel_gp"; mod = :AccelGPExample, build = :build_accel_gp_graph,
+    have = (:unconstrained, :Y, :Xgp_1, :slambda_1, :Xgp_sigma_1, :slambda_sigma_1),
+    bind = d -> (Y = F(d, "Y"), Xgp_1 = _mat(d["Xgp_1"]), slambda_1 = _accel_gp_slambda(:slambda_1, d["slambda_1"]),
+                 Xgp_sigma_1 = _mat(d["Xgp_sigma_1"]),
+                 slambda_sigma_1 = _accel_gp_slambda(:slambda_sigma_1, d["slambda_sigma_1"])),
+    off_tu = nothing, off_reason = _no_turing("gp_gate.jl"))
+reg!("mcycle_splines-accel_splines"; mod = :AccelSplinesExample, build = :build_accel_splines_graph,
+    have = (:unconstrained, :Y, :Xs, :Zs_1_1, :Xs_sigma, :Zs_sigma_1_1),
+    bind = d -> (Y = F(d, "Y"), Xs = _mat(d["Xs"]), Zs_1_1 = _mat(d["Zs_1_1"]),
+                 Xs_sigma = _mat(d["Xs_sigma"]), Zs_sigma_1_1 = _mat(d["Zs_sigma_1_1"])),
+    off_tu = nothing, off_reason = _no_turing("forecast_batch_gate.jl"))
+reg!("hudson_lynx_hare-lotka_volterra"; mod = :LotkaVolterraExample, build = :build_lotka_volterra_graph,
+    have = (:unconstrained, :ts, :y_init, :y), bind = d -> (ts = F(d, "ts"), y_init = F(d, "y_init"), y = F(d, "y")),
+    off_tu = nothing, off_reason = _no_turing("batch_dynamics_gate.jl"))
+reg!("ecdc0401-covid19imperial_v2"; mod = :Covid19ImperialExample, build = :build_covid19imperial_graph,
+    have = (:unconstrained, :X, :EpidemicStart, :N, :deaths, :SI, :fmat, :pop, :M, :P, :N0, :N2),
+    bind = d -> (X = F(d, "X"), EpidemicStart = Iv(d, "EpidemicStart"), N = Iv(d, "N"), deaths = Iv(d, "deaths"),
+                 SI = F(d, "SI"), fmat = F(d, "f"), pop = F(d, "pop"), M = Is(d, "M"), P = Is(d, "P"),
+                 N0 = Is(d, "N0"), N2 = Is(d, "N2")),
+    off_tu = nothing, off_reason = _no_turing("pandemic_gate.jl"))
+reg!("traffic_accident_nyc-bym2_offset_only"; mod = :Bym2OffsetOnlyExample, build = :build_bym2_offset_only_graph,
+    have = (:unconstrained, :node1, :node2, :y, :E, :scaling_factor),
+    bind = d -> (node1 = Iv(d, "node1"), node2 = Iv(d, "node2"), y = Iv(d, "y"), E = F(d, "E"),
+                 scaling_factor = Float64(d["scaling_factor"])),
+    off_tu = nothing, off_reason = _no_turing("batch_latent_gate.jl"))
+
+# Never in the default sweep, which compares with Turing.
+const GRADIENT_KEYS = Set([
+    "garch-garch11", "hmm_gaussian_simulated-hmm_gaussian", "gp_pois_regr-gp_pois_regr",
+    "mcycle_gp-accel_gp", "mcycle_splines-accel_splines", "hudson_lynx_hare-lotka_volterra",
+    "ecdc0401-covid19imperial_v2", "traffic_accident_nyc-bym2_offset_only"])
+
+# Combined exclusion for the default sweep: every key after the first 82 lands here,
+# so the selector stays one set.
+const BATCH_KEYS = union(BATCH1_KEYS, IRT_KEYS, GRADIENT_KEYS)
 
 end # module All80Registry
