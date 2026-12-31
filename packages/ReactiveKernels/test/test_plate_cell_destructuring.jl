@@ -1,4 +1,5 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 
 # A destructuring `(a, b, …) = f(x…)` of an opaque call inside an authored
 # plate cell, or inside a kernel the cell calls, binds each element as Julia
@@ -197,6 +198,13 @@ end
     out = s + q
     return out
 end
+# One of the results comes from `x` alone.
+_cd_beside(u, a) = (sum(u) * a, sum(abs2, u))
+@kernel _cd_top_beside(x, a) = begin
+    (s, q) = _cd_beside(exp.(x), a)
+    out = s * q
+    return out
+end
 # A block that computes something from `x` alone, as the loop of a gradient does.
 @kernel _cd_top_block(x::Vector{Float64}, a::Float64) = begin
     (s, q) = begin
@@ -258,6 +266,9 @@ end
     @test prepare_nonallocating(_cd_top_gathered, v; bound = (; rows))(v) ≈ sum(exp.(v[rows])) * sum(v)
     @test prepare(_cd_top_block; bound = (; x))(0.7) ≈ reference(x, 0.7)
     @test prepare_nonallocating(_cd_top_block, 0.7; bound = (; x))(0.7) ≈ reference(x, 0.7)
+    for f in (prepare(_cd_top_beside; bound = (; x)), prepare_nonallocating(_cd_top_beside, 0.7; bound = (; x))), a in (0.7, -0.4)
+        @test f(a) ≈ sum(exp.(x)) * a * sum(abs2, exp.(x))
+    end
     kept_branch = prepare_nonallocating(_cd_top_branch, 0.7; bound = (; x))
     @test kept_branch(0.7) ≈ sum(exp.(x)) * 0.7 + 0.7^2
     @test kept_branch(-0.7) == 1.0
@@ -276,4 +287,61 @@ end
     v, g = ad_value_and_gradient(bound, 0.7)
     @test v ≈ sum(exp.(x)) * 0.7 + 0.7^2
     @test g ≈ sum(exp.(x)) + 2 * 0.7
+    # The same with storage kept between the calls, prepared once for both values of `a`:
+    # the second takes the other arm of the branch.
+    total, squares = sum(exp.(x)), sum(abs2, exp.(x))
+    square(a) = (total * a + a^2, total + 2a)
+    for (kernel, right) in ((_cd_top, square), (_cd_top_density, square), (_cd_top_branch, a -> a > 0 ? square(a) : (1.0, 0.0)),
+                            (_cd_top_beside, a -> (total * a * squares, total * squares)))
+        kept = prepare_ad(prepare_nonallocating(kernel, 0.7; bound = (; x)), backend, 0.7; active = :a)
+        for a in (0.7, -0.4, 0.7)
+            v, g = ad_value_and_gradient(kept, a)
+            @test v ≈ first(right(a))
+            @test g ≈ last(right(a))
+        end
+    end
+end
+
+# Two regressions on bound data become one region with a result for each sum
+# (`_LSRegion`). Only the plan holds that step, and it is lowered with both its
+# results, also where another statement of the kernel is split into its parts.
+_cd_pair_of(s) = (2s, s * s)
+@kernel _cd_two_fits(X::Matrix{Float64}, y::Vector{Float64}, z::Vector{Float64}, beta::Vector{Float64},
+                     gamma::Vector{Float64}, sigma::Float64) = begin
+    (p, q) = _cd_pair_of(sigma)
+    m1 = X * beta
+    m2 = X * gamma
+    l1 = plate(y, m1) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    l2 = plate(z, m2) do zi, mi
+        normal(mi, sigma).logpdf(zi)
+    end
+    t1::Float64 = sum(l1)
+    t2::Float64 = sum(l2)
+    out::Float64 = t1 * t2 + p + q
+    return out
+end
+
+@testset "a region with two results beside a destructuring" begin
+    n = 400     # with few rows no region forms
+    X, y, z = [sin(1.3k * j) + j for k in 1:n, j in 1:3], [cos(0.7k) for k in 1:n], [sin(0.4k + 1) for k in 1:n]
+    bound, args = (; X, y, z), ([0.3, -0.2, 0.1], [0.1, 0.25, -0.3], 0.9)
+    results(k) = [length(r.outputs) for r in k.plan.recipes if r.op isa ReactiveKernels._LSRegion]
+    plain, kept = prepare(_cd_two_fits; bound), prepare_nonallocating(_cd_two_fits, args...; bound)
+    rows = prepare(_cd_two_fits; bound, bound_statistics = false)
+    @test results(plain) == results(kept) == [2]
+    @test isempty(results(rows))
+    density(y, m, s) = sum(@. -((y - m) / s)^2 / 2 - log(s) - log(2pi) / 2)
+    for (beta, gamma, sigma) in (args, (2 .* args[1], args[2] .- 1, 1.7))
+        right = density(y, X * beta, sigma) * density(z, X * gamma, sigma) + 2sigma + sigma^2
+        @test plain(beta, gamma, sigma) ≈ right
+        @test kept(beta, gamma, sigma) ≈ right
+        for active in (:beta, :gamma, :sigma)
+            gradient(k) = ad_value_and_gradient(prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active), beta, gamma, sigma)
+            value, slopes = gradient(kept)
+            @test value ≈ right
+            @test slopes ≈ last(gradient(rows))
+        end
+    end
 end
