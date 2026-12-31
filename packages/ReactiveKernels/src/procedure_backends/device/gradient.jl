@@ -42,9 +42,9 @@ takes_derivative(x) = _first_within(y -> y isa DeviceGradient ? true : nothing, 
 
 # The arena of the derivatives: the same places in the other buffers, with its
 # own counters beside those of the values.
-@inline function _shadow(a::Arena{B,C}) where {B<:Tuple,C<:OwnCounters}
+@inline function _shadow(a::Arena{B,<:OwnCounters}) where {B<:Tuple}
     n = a.counters.n
-    counters = C(a.counters.at + sizeof(Int) * n, n)
+    counters = _beside(a.counters, a.counters.at + sizeof(Int) * n)
     for k in 1:n
         _number!(counters.at, k, _count(a, k))
     end

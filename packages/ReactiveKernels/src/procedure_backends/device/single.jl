@@ -59,7 +59,9 @@ together a `DimensionMismatch`.
 """
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
-    buffers = map(T -> zeros(T, 256), types)
+    # Enough for loops in loops to wait with what they give back (`_waits`).
+    entries = _loops(p.body) ? 4 * WAITS_FOR : 256
+    buffers = map(T -> zeros(T, entries), types)
     in_slot = device_callees(p; externals)
     derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
@@ -77,6 +79,8 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     end
     SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
+
+_loops(steps) = any(s -> s isa Union{Repeat,While} || any(_loops, blocks(s)), steps)
 
 # Entering a catch and passing the arena across it costs as much as several
 # short vector operations. The steps below check storage and indices before
@@ -312,10 +316,10 @@ end
     end
     _run_single(m, inputs, Val(false))
 end
-function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
-    runner = ByStatus ? m : _or_on_julias(m)
+function _run_single(m::SingleMethod, inputs::I, by_status::Val) where {I<:Tuple}
     while true
-        number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+        failed = Ref(0)
+        number, state = GC.@preserve failed _run_whole!(m, Room(m.buffers, m.shadows, 1, OneSlot(), Ptr{Int}(pointer_from_objref(failed))), _whole(inputs), by_status)
         if state == OUT_OF_STORAGE
             _grow!(m)
         elseif number == 0
@@ -325,8 +329,8 @@ function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tupl
         end
     end
 end
-@inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
-    _run_slot!(f, m.by_status.calls, arena, results, inputs, taken)
+@inline _run_whole!(m, room, inputs, ::Val{true}) = _run_in!(m.f, m.by_status.calls, room, values(m.results), inputs, map(_ -> 0, m.buffers))
+@inline _run_whole!(m, room, inputs, ::Val{false}) = _run_or_on_julias!(m.f, m.callees, m.later, room, values(m.results), inputs, map(_ -> 0, m.buffers))
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
