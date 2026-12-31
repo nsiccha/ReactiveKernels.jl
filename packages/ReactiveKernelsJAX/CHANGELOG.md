@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.58
+## 0.1.59
 
 - `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
   also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
@@ -9,6 +9,13 @@
   it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
 - `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
   loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
+
+## 0.1.58
+
+- `jax_source` records when a subject checkpoint contains a scan with a
+  runtime check in its step. With default checks, `jax_requirements` then
+  selects a JAX that can compute the gradient. The module still imports on
+  released JAX. Requires ReactiveKernels 0.2.496.
 
 ## 0.1.57
 
