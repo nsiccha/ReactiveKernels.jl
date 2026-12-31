@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.508
+
+- **Fixed** wrong results of `prepare_nonallocating`, with MutatingFunctions
+  loaded, where a declaration converts an array and a sum reads it, without an
+  error. After `p::Vector{Float32} = x + w` of `Float64` vectors,
+  `2 * sum(p) + sum(w)` added the `Float64` entries. After `p::Halved = x + w`,
+  with an author's array type whose `convert` changes the entries, the value and
+  Enzyme's gradient were those of the unconverted array. After
+  `p::Vector{Float32} = cumsum(x)`, a sum of `p` beside `p .* 2` was added in
+  `Float64`. Only a call of plain names was affected, such as `x + w`, `x - w`,
+  `-x`, `x / s`, `cumsum(x)` or `sort(x)`, for vectors and matrices. Kernels made
+  with `prepare` were right.
+  A step or sum whose declared array converts can now take a loop of its own. A
+  declaration that converts nothing, such as `p::AbstractVector = x + w`, keeps
+  the single loop.
+
 ## 0.2.507
 
 - Binding another sparse matrix of the same type to a `plate_cell` that
