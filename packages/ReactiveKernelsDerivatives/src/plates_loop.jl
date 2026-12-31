@@ -83,9 +83,10 @@ function made_in_a_pass(b::Builder, p, values, r::Recipe, inputs)
         read_by_one(p, values, v) && from_numbers(alone, b, x, 0)]
     length(unique(Symbol[y for x in made for y in arrays_behind(b, x)])) <= COLUMNS_IN_A_PASS ? made : Symbol[]
 end
-# Counted on a Zen 3 for a normal density over 4,340 rows, on Julia 1.10 and 1.12: at four columns one loop takes no
-# more instructions for a row than passes with an array in between, where Julia runs their dotted lines several entries
-# at a time (8.4 to 8.5, 8.1 to 9.6). At five it takes more (10.5 to 9.3, 12.2 to 11.4), at ten twice as many on 1.10.
+# Instructions for a row, counted on a Zen 3 for a normal density over 4,340 rows, on Julia 1.10 and 1.12. The passes
+# with an array in between are counted with their long dotted lines split, so that Julia runs several entries at a time:
+# at four columns one loop takes no more than they do (8.4 to 8.5, 8.1 to 9.6), at five it takes more (10.5 to 9.3, 12.2
+# to 11.4). While the core does not split these lines, the passes over five to nine columns take 28 to 57.
 const COLUMNS_IN_A_PASS = 4
 function from_numbers(alone, b::Builder, x::Symbol, reads::Int)
     s = get(b.definitions, x, nothing)
