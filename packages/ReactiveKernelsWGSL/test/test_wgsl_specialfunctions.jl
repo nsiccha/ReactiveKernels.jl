@@ -120,6 +120,35 @@ end
     end
 end
 
+# The difference becomes a call that is given `loggamma` as a value, as `sum` and `map` are.
+@kernel wgsl_loggamma_as_a_value(a::Float64, m::Float64, q::Vector{Float64}) = begin
+    difference::Float64 = loggamma(a + m) - loggamma(a)
+    summed::Float64 = sum(loggamma, q)
+    mapped::Float64 = sum(map(loggamma, q))
+    parts = plate(q) do x
+        part::Float64 = loggamma(x + m) - loggamma(x)
+    end
+end
+@testset "WebGPU: a function of numbers as a value is no question about an array: $want, pairs = $pairs" for
+        want in (:difference, :summed, :mapped, :parts), pairs in (false, true)
+    args = (8.5, 0.5, [2.0, 3.5, 4.0])
+    @test occursin("@compute", wgsl_source(wgsl_loggamma_as_a_value, args...; want, pairs).shader)
+end
+@testset "WebGPU: the difference of two loggamma" begin
+    # Both arguments reach 8, so singles take the series. Two values of `loggamma` cancel here:
+    # their difference was off by up to 2.9e-5. With pairs a device was off by up to 3.3e-12.
+    points = [(8.5, 0.5), (33.25, 2.5), (100.0, -0.5), (200.0, -0.5), (300.0, -0.5), (1000.0, 0.25)]
+    a, m, q = first.(points), last.(points), repeat(first.(points); inner = 3)
+    difference = loggamma.(a .+ m) .- loggamma.(a)
+    for (want, expected, sizes) in ((:difference, difference, "{}"), (:parts, repeat(difference; inner = 3), "{ parts: [3] }"))
+        source = wgsl_source(wgsl_loggamma_as_a_value, 8.5, 0.5, [2.0, 3.5, 4.0]; want)
+        rk_wgsl_available(source) || continue
+        got = rk_wgsl_evaluate(source, (; a, m, q), length(a); sizes)
+        @test all(iszero, got["failures"])
+        @test all(isapprox.(got[string(want)], expected; rtol = 4eps(Float32)))
+    end
+end
+
 @testset "WebGPU: loggamma and the series of rk_logbesselix" begin
     @test Base.get_extension(ReactiveKernelsWGSL, :ReactiveKernelsWGSLSpecialFunctionsExt) !== nothing
     xs = [1e-28, 0.125, 0.5, 0.9, 1.0, 1.5, 2.0, 2.5, 7.5, 8.0, 1e4, 1e20, -1.5, -3.25]
