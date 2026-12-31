@@ -15,7 +15,7 @@ ReactiveKernelsWGSLSparseArraysExt = "SparseArrays"
 ReactiveKernelsWGSLSpecialFunctionsExt = "SpecialFunctions"
 
 [compat]
-ReactiveKernels = "0.2.506"
+ReactiveKernels = "0.2.507"
 SpecialFunctions = "2.6.1"
 julia = "1.10"
 

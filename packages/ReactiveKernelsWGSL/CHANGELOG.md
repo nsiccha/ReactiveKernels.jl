@@ -7,7 +7,7 @@
   The printer now translates supported calls and names the helper and argument
   types if dispatch still needs Julia's array. Regenerate affected shaders and
   recompute items previously discarded for this failure.
-  Requires ReactiveKernels 0.2.506.
+  Requires ReactiveKernels 0.2.507.
 
 ## 0.1.11
 
