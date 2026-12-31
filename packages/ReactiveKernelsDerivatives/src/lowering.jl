@@ -328,6 +328,12 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
     end
+    # A vector of active vectors cannot itself carry a gradient. Keep the
+    # operands apart until the call that joins them.
+    if !dotted && (f === stack && length(args) == 1 || f === reduce && length(args) == 2) &&
+            Meta.isexpr(last(args), :vect)
+        return literal_vectors!(b, s, f, ref, args)
+    end
     # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
     if f in (maximum, minimum) && !dotted && length(args) == 2
         x = lower!(b, s, args[2])
@@ -537,6 +543,11 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     dotted || own_method || refuse_own_ways_inside(b, f, args)
     step = dotted || own_method ? nothing : matrix_call!(b, f, args)
     step === nothing || return step
+    if !dotted && b.forward && !own_method &&
+            (f === reduce && length(args) == 2 || f === mapreduce && length(args) == 3) && is_active(b, last(args))
+        total = reduce_vector!(b, f, ref, args, types)
+        total === nothing || return total
+    end
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
