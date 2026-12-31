@@ -32,6 +32,9 @@ are recorded in the git history only.
   non-allocating kernel, could also skip the conversion. The same holds for
   a `convert` method for `Vector{T}` of an author's number type `T`, and for
   a local declared `StridedVector`.
+- `p::Probabilities = scan(...)` converts the finished array. The scan wrote
+  its entries into a `Probabilities` directly, which failed for a type without
+  `setindex!` and skipped the conversion for one that has it.
 - In a non-allocating kernel, `sum(p .+ 1)` of a `p::Vector{Float32}` or
   `p::Vector{Int}` computed from `Float64` entries sums the converted entries
   in their own type.

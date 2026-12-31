@@ -310,6 +310,37 @@ function _author_column_julia(A, rows, k)
     p::_Either = A[rows, k]
     sum(p .+ 1)
 end
+# A scan fills an array of its own: the declared type may have no `setindex!`
+# (`_Halved`), and one that has it (`_Filled`) still converts the finished array.
+struct _Filled <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(p::_Filled) = size(p.data)
+Base.getindex(p::_Filled, i::Int) = p.data[i]
+Base.setindex!(p::_Filled, v, i::Int) = p.data[i] = v
+Base.convert(::Type{_Filled}, x::Vector{Float64}) = _Filled(x ./ 2)
+@kernel _author_scan(x::Vector{Float64}) = begin
+    p::_Halved = scan(x; init = 0.0) do total, v
+        (total + v, total + v)
+    end
+    filled::_Filled = scan(x; init = 0.0) do total, v
+        (total + v, total + v)
+    end
+    earlier::_Filled = scan(x; init = 0.0, history = 0.0) do total, v, before
+        (total + v, total + v)
+    end
+    q = plate(filled) do v
+        v + 1
+    end
+    y = sum(p .+ 1)
+    z = sum(filled) + earlier[2]
+end
+function _author_scan_julia(x)
+    p::_Halved = accumulate(+, x)
+    filled::_Filled = accumulate(+, x)
+    earlier::_Filled = accumulate(+, x)
+    (; p, y = sum(p .+ 1), z = sum(filled) + earlier[2], q = map(v -> v + 1, filled))
+end
 
 @testset "a typed local gets Julia's conversion" begin
     A = [0.1 0.4 -0.7; 1.1 -0.2 0.3; 0.9 0.8 0.5]
@@ -331,6 +362,15 @@ end
               prepare_nonallocating(_author_column, A, [1, 3], 2; simplify))
         for (rows, k) in (([1, 3], 2), ([4, 2, 2], 3), (Int[], 1))
             @test f(A, rows, k) ≈ _author_column_julia(A, rows, k) rtol = 1e-14
+        end
+    end
+    @testset "a scan's result" for simplify in (true, false), want in (:p, :y, :z, :q),
+        f in (prepare(_author_scan; want, simplify),
+              prepare_nonallocating(_author_scan, first(inputs); want, simplify))
+        for x in inputs
+            y, expected = f(x), _author_scan_julia(x)[want]
+            @test typeof(y) === typeof(expected)
+            @test y ≈ expected rtol = 1e-14
         end
     end
 end
