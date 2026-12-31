@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.33
+
+- `flatppl_source` translates a kernel with a `sum(... ; init=0.0)` inside a
+  `let` or in one arm of a branch on Julia 1.14 too. It refused such a kernel
+  there with "a for loop" or "non-real arithmetic".
+
 ## 0.1.32
 
 - A helper that fills a vector can sum over a range of its own for each
