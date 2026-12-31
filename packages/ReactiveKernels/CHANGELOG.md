@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.498
+## 0.2.499
 
 - `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
   dense numeric matrices and vectors, including joins with numbers,
@@ -45,6 +45,15 @@ are recorded in the git history only.
   without storing the matrix of differences. This applies when `X` is a
   `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
   A separate assignment such as `D = X .- m` still computes the matrix.
+
+## 0.2.498
+
+- `prepare_nonallocating(kernel, ...; bound = ...)` accepts a statement that
+  gives several results and computes a part of them from bound data alone, as
+  in `(s, q) = totals(exp.(x), a)` with `x` bound. It stopped with `plate cell
+  recipe 1 is not its graph's recipe 1`; `prepare` accepted the same kernel.
+  Two regressions on bound data beside any statement with several results were
+  refused in the same way.
 
 ## 0.2.497
 
