@@ -156,3 +156,24 @@ end
                     type_stability = :error)
     @test bound(0.7) ≈ expected
 end
+
+# The caller of a prepared kernel compiles the kernel's program into its own code. Plain
+# Enzyme needs that: it must see that a captured array is only read. In an
+# `@inline @generated` function an explicit `return` loses the `@inline`.
+@kernel _called_scan(xs::Vector{Float64}, gain::Float64) = begin
+    history = scan(xs; init = 0.0) do carry, x
+        next = carry + x * gain
+        (next, next)
+    end
+    total = sum(history)
+end
+@testset "a prepared kernel runs inside its caller" begin
+    RK = ReactiveKernels
+    marked(f, types...) = only(code_lowered(f, types; generated = true)).inlining == 1
+    k = prepare(_called_scan; want = :total)
+    args = Tuple{Vector{Float64},Float64}
+    @test marked(RK._prepared_call, typeof(k), args, Val{2})
+    @test marked(RK._native_array_body_call, typeof(k.f), typeof(k.constants), typeof(k.callables), args)
+    code = only(code_typed((k, xs, gain) -> k(xs, gain), (typeof(k), fieldtypes(args)...)))[1].code
+    @test !any(s -> occursin(r"_prepared_call|_native_array_body_call", string(s)), code)
+end

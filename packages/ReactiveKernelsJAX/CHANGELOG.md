@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.62
+## 0.1.63
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
   others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
@@ -21,6 +21,19 @@
 - **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
   `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
   function.
+
+## 0.1.62
+
+- **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was
+  left out without a message when `prepare_data` alone read the input, so data of a wrong
+  size gave a wrong number. `prepare_data` now runs it if it has all that the check reads,
+  and otherwise each function that uses what was prepared from the input does. Regenerate
+  affected modules. An export with `data` now stops if such a check has no JAX translation,
+  as it does without `data`.
+- **Fixed:** a kernel called in a `scan` step failed in the module with a `NameError` if part of
+  its work was the same in every step.
+- The checks of a kernel that another one calls are in the module, also in a plate or scan
+  (ReactiveKernels 0.2.505, which this version requires).
 
 ## 0.1.61
 
