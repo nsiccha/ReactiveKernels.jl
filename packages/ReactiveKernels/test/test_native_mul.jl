@@ -173,10 +173,12 @@ end
     end
     @test RK._native_mul_matmat(A, transpose(B)) == (VERSION < v"1.11-")
     @test RK._native_mul_matmat(A, isodd.(B)') == (VERSION < v"1.11-")
-    # BLAS's own element types, vectors and wrappers other than these keep Base's call.
+    # BLAS's own element types, vectors, wrappers other than these and number
+    # types that can have a `*` of their own keep Base's call.
     @test !RK._native_mul_matmat(A, A') && !RK._native_mul_matmat(A, Float32[1 2; 3 4; 5 6])
     @test !RK._native_mul_matmat(B, A[1, :]) && !RK._native_mul_matmat(B, A[:, 1]')
     @test !RK._native_mul_matmat(LowerTriangular(B), B) && !RK._native_mul_matmat(big.(B), B)
+    @test !RK._native_mul_matmat(A, B .// 1) && !RK._native_mul_matmat(A, Union{Bool,Int}[true 2 3]')
     # No tile buffers for the product a batched plate's tile makes.
     @test _bytes(ones(Float64, 16, 3), transpose(B)) < 1024
     # A fresh result: writing it never reaches an operand.

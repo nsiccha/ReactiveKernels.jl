@@ -1328,7 +1328,8 @@ end
 # compiled that as `runtime_generic_augfwd` and `runtime_generic_rev` with both
 # codes boxed, and `type_stability = :error` refused the gradient (snag
 # `reverse-gradient-eb4c27d8`).  Later versions propagate the codes as constants,
-# so Base's call stays.
+# so Base's call stays.  It also stays for any number type a package defines,
+# whose own `*` or `mul!` it may reach.
 #
 # `_native_matmat!` gives Base's result bit for bit. For a transposed or a
 # `BitMatrix` left factor, whose columns are not in memory to add, it makes
@@ -1343,12 +1344,13 @@ end
 @inline _native_matmat_operand(A::LinearAlgebra.AdjOrTrans) = _native_matmat_operand(parent(A))
 @inline _native_matmat_operand(_) = false
 
+const _NativeMatmatNumber = Union{Bool,Base.BitInteger64,Float16,Float32,Float64}
 @inline _native_mul_matmat(A, B) = false
 @static if VERSION < v"1.11-"
-    @inline function _native_mul_matmat(A::AbstractMatrix{TA}, B::AbstractMatrix{TB}) where {TA<:Real,TB<:Real}
+    @inline function _native_mul_matmat(A::AbstractMatrix{TA},
+            B::AbstractMatrix{TB}) where {TA<:_NativeMatmatNumber,TB<:_NativeMatmatNumber}
         TA <: LinearAlgebra.BlasReal && TB <: LinearAlgebra.BlasReal && return false
-        isbitstype(TA) && isbitstype(TB) &&
-            isbitstype(Base.promote_op(LinearAlgebra.matprod, TA, TB)) || return false
+        isconcretetype(TA) && isconcretetype(TB) || return false
         _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
     end
 end
