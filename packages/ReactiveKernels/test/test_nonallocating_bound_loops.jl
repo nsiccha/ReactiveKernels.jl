@@ -58,7 +58,15 @@ function outcome(f, x...)
         (:error, typeof(err), err isa DomainError ? err.val : nothing)
     end
 end
-bytes(f::F, x::Vararg{Any,N}) where {F,N} = @allocated f(x...)
+# The bytes of 100 calls. Each stays a call and its result is kept: Julia can leave out
+# the memory of a result that nobody reads, and the count would be too low.
+@noinline once(f::F, x) where {F} = f(x...)
+@noinline repeated(f::F, x, n) where {F} = (for _ in 1:n; Base.donotdelete(once(f, x)); end; nothing)
+bytes(f::F, x::Vararg{Any,N}) where {F,N} = (repeated(f, x, 2); @allocated repeated(f, x, 100))
+@testset "the count sees the memory of a result" begin
+    @test bytes(x -> Ref(x), 1.0) >= 1600
+    @test bytes(x -> 2x, 1.0) == 0
+end
 
 # A prepared loop passes each table separately. Splatting a tuple in the measured
 # call would test the caller's splat as well as the check of the table lengths.
@@ -66,16 +74,15 @@ bytes(f::F, x::Vararg{Any,N}) where {F,N} = @allocated f(x...)
     args = [:(getfield(tables, $i)) for i in 1:N]
     :(ReactiveKernels._loop_rows(Base.OneTo(7), $(args...)))
 end
-row_bytes(tables::T) where {T} = @allocated checked_rows(tables)
 @testset "a loop with $n tables checks even the last one without allocating" for n in (18, 40)
     tables = ntuple(_ -> ones(7), n)
     @test checked_rows(tables) === Base.OneTo(7)
-    @test row_bytes(tables) == 0
+    @test bytes(checked_rows, tables) == 0
     pop!(last(tables))
     @test_throws DimensionMismatch checked_rows(tables)
     push!(last(tables), 1.0)
     @test checked_rows(tables) === Base.OneTo(7)
-    @test row_bytes(tables) == 0
+    @test bytes(checked_rows, tables) == 0
 end
 
 # The arrays that a kernel keeps beside the data themselves.
@@ -145,8 +152,7 @@ end
         value, _ = ad_value_and_gradient!(ad, slopes, b)
         @test value === k(b)
         @test slopes ≈ [2 * sum(log(y[i]) - 2b[j] for i in eachindex(y) if G[i] == j) for j in 1:2] rtol = 1e-13
-        gradient_bytes(ad::A, slopes, b) where {A} = @allocated ad_value_and_gradient!(ad, slopes, b)
-        @test gradient_bytes(ad, slopes, b) == 0
+        @test bytes(ad_value_and_gradient!, ad, slopes, b) == 0
     end
 end
 end
