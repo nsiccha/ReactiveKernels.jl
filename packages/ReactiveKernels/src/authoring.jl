@@ -5486,8 +5486,9 @@ function _kernel_owned_defaults(ex, mod)
     ex isa Expr || return ex
     if ex.head === :->
         parameters, value = ex.args
-        return isempty(parameters.args) || !(value isa Expr) ? ex :
-            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), ex, QuoteNode(ex), QuoteNode(mod))
+        closure = _statement_locals(ex, mod)
+        return isempty(parameters.args) || !(value isa Expr) ? closure :
+            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), closure, QuoteNode(ex), QuoteNode(mod))
     end
     Expr(ex.head, Any[_kernel_owned_defaults(arg, mod) for arg in ex.args]...)
 end
@@ -5501,7 +5502,8 @@ function _kernel_source_functions(ex, mod)
     # A branch arm's graph is complete construction code of its own.
     _kernel_is_branch_arm_graph(ex) && return ex
     ex.head === :-> && return Expr(:call,
-        GlobalRef(@__MODULE__, :_kernel_source_function), ex, QuoteNode(ex), QuoteNode(mod))
+        GlobalRef(@__MODULE__, :_kernel_source_function), _statement_locals(ex, mod),
+        QuoteNode(ex), QuoteNode(mod))
     Expr(ex.head, Any[_kernel_source_functions(arg, mod) for arg in ex.args]...)
 end
 
@@ -8162,7 +8164,9 @@ Recipe metadata uses the compact form
 
     @recipe (cost = 1.2, cse_key = :combined) (a::T, b::T) = combined(u)
 
-All recipe bodies resolve and capture names in the caller's scope. The macro
+Recipe bodies capture names they only read in the caller's scope. A variable
+assigned in a statement or argument default is local to that invocation, even
+when a variable of the same name surrounds the kernel definition. The macro
 only constructs closures and graph metadata; recipe bodies run only when a
 prepared kernel is invoked.
 
@@ -9552,4 +9556,5 @@ _record_field_pair(read) = throw(ArgumentError(
     "a record field is `field => port` or a port name; got $(repr(read))"))
 
 include("constructor_scopes.jl")
+include("statement_locals.jl")
 include("kernel_constructors.jl")
