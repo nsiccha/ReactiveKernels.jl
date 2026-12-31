@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.496
+## 0.2.497
 
 - **Fixed** wrong results of `prepare_nonallocating` after a typed local whose
   declaration converts the value, without an error. After
@@ -31,6 +31,14 @@ are recorded in the git history only.
   digits. After `W::Matrix{Float64} = reshape(v, 2, :)`, `W .* W` was computed
   in `Float32`. Every reader of a typed local now gets the converted value, as
   in plain Julia. Kernels made with `prepare` were not affected.
+
+## 0.2.496
+
+- **Fixed:** `jax_requirements` selects a JAX revision that can differentiate
+  a checked scan inside a checkpointed subject, including saved modules
+  that check a table index in the scan step. Refresh the Python requirements
+  for those modules. JAX 0.12.2 could return the right value but stop at an
+  assertion when computing its gradient.
 
 ## 0.2.495
 
