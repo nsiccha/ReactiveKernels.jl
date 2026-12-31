@@ -173,6 +173,23 @@ no_range!(b::Builder, a) = a isa Union{Each,Column} || !is_range(atom_type(b, a)
 # `Union{}`, the type of what always throws, is below every type.
 is_range(T) = T <: AbstractRange && T !== Union{}
 
+literal_property(f, args) = f === getproperty && length(args) == 2 && args[2] isa QuoteNode && args[2].value isa Symbol
+inferred_property(T, k) = Base.promote_op(ReadBy{k}(), typeof(getproperty), T)
+
+# A Cholesky computes .L and .U from the same fields. Even a property with a field of
+# its own name can have a different type. Use the field only where inference falls short.
+function type_of_property(T, k)
+    R = inferred_property(T, k)
+    R === Union{} || isconcretetype(R) || !hasfield(T, k) ? R : fieldtype(T, k)
+end
+
+function uses_field_type(b::Builder, a)
+    a isa Symbol && !is_active(b, a) || return false
+    s = get(b.definitions, a, nothing)
+    s isa Statement && !s.dotted && literal_property(s.f, s.args) || return false
+    !isconcretetype(inferred_property(atom_type(b, s.args[1]), s.args[2].value))
+end
+
 """
 Write one call and return the name of its result. `by_entry`: a dotted call stands for the
 calls of single entries, and not for a dot of the author's. On the way back each does.
@@ -230,7 +247,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # `2^-1` is a `Float64`, since Julia calls `literal_pow` for it, for which the author can have a method too.
     g, over = by_julia(f, args, types)
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(g), over...) :
-        f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
+        literal_property(f, args) ? type_of_property(types[1], args[2].value) :
         Base.promote_op(g, over...)
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
@@ -266,9 +283,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     push!(b.steps, s)
     name
 end
-# The name of `:` is that of its type.
-write!(b::Builder, f::Function, args...; kw...) =
-    call!(b, f, GlobalRef(parentmodule(f), f === (:) ? :(:) : nameof(f)), Any[args...]; kw...)
+write!(b::Builder, f::Function, args...; kw...) = call!(b, f, name_at_home(f), Any[args...]; kw...)
 
 # Whether to run over entries follows from the operands.
 over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, by_entry = true, kw...)

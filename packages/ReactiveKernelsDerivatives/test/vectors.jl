@@ -4,8 +4,9 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
-import ReactiveKernelsWGSL
+import ReactiveKernelsJAX, ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :rk_jax_evaluate_cases) || include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 module VectorKernels
 using ReactiveKernels
@@ -643,6 +644,20 @@ end
             x = x .* z[1:end]
         end
         sum(x)
+    end
+end
+# Julia computes these initial values before the positional expression that follows.
+@kernel read_before_fill(q::V) = begin
+    lp::Float64 = begin
+        x = q .* 2
+        sum(init = x[1], (x .= q[1]; x))
+    end
+end
+@kernel set_before_product(q::V) = begin
+    lp::Float64 = begin
+        x = q .* 2
+        t = 1.0
+        sum(init = (t = 2.0; 1.0), x .* t)
     end
 end
 # Only the data says that the next vector is shorter.
@@ -1317,16 +1332,16 @@ end
 
 # In Julia both operands of `x .* (x .= v)` are the array as it is after the write.
 @testset "vectors: an array that is an operand before it is written into" begin
-    for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
+    @testset "late write $k: $line" for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
             :(x .+= (x .= q[1])), :(let z = x; z; end .* (x .= 1.0)),
             # Julia computes the first operand of these last, with the sum.
             :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end),
             # A macro is written out before anything looks for a write.
             :(x .* @.(x = q[1])), :(@view(x[1:3]) .* (x .= q[1])),
             :((x, q)[1] .* (x .= q[1])), :((; a = x, b = (x .= q[1])).b), :((a = x, b = (x .= q[1])).a),
-            # What Julia takes first depends on where the keyword stands, which the kernel's source does not say.
-            :(sum(x; init = (x .= q[1]; 0.0))), :(sum(init = x[1], (x .= q[1]; x))), :(sum(init = (x[1] = 7.0; 1.0), x)),
-            :((t = 1.0; sum(init = (t = 2.0; 1.0), x .* t))),
+            # One argument writes what the other reads in the same call.
+            :(sum(x; init = (x .= q[1]; 0.0))), :(sum((x .= q[1]; x); init = x[1])), :(sum(init = (x[1] = 7.0; 1.0), x)),
+            :((t = 1.0; sum(x .* t; init = (t = 2.0; 1.0)))),
             # One array under two names, or in a tuple.
             :((z = x; (z .* 2) .+ begin; x[1] = 5.0; q; end)), :((p = (x, q); (p[1] .* 2) .+ begin; x[1] = 5.0; q; end)),
             :((p = (; a = x); (p.a .* 2) .+ begin; x[1] = 5.0; q; end)), :((z = x; sum(init = (x[1] = 7.0; 1.0), z))),
@@ -1334,6 +1349,14 @@ end
             :(x .* sum(x; init = (y = q .* 2; y .= 1.0; y[1]))), :([1.0, 2.0, 0.5] .* sum(x; init = (y = q .* 2; y .= 1.0; y[1])))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
         @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+    # With the keyword first, @kernel saves its value before the fill or the product.
+    # The sums are 2q[1] + length(q)*q[1] and 1 + 4sum(q).
+    @testset "keyword first: $name" for (name, expected, slope) in (
+            (:read_before_fill, 2.5, [5.0, 0.0, 0.0]), (:set_before_product, 6.0, [4.0, 4.0, 4.0]))
+        kernel, q = getfield(VK, name), [0.5, -0.75, 1.5]
+        @test prepare(extract(kernel; want = :lp))(q) == expected
+        @test prepare(gradient_kernel(kernel; active = :q, want = :lp))(q) == (expected, slope)
     end
     for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
             :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3]),
@@ -1392,5 +1415,28 @@ end
     # Refused as not known, or, where the steps of the function are asked, for the write itself.
     for kernel in (VK.filled_behind_a_step, VK.stored_behind_a_step)
         @test occursin(r"writes? into|another value may share|not known", message(kernel))
+    end
+end
+
+# Each pass adds to its own layer of an array: `add_at!(view(out, :, :, k), …)`. `shifts_rows` is not
+# among them, as the slope of its product calls BLAS, which `jax_source` does not print.
+@testset "slopes of loops that carry a matrix, in JAX" begin
+    kernels = (VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_a_matrix)
+    cases = Any[(k, active, args(3, 2)) for (k, active, args) in VECTORS if k in kernels]
+    push!(cases, (VK.matrix_of_another_size, :q, ([0.5, 0.2], [1.0, 2.0, -0.4], [3.0 4.0; 0.5 1.5; -1.0 2.0])))
+    @test length(cases) == 11
+    wants = [(:lp, Symbol(active, :_bar)) for (_, active, _) in cases]
+    gradients = [gradient_kernel(k; active) for (k, active, _) in cases]
+    sources = [ReactiveKernels.jax_source(g; want) for (g, want) in zip(gradients, wants)]
+    @test all(source -> !isempty(string(source)), sources)
+    if rk_jax_available()
+        there = rk_jax_evaluate_cases([(; src, args, grad = false, prepare = false) for (src, (_, _, args)) in zip(sources, cases)])
+        @testset "case $i, `$active`" for (i, ((_, active, args), g, want, answer)) in enumerate(zip(cases, gradients, wants, there))
+            lp, slope = prepare(g; want)(args...)
+            @test answer.value[1] ≈ lp rtol = 1e-12
+            @test answer.value[2] ≈ slope rtol = 1e-12
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end
 end

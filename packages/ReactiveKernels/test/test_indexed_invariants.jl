@@ -233,6 +233,8 @@ end
     reader = prepare(indexed_shared_values)
     @test reader(events,p) ≈ sum(sum(p[j,1] + (e[j] ? log(p[j,1]) :
         log1p(-p[j,1])) for j in eachindex(e)) for e in events)
+    # Enough reads to build both tables if the guard were to allow these events.
+    events = repeat(events, 7)
     actual_p, expected_p = copy(p), copy(p)
     actual_reads, expected_reads = Ref(0), Ref(0)
     custom = [MutatingEvent(e,actual_p,actual_reads) for e in events]
@@ -426,20 +428,129 @@ end
     end
     total = sum(event_terms)
 end
+@kernel indexed_reversed_choices(events, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                event[j] ? log1p(-value) : log(value)
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+# A prepared call may keep the loop in a separate plate program.
+visit_table_exprs(f, x) = nothing
+visit_table_exprs(f, x::ReactiveKernels._PlateProgram) = visit_table_exprs(f, x.ast)
+function visit_table_exprs(f, x::Expr)
+    x.head in (:quote, :inert) && return
+    f(x)
+    foreach(a -> visit_table_exprs(f, a), x.args)
+end
+
+function indexed_table_uses(ast)
+    tables = Set{Symbol}()
+    reads = Symbol[]
+    visit_table_exprs(ast) do x
+        if Meta.isexpr(x, :(=), 2) && Meta.isexpr(x.args[2], :call) &&
+                first(x.args[2].args) == GlobalRef(ReactiveKernels, :_indexed_map)
+            push!(tables, x.args[1])
+        elseif x.head === :ref && first(x.args) in tables
+            push!(reads, first(x.args))
+        end
+    end
+    tables, reads
+end
+
+@testset "both arms read their tables" begin
+    for (kernel, yes) in ((indexed_log_choices, true), (indexed_reversed_choices, false))
+        reader = prepare(kernel)
+        # A table can be filled and never read. Check the reads themselves.
+        tables, reads = indexed_table_uses(reader.ast)
+        @test length(tables) == 2
+        @test !isempty(reads)
+        @test Set(reads) == tables
+
+        p = reshape([0.25, 0.75, 0.5], 3, 1)
+        invalid = reshape([-0.25, 1.25, 0.5], 3, 1)
+        @test reader(fill(Bool[], 20), invalid) == 0.0
+        for n in (59, 60)
+            rows = [fill(Bool[yes, !yes, yes], 19); fill(Bool[yes], n - 57)]
+            @test reader(rows, p) ≈ 19 * (2log(0.25) + log(0.5)) + (n - 57) * log(0.25)
+            inactive = [fill(Bool[!yes, yes], n ÷ 2); [fill(!yes, n % 2)]]
+            @test reader(inactive, invalid) ≈ n * log(1.25)
+            long = Bool[!yes, yes, yes, yes]
+            bad = fill(Bool[yes], n - 4)
+            @test_throws BoundsError reader([[long]; bad], invalid)
+            @test_throws DomainError reader([bad; [long]], invalid)
+        end
+    end
+end
+
+@testset "an arm read needs the same assignment and guard with no earlier effect" begin
+    for which in (:same, :copy, :guard, :effect), i in (2, 3)
+        child = :(v = let a = x; log1p(-a) end)
+        arm = Expr(:block, LineNumberNode(1), child, :v)
+        which === :effect && insert!(arm.args, 2, :(touch!()))
+        rhs = Expr(:if, :condition, :x, :x)
+        rhs.args[i] = arm
+        parent = Expr(:(=), :value, rhs)
+        fast = Expr(:if, rhs.args...)
+        fast.args[5-i] = :from_table
+        entry = :(table[j])
+        guard(x) = Expr(:call, GlobalRef(Core, :isa), x, :(Union{Float32,Float64}))
+        replacement(s, x, value) = Expr(:(=), s.args[1], Expr(:if, guard(x), value, s.args[2]))
+        key = which === :copy ? deepcopy(child) : child
+        transformed = IdDict(parent => fast, key => entry)
+        replacements = IdDict(parent => replacement(parent, :x, fast),
+                              key => replacement(key, which === :guard ? :y : :x, entry))
+        original = deepcopy(rhs)
+        ReactiveKernels._indexed_arm_reads!(transformed, replacements)
+        branch = replacements[parent].args[2]
+        @test branch.args[3] === rhs && isequal(rhs, original)
+        @test branch.args[2] === transformed[parent]
+        if which === :same
+            @test branch.args[2].args[i].args[2].args[2] === entry
+        else
+            @test branch.args[2].args[i] === arm
+        end
+    end
+end
+
 # The number of table entries that a call fills, counted on the program itself:
 # each table is made by a call of `_indexed_map` with the part it covers.
-const FILLED = Ref(0)
-count_map(formula, array) = (FILLED[] += length(array); ReactiveKernels._indexed_map(formula, array))
-function filled_entries(k, args...)
+const FILLS = Int[]
+count_map(formula, array) = (push!(FILLS, length(array)); ReactiveKernels._indexed_map(formula, array))
+function table_fills(k, args...)
     replaced(x) = x == GlobalRef(ReactiveKernels, :_indexed_map) ? count_map :
         x isa Expr ? Expr(x.head, map(replaced, x.args)...) :
         x isa ReactiveKernels._PlateProgram ?
             ReactiveKernels._PlateProgram(replaced(x.ast), x.axes, x.always_inline) : x
     f = ReactiveKernels._compile(replaced(k.ast), ReactiveKernels,
         GlobalRef(ReactiveKernels, Symbol("@_native_context")))
-    FILLED[] = 0
+    empty!(FILLS)
     value = f(k.constants, k.callables, args...)
-    value, FILLED[]
+    value, copy(FILLS)
+end
+function filled_entries(k, args...)
+    value, fills = table_fills(k, args...)
+    value, sum(fills)
+end
+
+# Declaring the total rules out an array result, so only the row order is needed.
+@kernel typed_column_choices(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total::Float64 = sum(event_terms)
 end
 
 @testset "a table covers the column that is read, and is made from a number of possible reads on" begin
@@ -465,6 +576,29 @@ end
     @test filled_entries(all_columns, events_of(5), wide)[2] == 0
 
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    @testset "only distinct bound rows count towards the two tables" begin
+        p = [0.1 + 0.8 * abs(sin(j + 5c)) for j in 1:5, c in 1:2]
+        for spec in (one_column_choices, typed_column_choices), n in (19, 20, 25)
+            # Three copies of each row. At 20 distinct rows the two logarithms
+            # reach their joint threshold of 100 reads of the second column.
+            events = [Bool[isodd(mod(i, n) >> j) for j in 0:4] for i in 0:3n-1]
+            bound = prepare(spec; bound = (; events))
+            @test any(x -> x isa ReactiveKernels._CellRowOrder, bound.constants)
+            @test any(x -> x isa ReactiveKernels._BoundStorage, bound.constants) ==
+                (spec === one_column_choices)
+            custom = ObservedReads(p, Ref(0))
+            @test !ReactiveKernels._indexed_data_safe((bound.constants, custom))
+            @test !ReactiveKernels._indexed_data_safe(((bound.constants..., custom), p))
+            value = bound(p)
+            @test value ≈ plain(events, p)
+            @test table_fills(bound, p) == (value, n < 20 ? Int[] : [5, 5])
+            if n == 20
+                ad = prepare_ad(bound, backend, p; active = :p)
+                @test ad_gradient(ad, p) ≈ slopes(events, p)
+            end
+        end
+    end
+
     for reader in (k, prepare_nonallocating(one_column_choices)), m in (0, 1, 2, 40)
         events = events_of(m)
         for p in (wide, wide[:, 1:2])

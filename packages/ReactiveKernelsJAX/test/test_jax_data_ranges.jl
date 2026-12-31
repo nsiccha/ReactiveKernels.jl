@@ -448,7 +448,7 @@ end
     # Both logical loops have a bounded scan available to reverse AD.
     @test !occursin("= jax.lax.while_loop(", text)
     @test count(r"_rk_prefix_fori\(0, max\([^\n]*shape\[0\][^\n]*, 0\), ", text) == 2
-    @test count("jax.lax.cond(kept", text) == 2
+    @test count("jax.lax.cond(kept", model_code(text)) == 2
     shrinking = string(jax_source(jax_ranges_shrinking_limits; have = (:a, :R), want = :total))
     @test count("jax.lax.while_loop(", shrinking) == 2
     @test !occursin("fori_loop", shrinking)

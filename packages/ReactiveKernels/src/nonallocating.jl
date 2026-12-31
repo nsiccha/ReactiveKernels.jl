@@ -94,6 +94,28 @@ _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
     _direct_operands(dest, ax, x.args)
 @inline _direct_operand(dest, ax, x) = false
 
+# A vector read as a matrix (`_matrix_reader`). Base's loop goes over a matrix
+# column by column, so over one row it starts again at every entry, and this
+# reader turns each pair of indices back into a place in the vector: a value of
+# `permutedims(v) .+ t` over 999 entries took 1.5 times as long as with an array
+# header. Where every operand has the destination's axes, the entries are read in
+# the same order by their place alone, in one vector loop.
+const _VectorAsMatrix = Base.ReshapedArray{<:Base.IEEEFloat,2,<:Vector,Tuple{}}
+@inline _prefer_direct(::_VectorAsMatrix) = true
+@inline _direct_indices(dest, bc) = _reads_vector_as_matrix(bc) && _reads_by_place(dest) &&
+    _reads_by_place(bc) ? eachindex(IndexLinear(), dest) : eachindex(bc)
+@inline _reads_vector_as_matrix(::_VectorAsMatrix) = true
+@inline _reads_vector_as_matrix(x::Base.Broadcast.Broadcasted) = _reads_vector_as_matrix(x.args)
+@inline _reads_vector_as_matrix(args::Tuple) =
+    _reads_vector_as_matrix(first(args)) || _reads_vector_as_matrix(Base.tail(args))
+@inline _reads_vector_as_matrix(x) = false
+@inline _reads_vector_as_matrix(::Tuple{}) = false
+@inline _reads_by_place(x::Base.Broadcast.Broadcasted) = _reads_by_place(x.args)
+@inline _reads_by_place(args::Tuple) = _reads_by_place(first(args)) && _reads_by_place(Base.tail(args))
+@inline _reads_by_place(::Tuple{}) = true
+@inline _reads_by_place(x::AbstractArray) = IndexStyle(x) === IndexLinear()
+@inline _reads_by_place(x) = true
+
 # A cell's calls with its scalar operands read once, before the loop, as Base
 # reads a `Ref` or a zero-dimensional array whatever the index.
 struct _DirectCall{F,A<:Tuple}
@@ -126,9 +148,9 @@ Base.@propagate_inbounds _direct_at(x::AbstractArray, I) = x[I]
 # scalar code (a toy Binomial-logit density took 246 ns there, 138 ns with
 # this barrier, before folding).
 @noinline function _materialize_direct!(dest, bc::Base.Broadcast.Broadcasted)
-    cell = _direct_hoist(bc)
-    _VECTOR_FOLDS[] == 1 ? _direct_fill_folded!(dest, cell, eachindex(bc)) :
-        _direct_fill!(dest, cell, eachindex(bc))
+    cell, indices = _direct_hoist(bc), _direct_indices(dest, bc)
+    _VECTOR_FOLDS[] == 1 ? _direct_fill_folded!(dest, cell, indices) :
+        _direct_fill!(dest, cell, indices)
 end
 @inline function _direct_fill!(dest, cell, indices)
     @inbounds @simd for I in indices
@@ -1029,7 +1051,8 @@ _fill_constructor_value(::_FillConstructorStep{typeof(ones),T}) where {T} = one(
 # helper then fills with indexed stores. The first `N` operands are its
 # dimensions. The rest are the helper's other arguments, which the stores may
 # read: as for `_CopyForUpdate`, they let the destination driver refuse a
-# previous result passed back as one of them.
+# previous result passed back as one of them. The array of `fill(v, …)` in a body
+# (`_decompose_body_array`) has the number `v` between the two.
 struct _FillForUpdate{F,N,T}
     f::F
 end
@@ -1046,6 +1069,12 @@ _FillForUpdate(f::F, ::Val{N}, ::Type{T}) where {F,N,T} = _FillForUpdate{F,N,T}(
     op.f(T, _fill_update_dims(Val(N), args)...)
 _fill_constructor_value(::_FillForUpdate{typeof(zeros),N,T}) where {N,T} = zero(T)
 _fill_constructor_value(::_FillForUpdate{typeof(ones),N,T}) where {N,T} = one(T)
+@inline (op::_FillForUpdate{typeof(fill),N,T})(args::Vararg{Any,M}) where {N,T,M} =
+    fill(_fill_update_value(op, args), _fill_update_dims(Val(N), args)...)
+# The number every entry starts with.
+@inline _fill_update_value(op::_FillForUpdate, args::Tuple) = _fill_constructor_value(op)
+@inline _fill_update_value(::_FillForUpdate{typeof(fill),N,T}, args::Tuple) where {N,T} =
+    getfield(args, N + 1)::T
 
 # The array of a comprehension (`_decompose_comprehension`), given its size and
 # then every array and number its loops read: as for `_CopyForUpdate`, those
@@ -1078,10 +1107,12 @@ mutable struct _StepProgram
     # from and that array's dimensions whose sizes multiply to it, or `nothing`
     # for a length the cell's indices decide (`_nonalloc_row_extent`).
     row_choices::Vector{Union{Nothing,Tuple{Symbol,Tuple{Vararg{Int}}}}}
+    # The types of the typed locals (`local p::T`) the step rule has passed.
+    declared::Dict{Symbol,Any}
 end
 _StepProgram(ops, caches, cache_apply) =
     _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0, 0,
-                 Union{Nothing,Tuple{Symbol,Tuple{Vararg{Int}}}}[])
+                 Union{Nothing,Tuple{Symbol,Tuple{Vararg{Int}}}}[], Dict{Symbol,Any}())
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -1233,6 +1264,17 @@ function _nonalloc_tighter_type(planned, decomposed)
     T = typeintersect(planned, decomposed)
     T === Union{} ? decomposed : T
 end
+# The type of the local `name` once a value of type `T` is assigned to it. Its
+# declaration converts that value: `p::Vector{Float32} = log.(x)` holds
+# `Float32` entries, although the step that computes `log.(x)` has `Float64`.
+function _nonalloc_local_type(prog::_StepProgram, name::Symbol, @nospecialize(T))
+    D = get(prog.declared, name, Any)
+    D isa Type && T isa Type ? _assigned_value_type(D, T) : T
+end
+_nonalloc_type_decomposed!(prog::_StepProgram, types::Dict{Symbol,Any}, name::Symbol, T) =
+    types[name] = _nonalloc_tighter_type(get(types, name, Any), _nonalloc_local_type(prog, name, T))
+_nonalloc_type_assigned!(prog::_StepProgram, types::Dict{Symbol,Any}, name::Symbol, T) =
+    types[name] = _nonalloc_local_type(prog, name, T)
 
 # A square dense matrix plus a `UniformScaling` (`K + sigma * I`), as
 # LinearAlgebra computes it: a copy of the matrix with `λ` added along its
@@ -1961,6 +2003,20 @@ function _fill_sizes(args, types, T)
     first(types) === Type{eltype(T)} && ((args, types) = (args[2:end], types[2:end]))
     !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
         T === Array{eltype(T),length(types)} ? (args, types) : nothing
+end
+
+# Whether `fill` of these argument types, with integer sizes or a tuple of them, runs
+# Julia's own methods. An author may have written one for a type of their own, such as a
+# size.
+function _julias_fill(types)
+    length(types) >= 2 && all(t -> t isa Type, types) || return false
+    V, sizes = first(types), Tuple(types[2:end])
+    tupled = length(sizes) == 1 && first(sizes) <: Tuple
+    D = tupled ? first(sizes) : Tuple{sizes...}
+    D <: Tuple{Vararg{Integer}} && isconcretetype(D) || return false
+    ints = NTuple{fieldcount(D),Int}
+    which(fill, Tuple{V,D}) === which(fill, Tuple{Any,ints}) &&
+        (tupled || which(fill, Tuple{V,sizes...}) === which(fill, Tuple{Any,fieldtypes(ints)...}))
 end
 
 # The step of such a call takes no element type. One whose reading could fail, as in
@@ -3746,11 +3802,20 @@ function _nonalloc_plan_result_types(kernel, argument_types)
     _tuple(get(types, canon_id(p.graph, v.id), Any) for v in p.want)
 end
 # Static types of every value of `p`, keyed by canonical value id, from the
-# HAVE argument types.
-function _nonalloc_value_types(p::Plan, argument_types)
+# HAVE argument types. A typed local has the type its declaration converts to:
+# after `v::Vector{Float32} = cumsum(x)` every reader gets `Float32` entries.
+# `computed` receives, for a local declared as another type than an `Array`, the
+# type of what is assigned to it, which is what a lane of its producer keeps.
+function _nonalloc_value_types(p::Plan, argument_types, computed = nothing)
     types = _plan_value_types(p, argument_types) do recipe, inputs
-        _recipe_output_types(recipe, _nonalloc_recipe_type(recipe.op, inputs,
+        results = _recipe_output_types(recipe, _nonalloc_recipe_type(recipe.op, inputs,
             length(recipe.outputs) == 1 ? valtype(only(recipe.outputs)) : Any))
+        _runtime_map(recipe.outputs, results) do output, T
+            held = _assigned_value_type(_assigned_type(recipe, output), T)
+            computed === nothing || held === T || held isa Type && held <: Array ||
+                (computed[canon_id(p.graph, output.id)] = T)
+            held
+        end
     end
     for r in p.recipes
         arms = _region_arms(r.op)
@@ -3758,7 +3823,7 @@ function _nonalloc_value_types(p::Plan, argument_types)
         joined = Dict{ValueId,Any}()
         for arm in arms
             inputs = _runtime_collect(get(types, canon_id(p.graph, v.id), Any) for v in arm.have)
-            for (id, T) in _nonalloc_value_types(arm, inputs)
+            for (id, T) in _nonalloc_value_types(arm, inputs, computed)
                 joined[id] = haskey(joined, id) ? typejoin(joined[id], T) : T
             end
         end
@@ -3980,6 +4045,10 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
                               types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
     Meta.isexpr(stmt, :for, 2) &&
         return _nonalloc_loop!(prog, recipes, types, stmt, value_names)
+    Meta.isexpr(stmt, :local) && for target in stmt.args
+        Meta.isexpr(target, :(::), 2) && target.args[1] isa Symbol &&
+            (prog.declared[target.args[1]] = target.args[2])
+    end
     previous = _nonalloc_forget_locals!(types, value_names, stmt)
     out = _nonalloc_statement_steps!(prog, recipes, types, stmt, value_names)
     if length(out) == 1 && out[1] === stmt && Meta.isexpr(stmt, :(=), 2)
@@ -3988,7 +4057,8 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
         # assigns as they were: `x = f(x)` reads `x` of its previous type.
         merge!(types, previous)
         if lhs isa Symbol
-            T = lhs in value_names ? Any : _nonalloc_kept_type(prog, recipes, types, rhs)
+            T = lhs in value_names ? Any :
+                _nonalloc_local_type(prog, lhs, _nonalloc_kept_type(prog, recipes, types, rhs))
             foreach(name -> delete!(types, name), keys(previous))
             _nonalloc_type_kept!(types, lhs, T)
         elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
@@ -3996,7 +4066,8 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
             kept = Any[_nonalloc_kept_type(prog, recipes, types, value) for value in rhs.args]
             foreach(name -> delete!(types, name), keys(previous))
             for (name, T) in zip(lhs.args, kept)
-                name isa Symbol && !(name in value_names) && _nonalloc_type_kept!(types, name, T)
+                name isa Symbol && !(name in value_names) &&
+                    _nonalloc_type_kept!(types, name, _nonalloc_local_type(prog, name, T))
             end
         else
             foreach(name -> delete!(types, name), keys(previous))
@@ -4572,7 +4643,7 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
             dec = _decompose_fused_recipe!(prog, recipes[i], args,
                 _nonalloc_argument_types(types, args), lhs)
             if dec !== nothing
-                types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), dec[2])
+                _nonalloc_type_decomposed!(prog, types, lhs, dec[2])
                 return dec[1]
             end
         end
@@ -4626,7 +4697,7 @@ function _nonalloc_plate_output!(prog::_StepProgram, types::Dict{Symbol,Any}, st
     argtypes = Any[_nonalloc_expr_type(types, a, prog.ops) for a in (marker, output_axes)]
     T = _static_type(op, argtypes...)
     _nonalloc_destination(prog.cache_apply, op, T, argtypes) || return Any[stmt]
-    types[lhs] = T
+    _nonalloc_type_assigned!(prog, types, lhs, T)
     Any[Expr(:(=), lhs, _step_call(_step!(prog, op, _nonalloc_slot(T)), marker, output_axes))]
 end
 
@@ -4676,7 +4747,7 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
     (d === nothing || isempty(ctx.ops)) && return Any[stmt]
     append!(prog.ops, ctx.ops)
     append!(prog.caches, ctx.caches)
-    types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), d[2])
+    _nonalloc_type_decomposed!(prog, types, lhs, d[2])
     # Leave the gather next to its reader, without an extra alias.
     if rhs.head === :ref && !isempty(ctx.stmts) && _assignment_symbol(last(ctx.stmts)) === d[1]
         last(ctx.stmts).args[1] = lhs
@@ -4733,7 +4804,7 @@ function _nonalloc_cell_broadcast!(prog::_StepProgram, types::Dict{Symbol,Any},
     end
     T = BT isa Type ? _static_type(_cell_array_broadcast, BT) : Any
     stmts = d === nothing ? Any[] : ctx.stmts
-    types[lhs] = T
+    _nonalloc_type_assigned!(prog, types, lhs, T)
     # A recipe nested past `_CELL_RECIPE_DEPTH` is stored at its statement, in
     # one fresh array read through its operands' recipes. A buffer step would
     # instead materialize each of those operand recipes into an array of its
@@ -4857,7 +4928,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
         if r.op isa _KernelSourceOp && !(r.source isa _NoKernelSource)
             dec = _decompose_fused_recipe!(prog, r, callargs, argtypes, lhs)
             if dec !== nothing
-                types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), dec[2])
+                _nonalloc_type_decomposed!(prog, types, lhs, dec[2])
                 return dec[1]
             end
         end
@@ -4867,7 +4938,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
             if !(r.op isa _KernelSourceOp)
                 dec = _decompose_traceable_recipe!(prog, op, callargs, argtypes, lhs)
                 if dec !== nothing
-                    types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), dec[2])
+                    _nonalloc_type_decomposed!(prog, types, lhs, dec[2])
                     return dec[1]
                 end
             end
@@ -4887,7 +4958,7 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
     if !r.effectful && !(r.op isa _KernelSourceOp)
         dec = _decompose_traceable_recipe!(prog, op, callargs, argtypes, lhs)
         if dec !== nothing
-            types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), dec[2])
+            _nonalloc_type_decomposed!(prog, types, lhs, dec[2])
             return dec[1]
         end
     end
@@ -4907,7 +4978,7 @@ function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
     if r.op.prefer_buffer
         count = length(prog.ops)
         prog.ops[i] = _recipe_table_entry(authored)
-        types[lhs] = _static_type(authored.op, argtypes...)
+        _nonalloc_type_assigned!(prog, types, lhs, _static_type(authored.op, argtypes...))
         copied = _nonalloc_step!(prog, authored, i, types, lhs, callargs, stmt)
         (prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end])) &&
             return copied
@@ -4915,7 +4986,7 @@ function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
         resize!(prog.caches, count)
     end
     prog.ops[i] = r.op
-    types[lhs] = _static_type(r.op, argtypes...)
+    _nonalloc_type_assigned!(prog, types, lhs, _static_type(r.op, argtypes...))
     _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args
 end
 
@@ -4995,7 +5066,7 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
     argtypes = _nonalloc_argument_types(types, callargs)
     # The row in place, as `_nonalloc_readonly_slice!` reads it.
     prog.ops[i] = r.op
-    types[lhs] = _static_type(r.op, argtypes...)
+    _nonalloc_type_assigned!(prog, types, lhs, _static_type(r.op, argtypes...))
     viewed = _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args
     n0 = length(prog.ops)
     ops0, caches0 = prog.ops[1:n0], prog.caches[1:n0]
@@ -5755,17 +5826,74 @@ function _nonalloc_exact_signature(ast::Expr, have_types::Tuple)
 end
 
 # The names a program body assigns exactly once, with their right-hand sides:
-# the definitions a table root's static type is read through.
+# the definitions a table root's static type is read through. The variable of a
+# loop is not one of them: it holds an element of what stands beside it.
 function _nonalloc_table_definitions(body)
     definitions = Dict{Symbol,Any}()
     repeated = Set{Symbol}()
+    loops = Base.IdSet{Expr}()
     _index_run_visit(body) do ex
-        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
+        _nonalloc_loop_specs!(loops, ex)
+        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol && !(ex in loops) || return
         name = ex.args[1]::Symbol
         haskey(definitions, name) && push!(repeated, name)
         definitions[name] = ex.args[2]
     end
     foreach(name -> delete!(definitions, name), repeated)
+    definitions
+end
+
+# Note the `variable = range` parts of a loop or a generator, which a walk
+# through the program meets as assignments after it.
+function _nonalloc_loop_specs!(loops, ex)
+    specs = ex.head === :for ? @view(ex.args[1:1]) :
+        ex.head === :generator || ex.head === :filter ? @view(ex.args[2:end]) : return
+    for spec in specs, s in (Meta.isexpr(spec, :block) ? spec.args : (spec,))
+        Meta.isexpr(s, :(=), 2) && push!(loops, s)
+    end
+end
+
+# One element of what a loop goes over.
+struct _LoopElement
+    range::Any
+end
+# What each assignment of a name gives it, and their common type once asked for
+# (`missing` before). It is the same wherever the question starts: a name read
+# from its own value has no type from any of them.
+mutable struct _AssignedValues
+    const values::Vector{Any}
+    type::Any
+end
+
+# `_nonalloc_table_definitions`, and the names it leaves out with the values of
+# all their assignments. A scan assigns the names of its step, such as the element
+# it reads from its sequence, in each copy of the step and not at all for an
+# empty sequence. Their recorded type is then `Any` after the scan, but they have
+# one if all these values do (`_nonalloc_static_type`). A name stays out when an
+# assignment does not show its value or a declaration can convert it.
+function _nonalloc_all_definitions(body)
+    definitions = Dict{Symbol,Any}(_nonalloc_table_definitions(body))
+    given, hidden = Dict{Symbol,Vector{Any}}(), Set{Symbol}()
+    note!(name, @nospecialize(value)) = push!(get!(Vector{Any}, given, name), value)
+    loops = Base.IdSet{Expr}()
+    _index_run_visit(body) do ex
+        _nonalloc_loop_specs!(loops, ex)
+        ex.head === :local && foreach(a -> Meta.isexpr(a, :(::)) && _lhs_names!(hidden, a), ex.args)
+        ex.head in _BODY_STORES && length(ex.args) == 2 || return
+        lhs, rhs = ex.args
+        if lhs isa Symbol && ex.head === :(=)
+            note!(lhs, ex in loops ? _LoopElement(rhs) : rhs)
+        elseif ex.head === :(=) && !(ex in loops) && Meta.isexpr(lhs, :tuple) &&
+                Meta.isexpr(rhs, :tuple, length(lhs.args)) && all(a -> a isa Symbol, lhs.args) &&
+                !any(a -> Meta.isexpr(a, :...), rhs.args)
+            foreach(note!, lhs.args, rhs.args)
+        else
+            _lhs_names!(hidden, lhs)
+        end
+    end
+    for (name, values) in given
+        haskey(definitions, name) || name in hidden || (definitions[name] = _AssignedValues(values, missing))
+    end
     definitions
 end
 
@@ -5779,7 +5907,8 @@ end
 
 # The static type of `x` in a program body (`_nonallocating_program`): a
 # value's inferred type, a constant's own type, or what Julia infers for a call
-# of a constant function or operation on arguments of such types. `nothing`
+# of a constant function or operation on arguments of such types. A name with
+# several values (`_nonalloc_all_definitions`) has the type they share. `nothing`
 # when no concrete type follows.
 function _nonalloc_static_type(x, types, definitions, constants, ops,
                                seen = Set{Symbol}())
@@ -5796,9 +5925,30 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
         return _nonalloc_static_type(definitions[x], types, definitions, constants, ops,
                                      push!(seen, x))
     end
+    if x isa _LoopElement
+        T = _nonalloc_static_type(x.range, types, definitions, constants, ops, seen)
+        T === nothing || (T = eltype(T))
+        return isconcretetype(T) ? T : nothing
+    elseif x isa _AssignedValues
+        x.type === missing || return x.type
+        x.type = nothing
+        T = nothing
+        for (i, value) in pairs(x.values)
+            S = _nonalloc_static_type(value, types, definitions, constants, ops, copy(seen))
+            S !== nothing && (i == 1 || S === T) || return nothing
+            T = S
+        end
+        return x.type = T
+    end
     slot = _constant_slot(x)
     slot === nothing || return _nonalloc_constant_type(constants[slot])
-    x isa Expr && x.head === :call || return nothing
+    x isa Expr || return nothing
+    read = _inbounds_read(x)
+    read === nothing || return _nonalloc_static_type(read, types, definitions, constants, ops, seen)
+    # `u[i]` calls the `getindex` that Julia calls, also one of the user's.
+    x.head === :ref && return _nonalloc_static_type(
+        Expr(:call, GlobalRef(Base, :getindex), x.args...), types, definitions, constants, ops, seen)
+    x.head === :call || return nothing
     f = _nonalloc_callee(first(x.args), ops)
     f === nothing && return nothing
     argtypes = Any[]
@@ -6003,6 +6153,17 @@ function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definiti
         reads -= n
     end
     reads == 0 ? (reader, outer) : (nothing, nothing)
+end
+
+# Whether `name` holds the buffer of step `j` itself once it is assigned. A declaration
+# that converts gives it an array of its own: `v::Vector{Float32} = A * x` of `Float64`
+# factors. The buffer's type would make a second one, `W::Matrix{Float64} = reshape(v, 2, :)`,
+# look like no conversion at all.
+function _nonalloc_holds_buffer(prog, name, j)
+    slot = prog.caches[j]
+    slot isa Base.RefValue || return true
+    T = _nonalloc_slot_value(eltype(slot))
+    _nonalloc_local_type(prog, name, T) === T
 end
 
 # The type of a named array: its step's buffer, or else its planned type.
@@ -6359,10 +6520,9 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             block, at, _ = declared[name]
             block.args[at] = Expr(:local, name)
         end
-        if step !== nothing
-            owners[name] = step
-        elseif rhs isa Symbol && haskey(owners, rhs)
-            owners[name] = owners[rhs]
+        owner = step !== nothing ? step : rhs isa Symbol ? get(owners, rhs, nothing) : nothing
+        if owner !== nothing
+            _nonalloc_holds_buffer(prog, name, owner) ? (owners[name] = owner) : delete!(owners, name)
         end
     end
 end
@@ -6408,7 +6568,8 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     lowered = _branch_regions(_native_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
-    values = _nonalloc_value_types(lowered, argument_types)
+    computed = Dict{ValueId,Any}()
+    values = _nonalloc_value_types(lowered, argument_types, computed)
     lowered = _nonalloc_nested_plates(lowered, values, bound)
     recycle = _nonalloc_lanes(lowered, values)
     # Explicit typed locals retain Julia's assignment conversion, including
@@ -6474,15 +6635,16 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     lane_slots = Dict{ValueId,Int}()
     for (cid, lane) in recycle
         lane in mentioned || continue
-        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(get(values, cid, Any)))
+        j = _step!(prog, _NonallocLane(), _nonalloc_lane_slot(get(computed, cid, get(values, cid, Any))))
         lane_slots[cid] = j
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     # A table's slot is typed by the array its allocation returns for the
     # root's static type, as a lane is by its value's type; a root whose type
     # is not inferred keeps a `Ref{Any}`.
-    definitions = _nonalloc_table_definitions(body)
-    owners = Dict(name => lane_slots[cid] for (name, cid) in value_ids if haskey(lane_slots, cid))
+    definitions = _nonalloc_all_definitions(body)
+    owners = Dict(name => lane_slots[cid] for (name, cid) in value_ids
+                  if haskey(lane_slots, cid) && _nonalloc_holds_buffer(prog, name, lane_slots[cid]))
     _nonalloc_headers!(prog, body, owners, types, definitions, constants)
     for (lane, root) in table_lanes
         lane in mentioned || continue

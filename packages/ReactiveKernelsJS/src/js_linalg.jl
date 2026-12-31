@@ -270,6 +270,8 @@ _js_wrapper(T) = T isa DataType && (T <: Adjoint || T <: Transpose) && T.paramet
 _js_matlike(v) = _js_ismatrix(v) || ((P = _js_wrapper(_js_type(v))) !== nothing && P <: Matrix)
 # A row: a transposed vector, whose JavaScript is the vector.
 _js_rowlike(v) = (P = _js_wrapper(_js_type(v))) !== nothing && P <: Vector
+# The indices of `x[M]`: a matrix of integers, or a transposed matrix or vector of them.
+_js_positions_of_matrix(v) = (_js_matlike(v) || _js_rowlike(v)) && eltype(_js_type(v)) === Int64
 function _js_row_matrix(mod, value)
     row = _js_runtime(mod, value)
     _js_rt("[" * row.code * "]", Matrix{eltype(row.T)}; pure = row.pure)

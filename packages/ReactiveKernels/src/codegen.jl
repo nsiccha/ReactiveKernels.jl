@@ -2676,7 +2676,7 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             f = typeof(f)(Tuple(body))
         end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
-        push!(copied, InputCheck(input.id, f, args, check.owed))
+        push!(copied, _moved_check(check, input.id, f, args))
     end
     append!(graph.checks, copied)
     true
@@ -3077,15 +3077,22 @@ end
 # asked for only where a check alone reads an operand.
 function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[];
                                       value_types = nothing)
-    changed = false
+    replaced = Recipe[]
     for (index, r) in enumerate(recipes)
         r === nothing && continue
         trimmed = _plate_without_unread_operands(g, r; value_types)
         trimmed === nothing && continue
         recipes[index] = trimmed
-        changed = true
+        push!(replaced, r)
     end
-    changed || return false
+    isempty(replaced) && return false
+    # A bound constant that no recipe read before stays: a later step finds it in
+    # the plan (`_own_bound_return!`). All other work that nothing reads goes, also
+    # what an earlier pass left behind.
+    reads = Set{ValueId}()
+    for r in Iterators.flatten((recipes, replaced))
+        r === nothing || union!(reads, _operand_ids(g, r.inputs))
+    end
     read = Set(canon_id(g, v.id) for v in want)
     produced = _output_ids(g, recipes)
     checked = Dict{ValueId,Vector{InputCheck}}()
@@ -3100,7 +3107,8 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     for index in reverse(eachindex(recipes))
         r = recipes[index]
         r === nothing && continue
-        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs))
+        if r.effectful || _any_of(in(read), _operand_ids(g, r.outputs)) ||
+                r.op isa _BoundConstant && !_any_of(in(reads), _operand_ids(g, r.outputs))
             union!(read, _operand_ids(g, r.inputs))
             for v in r.outputs
                 foreach(read_arguments!, get(checked, canon_id(g, v.id), InputCheck[]))
@@ -3542,7 +3550,8 @@ end
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
          _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
-             GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
+             _function_name(check.f), (a isa Function ? _function_name(a) : a for a in args)...)
+_function_name(f::Function) = GlobalRef(parentmodule(f), nameof(f))
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
@@ -4715,7 +4724,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
+_plate_arm_plan(spec) = _checked_cell_values(_owned_inputs(plan(spec); once = false))
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
@@ -9558,11 +9567,12 @@ end
 # it (`_nonallocating_program`). Any other plate allocates its output.
 # `results` and `excluded`: those of `_plate_lane_values`.
 function _plate_lane_types(p::Plan, have_types; results::Bool = false, excluded = ())
-    types = _nonalloc_value_types(p, have_types)
+    computed = Dict{ValueId,Any}()
+    types = _nonalloc_value_types(p, have_types, computed)
     laned = Pair{ValueId,Pair{Symbol,Type}}[]
     for v in _plate_lane_values(p; results, excluded)
         cid = canon_id(p.graph, v.id)
-        A = get(types, cid, Any)
+        A = get(computed, cid, get(types, cid, Any))
         A isa Type && A <: Array && isconcretetype(A) || continue
         push!(laned, cid => (gensym(Symbol(v.name, :_plate_lane)) => A))
     end
@@ -13236,6 +13246,10 @@ function _inline_generated_call(f, args)
     call
 end
 
+# What an `@inline @generated` function returns. An explicit `return` hands Julia this
+# Expr alone, without the function's own `@inline`, so the mark goes into the Expr.
+_inline_body(ex) = Expr(:block, Expr(:meta, :inline), ex)
+
 Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
                                                         boundary::Bool = true)
     boundary && _literal_native_body(F) &&
@@ -13331,7 +13345,7 @@ Base.@nospecializeinfer _differentiated_body_call_expr(
                                                      args::A) where {F,A<:Tuple}
     forwarded = [:(getfield(args, $index)) for index in 1:fieldcount(A)]
     # Explicit return keeps the Expr's own source in Julia 1.14 lowering.
-    return _native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...])
+    return _inline_body(_native_body_call_expr(F, :f, Any[:constants, :callables, forwarded...]))
 end
 
 @generated function (call::_ExternalizedBoundArrayCall{F,C,O,I,H,E})(
@@ -14188,7 +14202,7 @@ end
         k::PreparedKernel{F}, args::A, ::Val{N}) where {F,A<:Tuple,N}
     positional = Any[:(getfield(args, $index)) for index in 1:N]
     # As in _native_array_body_call, keep the generated call's location.
-    return _native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...])
+    return _inline_body(_native_body_call_expr(F, :(k.f), Any[:(k.constants), :(k.callables), positional...]))
 end
 
 @inline function (k::PreparedKernel{F,C,O,IN,OUT,RR,S})(
@@ -14532,6 +14546,12 @@ _nonalloc_fresh_seeded_slot(slot) = _nonalloc_no_fresh_slot(slot)
     S === Nothing || args isa S || _nonallocating_argument_types_error(k, S, args)
     _nonallocating_call(k, args, Val(N))
 end
+# This method only passes its arguments on, and Julia compiles such a method for any
+# `Function`, not for the one it is given. Wherever the call is not inlined, it then
+# finds the program at run time and allocates, in every call of a kernel that takes a
+# function. This mark, which Base sets on its own `allocated`, has Julia compile the
+# method for the function's type.
+which(Tuple{NonAllocatingKernel,Vararg{Any}}).called = 0xff
 
 @noinline _nonallocating_argument_types_error(k, ::Type{S}, args) where {S} =
     throw(ArgumentError(
@@ -14913,7 +14933,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     # transformation outside the plate was computed from.
     _simplify() && (native_ast = _store_gathered_cells(
         _stable_rewrites(native_ast, recipes; vectorize_cells = true)))
-    _own_bound_return!(native_ast, recipes)
+    _own_bound_return!(native_ast, recipes, lowered_plan)
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)

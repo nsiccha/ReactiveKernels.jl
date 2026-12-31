@@ -128,6 +128,65 @@ end
     @test !RK._native_mul_gemv([1.0 2.0; 3.0 4.0], Float32[1, 2])
 end
 
+# Two strided matrices of element types BLAS does not take: Base's product bit
+# for bit, the sign of a zero included, on every version. On Julia 1.10 RK sums
+# them itself, without the call Base dispatches at run time (snag
+# `reverse-gradient-eb4c27d8`). Base adds the shared dimension in blocks of 36
+# entries of 8 bytes, 51 of 4, and writes 2x2 and 3x3 products out.
+@testset "dense matrix products of other element types follow Base" begin
+    # Rounded sums, zeros of both signs and, for `Bool`, both values.
+    entries(T, m, n) = T <: AbstractFloat ?
+        T[iszero((i + 2j) % 5) ? -0.0 : iszero((i + j) % 4) ? 0.0 : sin(i + 7j) for i in 1:m, j in 1:n] :
+        T === Bool ? Bool[isodd(i * j + i) for i in 1:m, j in 1:n] :
+        T[(3i + 5j) % 7 - 3 for i in 1:m, j in 1:n]
+    # Every storage of an `m` by `n` matrix.
+    storages(T, m, n) = (entries(T, m, n), transpose(entries(T, n, m)), entries(T, n, m)',
+                         view(entries(T, 2m, n), 1:2:2m, :), reshape(view(vec(entries(T, m, n)), 1:m*n), m, n))
+    sizes = ((2, 2, 2), (3, 3, 3), (3, 3, 1), (5, 3, 3), (40, 36, 3), (5, 37, 2), (3, 110, 4),
+             (0, 3, 2), (3, 0, 2), (3, 2, 0))
+    # Every storage beside a plain and a transposed one, then other types. Each
+    # pair of types takes Julia 1.10 about a second to compile.
+    pairs = [(Float64, Int, a, b) for a in 1:5, b in 1:5 if min(a, b) <= 2 && a + b <= 6]
+    for (TA, TB) in ((Float32, Int), (Bool, Float64), (Int, Int), (Float16, Float16)), (a, b) in ((1, 2), (2, 1))
+        push!(pairs, (TA, TB, a, b))
+    end
+    for (TA, TB, a, b) in pairs
+        @test all(sizes) do (m, n, p)
+            _same_as_base(storages(TA, m, n)[a], storages(TB, n, p)[b])
+        end
+    end
+    # A `BitMatrix`, plain and transposed, on either side.
+    bits(m, n) = (BitMatrix(entries(Bool, m, n)), transpose(BitMatrix(entries(Bool, n, m))))
+    for a in 1:2, b in 1:2
+        @test all(sizes) do (m, n, p)
+            _same_as_base(bits(m, n)[a], storages(Float64, n, p)[b]) &&
+                _same_as_base(storages(Float64, m, n)[a], bits(n, p)[b])
+        end
+    end
+    A, B = entries(Float64, 5, 3), entries(Int, 3, 3)
+    # The rows of zeros of `C` have the sign Base gives them.
+    @test _same_as_base([-1.0 -1.0; 1.0 1.0], [0 1; 0 1])
+    @test _same_as_base([-1.0 -1.0; 1.0 1.0; -2.0 -2.0], [0 1; 0 1])
+    @test _same_as_base([NaN 1.0; Inf 1.0], [false true; true false])
+    for (left, right) in ((A, B'), (A', A * B), (B, A), (transpose(B), transpose(B[:, 1:2])))
+        @test _same_as_base(left, right)
+    end
+    @test RK._native_mul_matmat(A, transpose(B)) == (VERSION < v"1.11-")
+    @test RK._native_mul_matmat(A, isodd.(B)') == (VERSION < v"1.11-")
+    # BLAS's own element types, vectors, wrappers other than these and number
+    # types that can have a `*` of their own keep Base's call.
+    @test !RK._native_mul_matmat(A, A') && !RK._native_mul_matmat(A, Float32[1 2; 3 4; 5 6])
+    @test !RK._native_mul_matmat(B, A[1, :]) && !RK._native_mul_matmat(B, A[:, 1]')
+    @test !RK._native_mul_matmat(LowerTriangular(B), B) && !RK._native_mul_matmat(big.(B), B)
+    @test !RK._native_mul_matmat(A, B .// 1) && !RK._native_mul_matmat(A, Union{Bool,Int}[true 2 3]')
+    # No tile buffers for the product a batched plate's tile makes.
+    @test _bytes(ones(Float64, 16, 3), transpose(B)) < 1024
+    # A fresh result: writing it never reaches an operand.
+    out = RK._native_mul(A, B)
+    out .= 0
+    @test A == entries(Float64, 5, 3) && B == entries(Int, 3, 3)
+end
+
 # The native body calls the companion for Base's `*`, by any resolved
 # spelling; a local named `*` keeps its own meaning.
 @testset "native bodies call the product companion" begin

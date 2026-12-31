@@ -27,6 +27,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, fft
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # A called function's condition compares its own arguments.
 @traceable function doubled_where_equal(a, b, x)
@@ -198,16 +199,6 @@ const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 3), (unread_compreh
 const TRANSFORMS = ((real_transforms, :y), (complex_transform, :y))
 const EARLY = ((and_early, :y), (or_early, :y), (nested_early, :y), (rising, :y))
 
-# Each distinct C++ compiler of the host among these names.
-function compilers()
-    found = Dict{String,String}()
-    for name in ("c++", "clang++")
-        path = Sys.which(name)
-        path === nothing || get!(found, realpath(path), path)
-    end
-    sort!(collect(values(found)))
-end
-
 # The compiled entries `unit_1`, `unit_2`, ... of one Float64, against native Julia.
 function test_values(compiler, object, unit, entries, runtime)
     library = object * "." * Libdl.dlext
@@ -316,7 +307,7 @@ end
         end
     end
 
-    available = compilers()
+    available = cpp_compilers()
     if isempty(available)
         @test_skip "a C++17 compiler is needed to compile the emitted sources"
         return

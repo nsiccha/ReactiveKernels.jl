@@ -18,7 +18,7 @@
 # A buffer stands in for a fresh array only while nothing else can still read
 # what it held:
 # - An array the helper returns may come back as an input. Every array the body
-#   makes with `zeros`, `ones` or `copy` therefore passes all inputs that can
+#   makes with `zeros`, `ones`, `fill` or `copy` therefore passes all inputs that can
 #   hold storage (`guards`) to the alias check of the destination driver, in
 #   nested helpers as well; the check is dropped again for an array the helper
 #   does not return (`_body_buffers!`). The step of another expression
@@ -166,6 +166,52 @@ function _body_loop_statements!(out::Vector{Any}, b::_BodyLowering, body, outer:
     statements = Meta.isexpr(body, :block) ? body.args : Any[body]
     _body_statements!(out, b, statements, scope, own, Set{Symbol}()) !== nothing
 end
+
+# `Expr(:inbounds, true)` and `Expr(:inbounds, :pop)` around statements are what
+# `@inbounds` leaves in its place, as generated source writes them. The source with the
+# macro's call again, which Julia reads the same way and which the grammar takes. Marks
+# that do not close in their own block stay, and leave the body to its plain call.
+function _body_inbounds_calls(ex)
+    _body_has_marks(ex) || return ex
+    _body_inbounds_calls(ex, _program_symbol_counts(ex))
+end
+_body_has_marks(ex) = ex isa Expr && ex.head !== :quote && ex.head !== :inert &&
+    (ex.head === :inbounds || any(_body_has_marks, ex.args))
+_body_inbounds_calls(ex, counts) = ex
+function _body_inbounds_calls(ex::Expr, counts)
+    _body_has_marks(ex) && ex.head !== :inbounds || return ex
+    args = Any[_body_inbounds_calls(a, counts) for a in ex.args]
+    ex.head === :block || return Expr(ex.head, args...)
+    # `closed` holds the statements of the last pair of marks that this block closes.
+    out, open, closed = Any[], Int[], nothing
+    for a in args
+        if Meta.isexpr(a, :inbounds, 1) && only(a.args) !== :pop
+            push!(open, length(out) + 1)
+        elseif Meta.isexpr(a, :inbounds, 1) && !isempty(open)
+            first_mark = pop!(open)
+            if only(out[first_mark].args) === true
+                closed = Expr(:block, @view(out[first_mark+1:end])...)
+                resize!(out, first_mark - 1)
+                a = _body_inbounds_call(closed)
+            end
+        end
+        push!(out, a)
+    end
+    # `@inbounds value` leaves `local x = value` between the marks and then `x`. Only the
+    # pair closed in this very block counts, not another macro's call or a nested pair.
+    lines = filter(a -> !(a isa LineNumberNode), out)
+    if closed !== nothing && length(lines) == 2 && lines[2] isa Symbol && counts[lines[2]] == 2 &&
+       Meta.isexpr(lines[1], :macrocall, 3) && lines[1].args[3] === closed
+        marked = filter(a -> !(a isa LineNumberNode), closed.args)
+        if length(marked) == 1 && Meta.isexpr(marked[1], :local, 1) &&
+           Meta.isexpr(marked[1].args[1], :(=), 2) && marked[1].args[1].args[1] === lines[2]
+            return _body_inbounds_call(marked[1].args[1].args[2])
+        end
+    end
+    Expr(:block, out...)
+end
+_body_inbounds_call(ex) =
+    Expr(:macrocall, GlobalRef(Base, Symbol("@inbounds")), LineNumberNode(0), ex)
 
 # The variables of a loop, `i` or `(i, x)`, each new in every iteration, or
 # `nothing` for anything else in their place.
@@ -529,10 +575,14 @@ function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, sc
     ctx = b.ctx
     own = _BodyLowering(_FusedDecomposition(mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops,
         ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active), b.guards)
+    source = _body_inbounds_calls(source)
     lines = _nonalloc_straight_line(source)
     lines === nothing && return false
-    inner = _body_own_statements!(out, own, source, lines[1], inner, formals)
-    inner !== nothing && _body_assign!(out, own, name, lines[2], inner)
+    called = Any[]
+    inner = _body_own_statements!(called, own, source, lines[1], inner, formals)
+    inner !== nothing && _body_assign!(called, own, name, lines[2], inner) || return false
+    push!(out, Expr(:body_called, called...))
+    true
 end
 
 # The value of `ex` (`_body_value`), after the statements of the blocks and operations
@@ -666,6 +716,12 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         push!(out, Expr(:inbounds, true))
         all(a -> _body_emit!(out, a, env, true), ex.args) || return false
         push!(out, Expr(:inbounds, :pop))
+        return true
+    elseif ex.head === :body_called
+        # An `@inbounds` around the call of a kernel does not reach into the kernel.
+        inbounds && push!(out, Expr(:inbounds, false))
+        all(a -> _body_emit!(out, a, env, false), ex.args) || return false
+        inbounds && push!(out, Expr(:inbounds, :pop))
         return true
     elseif ex.head === :if
         condition = _body_emit_value!(out, ex.args[1], env, inbounds)
@@ -875,6 +931,10 @@ Base.@nospecializeinfer function _body_code(
     end
     b = _BodyLowering(ctx, guards)
     body = Expr(:block, statements..., result)
+    if _body_has_marks(body)
+        body = _body_inbounds_calls(body)
+        statements, result = _nonalloc_straight_line(body)
+    end
     code = Any[]
     # A formal the body assigns is a local that starts as the argument.
     for name in _body_assigned_anywhere!(Set{Symbol}(), body)
@@ -894,7 +954,7 @@ Base.@nospecializeinfer function _body_code(
 end
 
 # The inputs an array of type `T` is checked against, which the body makes with
-# `zeros`, `ones` or `copy`: those that can be, or hold, an earlier result of
+# `zeros`, `ones`, `fill` or `copy`: those that can be, or hold, an earlier result of
 # that type.
 _body_guards(guards, T) = filter(g -> _body_may_share(g[2], T), guards)
 
@@ -1008,6 +1068,7 @@ end
 # How many of a step's operands make its array; the rest are only checked for
 # sharing memory with it.
 _body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
+_body_step_operands(::_FillForUpdate{typeof(fill),N}, operands) where {N} = N + 1
 _body_step_operands(::_CopyForUpdate, operands) = 1
 _body_step_operands(op, operands) = length(operands)
 
@@ -1440,7 +1501,7 @@ end
 
 # --- arrays a body makes -----------------------------------------------------
 
-# `zeros`, `ones` or `copy` in a body (`_decompose_body!`): the step of an
+# `zeros`, `ones`, `fill` or `copy` in a body (`_decompose_body!`): the step of an
 # update (`_FillForUpdate`, `_CopyForUpdate`), whose operands let the
 # destination driver refuse a buffer that came back as an input.
 function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
@@ -1448,20 +1509,34 @@ function _decompose_body_array(ctx::_FusedDecomposition, f, args, types, T)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     if f === Base.copy && length(types) == 1 && only(types) === T && isbitstype(eltype(T)) &&
        which(copy, Tuple{T}) === which(copy, Tuple{Array})
-        op, dims = _CopyForUpdate(), args
+        op, dims, optypes = _CopyForUpdate(), args, types
     elseif f === Base.zeros || f === Base.ones
         sizes = _fill_sizes(args, types, T)
         sizes === nothing && return nothing
-        filltypes = types
-        dims, types = sizes
-        op = _FillForUpdate(f, Val(length(types)), eltype(T))
+        dims, optypes = sizes
+        op = _FillForUpdate(f, Val(length(optypes)), eltype(T))
+    elseif f === Base.fill
+        # An author's own method runs as written: no step stands in for it.
+        _julias_fill(types) || return (Expr(:call, GlobalRef(Base, :fill), args...), T)
+        ndims(T) >= 1 && eltype(T) <: _NativeBroadcastNumber || return nothing
+        D = last(types)
+        optypes = Any[(D <: Tuple ? fieldtypes(D) : types[2:end])..., first(types)]
+        op = _FillForUpdate(f, Val(ndims(T)), eltype(T))
     else
         return nothing
     end
     guards = _body_guards(ctx.guards, T)
-    operands = Any[dims..., (g[1] for g in guards)...]
     _nonalloc_destination(ctx.cache_apply, op, T,
-                          (types..., (g[2] for g in guards)...)) || return nothing
-    f === Base.copy || _fill_type!(ctx, args, filltypes, T)
-    (_emit_step!(ctx, op, T, operands...), T)
+                          (optypes..., (g[2] for g in guards)...)) || return nothing
+    # Only now is anything of the call computed: without a step, the call runs as
+    # written and computes its arguments itself.
+    if f === Base.fill
+        # The number is computed once, before the array is made, and follows the sizes.
+        value, _ = _traced_value!(ctx, (first(args), first(types)))
+        sizes, _ = _fill_dimensions(ctx, args[2:end], types[2:end])
+        dims = Any[sizes..., value]
+    elseif f !== Base.copy
+        _fill_type!(ctx, args, types, T)
+    end
+    (_emit_step!(ctx, op, T, dims..., (g[1] for g in guards)...), T)
 end

@@ -624,6 +624,7 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
     atom_type(b, A) <: Union{StridedMatrix,Symmetric,Hermitian,Triangle,Adjoint{<:Complex,<:Matrix}} ? write!(b, diagonal, A) : nothing
 end
 function matrix_call!(b::Builder, ::typeof(getproperty), args)
+    length(args) == 2 && args[2] isa QuoteNode || return nothing
     C, name = args
     r = factored_roots(b, C)
     r !== nothing && name.value in (:L, :U, :UL, :factors) && return call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[r])
