@@ -27,7 +27,8 @@ end
 end
 @traceable function opened(xs, i)
     ys = [unknown(x) for x in xs]
-    ys[1] + i
+    y = ys[1]::Float64
+    y + i
 end
 @traceable function paired(a, i)
     ys = [(k, x) for (k, x) in enumerate(a)]
