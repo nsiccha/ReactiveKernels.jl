@@ -1,13 +1,21 @@
 # Changelog
 
-## 0.1.32
+## 0.1.33
 
 - `cpp_data_split` stores each distinct row once when row-wise steps follow a
   data table, such as `table .- a` or `mask .* table`, as `data_split` of
-  ReactiveKernels 0.2.486 does. The prepared fields of such a matrix `basis`
+  ReactiveKernels 0.2.495 does. The prepared fields of such a matrix `basis`
   are `basis_compact` and `basis_index` in place of `basis`, so the C records
   change: regenerate both entries and their bindings together, or pass
   `compact_rows = false`.
+
+## 0.1.32
+
+- **Fixed:** on Windows, the C++ from `cpp_source` for `logabsgamma` and `logabsbeta` of `Float32`
+  operands gives the right value for a negative number close to zero. Compiled with MinGW it gave
+  infinity, without an error, for a negative number closer to zero than about 2.6e-23, because
+  MinGW's `lgammaf` does. Print the C++ again with `cpp_source` to get the repair. `Float64`
+  operands, Linux and macOS were not affected.
 
 ## 0.1.31
 
