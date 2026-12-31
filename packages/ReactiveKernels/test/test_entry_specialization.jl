@@ -23,6 +23,7 @@ end
 end
 
 # Written out rather than with `args...`, which would itself be compiled for any `Function`.
+# The program comes as an argument: Julia copies a large one read from a struct's field.
 function es_inlined(k::K, f::F, a::A) where {K,F,A}
     before, after = Ref{Int64}(0), Ref{Int64}(0)
     # The first round can still compile.
@@ -45,19 +46,30 @@ function es_apart(k::K, f::F, a::A) where {K,F,A}
     end
     after[] - before[]
 end
+function es_inlined(k::K, d::D, f::F, a::A) where {K,D,F,A}
+    before, after = Ref{Int64}(0), Ref{Int64}(0)
+    # The first round can still compile.
+    for _ in 1:2
+        Base.gc_bytes(before)
+        result = @inline k(d, f, a)
+        Base.gc_bytes(after)
+        Base.donotdelete(result)
+    end
+    after[] - before[]
+end
+function es_apart(k::K, d::D, f::F, a::A) where {K,D,F,A}
+    before, after = Ref{Int64}(0), Ref{Int64}(0)
+    # The first round can still compile.
+    for _ in 1:2
+        Base.gc_bytes(before)
+        result = @noinline k(d, f, a)
+        Base.gc_bytes(after)
+        Base.donotdelete(result)
+    end
+    after[] - before[]
+end
 # The header of a returned array, which an inlined call whose result is unused can drop.
 const ES_HEADER = 64
-
-struct ESWrite{W,D}
-    write::W
-    destination::D
-end
-(w::ESWrite)(f::F, x::X) where {F,X} = @inline w.write(w.destination, f, x)
-struct ESWriteApart{W,D}
-    write::W
-    destination::D
-end
-(w::ESWriteApart)(f::F, x::X) where {F,X} = @noinline w.write(w.destination, f, x)
 
 @testset "a call that is not inlined allocates no more than an inlined one" begin
     number = prepare(es_number; have = (:f, :a), want = :b)
@@ -92,20 +104,8 @@ end
     destination = zeros(4)
     write(destination, sin, x)
     @test destination == sin.(x)
-    @test es_apart(ESWriteApart(write, destination), sin, x) <=
-        es_inlined(ESWrite(write, destination), sin, x) + ES_HEADER
+    @test es_apart(write, destination, sin, x) <= es_inlined(write, destination, sin, x) + ES_HEADER
 end
-
-struct ESGradient{E,P}
-    entry::E
-    prepared::P
-end
-(g::ESGradient)(f::F, x::X) where {F,X} = @inline g.entry(g.prepared, f, x)
-struct ESGradientApart{E,P}
-    entry::E
-    prepared::P
-end
-(g::ESGradientApart)(f::F, x::X) where {F,X} = @noinline g.entry(g.prepared, f, x)
 
 @testset "a gradient call that is not inlined allocates no more than an inlined one" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
@@ -115,8 +115,7 @@ end
     @test ad_gradient(prepared, sin, x) ≈ slope
     @test last(ad_value_and_gradient(prepared, sin, x)) ≈ slope
     for entry in (ad_gradient, ad_value_and_gradient)
-        @test es_apart(ESGradientApart(entry, prepared), sin, x) <=
-            es_inlined(ESGradient(entry, prepared), sin, x) + ES_HEADER
+        @test es_apart(entry, prepared, sin, x) <= es_inlined(entry, prepared, sin, x) + ES_HEADER
     end
     kernel = ad_value_and_gradient_kernel(es_loss, backend; active = :x, want = :l)
     @test last(kernel(sin, x)) ≈ slope
