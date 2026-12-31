@@ -72,6 +72,14 @@ end
     w = if flag; y .* x; else; y .+ x; end
     total::Float64 = sum(abs2, w)
 end
+# Collecting the comparison into a Vector{Bool} changes which method runs.
+mask_weight(flags::BitVector) = sum(flags) + 1.0
+mask_weight(flags::AbstractVector{Bool}) = sum(flags) + 2.0
+@kernel mask_score(w::Vector{Float64}) = begin
+    flags = w .> 0.0
+    factor = mask_weight(flags)
+    total::Float64 = factor * sum(w)
+end
 end
 
 const GL = GradientLengthsFixture
@@ -81,6 +89,54 @@ function gl_gradient_bytes(ad, g, args::Vararg{Any,N}) where {N}
     @allocated ad_value_and_gradient!(ad, g, args...)
 end
 gl_buffers(k) = map(c -> c isa Base.RefValue ? c[] : c, getfield(k, :caches))
+
+@testset "a gradient keeps the comparison mask's type and owns its bits" begin
+    RK = ReactiveKernels
+    w = [0.25, 1.5, -0.75]
+    longer = [w; -w; 1.0]
+    k = prepare_nonallocating(GL.mask_score, w; want = :total)
+    ad = prepare_ad(k, GL_BACKEND, w; active = :w)
+    primal = only(filter(x -> x isa BitVector, gl_buffers(k)))
+    slot = only(s for s in RK._ad_cache_table(ad.external_values...)
+                if s isa Base.RefValue && s[] isa AbstractVector{Bool})
+    original = slot[]
+    @test original isa BitVector
+    @test !RK._shares_storage(original, primal)
+    function check_mask(x)
+        saved = copy(x)
+        factor = count(>(0.0), x) + 1.0
+        g = fill(NaN, length(x))
+        value, dest = ad_value_and_gradient!(ad, g, x)
+        @test value == factor * sum(x)
+        @test dest === g
+        @test g == fill(factor, length(x))
+        @test x == saved
+        @test primal == (w .> 0.0)
+    end
+    check_mask(w)
+    if NEW_ARRAY_REFUSED
+        check_new_array_refusal(() -> ad_value_and_gradient!(ad, similar(longer), longer),
+                                size(w), size(longer))
+    elseif !new_lengths_skipped("a comparison mask", "at another length", 3;
+                                stays = "the prepared length alone")
+        check_mask(longer)  # fresh result
+        check_mask(-longer) # renewal
+        @test slot[] isa BitVector && slot[] == (-longer .> 0.0)
+        @test gl_gradient_bytes(ad, similar(longer), longer) == 0
+        check_mask(longer)
+    end
+    check_mask(w)
+    @test slot[] === original
+    check_mask(-w)
+    @test gl_gradient_bytes(ad, similar(w), w) == 0
+
+    # A nested cell copies its own slots, including multidimensional masks.
+    bits = reshape(w .> 0.0, 1, :)
+    owned = RK._ad_na_owned_slot(Ref(bits))[]
+    @test owned isa BitMatrix
+    @test owned == bits
+    @test !RK._shares_storage(owned, bits)
+end
 
 function gl_prepare(kernel, have, exemplar)
     ordinary = prepare(kernel; have, want = :total)

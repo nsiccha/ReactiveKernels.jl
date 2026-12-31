@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.484
+
+- `prepare_ad` on a non-allocating kernel keeps a comparison mask such as
+  `w .> 0` as a `BitVector`, including when the input length changes. A
+  helper with a method for `BitVector` could previously receive a
+  `Vector{Bool}` and silently give the wrong value and gradient.
+
 ## 0.2.483
 
 - Enzyme can compile a gradient when one statement assigns many names or
