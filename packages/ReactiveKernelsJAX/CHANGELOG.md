@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.53
+
+- **Fixed:** under `jax.jit`, the gradient of some modules failed with `UnexpectedTracerError`. They
+  call a function that has a derivative rule of its own and runs a runtime check, in a branch that a
+  parameter decides or, for a function of an array, in the cells of a plate. Censored and truncated
+  distributions are such cases. The gradient without `jit` was right. Export these modules again.
+- **Fixed:** where such a function and another statement both fail a check, the module reports the one
+  that Julia reaches first.
+
 ## 0.1.52
 
 - **Fixed:** `jax_source` used the value of another variable where Julia throws `UndefVarError`. After
