@@ -714,11 +714,20 @@ function _gets_no_array(F, types, known, seen = Set{Any}())
     types in seen && return true
     push!(seen, types)
     all(T -> isbitstype(T) && !ProceduresDevice._names_ours(T), types) && last(types) <: Number || return false
-    G = first(types)
-    G === F && return true
-    Base.issingletontype(G) && _traced_function(G.instance, known) === nothing && return true
+    G, handed = first(types), _function_types!(Any[], Tuple{types[2:end-1]...})
+    # What runs as in Julia: `F` that is given no function, and a function without code for the slot
+    # that is given no other than `F`. Any other could have such code, also one that is written there.
+    (G === F ? isempty(handed) : handed == [F] && _is_global(G) && _traced_function(G.instance, known) === nothing) && return true
     all(inner -> !any(T -> _can_be(F, T), inner) || _gets_no_array(F, inner, known, seen), _typed_calls(Tuple{types[1:end-1]...}))
 end
+# The types of the functions that a value of the type `T` is or holds, as far as `T` says.
+function _function_types!(found, @nospecialize(T))
+    T <: Function && push!(found, T)
+    T isa DataType && foreach(P -> P isa Type && _function_types!(found, P), T.parameters)
+    found
+end
+# Whether this is the type of a function that its module has under its name, not of one written within another.
+_is_global(@nospecialize(G)) = G <: Function && Base.issingletontype(G) && _value_named(GlobalRef(parentmodule(G), nameof(G.instance)), nothing) === G.instance
 # Whether a value of the type `T` can be one of the type `F` or hold one, as far as `T` says.
 _can_be(F, @nospecialize(T)) = F <: T || T isa Union && (_can_be(F, T.a) || _can_be(F, T.b)) || T isa DataType && any(P -> P isa Type && _can_be(F, P), T.parameters)
 # With `Entries`, it asks for the type of the entries only, by a name that `where` binds.
