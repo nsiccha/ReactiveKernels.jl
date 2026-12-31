@@ -37,6 +37,18 @@ end
         t
     end
 end
+# A step with two results, which a kernel that reuses its arrays divides into single ones.
+@kernel two_results(y::V, a::Float64) = begin
+    (s, q) = begin
+        n = length(y)
+        t = 0.0
+        for k in 1:n
+            t += log(y[k]) * a
+        end
+        (t, a^2)
+    end
+    lp::Float64 = s + q
+end
 # One call: its number with its type, or its error with what it names.
 function outcome(f, x...)
     try
@@ -72,6 +84,7 @@ const G = [1, 2, 1, 2]
 const CASES = (
     ("a loop", by_loop, (;), ((0.3, 1.2), (-0.4, 0.7))),
     ("a loop in an arm", in_arms, (;), ((0.7,), (-0.7,), (1.9,))),
+    ("a loop in a step with two results", two_results, (;), ((0.7,), (-0.4,))),
     ("a loop beside an array of the call", by_group, (; g = G), (([0.3, -0.2],), ([1.0, 0.5],))))
 
 @testset "$name: the ordinary kernel's numbers, without memory" for (name, kernel, data, points) in CASES

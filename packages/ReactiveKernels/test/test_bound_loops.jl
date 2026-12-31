@@ -71,6 +71,28 @@ end
     @test thrown(bad, 0.7) == (DomainError, -1.0)
 end
 
+# A step with several results, as the loop of a gradient has them.
+@kernel two_results(y::V, a::Float64) = begin
+    (s, q) = begin
+        n = length(y)
+        t = 0.0
+        for k in 1:n
+            t += log(y[k]) * a
+        end
+        (t, a^2)
+    end
+    lp::Float64 = s + q
+end
+@testset "a loop in a step with two results, $rows rows" for rows in (0, 3, 40)
+    y = [0.5 + mod(i, 7) for i in 1:rows]
+    f = prepare(two_results; want = :lp, bound = (; y))
+    @test kept(f, y) == [log.(y)]
+    for a in (0.7, -0.4)
+        @test f(a) ≈ sum(log.(y)) * a + a^2 rtol = 1e-13
+        @test only(slope(f, a)) ≈ sum(log.(y)) + 2a rtol = 1e-13
+    end
+end
+
 # The count used in a gradient over several sequences. A different length of
 # one sequence fails the first check. Resizing all of them fails the table check.
 common_length(n, x) = length(x) == n ? n : throw(DimensionMismatch("different lengths"))
