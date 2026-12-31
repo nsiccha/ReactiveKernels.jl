@@ -48,6 +48,8 @@ function lower_statement!(b::Builder, s::Scope, ex)
         return lower_statement!(b, s, without_macro(s, ex))
     elseif head === :let
         return lower_let!(lower_statement!, b, s, args)
+    elseif head === :do
+        return lower_statement!(b, s, without_do(ex))
     elseif head === :local
         assigned = filter(a -> Meta.isexpr(a, :(=), 2), args)
         return foldl((check, a) -> both!(b, check, lower_statement!(b, s, a)), assigned; init = nothing)
