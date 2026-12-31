@@ -98,14 +98,13 @@ end
     out = by_type(q)
 end
 @kernel asks_for_the_second(q::AbstractVector{Float64}, r::AbstractVector{Float64}, f) = begin
-    s::Float64 = sum(q)
-    told::V = f.a(r, Float64)
-    out::V = told .+ s
+    out::V = vcat(f.a(r, Float64), q)
 end
 @testset "storage_bound keeps the type that a callee sees at a later place" begin
     c = KernelCallee(asks_for_the_second; have = (:q, :r), want = :out,
         bound = (; f = (; a = KernelCallee(longer_by_type).prepared)), results = (V,))
-    @test collect(PD._observed_positions(c)) == [2]
+    seen = PD._observed_positions(c)
+    @test seen !== nothing && collect(seen) == [2]
     p = Procedure(:seen_later; inputs = [:q => V, :on => Bool], outputs = (:a,), types = (; a = V, u = V, flag = Bool),
         body = [Call(:flag, FunctionCallee(:front, identity), :on), Assign(:u, :q), Call(:a, c, (:q, :u))])
     args = (Shared(view([3.0, 4.0, 9.0], 1:2)), true)
