@@ -4,8 +4,9 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
-import ReactiveKernelsWGSL
+import ReactiveKernelsJAX, ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :rk_jax_evaluate_cases) || include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 module VectorKernels
 using ReactiveKernels
@@ -1414,5 +1415,28 @@ end
     # Refused as not known, or, where the steps of the function are asked, for the write itself.
     for kernel in (VK.filled_behind_a_step, VK.stored_behind_a_step)
         @test occursin(r"writes? into|another value may share|not known", message(kernel))
+    end
+end
+
+# Each pass adds to its own layer of an array: `add_at!(view(out, :, :, k), …)`. `shifts_rows` is not
+# among them, as the slope of its product calls BLAS, which `jax_source` does not print.
+@testset "slopes of loops that carry a matrix, in JAX" begin
+    kernels = (VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_a_matrix)
+    cases = Any[(k, active, args(3, 2)) for (k, active, args) in VECTORS if k in kernels]
+    push!(cases, (VK.matrix_of_another_size, :q, ([0.5, 0.2], [1.0, 2.0, -0.4], [3.0 4.0; 0.5 1.5; -1.0 2.0])))
+    @test length(cases) == 11
+    wants = [(:lp, Symbol(active, :_bar)) for (_, active, _) in cases]
+    gradients = [gradient_kernel(k; active) for (k, active, _) in cases]
+    sources = [ReactiveKernels.jax_source(g; want) for (g, want) in zip(gradients, wants)]
+    @test all(source -> !isempty(string(source)), sources)
+    if rk_jax_available()
+        there = rk_jax_evaluate_cases([(; src, args, grad = false, prepare = false) for (src, (_, _, args)) in zip(sources, cases)])
+        @testset "case $i, `$active`" for (i, ((_, active, args), g, want, answer)) in enumerate(zip(cases, gradients, wants, there))
+            lp, slope = prepare(g; want)(args...)
+            @test answer.value[1] ≈ lp rtol = 1e-12
+            @test answer.value[2] ≈ slope rtol = 1e-12
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end
 end
