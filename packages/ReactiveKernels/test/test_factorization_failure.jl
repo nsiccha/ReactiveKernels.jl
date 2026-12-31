@@ -145,17 +145,18 @@ end
     plain = string(jax_source(argument_density; have = (:u, :y, :E, :J),
                               functions = (density = :total,), rejecting = (:density,)))
     @test !occursin("_rk_reject(", plain)
-    # Only the module that runs through checkify needs our JAX fork, and its
-    # import check names the same requirement.
+    # A module that runs through checkify names its requirement on import.
     fork = first(jax_requirements(source))
     @test occursin(r"^jax @ git\+https://github\.com/nsiccha/jax@[0-9a-f]{40}$", fork)
     @test occursin("pip install '$fork'", text)
     @test jax_requirements(source) == [fork, "numpy", "scipy"]
-    # A saved module may still quote the revision that refused batched loops.
-    old_fork = "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
-    saved = JAXSource(replace(text, fork => old_fork), source.functions)
-    @test fork != old_fork
-    @test jax_requirements(saved) == jax_requirements(source)
+    # Saved modules may predate the batched-loop or the checkpoint fix.
+    for rev in ("d8e9d3cf8420675b93debd4d425b1028c0f96b7f", "d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4")
+        old_fork = "jax @ git+https://github.com/nsiccha/jax@" * rev
+        saved = JAXSource(replace(text, fork => old_fork), source.functions)
+        @test fork != old_fork
+        @test jax_requirements(saved) == jax_requirements(source)
+    end
     @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax"]
     @test ReactiveKernels._jax_text_requirements(ReactiveKernelsJAX._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
     pivots = [jax_source(k; have = (:x,), functions = (density = :total, value = :total),

@@ -10,6 +10,7 @@ module CppStableRewritesTests
 # test_cpp_gradient_entry.jl.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: LogExpFunctions
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const RK = ReactiveKernels
 const logistic = LogExpFunctions.logistic
@@ -237,22 +238,12 @@ const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? 
     @test !occursin(REUSE, emit(:cs_handed, :exceptions))
 end
 
-# Each distinct C++ compiler of the host among these names.
-function compilers()
-    found = Dict{String,String}()
-    for name in ("c++", "clang++")
-        path = Sys.which(name)
-        path === nothing || get!(found, realpath(path), path)
-    end
-    sort!(collect(values(found)))
-end
-
 # A rewrite can leave a local unread, such as an argument a spliced helper
 # reads only the type of (`zero(x)` in `log1pexp`). Such a local is `[[maybe_unused]]`, so the emitted C++
 # compiles without a warning under -Wall -pedantic, the flags CRAN checks an
 # R package's `src/` with (test_cpp_warnings.jl).
 @testset "cpp_source's stable forms compile without a warning" begin
-    available = compilers()
+    available = cpp_compilers()
     if isempty(available)
         @test_skip "a C++17 compiler is needed to compile the emitted sources"
         return

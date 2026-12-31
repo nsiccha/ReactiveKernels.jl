@@ -148,6 +148,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         write_asked!(b, string, (lower!(b, s, a) for a in args)...)
     elseif head === :meta || head === :inbounds
         nothing
+    elseif head === :do
+        lower!(b, s, without_do(ex))
     elseif head in LOOPS
         refuse("a loop (`", head, "`)")
     else
@@ -292,7 +294,9 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     summed = dotted ? nothing : over_one_axis!(b, s, head, args)
     summed === nothing || return summed
     args, keywords, given = by_keyword(head, args)
-    any(a -> Meta.isexpr(a, :->), args) && refuse("the call of `", head, "` with a function written in place")
+    any(a -> Meta.isexpr(a, :->), args) && return call_in_place!(b, s, head, args, keywords, dotted)
+    in_place = !dotted && isempty(keywords) && length(args) == 1 && named_constant(s, head) === sum ? tuple_in_place(s, only(args)) : nothing
+    in_place === nothing || return sum_of_tuple!(b, s, head, in_place)
     name = head isa Symbol ? head : head isa GlobalRef ? head.name : nothing
     if name isa Symbol && !(head isa Symbol && haskey(s.names, head))
         text = String(name)
@@ -328,6 +332,12 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
     end
+    # A vector of active vectors cannot itself carry a gradient. Keep the
+    # operands apart until the call that joins them.
+    if !dotted && (f === stack && length(args) == 1 || f === reduce && length(args) == 2) &&
+            Meta.isexpr(last(args), :vect)
+        return literal_vectors!(b, s, f, ref, args)
+    end
     # `maximum(f, x)` is that of `f.(x)`. Of data it stays the call it is.
     if f in (maximum, minimum) && !dotted && length(args) == 2
         x = lower!(b, s, args[2])
@@ -362,10 +372,22 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         added = for_a_sum!(b, entries)
         return if_it_has_entries!(b, g, x, added, write_instead!(b, sum, added))
     end
+    if f === sum && !dotted && length(args) == 1
+        total = sum_of_iterator!(b, s, only(args))
+        total === nothing || return total
+    end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
     atoms = Any[lower!(b, s, a) for a in args]
     in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
+    if !dotted && b.forward && writes_fresh(f)
+        value = on_fresh_array!(b, s, f, args, atoms)
+        if value !== nothing
+            # `apply!` keeps this for every other call: a later one can ask which type Julia has for the array.
+            keep_types!(b, f, ref, atoms, dotted, value, false)
+            return value
+        end
+    end
     apply!(b, f, ref, atoms, dotted)
 end
 
@@ -377,7 +399,11 @@ function if_it_has_entries!(b::Builder, g, x, added, total)
     T = atom_type(b, x)
     is_array(T) && Base.promote_op(Base.mapreduce_empty, Core.Typeof(g), typeof(Base.add_sum), Type{eltype(T)}) === Union{} || return total
     # Not the length of `x`: with a second reader `x` would be an array of its own, and not a part of the one loop that makes `added`.
-    n = apply!(b, length, GlobalRef(Base, :length), Any[is_array(atom_type(b, added)) ? added : x], false)
+    once_it_has_entries!(b, is_array(atom_type(b, added)) ? added : x, total)
+end
+"`total`, once the array `x` is known to have an entry."
+function once_it_has_entries!(b::Builder, x, total)
+    n = apply!(b, length, GlobalRef(Base, :length), Any[x], false)
     n isa Integer && n > 0 ? total : checked!(b, total, write!(b, has_entries, n; base = :check))
 end
 
@@ -522,6 +548,16 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
         is_discrete(Base.promote_op(f, types...)) && return call!(b, f, ref, args; dotted)
         refuse(own, ": its types are not known")
     end
+    # Julia adds A + B + s * I from the left. Only a binary sum knows
+    # which matrix supplies the size of I and shifts just its diagonal.
+    if f === (+) && !dotted && length(args) > 2 && any(T -> T <: LinearAlgebra.UniformScaling, types) &&
+            any(T -> T <: AbstractMatrix, types) && any(a -> is_active(b, a), args)
+        total = first(args)
+        for i in 2:length(args)
+            total = apply!(b, +, ref, Any[total, args[i]], false)
+        end
+        return total
+    end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         dotted || Base.promote_op(*, types...) !== Union{} || refuse("a product of a ", join(types, ", a "), ", which Julia does not have")
         ordered = dotted ? nothing : in_julias_order!(b, ref, args)
@@ -537,6 +573,11 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     dotted || own_method || refuse_own_ways_inside(b, f, args)
     step = dotted || own_method ? nothing : matrix_call!(b, f, args)
     step === nothing || return step
+    if !dotted && b.forward && !own_method &&
+            (f === reduce && length(args) == 2 || f === mapreduce && length(args) == 3) && is_active(b, last(args))
+        total = reduce_vector!(b, f, ref, args, types)
+        total === nothing || return total
+    end
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)
         if f === (*) && length(args) == 2 && all(is_array, types)
             row = get(b.definitions, args[1], nothing)
@@ -560,6 +601,10 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
     f isa OwnedArrayRule && b.forward && any(a -> is_active(b, a), args) && return ruled!(b, f, ref, args, dotted)
     step = !dotted ? nothing : f === (+) ? plus_unit_matrix!(b, args) : f === (*) ? dotted_unit!(b, args) : nothing
     step === nothing || return step
+    if !dotted && b.forward && !own_method && (f === map || f === foldl || f === foldr || f === mapfoldl || f === mapfoldr)
+        value = over_vector!(b, f, args, types)
+        value === nothing || return Opened(value)
+    end
     result = opened!(b, f, ref, args, dotted)
     result === nothing || return Opened(result)
     looks = look_inside!(b, f, args, dotted)
