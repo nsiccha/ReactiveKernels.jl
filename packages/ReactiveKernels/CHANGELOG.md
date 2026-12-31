@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.506
+## 0.2.507
 
 - `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
   dense numeric matrices and vectors, including joins with numbers,
@@ -46,6 +46,17 @@ are recorded in the git history only.
   A separate assignment such as `D = X .- m` still computes the matrix.
   In a prepared non-allocating kernel, registered Enzyme 0.13.244 raises an
   `EnzymeRuntimeActivityError` for some gradients of it with `dims = 1`.
+
+## 0.2.506
+
+- **No bytes for passing a function on:** where Julia does not inline the call, the kernels of
+  `prepare`, `prepare_into`, `prepare_batched`, `replica` and `compile_helper` and the prepared
+  derivatives (`ad_gradient`, `ad_value_and_gradient`, pullbacks, pushforwards, Hessian and
+  third-order products) allocate as little as where it does. With a function among the arguments
+  each such call of small kernels took up to 928 bytes more on Julia 1.12. With only numbers and
+  arrays, `replica` and `prepare_batched` took 416 and 544 bytes more. Values are unchanged. The
+  first call of a kernel of `prepare` from the top level with a new function can take about 0.03 s
+  longer; from compiled code it does not.
 
 ## 0.2.505
 
