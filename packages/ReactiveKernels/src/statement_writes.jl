@@ -69,25 +69,28 @@ function _check_statement_writes(statement, mod, values, holder;
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && !Meta.isexpr(assignment.args[1], (:ref, :., :call, :where)) ?
         assignment.args[2] : assignment
-    message(name) = string(
+    new_array(name) = string("Make the array and write into it in one statement, for example `y = begin a = copy(",
+        name, "); a[1] = 0.0; sum(a) end`.")
+    message(name, advice) = string(
         "@kernel: `", _kernel_shown_statement(assignment), "` writes into `", name, "`, ", holder(name),
         ". The statements of a kernel are pure: a value is computed once and shared, so what reads `",
-        name, "` could find it as it was before the write or after it. Make the array and write into it ",
-        "in one statement, for example `y = begin a = copy(", name, "); a[1] = 0.0; sum(a) end`.",
+        name, "` could find it as it was before the write or after it. ", advice,
         _calls_own_writer(body, mod) ? string(" A call `f!(a, …)` counts as a write into `a`. If yours writes into ",
             "a later argument only, call it in a function whose name has no `!`.") : "")
     marks = aliases === nothing ? nothing : aliases.marks
     for name in _written_values(body, mod, values, counters; marks)
         alias = marks === nothing ? nothing : get(marks.sources, name, nothing)
-        alias === nothing && throw(ArgumentError(message(name)))
-        _symbol_in(alias.callee, names) || get!(aliases.written, alias, message(alias.port))
+        alias === nothing && throw(ArgumentError(message(name, new_array(name))))
+        _symbol_in(alias.callee, names) || get!(aliases.written, alias, message(alias.port, new_array(alias.port)))
     end
     for f in (:copy, :similar)
         _calls_unqualified(body, f) || continue
         writes = _written_values(body, mod, values, counters; shadow = f)
         isempty(writes) && continue
-        # If the call returns its input, this is the write to report.
-        msg = message(first(writes))
+        # If the call returns its input, this is the write to report. `f` may be a name of the
+        # kernel, another function, or Julia's own under a name that can be assigned again.
+        msg = message(first(writes), string("`", f, "` is not certain to be Julia's own here, so it could return its ",
+            "argument and not a new array. Write `Base.", f, "` in place of `", f, "`."))
         f in names && throw(ArgumentError(msg))
         if checks === nothing
             # Defaults and methods of an object have a top-level owner or

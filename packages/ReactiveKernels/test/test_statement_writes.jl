@@ -10,8 +10,9 @@ raise!(a, by) = (a[1] += by; sum(a))
 raise_by!(by, a) = (a[1] += by; sum(a))    # writes into its second argument
 scale_by(a) = b -> a .* b
 
-refusal(definition) = try
-    Core.eval(@__MODULE__, definition)
+refusal(definition) = refusal(() -> Core.eval(@__MODULE__, definition))
+refusal(build::Function) = try
+    build()
     "accepted"
 catch e
     e = e isa LoadError ? e.error : e
@@ -255,6 +256,32 @@ end
         @test prepare(k; want = :z, bound = (; x))() == 2.0
         @test x == [2.0]
     end
+end
+
+# The advice for other writes, `y = begin a = copy(x); … end`, is what these authors wrote.
+module ReassignableNames
+using ReactiveKernels
+copy = Base.copy
+end
+@testset "the advice where `$f` may not be Julia's: $what" for (what, f, build) in (
+    ("a name of the kernel", :copy, () -> Core.eval(@__MODULE__, :(@kernel k(x::V, copy) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function of the module", :copy, () -> Core.eval(ObjectBindings, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function around the kernel", :copy, () -> captured_copy(identity)),
+    ("a name that the function around the kernel assigns again", :copy, () -> rebound_copy(copy)),
+    ("a name that the module can assign again", :copy, () -> Core.eval(ReassignableNames, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function around the kernel", :similar, () -> captured_similar(identity)),
+)
+    message = refusal(build)
+    @test startswith(message, "@kernel: `") && occursin("` writes into `x`, an input of the kernel.", message)
+    @test occursin("`$f` is not certain to be Julia's own here", message)
+    @test occursin("Write `Base.$f` in place of `$f`.", message)
+    @test !occursin("Make the array and write into it", message)
 end
 
 @testset "refused: $(name)" for (name, written, whose, definition) in (
