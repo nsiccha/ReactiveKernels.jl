@@ -278,7 +278,7 @@ template<class T> uint64_t key_hash(const T& a) {
 }
 template<class... T> uint64_t key_hash(const std::tuple<T...>& a) {
   uint64_t h = 0x9e3779b97f4a7c15ULL;
-  std::apply([&h](const auto&... x) { ((h = key_mix(h ^ key_hash(x))), ...); }, a);
+  std::apply([&h](const auto&... x) RK_CPP_INLINE_LAMBDA { ((h = key_mix(h ^ key_hash(x))), ...); }, a);
   return h;
 }
 """

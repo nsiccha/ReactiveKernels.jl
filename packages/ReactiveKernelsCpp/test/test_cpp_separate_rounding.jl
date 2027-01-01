@@ -14,6 +14,9 @@ const V = Vector{Float64}
 @kernel horner(a::V, b::V) = begin y = plate(a, b) do s, t; evalpoly(s, (t, 0.5, -0.25)); end end
 # The rounding error of a product where the two are merged, else 0.
 @kernel merged(a::V, b::V) = begin y = muladd.(a, b, .-(a .* b)) end
+# The portable runtime alone has these two, which include Eigen and sort through the standard library.
+@kernel factored(a::Matrix{Float64}) = begin y = rk_cholesky_lower(a); end
+@kernel ordered(a::V) = begin y = sort(a); end
 
 const KERNELS = (; root, conjugate, horner, merged)
 const A = [1.0 + sin(i) / 3 for i in 1:400]
@@ -63,10 +66,22 @@ const OWN = """
 extern "C" double sr_own(double a, double b) { return a * a - b * b; }
 """
 
+# GCC inlines no function of a header that stands inside the lines into the caller's own code.
+@testset "the lines are around the code and not around headers, $runtime" for runtime in (:portable, :exceptions)
+    on, off = ReactiveKernelsCpp._CPP_SEPARATE_ROUNDING, ReactiveKernelsCpp._CPP_COMPILER_ROUNDING
+    for k in (runtime === :portable ? (KERNELS..., factored, ordered) : values(KERNELS))
+        text = cpp_source(k; want = :y, name = :headers, runtime)
+        inside = [first(split(part, off; limit = 2)) for part in split(text, on)[2:end]]
+        @test length(inside) == count(off, text) > 1
+        @test !any(contains(r"^\s*#\s*include"m), inside)
+        @test occursin("headers(", last(inside))
+        k === factored && @test occursin("#include <Eigen/Core>", text)
+    end
+end
+
 isempty(COMPILERS) && @info "No C++ compiler: nothing here was compiled."
 @testset "products round on their own ($(basename(compiler)), $runtime)" for compiler in COMPILERS, runtime in (:portable, :exceptions)
     text = source(runtime) * OWN
-    @test count(ReactiveKernelsCpp._CPP_SEPARATE_ROUNDING, text) == count(ReactiveKernelsCpp._CPP_COMPILER_ROUNDING, text) == length(KERNELS)
     library(compiler, text, runtime) do handle
         f(n, a, b) = called(dlsym(handle, symbol(runtime, n)), runtime, a, b)
         @test all(iszero, f(:root, A, A))

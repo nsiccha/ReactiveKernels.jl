@@ -63,7 +63,7 @@ in order, which is as fast there or faster.
 
 A loop that only replaces one entry in each step, `out[index[i]] = x[i]`, may
 write an entry more than once, and the last step counts. From ReactiveKernelsJAX
-0.1.74 a GPU stores all entries in one operation with the same result, and the
+0.1.75 a GPU stores all entries in one operation with the same result, and the
 same gradient: an overwritten `x[i]` has slope zero. This also holds for an entry
 of one column or row, `out[index[i], j] = x[i]`, and for whole rows and columns,
 `out[index[i], :] = x[i, :]`. What a step stores or adds may be an entry, a sum,

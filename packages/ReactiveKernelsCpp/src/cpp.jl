@@ -5160,6 +5160,13 @@ template<class T> RK_CPP_ALWAYS_INLINE T multiply_add(T x, T y, T z) {
 # pragma in C++. The closing lines give code after the source, such as the
 # caller's own, the compiler's setting back; a template keeps the setting of the
 # place it is written at, wherever it is instantiated.
+#
+# An included header stands outside the lines. GCC inlines no function with such a
+# setting into one without it, so the caller's own loop over `std::max` would call
+# a function per entry. For the same reason a comparison that emitted code hands
+# to a library algorithm is marked `RK_CPP_INLINE_LAMBDA`: a sort took twice the
+# time without it. Inlined there, the library's setting holds for it, so a
+# function that multiplies and adds must not be marked.
 const _CPP_SEPARATE_ROUNDING = raw"""
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -5175,7 +5182,8 @@ const _CPP_COMPILER_ROUNDING = raw"""
 #pragma GCC pop_options
 #endif
 """
-_cpp_separately_rounded(text) = _CPP_SEPARATE_ROUNDING * text * _CPP_COMPILER_ROUNDING
+_cpp_separately_rounded(text) = _CPP_SEPARATE_ROUNDING * replace(text, r"^(?:#include [^\n]*\n)+"m =>
+    headers -> _CPP_COMPILER_ROUNDING * headers * _CPP_SEPARATE_ROUNDING) * _CPP_COMPILER_ROUNDING
 
 function _cpp_power_runtime(portable)
     prefix = portable ? "RK_CPP_ALWAYS_INLINE " : ""

@@ -232,7 +232,7 @@ template<class T> auto holds_storage(const T& a, const void* p, size_t bytes, in
   return false;
 }
 template<class... T> bool holds_storage(const std::tuple<T...>& t, const void* p, size_t bytes, int) {
-  return std::apply([p, bytes](const auto&... x) { return (holds(x, p, bytes) || ...); }, t);
+  return std::apply([p, bytes](const auto&... x) RK_CPP_INLINE_LAMBDA { return (holds(x, p, bytes) || ...); }, t);
 }
 template<class T> bool holds_storage(const T&, const void*, size_t, long) { return false; }
 template<class T> bool holds(const T& value, const void* p, size_t bytes) { return holds_storage(value, p, bytes, 0); }

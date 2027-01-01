@@ -710,7 +710,7 @@ function _cpp_order_less(ctx, A, B)
     if A <: AbstractFloat || B <: AbstractFloat
         less = "!std::isnan(a) && (std::isnan(b) || (std::signbit(a) && !std::signbit(b)) || $less)"
     end
-    "[]($(_cpp_backend_type(ctx, A)) a, $(_cpp_backend_type(ctx, B)) b) { return $less; }"
+    "[]($(_cpp_backend_type(ctx, A)) a, $(_cpp_backend_type(ctx, B)) b) RK_CPP_INLINE_LAMBDA { return $less; }"
 end
 
 function _cpp_order_runtime!(ctx)
@@ -944,19 +944,19 @@ int64_t order_indices(const X& x, Indices& indices, Less less) {
   if (first == last) return 0;
   std::iota(first, last, int64_t(0));
   auto value = x.begin();
-  std::sort(first, last, [=](int64_t i, int64_t j) {
+  std::sort(first, last, [=](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA {
     return less(value[i], value[j]) || (i < j && !less(value[j], value[i]));
   });
   if constexpr (Distinct) {
     // Equivalence under isless is isequal. Keep the first of each group.
-    last = std::unique(first, last, [=](int64_t i, int64_t j) {
+    last = std::unique(first, last, [=](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA {
       return !less(value[i], value[j]) && !less(value[j], value[i]);
     });
   }
   if constexpr (!Sorted) {
     // Restore encounter order for unique. With the default comparator
     // libc++ calls an external __sort unavailable in Wasm.
-    std::sort(first, last, [](int64_t i, int64_t j) { return i < j; });
+    std::sort(first, last, [](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA { return i < j; });
   }
   return static_cast<int64_t>(last - first);
 }
@@ -966,7 +966,7 @@ int64_t first_position(const X& x, const Indices& indices, Key key, int64_t fall
   auto first = indices.begin(), last = indices.end();
   if (first == last) return fallback;
   auto values = x.begin();
-  auto it = std::lower_bound(first, last, key, [=](int64_t i, Key k) { return less(values[i], k); });
+  auto it = std::lower_bound(first, last, key, [=](int64_t i, Key k) RK_CPP_INLINE_LAMBDA { return less(values[i], k); });
   // lower_bound ruled out x[i] < key. Equivalence under Julia's isless
   // also needs !(key < x[i]), and the positional tie break picks the first.
   return it == last || reverse(key, values[*it]) ? fallback : *it + 1;
