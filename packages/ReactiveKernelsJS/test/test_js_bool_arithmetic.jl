@@ -75,6 +75,48 @@ end
     return total
 end
 
+# A comparison broadcast over a matrix is a `BitMatrix`, read by further broadcasts:
+# with numbers, vectors, rows and matrices, as `bones_model` weights its cells.
+@kernel js_bit_matrices(M::Matrix{Int}, X::Matrix{Float64}, v::Vector{Float64}, s::Float64) = begin
+    above = M .> 1
+    as_number = 1.0 .* above
+    scaled = X .* above
+    scaled_left = above .* X
+    by_scalar = s .* above
+    by_column = above .* v
+    by_row = above .* X[1, :]'
+    counted = above .+ above
+    lowered = 1.0 .- above
+    halved = above ./ 2
+    both = above .& (X .> 0)
+    neither = .!above
+    picked = ifelse.(above, X, s)
+    same = above .== (X .> 0)
+    weighted::Float64 = sum(s .* above)
+    rows, cols = size(above)
+    sides = (size(above, 1), size(above, 2), length(above), length(axes(above, 2)))
+end
+const BIT_MATRICES = (:above, :as_number, :scaled, :scaled_left, :by_scalar, :by_column, :by_row, :counted, :lowered,
+                      :halved, :both, :neither, :picked, :same, :weighted, :rows, :cols, :sides)
+@kernel js_bit_entries(M::Matrix{Int}, i::Int, j::Int) = begin
+    above = M .> 1
+    entry = above[i, j]
+    counted_down = above[i]
+    column = above[:, j]
+    row = above[i, :]
+end
+# A `BitMatrix` that the module holds as a constant: bound, and a global of a helper.
+@kernel js_bit_bound(B::BitMatrix, X::Matrix{Float64}) = begin
+    masked = X .* B
+    turned = .!B
+    total::Float64 = sum(1.0 .* B)
+end
+const JS_BIT_MASK = BitMatrix([true false true; false false true])
+js_bit_masked(X) = X .* JS_BIT_MASK
+@kernel js_bit_global(X::Matrix{Float64}) = begin
+    masked = js_bit_masked(X)
+end
+
 const V = Vector{Float64}
 const CURVES = ([0.05, 0.12, 0.25, 0.34, 0.45], [0.1, 0.2, 0.31, 0.4, 0.5], [0.2, 0.3, 0.4, 0.5, 0.6],
                 [0.3, 0.32, 0.5, 0.6, 0.7], [0.4, 0.5, 0.6, 0.7, 0.8])
@@ -111,7 +153,8 @@ const CASES = [
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) ||
     (iszero(a) ? iszero(b) && signbit(a) == signbit(b) : isapprox(a, b; rtol = 1e-12, atol = 1e-15))
 agree(a::Bool, b::Bool) = a === b
-agree(a::AbstractVector, b::AbstractVector) = length(a) == length(b) && all(agree.(a, b))
+agree(a::AbstractArray, b::AbstractArray) = size(a) == size(b) && all(agree.(a, b))
+agree(a::Tuple, b::Tuple) = length(a) == length(b) && all(agree.(a, b))
 agree(a, b) = false
 
 @testset "js_source of Bool arithmetic" begin
@@ -150,6 +193,76 @@ agree(a, b) = false
         main = source[findfirst("export function js_bool_share(", source)[1]:end]
         @test occursin(" ? 1 : 0", main)
         @test count("for (let", main) == 1 && occursin("_rk_bclen(d1.length, d2.length", main)
+    end
+
+    # Every result of `kernel`, prepared with `bound`, against native: values, types and errors.
+    function check(kernel, source, name, cases)
+        if !NODE
+            @test_skip "no node on the PATH"
+            return
+        end
+        for (c, r) in zip(cases, ReactiveKernels.js_run(source, name, cases))
+            expected = try
+                kernel(c...)
+            catch e
+                e
+            end
+            @test !r.inputs_mutated
+            if expected isa Exception
+                @test r.julia_error && r.error == string(nameof(typeof(expected)))
+            else
+                @test r.error === nothing && typeof(r.value) == typeof(expected)
+                outputs(x) = x isa Tuple ? x : (x,)
+                @test r.error === nothing && all(agree.(outputs(expected), outputs(r.value)))
+            end
+        end
+    end
+    have = (:M, :X, :v, :s)
+    ODD_MATRIX = [NaN -0.0 Inf; 2.0 -Inf 0.0]
+    @testset "a BitMatrix in a broadcast" begin
+        M = [1 2 3; 2 0 -1]
+        kernel = prepare(js_bit_matrices; have, want = BIT_MATRICES)
+        check(kernel, ReactiveKernels.js_source(js_bit_matrices; have, want = BIT_MATRICES, name = :bits), :bits,
+              [(M, ODD_MATRIX, [NaN, -2.0], 0.5), (M, ODD_MATRIX, [Inf, -0.0], -Inf),
+               ([2 1 1; 1 1 2], [1.0 -2.0 3.0; -4.0 5.0 -6.0], [1.0, 2.0], NaN), (fill(2, 1, 1), fill(-0.0, 1, 1), [3.0], -0.0),
+               (M, fill(2.0, 1, 1), [1.0], 1.0),   # of length one, repeated
+               (zeros(Int, 2, 0), zeros(2, 0), [1.0, 2.0], 1.0), (zeros(Int, 1, 0), zeros(1, 0), [1.0], 1.0)])
+        for (want, X, v) in ((:scaled, ones(2, 2), ones(2)), (:both, ones(3, 3), ones(2)), (:by_column, ones(2, 3), ones(3)))
+            native = prepare(js_bit_matrices; have, want)
+            @test_throws DimensionMismatch native(M, X, v, 1.0)
+            check(native, ReactiveKernels.js_source(js_bit_matrices; have, want, name = :bits), :bits, [(M, X, v, 1.0)])
+        end
+        # with the matrix of integers bound, the comparison is a constant of the module
+        for (M, X) in ((M, ODD_MATRIX), (zeros(Int, 2, 0), ones(2, 0)), (zeros(Int, 0, 3), ones(1, 3)))
+            bound = prepare(js_bit_matrices; have, want = BIT_MATRICES, bound = (; M))
+            check(bound, ReactiveKernels.js_source(bound; name = :bits), :bits,
+                  [(X, ones(size(M, 1)), 0.5), (ones(4, 5), ones(7), 1.0)])
+        end
+        # without rows
+        want = (:above, :as_number, :by_scalar, :counted, :lowered, :neither, :weighted, :rows, :cols, :sides)
+        kernel = prepare(js_bit_matrices; have = (:M, :s), want)
+        check(kernel, ReactiveKernels.js_source(js_bit_matrices; have = (:M, :s), want, name = :bits), :bits,
+              [(zeros(Int, 0, 3), 2.0), (zeros(Int, 0, 0), 2.0), (zeros(Int, 3, 0), 2.0)])
+    end
+    @testset "entries of a BitMatrix" begin
+        want = (:entry, :counted_down, :column, :row)
+        kernel = prepare(js_bit_entries; have = (:M, :i, :j), want)
+        M = [1 2 3; 2 0 -1]
+        check(kernel, ReactiveKernels.js_source(js_bit_entries; have = (:M, :i, :j), want, name = :bits), :bits,
+              [(M, 1, 2), (M, 2, 1), (M, 3, 1), (M, 1, 0)])   # the last two outside the matrix
+    end
+    @testset "a BitMatrix as a constant" begin
+        want = (:masked, :turned, :total)
+        loops = map((JS_BIT_MASK, trues(0, 3), falses(2, 0), BitMatrix(isodd.((1:40) .+ (1:30)')))) do B
+            kernel = prepare(js_bit_bound; have = (:B, :X), want, bound = (; B))
+            source = ReactiveKernels.js_source(kernel; name = :bits)
+            check(kernel, source, :bits, [(fill(-Inf, size(B)),), (fill(0.5, 1, 1),), (ones(3, 2),)])
+            count("for (let", source)
+        end
+        @test allequal(loops)
+        kernel = prepare(js_bit_global; have = :X, want = :masked)
+        check(kernel, ReactiveKernels.js_source(js_bit_global; have = :X, want = :masked, name = :bits), :bits,
+              [([NaN -Inf 1.5; -0.0 2.0 Inf],), (ones(2, 2),)])
     end
 end
 

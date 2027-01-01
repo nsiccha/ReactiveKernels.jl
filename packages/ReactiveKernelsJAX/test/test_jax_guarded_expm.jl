@@ -37,9 +37,11 @@ end
 end
 
 # Julia cannot infer the result of scaled because the global is not constant.
-# The JAX translation of the multiplication has the rank of its argument.
+# The JAX translation of the multiplication has the rank of its argument, and
+# the global is an input of the module.
 scale = 2.0
 scaled(s) = scale * s
+globals_of(src) = "scale" in first.(only(src.functions).inputs) ? (; scale) : (;)
 twice(s) = 2.0 * s
 @kernel jax_scaled_exp(s::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
     quotient = x ./ exp(scaled(s))
@@ -78,7 +80,8 @@ end
         for (args, expected) in inputs
             value = expected[want]
             @test native(args...) ≈ value rtol = 1e-12
-            push!(cases, (; want, src, args, value, grad = want === :total, prepare = false))
+            push!(cases, (; want, src, args, value, grad = want === :total, prepare = false,
+                          globals = globals_of(src)))
         end
     end
     if rk_jax_available()
@@ -113,7 +116,8 @@ end
         @test prepare(kernel; want)(A, B) ≈ value rtol = 1e-12
     end
     if rk_jax_available()
-        got = rk_jax_evaluate_cases([(; src, args = (A, B), grad = false, prepare = false) for src in sources])
+        got = rk_jax_evaluate_cases([(; src, args = (A, B), grad = false, prepare = false,
+                                      globals = globals_of(src)) for src in sources])
         @testset "$name, in Python" for ((name, _, _, value), g) in zip(cases, got)
             haskey(g, :error) && println("Python, ", name, ": ", g.error)
             # Python prints a matrix as the list of its rows.
