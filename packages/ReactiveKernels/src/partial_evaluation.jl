@@ -1114,7 +1114,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             _partial_selected_literals(r, reads, refused)
         else
             branch = _partial_speculate_recipe(r, reads, refused; bound_guards, bound_arms)
-            branch === nothing && blocks ? _partial_block_recipe(r, reads, refused) : branch
+            branch === nothing && blocks ? _partial_block_recipe(r, reads, refused; bound_arms) : branch
         end
         if rebuilt === nothing
             push!(recipes, r)

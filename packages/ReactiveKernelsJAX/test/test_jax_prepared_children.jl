@@ -283,6 +283,41 @@ end
     end
 end
 
+# Children with one bound count that selects an arm. In the other arm a placeholder stands for
+# what preparation would compute, for rows an empty array, and a module may trace that arm.
+@kernel one_count(x::Float64, n::Int) = begin
+    y::Float64 = n >= 0 ? n * log(x) - loggamma(n + 1.0) : -x
+end
+@kernel one_count_rows(x::Vector{Float64}, n::Int) = begin
+    rows = n > 0 ? x .* exp.([0.1 * n, 0.2 * n, 0.3 * n]) : x .+ 1.0
+    y::Float64 = sum(abs2, rows)
+end
+@kernel one_count_block(x::Vector{Float64}, n::Int) = begin
+    rows = let r = x
+        if n > 0
+            r = x .* exp.([0.1 * n, 0.2 * n, 0.3 * n])
+        end
+        r .+ 1.0
+    end
+    y::Float64 = sum(abs2, rows)
+end
+const COUNT_TAKEN, COUNT_OTHER = prepare(one_count; bound = (; n = 3)), prepare(one_count; bound = (; n = -1))
+const ROWS_TAKEN, ROWS_OTHER = prepare(one_count_rows; bound = (; n = 3)), prepare(one_count_rows; bound = (; n = -1))
+const BLOCK_TAKEN, BLOCK_OTHER = prepare(one_count_block; bound = (; n = 3)), prepare(one_count_block; bound = (; n = -1))
+@kernel calls_counts(x::Float64) = begin y::Float64 = COUNT_TAKEN(x) + 2.0 * COUNT_OTHER(x) end
+@kernel calls_rows(x::Vector{Float64}) = begin y::Float64 = ROWS_TAKEN(x) + 2.0 * ROWS_OTHER(x) end
+@kernel calls_blocks(x::Vector{Float64}) = begin y::Float64 = BLOCK_TAKEN(x) + 2.0 * BLOCK_OTHER(x) end
+
+@testset "children with a bound count: $name" for (name, spec, x) in (("a number", calls_counts, 1.7),
+        ("rows", calls_rows, [0.5, -1.0, 2.0]), ("rows in a block", calls_blocks, [0.5, -1.0, 2.0]))
+    if rk_jax_available()
+        @test agrees(spec, (:x,), (x,))
+    else
+        @test jax_source(spec; have = (:x,), want = :y) isa Any
+        @test_skip "JAX Python unavailable"
+    end
+end
+
 # A literal child that receives a literal size and a signed zero, known while
 # tracing, keeps them static through its jitted call: `fill` gets its size,
 # and the two signed zeros, equal in Python, are not served by one trace.

@@ -171,6 +171,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_fold_reductions.jl",
     "test_first_cell_totals.jl",
     "test_shared_types.jl",
+    "test_bound_arms.jl",
     "test_bound_blocks.jl",
     "test_bound_scans.jl",
     "test_reused_storage.jl",

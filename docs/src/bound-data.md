@@ -32,6 +32,14 @@ In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
 that step. A scan with zero steps can still return normally.
 
+Outside a plate, this also holds for a branch such as
+`n >= 0 ? n * log(rate) - loggamma(n + 1.0) : -Inf`. If `n` is bound,
+preparation computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error
+in that arm waits until a call reaches it. The condition also runs during
+preparation, once for each value taken out of its arm, and then in every call
+as before. If the outermost condition reads a live value as well, the work in
+the arms of a block stays in the call.
+
 If a block contains a macro such as `@inbounds`, a generator expression,
 a local function or a `try`, ReactiveKernels keeps the whole block in a
 Julia closure to preserve its scoping rules. Work inside that block can
