@@ -6343,6 +6343,19 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
     isconcretetype(T) ? T : nothing
 end
 
+# `types` with those of the names that hold a step's array, which its buffer has. A
+# local of a block (`w` in `z = begin w = W * q; ... end`) has its type only there.
+function _nonalloc_step_types(prog::_StepProgram, types::Dict{Symbol,Any}, definitions)
+    typed = copy(types)
+    for (name, value) in definitions
+        j = _nonalloc_step_index(value, length(prog.ops))
+        j !== nothing && prog.caches[j] isa Base.RefValue || continue
+        T = _nonalloc_slot_value(eltype(prog.caches[j]))
+        T isa Type && isconcretetype(T) && (typed[name] = _nonalloc_local_type(prog, name, T))
+    end
+    typed
+end
+
 # Keep the literal dimension visible to inference when the operation is read
 # from the callables table. Base.dropdims uses it to construct the axes tuple.
 struct _DropDims{D} end
@@ -6716,6 +6729,22 @@ function _nonalloc_typed_locals(body)
     declared
 end
 
+# The typed locals whose one assignment gives a value of the declared type already
+# (`_rw_converts`).
+function _nonalloc_plain_locals(prog::_StepProgram, types::Dict{Symbol,Any}, constants, body)
+    declared = _nonalloc_typed_locals(body)
+    definitions = _nonalloc_table_definitions(body)
+    typed = _nonalloc_step_types(prog, types, definitions)
+    plain = Set{Symbol}()
+    for (name, declaration) in declared
+        D = last(declaration)
+        D isa Type && haskey(definitions, name) || continue
+        T = _nonalloc_static_type(definitions[name], typed, definitions, constants, prog.ops)
+        T isa Type && T <: D && push!(plain, name)
+    end
+    plain
+end
+
 # Whether assigning the `vec` or `reshape` call `rhs` to `name` stores the
 # reshaped array itself: an undeclared local, or one whose declared type already
 # holds it. Otherwise the assignment converts, and the conversion has to run.
@@ -7041,8 +7070,11 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # rule, whose decomposition spells out the fused sources `prepare` inlines:
     # the pass reads a composition or a branch's arm only from its expression.
     if _simplify()
+        plain = let body = body
+            Ref{Any}(() -> _nonalloc_plain_locals(prog, types, constants, body))
+        end
         body = _stable_rewrites(Expr(:function, ast.args[1], body),
-            (recipes..., prog.ops[length(recipes)+1:end]...); vectorize_cells = true).args[2]
+            (recipes..., prog.ops[length(recipes)+1:end]...); vectorize_cells = true, plain).args[2]
         # A step it removed holds no buffer.
         read = _nonalloc_cache_reads!(Set{Int}(), body)
         for j in eachindex(prog.caches)

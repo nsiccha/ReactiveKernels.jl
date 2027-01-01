@@ -616,7 +616,8 @@ struct _RwContext
     named::Vector{Any}          # definitions whose operands were given names (`_RwNamed`)
     program::Any                # the whole body's assignment and read counts and its
                                 # `local` declarations, before rewriting; those that
-                                # can round their value (`rounding`), the names
+                                # can round their value (`rounding`), those that keep
+                                # it (`plain`, once asked for), the names
                                 # defined as such a local so far (`rounded`), whether
                                 # the program asks for matrices, or the types of its
                                 # names (`asks`), and the parameters to which it gives
@@ -966,8 +967,8 @@ _rw_cell_conversion(ex) = Meta.isexpr(ex, :call, 3) &&
 
 function _rw_named_value(name::Symbol, ctx, env, checks)
     x = get(env, name, nothing)
-    if checks !== nothing && name in (ctx.program.typed::Set{Symbol}) &&
-            _rw_rounding_type(ctx, name) === nothing && !_rw_cell_conversion(x)
+    if checks !== nothing && _rw_rounding_type(ctx, name) === nothing && !_rw_cell_conversion(x) &&
+            _rw_converts(ctx, name)
         _rw_log_binding!(checks, name, x)
     end
     x
@@ -1446,14 +1447,16 @@ _rw_property(x, ::Val{name}) where {name} = getproperty(x, name)
 # a loop's variable that of the entries. One that is bound in any other way, as by a
 # tuple, an update or a closure, is unknown. Each assignment is looked at once, when all
 # its operands have a type or are unknown. A name whose assignments do not agree becomes
-# unknown, and with it every name that was assigned from it.
-function _rw_name_types(body, inputs::Dict{Symbol,Any})
+# unknown, and with it every name that was assigned from it. A name in `declared` has the
+# type given there, whatever it is assigned.
+function _rw_name_types(body, inputs::Dict{Symbol,Any}, declared::Dict{Symbol,Any} = Dict{Symbol,Any}())
     types = Dict{Symbol,Any}(name => _rw_known(T) for (name, T) in inputs)
     writes = _rw_plain_writes!(Pair{Symbol,Any}[], body)
     others = Dict{Symbol,Int}()
     foreach(name -> others[name] = get(others, name, 0) + 1, _kernel_binders!(Symbol[], body, true))
     foreach(((name, _),) -> others[name] = get(others, name, 0) - 1, writes)
     foreach(((name, n),) -> n == 0 || (types[name] = nothing), others)
+    merge!(types, declared)
     reads = [collect(Symbol, keys(_rw_reads!(Dict{Symbol,Int}(), value isa _RwEntry ? value.range : value)))
              for (_, value) in writes]
     readers = Dict{Symbol,Vector{Int}}()
@@ -1464,7 +1467,7 @@ function _rw_name_types(body, inputs::Dict{Symbol,Any})
     pending = [k for k in length(writes):-1:1 if waits[k] == 0]
     while !isempty(pending)
         name, value = writes[pop!(pending)]
-        get(types, name, Any) === nothing && continue
+        (haskey(declared, name) || get(types, name, Any) === nothing) && continue
         T = _rw_type(value, types)
         if !haskey(types, name)
             types[name] = T
@@ -1475,7 +1478,7 @@ function _rw_name_types(body, inputs::Dict{Symbol,Any})
             dropped = Symbol[name]
             while !isempty(dropped)
                 name = pop!(dropped)
-                types[name] === nothing && continue
+                (haskey(declared, name) || types[name] === nothing) && continue
                 types[name] = nothing
                 for k in get(readers, name, Int[])
                     haskey(types, writes[k][1]) && push!(dropped, writes[k][1])
@@ -1805,7 +1808,7 @@ function _rw_rule_log(outer::_RwView, ctx, env)
             _rw_site_operand(x) || return nothing
             p = a
             while p isa Symbol && get(env, p, nothing) isa Symbol
-                p in (ctx.program.typed::Set{Symbol}) && break
+                _rw_converts(ctx, p) && break
                 p = env[p]
             end
             x = Expr(:call, _rw_helper(:_RwStoredLogistic), _rw_fresh(ctx, x), p)
@@ -3672,6 +3675,58 @@ function _rw_rounding_types(declared::Vector{Pair{Symbol,Any}})
     types
 end
 
+# Whether the declaration of the local `name` can change the value it is assigned, or
+# throw. Those of `p::Vector{Float64} = logistic.(x)` and `s::Float64 = sum(p)` do
+# neither: the rewrites treat such a name as one without a type. `prepare` declares every
+# typed value of a kernel with a plate or a scan like this. The answer needs the types of
+# the program, so only a name that a rewrite would read through or drop is asked about.
+function _rw_converts(ctx::_RwContext, name::Symbol)
+    program = ctx.program
+    name in (program.typed::Set{Symbol}) || return false
+    plain = program.plain::Base.RefValue{Any}
+    if !(plain[] isa Set{Symbol})
+        plain[] = plain[] === nothing ?
+            _rw_plain_locals(program.declared::Vector{Pair{Symbol,Any}}, program.counts::Dict{Symbol,Int},
+                             program.types::_RwTypes) : plain[]()
+    end
+    !(name in (plain[]::Set{Symbol}))
+end
+# The locals declared once, with a type, and assigned once, a value of that type.
+function _rw_plain_locals(declared::Vector{Pair{Symbol,Any}}, counts::Dict{Symbol,Int}, types::_RwTypes)
+    given, plain = Dict{Symbol,Any}(), Set{Symbol}()
+    for (name, declaration) in declared
+        once = !haskey(given, name) && !haskey(types.inputs, name) && _symbol_get(counts, name, 0) == 1
+        given[name] = once && Meta.isexpr(declaration, :(::), 2) && declaration.args[2] isa Type ?
+            declaration.args[2] : nothing
+    end
+    filter!(((_, T),) -> T !== nothing, given)
+    isempty(given) && return plain
+    body = _rw_as_blocks(types.body)
+    names = _rw_name_types(body, types.inputs, filter(((_, T),) -> isconcretetype(T), given))
+    for (name, value) in _rw_plain_writes!(Pair{Symbol,Any}[], body)
+        haskey(given, name) || continue
+        T = _rw_type(value, names)
+        T === nothing || !(T <: given[name]) || push!(plain, name)
+    end
+    plain
+end
+# `ex` with a block for each `let`, as `prepare` writes a recipe's source (`p = let v = x;
+# logistic.(v) end`): `_rw_type` reads the value of a block. A name that two of them bind
+# has one type for both, or none.
+_rw_as_blocks(ex) = !(ex isa Expr) || ex.head in _RW_OPAQUE ? ex :
+    Expr(ex.head === :let ? :block : ex.head, _runtime_map(_rw_as_blocks, ex.args)...)
+# `ex` with its local `name` declared without a type.
+function _rw_bare_local(ex, name::Symbol)
+    ex isa Expr && !(ex.head in _RW_OPAQUE) || return ex
+    args = ex.head === :local ?
+        Any[Meta.isexpr(a, :(::), 2) && a.args[1] === name ? name : a for a in ex.args] :
+        Any[_rw_bare_local(a, name) for a in ex.args]
+    _all_of(i -> args[i] === ex.args[i], eachindex(args)) && return ex
+    bare = Expr(ex.head)
+    bare.args = args
+    bare
+end
+
 # The statements `st` becomes: itself, or its operands' definitions and `st`
 # over their names. A local that can round its value is assigned from a name of
 # its own, so that a rewrite can ask whether it did (`_rw_unrounded`).
@@ -3687,7 +3742,7 @@ function _rw_name_operands(st, ctx::_RwContext, env)
     if ctx.parts && rhs isa Expr && (cell || name in (ctx.program.typed::Set{Symbol}))
         inner, _ = _rw_operand(rhs, ctx, env)
         inner !== nothing && inner.broadcast && inner.f === LogExpFunctions.logistic &&
-            return _rw_name_rounded(st, ctx, env, cell)
+            (cell || _rw_converts(ctx, name)) && return _rw_name_rounded(st, ctx, env, cell)
     end
     _rw_lift_definition(st, ctx, env)
 end
@@ -4434,12 +4489,14 @@ of `A` when it runs. For a source-reading backend, `asks` holds the types of the
 parameters that are known, and the program relies on no method that the backend
 replaces by its own. With `asks = false` every undotted `f(x)`
 in a dotted call has to be of a number (the gradient package gives no definition
-where it is not). Returns `ast` itself when nothing applies.
+where it is not). `plain` holds a function that gives the typed locals whose declaration
+keeps their value (`_rw_converts`), for a caller that knows more types than `ast` shows.
+Returns `ast` itself when nothing applies.
 """
 Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recipes::Tuple),
                           definitions::Dict{Symbol,Any} = Dict{Symbol,Any}();
                           hoisted::Bool = false, parts::Bool = true, asks::Union{Bool,Dict{Symbol,Any}} = parts,
-                          vectorize_cells::Bool = false)
+                          vectorize_cells::Bool = false, plain::Base.RefValue{Any} = Ref{Any}(nothing))
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
     scope = _RwScope()
@@ -4466,10 +4523,12 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         get!(inputs, name, nothing)
     end
     types = _RwTypes(ast.args[2], inputs)
+    # A reactive getter's types are no declarations, as for `dense`.
+    parts && asks isa Dict{Symbol,Any} && (plain = Ref{Any}(Set{Symbol}()))
     asks isa Dict{Symbol,Any} && (asks = types)
     typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, typed, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(),
+               declared, typed, plain, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(),
                written = _rw_written_in_place!(Dict{Symbol,Int}(), scope.writes.found, ast.args[2]), asks, types,
                reassigned, origins, dense)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
@@ -4491,8 +4550,15 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         # A declaration on a separate line still converts at assignment.
         # Neither dropping the RHS nor checking only its axes performs it.
         for name in typed
-            reads[name] = get(reads, name, 0) + 1
-            delete!(stored, name)
+            n = get(reads, name, 0)
+            n == get(stored, name, 0) || continue
+            if _rw_converts(ctx, name)
+                reads[name] = n + 1
+                delete!(stored, name)
+            elseif n > 0
+                # `nothing` can take the place of a stored probability.
+                body = _rw_bare_local(body, name)
+            end
         end
         _rw_drop_dead!(body, ctx, reads, stored) || break
     end

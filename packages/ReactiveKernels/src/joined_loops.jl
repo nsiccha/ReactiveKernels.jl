@@ -442,12 +442,13 @@ end
 function _nonalloc_known_checks!(prog::_StepProgram, types::Dict{Symbol,Any}, constants, body::Expr)
     any(statement -> _size_question(statement) !== nothing, body.args) || return body
     definitions = _nonalloc_all_definitions(body)
+    typed = _nonalloc_step_types(prog, types, definitions)
     args = Any[]
     for statement in body.args
         question = _size_question(statement)
         if question !== nothing
             name, operands = question
-            given = Any[_nonalloc_static_type(x, types, definitions, constants, prog.ops) for x in operands]
+            given = Any[_nonalloc_static_type(x, typed, definitions, constants, prog.ops) for x in operands]
             if !(nothing in given) && Base.promote_op(_sizes_decide, given...) === Val{true}
                 b = last(operands)
                 checked = _names_alone(b, definitions) && _arrays_in(last(given)) <= 1 ? nothing :
@@ -507,13 +508,7 @@ _arrays_in(::Type) = 1
 # --- the statements in their new order ----------------------------------------
 
 function _joined_context(prog, types, recipes, constants, body, definitions)
-    typed = copy(types)
-    for (name, value) in definitions
-        j = _nonalloc_step_index(value, length(prog.ops))
-        j !== nothing && prog.caches[j] isa Base.RefValue || continue
-        T = _nonalloc_slot_value(eltype(prog.caches[j]))
-        T isa Type && isconcretetype(T) && (typed[name] = _nonalloc_local_type(prog, name, T))
-    end
+    typed = _nonalloc_step_types(prog, types, definitions)
     assigned = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && ex.args[1] isa Symbol && push!(assigned, ex.args[1])

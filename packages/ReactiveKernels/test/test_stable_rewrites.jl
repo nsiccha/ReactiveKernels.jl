@@ -1756,6 +1756,108 @@ end
     end
 end
 
+@testset "a declaration that keeps its value is no read" begin
+    V = Vector{Float64}
+    call(f, args...) = Expr(:call, GlobalRef(Base, f), args...)
+    dotted(f, args...) = Expr(:call, GlobalRef(RK, :_native_broadcast_materialize),
+        Expr(:call, GlobalRef(RK, :_native_broadcasted), GlobalRef(Base, f), args...))
+    for rhs in (dotted(:exp, :x), :(let v = x; $(dotted(:exp, :v)) end))
+        # Whether the rewritten program still assigns an unread `e::T`.
+        function assigns(T)
+            ast = :((x::$V,) -> begin
+                local e::$T
+                e = $rhs
+                log(exp(1.0))
+            end)
+            rewritten = RK._stable_rewrites(ast, ())
+            @test Base.invokelatest(eval(rewritten), [0.0]) ≈ 1
+            haskey(RK._rw_count!(Dict{Symbol,Int}(), rewritten.args[2]), :e)
+        end
+        @test !assigns(V) && !assigns(AbstractVector{Float64})
+        @test assigns(Vector{Float32}) && assigns(Vector{Real}) && assigns(:(Vector{Float64}))
+        # Of `p::P = exp.(x); s::S = sum(p)`, the names whose declaration keeps the value.
+        function kept(P, S, more...)
+            body = Expr(:block, :(local p::$P), :(p = $rhs), :(local s::$S), :(s = $(call(:sum, :p))), more...)
+            RK._rw_plain_locals(RK._rw_declared!(Pair{Symbol,Any}[], body), RK._rw_count!(Dict{Symbol,Int}(), body),
+                RK._RwTypes(body, Dict{Symbol,Any}(:x => V)))
+        end
+        @test kept(V, Float64) == Set([:p, :s])
+        @test kept(V, Float32) == Set([:p])
+        # The sum reads what the declaration has made of `p`.
+        @test kept(Vector{Float32}, Float32) == Set([:s])
+        @test isempty(kept(Vector{Float32}, Float64))
+        # Assigned or declared twice, `p` has no type that the sum could read.
+        @test isempty(kept(V, Float64, :(p = x))) && isempty(kept(V, Float64, :(local p::$V)))
+    end
+end
+
+# Beside a plate, `prepare` declares each typed value on a line of its own. What nothing
+# reads after the rewrites goes as it does without a type.
+@kernel declared_odds(x::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float64} = logistic.(x)
+    a::Float64 = sum(log.(p) .- log1p.(-p))
+    cells = plate(y, x) do yi, xi
+        yi * xi
+    end
+    z::Float64 = a + sum(cells)
+end
+@kernel undeclared_odds(x::Vector{Float64}, y::Vector{Float64}) = begin
+    p = logistic.(x)
+    a = sum(log.(p) .- log1p.(-p))
+    cells = plate(y, x) do yi, xi
+        yi * xi
+    end
+    z::Float64 = a + sum(cells)
+end
+@kernel declared_stored(x::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float64} = logistic.(x)
+    a::Float64 = sum(log.(p))
+    cells = plate(y, x) do yi, xi
+        yi * xi
+    end
+    z::Float64 = a + sum(cells)
+end
+@kernel undeclared_stored(x::Vector{Float64}, y::Vector{Float64}) = begin
+    p = logistic.(x)
+    a = sum(log.(p))
+    cells = plate(y, x) do yi, xi
+        yi * xi
+    end
+    z::Float64 = a + sum(cells)
+end
+@kernel declared_log_sum(u::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float64} = exp.(u[1] .+ u[2] .* x)
+    s::Float64 = sum(p)
+    cells = plate(y) do yi
+        yi * u[2]
+    end
+    out::Float64 = log(s) + sum(cells)
+end
+
+@testset "a typed value beside a plate goes as one without a type" begin
+    function call_bytes(k::K, x, y) where {K}
+        k(x, y); k(x, y)
+        @allocated k(x, y)
+    end
+    x, y = [isodd(i) ? 40.0 : -800.0 for i in 1:1000], fill(0.5, 1000)
+    cells = sum(x .* y)
+    for (typed, bare, a) in ((declared_odds, undeclared_odds, sum(x)),
+                             (declared_stored, undeclared_stored, sum(LogExpFunctions.loglogistic, x)))
+        for prepared in _STABLE_REWRITE_PREPARERS
+            k, reference = prepared === prepare ? (prepare(typed), prepare(bare)) :
+                (prepared(typed, x, y), prepared(bare, x, y))
+            @test k(x, y) ≈ a + cells
+            @test reference(x, y) ≈ a + cells
+            @test call_bytes(k, x, y) <= call_bytes(reference, x, y)
+        end
+    end
+    u = [0.3, 0.7]
+    for prepared in _STABLE_REWRITE_PREPARERS
+        k = prepared === prepare ? prepare(declared_log_sum) : prepared(declared_log_sum, u, y, y)
+        @test k(u, y, y) ≈ log(sum(exp.(0.3 .+ 0.7 .* y))) + 0.7 * sum(y)
+    end
+end
+
 @kernel named_dense_probability(x::Vector{Float64}) = begin
     p = logistic.(x)
     z = sum(log.(p) .- log1p.(-p))

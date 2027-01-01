@@ -126,6 +126,18 @@ end
     s = exp.(w .+ b)
     lp::Float64 = sum(log.(s)) - 0.5 * sum(w .^ 2)
 end
+# The steps of a block: its locals have the types of the steps alone.
+@kernel joined_log_in_block(q::Vector{Float64}, m::Matrix{Float64}) = begin
+    eta::Vector{Float64} = m * q
+    lp::Float64 = begin
+        x = 2 .* eta
+        v = begin
+            u = x
+        end
+        s = exp.(v)
+        sum(log.(s)) + sum(u)
+    end
+end
 # The types do not say that no entry throws.
 @kernel joined_log_of_any(q::Vector{Float64}, b::Vector{Real}) = begin
     w = 0.5 .+ 0.3 .* q
@@ -311,9 +323,11 @@ end
     # The exponential overflows and the probability rounds to 0.
     q = [1.0, -2.0, 3000.0, -3000.0]
     w, eta, b = 0.5 .+ 0.3 .* q, 0.5 .+ 2 .* q, [0.25, 0.5, 1.0, -1.0]
+    m = [Float64(i == j) for i in 1:4, j in 1:4]
     for (kernel, args, value, left) in (
             (joined_log_scale, (q,), sum(w) - 0.5 * sum(abs2, w), 0),
             (joined_log_probability, (q,), sum(loglogistic, eta) - 0.5 * sum(abs2, eta), 0),
+            (joined_log_in_block, (q, m), 4 * sum(q), 0),
             (joined_log_of_two, (q, b), sum(w .+ b) - 0.5 * sum(abs2, w), 1))
         k = prepare_nonallocating(kernel, args...)
         @test joined_loops(k) == 1 && questions(k) == 0 && checks(k) == left
