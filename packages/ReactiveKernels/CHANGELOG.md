@@ -29,9 +29,10 @@ are recorded in the git history only.
   `cumsum(hcat(U[:, 1:1], exp.(U[:, 2:end])); dims = 2) .- y`. The loop went through the table row
   by row and looked for the joined column at every entry. It now takes up to 128 rows at a time,
   goes down their columns, and looks once per column. For that example with 3 to 5 columns the loop
-  takes about a quarter of the time or less at 50 rows, and a sixth or less at 1024. Every entry
-  keeps its bits. A table of one row can take some tens of nanoseconds longer. Gradients do not use
-  this loop.
+  takes about a quarter of the time or less at 50 rows, and a sixth or less at 1024. The whole
+  kernel, which mostly computes `exp`, takes 64 to 72 % of the time from 50 rows on. Every entry
+  keeps its bits. A table of a few rows and many columns can take longer: 385 ns instead of 303 for
+  a kernel with two running products over 8 rows and 28 columns. Gradients do not use this loop.
 
 ## 0.2.531
 

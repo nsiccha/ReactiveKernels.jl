@@ -334,6 +334,9 @@ function (plain::PlainRunning)(h, k, W, w)
     @views c[:, 2:end] .= w[:, 2:end] .* b
     sum(c)
 end
+# Counted inside a function: a call whose arguments change type from one case to
+# the next makes an object of the number among them on Julia 1.10.
+bytes_of(f::F, args::Vararg{Any,N}) where {F,N} = @allocated f(args...)
 @testset "running sums and products along rows, $m rows" for m in (8, 295, 1024)
     U, y = [sin(3i + j) for i in 1:m, j in 1:4], [cos(5i) for i in 1:m]
     h = [0.01 + 0.002d for d in 1:9]
@@ -344,7 +347,7 @@ end
         @test any(op -> op isa ReactiveKernels._SweepStep, k.callables)
         @test k(args...) ≈ plain(args...) rtol = 1e-13
         @test least_ratio(k, plain, args...) < 2
-        @test (@allocated k(args...)) <= 16
+        @test bytes_of(k, args...) <= 16
     end
 end
 
