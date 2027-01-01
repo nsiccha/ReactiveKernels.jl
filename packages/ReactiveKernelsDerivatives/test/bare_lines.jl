@@ -501,6 +501,49 @@ end
     @test why(Union{Type{Kept},Type{Other}}) !== nothing
     @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
+# Julia's code converts what it puts into a list, a tuple or a pair of a given type. By the author's `convert`, which writes, the slopes were [14.0, 4.0].
+# One that only wraps the array is right, and is taken.
+module ConvertsWhatItHolds
+using ReactiveKernels
+const V = Vector{Float64}
+for T in (:Writes, :Reads)
+    @eval struct $T
+        v::V
+    end
+    of_an_array = Symbol(T, :InAnArray)
+    @eval struct $of_an_array <: AbstractVector{Float64}
+        v::V
+        $of_an_array(y::V) = $(T === :Writes ? :((y[1] = 7.0; new(y))) : :(new(y)))
+    end
+    @eval Base.size(x::$of_an_array) = size(x.v)
+    @eval Base.getindex(x::$of_an_array, k::Int) = x.v[k]
+end
+Base.convert(::Type{Writes}, y::V) = (y[1] = 7.0; Writes(y))
+Base.convert(::Type{Reads}, y::V) = Reads(y)
+struct Other
+    v::V
+end
+Base.convert(::Type{Other}, y::V) = Other(y)
+const FORMS = [:in_a_list => T -> :($T[y][1].v[2]), :collected => T -> :(collect($T, [y])[1].v[2]), :a_list_converted => T -> :(convert(Vector{$T}, [y])[1].v[2]),
+    :a_list_made => T -> :(Vector{$T}([y])[1].v[2]), :or_nothing_in_a_list => T -> :(convert(Vector{Union{Nothing,$T}}, [y])[1].v[2]),
+    :or_nothing => T -> :(convert(Union{Nothing,$T}, y).v[2]), :one_of_two => T -> :((S = y[1] > 0 ? $T : Other; S[y][1].v[2])), :in_some => T -> :(Some{$T}(y).value.v[2]),
+    :in_a_pair => T -> :(Pair{Int,$T}(1, y).second.v[2]), :in_a_tuple => T -> :(convert(Tuple{$T}, (y,))[1].v[2]), :in_a_named_tuple => T -> :(NamedTuple{(:a,),Tuple{$T}}((y,)).a.v[2]),
+    :by_a_dot => T -> :(convert.($T, [y])[1].v[2]), :by_a_held_function => T -> :(map(Base.Fix1(convert, $T), [y])[1].v[2]),
+    :by_the_constructor => T -> :(convert($(Symbol(T, :InAnArray)), y)[2]), :by_the_constructor_in_a_list => T -> :($(Symbol(T, :InAnArray))[y][1][2])]
+for (form, text) in FORMS, T in (:Writes, :Reads)
+    helper = Symbol(form, :_, T)
+    @eval $helper(y) = $(text(T))
+    @eval @kernel $(Symbol(:k_, helper))(q::V, y::V) = begin; s = sum(q .* y); c = $helper(y); lp::Float64 = s * c; end
+end
+@kernel line_Writes(q::V, y::V) = begin; s = sum(q .* y); l = Writes[y]; lp::Float64 = s * l[1].v[2]; end
+@kernel line_Reads(q::V, y::V) = begin; s = sum(q .* y); l = Reads[y]; lp::Float64 = s * l[1].v[2]; end
+end
+@testset "a conversion by the author's own method is refused where it writes into the data: $form" for form in [first.(ConvertsWhatItHolds.FORMS); :line]
+    kernel(T) = getglobal(ConvertsWhatItHolds, form === :line ? Symbol(:line_, T) : Symbol(:k_, form, :_, T))
+    outcome(T) = try gradient(kernel(T), [0.3, 0.8], [1.0, 2.0]) catch e; e isa GradientError ? :refused : rethrow() end
+    @test outcome(:Writes) === :refused
+    @test outcome(:Reads) == (3.8, [2.0, 4.0])
+end
 # `x in v` calls the author's `==`, which writes into `x`. With entries of the type `Union{A{T},B{T}} where T` the slopes were half of the right ones, without an error.
 # Such an `==` breaks the rule for authors, as the `convert` above does. The gradient refuses it where it sees it.
 module HoldsAUnion
