@@ -2337,11 +2337,14 @@ function _defaults_passed(method::Method, given::Int)
 end
 
 # A shorter call of a helper with default arguments: the defaults are computed from the
-# arguments given and passed on to `f`, as the method Julia made does. Each is computed in a
-# scope of its own, so a name one assigns is not seen by the next. The call runs as written
-# where a default is an array or anything else that can be written into, since the helper
-# may return it, and where its type is not known. So it does where a default reads a `where`
-# parameter that has no value, or whose value the types known here do not say.
+# arguments given and passed on to `f`, as the method Julia made does. The call runs as
+# written where a default
+# - is an array or anything else that can be written into, since the helper may return it,
+#   or its type is not known;
+# - assigns a name: Julia computes the defaults in one scope, where the next one reads it;
+# - passes a quoted symbol on, which has another type here (`_decompose`);
+# - reads a `where` parameter that has no value, or whose value the types known here do not
+#   say.
 function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
     names, _, mod, _, statics, _, omitted = source
     defaults = _items(omitted)
@@ -2350,6 +2353,7 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
     # Julia computes these together, where the names of the others are globals.
     count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
         return nothing
+    _any_of(k -> _assigns_name(last(defaults[k])) || _passes_symbol(last(defaults[k])), 1:count) && return nothing
     known = Base.isdispatchtuple(Tuple{typeof(f),types...})
     parameters = Dict{Symbol,Any}()
     # Without `where` parameters the record holds `()`.
@@ -2394,6 +2398,12 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
     end
     d
 end
+# Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
+_assigns_name(ex) = ex isa Expr &&
+    (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
+# Whether `ex` holds a quoted symbol that is neither all of it nor the name of a field.
+_passes_symbol(ex) = ex isa Expr &&
+    _any_of(a -> a isa QuoteNode || _passes_symbol(a), Meta.isexpr(ex, :., 2) ? ex.args[1:1] : ex.args)
 # The types a default may have: known, and nothing of it can be written into.
 _default_type(@nospecialize(T)) = T isa DataType &&
     (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)

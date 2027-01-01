@@ -935,11 +935,31 @@ ha_method_source(x::AbstractVector, y::Int) = 5 .* x
 ha_method_type = Float32
 @traceable ha_method_declared(x)::ha_method_type = ha_method_option(x)
 
+# Julia computes these defaults in one scope: the second reads the name that the first sets
+# in an arm of a branch.
+@traceable ha_method_scope(x, n = x[1] > 0 ? (ha_method_m = 2; ha_method_m) : 3, k = ha_method_m) = k * x[1]
+@traceable ha_method_given(x, s, n = x[1] > 0 ? (s = 2.0; 1) : 2, k = s) = k .* x
+# The body and the default read the variable of the `let`, not the constant of its name.
+let ha_method_m = 2.0
+    global ha_method_captured, ha_method_captured_default
+    @traceable ha_method_captured(x, n = 1) = (ha_method_m * n) .* x
+    @traceable ha_method_captured_default(x, n = ha_method_m) = n .* x
+end
+# The symbol chooses the whole number, and that the method.
+ha_method_pick(::Symbol) = 3
+ha_method_pick(x) = 2.0
+@traceable ha_method_quoted(x, n = ha_method_pick(:three)) = n .* x
+ha_method_quoted(x, n::Int) = -x
+# For a type given as an argument `T` is `DataType`.
+@traceable ha_method_kind(v::T, x, S = T) where {T} = S === DataType ? x[1] : 2 * x[1]
+
 const HA_METHOD_CALLS = (
     :(ha_method_between(x)), :(ha_method_chain(x)), :(ha_method_output(x)), :(ha_method_untyped(x)),
     :(ha_method_calling(x)), :(ha_method_assigned(x, 3.0)), :(ha_method_constant(x)),
     :(ha_method_unnamed(1, 1.0, x)), :(ha_method_result(x, 2)), :(ha_method_source(x, 2)),
-    :(ha_method_anew(x)), :(ha_method_declared(x)))
+    :(ha_method_anew(x)), :(ha_method_declared(x)), :(ha_method_scope(x)),
+    :(ha_method_given(x, 5.0)), :(ha_method_captured(x)), :(ha_method_captured_default(x)),
+    :(ha_method_quoted(x)), :(ha_method_kind(Float64, x)))
 for (k, call) in pairs(HA_METHOD_CALLS)
     @eval @kernel $(Symbol(:ha_method_kernel_, k))(x::Vector{Float64}) = begin
         y = $call
@@ -963,6 +983,9 @@ end
             @test typeof(kept(v)) === typeof(f(v))
         end
     end
+    # The name that only the other arm sets has no value.
+    @test_throws UndefVarError ha_method_scope(-x)
+    @test_throws UndefVarError prepare_nonallocating(ha_method_kernel_13, x)(-x)
     # A result passed back in is read before it is written.
     kept = prepare_nonallocating(ha_method_kernel_3, x)
     kept(x)

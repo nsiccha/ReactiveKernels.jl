@@ -5175,6 +5175,20 @@ function _traceable_default_methods(callee, formals, wheres, body, mod)
     end
     records
 end
+# The record of a definition in a local scope, or `nothing` where its source names a variable
+# of that scope: the method holds the variable, and the source would read the constant of the
+# module that has this name. `known` are the arguments and the `where` parameters.
+function _traceable_unless_captured(record, known::Vector{Symbol}, body, defaults)
+    mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
+    for default in _items(defaults)
+        _nonalloc_mentions!(mentioned, last(default))
+    end
+    for name in sort!(collect(setdiff!(mentioned, known)))
+        all(==('_'), string(name)) && continue
+        record = Expr(:if, Expr(:islocal, name), nothing, record)
+    end
+    record
+end
 # The name a record gives a formal, which has none in `::Val{1}`.
 _traceable_formal_name(formal, k) = formal isa Symbol ? formal :
     length(formal.args) == 2 ? formal.args[1] : Symbol("_unnamed_", k)
@@ -5285,9 +5299,11 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     # defines and this method is added to at run time.
     held = _image_gensym(:traceable_signature)
     statics = Any[]
+    parameters = Symbol[]
     for layer in wheres, parameter in layer
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol || continue
+        push!(parameters, parameter)
         push!(statics, Expr(:(=), parameter,
                             Expr(:if, Expr(:isdefined, parameter), parameter, nothing)))
     end
@@ -5297,6 +5313,7 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, constant ? held : method_type,
                   Expr(:tuple, statics...), vararg)
     constant || isempty(defaults) || push!(record.args, QuoteNode(defaults))
+    constant || (record = _traceable_unless_captured(record, [names; parameters], body, defaults))
     if keywords !== nothing
         # A type annotation can be a call. Reading the record must not
         # evaluate it again. Prefix the already recorded positional signature.

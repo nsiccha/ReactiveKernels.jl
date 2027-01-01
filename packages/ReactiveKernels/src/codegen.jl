@@ -15055,7 +15055,9 @@ written, and a default argument that the call leaves out is computed as in the
 call. A helper is called as written and allocates its arrays if it has keywords,
 if it has a default argument and a declared result type, if its body does not
 have the declared result type already, if a default left out is anything but a
-number or an immutable value made of numbers, or if the types of the arguments
+number or an immutable value made of numbers, assigns a name or passes on a
+quoted symbol, if it has a default argument and reads a variable of the `let` or
+function that it is defined in, or if the types of the arguments
 do not say which of its methods is called. An array still read in the
 next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
