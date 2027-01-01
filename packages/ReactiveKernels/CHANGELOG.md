@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.532
+
+- **Fixed:** `loggamma(a + m) - loggamma(a)` in a kernel, and the log rising
+  factorial with its shape derivative, keep their digits for a small
+  fractional `m` at every shape `a`. At `a = 200` and `m = 2^-24` the value
+  was 5.8e-7 off in `Float64`, and in 32-bit shaders one case near 8 was
+  8.8 % off. Below a shape of 11 the value alone takes longer than before.
+  The value with its derivative takes about as long there and is faster
+  from 11 to 256.
+- Whole counts from 33 to 64 at a shape from 256 on take the differenced
+  Stirling series instead of a product, which is faster.
+
 ## 0.2.531
 
 - **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or

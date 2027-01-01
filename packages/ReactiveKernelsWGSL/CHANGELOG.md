@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15
+
+- `loggamma(a + m) - loggamma(a)` keeps its digits for a small `m` at every
+  `a`, in single and in paired precision. Before, arguments below 8, or 256
+  in paired precision, still lost digits. Regenerate shaders that contain it.
+  Requires ReactiveKernels 0.2.532.
+
 ## 0.1.14
 
 - In single precision, `loggamma(a + m) - loggamma(a)` could lose digits
