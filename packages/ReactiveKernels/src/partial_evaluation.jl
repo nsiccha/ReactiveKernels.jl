@@ -35,6 +35,18 @@ struct _BoundConstant{T}
     value::T
 end
 
+# A constant introduced by lowering, after the plan's binding boundary was
+# chosen. The recipe records how to repeat the computation. Only the input's
+# position and the data-independent function go into a shared template.
+struct _ConstantDerivation
+    input::Recipe
+    make::Function
+end
+function _derived_constant(id, output, input::Recipe, make, value)
+    Recipe(id, (), (output,), _BoundConstant(value), 0.0, nothing, false,
+           _ConstantDerivation(input, make))
+end
+
 # Values belong to one data binding, never to a graph's shared preparation
 # cache. Frontends may retain this store across preparations of that binding.
 mutable struct _DataValues
@@ -192,6 +204,15 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
         foreach(need, r.inputs)
     end
     foreach(need, b.constants)
+    # The checks of this data. The program below runs those whose input it reads.
+    # The others' readers are stored, or are not in the prefix (`b.checks`).
+    computed = keys(producer)
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        _check_input_in(p.graph, c, keys(known), computed) && !(c in b.checks) &&
+        _check_given(p.graph, c, union(Set(keys(known)), computed))]
+    for c in checks, a in c.args
+        a isa Value && need(a)
+    end
     recipes = Recipe[r for r in b.prefix if r.id in selected]
     outputs = Value[]
     seen = Set(keys(known))
@@ -213,6 +234,10 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
             cache.values[key(v)] = x
             known[canon_id(p.graph, v.id)] = x
         end
+    end
+    if !isempty(checks)
+        read = _SelectionReads(p.graph, recipes).read
+        _run_checks(p.graph, InputCheck[c for c in checks if !(canon_id(p.graph, c.input) in read)], known)
     end
     _tuple(known[canon_id(p.graph, v.id)] for v in b.constants)
 end
@@ -321,6 +346,51 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     constants
 end
 
+# Whether a part of a plan has the value that check `c` checks: one of its `inputs`, or
+# for the check of a called kernel also a value that it `computes`.
+_check_input_in(g::Graph, c::InputCheck, inputs, computes) =
+    (id = canon_id(g, c.input); id in inputs || c.called && id in computes)
+# Whether every argument of check `c` is in `known`.
+_check_given(g::Graph, c::InputCheck, known) =
+    _all_of(a -> !(a isa Value) || canon_id(g, a.id) in known, c.args)
+
+# The plan `p`, divided at its inputs `first` (canonical ids), with each check
+# marked as owed (`InputCheck.owed`) whose value is in the part with `first` alone, and
+# that also reads a value outside `known`, those that this part has. That part cannot run
+# such a check, and the other part may not read the input. The marks are in a copy of
+# the graph, from which every later pass builds its plans.
+function _owe_checks(p::Plan, first::Set{ValueId}, known = nothing)
+    g = p.graph
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) && !c.owed &&
+                                               (c.called || canon_id(g, c.input) in first)]
+    isempty(checks) && return p
+    known === nothing && (known = last(_partial_split(p, first)))
+    filter!(c -> _check_input_in(g, c, first, known) && !_check_given(g, c, known), checks)
+    _mark_checks(p, checks, true)
+end
+# `p` with the mark of `checks` set to `owed`, in a copy of its graph.
+function _mark_checks(p::Plan, checks::Vector{InputCheck}, owed::Bool)
+    isempty(checks) && return p
+    marked = InputCheck[c in checks ? InputCheck(c.input, c.f, c.args, owed, c.called) : c for c in p.graph.checks]
+    Plan(_graph_copy(p.graph; checks = marked), p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+end
+# `p`, about to be bound at its inputs `bound`, and the checks an earlier binding owes
+# whose last argument this one knows: it runs them, so the calls do not.
+function _binding_checks(p::Plan, bound::Vector{Value})
+    any(c -> !_authored_check(c.f), p.checks) || return p, InputCheck[]
+    ids = Set{ValueId}(canon_id(p.graph, v.id) for v in bound)
+    known = last(_partial_split(p, ids))
+    due = InputCheck[c for c in p.checks if c.owed && _check_given(p.graph, c, known)]
+    _owe_checks(_mark_checks(p, due, false), ids, known), due
+end
+
+# The values a plan's callers and its checks read, for a pass that replaces values
+# nothing else reads. The declared argument types of calls are not among them.
+function _wanted_and_checked(p::Plan)
+    any(c -> !_authored_check(c.f), p.checks) || return p.want
+    Value[p.want; Value[a for c in p.checks if !_authored_check(c.f) for a in c.args if a isa Value]]
+end
+
 # Keep the selected producers needed by a cache frontier, in their original
 # order. Replanning could select different producers from the public graph.
 function _partial_frontier_prefix(p::Plan, prefix, frontier)
@@ -351,6 +421,11 @@ function _partial_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vecto
     cost = sum(r.cost for r in recipes; init = 0.0)
     Plan(g, have, want, recipes, producer, cost, recipes)
 end
+
+# `p` running `checks` instead of those that its graph selects: a pass that rewrites a
+# plan's recipes keeps the plan's own checks, which a split may have divided.
+_with_checks(p::Plan, checks::Vector{InputCheck}) =
+    Plan(p.graph, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates, checks)
 
 _partial_prefix_values(want::Vector{Value}, result) =
     length(want) == 1 ? (result,) : result
@@ -680,8 +755,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
     dataonly = copy(bound)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         reads = Bool[canon_id(g, v.id) in dataonly for v in r.inputs]
         if !(r.id in excluded) && all(reads)
@@ -699,8 +773,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         _partial_emit_split!(recipes, readable, copied, r, parts, nodedata, fresh;
                              gather_maps = true, nested)
     end
@@ -1009,8 +1082,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
     dataonly = copy(bound)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         reads = Bool[canon_id(g, v.id) in dataonly for v in r.inputs]
         if !(r.id in excluded) && all(reads)
@@ -1030,8 +1102,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         values = Value[]
         for node in rebuilt.nodes
             # A destructured branch has several outputs; the first names its parts.
@@ -1419,8 +1490,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
                         guards = ()))
         held[q.id] = (; branch, slot)
     end
-    copied = Graph(copy(ag.values), copy(ag.recipes), copy(ag.producers),
-                   copy(ag.aliases), ag.version, nothing, copy(ag.checks))
+    copied = _graph_copy(ag)
     renamed = Dict(canon_id(ag, v.id) => value!(copied,
         names[available[canon_id(ag, v.id)]], valtype(v)) for v in frontier)
     flags = Dict(id => value!(copied, names[h.slot], Bool) for (id, h) in held)
@@ -1645,8 +1715,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
     dataonly, types = copy(bound), copy(bound_types)
     recipes = Recipe[]
     copied = nothing
-    next_id = Ref(minimum((r.id for r in inner.recipes); init=0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(inner.recipes)
     for r in inner.recipes
         if !(r.id in excluded) && all(v -> canon_id(g, v.id) in dataonly, r.inputs)
             cid = canon_id(g, only(r.outputs).id)
@@ -1660,8 +1729,7 @@ function _partial_nested_shared_recipes(inner::Plan, bound, bound_types,
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         ng = nested.inner.graph
         available = _dict_from(Dict{ValueId,Value}, (canon_id(ng, v.id) => input
             for (v, input) in zip(nested.inner.have, r.inputs)))
@@ -1809,6 +1877,23 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     (; inner, selected, residual, frontier, types, readable, keys, shared)
 end
 
+# When the residual checks a child call, it already reads the child's
+# cached result through the entry marker. Rebuild both identities there
+# instead of storing a second column for the exit. A typed assignment
+# can convert its input, so it must keep its own result.
+function _partial_cached_call_entry(inner, exit, owned, frontier_ids)
+    _call_exit(exit) && exit.op === identity || return nothing
+    _assigned_type(only(exit.outputs)) === Any || return nothing
+    g = inner.graph
+    marker = canon_id(g, only(exit.inputs).id)
+    marker in owned && return nothing
+    entry = get(inner.producer, marker, nothing)
+    entry === nothing && return nothing
+    _kernel_call_boundary(entry) && entry.cse_key[2] === :entry &&
+        entry.op === identity && _assigned_type(only(entry.outputs)) === Any || return nothing
+    canon_id(g, only(entry.inputs).id) in frontier_ids ? entry : nothing
+end
+
 # Everything `_partial_plate_recipe` decides before it evaluates a cell
 # recipe: the split and speculated cell (`inner`, `speculative`, `readable`),
 # the cell recipes run at bind time (`selected`) and their cell types, the
@@ -1908,6 +1993,13 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         for r in selected
             cid = canon_id(inner.graph, only(r.outputs).id)
             T = cell_types[cid]
+            if cid in frontier_ids && cid != want_id
+                entry = _partial_cached_call_entry(inner, r, owned, frontier_ids)
+                if entry !== nothing
+                    push!(uncached, entry.id, r.id)
+                    continue
+                end
+            end
             # A written literal can feed a cached computation and still be
             # inlined in the live cell without reading a cache slot.
             if cid in frontier_ids && cid != want_id && _partial_written_literal(r) &&
@@ -2372,11 +2464,9 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         if !isempty(records)
             leaves = Value[]
             rebuilds = Recipe[]
-            next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
-            fresh = () -> (id = next_id[]; next_id[] -= 1; id)
+            fresh = _FreshIds(inner.recipes)
             ig = inner.graph
-            ig = Graph(copy(ig.values), copy(ig.recipes), copy(ig.producers),
-                       copy(ig.aliases), ig.version, nothing, copy(ig.checks))
+            ig = _graph_copy(ig)
             for v in frontier
                 index = findfirst(r -> first(r) == v, records)
                 if index === nothing
@@ -2461,7 +2551,7 @@ The plate's lane count is a bound operand `count[]`, like the lanes: the
 operation holds no binding's extent, so one partitioned program serves every
 binding whose lanes take the same arms (`_PartitionArms`). It is held in a
 `Ref` because a rebinding finds a binding's constants by identity
-(`_read_bound_constants`, `_rebind_table`), which a bare `Int` equal to
+(`_bound_tables`, `_rebind_table`), which a bare `Int` equal to
 another table entry does not have.
 """
 struct _LaneGather end
@@ -3170,12 +3260,10 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # A shallow structural copy preserves public Value identities and recipe
     # operations. Only its value registry is extended; no shared graph changes.
     g = p.graph
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers),
-                   copy(g.aliases), g.version, nothing, copy(g.checks))
+    copied = _graph_copy(g)
     known = Dict{ValueId,Any}(known)
     recipes = Recipe[]
-    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
-    fresh() = (id = next_id[]; next_id[] -= 1; id)
+    fresh = _FreshIds(p.recipes)
     changed = false
     whole = false
     signature = Any[]
@@ -3186,6 +3274,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     # again (a nested arm or a further branch in its cell), and a rewritten
     # `sum` consumer replaces the original later in the queue.
     weighted = any(_grouped_sum_choice, p.recipes) ? Set{ValueId}() : nothing
+    wanted = _wanted_and_checked(p)
     pending = copy(p.recipes)
     next_rewrites = rewrites
     # The cell cache of each arm plate a kept multi-arm partition emitted, by
@@ -3290,12 +3379,12 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             r = specialized.recipe
         end
         partitioned = _partition_plate_recipe(copied, r, known, r.op, pending,
-                                              p.want, fresh, lane_lengths, cell_rewrites)
+                                              wanted, fresh, lane_lengths, cell_rewrites)
         if partitioned === nothing
             # A summed plate whose rows repeat runs once per distinct row,
             # weighted by its row count (`duplicate_cells.jl`).
             grouped = _cell_group_recipe(copied, p.have, r, known, r.op, recipes,
-                pending, p.want, fresh, cell_rewrites, marker)
+                pending, wanted, fresh, cell_rewrites, marker)
             if grouped === nothing
                 push!(recipes, r)
             else
@@ -3327,6 +3416,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
     marker === nothing || _ls_pending_settle!(copied, p, recipes, pending, known, signature,
         marker, marker_signature, nothing, fresh, false)
     changed || return p, ()
+    whole || _bind_indexed_reads!(copied, recipes, known, signature, fresh)
     template = Plan(copied, p.have, p.want, p.recipes, p.producer,
                     p.cost, p.candidates)
     specialized = _partial_subplan(template, p.have, p.want, recipes)
@@ -3346,7 +3436,7 @@ function _partial_fold_bound(p::Plan)
     all(r -> isempty(r.inputs), boundary.prefix) && return p
     hoisted = _partial_hoisted(p, boundary, ())
     # Fresh ids below every id in the plan, as the inner-plate pass assigns.
-    base = minimum((r.id for r in p.recipes); init = 0) - 1
+    base = _first_fresh_id(p.recipes)
     # A loop, not a comprehension: `hoisted` is untyped
     # (`construction_iteration.jl`).
     recipes = Recipe[]
@@ -3463,7 +3553,9 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             q, speculative = _partial_speculate_bound(split, bound_values, refused)
             q = _partial_bound_statistics(q, bound_values)
             q = _partial_index_runs(q, bound_values)
-            boundary = _partial_boundary(q, bound_values)
+            q = _partial_indexed_reads(q, bound_values)
+            q, due = _binding_checks(q, bound_values)
+            boundary = _partial_boundary(q, bound_values, due)
             hoisted = try
                 _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
                     _data_prefix!(_data_cache, q, boundary, value_tuple, nothing, speculative)
@@ -3474,8 +3566,9 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 union!(refused::Set{Any}, failed::Set{Any})
                 continue
             end
+            _check_bound_inputs(q, boundary, hoisted)
             residual = last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
-            return _bound_result_plan(residual, value_tuple)
+            return _bound_result_plan(residual, value_tuple, q)
         end
     end
 end
@@ -3502,6 +3595,10 @@ struct _PartialBoundary
     # The prefix plates' outputs whose equal cells are one object
     # (`_shared_data_plate`).
     one_object::Set{ValueId}
+    # The checks of bound inputs that the binding runs on the hoisted values
+    # (`_check_bound_inputs`): every argument is known, and no prefix recipe reads
+    # the input, so the prefix plan does not run them.
+    checks::Vector{InputCheck}
 end
 
 # `p` with each top-level recipe that reads a live value split around its
@@ -3621,8 +3718,7 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     isempty(updates) && return p
     replace(r) = get(updates,r.id,r)
     old = p.graph
-    g = Graph(copy(old.values), map(replace,old.recipes), copy(old.producers),
-        copy(old.aliases), old.version, nothing, copy(old.checks))
+    g = _graph_copy(old; recipes = map(replace, old.recipes))
     producer = Dict(id => replace(r) for (id,r) in p.producer)
     Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
 end
@@ -3656,7 +3752,8 @@ function _partial_call_marks!(p::Plan, prefix::Vector{Recipe}, residual::Vector{
     end
 end
 
-function _partial_boundary(p::Plan, bound_values::Vector{Value})
+# `due` are checks the binding runs whether it reads their inputs or not (`_binding_checks`).
+function _partial_boundary(p::Plan, bound_values::Vector{Value}, due = InputCheck[])
     g = p.graph
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     bound_ids = Set{ValueId}()
@@ -3672,11 +3769,32 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value})
     prefix, residual, prefix_owned = _partial_split(p, bound_ids)
     _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
+    # Only the lowering reads a row total (`_partial_indexed_reads`).
+    append!(constants, (only(r.outputs) for r in prefix if r.op isa _IndexedRowTotal))
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
     prefix = Recipe[_shared_data_plate(g, r, r.op, kept, one_object) for r in prefix]
+    reads = _SelectionReads(g, prefix).read
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        _check_input_in(g, c, bound_ids, prefix_owned) && !(canon_id(g, c.input) in reads) &&
+        _check_given(g, c, prefix_owned)]
+    append!(checks, due)
+    # They run on the hoisted values.
+    for c in checks, a in c.args
+        a isa Value || continue
+        id = canon_id(g, a.id)
+        any(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
+    end
     _PartialBoundary(bound_values, remaining, prefix, residual, constants,
-                     _partial_plate_slots(g, residual, constants), one_object)
+                     _partial_plate_slots(g, residual, constants), one_object, checks)
+end
+
+# The checks a binding owes its bound inputs beside those of its prefix plan.
+_check_bound_inputs(p::Plan, b::_PartialBoundary, @nospecialize(hoisted)) =
+    isempty(b.checks) ? nothing :
+        _run_checks(p.graph, b.checks, _partial_known_values(p, b, hoisted))
+_run_checks(g::Graph, checks::Vector{InputCheck}, known::Dict{ValueId,Any}) = for c in checks
+    Base.invokelatest(c.f, (a isa Value ? known[canon_id(g, a.id)] : a for a in c.args)...)
 end
 
 function _partial_plate_slots(g::Graph, residual::Vector{Recipe},
@@ -3734,15 +3852,19 @@ _partial_hoisted(p::Plan, b::_PartialBoundary, values::Tuple) =
 # The zero-input constant recipes carrying one binding's hoisted values into
 # the residual plan. Splitting and fusion can leave synthetic negative ids in
 # the residual, so allocate below those too, not just below graph recipe ids.
-function _partial_constant_recipes(constants::Vector{Value}, @nospecialize(hoisted),
+function _partial_constant_recipes(p::Plan, constants::Vector{Value}, @nospecialize(hoisted),
                                    residual::Vector{Recipe})
-    base = minimum((r.id for r in residual); init = 0)
+    base = _first_fresh_id(residual) + 1
     # A loop, not a comprehension: its closure would be typed by `hoisted` and
     # compiled again for every binding's value types.
-    recipes = Vector{Recipe}(undef, length(constants))
+    recipes = Recipe[]
     for (index, value) in enumerate(constants)
-        recipes[index] = Recipe(base - index, (), (value,), _BoundConstant(hoisted[index]),
-                                0.0, nothing, false)
+        # Its type keys the template. The plan is then as if none was tried.
+        hoisted[index] isa _LiveRowTotal && continue
+        made = get(p.producer, canon_id(p.graph, value.id), nothing)
+        source = made !== nothing && made.op isa _IndexedRowTotal ? made.op : _NO_KERNEL_SOURCE
+        push!(recipes, Recipe(base - index, (), (value,), _BoundConstant(hoisted[index]),
+                              0.0, nothing, false, source))
     end
     recipes
 end
@@ -3829,7 +3951,7 @@ end
 function _partial_residual_plan(p::Plan, b::_PartialBoundary, @nospecialize(hoisted),
                                 residual::Vector{Recipe})
     recipes = isempty(b.constants) ? residual :
-        vcat(_partial_constant_recipes(b.constants, hoisted, residual), residual)
+        vcat(_partial_constant_recipes(p, b.constants, hoisted, residual), residual)
     # Least-squares statistics this binding's residual does not read
     # (`_ls_class_residual`) leave it as if never computed.
     _partial_subplan(p, b.remaining, p.want, _ls_unread_statistics(p.graph, recipes))
@@ -3988,9 +4110,8 @@ end
 # constant recipes' positions are `slots` (those of the recipes in the lowered
 # recipes, `_lowering_tables`), each holding that recipe's value. `nothing`
 # where a position holds another value.
-function _constants_rebind_table(@nospecialize(kernel::PreparedKernel), slots::Vector{Int},
+function _constants_rebind_table(@nospecialize(table::Tuple), slots::Vector{Int},
                                  constants::Vector{Recipe})
-    table = getfield(kernel, :constants)
     fixed = Any[table...]
     for (j, k) in enumerate(slots)
         fixed[k] === constants[j].op.value || return nothing
@@ -4044,6 +4165,14 @@ struct _BoundVectorizations
 end
 _BoundVectorizations() = _BoundVectorizations(Dict{Any,Any}(), ReentrantLock())
 
+struct _DerivedSlot
+    slot::Int
+    input::Int
+    make::Function
+    id::Int
+    output::Value
+end
+
 struct _BoundTemplate
     f::Any                # the compiled residual callable, shared by every binding
     constants::_RebindTable # the constants table without the binding's values
@@ -4054,6 +4183,7 @@ struct _BoundTemplate
     lowered::_RebindTable # the readable recipes without the constants
     vectorizations::_BoundVectorizations
     read::Vector{Int}     # the positions, among the plan's constants, of those it reads
+    derived::Vector{_DerivedSlot}
     count::Int            # the plan's number of constants
     exact_signature::Type # the exemplar call signature (`Nothing` without exemplars)
     simplify::Bool
@@ -4078,6 +4208,7 @@ struct _NonallocTemplate
     outputs::Tuple
     ast::Expr
     read::Vector{Int}       # the positions, among the plan's constants, of those it reads
+    derived::Vector{_DerivedSlot}
     count::Int              # the plan's number of constants
     signature::Type         # the exemplar call signature (`Nothing` without exemplars)
 end
@@ -4134,7 +4265,9 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     p, speculative = _partial_speculate_bound(p, bound_values, refused)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
-    boundary = _partial_boundary(p, bound_values)
+    p = _partial_indexed_reads(p, bound_values)
+    p, due = _binding_checks(p, bound_values)
+    boundary = _partial_boundary(p, bound_values, due)
     prefix = isempty(boundary.constants) ? nothing :
              _prepare_plan(_partial_prefix_plan(p, boundary))
     plates = any(r -> r.op isa Union{_AuthoredPlateOp,_AuthoredPlateCellOp} ||
@@ -4196,15 +4329,9 @@ _bound_residual_plan(entry::_BoundEntry, ::Nothing, @nospecialize(hoisted)) =
 # (`_drop_unread_plate_operands!`), such as a bound vector whose entries the
 # inner-plate pass cached per cell. Such a constant has no slot to rebind, and
 # the template key, which fixes the plan up to its constants, drops it for
-# every binding. `nothing` when rebinding could not replace all that `table` holds
-# of this binding's data: an unread constant's value, or one that a lowering step
-# derived from the data (`_derives_constant`).
-_read_bound_constants(@nospecialize(kernel::PreparedKernel), constants::Vector{Recipe}) =
-    _read_bound_constants(getfield(kernel, :lowered_recipes), getfield(kernel, :constants),
-                          constants)
-function _read_bound_constants(@nospecialize(recipes::Tuple), @nospecialize(table::Tuple),
-                               constants::Vector{Recipe})
-    _derives_constant(recipes, constants) && return nothing
+# every binding. Refuse reuse if the table still holds an unread value.
+function _bound_tables(@nospecialize(recipes::Tuple), @nospecialize(table::Tuple),
+                       constants::Vector{Recipe})
     read = Int[]
     for (j, c) in enumerate(constants)
         if _any_of(x -> x === c, recipes)
@@ -4214,23 +4341,43 @@ function _read_bound_constants(@nospecialize(recipes::Tuple), @nospecialize(tabl
             _any_of(x -> x === value, table) && return nothing
         end
     end
-    read
+    used = constants[read]
+    lowered = _rebind_table(recipes, used)
+    lowered === nothing && return nothing
+    values = _constants_rebind_table(table, lowered.slots, used)
+    values === nothing && return nothing
+
+    # Direct slots have been cleared. The only other fixed constants are
+    # written indices and dimensions, and the one-row axis of a cell. Any
+    # other constant needs a way to rebuild it from this plan's own data.
+    derived = _DerivedSlot[]
+    for (slot, r) in enumerate(lowered.fixed)
+        r isa Recipe && r.op isa _BoundConstant || continue
+        value = r.op.value
+        value isa Int && value === r.source && continue
+        value === 1:1 && r.source === nothing && continue
+        d = r.source
+        d isa _ConstantDerivation && Base.issingletontype(typeof(d.make)) || return nothing
+        input = findfirst(c -> c === d.input, constants)
+        input === nothing && return nothing
+        values.fixed[slot] === value || return nothing
+        push!(derived, _DerivedSlot(slot, input, d.make, r.id, only(r.outputs)))
+        lowered.fixed[slot] = values.fixed[slot] = nothing
+    end
+    (; read, derived, lowered, values)
 end
 
-# Whether a program holds a constant that is not one of its plan's `constants`. A
-# lowering step can derive one from bound data, as `_cell_sparse_products` does with
-# the stored rows of a bound sparse factor. It has no slot that a later binding fills,
-# so that binding would compute with the data of the first. Two constants are the same
-# for all data: an index or a dimension written in the kernel, which is its recipe's
-# source, and the one-row axis of a cell (`_cell_scalar_plates`).
-_derives_constant(@nospecialize(recipes::Tuple), constants::Vector{Recipe}) =
-    _any_of(recipes) do r
-        r.op isa _BoundConstant || return false
-        value = r.op.value
-        value isa Int && value === r.source && return false
-        value === 1:1 && r.source === nothing && return false
-        !_any_of(c -> c === r, constants)
+# Rebuild the table entry and its readable recipe from the same result.
+# Non-allocating kernels have no readable recipe table.
+function _refill_derived!(table, lowered, derived, constants)
+    for d in derived
+        input = constants[d.input]
+        value = _runtime_call(d.make, input.op.value)
+        table[d.slot] = value
+        lowered === nothing ||
+            (lowered[d.slot] = _derived_constant(d.id, d.output, input, d.make, value))
     end
+end
 
 # A template key whose bindings take the non-allocating program, chosen by a
 # selecting caller (`_NonallocatingSelection`) before its ordinary program was
@@ -4257,22 +4404,13 @@ function _bound_build(entry::_BoundEntry, @nospecialize(residual),
         nothing : _NonallocatingSelection(selection.select, vectorizations))
     kernel isa NonAllocatingKernel && return _NonallocatingChoice(vectorizations), kernel
     constants = _bound_constants(plan)
-    read = _read_bound_constants(kernel, constants)
-    read === nothing && return nothing, kernel
-    used = constants[read]
-    # Rebinding replaces the constants' values in the constants table and
-    # their readable recipes, so each must fill one position of the recipes,
-    # and no other entry may hold it; the constants table holds the value at
-    # that same position (`_lowering_tables`).
-    lowered = _rebind_table(kernel.lowered_recipes, used)
-    lowered === nothing && return nothing, kernel
-    table = _constants_rebind_table(kernel, lowered.slots, used)
-    table === nothing && return nothing, kernel
+    slots = _bound_tables(kernel.lowered_recipes, kernel.constants, constants)
+    slots === nothing && return nothing, kernel
     kernel = _rebinding_kernel(kernel, vectorizations)
     isempty(constants) && return kernel, kernel
     callables = Any[kernel.callables...]
-    _BoundTemplate(kernel.f, table, callables, kernel.inputs, kernel.outputs, kernel.ast,
-                   lowered, vectorizations, read, length(constants),
+    _BoundTemplate(kernel.f, slots.values, callables, kernel.inputs, kernel.outputs, kernel.ast,
+                   slots.lowered, vectorizations, slots.read, slots.derived, length(constants),
                    _exact_signature(kernel), kernel.simplify), kernel
 end
 
@@ -4313,11 +4451,12 @@ function _bound_rebind(entry::_BoundEntry, template::_BoundTemplate,
     # The key fixes the plan up to its constants; a different count would mean
     # it does not, and the ordinary preparation is the safe answer.
     length(constants) == template.count || return prepare(plan; passes = passes, exemplars)
-    constants = constants[template.read]
-    table = Tuple(_rebound_table(template.constants, Any[c.op.value for c in constants]))
+    used = constants[template.read]
+    table = _rebound_table(template.constants, Any[c.op.value for c in used])
     callables = _executable_callables(template.callables)
-    lowered = _rebound_table(template.lowered, constants)
-    _executed_prepared_kernel(template.f, table, callables, template.inputs,
+    lowered = _rebound_table(template.lowered, used)
+    _refill_derived!(table, lowered, template.derived, constants)
+    _executed_prepared_kernel(template.f, Tuple(table), callables, template.inputs,
                               template.outputs, plan, template.ast, Tuple(lowered),
                               template.exact_signature, template.vectorizations, template.simplify)
 end
@@ -4369,28 +4508,21 @@ end
 function _nonalloc_template(@nospecialize(kernel::NonAllocatingKernel),
                             @nospecialize(recipes::Tuple), constants::Vector{Recipe})
     table = getfield(kernel, :constants)
-    read = _read_bound_constants(recipes, table, constants)
-    read === nothing && return nothing
-    used = constants[read]
-    lowered = _rebind_table(recipes, used)
-    lowered === nothing && return nothing
-    fixed = Any[table...]
-    for (j, slot) in enumerate(lowered.slots)
-        fixed[slot] === used[j].op.value || return nothing
-        fixed[slot] = nothing
-    end
+    slots = _bound_tables(recipes, table, constants)
+    slots === nothing && return nothing
     S = (typeof(kernel)::DataType).parameters[8]
-    _NonallocTemplate(getfield(kernel, :f), _RebindTable(fixed, lowered.slots),
+    _NonallocTemplate(getfield(kernel, :f), slots.values,
                       getfield(kernel, :callables), deepcopy(getfield(kernel, :caches)),
                       getfield(kernel, :cache_apply), getfield(kernel, :inputs),
-                      getfield(kernel, :outputs), getfield(kernel, :ast), read,
+                      getfield(kernel, :outputs), getfield(kernel, :ast), slots.read, slots.derived,
                       length(constants), S)
 end
 
 function _nonalloc_rebind(t::_NonallocTemplate, p::Plan, constants::Vector{Recipe})
     values = Any[c.op.value for c in constants[t.read]]
-    table = Tuple(_rebound_table(t.constants, values))
-    _nonallocating_kernel(t.signature, t.f, table, t.callables, _runtime_call(deepcopy, t.caches)::Tuple,
+    table = _rebound_table(t.constants, values)
+    _refill_derived!(table, nothing, t.derived, constants)
+    _nonallocating_kernel(t.signature, t.f, Tuple(table), t.callables, _runtime_call(deepcopy, t.caches)::Tuple,
                           t.cache_apply, t.inputs, t.outputs, p, t.ast)
 end
 

@@ -781,6 +781,31 @@ end
         @test vectorize(prepare(kernel; bound = (; t, g)); batched = :theta)(thetas) ≈ want
     end
 end
+
+# A program that is an argument can read an earlier result of the borrowed batch: as bound
+# data, or as a global that its source names. The batch then leaves that array as it is.
+const LENT_THETAS, LENT_ROWS = [1.0 2.0; 3.0 4.0], [[1.0, 2.0], [3.0, 5.0]]
+const LENT = vectorize(prepare(rs_read_shared); batched = :theta, reuse = true)
+const LENT_RESULT = LENT(LENT_THETAS, LENT_ROWS, PROGRAM)
+@kernel rs_shifted(x::V, shift::V) = begin y = x .+ shift end
+@kernel rs_shifted_by_global(x::V) = begin y = x .+ LENT_RESULT end
+@testset "a borrowed result that the next call's program reads" begin
+    @test ReactiveKernels._replicated_aliases(PROGRAM(LENT_ROWS[1]), (PROGRAM,))
+    @test !ReactiveKernels._replicated_aliases(zeros(2), (PROGRAM,))
+    other = copy(LENT)
+    bound = other(LENT_THETAS, LENT_ROWS, PROGRAM)
+    for (k, previous, program) in (
+            (other, bound, prepare_nonallocating(rs_shifted; bound = (; shift = bound))),
+            (LENT, LENT_RESULT, prepare_nonallocating(rs_shifted_by_global)))
+        # Without such a program, the next call fills the same array.
+        @test k(LENT_THETAS, LENT_ROWS, PROGRAM) === previous
+        saved = copy(previous)
+        result = k(LENT_THETAS, LENT_ROWS, program)
+        @test result ≈ LENT_THETAS[1, :] .* sum(plus_one(x .+ saved) for x in LENT_ROWS)
+        @test previous == saved && !Base.mightalias(previous, result)
+    end
+end
+
 # A scan of which only one entry is read gives that entry itself.
 @kernel rs_scan_entry(x::V, w::V, s::V, t::Vector{V}) = begin
     y = sum(plate(t) do ti; p = scan(s; init = 0.0) do r, a; (r + a, buffered(a .* w)); end; sum(p[end] .* ti) + sum(buffered(x .* ti)); end)

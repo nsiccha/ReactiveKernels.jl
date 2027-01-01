@@ -42,6 +42,18 @@ function _callee_spec(c::Procedures.External, externals)
     given
 end
 
+# Whether a kernel's module checks nothing but reductions of arrays without
+# entries (`_jax_empty_reduction!`).
+function _checks_only_reductions(source::AbstractString)
+    empties = rstrip(_JAX_EMPTY_REDUCTION)
+    occursin(empties, source) && !_jax_text_checks(replace(source, empties => "", "def _rk_check(" => ""))
+end
+# Such a module with a report that raises the exception `raised` instead, where
+# its scope is made for a branch that runs both arms (`ProceduresJAX.SELECTED_HELPER`).
+_by_arms_source(source::AbstractString, raised::AbstractString) = replace(source, rstrip(_JAX_EMPTY_REDUCTION) =>
+    replace(rstrip(_JAX_EMPTY_REDUCTION), "    _rk_check(valid, message)\n" =>
+        "    if _rk_both_arms:\n        raise " * raised * "\n    _rk_check(valid, message)\n"))
+
 """
     jax_source(procedure::Procedures.Procedure; name = procedure.name, externals = (;),
                static, runtime_checks = :debug_check, doc = nothing) -> JAXSource
@@ -74,8 +86,8 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     uses = _callee_uses(p, static)
     out = IOBuffer()
     println(out, _jax_docstring(_jax_module_docstring(doc, nothing), ""))
-    print(out, ProceduresJAX.jax_prelude())
-    passed, open_calls, total = String[], String[], Procedures.Callee[]
+    kernels = Tuple{Int,Procedures.Callee,String,Bool}[]
+    passed, open_calls, total, reducing = String[], String[], Procedures.Callee[], Procedures.Callee[]
     for (k, callee) in enumerate(Procedures.callees(p))
         c, use = _unmapped(callee, _CalleeUse((), ()))
         use = uses[c]
@@ -86,17 +98,31 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
             continue
         end
         source = _in_module_function(spec, use, runtime_checks)
-        _jax_text_checks(source) || occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source) || push!(total, callee)
-        println(out, "\n\ndef _kernel_$k():\n    \"\"\"The kernel `", Procedures.callee_name(c), "`, in a scope of its own.\"\"\"")
-        for line in split(chomp(source), '\n')
-            println(out, isempty(line) ? "" : "    " * line)
-        end
-        println(out, "\n    return kernel\n\n\n_callee_$k = _kernel_$k()")
+        loops = occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source)
+        reduces = !loops && _checks_only_reductions(source)
+        reduces && push!(reducing, callee)
+        loops || !reduces && _jax_text_checks(source) || push!(total, callee)
+        push!(kernels, (k, c, source, reduces))
         push!(passed, "_callee_$k")
     end
     doc = "Compute " * join(("`$n`" for n in p.output_names), ", ") * "." *
         (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".")
-    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total)
+    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total, reducing)
+    helpers(code) = ProceduresJAX.selected_names(code, name)
+    selected = occursin(helpers(" = _selected("), text)
+    selected && print(out, "from contextvars import ContextVar as _ContextVar\n")
+    print(out, ProceduresJAX.jax_prelude())
+    selected && print(out, "\n", helpers(ProceduresJAX.SELECTED_HELPER))
+    for (k, c, source, reduces) in kernels
+        both = selected && reduces
+        println(out, "\n\ndef _kernel_$k(", both ? "_rk_both_arms=False" : "", "):\n    \"\"\"The kernel `",
+                Procedures.callee_name(c), "`, in a scope of its own.\"\"\"")
+        for line in split(chomp(both ? _by_arms_source(source, helpers("_NoEntries")) : source), '\n')
+            println(out, isempty(line) ? "" : "    " * line)
+        end
+        println(out, "\n    return kernel\n\n\n_callee_$k = ",
+                both ? helpers("_by_arms") * "(_kernel_$k(), _kernel_$k(True))" : "_kernel_$k()")
+    end
     print(out, "\n\n", text)
     JAXSource(String(take!(out)), [JAXFunction(String(name),
         Pair{String,Any}[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)],
@@ -108,7 +134,9 @@ function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)
     length(have) == length(use.types) || throw(Procedures.ProcedureError("a kernel with the inputs ", have, " is called with ", length(use.types), " values"))
     fixed = Tuple(n for (n, k) in zip(have, use.known) if k)
     want = Tuple(spec.want_names)
-    source = jax_source(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
+    source = task_local_storage(_JAX_METHOD_KERNEL_KEY, true) do
+        jax_source(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
+    end
     # A `from __future__` line is legal only at the start of a file.
     replace(source.text, r"^from __future__ import .*\n"m => "")
 end

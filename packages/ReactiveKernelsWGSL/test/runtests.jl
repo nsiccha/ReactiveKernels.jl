@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"
 const FILES = [
     "test_wgsl_package.jl",
     "test_wgsl.jl",
+    "test_wgsl_list_aliases.jl",
     "test_wgsl_precision.jl",
     "test_wgsl_pairs.jl",
     "test_wgsl_specialfunctions.jl",

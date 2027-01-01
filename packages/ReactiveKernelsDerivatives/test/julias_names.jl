@@ -158,6 +158,8 @@ function see_all!(found, m, g)
 end
 "Whether a method for `f` with operands of these `types` would take the place of Julia's own, which does not come back afterwards before Julia 1.12."
 takes_julias_place(f, types) = VERSION < v"1.12" && hasmethod(f, Tuple{types...}) && which(f, Tuple{types...}).sig == Tuple{typeof(f),types...}
+"Whether `@kernel` refused a write into `q`. A `copy` of the author's may give the array itself, so what it gives is not written into."
+refuses_a_write(e) = e isa ArgumentError && startswith(e.msg, "@kernel: ") && occursin("` writes into `q`, an input of the kernel.", e.msg)
 "Every variant of `line` with its verdict. The line as it stands is no variant."
 function variants(line)
     m = a_module()
@@ -175,7 +177,11 @@ function variants(line)
         # `nameof(:)` is `Colon`, a type of Julia's, and `Colon(xs...) = …` alone adds a constructor to that from Julia 1.12 on, which stays.
         try Core.eval(own, :(function $name end)); Core.eval(own, :($name(xs...) = $other($f(xs...)))); Core.eval(own, :(using LinearAlgebra)); name === :sin || Core.eval(own, :(by_entry(x) = sin(x) * x)) catch; continue end
         late(getglobal, own, name) === f && error("this module has no `", name, "` of its own, but a method for Julia's")
-        k, p = a_kernel(own, line)
+        k, p = try a_kernel(own, line) catch e
+            name === :copy && refuses_a_write(e) || rethrow()
+            push!(rows, "own `copy`" => :refused)
+            continue
+        end
         push!(rows, "own `$name`" => verdict(k, p))
     end
     g = try gradient_of(kernel) catch e
@@ -221,7 +227,7 @@ function variants(line)
 end
 
 # These lines are refused as they stand.
-const REFUSED_AS_THEY_STAND = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
+const REFUSED_AS_THEY_STAND = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
 # Before the first method is added: Julia 1.10 and 1.11 need not infer a function again as before when its method, of unknown type, is gone.
 @testset "each line as it stands: $line" for line in strip.(NAMED_LINES)
@@ -232,6 +238,15 @@ end
         # `v` says what is wrong, if something is.
         @test (what, v) in ((what, :right), (what, :refused), (what, :throws))
     end
+end
+# The way out for an author whose own `copy` makes `@kernel` refuse such a line: they name Julia's.
+@testset "a kernel that writes into `Base.copy(q)`, in a module with its own `copy`" begin
+    own = Module(:Named)
+    Core.eval(own, :(import ReactiveKernels: @kernel))
+    Core.eval(own, :(function copy end))
+    Core.eval(own, :(copy(xs...) = $other($copy(xs...))))
+    Core.eval(own, :(using LinearAlgebra))
+    @test verdict(a_kernel(own, "(x = Base.copy(q); x .+= q; x .*= 2.0; sum(x .* q))")...) === :right
 end
 
 # Julia's own functions call these: `cosh` runs `exp`, and `x^-1` in the text `inv`. A method of the author's for one of them changes what

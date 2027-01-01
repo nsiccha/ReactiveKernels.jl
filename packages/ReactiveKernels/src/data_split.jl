@@ -264,7 +264,8 @@ end
 # version has for them.
 const _SPLIT_CALLING_BUILTINS = Tuple(getglobal(Core, name) for name in
     (:_apply_iterate, :_apply_pure, :_call_latest, :_call_in_world, :_call_in_world_total, :invokelatest,
-     :invoke_in_world, :invoke, :modifyfield!, :modifyglobal!, :memoryrefmodify!) if isdefined(Core, name))
+     :invoke_in_world, :invoke, :modifyfield!, :modifyglobal!, :modifyglobal_partition, :memoryrefmodify!)
+    if isdefined(Core, name))
 
 # Whether `x` is an argument of the call or storage inside one. A value that
 # reaches itself again adds nothing.
@@ -401,7 +402,7 @@ function _sorted_partitions(spec::KernelSpec)
     any(r -> r.op isa _PartitionTable, g.recipes) || return spec
     recipes = Recipe[r.op isa _PartitionTable ? Recipe(r.id, r.inputs, r.outputs, _PartitionOrder(), r.cost,
         r.cse_key, r.effectful, r.source) : r for r in g.recipes]
-    h = Graph(copy(g.values), recipes, copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks))
+    h = _graph_copy(g; recipes)
     KernelSpec(h, getfield(spec, :ports), getfield(spec, :port_order), getfield(spec, :have_names),
                getfield(spec, :want_names), nothing)
 end
@@ -452,6 +453,15 @@ function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want,
             spec = KernelSpec(g, getfield(spec, :ports), getfield(spec, :port_order),
                               getfield(spec, :have_names), getfield(spec, :want_names), nothing)
         end
+    end
+    # The prepared values can hold all that reads a data input. The functions then run its
+    # check if it needs a varying input too (`InputCheck.owed`).
+    checked = plan(g; have = haves, want = wants)
+    owing = _owe_checks(checked, bound)
+    if owing !== checked
+        g = owing.graph
+        spec = KernelSpec(g, getfield(spec, :ports), getfield(spec, :port_order),
+                          getfield(spec, :have_names), getfield(spec, :want_names), nothing)
     end
     bind!(found) = (union!(bound, found); _each(id -> Emission.split_bind!(judge, id), found))
     ids = ValueId[]

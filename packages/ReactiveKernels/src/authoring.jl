@@ -166,12 +166,19 @@ reading entries would hide those reads. `f` is a function bound to a global
 name, which the generated code calls (it prints in `code_expr`).
 
 A cut computes the values `args` name even when nothing it returns needs them,
-when it can compute them from its boundary. A split plan (bound data, a
-partition's prefix and residual, `vectorize`'s shared work) runs the check on
-the side that reads the input. A graph derived from this one (a query's cell
-or partition graph, `compose`, `rename`, a call of this kernel inside another)
-keeps the check on the same value, and runs it in each cut that takes that
-value as an input.
+when it can compute them from its boundary. Where `input` is bound, the check runs
+once when the data is bound, or at each call if one of its other arguments is
+given there. Another split plan (a partition's prefix and residual,
+`vectorize`'s shared work, [`data_split`](@ref)) runs the check on the side that
+reads the input, or on the other side if only that one has all arguments. A graph
+derived from this one (a query's cell or partition graph, `compose`, `rename`)
+keeps the check on the same value, and runs it in each cut that takes that value as
+an input.
+
+A call of this kernel inside another runs the check on what the call gives `input`,
+computed there or not, at every call: also in each cell of a plate and each step of a
+scan. Where they all give it the same arguments, it runs once ahead of them. A plate or
+scan without cells or steps makes no call and runs no check.
 
 ReactiveKernelsPPL checks that a model's packed point holds its binding's
 packed total: `input_check!(spec, :unconstrained, _ppl_check_packed,
@@ -249,7 +256,7 @@ Base.copy(callable::_KernelSignatureCallable{<:BorrowedBatchedKernel}) =
 Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
     _KernelSignatureCallable(copy(callable.target), callable.signature)
 
-@inline function (callable::_KernelSignatureCallable)(args...; kwargs...)
+@inline function (callable::_KernelSignatureCallable)(args::Vararg{Any,N}; kwargs...) where {N}
     _kernel_signature_invoke(callable, args, NamedTuple(kwargs))
 end
 
@@ -470,11 +477,31 @@ Base.@nospecializeinfer function _kernel_add!(graph::Graph,
                       @nospecialize(ins), @nospecialize(outs), @nospecialize(op),
                       cost, cse_key, effectful,
                       source = _NO_KERNEL_SOURCE, destructured::Bool = false)
-    destructured && length(outs) == 1 || return _add_recipe!(
-        graph, ins, outs, op, cost, cse_key, effectful, source)
+    if op isa _CheckedCells
+        _add_cell_checks!(graph, ins, op)
+        op = op.op
+    end
+    destructured && length(outs) == 1 || return _scan_fills_other_type(op, outs) ?
+        _kernel_add_converted!(graph, ins, only(outs), op, cost, cse_key, effectful, source) :
+        _add_recipe!(graph, ins, outs, op, cost, cse_key, effectful, source)
     whole = value!(graph, gensym(:destructured_value), Any)
     _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
     _kernel_add_first!(graph, whole, only(outs))
+end
+
+# A `scan` fills an `Array`, its rows in the array its result is assigned to.
+# Where no `Array` has the declared type of that result, as in `p::T = scan(…)`
+# for an author's array type `T`, the scan gets a value of its own and `p` is
+# assigned the finished array: `T`'s conversion reads it whole, once.
+_scan_fills_other_type(@nospecialize(op), @nospecialize(outs)) =
+    op isa _AuthoredScanOp && length(outs) == 1 &&
+    (T = _assigned_type(only(outs)); T isa Type && typeintersect(T, Array) === Union{})
+
+Base.@nospecializeinfer function _kernel_add_converted!(graph::Graph, @nospecialize(ins),
+        output::Value, @nospecialize(op), cost, cse_key, effectful, @nospecialize(source))
+    whole = value!(graph, gensym(:scan_result), Any)
+    _add_recipe!(graph, ins, (whole,), op, cost, cse_key, effectful, source)
+    _add_recipe!(graph, (whole,), (output,), identity, 1.0, nothing, false, whole.name)
 end
 
 # Element `i` of `(a, b, …) = value`: what Julia's lowering binds through
@@ -1031,7 +1058,7 @@ Base.@nospecializeinfer function _kernel_add!(
     end
     # The child's input checks follow its values: one runs in a cut that takes
     # the caller's actual as an input.
-    _kernel_clone_checks!(graph, cloned, child_graph)
+    _kernel_clone_checks!(graph, cloned, child_graph; called = child_have)
     if guarded
         body = Any[]
         for r in child_graph.recipes, v in r.outputs
@@ -2516,11 +2543,12 @@ end
 # path, so argument lifting and child-value lifting have one graph boundary.
 # `scoped` are the names the enclosing loops, generators, closures and `let`
 # blocks bind: a callee one of them names is that value, as in Julia, and
-# never the module's graph of the same name.
+# never the module's graph of the same name. So is `Mod.child` where one of them, or a
+# caller port, is named `Mod`.
 function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
-    callee isa Symbol && (callee in locals || callee in scoped) && return nothing
+    (_native_callee_shadowed(callee, locals) || _native_callee_shadowed(callee, scoped)) && return nothing
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated === nothing ?
         (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing) : generated
@@ -3100,11 +3128,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # application.  Resolve the object and endpoint while the macro expands,
     # retarget its implicit owner signature to the caller ports, and let the
     # established nested-KernelSpec splicer clone the complete endpoint graph.
+    # An input or a local name hides an object of its name, as in Julia.
     if ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
+        hidden(object) = _native_callee_shadowed(object, locals) || _native_callee_shadowed(object, scoped)
         if callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
                 callee.args[2] isa QuoteNode && !(callee.args[1] isa Expr &&
-                callee.args[1].head === :call) && !(_symbol_in(callee.args[1], scoped))
+                callee.args[1].head === :call) && !hidden(callee.args[1])
             object = _kernel_resolve_binding(mod, callee.args[1])
             name = callee.args[2].value
             if object isa Union{KernelObjectSpec,_KernelObjectSkeleton} &&
@@ -3123,7 +3153,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         end
         if callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[1] isa Expr && callee.args[1].head === :call &&
-           callee.args[2] isa QuoteNode && !(_symbol_in(callee.args[1].args[1], scoped))
+           callee.args[2] isa QuoteNode && !hidden(callee.args[1].args[1])
             constructor = callee.args[1]
             object = _kernel_resolve_binding(mod, constructor.args[1])
             endpoint_name = callee.args[2].value
@@ -3811,6 +3841,8 @@ function _kernel_authored_plate_expr(rhs, mod,
     operation = Expr(:call, GlobalRef(@__MODULE__, :_kernel_authored_plate),
                      cell.spec,
                      Expr(:call, GlobalRef(Base, :Val), QuoteNode(Tuple(atomic))))
+    numbers = Int[i for i in eachindex(formals) if !(i in atomic) && formals[i] in shared]
+    isempty(numbers) || push!(operation.args, Expr(:call, GlobalRef(Base, :Val), QuoteNode(Tuple(numbers))))
     (; arguments, operation, inferred = cell.inferred, atomic = Tuple(atomic),
        materialized_arguments)
 end
@@ -4052,13 +4084,18 @@ function _kernel_bind_child_arguments!(bindings, ex::Expr, mod, any_child::Bool 
 end
 
 Base.@nospecializeinfer function _kernel_authored_plate(
-        @nospecialize(spec::KernelSpec), @nospecialize(atomic::Val))
+        @nospecialize(spec::KernelSpec), @nospecialize(atomic::Val), @nospecialize(numbers::Val = Val(())))
+    A = _val_parameter(atomic)
+    # A number is the same in every cell, whether the plate passes it with `Ref` or not.
+    shared = union(A, _val_parameter(numbers))
+    spec, checks = _shared_cell_checks(spec, shared)
     # Store the graph's operation boundary explicitly: an expanded nested
     # region can coincidentally have the same table length as its parent DAG.
     # Length equality alone does not establish one operation per recipe.
     p = _plate_cell_plan(plan(spec))
+    p = _checked_cell_values(p, (canon_id(p.graph, p.have[k].id) for k in shared))
     kernel = _prepare(p, _lower_with_ops(p; inline_embedded = false)...)
-    _authored_plate_op(kernel, _val_parameter(atomic))
+    _checked_cells(_authored_plate_op(kernel, A), setdiff(eachindex(p.have), shared), checks)
 end
 
 # The chosen plan of a plate cell, with each multi-output recipe (an authored
@@ -4071,18 +4108,20 @@ end
 function _plate_cell_plan(p::Plan)
     any(r -> length(r.outputs) > 1, p.recipes) || return p
     g = p.graph
-    graph = Graph(copy(g.values), copy(g.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-        copy(g.aliases), g.version, nothing, copy(g.checks))
+    graph = _graph_copy(g; own_producers = true)
     recipes = Recipe[]
     for r in p.recipes
-        if length(r.outputs) == 1
+        # A region is lowered with all its results, and a pass can put one into the plan alone.
+        if length(r.outputs) == 1 || _region_arms(r.op) !== nothing
             push!(recipes, r)
             continue
         end
-        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        # The graph's recipe itself, or one that a pass put in its place in the plan alone:
+        # over copies of its inputs (`_owned_inputs`), or reading the parts of it that bound
+        # data alone gives (`_partial_split_recipes`, `_partial_speculate_recipes`). `root`
+        # takes the inputs that it has in the plan.
         known = get(graph.recipes, r.id, nothing)
-        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
+        known isa Recipe && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,
@@ -4281,8 +4320,13 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _as_inner_program(_scan_split_shared, _prepare_inner(spec), A, H)
-    _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
+    count = length(inputs(spec))
+    # The carry and the outputs so far differ between steps, although they are whole values.
+    shared = Int[i for i in 2:(count - H) if i in A]
+    spec, checks = _shared_cell_checks(spec, shared)
+    kernel = _as_inner_program(_scan_split_shared, _prepare_step(spec, shared), A, H)
+    _checked_cells(_AuthoredScanOp{typeof(kernel),A,I,H}(kernel),
+                   Int[i for i in 2:count if !(i in A)], checks)
 end
 
 # The prepared scan step with each recipe that reads a step-varying value (the
@@ -5466,8 +5510,9 @@ function _kernel_owned_defaults(ex, mod)
     ex isa Expr || return ex
     if ex.head === :->
         parameters, value = ex.args
-        return isempty(parameters.args) || !(value isa Expr) ? ex :
-            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), ex, QuoteNode(ex), QuoteNode(mod))
+        closure = _statement_locals(ex, mod)
+        return isempty(parameters.args) || !(value isa Expr) ? closure :
+            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), closure, QuoteNode(ex), QuoteNode(mod))
     end
     Expr(ex.head, Any[_kernel_owned_defaults(arg, mod) for arg in ex.args]...)
 end
@@ -5481,7 +5526,8 @@ function _kernel_source_functions(ex, mod)
     # A branch arm's graph is complete construction code of its own.
     _kernel_is_branch_arm_graph(ex) && return ex
     ex.head === :-> && return Expr(:call,
-        GlobalRef(@__MODULE__, :_kernel_source_function), ex, QuoteNode(ex), QuoteNode(mod))
+        GlobalRef(@__MODULE__, :_kernel_source_function), _statement_locals(ex, mod),
+        QuoteNode(ex), QuoteNode(mod))
     Expr(ex.head, Any[_kernel_source_functions(arg, mod) for arg in ex.args]...)
 end
 
@@ -5506,7 +5552,7 @@ Base.@nospecializeinfer function _kernel_captures(@nospecialize(f), source::Expr
         name in mentioned || continue
         push!(names, name)
         push!(values, value)
-        push!(types, value isa Type ? Type{value} : typeof(value))
+        push!(types, Core.Typeof(value))
     end
     allunique(names) || throw(ArgumentError(string("@kernel: a statement reads two variables that are both written `",
         first(name for name in names if count(==(name), names) > 1), "`. Give one of them another name.")))
@@ -6171,7 +6217,8 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
     if rhs isa Expr && rhs.head === :call && !isempty(rhs.args)
         callee = rhs.args[1]
         args = rhs.args[2:end]
-        callee_is_port = callee isa Symbol && callee in known
+        # Also `Mod.child` where `Mod` names a port: the call goes through that value.
+        callee_is_port = _native_callee_shadowed(callee, known)
         generated_spec = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
         resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
                    _kernel_resolve_binding(mod, callee) : generated_spec
@@ -6193,7 +6240,11 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
             _runtime_expansion() !== nothing && return resolved
             return generated_spec === nothing ? callee : generated_spec
         end
-        if callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
+        # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
+        # that kernel, as its name alone would be. As the source of a call they hid its program
+        # and its stored arrays from the caller.
+        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
+        if (named || callee isa PreparedKernel || resolved isa PreparedKernel) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&
            length(args) == length(deps) &&
@@ -6894,7 +6945,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     callee = rhs.args[1]
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated isa KernelSpec ? generated :
-           (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing)
+           (mod isa Module && !_native_callee_shadowed(callee, known) ? _kernel_resolve_binding(mod, callee) : nothing)
     spec isa KernelSpec || return deps
     signature = getfield(spec, :call_signature)
     signature isa _KernelEndpointCallSignature || return deps
@@ -7399,16 +7450,20 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                         branch_arm_specs = nothing, authored_declarations = nothing,
-                        converted_argument = nothing, authored_order::Bool = false)
+                        converted_argument = nothing, authored_order::Bool = false,
+                        copy_checks = nothing)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
+    declared_writes = nothing
     if authored_order
+        copy_checks === nothing && (copy_checks = Dict{Symbol,String}())
         given = Set{Symbol}(first(f) for f in signature_inputs)
-        _kernel_check_cell_bodies(block, mod, given)
-        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod, authored_declarations)
+        _kernel_check_cell_bodies(block, mod, given, copy_checks)
+        declared_writes = _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block],
+                                               mod, authored_declarations, copy_checks)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -7710,6 +7765,16 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # authored order. Repeated annotations are checked by `_kernel_declare!` so
     # incompatible declarations fail during construction with their real types.
     prelude = Any[]
+    if copy_checks !== nothing
+        for (f, msg) in copy_checks
+            # Runtime construction has explicit bindings instead of lexical variables.
+            scope = _runtime_expansion()
+            reader = scope === nothing ? Expr(:->, Expr(:tuple), f) : nothing
+            owner = scope !== nothing && haskey(scope.bindings, f) ? nothing : mod
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_copy_binding))(
+                $f, $(QuoteNode(f)), $reader, $(QuoteNode(owner)), $msg)))
+        end
+    end
     for name in port_order
         type_exprs = isempty(annotations[name]) ? Any[GlobalRef(Core, :Any)] :
                      annotations[name]
@@ -7723,6 +7788,15 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
                 $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
                 $declaration, $(label...))))
+        end
+    end
+    if declared_writes !== nothing
+        # Use the declaration the graph already has. Never evaluate an
+        # annotation again or infer a type by running the author's code.
+        for (alias, msg) in declared_writes
+            haskey(authored_types, alias.port) && haskey(port_indices, alias.port) || continue
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_declared_write))(
+                $(alias.callee), $(QuoteNode(alias.operation)), $port_values_var[$(port_indices[alias.port])], $msg)))
         end
     end
     for name in have_names
@@ -7999,13 +8073,22 @@ end
 # name already has a producer. Introduce the synthetic result assignment
 # only after the discriminators have rejected the stateful paths.
 function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::Bool)
-    # Julia wraps the RHS of `f(x) = expr` in a two-item block containing a
-    # LineNumberNode and `expr`. An explicit `begin ... end` has its own inner
-    # line marker/statements and stays on the established graph-body path.
+    # Julia wraps the RHS of `f(x) = expr` in a block of a LineNumberNode and
+    # `expr`. An explicit `begin ... end` has its own inner line marker/statements
+    # and stays on the established graph-body path. From 1.14 on an `expr` that
+    # starts on a later line than `=` has a second marker too. A `begin` block of
+    # one value parses to the same `Expr` there, so it is the result as well.
     short_form || return body
-    body isa Expr && body.head === :block && length(body.args) == 2 &&
-        _kernel_is_line(body.args[1]) || return body
-    result = body.args[2]
+    body isa Expr && body.head === :block || return body
+    parsed_alike = VERSION >= v"1.14-"
+    markers = length(body.args) - 1
+    markers == 1 || (parsed_alike && markers == 2) || return body
+    all(_kernel_is_line, @view body.args[1:markers]) || return body
+    result = last(body.args)
+    # No value starts with `@recipe`, so a lone one stands in a `begin` block and is
+    # a statement of the graph. A block can be the value: a definition built as an
+    # expression has one where it interpolates its body.
+    parsed_alike && _kernel_recipe_wrapper(result) && return body
     # Preserve the pre-existing compact graph forms `f(x) = (y = rhs)` and
     # `f(x) = (x::T)`. Expression-result sugar applies to value expressions.
     result isa Expr && (result.head === :(=) || result.head === :return ||
@@ -8142,7 +8225,9 @@ Recipe metadata uses the compact form
 
     @recipe (cost = 1.2, cse_key = :combined) (a::T, b::T) = combined(u)
 
-All recipe bodies resolve and capture names in the caller's scope. The macro
+Recipe bodies capture names they only read in the caller's scope. A variable
+assigned in a statement or argument default is local to that invocation, even
+when a variable of the same name surrounds the kernel definition. The macro
 only constructs closures and graph metadata; recipe bodies run only when a
 prepared kernel is invoked.
 
@@ -8195,7 +8280,8 @@ end
 
 function _kernel_stateless_definition(ex, definition, mod)
     name, inputs, call_signature, positional_names, signature, block = definition
-    _check_default_arguments(signature, mod)
+    copy_checks = Dict{Symbol,String}()
+    _check_default_arguments(signature, mod, copy_checks)
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))
@@ -8214,7 +8300,7 @@ function _kernel_stateless_definition(ex, definition, mod)
         call_signature = _kernel_source_functions(call_signature, mod)
     end
     _kernel_expand(stateless_body, inputs, call_signature, mod;
-                   authored_declarations, authored_order = true)
+                   authored_declarations, authored_order = true, copy_checks)
 end
 
 """
@@ -8521,7 +8607,7 @@ _kernel_shaped(::Nothing, kernel) = kernel
 _kernel_shaped(::_KernelWantShape{S,N}, kernel) where {S,N} =
     _ShapedKernel{S,N,typeof(kernel)}(kernel)
 
-@inline (kernel::_ShapedKernel)(args...; kwargs...) =
+@inline (kernel::_ShapedKernel)(args::Vararg{Any,N}; kwargs...) where {N} =
     _kernel_shaped_call(kernel, args, NamedTuple(kwargs))
 @inline _kernel_shaped_call(kernel::_ShapedKernel, args, ::NamedTuple{()}) =
     _kernel_shape_result(kernel, kernel.target(args...))
@@ -9123,12 +9209,13 @@ end
 # A call's check names the values of that call, so a result that `merge`
 # replaced (`old`) stays the call's own.
 function _kernel_clone_checks!(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph,
-                               old::Dict{ValueId,Value} = Dict{ValueId,Value}())
+                               old::Dict{ValueId,Value} = Dict{ValueId,Value}(); called = ())
     for c in source.checks
         f = c.f isa _AuthoredCallCheck ?
             typeof(c.f)(Tuple(_input_list(v -> get(old, v.id, mapped[v.id]), c.f.body))) : c.f
         push!(graph.checks, InputCheck(mapped[c.input].id, f,
-            map(a -> a isa Value ? mapped[a.id] : a, c.args)))
+            map(a -> a isa Value ? mapped[a.id] : a, c.args), c.owed,
+            c.called || canon_id(source, c.input) in called))
     end
     graph
 end
@@ -9532,4 +9619,5 @@ _record_field_pair(read) = throw(ArgumentError(
     "a record field is `field => port` or a port name; got $(repr(read))"))
 
 include("constructor_scopes.jl")
+include("statement_locals.jl")
 include("kernel_constructors.jl")

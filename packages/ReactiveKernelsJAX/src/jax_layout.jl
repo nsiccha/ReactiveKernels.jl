@@ -132,6 +132,9 @@ def _rk_grouped_plate(cell, in_axes, args, padded, rows, layout):
         return whole(*args)
     # The plate's own shapes: every layout returns them, whatever its widths.
     shapes = jax.eval_shape(lambda: whole(*args))
+    if jax.tree_util.tree_leaves(shapes)[0].shape[0] != layout.order.shape[0]:
+        # The layout is of prepared rows, here one row that the plate repeats.
+        return whole(*args)
     parts = []
     for members, width in zip(layout.units, layout.widths):
         group = [a if axis is None else jax.tree_util.tree_map(lambda leaf: leaf[members], a)
@@ -541,6 +544,22 @@ def _rk_checked_result(failed, error, result):
     return result
 """
 
+# In a `runtime_checks = :nan` module with a check in a scan that a subject's
+# checkpoint contains, the pass for the gradient runs that check outside the density's own
+# `checkify`. The value of a failed chain is then an ordinary number, or NaN where the
+# density gives -inf. So the density alone reports for the failed chains. It is evaluated
+# only where a chain failed. A failure that only the derivative has makes the value NaN.
+const _JAX_STATUS_CHAINS = """
+def _rk_status_chains(density, positions):
+    error, (values, grads) = jax.vmap(checkify.checkify(jax.value_and_grad(density)))(positions)
+    failed = error.has_error()
+    def reported():
+        alone = jax.vmap(density)(positions)
+        derivative = jnp.where(jnp.isfinite(values), jnp.nan, values)
+        return jnp.where(failed, jnp.where(jnp.isfinite(alone), derivative, alone), values)
+    return jax.lax.cond(jnp.any(failed), reported, lambda: values), grads
+"""
+
 function _jax_gradient_binding!(mod, bodies, functions, layout)
     name = _jax_identifier(mod.used, :bind_gradient)
     batch = _jax_param_name(mod.used, :_rk_batched_gradient; stable=false)
@@ -550,6 +569,10 @@ function _jax_gradient_binding!(mod, bodies, functions, layout)
         _jax_module_helper!(mod, "_rk_checked_chains", _JAX_CHECKED_CHAINS)
         batched = "_rk_checked_chains(" * per_chain * ", positions)"
         result = "_rk_checked_result(*" * result * ")"
+    elseif _jax_runtime_checks() === :nan && _jax_checkified(mod) &&
+           haskey(mod.helper_names, (:checked_subject_scan,))
+        _jax_module_helper!(mod, "_rk_status_chains", _JAX_STATUS_CHAINS)
+        batched = "_rk_status_chains(lambda p: density(p, **data), positions)"
     end
     push!(bodies, rstrip(replace(_JAX_BIND_GRADIENT, "def bind_gradient(" => "def " * name * "(",
         "_BATCHED_GRADIENT(positions)" => batched, "_BOUND_RESULT" => result,
@@ -572,9 +595,10 @@ function _jax_layout_arguments(ctx::_JaxContext, inputs, mapped, ragged)
     for (i, v) in enumerate(inputs)
         if ragged[i]
             if mapped[i] && _jax_ragged(v.T) && !_jax_tuple_valued(v.T) && eltype(eltype(v.T)) <: Number
-                key = get(ctx.scope.prepared_keys, v.extent::String, nothing)
-                if key === nothing
-                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, v.extent), nothing)
+                key = _jax_rows_key(ctx, v.extent::String)
+                for rows in _jax_row_names(ctx, v.extent)
+                    key === nothing || break
+                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, rows), nothing)
                 end
                 push!(found, (position, key))
             end
@@ -593,7 +617,7 @@ function _jax_layout_row(ctx::_JaxContext, (lengths, selector), params, args, ax
     j = findfirst(==(selector), params)
     (i === nothing || j === nothing || max(i, j) > length(args)) && return nothing
     axes[i] == "None" && axes[j] == "0" || return nothing
-    rows = get(ctx.scope.prepared_keys, args[i], nothing)
+    rows = _jax_rows_key(ctx, args[i])
     index = get(ctx.scope.prepared_keys, args[j], nothing)
     rows === nothing || index === nothing ? nothing : (rows, index)
 end

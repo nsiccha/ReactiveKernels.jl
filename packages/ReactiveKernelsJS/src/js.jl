@@ -529,6 +529,23 @@ function _rk_gather(x, index) {
   for (let k = 0; k < index.length; k++) y[k] = x[Number(index[k]) - 1];
   return y;
 }""", [:JuliaError]),
+    :_rk_gather_matrix => ("""
+function _rk_gather_matrix(x, index) {
+  const rows = index.length, cols = _rk_ncols(index), z = new Array(rows);
+  for (let i = 0; i < rows; i++) {
+    const at = index[i], row = new Array(cols);
+    for (let j = 0; j < cols; j++) {
+      const k = at[j];
+      if (!(k >= 1 && k <= x.length))
+        throw new JuliaError("BoundsError", "attempt to access " + x.length + "-element array at index [[" +
+          index.map((r) => Array.from(r).join(" ")).join("; ") + "]]");
+      row[j] = x[k - 1];
+    }
+    z[i] = row;
+  }
+  if (rows === 0) z.cols = cols;
+  return z;
+}""", [:JuliaError, :_rk_ncols]),
     :_rk_extremum => ("""
 function _rk_extremum(pick, x, empty) {
   if (x.length === 0) throw empty();
@@ -893,12 +910,15 @@ _js_position(T) = T isa DataType && T <: CartesianIndex && isconcretetype(T)
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
+# The columns or rows of a matrix, `eachcol(m)` and `eachrow(m)`, as a plate reads them.
+_js_isslices(v) = v isa _JsStruct && (v.T === eachcol || v.T === eachrow)
 _js_plate_axis(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v) || _js_isslice(v) ||
-    _js_isrange(v) || (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
+    _js_isslices(v) || _js_isrange(v) || (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
 _js_plate_length(mod, v) = _js_isrange(v) ? _js_range_length(v) :
     _js_vector_view(v) ? _js_range_length(v.fields[2]) :
     _js_gather_view(v) ? v.fields[2].code * ".length" :
-    _js_isslice(v) ? _js_slice_length(mod, v) : v.code * ".length"
+    _js_isslice(v) ? _js_slice_length(mod, v) :
+    _js_isslices(v) ? _js_slices_length(mod, v) : v.code * ".length"
 
 # A range is read through its first element, last element and length. A range
 # known while translating (`for _ in 1:60` in a helper) is read as literals; a
@@ -1011,6 +1031,8 @@ mutable struct _JsIR
     sparams::Core.SimpleVector     # the method's static parameters (`where T`)
     labels::Dict{Int,String}       # unique within the enclosing JS function
     read::Vector{String}           # the code of the current statement's operands that may raise
+    set::Dict{Int,String}          # slots that may be unassigned where they are read => the flag that they have a value
+    unset::Dict{Int,Vector{Int}}   # statement => the slots it reads that may be unassigned there
 end
 
 # Julia 1.10's typed code reads a slot of narrowed type as a `TypedSlot`.
@@ -1414,6 +1436,16 @@ end
 function _js_statement!(ir::_JsIR, i, st)
     mod = ir.fn.mod
     T = _js_ssatype(ir, i)
+    _js_check_set!(ir, i)
+    if st isa Core.NewvarNode
+        # A local of a loop's body has no value at the start of each pass.
+        if haskey(ir.set, st.slot.id) && _js_repeats(ir.ci, i)
+            _js_flush!(ir)
+            _js_line!(ir.fn, ir.set[st.slot.id] * " = false;")
+        end
+        ir.ssa[i] = _js_static(nothing)
+        return
+    end
     _js_in_order!(ir, st)
     _js_keep_operands!(ir, st)
     start = length(ir.fn.lines)
@@ -1428,6 +1460,10 @@ function _js_statement!(ir::_JsIR, i, st)
         n = lhs isa Core.SlotNumber ? lhs.id : _js_error(mod, "assignment to `", lhs, "`")
         isempty(ir.slot_names[n]) || isempty(ir.pending) && (v = _js_keep!(ir, v))
         _js_assign_slot!(ir, n, v)
+        if haskey(ir.set, n) && !_js_noreturn(ir.ci, i)
+            _js_flush!(ir)  # an `@isdefined` before this one reads the flag as it was
+            _js_line!(ir.fn, ir.set[n] * " = true;")
+        end
         ir.ssa[i] = v
         return
     end
@@ -1603,7 +1639,10 @@ function _js_expr!(ir::_JsIR, i, ex, T)
     elseif ex.head in (:enter, :leave, :pop_exception)
         _js_error(mod, "try/catch has no JavaScript translation")
     elseif ex.head === :isdefined
-        return _js_static(true)
+        # `@isdefined(a)`: the flag of a local that may have no value here.
+        T isa Core.Const && return _js_static(T.val)
+        flag = get(ir.set, _js_isdefined_slot(ex), nothing)
+        return flag === nothing ? _js_static(true) : _js_rt(flag, Bool)
     elseif ex.head === :throw_undef_if_not
         return _js_static(nothing)
     end
@@ -1621,7 +1660,12 @@ function _js_foldable(fv, args)
     # Int64s (beyond JS Number's 2^53 limit), and literal calls emit the
     # Threefry runtime consistently with `cpp_source` and `jax_source`.
     _js_random_primitive(f) && return false
-    f isa Core.Builtin && return true
+    # These hand their arguments to a function, whose effects are theirs.
+    f === Core._apply_iterate && return length(args) >= 2 &&
+        (items = _js_splatted(args[3:end]); items !== nothing && _js_foldable(args[2], items))
+    f === invoke && return length(args) >= 2 && _js_foldable(args[1], args[3:end])
+    f isa Core.Builtin && return f === applicable ||
+        Core.Compiler.is_effect_free(Base.infer_effects(f, Tuple{map(_js_argtype, args)...}))
     f isa Type && return true
     types = Any[a isa _JsVal && a.static ? Core.Typeof(a.value) : _js_argtype(a) for a in args]
     effects = try
@@ -1630,6 +1674,24 @@ function _js_foldable(fv, args)
         return false
     end
     Core.Compiler.is_removable_if_unused(effects)
+end
+
+# The entries of splatted `args`, for their types alone: those of a tuple computed at run
+# time have no code. `nothing` if an argument has another number of entries at each call.
+function _js_splatted(args)
+    items = Any[]
+    for a in args
+        if a isa _JsTuple
+            append!(items, a.items)
+        elseif a isa _JsVal && a.static && a.value isa Tuple
+            append!(items, (_js_static(x) for x in a.value))
+        elseif a isa _JsVal && !a.static && a.T <: Tuple && isconcretetype(a.T)
+            append!(items, (_js_rt("", T) for T in fieldtypes(a.T)))
+        else
+            return nothing
+        end
+    end
+    items
 end
 
 # A call of a known function on known arguments that Julia's compiler may
@@ -1845,6 +1907,89 @@ function _js_cfg(mod::_JsModule, ci::Core.CodeInfo)
     _JsCFG(blocks, block_of, succ, reach, loop_end, Set(keys(opens)), ifs, scopes)
 end
 
+# The slots `x` reads, in order. `visit` takes each one's number.
+function _js_slot_reads(visit, x)
+    if x isa Core.SlotNumber || _js_typedslot(x)
+        visit(x.id)
+    elseif x isa Core.Argument
+        visit(x.n)
+    elseif x isa Expr
+        x.head === :isdefined && return
+        foreach(a -> _js_slot_reads(visit, a), x.head === :(=) ? x.args[2:end] : x.args)
+    elseif x isa Core.GotoIfNot
+        _js_slot_reads(visit, x.cond)
+    elseif x isa Core.ReturnNode && isdefined(x, :val)
+        _js_slot_reads(visit, x.val)
+    end
+    nothing
+end
+
+# The slot whose value `@isdefined` asks for in the statement `st`, or 0.
+function _js_isdefined_slot(st)
+    st isa Expr && st.head === :(=) && (st = st.args[2])
+    st isa Expr && st.head === :isdefined && (st.args[1] isa Core.SlotNumber || _js_typedslot(st.args[1])) ? st.args[1].id : 0
+end
+
+# Julia throws `UndefVarError` where a local is read that the path taken has not
+# assigned: one that only one arm of an `if` assigns, or only a loop that took no
+# step. JavaScript has no such error, so the module keeps a flag for each local
+# with a read like that, and tests it there (`_js_check_set!`). The analysis goes
+# forward over the blocks: a local is known to have a value where every path has
+# assigned it, or has read it, since such a read passed its test. `@isdefined`
+# reads the flag itself.
+function _js_find_unset!(ir::_JsIR, cfg::_JsCFG)
+    code, nslots = ir.ci.code, length(ir.ci.slotnames)
+    step!(unset, has, i) = begin
+        st = code[i]
+        _js_slot_reads(st) do n
+            has[n] || unset(i, n)
+            has[n] = true
+        end
+        st isa Core.NewvarNode && (has[st.slot.id] = false)
+        st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && (has[st.args[1].id] = true)
+    end
+    entry = Vector{Union{Nothing,BitVector}}(nothing, length(cfg.blocks))
+    entry[1] = BitVector(n <= ir.nargs for n in 1:nslots)
+    work = [1]
+    while !isempty(work)
+        b = pop!(work)
+        has = copy(entry[b])
+        foreach(i -> step!((_, _) -> nothing, has, i), cfg.blocks[b])
+        for t in cfg.succ[b]
+            old = entry[t]
+            new = old === nothing ? copy(has) : old .& has
+            new == old && continue
+            entry[t] = new
+            push!(work, t)
+        end
+    end
+    asked = Int[]
+    for (b, r) in enumerate(cfg.blocks)
+        entry[b] === nothing && continue
+        has = copy(entry[b])
+        for i in r
+            n = _js_isdefined_slot(code[i])
+            n == 0 || has[n] || push!(asked, n)
+            step!((i, n) -> push!(get!(Vector{Int}, ir.unset, i), n), has, i)
+        end
+    end
+    for n in sort!(union!(asked, values(ir.unset)...))
+        ir.set[n] = _js_hoist!(ir, string(ir.ci.slotnames[n], "_set"), "false")
+    end
+end
+
+# Before statement `i`: a read of a local without a value throws as in Julia.
+function _js_check_set!(ir::_JsIR, i)
+    for n in get(ir.unset, i, ())
+        # No assignment comes before it at all: `_js_operand` refuses the read.
+        ir.slots[n] === nothing && continue
+        _js_flush!(ir)
+        push!(ir.fn.mod.runtime, :JuliaError)
+        _js_line!(ir.fn, "if (!" * ir.set[n] * ") throw new JuliaError(\"UndefVarError\", " *
+                         _js_string_literal("`" * string(ir.ci.slotnames[n]) * "` not defined") * ");")
+    end
+end
+
 function _js_edge!(ir::_JsIR, cfg::_JsCFG, from, to; conditional = false)
     if to <= from
         _js_line!(ir.fn, "continue " * _js_block_label!(ir, to) * ";")
@@ -1865,6 +2010,7 @@ function _js_body!(ir::_JsIR)
     ci = ir.ci
     cfg = _js_cfg(mod, ci)
     ir.block_of = cfg.block_of
+    _js_find_unset!(ir, cfg)
     stack = Tuple{Int,Int,Symbol,Int}[]
     shown = Bool[]   # whether each open scope was written
     k = 1
@@ -1909,6 +2055,7 @@ function _js_body!(ir::_JsIR)
                 _js_edge!(ir, cfg, b, cfg.block_of[st.label])
                 ended = true
             elseif st isa Core.GotoIfNot
+                _js_check_set!(ir, i)
                 _js_in_order!(ir, st.cond)
                 empty!(ir.read)
                 c = _js_operand(ir, st.cond)
@@ -1949,6 +2096,7 @@ function _js_body!(ir::_JsIR)
                     push!(mod.runtime, :JuliaError)
                     _js_line!(ir.fn, "throw new JuliaError(\"ErrorException\", \"unreachable code was reached\");")
                 else
+                    _js_check_set!(ir, i)
                     _js_in_order!(ir, st.val)
                     _js_return!(ir, _js_keep!(ir, _js_operand(ir, st.val)))
                 end
@@ -2020,8 +2168,12 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
     end
     _JsIR(fn, ci, nargs, Vector{Any}(nothing, n), Vector{Any}(nothing, nslots),
           fill("", nslots), assigns, falses(nslots), uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
-          nothing, "", Any[], sparams, Dict{Int,String}(), String[])
+          nothing, "", Any[], sparams, Dict{Int,String}(), String[], Dict{Int,String}(), Dict{Int,Vector{Int}}())
 end
+
+# Whether statement `i` is in a loop: a later one jumps back to it or before it.
+_js_repeats(ci::Core.CodeInfo, i) =
+    any(s -> (s isa Core.GotoNode && s.label <= i) || (s isa Core.GotoIfNot && s.dest <= i), ci.code[i:end])
 
 # Declare the locals assigned more than once (or in a loop) at the top.
 function _js_declare_slots!(ir::_JsIR)
@@ -2037,8 +2189,7 @@ function _js_declare_slots!(ir::_JsIR)
             # A single assignment inside a loop is reassigned on every iteration.
             for (i, st) in enumerate(ir.ci.code)
                 st isa Expr && st.head === :(=) && st.args[1] == Core.SlotNumber(n) || continue
-                any(s -> (s isa Core.GotoNode && s.label <= i) ||
-                         (s isa Core.GotoIfNot && s.dest <= i), ir.ci.code[i:end]) && (multiple = true)
+                _js_repeats(ir.ci, i) && (multiple = true)
             end
         end
         multiple || continue
@@ -2063,9 +2214,9 @@ function _js_declare_slots!(ir::_JsIR)
 end
 
 # A local declared at the top of the code, for a value read in another block.
-function _js_hoist!(ir::_JsIR, hint)
+function _js_hoist!(ir::_JsIR, hint, value = nothing)
     name = _js_local!(ir.fn, hint)
-    insert!(ir.fn.lines, ir.decl_at + 1, "  "^ir.decl_indent * "let " * name * ";")
+    insert!(ir.fn.lines, ir.decl_at + 1, "  "^ir.decl_indent * "let " * name * (value === nothing ? "" : " = " * value) * ";")
     ir.decl_at += 1
     name
 end
@@ -2462,7 +2613,7 @@ function _js_reads_once(ci::Core.CodeInfo, n::Int)
     i = only(at)
     st = ci.code[i]
     st isa Expr && st.head === :(=) && st.args[1] == Core.SlotNumber(n) && return false
-    !any(s -> (s isa Core.GotoNode && s.label <= i) || (s isa Core.GotoIfNot && s.dest <= i), ci.code[i:end])
+    !_js_repeats(ci, i)
 end
 
 # Inline a callable's typed code into the current function, assigning its
@@ -2613,7 +2764,7 @@ _js_numbers_first!(ir::_JsIR, v) =
 # whole slice do (`_js_slice_copy`).
 _js_slices_first!(ir::_JsIR, v::_JsBroadcast) =
     _JsBroadcast(v.f, Any[_js_slices_first!(ir, a) for a in v.args], v.T)
-_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : _js_vector_view(v) ? _js_view_copy(ir, v) : v
+_js_slices_first!(ir::_JsIR, v) = _js_window_copy(ir, v)
 function _js_view_copy(ir, v)
     x, r = v.fields
     start = "(" * _js_range_start(r) * " - 1)"
@@ -2648,14 +2799,16 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     # statements would otherwise bind it inside the loop's block.
     _js_flush!(ir)
     lengths = unique([_js_isrange(l) ? _js_range_length(names[l]) : names[l].code * ".length" for l in arrays])
-    dest === nothing || (lengths = unique!(pushfirst!(lengths, dest.code * ".length")))
+    dest === nothing || (lengths = unique!(pushfirst!(lengths, _js_plate_length(mod, dest))))
     single = length(lengths) == 1
     n = _js_local!(ir.fn, "n")
     _js_line!(ir.fn, "const " * n * " = " * (single ? lengths[1] :
               _js_use!(mod, dest === nothing ? :_rk_bclen : :_rk_storelen) * "(" * join(lengths, ", ") * ")") * ";")
-    out = dest === nothing ? _js_local!(ir.fn, "out") : dest.code
+    # `dest` is a vector, or a matrix's column or row (`m[:, j] .= x`).
+    out = dest === nothing ? _js_local!(ir.fn, "out") : _js_isslice(dest) ? "" : dest.code
     dest === nothing && _js_line!(ir.fn, "const " * out * " = new Array(" * n * ");")
     i = _js_local!(ir.fn, "i")
+    entry = isempty(out) ? _js_slice_entry(dest, i) : out * "[" * i * "]"
     _js_line!(ir.fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
     ir.fn.indent += 1
     elements = Dict{Any,String}()
@@ -2668,10 +2821,11 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
             single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
     end
     e = _js_element!(ir, bc, elements, i)
-    dest === nothing || (e = _js_convert(ir, eltype(dest.T), e))
-    _js_line!(ir.fn, out * "[" * i * "] = " * _js_runtime(mod, e).code * ";")
+    dest === nothing || (e = _js_convert(ir, eltype(_js_type(dest)), e))
+    _js_line!(ir.fn, entry * " = " * _js_runtime(mod, e).code * ";")
     ir.fn.indent -= 1
     _js_line!(ir.fn, "}")
+    isempty(out) && return dest
     _js_rt(out, dest === nothing ? T : dest.T; ref = true, bigint = _js_isbigint(e))
 end
 
@@ -2818,6 +2972,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt("new Array(" * _js_code(mod, args[1], _JS_ATOM) * ".length)" *
                       (_js_isflatvector(args[1]) ? ".fill(" * (eltype(T) === Bool ? "false" : "0") * ")" : ""),
                       T; pure = false)
+    elseif f === similar && length(args) == 1 && _js_matlike(args[1]) && T === Matrix{eltype(_js_type(args[1]))}
+        x = _js_simple!(ir, args[1], "m")
+        return _js_call!(ir, T, Any[_js_static(undef), (_js_call!(ir, size, Any[x, _js_static(d)], Int64) for d in 1:2)...], T)
+    elseif f === similar && length(args) == 2 && (_js_isflatvector(args[1]) || _js_vector_view(args[1])) &&
+           T === Vector{eltype(_js_type(args[1]))} && eltype(T) <: _JsMatrixElement && _js_isint(args[2])
+        return _js_call!(ir, T, Any[_js_static(undef), args[2]], T)
     elseif f === Base.literal_pow && length(args) == 3
         # Translate the selected Julia method, including negative integer
         # literals and a custom power callable supplied as the first operand.
@@ -3047,6 +3207,20 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # `x[index]` for a vector of indices: a new vector, every index checked first.
         r = _js_fcall(ir, _js_use!(mod, :_rk_gather), args, T; pure = false)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = false, prec = r.prec, bigint = true) : r
+    elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_positions_of_matrix(args[2]) &&
+           (_js_ismatrix_type(T) || T === BitMatrix)
+        # `x[M]` for a matrix of indices: a new matrix of the shape of `M`.
+        _js_isbigint(args[1]) && _js_error(mod, "a vector of 64-bit results from `random_fold` or `random_index` ",
+                                           "is read at one position or a vector of them, not at a matrix")
+        M = _js_rowlike(args[2]) ? _js_row_matrix(mod, args[2]) : args[2]
+        return _js_fcall(ir, _js_use!(mod, :_rk_gather_matrix), Any[args[1], M], T; pure = false)
+    elseif f === getindex && length(args) == 2 && _js_number_window(args[1]) &&
+           (_js_type(args[2]) === Vector{Int64} || _js_positions_of_matrix(args[2]))
+        # A part of a vector or a matrix slice read at several positions: from a copy of it.
+        return _js_call!(ir, f, Any[_js_window_copy(ir, args[1]), args[2]], T)
+    elseif f in (Base.dotview, Base.maybeview) && length(args) == 3 && _js_ismatrix(args[1]) && any(_js_iscolon, args[2:3])
+        # `m[:, j] .= x` stores into this view.
+        return _js_call!(ir, view, args, T)
     elseif f === view && length(args) == 2 && _js_isanyvector(args[1]) && _js_isrange(args[2])
         # `@view x[a:b]`, read where it is used (`sum`, `length`, `getindex`).
         x, r = _js_simple!(ir, args[1], "x"), _js_range!(ir, args[2])
@@ -3092,7 +3266,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt(_js_use!(mod, :_rk_extremum) * "(" * (f === maximum ? "Math.max" : "Math.min") *
                       ", " * _js_runtime(mod, args[1]).code * ", () => " *
                       _js_runtime(mod, _js_static(empty)).code * ")", T)
-    elseif f in (eachindex, LinearIndices) && length(args) == 1 && _js_isanyvector(args[1])
+    elseif f === eachindex && length(args) == 1 && _js_isanyvector(args[1])
         return _js_rt(_js_use!(mod, :_rk_range) * "(1, " * _js_code(mod, args[1], _JS_ATOM) * ".length)", T)
     elseif f === axes && length(args) == 2 && _js_isanyvector(args[1]) && args[2] isa _JsVal &&
            args[2].static && args[2].value == 1
@@ -3107,6 +3281,18 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_call!(ir, getindex, Any[x, i], T)
     elseif f === (:) && length(args) == 2 && all(_js_isint, args)
         return _js_fcall(ir, _js_use!(mod, :_rk_range), args, UnitRange{Int64})
+    elseif f === Base._array_for && length(args) == 3 && T isa Type && T <: Vector && eltype(T) <: _JsMatrixElement &&
+           (_js_isanyvector(args[2]) || _js_isrange(args[2]))
+        # The array that `T[f(k) for k in x]` fills.
+        return _js_call!(ir, T, Any[_js_static(undef), _js_call!(ir, length, Any[args[2]], Int64)], T)
+    elseif f === (:) && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value isa Float64 &&
+           isinteger(args[1].value) && abs(args[1].value) <= 2.0^53 && args[1].value !== -0.0 && _js_isint(args[2])
+        # `0.0:n`, collected below: the integers as floats. From a start that is no integer,
+        # Julia's rounding of the entries differs from this.
+        start = _js_static(Int64(args[1].value))
+        return _JsStruct(StepRangeLen, Any[_js_simple!(ir, _js_call!(ir, f, Any[start, args[2]], UnitRange{Int64}), "r")], T)
+    elseif f === collect && length(args) == 1 && args[1] isa _JsStruct && args[1].T === StepRangeLen
+        return _js_vector_copy(ir, Vector{Float64}, only(args[1].fields))
     elseif f === (:) && length(args) == 3 && all(_js_isint, args)
         if all(a -> a isa _JsVal && a.static, args)
             r = try
@@ -3195,8 +3381,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif (f === Base.Broadcast.materialize || f === _native_broadcast_materialize) &&
            length(args) == 1 && args[1] isa _JsBroadcast
         return _js_materialize!(ir, args[1], T)
+    elseif f === Base.Broadcast.materialize! && length(args) == 2 && args[2] isa _JsVal && args[2].static &&
+           args[2].value isa Base.Broadcast.Broadcasted
+        # `x .= 2`: a broadcast known while translating.
+        return _js_call!(ir, f, Any[args[1], _js_bcvalues(mod, args[2])], T)
     elseif f === Base.Broadcast.materialize! && length(args) == 2 && args[2] isa _JsBroadcast &&
-           _js_isvector(args[1])
+           (_js_isvector(args[1]) || _js_isslice(args[1]))
         _js_flush!(ir)
         return _js_materialize!(ir, args[2], T; dest = _js_simple!(ir, args[1], "dest"))
     elseif f in (zeros, ones) && length(args) in (1, 2) && _js_isint(args[end]) &&
@@ -3492,6 +3682,8 @@ function _js_function_call(ir::_JsIR, f::Type, args, T)
         return _js_static(f((a.value for a in args)...))
     elseif f === Base.OneTo && length(args) == 1 && _js_isint(args[1])
         return _js_rt(_js_use!(ir.fn.mod, :_rk_range) * "(1, " * _js_runtime(ir.fn.mod, args[1]).code * ")", T)
+    elseif f === LinearIndices && length(args) == 1 && _js_isanyvector(args[1])
+        return _js_call!(ir, eachindex, args, Base.OneTo{Int64})
     elseif f === Base.Generator && length(args) == 2 && (_js_isanyvector(args[2]) || _js_isrange(args[2]))
         return _JsStruct(f, Any[args...], T)
     elseif f <: Vector && eltype(f) <: _JsMatrixElement && length(args) == 1
@@ -3938,6 +4130,11 @@ end
 _js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
     _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
     _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
+# A transposed vector is the vector, and a transposed matrix an array of its own rows.
+function _js_bound(mod::_JsModule, x::LinearAlgebra.AdjOrTrans{<:_JsMatrixElement,<:Union{Vector,Matrix}}, hint)
+    entries = parent(x) isa Vector ? parent(x) : Matrix(x)
+    _js_rt(_js_constant(mod, entries, "_rk_bound_", hint; frozen = true).code, typeof(x); ref = true)
+end
 # Authored immutable records keep bound field values in runtime storage too.
 _js_bound(mod::_JsModule, x, hint) = _js_bound_record(mod, x, hint)
 
@@ -4064,6 +4261,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         end
         # A matrix slice's creation checked its column or row.
         _js_isslice(a) && return _js_rt(_js_slice_entry(a, index), eltype(T))
+        _js_isslices(a) && return _js_slices_entry(a, _js_rt("(" * index * " + 1)", Int64), eltype(T))
         name = _js_local!(fn, body.have[k].name)
         el = single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
         _js_line!(fn, "const " * name * " = " * el * ";")
@@ -4333,11 +4531,14 @@ ordinary kernel recipes, broadcasts (fused, with Julia's length rules),
 into one loop per arm (`prepare(...; bound)`), arithmetic and comparisons, `Base.Math`
 functions with Julia's domain errors, checked 1-based indexing (of a matrix:
 `m[i, j]`, `m[k]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), `get(A, i, default)`
-and `checkbounds(Bool, A, i...)` with integer indices, vector literals and
+and `checkbounds(Bool, A, i...)` with integer indices, a vector read at a
+vector or matrix of integers (`x[M]` has the shape of `M`), a matrix read at a
+matrix of integers, vector literals and
 matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
-`LogExpFunctions.logsumexp(x)` for a `Vector{Float64}` (including an empty
-vector, which gives `-Inf`), as used by the `categorical_logit` and
-`categorical_logit_ref` laws in ReactiveKernelsDistributionKernels,
+`LogExpFunctions.logsumexp(x)` for a `Vector{Float64}` or a matrix's column or row
+(including an empty vector, which gives `-Inf`), as used by the `categorical_logit` and
+`categorical_logit_ref` laws in ReactiveKernelsDistributionKernels, and
+`logsumexp(m; dims)` of a matrix,
 `Vector{T}(x)` with `T` and source elements in `Float64`/`Int64`/`Bool`
 (vectors, their supported views, and `Int64` ranges): a runtime loop
 converts every element into fresh storage, even for matching element types;
@@ -4360,10 +4561,13 @@ and `ODESolveFailure`s (values agree with native to the solvers' accuracy).
 Matrix arithmetic: `*` of matrices, vectors, scalars and the transposes
 `m'`/`transpose(m)`/`v'` (a chain `A * B * v` included); `+`/`-` of
 matrices; `sum`/`prod`/`maximum`/`minimum` of a matrix, whole or with
-`dims = 1` or `2`; `vec` (in column order, sharing the matrix's entries); `permutedims`;
-`zeros`/`ones`/`fill(x, m, n)`, `Matrix{T}(undef, m, n)` and writes
-`m[i, j] = x`, `m[:, j] = v`, `m[i, :] = v`; `diag`; slices `view(m, :, j)`
-and `view(m, i, :)` read in place, also as a plate's inputs; and broadcasts over matrices, columns and
+`dims = 1` or `2`; `reduce(op, m; dims, init)` along one dimension for `+`, `*`, `max` and
+`min`; `vec` (in column order, sharing the matrix's entries); `permutedims`;
+`repeat(x, m)` and `repeat(x, m, n)` of a vector, a range or a matrix;
+`zeros`/`ones`/`fill(x, m, n)`, `Matrix{T}(undef, m, n)`, `similar(m)` and writes
+`m[i, j] = x`, `m[:, j] = v`, `m[i, :] = v`, `m[:, j] .= x`; `diag`; slices `view(m, :, j)`
+and `view(m, i, :)` read in place, also as a plate's inputs; `eachcol(m)` and `eachrow(m)`
+as a plate's inputs; and broadcasts over matrices, columns and
 rows with Julia's shape rules; `m[indices, j]` gathers a column's indexed rows.
 A range (`a:b`, `a:s:b`, `eachindex(x)`) is read at a position (`r[i]`,
 `r[begin]`, `r[end]`) with Julia's bounds check.

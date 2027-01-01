@@ -154,6 +154,14 @@ add_outer!(out::Matrix{T}, s, u::StridedVector{T}, v::StridedVector{T}) where {T
     BLAS.ger!(T(s), u, v, out)
 add_outer!(out::Matrix{T}, s, u::StridedMatrix{T}, v::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
     BLAS.gemm!('N', 'T', T(s), u, v, one(T), out)
+# What the printers read for the methods that call BLAS. For `s == 0`, `ger!` leaves `out` as it is, also
+# beside an infinite entry, and `gemm!` does not.
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedVector{T},StridedVector{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= ifelse.(iszero(s), zero(eltype(out)), s .* u .* transpose(v)); out), @__MODULE__)
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedMatrix{T},StridedMatrix{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= s .* (u * transpose(v)); out), @__MODULE__)
 function add_lower_outer!(out, s, u, v)
     for j in 1:size(out, 2)
         add_column!(out, s, u, v, j:size(out, 1), j)
@@ -200,6 +208,9 @@ function add_symmetric_outer!(out::Matrix{T}, uplo, s, u::StridedVecOrMat{T}, v:
     end
     out
 end
+printed_as(::typeof(add_symmetric_outer!), ::Type{<:Tuple{Matrix{T},Any,Any,StridedVecOrMat{T},StridedVecOrMat{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :uplo, :s, :u, :v),
+        :(add_folded!(out, u * transpose(v), uplo, s)), @__MODULE__)
 
 # The same for `s * x * x'`.
 function add_symmetric_square!(out, uplo, s, x)
@@ -360,7 +371,7 @@ function matrix_call!(b::Builder, ::typeof(sum), args)
     keeps_zeros(atom_type(b, x)) && return write_instead!(b, sum, write!(b, dense, x))
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
     row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
-    row isa Statement && row.f in (adjoint, transpose) ? write_instead!(b, sum, only(row.args)) : nothing
+    row isa Statement && is_one_of(row.f, (adjoint, transpose)) ? write_instead!(b, sum, only(row.args)) : nothing
 end
 function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
     T = atom_type(b, args[1])
@@ -405,7 +416,7 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     length(args) == 2 && any(a -> is_active(b, a) || is_unit(b, a), args) || return nothing
     row = get(b.definitions, args[1], nothing)
     # `x' * A` is `(A' * x)'`.
-    if row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
+    if row isa Statement && atom_type(b, args[1]) <: RowVector && is_one_of(row.f, (adjoint, transpose)) &&
             atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector)
         A, x = args[2], only(row.args)
         refuse_an_own_method(b, *, Any[Base.promote_op(row.f, atom_type(b, A)), atom_type(b, x)])
@@ -559,7 +570,7 @@ dotted!(b::Builder, f, args...) = call!(b, f, GlobalRef(Base, nameof(f)), Any[ar
 # The entries of the diagonal where `A` is a `Diagonal`, also inside `Symmetric` or `Hermitian` or transposed, or `nothing`.
 function diagonal_below(b::Builder, A)
     s = get(b.definitions, A, nothing)
-    s isa Statement && !s.dotted && s.f in (Symmetric, Hermitian, from_lower, adjoint, transpose) && return diagonal_below(b, first(s.args))
+    s isa Statement && !s.dotted && is_one_of(s.f, (Symmetric, Hermitian, from_lower, adjoint, transpose)) && return diagonal_below(b, first(s.args))
     atom_type(b, A) <: Diagonal{<:LinearAlgebra.BlasReal} || return nothing
     s isa Statement && !s.dotted && s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
     is_active(b, A) ? nothing : write!(b, getproperty, A, QuoteNode(:diag))
@@ -611,10 +622,10 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
         s = get(b.definitions, A, nothing)
         s isa Statement && !s.dotted || break
         s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
-        if s.f in (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint) &&
+        if is_one_of(s.f, (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint)) &&
                 atom_type(b, first(s.args)) <: (s.f in (adjoint, Hermitian) ? AbstractMatrix{<:Real} : AbstractMatrix)
             A = first(s.args)
-        elseif s.f in (lower_factor, upper_factor)
+        elseif is_one_of(s.f, (lower_factor, upper_factor))
             A = write!(b, stored_factor, only(s.args))
         else
             break
@@ -624,6 +635,7 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
     atom_type(b, A) <: Union{StridedMatrix,Symmetric,Hermitian,Triangle,Adjoint{<:Complex,<:Matrix}} ? write!(b, diagonal, A) : nothing
 end
 function matrix_call!(b::Builder, ::typeof(getproperty), args)
+    length(args) == 2 && args[2] isa QuoteNode || return nothing
     C, name = args
     r = factored_roots(b, C)
     r !== nothing && name.value in (:L, :U, :UL, :factors) && return call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[r])
@@ -669,7 +681,7 @@ function triangle_held(b::Builder, C)
     w === nothing ? refuse("`.L` or `.U` of a factorization of a symmetric matrix that is not written as ",
         "`cholesky(Symmetric(A))` or `cholesky(Symmetric(A, :L))`") : triangle_of(w)
 end
-is_symmetric_view(s) = s isa Statement && s.f in (Symmetric, Hermitian, from_lower)
+is_symmetric_view(s) = s isa Statement && is_one_of(s.f, (Symmetric, Hermitian, from_lower))
 triangle_of(s::Statement) = s.f === from_lower ? :L : length(s.args) == 1 ? :U : s.args[2] isa QuoteNode ? s.args[2].value :
     refuse("`", nameof(s.f), "` with a triangle that is not written as `:U` or `:L`")
 
@@ -745,9 +757,9 @@ function give_outer!(w::Sweep, x, s, u, v)
     u, v = (is_structured(atom_type(w.b, a)) ? write!(w.b, dense, a) : a for a in (u, v))
     d = get(w.b.definitions, x, nothing)
     if d isa Statement && !d.dotted
-        d.f in (transpose, adjoint) && return give_outer!(w, only(d.args), s, v, u)
-        d.f in (LowerTriangular, lower_factor) && return give_update!(w, only(d.args), add_lower_outer!, s, u, v)
-        d.f in (UpperTriangular, upper_factor) && return give_update!(w, only(d.args), add_upper_outer!, s, u, v)
+        is_one_of(d.f, (transpose, adjoint)) && return give_outer!(w, only(d.args), s, v, u)
+        is_one_of(d.f, (LowerTriangular, lower_factor)) && return give_update!(w, only(d.args), add_lower_outer!, s, u, v)
+        is_one_of(d.f, (UpperTriangular, upper_factor)) && return give_update!(w, only(d.args), add_upper_outer!, s, u, v)
         is_symmetric_view(d) &&
             return give_update!(w, first(d.args), add_symmetric_outer!, QuoteNode(triangle_of(d)), s, u, v)
         d.f === Diagonal &&
@@ -762,7 +774,7 @@ function give_outer_factors!(w::Sweep, s::Statement, c)
     b = w.b
     x, row = s.args
     d = get(b.definitions, row, nothing)
-    d isa Statement && d.f in (adjoint, transpose) || refuse("a vector times a ", atom_type(b, row))
+    d isa Statement && is_one_of(d.f, (adjoint, transpose)) || refuse("a vector times a ", atom_type(b, row))
     y, C = only(d.args), with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, write!(b, *, C, y))
     is_active(b, y) && give!(w, y, write!(b, transposed_times, C, x))
@@ -815,7 +827,7 @@ array_rule!(w::Sweep, ::typeof(stored_factor), s::Statement, c) =
 function array_rule!(w::Sweep, ::typeof(diagonal), s::Statement, c)
     b, A = w.b, only(s.args)
     d = get(b.definitions, A, nothing)
-    d isa Statement && d.f in (stored_factor, stored_triangle) || return give_update!(w, A, add_to_diagonal!, c)
+    d isa Statement && is_one_of(d.f, (stored_factor, stored_triangle)) || return give_update!(w, A, add_to_diagonal!, c)
     k = over_entries_of(b, c, s.name)
     k === nothing ? give_update!(w, only(d.args), add_to_diagonal!, c) : give_log_diagonal!(w, only(d.args), k, A)
 end
@@ -834,13 +846,13 @@ function give_log_diagonal!(w::Sweep, X, k, F)
     through = Update(GlobalRef(@__MODULE__, :add_inverse_diagonal!)), Any[k, F]
     give_entry!(w, X, is_factor(w.b, X) ? FactorUpdate(through, (:inverse, k, nothing)) : first(through), last(through))
 end
-is_factor(b::Builder, X) = (s = get(b.definitions, X, nothing); s isa Statement && s.f in (cholesky, ReactiveKernels.rk_cholesky_lower))
+is_factor(b::Builder, X) = (s = get(b.definitions, X, nothing); s isa Statement && is_one_of(s.f, (cholesky, ReactiveKernels.rk_cholesky_lower)))
 # The factorization whose lower factor is `L`, or `nothing`.
 function factor_below(b::Builder, L)
     atom_type(b, L) <: LowerTriangular || return nothing
     while !is_factor(b, L)
         s = get(b.definitions, L, nothing)
-        s isa Statement && s.f in (transpose, adjoint, upper_factor, lower_factor) || return nothing
+        s isa Statement && is_one_of(s.f, (transpose, adjoint, upper_factor, lower_factor)) || return nothing
         L = only(s.args)
     end
     L
@@ -964,7 +976,7 @@ function by_row_sums(w::Sweep, y)
     b = w.b
     is_active(b, y) || return true
     s = get(b.definitions, y, nothing)
-    length(get(w.whole, y, ())) < 2 && !haskey(w.entries, y) && s isa Statement && s.dotted && s.f in (+, -) &&
+    length(get(w.whole, y, ())) < 2 && !haskey(w.entries, y) && s isa Statement && s.dotted && is_one_of(s.f, (+, -)) &&
         all(a -> !is_active(b, a) || b.types[a] <: AbstractVector, s.args)
 end
 # The sums over the rows of a multiple of `U \ z` are the same multiple of `U \ (those of z)`:

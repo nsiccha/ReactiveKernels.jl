@@ -1,5 +1,298 @@
 # Changelog
 
+## 0.1.67
+
+- **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
+  module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules.
+- **Fixed:** a write to a range whose length is data, as in `rows[1:k] = vs`, `x[1:k] .= 0` or
+  `add!(view(x, 1:k), c)`, works under `jax.jit`, where it stopped for every `k`, and raises
+  `BoundsError` for an end outside the array. Without `jit`, such an end could write other entries.
+  Columns of a matrix, as in `a[:, 1:k] .= 0`, still have both faults.
+- **Fixed:** fewer rows than places, as in `rows[1:2] = [v]`, raise `DimensionMismatch`. Before, the
+  module repeated the row. A row of another length than the others in such a list stops with a message.
+- **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
+  under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
+  the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
+  The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+  Slices of rows that a `plate` computes still have both faults.
+- A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
+  Before, the export was refused.
+- **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
+  traced it, and so did `rows[ks[ks .> 0]]`.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with such a write or slice
+  now has a check, so it needs our JAX fork and refuses other JAX on import. It needs neither
+  if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
+  has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
+  only for a table without rows.
+
+## 0.1.66
+
+- **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
+  others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
+  `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
+  had the entries of the first cell only, and its sum and gradient were wrong without an
+  error. A later plate over `z` stopped with an error about sizes. Beside an argument with a
+  row for every cell, it read the entries of the first cell in all of them, without an error.
+  A plate with cells `vcat(x, y)` where one of the two repeats stopped too. The same faults
+  are gone where such rows are selected with `z[k]`, or one selected row stands beside
+  several entries. Modules whose plate arguments all have the same number of entries compute
+  what they did. Export the others again.
+- **Fixed, wrong values:** a sum over the entries of each row, as in
+  `plate(a, p) do x, t; sum(plate(e -> e * t, x)); end`, now raises an error if `a` has two rows
+  and `p` three entries, as Julia does. With padded rows, which are the default, the module
+  gave a number for more entries than rows and `NaN` for fewer.
+- **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
+  It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
+  gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of
+  `x^0.5` at 0 stays infinite, as in Julia. Export a module again to have this.
+- **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
+  `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
+  function.
+
+## 0.1.65
+
+- **Fixed:** on Julia 1.10, loading a package such as NLopt or CategoricalArrays after an export discarded
+  up to 11 compiled functions of `jax_source`, since 0.1.54. Julia compiled them again when they were next
+  needed. It is none now. ReactiveKernels 0.2.513 repairs the same fault in the core. The generated
+  modules are unchanged.
+
+## 0.1.64
+
+- **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
+  function that fills it, such as `solve(x, f) = solve!(zeros(size(x)), x, f)`. It prints there now, as on
+  Julia 1.10. On every version the array can also come from a qualified name, as in `Base.zeros(n)`.
+
+## 0.1.63
+
+- `jax_source` prints a call that writes into an array whose size is written out, such as
+  `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
+  arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
+
+## 0.1.62
+
+- **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was
+  left out without a message when `prepare_data` alone read the input, so data of a wrong
+  size gave a wrong number. `prepare_data` now runs it if it has all that the check reads,
+  and otherwise each function that uses what was prepared from the input does. Regenerate
+  affected modules. An export with `data` now stops if such a check has no JAX translation,
+  as it does without `data`.
+- **Fixed:** a kernel called in a `scan` step failed in the module with a `NameError` if part of
+  its work was the same in every step.
+- The checks of a kernel that another one calls are in the module, also in a plate or scan
+  (ReactiveKernels 0.2.505, which this version requires).
+
+## 0.1.61
+
+- `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
+  also in a loop. Before, only `v = view(a, :, k); add!(v, c)` was printed. The array `a` and its other
+  views have the new entries afterwards, as in Julia.
+- A plain function, one without `@traceable`, can hand a new array of numbers to a function that fills
+  it: `solve(x, f) = solve!(zeros(size(x)), x, f)`. Before, this was refused.
+- `checkbounds` translates for ranges of indices, as in `checkbounds(a, 1:n, 2:3)`. A plain function with a
+  loop can have `(a, b) = f(x)` and `for (i, x) in enumerate(xs)`.
+
+## 0.1.60
+
+- **Fixed:** `rows[k]` and `rows[ks]` of rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raise `BoundsError` for an index outside them. Before,
+  the module read another row or gave zero. Where a mask selects the rows, as those of
+  `x[x .> 0]`, the selected ones count. Writes `rows[k] = v` and slices `rows[1:k]`
+  still have no such check. Regenerate affected modules.
+- **Fixed:** with `s = x[x .> 0]`, a read `s[i]` in a `map`, a broadcast, a comprehension or
+  `sum(f, eachindex(s))` over `eachindex(s)` or `axes(s, 1)` raised `BoundsError` though
+  every index exists. This also holds where the indices have a name or a function gets them.
+- **Fixed:** with `plate_layout = :chains`, a read of such selected rows failed while JAX
+  traced it where `x` is empty, also in a branch that is not taken.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module whose only read is
+  `rows[ks]` now has a check, so it needs our JAX fork and refuses other JAX on import. A
+  module whose only reads of rows are `rows[i]` in a loop, a `map`, a broadcast or a
+  comprehension over `eachindex(rows)` has none any more and imports there. With
+  `ids = eachindex(rows)` this holds too, except for a loop `for i in ids` where a mask
+  selects the rows. That loop, `rows[ids]`, a `map` over `collect(ids)`, and a `map` over
+  `1:length(rows)` where a mask selects the rows keep a check that always holds, and with
+  it the need for the fork.
+- **Fixed:** with `runtime_checks = :nan` or `:checkify`, a loop `for i in ks` over prepared
+  indices that reads `x[i]` failed while JAX traced it, also for valid indices.
+- **Fixed:** with `runtime_checks = :nan` and `plate_layout = :chains`, the module's
+  `bind_gradient` failed where a subject's scan checks an index in its step.
+- **Changed:** in such a module plain `jax.grad` of the density still fails, now with an
+  error that names `checked_value_and_grad`. That and `bind_gradient` work.
+- **Changed:** with `plate_layout = :chains`, a subject's scan that reads `rows[k]` of
+  computed rows in its step now has such a check, unless the prepared indices prove that
+  every row exists. With default checks its gradient then needs our JAX fork, which
+  `jax_requirements` names. With `:nan` the entry above applies.
+
+## 0.1.59
+
+- **Fixed:** a matrix that a loop only adds to or copies into, as in `A[rows[k], 2] += v[k]`,
+  `P[i, j] = Q[i, j]` or `P[i, i] = 1.0`, keeps its Julia type too. Before, a helper with a separate
+  method for transposed vectors was refused for it after the loop.
+
+## 0.1.58
+
+- `jax_source` records when a subject checkpoint contains a scan with a
+  runtime check in its step. With default checks, `jax_requirements` then
+  selects a JAX that can compute the gradient. The module still imports on
+  released JAX. Requires ReactiveKernels 0.2.496.
+
+## 0.1.57
+
+- **Fixed:** `jax_source` now knows the Julia type of an array that a function returns, wherever
+  Julia can infer it, and keeps it when the array is written to: `P[i, j] = x`, `P .= x`, a helper
+  that writes its argument, a branch, a loop. Before, a helper with a separate method for
+  transposed vectors was refused for `fill(x, 2, 2)`, for a matrix after `P[1, 1] = x`, and for
+  the result of a function that is selected by a function argument. A separate method for
+  `transpose(A)` or `A'` is found in the same way.
+  Export still stops where the type decides the method and is not known, for example if one
+  arm of a branch leaves a matrix and the other a transposed vector. It also stops where JAX holds
+  an array of another type than Julia, such as a `Matrix` for a view, and the two select
+  different methods.
+
+## 0.1.56
+
+- **Fixed:** since 0.1.41 a `:nan` or `:checkify` module with `first(x)`,
+  `last(x)` or the first or last row the kernel computes, such as `rows[1]`,
+  refused every JAX release on import. A module that has no other check imports
+  again and runs there for arrays with entries.
+- **Changed:** such a module raises the `ImportError` that names our JAX fork
+  when JAX traces one of these reads of an empty array, also in a branch that is
+  not taken. `jax_has_checks` stays `true` and `jax_requirements` still names
+  the fork, which the empty case needs.
+- **Unchanged:** every other module that has a check still refuses on import. So
+  do a checked custom derivative rule, also with only `first(x)` in it, a
+  procedure, `rows[1]` in a branch of the kernel itself, and `rows[1]` of the rows
+  of `x[x .> 0]`, which may be none.
+- **Changed:** in a module with `first(x) + maximum(y)`, an empty `y` raises this
+  `ImportError` on a JAX release. 0.1.40 raised the message about the empty maximum.
+
+## 0.1.55
+
+- **Fixed:** on Julia 1.10, loading a package that defines `similar` for its own element type, as
+  CategoricalArrays does, discarded compiled code of `jax_source` again, and Julia compiled it again
+  when it was next needed. After three small exports it was 957 functions. It is none now. The
+  generated modules are unchanged.
+
+## 0.1.54
+
+- `jax_source` prints functions that add to entries of a new array, also nested and in a branch, as in
+  `add!(add!(zero(q), a, 1), b, 2)` with `add!(out, v, i) = (out[i] += v; out)`. Before, the module
+  was refused with "writes its argument `out` in place". Most gradients of `gradient_kernel` need it.
+- A plain Julia function with `for` loops needs no `@traceable` any more. One with `while`, or with
+  `break` or `return` in a loop, still does. Functions of Julia's own library are refused as before.
+  Where such a loop does not translate, the error names the function and what stopped it. `@traceable`
+  can still help there: it translates the function as you wrote it.
+- A loop whose steps only add to one entry, `out[index[k]] += x[k]`, adds all terms in one operation on
+  a GPU. For 10,000 terms this took 0.04 ms, the loop 84 ms. On a CPU the module keeps the loop,
+  which is as fast there or faster. The sum of the terms can differ in the last digits on a GPU.
+  Where every step has an entry of its own, as in `out[k] += x[k]`, it is one operation on a CPU too.
+- **Fixed:** a kernel made by `gradient_kernel` from one with a plate over grouped rows was refused with
+  "`whole_...` is not defined".
+- **Fixed:** since 0.1.47 the export compiled one method anew for every further function that is
+  called with an array.
+- **Fixed:** a tuple with an entry that always throws, as in `ok ? (x, 1.0) : (throw(e), 1.0)`, stopped the
+  export with "Tuple field type cannot be Union{}".
+
+## 0.1.53
+
+- **Fixed:** under `jax.jit`, the gradient of some modules failed with `UnexpectedTracerError`. They
+  call a function that has a derivative rule of its own and runs a runtime check, in a branch that a
+  parameter decides or, for a function of an array, in the cells of a plate. Censored and truncated
+  distributions are such cases. The gradient without `jit` was right. Export these modules again.
+- **Fixed:** where such a function and another statement both fail a check, the module reports the one
+  that Julia reaches first.
+
+## 0.1.52
+
+- **Fixed:** `jax_source` used the value of another variable where Julia throws `UndefVarError`. After
+  `let a`, `local a`, or above an assignment `a = ...` in the same function, `let`, loop or
+  comprehension, `a` has no value yet. The module read an outer `a` or a global `a` there. Export
+  now stops with "`a` may be read before it is assigned".
+- **Changed:** a local without a value counts as unassigned after a loop that may take no step, such as
+  `for i in eachindex(x)` or any `while`, also where Julia would have assigned it. Before, that
+  exported only if an outer variable had the same name and type. Give the local a value before the loop.
+- **Fixed:** `local b; let; b = x; end; b` and `let a; for i in 1:3; a = x[i]; end; a; end` export. A
+  loop over a range with literal ends assigns its locals.
+
+## 0.1.51
+
+- **Fixed:** a `@plate for` loop that reads two arrays at its index, as in `y[i] * q[group[i]]`, failed
+  without observations. The result is 0, as in Julia. `first(r)` and `last(r)` of a range without
+  entries now give Julia's indices, as in `last(1:0) == 0`.
+
+## 0.1.50
+
+- **Fixed:** a tuple or named tuple that holds a type could select the wrong method. The type of
+  `(Float64, x)` is `Tuple{DataType,Float64}` in Julia, and the module used the method for
+  `Tuple{Type{Float64},Any}`. The same held for `p isa Tuple{Type{Float64},Any}`. Regenerate
+  modules of programs that put a type into a tuple.
+- **Fixed:** `p[1]`, `first(p)`, `last(p)`, `length(p)`, `p...` and `p[1](x)` of a tuple `p` that
+  holds a type or a function export. So do `fieldtype(typeof(p), 1) === DataType` and
+  `typeof(Float64) === DataType`.
+
+## 0.1.49
+
+- **Fixed:** in a plain Julia function, `jax_source` can now pass a numeric
+  literal such as `[a b; c d]` to a helper with a separate method for
+  transposed vectors. Concatenation and arithmetic also keep the concrete
+  array type when Julia can infer it from the possible argument types.
+  Export still stops if a matrix and a transposed vector could select
+  different methods.
+
+## 0.1.48
+
+- **Fixed:** When Julia could not infer that a helper `g` returned a number,
+  `jax_source` could lose the stable form of `x ./ exp(g(s))`, its sum,
+  `log.(exp(g(s)))`, `log.(exp(g(s)) .+ exp.(y))` and `log1p.(exp(g(s)))`.
+  Regenerate affected modules. When translating `g` identifies a scalar,
+  a `Float64` numerator of `1e-300` at `g(s) = -800` now gives about
+  `2.726e47` in the quotient.
+  For a matrix, `exp` still computes the matrix exponential before broadcasting.
+
+## 0.1.47
+
+- **Fixed:** an array inside of a tuple, a named tuple or a record could select the wrong method.
+  Where one method takes a `Vector` and another one any array, the module used the first also for
+  a view. `jax_source` now stops with "which method of `f` a value selects depends on its Julia
+  type", as it does for an array on its own. Declare the input as `Vector{Float64}`, or as a tuple
+  or record type that names it, such as `Tuple{Vector{Float64},Float64}`.
+- **Fixed:** the same held for the type of such an array: `typeof(v)`, `eltype(rows)` and the `V` of
+  `f(v::V) where V` counted as `Vector{Float64}` also for a view, in the choice of a method, in
+  `V <: Vector` and in `x isa V`. `jax_source` now stops where the answer depends on it. A type that
+  is written in the program, such as `f(Vector{Float64}, x)`, is exact.
+- **Fixed:** an input that is declared as `Vector{Float64}` or `Vector{Int}` and prepared by
+  `prepare_data` can select a method for `Vector`. The export was refused.
+
+## 0.1.46
+
+- **Fixed:** in 0.1.45 every call of `jax_driver` failed with
+  `MethodError: no method matching ReactiveKernelsJAX.ProceduresJAX.Printer`.
+
+## 0.1.45
+
+- **Fixed:** a branch that is not taken may read an empty array with a list of
+  indices, `x[ids]`, or take its `maximum`, `minimum`, `argmax`, `argmin`,
+  `findmax` or `findmin`, in the kernel or in your own `jax.lax.cond` around a
+  module function. JAX stopped there while tracing, for example with
+  `zero-size array to reduction operation max which has no identity`. If the
+  code does run, the module raises as Julia does: `BoundsError` for the
+  indices, and the error of an empty reduction for the others. One case still
+  stops: with `runtime_checks = :nan` or `:checkify`, such an extremum in a
+  module without any other check. A check would make that module need our JAX
+  fork. With `:raise` and `:debug_check` it has one now, and `jax_has_checks`
+  says so. A method that selects between truth values of such kernels branches
+  where an array has no entries. Nonempty arrays give the same JAX program as
+  before. Re-export affected modules with `jax_source`.
+
+## 0.1.44
+
+- `jax_source` translates a plate cell that is nothing but a call of a sibling method or of
+  `inv`, as `sum(plate(y) do yi; scaled(yi) end)` in a method of a kernel object. ReactiveKernels
+  0.2.477 accepts such methods.
+
 ## 0.1.43
 
 - On Julia 1.14, `jax_source` now evaluates `Float64 isa DataType` as
@@ -28,8 +321,13 @@
   size 0` while JAX traced it, also where the arm is not taken. If the
   function does run, the access now raises Julia's `BoundsError` like any
   failed runtime check. `first` and `last` in an `if` inside the kernel are
-  fixed too. Nonempty arrays give the same JAX program as before. Re-export
-  affected modules with `jax_source`.
+  fixed too. Re-export affected modules with `jax_source`.
+- Nonempty arrays give the same JAX program as before in a module that already
+  had a check. A module that has none but that of `first(x)` or `last(x)` of a
+  vector, or of a row it computes, such as `rows[1]` after `rows = map(f, x)`,
+  had no check in 0.1.40. Now `jax_has_checks` is `true` for it, with
+  `runtime_checks = :nan` or `:checkify` it needs our JAX fork and runs through
+  `checkify`, and a method branches on its truth values with `jax.lax.cond`.
 
 ## 0.1.40
 

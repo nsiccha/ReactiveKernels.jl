@@ -10,7 +10,8 @@ const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,Procedure
 @inline (check::_AuthoredInputCheck{T})(value::Array) where {T} = value isa T || _takes_device(T, typeof(value)) ? nothing : _refuses_list(check, value)
 @noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
     any(k -> isassigned(value, k) && _in_storage(typeof(value[k])), eachindex(value)) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
-_stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
+_stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stands_for(eltype(D)),ndims(D)} :
+    D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
@@ -28,6 +29,92 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether it asks for the type of an array.
     asks::Bool
 end
+
+# Inspect the program the slot runs. With ordinary floating-point arrays,
+# input checks come first, and a broadcast of Base arithmetic checks its
+# shape and storage in the arena. Only local names can supply its operands.
+function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return false
+    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
+    args, body = _program_expression(k.native).args
+    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+end
+function _status_arithmetic(ex, arena, names)
+    ex isa Symbol && return ex in names
+    ex isa LineNumberNode && return true
+    ex isa Expr || return false
+    a = ex.args
+    ex.head === :meta && return length(a) == 1 && a[1] === :inline
+    ex.head in (:block, :return) && return all(x -> _status_arithmetic(x, arena, names), a)
+    if ex.head === :let
+        inner = copy(names)
+        return all(x -> _status_arithmetic(x, arena, inner), a)
+    end
+    if Meta.isexpr(ex, :(=), 2) && a[1] isa Symbol && _status_arithmetic(a[2], arena, names)
+        push!(names, a[1])
+        return true
+    end
+    local_name(x) = x isa Symbol && x in names
+    Meta.isexpr(ex, :call, 3) && a[1] === GlobalRef(@__MODULE__, :_input_check) &&
+        return a[2] isa QuoteNode && a[2].value isa _AuthoredInputCheck && local_name(a[3])
+    Meta.isexpr(ex, :call, 4) && a[1] === GlobalRef(ProceduresDevice, :made) && a[2] === arena &&
+        a[3] === GlobalRef(@__MODULE__, :_native_broadcast_materialize) || return false
+    bc = a[4]
+    Meta.isexpr(bc, :call, 4) && bc.args[1] === GlobalRef(@__MODULE__, :_native_broadcasted) || return false
+    op = bc.args[2]
+    op isa GlobalRef && op.mod === Base && op.name in (:+, :-, :*, :/, :min, :max) &&
+        local_name(bc.args[3]) && local_name(bc.args[4])
+end
+
+# A stricter case of _uses_status: the only use of the arena is the
+# materialization of the returned broadcast. Keep the kernel's own argument
+# checks and arithmetic, giving that materialization a possible destination.
+function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
+    body = _program_expression(k.native).args[2]
+    while Meta.isexpr(body, :block)
+        lines = filter(x -> !(x isa LineNumberNode || Meta.isexpr(x, :meta)), body.args)
+        if length(lines) == 1
+            body = only(lines)
+            continue
+        end
+        length(lines) >= 2 && all(_into_type_check, @view lines[1:end-2]) || return false
+        store, ret = lines[end-1:end]
+        Meta.isexpr(store, :(=), 2) && Meta.isexpr(ret, :return, 1) && only(ret.args) === store.args[1] || return false
+        rhs = store.args[2]
+        while Meta.isexpr(rhs, :let, 2) || Meta.isexpr(rhs, :block, 1)
+            if rhs.head === :let
+                all(b -> Meta.isexpr(b, :(=), 2) && b.args[2] isa Symbol, _scope_let_bindings(rhs)) || return false
+            end
+            rhs = last(rhs.args)
+        end
+        return Meta.isexpr(rhs, :call, 4) && rhs.args[1] === GlobalRef(ProceduresDevice, :made)
+    end
+    false
+end
+@inline function ProceduresDevice.called(arena::ProceduresDevice.Arena, into::ProceduresDevice.IntoOperand{I},
+                                         args::Vararg{Any,N}) where {I,N}
+    k = into.kernel
+    inputs = ProceduresDevice._broadcast_args(arena, args, I, args[I])
+    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, args[I], k.constants, k.callables, inputs...)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.RunningResult, ::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # The row and running vector have equal sizes. On later passes a
+    # destination entry only aliases the source entry at that same index.
+    ProceduresDevice._fill_result!(out.dest, bc) do b, i
+        ProceduresDevice._entry(b, ProceduresDevice.Direct(i))
+    end
+    ProceduresDevice.RunningResult(out.dest, out.dest)
+end
+@inline function ProceduresDevice.made(out::ProceduresDevice.SingleArray, f::typeof(_native_broadcast_materialize),
+                                       bc::Base.Broadcast.Broadcasted)
+    # Direct entry-by-entry access is safe even for x .* x. A singleton
+    # can grow, and different shapes can fail, so keep the ordinary path.
+    ProceduresDevice._all_fit(bc, size(out)) || return ProceduresDevice.made(out.arena, f, bc)
+    ProceduresDevice._evaluate!(out, bc)
+end
+
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     k = _device_prepared(k)
@@ -42,7 +129,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     known[:told] = get(known, :told, false) || known[:asks] || _found_at(_names_asking(known, 1), k) !== nothing
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     # A step that writes into what it is given calls its operation on copies, as a constant.
-    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(something(_called_on_copies(r), r).source), k.lowered_recipes)
+    lends = _joins_a_list(k.ast) || _lends_bound_result(k.ast) || any(r -> _joins_a_list(something(_called_on_copies(r), r).source), k.lowered_recipes)
     for r in k.lowered_recipes
         op = _called_on_copies(r)
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
@@ -212,6 +299,7 @@ _nothing_nested(ex) = _found_in(e -> any(a -> a isa QuoteNode && !(a.value isa U
 # only Julia itself can build that. `held` are the arguments that are types.
 function _in_arena(f, source, names, mod, captured, known, held)
     given = source
+    source = _record_types(source, mod)
     get(known, :asks, false) && (source = _with_answers(source, mod, Set{Symbol}((names..., keys(captured)...))))
     makes = source !== given
     makes && (source = _functions_as_values(source))
@@ -368,20 +456,24 @@ function _type_names(code, mod, given = (), arguments = ())
     walk(code)
     setdiff!(types, others)
 end
-# What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
-const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
+# What `ProceduresDevice` does not know: how a kernel's own code joins numbers and arrays.
 for f in (:vcat, :_native_vcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Number...) =
         ProceduresDevice.made(arena, Base.vect, a, others...)
-    # Base goes through the vectors in a loop, and each may have a type of its own.
-    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::_DeviceColumn, others::_DeviceColumn...)
-        T = Base.promote_eltypeof(a, others...)
-        ProceduresDevice._holds(arena, T) ? ProceduresDevice._joined(arena, T, (a, others...)) : $f(a, others...)
-    end
 end
 for f in (:hcat, :_native_hcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Vararg{Number,N}) where {N} =
         ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (1, N + 1), (a, others...))
+end
+# Base's functions come to the arena's too (joins.jl), but not for a range before the arrays,
+# and for many arrays with a call whose method Julia looks up while it runs.
+for (f, join) in ((:vcat, :_below), (:_native_vcat, :_below), (:hcat, :_in_a_row), (:_native_hcat, :_in_a_row))
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::ProceduresDevice._Part, others::Vararg{ProceduresDevice._Part,N}) where {N}
+        parts = _operands_tuple(a, others)
+        T = _native_cat_eltype(parts)
+        ProceduresDevice._holds(arena, T) && ProceduresDevice._stand(ProceduresDevice.$join, parts) ?
+            ProceduresDevice.$join(arena, T, parts) : _operands_call($f, parts)
+    end
 end
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
@@ -413,6 +505,12 @@ for f in (:hvcat, :_native_hvcat)
         all(map(==(columns), rows)) && columns * height == N + 1 || return $f(rows, a, others...)
         ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (height, columns), (a, others...),
                                   k -> mod(k - 1, height) * columns + div(k - 1, height) + 1)
+    end
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), rows::Tuple{Int,Vararg{Int}},
+                                                 a::ProceduresDevice._MoreBlocks, others::Vararg{ProceduresDevice._MoreBlocks,N}) where {N}
+        parts = _operands_tuple(a, others)
+        T = _native_cat_eltype(parts)
+        ProceduresDevice._holds(arena, T) ? ProceduresDevice._in_rows(arena, T, rows, parts) : _operands_call($f, _operands_tuple(rows, parts))
     end
 end
 
@@ -525,7 +623,7 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-_device_ast(k) = _inline_plate_programs(_lent_bound_return(k.ast); expand = (node, call, declared) -> _inline_plate_program(call, declared))
+_device_ast(k) = _device_bound_copies(_inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared)), k.plan)
 function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.
@@ -535,7 +633,8 @@ function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     get(known, :asks, false) && (ast = _with_answers(_plain_answers(ast, k.lowered_recipes), nothing))
     around = _Surroundings(known, length(callables), _type_names(ast, nothing))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
-    _leave!(known, _still_asks(code, nothing, Set{Symbol}(), (;), known))
+    asks(code) = _still_asks(code, nothing, Set{Symbol}(), (;), known)
+    asks(code) === nothing || _leave!(known, asks(_without_plain_calls(code, k, known)))
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2]))), callables
@@ -707,7 +806,8 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
     _takes_device(D, typeof(value)) ? _as_declared_for(D, value) : convert(D, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = _as_declared_for(Array{T,N}, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
-@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} = _new_local(Array{T,N}, value)
+@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} =
+    value isa ProceduresDevice.RecordArray && _takes_device(Array{T,N}, typeof(value)) ? value : _new_local(Array{T,N}, value)
 # `reshape(x, m, n)` and `vec(x)` of an array are an array at the same place in Julia: what the
 # code writes into one of the two, the other has too.
 @inline _arena_local(::Type{Array{T,N}}, value::Base.ReshapedArray{T,N,<:ProceduresDevice.StoredArray{T}}) where {T,N} =
@@ -727,8 +827,15 @@ end
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
     ProceduresDevice._stored_list(value.arena, T, value)
+@inline _record_local(T, value) = _arena_local(T, value)
+@inline function _record_local(T, value::Union{ProceduresDevice.ArenaArray{Bool},ProceduresDevice.Unstored{Bool}})
+    ProceduresDevice._check_record_array(value.arena, Bool)
+    _arena_local(T, value)
+end
 @generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
-    parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
+    # Positional reads are valid only when the field names match in order.
+    D <: NamedTuple && !(value <: NamedTuple{fieldnames(D)}) && return :(convert(D, value))
+    parts = Expr(:tuple, (:(_record_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
     Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
 end
 # `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
@@ -761,6 +868,10 @@ end
 
 # A copy that is made for a call to write into is an array of the slot.
 @inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)
+# A new array of a kernel that runs in place (`_device_bound_copy`). A list can have joined
+# its entries from others.
+@inline _new_part(x) = x
+@inline _new_part(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, owned::_OwnedFunction, arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice.called(arena, owned.f, _own_arguments(owned, arguments...)...)
 ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
@@ -805,6 +916,7 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
     for types in calls, T in types
         _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
     end
+    known[:calls] = calls
     _device_binding(c, known, retry)
 end
 function _input_function_asks(@nospecialize(T), known, captured = false)
@@ -825,7 +937,7 @@ function _input_function_asks(@nospecialize(T), known, captured = false)
     push!(seen, T)
     any(S -> _input_function_asks(S, known, captured || T <: Function), fieldtypes(T))
 end
-# A kernel whose joined lists are copied, for a step that writes to its results.
+# A kernel whose joined lists, or parts of stored arrays, are copied, for a step that writes to its results.
 struct _OwnResults{K}
     kernel::K
 end
@@ -837,8 +949,9 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 @inline _copied_results(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
-ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
-    _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) = _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals, calls) =
+    _device_binding(_with_rules_of_arrays(Procedures.callable(c, externals), calls))
 
 ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
 ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
@@ -864,10 +977,19 @@ struct _Density{D,K}
 end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, d::_Density, arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice.called(arena, d.in_arena, arguments...)
-_device_binding(d::_Density) = d.in_arena
-_device_binding(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_device_binding(c.density), c.data)
+_native_density(d::_Density) = d.given isa KernelCallee ? d.given.prepared : d.given
+_native_density(f) = f
+_in_arena_density(d::_Density) = d.in_arena
+_in_arena_density(f) = _device_binding(f)
+# A function as the density: a rule that its code calls gives the derivative, as in a kernel.
+_in_arena_density(f::Function) = _device_binding(f, _for_a_derivative())
+_device_binding(c::ProceduresDevice.DeviceGradient) =
+    ProceduresDevice.DeviceGradient(_on_own_arrays(_naming_a_rule(_in_arena_density(c.density), _rules_of(c)), c.data), c.data)
+# One that `_with_rules_of_arrays` has decided on.
+_device_binding(c::ProceduresDevice.DeviceGradient{<:ProceduresDevice.OnJulias}) = c
 ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
-ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_density_on_julias(ProceduresDevice.on_julias(c.density), _rules_of(c), c.data), c.data)
+_density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))

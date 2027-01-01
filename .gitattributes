@@ -1,2 +1,5 @@
 # The motorcycle CSV is checksum-verified on every platform.
 examples/data/mcycle.csv text eol=lf
+# The C++ exporter quotes and emits these files, so git leaves their line ends alone.
+packages/ReactiveKernelsCpp/src/pocketfft/pocketfft_hdronly.h -text
+packages/ReactiveKernelsCpp/src/faddeeva/Faddeeva.cc -text

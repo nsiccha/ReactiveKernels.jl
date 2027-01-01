@@ -76,7 +76,7 @@ function call_with_columns!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool;
     a = args[1]
     if f === convert && length(args) == 2 && args[2] isa Column && (T = type_named(b, a); T <: AbstractVector && eltype(T) === eltype(args[2].T))
         return Column(args[2].name, T, like, args[2].each, args[2].log_of)
-    elseif length(args) == 1 && f in (sum, maximum, minimum, largest_from_zero, logsumexp, shifted_logsumexp)
+    elseif length(args) == 1 && is_one_of(f, (sum, maximum, minimum, largest_from_zero, logsumexp, shifted_logsumexp))
         along = OVER_AN_AXIS[f === shifted_logsumexp ? logsumexp : f][1]
         total = number(write!(b, vec, write!(b, along, a.name); base))
         return f === sum ? Each(total.name, a.log_of) : total

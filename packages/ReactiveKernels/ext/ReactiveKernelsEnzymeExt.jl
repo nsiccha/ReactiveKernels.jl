@@ -199,6 +199,24 @@ end
     :(nothing)
 end
 
+# The annotations with which a derivative through an argument would be left out. `NoNeed` is for an
+# array that is only written: Enzyme may skip those writes, and what a rule reads there is undefined.
+# An array type that holds a number beside an array, as a lazy `q[1] .* q` of one's own does, comes
+# as `MixedDuplicated`: its shadow has no place where a rule could add the cotangent of the whole.
+@generated function _check_reverse_arguments(rule, ::Type{RT}, args::Tuple) where {RT}
+    RT <: Const && return nothing
+    for (i, T) in enumerate(args.parameters)
+        T <: Union{Const,_ReverseActive} && continue
+        named = string(nameof(T))
+        why = T <: Union{DuplicatedNoNeed,BatchDuplicatedNoNeed} ?
+            "is a `$named`, an array that is only written, and a rule reads it; use `$(replace(named, "NoNeed" => ""))`" :
+            "is a `$(nameof(eltype(T)))` that holds a number beside an array (`$named`), and a rule cannot add to its derivative; " *
+            "give the rule an array of its own, as with `copy`"
+        return :(throw(ArgumentError(string("Enzyme through ", rule, ": the argument of input :", rule_inputs(rule)[$i], " ", $why))))
+    end
+    nothing
+end
+
 @inline _zero_shadow(::Val{1}, primal) = _zero_like(primal)
 @inline _zero_shadow(::Val{W}, primal) where {W} = ntuple(_ -> _zero_like(primal), Val(W))
 @inline _zero_like(x::AbstractArray) = zero(x)
@@ -405,6 +423,7 @@ function EnzymeRules.augmented_primal(
         config::RevConfig, rule::Const{<:DerivativeRule}, ::Type{RT},
         args::Vararg{Annotation,N}) where {RT,N}
     _check_data_activity(rule.val, _rule_activity(rule.val), args)
+    _check_reverse_arguments(rule.val, RT, args)
     mask = _reverse_mask(args)
     values = _values(args)
     if mask === Val(0) || RT <: Const
@@ -576,7 +595,6 @@ end
 end
 @inline _shadow_disjoint(dx, x::Base.RefValue{T}) where {T} =
     T !== Any && dx !== x && (!isassigned(x) || _shadow_disjoint(dx, x[]))
-@inline _shadow_disjoint(dx, x::NamedTuple) = _shadow_disjoint(dx, values(x))
 @inline _shadow_disjoint(dx, x::ReactiveKernels._PlateTapeSlot) =
     _shadow_disjoint(dx, x.tape) && _shadow_disjoint(dx, x.empty)
 @inline _shadow_disjoint(dx, x::Tuple{}) = true
@@ -590,6 +608,36 @@ end
     checks = [:(_shadow_disjoint(dx, getfield(x, $i)) || return false)
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
+end
+# A few named fields are checked as the tuple of their values. `values(x)` can
+# allocate beyond 32 fields, so more fields are read from `x` itself:
+# - Fields of one type by a loop, whose code does not grow with their number. It
+#   is used from 8 fields on. It must stay a function of its own: inlined beside
+#   a number in a context, `getfield(x, i)` boxes all of `x` at each step on
+#   Julia 1.12.
+# - More than 32 fields of several types each by its own number. The code for many
+#   of them is long, so it is not inlined for each destination and calls each
+#   field's check.
+const _FEW_NAMED_FIELDS_OF_ONE_TYPE = 7
+const _FEW_NAMED_FIELDS_OF_SEVERAL_TYPES = 32
+const _INLINED_NAMED_FIELDS = 64
+function _named_fields(few, loop, field, T)
+    n, alike = fieldcount(T), allequal(fieldtypes(T))
+    n <= (alike ? _FEW_NAMED_FIELDS_OF_ONE_TYPE : _FEW_NAMED_FIELDS_OF_SEVERAL_TYPES) &&
+        return Expr(:block, Expr(:meta, :inline), few)
+    alike && return Expr(:block, Expr(:meta, :inline), loop)
+    short = n <= _INLINED_NAMED_FIELDS
+    fields = [short ? field(i) : :(Base.@noinline $(field(i))) for i in 1:n]
+    Expr(:block, Expr(:meta, short ? :inline : :noinline), [:($check || return false) for check in fields]..., true)
+end
+@generated _shadow_disjoint(dx, x::T) where {T<:NamedTuple} =
+    _named_fields(:(_shadow_disjoint(dx, values(x))), :(_like_fields_disjoint(dx, x)),
+                  i -> :(_shadow_disjoint(dx, getfield(x, $i))), T)
+@noinline function _like_fields_disjoint(dx, x)
+    for i in 1:nfields(x)
+        _shadow_disjoint(dx, getfield(x, i)) || return false
+    end
+    true
 end
 
 # This direct check is used only for up to four active ports. Context tuple
@@ -658,8 +706,15 @@ end
               for i in 1:fieldcount(T)]
     Expr(:block, Expr(:meta, :inline), checks..., true)
 end
-@inline _push_shadow_interval!(work, x::NamedTuple, kind) =
-    _push_shadow_interval!(work, values(x), kind)
+@generated _push_shadow_interval!(work, x::T, kind) where {T<:NamedTuple} =
+    _named_fields(:(_push_shadow_interval!(work, values(x), kind)), :(_push_like_fields!(work, x, kind)),
+                  i -> :(_push_shadow_interval!(work, getfield(x, $i), kind)), T)
+@noinline function _push_like_fields!(work, x, kind)
+    for i in 1:nfields(x)
+        _push_shadow_interval!(work, getfield(x, i), kind) || return false
+    end
+    true
+end
 @inline _push_shadow_interval!(work, x, kind) = isbitstype(typeof(x))
 
 # In-place heapsort keeps worst-case O(m log m) work without a sorting buffer.
@@ -784,8 +839,13 @@ function _ad_split_available(has_repair, version)
         has_repair(:reverse_only_array_shadows)
 end
 
+_lacks_enzyme_repair(repair::Symbol) =
+    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(repair))
+
 # These answers depend on the loaded Enzyme source and native library.
 function __init__()
+    ReactiveKernels._LS_PERMUTATION_LOST[] =
+        v"1.12-" <= VERSION < v"1.13-" && _lacks_enzyme_repair(:float_stack_slot)
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
     ReactiveKernels._PR_INDEX_RUN_REFUSAL[] = _index_run_refusal()
@@ -1171,7 +1231,7 @@ end
 # both modes. Ask the loaded package once, outside differentiated code.
 function _new_array_lost()
     v"1.12-" <= VERSION < v"1.13-" || return false
-    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
+    _lacks_enzyme_repair(:noinline_replaced_calls)
 end
 
 # A generated plate reverse scheduled by index runs (src/plate_reverse_runs.jl)

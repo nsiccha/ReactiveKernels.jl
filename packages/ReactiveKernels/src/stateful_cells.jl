@@ -64,9 +64,7 @@ end
 # plate's. A cell outside the plate's domain throws `BoundsError`.
 function _reactive_cell_kernel(plan::Plan, r::Recipe)
     graph = plan.graph
-    copied = Graph(copy(graph.values), copy(graph.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in graph.producers),
-        copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph; own_producers = true)
     position = value!(copied, Symbol("#reactive_cell_position"), Int)
     cell = value!(copied, Symbol("#reactive_cell"), valtype(only(r.op.kernel.plan.want)))
     recipe = _add_recipe!(copied, (position, r.inputs...), (cell,),

@@ -1,6 +1,6 @@
 # Methods for many items at once
 
-`ReactiveKernels.ProceduresDevice` runs a [method](procedures.md) for many items, such as the chains of a sampler, in storage that is set aside first. A run allocates nothing and throws nothing, which is what a GPU kernel needs. It is optional: ordinary Julia stays the default.
+`ReactiveKernels.ProceduresDevice` runs a [method](procedures.md) for many items, such as the chains of a sampler, in storage set aside first. The device path for GPU kernels avoids heap allocations and reports failures through status codes. Ordinary Julia stays the default.
 
 ## Set the storage aside, then launch
 
@@ -38,9 +38,9 @@ launch!(many, failures, results, (qs, energies, Shared(target), keys, 0.1, [5, 1
 results[1]
 ```
 
-- An array holds one item per column: its last axis is the items. A vector of numbers holds one number per item, and each item here takes its own number of steps.
-- A plain number is the same for all items, and so is an array marked `Shared`. It is read where it is, also where the method passes it on inside a tuple. An item gets a copy only if a branch or a loop gives the array's name another value, or a step writes into it.
-- A value that is a tuple is given as a tuple of such arrays, and a named tuple by its names.
+- An array's last axis indexes items. Here each column holds a position and each item has its own step count.
+- All items share plain numbers and arrays marked `Shared`, even inside tuples. An item copies a shared array only if a branch or loop reassigns its name or a step writes to it.
+- Pass tuples as tuples of arrays, preserving any field names.
 
 `failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 
@@ -48,7 +48,11 @@ On a graphics card, an exception ends only that item with -9. CUDA also prints t
 
 ## Arrays inside a kernel
 
-A kernel that a method calls writes its arrays into the item's storage. That goes for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, products of matrices and vectors, `sort`, `sortperm`, and, with Statistics loaded, `median` and `quantile`. What a sort needs besides its result is given back at once, and so is what an entry of a `stack` or a comprehension needs, except for the first entry of a `stack`, which tells the size. Where Julia throws, the item fails: -2 for a position or a probability out of range, -3 for shapes that do not fit together, -4 for a median or a quantile of nothing, and -8 for a quantile of entries of which one is NaN.
+Kernels use item storage for comprehensions, broadcasts, `vcat`, `hcat`, `[a b; c d]`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
+
+Array failure codes include -2 for an out-of-range index or probability, -3 for incompatible shapes, -4 for a median or quantile of empty data and -8 for a quantile with a NaN entry.
+
+On the CPU without a backend, `rows::Vector{@NamedTuple{a::Float64, b::Vector{Float64}}}` can use item storage. Records can share a vector. Remeasure with `storage_needed` on the largest input. Besides the arrays themselves, each array field per record takes one `Int` for its position and one per dimension. Empty arrays and Boolean masks in records may allocate Julia arrays to preserve identity and conversions.
 
 On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
 

@@ -6,7 +6,7 @@
 const RK = ReactiveKernels
 const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
-using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
+using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic, softmax, softmax!
 
 # `exp` by the name that the core puts into a kernel itself and that all its printers know. That
 # of a number is written out where it is called, so that a loop with it can run several entries at a
@@ -270,7 +270,7 @@ function source_of(f, types)
     source = RK._provided_source(f, types)
     source !== nothing && length(source) < 7 &&
         return (; names = source[1], body = without_macros(source[3], source[2]), module_ = source[3], trailing = nothing, recorded = false)
-    source = RK._lowered_source(f, types)
+    source = RK._lowered_source(f, types; loops = true)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
 end
@@ -281,8 +281,12 @@ function lowered_as_written(f, types)
     source isa Tuple && source[4] === nothing ? RK.TraceableSource(source[1:3]...) : nothing
 end
 
+"The name of the function `f` in its own module. `nameof(:)` is `Colon`, the name of its type."
+name_at_home(f::Function) = GlobalRef(parentmodule(f), nameof(f))
+name_at_home(::Colon) = GlobalRef(Base, :(:))
 "The global name of the function `f`, or `nothing` when it has none."
 function_name(f) = RK._const_call_ref(f)
+function_name(f::Colon) = name_at_home(f)
 function_name(f::Type) = RK._const_type_ref(f)
 
 "The graph of a kernel that is called like a function, or `nothing` for anything else."
@@ -396,3 +400,8 @@ forms of all arrays that were computed before. It is a promise of every method, 
 """
 gives_number!(functions...) = foreach(f -> record_what_is_written(f, (:like, Expr(:..., :read)), 0), functions)
 gives_number!(of_kind)
+"""
+Tell the core that a call of an object of the type `T` is not part of the program that it looks through
+for values without a full type.
+"""
+ends_the_audit!(T) = @eval RK._code_boundary_calls(::Type{<:$T}, ci, statement) = ()

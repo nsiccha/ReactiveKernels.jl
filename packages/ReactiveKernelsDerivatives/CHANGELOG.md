@@ -1,17 +1,101 @@
 # Changelog
 
-## Unreleased
+## 0.1.22
 
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
+  `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
+  a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
+  of a matrix are still refused while such a package is loaded.
+
+## 0.1.21
+
+- **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
+  a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
+  field has a method that writes into an array the kernel reads. The gradient now looks at the
+  type in such a field when it is called, and stops with a `GradientError` that names the call,
+  or its line in the cell of a plate, and the type. It asks once for each type. An array or a number of
+  a package can be refused where nothing is written: put one of Julia's there, such as
+  `collect(w)`. Declaring the field with its full type, or with a type parameter of the struct,
+  helps only where `gradient_kernel` accepts that type.
+  Not found are an array that a helper takes out of a list or a dictionary, a string of a
+  package's own type, and a method that is defined after a call with the same type was taken.
+- **Fixed, wrong gradient without an error:** a helper calls Julia's `x in v`, the entries of `v` are
+  of a type such as `Union{A{T},B{T}} where T`, and your own `==` writes into `x`. `gradient_kernel`
+  now refuses the call, as it did for `Union{A{Float64},B{Float64}}`. It also refuses it where your
+  method only reads.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
+## 0.1.19
+
+- `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
+  `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
+  Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
+
+## 0.1.18
+
+- `gradient_kernel` now recognizes functions by identity. If a callable named
+  `norm` compared equal to `sum`, the gradient could silently call
+  `LinearAlgebra.norm` in its place and return both a wrong value and a wrong
+  derivative.
+
+## 0.1.17
+
+- `jax_source` prints slopes that add a product of two vectors or matrices to a `Matrix`, such as those of
+  `transpose(m) * w` for a matrix `m` that a loop carries, and of `Symmetric(A) * x`. Before, it stopped at the
+  BLAS call. Slopes of `A + s * I` need ReactiveKernelsJAX 0.1.63.
+
+## 0.1.16
+
+- `gradient_kernel` can now follow `map(abs2, q)` and `map(*, q, q)` on a dense
+  vector of floating-point numbers. It also follows left and right folds with
+  `+`, `-` or `*` and no initial value, including a fold of squared entries.
+  A sum can take its entries from `Iterators.map(abs2, q)`, `skipmissing(q)`
+  or `Iterators.take(q, n)` for a named vector and an integer count of type `Int`.
+  A map of distinct vectors can still be refused, since it stops at the shorter one.
+- `gradient_kernel` accepts a write into a vector made at the call, such as
+  `mul!(zeros(n), A, q)`, `copyto!(zeros(n), q)` and `map!(abs2, zeros(n), q)`.
+  It also takes `softmax(q)` and `circshift(q, k)` on dense floating-point vectors.
+  A call that writes into an input or a shared vector is still refused.
+- `gradient_kernel` now takes a function written in the call itself, as in
+  `sum(x -> x^2 * q[1], q)`, `maximum(x -> x^2, q)`, `map(1:3) do i; q[i] * i; end`
+  and `sum(ntuple(i -> q[i]^2, 3))`. It takes one argument and may read values of the
+  code around it. An `ntuple` has to stand in a `sum`, with the number of its parts in the text.
+- The gradients that `gradient_kernel` makes for `q[1]`, `q[2:3]`, `effect[group]` and for plates
+  and branches with such reads can be printed by `jax_source`. Needs ReactiveKernelsJAX 0.1.54.
+- So can the gradients of loops and scans that carry a matrix from pass to pass. Needs
+  ReactiveKernelsJAX 0.1.61.
 - On Julia 1.12, `gradient_kernel` now accepts a helper that weights log densities,
   such as `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))` for vectors of
   observations and weights. It used to report that the helper wrote into its input.
+- The guide of `gradient_kernel` now says for more cases that a value which the result
+  does not use may be left out, and with it the error that it would throw. This can
+  happen for an unread part of a tuple, of a named tuple or of a pair, and for an
+  argument that a helper does not read. The behaviour is the same as before.
+- `gradient_kernel` now accepts matrix sums such as `q * q' + y * y' + 2.0 * I`.
+  The diagonal shift can come first, between matrices or last. The sum follows
+  Julia's left-to-right order, including for four or more terms.
+- `gradient_kernel` can now read a `for` loop in an ordinary helper without
+  `@traceable` when ReactiveKernels can recover the loop from Julia's code.
+  This includes the two helpers in the `kronecker_gp` example.
+- `gradient_kernel` now accepts `reduce` with `+`, `*` or `max` and calls such as
+  `mapreduce(abs2, +, q)` on a dense vector. It also joins a literal list of vectors,
+  as in `stack([q, r])`, `reduce(hcat, [q, r])` or `reduce(vcat, [q, r])`.
 
 ## 0.1.15
 
-- `gradient_kernel` can take `sum(q)` for a vector of `Float32` or `Float64`
-  beside a package whose `similar` accepts the vector's size and axes but
-  loses both calls to Julia's own methods. Loading the package could prevent
-  a gradient even for the sum of an ordinary plate.
+- `gradient_kernel` now accepts `cholesky(Symmetric(K)).L \ v` and the corresponding
+  solve with `.U` when `K` is data. It infers the type of the property from its
+  literal name, so assigning the triangle to a separate variable is optional.
+- When a getter on data can return several types, a branch on `typeof(h.weight)`
+  now sees the type the getter returned. Assuming the type of the stored field
+  could reverse the signs of both the value and the slope.
 
 ## 0.1.14
 

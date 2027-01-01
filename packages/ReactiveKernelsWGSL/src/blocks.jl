@@ -161,7 +161,10 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
     last_part = collect(1:n)
     for b in 1:n
         block, range = item.blocks[b], cfg.blocks[b].stmts
-        failing[b] && (_refuse_needed(view(code.code, range)); block.last = Finish(THREW); continue)
+        if failing[b]
+            block.last = Finish(THREW)
+            continue
+        end
         ended = false
         for i in first(range):last(range)
             st, item.here = code.code[i], i
@@ -191,6 +194,22 @@ function item_blocks(@nospecialize(f), argument_types::Vector{Any}, arguments::V
             ended && break
         end
         ended || (block.last = Goto(b + 1))
+    end
+    # A return can give just a failure status. Use result stores to choose
+    # the diagnostic for an item. The arithmetic helpers for pairs return
+    # their value directly and have no result buffers.
+    if any(failing)
+        writes = any(b -> any(_stores_result, b.code), item.blocks)
+        checked = Set{Type}()
+        for b in 1:n
+            failing[b] || continue
+            indices = cfg.blocks[b].stmts
+            if f === ReactiveKernelsWGSL.item
+                _refuse_hidden(code, methods; indices, branch = writes, checked)
+            else
+                _refuse_needed(view(code.code, indices))
+            end
+        end
     end
     # Each way into a block with phi nodes assigns their variables, all at once.
     for b in 1:n
@@ -325,28 +344,45 @@ end
 _name_of_callee(@nospecialize(f), types) = f === Core.kwcall ? _callable_name(types[2]) : f isa Function ? nameof(f) : f
 # What to say of a call without a method: whether the function takes the same arguments with
 # Julia's own arrays, or not those either.
-function _why_no_method(@nospecialize(f), types)
-    name = string("`", _name_of_callee(f, types), "`")
+function _why_no_method(@nospecialize(f), types; branch = false)
     julias, takes = _as_julias_types(f, types)
+    branch && !takes && return nothing
+    name = string("`", _name_of_callee(f, types), "`")
     given = join(f === Core.kwcall ? julias[3:end] : julias, ", ")
+    branch && return _why_not_julias(string("the branch that calls ", name, " with arguments of the types ", given))
     takes ? _why_not_julias(string(name, " takes no others, and is called with arguments of the types ", given)) :
         string(name, " has no method for arguments of the types ", given)
 end
-# The same where Julia has left the call of a function that always throws, such as `l[1] = x`.
-function _refuse_hidden(code::Core.CodeInfo, methods, depth = 3)
-    _refuse_needed(code.code)
-    for i in eachindex(code.code)
-        lacking = _without_method(code, i)
-        lacking === nothing || _refuse_at(code, i, WGSLEmissionError(_why_no_method(lacking...)))
+# Follow only nonreturning calls that carry an item's array. Several blocks
+# may reach the same call, including through a chain of uninlined functions.
+function _refuse_hidden(code::Core.CodeInfo, methods;
+                        indices = eachindex(code.code), branch = false, checked = Set{Type}())
+    pending = Type[]
+    _check_failures!(pending, checked, code, indices, branch)
+    while !isempty(pending)
+        called = pop!(pending)
+        for (inner, T) in Base.code_typed_by_type(called; optimize = true, interp = GPUInference(methods), debuginfo = :source)
+            T === Union{} && inner isa Core.CodeInfo || continue
+            _check_failures!(pending, checked, inner, eachindex(inner.code), branch)
+        end
     end
-    depth == 0 && return
-    for st in code.code
+end
+function _check_failures!(pending, checked, code, indices, branch)
+    _refuse_needed(view(code.code, indices))
+    for i in indices
+        lacking = _without_method(code, i)
+        if lacking !== nothing
+            why = _why_no_method(lacking...; branch)
+            why === nothing || _refuse_at(code, i, WGSLEmissionError(why))
+        end
+        st = code.code[i]
         _invoked(st) === nothing && continue
+        CC.widenconst(code.ssavaluetypes[i]) === Union{} || continue
         called = _instance(st).specTypes
         any(T -> T isa Type && (T <: ProceduresDevice._AsArray || ProceduresDevice._has_arena(T)), called.parameters) || continue
-        for (inner, T) in Base.code_typed_by_type(called; optimize = true, interp = GPUInference(methods))
-            T === Union{} && inner isa Core.CodeInfo && _refuse_hidden(inner, methods, depth - 1)
-        end
+        called in checked && continue
+        push!(checked, called)
+        push!(pending, called)
     end
 end
 # The two words of a number, which may be one of 32 bits with its sign.

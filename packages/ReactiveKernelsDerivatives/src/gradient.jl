@@ -11,8 +11,9 @@ kernel. It can be prepared, called from another kernel, used as a step of a
 method and printed for the other targets. A printer that has no form for one of its
 steps refuses it with an error that names the step. `cpp_source` needs
 `runtime = :portable` for most gradients, and has no form yet for the slope of
-`effect[group]` or of a whole column. `jax_source` has none for a slope that is added into
-an entry of an array, such as that of `q[1]`.
+`effect[group]` or of a whole column. `jax_source` has no form for the slope of
+`maximum` and `minimum`. For a slope that is added into an entry of an array, such as that
+of `q[1]`, it needs the version of ReactiveKernelsJAX that the changelog names.
 
 ```jldoctest
 julia> using ReactiveKernels, ReactiveKernelsDerivatives
@@ -28,10 +29,10 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
-kernel calls, functions with a reverse of their own by `derivative_rule`, plates and
-`for` loops.
+and a vector or a matrix, reads such as `effect[group]` with `group` a vector or a
+matrix of positions, branches, tuples and named tuples, `hcat`, `vcat`, `maximum`,
+`minimum`, `cumsum`, functions and kernels that the kernel calls, functions with a
+reverse of their own by `derivative_rule`, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
@@ -106,10 +107,12 @@ arrays of one plate and of one dotted call of a function. In an expression a vec
 `maximum` or `minimum` with `dims` may stand beside matrices, with one number per row or per column. Where Julia
 would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
 
-An assignment that nobody reads is not run, also not for the error it would throw: with
-a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a negative
-`q[1]`, where the kernel throws, and Enzyme with it. A call on a line of its own, such as
-`sqrt(q[1])`, throws here too.
+A value that the result does not use may be left out, and with it the error that it would
+throw. With a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a
+negative `q[1]`, where the kernel throws, and Enzyme with it. The same holds for a part of a
+tuple, of a named tuple or of a pair, such as `sqrt(q[1])` in `p = (q[2], sqrt(q[1]))` where
+only `p[1]` is read, and for an argument that a helper does not read. A call on a line of its
+own, such as `sqrt(q[1])`, throws here too.
 
 Where the slope of a function is infinite or undefined at a single point and Enzyme
 gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
@@ -247,7 +250,7 @@ end
 # counts as not, which costs a copy.
 function made_here(b::Builder, c, steps = b.steps)
     s = get(b.definitions, c, nothing)
-    s isa Statement && return s.dotted || s.f in (transposed_times, *, \, solve_factored)
+    s isa Statement && return s.dotted || is_one_of(s.f, (transposed_times, *, \, solve_factored))
     any(steps) do s
         s isa Written && return s.new && s.name === c
         if s isa Region
@@ -428,10 +431,12 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
     length(r.outputs) == 1 || is_tuple_of(T, length(r.outputs)) || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
+    looks = look_inside!(b, r, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
     made_by!(b, last(b.steps))
+    name = checked!(b, name, looks)
     made_as_a_whole!(b, r, inputs, name)
     push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     one_for_each_name!(b, r, name)

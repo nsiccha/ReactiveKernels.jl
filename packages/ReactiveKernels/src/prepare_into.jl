@@ -242,9 +242,8 @@ function _into_single_broadcast(::Type{_IntoBroadcast{B,D}}) where
     ready = _static_type(Base.Broadcast.instantiate, B)
     isconcretetype(ready) || return false
     E = _static_type(Base.Broadcast.combine_eltypes, fieldtype(ready, :f), fieldtype(ready, :args))
-    E isa DataType && Base.isType(E) || return false
-    T = only(E.parameters)
-    isconcretetype(T) && T <: _NativeBroadcastNumber || return false
+    T = _type_value(E)
+    T !== nothing && isconcretetype(T) && T <: _NativeBroadcastNumber || return false
     D === Any && return true
     _cell_broadcast_tree_eltype(ready, _task_world(), Any[]) !== nothing &&
         _into_declared_compatible(ready, T, D)
@@ -490,7 +489,7 @@ function _prepare_into(k::PreparedKernel, bound, exemplars)
 end
 
 @inline function (callable::_KernelSignatureCallable{<:_IntoWriter})(
-        dst::AbstractArray, args...; kwargs...)
+        dst::AbstractArray, args::Vararg{Any,N}; kwargs...) where {N}
     write = (resolved...) -> callable.target(dst, resolved...)
     _kernel_signature_invoke(_KernelSignatureCallable(write, callable.signature), args, NamedTuple(kwargs))
 end
@@ -553,7 +552,9 @@ end
 # Inspect only data reachable by the call. Numerical arrays take a single
 # storage check. Containers can be recursive or partly initialized.
 @inline _into_aliases(dst, value, seen = nothing) = Base.@inline _into_fields_alias(dst, value, seen)
-_into_aliases(dst, value::Union{Module,Type,Symbol,String}, seen) = false
+_into_aliases(dst, value::_CodeObject, seen) = false
+_into_aliases(dst, ref::GlobalRef, seen) = isdefined(ref.mod, ref.name) &&
+    _into_aliases(dst, getglobal(ref.mod, ref.name), seen)::Bool
 _into_aliases(dst, k::PreparedKernel, seen) = _into_aliases(dst, (k.constants, k.callables), seen)
 
 # What the walk has seen, in a table that it allocates: an object that can hold itself
@@ -569,7 +570,7 @@ end
 # `Vector{Vector{Float64}}` need no table.
 function _walk_bounded(@nospecialize(T), inside)
     T isa Union && return _walk_bounded(T.a, inside) && _walk_bounded(T.b, inside)
-    T <: Union{Module,Type,Symbol,String} && return true
+    T <: _CodeObject && return true
     # A field of an abstract type may hold anything.
     T isa DataType && isconcretetype(T) || return false
     isbitstype(T) && return true
@@ -609,10 +610,21 @@ function _into_entries_alias(dst, value, seen)
     false
 end
 
+# A field that is a plain array of numbers is compared here. Where the search calls
+# itself, Julia may stop inferring and keep `Any` as the answer for that type in the
+# process, so only what can hold more is searched, and its answer's type is named.
+# An array of plain bits may be a pointer, so its `Base.mightalias` is asked as well.
 @generated function _into_fields_alias(dst, value::T, seen) where {T}
     (isbitstype(T) || !isstructtype(T)) && return false
-    checks = [:(isdefined(value, $i) && _into_aliases(dst, getfield(value, $i), seen))
-              for i in 1:fieldcount(T)]
+    checks = Any[]
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        isbitstype(F) && !(F <: AbstractArray) && continue
+        plain = isconcretetype(F) && F <: _ElementStorage && isbitstype(eltype(F))
+        push!(checks, plain ?
+            :(isdefined(value, $i) && _into_storage_overlap(dst, getfield(value, $i))) :
+            :(isdefined(value, $i) && _into_aliases(dst, getfield(value, $i), seen)::Bool))
+    end
     any_field = foldr((a, b) -> :($a || $b), checks; init = false)
     ismutabletype(T) && !all(isbitstype, fieldtypes(T)) || return any_field
     quote
@@ -748,7 +760,8 @@ function prepare_into(k::_KernelSignatureCallable{<:Union{GraphReplicatedKernel,
     _KernelSignatureCallable(prepare_into(k.target), k.signature)
 end
 
-@inline function (callable::_KernelSignatureCallable{<:_IntoBatchWriter})(dst, args...; kwargs...)
+@inline function (callable::_KernelSignatureCallable{<:_IntoBatchWriter})(
+        dst, args::Vararg{Any,N}; kwargs...) where {N}
     write = (resolved...) -> callable.target(dst, resolved...)
     _kernel_signature_invoke(_KernelSignatureCallable(write, callable.signature), args, NamedTuple(kwargs))
 end
@@ -779,7 +792,7 @@ function _batch_write(k::BorrowedBatchedKernel, slots, args)
 end
 _batch_write(k::_ScheduledBatchedKernel, slots, args) = _scheduled_read(k, slots, args)
 
-function (w::_IntoBatchWriter)(dst, args...)
+function (w::_IntoBatchWriter)(dst, args::Vararg{Any,N}) where {N}
     leaves = _batch_leaves(dst)
     _check_batch_leaves(leaves, (args, scalar_kernel(w.template)))
     n = length(outputs(w.template))

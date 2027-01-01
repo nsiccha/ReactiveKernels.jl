@@ -156,7 +156,7 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         end
     end
     have = Set(cidof(v) for v in p.have)
-    wants = Set(cidof(v) for v in p.want)
+    wants = Set(cidof(v) for v in _wanted_and_checked(p))
     producer(cid) = let candidates = get(producers, cid, Recipe[])
         length(candidates) == 1 ? only(candidates) : nothing
     end
@@ -723,9 +723,7 @@ function plate_partition(spec::KernelSpec, plates; by,
     graph = spec.graph
     haskey(spec.ports, name) && throw(ArgumentError(
         "plate_partition: the kernel already has a port :$name"))
-    copied = Graph(copy(graph.values), copy(graph.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in graph.producers),
-        copy(graph.aliases), graph.version, nothing, copy(graph.checks))
+    copied = _graph_copy(graph; own_producers = true)
     ports = copy(spec.ports)
     order = copy(spec.port_order)
     have_names = copy(spec.have_names)
@@ -1125,8 +1123,7 @@ function _footprint_outputs_return(p::Plan, groups, reads, names, cidof, recipes
         push!(layout.needs[group], needed)
     end
     op = _BoundConstant(layout)
-    id = minimum(r -> r.id, recipes; init = 0) - 1
-    push!(recipes, Recipe(id, (), (Value(:footprint_layout, _FootprintLayout),), op,
+    push!(recipes, Recipe(_first_fresh_id(recipes), (), (Value(:footprint_layout, _FootprintLayout),), op,
                           0.0, nothing, false))
     push!(ops, op)
     ports = QuoteNode(Tuple(port.name for port in p.have))
@@ -1397,6 +1394,7 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
                  _partition_shared_read(r, slot, mixed[cid], p.producer, cidof))
         end
     end
+    p = _owe_checks(p, shared, owned)
     have_ids = Set(cidof(v) for v in p.have)
     frontier = Value[v for v in _partial_constants(p, owned, residual)
                      if !(cidof(v) in static_owned) && !(cidof(v) in have_ids)]
@@ -1425,11 +1423,22 @@ function _partition_shared_parts(p::Plan, partitioned; varying = (), preserve_ro
         authoritative[r.id] = outputs
     end
     needed = Set(cidof(v) for v in frontier)
-    selected = Recipe[]
-    for r in Iterators.reverse(prefix)
-        any(cid -> cid in needed, authoritative[r.id]) || continue
-        push!(selected, r)
-        union!(needed, (cidof(v) for v in r.inputs))
+    checks = InputCheck[c for c in p.checks if !_authored_check(c.f) &&
+        _check_input_in(p.graph, c, shared, owned) && _check_given(p.graph, c, owned)]
+    local selected
+    while true
+        selected = Recipe[]
+        for r in Iterators.reverse(prefix)
+            any(cid -> cid in needed, authoritative[r.id]) || continue
+            push!(selected, r)
+            union!(needed, (cidof(v) for v in r.inputs))
+        end
+        # The prefix also computes what only the checks of the inputs it reads need.
+        read = _SelectionReads(p.graph, selected).read
+        running = filter(c -> canon_id(p.graph, c.input) in read, checks)
+        isempty(running) && break
+        setdiff!(checks, running)
+        union!(needed, (cidof(a) for c in running for a in c.args if a isa Value))
     end
     reverse!(selected)
     prefix_have = Value[v for v in p.have if cidof(v) in needed]
@@ -1862,7 +1871,7 @@ function _footprint_compose_views(p::Plan)
     for (i, r) in enumerate(p.recipes), cid in Set(cidof(v) for v in r.inputs)
         push!(get!(() -> Int[], readers, cid), i)
     end
-    wanted = Set(cidof(v) for v in p.want)
+    wanted = Set(cidof(v) for v in _wanted_and_checked(p))
     types = Ref{Any}(nothing)
     value_types() = types[] === nothing ?
         (types[] = _plate_contract_value_types(p; checked = true)) : types[]
@@ -2815,6 +2824,17 @@ _partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quo
     Expr(:block, _runtime_map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
     Expr(ex.head, _runtime_map(_partition_plan_nothing, ex.args)...)
 
+# Whether the last statement of a lowered body returns a plan, in either form above. The
+# body says it: a plan recipe can lose its port when the cells are rewritten, and a kernel
+# without a port, or one prepared while a planner binds its data, returns its own results.
+function _returns_partition_plan(ret)
+    Meta.isexpr(ret, :block) && return last(ret.args) == Expr(:return, nothing)
+    Meta.isexpr(ret, :return, 1) && Meta.isexpr(only(ret.args), :call) || return false
+    made = first(only(ret.args).args)
+    Meta.isexpr(made, :curly, 2) && made.args[1] == GlobalRef(Core, :NamedTuple) &&
+        last(made.args[2].args) == QuoteNode(:partition_labels)
+end
+
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))
 # Both comparisons are unrolled over their tuples, one `getfield` per table:
@@ -2922,6 +2942,9 @@ process; a caller evaluating many labels prepares it once here and holds it.
 A kernel prepared from exemplars has its plan lowered from the same argument
 types, with `nothing` at the plan port as `prepare` documents, so the plan
 has the type `prepare` gave `kernel`'s plan port.
+
+A plan shares arrays with the data stored in the kernel. Only read it: a write
+to it changes what later calls return.
 """
 function partition_plan_kernel(kernel::PreparedKernel)
     p = _lowering_plan(kernel.plan)
@@ -2944,7 +2967,8 @@ The plan kernel of a partition prepared from `spec` with these arguments
 (`prepare`'s), without preparing the partition itself: it computes a label's
 plan from the exemplar's data, and the type of that plan declares the plan
 port of the partition to prepare (`plate_partition(…; plan = port => T)`),
-which then reads every plan field with that type.
+which then reads every plan field with that type. Only read the plan, as for a
+prepared kernel.
 """
 partition_plan_kernel(spec::KernelSpec; kwargs...) =
     task_local_storage(() -> prepare(spec; kwargs...), _PLAN_MODE, true)

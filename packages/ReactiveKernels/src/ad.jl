@@ -256,7 +256,8 @@ _ad_restore_cotangent(point, cotangent) = cotangent
     # Pass the original operands directly to the existing generated model body,
     # as externalized bound arrays do, without a warm wrapper's image-build
     # dispatch (`_differentiated_body_call_expr`).
-    _differentiated_body_call_expr(F, :(getfield(call, :native)),
+    # Return the Expr explicitly to keep the program frame on Julia 1.14.
+    return _differentiated_body_call_expr(F, :(getfield(call, :native)),
         Any[:(getfield(getfield(call, :tables), :constants)),
             :(getfield(getfield(call, :tables), :callables)), positional...])
 end
@@ -1419,11 +1420,16 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
     op === _owned_copy ? _owned_part(seeded) : _ad_na_owned_seed(seeded)
 end
 
+# Keep the primal's array type when copying and renewing a buffer. In
+# particular, collect(::BitArray) would change dispatch on a comparison
+# mask, even though its axes and element type stay the same.
+const _ADBufferArray = Union{Array,BitArray}
+
 # The fallbacks that return their argument are not specialized: called for a
 # slot of unknown type, each was compiled again for every type of value a
 # program's slots hold.
 _ad_na_owned_seed(@nospecialize(x)) = x
-_ad_na_owned_seed(x::Array) = copy(x)
+_ad_na_owned_seed(x::_ADBufferArray) = copy(x)
 _ad_na_owned_seed(x::AbstractArray) = collect(x)
 _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
@@ -1514,7 +1520,7 @@ function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
     owned isa T ? Base.RefValue{T}(owned) : Base.RefValue{typeof(owned)}(owned)
 end
 _ad_na_owned_cell_value(@nospecialize(x)) = x
-_ad_na_owned_cell_value(x::Array) = copy(x)
+_ad_na_owned_cell_value(x::_ADBufferArray) = _ad_na_owned_seed(x)
 _ad_na_owned_cell_value(x::Tuple) = map(_ad_na_owned_cell_value, x)
 _ad_na_owned_cell_value(x::LinearAlgebra.Cholesky) = _ad_na_owned_seed(x)
 _ad_na_owned_cell_value(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
@@ -1658,7 +1664,10 @@ _ad_scan_with(b::_ADScanBuffers, m, n, a) =
 # the steps its call reaches: a step on a branch that call does not take keeps
 # its buffer, and computes a fresh result whenever a later call at the same
 # sizes takes that branch, as preparation leaves the steps its exemplar does
-# not reach (`_ad_na_seed!`).
+# not reach (`_ad_na_seed!`). The counted bytes are a hint, and the kernel's
+# run is the check. Bytes that no step allocated, such as those of a C
+# callback's first call after a new definition on Julia 1.12, cost one renewal
+# that finds every buffer to fit and keeps the table and the preparation.
 mutable struct _ADRenewing{K,P,T}
     key::K
     previous::K
@@ -1696,7 +1705,7 @@ end
 struct _ADUnkept end
 @generated _ad_table_snapshot(table::Tuple) =
     Expr(:tuple, (:(_ad_slot_value(getfield(table, $i))) for i in 1:fieldcount(table))...)
-_ad_slot_value(slot::Base.RefValue{T}) where {T<:Union{Array,_ADScanBuffers}} =
+_ad_slot_value(slot::Base.RefValue{T}) where {T<:Union{_ADBufferArray,_ADScanBuffers}} =
     _ADKept{T}(slot[])
 _ad_slot_value(slot) = _ADUnkept()
 @generated function _ad_restore_table!(table::Tuple, snapshot::Tuple)
@@ -1814,7 +1823,7 @@ function _ad_na_refill!(table::Tuple, primal::Tuple)
     changed
 end
 _ad_na_refill_slot!(slot, primal) = false
-function _ad_na_refill_slot!(slot::Base.RefValue{T}, primal::Base.RefValue) where {T<:Array}
+function _ad_na_refill_slot!(slot::Base.RefValue{T}, primal::Base.RefValue) where {T<:_ADBufferArray}
     value = primal[]
     value isa AbstractArray && size(value) != size(slot[]) || return false
     owned = _ad_na_owned_seed(value)
@@ -2448,7 +2457,7 @@ end
     # wrapper's one-tuple splat stays a dynamic `Core._apply_iterate`, and
     # native Reverse rejects the constant HAVE arrays stored there beside the
     # shadowed caches (`_native_body_call_expr`).
-    _differentiated_body_call_expr(F, :(call.f),
+    return _differentiated_body_call_expr(F, :(call.f),
         Any[:(call.constants), :(call.callables), :(getfield(contexts, $N)),
             :(call.cache_apply), arguments...])
 end
@@ -5157,7 +5166,7 @@ Evaluate one Hessian-vector product of the prepared scalar WANT per input
 tangent in `tangents`, returning a tuple of results in the same order.
 `tangents` must hold as many directions as the preparation exemplar.
 """
-function ad_hvp(prepared::PreparedADHVP, tangents, args...; kwargs...)
+function ad_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, _ad_hvps(
@@ -5172,8 +5181,8 @@ Evaluate the Hessian-vector products of [`ad_hvp`](@ref) into caller-owned
 `results`, a tuple holding one destination array per direction. A destination
 of another length than the active array raises before anything is written.
 """
-function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args...;
-                 kwargs...)
+function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args::Vararg{Any,N};
+                 kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_check_direct_destinations(results, point)
@@ -5190,8 +5199,8 @@ reverse-over-forward backend (`SecondOrder(reverse, forward)`) the gradient
 takes one sweep of the reverse backend and each Hessian-vector product one
 sweep of the Hessian-vector backend.
 """
-function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args...;
-                             kwargs...)
+function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N};
+                             kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, results = _ad_gradient_and_hvp(
@@ -5209,7 +5218,7 @@ destination array per direction. Returns `(gradient, results)`. A destination
 of another length than the active array raises before anything is written.
 """
 function ad_gradient_and_hvp!(prepared::PreparedADHVP, gradient,
-                              results::Tuple, tangents, args...; kwargs...)
+                              results::Tuple, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_check_direct_destinations((gradient, results...), point)
@@ -5318,7 +5327,7 @@ scalar WANT per input tangent `v` in `tangents`, returning a tuple of results
 in the same order, each shaped like the active point. `tangents` must hold as
 many directions as the preparation exemplar.
 """
-function ad_third(prepared::PreparedADThird, tangents, args...; kwargs...)
+function ad_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, map(
@@ -5334,8 +5343,8 @@ caller-owned `results`, a tuple holding one destination array per direction. A
 destination of another length than the active array raises before anything is
 written.
 """
-function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args...;
-                   kwargs...)
+function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args::Vararg{Any,N};
+                   kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_check_direct_destinations(results, point)
@@ -5353,8 +5362,8 @@ gradient takes one sweep of the outermost backend, each Hessian-vector product
 one sweep of the Hessian-vector backend, and each third-order derivative one
 sweep as in [`ad_third`](@ref).
 """
-function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args...;
-                                   kwargs...)
+function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N};
+                                   kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, hvps, thirds = _ad_gradient_hvp_and_third(
@@ -5389,7 +5398,7 @@ active array raises before anything is written.
 """
 function ad_gradient_hvp_and_third!(prepared::PreparedADThird, gradient,
                                     hvps::Tuple, thirds::Tuple, tangents,
-                                    args...; kwargs...)
+                                    args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_check_direct_destinations((gradient, hvps..., thirds...), point)

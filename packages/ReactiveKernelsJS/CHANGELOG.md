@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.19
+
+- `js_source` translates more operations on matrices. With them the example models `bones_model`,
+  `gpcm_latent_reg_irt` and `lda` become modules, with their data passed in the call or bound.
+  - `repeat(x, m)` and `repeat(x, m, n)` of a vector, a range or a matrix, and `permutedims(1:n)`.
+  - `plate(eachcol(M))` and `plate(eachrow(M))`. `logsumexp` of such a column or row translates too.
+  - `logsumexp(M; dims)`, and `reduce(op, M; dims, init)` for `+`, `*`, `max` and `min`. Other
+    operators stop, because Julia leaves the order of the calls open.
+  - A matrix times a part of a vector, `A * view(x, a:b)`, and such a part read at several positions.
+  - `M[I]` for a matrix `I` of positions, `similar(M)`, `similar(x, n)`, `M[:, j] .= x` and `x .= 2`.
+  - `collect(0.0:n)` where the start is a whole number written in the source, `Int[f(k) for k in x]`,
+    and a transposed vector or matrix computed from bound data.
+
+## 0.1.18
+
+- **Fixed:** the module from `js_source` could leave out a call whose value Julia knows ahead
+  of time, such as a size check that returns `nothing`. It did so for a call with splatted
+  arguments, `check(values...)`, and for `invoke`, without a message, so an input that
+  Julia refuses gave a number. The first now runs in the module. The export refuses the second,
+  which has no JavaScript translation. Export affected modules again.
+
+## 0.1.17
+
+- `js_run` gives a returned tuple or named tuple the native types. A kernel that ends in
+  `return (; a, b)` has one output of a named tuple's type, and a matrix in it came back as a
+  vector of rows, an integer as a `Float64`. An output with an element of a type that
+  `js_run` does not know still comes back untyped as a whole. A value that does not fit its
+  declared tuple type, such as one with a field too many, now throws a `JSRunError`, as for
+  other outputs. It came back untyped before.
+
+## 0.1.16
+
+- `js_source` translates a vector read at a matrix of integers, `x[M]`, as in
+  `sum(w .* q[M])`. As in Julia, the result is a new matrix of the shape of `M`, and a position outside
+  `x` raises a `BoundsError`. `x[M']` and `x[p']` translate as well. It stopped before. A matrix of `Bool`
+  selects entries instead, and still stops.
+
+## 0.1.15
+
+- **Fixed:** a module throws `UndefVarError` where Julia does, for a local that the path taken has not
+  assigned: only one arm of an `if` assigns it, or only a loop that took no step. In
+  `if x < 0; b = 1.0; end; b + x` the module used `1.0` for every `x`. Other forms gave
+  `NaN` or `undefined`. Regenerate the modules of kernels with such a local.
+- **Fixed:** `@isdefined(b)` of such a local is `false` where it has no value. It was always `true`.
+
 ## 0.1.14
 
 - `js_source` now translates `LogExpFunctions.logsumexp(x)` for a `Vector{Float64}`.

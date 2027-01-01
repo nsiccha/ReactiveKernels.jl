@@ -185,6 +185,7 @@ struct Elsewhere end
 KernelAbstractions.Adapt.adapt_storage(::Elsewhere, x::Array) = 1:length(x)
 bound_in(k::ReactiveKernels._DeviceKernel) = k.constants
 bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
+@kernel stored_and_live(q::V, y0::V) = begin; w = exp.(y0); head = view(w, 1:1); x = q .* w; total = sum(x); end
 @testset "bound data moves to a device with its kernel" begin
     p = Procedure(:density; inputs = [:beta => V], outputs = :a,
         body = [Call(:a, KernelCallee(regression; bound = (; X = [1.0 2.0; 0.5 -1.0], y = [0.5, -1.0], s = 1.3), want = :lp), :beta)])
@@ -195,7 +196,6 @@ bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
         @test nameof(typeof(there)) === nameof(typeof(k))
     end
     # What an ordinary return needs to copy a stored array is no plain data, and stays behind.
-    @kernel stored_and_live(q::V, y0::V) = begin; w = exp.(y0); x = q .* w; total = sum(x); end
     y0, q = [0.5, 1.5], [1.0 2.0; 3.0 4.0]
     for want in ((:x, :w), (:w,), (:total,))
         callee = KernelCallee(stored_and_live; have = (:q,), want, bound = (; y0))
@@ -204,6 +204,116 @@ bound_in(k::ReactiveKernels._OwnResults) = bound_in(k.kernel)
     end
     callee = KernelCallee(stored_and_live; have = (:q,), want = (:x, :w), bound = (; y0))
     check(Procedure(:both; inputs = [:q => V], outputs = (:x, :w), types = (; x = V, w = V), body = [Call((:x, :w), callee, :q)]), 2, (q,))
+end
+
+# The same kernel inside another one, which runs it in place.
+stored_part(want) = prepare(stored_and_live; want, bound = (; y0 = [0.5, 1.5]))
+const STORED_AND_LIVE, STORED_ALONE, STORED_HEAD = stored_part((:x, :w)), stored_part(:w), stored_part((:w, :head))
+@noinline alike(a, b) = a === b ? 1.0 : 0.0
+@noinline overlap(a, b) = Base.mightalias(a, b) ? 1.0 : 0.0
+@kernel around_stored(q::V) = begin; (x, w) = STORED_AND_LIVE(q); lp = sum(x .* w) + sum(q); end
+@kernel gives_stored(q::V) = begin; r = STORED_ALONE(q); return r; end
+# Interpolated, or called through its module, it is the kernel that its name gives.
+@eval @kernel gives_spliced(q::V) = begin; r = $STORED_ALONE(q); return r; end
+module KeptKernels; import ..STORED_ALONE; end
+@kernel gives_of_module(q::V) = begin; r = KeptKernels.STORED_ALONE(q); return r; end
+@kernel two_stored(q::V) = begin; a = STORED_ALONE(q); b = STORED_ALONE(q); s::Float64 = alike(a, b) + sum(a .* b); end
+@kernel head_stays(q::V) = begin; (w, h) = STORED_HEAD(q); s::Float64 = sum(w) + 10 * h[1]; end
+@kernel gives_head(q::V) = begin; (w, h) = STORED_HEAD(q); return w, h; end
+outside_julia(x) = x / 2
+@kernel own_results(q::V, y0::V) = begin; w = exp.(y0); own = outside_julia.(q .* w); typed::V = outside_julia.(q .* w); copied = copy(typed); end
+own_part(want) = prepare(own_results; want, bound = (; y0 = [0.5, 1.5]))
+const OWN_RESULT, OWN_COPY, OWN_INSIDE = own_part(:own), own_part(:copied), own_part(:own)
+@kernel gives_own(q::V) = begin; r = OWN_RESULT(q); return r; end
+@kernel gives_copy(q::V) = begin; r = OWN_COPY(q); return r; end
+@kernel own_stays(q::V) = begin; r = OWN_INSIDE(q); s::Float64 = sum(r); end
+@kernel plate_and_range(q::V, y0::V) = begin
+    w = exp.(y0)
+    split = plate(q, w) do a, b
+        b > 2 ? a * b : 2.0 * a + 1.0
+    end
+    ranged = [w[i] * q[i] for i in 1:length(q)]
+end
+new_part(want) = prepare(plate_and_range; want, bound = (; y0 = [0.5, 1.5]))
+const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
+@kernel stored_at(q::V, y0::V, rows::Vector{Int}) = begin; picked = y0[rows]; doubled = 2.0 .* y0[rows]; end
+@kernel gives_split(q::V) = begin; r = SPLIT_PART(q); return r; end
+@kernel gives_ranged(q::V) = begin; r = RANGED_PART(q); return r; end
+@testset "a kernel with bound data inside another kernel" begin
+    q = [1.0 2.0; 3.0 4.0]
+    callee = KernelCallee(around_stored; want = :lp)
+    @test isbits(bound_in(KernelAbstractions.Adapt.adapt(Elsewhere(), ReactiveKernels._device_binding(callee))))
+    for kernel in (around_stored, two_stored, head_stays)
+        want = kernel === around_stored ? :lp : :s
+        check(Procedure(:around; inputs = [:q => V], outputs = :t, body = [Call(:t, KernelCallee(kernel; want), :q)]), 2, (q,))
+    end
+    # Separate steps have separate arrays, and a step sees one result as one array. `check`
+    # compares with the interpreter, which makes ordinary calls.
+    asked(f, first, second) = Procedure(:asked; inputs = [:q => V], outputs = :t, types = (; t = Float64),
+        body = [Call(:a, first, :q), Call(:b, second, :q), Call(:s, FunctionCallee(:ask, f), (:a, :b)), Call(:same, FunctionCallee(:ask, f), (:a, :a)),
+                Call(:t, FunctionCallee(:both, (s, same) -> s + 10 * same), (:s, :same))])
+    bound = KernelCallee(stored_and_live; have = (:q,), want = :w, bound = (; y0 = [0.5, 1.5]))
+    # Also where the binding reads the array at positions.
+    picked, doubled = (KernelCallee(stored_at; have = (:q,), want, bound = (; y0 = [0.5, 1.5], rows = [2, 1])) for want in (:picked, :doubled))
+    for (first, second) in ((KernelCallee(gives_stored), KernelCallee(gives_stored)), (bound, bound), (KernelCallee(gives_stored), bound), (picked, picked), (doubled, doubled))
+        m = check(asked(alike, first, second), 2, (q,))
+        results, inputs = (zeros(2),), (q,)
+        launch!(m, fill(-1, 2), results, inputs)
+        @test only(results) == [10.0, 10.0]
+    end
+    # A step that writes to the result leaves the stored array as it was, also for the next launch.
+    for first in (KernelCallee(gives_stored), KernelCallee(gives_spliced), KernelCallee(gives_of_module), bound)
+        p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = (:t, :u), types = (; t = Float64, u = Float64),
+            body = [Literal(:i, 1), Call(:a, first, :q), Call(:t, FunctionCallee(:head_of, a -> a[1]), (:a,)),
+                    ReplaceSlice(:a, :a, :i, :z; dimension = 1, in_place = true), Call(:u, FunctionCallee(:head_of, a -> a[1]), (:a,))])
+        m, results = check(p, 2, (q, [-1.0, -2.0])), (zeros(2), zeros(2))
+        for z in ([-3.0, -4.0], [-5.0, -6.0])
+            launch!(m, fill(-1, 2), results, (q, z))
+            @test results[1] ≈ fill(exp(0.5), 2) && results[2] == z
+        end
+    end
+    # Only the table of an ordinary call tells a view of a stored array from another array. A slot
+    # would give two arrays where Julia gives one, so it refuses, before any step has run.
+    ran = Ref(0)
+    refused = Procedure(:refused; inputs = [:q => V], outputs = :t, types = (; t = Float64),
+        body = [Call(:n, FunctionCallee(:count, q -> (ran[] += 1; q[1])), (:q,)), Call((:w, :h), KernelCallee(gives_head), :q),
+                Call(:t, FunctionCallee(:ask, overlap), (:w, :h))])
+    @test_throws "stored at binding" prepare_device(refused, 2; storage = [Float64 => 64, Int => 0, Bool => 0])
+    @test ran[] == 0
+    # A function outside Julia can give the stored array itself. The error names what works.
+    gives(k) = Procedure(:gives; inputs = [:q => V], outputs = :r, types = (; r = V), body = [Call(:r, KernelCallee(k), :q)])
+    @test_throws "`copy(x)` of an `x` with a declared type" prepare_device(gives(gives_own), 2; storage = [Float64 => 64, Int => 0, Bool => 0])
+    for k in (gives_copy, gives_split, gives_ranged)
+        check(gives(k), 2, (q,))
+    end
+    check(Procedure(:stays; inputs = [:q => V], outputs = :s, body = [Call(:s, KernelCallee(own_stays; want = :s), :q)]), 2, (q,))
+end
+
+# In Julia the array of such a step and its view are one storage. The interpreter keeps every value
+# apart, and so does a slot, where a step replaces a slice and where a helper writes.
+@kernel stored_and_part(q::V, y0::V) = begin; w::V = exp.(y0); part = view(w, 2:4); return w, part; end
+@traceable function shift!(part, whole)
+    part .= view(whole, 1:length(part))
+    sum(part)
+end
+@testset "writing to the array of a step with bound data, or to a view of it" begin
+    step(want) = KernelCallee(stored_and_part; have = (:q,), want, bound = (; y0 = [0.1, 0.2, 0.3, 0.4]))
+    both, array, part = step((:w, :part)), step(:w), step(:part)
+    replace_first(x) = ReplaceSlice(x, x, :i, :z; dimension = 1)
+    cases = (([:a, :c], [Call((:a, :c), both, :q), replace_first(:a)]),
+        ([:a, :c], [Call((:a, :c), both, :q), replace_first(:c)]),
+        ([:c, :d, :e], [Call((:a, :c), both, :q), replace_first(:c), Call((:d, :e), both, :q)]),
+        ([:a, :b], [Call(:a, part, :q), Call(:b, part, :q), replace_first(:a)]),
+        ([:a, :b], [Call(:a, array, :q), Call(:b, array, :q), replace_first(:a)]),
+        ([:moved, :c], [Call((:a, :c), both, :q), Call(:moved, FunctionCallee(:shift!, shift!), (:c, :a))]))
+    for (read, body) in cases
+        sums = Tuple(Symbol(:sum_, name) for name in read)
+        p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = sums, types = NamedTuple{sums}(map(_ -> Float64, sums)),
+            body = [Literal(:i, 1); body; [Call(s, FunctionCallee(:sum, sum), (name,)) for (s, name) in zip(sums, read)]])
+        for form in (p, update_in_place(p))
+            check(form, 2, ([1.0 2.0; 3.0 4.0], [-1.0, -2.0]))
+        end
+    end
 end
 
 @testset "a division by an exponential" begin

@@ -166,6 +166,17 @@ end
 @kernel times(A, x) = begin
     y = A * x
 end
+# An array of plain bits. It holds a pointer and says itself what it overlaps.
+struct Borrowed <: AbstractVector{Float64}
+    start::Ptr{Float64}
+    length::Int
+end
+Borrowed(a::Vector{Float64}) = Borrowed(pointer(a), length(a))
+Base.size(b::Borrowed) = (b.length,)
+Base.getindex(b::Borrowed, i::Int) = unsafe_load(b.start, i)
+Base.mightalias(a::Array, b::Borrowed) =
+    pointer(a) < b.start + 8 * b.length && b.start < pointer(a) + sizeof(a)
+Base.mightalias(b::Borrowed, a::Array) = Base.mightalias(a, b)
 @testset "a destination inside an input or bound data" begin
     x = [1.0, 10.0, 100.0]
     for wrap in (identity, Reversed, v -> Held(v, "offset"), Loose)
@@ -177,9 +188,39 @@ end
     end
     d = [2.0, 3.0, 5.0]
     @test_throws "overlaps an input" prepare_into(times)(d, Diagonal(d), x)
+    GC.@preserve d begin
+        @test_throws "overlaps an input" prepare_into(shifted)(d, x, Borrowed(d))
+        @test d == [2.0, 3.0, 5.0]
+        @test prepare_into(shifted)(zeros(3), x, Borrowed(d)) == x .+ d
+    end
     # Two parts of one array do not overlap.
     v = collect(1.0:6.0)
     @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
+end
+
+# The source of a program names globals. From Julia 1.12 on, the binding of a global lists
+# the compiled code of other modules that reads it, and a search that went on from there
+# into the tables of the compiler crashed.
+module Named
+used_elsewhere(x) = x + 1
+varied = [1.0, 2.0]
+const kept = [3.0]
+end
+reads_named(x) = Named.used_elsewhere(x) + sum(Named.varied) + sum(Named.kept)
+@testset "the globals that code names" begin
+    @test reads_named(1.0) == 8.0
+    code(name) = Expr(:call, GlobalRef(Named, name), :x)
+    for name in (:used_elsewhere, :never_defined)
+        @test !RK._into_aliases(zeros(2), code(name)) && !RK._any_storage_shared([zeros(2)], [code(name)])
+        @test isempty(RK._storage_ids!(Set{UInt}(), code(name).args[1], Base.IdSet{Any}()))
+    end
+    # The array of a global is still found, and code itself holds none.
+    for (name, array) in ((:varied, Named.varied), (:kept, Named.kept))
+        @test RK._into_aliases(array, code(name)) && !RK._into_aliases(copy(array), code(name))
+        @test RK._any_storage_shared([array], [code(name)]) && !RK._any_storage_shared([copy(array)], [code(name)])
+    end
+    method = only(methods(reads_named))
+    @test !RK._into_aliases(zeros(2), Any[method]) && !RK._any_storage_shared([zeros(2)], Any[method])
 end
 
 # The search for the destination in nested data notes what it has seen, in a table, unless
@@ -204,6 +245,15 @@ struct Subject
     table::Vector{Vector{Float64}}
 end
 const Record = @NamedTuple{h::Float64, density::Float64}
+# Two array types of the same fields. No other test may ask about one before its view here.
+for Table in (:Table, :WholeTable)
+    @eval struct $Table <: AbstractMatrix{Float64}
+        starts::Vector{Int}
+        data::Vector{Float64}
+    end
+    @eval Base.size(::$Table) = (2, 2)
+    @eval Base.getindex(t::$Table, i::Int, j::Int) = t.data[t.starts[j] + i]
+end
 walk(d, x) = RK._into_aliases(d, x)
 walk_bytes(d, x) = (walk(d, x); walk(d, x); @allocated walk(d, x))
 walk_findings(d, x) = RK._level_code_findings(:all, walk, (typeof(d), typeof(x)))
@@ -212,12 +262,12 @@ struct Compared
     n::Base.RefValue{Int}
 end
 RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
-# A destination that keeps the table the search holds at each vector it reaches.
+# A destination that keeps the table the search holds at each vector of vectors.
 struct Handed
     tables::Vector{Any}
 end
 RK._into_storage_overlap(::Handed, ::AbstractArray) = false
-RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); false)
+RK._into_aliases(h::Handed, ::Vector{Vector{Float64}}, seen) = (push!(h.tables, seen); false)
 @testset "the search in nested data" begin
     @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Float64},
         Tuple{Vector{Float64},Vector{Float64},String}, Union{Nothing,Vector{Int}}))
@@ -229,6 +279,13 @@ RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); f
     rows = ([[3.0], d], (; a = [[3.0]], b = [[4.0], d]), [(; row = [3.0]), (; row = d)])
     deeper = ([[[3.0]], [[4.0], d]], Labelled([[3.0], d], "a"),
               [Labelled([[3.0]], "a"), Labelled([d], "b")], [Subject([[3.0]]), Subject([d])])
+    # Whether a view of a table or the table itself comes first, as with a sparse matrix.
+    viewed, whole = Table([0, 2], [3.0, 4.0, 5.0, 6.0]), WholeTable([0, 2], [3.0, 4.0, 5.0, 6.0])
+    for value in (view(viewed, :, 1:2), viewed, whole, view(whole, :, 1:2))
+        kept = RK._ComparedArray(d)
+        @test isempty(walk_findings(kept, value))
+        @test !walk(kept, value) && walk(RK._ComparedArray(value isa SubArray ? parent(value).data : value.data), value)
+    end
     for value in (rows..., deeper...)
         apart = deepcopy(value)
         @test walk(d, value) && !walk(d, apart)
@@ -237,9 +294,15 @@ RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); f
     for value in (rows..., [[Record((0.1, 0.0))], Record[]])
         @test walk_bytes(d, deepcopy(value)) == 0
     end
+    # An array of plain bits is asked wherever it stands.
+    other = [3.0, 4.0]
+    GC.@preserve d other for hold in (identity, b -> (b, [5.0]), Ref, b -> Ref((b, [5.0])), b -> (; b, name = "b"))
+        @test walk(d, hold(Borrowed(d))) && !walk(d, hold(Borrowed(other)))
+        @test isempty(walk_findings(d, hold(Borrowed(d))))
+    end
     # Mutable entries are noted in one table, not in one each.
     handed = Handed([])
-    @test !walk(handed, [Ref([Float64(i)]) for i in 1:8])
+    @test !walk(handed, [Ref([[Float64(i)]]) for i in 1:8])
     @test length(handed.tables) == 8 && first(handed.tables) isa Base.IdSet
     @test all(t -> t === first(handed.tables), handed.tables)
     # An entry that was never set holds no array.

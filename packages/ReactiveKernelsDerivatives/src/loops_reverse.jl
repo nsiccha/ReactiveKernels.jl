@@ -372,7 +372,7 @@ whether its sign is turned.
 """
 function moved_from(b::Builder, x::Symbol)
     s = get(b.definitions, x, nothing)
-    s isa Statement && !s.dotted && s.f in (+, -) || return x, false
+    s isa Statement && !s.dotted && is_one_of(s.f, (+, -)) || return x, false
     moving = findall(a -> is_active(b, a), s.args)
     length(moving) == 1 && length(s.args) <= 2 || return x, false
     a = s.args[only(moving)]
@@ -489,7 +489,7 @@ function outside_loop!(pass::LoopReverse, a)
     b = pass.w.b
     (a in pass.loop.carried || a === pass.loop.position || a in pass.slopes) && return nothing
     s = get(b.definitions, a, nothing)
-    s isa Statement && s.f in NEVER_THROWS && is_number(b.types[a]) && all(is_number, Type[atom_type(b, x) for x in s.args]) ||
+    s isa Statement && is_one_of(s.f, NEVER_THROWS) && is_number(b.types[a]) && all(is_number, Type[atom_type(b, x) for x in s.args]) ||
         return nothing
     args = Any[outside_loop!(pass, x) for x in s.args]
     any(isnothing, args) ? nothing : call!(b, s.f, s.ref, args)
@@ -529,7 +529,7 @@ function sum_of_halves(pass::LoopReverse, z, T::Type)
     b, l = pass.w.b, pass.loop
     for (k, result) in enumerate(l.body.results)
         s = result isa Symbol ? get(b.definitions, result, nothing) : nothing
-        b.types[l.finals[k]] === T && is_zero(l.seeds[k]) && s isa Statement && s.f in (+, -) &&
+        b.types[l.finals[k]] === T && is_zero(l.seeds[k]) && s isa Statement && is_one_of(s.f, (+, -)) &&
             length(s.args) == 2 && s.args[1] === l.carried[k] || continue
         times = squares_in(b, s.args[2], z)
         times in (2, -2) && return l.finals[k], s.f === (-) ? -times : times
@@ -591,7 +591,7 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
         fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors; (/, fixed(s.args[2]))]; joined)
     elseif s !== nothing && s.f === (-) && length(s.args) == 1
         return running_sums!(after, pass, x, only(s.args), Any[factors; (-, nothing)]; joined)
-    elseif s !== nothing && s.f in (+, -) && length(s.args) == 2 &&
+    elseif s !== nothing && is_one_of(s.f, (+, -)) && length(s.args) == 2 &&
             (!joined && any(a -> fixed(a) !== nothing, s.args) || allequal(varying_part(pass, a) for a in s.args))
         running_sums!(after, pass, x, s.args[1], factors; joined)
         return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors; joined)
@@ -862,7 +862,7 @@ function steps_ahead(w::Sweep, a)
     b, position, ahead = w.b, w.inside.loop.position, 0
     while a !== position
         s = a isa Symbol ? get(b.definitions, a, nothing) : nothing
-        s isa Statement && s.f in (+, -) && length(s.args) == 2 || return nothing
+        s isa Statement && is_one_of(s.f, (+, -)) && length(s.args) == 2 || return nothing
         x, n = s.args
         # The variable of a loop over `a:b` is the position plus `a - 1`.
         x === position && n isa Symbol && s.f === (+) &&

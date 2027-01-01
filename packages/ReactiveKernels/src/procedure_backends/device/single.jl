@@ -8,7 +8,7 @@ A procedure that runs for one item in storage it keeps, made by
 [`prepare_single`](@ref). Called with the procedure's inputs it returns the
 output, or a named tuple of several.
 """
-struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P}
     f::F
     callees::C
     buffers::B
@@ -17,6 +17,8 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     sites::Vector{ErrorSite}
     name::Symbol
     later::OnJuliasLater
+    status_inputs::Type{I}
+    by_status::P
 end
 function Base.show(io::IO, m::SingleMethod)
     print(io, "SingleMethod(", m.name, ")")
@@ -40,8 +42,9 @@ That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
 An array in the result belongs to the method, and the next call writes over
 it: copy what must survive. Give each thread a method of its own, and one of its
 own to every function in `externals` that keeps storage. An array
-input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
-then not be an array the method returned.
+input is copied in. For a dense numeric array used only by `ReadSlice`, the
+method can copy just the slices it reads. [`Shared`](@ref) leaves a large input
+where it is, which must then not be an array the method returned.
 
 A kernel that puts its arrays into something for an `Array`, such as a
 `Vector{Vector{Float64}}`, or asks whether they are one, as `x isa Vector`, gets Julia's
@@ -63,8 +66,184 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
-    SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+    sliced = _slice_sources(p)
+    f = compiled(_device_function(p, sliced))
+    inputs = _status_inputs(p, called)
+    direct = if inputs !== Union{}
+        calls = _reuse_operands(p, called)
+        rows = calls === called ? nothing : _read_only_rows(p, sliced)
+        empty = _empty_repeat(p)
+        (; empty, calls, rows, accumulate = _row_accumulator(p, rows, empty))
+    end
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
 end
+
+# Entering a catch and passing the arena across it costs as much as several
+# short vector operations. The steps below check storage and indices before
+# continuing. A callee must also use only operations that report failure in
+# the arena, including when a temporary got no storage. A successful call
+# alone says nothing about a later one.
+_uses_status(f) = false
+function _status_inputs(p, called)
+    plain(T) = isconcretetype(T) && T <: Union{Int,Bool,Float32,Float64,Array{Float32},Array{Float64}}
+    eligible(s) = s isa Union{ReadSlice,Assign,Copy} ||
+        s isa Repeat && all(eligible, s.body) ||
+        s isa Call && all(n -> type_of(p, n) <: Array && ndims(type_of(p, n)) > 0, s.inputs)
+    all(v -> plain(v.type), p.variables) && all(eligible, p.body) && all(_uses_status, called) || return Union{}
+    Tuple{map(n -> type_of(p, n), p.inputs)...}
+end
+
+# If the whole procedure is a counted loop, zero passes can leave its sole
+# result at an input. Copy once, straight into the result. The source can
+# itself be the previous result, including under another array header.
+function _empty_repeat(p)
+    length(p.body) == length(p.outputs) == 1 || return nothing
+    loop, output = only(p.body), only(p.outputs)
+    loop isa Repeat && loop.first === 1 && !loop.at_least_once && loop.next === nothing || return nothing
+    output in p.inputs && type_of(p, output) <: Array || return nothing
+    Val((findfirst(==(loop.count), p.inputs), findfirst(==(output), p.inputs)))
+end
+@inline _pass_through!(::Nothing, result, inputs) = false
+@inline function _pass_through!(::Val{positions}, result, inputs) where {positions}
+    iszero(inputs[positions[1]]) || return false
+    source = inputs[positions[2]]
+    size(result.value) == size(source) || (result.value = similar(source))
+    copyto!(result.value, source)
+    true
+end
+
+# The slot copies each writable input separately, even when two inputs
+# overlap. ReadSlice and Copy make fresh arrays. If every call also makes
+# a fresh array and no Assign shares one, the old value of a destination
+# is private. All uses of a callee must agree on which argument that is.
+_one_broadcast(f) = false
+struct IntoOperand{I,F}
+    kernel::F
+end
+function _reuse_operands(p, called)
+    isempty(called) && return called
+    all(_one_broadcast, called) || return called
+    positions = IdDict{Callee,Int}()
+    function eligible(s)
+        s isa Repeat && return all(eligible, s.body)
+        s isa Call || return s isa Union{ReadSlice,Copy}
+        length(s.outputs) == 1 || return false
+        out = only(s.outputs)
+        i = findfirst(==(out), s.inputs)
+        i === nothing && return false
+        all(n -> type_of(p, n) === type_of(p, out), s.inputs) || return false
+        get!(positions, s.callee, i) == i
+    end
+    all(eligible, p.body) || return called
+    map((k, c) -> IntoOperand{positions[c],typeof(k)}(k), called, Tuple(callees(p)))
+end
+
+# ReadSlice makes its own copy. If nothing else sees the source, it can stay
+# where it is even when it overlaps a previous result: delivery follows the
+# last read. A write, a whole-array use or a returned input rules this out.
+function _slice_sources(p::Procedure)
+    sources = Set{Symbol}()
+    other = Set{Symbol}(p.outputs)
+    function visit(steps)
+        for s in steps
+            if s isa ReadSlice
+                push!(sources, s.array)
+                push!(other, s.index)
+            else
+                union!(other, reads(s))
+            end
+            union!(other, writes(s))
+            foreach(visit, blocks(s))
+        end
+    end
+    visit(p.body)
+    setdiff!(sources, other)
+end
+@inline load_sliced(arena, x) = load_input(arena, x)
+@inline load_sliced(arena, w::Whole{<:Array{T}}) where {T<:Number} =
+    isbitstype(T) ? SharedArray(arena, w.array) : load_input(arena, w)
+
+# With only private broadcast destinations, a row that is never itself a
+# destination or result can stay in a read-only input. Keep at most one
+# such input so the slot has just two possible sets of argument types.
+function _read_only_rows(p, sliced)
+    candidates = filter(n -> n in sliced && type_of(p, n) <: Matrix, p.inputs)
+    length(candidates) == 1 || return nothing
+    source = only(candidates)
+    rows, other = Set{Symbol}(), Set(p.outputs)
+    function visit(s)
+        if s isa ReadSlice && s.array === source
+            s.dimension == 1 || return false
+            push!(rows, s.destination)
+        else
+            union!(other, writes(s))
+        end
+        s isa Repeat ? all(visit, s.body) : true
+    end
+    all(visit, p.body) && isdisjoint(rows, other) || return nothing
+    Val(findfirst(==(source), p.inputs))
+end
+struct ReadOnlyRows{A}
+    source::A
+end
+@inline load_sliced(arena, r::ReadOnlyRows) = ReadOnlyRows(SharedArray(arena, r.source))
+Base.size(r::ReadOnlyRows, d::Int) = size(r.source, d)
+@inline read_slice(r::ReadOnlyRows, k::Int, ::Val{1}) =
+    SharedArray(r.source.arena, view(r.source.array, k, :))
+
+# One checked broadcast updates the sole result after each row read. With
+# a simple traversal we can check every index and shape before writing it.
+# Other loops must finish in private storage: a later step can still fail.
+_row_accumulator(p, rows, empty) = nothing
+function _row_accumulator(p, ::Val{A}, ::Val{positions}) where {A,positions}
+    loop, output = only(p.body), only(p.outputs)
+    loop.until === nothing && length(loop.body) == 2 || return nothing
+    row, update = loop.body
+    row isa ReadSlice && row.array === p.inputs[A] && row.index === loop.index && row.origin == 1 || return nothing
+    update isa Call && only(update.outputs) === output || return nothing
+    Tuple(update.inputs) in ((row.destination, output), (output, row.destination)) || return nothing
+    Val((A, positions...))
+end
+
+# The first pass reads the input. Each subsequent pass reads the result
+# of the preceding one. Both vectors have the same type.
+struct RunningResult{V}
+    source::V
+    dest::V
+end
+@inline load_own(::Arena, r::RunningResult) = r
+@inline _broadcast_args(arena, args, index, out) = args
+@inline _broadcast_args(arena, args, index, out::RunningResult) =
+    Base.setindex(args, SharedArray(arena, out.source), index)
+
+@inline _run_repeat(m, inputs, ::Nothing) = _run_checked(m, inputs, m.by_status.rows)
+@inline function _run_repeat(m, inputs, ::Val{positions}) where {positions}
+    a, n, x = inputs[positions[1]], inputs[positions[2]], inputs[positions[3]]
+    r = first(m.results).value
+    if 0 < n <= size(a, 1) && size(a, 2) == length(x) == length(r) &&
+            !_shares_storage(r, x) && !_shares_storage(r, a)
+        work = Base.setindex(inputs, RunningResult(x, r), positions[3])
+        return _run_checked(m, work, m.by_status.rows, true)
+    end
+    _run_checked(m, inputs, m.by_status.rows)
+end
+
+@inline _run_checked(m, inputs, ::Nothing) = _run_single(m, inputs, Val(true))
+@inline function _run_checked(m, inputs, ::Val{I}, in_result = false) where {I}
+    a = inputs[I]
+    # Packing can help vectorization when a row is hot. Estimate the
+    # other entries fetched with it, at most one 64-byte line per column.
+    # Direct accumulation frees one vector of scratch, so packing tends
+    # to help for another row's worth of entries near the 32 KiB cutoff.
+    bytes = sizeof(eltype(a))
+    extra = min(size(a, 1), 64 ÷ bytes) - 1
+    width, cache = size(a, 2), (32 * 1024) ÷ bytes
+    if in_result ? (extra - 1) * width >= cache : extra * width > cache
+        return _run_single(m, Base.setindex(inputs, ReadOnlyRows(a), I), Val(true))
+    end
+    _run_single(m, inputs, Val(true))
+end
+
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
@@ -92,12 +271,15 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
 @inline deliver!(::Arena, r::OwnResult, value) = _keep!(r, value)
+@inline deliver!(::Arena, ::OwnResult, ::RunningResult) = nothing
 @inline _keep!(r::OwnResult, value) = (r.value = _as_julias(value); nothing)
 @inline function _keep!(r::OwnResult{Array{T,N}}, value::AbstractArray{T,N}) where {T,N}
     size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
-    into = r.value
-    @simd ivdep for i in 1:length(value)
-        @inbounds into[i] = _read(value, i)
+    _fill_result!(_read, r.value, value)
+end
+@inline function _fill_result!(read::F, into, value) where {F}
+    @simd ivdep for i in 1:length(into)
+        @inbounds into[i] = read(value, i)
     end
 end
 # The vectors of a list are kept as well, each until its length changes.
@@ -120,10 +302,20 @@ end
 
 # Keep a function given as an input concrete, too. Julia can specialize on
 # the tuple even where it would take a vararg entry as just Function.
-@inline (m::SingleMethod)(inputs::Vararg{Any,N}) where {N} = _run_single(m, inputs)
-function _run_single(m::SingleMethod, inputs::I) where {I<:Tuple}
+@inline function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+    # A previous call with other input types can have selected Julia's arrays.
+    # Decide before making the counters so they never have to cross a call
+    # to the fallback on the path that uses only status.
+    if inputs isa m.status_inputs && (@atomic m.later.callees) === nothing
+        _pass_through!(m.by_status.empty, first(m.results), inputs) && return _result(m.results)
+        return _run_repeat(m, inputs, m.by_status.accumulate)
+    end
+    _run_single(m, inputs, Val(false))
+end
+function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
+    runner = ByStatus ? m : _or_on_julias(m)
     while true
-        number, state = _run_single!(m, inputs)
+        number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
         if state == OUT_OF_STORAGE
             _grow!(m)
         elseif number == 0
@@ -133,8 +325,8 @@ function _run_single(m::SingleMethod, inputs::I) where {I<:Tuple}
         end
     end
 end
-@inline _run_single!(m::SingleMethod, inputs) =
-    _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+@inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
+    _run_slot!(f, m.by_status.calls, arena, results, inputs, taken)
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
