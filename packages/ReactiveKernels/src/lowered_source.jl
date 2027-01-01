@@ -648,7 +648,7 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
     # A loop goes on behind itself, and one pass of it ends where the next one starts.
     ends = Set(l.next for l in values(fors))
     successors(i, st) = st isa Core.ReturnNode || i in ends ? Int[] :
-        haskey(fors, i) ? [fors[i].exit] : st isa Core.GotoNode ? [Int(st.label)] :
+        haskey(fors, i) ? [fors[i].exit::Int] : st isa Core.GotoNode ? [Int(st.label)] :
         st isa Core.GotoIfNot ? [i + 1, Int(st.dest)] : [i + 1]
     for i in sort!(collect(reachable); rev = true)
         any(l -> l.next < i <= l.last, values(fors)) && continue

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.508
+## 0.2.517
 
 - **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with
   default arguments, such as `f(x, s, n = length(x))`, as it does for one without. Such a helper
@@ -42,6 +42,145 @@ are recorded in the git history only.
   chooses the method, or fits two methods equally well, which Julia refuses. Such a call now
   runs as written. Where two recorded methods fit equally well and a third one is called,
   `prepare_nonallocating` threw a `MethodError`.
+
+## 0.2.516
+
+- In a WebGPU shader and in the other device forms, `vcat`, `hcat` and
+  `[a b; c d]` join a matrix that all items share with one that an item
+  calculates, in any order. `wgsl_source` refused this as "an array chosen from
+  several of different types". It also works for transposed, reshaped and
+  triangular matrices, ranges, more than 32 arrays, and in a function that a
+  kernel calls. On Julia 1.12 and 1.13, with SparseArrays loaded, a shader of
+  such a function needs ReactiveKernelsWGSL 0.1.13.
+- `prepare_nonallocating(::Procedure)` allocates nothing for `[a b; c d]`, nor
+  for a `vcat` or `hcat` of four or more matrices, when a kernel's own code
+  joins them.
+
+## 0.2.515
+
+- When preparing a WebGPU shader, the source reader can translate a positional
+  method that takes a Julia array, such as `twice(x::Vector{Float64}) = 2 .* x`,
+  including calls through another helper. It uses the method Julia selects for
+  the original argument types.
+
+## 0.2.514
+
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slopes in
+  the start time and in every output time where the right-hand side jumps at a
+  fixed time. The slopes in the start time and the last output time were wrong
+  there, without an error. They now come from the right-hand side at those times.
+  At the start and at the last output its limit from inside the solve counts.
+- One call for value and gradient of these solves returns the value of the plain
+  call, and every slope that exists, where the right-hand side is not finite at an
+  output, such as `(t^2 - c^2) / (t - c)` at `t = c`. It returned `NaN` or threw.
+- An output time in which the solution has no slope, or none that the values beside
+  it confirm, has the slope `NaN`. The value and all other slopes are right. At the
+  start time the gradient throws `ReactiveKernels.ODESolveFailure` with the return
+  code `:UnconfirmedSlope` instead.
+
+## 0.2.513
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. After a first `jax_source`, a method for
+  `isequal` like the one in NLopt discarded 87 functions since 0.2.488, and 1990 since 0.2.493. A method
+  for `similar` like the one in CategoricalArrays discarded the function that reads a plain Julia function
+  with a `for` loop. None is discarded now. Values and generated code are unchanged.
+
+## 0.2.512
+
+- On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
+  Julia parses that form differently from 1.14 on, and it was refused with
+  `unsupported @kernel statement`. A bare name there, as in `f(x) =` and `x` on
+  the next line, silently gave a kernel without a result. On 1.14 a `begin` block
+  that holds one value and nothing else is that value too, because Julia parses
+  the two alike. Up to 1.13 it is still refused: write `return`, or drop the
+  `begin`.
+- On Julia 1.14, a kernel that captures a type and gives it parameters, as in
+  `M{1,2}(x, y)` with `M = SMatrix`, infers its result again. It was inferred as
+  `Any`: the values were right, but every call dispatched at run time and
+  `type_stability = :error` refused it.
+- On Julia 1.14, `prepare_nonallocating` reuses its arrays again where a kernel
+  makes them with `zeros(eltype(x), n)` or in a `plate` inside a loop. It
+  allocated one at every call or every step. `prepare_into` writes a dotted
+  result straight into the destination again (`writes_directly`). Values were
+  right in both cases.
+- On Julia 1.14, a `plate` that hands a row or block of a matrix, as in
+  `f(X[i, :], b)`, to a function that only reads it no longer copies it in every
+  cell. Two more checks read Julia's optimized code the same way and work again:
+  which values bound data make once, and which arrays the threads of a gradient
+  share.
+- On Julia 1.14, a `plate` inside a `plate` over tuples of different lengths, as in
+  `[(0.25, 0.9), (), (0.7,)]`, infers its total as a number again. It was inferred
+  as `Any`, and Enzyme refused the gradient.
+
+## 0.2.511
+
+- **Fixed** `IllegalTypeAnalysisException` from Enzyme's reverse mode, and a lookup in
+  each ordinary call, for a kernel with bound data that returns an array read at an array
+  of positions or flags, or a dotted call over one, as in `x[group]`, `s .* x[group]`,
+  `s .* q[rows]` or `s .* S[rows, k]`. 0.2.488 did not name this limit. Still looked up,
+  and refused by Enzyme:
+  - the same where the indexed array is computed in the kernel without a declared type and
+    another operand is not bound, as in `s .* w[group]` after `w = exp.(x)`. Declare it,
+    as in `w::Vector{Float64} = exp.(x)`,
+  - an index that is written as a range or as `:`, as in `s .* q[2:end]`.
+- **Fixed:** two steps of a method from `prepare_device` that call the same kernel got one and
+  the same array for its result `x[group]` or `2 .* x[group]`, with `x` and `group` bound. So
+  `a === b` was `true` between them, and is `false` now as in ordinary Julia.
+- **More storage on a device:** each step that gets such an array now has a copy in the storage
+  of its slot, as it already did for `exp.(x)`: 1,000 numbers for 1,000 entries. Before, it read
+  the kernel's array in place. Return from the kernel what the step needs, such as the sum.
+
+## 0.2.510
+
+- `prepare_nonallocating` now reuses the result of inlined `hcat` calls on
+  dense numeric matrices and vectors, including joins with numbers,
+  transposed matrices and reshaped parameter blocks. The value and its
+  gradient each own their storage.
+- In a prepared non-allocating kernel, numeric broadcasts in a scan can
+  read a row or column directly from its parent array. Matrix products
+  can also share a reshaped vector. These reads avoid rebuilding array
+  headers in the gradient.
+  The gradients of the example kernels `hmm_example`, `iohmm_reg` and
+  `hmm_drive_0` need Enzyme's `dogfood` line for this. Registered Enzyme
+  0.13.244 raises an error for them, as it does with 0.2.484. Only on Julia
+  1.12 it gives the one of `hmm_example`, and still allocates in it.
+  On Julia 1.10, registered Enzyme raises an `EnzymeRuntimeActivityError` for
+  the gradient of products of constant matrices with a shared reshaped
+  vector. For a single such product it does so with 0.2.484 too. For two or
+  more it is new with this version. The `dogfood` line gives these gradients.
+- Native `prepare` and `prepare_nonallocating` now compute
+  `sum(abs2, X .- m; dims = 1)` and the same expression with `dims = 2`
+  without storing the matrix of differences. This applies when `X` is a
+  `Matrix{Float64}` and `m` is a `Vector{Float64}` or `Matrix{Float64}`.
+  A separate assignment such as `D = X .- m` still computes the matrix.
+  In a prepared non-allocating kernel, registered Enzyme 0.13.244 raises an
+  `EnzymeRuntimeActivityError` for some gradients of it with `dims = 1`.
+
+## 0.2.509
+
+- **Fewer instructions per call, more per binding:** a `plate` that reads a costly function
+  such as `log` of one fixed column, as in `log(p[j, 2])`, first counts these reads to see
+  whether a table of its values pays. With bound rows the number is now counted once at
+  binding, not in every call. In small examples a call needs 1 to 2 percent fewer
+  instructions, and each later binding 0.6 to 1.5 percent more, and more memory. Times were
+  not measured. Results are the same.
+
+## 0.2.508
+
+- **Fixed** wrong results of `prepare_nonallocating`, with MutatingFunctions
+  loaded, where a declaration converts an array and a sum reads it, without an
+  error. After `p::Vector{Float32} = x + w` of `Float64` vectors,
+  `2 * sum(p) + sum(w)` added the `Float64` entries. After `p::Halved = x + w`,
+  with an author's array type whose `convert` changes the entries, the value and
+  Enzyme's gradient were those of the unconverted array. After
+  `p::Vector{Float32} = cumsum(x)`, a sum of `p` beside `p .* 2` was added in
+  `Float64`. Only a call of plain names was affected, such as `x + w`, `x - w`,
+  `-x`, `x / s`, `cumsum(x)` or `sort(x)`, for vectors and matrices. Kernels made
+  with `prepare` were right.
+  A step or sum whose declared array converts can now take a loop of its own. A
+  declaration that converts nothing, such as `p::AbstractVector = x + w`, keeps
+  the single loop.
 
 ## 0.2.507
 

@@ -123,6 +123,10 @@ function own_data_in(T, found = Any[])
     foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
     found
 end
+# Julia's own `convert(Union{Nothing,Mine}, x)` goes on to the author's `convert(Mine, x)`. So do `Union{Nothing,Mine}[x]` and a variable declared so.
+# So does `convert(T, x)` where `T` is one of two types. The type of such a `T` is `Union{Type{Mine},Type{Other}}`.
+names_an_own_union(T) = T isa Union ? any(P -> P <: Type && any(N -> !isempty(own_data_in(N)), Base.unwrap_unionall(P).parameters), Base.uniontypes(T)) :
+    T isa DataType && T <: Type && length(T.parameters) == 1 && Base.unwrap_unionall(only(T.parameters)) isa Union && is_read(T)
 # Nothing can be written into such an array or through it, and Julia's code hands it alone to
 # the methods that read it.
 is_without_memory(T) = T <: AbstractArray && !can_be_written(T)
@@ -273,7 +277,12 @@ by_convention(m::Module) = (root = Base.moduleroot(m); get!(() -> by_convention(
 by_convention(root, _) = root in (Base, Core, Base.moduleroot(Core.Compiler)) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 # From Julia 1.11 on it can also come from the registry, and lies in another folder then.
 is_statistics(root) = Base.PkgId(root).uuid === Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2")
-home_of(F) = F <: Type && F isa DataType ? home_of(only(F.parameters)) : parentmodule(Base.unwrap_unionall(F))
+# Julia has no module for a union, and a loaded package can have a method for `Type{Union{Missing,Theirs{T}}}`, as CategoricalArrays has.
+# These are the modules of all its parts, in the order that Julia chooses.
+homes_of(F) = F isa TypeVar ? homes_of(F.ub) : F isa UnionAll ? homes_of(Base.unwrap_unionall(F)) :
+    F isa Union ? [homes_of(F.a); homes_of(F.b)] : F <: Type && length(F.parameters) == 1 ? homes_of(only(F.parameters)) : Module[parentmodule(F)]
+"The module of `F`. For a union that of its first part that is not Julia's or its standard library's, and else of its last."
+home_of(F) = (homes = homes_of(F); homes[something(findfirst(!by_convention, homes), end)])
 # What can be written into through a value of type `T`, or what it holds.
 can_be_written(T) = !(T <: Union{AbstractString,Symbol,Type,Module,Nothing}) && (!isbitstype(T) || holds_an_address(T))
 # A type without references of Julia's can still hold the address of an array.
@@ -323,7 +332,7 @@ function why_it_writes(sig, around = NOWHERE)
     asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel)
     writes = try
         foreach(m -> is_from(asked, m), around.modules)
-        foreach(T -> foreach(N -> is_from(asked, home_of(N)), held_in(T)), types)
+        foreach(T -> foreach(N -> foreach(m -> is_from(asked, m), homes_of(N)), held_in(T)), types)
         # What follows calls itself in a circle. Julia infers it once from here, and not again
         # and again for each caller that does not know `sig`, which took minutes.
         first(Base.inferencebarrier(call_writes)(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))::Bool
@@ -998,6 +1007,7 @@ function julias_writes(f, types, given, veiled, T, asked)
     # and data that a helper reads from a constant often stands in such a place.
     if !calls_nothing_own(f, types, veiled .& given) && !meets_entries(f, types, given)
         for k in looked_at
+            names_an_own_union(types[k]) && return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a union with a type of yours, whose `convert` may write into it")
             for N in own_data_in(types[k])
                 return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a `", nameof(Base.unwrap_unionall(N)),
                     "`, whose methods may write into it")
