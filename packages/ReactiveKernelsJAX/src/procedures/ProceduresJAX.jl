@@ -216,7 +216,7 @@ class _NoEntries(Exception):
     pass
 
 def _by_arms(kernel, kernel_in_both):
-    return lambda *x: (kernel_in_both if _BOTH_ARMS.get() else kernel)(*x)
+    return lambda *x, **named: (kernel_in_both if _BOTH_ARMS.get() else kernel)(*x, **named)
 
 def _selected(condition, yes, no, *operands):
     \"\"\"`jnp.where` of the results of both arms, or `jax.lax.cond` where an arm
@@ -859,7 +859,7 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "", total = [], reducing = []) -> (source, inputs, returns_error)
+    printed_function(procedure; name, static, bound = nothing, doc = "", total = [], reducing = [], keywords = []) -> (source, inputs, returns_error)
 
 What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
 the function returns an error value before its results. `bound`
@@ -868,12 +868,13 @@ find them in its module; it takes `callees` only if one of them reads it.
 `total` holds the callees whose Python code neither checks anything nor loops,
 and `reducing` those of them whose code checks a reduction of an array without
 entries; the module then has `SELECTED_HELPER`, and their `bound` a `_by_arms`.
+`keywords` are names that `bound` reads and that the function takes as keywords.
 """
-function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[], reducing = Callee[])
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[], reducing = Callee[], keywords = String[])
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total), collect(Callee, reducing))
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), union!(push!(copy(RESERVED), text), keywords), 0, 0, 0, false, "", collect(Callee, total), collect(Callee, reducing))
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)
@@ -885,7 +886,7 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     end
     out, scope = String[], Scope()
     takes = bound === nothing || any(b -> startswith(b, CALLEES * "["), bound)
-    _emit(out, "", "def ", text, "(", join([takes ? [CALLEES] : String[]; _ids(w, p.inputs)], ", "), "):")
+    _emit(out, "", "def ", text, "(", join([takes ? [CALLEES] : String[]; _ids(w, p.inputs); isempty(keywords) ? String[] : ["*"; keywords]], ", "), "):")
     isempty(doc) || _emit(out, TAB, "\"\"\"", doc, "\"\"\"")
     passed = String[w.functions[c]::String for c in callees(p)]
     if bound !== nothing

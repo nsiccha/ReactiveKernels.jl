@@ -4993,6 +4993,8 @@ function _traceable_definition(def, mod::Module)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
+    # The records do not say that a call converts its result to a declared type.
+    result === nothing && append!(source, _traceable_default_methods(callee, formals, wheres, sourcebody, mod))
     esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
@@ -5088,6 +5090,11 @@ _traceable_source(@nospecialize(args...)) = nothing
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
 
+# The records of a method with default arguments and no keywords, separate for the same
+# reason: `prepare_nonallocating` reads them, and other source readers go on with the
+# method Julia compiled.
+_traceable_default_source(@nospecialize(args...)) = nothing
+
 # `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
 # a definition of `f` as written, one method for each whose signature
 # `_traceable_source` does not describe: with a default, a keyword or an argument
@@ -5147,6 +5154,49 @@ function _traceable_arguments(source, args, group)
     push!(bound, group(values[fixed+1:end]))
 end
 
+# The records (`_traceable_default_source`) of a method with default arguments: one for
+# the method with all its arguments, and one for each shorter call Julia adds a method for,
+# which ends with the defaults of the arguments left out. How many of them the shorter
+# method computes itself is for Julia to say (`_defaults_passed`). A shorter call has no
+# record where a `where` parameter is not in the arguments left.
+function _traceable_default_methods(callee, formals, wheres, body, mod)
+    first_default = findfirst(a -> Meta.isexpr(a, :kw, 2), formals)
+    (first_default === nothing || any(a -> Meta.isexpr(a, :parameters), formals)) && return Any[]
+    registry = :_traceable_default_source
+    plain = Any[Meta.isexpr(a, :kw, 2) ? a.args[1] : a for a in formals]
+    records = _traceable_source_method(callee, plain, wheres, body, mod; registry)
+    isempty(records) && return records
+    fixed = length(plain) - (_traceable_vararg(last(plain), length(plain)) !== nothing)
+    for count in first_default-1:fixed-1
+        given = Expr(:tuple, plain[1:count]...)
+        all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
+        defaults = (Any[(_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed]...,)
+        append!(records, _traceable_source_method(callee, plain[1:count], wheres, nothing, mod; registry, defaults))
+    end
+    records
+end
+# The record of a definition in a local scope, or `nothing` where its source names a variable
+# of that scope: the method holds the variable, and the source would read the constant of the
+# module that has this name. `known` are the arguments and the `where` parameters.
+function _traceable_unless_captured(record, known::Vector{Symbol}, body, defaults)
+    mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
+    for default in _items(defaults)
+        _nonalloc_mentions!(mentioned, last(default))
+    end
+    for name in sort!(collect(setdiff!(mentioned, known)))
+        all(==('_'), string(name)) && continue
+        record = Expr(:if, Expr(:islocal, name), nothing, record)
+    end
+    record
+end
+# The name a record gives a formal, which has none in `::Val{1}`.
+_traceable_formal_name(formal, k) = formal isa Symbol ? formal :
+    length(formal.args) == 2 ? formal.args[1] : Symbol("_unnamed_", k)
+function _traceable_bound_parameter(parameter, formals)
+    parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
+    parameter isa Symbol && _kernel_mentions(formals, parameter)
+end
+
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
     (x isa Expr && x.head === :. && _symbol_in(x.args[1], (:Core, :Base)) && x.args[2] == QuoteNode(:Vararg))
 
@@ -5177,8 +5227,9 @@ end
 # formals as type bounds, so dispatch selects the source of the method that
 # values of those types call. A trailing Vararg formal bounds each trailing
 # argument type by its element type, and its count by the formal's. Keyword
-# methods also record their default-positional forwarding methods. Other
-# defaulted and destructured formals record no source.
+# methods also record their default-positional forwarding methods. Others with
+# defaults have records of their own (`_traceable_default_methods`), and
+# destructured formals record no source.
 function _traceable_source_method(callee, formals, wheres, body, mod;
                                   registry = :_traceable_source, keywords = nothing,
                                   defaults = ())
@@ -5248,20 +5299,28 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     # defines and this method is added to at run time.
     held = _image_gensym(:traceable_signature)
     statics = Any[]
+    parameters = Symbol[]
     for layer in wheres, parameter in layer
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol || continue
+        push!(parameters, parameter)
         push!(statics, Expr(:(=), parameter,
                             Expr(:if, Expr(:isdefined, parameter), parameter, nothing)))
     end
-    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, held,
+    # A definition with defaults may stand in a local scope (a `let`, a `@testset`), where
+    # Julia allows no constant. Its record makes the type, under `where` names of its own.
+    constant = registry !== :_traceable_default_source
+    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, constant ? held : method_type,
                   Expr(:tuple, statics...), vararg)
+    constant || isempty(defaults) || push!(record.args, QuoteNode(defaults))
+    constant || (record = _traceable_unless_captured(record, [names; parameters], body, defaults))
     if keywords !== nothing
         # A type annotation can be a call. Reading the record must not
         # evaluate it again. Prefix the already recorded positional signature.
         keyword_type = Expr(:call, GlobalRef(@__MODULE__, :_traceable_keyword_signature), held)
         append!(record.args, (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
     end
+    constant || return Any[Expr(:(=), signature, record)]
     Any[Expr(:const, Expr(:(=), held, method_type)), Expr(:(=), signature, record)]
 end
 
