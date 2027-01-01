@@ -89,6 +89,8 @@ const FORMS = [
     "products of two" => (TWO, [p -> product(p, at, whole) for at in 1:2 for whole in (true, false)]),
     "products of three" => (THREE, [p -> product(p, at, whole) for at in 1:3 for whole in (true, false)]),
     "products of four" => (FOUR, [p -> product(p, at, whole) for at in 1:4 for whole in (true, false)]),
+    # Times a vector, which leaves a number: `told` asks a row for its size, and that is refused where Julia's code is not read.
+    "a number, a row and a matrix" => ([product(kinds, at, true) for kinds in ("nrm", "nrt", "rmn", "rtn") for at in 1:3], [p -> :($p * v)]),
     "dot of three" => (DOTS, [identity]),
     # Whole numbers that never meet, so no order can wrap around.
     "a factor between whole ones" => ([:H, :B, :i], [p -> :($p' * (A .* q[1]) * $p), p -> :($p' * Diagonal(q) * $p), p -> :(dot($p, Diagonal(q), $p)), p -> :(dot($p, A .* q[1], $p))]),

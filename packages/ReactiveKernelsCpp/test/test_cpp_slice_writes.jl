@@ -60,10 +60,14 @@ end
     M[2:k+1] = v[1:k]
     B = zeros(3, n + 1)
     B[2:3, 2:end] = [Float64(i * j) for i in 1:2, j in 1:n]
-    # Julia matches the shapes but for axes of extent 1: a 1 × 6 matrix fills 2 × 3.
+    wsum(w) + wsum(M) + wsum(B)
+end
+# Before 1.14 Julia matches the shapes but for axes of extent 1: a 1 × 6 matrix fills
+# 2 × 3. From 1.14 on that is a DimensionMismatch.
+@traceable function s_skipped(v, n)
     C = zeros(2, 3)
     C[1:2, 1:3] = [Float64(j) for i in 1:1, j in 1:6]
-    wsum(w) + wsum(M) + wsum(B) + wsum(C)
+    wsum(C) + sum(v) + n
 end
 # A right-hand side that shares the destination's storage reads its old entries.
 @traceable function s_alias(v, n)
@@ -144,7 +148,7 @@ end
     wsum(P)
 end
 
-const NAMES = (:s_transpose, :s_transpose_mismatch, :s_init, :s_columns, :s_ranges, :s_alias,
+const NAMES = (:s_transpose, :s_transpose_mismatch, :s_init, :s_columns, :s_ranges, :s_skipped, :s_alias,
                :s_mismatch, :s_scalar, :s_bounds, :s_inexact, :s_broadcast, :s_broadcast_mismatch, :s_whole)
 for name in (NAMES..., :s_init_stable)
     k = Symbol(:k_, name)
@@ -220,7 +224,8 @@ status(err) = err isa Union{ArgumentError,DimensionMismatch} ? 1 : err isa Bound
                                           :s_broadcast, :s_bounds, :s_inexact,
                                           :s_transpose_mismatch, :s_broadcast_mismatch, :s_whole))
     @test all(in(seen), ((:s_transpose_mismatch, 1), (:s_mismatch, 1), (:s_scalar, 1), (:s_bounds, 3),
-                         (:s_inexact, 7), (:s_broadcast_mismatch, 1)))
+                         (:s_inexact, 7), (:s_broadcast_mismatch, 1),
+                         (:s_skipped, VERSION < v"1.14-" ? 0 : 1)))
 end
 
 # The reverse gradient of the compiled entries, from the plugin's static
