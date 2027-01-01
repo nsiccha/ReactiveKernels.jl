@@ -543,13 +543,20 @@ end
         f = prepare(exact_offset; bound = (; y = rounded, grouped..., o))
         rows = prepare(exact_offset; bound = (; y = rounded, grouped..., o), bound_statistics = false)
         @test !only(kept_fits(f)).usable
-        @test f(o11, 1.25 .* o11, -o11, 1e-30) == rows(o11, 1.25 .* o11, -o11, 1e-30)
+        # Both calls add the same 440 positive numbers, but the compiler can order the additions
+        # differently. In any order each call is off by at most (N - 1) * eps() / 2, relative, to
+        # first order.
+        @test f(o11, 1.25 .* o11, -o11, 1e-30) ≈ rows(o11, 1.25 .* o11, -o11, 1e-30) rtol = N * eps()
         # An operator's own products can round.
         f = prepare(exact_design; bound = (; y, X = ExactOperator(X3)))
         fit = only(kept_fits(f))
         @test fit.usable && iszero(fit.rss0) && !RK._ls_proven(fit)
         rows = prepare(exact_design; bound = (; y, X = ExactOperator(X3)), bound_statistics = false)
-        @test f([1.0, 1.0, -1.0], 1e-30) == rows([1.0, 1.0, -1.0], 1e-30)
+        # Both calls add the same rows, but the compiler can order the additions differently.
+        # 88 rows are about -4e23 and the other 352 about 68, so the sizes of the rows add up
+        # to the size of the sum within 1.5e-21, relative. In any order of adding, each call
+        # is off by at most (N - 1) * eps() / 2, relative, to first order.
+        @test f([1.0, 1.0, -1.0], 1e-30) ≈ rows([1.0, 1.0, -1.0], 1e-30) rtol = N * eps()
         # A column of the matrix that is a multiple of the group's own is added to the group's
         # coefficient first. Here `2^-60 + 1 - 1` is 0 there, and the rows as written keep 2^-60.
         levels, folds = fill(2.0^-60, 11), [ones(N) fill(2.0, N) x5]

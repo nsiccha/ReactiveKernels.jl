@@ -118,6 +118,8 @@ function own_data_in(T, found = Any[])
     T isa Type && !(T <: Type) || return found
     named = Base.unwrap_unionall(T)
     of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || T in found ? found : push!(found, T)
+    # `Union{A{T},B{T}} where T`: each part with its own `where`.
+    named isa Union && return (own_data_in(Base.rewrap_unionall(named.a, T), found); own_data_in(Base.rewrap_unionall(named.b, T), found))
     named isa DataType || return found
     called = named <: Base.Broadcast.Broadcasted && length(named.parameters) == 4 && is_called(named.parameters[3]) ? 3 : 0
     foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
@@ -152,6 +154,7 @@ end
 # One of Julia's arrays can hold an array or a number of the author's, as a view does, and
 # one of its other types anything.
 function may_be_own(T, asked)
+    met!(asked)
     held = T <: Number ? Number : T <: AbstractArray ? Union{AbstractArray,Number} : Any
     any(N -> N <: held, own_types(asked))
 end
@@ -322,17 +325,21 @@ numbers: `kron`, `det`, `inv`, `lu`, `qr`, `eigen`, `accumulate`, `findall`, `un
 writes_into_operands(sig) = why_it_writes(sig) !== nothing
 """
 What a refusal says about a call that `writes_into_operands`, or `nothing`. The call stands
-in code of the modules `around.modules`, whose types may be what an open type hides.
+in code of the modules `around.modules`, whose types may be what an open type hides. Where the
+gradient is called, `standing` has for each open place the type of the field and the type of what
+then stands there, Julia's too: an operand of the field's type has that one. While the gradient
+is written, `meets` is told whether the answer can depend on what will stand there.
 """
-function why_it_writes(sig, around = NOWHERE)
+function why_it_writes(sig, around = NOWHERE, standing = (), meets = nothing)
     types = Any[sig.parameters...]
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
-    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel)
+    asked = WriteAnswers(Dict{Any,NTuple{4,Bool}}(), "", Dict{Module,Union{Nothing,Vector{Any}}}(), false, around.kernel, collect(Any, standing), meets)
     writes = try
         foreach(m -> is_from(asked, m), around.modules)
         foreach(T -> foreach(N -> foreach(m -> is_from(asked, m), homes_of(N)), held_in(T)), types)
+        stands_there!(asked, standing)
         # What follows calls itself in a circle. Julia infers it once from here, and not again
         # and again for each caller that does not know `sig`, which took minutes.
         first(Base.inferencebarrier(call_writes)(signature_function(sig), types, given, [leaves_open(T, asked) for T in types], Any, asked))::Bool
@@ -343,6 +350,27 @@ function why_it_writes(sig, around = NOWHERE)
     !writes ? nothing : isempty(asked.why) ? SURELY_WRITES : asked.why
 end
 const SURELY_WRITES = " writes into an array it is given"
+# Of a package that is in `asked` for no other reason only these types count.
+function stands_there!(asked, standing)
+    own = unique!(reduce(vcat, (own_data_in(S) for (_, S) in standing); init = Any[]))
+    new = Set{Module}()
+    for N in own, m in (home_of(N), Base.moduleroot(home_of(N)))
+        haskey(asked.from, m) || (push!(new, m); asked.from[m] = Any[])
+        m in new && push!(asked.from[m], N)
+    end
+end
+"""
+The types `open` of the fields that a check would look into, and whether the code of the call
+`found` a value whose type leaves open what it is. If it met none, `why_it_writes` says the same
+for all that can stand in these fields: it uses that only in `stand_in`, `may_be_own` and `own_methods`.
+"""
+mutable struct MeetsOpen
+    const open::Vector{Any}
+    found::Bool
+end
+MeetsOpen(open) = MeetsOpen(open, false)
+met!(asked) = asked.meets === nothing || (asked.meets.found = true)
+can_come_from(T, P) = !(T isa Type) || !isconcretetype(T) && !(T <: Type) && typeintersect(T, P) !== Union{}
 # The answers so far, what is not known about a call, where that is why one is a yes, and
 # the modules of the author's code read so far, with their top modules. Each has the types
 # in it that hold something, once they were asked for.
@@ -354,6 +382,9 @@ mutable struct WriteAnswers
     tries::Bool
     # The top modules that the kernel's own can be.
     kernel::Vector{Module}
+    # Pairs of a field's open type and the type that stands there when the gradient is called, or none while it is written.
+    standing::Vector{Any}
+    meets::Union{Nothing,MeetsOpen}
 end
 is_from(asked, m::Module) = by_convention(m) || foreach(M -> get!(asked.from, M, nothing), (m, Base.moduleroot(m)))
 function own_types(asked)
@@ -374,6 +405,7 @@ end
 # The author's methods that a call may mean, since a type in it is open.
 function own_methods(callee, asked)
     any(leaves_open, callee.parameters[2:end]) || return ()
+    met!(asked)
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found === nothing ? () : [m for m in found if haskey(asked.from, Base.moduleroot(m.method.module))]
 end
@@ -904,9 +936,16 @@ end
 # author's that its type does not show, as one out of a field without a type. The last
 # answer is whether the result, or what is put into something else, may be such an object.
 function call_writes(f, types, given, veiled, T, asked)
+    asked.meets === nothing || any(X -> any(P -> can_come_from(X, P), asked.meets.open), types) && met!(asked)
     veiled = Bool[v && leaves_open(X, asked) for (v, X) in zip(veiled, types)]
     any(given) || return false, false, false, leaves_open(T, asked) && makes_veiled(types, given, veiled, asked)
     types[1] <: Core.OpaqueClosure && return not_known(asked, " hands an array it is given to a function that is not known")
+    # With the real types Julia picks the methods that run, such as one that a package has for its own array.
+    k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && (given[k] || !veiled[k]) && stand_in(types[k], asked) != [], eachindex(types))
+    if k !== nothing
+        put(list, x) = [list[1:k-1]; x; list[k+1:end]]
+        return any_of(Any[call_writes(f, put(types, Any[S]), put(given, can_be_written(S)), veiled, result_with(put(types, Any[S]), T), asked) for S in stand_in(types[k], asked)])
+    end
     shares = can_be_written(T)
     if f === Core._apply_iterate
         # `f(xs...)`. Of what stands in `xs` the types are known for a tuple only.
@@ -959,6 +998,15 @@ function call_writes(f, types, given, veiled, T, asked)
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found === nothing || isempty(found) ? (true, shares, true, true) : any_of(code_writes(m.method, m.spec_types, given, veiled, asked) for m in found)
 end
+# What the call gives with these types. It was inferred as `T` for open ones, which hides that it is a number.
+function result_with(types, T)
+    R = Core.Compiler.return_type(Tuple{types...}, Base.get_world_counter())
+    R isa DataType && R <: Number && isbitstype(R) && by_convention(home_of(R)) && R <: T ? R : T
+end
+# What an operand of the type `T` can be of all that stands in open places. A wider `T`, such as `Any` for
+# the result of a call, need not come from one of them and is left as open as it is.
+stand_in(T, asked) = isconcretetype(T) || T isa Type && T <: Type ? Any[] :
+    unique!(Any[S for (P, S) in asked.standing if S <: T && (T <: P || T isa Union && P <: T)])
 any_of(answers) = reduce((a, b) -> a .| b, answers; init = (false, false, false, false))
 # The same for a call that is handed nothing from outside: only what it gives matters.
 function makes_veiled(types, given, veiled, asked)
@@ -1154,7 +1202,7 @@ function body_writes(code::Core.CodeInfo, given, veiled, asked)
             continue
         end
         from_outside && target isa GlobalRef && return true, true, true, true
-        own &= leaves_open(T, asked)
+        own = own && leaves_open(T, asked)
         # The variable's type can be wider than that of what is put there.
         hidden = target isa Core.SlotNumber && !(target.id in variables) && (own || !isempty(own_data_in(T)))
         hidden && push!(variables, target.id)

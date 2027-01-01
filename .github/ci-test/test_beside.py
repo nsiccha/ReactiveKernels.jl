@@ -5,8 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 here = os.path.dirname(os.path.abspath(__file__)); NAME = "ReactiveKernels/test_toy"; PATH = "packages/ReactiveKernels/test/test_toy.jl"
 ENZYME = "Enzyme v0.13.238 from /depot/Enzyme/5XTw9"; CORE = "EnzymeCore v0.8.31 from /depot/EnzymeCore/hunHK"
 RK = {side: f"ReactiveKernels v0.2.413 from /{side}/packages/ReactiveKernels" for side in ("change", "main")}
-def FAIL(line=7, n=1, value="3 == 2"): return [f"toy: Test Failed at /x/test/test_toy.jl:{line}", "  Expression: f(1) == 2", *([f"   Evaluated: {value}"] if value else []), "", "Stacktrace:", " [1] macro expansion", ""] * n
+def FAIL(line=7, n=1, value="3 == 2", of="f(1) == 2"): return [f"toy: Test Failed at /x/test/test_toy.jl:{line}", f"  Expression: {of}", *([f"   Evaluated: {value}"] if value else []), "", "Stacktrace:", " [1] macro expansion", ""] * n
 def ERROR(what="DomainError with 0.0:", of="g(1) == 2"): return ["toy: Error During Test at /x/test/test_toy.jl:9", *(["  Test threw exception", f"  Expression: {of}"] if of else ["  Got exception outside of a @test"]), f"  {what}", "  bad value", "  Stacktrace:", ""]
+def IN(folder, file="test_toy", first="f("): return f"{first}begin\n            #= {folder}/packages/ReactiveKernels/test/{file}.jl:7 =#\n            g(1)\n        end) == 2"   # an expression of several lines
 SETS = {"toy / a": (5, 1), "toy / b": (4, 0)}         # passed, failed
 class Log:
     def __init__(self, failed=(), checks=None, enzyme=f"{ENZYME}, {CORE}", core=None, loaded=None, environment="unchanged", end_of=None, ends=1, events=("queued", "start", None), loads=1, exit=None, sets=None, counts=True, library=()):
@@ -62,6 +63,13 @@ cases = [
     # Ruling 339: the C++ library in a line of its own.
     ("the same library", Log(FAIL(), library=["/a/libEnzyme-15.so"]), Log(FAIL(), library=["/a/libEnzyme-15.so"]), 0, same), ("another library", Log(FAIL(), library=["/a/libEnzyme-15.so"]), Log(FAIL(), library=["/b/libEnzyme-15.so"]), 1, "RED, ANOTHER LIBRARY OF ENZYME ON MAIN"),
     ("a library on one side only", Log(library=["/a/libEnzyme-15.so"]), green, 1, "GREEN, ANOTHER LIBRARY OF ENZYME ON MAIN", B), ("two lines of the library", Log(library=["/a", "/b"]), None, 1, C + "2 lines of the library"),
+    # An expression of several lines names the folder of its own commit.
+    ("each names its own folder", Log(FAIL(of=IN("/change"))), Log(FAIL(of=IN("/main"))), 0, same), ("an error, each names its own folder", Log(ERROR(of=IN("/change"))), Log(ERROR(of=IN("/main"))), 0, same),
+    ("each names its own folder in the first line", Log(FAIL(of="f(/change/a.jl) == 2")), Log(FAIL(of="f(/main/a.jl) == 2")), 0, same), ("each names its own folder in a value", Log(FAIL(value='"/change/a.jl" == 2')), Log(FAIL(value='"/main/a.jl" == 2')), 0, same),
+    ("each names its own folder, other values", Log(FAIL(of=IN("/change"), value="160 == 0")), Log(FAIL(of=IN("/main"), value="32 == 0")), 1, "RED, OTHER VALUES ON MAIN"),
+    ("each names its own folder, another file", Log(FAIL(of=IN("/change", "a"))), Log(FAIL(of=IN("/main", "b"))), 1, "RED, OTHER VALUES ON MAIN"), ("each names its own folder, another expression", Log(FAIL(of=IN("/change", first="f("))), Log(FAIL(of=IN("/main", first="h("))), 1, "RED, OTHER LINES ON MAIN"),
+    ("folders that end like the own ones", Log(FAIL(of=IN("/x/change"))), Log(FAIL(of=IN("/x/main"))), 1, "RED, OTHER VALUES ON MAIN"), ("folders that begin like the own ones", Log(FAIL(of=IN("/change-a"))), Log(FAIL(of=IN("/main-a"))), 1, "RED, OTHER VALUES ON MAIN"),
+    ("the core from another folder", Log(FAIL(of=IN("/change")), core="ReactiveKernels v0.2.415 from /a"), Log(FAIL(of=IN("/main")), core="ReactiveKernels v0.2.415 from /b"), 1, "RED, OTHER VALUES ON MAIN"),
     # Other ways to be wrong.
     ("another Enzyme on main", red, Log(FAIL(), enzyme=other), 1, "RED, ANOTHER ENZYME ON MAIN"), ("green on main", red, green, 1, "RED, GREEN ON MAIN"), ("another line on main", red, Log(FAIL(8)), 1, "RED, OTHER LINES ON MAIN"), ("twice and once", Log(FAIL(n=2)), red, 1, "RED, OTHER LINES ON MAIN"),
     ("a failed check without a line", Log(FAIL(), checks=2), Log(FAIL(), checks=2), 1, "RED, FAILED CHECKS WITHOUT A LINE"), ("no line at all", Log(checks=1), Log(checks=1), 1, "RED, NO LINE NAMED"), ("the time limit", Log(events=("queued", "start"), ends=0, loads=0, exit=124), None, 1, C),
@@ -74,7 +82,9 @@ for (name, _, _, code, want, *_), (exit, said, _) in zip(cases, got):
     ok = exit == code and (said == want if code == 0 else said.startswith(want)); bad += not ok; print("ok " if ok else "BAD", f"{name}: exit {exit}, {said.strip()[:170]}")
 # What is printed for a reader.
 printed = dict((c[0], g[2]) for c, g in zip(cases, got))
-for name, words in (("the same line, other values", ("160 == 0 | the change 1, main 0", "32 == 0 | the change 0, main 1")), ("fewer checks, the same failure", ("OTHER COUNTS: toy / b | the change: 1 passed", "main: 4 passed")), ("more checks, the same failure", ("OTHER COUNTS: toy / b | the change: 9 passed",)),
-                    ("green on the change", ("library: NOT KNOWN",)), ("the same library", ("library: /a/libEnzyme-15.so",)), ("another library", ("library: the change /a/libEnzyme-15.so <> main /b/libEnzyme-15.so",))):
+prints = (("the same line, other values", ("160 == 0 | the change 1, main 0", "32 == 0 | the change 0, main 1")), ("fewer checks, the same failure", ("OTHER COUNTS: toy / b | the change: 1 passed", "main: 4 passed")), ("more checks, the same failure", ("OTHER COUNTS: toy / b | the change: 9 passed",)),
+                    ("green on the change", ("library: NOT KNOWN",)), ("the same library", ("library: /a/libEnzyme-15.so",)), ("another library", ("library: the change /a/libEnzyme-15.so <> main /b/libEnzyme-15.so",)),
+          ("each names its own folder", ("both:", "<checkout>/packages/ReactiveKernels/test/test_toy.jl:7", "the change 1, main 1")))
+for name, words in prints:
     ok = all(w in printed[name] for w in words); bad += not ok; print("ok " if ok else "BAD", f"printed for '{name}'")
-print(len(cases) + 6 - bad, "of", len(cases) + 6); sys.exit(bad > 0)
+print(len(cases) + len(prints) - bad, "of", len(cases) + len(prints)); sys.exit(bad > 0)
