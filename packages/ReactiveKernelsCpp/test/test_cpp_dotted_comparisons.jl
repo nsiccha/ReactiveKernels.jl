@@ -31,6 +31,12 @@ const CASES = [
     # after the last dotted one computes no operand after the first that fails.
     (:order,         :(k = 1.0; s = sum(b .* ((k = 2k; k) .< (k += 3.0; k .+ x) .< (k = 5k; k))); 100s + k), nothing, nothing),
     (:lazy,          :(k = 0.0; s = sum(b .* (x .< 2.5 < (k += 1.0; x[1]) < (k += 10.0; 9.0))); 100s + k),   nothing, nothing),
+    # A chain of plain comparisons. Julia computes its first operand before the second from 1.14 on, and after it before.
+    (:plain_order,   :(k = 1.0; s = (k = 2k; k) < (k += 3.0; k) < (k = 5k; k) ? 1.0 : 0.0; 100s + k),        nothing, nothing),
+    (:plain_store,   :(s = b[1] < (b[1] = 9.0; b[2]) < 10.0 ? 1.0 : 0.0; 100s + b[1]),                       nothing, nothing),
+    (:plain_name,    :(k = 1.0; s = k < (k = 9.0; 5.0) < 10.0 ? 1.0 : 0.0; 100s + k),                        nothing, nothing),
+    (:plain_middle,  :(k = 2.0; s = 0.0 < k < (k = 50.0; 3.0) < 9.0 ? 1.0 : 0.0; 100s + k),                  nothing, nothing),
+    (:plain_lazy,    :(k = 0.0; s = x[1] < (k += 1.0; 0.0) < (k += 10.0; 9.0) ? 1.0 : 0.0; 100s + k),        nothing, nothing),
 ]
 define_cases(CASES)
 check_cases(CASES)
