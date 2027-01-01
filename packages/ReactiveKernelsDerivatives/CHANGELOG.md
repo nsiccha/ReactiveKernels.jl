@@ -1,16 +1,23 @@
 # Changelog
 
-## 0.1.21
+## 0.1.22
 
 - `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
   BayesianRegressionModels get the effect of a group in every row,
   `ReactiveKernels._readonly_gather(effect, group)`. It was refused with "no reverse is written
   for `SubArray`", or with "a loop whose number of passes depends on an input" where a plate
   with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
-  Where `effect` is itself a part of the input, such as `view(q, 3:5)`, this read allocates
-  nothing in a repeated call, and `view(effect, group)` still does.
 - It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
   `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+
+## 0.1.21
+
+- A read at a range that keeps its own numbering, such as
+  `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
+  in place of rows 2 and 3, without an error. So did a loop that reads single entries of such a
+  part, `part = view(x, Base.IdentityUnitRange(2:4))` and `part[i]`. The sum of a block now has
+  the right slope, and such a loop is refused, as is a loop over the part itself, which stopped
+  with a `BoundsError`. Ranges such as `2:3` and lists of positions were right.
 
 ## 0.1.20
 

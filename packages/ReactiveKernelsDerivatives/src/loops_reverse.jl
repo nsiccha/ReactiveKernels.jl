@@ -67,6 +67,7 @@ function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     # A triangle or a symmetric matrix has a plain matrix for its cotangent, and any part of
     # an array a plain array, also one picked by a list of indices.
     T <: StridedArray || T <: SubArray{<:Number} && is_plain(T) || is_structured(T) || refuse("a loop that reads entries of a ", T)
+    counted_from_1(T) || refuse("a loop that reads entries of a ", T, ", whose first entry does not have the number 1")
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
     refuse_own_entries(b, b.types[name], FOR_SLOPES)

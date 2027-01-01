@@ -236,6 +236,11 @@ end
     end
     lp::Float64 = sum(cells) * q[1]
 end
+# The rows of `z` keep the numbers 2 and 3.
+@kernel of_numbered_rows(q::V) = begin
+    z = view(reshape(view(q, 1:6), 3, 2), Base.IdentityUnitRange(2:3), :)
+    lp::Float64 = sum(view(z, 3, :))
+end
 @kernel at_one_place(q::V) = begin
     lp::Float64 = ReactiveKernels._readonly_gather(q, 2)^2 * q[1]
 end
@@ -333,6 +338,9 @@ end
     q, y = [0.4, -0.2, 0.3, -0.6, 0.8], [0.5, -0.3, 1.2, 0.7]
     for group in ([2, 1, 3, 2], [1, 1, 1, 1])
         @test gathered(q, group, y) == viewed(q, group, y)
+        # The models bind the group and the data.
+        value, slope = prepare(gradient_kernel(getfield(VW, Symbol(name, :_gathered)); active = :q, want = :lp); bound = (; group, y))(q)
+        @test views_near(value, first(viewed(q, group, y)), 1e-13) && views_near(slope, last(viewed(q, group, y)), 1e-12)
     end
     name === :of_data || @test_throws BoundsError gathered(q, [2, 1, 6, 2], y)
 end
@@ -341,6 +349,7 @@ end
     @test of(VW.at_one_place)([2.0, 3.0, 5.0]) == (18.0, [9.0, 12.0, 0.0])
     @test of(VW.gathered_by_small_numbers)([2.0, 3.0, 5.0], Int32[3, 1, 3]) == (54.0, [4.0, 0.0, 20.0])
     @test_throws GradientError gradient_kernel(VW.gathered_by_mask; active = :q, want = :lp)
+    @test_throws "a read of" gradient_kernel(VW.of_numbered_rows; active = :q, want = :lp)
 end
 
 @testset "views: 32 bits, a `NaN`, and too few entries" begin

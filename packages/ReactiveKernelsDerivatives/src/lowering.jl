@@ -462,8 +462,9 @@ struct Opened
 end
 result_of(value) = value isa Opened ? value.value : value
 """
-`x[i]` for `readonly_gather(x, i)` with one place `i`, or `nothing`. With several it stays a call. For a `Vector` or
-a part of one it makes the view itself, and for another array it calls `view`, for which the author can have a method.
+`x[i]` for `readonly_gather(x, i)` with one place `i`, or `nothing`. With several it stays a call. For a `Vector`, or for entries
+of one that stand in a row, at an `Array` of whole numbers the core makes the view itself. Everything else goes through `view`,
+for which the author can have a method.
 """
 function gathered!(b::Builder, args)
     types = Type[atom_type(b, a) for a in args]

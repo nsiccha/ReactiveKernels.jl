@@ -714,7 +714,7 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view),typeof(read
     elseif is_columns(b, x) && length(types) == 3 || length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
             types[1] <: AbstractVecOrMat{<:Integer} && eltype(types[1]) !== Bool ||
-            length(types) == 2 && (T = atom_type(b, x); T <: Union{Matrix,SubArray{<:Any,2},Base.ReshapedArray{<:Any,2}} && is_plain(T)) &&
+            length(types) == 2 && (T = atom_type(b, x); T <: Union{Matrix,SubArray{<:Any,2},Base.ReshapedArray{<:Any,2}} && is_plain(T) && counted_from_1(T)) &&
             all(T -> single(T) || T === Colon || T <: AbstractVector{<:Integer} && eltype(T) !== Bool, types)
         give_entry!(w, x, c, index)
     else
