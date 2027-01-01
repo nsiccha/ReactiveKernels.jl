@@ -207,12 +207,12 @@ end
     total = sum(sin, s)
 end
 # X and the offset have the same size, and on later calls either can be one row, one column or one entry.
-with_singletons(A) = (A, A[1:min(1, end), :], A[:, 1:1], A[1:min(1, end), 1:1])
+with_singletons(A) = (A, A[1:min(1, end), :], A[:, 1:min(1, end)], A[1:min(1, end), 1:min(1, end)])
 @testset "squared differences from a full matrix along dimension $d" for (d, spec) in ((1, matrix_total_1), (2, matrix_total_2))
     full(n, k) = ([sin(i * j) for i in 1:n, j in 1:k], [cos(i + 2j) for i in 1:n, j in 1:k])
     p = prepare(spec; want = :s)
     q = prepare_nonallocating(spec, full(10, 5)...; want = :s)
-    for n in (0, 1, 2, 5, 15, 16, 17, 40, 1024, 1025), k in (1, 5, 29)
+    for n in (0, 1, 2, 5, 15, 16, 17, 40, 1024, 1025), k in (0, 1, 5, 29)
         X, m = full(n, k)
         for x in with_singletons(X), offset in with_singletons(m)
             expected = sum(abs2, x .- offset; dims = d)
@@ -230,7 +230,7 @@ end
 @testset "squared differences from a vector along dimension $d" for (d, spec) in ((1, vector_total_1), (2, vector_total_2))
     p = prepare(spec; want = :s)
     q = prepare_nonallocating(spec, ones(10, 5), ones(10); want = :s)
-    for n in (1, 2, 16, 17, 40, 1025), k in (1, 5, 29)
+    for n in (1, 2, 16, 17, 40, 1025), k in (0, 1, 5, 29)
         for x in with_singletons([sin(i * j) for i in 1:n, j in 1:k]), offset in (cos.(1:n), [0.3])
             expected = sum(abs2, x .- offset; dims = d)
             @test same_square_sums(p(x, offset), expected)

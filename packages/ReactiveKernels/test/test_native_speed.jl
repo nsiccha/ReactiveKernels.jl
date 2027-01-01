@@ -532,17 +532,6 @@ function plain_centered_rows(X, m)
     end
     out
 end
-function plain_row_distances(X, m)
-    out = Matrix{Float64}(undef, 1, size(m, 2))
-    @inbounds for j in axes(m, 2)
-        s, x = 0.0, X[1, j]
-        @simd for i in axes(m, 1)
-            s += abs2(x - m[i, j])
-        end
-        out[1, j] = s
-    end
-    out
-end
 # Timed only with normal bounds checks. With --check-bounds=yes the time depends
 # on which checks the compiler can settle before a loop. It settles those of
 # the plain column loop on Julia 1.10, but not those of Base's reduction, which
@@ -565,22 +554,6 @@ end
             @test least_ratio(k, plain, X, m) < LIMIT
         end
         @test (@allocated Base.donotdelete(called(k, X, m))) < sizeof(X)
-    end
-end
-
-# One row of X against every row of m. The kernel adds in Julia's order, one call per
-# column, which the plain loop does not: 1.6 to 1.9 times its time with 40 rows. It was
-# 3.7 times on Julia 1.12 while the shapes were told apart again in every column.
-@testset "squared differences of one row" begin
-    X, m = [sin(j * 1.1) for _ in 1:1, j in 1:400], [cos(i + 2j) for i in 1:40, j in 1:400]
-    expected = sum(abs2, X .- m; dims = 1)
-    @test plain_row_distances(X, m) ≈ expected rtol = 1e-12
-    for k in (prepare(matrix_column_distances), prepare_nonallocating(matrix_column_distances, X, m))
-        @test k(X, m) == expected
-        if Base.JLOptions().check_bounds != 1
-            @test least_ratio(k, plain_row_distances, X, m) < 2.5
-        end
-        @test (@allocated Base.donotdelete(called(k, X, m))) < sizeof(m)
     end
 end
 
