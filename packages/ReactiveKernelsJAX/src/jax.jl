@@ -19657,6 +19657,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
+    _jax_round_products!(mod, bodies)
     _each(_jax_check_placeholders, mod.helpers)
     _each(_jax_check_placeholders, bodies)
     for block in [mod.helpers; bodies]
