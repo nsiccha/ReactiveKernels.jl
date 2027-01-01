@@ -811,8 +811,9 @@ end
 # conditions take it.
 
 # `f` over its first `N` arguments, and the guards of the arm `f` comes from,
-# outermost first. Binding only: no residual program holds one.
-struct _GuardedOp{N,F,G<:Tuple}
+# outermost first. With `Ahead` they run before `f`, and `f` only where they
+# admit the arm. Binding only: no residual program holds one.
+struct _GuardedOp{N,Ahead,F,G<:Tuple}
     f::F
     guards::G
 end
@@ -821,8 +822,8 @@ struct _ArmGuard{I,T,C}
     condition::C
 end
 # Built once per node, so without a constructor per type (as `_KernelSourceOp`).
-Base.@nospecializeinfer _guarded_op(count::Int, @nospecialize(f), @nospecialize(guards::Tuple)) =
-    _kernel_new_instance(_GuardedOp{count,typeof(f),typeof(guards)}, (f, guards))::_GuardedOp
+Base.@nospecializeinfer _guarded_op(count::Int, ahead::Bool, @nospecialize(f), @nospecialize(guards::Tuple)) =
+    _kernel_new_instance(_GuardedOp{count,ahead,typeof(f),typeof(guards)}, (f, guards))::_GuardedOp
 Base.@nospecializeinfer _arm_guard(@nospecialize(I::Tuple), taken::Bool, @nospecialize(condition)) =
     _kernel_new_instance(_ArmGuard{I,taken,typeof(condition)}, (condition,))::_ArmGuard
 
@@ -855,7 +856,7 @@ _speculative_placeholder(::Type{T}) where {T<:_PartialPlateScalar} =
 # Outside a plate's cells (a scalar statement, the map of a nested plate) the
 # operation decides for itself. The node runs first and its guards only where it
 # fails, so a binding without a failure compiles and runs nothing for them.
-@inline function (op::_GuardedOp{N})(args::Vararg{Any,M}) where {N,M}
+@inline function (op::_GuardedOp{N,false})(args::Vararg{Any,M}) where {N,M}
     values = ntuple(i -> args[i], Val(N))
     value = try
         op.f(values...)
@@ -870,6 +871,20 @@ _speculative_placeholder(::Type{T}) where {T<:_PartialPlateScalar} =
     excluded = _guarded_failure(op, args, typeof(value))
     excluded === nothing ? value : something(excluded)::typeof(value)
 end
+# Below an outermost condition on bound data, binding knows whether a call can reach
+# the arm at all. The guards run first, and a node of an arm that is not taken never
+# runs. A type without a placeholder throws here, so that node stays in its arm.
+@inline function (op::_GuardedOp{N,true})(args::Vararg{Any,M}) where {N,M}
+    values = ntuple(i -> args[i], Val(N))
+    _guards_hold(op.guards, args) ? op.f(values...) :
+        _excluded_value(_promote_op(op.f, map(typeof, values)...))
+end
+function _excluded_value(::Type{T}) where {T}
+    placeholder = isconcretetype(T) ? _speculative_placeholder(T) : nothing
+    placeholder === nothing &&
+        throw(ArgumentError("no value of type $T stands for a computation in an arm that is not taken"))
+    something(placeholder)::T
+end
 # The placeholder where the guards exclude the arm, else `nothing`.
 Base.@nospecializeinfer @noinline function _guarded_failure(
         @nospecialize(op::_GuardedOp), @nospecialize(args::Tuple), @nospecialize(T))
@@ -883,22 +898,24 @@ _unguarded_inputs(r::Recipe) = r.op isa _GuardedOp ?
 _unguarded_recipe(r::Recipe) = r.op isa _GuardedOp ?
     Recipe(r.id, _unguarded_inputs(r), r.outputs, getfield(r.op, :f), r.cost,
            nothing, r.effectful, r.source) : r
+_guards_first(r::Recipe) = r.op isa _GuardedOp && typeof(r.op).parameters[2]::Bool
 # The guards of `r` as `(; inputs, condition, taken)` over its own input values.
 _recipe_guards(r::Recipe) = r.op isa _GuardedOp ?
     Any[(; inputs = Value[r.inputs[i] for i in typeof(g).parameters[1]],
            condition = getfield(g, :condition), taken = typeof(g).parameters[2])
         for g in getfield(r.op, :guards)] : Any[]
 # `op` over `inputs`, and the inputs, under `guards` in that form. A node that
-# reads nothing gives one result for every binding and needs none.
+# reads nothing gives one result for every binding and needs none, unless they
+# run first and decide whether it runs (`ahead`).
 Base.@nospecializeinfer function _guard_recipe_op(@nospecialize(op), @nospecialize(inputs::Tuple),
-                                                  guards)
-    isempty(guards) || isempty(inputs) ? (op, inputs) : begin
+                                                  guards, ahead::Bool = false)
+    isempty(guards) || isempty(inputs) && !ahead ? (op, inputs) : begin
         all_inputs = Value[inputs...]
         position(v) = (i = findfirst(w -> w.id == v.id, all_inputs);
                        i === nothing ? (push!(all_inputs, v); length(all_inputs)) : i)
         built = Any[_arm_guard(Tuple(Int[position(v) for v in g.inputs]), g.taken, g.condition)
                     for g in guards]
-        (_guarded_op(length(inputs), op, Tuple(built)), Tuple(all_inputs))
+        (_guarded_op(length(inputs), ahead, op, Tuple(built)), Tuple(all_inputs))
     end
 end
 
@@ -907,7 +924,7 @@ function _filter_guards(r::Recipe, keep)
     r.op isa _GuardedOp || return r
     node = _unguarded_recipe(r)
     op, inputs = _guard_recipe_op(node.op, node.inputs,
-        filter(guard -> _all_of(keep, guard.inputs), _recipe_guards(r)))
+        filter(guard -> _all_of(keep, guard.inputs), _recipe_guards(r)), _guards_first(r))
     Recipe(r.id, inputs, r.outputs, op, r.cost, nothing, r.effectful, r.source)
 end
 
@@ -1071,7 +1088,8 @@ in `refused` are not split out. Returns `inner` itself when nothing changes.
 """
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
                                     readable, refused; bound_guards::Bool = false,
-                                    selected_arms::Bool = false, blocks::Bool = false)
+                                    selected_arms::Bool = false, blocks::Bool = false,
+                                    bound_arms::Bool = false)
     speculative = Dict{Int,Any}()
     if selected_arms && !any(inner.recipes) do r
             r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
@@ -1095,7 +1113,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
         elseif selected_arms
             _partial_selected_literals(r, reads, refused)
         else
-            branch = _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch = _partial_speculate_recipe(r, reads, refused; bound_guards, bound_arms)
             branch === nothing && blocks ? _partial_block_recipe(r, reads, refused) : branch
         end
         if rebuilt === nothing
@@ -1116,7 +1134,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             part_op, inputs = _guard_recipe_op(part_op,
                 Tuple(available[p] for p in node.inputs),
                 Any[(; inputs = Value[available[p] for p in guard.inputs], guard.condition,
-                       guard.taken) for guard in node.guards])
+                       guard.taken) for guard in node.guards], get(rebuilt, :guards_first, false))
             part = Recipe(fresh(), inputs, (value,), part_op,
                           r.cost, nothing, false, node.source)
             push!(recipes, part)
@@ -1223,15 +1241,18 @@ end
 # Recipe `r` rebuilt around the speculative nodes of its branch arms, given
 # which of its inputs read bound data only (`reads`), or `nothing`.
 function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
-                                   bound_guards::Bool = false)
+                                   bound_guards::Bool = false, bound_arms::Bool = false)
     r.op isa _KernelSourceOp || return nothing
     native = getfield(r.op, :f)
     native isa _KernelBranch || return nothing
     count = length(r.inputs)
     # The outer cell's bound branch belongs to the lane partition. Inside
     # an unpartitioned arm graph it can use the same protected speculation.
+    # A branch outside a plate has no lanes (`bound_arms`): its guards run first.
     CI = typeof(native).parameters[1]
-    !bound_guards && _all_of(i -> reads[i], CI) && return nothing
+    bound = _all_of(i -> reads[i], CI)
+    guards_first = bound_arms && bound && !isempty(CI)
+    bound && !bound_guards && !guards_first && return nothing
     leaves = _partial_branch_leaves!(Any[], native, r.source, (), count)
     leaves === nothing && return nothing
     names = _recipe_source_names(r)
@@ -1248,7 +1269,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         if parts === nothing ||
            (leaf.spec !== nothing && length(_plate_arm_plan(leaf.spec).recipes) > 1)
             _partial_speculate_graph_arm!(nodes, plans, names, mapping,
-                                          r, leaf, reads, refused)
+                                          r, leaf, reads, refused, guards_first)
             haskey(plans, leaf.path) && continue
             parts === nothing && continue
         end
@@ -1299,7 +1320,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
                          Val(kernel_sourceop_form(r.op)), native2, nothing, nothing,
                          _kernel_endpoint_source_module(r.op))
-    (; nodes, op, source = _kernel_split_replace(r.source, mapping))
+    (; nodes, op, source = _kernel_split_replace(r.source, mapping), guards_first)
 end
 
 # A split arm normally calls its remaining operators through the split
@@ -1411,7 +1432,8 @@ end
 # arm's source function, a type of its own per arm (55 instances, 3.3 s of
 # the atlas `problem` stage).
 Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, names, mapping,
-                                       r::Recipe, @nospecialize(leaf), reads, refused)
+                                       r::Recipe, @nospecialize(leaf), reads, refused,
+                                       guards_first::Bool)
     getfield(leaf, :spec) === nothing && return
     arm = _plate_arm_plan(getfield(leaf, :spec))
     length(arm.want) == 1 || return
@@ -1487,7 +1509,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
         push!(names, _kernel_split_placeholder(slot))
         push!(nodes, (; inputs = Int[available[id] for id in branch.ids],
                         native = _HeldCondition(branch.condition), source = branch.source, key,
-                        guards = ()))
+                        guards = guards_first ? guards : ()))
         held[q.id] = (; branch, slot)
     end
     copied = _graph_copy(ag)
@@ -3618,7 +3640,11 @@ end
 # by its id. A scalar `~` statement's density behind a validity check that
 # reads the parameter is such a branch: a Binomial count's log coefficient
 # reads the bound count and trials alone, a Beta prior's `logbeta(a, b)` its
-# bound shapes alone. The prefix then computes each such node once per
+# bound shapes alone. A branch whose condition reads bound data alone is split
+# as well (`bound_arms`), as a Poisson count's check that it is a whole number:
+# there the condition runs first, and nothing of an arm that is not taken. The
+# call still decides with the condition itself, so a program serves every
+# binding. The prefix then computes each such node once per
 # binding, speculatively, and the arm reads its value where it is taken and
 # computes everything else exactly where the authored arm does. A node whose
 # evaluation throws on a binding's values, though its guards admit them
@@ -3629,7 +3655,8 @@ end
 function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     isempty(bound_values) && return p, Dict{Int,Any}()
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
-    p, speculative = _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
+    p, speculative = _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused;
+                                                blocks = true, bound_arms = true)
     _partial_scan_recipes(p, bound, refused, speculative), speculative
 end
 
