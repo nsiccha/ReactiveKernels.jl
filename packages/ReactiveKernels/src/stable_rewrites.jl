@@ -289,7 +289,7 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
 @_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
-# The same factor for a division in a branch inside a plain loop (`_rw_arm_half`).
+# The same factor for a division in a branch inside a marked plain loop (`_rw_arm_half`).
 # It is computed before the loop also when no step takes the branch, so it is finite
 # in any case: reverse mode would multiply the zero adjoint of an infinite one by
 # an infinite slope, NaN where the slope is 0. Where the factor is not finite, -1
@@ -566,9 +566,11 @@ struct _RwLoop
     # A plain `for`, as a scan's steps run in: only the two factors of a
     # division by an exponential may be computed before it (`_rw_loop_half`).
     halves::Bool
-    # Of a plain `for`: the names that stand for the same value in every step, also
-    # an array whose entries a step writes. Only a number may be read through them.
-    steady::Set{Symbol}
+    # Of a plain `for` that carries a mark for the compiler (`_rw_marked_loop`): the
+    # names that stand for the same value in every step, also an array whose entries a
+    # step writes. Only a number may be read through them. `nothing` for any other loop,
+    # whose branch arms take no factor from before it.
+    steady::Union{Nothing,Set{Symbol}}
 end
 
 struct _RwContext
@@ -596,16 +598,26 @@ end
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
 _rw_barrier(plate = nothing) =
-    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false, Set{Symbol}())
-# A plain `for`, whose steps may read what is defined before it and the loop does
-# not assign.
-_rw_plain_loop(assigned, ctx, scope) =
+    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false, nothing)
+# The plain `for` loop `ex`, whose steps may read what is defined before it and the loop
+# does not assign.
+_rw_plain_loop(ex, assigned, ctx, scope) =
     _RwLoop(_rw_steady(assigned, ctx, scope),
             Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true,
-            _rw_unassigned(assigned, ctx, scope))
+            _rw_marked_loop(ex) ? _rw_unassigned(assigned, ctx, scope) : nothing)
+# Whether the loop `ex` carries a mark for the compiler, as `@simd` leaves one. The loops of
+# a generated gradient do, except one that writes at positions it checks in every step. A
+# loop an author writes does not: there `@simd` is still a macro call. Without the mark the
+# exponential stays in the branch. Enzyme's reverse computes it once a step for all divisions
+# of the step anyway, and adding every step's slopes to one factor before the loop made that
+# reverse up to 17% slower (three divisions, 10,000 steps, Julia 1.12.7).
+_rw_marked_loop(ex) = Meta.isexpr(ex.args[2], :block) && _any_of(a -> Meta.isexpr(a, :loopinfo), ex.args[2].args)
+# A mark that says only that the loop is generated, for one that `@simd` does not fit. It
+# means nothing to the compiler.
+const _GENERATED_LOOP = Expr(:loopinfo, Symbol("ReactiveKernels.generated"))
 # The plain loop `loop` for a scope in which some of its `steady` names are other variables.
 _rw_without_steady(loop::_RwLoop) = _RwLoop(loop.available, loop.scales, loop.prelude, loop.hoist,
-    loop.versions, loop.plate, loop.halves, Set{Symbol}())
+    loop.versions, loop.plate, loop.halves, nothing)
 # The names that hold the same value in every pass of a loop that writes `assigned`.
 function _rw_steady(assigned, ctx, scope)
     since = _rw_since(scope.writes, assigned)
@@ -620,8 +632,9 @@ _rw_unassigned(assigned, ctx, scope) =
     setdiff!(setdiff!(union(setdiff(ctx.params, ctx.program.own::Set{Symbol}), keys(scope.defs)), assigned),
              scope.writes.unsteady)
 # The loop around a branch arm entered from `loops`: the innermost loop if it is a
-# plate or a plain `for`, or the one around the arm it is.
-_rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist || l.halves ? l : l.plate)
+# plate or a marked plain `for`, or the one around the arm it is.
+_rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist || l.steady !== nothing ? l : l.plate)
+_rw_is_steady(loop, name) = loop !== nothing && loop.steady !== nothing && name in loop.steady
 
 # A name defined outside the loop being rewritten, under `hoisted`: readable
 # there, but its definition is not, so no rewrite moves the work that computed
@@ -2206,7 +2219,7 @@ _rw_loop_half(ctx::_RwContext, env, helper::Symbol, operands) =
 function _rw_arm_half(ctx::_RwContext, env, helper::Symbol, operands)
     ctx.parts && !isempty(ctx.loops) || return nothing
     loop = last(ctx.loops).plate
-    loop !== nothing && loop.halves || return nothing
+    loop !== nothing && loop.steady !== nothing || return nothing
     resolved = Any[_rw_arm_operand(a, env, loop) for a in operands]
     _any_of(isnothing, resolved) && return nothing
     call = Expr(:call, _rw_helper(helper), resolved...)
@@ -2226,7 +2239,7 @@ function _rw_arm_operand(a, env, loop::_RwLoop, depth::Int = 0)
     a isa Number && return a
     a isa GlobalRef && return _rw_resolve(a, @__MODULE__) === nothing ? nothing : a
     a isa Symbol && depth < 16 || return nothing
-    a in loop.steady && return a
+    _rw_is_steady(loop, a) && return a
     d = get(env, a, nothing)
     d isa Union{Symbol,Number} ? _rw_arm_operand(d, env, loop, depth + 1) : nothing
 end
@@ -2622,8 +2635,8 @@ end
 function _rw_with_other_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, names::Set{Symbol}) where {F}
     loop = isempty(ctx.loops) ? nothing : last(ctx.loops)
     before_loop(name) = loop !== nothing && (name in loop.available ||
-        loop.plate !== nothing && (name in loop.plate.available || name in loop.plate.steady))
-    in_arms(name) = loop !== nothing && name in loop.steady
+        loop.plate !== nothing && (name in loop.plate.available || _rw_is_steady(loop.plate, name)))
+    in_arms(name) = _rw_is_steady(loop, name)
     filter!(name -> haskey(scope.defs, name) || haskey(scope.readers, name) || before_loop(name) || in_arms(name), names)
     isempty(names) && return rewrite(ex, ctx, scope)
     mark = _rw_mark(scope)
@@ -2663,7 +2676,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         # A branch inside a loop is still repeated, but nothing in it moves
         # before the loop, except a part its cells read only in the copy of
         # their plate where the part is finite (`_rw_arm_version`), and the
-        # finite factor of a division in a plain loop (`_rw_arm_half`).
+        # finite factor of a division in a marked plain loop (`_rw_arm_half`).
         isempty(loops) || push!(ctx.loops, _rw_barrier(_rw_arm_plate(loops)))
         for a in ex.args[2:end]
             push!(args, _rw_expr(a, ctx, scope))
@@ -2675,7 +2688,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         loops = copy(ctx.loops)
         empty!(ctx.loops)
         assigned = _rw_assigned(scope.writes, ex)
-        plain = head === :for && ctx.parts && !ctx.hoisted ? _rw_plain_loop(assigned, ctx, scope) : nothing
+        plain = head === :for && ctx.parts && !ctx.hoisted ? _rw_plain_loop(ex, assigned, ctx, scope) : nothing
         (head !== :try || !isempty(loops)) &&
             push!(ctx.loops, plain === nothing ? _rw_barrier() : plain)
         # A later pass through the body, its condition or a handler sees what
@@ -2870,7 +2883,7 @@ function _rw_number_arms(ex::Expr, ctx::_RwContext, scope::_RwScope)
         few = needed(filter(!=(name), names))
         few === nothing || few in sets || push!(sets, few)
     end
-    around !== nothing && around.halves && (ctx.loops[1] = _rw_barrier(around))
+    around !== nothing && around.steady !== nothing && (ctx.loops[1] = _rw_barrier(around))
     for few in sets
         rewritten = form(few)
         test = foldr((a, b) -> Expr(:&&, a, b), _unique!(identity, reduce(vcat, [tests[name] for name in few])))

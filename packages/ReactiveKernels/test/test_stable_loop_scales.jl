@@ -1247,8 +1247,8 @@ end
     @test RK._rk_times_exp(0.7, big"800.0") ≈ 0.7 * exp(big"800.0")
 end
 
-# Divisions by `exp(u)` in a branch of a plain `for`, as a generated gradient has them
-# for a law that divides behind a guard on its scale. `quotient(y)` spells `y / exp(u)`:
+# Divisions by `exp(u)` in a branch of a plain `for` that carries a mark for the compiler, as
+# a generated gradient has them for a law that divides behind a guard on its scale. `quotient(y)` spells `y / exp(u)`:
 # as the program has it, or computing its own exponential in every step.
 const AS_WRITTEN = y -> :($y / s)
 const ON_ITS_OWN = y -> :($(GlobalRef(RK, :_rk_div_by_of))($y, exp, u))
@@ -1285,7 +1285,14 @@ guarded_sum(quotient, scale, test) = :((u, x, d) -> begin
     end
     t
 end)
-rewritten_loop(ast) = RK._stable_rewrites(ast, ())
+# `ast` with a mark at the end of each loop.
+marked_loops(x, mark) = x
+function marked_loops(x::Expr, mark)
+    args = Any[marked_loops(a, mark) for a in x.args]
+    x.head === :for ? Expr(:for, args[1], Expr(:block, args[2].args..., mark)) : Expr(x.head, args...)
+end
+const SIMD_MARK = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
+rewritten_loop(ast, mark = RK._GENERATED_LOOP) = RK._stable_rewrites(marked_loops(ast, mark), ())
 run_loop(ast, args...) = Base.invokelatest(Core.eval(@__MODULE__, ast), args...)
 # The calls of `name` inside the loops of `ex`, and outside of them.
 function around_loops(ex, name, inside = false)
@@ -1308,9 +1315,12 @@ end
         test in (:(s > 0), :(x[i] < 0), :(u > 1e9))
 
         ast = rewritten_loop(loop(AS_WRITTEN, scale, test))
-        # One exponential before the loop, and none in it.
-        @test around_loops(ast, part) == (0, 1)
-        @test around_loops(ast, own) == (0, 0)
+        # One exponential before the loop, and none in it, also under the mark of `@simd`.
+        # That one is not run here: its sums may add their terms in another order.
+        for marked in (ast, rewritten_loop(loop(AS_WRITTEN, scale, test), SIMD_MARK))
+            @test around_loops(marked, part) == (0, 1)
+            @test around_loops(marked, own) == (0, 0)
+        end
         stable = Core.eval(@__MODULE__, ast)
         reference = Core.eval(@__MODULE__, loop(alone, scale, test))
         # Every digit is that of a step which computes its own, also where the scale is
@@ -1337,6 +1347,44 @@ end
         end
         @test slope(0.3, Float64[]) == 0
     end
+end
+
+@testset "a loop without a mark keeps the exponential in its branch" begin
+    # Such a loop is an author's, whose reverse by Enzyme a factor before it would slow down.
+    for (scale, own) in ((:(exp(u)), :_rk_div_by_of), (:(1.0 * exp(u)), :_rk_div_by_unit_of)),
+        loop in (guarded_steps, guarded_writes, guarded_sum), test in (:(s > 0), :(x[i] < 0))
+
+        ast = RK._stable_rewrites(loop(AS_WRITTEN, scale, test), ())
+        @test around_loops(ast, :_rk_finite_half_scale) == (0, 0)
+        @test around_loops(ast, :_rk_unit_finite_half_scale) == (0, 0)
+        @test around_loops(ast, own)[1] >= 2 && around_loops(ast, own)[2] == 0
+    end
+    # `@simd` is a macro call in the loop an author writes, and no mark yet.
+    simd = RK._stable_rewrites(:((u, x) -> begin
+        t = 0.0
+        @simd for i in eachindex(x)
+            if x[i] > 0
+                t += x[i] / exp(u)
+            end
+        end
+        t
+    end), ())
+    @test around_loops(simd, :_rk_finite_half_scale) == (0, 0)
+    @test run_loop(simd, 0.3, [0.25, -1.0, 0.5]) ≈ 0.75 * exp(-0.3)
+    # A marked loop around one without a mark hands on no factor either.
+    around = :((u, x) -> begin
+        t = 0.0
+        for j in eachindex(x)
+            for i in eachindex(x)
+                if x[i] > 0
+                    t = t + x[i] / exp(u)
+                end
+            end
+            $(RK._GENERATED_LOOP)
+        end
+        t
+    end)
+    @test around_loops(RK._stable_rewrites(around, ()), :_rk_finite_half_scale) == (0, 0)
 end
 
 @testset "only what cannot fail leaves a branch of a plain loop" begin

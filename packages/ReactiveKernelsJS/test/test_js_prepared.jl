@@ -41,9 +41,17 @@ const STABLE = prepare(plan(js_log_exp); simplify = true)
     return (literal, stable)
 end
 
-# A division by `exp(u)` in a branch of a loop reads a factor computed before the loop
+# A division by `exp(u)` in a branch of a loop that carries a mark for the compiler, as the
+# loops of a generated gradient do, reads a factor computed before the loop
 # (`_rk_finite_half_scale`), which the module computes too.
-@kernel js_branch_div(u::Float64, x::Vector{Float64}) = begin
+macro marked_loops(kernel)
+    marked(x) = x
+    marked(x::Expr) = x.head === :for ?
+        Expr(:for, x.args[1], Expr(:block, map(marked, x.args[2].args)..., ReactiveKernels._GENERATED_LOOP)) :
+        Expr(x.head, map(marked, x.args)...)
+    esc(marked(kernel))
+end
+@marked_loops @kernel js_branch_div(u::Float64, x::Vector{Float64}) = begin
     s = exp(u)
     y::Float64 = begin
         t = 0.0
@@ -55,7 +63,7 @@ end
         t
     end
 end
-@kernel js_branch_div_unit(u::Float64, x::Vector{Float64}) = begin
+@marked_loops @kernel js_branch_div_unit(u::Float64, x::Vector{Float64}) = begin
     s = 1.0 * exp(u)
     y::Float64 = begin
         t = 0.0
