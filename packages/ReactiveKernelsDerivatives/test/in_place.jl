@@ -5,6 +5,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 "What the lines can name. The methods of an author stand in modules of their own below."
 module Named
@@ -17,7 +18,7 @@ end
 plain_in(m, line) = (f = Core.eval(m, :((q, x) -> $(deepcopy(line)))); (args...) -> Base.invokelatest(f, args...))
 kernel_in(m, line) = Core.eval(m, :(@kernel $(gensym(:in_place))(q::Vector{Float64}, x::Vector{Float64}) = begin; lp::Float64 = $line; end))
 gradient_in(m, line) = Base.invokelatest(gradient_kernel, kernel_in(m, line); active = :q, want = :lp)
-allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+allocated(f, args...) = kept_bytes(f, args...)
 
 # The five calls that this began with.
 const FIVE = [:(sum(map(t -> t^2 * q[1], q))), :(sum(map(1:3) do i; q[i] * i; end)), :(sum(ntuple(i -> q[i]^2, 3))),

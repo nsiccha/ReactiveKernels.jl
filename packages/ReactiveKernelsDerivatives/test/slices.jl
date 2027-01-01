@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module SliceKernels
 using ReactiveKernels
@@ -180,7 +181,7 @@ slices_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     (moved(h) - moved(-h)) / 2h
 end
 slices_near(a, b, tolerance) = size(a) == size(b) && all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
-slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+slices_bytes(f, args) = kept_bytes(f, args...)
 
 @testset "slices: $name, in $active" for name in (:entries, :states, :two_sequences, :part_of_a_row, :scaled_rows, :shares_of_rows,
             :row_of_a_vector, :carries_a_row, :carries_a_column),

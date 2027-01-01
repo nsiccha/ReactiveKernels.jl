@@ -3,6 +3,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 const ITERATED = (
     :squares => :(sum(map(abs2, q))),
@@ -57,7 +58,7 @@ end
 @kernel prefix16(q::Vector{Float16}) = begin
     lp::Float16 = sum(Iterators.take(q, 2))
 end
-iter_bytes(f::F, q) where {F} = (f(q); f(q); @allocated f(q))
+iter_bytes(f, q) = kept_bytes(f, q)
 failure_of(f) = try
     f()
     nothing
