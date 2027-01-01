@@ -43,8 +43,9 @@ also in the one that is not taken. If your arrays can be empty, install the fork
 These still refuse to import: a checked custom derivative rule, also with only
 `first(x)` in it, a [procedure](procedures.md), `rows[1]` in a branch of the
 kernel itself, `rows[1]` of rows that may be none, as those of `x[x .> 0]`, and a
-computed index such as `rows[k]`, `rows[ks]` or `rows[1:k]`, also in a write
-`rows[k] = v` (ReactiveKernelsJAX 0.1.67).
+computed index such as `rows[k]`, `rows[ks]`, `rows[1:k]` or `A[:, 1:k]`, also in a
+write `rows[k] = v`, and a slice such as `rows[1:4]` of the rows of a plate's group
+(ReactiveKernelsJAX 0.1.68).
 
 `rows[i]` needs no check in a loop, a `map`, a broadcast or a comprehension over
 `eachindex(rows)`, nor does `rows[i] = v` in such a loop. With `ids = eachindex(rows)`

@@ -3102,12 +3102,40 @@ function _jax_orthogonal_parts(ctx::_JaxContext, x::_PyVal, parts, values, keeps
     end
 end
 
+# The size of `x` along `dim` as Julia has it: the number of a group's rows, or the length
+# of a padded axis, and not the number of stored entries.
+function _jax_axis_size(ctx::_JaxContext, x::_PyVal, dim::Int)
+    isempty(x.extent) && return _PyVal(_jax_dim_code(ctx, x, dim), Int, true)
+    _jax_rank(x.T) == 1 ? _jax_call(ctx, length, [x]) : _jax_call(ctx, size, [x, _jax_literal(dim)])
+end
+# The check, when the module runs, that Julia has the entries `lo:hi` of an axis with `n`.
+_jax_range_check!(ctx::_JaxContext, lo::_PyVal, hi::_PyVal, n::_PyVal) =
+    _jax_call(ctx, _runtime_check,
+        [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
+                lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
+         _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+# The Python slice of `lo:hi`. A negative Python stop counts from the end, where Julia's range
+# is empty. An end that is data has to be a constant while JAX traces, and arithmetic on it
+# there would not leave it one.
+const _JAX_SLICE_END = """
+def _rk_slice_end(end):
+    try: return max(end.__index__(), 0)
+    except TypeError: return end  # JAX reports a traced end at the slice.
+"""
+function _jax_slice_text(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
+    constant(v) = _PyVal(_jax_helper!(ctx, "_rk_slice_end", _JAX_SLICE_END) * "(" * v.code * ")", Int)
+    start = _jax_minus_one(lo.static ? lo : constant(lo))
+    stop = !hi.static ? constant(hi).code : occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
+    start * ":" * stop
+end
 # The slice `lo:hi` of an axis, whose ends are known while tracing, as an index part;
-# `nothing` for other ends. Python checks the ends while JAX traces.
+# `nothing` for other ends. Python checks the ends while JAX traces, unless the size of
+# the axis is data.
 function _jax_static_slice(ctx::_JaxContext, x::_PyVal, dim::Int, lo::_PyVal, hi::_PyVal)
     _jax_known(ctx, lo) && _jax_known(ctx, hi) || return nothing
-    if isempty(x.extent)
-        n = _jax_dim_code(ctx, x, dim)
+    len = _jax_axis_size(ctx, x, dim)
+    if len.static
+        n = len.code
         a, b = _py_atom(lo.code), _py_atom(hi.code)
         _jax_call(ctx, _runtime_check, [
             _PyVal("(($b < $a) or (1 <= $a and $b <= $n))", Bool, true),
@@ -3116,19 +3144,13 @@ function _jax_static_slice(ctx::_JaxContext, x::_PyVal, dim::Int, lo::_PyVal, hi
         # empty whenever its stop precedes its start.
         return ("(" * _jax_minus_one(lo) * " if $a <= $b else 0):($b if $a <= $b else 0)", 1, nothing)
     end
-    ctx.host === nothing && x.T isa Type && x.T <: AbstractVector{<:Number} || return nothing
-    # Read from a padded vector: a slice of its static length. Within the
-    # vector's length it holds valid entries alone, and Julia refuses any
-    # other, so the slice is not padded: its positions are the static range's.
-    n = _jax_call(ctx, length, [x])::_PyVal
-    _jax_call(ctx, _runtime_check,
-        [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
-                lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
-         _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
-    # A negative Python stop counts from the end; Julia's range is empty.
-    stop = occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
-    (_jax_minus_one(lo) * ":" * stop, 1,
-     _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true))
+    # Read from padded entries: a slice of its static length. Within the axis's length
+    # it holds valid entries alone, and Julia refuses any other, so the slice is not
+    # padded: its positions are the static range's.
+    _jax_range_check!(ctx, lo, hi, len)
+    (_jax_slice_text(ctx, lo, hi), 1,
+     x.T isa Type && x.T <: AbstractVector{<:Number} ?
+         _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true) : nothing)
 end
 
 # One index position: the Python index text, how many dimensions it keeps (an
@@ -3172,7 +3194,9 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         end
         part = _jax_static_slice(ctx, x, dim, lo, hi)
         part === nothing || return part
-        return (_jax_minus_one(lo) * ":" * hi.code, 1, nothing)
+        lo, hi = _jax_bind!(ctx, :slice_start, lo), _jax_bind!(ctx, :slice_stop, hi)
+        _jax_range_check!(ctx, lo, hi, _jax_axis_size(ctx, x, dim))
+        return (_jax_slice_text(ctx, lo, hi), 1, nothing)
     end
     i = _jax_bound_expr(ctx, x, dim, index)
     i.T === Colon && return (":", 1, i)
