@@ -326,11 +326,9 @@ points(n) = ([sin(i + 2j) + 2 for i in 1:4, j in 1:3], [0.3, 1.2, 0.7, 2.0], n)
     reusing = prepare_nonallocating(g, args...)
     @test same_with_reused(reusing(args...), (value, slope))
     @test allocated(reusing, args) == 0
-    # A line that makes an array of the cosines reads no matrix. Beside it there is at most the
-    # other arm, for one entry in each column or row, which takes each `cos` where it is used.
+    # The line that makes an array of the cosines reads no matrix, and no other line has one.
     cosines = filter(contains("cos."), slope_lines(kernel))
-    arrays = filter(!contains("of_kind"), cosines)
-    @test !isempty(arrays) && length(cosines) == 2 * length(arrays)
+    @test !isempty(cosines) && !any(contains("of_kind"), cosines)
 end
 # The slopes are as large as `A`. The squares would be too.
 @testset "no array for the squares: $name, $n rows" for name in (:of_columns, :of_rows, :of_roots), n in (1, 2, 40)

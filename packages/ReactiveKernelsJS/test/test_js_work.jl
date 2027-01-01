@@ -103,7 +103,7 @@ end
     @test !occursin(r"\[\w+ \+ 1, \w+ \+ 1\]", js) && !occursin("null", js)
 end
 
-# The gradient writes this sum as its author does, and the slope of `sin` with a branch on the size.
+# The gradient writes this sum as its author does.
 @kernel column_squares(X::M, m::V) = begin total::Float64 = sum(sin.(sum(abs2, X .- m; dims = 1))) end
 @kernel row_squares(X::M, m::V) = begin total::Float64 = sum(sin.(sum(abs2, X; dims = 2))) + sum(m) end
 @testset "the gradient of $name" for (name, kernel) in pairs((; column_squares, row_squares))

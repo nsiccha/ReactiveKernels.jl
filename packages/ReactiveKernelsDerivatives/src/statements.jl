@@ -455,7 +455,8 @@ over the whole matrix reads it, if it calls a function (`is_slow`). With `s = su
 by 40 entries took up to twice as long. The author's own steps stay where they are: `log.(x)
 .* A` takes no `log` of a negative `x` if `A` has no columns. So does the slope of a function
 that the author calls inside such a loop (`called_in_a_matrix`). With a single entry in each
-column there is nothing to save, and the array would cost time (`unless_single!`).
+column nothing is saved, and the array takes some time. A branch on the size would avoid that,
+but it makes the program longer, and the first call of every such gradient slower.
 
 The operand of `exp` goes to an array first if it takes several steps. The loop that
 Julia fills an array with picks each entry's index anew, and with both in it, it runs
@@ -499,7 +500,7 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     calling, converting = Set{Symbol}(), Set{Symbol}()
     # Those with one entry for each row or column that are not to run in each entry of a matrix,
     # and those that must run there and nowhere else.
-    costly, bound, shared = Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Any}()
+    costly, bound = Set{Symbol}(), Set{Symbol}()
     is_thin(a) = axes_of(b, a) in (:row, :column)
     has_its_own_array(a) = any(x -> Meta.isexpr(x, :(=)) && x.args[1] === a, assignments)
     must_stay(s) = reads_one_of(b, s, called_in_a_matrix(has_its_own_array, b))
@@ -514,10 +515,7 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         if s isa Statement
             inside(names) = any(a -> a isa Symbol && a in names, s.args)
             if s.dotted
-                if axes_of(b, s.name) === :full
-                    foreach(a -> a isa Symbol && a in costly && haskey(moved, a) && (shared[a] = moved[a]), s.args)
-                    keep!(costly, s.args)
-                end
+                axes_of(b, s.name) === :full && keep!(costly, s.args)
                 reads_an_array(s.f) && keep!(Set{Symbol}(a for a in s.args if several_steps(a)), s.args)
                 calls_out(s) && keep!(converting, s.args)
                 (converts(b, s) || inside(converting)) && keep!(calling, s.args)
@@ -556,34 +554,7 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
             push!(assignments, isempty(s.names) ? chosen : Expr(:(=), names, chosen))
         end
     end
-    unless_single!(b, assignments, shared), Any[spelled(b, a) for a in block.results]
-end
-"""
-The lines of `written`, where each of the arrays `shared`, one entry for each row or column, is
-made only if the matrix of the line that reads it has several entries there. Otherwise that
-line computes the entry itself: `G = if size(A, 1) > 1 (c = cos.(s); c .* A) else cos.(s) .* A end`.
-With one row in `A` the array took up to 1.3 times as long.
-"""
-function unless_single!(b::Builder, lines, shared)
-    isempty(shared) && return lines
-    made(x) = Meta.isexpr(x, :(=), 2) && get(shared, x.args[1], nothing) === x.args[2]
-    taken = Set{Symbol}()
-    for (i, x) in enumerate(lines)
-        # `G = value`, or a call that adds the value to an array, as in a loop over passes.
-        assigns = Meta.isexpr(x, :(=), 2) && !made(x)
-        value = assigns ? x.args[2] : x
-        Meta.isexpr(value, (:call, :.)) || continue
-        names = Dict{Symbol,Int}(); count_names!(names, value)
-        here = Any[y for y in lines if made(y) && haskey(names, y.args[1])]
-        matrices = sort!(Symbol[a for a in keys(names) if get(b.types, a, Any) <: AbstractMatrix && axes_of(b, a) === :full])
-        (isempty(here) || isempty(matrices)) && continue
-        single = unique!(Any[axes_of(b, y.args[1]) === :row ? 1 : 2 for y in here])
-        several = foldl((p, q) -> Expr(:&&, p, q), Any[Expr(:call, spelled(b, GlobalRef(Base, :>)), Expr(:call, GlobalRef(Base, :size), first(matrices), d), 1) for d in single])
-        arms = Expr(:if, several, Expr(:block, here..., value), with_moved(value, shared))
-        lines[i] = assigns ? Expr(:(=), x.args[1], arms) : arms
-        union!(taken, Symbol[y.args[1] for y in here])
-    end
-    filter!(x -> !(made(x) && x.args[1] in taken), lines)
+    assignments, Any[spelled(b, a) for a in block.results]
 end
 # What the author passes to a function inside a loop over a matrix, as `u` in `sin.(u) .* A`.
 # If `A` has no columns, that `sin` never runs, and `cos.(u)` must not run either: `u` can be
