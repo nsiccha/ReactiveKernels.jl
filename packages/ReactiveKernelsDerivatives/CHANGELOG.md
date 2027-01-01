@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.21
+## 0.1.23
 
 - With `mean = a .+ b .* x` read by one plate whose cells have a branch, as in the
   log density of a normal law, the gradient now computes the mean of each row in the
@@ -11,6 +11,23 @@
   together at most four columns of data, that nothing else reads. Where slopes nearly
   cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.498, which
   prepares such a loop with bound data for reusable storage.
+
+## 0.1.21
+
+- **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
+  a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
+  field has a method that writes into an array the kernel reads. The gradient now looks at the
+  type in such a field when it is called, and stops with a `GradientError` that names the call,
+  or its line in the cell of a plate, and the type. It asks once for each type. An array or a number of
+  a package can be refused where nothing is written: put one of Julia's there, such as
+  `collect(w)`. Declaring the field with its full type, or with a type parameter of the struct,
+  helps only where `gradient_kernel` accepts that type.
+  Not found are an array that a helper takes out of a list or a dictionary, a string of a
+  package's own type, and a method that is defined after a call with the same type was taken.
+- **Fixed, wrong gradient without an error:** a helper calls Julia's `x in v`, the entries of `v` are
+  of a type such as `Union{A{T},B{T}} where T`, and your own `==` writes into `x`. `gradient_kernel`
+  now refuses the call, as it did for `Union{A{Float64},B{Float64}}`. It also refuses it where your
+  method only reads.
 
 ## 0.1.20
 

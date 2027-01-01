@@ -392,6 +392,48 @@ function _js_reduce_vcat!(ir, value, T)
     return _js_rt(out, T; pure = false)
 end
 
+# `reduce(op, m; dims, init)` for a matrix: one loop over its rows and one over its columns,
+# for a dimension read at run time. Each entry starts from `init`, which is also the entry of
+# an empty dimension. Julia leaves the order of the calls of `op` open, so only operators
+# known to be associative translate.
+const _JS_ASSOCIATIVE = (+, *, max, min, Base.add_sum, Base.mul_prod, ReactiveKernels.LogExpFunctions._logsumexp_onepass_op)
+function _js_reduce_dim!(ir, kw, op, m, T)
+    mod, fn = ir.fn.mod, ir.fn
+    dims, init = (_js_function_call(ir, Core.getfield, Any[kw, _js_static(k)], fieldtype(_js_type(kw), k)) for k in (:dims, :init))
+    _js_isint(dims) || _js_error(mod, "`reduce(", op, ", m; dims, init)` of a matrix translates for one dimension, ",
+                                 "an `Int64`, not for a `", _js_type(dims), "`")
+    op in _JS_ASSOCIATIVE || _js_error(mod, "`reduce(op, m; dims, init)` translates for the operators `+`, `*`, `max` ",
+                                       "and `min` and inside `logsumexp(m; dims)`, not for `", op, "`: Julia leaves ",
+                                       "the order of its calls open")
+    m = _js_rowlike(m) ? _js_row_matrix(mod, m) : m
+    S, E = _js_type(init), eltype(_js_type(m))
+    T === Matrix{S} && _js_return_type(op, Any[S, E]) === S || return nothing
+    m, d = _js_simple!(ir, m, "m"), _js_simple!(ir, dims, "d")
+    init = _js_simple!(ir, _js_runtime(mod, init), "init")
+    _js_flush!(ir)
+    rows, cols, out, i, j, row, k = (_js_local!(fn, name) for name in ("rows", "cols", "out", "i", "j", "row", "k"))
+    line(parts...) = _js_line!(fn, string(parts...))
+    line("if (", d.code, " < 1) throw new ", _js_use!(mod, :JuliaError),
+         "(\"ArgumentError\", \"dimension must be ≥ 1, got \" + ", d.code, ");")
+    line("const ", rows, " = ", m.code, ".length, ", cols, " = ", _js_use!(mod, :_rk_ncols), "(", m.code, ");")
+    line("const ", out, " = ", _js_use!(mod, :_rk_mfill), "(", init.code, ", ", d.code, " === 1 ? 1 : ", rows, ", ",
+         d.code, " === 2 ? 1 : ", cols, ");")
+    line("for (let ", i, " = 0; ", i, " < ", rows, "; ", i, "++) {")
+    fn.indent += 1
+    line("const ", row, " = ", out, "[", d.code, " === 1 ? 0 : ", i, "];")
+    line("for (let ", j, " = 0; ", j, " < ", cols, "; ", j, "++) {")
+    fn.indent += 1
+    line("const ", k, " = ", d.code, " === 2 ? 0 : ", j, ";")
+    state = _js_simple!(ir, _js_rt(row * "[" * k * "]", S), "state")
+    entry = _js_simple!(ir, _js_rt(m.code * "[" * i * "][" * j * "]", E), "e")
+    line(row, "[", k, "] = ", _js_runtime(mod, _js_call!(ir, op, Any[state, entry], S)).code, ";")
+    for _ in 1:2
+        fn.indent -= 1
+        line("}")
+    end
+    _js_rt(out, T; ref = true)
+end
+
 function _js_iter_call(ir::_JsIR, f, args, T)
     if f === reduce && length(args) == 2 && args[1] isa _JsVal && args[1].static &&
        args[1].value === vcat && _js_isvector(args[2]) &&
@@ -433,7 +475,12 @@ function _js_iter_call(ir::_JsIR, f, args, T)
     elseif f === Base.Iterators.filter && n == 2 && _js_iterchain(args[2]) !== nothing
         return _JsStruct(Base.Iterators.Filter, Any[args...], T)
     elseif f === Core.kwcall && n == 4 && _js_stagefn(args[2]) === reduce &&
-           _js_type(args[4]) === Vector{Float64} && T === Tuple{Float64,Float64} &&
+           (_js_matlike(args[4]) || _js_rowlike(args[4])) && _js_type(args[1]) <: NamedTuple &&
+           isconcretetype(_js_type(args[1])) && issetequal(fieldnames(_js_type(args[1])), (:dims, :init))
+        return _js_reduce_dim!(ir, args[1], _js_stagefn(args[3]), args[4], T)
+    elseif f === Core.kwcall && n == 4 && _js_stagefn(args[2]) === reduce &&
+           (_js_type(args[4]) === Vector{Float64} || _js_number_window(args[4]) && eltype(_js_type(args[4])) === Float64) &&
+           T === Tuple{Float64,Float64} &&
            _js_type(args[1]) === NamedTuple{(:init,),Tuple{T}} &&
            _js_stagefn(args[3]) === ReactiveKernels.LogExpFunctions._logsumexp_onepass_op
         # Keep LogExpFunctions' own step and final log1p. Its accumulator
@@ -443,7 +490,7 @@ function _js_iter_call(ir::_JsIR, f, args, T)
         acc = _js_local!(ir.fn, "state")
         _js_line!(ir.fn, "let " * acc * " = " * _js_runtime(mod, init).code * ";")
         state = _js_rt(acc, T; ref = true)
-        _js_iterloop!(ir, args[4], e -> begin
+        _js_iterloop!(ir, _js_window_copy(ir, args[4]), e -> begin
             step = _js_call!(ir, _js_stagefn(args[3]), Any[state, e], T)
             _js_line!(ir.fn, acc * " = " * _js_runtime(mod, step).code * ";")
         end)

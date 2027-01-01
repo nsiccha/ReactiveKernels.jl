@@ -34,7 +34,21 @@ function integer_division!(ctx, f, a, b, n)
     Term("$name$dot($a, $b)", Int, n, bounds)
 end
 
-is_fold(body) = Meta.isexpr(body, :block, 2) && Meta.isexpr(first(body.args), :for)
+# Whether the core has made this loop from a generator's sum
+# (`_kernel_native_fold_loop`): what it adds with stands in no other loop. Julia
+# 1.14 puts a line number before each statement of a source that has one.
+function is_fold(body)
+    lines = statements(body)
+    length(lines) == 2 && Meta.isexpr(first(lines), :for, 2) && adds_to_sum(first(lines).args[2])
+end
+function adds_to_sum(ex)
+    lines = statements(ex)
+    length(lines) == 1 || return false
+    step = only(lines)
+    Meta.isexpr(step, :if, 2) && return adds_to_sum(step.args[2])
+    Meta.isexpr(step, :(=), 2) && Meta.isexpr(step.args[2], :call) &&
+        first(step.args[2].args) in (GlobalRef(Base, :add_sum), GlobalRef(RK, :_native_sum_add))
+end
 
 # Check the whole loop produced by _kernel_native_fold_loop. In particular
 # the addend must not refer to an earlier accumulator or shadow a port.
@@ -42,14 +56,14 @@ function fold_parts(bindings, body, env)
     fail() = unsupported("expected an initialized generator sum")
     Meta.isexpr(bindings, :block, 2) || fail()
     range, seed = bindings.args
-    loop, result = body.args
+    loop, result = statements(body)
     Meta.isexpr(range, :(=), 2) && Meta.isexpr(seed, :(=), 2) &&
         Meta.isexpr(loop, :for, 2) || fail()
     iter, init = range.args[2], seed.args[2]
     control, block = loop.args
     Meta.isexpr(control, :(=), 2) && control.args[2] === range.args[1] &&
-        Meta.isexpr(block, :block, 1) || fail()
-    update = only(block.args)
+        length(statements(block)) == 1 || fail()
+    update = only(statements(block))
     counter = control.args[1]
     names = (counter, result, range.args[1])
     all(s -> s isa Symbol && !haskey(env,s), names) && allunique(names) || fail()

@@ -102,6 +102,30 @@ const bounded_rule = scalar_derivative_rule(bounded_graph; primal=:y,
     end
 end
 
+# Rules whose value never uses one input, as a number and as an integer. Clang passes any
+# value for an argument that a function does not read, and Enzyme hands the reverse the
+# call's own arguments: every gradient was 0, or the program stopped (todo `1caf313`).
+@kernel unused_graph(x::Real, s::Real) = begin
+    y::Real = x * x
+    dx::Real = 2 * x
+    ds::Real = 0 * s
+end
+const unused_rule = scalar_derivative_rule(unused_graph; primal=:y,
+    partials=(x=:dx, s=:ds), name=:unused_number)
+@kernel unused_model(q::Vector{Float64}, s::Float64) = begin
+    y = unused_rule(q[1], s) + unused_rule(q[2], q[3])
+end
+@kernel unused_integer_graph(x::Float64, n::Int64) = begin
+    y::Float64 = x * x
+    dx::Float64 = 2 * x
+    dn::Float64 = 0.0 * n
+end
+const unused_integer_rule = scalar_derivative_rule(unused_integer_graph; primal=:y,
+    partials=(x=:dx, n=:dn), name=:unused_integer)
+@kernel unused_integer_model(q::Vector{Float64}, s::Float64) = begin
+    y = unused_integer_rule(q[1], length(q)) + unused_integer_rule(q[2], 7) + 0.0 * s
+end
+
 @testset "C++ gradient entry: a struct tape returned through memory, beside an array" begin
     source = cpp_source(bounded_model; want=:y, name=:bounded, runtime=:portable, gradient=:q)
     rule = only(cpp_registered_rules(source))
@@ -182,6 +206,34 @@ end
             # Below each threshold y = s*q[1], above it y = q[1]*q[2].
             @test all(row -> row ≈ [0.75*1.3, 1.3, 0.0], rows[1:3])
             @test all(row -> row ≈ [6.0, 2.0, 3.0], rows[4:6])
+        end
+    end
+end
+
+@testset "C++ scalar rules: an input that the value never uses ($runtime)" for runtime in (:exceptions, :portable)
+    if any(isnothing, cpp_library_tools())
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        sources = map((name, model) -> cpp_source(model; want=:y, name, runtime),
+                      (:unused_model, :unused_integer_model), (unused_model, unused_integer_model))
+        # A caller that reads the status, and one that hands on the value.
+        bodies(name) = runtime === :portable ?
+            ("double v=0; if ($name(q,n,s,&v)) return 1e300; return v;", "double v=0; $name(q,n,s,&v); return v;") :
+            ("return $name(q,n,s);",)
+        calls = [body for name in (:unused_model, :unused_integer_model) for body in bodies(name)]
+        driver = """
+        #include <cstdio>
+        extern "C" { extern int enzyme_dup, enzyme_const;
+          double __enzyme_autodiff(void*, ...); }
+        """ * join("static double call_$k(const double* q, int64_t n, double s) { $body }\n" for (k, body) in enumerate(calls)) *
+            "int main() {\n  double q[3]={0.5,-2,1.5};\n" * join("""
+          { double dq[3]={}; __enzyme_autodiff((void*)call_$k,enzyme_dup,q,dq,enzyme_const,(int64_t)3,enzyme_const,1.3);
+            std::printf("%.17g %.17g %.17g %.17g\\n",call_$k(q,3,1.3),dq[0],dq[1],dq[2]); }
+        """ for k in eachindex(calls)) * "}\n"
+        mktempdir() do dir
+            program = cpp_program(join(sources) * driver; dir, exceptions = runtime === :exceptions)
+            rows = [parse.(Float64,split(line)) for line in readlines(`$program`)]
+            @test length(rows) == length(calls) && all(row -> row ≈ [4.25, 1.0, -4.0, 0.0], rows)
         end
     end
 end

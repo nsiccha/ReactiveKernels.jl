@@ -270,6 +270,8 @@ _js_wrapper(T) = T isa DataType && (T <: Adjoint || T <: Transpose) && T.paramet
 _js_matlike(v) = _js_ismatrix(v) || ((P = _js_wrapper(_js_type(v))) !== nothing && P <: Matrix)
 # A row: a transposed vector, whose JavaScript is the vector.
 _js_rowlike(v) = (P = _js_wrapper(_js_type(v))) !== nothing && P <: Vector
+# A part of a vector or a matrix slice whose entries are numbers.
+_js_number_window(v) = (_js_vector_view(v) || _js_isslice(v)) && _js_type(v) <: AbstractVector{<:_JsMatrixElement}
 # The indices of `x[M]`: a matrix of integers, or a transposed matrix or vector of them.
 _js_positions_of_matrix(v) = (_js_matlike(v) || _js_rowlike(v)) && eltype(_js_type(v)) === Int64
 function _js_row_matrix(mod, value)
@@ -371,12 +373,17 @@ function _js_linalg_call(ir, f, args, T)
         return _js_rearranged!(ir, :_rk_transpose, args, T)
     elseif f === permutedims && n == 1 && _js_matlike(args[1])
         return fresh(:_rk_transpose, args)
+    elseif f === permutedims && n == 1 && _js_isrange(args[1])
+        return _js_linalg_call(ir, f, Any[_js_call!(ir, collect, args, Vector{Int64})], T)
     elseif f === permutedims && n == 1 && _js_isflatvector(args[1])
         return fresh(:_rk_mcopy, Any[_js_row_matrix(mod, args[1])])
     elseif f in (transpose, adjoint) && n == 1 && (_js_isflatvector(args[1]) || _js_rowlike(args[1]))
         # a row is the vector it transposes, and the transpose of a row is its vector
         r = _js_runtime(mod, args[1])
         return _js_rt(r.code, T; prec = r.prec, ref = r.ref, pure = r.pure)
+    elseif f === (*) && any(_js_matlike, args) && any(_js_number_window, args)
+        # A matrix times a part of a vector or another matrix's column: times a copy of it.
+        return _js_linalg_call(ir, f, Any[_js_number_window(a) ? _js_window_copy(ir, a) : a for a in args], T)
     elseif f === (*) && n > 2 && any(a -> _js_matlike(a) || _js_rowlike(a), args)
         return _js_mul_chain!(ir, args, T)
     elseif f === (*) && n == 2
@@ -479,7 +486,10 @@ end
 
 # --- broadcasts over matrices ------------------------------------------------------------
 
-_js_bcmatrix(l) = _js_matlike(l) || _js_positions_matrix(l)
+_js_bcmatrix(l) = _js_matlike(l) || _js_positions_matrix(l) || _js_tuples_matrix(l)
+# A matrix of tuples of numbers, such as the states of a reduction over one dimension.
+_js_tuples_matrix(v) = (T = _js_type(v); T isa Type && T <: Matrix && _js_uniform_tuple(eltype(T)) &&
+                        eltype(eltype(T)) <: _JsNumber)
 _js_bc2d_leaf(l) = l isa _JsVal && !l.static && (_js_bcmatrix(l) || _js_rowlike(l))
 _js_bc2d(bc) = any(_js_bc2d_leaf, _js_leaves!(Any[], bc))
 

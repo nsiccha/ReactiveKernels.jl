@@ -986,9 +986,13 @@ Base.unaliascopy(x::_LinearColumn) = _LinearColumn(Base.unaliascopy(x.data))
 const _NativeVector = Union{Vector,_NativeVectorView,_LinearColumn}
 const _NativeMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_NativeVectorView}}
 const _NativeCatOperand = Union{Number,_NativeVector,_NativeMatrix}
+# A destination can also receive a transpose. The block copy reads its
+# entries in logical column order, as for a matrix.
+const _BufferedHcatOperand = Union{_NativeCatOperand,
+    LinearAlgebra.Transpose{<:Any,<:_NativeMatrix}}
 const _NativeColumnOperand = Union{Number,_NativeVector}
 
-@inline _native_cat_width(a::_NativeColumnOperand) = 1
+@inline _native_cat_width(a::Union{Number,AbstractVector}) = 1
 @inline _native_cat_width(a::AbstractMatrix) = size(a, 2)
 
 # A layout `hcat`/`vcat` does not lay out calls Base for its error (or `vcat`'s
