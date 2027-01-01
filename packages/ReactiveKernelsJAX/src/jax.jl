@@ -17888,7 +17888,8 @@ end
 # (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
 function _jax_key_rows(ctx, parts, cell_scope, params, args)
     rows = String[]
-    for part in parts
+    for entry in parts
+        part = _field(String, entry)
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(isempty(selector) ? source : selector), params)
         i === nothing && return nothing
@@ -17898,7 +17899,10 @@ function _jax_key_rows(ctx, parts, cell_scope, params, args)
 end
 # Rows of a plate that repeats a one-entry argument are recorded with the row lengths
 # they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
-_jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+function _jax_base_rows(ctx, extent::AbstractString)
+    name = _field(String, extent)
+    get(() -> String[name], ctx.scope.base_rows, name)
+end
 # The names under which the rows of `extent` are recorded: their own, and that of the row
 # lengths which a plate only repeats in them.
 function _jax_row_names(ctx, extent::AbstractString)
