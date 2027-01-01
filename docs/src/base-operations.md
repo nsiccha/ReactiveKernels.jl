@@ -166,8 +166,8 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   which prints its message, interpolates numbers, Booleans, strings and
   symbols, and refuses another value.
 
-A global numerical value a helper reads stays a refusal: numerical values
-remain runtime HAVE inputs. The exception, from 0.2.96, is a module's `const`
+`cpp_source` refuses a helper that reads a global numerical value: numerical
+values remain runtime HAVE inputs. The exception, from 0.2.96, is a module's `const`
 integer or Boolean, such as an enumeration's code (`const NORTH = 1`), which
-Julia does not let change and which is written as its value. A floating-point
-`const` stays an input.
+is written as its value. A floating-point `const` stays an input. `jax_source` makes a global that is not `const`
+[an input of the module](jax-globals.md).
