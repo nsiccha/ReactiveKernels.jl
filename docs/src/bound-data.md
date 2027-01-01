@@ -46,10 +46,6 @@ changes later, such as a global `Ref`. If the outermost condition throws, it
 and its arms stay in the call. Below a further condition that reads a live
 value or throws, preparation can compute a value that no call reads.
 
-A branch or a block that holds a generator or a local function, as in
-`sum(rate * k for k in 1:3)`, can stay as it is written. A call then does all
-of its work.
-
 If the outermost condition reads a live value, a call asks the conditions of a
 statement such as `c ? a : b` itself, and the work in the arms of a block stays
 in the call.
@@ -57,7 +53,13 @@ in the call.
 If a block contains a macro such as `@inbounds`, a generator expression,
 a local function or a `try`, ReactiveKernels keeps the whole block in a
 Julia closure to preserve its scoping rules. Work inside that block can
-repeat even when its inputs are bound.
+repeat even when its inputs are bound. The same holds for a statement such as
+`c ? a : b`, unless the only such part is a generator that reads bound data
+alone, which preparation takes out.
+
+With `on_error = :ignore`, a statement `c ? a : b` outside a plate stays as it
+is written, and a call does the work in its arms. Preparation still takes the
+parts that read bound data alone out of a block.
 
 ## Rebinding
 

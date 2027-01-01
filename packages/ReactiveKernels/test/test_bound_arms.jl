@@ -370,6 +370,20 @@ end
         @test_throws ReactiveKernels.UnboundNameError prepare(kernel; bound = (; n), unbound_names = :error)
     end
 end
+# One expression object in two places of a statement, as a program that builds its source can
+# give it: each place has the value of its own arm.
+const TERM, TEST = :(costly(n)), :(n > 1)
+const shared_term = kernel_from_expr(:(shared_term(q::Float64, n::Int) = begin
+    y = n > 0 ? q * $TERM : q - $TERM
+end); mod = @__MODULE__)
+const shared_condition = kernel_from_expr(:(shared_condition(q::Float64, n::Int) = begin
+    y = n > 0 ? ($TEST ? q * costly(n) : -q) : ($TEST ? q : q - costly(n))
+end); mod = @__MODULE__)
+@testset "one expression in two places, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    for kernel in (shared_term, shared_condition), n in (3, -1)
+        @test prepared(kernel; bound = (; n))(1.3) == (n > 0 ? 1.3 * costly(n) : 1.3 - costly(n))
+    end
+end
 # With `on_error = :ignore` the throws of a source are left out, also of one that is rewritten.
 @kernel ba_checked(q::Float64, n::Int) = begin y = n > 0 ? positive_square(q) - costly(n) : -q end
 @kernel bl_checked(q::Float64, n::Int) = begin y = let r = -q; if n > 0; r = positive_square(q) - costly(n); end; r end end

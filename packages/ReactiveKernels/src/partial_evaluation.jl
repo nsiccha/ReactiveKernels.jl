@@ -1293,6 +1293,9 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     bound = _all_of(i -> reads[i], CI)
     hold |= bound_arms && bound && !isempty(CI) && !(_untyped((r.id, (), :condition)) in refused)
     bound && !bound_guards && !hold && return nothing
+    # A call runs the rewritten source then, where each part is found by its identity. One
+    # expression object in two places (`kernel_from_expr`) would read one slot in both.
+    hold && !_kernel_split_unique!(Base.IdSet{Any}(), r.source) && return nothing
     leaves = _partial_branch_leaves!(Any[], native, r.source, (), count)
     leaves === nothing && return nothing
     names = _recipe_source_names(r)
