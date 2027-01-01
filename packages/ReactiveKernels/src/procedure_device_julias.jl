@@ -201,8 +201,8 @@ function _found_in_step(asks, @nospecialize(f), @nospecialize(r))
 end
 # The values that a kernel's code reads from where the kernel was defined, by their names.
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
-function _found_in_code(asks, ex, mod, own, captures = (;))
-    value(a) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
+function _found_in_code(asks, @nospecialize(ex), mod, own, captures = (;))
+    value(@nospecialize(a)) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
         haskey(captures, a) ? (c = captures[a]; c isa Union{Function,Type} ? c : nothing) : _value_named(a, mod)
     if !(ex isa Expr)
         asks(ex, value) && return ex
@@ -210,7 +210,10 @@ function _found_in_code(asks, ex, mod, own, captures = (;))
         return held isa Union{Symbol,Function,Nothing} ? nothing : _found_at(asks, held)
     end
     ex.head in (:quote, :inert) && return nothing
-    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
+    if !(ex.head === :call && !any(a -> a isa Expr, ex.args))
+        mine = append!(append!(_bound_by(ex), _locals(ex, true)), _own_functions(ex))
+        isempty(mine) || (own = union(own, mine))
+    end
     asks(ex, value) && return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode && !(first(ex.args).value isa Function)
     for (k, a) in pairs(ex.args)

@@ -74,10 +74,16 @@ struct _ComparedAlways
     name::Symbol
 end
 
-# `forms` are what the method calls. Of an `updated` input the method has a copy from the start, in Julia too.
-function _compared(p::Procedure, externals, forms; sliced = (), updated = _updated_inputs(p))
-    with = IdDict{Callee,Any}(c => _comparison_of(c, externals) for c in callees(p))
-    all(isnothing, values(with)) && return nothing
+# What a launch asks of the inputs, or `nothing` where no code compares arrays. `forms` are what the method calls. Of an
+# `updated` input the method has a copy from the start, in Julia too. An ordinary method gets no further than this function,
+# which is one for all methods: what follows is compiled only for a method whose code compares arrays.
+function _compared(p::Procedure, @nospecialize(externals), @nospecialize(forms); sliced = (), updated = _updated_inputs(p))
+    called = callees(p)
+    asked = Any[_comparison_of(c, externals) for c in called]
+    all(isnothing, asked) && return nothing
+    Base.inferencebarrier(_asked_of_inputs)(p, forms, IdDict{Callee,Any}(zip(called, asked)), sliced, updated)
+end
+function _asked_of_inputs(p::Procedure, @nospecialize(forms), with, sliced, updated)
     _first_step(p) == 1 || (p = Procedures.with_body(p, p.body[_first_step(p):end]))
     own = _own_names(p)
     calls, reaching = _reaching(p, updated; counts = _can_be_compared)
