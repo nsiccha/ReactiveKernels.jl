@@ -477,12 +477,13 @@ end
 # the value takes. DiffRules writes a slope as an expression of `x` alone, which
 # needs a second one. `1 / (1 + e)` is `1 - z` without cancellation, so the slope is
 # right where `z` rounds to 1. The value has `logistic`'s bits, with its bounds.
-const _LOGISTIC_IS_ZERO = log(nextfloat(0.0))
-const _LOGISTIC_IS_ONE = LogExpFunctions.logit(prevfloat(1.0))
-@inline function _logistic_with_slope(x::Float64)
+_logistic_bounds(::Type{Float64}) = (-744.4400719213812, 36.7368005696771)
+_logistic_bounds(::Type{Float32}) = (-103.27893f0, 16.635532f0)
+@inline function _logistic_with_slope(x::T) where {T<:Union{Float32,Float64}}
+    is_zero, is_one = _logistic_bounds(T)
     e = _native_scalar_exp(x)
-    below = inv(1.0 + e)
-    z = ifelse(x < _LOGISTIC_IS_ZERO, 0.0, ifelse(x > _LOGISTIC_IS_ONE, 1.0, e / (1.0 + e)))
+    below = inv(one(T) + e)
+    z = ifelse(x < is_zero, zero(T), ifelse(x > is_one, one(T), e / (one(T) + e)))
     z, z * below
 end
 @inline _logistic_with_slope(x::Real) =

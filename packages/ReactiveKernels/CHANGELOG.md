@@ -29,7 +29,8 @@ are recorded in the git history only.
   DiffRules 1.18 such a plate went to Enzyme. For `(y - logistic(q))^2` with one `q` per row
   the gradient takes about 59 instructions per row in place of 86, and 10 under the `:vector`
   setting. With DiffRules 1.15 to 1.17 the slope was 0 where the value rounds to 1. It is right
-  there now. Gradients without the optional reverse are as before.
+  there now. The same holds where the package takes this reverse by itself, for a plate that
+  Enzyme refuses. Every other gradient is as before.
 
 ## 0.2.531
 

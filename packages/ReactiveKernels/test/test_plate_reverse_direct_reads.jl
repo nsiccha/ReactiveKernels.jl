@@ -801,18 +801,14 @@ end
 @testset "the value and the slope of logistic come from one exponential" begin
     f = RK.LogExpFunctions.logistic
     slope(x) = 1 / ((1 + exp(x)) * (1 + exp(-x)))
-    at = [-800:0.37:800; 36.5:0.001:37; -746:0.01:-743; -0.0; -Inf; Inf]
-    @test all(x -> first(RK._logistic_with_slope(x)) === f(x), at)
-    @test all(isnan, RK._logistic_with_slope(NaN))
-    # Above 709 `exp(x)` is infinite and the slope 0, where the exact one is below 1e-308.
-    @test all(-740:0.37:709) do x
-        exact = Float64(slope(big(x)))
-        abs(last(RK._logistic_with_slope(x)) - exact) <= 4 * eps(exact)
-    end
-    for x in Float32[-100, -20, 0, 2, 20, 80]
-        value, rate = RK._logistic_with_slope(x)
-        @test value === f(x) && rate isa Float32
-        @test rate ≈ Float32(slope(big(x))) rtol = 4 * eps(Float32)
+    # Above the last number `exp(x)` is infinite and the slope 0, where the exact one is below 1e-308 and 1e-38.
+    for (T, at, to) in ((Float64, [-800:0.37:800; 36.5:0.001:37; -746:0.01:-743], 709), (Float32, [-110:0.037:110; 16.5:0.0001:16.7; -104:0.001:-103], 88))
+        @test all(x -> first(RK._logistic_with_slope(x)) === f(x), T[at; -0.0; -Inf; Inf])
+        @test all(isnan, RK._logistic_with_slope(T(NaN)))
+        @test all(filter(<=(to), T.(at))) do x
+            exact, got = T(slope(big(x))), last(RK._logistic_with_slope(x))
+            got isa T && abs(got - exact) <= 4 * eps(exact)
+        end
     end
     # The generated sweep itself, so that a fallback to ordinary AD cannot pass.
     ast = direct_program(; density = GlobalRef(RK.LogExpFunctions, :logistic))
