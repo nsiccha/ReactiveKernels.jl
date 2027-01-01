@@ -11,6 +11,11 @@
   `DimensionMismatch` in `:groups` and `:padded`, which gave a number for the shorter length.
   Where the row lengths are prepared data, `prepare_data` decides both, and a call checks
   nothing. Export a module again to have this.
+- A module exported without `data = ...` cannot know its row lengths before a call, so a plate
+  or a `scan` over two or more rows of a cell now compares them in every call, as a dotted call
+  over such rows did before. With `runtime_checks = :nan` or `:checkify`, such a module
+  therefore needs the JAX fork that `jax_requirements` names, and raises an `ImportError` on a
+  JAX release. Bind the rows with `data = ...` to avoid both.
 
 ## 0.1.70
 
