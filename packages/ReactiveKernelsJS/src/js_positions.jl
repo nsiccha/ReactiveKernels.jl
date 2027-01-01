@@ -40,6 +40,14 @@ function _rk_entries_at_rows(m, at) {
   if (at.length === 0) out.cols = _rk_ncols(at);
   return out;
 }""", [:_rk_entries_at, :_rk_ncols]),
+    # `m[k]` for a matrix `k` of positions counted down the columns.
+    :_rk_entries_at_linear => ("""
+function _rk_entries_at_linear(m, k) {
+  const out = new Array(k.length);
+  for (let i = 0; i < k.length; i++) out[i] = Array.from(k[i], (at) => _rk_at_linear(m, at));
+  if (k.length === 0) out.cols = _rk_ncols(k);
+  return out;
+}""", [:_rk_at_linear, :_rk_ncols]),
 ))
 
 # The calls of this file; `nothing` for every other.
@@ -71,6 +79,8 @@ function _js_position_call(ir, f, args, T)
         end
         _js_positions_vector(i) && return _js_fcall(ir, use(:_rk_entries_at), args, T; pure = false)
         _js_positions_matrix(i) && return _js_fcall(ir, use(:_rk_entries_at_rows), args, T; pure = false)
+        _js_positions_of_matrix(i) && _js_ismatrix_type(T) &&
+            return _js_fcall(ir, use(:_rk_entries_at_linear), Any[x, _js_rowlike(i) ? _js_row_matrix(mod, i) : i], T; pure = false)
     end
     nothing
 end
