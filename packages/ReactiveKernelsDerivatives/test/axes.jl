@@ -363,6 +363,42 @@ end
 end
 end
 
+# The gradient writes the sum of squares as its author does, so `cpp_source` has to know it with a broadcast inside.
+module SquaresInCpp
+using ReactiveKernels, ReactiveKernelsDerivatives
+import ReactiveKernelsCpp
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel of_columns(X::M, m::V) = begin lp::Float64 = sum(sin, sum(abs2, X .- m; dims = 1)) end
+@kernel of_rows(X::M, m::V) = begin lp::Float64 = sum(sin, sum(abs2, X .- m; dims = 2)) end
+const COLUMNS, ROWS = gradient_kernel(of_columns; active = :X), gradient_kernel(of_rows; active = :X)
+# The value and all slopes as one number.
+@kernel columns_in_one(X::M, m::V, w::M) = begin both = COLUMNS(X, m); result::Float64 = both[1] + sum(both[2] .* w) end
+@kernel rows_in_one(X::M, m::V, w::M) = begin both = ROWS(X, m); result::Float64 = both[1] + sum(both[2] .* w) end
+end
+@testset "the gradient with a sum of squares in C++: $name" for (name, kernel, gradient) in ((:columns_in_one, SquaresInCpp.columns_in_one, SquaresInCpp.COLUMNS), (:rows_in_one, SquaresInCpp.rows_in_one, SquaresInCpp.ROWS))
+    source, native, compiler = ReactiveKernels.cpp_source(kernel; want = :result, name, runtime = :portable), prepare(kernel; want = :result), Sys.which("c++")
+    @test any(r -> occursin("sum(abs2, X .- m;", string(r.source)), gradient.graph.recipes)
+    compiler === nothing ? (@test_skip "running the gradient requires a C++ compiler") : mktempdir() do folder
+        file(ending) = joinpath(folder, "kernel." * ending)
+        write(file("cpp"), source)
+        run(`$compiler -std=c++17 -O1 -fPIC -shared $(file("cpp")) -o $(file("so"))`)
+        library = Libc.Libdl.dlopen(file("so"))
+        try
+            for n in (1, 3, 40), k in (1, 4)
+                X, m, w, there = [sin(i + 2j) for i in 1:n, j in 1:k], cos.(1:n), [cos(3i - j) for i in 1:n, j in 1:k], Ref(NaN)
+                # The record of the inputs: each array's address and its sizes.
+                status = GC.@preserve X m w begin
+                    inputs = Ref(((pointer(X), n, k), (pointer(m), n), (pointer(w), n, k)))
+                    ccall(Libc.Libdl.dlsym(library, name), Cint, (Ptr{Cvoid}, Ref{Float64}), inputs, there)
+                end
+                @test status == 0 && isapprox(there[], native(X, m, w); rtol = 1e-12)
+            end
+        finally
+            Libc.Libdl.dlclose(library)
+        end
+    end
+end
+
 @testset "a number that counts for each of no rows" begin
     @kernel no_columns(A::Matrix{Float64}, x::Vector{Float64}, w::Vector{Float64}) = begin
         lp::Float64 = sum(A .+ x) * w[1] + sum(abs2, x)
