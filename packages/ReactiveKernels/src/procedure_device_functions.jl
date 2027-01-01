@@ -476,13 +476,12 @@ function _device_source_callees(p, externals)
     ProceduresDevice._device_callees((c, calls) -> _device_source_callee(c, calls, externals), p)
 end
 function _device_source_callee(c::Procedures.Mapped, calls, externals)
-    inner = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
-    Procedures.MappedFunction(_device_source_callee(c.callee, inner, externals), c.mapped)
+    Procedures.MappedFunction(_device_source_callee(c.callee, ProceduresDevice._calls_of_a_slice(c, calls), externals), c.mapped)
 end
 function _device_source_callee(c, calls, externals)
     f = c isa KernelCallee ? c : Procedures.callable(c, externals)
     f isa KernelSpec && (f = KernelCallee(f))
-    f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals)
+    f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals, calls)
     known = IdDict{Any,Any}()
     seen = (calls = Set{Type}(), lowered = Set{Type}(), plain = Set{Type}(), active = Base.IdSet{Any}(),
         sites = Tuple{Core.CodeInfo,Int}[])

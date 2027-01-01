@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.517
+## 0.2.523
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
@@ -53,6 +53,137 @@ are recorded in the git history only.
 - **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
   for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
   `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.522
+
+- `data_split` keeps repeated rows of a data table together when row-wise steps
+  follow it. Before, a step such as `table .- a`, `mask .* table` or
+  `hcat(cos.(angles), sin.(angles))` stored every row. The prepared fields of
+  such a matrix `basis` are now `basis_compact` and `basis_index` in place of
+  `basis`: regenerate a caller that lists them, or pass `compact_rows = false`.
+  `cpp_data_split` needs ReactiveKernelsCpp 0.1.34.
+- **Fixed:** the data half of `data_split` was not type stable when the rows of
+  a data table read columns of different types, such as a vector and a matrix.
+- **Fixed:** the size check of a called kernel (`input_check!`) also runs when the
+  table it checks has repeated rows, in `data_split`, `cpp_data_split` and a
+  binding. Such a table is kept whole. Before, the product read the joined rows
+  and a wrong size raised no error.
+
+## 0.2.521
+
+- **Fixed** a wrong value without an error where a kernel calls `D.logpdf(z)`,
+  `D(a).logpdf(z)` or `Mod.child(x)`, and `D` or `Mod` is an input or a local
+  name of that kernel. If a kernel object `D` with an endpoint `logpdf`, or a
+  module `Mod` with a `@kernel child`, was also in scope, the call ran that
+  kernel instead of the function in the given value. Recompute such results.
+  **Breaking:** a kernel that has a value with the name of a distribution and also
+  calls that distribution, such as an input `beta` and `beta(a, b).logpdf(x)`,
+  worked before and now stops with a `MethodError`. Rename the value, or write the
+  distribution with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
+  Models of ReactiveKernelsPPL with such a parameter need its version 0.2.188.
+- **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
+  or called through its module, as in `r = Mod.child(q)`, now gives the same
+  program as a call by its name alone.** Before, the caller held it as an
+  opaque call. A device method that replaced an entry in the array
+  that such a child had computed at binding stopped with
+  `MethodError: no method matching write_slice!(::Vector{Float64}, …)`, and a
+  kernel of `prepare_nonallocating` allocated the child's results in each
+  call. An interpolated kernel definition already worked this way since 0.1.587.
+  In a device method this error remains for a new array that is computed in
+  the same expression as the call, `r = child(q) .+ q[1]`, in all these forms.
+  Give the call a statement of its own there.
+- **Fixed:** a partition accepts the plan that `partition_plan_kernel(spec; …)`
+  computed for its label. At least since 0.2.476 the kernel stopped with
+  `labels (1,) differ from the plan's labels`. `partition_plan` and
+  `partition_plan_kernel(kernel)` were not affected. A plan shares arrays
+  with the kernel's stored data, so only read it.
+
+## 0.2.520
+
+- **Breaking:** `@kernel` now refuses more writes into inputs and shared
+  values. Both `@kernel` and `statement_writes` follow tuple assignments,
+  splatted arguments, names reassigned by local functions and `dropdims`.
+  For direct calls such as `float(x)`, `@kernel` also uses the declared
+  type to recognize sharing. Make a separate array in the
+  statement that writes into it. If this relies on an unqualified `copy` or
+  `similar`, the kernel checks at definition that the name is bound to
+  Julia's function and cannot be reassigned. Use `Base.copy` or `Base.similar`
+  to select it explicitly.
+
+## 0.2.519
+
+- `DeviceGradient` now uses the derivative supplied by a rule when the rule
+  builds an array with a comprehension. This used to fail with “writes into
+  an argument”. A plain function used as a density also uses the supplied
+  derivative. Previously it could silently differentiate the formula instead.
+- When a rule takes an array, the density runs on the CPU with ordinary Julia
+  arrays and allocates on each call. Preparation selects this path up front,
+  so the rule no longer causes earlier steps to run twice. Declare numeric
+  inputs on rules that take only numbers to keep them in the slot's storage.
+- **Breaking:** When such a density calls user functions, changing an input
+  array in a protected copy raises an error. Create a fresh array or modify
+  a `copy`. If a function also holds the same memory through a capture or
+  global, the call fails before the density runs. Pass that array only as an
+  argument. The [manual](https://nsiccha.github.io/ReactiveKernels.jl/dev/manual-derivative-rules)
+  explains which writes the check detects.
+- **Breaking:** When such a density gets two inputs of the method that share memory,
+  or an input that shares it with an array the density holds or names, the call fails
+  before its first step. The method copies its inputs separately, so a density that
+  asks `===` or `Base.mightalias` could silently get a wrong value and gradient. Pass
+  constants as `Shared`, or a separate `copy`. The input that the derivative is taken in
+  always needs separate memory.
+- **Breaking:** `launch!` refuses to compile a gradient for a device if the
+  density uses a derivative rule, including one held in a struct or `Ref`.
+  The compiled kernel could silently differentiate the formula. Use the
+  CPU path without a backend for these gradients.
+- **Breaking:** Vector rules reject reverse derivatives that could silently
+  lose contributions. For arrays read by a rule, use `Duplicated` or
+  `BatchDuplicated` in place of `DuplicatedNoNeed` or `BatchDuplicatedNoNeed`.
+  If a lazy array stores a number alongside an array and needs a mixed
+  shadow, pass a materialized copy to the rule.
+
+## 0.2.518
+
+- **Fixed** a wrong sum from a weighted least-squares fit with bound data.
+  Squaring a residual before dividing by a small scale could lose the whole
+  sum. A large constant that cancels the square in each cell could leave a
+  spurious remainder. These calls now evaluate the rows, as do calls where
+  the multiplier for the reverse pass goes out of range. Recompute affected
+  values and gradients with the new version.
+  A fit without groups takes 89 more instructions for a value, whatever
+  the number of rows (383 instead of 294 for 256 rows on Julia 1.10.12),
+  and about 140 more for a gradient, which is about 10 %. This was counted
+  against 0.2.484. Since 0.2.501 a fit with separate coefficients is
+  computed differently, so the totals have changed; they were not counted
+  again. The fits with 4 and 16 groups that were counted cost the same.
+- **Fixed** wrong sums and gradients of Gaussian totals prepared with
+  bound integer data, where a coefficient or offset can wrap. Recheck
+  earlier results of such totals. For example, with
+  `d = Int64(1) << 61`, a fit for `(b / (d * 4)) .* u` used the opposite
+  sign because it multiplied by `4.0`. Binding now preserves the integer
+  product and the initial sum in `d + e + b`. In `(b + d) * e` and
+  `muladd(d, e, b)` with `b::Float64`, binding now multiplies in
+  floating point even when both `d` and `e` are integers.
+  For a single live integer in `(b + d) * e`, each call checks the
+  sum and product in their promoted types. A call that would wrap
+  uses the original rows. Gathered integers and expressions with
+  several live operands can use the rows even for small values.
+  This costs more, also where nothing wraps, and the cost grows with the
+  number of rows. In one example with a gathered `Int8` input and 4,480
+  rows, on Julia 1.12.7 a value took about 100 times as many instructions
+  as before, and a value with its gradient about 14 times as many. These
+  checks do not affect floating-point inputs.
+  A product of an integer matrix with a live integer vector is not
+  checked yet, so it can still give a wrong sum if it wraps.
+
+## 0.2.517
+
+- **Fixed, false warning:** `prepare_nonallocating` could warn that
+  `_keeps_result` is not type stable for a kernel with `Z * b`, where `Z` is a
+  bound selection of columns of a sparse matrix, such as `view(S, :, 1:3)`.
+  Whether it warned depended on what the process had prepared before. The
+  values were right. The warning came from the package's own check for shared
+  storage, not from the kernel.
 
 ## 0.2.516
 

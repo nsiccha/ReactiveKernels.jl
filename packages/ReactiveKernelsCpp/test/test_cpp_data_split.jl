@@ -466,6 +466,74 @@ function ds_predictions(handle, split, x, m, g, ng)
     end
 end
 
+# Row-wise steps after a table: `a` can have one row or a row per entry of `x`,
+# and `k` one entry or one per row, as does the Boolean mask `shown`. The waves
+# need no plate.
+@kernel ds_steps(x::Vector{Float64}, m::Int, a::Matrix{Float64}, k::Vector{Float64}, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        values = plate(1:m) do j
+            return cos(x[i] * j)
+        end
+        return values
+    end
+    table = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+    shown = k .!= 0
+    basis = ifelse.(shown, k .* (table .- a), 0.0)
+    harmonics = Float64.(1:m)
+    angles = x .* transpose(harmonics)
+    waves = hcat(cos.(angles), sin.(angles))
+    stepped = basis * w
+    both = vcat(w, w)
+    turned = waves * both
+    return (stepped, turned)
+end
+const DsStepsData = Tuple{DsVector,Int64,DsMatrix,DsVector}
+const DsStepsPrepared = Tuple{DsMatrixOut,DsIndexOut,DsMatrixOut,DsIndexOut}
+const DsStepsVarying = Tuple{DsVector,Int64,DsMatrix,DsVector,DsVector,DsMatrix,DsIndex,DsMatrix,DsIndex}
+function ds_stepped(handle, split, x, a, k, counts)
+    m = size(a, 2)
+    n = max(length(x), length(k) == 1 ? size(a, 1) : length(k))
+    w = collect(1.0:m)
+    prepared = prepare(split.data)(x, m, a, k)
+    @test size(prepared[1], 1) == counts[1] && size(prepared[3], 1) == counts[2]
+    actual = map(similar, prepared)
+    index(v) = (pointer(v), length(v))
+    output(v::Vector) = (pointer(v), length(v), 0)
+    output(v::Matrix) = DsMatrixOut(v)
+    results = (zeros(n), zeros(length(x)))
+    GC.@preserve x a k w actual results begin
+        args = (DsVector(x), m, DsMatrix(a), DsVector(k))
+        out = Ref(map(output, actual))
+        @test ccall(Libdl.dlsym(handle, :step_data), Cint, (Ref{DsStepsData}, Ref{DsStepsPrepared}), args, out) == 0
+        @test last(out[][4]) == n && last(out[][2]) == length(x)
+        @test out[][1].rows == counts[1] && out[][3].rows == counts[2]
+        @test all(actual .≈ prepared)
+        inputs = (args..., DsVector(w), DsMatrix(actual[1]), index(actual[2]), DsMatrix(actual[3]), index(actual[4]))
+        predict = Libdl.dlsym(handle, :step_varying)
+        @test ccall(predict, Cint, (Ref{DsStepsVarying}, Ref{DsPredictions}), inputs, Ref(map(output, results))) == 0
+    end
+    @test all(results .≈ prepare(ds_steps)(x, m, a, k, w))
+end
+
+# A called kernel's check of a table with repeated rows.
+ds_width(X, n) = size(X, 2) == n ? nothing : throw(DimensionMismatch("X must have n columns"))
+@kernel ds_checked_product(X::Matrix{Float64}, w::Vector{Float64}, n::Int) = begin
+    out = X * w
+    return out
+end
+ReactiveKernels.input_check!(ds_checked_product, :X, ds_width, :X, :n)
+@kernel ds_checked(x::Vector{Float64}, m::Int, n::Int, w::Vector{Float64}) = begin
+    table = [cos(v * j) for v in x, j in 1:m]
+    result = ds_checked_product(table, w, n)
+end
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(ds_width), args)
+    C = ReactiveKernelsCpp
+    X, n = args
+    same = C.call(ctx, ==, Any[C.call(ctx, size, Any[X, C.literal(ctx, 2)]), n])
+    C.call(ctx, ReactiveKernels._runtime_check,
+           Any[same, C.call(ctx, DimensionMismatch, Any[C.literal(ctx, "X must have n columns")])])
+end
+
 @testset "the compiled entries" begin
     # Select the child's inputs before composing it. The original interface
     # (including the unused typed training column) remains available.
@@ -492,13 +560,21 @@ end
     entries = [cpp_entry(rows.data; types = rows.types, name = :row_data),
                cpp_entry(rows.varying; types = rows.types, name = :row_varying)]
     @test occursin("D_compact", string(cpp_wasm_bindings(entries)))
+    steps = cpp_data_split(ds_steps; data = (:x, :m, :a, :k))
+    @test steps.prepared == [:basis_compact, :waves_index, :waves_compact, :basis_index]
+    checked = cpp_data_split(ds_checked; data = (:x, :m, :n), want = :result)
+    @test checked.prepared == [:table]
+    checks = [cpp_entry(checked.data; types = checked.types, name = :checked_data),
+              cpp_entry(checked.varying; types = checked.types, name = :checked_varying)]
+    stepped = [cpp_entry(steps.data; types = steps.types, name = :step_data),
+               cpp_entry(steps.varying; types = steps.types, name = :step_varying)]
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "a C++17 compiler is needed to call the entries"
     else
         mktempdir() do dir
             file, library = joinpath(dir, "split.cpp"), joinpath(dir, "split." * Libdl.dlext)
-            write(file, source(), entry.source, entries[1].source, entries[2].source)
+            write(file, source(), entry.source, (e.source for e in [entries; stepped; checks])...)
             run(`$compiler -std=c++17 -O1 -fPIC -fno-exceptions -shared $include_eigen $file -o $library`)
             handle = Libdl.dlopen(library)
             try
@@ -507,6 +583,28 @@ end
                 ds_predictions(handle, rows, [1., 2., 3.], 1, [1, 1, 1], 1)
                 ds_predictions(handle, rows, Float64[], 2, Int[], 2)
                 ds_predictions(handle, rows, [1., 1.], 2, [1, 3], 2)
+                x = [1., 2., 1., 2.]
+                ds_stepped(handle, steps, x, [0.5 0.25], ones(4), (2, 2))
+                ds_stepped(handle, steps, x, [0.5 0.25], [1., 1., 0., 1.], (3, 2))
+                ds_stepped(handle, steps, x, [0.5 0.25], [0., 0., -0., 0.], (3, 2))
+                ds_stepped(handle, steps, x, [0.5 0.25; 0. 1.; 0.5 0.25; 1. 1.], [2.], (3, 2))
+                ds_stepped(handle, steps, [2.], [0.5 0.25], [1., 0., 1.], (3, 1))
+                ds_stepped(handle, steps, [2.], [0.5 0.25], [1.], (1, 1))
+                ds_stepped(handle, steps, Float64[], [0.5 0.25], Float64[], (0, 0))
+                # One of the two halves refuses a wrong size.
+                for (n, refused) in ((2, 0), (3, 1))
+                    table, w, result = zeros(4, 2), [0.3, -0.8], zeros(4)
+                    GC.@preserve x table w result begin
+                        data = ccall(Libdl.dlsym(handle, :checked_data), Cint,
+                            (Ref{Tuple{DsVector,Int64,Int64}}, Ref{Tuple{DsMatrixOut}}),
+                            (DsVector(x), 2, n), Ref((DsMatrixOut(table),)))
+                        varying = data != 0 ? data : ccall(Libdl.dlsym(handle, :checked_varying), Cint,
+                            (Ref{Tuple{DsVector,Int64,Int64,DsVector,DsMatrix}}, Ref{Tuple{Tuple{Ptr{Float64},Int64,Int64}}}),
+                            (DsVector(x), 2, n, DsVector(w), DsMatrix(table)), Ref(((pointer(result), 4, 0),)))
+                        @test varying == refused
+                    end
+                    refused == 0 && @test result ≈ [cos(v * j) for v in x, j in 1:2] * w
+                end
                 scaled = Libdl.dlsym(handle, :ds_scaled)
                 for x in (Float64[], [1.0, 2.0, 3.0])
                     result = Ref{Float64}()
