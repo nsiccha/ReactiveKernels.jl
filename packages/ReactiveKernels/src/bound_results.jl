@@ -41,12 +41,22 @@ function _makes_new(p::Plan, r::Recipe, seen)
 end
 # What the form of the step says, where `spreads` tells which inputs are arrays with a
 # dimension. A dotted call and a plate over one fill an array of their own. Without a
-# dimension both give what their only cell gives, which can be a stored array.
+# dimension both give what their only cell gives, which can be a stored array. Indexing an
+# array of numbers with an array copies them.
 function _fills_array(r::Recipe, @nospecialize(spreads))
     r.op isa _LaneAssemble && return true
     r.op isa _AuthoredPlateLike && return _any_of(spreads, _shape_arguments(r))
     _makes_new_container(r, spreads) ||
-        r.op isa _KernelSourceOp && _dotted_operands(r.source) !== nothing && _has_dimension(r, spreads)
+        r.op isa _KernelSourceOp && (_dotted_operands(r.source) !== nothing || _indexes_numbers(r)) && _has_dimension(r, spreads)
+end
+# Whether the step is `x[i...]` of an input declared as Julia's own array of numbers. Entries
+# of a tuple or of a list of arrays can be stored arrays, and another array type can have an
+# indexing of its own.
+function _indexes_numbers(r::Recipe)
+    Meta.isexpr(r.source, :ref) || return false
+    _any_of(_zip(_recipe_source_names(r), r.inputs)) do (name, v)
+        name === r.source.args[1] && valtype(v) <: Union{Array,BitArray} && _numeric_array(valtype(v))
+    end
 end
 # The arguments of a plate that each cell gets whole say nothing about its shape.
 _shape_arguments(r::Recipe) = (whole = _plate_atomic(r.op); Value[v for (i, v) in enumerate(r.inputs) if !(i in whole)])
@@ -57,13 +67,15 @@ function _spreads_as_made(p::Plan, v::Value, seen)
     r isa Recipe && r.op isa _KernelSourceOp && _makes_new(p, r, seen) &&
         _has_dimension(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen))
 end
-# A dotted call has the dimensions of its operands, and a comprehension those of its loops.
+# A dotted call has the dimensions of its operands, a comprehension those of its loops, and
+# `x[i]` those of its indices: one where `i` is an array, none where it is a number.
 _has_dimension(r::Recipe, @nospecialize(spreads)) =
     _has_dimension(r.source, _kernel_endpoint_source_module(r.op), Symbol[n for (n, v) in _zip(_recipe_source_names(r), r.inputs) if spreads(v)::Bool])
 function _has_dimension(ex, mod::Module, arrays::Vector{Symbol})
     ex isa Symbol && return ex in arrays
     operands = _dotted_operands(ex)
     operands === nothing || return _any_of(a -> _has_dimension(a, mod, arrays), operands)
+    Meta.isexpr(ex, :ref) && return _any_of(i -> _has_dimension(i, mod, arrays), ex.args[2:end])
     Meta.isexpr(ex, :comprehension) && Meta.isexpr(ex.args[1], :generator) || return false
     _any_of(ex.args[1].args[2:end]) do loop
         x = last(loop.args)
@@ -119,7 +131,7 @@ function _is_plain_source(ex, mod::Module, given::Dict{Symbol,Any})
         Meta.isexpr(ex.args[1], :generator) || return false
         body, loops = ex.args[1].args[1], ex.args[1].args[2:end]
         _all_of(i -> Meta.isexpr(i, :(=), 2) && i.args[1] isa Symbol && go(i.args[2]), loops) || return false
-        return _is_plain_source(body, mod, merge(given, Dict{Symbol,Any}(i.args[1] => Any for i in loops)))
+        return _is_plain_source(body, mod, merge(given, Dict{Symbol,Any}(i.args[1]::Symbol => Any for i in loops)))
     end
     Meta.isexpr(ex, :call) || _dotted_operands(ex) !== nothing ||
         return _symbol_in(ex.head, (:ref, :tuple, :vect, :parameters, Symbol("'"))) && !Meta.isexpr(ex, :parameters, 0) && _all_of(go, ex.args)
@@ -134,7 +146,7 @@ end
 # The ends of a range as `1:n` or `1:length(x)`: an integer as written, by its declared type,
 # or as a length.
 function _is_plain_integer(x, mod::Module, given::Dict{Symbol,Any})
-    Meta.isexpr(x, :call, 2) && return !(x.args[1] isa Symbol && haskey(given, x.args[1])) &&
+    Meta.isexpr(x, :call, 2) && return !_symbol_haskey(given, x.args[1]) &&
         _constant_named(mod, x.args[1]) === length && _is_plain_source(x, mod, given)
     T = x isa Symbol ? get(() -> typeof(_constant_named(mod, x)), given, x) : typeof(x)
     T isa Type && T <: Base.BitInteger
@@ -205,7 +217,7 @@ end
 # including the borrowed program, keep reading it in place. Each result is left
 # as it is where the plan shows that a call makes it (0), copied where the binding
 # computed it (its position, or that of the same result before), and otherwise
-# looked up among the stored arrays (-1).
+# looked up among the stored arrays (-1). The plan of a partition is no result, and is lent.
 function _own_bound_return!(ast::Expr, @nospecialize(recipes::Tuple), p::Plan)
     # The table of this plan. A kernel run in place brings its own, with its own copies.
     own = nothing
@@ -221,6 +233,8 @@ function _own_bound_return!(ast::Expr, @nospecialize(recipes::Tuple), p::Plan)
                 _is_bound(_producer(p, v)) ? findfirst(==(ids[i]), ids) : live(v) ? 0 : -1 for (i, v) in enumerate(p.want)]
     _all_of(i -> forms[i] == 0 && (_holds_no_array(valtype(p.want[i])) || _holds_no_array(eltype(valtype(p.want[i])))), eachindex(forms)) && return
     ret = last(ast.args[2].args)
+    # A plan goes back into the kernel, which knows its own rows in it by identity.
+    _returns_partition_plan(ret) && return
     table = findfirst(i -> getfield(recipes, i).op === own, 1:nfields(recipes))
     ret.args[1] = Expr(:call, GlobalRef(@__MODULE__, :_own_bound_result), only(ret.args),
                        Expr(:ref, _CONSTANTS_ARG, table), Val(_tuple(forms)))

@@ -4843,7 +4843,9 @@ def _rk_map_schedule(*operands, padded=False):
         else:
             base = np.cumsum(raw) - raw
             base = np.broadcast_to(base, counts.shape)
-            indices.append(base[tags] + np.where(sizes[tags] == 1, 0, local))
+            index = base[tags] + np.where(sizes[tags] == 1, 0, local)
+            # Of one row beside several, `_rk_map_rows` has to know that these are its positions.
+            indices.append((index,) if len(raw) == 1 < len(counts) else index)
     if padded:
         # Bound observation columns are gathered once here. Computed columns
         # use the same coordinates when the model runs.
@@ -4868,9 +4870,10 @@ def _rk_prepare_row_layout(*operands):
         if isinstance(lengths, tuple):
             lengths = lengths[0]
         if selector is not None:
-            if np.any(selector < 1) or np.any(selector > len(lengths)):
+            # A plate can repeat one prepared row. The read checks its own index.
+            if np.any(selector < 1) or np.any(selector > len(lengths)) and len(lengths) != 1:
                 return None
-            lengths = lengths[selector - 1]
+            lengths = lengths[np.minimum(selector, len(lengths)) - 1]
         if counts is None:
             counts = lengths
         else:
@@ -5828,12 +5831,16 @@ The data-only part common to the module's plans (`plans`, function name =>
 (plan, WANT)) over the HAVE ports named `data_ports`: the recipes that read
 data alone (in an order that computes each after its inputs), the boundary
 values the functions read from them, and each function's residual plan over
-its remaining ports followed by those values.
+its remaining ports followed by those values. `checks` are the input checks
+(`input_check!`) that `prepare_data` runs: it has all their arguments. A
+function runs its others, so their arguments are boundary values too. A check
+in `unhosted` (its position in the graph's checks) has no host translation and
+stays with the functions.
 """
 function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = Symbol[],
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
-                            helper_names = _AnyTable())
+                            helper_names = _AnyTable(), unhosted = Set{Int}())
     g = _emission_graph_copy(first(plans).second[1].graph)
     split = Dict{Int,Any}()
     plans = _JaxPlanEntry[_jax_plan_entry(fname, _jax_split_statements(_jax_on_graph(p, g),
@@ -5845,7 +5852,10 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     seen_recipes = Set{Int}()
     constants = Value[]
     seen_values = Set{ValueId}()
-    boundaries = Tuple{Symbol,Plan,Any,Any}[]
+    boundaries = Tuple{Symbol,Plan,Any,Any,Vector{InputCheck}}[]
+    hosted_checks = InputCheck[]
+    # Where a check stands in the graph: the order in which they run.
+    place(c) = something(findfirst(==(c), g.checks), typemax(Int))
     # The plates whose cells `prepare_data` computes in part (`cells`), split
     # once for every function that has them.
     rewrites = Dict{Int,Any}()
@@ -5863,7 +5873,25 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             omit = union!(copy(excluded), (r.id for r in p.recipes
                                            if r.op isa Union{_CellProducer,_CellSelection,_CellSum,_PartitionOps}))
         end
-        pre, residual, _ = _partial_split(p, ids, omit)
+        pre, residual, known = _partial_split(p, ids, omit)
+        # As natively: a check of data runs with the data if its other arguments
+        # are known there, else at each call (`_owe_checks`).
+        given, called = InputCheck[], InputCheck[]
+        for c in p.checks
+            _authored_check(c.f) && continue
+            here = canon_id(g, c.input) in known && _check_given(g, c, known) && !(place(c) in unhosted)
+            push!(here ? given : called, c)
+        end
+        union!(hosted_checks, given)
+        # The values `keep` names (no `w`) have no function that could run a check.
+        if w === nothing
+            for c in called
+                any(entry -> c in last(entry), boundaries) || _jax_error("the input check `", c.f, "` of `",
+                    g.values[c.input].name, "` has no host translation, and there is no function that reads ",
+                    "the input and could run it: `keep` returns values computed from it")
+            end
+            empty!(called)
+        end
         # A recipe of the prefix that reads no data (a literal, a prior's
         # scale) stays in the functions too, where JAX folds it, unless the
         # device translation needs the host. Such constants and their
@@ -5881,6 +5909,9 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         needed = Set{ValueId}(canon_id(g, v.id) for v in p.want)
         for r in residual, v in r.inputs
             push!(needed, canon_id(g, v.id))
+        end
+        for c in called, a in c.args
+            a isa Value && push!(needed, canon_id(g, a.id))
         end
         kept = Recipe[]
         for r in Iterators.reverse(independent)
@@ -6010,7 +6041,10 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         end
         # Lane, cell and derivative rewrites add values outside the graph.
         # Resolve them here so the same walk still sees input-check arguments.
-        boundary = _partial_constants(p, dependent, residual) do values, cid
+        reading = isempty(given) && isempty(called) ? p : _with_checks(p,
+            InputCheck[(InputCheck(c.input, c.f, c.args, true, c.called) for c in called)...,
+                       (c for c in p.checks if _authored_check(c.f))...])
+        boundary = _partial_constants(reading, dependent, residual) do values, cid
             get(() -> values[cid], hosted, cid)
         end
         for v in boundary
@@ -6019,7 +6053,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             push!(seen_values, cid)
             push!(constants, v)
         end
-        w === nothing || push!(boundaries, (fname, p, w, residual))
+        w === nothing || push!(boundaries, (fname, p, w, residual, [given; called]))
     end
     # The data values `keep` names are boundary values too, which
     # `prepare_data` returns although no function reads them (the layout's
@@ -6038,8 +6072,11 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         push!(seen_values, cid)
         push!(constants, v)
     end
-    # Only the recipes the boundary values need run in `prepare_data`.
+    # Only the recipes the boundary values and its checks need run in `prepare_data`.
     needed = Set{ValueId}(canon_id(g, v.id) for v in constants)
+    for c in hosted_checks, a in c.args
+        a isa Value && push!(needed, canon_id(g, a.id))
+    end
     kept = Recipe[]
     for r in Iterators.reverse(prefix)
         any(o -> canon_id(g, o.id) in needed, r.outputs) || continue
@@ -6049,13 +6086,24 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     prefix = reverse!(kept)
     raw = Value[v for v in p1.have if _symbol_in(v.name, data_ports)]
     remaining = Value[v for v in p1.have if !_symbol_in(v.name, data_ports)]
-    residuals = _JaxPlanEntry[_jax_plan_entry(fname, _partial_subplan(p, [remaining; constants], p.want, residual), w)
-                              for (fname, p, w, residual) in boundaries]
+    residuals = _JaxPlanEntry[]
+    for (fname, p, w, residual, own) in boundaries
+        q = _partial_subplan(p, [remaining; constants], p.want, residual)
+        # The boundary is common to the functions, so the graph alone would also select
+        # checks that `prepare_data` ran and those of another function's data.
+        if !isempty(own)
+            checks = InputCheck[c for c in q.checks if _authored_check(c.f)]
+            append!(checks, (c for c in own if !(c in hosted_checks)))
+            q = _with_checks(q, sort!(checks; by = place, alg = MergeSort))
+        end
+        push!(residuals, _jax_plan_entry(fname, q, w))
+    end
     left = Recipe[]
     for (_, (p, _)) in plans, r in p.recipes
         r.id in excluded && !any(x -> x.id == r.id, left) && push!(left, r)
     end
     (; prefix, constants, raw, remaining, residuals, excluded = left,
+       checks = sort!(hosted_checks; by = place, alg = MergeSort),
        plan = _partial_subplan(p1, raw, constants, prefix))
 end
 
@@ -6063,6 +6111,12 @@ end
 # it instead.
 struct _HostUnsupported <: Exception
     recipe::Int
+    error::JAXEmissionError
+end
+# An input check of data without one: the JAX functions run it. `check` is its
+# position in the graph's checks, which every copy of the graph keeps.
+struct _HostUnsupportedCheck <: Exception
+    check::Int
     error::JAXEmissionError
 end
 # A data definition (`jax_source`'s `definitions`) without a host translation:
@@ -6315,6 +6369,37 @@ _host_record_rows!(ctx::_JaxContext, code::AbstractString, @nospecialize(E)) =
         "(" * code * ", " * _jax_field_names_code(E) *
         (_jax_nested_records(Vector{E}) ? ", numbers=True)" : ")") : code
 
+# The value `code` of type `T` as `prepare_data` returns it under `name`, for a type that
+# takes one entry of its dict and is not kept as it is; else `nothing`.
+function _jax_prepared_entry!(ctx::_JaxContext, name::AbstractString, code::AbstractString, @nospecialize(T))
+    mod = ctx.mod
+    if _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
+        return "np.asarray(" * code * ", dtype=" * _host_dtype(eltype(T)) * ")"
+    elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
+        # A prepared integer scalar the functions read only in arithmetic
+        # is traced: a NumPy scalar of its dtype, which `PreparedData`
+        # packs into that dtype's array (`_JaxPreparedScalar`).
+        push!(mod.traced_entries, name)
+        return "np.asarray(" * code * ", dtype=" * _host_dtype(T) * ")[()]"
+    elseif T === Char
+        return "np.uint32(" * code * ")"
+    elseif T isa Type && T <: Integer
+        _host_static_int!(mod)
+        return "StaticInt(" * code * _jax_static_dtype_argument(T) * ")"
+    elseif _host_only(T)
+        # A string or an array of host values: static (`_host_only`).
+        return _host_static_value(mod, code)
+    elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
+        # A record whose integer leaves a use needs while tracing returns
+        # them as `StaticInt`s (`_JaxPreparedRecord`), and its strings
+        # and arrays of host values static (`_host_only`).
+        record = _jax_fresh(ctx, Symbol(name, :_record))
+        _jax_emit!(ctx, record * " = " * code)
+        return _host_static_record(mod, record, T, name)
+    end
+    nothing
+end
+
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged
 # value padded, with its `<name>_lengths`). `types` are the boundary values'
@@ -6406,6 +6491,20 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     end
     p = _hoist_plan_plates(p, Any[known[v.name::Symbol].T for v in p.have];
                            output_allowed = _host_hoistable_type)
+    # Each check as soon as its arguments are known, as in the functions (`_jax_plan!`).
+    pending = copy(split.checks)
+    function run_check!(c)
+        first_line = length(scope.lines) + 1
+        try
+            _jax_input_check!(ctx, p.graph, c)
+            _host_lines!(ctx, first_line)
+        catch e
+            e isa JAXEmissionError || rethrow()
+            throw(_HostUnsupportedCheck(findfirst(==(c), split.plan.graph.checks)::Int, e))
+        end
+    end
+    run_checks!() = _emit_ready_checks!(run_check!, pending, c -> _jax_check_ready(ctx, p.graph, c))
+    run_checks!()
     for recipe in p.recipes
         try
             _jax_plan_recipe!(ctx, p, recipe)
@@ -6415,6 +6514,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             throw(_HostUnsupportedCell(recipe.op.plate,
                                        _jax_cell_refused(mod, recipe.op, e), e))
         end
+        run_checks!()
     end
     values = [_jax_lookup(ctx, p.graph, v) for v in split.constants]
     # A value without a binding's type (`types[i] === nothing`, one only
@@ -6472,31 +6572,8 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             outputs = [_jax_fresh(ctx, Symbol(name, isempty(s) ? label : s)) for s in suffixes]
             _jax_emit!(ctx, join(outputs, ", ") * " = " * call)
             append!(entries, (repr(name * s) * ": " * out for (s, out) in _zip(suffixes, outputs)))
-        elseif _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
-            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
-                           _host_dtype(eltype(T)) * ")")
-        elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
-            # A prepared integer scalar the functions read only in arithmetic
-            # is traced: a NumPy scalar of its dtype, which `PreparedData`
-            # packs into that dtype's array (`_JaxPreparedScalar`).
-            push!(mod.traced_entries, name)
-            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
-                           _host_dtype(T) * ")[()]")
-        elseif T === Char
-            push!(entries, "\"" * name * "\": np.uint32(" * v.code * ")")
-        elseif T isa Type && T <: Integer
-            _host_static_int!(mod)
-            push!(entries, "\"" * name * "\": StaticInt(" * v.code * _jax_static_dtype_argument(T) * ")")
-        elseif _host_only(T)
-            # A string or an array of host values: static (`_host_only`).
-            push!(entries, "\"" * name * "\": " * _host_static_value(mod, v.code))
-        elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
-            # A record whose integer leaves a use needs while tracing returns
-            # them as `StaticInt`s (`_JaxPreparedRecord`), and its strings
-            # and arrays of host values static (`_host_only`).
-            record = _jax_fresh(ctx, Symbol(name, :_record))
-            _jax_emit!(ctx, record * " = " * v.code)
-            push!(entries, "\"" * name * "\": " * _host_static_record(mod, record, T, name))
+        elseif (entry = _jax_prepared_entry!(ctx, name, v.code, T)) !== nothing
+            push!(entries, "\"" * name * "\": " * entry)
         elseif _jax_record_lengths(T)
             # Vector fields of one length per record: padded columns and the
             # tuple of their lengths (`_jax_record_lengths`).

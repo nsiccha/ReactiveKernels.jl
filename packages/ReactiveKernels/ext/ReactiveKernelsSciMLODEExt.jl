@@ -1,7 +1,7 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, ODESolveFailure, _require_loaded_enzyme_repairs
+    _native_ode_controller, _rate_times, ODESolveFailure, _require_loaded_enzyme_repairs
 using ReactiveKernels: EnzymeCore
 using SciMLBase
 using SciMLSensitivity: ForwardDiffSensitivity
@@ -18,16 +18,23 @@ _native_ode_steps_to_outputs(::SciMLBase.AbstractODEAlgorithm) = false
 # Owned solver adapter: the numerical integration and its history remain the
 # wrapped algorithm's. Stepping explicitly keeps each output budget in local
 # scalar state, instead of a mutable callback capture that must also survive
-# the library's adjoint. `origin` and `span` map the solver's normalized time
-# back to the caller's, for the time a failure reports.
-struct OutputBudget{A,T} <: SciMLBase.AbstractODEAlgorithm
+# the library's adjoint. `times` are the outputs in the solver's normalized time;
+# `origin` and `span` map it to the caller's. `R` marks a solve under a derivative,
+# which also needs the slopes in the start time (`_moving_start`) and in the output
+# times (`_with_rates`), and `outputs`, the outputs in the caller's time. It is part
+# of the type because the solver's Enzyme rule runs the solves outside the derivative.
+struct OutputBudget{R,A,T,O} <: SciMLBase.AbstractODEAlgorithm
     alg::A
     times::T
+    outputs::O
     limit::Int
     origin::Float64
     span::Float64
 end
-OutputBudget(alg, times, limit::Integer) = OutputBudget(alg, times, Int(limit), 0.0, 1.0)
+OutputBudget{R}(alg::A, times::T, outputs::O, limit::Integer, origin, span) where {R,A,T,O} =
+    OutputBudget{R,A,T,O}(alg, times, outputs, Int(limit), origin, span)
+OutputBudget(alg, times, limit::Integer) =
+    OutputBudget{false}(alg, times, nothing, limit, 0.0, 1.0)
 SciMLBase.forwarddiffs_model(budget::OutputBudget) = SciMLBase.forwarddiffs_model(budget.alg)
 # Forward sensitivities integrate dual-number states and parameters with the
 # same solver, so the wrapper accepts the number types its algorithm accepts.
@@ -35,13 +42,23 @@ SciMLBase.isautodifferentiable(budget::OutputBudget) = SciMLBase.isautodifferent
 SciMLBase.allows_arbitrary_number_types(budget::OutputBudget) =
     SciMLBase.allows_arbitrary_number_types(budget.alg)
 
-function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget; kwargs...)
+function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...) where {R}
+    prob = R ? _moving_start(prob, budget; kwargs...) : prob
     stops = _native_ode_steps_to_outputs(budget.alg) ? budget.times : ()
     integrator = SciMLBase.__init(prob, budget; tstops = stops, kwargs...)
+    # Only the sensitivity solves, whose state holds dual numbers, may give up a
+    # stop. The ordinary solve keeps its steps, and so its values.
+    primal = eltype(prob.u0) <: AbstractFloat
+    releases = !primal && _native_ode_steps_to_outputs(budget.alg)
+    failures, checked = integrator.stats.nnonlinconvfail, first(prob.tspan)
     for output in budget.times
         previous = integrator.stats.naccept
         while integrator.t < output
             step!(integrator)
+            if releases && integrator.stats.nnonlinconvfail > failures
+                failures = integrator.stats.nnonlinconvfail
+                checked = _release_stop!(integrator, prob, checked)
+            end
             integrator.stats.naccept - previous <= budget.limit ||
                 _failed(budget, :MaxIters, integrator.t)
             code = integrator.sol.retcode
@@ -50,8 +67,249 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget; kwargs...)
         end
     end
     solve!(integrator)
+    R && primal ? _with_rates(integrator.sol, prob, budget, integrator.opts) : integrator.sol
+end
+
+# A step cannot end where the right-hand side, or its derivative, is not finite:
+# the solver approaches such a stop in ever shorter steps until it fails. After
+# a failed nonlinear solve this gives up the next stop if it is such a point.
+# The solver then steps over it and saves the output by interpolation. Each stop
+# is evaluated at most once. The last one is the end of the solve and stays.
+function _release_stop!(integrator, prob, checked)
+    SciMLBase.has_tstop(integrator) || return checked
+    stop = SciMLBase.first_tstop(integrator)
+    checked < stop < last(prob.tspan) || return checked
+    du = similar(integrator.u)
+    prob.f(du, integrator.u, integrator.p, stop)
+    # The solver's norm of a dual number counts its partials.
+    isfinite(integrator.opts.internalnorm(du, stop)) || SciMLBase.pop_tstop!(integrator)
+    stop
+end
+
+# The slope of a solution in its start time. Starting later by `dt` from the same
+# state is starting at the old time from the state `y0 - f(t0, y0) * dt`. So the
+# sensitivity solves, whose parameters are dual numbers, keep the start and move
+# the start state. The right-hand side is not differentiated in time: that
+# derivative has a spike where the right-hand side jumps, which a solver steps
+# over without notice, and it diverges faster than the right-hand side where that
+# goes to infinity, so that the solver fails. The value stays as it is.
+#
+# This and the slope in an output time (`_with_rates`) are derivatives that we
+# supply: the times are cut out of the ordinary path, and the right-hand side at the
+# start and at the outputs takes their place. They are written once, here, and are
+# no rule of an AD package. The tests compare them with exact slopes.
+function _moving_start(prob, budget; reltol, abstol, _...)
+    eltype(prob.p) <: AbstractFloat && return prob
+    u0, p, start = _primal.(prob.u0), _primal.(prob.p), first(prob.tspan)
+    rate = similar(u0)
+    prob.f(rate, u0, p, start)
+    _end_rate!(rate, prob, u0, p, start, 1, abstol, reltol) ||
+        _failed(budget, :UnconfirmedSlope, start)
+    shift = (prob.p[1] - p[1]) / budget.span
+    remake(prob; u0 = prob.u0 .- shift .* rate)
+end
+
+# Distances from a time, in the solver's, at which the right-hand side is compared.
+const _RATE_DISTANCES = (1e-5, 1e-6, 1e-7, 1e-8, 1e-9)
+
+# At the start and at the end only one side belongs to the solution, and its slope
+# there is the limit of the right-hand side from inside. The value at that one time
+# does not move the solution and can be another, as a wrong number filled in for
+# 0/0, or none at all. So `rate`, that value, is compared with the right-hand side a
+# little inside (`inward` is 1 or -1) and replaced by the limit if it differs. The
+# limit must then pass the same comparison. Returns whether all slopes are confirmed.
+# A slope that is not becomes `NaN`.
+function _end_rate!(rate, prob, u, p, time, inward, abstol, reltol)
+    limit(x) = 10 * (abstol + reltol * abs(x))
+    kept = _limit_rate!(rate, prob, u, p, time, inward, limit)
+    all(kept) || (kept = _limit_rate!(rate, prob, u, p, time, inward, limit))
+    rate[.!kept] .= NaN
+    all(kept)
+end
+
+# The value stays if it agrees with the right-hand side at two distances. It also
+# stays if only the state makes the difference and the right-hand side is continuous
+# in the state there, as where an uptake into an empty compartment saturates its
+# elimination at once:
+# - At the time itself, the moved states give what they give inside, up to a smooth
+#   change with the time.
+# - The smallest possible step of the state changes nothing. It does where the
+#   right-hand side switches at this state, as an elimination of order zero from an
+#   empty compartment. The value then belongs to the one state only.
+# A change with the time that is over within about 1e-7 of the solve can still count
+# as a jump, and at a saturation so can a wave with several thousand periods in it.
+#
+# If not, two estimates of the limit from the distances h to 16h count, each if it
+# agrees with itself at the doubled distances within ten times the solve's
+# tolerance for the rate:
+# - a line, for a smooth right-hand side. It is off by at most 24 times the
+#   tolerance where the right-hand side bends like `sqrt(abs(t - c))`;
+# - a line and a power of the distance (`_power_limit`), for a bend. The states
+#   inside add a line of their own while a wrong slope is checked.
+# A value that close to the limit stays. Without an estimate the value stays if the
+# right-hand side comes closer to it with each distance.
+#
+# Returns for each state whether its value stays. One that is not finite never does.
+#
+# The states inside follow the slope to be checked. The state at the time itself is
+# not enough: with `-2v / t` at the start zero, where v is zero, it gives the rate
+# zero, whatever the slope of v.
+#
+# The state at the last output carries the solver's error. A right-hand side like
+# `2 * (y - g) / (t - T)` divides it by the distance from the end T, so that nothing
+# confirms a number there, not even the right one. Do not allow for that error here:
+# in a test this also kept wrong numbers, off by up to 0.5 at the tolerance 1e-6.
+function _limit_rate!(rate, prob, u, p, time, inward, limit)
+    slope = [ifelse(isfinite(r), r, zero(r)) for r in rate]
+    moved(h, t) = (du = similar(u); prob.f(du, u .+ (inward * h) .* slope, p, t); du)
+    inside(h) = moved(h, time + inward * h)
+    near, next = inside(last(_RATE_DISTANCES)), inside(2 * last(_RATE_DISTANCES))
+    open = map(rate, near, next) do r, a, b
+        !(isfinite(r) && abs(a - r) <= limit(r) && abs(b - r) <= limit(r))
+    end
+    any(open) || return .!open
+    # `jump` is what the time alone changes on the way to the two states, without the
+    # part that shrinks with the distance. A limit from a first pass is not `own`: the
+    # right-hand side does not have that value at the time. Neither does an infinite
+    # value stay, for which every difference is within the limit.
+    h, own, beside = last(_RATE_DISTANCES), moved(0, time), similar(u)
+    prob.f(beside, _nudge.(u, inward .* slope), p, time)
+    jump = 2 .* (moved(h, time) .- near) .- (moved(2h, time) .- next)
+    open .&= .!(isfinite.(rate) .& (rate .== own) .&
+        (abs.(beside .- own) .<= limit.(rate)) .& (abs.(jump) .<= limit.(rate)))
+    gaps, closer, replaced = fill(Inf, length(rate)), isfinite.(rate), fill(false, length(rate))
+    for h in _RATE_DISTANCES
+        any(open) || break
+        values = map(inside, (h, 2h, 4h, 8h, 16h))
+        for i in eachindex(rate)
+            open[i] || continue
+            gap = abs(first(values)[i] - rate[i])
+            closer[i] &= gap <= 0.8 * gaps[i]
+            gaps[i] = gap
+            one, two, four, eight = ntuple(k -> 2 * values[k][i] - values[k + 1][i], 4)
+            for (x, y) in ((one, two),
+                    (_power_limit(one, two, four), _power_limit(two, four, eight)))
+                open[i] && abs(x - y) <= limit(x) || continue
+                open[i] = false
+                abs(x - rate[i]) <= 2.4 * limit(x) && continue
+                rate[i], replaced[i] = x, true
+            end
+        end
+    end
+    .!replaced .& (.!open .| closer)
+end
+
+# The next number after `x` in the direction of `d`, not a subnormal one.
+_nudge(x, d) = iszero(d) ? x : iszero(x) ? copysign(floatmin(x), d) :
+    d > 0 ? nextfloat(x) : prevfloat(x)
+
+# The limit L of `L + C * h^a` from its values at h, 2h and 4h. A change that does
+# not shrink towards the limit, as for `log`, has none.
+function _power_limit(one, two, four)
+    near, far = two - one, four - two
+    far / near >= 1.1 ? one - near^2 / (far - near) : oftype(one, NaN)
+end
+
+# Where the solver saved the state of an output. The solver saves an output that
+# falls on the start only once, with the start itself.
+function _saved_index(saved_t, time)
+    j = searchsortedfirst(saved_t, time)
+    j <= length(saved_t) && saved_t[j] == time || _unsaved(time)
+    j
+end
+@noinline _unsaved(time) =
+    error("the native ODE solver saved no state at the normalized output time ", time)
+
+# The solution with the rate of its state at every output, which is the slope of
+# that output in its own time: the right-hand side at the saved state. The outputs
+# are the nodes of the returned interpolation, in the caller's units.
+function _with_rates(sol, prob, budget, opts)
+    states = [sol.u[_saved_index(sol.t, s)] for s in budget.times]
+    rates = map(zero, states)
+    foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
+    # A slope that nothing confirms is `NaN` and concerns that output's time only
+    # (`_rate_times`). At the start it would move the whole solution, so `_moving_start`
+    # fails there.
+    _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1,
+        opts.abstol, opts.reltol)
+    inner = rates[begin:(end - 1)]
+    all(rate -> all(isfinite, rate), inner) || _rates_beside!(inner, sol, prob, budget, opts)
+    foreach(rate -> rate ./= budget.span, rates)
+    SciMLBase.build_solution(prob, sol.alg, sol.t, sol.u; sol.retcode, sol.stats,
+        interp = SciMLBase.HermiteInterpolation(budget.outputs, states, rates))
+end
+
+# Where the right-hand side is not finite, as `(t^2 - c^2) / (t - c)` at `c`, the
+# solution can still have a rate. It is then the mean of the right-hand side just
+# before and just after the output, if a second, doubled distance confirms it:
+# - The means at both distances must agree. They differ where the right-hand side
+#   varies fast, or is infinite.
+# - `2d(h) - d(2h)`, with `d` the difference between the two sides, cancels a
+#   smooth change and keeps a jump, at which the solution has no rate.
+# Both must stay within ten times the solve's tolerance for the rate. The size of
+# the state must not count: a large one would hide a jump. An accepted rate is then
+# off by at most 10 / (sqrt(2) - 1), or 24, times the tolerance where the
+# right-hand side has a bend no sharper than `sqrt(abs(t - c))`. Distances that
+# fail are reduced a few times. A rate that none confirms is `NaN`.
+#
+# `rates` leaves out the last output, after which there is nothing (`_end_rate!`).
+#
+# Both sides are taken on the solution's own path, from a second solve that saves
+# the states there. The state at the output is not enough: for `y / t` at zero it
+# gives the rate zero, whatever the slope with which the solution passes.
+function _rates_beside!(rates, sol, prob, budget, opts)
+    start, stop = prob.tspan
+    unknown = [s for (s, rate) in zip(budget.times, rates) if !all(isfinite, rate)]
+    around = sort!([s + k * h for s in unknown for h in _RATE_DISTANCES for k in (-2, -1, 1, 2)])
+    filter!(t -> start <= t <= stop, unique!(around))
+    path = _path(sol, prob, budget, opts, unknown, around)
+    sides = ntuple(_ -> similar(first(rates)), 4)
+    for (s, rate) in zip(budget.times, rates)
+        open = map(!isfinite, rate)
+        rate[open] .= NaN
+        for h in _RATE_DISTANCES
+            any(open) || break
+            _path_rates!(sides, prob, path, (s - 2h, s - h, s + h, s + 2h)) || continue
+            before2, before, after, after2 = sides
+            for i in eachindex(rate)
+                open[i] || continue
+                mean = (before[i] + after[i]) / 2
+                change = (before2[i] + after2[i]) / 2 - mean
+                jump = 2 * (after[i] - before[i]) - (after2[i] - before2[i])
+                limit = 10 * (opts.abstol + opts.reltol * abs(mean))
+                if abs(change) <= limit && abs(jump) <= limit
+                    rate[i] = mean
+                    open[i] = false
+                end
+            end
+        end
+    end
+    rates
+end
+
+# The states of the solution at the times `around`. This solve does not end a step
+# at the outputs in `unknown`, so that ordinary steps lead past them.
+function _path(sol, prob, budget, opts, unknown, around)
+    stops = _native_ode_steps_to_outputs(budget.alg) ? filter(!in(unknown), budget.times) : ()
+    integrator = SciMLBase.__init(prob, budget; tstops = stops, saveat = around,
+        save_start = false, save_end = false, save_everystep = false,
+        reltol = opts.reltol, abstol = opts.abstol,
+        maxiters = 1000 + 10 * (sol.stats.naccept + sol.stats.nreject))
+    solve!(integrator)
     integrator.sol
 end
+
+# The right-hand side on the path at `times`, or `false` if the path has no state
+# at one of them.
+function _path_rates!(sides, prob, path, times)
+    for (side, time) in zip(sides, times)
+        j = searchsortedfirst(path.t, time)
+        j <= length(path.t) && path.t[j] == time || return false
+        prob.f(side, path.u[j], prob.p, time)
+    end
+    true
+end
+
 # The entry's step-size controller (`_native_ode_controller`). DP5's is its
 # default controller passed unresolved, so the solver resolves it once, as it
 # sets up the integrator, against the concretely typed list of discontinuity
@@ -280,11 +538,14 @@ _heap_constants(::Type{<:ElementsLayout{A}}) where {A} =
 end
 EnzymeCore.EnzymeRules.inactive(::typeof(_check_gradient_repairs), args...) = nothing
 
+# The solve runs from 0 to 1, and `p` starts with the times these stand for. Their
+# slopes come from the start state and the outputs, not from here, so a
+# sensitivity solve reads their values only.
 struct NormalizedRHS{S}
     layout::S
 end
 function (r::NormalizedRHS)(du, u, p, s)
-    a, b = p[1], p[2]
+    a, b = _primal(p[1]), _primal(p[2])
     width = b - a
     f, args = _unpack(r.layout, p)
     dy = f(a + s * width, u, args...)
@@ -314,27 +575,6 @@ Base.@noinline function _check(name, y0, t0, ts, rt, at, mx)
     nothing
 end
 
-# Ordinary cubic Hermite interpolation is evaluated even at saved endpoints.
-# An equality fast path returning only the saved states would lose an active
-# query time's derivative. This is primal sampling mathematics, not a
-# derivative adapter. It takes the solution's saved times and states rather
-# than the solution: Julia dispatches a call whose argument is the deeply
-# nested solution type dynamically, which Enzyme differentiates by a separate
-# runtime compile.
-function _sample(saved_t, saved_u, s, rhs, p)
-    left = min(searchsortedlast(saved_t, s), length(saved_t) - 1)
-    right = left + 1
-    h = saved_t[right] - saved_t[left]
-    q = (s - saved_t[left]) / h
-    u0, u1 = saved_u[left], saved_u[right]
-    d0, d1 = similar(u0), similar(u1)
-    rhs(d0, u0, p, saved_t[left])
-    rhs(d1, u1, p, saved_t[right])
-    h00, h10 = 2q^3 - 3q^2 + 1, q^3 - 2q^2 + q
-    h01, h11 = -2q^3 + 3q^2, q^3 - q^2
-    h00 .* u0 .+ (h10 * h) .* d0 .+ h01 .* u1 .+ (h11 * h) .* d1
-end
-
 # Julia does not specialize on a function or vararg argument that the body only
 # forwards, so without the type parameters `f` and `args` compile as `Function`
 # and `Vararg{Any}`. A caller then reaches this method through a boxed
@@ -351,19 +591,21 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     # `within_autodiff` is the constant `false` outside a derivative, so the
     # primal never checks.
     EnzymeCore.within_autodiff() && _check_gradient_repairs(typeof(alg), typeof(rhs.layout))
-    # Packing both time endpoints into p exposes the affine domain map to the
-    # library's existing parameter sensitivity. Query-time arithmetic below
-    # then exposes every observation time to ordinary Reverse as well.
+    # The start time is packed so that the sensitivity solves return its slope
+    # (`_moving_start`). The arithmetic with the output times below exposes those
+    # to ordinary Reverse.
     prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs, Float64.(y0), (0.0, 1.0), p)
     # In 64 bits the last time is exactly 1, the end of the solve. Rounded in 32
     # bits it could lie above, and the solver then steps past the end.
-    times = (Float64.(ts) .- Float64(t0)) ./ (Float64(last(ts)) - Float64(t0))
+    origin, span = Float64(t0), Float64(last(ts)) - Float64(t0)
+    times = (Float64.(ts) .- origin) ./ span
+    outputs = EnzymeCore.within_autodiff() ? Float64.(ts) : nothing
     # Forward sensitivities solve dual-number states, so the solver's error
     # test covers the sensitivities as well as the states, like CVODES with
     # sensitivity error control. Saving only the requested outputs keeps the
     # primal and dual solves on the same saved times.
-    origin, span = Float64(t0), Float64(last(ts) - t0)
-    sol = solve(prob, OutputBudget(alg, times, Int(mx), origin, span);
+    sol = solve(prob,
+        OutputBudget{EnzymeCore.within_autodiff()}(alg, times, outputs, mx, origin, span);
         saveat = times, save_start = true, save_everystep = false,
         maxiters = typemax(Int), reltol = rt, abstol = at,
         sensealg = ForwardDiffSensitivity())
@@ -371,20 +613,25 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
         throw(ODESolveFailure(name, Symbol(sol.retcode), origin + last(sol.t) * span))
     saved_t, saved_u = sol.t, sol.u
     result = Matrix{Float64}(undef, length(ts), length(y0))
-    # Outside a derivative an output is the state that the solver saved for it.
-    # `_sample` reads the right-hand side at both ends of an interval and
-    # multiplies it by zero there, which is `NaN` where it is not finite. The
-    # solver saves no second state for an output that falls on the start; then
-    # the states after it stand one place earlier, and their times say so.
+    # An output is the state that the solver saved for it. Under a derivative the
+    # state also moves with the output's own time, at the rate that the solve
+    # returns with it. The two times are equal, so the added term is zero, and its
+    # derivative is that rate. The right-hand side is not differentiated here.
+    # Julia does not infer the interpolation in FBDF's solution, and Enzyme would
+    # resolve each use of it at run time, so both lists are read once, by type.
+    nodes, rates = EnzymeCore.within_autodiff() ?
+        (sol.interp.t::typeof(outputs), sol.interp.du::typeof(saved_u)) : (nothing, nothing)
     for i in eachindex(ts)
-        s = (Float64(ts[i]) - Float64(t0)) / (Float64(last(ts)) - Float64(t0))
-        u = if !EnzymeCore.within_autodiff() && i < length(saved_t) && saved_t[i + 1] == times[i]
-            saved_u[i + 1]
+        u = saved_u[_saved_index(saved_t, times[i])]
+        if EnzymeCore.within_autodiff()
+            d, rate = Float64(ts[i]) - nodes[i], rates[i]
+            for j in eachindex(u, rate)
+                result[i, j] = u[j] + _rate_times(d, rate[j])
+            end
         else
-            _sample(saved_t, saved_u, s, rhs, p)
-        end
-        for j in eachindex(u)
-            result[i, j] = u[j]
+            for j in eachindex(u)
+                result[i, j] = u[j]
+            end
         end
     end
     result

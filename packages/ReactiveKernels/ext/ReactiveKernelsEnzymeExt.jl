@@ -199,6 +199,24 @@ end
     :(nothing)
 end
 
+# The annotations with which a derivative through an argument would be left out. `NoNeed` is for an
+# array that is only written: Enzyme may skip those writes, and what a rule reads there is undefined.
+# An array type that holds a number beside an array, as a lazy `q[1] .* q` of one's own does, comes
+# as `MixedDuplicated`: its shadow has no place where a rule could add the cotangent of the whole.
+@generated function _check_reverse_arguments(rule, ::Type{RT}, args::Tuple) where {RT}
+    RT <: Const && return nothing
+    for (i, T) in enumerate(args.parameters)
+        T <: Union{Const,_ReverseActive} && continue
+        named = string(nameof(T))
+        why = T <: Union{DuplicatedNoNeed,BatchDuplicatedNoNeed} ?
+            "is a `$named`, an array that is only written, and a rule reads it; use `$(replace(named, "NoNeed" => ""))`" :
+            "is a `$(nameof(eltype(T)))` that holds a number beside an array (`$named`), and a rule cannot add to its derivative; " *
+            "give the rule an array of its own, as with `copy`"
+        return :(throw(ArgumentError(string("Enzyme through ", rule, ": the argument of input :", rule_inputs(rule)[$i], " ", $why))))
+    end
+    nothing
+end
+
 @inline _zero_shadow(::Val{1}, primal) = _zero_like(primal)
 @inline _zero_shadow(::Val{W}, primal) where {W} = ntuple(_ -> _zero_like(primal), Val(W))
 @inline _zero_like(x::AbstractArray) = zero(x)
@@ -405,6 +423,7 @@ function EnzymeRules.augmented_primal(
         config::RevConfig, rule::Const{<:DerivativeRule}, ::Type{RT},
         args::Vararg{Annotation,N}) where {RT,N}
     _check_data_activity(rule.val, _rule_activity(rule.val), args)
+    _check_reverse_arguments(rule.val, RT, args)
     mask = _reverse_mask(args)
     values = _values(args)
     if mask === Val(0) || RT <: Const
@@ -820,8 +839,13 @@ function _ad_split_available(has_repair, version)
         has_repair(:reverse_only_array_shadows)
 end
 
+_lacks_enzyme_repair(repair::Symbol) =
+    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(repair))
+
 # These answers depend on the loaded Enzyme source and native library.
 function __init__()
+    ReactiveKernels._LS_PERMUTATION_LOST[] =
+        v"1.12-" <= VERSION < v"1.13-" && _lacks_enzyme_repair(:float_stack_slot)
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
     ReactiveKernels._PR_INDEX_RUN_REFUSAL[] = _index_run_refusal()
@@ -1207,7 +1231,7 @@ end
 # both modes. Ask the loaded package once, outside differentiated code.
 function _new_array_lost()
     v"1.12-" <= VERSION < v"1.13-" || return false
-    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
+    _lacks_enzyme_repair(:noinline_replaced_calls)
 end
 
 # A generated plate reverse scheduled by index runs (src/plate_reverse_runs.jl)

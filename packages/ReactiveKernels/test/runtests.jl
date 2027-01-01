@@ -36,6 +36,7 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_recipe_ids.jl",
     "test_shared_preparation.jl",
     "test_wide_prepared_call.jl",
+    "test_entry_specialization.jl",
     "test_preparation_compiles.jl",
     "test_index_runs.jl",
     "test_indexed_invariants.jl",
@@ -45,11 +46,13 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_statistics_runtime.jl",
     "test_bound_location_arguments.jl",
     "test_bound_statistics_narrow_rows.jl",
+    "test_computed_columns.jl",
     "test_bound_statistics_rebinding.jl",
     "test_statistics_region_kept_arm.jl",
     "test_statistics_never_independent.jl",
     "test_deficient_group_statistics.jl",
     "test_exact_fit_statistics.jl",
+    "test_weighted_sum_ranges.jl",
     "test_least_squares_row_arm.jl",
     "test_inner_plate_partial_evaluation.jl",
     "test_nested_plate_partial_evaluation.jl",
@@ -58,6 +61,9 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_partition_fusion.jl",
     "test_inner_plate_split.jl",
     "test_ad.jl",
+    # Not in `test_ad.jl`: Julia's profiler sometimes ends the process that it samples. So it
+    # also runs last (`_TEST_FILE_ORDER`), and no other file is lost with it.
+    "test_ad_cost_profile.jl",
     "test_prepare_progress.jl",
     "test_ad_exception.jl",
     "test_threaded_reverse_repairs.jl",
@@ -88,6 +94,7 @@ const _MATRIX_CORE_TESTS = (
     "test_gaussian_projection.jl",
     "test_authoring.jl",
     "test_captured_names.jl",
+    "test_statement_names.jl",
     "test_slurped_names.jl",
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
@@ -397,7 +404,8 @@ const _TEST_FILE_ORDER = let files = (
         _FULL_TESTS...,
         "test_handwritten_benchmarks.jl",
     )
-    (filter(!_loads_extension, files)..., filter(_loads_extension, files)...)
+    others = filter(!=("test_ad_cost_profile.jl"), files)
+    (filter(!_loads_extension, others)..., filter(_loads_extension, others)..., "test_ad_cost_profile.jl")
 end
 
 const _TEST_GROUPS = (
@@ -416,6 +424,7 @@ function _test_group_files(selector::String)
     selector == "acceptance-benchmarks" && return _MATRIX_ACCEPTANCE_BENCHMARK_TESTS
     selector == "ad" && return (
         "test_package_boundary.jl", "test_ci_compiled_modules.jl", "test_ad.jl",
+        "test_ad_cost_profile.jl",
     )
     selector == "benchmark" && return (
         "test_package_boundary.jl", "test_ci_compiled_modules.jl",

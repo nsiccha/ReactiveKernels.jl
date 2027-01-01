@@ -241,13 +241,15 @@ end
 # A plain NamedTuple stores Float64 as a DataType, so a call through the
 # field infers Any. Keep the type itself in the field type. Both the recipe
 # and its inlined form read the original value with getfield. A type with
-# free variables cannot parameterize a concrete environment.
+# free variables cannot parameterize a concrete environment. `Core.Typeof(T)`
+# is `Type{T}` before Julia 1.14. From there on a read of a `Type{T}` field no
+# longer tells inference which type it is, and one of `Core.TypeEgal{T}` does.
 _constructor_type_binding(@nospecialize(x)) = x isa Type && !Base.has_free_typevars(x)
 
 Base.@nospecializeinfer function _constructor_environment(@nospecialize(captures::NamedTuple))
     fields = values(captures)
     _any_of(_constructor_type_binding, fields) || return captures
-    types = Any[_constructor_type_binding(x) ? Type{x} : typeof(x) for x in fields]
+    types = Any[_constructor_type_binding(x) ? Core.Typeof(x) : typeof(x) for x in fields]
     _kernel_new_instance(NamedTuple{keys(captures),Tuple{types...}}, fields)
 end
 
@@ -377,8 +379,13 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
         return _constructor_form(x.args[1].args[2], inputs, locals, mod, mode, captures)
     if Meta.isexpr(x, :call, 4) && x.args[1] === GlobalRef(@__MODULE__, :_kernel_source_function)
         f, source, quoted_scope = x.args[2], x.args[3], x.args[4]
-        if Meta.isexpr(f, :->, 2) && source isa QuoteNode && isequal(f, source.value) &&
-                quoted_scope isa QuoteNode && quoted_scope.value === mod
+        if Meta.isexpr(f, :->, 2) && source isa QuoteNode && Meta.isexpr(source.value, :->, 2) &&
+                quoted_scope isa QuoteNode && quoted_scope.value === mod &&
+                (_exact_equal(f, source.value) ||
+                 (!_has_macrocall(source.value) && _exact_equal(f, _statement_locals(source.value, mod))))
+            # The explicit locals protect the closure at the definition site.
+            # Build the same companion as an ordinary call, from authored source.
+            f = source.value
             _kernel_mentions_any(f, locals) && throw(_UnsupportedConstructor())
             if mode === :stage
                 _kernel_source_native_scope(f.args[2]) && throw(_UnsupportedConstructor())
@@ -433,9 +440,19 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
     splice = mode !== :stage && _constructor_graph_call(x)
     type_slot = mode !== :stage && x.head === :call ? _constructor_type_slot(first(x.args)) : 0
+    # A build frame has explicit operands and globals, no lexical boxes.
+    # Keep the actual function in this build's frame. Compiling a closure
+    # just to inspect its fields would need Julia evaluation during replay.
+    binding_check = Meta.isexpr(x, :call, 6) &&
+        first(x.args) === GlobalRef(@__MODULE__, :_kernel_check_copy_binding) &&
+        _symbol_in(x.args[2], (:copy, :similar)) && x.args[3] isa QuoteNode && x.args[3].value === x.args[2] &&
+        Meta.isexpr(x.args[4], :->, 2) && Meta.isexpr(x.args[4].args[1], :tuple, 0) &&
+        x.args[4].args[2] === x.args[2] && x.args[5] isa QuoteNode && x.args[6] isa String
     form = Expr(x.head)
     sizehint!(form.args, length(x.args))
     for (i, a) in enumerate(x.args)
+        binding_check && i == 4 && (a = nothing)
+        binding_check && i == 5 && haskey(captures, x.args[2]) && (a = nothing)
         child = if splice && i == 5
             :graph_call
         elseif i == type_slot || (context === :port_type && x.head === :curly)
