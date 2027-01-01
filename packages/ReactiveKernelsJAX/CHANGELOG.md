@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.75
+
+- **Fixed:** `jax_source` refused the kernel of a `Procedure` that calls a kernel built from an
+  expression, `KernelSpec(expr)`, with a comprehension in it, such as `[f(x) for x in xs]`. The
+  message was "constructing a generator over this iterator", or "a derivative region's argument
+  count differs from its source plan" if `f` has a derivative rule. The called kernel alone had its
+  module. Both now do. Needs ReactiveKernels 0.2.545.
+
 ## 0.1.74
 
 - **Fixed:** a failed check in a selected read of a partitioned density reaches your `checkify`, and

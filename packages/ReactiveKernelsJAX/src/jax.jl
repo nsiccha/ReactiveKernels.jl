@@ -14391,9 +14391,17 @@ eltype_or_self(@nospecialize(T)) = _stored_array(T) ? eltype(T) : T
 # keeps no plan. A spliced operation retains that recipe source (`source`,
 # `_kernel_inline_endpoint_call`), so the body is translated with each copy
 # replaced by its object (`_embedded_originals`), as `cpp_source` lowers it.
-Base.@nospecializeinfer _jax_call_positional(ctx::_JaxContext, @nospecialize(op::_KernelSourceOp),
-                                             args::Vector{_PyVal}) =
-    _jax_source_call(ctx, getfield(op, :f), args, _kernel_endpoint_source_module(op), getfield(op, :source))
+# An operation that makes a function of its own, such as the element of a
+# comprehension, is translated as it was written (`Emission.written_operation`).
+Base.@nospecializeinfer function _jax_call_positional(ctx::_JaxContext, @nospecialize(op::_KernelSourceOp),
+                                                      args::Vector{_PyVal})
+    source = getfield(op, :source)
+    written = Emission.written_operation(_jax_error, op, source)
+    written === nothing &&
+        return _jax_source_call(ctx, getfield(op, :f), args, _kernel_endpoint_source_module(op), source)
+    params, body, captures, mod = written
+    _jax_spliced_source(ctx, params, body, captures, mod, args)
+end
 # A source record called without its operation: a lowering's callables table
 # holds the record, not the `_KernelSourceOp` around it (`_lowering_tables`),
 # so a derivative rule's primal cut calls its records directly.
@@ -14406,10 +14414,13 @@ Base.@nospecializeinfer function _jax_source_call(ctx::_JaxContext,
         @nospecialize(f::Union{_KernelSource,_KernelSplit,_KernelReduction}), args::Vector{_PyVal}, mod,
         source = _NO_KERNEL_SOURCE)
     params, body, captures = _translation_op_body(f, source)
+    _jax_spliced_source(ctx, params, _stable_spliced_body(body, params, captures, mod), captures, mod, args)
+end
+Base.@nospecializeinfer function _jax_spliced_source(ctx::_JaxContext, params, body, @nospecialize(captures),
+                                                     mod, args::Vector{_PyVal})
     length(params) == length(args) ||
         _jax_error("an embedded operation takes ", length(params), " arguments, not ",
                    length(args), _jax_where(ctx))
-    body = _stable_spliced_body(body, params, captures, mod)
     ctx.host === nothing ||
         return _jax_bind!(ctx, :value, _jax_source_expr(ctx, body, params, args, mod, captures))
     # The spliced body is translated in place as authored code is: its value

@@ -74,6 +74,54 @@ const BATCHES = (distinct = ([3, 1, 4], [true, true, false]) =>
     repeated = ([3, 3, 1], [true, true, true]) =>
         ([10.666666666666666 2.0 6.285714285714286 4.0; -0.6666666666666667 0.0 -0.9285714285714286 -1.0], [3, 0, 7, 1]))
 
+# A callee built from an expression has its comprehensions and functions as calls of records. Only
+# a kernel made from that callee splices them, and `jax_source` refused those records there, with
+# "a derivative region's argument count differs from its source plan" or "constructing a generator
+# over this iterator", while the callee alone had its module (snag `jax-procedure-ke-abe4de82`).
+@kernel function halves(x)
+    result = if x >= 0
+        inv(1 + exp(-x))
+    else
+        e = exp(x)
+        e / (1 + e)
+    end
+    return result
+end
+@kernel function halves_graph(x::Float64)
+    control::Float64 = halves(x)
+    slope::Float64 = control * (1 - control)
+    return control, slope
+end
+const halves_rule = scalar_derivative_rule(halves_graph; primal = :control, partials = (; x = :slope), name = :halves_rule)
+@kernel ruled(x) = begin
+    result = halves_rule(x)
+end
+const CELLS = [
+    :rule_by_index => :([ruled(xs[j]) for j in eachindex(xs)]),
+    :rule_by_element => :([ruled(x) for x in xs]),
+    :kernel_by_index => :([halves(xs[j]) for j in eachindex(xs)]),
+    :kernel_by_element => :([halves(x) for x in xs]),
+    :number_by_element => :([2 * x for x in xs]),
+    :captured => :([ruled(x) * s + length(xs) for x in xs]),
+    :nested => :([sum([ruled(x * v) for v in xs]) + x for x in xs]),
+    :mapped => :(map(x -> ruled(x) * s, xs)),
+    :in_an_arm => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs])]
+function spliced(name, body)
+    callee = KernelSpec(:($name(xs::Vector{Float64}, s::Float64) = begin
+        out = $body
+        total = sum(out .* out) + 0.5 * sum(out)
+        return total
+    end); mod = @__MODULE__)
+    (callee, :total), (KernelSpec(Procedure(name; inputs = [:xs => V, :s => Float64], outputs = :total,
+        body = [Call(:total, KernelCallee(callee; want = :total), (:xs, :s))])), :result)
+end
+@testset "a callee built from an expression: $part" for (part, data) in (("plain", ()), ("prepared", (:s,)))
+    cases = [(; name = "$name, $form, $(length(xs)) entries, s = $s", kernel, args = (xs, s), have = (:xs, :s), data, want, grad = !isempty(xs))
+             for (name, body) in CELLS for (form, (kernel, want)) in zip(("callee", "procedure"), spliced(name, body))
+             for (xs, s) in (([0.3, -1.2, 2.0], 1.5), ([-0.4], -0.5), (Float64[], 1.5))]
+    rk_jax_test_cases(cases)
+end
+
 @testset "slots of a batch, some of them padding" begin
     start = ([1.0 2.0 3.0 4.0; 0.5 0.0 -0.5 -1.0], [2, 0, 5, 1])
     value = [9.0 20.0 30.0; -2.0 -2.0 -3.0]

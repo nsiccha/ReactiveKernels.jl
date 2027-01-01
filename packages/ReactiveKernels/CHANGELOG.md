@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.545
+
+- **Added:** `ReactiveKernels.Emission.written_operation(refuse, op, source)`, for packages that
+  translate kernels: the source of an operation as its author wrote it, where its generated body
+  makes a generator or a function. `jax_source` (ReactiveKernelsJAX 0.1.70) and `cpp_source`
+  (ReactiveKernelsCpp 0.1.42) use it for a kernel built from an expression that another kernel calls.
+
 ## 0.2.544
 
 - **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows

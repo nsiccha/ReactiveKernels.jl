@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.42
+
+- **Changed:** a function such as `x -> f(x)` in a kernel built from an expression is read from the
+  source of its step, as a comprehension is since 0.1.9. Needs ReactiveKernels 0.2.545.
+
 ## 0.1.41
 
 - With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or

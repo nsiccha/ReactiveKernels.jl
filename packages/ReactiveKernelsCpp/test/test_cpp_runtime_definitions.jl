@@ -158,6 +158,26 @@ end
     end
 end
 
+# The kernel of a `Procedure` splices its callee's steps, and has the C++ of the callee's `@kernel`.
+@testset "a definition called by a procedure, $runtime" for runtime in (:portable, :exceptions)
+    call(kernel) = KernelSpec(ReactiveKernels.Procedures.Procedure(:calls;
+        inputs = [:o => Vector{Int}, :w => Vector{Float64}, :a => Float64], outputs = :total,
+        body = [ReactiveKernels.Procedures.Call(:total, KernelCallee(kernel; want = :total), HAVE)]))
+    @testset "$name" for (name, body) in STEPS
+        step = bound_definition(Symbol(:called_, name), body)
+        texts = map((KernelSpec(step; mod = Home), Core.eval(Home, :(@kernel $step)))) do kernel
+            try
+                string(cpp_source(call(kernel); have = HAVE, want = :result, runtime, name = :program))
+            catch error
+                error isa CppEmissionError || rethrow()
+                "refused: " * sprint(showerror, error)
+            end
+        end
+        @test !startswith(texts[1], "refused")
+        @test texts[1] == texts[2]
+    end
+end
+
 # A captured number is refused under the name that the definition gives it.
 @testset "a bound number stays an input" begin
     kernel = KernelSpec(definition(:scaled, :([scale * x for x in w])); mod = Home, bindings = (; scale = 1.5))
