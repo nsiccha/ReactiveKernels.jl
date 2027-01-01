@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
+
 ## 0.1.21
 
 - **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
