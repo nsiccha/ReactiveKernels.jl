@@ -16,6 +16,7 @@
   under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
   the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
   The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+  Slices of rows that a `plate` computes still have both faults.
 - A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
   Before, the export was refused.
 - **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
