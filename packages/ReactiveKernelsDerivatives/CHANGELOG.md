@@ -13,9 +13,10 @@
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
   change a cancellation, select the other branch and give a different slope.
   The gradient reads only the entries that are stored and adds them in Julia's order.
-  Julia's own sum stays for a triangle over a view, other numbers than `Float32` and
-  `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the zeros too, so
-  there the gradient of a large matrix can take longer than before.
+  Julia's own sum stays for `BigFloat` and for number types that are not Julia's, for a
+  matrix stored in another way than as an array or as a view of one, reshaped or turned
+  (such as a `Symmetric` one), and where Julia may run a method of yours on the way. It
+  walks the zeros too, so there the gradient of a large matrix can take longer than before.
 - Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
   `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
   a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row

@@ -85,6 +85,15 @@ end
 @kernel diagonal_single(v::Vector{Float32}) = begin; lp::Float32 = sum(identity, Diagonal(v)); end
 @kernel turned_upper(K::Matrix{Float64}) = begin; lp::Float64 = sum(transpose(UpperTriangular(K))); end
 @kernel lower_of_turned(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(K')); end
+# Parts of an array, which Julia holds as a view or in another shape.
+@kernel lower_of_a_view(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(view(K, :, :))); end
+@kernel mapped_of_a_view(K::Matrix{Float64}) = begin; lp::Float64 = sum(identity, UpperTriangular(view(K, :, :))); end
+@kernel upper_of_rows(K::Matrix{Float64}) = begin; lp::Float64 = sum(UpperTriangular(view(K, size(K, 1):-1:1, :))); end
+@kernel lower_of_a_slice(K::Array{Float64,3}) = begin; lp::Float64 = sum(LowerTriangular(view(K, :, :, 1))); end
+@kernel diagonal_of_a_part(v::Vector{Float64}) = begin; lp::Float64 = sum(identity, Diagonal(view(v, 1:length(v)))); end
+@kernel lower_half(K::Matrix{Float16}) = begin; lp::Float16 = sum(LowerTriangular(K)); end
+@kernel upper_half_of_a_view(K::Matrix{Float16}) = begin; lp::Float16 = sum(UpperTriangular(view(K, :, :))); end
+@kernel lower_big(K::Matrix{BigFloat}) = begin; lp::BigFloat = sum(LowerTriangular(K)); end
 @kernel lower_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).L); end
 @kernel upper_factor_total(S::Matrix{Float64}) = begin; lp::Float64 = sum(cholesky(Symmetric(S)).U); end
 
@@ -100,7 +109,7 @@ function telling(T, n)
         (single(x, k) for x in T[NaN, Inf, 0, 1], k in 1:n^2)...]
 end
 stored_form(g) = occursin("stored_sum", string(code_expr(g)))
-const COMPARED = VERSION < v"1.11-" || v"1.12" <= VERSION < v"1.13-"
+const COMPARED = v"1.10" <= VERSION < v"1.15-"
 
 @testset "the bits of Julia's sum from the stored entries: $name" for (name, kernel, T, input, structure, total) in (
         ("sum(L)", lower_total, Float64, identity, LowerTriangular, sum), ("sum(U)", upper_total, Float64, identity, UpperTriangular, sum),
@@ -110,7 +119,14 @@ const COMPARED = VERSION < v"1.11-" || v"1.12" <= VERSION < v"1.13-"
         ("sum(transpose(U))", turned_upper, Float64, identity, K -> transpose(UpperTriangular(K)), sum),
         ("sum(LowerTriangular(K'))", lower_of_turned, Float64, identity, K -> LowerTriangular(K'), sum),
         ("sum(L) of Float32", lower_single, Float32, identity, LowerTriangular, sum),
-        ("sum(identity, D) of Float32", diagonal_single, Float32, diag, Diagonal, D -> sum(identity, D)))
+        ("sum(identity, D) of Float32", diagonal_single, Float32, diag, Diagonal, D -> sum(identity, D)),
+        ("sum(L) of a view", lower_of_a_view, Float64, identity, LowerTriangular, sum),
+        ("sum(identity, U) of a view", mapped_of_a_view, Float64, identity, UpperTriangular, D -> sum(identity, D)),
+        ("sum(U) of rows from the last", upper_of_rows, Float64, identity, K -> UpperTriangular(K[end:-1:1, :]), sum),
+        ("sum(L) of a slice", lower_of_a_slice, Float64, K -> reshape(K, size(K)..., 1), K -> LowerTriangular(K[:, :, 1]), sum),
+        ("sum(identity, D) of a part", diagonal_of_a_part, Float64, diag, Diagonal, D -> sum(identity, D)),
+        ("sum(L) of Float16", lower_half, Float16, identity, LowerTriangular, sum),
+        ("sum(U) of a view of Float16", upper_half_of_a_view, Float16, identity, UpperTriangular, sum))
     g = gradient_kernel(kernel; active = structure === Diagonal ? :v : :K, want = :lp)
     @test stored_form(g) == COMPARED
     fresh, reuse = prepare(g), prepare_nonallocating(g, input(zeros(T, 9, 9)))
@@ -127,6 +143,13 @@ const COMPARED = VERSION < v"1.11-" || v"1.12" <= VERSION < v"1.13-"
             end
         end
     end
+end
+
+@testset "Julia's own sum stays for BigFloat" begin
+    g = gradient_kernel(lower_big; active = :K, want = :lp)
+    @test !stored_form(g)
+    K = BigFloat[1 2; 3 4]
+    @test prepare(g)(K) == (8, tril(ones(BigFloat, 2, 2)))
 end
 
 @testset "the triangle of a factorization: $name" for (name, kernel, total) in (

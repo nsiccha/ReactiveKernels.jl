@@ -49,8 +49,10 @@ end
 # What Julia's `sum(identity, D)` gives, bit for bit, from the entries that `D` stores. Julia walks the whole matrix column by
 # column and adds one entry after the other. What is not stored is a zero, which changes a total only where that is `-0.0`.
 # The first zero makes it `0.0`, and no later entry makes it `-0.0` again. The `L` of a factorization is held as the other triangle, turned.
-const PlainOrTurned{T} = Union{Matrix{T},Transpose{T,Matrix{T}},Adjoint{T,Matrix{T}}}
-const StoredEntries{T} = Union{LowerTriangular{T,<:PlainOrTurned{T}},UpperTriangular{T,<:PlainOrTurned{T}},Diagonal{T,Vector{T}}}
+stores_its_entries(T) = T <: Triangle{<:Base.IEEEFloat} ? is_julias_storage(fieldtype(T, :data)) :
+    T <: Diagonal{<:Base.IEEEFloat} && is_julias_storage(fieldtype(T, :diag))
+"Whether an `M` is an `Array`, or a part of one, turned or in another shape."
+is_julias_storage(M) = M <: Array || M <: Union{SubArray,Base.ReshapedArray,Transpose,Adjoint} && is_julias_storage(fieldtype(M, :parent))
 function stored_sum(L::LowerTriangular)
     A, n = L.data, size(L.data, 1)
     n == 0 && return zero(eltype(A))
@@ -84,8 +86,8 @@ function stored_sum(D::Diagonal)
     end
     total
 end
-# The versions of Julia on which `test/triangle_sums.jl` has compared the two.
-const ADDS_IN_THIS_ORDER = (VERSION.major, VERSION.minor) in ((1, 10), (1, 12)) && isempty(VERSION.prerelease)
+# The versions of Julia on which the two were compared, 1.14 as a beta. `test/triangle_sums.jl` compares them wherever it runs.
+const ADDS_IN_THIS_ORDER = v"1.10" <= VERSION < v"1.15-"
 # `A` with the check that `cholesky(A)` makes of a matrix not marked as symmetric.
 checked_symmetric(A) = LinearAlgebra.ishermitian(A) ? A : throw(LinearAlgebra.PosDefException(-1))
 # `cholesky(Diagonal(d))` in steps that have a reverse and need no matrix: `d` with the check that Julia
@@ -406,12 +408,12 @@ matrix_call!(b::Builder, f, args) = nothing
 
 """
 The step for `sum(identity, x)` of a triangle or a diagonal matrix `x`, which for a triangle is `sum(x)` too, or `nothing` where
-Julia's own call has to stay: for other entries and other storage, on a version of Julia whose order has not been compared, and
-where Julia may run a method of the author's on the way.
+Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for storage that
+is not an array or a part of one, turned or in another shape (`is_julias_storage`), on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
 """
 function sum_of_stored!(b::Builder, x)
     T, id = atom_type(b, x), typeof(identity)
-    ADDS_IN_THIS_ORDER && is_active(b, x) && T <: StoredEntries{<:Union{Float32,Float64}} || return nothing
+    ADDS_IN_THIS_ORDER && is_active(b, x) && stores_its_entries(T) || return nothing
     E = eltype(T)
     own_fold(b, sum, id, x) === nothing && !has_an_own_way(b, sum, id, Any[T]) && !runs_an_own_method(b, identity, Any[E]) &&
         !runs_an_own_method(b, Base.add_sum, Any[E, E]) || return nothing
