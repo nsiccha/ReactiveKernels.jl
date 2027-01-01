@@ -28,9 +28,11 @@ are recorded in the git history only.
   `prepare_device`), a tuple or named tuple that holds one array twice, as `(n, n)`, keeps it one
   array when it is copied for a helper that writes into it. Before, the copy held two arrays, so
   what the helper wrote through the first entry did not show at the second, and the method gave
-  another value than Julia without an error. Ordinary kernels were right. Still copied apart, also
-  in ordinary kernels: an array held again inside another tuple or a struct, as `((n, 1.0), n)`,
-  and an array beside a view of it or its reshape to another size.
+  another value than Julia without an error. An ordinary kernel was right for an array, and wrong
+  in the same way for one view held twice, as `(v, v)` for `v = view(n, 1:2)`. That is fixed too.
+  Still copied apart, in both: an array held again inside another tuple or a struct, as
+  `((n, 1.0), n)`, an array beside a view of it or its reshape to another size, and two different
+  views with entries in common.
 
 ## 0.2.522
 
