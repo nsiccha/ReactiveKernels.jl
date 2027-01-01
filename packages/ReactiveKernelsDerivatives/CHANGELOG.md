@@ -3,10 +3,11 @@
 ## 0.1.21
 
 - Where `gradient_kernel` refuses a function because it cannot read it, for a `while` loop, a `try` or a
-  call of C, the error now says what to write instead. A `scalar_derivative_rule`, or a `derivative_rule`
-  for arrays, keeps the function as it is. If a function of Julia's does the same, call that one. That also
-  helps where a function with a whole number as its result "may hand out the bits of a number". Since 0.1.18
-  this concerns functions that equal one of Julia's by a `==` of their own, which were taken for it before.
+  call of C, the error now says what to write instead: keep the function as it is inside a
+  `scalar_derivative_rule`, or a `derivative_rule` for arrays, or call Julia's own function if one does the
+  same. The latter also helps where a function with a whole number as its result "may hand out the bits of
+  a number". Since 0.1.18 such a function is refused also if it has a `==` by which it equals one of
+  Julia's, such as `sign` or `length`. Before, it was taken for that one.
 
 ## 0.1.20
 
