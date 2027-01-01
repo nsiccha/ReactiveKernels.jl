@@ -2301,8 +2301,10 @@ Base.@nospecializeinfer function _kernel_endpoint_source_module(@nospecialize(op
 end
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranch)) =
     _kernel_endpoint_source_module(getfield(op, :call))
-# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored parts
-# (the condition, like each arm, a closure of the source) name the module.
+# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored condition,
+# a closure of the source, names the module. Not so where the branch reads the
+# condition's answer from binding (`_partial_hold_conditions!`): the condition is
+# `identity` then, and only the operation around the branch knows the module.
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranchCall)) =
     _kernel_endpoint_source_module(getfield(op, :condition))
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =
@@ -8825,7 +8827,9 @@ each named HAVE port is fixed to the supplied value, the data-only subgraph
 reachable from only those ports executes once here, and the returned kernel is
 positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
-unbound default-boundary preparations.
+unbound default-boundary preparations. Do not change a bound array afterwards:
+the kernel may keep what it computed from the old values. Bind the new values
+with another `prepare`.
 
 Names that alias one graph value may all be bound when their supplied values
 have the same type and are `isequal`; the value is bound once. Conflicting

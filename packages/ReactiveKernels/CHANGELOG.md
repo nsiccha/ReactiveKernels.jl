@@ -78,6 +78,45 @@ are recorded in the git history only.
   Values that take only sums and products, such as `mu = a .+ b .* x`, are
   computed again as before: for the value, that takes less time than the read.
 
+- In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
+  can compute terms such as `log(y[i])` once and keep them in an array.
+  This also applies to loops in generated gradients. A term such as
+  `sum(y)` needs only one number. A term that throws at binding, or that a
+  parameter guards inside the loop, stays in the loop. The last digits of
+  a sum can change with the order of addition.
+  Bind again after changing an observation. A prepared loop can still
+  read the old numbers and throws `DimensionMismatch` if its range no
+  longer matches the stored array. The change does not extend to
+  `data_split` or exported JAX, C++ and JavaScript programs.
+- Outside a plate and the step of a scan, `prepare(...; bound)` also computes
+  once what an arm of a branch reads from bound data alone when the branch's
+  outermost condition reads bound data alone. With one bound count, a Poisson
+  density and its generated slope no longer compute the log factorial in every
+  call. The values are unchanged. Preparation runs nothing from an arm that a
+  condition on bound data excludes. Below a further condition that reads a live
+  value or throws, it can run work that no call reaches. An error there is
+  discarded, and a call that gets to it throws as before. If an arm calls a
+  kernel with a computed argument, such as `part(exp(q), n)`, preparation takes
+  out only whole statements of that kernel that read bound data alone.
+- Where preparation takes a value out of an arm of such a branch, whose
+  outermost condition reads bound data alone, it also asks the conditions on
+  bound data above that value once, or again if something in an arm throws, and
+  a call reads the answers instead of asking. An author sees this if a
+  condition has an effect, such as a counter or a print, or reads something
+  that changes after binding, such as a global `Ref`: a call keeps to the arm
+  chosen at binding until the data is bound again. A condition in a block that
+  calls a function already worked this way.
+- **Fixed** errors that `on_error = :ignore` should have left out. With bound
+  data, a call still threw those of a statement such as `y = n * checked(x)`,
+  with a `@traceable` function `checked`, and those of a block.
+- A range or a tuple that stands for a computation no call reads is now zero.
+  It was uninitialized memory, which an exported program could hold as a
+  constant.
+- **Fixed, wrong result:** a kernel called in the step of a `scan` with bound
+  data, or in a batched call (`vectorize`), did not check its arguments if its
+  result was computed ahead. A wrong argument gave a number. It throws a
+  `MethodError` again.
+
 ## 0.2.538
 
 - **Fixed:** in a `@traceable` helper, `prepare_nonallocating` computed `x[1]^p` as the literal

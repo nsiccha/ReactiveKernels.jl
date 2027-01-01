@@ -32,16 +32,17 @@ In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
 that step. A scan with zero steps can still return normally.
 
-If a block contains a macro such as `@inbounds`, a generator expression,
-a local function or a `try`, ReactiveKernels keeps the whole block in a
-Julia closure to preserve its scoping rules. Work inside that block can
-repeat even when its inputs are bound.
+Loops, branches and blocks with bound data have
+[a page of their own](bound-loops-and-branches.md).
 
 ## Rebinding
 
 Treat bound data as read-only for the lifetime of the prepared object.
 Construct another preparation for changed data instead of mutating a captured
-array and expecting folded results to update.
+array and expecting folded results to update. After such a change a prepared
+kernel may return the number for the old data, in a `for` loop as in dotted
+code. A loop that reads a stored array checks its row count before entering the
+loop, and throws a `DimensionMismatch` if that has changed.
 
 ```@example binding
 new_x = [2.0, 3.0, 8.0]

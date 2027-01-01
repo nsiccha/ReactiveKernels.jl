@@ -398,7 +398,8 @@ end
     registry = read(joinpath(_BENCH_DIR, "all80_registry.jl"), String)
     @test occursin("const BATCH1_KEYS = Set([", registry)
     @test occursin("const IRT_KEYS = Set([", registry)
-    @test occursin("const BATCH_KEYS = union(BATCH1_KEYS, IRT_KEYS)", registry)
+    @test occursin("const GRADIENT_KEYS = Set([", registry)
+    @test occursin("const BATCH_KEYS = union(BATCH1_KEYS, IRT_KEYS, GRADIENT_KEYS)", registry)
     @test count(key -> occursin("\"$key\"", registry), (
         "diamonds-diamonds", "dogs-dogs_nonhierarchical",
         "ovarian-logistic_regression_rhs", "normal_5-normal_mixture_k")) == 4
