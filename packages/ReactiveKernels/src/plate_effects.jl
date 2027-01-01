@@ -313,7 +313,9 @@ function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
     T <: Union{Function,Val} && return false
     # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
     T <: Number || return true
-    ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; findings, allow_type = true)
+    # `Core.Typeof(T)` and not `Type{T}`, which from Julia 1.14 on is no single type that a
+    # call dispatches on: the question stayed without an answer.
+    ask(f) = _plate_condition_effects(Tuple{typeof(f),Core.Typeof(T)}, world; findings, allow_type = true)
     largest = ask(typemax)
     (largest === nothing || largest.return_type === Union{}) && return false
     answer = ask(_stops_somewhere)

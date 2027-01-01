@@ -201,6 +201,7 @@ const FILES = [
     "test_jax_julia_results.jl",
     "test_jax_local_functions.jl",
     "test_jax_unassigned_locals.jl",
+    "test_jax_globals.jl",
     "test_jax_typed_locals.jl",
     "test_jax_empty_generators.jl",
     "test_jax_without_fork.jl",

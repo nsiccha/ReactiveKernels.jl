@@ -344,6 +344,13 @@ const derivative_unstable_warning = (:warn,
 
 include(joinpath(@__DIR__, "fixtures", "thread_repair_warning.jl"))
 
+@testset "a type used as a value is concretely typed" begin
+    concrete = ReactiveKernels._concrete_value_type
+    # What inference gives for `Float64` itself: another type from Julia 1.14 on.
+    @test concrete(Core.Typeof(Float64)) && concrete(Type{Float64})
+    @test !concrete(Type) && !concrete(Type{<:Real}) && !concrete(Vector{Any})
+end
+
 @testset "prepared programs are concretely typed" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     asked = 0
