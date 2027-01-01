@@ -59,6 +59,15 @@ _ode_odd(t, u, k, start::Bool) =
     [k * (t == (start ? 0.1 : 1.9) ? 1.0 : 0.25) - 1.3 * u[1]]
 _ode_odd_bend(t, u, k, start::Bool) = (d = start ? t - 0.1 : 1.9 - t;
     [k * (d > 0 ? sqrt(d) : 5.0) - 1.3 * u[1]])
+# The same at t = 1.37, between the start and the last output, or from there on.
+function _ode_odd_inside(t, u, k, ::Val{kind}) where {kind}
+    d = t - 1.37
+    g = kind === :level ? (d == 0 ? 1.0 : 0.25) : kind === :bend ? (d == 0 ? 5.0 : sqrt(abs(d))) :
+        kind === :right_bend ? sqrt(abs(d)) : kind === :before ? (d <= 0 ? 1.0 : 0.25) :
+        kind === :after ? (d < 0 ? 1.0 : 0.25) : kind === :between ? sign(d) :
+        d == 0 ? (kind === :filled ? 1.0 : 2.0) : (1 - exp(-d)) / d
+    [k * g - 1.3 * u[1]]
+end
 # 0/0 at the start or at the last output, with the right number filled in.
 function _ode_filled(t, u, k, start::Bool)
     d = start ? t - 0.1 : 1.9 - t
@@ -297,7 +306,7 @@ end
     # An output without a slope has the slope `NaN`. The value and every other slope
     # are right.
     @testset "one bad output, $kind" for (kind, limit) in
-            ((:pulse, 1.0), (:jump, NaN), (:bend, NaN), (:log, NaN), (:root, NaN))
+            ((:pulse, 1.0), (:jump, NaN), (:bend, 0.0), (:log, NaN), (:root, NaN))
         u, p, ts = [0.0, 1.3], [0.0, 0.7], [0.31, 0.73, 1.37, 1.9]
         k = p[2]
         g(t) = _ode_beside(t, u, 1.0, Val(kind))[1]
@@ -348,16 +357,16 @@ end
             Enzyme.Duplicated(p, zero(p)), Enzyme.Duplicated(ts, dt), Enzyme.Const(Val(:log)))
         @test dt ≈ -0.7 * 1.3 .* exp.(-0.7 .* ts) rtol=1e-5
     end
-    # A large state must not make a jump or a bend look smooth.
-    @testset "a rate is checked against its own size, $kind from $y0" for (kind, y0) in
-            ((:jump, 1e6), (:bend, 100.0))
+    # A large state must not make a jump look smooth or hide a bend.
+    @testset "a rate is checked against its own size, $kind from $y0" for (kind, y0, rate) in
+            ((:jump, 1e6, NaN), (:bend, 100.0, 0.0))
         ts, ext = [0.31, 0.73, 1.37, 1.9], Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
         times = ts ./ 1.9
         rhs!(du, u, p, s) = (du .= 1.9 .* _ode_beside(1.9 * s, u, 0.7, Val(kind)); nothing)
         prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [y0, 1.3], (0.0, 1.0), Float64[])
         sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, ts, 10000, 0.0, 1.9);
             saveat = times, save_everystep = false, reltol = 1e-6, abstol = 1e-6)
-        @test isnan(sol.interp.du[2][1])
+        @test isapprox(sol.interp.du[2][1], rate; atol = 2e-5, nans = true)
         @test sol.interp.du[2][2] ≈ -0.7 * 1.3 * exp(-0.7 * 0.73) rtol=1e-4
     end
     @testset "slopes in every time, $f at $c" for f in (_ode_jump, _ode_pulse), c in (0.73, 1.0)
@@ -386,6 +395,20 @@ end
         @test got.dp[1] ≈ -shrink * inside(p[1], u[1]) rtol=3e-6
         for i in eachindex(ts)
             @test got.dt[i] ≈ inside(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
+        end
+    end
+    @testset "the value at one output between start and end, $kind" for (kind, next) in
+            ((:level, 0.25), (:bend, 0.0), (:wrong, 1.0), (:right_bend, 0.0), (:filled, 1.0),
+             (:before, 1.0), (:after, 0.25), (:between, 0.0))
+        u, p, ts, a = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9], 1.3
+        got = _ode_saved_gradient(solve, _ode_odd_inside, u, p, ts, Val(kind))
+        states = solve(_ode_odd_inside, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], Val(kind))
+        rate(t, y) = t == 1.37 ? next * p[2] - a * y : _ode_odd_inside(t, [y], p[2], Val(kind))[1]
+        shrink = sum(exp.(-a .* (ts .- p[1])))
+        @test got.value == sum(states)
+        @test got.dp[1] ≈ -shrink * rate(p[1], u[1]) rtol=3e-6
+        for i in eachindex(ts)
+            @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
         end
     end
     @testset "no slope at the start" begin
@@ -516,6 +539,19 @@ end
                 count[]
             end
             @test calls[1] == calls[2]
+        end
+        # One for the slope and at most one more to check it, if the function is smooth.
+        @testset "the slope of an output takes at most two calls" begin
+            ext, count = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt), Ref(0)
+            rhs!(du, u, p, s) = (count[] += 1; du[1] = cos(50s) - u[1]; nothing)
+            prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [0.0], (0.0, 1.0), Float64[])
+            calls = map((3, 23)) do n
+                count[], times = 0, collect(range(0.1, 1.0; length = n))
+                SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, times, 10000, 0.0, 1.0);
+                    saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
+                count[]
+            end
+            @test 20 <= calls[2] - calls[1] <= 40
         end
     end
     @testset "ordinary Reverse, including all times" begin
