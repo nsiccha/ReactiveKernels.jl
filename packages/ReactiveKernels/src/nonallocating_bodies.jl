@@ -1106,7 +1106,8 @@ function _body_reached!(reached::Set{Int}, ex, origins, env)
         _update_bits_type(T) || union!(reached, get(origins, ex, (_BODY_INPUT,)))
     elseif !(ex isa LineNumberNode || ex isa QuoteNode)
         T = _update_expr_type(ex, env)
-        T isa DataType && (isbitstype(T) || T <: Type) || push!(reached, _BODY_INPUT)
+        T isa DataType && (isbitstype(T) || T <: Type) || _type_value(T) !== nothing ||
+            push!(reached, _BODY_INPUT)
     end
     reached
 end

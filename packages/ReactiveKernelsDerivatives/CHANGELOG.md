@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.21
+
+- **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
+  a field declared with an abstract type, such as `w::AbstractVector{Float64}`, and the array in the
+  field has a method that writes into an array the kernel reads. The gradient now looks at the
+  type in such a field when it is called, and stops with a `GradientError` that names the call,
+  or its line in the cell of a plate, and the type. It asks once for each type. An array or a number of
+  a package can be refused where nothing is written: put one of Julia's there, such as
+  `collect(w)`. Declaring the field with its full type, or with a type parameter of the struct,
+  helps only where `gradient_kernel` accepts that type.
+  Not found are an array that a helper takes out of a list or a dictionary, a string of a
+  package's own type, and a method that is defined after a call with the same type was taken.
+- **Fixed, wrong gradient without an error:** a helper calls Julia's `x in v`, the entries of `v` are
+  of a type such as `Union{A{T},B{T}} where T`, and your own `==` writes into `x`. `gradient_kernel`
+  now refuses the call, as it did for `Union{A{Float64},B{Float64}}`. It also refuses it where your
+  method only reads.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
 ## 0.1.19
 
 - `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with

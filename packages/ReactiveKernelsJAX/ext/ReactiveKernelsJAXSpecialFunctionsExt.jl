@@ -88,7 +88,7 @@ _python_float_tuple(u) = "(" * join((repr(Float64(c)) for c in u), ", ") * (leng
 # The expansion runs from order 25 through U_12, the series below that order
 # up to x = 30 with 64 terms: relative error at most about 4e-13 against
 # SciPy over orders 0 to 1000 and x from 1e-8 to 1e7.
-_HELPERS["_rk_besselix"] = """
+_HELPERS["_rk_besselix_value"] = """
 _RK_DEBYE_U = (
 """ * join(("    " * _python_float_tuple(u) * "," for u in ReactiveKernels._debye_polynomials(12)), "\n") * """
 
@@ -148,8 +148,7 @@ def _rk_besselix_nonnegative(nu, x):
                                _rk_besselix_shifted(jnp.where(shifted, nu, 0.0), jnp.where(shifted, x, 31.0))))
 
 
-@jax.custom_jvp
-def _rk_besselix(nu, x):
+def _rk_besselix_value(nu, x):
     # SpecialFunctions.besselix(nu, x) = exp(-|x|) I_nu(x), elementwise. An
     # integer order may be negative (I_-n = I_n) and so may x
     # (I_n(-x) = (-1)^n I_n(x)); a negative non-integer order is NaN here, and
@@ -161,44 +160,43 @@ def _rk_besselix(nu, x):
     odd = integer & (jnp.mod(order, 2.0) == 1.0)
     sign = jnp.where(x < 0, jnp.where(integer, jnp.where(odd, -1.0, 1.0), jnp.nan), 1.0)
     return jnp.where(order < 0, jnp.nan, sign * value)
-
-
-def _rk_besselix_jvp(primals, tangents):
-    # d/dx exp(-|x|) I_nu(x) = exp(-|x|) (I_nu'(x) - sign(x) I_nu(x)), with
-    # I_nu' = (I_(nu-1) + I_(nu+1)) / 2, or I_(nu+1) + (nu / x) I_nu for a
-    # non-integer order below 1. The order has no derivative: one is NaN, as
-    # Julia's derivative rule (DiffRules) gives.
-    nu, x = primals
-    dnu, dx = tangents
-    nu, x = jnp.broadcast_arrays(jnp.asarray(nu, dtype=jnp.float64), jnp.asarray(x, dtype=jnp.float64))
-    y = _rk_besselix(nu, x)
-    out = jnp.zeros_like(y)
-    if not isinstance(dx, jax.custom_derivatives.SymbolicZero):
-        recurrence = (nu == jnp.round(nu)) | (jnp.abs(nu) >= 1.0)
-        nr = jnp.where(recurrence, nu, 1.5)
-        ns = jnp.where(recurrence, 0.5, nu)
-        xs = jnp.where(recurrence | (x == 0), 1.0, x)
-        derivative = jnp.where(recurrence, 0.5 * (_rk_besselix(nr - 1.0, x) + _rk_besselix(nr + 1.0, x)),
-                               jnp.where(x == 0, jnp.inf, _rk_besselix(ns + 1.0, x) + ns / xs * _rk_besselix(ns, x)))
-        out = out + (derivative - jnp.sign(x) * y) * dx
-    if not isinstance(dnu, jax.custom_derivatives.SymbolicZero):
-        out = out + jnp.nan * dnu
-    return y, out
-
-
-_rk_besselix.defjvp(_rk_besselix_jvp, symbolic_zeros=True)
 """
-_HELPERS["_rk_besseli"] = """
-def _rk_besseli(nu, x):
-    # SpecialFunctions.besseli(nu, x) = exp(|x|) besselix(nu, x), elementwise.
-    # sign(x)*x has the same value as abs(x), with slope zero at zero,
-    # matching the scaled function's sign convention so the cusp cancels.
-    return jnp.exp(jnp.sign(x) * x) * _rk_besselix(nu, x)
-"""
+
+# `besselix` and its slope in x as one graph, whose adapter `scalar_derivative_rule`
+# generates. The joint recipe calls `besselix`, which is this rule in the module, for the
+# value and the slope, so every higher derivative comes from the same recurrence, not
+# from the arithmetic of the value, which has no slope at zero:
+# I_nu' = (I_(nu-1) + I_(nu+1)) / 2, or I_(nu+1) + (nu / x) I_nu for a non-integer
+# order below 1. The order has no derivative: one is NaN, as Julia's rule gives.
+_besselix_value(nu, x) = SpecialFunctions.besselix(nu, x)
+_jax_elementwise(::typeof(_besselix_value)) = "_rk_besselix_value" => _HELPERS["_rk_besselix_value"]
+ReactiveKernels.@_record_source function _besselix_joint(nu, x)
+    value = SpecialFunctions.besselix(nu, x)
+    if (nu == round(nu)) | (abs(nu) >= 1)
+        slope = 0.5 * (SpecialFunctions.besselix(nu - 1, x) + SpecialFunctions.besselix(nu + 1, x))
+    elseif x == 0
+        slope = Inf
+    else
+        slope = SpecialFunctions.besselix(nu + 1, x) + nu / x * value
+    end
+    return value, slope - sign(x) * value
+end
+@kernel _besselix_graph(nu::Real, x::Real) = begin
+    value::Float64 = _besselix_value(nu, x)
+    @recipe (value, slope::Float64) = _besselix_joint(nu, x)
+    order_slope::Float64 = NaN
+    return value, slope, order_slope
+end
+const _besselix_rule = ReactiveKernels.scalar_derivative_rule(_besselix_graph; primal = :value,
+    partials = (nu = :order_slope, x = :slope), name = :besselix)
+# sign(x)*x has the value of abs(x), with slope zero at zero, as the scaled
+# function's slope takes it, so the cusp cancels.
+ReactiveKernels.@_record_source _besseli_scaled(nu, x) =
+    exp(sign(x) * x) * SpecialFunctions.besselix(nu, x)
 
 for (f, literal, host, helper) in
-        ((SpecialFunctions.besseli, ("jsp.i0", "jsp.i1"), "ssp.iv", "_rk_besseli"),
-         (SpecialFunctions.besselix, ("jsp.i0e", "jsp.i1e"), "ssp.ive", "_rk_besselix"))
+        ((SpecialFunctions.besseli, ("jsp.i0", "jsp.i1"), "ssp.iv", _besseli_scaled),
+         (SpecialFunctions.besselix, ("jsp.i0e", "jsp.i1e"), "ssp.ive", _besselix_rule))
     @eval function _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
         length(args) == 2 || ReactiveKernelsJAX._jax_error("`", $f, "` with ", length(args),
                                                         " arguments")
@@ -209,10 +207,10 @@ for (f, literal, host, helper) in
         if ctx.host !== nothing || all(a -> a.static, args)
             return _jax_result($f, args, $host * "(" * _jax_args(args) * ")")
         end
-        ReactiveKernelsJAX._jax_helper!(ctx, "_rk_besselix", _HELPERS["_rk_besselix"])
-        $helper == "_rk_besselix" || ReactiveKernelsJAX._jax_helper!(ctx, $helper, _HELPERS[$helper])
-        _jax_result($f, args, $helper * "(" * _jax_args(args) * ")")
+        nothing
     end
+    @eval _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
+        ReactiveKernelsJAX._jax_call(ctx, $helper, args)
 end
 
 # The regularized incomplete beta and gamma functions return their complement too.

@@ -117,6 +117,10 @@ end
 _readonly_callee(f::GlobalRef) = isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
 _readonly_callee(f::QuoteNode) = f.value
 _readonly_callee(f) = f
+# Julia 1.14 names a global in optimized code by the binding as it was inferred.
+@static if isdefined(Core.Compiler, :partition_singleton)
+    _readonly_callee(f::Core.BindingPartition) = Core.Compiler.partition_singleton(f)
+end
 
 _readonly_method_instance(mi::Core.MethodInstance) = mi
 _readonly_method_instance(ci) = ci.def  # A `CodeInstance`, from Julia 1.12.

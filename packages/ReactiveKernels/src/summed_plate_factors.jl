@@ -1079,8 +1079,10 @@ end
 # error from subnormal cell squares by ordinary relative rounding error.
 # Checking only the sum would miss many subnormal squares summing to normal.
 # A wider sum or factor cannot certify the precision of a narrower power.
-@inline _plate_square_sum_usable(partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
+@inline _plate_square_sum_usable(partial::AbstractFloat, count) =
     isfinite(partial) && partial >= count * floatmin(partial)
+@inline _plate_square_sum_usable(partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
+    _plate_square_sum_usable(partial, count)
 @inline _plate_square_sum_usable(partial, count, term, factor) = false
 
 # The base expression of a cell square (`t^2`, `literal_pow(^, t, Val(2))`,
@@ -1512,6 +1514,11 @@ _spf_produced(ex::Expr) = ex.head === :block && _any_of(ex.args) do a
     name isa Symbol && occursin(_spf_mark() * "_count", String(name))
 end
 
+# A weighted fit can refuse its total because a shared addend cancels
+# against the squares. Taking the addend out of the fallback loop again
+# would lose the very same cancellation. Keep this arm's cell arithmetic.
+const _LS_WEIGHTED_ROWS = LineNumberNode(0, Symbol("#weighted-rows"))
+
 # `arguments` are the names the body's function takes.
 function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing, arguments = ())
     _simplify() && !_footprint_recording() || return body
@@ -1520,7 +1527,8 @@ function _lower_summed_plate_factors_native(body::Expr, ops, recipes = nothing, 
     _index_run_replace(body) do ex
         # A loop this pass already rewrote keeps its own loop in the fallback:
         # a fresh node stops the descent, so the pass is idempotent.
-        _spf_produced(ex) && return Expr(ex.head, ex.args...)
+        (_spf_produced(ex) || (_is_ls_arm_block(ex) && length(ex.args) >= 2 &&
+            ex.args[2] == _LS_WEIGHTED_ROWS)) && return Expr(ex.head, ex.args...)
         ex.head === :let || return ex
         replacement = _spf_plate(ex, ops, recipes, visible)
         replacement === nothing ? ex : replacement

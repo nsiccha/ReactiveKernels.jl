@@ -126,6 +126,7 @@ const ASKED_BEFORE = ASKED[]
 @kernel shifts(x::Float64) = begin; a::Float64 = up(x); b::Float64 = down(x); y::Float64 = a - 10b; end
 @kernel beside_sin(x::Float64) = begin; a::Float64 = sin(x); b::Float64 = tenfold(x); y::Float64 = a - 10b; end
 @kernel goes_up(x::Float64) = begin; y::Float64 = up(x); end
+@kernel goes_up_too(x::Float64) = begin; y::Float64 = up(x); end
 @kernel goes_down(x::Float64) = begin; y::Float64 = down(x); end
 @kernel untyped_up(x::Float64) = begin; a = up(x); y::Float64 = 2a; end
 @kernel calls_shifts(x::Float64) = begin; y::Float64 = shifts(x); end
@@ -147,6 +148,9 @@ const ASKED_BY_DEFINITIONS = ASKED[] - ASKED_BEFORE
     calls(kernel, f) = count(r -> ReactiveKernels._kernel_operation_identity(r) === f, kernel.graph.recipes)
     @test calls(calls_twice, up) == 1
     @test calls(calls_both, up) == calls(calls_both, down) == 1
+    # Two definitions of `y` that differ only in such a callable are two definitions.
+    @test_throws "cannot merge kernels that compute one value differently" merge(goes_up, goes_down)
+    @test prepare(merge(goes_up, goes_up_too))(0.7) ≈ 1.7
     same(a, b) = ReactiveKernels._kernel_same_operation(a, b)
     @test same(up, Shift(1.0)) && !same(up, down) && !same(sin, tenfold)
     @test same(Vector{T} where T<:Real, Vector{S} where S<:Real)
