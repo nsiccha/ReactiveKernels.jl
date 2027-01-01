@@ -1,23 +1,34 @@
 # Changelog
 
-## 0.1.71
+## 0.1.75
 
 - **Fixed, wrong values:** in a plate inside a plate's cell, a row of one entry beside a longer
   row repeats its entry, as in Julia. The module took the length of the first row: `:groups`
   and `:padded` summed too few entries without an error, and `:chains` and `:rounds` stopped
-  where such rows were joined. Rows of other different lengths now raise an error where the
-  plate runs, as in Julia.
-- **Fixed, wrong values:** `scan` over rows of different lengths raises Julia's
-  `DimensionMismatch` in `:groups` and `:padded`, which gave a number for the shorter length.
-  Where the row lengths are prepared data, `prepare_data` decides both, and a call checks
-  nothing. Export a module again to have this.
-- A module exported without `data = ...` cannot know its row lengths before a call, so a plate
-  or a `scan` over two or more rows of a cell now compares them in every call, as a dotted call
-  over such rows did before. With `runtime_checks = :nan` or `:checkify`, such a module
-  therefore needs the JAX fork that `jax_requirements` names, and raises an `ImportError` on a
-  JAX release. Bind the rows with `data = ...` to avoid both.
+  where such rows were joined. Export a module again to have this.
+- **Fixed, wrong values:** rows that Julia refuses together raise its `DimensionMismatch` where
+  their lengths are bound with `data = ...`: a plate over rows of other different lengths, and a
+  `scan` over rows of different lengths. They gave a number in `:groups` and `:padded`.
+  `prepare_data` decides this, and a call checks nothing.
+- Without bound lengths, a module cannot refuse such rows before a call, and it does not compare
+  them in a call, which would make every call slower. In `:padded` they now read as `NaN` in a
+  plate and a `scan`, which gave a number before. Whole numbers have no `NaN` and still give a
+  number, and so does a `scan` in `:chains` and `:rounds`. Bind the rows with `data = ...` to get the
+  error. A dotted call over such rows still compares them in every call, as before.
+- A plate of this kind takes up to 6% longer without bound data, about 2 us per call for 200
+  short rows. A `scan` is as fast as before.
 
-## 0.1.70
+## 0.1.74
+
+- **Fixed:** a failed check in a selected read of a partitioned density reaches your `checkify`, and
+  only in the chain where it failed. This concerns reads whose branch depends on the parameters, and
+  units with unequal numbers of rows. With `runtime_checks = :checkify` such a module did not
+  compile, with or without a gradient ("Cannot abstractly evaluate a checkify.check which was not
+  functionalized"). With `:debug_check` the failure was lost without a message. It does not matter
+  whether `checkify` is inside or outside the gradient. Without `checkify`, a `:debug_check` module
+  still compiles as if it had no checks. Regenerate affected modules.
+
+## 0.1.73
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's
   compiler merges such a product with the sum that reads it and rounds once, which gave `NaN`
@@ -31,7 +42,39 @@
   to have this.
 - **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
   check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 to
-  0.1.69 gives the same numbers with the slower solver and a warning. Export it again.
+  0.1.72 gives the same numbers with the slower solver and a warning. Export it again.
+
+## 0.1.72
+
+- **Fixed, wrong value without an error:** `jax_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs, and reads a name among them when Julia does. It matters where a later
+  operand gives the name another value. In `n < (n = 9.0; 5.0) < 10.0`, Julia compares the new `n` with 5
+  before 1.14, and the old one from 1.14 on. In `0.0 < m < (m = 50.0; 3.0) < 9.0`, it compares the new `m` with
+  3 before 1.14, and the old one from 1.14 on. The module took the old value in both, on every version.
+
+## 0.1.71
+
+- **Fixed:** on Julia 1.10, loading a package such as CategoricalArrays or DataStructures after an export
+  discarded up to 74 compiled functions of `jax_source`, since 0.1.66. Julia compiled them again when they
+  were next needed. It is none now. ReactiveKernels 0.2.536 repairs the same fault in the core. The
+  generated modules are unchanged.
+
+## 0.1.70
+
+- **Fixed, wrong values:** a slice with fixed ends of rows that a `plate` computes, as in
+  `z[1:4]` of three rows, raises `BoundsError` for an end outside the rows. Before, the module
+  computed with the rows that there are, also under `jax.jit`. In a plate's cell, `rows[1:4]` of
+  a group with three rows counted the group's padding as a fourth. Regenerate affected modules.
+- **Fixed, wrong values:** a slice whose ends are data, as in `a[1:k]` of prepared rows, `z[1:k]`
+  of a plate's rows, or `A[:, 1:k]` of a matrix, raises `BoundsError` for an end outside the
+  array, and is empty for a stop before its start. Before, a negative stop selected other
+  entries and one too large was cut off. As before, JAX needs such ends as constants, or the
+  module without `jax.jit`. Slices of a vector and of rows from `map` have no such limit.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with a slice whose ends are
+  data, or with a slice of a group's rows, has a check and so needs our JAX fork. Fixed
+  ends of other rows are checked while JAX traces, which needs no fork.
+- **Fixed:** such a slice with a start or an end that is computed, as in `a[j:k]` or `a[1:k-1]`,
+  works under `jax.jit` where `j` and `k` are constants. Before, JAX stopped.
 
 ## 0.1.69
 

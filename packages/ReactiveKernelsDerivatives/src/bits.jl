@@ -254,6 +254,11 @@ of_the_author_inside(T) = any(named_in(T, Any[], true)) do N
     of_the_author(N) || Base.isType(N) && of_the_author_inside(named_type(N))
 end
 """
+Whether `T` is one of `types`. On Julia 1.14.0-rc2 `T in types` fails for a type that leaves a parameter open
+and is no `DataType`, such as `Type{A{W}}`, `Union{A{W},Int}` or the `A{W}` of an `A{W,T}`.
+"""
+is_among(T, types) = any(X -> X == T, types)
+"""
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
 a closure names in its type what it holds.
 """
@@ -264,8 +269,7 @@ function named_in(T, found = Any[], fields = false)
     T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found, fields)
     # No value has the type `Union{}`, which stands in the type of empty keywords, and it is below
     # every other type: asked whether it may be a function, it would say yes.
-    # `T in found` fails on Julia 1.14.0-rc2 for a `Type{A{T}}` that leaves `T` open.
-    T isa Type && T !== Union{} && !any(X -> X == T, found) || return found
+    T isa Type && T !== Union{} && !is_among(T, found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
     # `Union{A{T},B{T}} where T`

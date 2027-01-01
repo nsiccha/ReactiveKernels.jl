@@ -162,7 +162,7 @@ _jax_chain_key(ctx, v) = _jax_rows_key(ctx, v.extent::String)
 # The rows that a compact plate computes, with one length for each of its cells. `value`
 # has the lengths of one argument, which can have one entry.
 function _jax_chain_lengths(ctx, value, inputs, mapped)
-    shapes = unique(_py_atom(_jax_mapped_array(v)) * ".shape[:1]" for (v, m) in _zip(inputs, mapped) if m)
+    shapes = _unique(_py_atom(_jax_mapped_array(v)) * ".shape[:1]" for (v, m) in _zip(inputs, mapped) if m)
     (isempty(value.extent) || length(shapes) == 1) && return value
     lengths = _jax_repeat_rows!(ctx, value.extent, "jnp.broadcast_shapes(" * join(shapes, ", ") * ")")
     _PyVal(value.code, value.T, value.static, lengths)
