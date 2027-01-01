@@ -70,6 +70,12 @@ one_after_the_other(z) = (s = 0.0; @simd for x in z; s += x; end; @simd for x in
 loop_in_it(z) = (s = 0.0; @simd for x in z; for k in 1:2; s += x * k; end; end; s)
 only_counts(z) = (n = 0; @simd for _ in z; n += 1; end; n)
 over_both(z) = (A = z * z'; s = 0.0; @simd for i in CartesianIndices(A); s += A[i] * i[1]; end; s)
+# Loops whose value, `nothing`, is kept: Julia 1.14 lowers these in another way.
+in_bounds_in_a_loop(z) = (s = 0.0; for i in 1:2; @inbounds for x in z; s += i * x; end; s *= 2; end; s)
+in_bounds_twice(z) = (s = 0.0; @inbounds for x in z; s += x; end; @inbounds for x in z; s *= x; end; s)
+in_bounds_over_two(z) = (s = 0.0; @inbounds for i in 1:2, x in z; s += i * x; end; s)
+ends_an_arm(z, c) = c > 0 ? (for i in 1:length(z); z[i] = c; end) : c
+named_value(z) = (s = 0.0; y = for x in z; s += x; end; y === nothing ? s : -s)
 const Z = [0.5, -2.0, 1.5]
 const WHOLE = collect(1.0:40.0)
 const TAKEN = [
@@ -85,6 +91,8 @@ const TAKEN = [
     (chosen_in_several, (Z,), 2), (named_again, (Z,), 3), (two_of_one_name, (Z,), 2),
     (at_once, (WHOLE,), 1), (at_once, (Float64[],), 1), (at_once_in_bounds, (WHOLE,), 1), (independent, (WHOLE,), 1),
     (at_once_in_a_loop, (WHOLE,), 2), (two_at_once, (WHOLE,), 1), (one_after_the_other, (WHOLE,), 2),
+    (in_bounds_in_a_loop, (Z,), 2), (in_bounds_twice, (Z,), 2), (in_bounds_over_two, (Z,), 2),
+    (ends_an_arm, (zeros(3), 2.0), 1), (ends_an_arm, (zeros(3), -2.0), 1), (named_value, (Z,), 1),
     (loop_in_it, (WHOLE,), 2), (only_counts, (WHOLE,), 1), (over_both, (WHOLE,), 1),
 ]
 
@@ -93,6 +101,7 @@ stops(z) = (s = 0.0; for x in z; x < 0 && break; s += x; end; s)
 one_name(z) = (s = 0.0; for x in z, x in 1:3; s += x; end; s)
 stops_both(z) = (s = 0.0; for x in z, y in z; y < x && break; s += y; end; s)
 stops_inside(z) = (s = 0.0; for x in z; for y in z; y < x && break; s += y; end; end; s)
+stops_in_bounds(z) = (s = 0.0; @inbounds for x in z; x < 0 && break; s += x; end; s)
 returns(z) = (for x in z; x < 0 && return x; end; 0.0)
 tries(z) = (s = 0.0; for x in z; try; s += sqrt(x); catch; s = -1.0; end; end; s)
 tries_alone(x) = try; sqrt(x); catch; -1.0; end
@@ -115,7 +124,7 @@ kept_in_the_outer(z) = (s = 0.0; for x in z; local y; for (k, w) in enumerate(z)
 while_in_a_for(z) = (s = 0.0; for x in z; while s < x; s += 1; end; end; s)
 const REFUSED = [
     (counted, (5,)), (stops, (Z,)), (stops_inside, (Z,)), (returns, (Z,)), (tries, (Z,)), (tries_alone, (2.0,)),
-    (stops_both, (Z,)), (one_name, (Z,)), (marked, (5,)), (marked_in_a_for, (Z,)), (marked_over_another, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
+    (stops_in_bounds, (Z,)), (stops_both, (Z,)), (one_name, (Z,)), (marked, (5,)), (marked_in_a_for, (Z,)), (marked_over_another, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
 ]
 # Read by name: `y` would have to be set in front of the loop.
 const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,)), (kept_at_once, (Z,))]
