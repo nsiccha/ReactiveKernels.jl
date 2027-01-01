@@ -116,6 +116,19 @@ Values and derivatives agree with the per-row plate to rounding. Binding can
 improve accuracy when a large common offset in the response and the location
 would otherwise cost digits in each residual.
 
+In two cases that rounding is visible:
+
+- **Nearly dependent columns.** With an intercept beside the calendar years
+  2024 to 2025, values and derivatives from the statistics keep about 11
+  correct digits, and with two columns that differ by `1e-8` of their size
+  about 7. `bound_statistics = false` reads the rows, which can keep up to
+  two digits more.
+- **A scale below about `1e-13` of the largest term of the mean.** With a few
+  hundred rows, rounding can then change the log density by 0.01 or more.
+  Binding rounds an offset or a computed column, such as `x / 3` in
+  `a .+ (b / 3) .* x`, once per row, and the per-row plate rounds the mean in
+  each call, so the two can differ. In general neither is more accurate.
+
 The design can be computed from bound data in any form: `sin.(x .* transpose(v))`,
 `[sin(e * f) for e in x, f in v]` and the `stack` of a `plate` over the rows store
 the same statistics. Where the rows of a table of the last two forms are read
