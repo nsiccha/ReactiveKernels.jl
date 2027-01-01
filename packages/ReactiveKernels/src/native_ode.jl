@@ -147,6 +147,10 @@ function _native_ode_steps_to_outputs end
 # extension explains why.
 function _native_ode_controller end
 
+# The algorithm an entry solves with from the state `u0`, for what depends on the
+# state's length and numbers.
+function _native_ode_algorithm end
+
 # The way that an output's state moves with the output's own time: the time `d` past the
 # output, which is zero, times the `rate` of the state. A state without a slope has the
 # rate `NaN`. Its value must stay, and a loss that does not read it must not get that

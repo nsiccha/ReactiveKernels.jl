@@ -1,7 +1,7 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, _rate_times, ODESolveFailure, _require_loaded_enzyme_repairs
+    _native_ode_controller, _native_ode_algorithm, _rate_times, ODESolveFailure, _require_loaded_enzyme_repairs
 using ReactiveKernels: EnzymeCore
 using SciMLBase
 using SciMLSensitivity: ForwardDiffSensitivity
@@ -14,6 +14,7 @@ _name(alg) = string("native ", nameof(typeof(alg)))
 # count independent of how many outputs are requested; ending a step at each
 # output multiplies it on a dense output grid.
 _native_ode_steps_to_outputs(::SciMLBase.AbstractODEAlgorithm) = false
+_native_ode_algorithm(alg::SciMLBase.AbstractODEAlgorithm, u0) = alg
 
 # Owned solver adapter: the numerical integration and its history remain the
 # wrapped algorithm's. Stepping explicitly keeps each output budget in local
@@ -367,8 +368,8 @@ end
 # `type_stability = :error` refuse it (snag preparing-the-de-e74275a6). FBDF
 # keeps the solver's default; its extension says why.
 SciMLBase.__init(prob::ODEProblem, budget::OutputBudget; kwargs...) =
-    SciMLBase.__init(prob, budget.alg; controller = _native_ode_controller(budget.alg),
-        kwargs...)
+    SciMLBase.__init(prob, _native_ode_algorithm(budget.alg, prob.u0);
+        controller = _native_ode_controller(budget.alg), kwargs...)
 
 # A solve the method cannot complete from valid inputs is a numerical failure
 # (`ReactiveKernels.ODESolveFailure`), distinct from invalid input and from

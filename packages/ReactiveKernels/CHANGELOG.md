@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.515
+
+- `rk_ode_bdf_tol` returns no wrong states any more where an implicit step has a
+  singular Newton matrix. That step left the state where it was and counted as solved.
+  It is now repeated with a smaller length. This needs a solution that starts as a
+  straight line, as `y = t` for `y' = 3 - 2y / t`, and a growth rate that is exactly
+  one divided by the length of a step. All other solves are the same.
+  Loading the solver needs LinearSolve 3.75 or later, which OrdinaryDiffEqBDF loads.
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slope in an
+  output time between the start and the last output where the right-hand side has
+  another value at that one time than beside it, as a wrong number filled in for
+  `0/0`. The slope was that number, without an error. At a jump the value that the
+  right-hand side has there stays.
+- Where it has no value at such an output, but bends there like `sqrt(abs(t - c))`,
+  the slope is now the limit from both sides instead of `NaN`.
+
 ## 0.2.514
 
 - Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slopes in

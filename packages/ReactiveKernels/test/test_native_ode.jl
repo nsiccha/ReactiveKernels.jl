@@ -95,6 +95,9 @@ end
 _ode_path(t, u, k, c) = [k * (t / t + (u[1] - t)^2 / (t^2 + (u[1] - t)^2))]
 # Any slope fits at t = 0; the path has the slope it came with.
 _ode_ray(t, u, k, c) = [k * u[1] / t]
+# The solution from y = t stays there. Its slope is 1 at the start and beyond, so the
+# first step can go straight to an output.
+_ode_centre(t, u, k, c) = [t == 0 ? 1.0 : 1 + k * (1 - u[1] / t)]
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -517,6 +520,26 @@ end
         got = _ode_saved_gradient(solve, f, [y0], [-1.0, 1.0], ts, nothing)
         @test given ? isapprox(got.dt[2], slope; rtol = 3e-6) : isnan(got.dt[2])
         given && @test got.du[1] ≈ -sum(ts) rtol=3e-6
+    end
+    # With k = 2 the implicit step from -1 to -0.5 has the Newton matrix zero.
+    @testset "a step whose Newton matrix is singular, $k" for k in (1.0, 2.0, 3.0, 4.0)
+        u, p, ts = [-1.0], [-1.0, k], [-0.5]
+        got = _ode_saved_gradient(solve, _ode_centre, u, p, ts, nothing)
+        @test got.value == _ode_saved_loss(solve, _ode_centre, u, p, ts, nothing)
+        @test got.value ≈ -0.5 rtol=1e-6
+        # Another start state leaves `y = t` as `(t0 / t)^k`.
+        @test got.du[1] ≈ 2^k rtol=1e-5
+        @test got.dp ≈ [-2^k, 0] rtol=1e-5
+        @test got.dt[1] ≈ 1 rtol=1e-5
+        # Through zero, where errors grow without limit, a solve is right or fails.
+        ts = [-0.5, 0.0, 0.6, 1.0]
+        out = try
+            solve(_ode_centre, u, -1.0, ts, 1e-9, 1e-9, 10000, k, nothing)[:, 1]
+        catch err
+            err isa ReactiveKernels.ODESolveFailure || rethrow()
+            ts
+        end
+        @test out ≈ ts atol=1e-5
     end
     @testset "an output that falls on the start" begin
         # On the solver's own scale the first time is zero.
