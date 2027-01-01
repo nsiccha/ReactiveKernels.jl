@@ -6686,11 +6686,17 @@ const _LazyArray = Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,Linea
 # - an `Array` of another float type, `p::Vector{Float32} = x + w`. The step that
 #   computes `x + w` then has a name of its own, and the conversion of its entries
 #   is a broadcast, which joins a loop as any other does (`_nonalloc_joined_loops!`).
+#   A dotted `x .* w .+ 1` that no step has stored is converted in the same broadcast.
 # Other conversions stay as they are: of other entries, which may throw, and those
 # that a package's array defines itself.
 function _nonalloc_convert_declared!(prog, types, constants, body)
     declared = _nonalloc_typed_locals(body)
-    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) || return body
+    # The declaration of a broadcast is spelled out where it is assigned, and its local has
+    # no type any more (`_lower_cell_arrays_native`, `_nonalloc_declared_broadcast!`).
+    as = GlobalRef(@__MODULE__, :_cell_array_as)
+    spelled(value) = Meta.isexpr(value, :call, 3) && first(value.args) == as
+    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) ||
+        any(st -> Meta.isexpr(st, :(=), 2) && spelled(st.args[2]), body.args) || return body
     definitions = _nonalloc_table_definitions(body)
     assigned = Dict{Symbol,Int}()
     _index_run_visit(body) do ex
@@ -6706,24 +6712,40 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
         j !== nothing && prog.caches[j] isa Base.RefValue && return _nonalloc_slot_value(eltype(prog.caches[j]))
         _nonalloc_static_type(x, types, definitions, constants, prog.ops)
     end
-    as = GlobalRef(@__MODULE__, :_cell_array_as)
     statements = Any[]
     assign!(name, value) = push!(statements, Expr(:(=), name, value))
+    counts = _program_symbol_counts(body; declarations = false)
+    # The broadcast `bc` of the statement before, `value = _cell_array_broadcast(bc)`, which
+    # goes if nothing but the declaration reads `value`.
+    function lazy!(value)
+        before = isempty(statements) ? nothing : last(statements)
+        value isa Symbol && Meta.isexpr(before, :(=), 2) && first(before.args) === value &&
+            counts[value] == 2 && Meta.isexpr(before.args[2], :call, 2) &&
+            first(before.args[2].args) == GlobalRef(@__MODULE__, :_cell_array_broadcast) || return nothing
+        last(pop!(statements).args[2].args)
+    end
     for st in body.args
         target, value = Meta.isexpr(st, :(=), 2) ? st.args : (nothing, nothing)
-        # The declaration of a broadcast is spelled out (`_nonalloc_declared_broadcast!`).
-        spelled = Meta.isexpr(value, :call, 3) && first(value.args) == as
-        spelled && (value = last(value.args))
-        D = target isa Symbol && _symbol_haskey(declared, target) && get(assigned, target, 0) == 1 ?
-            last(declared[target]) : nothing
+        D = nothing
+        named = spelled(value)
+        if target isa Symbol && get(assigned, target, 0) == 1
+            D = named ? value.args[2] : _symbol_haskey(declared, target) ? last(declared[target]) : nothing
+        end
+        named && (value = last(value.args))
         T = D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) &&
             (value isa Symbol || Meta.isexpr(value, :call)) ? value_type(value) : nothing
         if !(T isa DataType && isconcretetype(T) && T <: AbstractArray && ndims(T) == ndims(D))
             push!(statements, st)
-        elseif T <: _LazyArray && eltype(T) === eltype(D) && value isa Expr && !spelled
+        elseif T <: _LazyArray && eltype(T) === eltype(D) && value isa Expr && !named
             assign!(target, _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), value))
-        elseif T <: Array{<:Base.IEEEFloat} && D <: Array{<:Base.IEEEFloat} && T !== D && ndims(D) > 0
-            if value isa Expr
+        elseif T <: Union{Array{<:Base.IEEEFloat},_CellBroadcast{<:Base.IEEEFloat}} &&
+                D <: Array{<:Base.IEEEFloat} && eltype(T) !== eltype(D) && ndims(D) > 0
+            if T <: _CellBroadcast
+                # The broadcast was not stored: its entries are converted where they are computed.
+                bc = named && !_nonalloc_wide_type(T.parameters[3]) ? lazy!(value) : nothing
+                bc === nothing && (push!(statements, st); continue)
+                value = bc
+            elseif value isa Expr
                 computed = gensym(:declared_value)
                 types[computed] = T
                 assign!(computed, value)

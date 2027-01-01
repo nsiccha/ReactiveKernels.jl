@@ -497,6 +497,91 @@ _converted_bytes(k::K, args::Vararg{Any,N}) where {K,N} = (k(args...); k(args...
     @test result !== u && (result[1] = 9.0; u[2] === 2.0)
 end
 
+# A declaration that changes one float type into another fills an array that is used
+# again, in the loop of the steps and sums beside it.
+const _Singles, _Doubles = Vector{Float32}, Vector{Float64}
+_float_conversions = Any[]
+@kernel _float_step(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x + w
+    r = (sum(x .* w), p)
+end
+push!(_float_conversions, (_float_step, (x, w) -> (sum(x .* w), _Singles(x + w))))
+@kernel _float_dotted(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x .* w .+ 1
+    r = (sum(p), p)
+end
+push!(_float_conversions, (_float_dotted, (x, w) -> (p = _Singles(x .* w .+ 1); (sum(p), p))))
+@kernel _float_two(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x - w
+    q::_Singles = 2 .* x .+ w
+    r = (p, q)
+end
+push!(_float_conversions, (_float_two, (x, w) -> (_Singles(x - w), _Singles(2 .* x .+ w))))
+@kernel _float_back(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x
+    q::_Doubles = p
+    r = (q .+ w, p)
+end
+push!(_float_conversions, (_float_back, (x, w) -> (_Doubles(_Singles(x)) .+ w, _Singles(x))))
+@kernel _float_matrix(x::_Doubles, w::_Doubles) = begin
+    A = x .* w'
+    B = x .+ w'
+    P::Matrix{Float32} = A + B
+    r = (sum(P), P)
+end
+push!(_float_conversions, (_float_matrix, (x, w) -> (P = Matrix{Float32}(x .* w' + (x .+ w')); (sum(P), P))))
+# These stay Julia's: whole numbers can throw, and a name with two values has two arrays.
+@kernel _whole_step(x::_Doubles, w::_Doubles) = begin
+    p::Vector{Int} = x + w
+    r = (sum(p), p)
+end
+@kernel _float_twice(x::_Doubles, w::_Doubles, again::Bool) = begin
+    r = begin
+        local p::_Singles = x .* w .+ 1
+        first_value = p
+        again && (p = x - w)
+        (first_value, p)
+    end
+end
+# The kernel's last result comes back as an argument, which a later step reads too.
+@kernel _float_given(x::_Doubles, w::_Singles) = begin
+    p::_Singles = x .+ w
+    q = p .* w
+    r = (p, q, sum(q))
+end
+_same_floats(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(_same_floats, a, b))
+_same_floats(a::AbstractArray, b::AbstractArray) = typeof(a) === typeof(b) && a == b
+_same_floats(a::T, b::T) where {T<:AbstractFloat} = isapprox(a, b; rtol = 1e3eps(T))
+_same_floats(a, b) = a === b
+@testset "nonallocating: a typed local of another float type is filled again" begin
+    points(n) = (Float64[sin(3.0i) + 2 for i in 1:n], Float64[cos(7.0i) for i in 1:n])
+    for (spec, plain) in _float_conversions
+        k = prepare_nonallocating(spec, points(4)...; want = :r)
+        for n in (4, 300, 4, 1, 0)
+            x, w = points(n)
+            @test _same_floats(k(x, w), plain(x, w))
+            @test _same_floats(k(2 .* x, w), plain(2 .* x, w))
+        end
+        @test _converted_bytes(k, points(300)...) == 0
+        # Here a column and a row make a matrix of any two lengths.
+        spec === _float_matrix && continue
+        @test count("_joined_run!", string(code_expr(k))) == 1
+        @test_throws DimensionMismatch k(ones(3), ones(2))
+    end
+    k = prepare_nonallocating(_whole_step, [1.0], [2.0]; want = :r)
+    @test _same_floats(k([1.0, 2.0], [3.0, 4.0]), (10, [4, 6]))
+    @test_throws InexactError k([1.0, 2.0], [3.0, 4.5])
+    k = prepare_nonallocating(_float_twice, points(4)..., true; want = :r)
+    x, w = points(4)
+    @test _same_floats(k(x, w, true), (_Singles(x .* w .+ 1), _Singles(x - w)))
+    @test _same_floats(k(x, w, false), (_Singles(x .* w .+ 1), _Singles(x .* w .+ 1)))
+    k = prepare_nonallocating(_float_given, x, _Singles(w); want = :r)
+    p = first(k(x, _Singles(w)))
+    given = copy(p)
+    expected = _Singles(x .+ given)
+    @test _same_floats(k(x, p), (expected, expected .* given, sum(expected .* given)))
+end
+
 # An author's array types. Each converts with methods of its own, which halve
 # the entries, so a value that skips the conversion is wrong by a factor. Only
 # one of them has a method for arrays other than the `Vector` Julia passes, and
