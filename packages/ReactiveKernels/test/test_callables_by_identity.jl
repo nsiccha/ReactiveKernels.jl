@@ -16,14 +16,14 @@ end
 # Equals `zeros`, and numbers its rows. Equals `axes`, and counts the rows.
 struct Numbered <: Function end
 (::Numbered)(n::Int, m::Int) = [Float64(i) for i in 1:n, _ in 1:m]
-@equals Numbered zeros
+@equals(Numbered, zeros)
 struct Rows <: Function end
 (::Rows)(x, d) = 1:size(x, 1)
-@equals Rows axes
+@equals(Rows, axes)
 # Equals `*`, and doubles the product.
 struct Doubled <: Function end
 (::Doubled)(a, b) = 2 * a * b
-@equals Doubled *
+@equals(Doubled, *)
 const numbered, rows, doubled = Numbered(), Rows(), Doubled()
 
 function filled(X)
@@ -71,21 +71,41 @@ end
     @test ASKED[] == 0
 end
 
-# With bound data, this sum of squares is computed from statistics of the data.
-@kernel squares(x::Vector{Float64}, y::Vector{Float64}, a::Float64, b::Float64, sigma::Float64) = begin
+# Rows with a spread of their own: with bound data, such a sum is computed from
+# statistics of the data, if each part of the cell is known. `*` is, `doubled` is not.
+@kernel squares(x::Vector{Float64}, y::Vector{Float64}, w::Vector{Float64},
+                a::Float64, b::Float64, sigma::Float64) = begin
     mu = a .+ b .* x
-    cells = plate(y, mu) do yi, mi
-        doubled(-0.5, ((yi - mi) / sigma)^2) - log(sigma)
+    sd = sigma .* w
+    cells = plate(y, mu, sd) do yi, mi, si
+        -0.5 * ((yi - mi) / si)^2 - log(si)
     end
-    total = sum(cells)
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel doubled_squares(x::Vector{Float64}, y::Vector{Float64}, w::Vector{Float64},
+                        a::Float64, b::Float64, sigma::Float64) = begin
+    mu = a .+ b .* x
+    sd = sigma .* w
+    cells = plate(y, mu, sd) do yi, mi, si
+        doubled(-0.5, ((yi - mi) / si)^2) - log(si)
+    end
+    total::Float64 = sum(cells)
     return total
 end
 @testset "bound data and a callable equal to `*`" begin
     x, y = [sin(0.7i) for i in 1:200], [cos(1.3i) + 0.2 for i in 1:200]
+    w = [1 + 0.5sin(i) for i in 1:200]
     a, b, sigma = 0.3, -0.8, 1.7
+    rows(factor) = sum(@. -factor * ((y - a - b * x) / (sigma * w))^2 - log(sigma * w))
+    statistics(k) = count(v -> v isa ReactiveKernels._LSWeightedStatistics, k.constants)
     ASKED[] = 0
-    k = prepare(squares; have = (:x, :y, :a, :b, :sigma), want = :total, bound = (; x, y))
-    @test k(a, b, sigma) ≈ sum(@. -((y - a - b * x) / sigma)^2 - log(sigma))
+    known = prepare(squares; bound = (; x, y, w))
+    @test statistics(known) == 1
+    @test known(a, b, sigma) ≈ rows(0.5)
+    k = prepare(doubled_squares; bound = (; x, y, w))
+    @test statistics(k) == 0
+    @test k(a, b, sigma) ≈ rows(1.0)
     @test ASKED[] == 0
 end
 
