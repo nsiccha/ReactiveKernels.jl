@@ -151,8 +151,12 @@ function _reached_from(@nospecialize(x), in_rules = false)
             look_at(_used_ops(x), true)
         elseif x isa PreparedKernel
             _found_at(look, x)
-            look_at(x.constants, by_a_function)
-            foreach(f -> f isa Function || look_at(f, by_a_function), x.callables)
+            look_at(getfield(x, :constants), by_a_function)
+            callables = getfield(x, :callables)
+            for k in 1:nfields(callables)
+                f = getfield(callables, k)
+                f isa Function || look_at(f, by_a_function)
+            end
         elseif x isa _ElementStorage
             # What numbers and the like have besides their bits is the same for all.
             isbitstype(eltype(x)) ? isempty(x) || look_at(first(x), by_a_function) :
@@ -165,8 +169,17 @@ function _reached_from(@nospecialize(x), in_rules = false)
                 isbitstype(eltype(x)) && break
             end
         elseif !(x isa Union{Task,IO,Core.CodeInfo})
-            foreach(k -> isdefined(x, k) && look_at(getfield(x, k), by_a_function || x isa Function), 1:nfields(x))
-            x isa Function && foreach(y -> look_at(y, true), values(_captured(x)))
+            # Loops and no closures: Julia would compile one of those for each type of `x`, which takes longer than the search.
+            inside = by_a_function || x isa Function
+            for k in 1:nfields(x)
+                isdefined(x, k) && look_at(getfield(x, k), inside)
+            end
+            if x isa Function
+                captured = _captured(x)
+                for k in 1:nfields(captured)
+                    look_at(getfield(captured, k), true)
+                end
+            end
             look_in(typeof(x))
         end
     end
@@ -196,23 +209,28 @@ _tells_objects(@nospecialize(f)) = any(g -> g === f, _TELL_OBJECTS)
 const _NO_ARRAY = Union{Number,Nothing,Missing,Symbol,AbstractString,AbstractChar,Type,Function,Module}
 const _GIVE_NO_ARRAY = (typeof, eltype, length, ndims, size, firstindex, lastindex, sizeof, nameof)
 _gives_no_array(@nospecialize(f)) = any(g -> g === f, _GIVE_NO_ARRAY)
-# In the code of a kernel.
-function _compares_arrays(ex, value)
-    named(a) = a isa Function ? a : value(a)
-    Meta.isexpr(ex, (:call, :block)) || !_tells_memory(named(ex)) || return _COMPARES_MEMORY
+# In the code of a kernel, whose names have the values `value(name)`. That is a closure of other types in each kernel.
+function _compares_arrays(@nospecialize(ex), @nospecialize(value))
+    Meta.isexpr(ex, (:call, :block)) || !_tells_memory(_value_asked(ex, value)) || return _COMPARES_MEMORY
     # Of a function alone, nothing says what it gets.
     ex isa Expr || return ex isa Function && _tells_objects(ex) ? _COMPARES_OBJECTS : _COMPARES_NOTHING
-    none(a) = a isa QuoteNode ? a.value isa _NO_ARRAY : a isa _NO_ARRAY && !(a isa Symbol) || a === :nothing || a === :missing ||
-        (v = value(a); v !== nothing && v isa _NO_ARRAY) || Meta.isexpr(a, :call) && _gives_no_array(named(a.args[1]))
-    asks = if ex.head === :comparison
-        any(k -> _tells_objects(named(ex.args[k])) && !none(ex.args[k-1]) && !none(ex.args[k+1]), 2:2:length(ex.args)-1)
-    elseif ex.head === :call
-        _tells_objects(named(ex.args[1])) && !(length(ex.args) == 3 && any(none, ex.args[2:3])) || any(a -> _tells_objects(named(a)), ex.args[2:end])
-    else
-        # As a value, in any other place.
-        any(a -> _tells_objects(named(a)), ex.args)
+    args = ex.args
+    for (k, a) in enumerate(args)
+        _tells_objects(_value_asked(a, value)) || continue
+        # Where it compares two things of which one is no array, the answer is no for each array. As a value, in
+        # any other place, it can get arrays.
+        beside = ex.head === :comparison && 1 < k < length(args) ? (k - 1, k + 1) : ex.head === :call && k == 1 && length(args) == 3 ? (2, 3) : ()
+        isempty(beside) || !_is_no_array(args[beside[1]], value) && !_is_no_array(args[beside[2]], value) || continue
+        return _COMPARES_OBJECTS
     end
-    asks ? _COMPARES_OBJECTS : _COMPARES_NOTHING
+    _COMPARES_NOTHING
+end
+_value_asked(@nospecialize(a), @nospecialize(value)) = a isa Function ? a : value(a)
+function _is_no_array(@nospecialize(a), @nospecialize(value))
+    a isa QuoteNode && return a.value isa _NO_ARRAY
+    a isa _NO_ARRAY && !(a isa Symbol) || a === :nothing || a === :missing || Meta.isexpr(a, :call) && _gives_no_array(_value_asked(a.args[1], value)) && return true
+    v = value(a)
+    v !== nothing && v isa _NO_ARRAY
 end
 # In the code that Julia has lowered a method to.
 function _compares_arrays(m::Method)
@@ -254,8 +272,10 @@ function _lowered_value(@nospecialize(x), code)
     mod isa Module && name isa Symbol && isdefined(mod, name) ? getglobal(mod, name) : nothing
 end
 # For a method of arrays (procedure_backends/device/one_array.jl), with the code of the rules.
+_asked_and_held(@nospecialize(f)) = last(_reached_from(f isa ProceduresDevice.DeviceGradient ? (_native_density(f.density), f.data...) : f, true))
+ProceduresDevice._arrays_in_code(@nospecialize(f)) = _asked_and_held(f).arrays
 function ProceduresDevice._comparison(@nospecialize(f))
-    (; asks, arrays, by_functions) = last(_reached_from(f isa ProceduresDevice.DeviceGradient ? (_native_density(f.density), f.data...) : f, true))
+    (; asks, arrays, by_functions) = _asked_and_held(f)
     asks == _COMPARES_NOTHING ? nothing :
         ProceduresDevice._Comparison(asks & _COMPARES_OBJECTS != 0, asks & _COMPARES_MEMORY != 0, _by_type(arrays), _by_type(by_functions))
 end

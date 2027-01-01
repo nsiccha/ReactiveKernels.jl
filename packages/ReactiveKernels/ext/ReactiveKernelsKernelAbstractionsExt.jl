@@ -6,17 +6,16 @@ module ReactiveKernelsKernelAbstractionsExt
 using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
-import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, THREW, launch!
+import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, PackedCounts, Shared, SlotLists, THREW, launch!
 using ReactiveKernels: DerivativeRule, ScalarDerivativeRule, _DeviceKernel, _InArena, _LoopInArena, _OwnResults, _PlainBranch, _SlotGradient, _TracedFunction, _with_moved, check_rules_compile
 using ReactiveKernels.Procedures: MappedFunction
 
 # Every field of these moves to the device, also one that is added later.
-for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :Both)
+for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :FlatLists, :SlotLists, :Both)
     @eval Adapt.@adapt_structure $T
 end
-# The vectors that a list was packed from stay behind: a launch compares them before it starts.
-Adapt.adapt_structure(to, l::FlatLists) = FlatLists(Adapt.adapt(to, l.entries), Adapt.adapt(to, l.ends))
-Adapt.adapt_structure(to, l::SlotLists) = SlotLists(Adapt.adapt(to, l.lists), Adapt.adapt(to, l.before), Adapt.adapt(to, l.count))
+# A launch has compared the vectors that a list was packed from before this (one_array.jl).
+Adapt.adapt_structure(to, c::PackedCounts) = Adapt.adapt(to, c.numbers)
 # And of a kernel's callables the data of the derivatives and the rules in them.
 Adapt.adapt_structure(to, f::Union{_InArena,_LoopInArena,_PlainBranch,_SlotGradient,_TracedFunction,DerivativeRule,ScalarDerivativeRule}) = _with_moved(x -> Adapt.adapt(to, x), f)
 

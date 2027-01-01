@@ -23,25 +23,34 @@ end
 function _comparison end
 _comparison_of(c::Mapped, externals) = _comparison_of(c.callee, externals)
 _comparison_of(c::Callee, externals) = _comparison(Procedures.callable(c, externals))
+# The arrays that the code of a callee holds or names.
+function _arrays_in_code end
+_arrays_held(c::Mapped, externals) = _arrays_held(c.callee, externals)
+_arrays_held(c::Callee, externals) = _arrays_in_code(Procedures.callable(c, externals))
 
 """
     _Compared
 
 For a method whose callees compare arrays: the pairs `(j, i)` of inputs of which the second is loaded as the
-first if one array is given for both, for each call the pairs of arguments that can then be one array, and
-the `checks` of a call (`_check_compared`).
+first if one array is given for both, for each call the pairs of arguments that can then be one array, the
+inputs of which each slot gets a copy also if they are `Shared`, and the `checks` of a call (`_check_compared`).
 """
 struct _Compared
     loaded::Vector{Tuple{Int,Int}}
     given::IdDict{Call,Vector{Tuple{Int,Int}}}
+    copied::Vector{Int}
     checks::Tuple
 end
 _checks(::Nothing) = ()
 _checks(c::_Compared) = c.checks
+_is_copied(::Nothing, i) = false
+_is_copied(c::_Compared, i) = i in c.copied
 _loaded_earlier(::Nothing, i) = ()
 _loaded_earlier(c::_Compared, i) = [j for (j, k) in c.loaded if k == i]
 DeviceTarget(c::_Compared) = DeviceTarget(c.given)
 DeviceTarget(::Nothing) = DeviceTarget()
+# The inputs at `I` are no `Shared` ones for the checks after this one.
+struct _CopiedInputs{I} end
 # The inputs at `I` and `J`. `Loaded`: one array that is given for both is loaded once. `Active`: the
 # derivative is taken in the first, which the density always gets as an array of its own.
 struct _ComparedInputs{I,J,Memory,Loaded,Active}
@@ -67,15 +76,19 @@ function _compared(p::Procedure, externals, forms; sliced = (), updated = _updat
     all(isnothing, values(with)) && return nothing
     _first_step(p) == 1 || (p = Procedures.with_body(p, p.body[_first_step(p):end]))
     own = _own_names(p)
-    # A range is no array in memory, and two equal ones are one for `===`.
-    calls, reaching = _reaching(p, updated; counts = T -> _holds_array(T) || T <: AbstractArray)
+    calls, reaching = _reaching(p, updated; counts = _can_be_compared)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed = first(_observed_inputs(p, own, updated))
     is_array(i) = type_of(p, p.inputs[i]) <: AbstractArray
     # The steps write into no array that two inputs have, and no branch or loop joins it with another one.
     alone(i) = (n = p.inputs[i]; is_array(i) && n in read && !(n in own) && !(n in updated) && !(n in sliced))
     loaded_once(i, j) = alone(i) && alone(j) && type_of(p, p.inputs[i]) === type_of(p, p.inputs[j]) && (p.inputs[i] in observed) == (p.inputs[j] in observed)
-    loaded, given, checks = Tuple{Int,Int}[], IdDict{Call,Vector{Tuple{Int,Int}}}(), Any[]
+    # Where a branch or a loop gives a name an array that all slots share, the slot makes a copy (`owned`). If code
+    # could compare that with the array itself, the slot has a copy from the start, so that both stay one.
+    can_be = _can_be(p)
+    copied = [i for i in eachindex(p.inputs) if any(s -> with[s.callee] !== nothing && any(a -> i in reaching(s, a) &&
+        any(n -> n in own && p.inputs[i] in can_be(n), can_be(s.inputs[a])), eachindex(s.inputs)), calls)]
+    loaded, given, checks = Tuple{Int,Int}[], IdDict{Call,Vector{Tuple{Int,Int}}}(), isempty(copied) ? Any[] : Any[_CopiedInputs{Tuple(copied)}()]
     for s in calls
         question, form = with[s.callee], forms[findfirst(c -> c === s.callee, callees(p))]
         # A gradient with a rule is checked in every call (rule_inputs.jl).
@@ -88,13 +101,13 @@ function _compared(p::Procedure, externals, forms; sliced = (), updated = _updat
         for (a, from) in enumerate(reach), i in from
             active = gradient && a == 1
             is_array(i) && type_of(p, p.inputs[i]) <: AbstractArray{<:Number} || push!(checks, _ComparedWithin{i,memory}(p.inputs[i]))
-            # These are refused with a rule whatever its density asks (rule_inputs.jl).
-            with_a_rule && continue
+            # These are refused with a rule whatever its density asks (rule_inputs.jl), but for `Shared` ones.
+            with_a_rule && isempty(copied) && continue
             isempty(question.arrays) || push!(checks, _ComparedHeld{i,memory,!active && _gets_as_given(form)}(p.inputs[i], active ? of_a_copy : question))
             for b in a+1:length(reach), j in reach[b]
                 (i == j || !question.objects && any(k -> isbitstype(type_of(p, p.inputs[k])), (i, j))) && continue
                 # What a gradient is taken in is another array for its density than its constants.
-                once = loaded_once(i, j) && !active
+                once = loaded_once(i, j) && !active && !with_a_rule
                 push!(checks, _ComparedInputs{i,j,memory,once,active}((p.inputs[i], p.inputs[j])))
                 once || continue
                 push!(loaded, minmax(i, j))
@@ -103,8 +116,72 @@ function _compared(p::Procedure, externals, forms; sliced = (), updated = _updat
         end
     end
     foreach(unique!, values(given))
-    _Compared(sort!(unique!(loaded)), given, Tuple(unique!(checks)))
+    _Compared(sort!(unique!(loaded)), given, copied, Tuple(unique!(checks)))
 end
+# A range is no array in memory, and two equal ones are one for `===`.
+_can_be_compared(T) = _holds_array(T) || T <: AbstractArray
+# The names of the arrays that a name can stand for: what a call returns can be an array that it was given.
+function _can_be(p)
+    sources = filter!(((n, _),) -> _can_be_compared(type_of(p, n)), _sources(Returns(nothing), p))
+    n -> (names = Set{Symbol}((n,)); _follow_sources!(p, names, sources); filter!(m -> _can_be_compared(type_of(p, m)), names))
+end
+
+# --- a cut method ----------------------------------------------------------------------
+
+# A cut method keeps what it assigns in places of its own between two entries, so one array under two names before
+# a call is two after it. Where code that compares arrays can get both, a step at the end of each entry asks whether
+# they are one, and the slot fails if so. Nothing says so before: a call can return an array that it was given.
+function _with_kept_apart(c::Cut, forgotten, externals)
+    p, can_be = c.procedure, _can_be(c.procedure)
+    from_calls = Set{Symbol}(n for call in c.calls for n in call.supplied)
+    made = Dict{Symbol,Vector{Any}}()
+    _sources(s -> foreach(n -> push!(get!(() -> Any[], made, n), s.callee), s.outputs), p)
+    kept(n) = n in p.outputs ? !(n in forgotten) : !(n in c.inputs || n in from_calls)
+    calls, reaching = _reaching(p, (), callee -> _comparison_of(callee, externals) !== nothing; counts = _can_be_compared)
+    pairs = Dict{Tuple{Symbol,Symbol},Bool}()
+    for s in calls
+        # What a call between two entries gave is read at once, in a place of its own.
+        question, reach = _comparison_of(s.callee, externals), [[p.inputs[i] for i in reaching(s, a) if !(p.inputs[i] in from_calls)] for a in eachindex(s.inputs)]
+        for (a, names) in enumerate(reach), n in names
+            kept(n) || continue
+            type_of(p, n) <: AbstractArray{<:Number} || _cannot_keep_over_calls("`$n` can hold an array that the code also gets elsewhere")
+            # What a call returned can be an array that its function holds.
+            held = (x for m in can_be(n) for callee in get(made, m, ()) for x in _arrays_held(callee, externals))
+            !isempty(question.arrays) && any(x -> any(y -> _would_differ(x, y, Val(question.memory)), Iterators.flatten(question.arrays)), held) &&
+                _cannot_keep_over_calls("`$n` can be an array that the code also holds or names")
+            for b in eachindex(reach), m in reach[b]
+                (a == b || n == m || isdisjoint(can_be(n), can_be(m))) && continue
+                pair = minmax(n, m)
+                pairs[pair] = get(pairs, pair, false) || question.memory
+            end
+        end
+    end
+    isempty(pairs) && return c
+    steps, used = copy(p.body), Set{Symbol}(Iterators.flatten((p.inputs, (v.name for v in p.variables))))
+    for (k, ((n, m), memory)) in enumerate(sort!(collect(pairs)))
+        apart = Symbol("apart_", k)
+        while apart in used; apart = Symbol(apart, "_"); end
+        push!(steps, Call((apart,), FunctionCallee(:apart, _KeptApart{c.finished,memory}()), (c.phase, n, m)),
+            Check(apart, ErrorSite(:argument, _not_over_calls("`$n` and `$m` are one array between two calls"))))
+    end
+    Cut(c, Procedures.with_body(p, steps))
+end
+struct _KeptApart{Finished,Memory} <: Function end
+@inline (::_KeptApart{Finished,false})(phase, x, y) where {Finished} = phase == Finished || isempty(x) || !(x === y)
+@inline (::_KeptApart{Finished,true})(phase, x, y) where {Finished} = phase == Finished || isempty(x) || !(x === y || Base.mightalias(x, y))
+# On the slot's own arrays in any case: copies for Julia would always be apart.
+on_julias(f::_KeptApart) = f
+_not_over_calls(what) = "$what, and code of the method compares arrays. A cut method keeps each array that it assigns in a place of its own " *
+    "between its calls, so the code could get another answer than Julia. Give one of them a `Copy`, or do not cut the method"
+@noinline _cannot_keep_over_calls(what) = throw(ProcedureError(_not_over_calls(what)))
+# The checks for the inputs as the caller gives them. The method keeps those that it assigns in places of its own.
+function _checks_of_cut(c::Cut, compared)
+    kept(i) = c.procedure.inputs[i] in c.procedure.outputs
+    Tuple(_as_kept(check, kept) for check in _checks(compared))
+end
+_as_kept(c, kept) = c
+_as_kept(c::_ComparedInputs{I,J,Memory,Loaded,Active}, kept) where {I,J,Memory,Loaded,Active} =
+    _ComparedInputs{I,J,Memory,Loaded && !kept(I) && !kept(J),Active}(c.names)
 _takes_gradient(f) = false
 _takes_gradient(::DeviceGradient) = true
 _takes_gradient(f::MappedFunction) = _takes_gradient(f.f)
@@ -129,17 +206,27 @@ struct _GivenArray{Shared,Sliced,A}
     array::A
 end
 _GivenArray{Shared,Sliced}(x::A) where {Shared,Sliced,A} = _GivenArray{Shared,Sliced,A}(x)
+# A `Shared` array of which each slot has a copy.
+struct _CopiedInput{A}
+    array::A
+end
+@inline _as_copied(x) = x
+@inline _as_copied(x::Shared) = _CopiedInput(x.array)
+@inline _as_copied(x::Several) = map(_as_copied, Tuple(x))
 @inline _arrays_given(x) = ()
 @inline _arrays_given(x::AbstractArray) = (_GivenArray{false,true}(x),)
 @inline _arrays_given(x::SlotLists) = (_GivenArray{false,true}(_before_packing(x)),)
 @inline _arrays_given(x::Whole) = (_GivenArray{false,false}(_before_packing(x.array)),)
 @inline _arrays_given(x::Shared) = (_GivenArray{!(x.array isa FlatLists),false}(_before_packing(x.array)),)
+@inline _arrays_given(x::_CopiedInput) = (_GivenArray{false,false}(_before_packing(x.array)),)
 @inline _arrays_given(x::Several) = foldl((xs, ys) -> (xs..., ys...), map(_arrays_given, Tuple(x)); init = ())
-@inline _before_packing(x) = x
-@inline _before_packing(x::Union{FlatLists,SlotLists}) = something(x.given, x)
 
 @inline _check_compared(::Tuple{}, inputs, slots = 1) = nothing
 @inline _check_compared(checks::Tuple, inputs, slots = 1) = (_check_one(first(checks), inputs, slots); _check_compared(Base.tail(checks), inputs, slots))
+@inline _check_compared(checks::Tuple{_CopiedInputs,Vararg}, inputs, slots = 1) =
+    _check_compared(Base.tail(checks), _with_copied(first(checks), inputs), slots)
+@inline @generated _with_copied(::_CopiedInputs{I}, inputs::Tuple) where {I} =
+    Expr(:tuple, (i in I ? :(_as_copied(getfield(inputs, $i))) : :(getfield(inputs, $i)) for i in 1:fieldcount(inputs))...)
 @inline _check_one(c::_ComparedAlways, inputs, slots) = _cannot_keep((c.name,))
 @inline function _check_one(c::_ComparedInputs{I,J,Memory,Loaded,Active}, inputs, slots) where {I,J,Memory,Loaded,Active}
     Loaded && _is_one_input(inputs[I], inputs[J]) && return

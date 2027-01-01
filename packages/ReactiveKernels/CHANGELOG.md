@@ -34,7 +34,12 @@ are recorded in the git history only.
   ordinary one that is also in its data, for a list with one array twice, for
   the array that a `DeviceGradient` differentiates, and, if the code asks about
   memory, for two arrays that share it. Code that compares no arrays is not
-  affected. Pass a separate `copy`, or both constants as `Shared`.
+  affected. Pass a separate `copy`, or both constants as `Shared`. In a
+  device method of a `cut_at`, a slot fails that keeps one array under two
+  names between its calls, if such code gets both.
+- **Fixed:** `prepare_device` of a `cut_at` method could measure too little
+  storage for a slot, and each launch then failed with an error number. It left
+  out the results of the calls at the first entry.
 - **Fixed:** `DeviceGradient` finds a derivative rule that a function names with
   its module, as `Rules.f(x)` on Julia 1.12 or `Rules.Inner.f(x)` on any. Such a
   density could fail with a misleading error.

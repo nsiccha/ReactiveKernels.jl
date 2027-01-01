@@ -197,10 +197,12 @@ function _device_function(p::Procedure, sliced, compared = nothing)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
         if haskey(copied, n)
             entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n), copied[n]...)
+        elseif n in observed && _is_copied(compared, k)
+            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
-            Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
+            Expr(:call, _own(n in own || _is_copied(compared, k) ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
         for j in _loaded_earlier(compared, k)
             before = Expr(:call, GlobalRef(Core, :getfield), :inputs, j)
             given = Expr(:if, Expr(:call, _own(:_is_one_input), before, entry), Expr(:call, _own(:_loaded_before), :arena, w.names[p.inputs[j]], entry), given)
@@ -333,7 +335,7 @@ Shared(lists::NestedLists) = Shared(FlatLists(lists))
 @inline load(arena::Arena, s::Shared) = SharedArray(arena, s.array)
 @inline load(arena::Arena, s::Shared{<:FlatLists}) = _shared_list(arena, s.array, 0, length(s.array))
 @inline _shared_list(arena::Arena, l::FlatLists, before::Int, n::Int) =
-    ArrayList(load(arena, Shared{typeof(l.entries)}(l.entries)), SharedArray(arena, l.ends), before, n)
+    ArrayList(load(arena, Shared{typeof(l.entries)}(l.entries)), SharedArray(arena, _numbers_alone(l.ends)), before, n)
 # A slot's own list is read where it is as well.
 @inline load(arena::Arena, s::Slot{<:SlotLists}) =
     _shared_list(arena, s.array.lists, _get(s.array.before, s.slot), _get(s.array.count, s.slot))

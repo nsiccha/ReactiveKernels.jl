@@ -176,26 +176,38 @@ end
 const HeapLists{T} = AbstractVector{<:AbstractVector{T}}
 const NestedLists = Vector{<:Vector{<:Vector}}
 
+# The numbers that say where the vectors of a packed list stand, with the vectors as the caller gave them. Code
+# that compares arrays could tell those from the packed ones (one_array.jl). A slot gets the numbers alone.
+struct PackedCounts{G} <: AbstractVector{Int}
+    numbers::Vector{Int}
+    given::G
+end
+Base.size(c::PackedCounts) = size(c.numbers)
+Base.IndexStyle(::Type{<:PackedCounts}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(c::PackedCounts, i::Int) = c.numbers[i]
+@inline _numbers_alone(c::PackedCounts) = c.numbers
+@inline _numbers_alone(c) = c
+@inline _before_packing(x) = x
+@inline _before_packing(x, counts) = x
+@inline _before_packing(x, counts::PackedCounts) = counts.given
+
 """
     FlatLists(lists)
 
 [`Shared`](@ref) packs vectors of different lengths into `entries` and `ends`,
 which a device can hold. For nested vectors, `entries` is another `FlatLists`.
 """
-struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int},G} <: AbstractVector{AbstractVector{T}}
+struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{T}}
     entries::E
     ends::P
-    # The vectors themselves, which code that compares arrays could tell from the packed ones
-    # (one_array.jl), or `nothing` on a device.
-    given::G
 end
-FlatLists(entries, ends) = FlatLists(entries, ends, nothing)
 # `reduce(vcat, lists)` with `init` copies what it has for every list.
 _end_to_end(::Type{T}, lists) where {T} = isempty(lists) ? T[] : convert(Vector{T}, reduce(vcat, lists))
 function FlatLists(lists::Union{HeapLists{<:Number},NestedLists})
     entries = _end_to_end(eltype(eltype(lists)), lists)
-    FlatLists(lists isa NestedLists ? FlatLists(entries) : entries, cumsum(Int[length(x) for x in lists]), lists)
+    FlatLists(lists isa NestedLists ? FlatLists(entries) : entries, PackedCounts(cumsum(Int[length(x) for x in lists]), lists))
 end
+@inline _before_packing(l::FlatLists) = _before_packing(l, l.ends)
 Base.size(l::FlatLists) = size(l.ends)
 Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])+1:l.ends[k])
 
@@ -206,18 +218,16 @@ As an input of [`launch!`](@ref): `lists[slot]` is the list of vectors of one sl
 The vectors of all slots stand one after the other. `before` says how many of them
 stand before those of each slot, and `count` how many it has.
 """
-struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int},G} <: AbstractVector{AbstractVector{AbstractVector{T}}}
+struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{AbstractVector{T}}}
     lists::L
     before::P
     count::P
-    # As for `FlatLists`.
-    given::G
 end
-SlotLists(lists, before, count) = SlotLists(lists, before, count, nothing)
 function SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number}
     count = Int[length(x) for x in lists]
-    SlotLists(FlatLists(_end_to_end(Vector{T}, lists)), cumsum(count) .- count, count, lists)
+    SlotLists(FlatLists(_end_to_end(Vector{T}, lists)), PackedCounts(cumsum(count) .- count, lists), PackedCounts(count, lists))
 end
+@inline _before_packing(l::SlotLists) = _before_packing(l, l.before)
 Base.size(l::SlotLists) = size(l.count)
 Base.getindex(l::SlotLists, slot::Int) = [l.lists[l.before[slot]+k] for k in 1:l.count[slot]]
 

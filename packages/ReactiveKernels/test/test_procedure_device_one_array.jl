@@ -49,7 +49,7 @@ single(f, args...; gradient = f isa DeviceGradient) = prepare_nonallocating(proc
 native(f::KernelCallee) = f.prepared
 native(f::DeviceGradient) = (args...) -> f.density(args..., f.data...)
 native(f) = f
-plain(x) = x isa Shared ? (x.array isa PD.FlatLists ? x.array.given : x.array) : x
+plain(x) = x isa Shared ? PD._before_packing(x.array) : x
 # At the first call as at the next, and then without an allocation where `free`.
 @noinline bytes(m::F, args::A) where {F,A} = @allocated m(args...)
 function gives(m, f, args...; free = false)
@@ -272,6 +272,97 @@ end
             @test got == want || y === d && got isa ProcedureError && occursin("another answer than Julia", sprint(showerror, got))
         end
     end
+end
+
+# Where a branch or a loop can assign an input, the slot has a copy of a `Shared` one, too.
+@testset "through a branch or a loop" begin
+    asks(a, b) = Call((:value,), External(:f; inputs = (V, V, V), outputs = (Float64,)), (:q, a, b))
+    makes(out, f = x -> 2 .* x, from = :d) = Call((out,), FunctionCallee(:makes, f), (from,))
+    positive = Call((:ok,), FunctionCallee(:positive, q -> q[1] > 0), (:q,))
+    method(body...) = Procedure(:joins; inputs = [:q => V, :d => V, :y => V, :n => Int], outputs = (:value,),
+        types = NamedTuple(n => V for n in (:u, :w) if any(s -> n in Procedures.writes(s), body)), body = collect(Step, body))
+    y = copy(d)
+    for body in ((positive, If(:ok, [Assign(:u, :d)], [Assign(:u, :y)]), asks(:d, :u)),
+                 (makes(:u), Repeat(:n, [Assign(:u, :d)]), asks(:d, :u)),
+                 (makes(:u), Repeat(:n, [makes(:u, identity)]), asks(:d, :u)),
+                 (makes(:u), Assign(:w, :u), Repeat(:n, [makes(:u), Assign((:u, :w), (:w, :u))]), asks(:u, :w)),
+                 (Repeat(:n, [Assign(:y, :d)]), asks(:d, :y)))
+        for f in (same, shares, KernelCallee(same_graph), KernelCallee(typed_graph)), p in (method(body...), update_in_place(method(body...))), n in (0, 2)
+            want = interpret(p, q, d, y, n; externals = (; f = native(f)))
+            m = prepare_nonallocating(p; externals = (; f))
+            inputs = (q, Shared(d), y, n)
+            @test m(q, d, y, n) == m(inputs...) == want
+            storage = storage_needed(p, inputs...; externals = (; f))
+            @test all(last.(storage_bound(p, inputs...; externals = (; f))) .>= last.(storage))
+            numbers, out = fill(-1, 2), fill(NaN, 2)
+            launch!(prepare_device(p, 2; storage, externals = (; f)), numbers, (out,), ([q q], Shared(d), [y y], n))
+            @test numbers == [0, 0] && out == [want, want]
+        end
+    end
+    # Two `Shared` inputs that are one array no longer are for the slot.
+    p = method(makes(:u), Repeat(:n, [Assign(:u, :y)]), asks(:d, :u))
+    m = prepare_nonallocating(p; externals = (; f = same))
+    @test m(q, d, d, 2) == 2sum(abs2, q)
+    @test m(q, Shared(d), Shared(y), 2) == 3sum(abs2, q)
+    @test_throws "another answer than Julia" m(q, Shared(d), Shared(d), 2)
+end
+
+# A cut method keeps what it assigns between two entries, each in a place of its own.
+const H = [1.0, 2.0]
+gives_named(x) = H
+is_named(q, a, b) = (a === H ? 2.0 : 3.0) * sum(q .* q)
+twice(x) = 2 .* x
+@testset "arrays that a cut method keeps over a call" begin
+    slope = External(:slope; inputs = (V,), outputs = (V,))
+    call(out) = Call((out,), slope, (:q,))
+    asks(a, b) = Call((:r,), External(:f; inputs = (V, V, V), outputs = (Float64,)), (:q, a, b))
+    makes(out, f = twice, from = :d) = Call((out,), FunctionCallee(nameof(f), f), (from,))
+    cut(body...) = cut_at(Procedure(:cuts; inputs = [:q => V, :d => V, :y => V], outputs = (:r,),
+        types = NamedTuple(n => V for n in (:u, :w) if any(s -> n in Procedures.writes(s), body)), body = collect(Step, body)), :slope)
+    supply!((to,), (at,), waiting) = (to .= .-at)
+    at = [1.0, 2.0]
+    prepared(c, f, d, y) = prepare_device(c, 2, x -> -x, at, d, y; externals = (; f))
+    function launched(m, d, y)
+        slots = IdDict(x => [x x] for x in (d, y))
+        numbers, out = fill(-1, 2), fill(NaN, 2)
+        launch!(m, supply!, numbers, (out,), ([at at], slots[d], slots[y]))
+        @test numbers == [0, 0]
+        @test out[1] == out[2]
+        out[1]
+    end
+    d, y = [1.0, 2.0], [1.0, 2.0]
+    @testset "$f" for f in (same, shares)
+        # Julia's answer, as far as the method is not cut between the two.
+        for (body, one) in ((makes(:u), makes(:w), call(:g), asks(:u, :w)) => false,
+                            (Assign(:u, :d), asks(:d, :u), call(:g)) => true,
+                            (call(:g), Assign(:u, :g), asks(:g, :u)) => true,
+                            (call(:g), asks(:d, :g)) => false)
+            @test launched(prepared(cut(body...), f, d, y), d, y) == (one ? 10.0 : 15.0)
+        end
+        m = prepared(cut(call(:g), asks(:d, :y)), f, d, y)
+        @test launched(m, d, y) == 15.0
+        @test launched(m, d, d) == 10.0
+        for body in ((Assign(:u, :d), call(:g), asks(:d, :u)), (makes(:u), Assign(:w, :u), call(:g), asks(:u, :w)),
+                     (call(:g), Assign(:u, :g), call(:w), asks(:g, :u)))
+            @test_throws "A cut method keeps" prepared(cut(body...), f, d, y)
+        end
+        # An input that a later step assigns has such a place from the start.
+        later = cut(call(:g), asks(:d, :y), makes(:y), call(:w), makes(:t, sum, :y))
+        @test_throws "another answer than Julia" prepared(later, f, d, d)
+        m = prepared(later, f, d, y)
+        @test launched(m, d, y) == 15.0
+        @test_throws "another answer than Julia" launched(m, d, d)
+        # Only the slot in which they are one fails.
+        c = cut(makes(:u), makes(:ok, x -> x[1] > 1.5, :q), If(:ok, [Assign(:u, :d)], Step[]), call(:g), asks(:d, :u))
+        m = prepared(c, f, d, y)
+        numbers, out = fill(-1, 2), fill(NaN, 2)
+        launch!(m, supply!, numbers, (out,), ([1.0 2.0; 2.0 2.0], [d d], [y y]))
+        @test numbers[1] == 0 && out[1] == 15.0
+        @test occursin("A cut method keeps", error_sites(m.cut.procedure)[numbers[2]].message) && isnan(out[2])
+    end
+    named = (makes(:u, gives_named), call(:g), asks(:u, :d))
+    @test_throws "A cut method keeps" prepared(cut(named...), is_named, d, y)
+    @test launched(prepared(cut(makes(:u), call(:g), asks(:u, :d)), is_named, d, y), d, y) == 15.0
 end
 
 end

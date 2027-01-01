@@ -165,7 +165,11 @@ function _found_at(asks, child::_KernelSignatureCallable, n = nothing)
     default = _first_found(f -> asks(QuoteNode(f), identity) ? f : nothing, child.signature.defaults)
     default === nothing ? _found_at(asks, child.target, _parameter_count(child.signature)) : default
 end
-_found_at(asks, k::PreparedKernel, n = nothing) = _first_found(((f, r),) -> _found_in_step(asks, f, r), zip(k.callables, k.lowered_recipes))
+# Each kernel has a type of its own, and compiling this for every one takes far longer than it runs.
+function _found_at(asks, @nospecialize(k::PreparedKernel), n = nothing)
+    callables, recipes = getfield(k, :callables), getfield(k, :lowered_recipes)
+    _first_found(i -> _found_in_step(asks, getfield(callables, i), getfield(recipes, i)), 1:nfields(callables))
+end
 function _first_found(f, values)
     for x in values
         found = f(x)
@@ -184,7 +188,7 @@ function _found_at(asks, op::_KernelSourceOp, n = nothing)
     end
     _found_at(asks, captures)
 end
-function _found_in_step(asks, f, r)
+function _found_in_step(asks, @nospecialize(f), @nospecialize(r))
     op = _called_on_copies(r)
     op === nothing || return _found_at(asks, op)
     found = _found_at(asks, f)

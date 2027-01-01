@@ -63,6 +63,8 @@ A method copies each ordinary input. Code that it calls can still ask whether tw
 - One array given for two inputs stays one array, unless a step writes to it or a branch or loop reassigns its name.
 - Two `Shared` inputs are compared as they are. One given as `Shared` and once more as an ordinary input is refused.
 - A call is refused if the code would get another answer: for an input that the code also captures or names as a global, for an ordinary one that is also in its data, for a list with one array twice, and for the array that a `DeviceGradient` differentiates. Two arrays in the same memory, as an array and its `reshape`, are refused only if the code asks about memory.
+- A `Shared` input that a branch or loop can give another name is copied for each slot, if the code could compare the two.
+- A `cut_at` method keeps each array that it assigns in a place of its own between its calls. If code compares two such arrays, as after `y = x`, and they are one array when a slot stops for a call, that slot fails. Use `Copy`, or do not cut the method.
 - To avoid a refusal, pass a separate `copy`, pass both constants as `Shared`, or let the code get the array only as an argument.
 - Code that compares no arrays takes any of these. Its source and that of your functions which it calls are searched for `===`, `!==`, `objectid`, `IdDict`, `mightalias`, `dataids` and `pointer`, in every branch. A question inside a Julia function that gets the arrays is not seen.
 - Two empty arrays can count as one. So can an array and what a step makes of it with `vec(reshape(a, :, 1))`.
