@@ -174,7 +174,8 @@ function, generator or comprehension are refused, and so is a range read
 refuses every nested array.
 
 From 0.2.120 the portable runtime also gathers a vector of numerical vectors
-at a vector of integer positions or a Boolean mask, `ys[idx]` and `ys[mask]`,
-as Julia does: the result is a new vector holding the same inner vectors, so
-writing into one of its elements is refused like any element another name
-holds. A position outside `ys` is the bounds error (status 3).
+at integer positions or a Boolean mask, `ys[idx]` and `ys[mask]`: the result
+is a new vector holding the same inner vectors, so writing into one of its
+elements is refused like any element another name holds. A position outside
+`ys` is the bounds error (status 3). From ReactiveKernelsCpp 0.1.38 elements
+may be vectors, matrices, tuples and named tuples, at any depth.
