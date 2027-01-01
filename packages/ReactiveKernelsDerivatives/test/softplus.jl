@@ -103,6 +103,15 @@ for T in (Float64, Float32)
         @kernel $(named(:bent))(q::$V, y::$V) = begin
             lp::$T = -sum(abs2, y .- tanh.(q))
         end
+        # Both shapes of a beta distribution with the mean `p`, and its standard deviation.
+        @kernel $(named(:shapes))(q::$V) = begin
+            p = logistic.(q)
+            lp::$T = sum(log.((1 .- p) .* 5) .- log.(p .* 5))
+        end
+        @kernel $(named(:deviation))(q::$V) = begin
+            p = logistic.(q)
+            lp::$T = sum(sqrt.(p .* (1 .- p)))
+        end
     end
 end
 const chance_once = gradient_kernel(chance; active = :q, want = :lp)
@@ -133,6 +142,20 @@ end
     fixed = prepare_nonallocating(generated, q, y)
     bytes(f, q, y) = (kept = Ref(f(q, y)); @allocated kept[] = f(q, y))
     @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
+end
+@testset "what is left of 1 beside logistic: $name, $T" for T in (Float64, Float32), name in (:shapes, :deviation)
+    kernel = getglobal(FlatLoops, Symbol(name, T === Float64 ? "" : "32"))
+    generated = gradient_kernel(kernel; active = :q, want = :lp)
+    @test occursin("flat_logistic", join((string(r.source) for r in generated.graph.recipes), "\n"))
+    # `logistic` is 1 at all but the first two.
+    q = T === Float64 ? T[0.3, -1.2, 37.5, 40, 100, 300, 700] : T[0.3, -1.2, 17, 20, 40, 80]
+    value, slopes = prepare(generated)(q)
+    @test value === only(prepare(extract(kernel; want = (:lp,)))(q))
+    p(x) = 1 / (1 + exp(-x))
+    left(x) = 1 / (1 + exp(x))
+    exact = name === :shapes ? fill(-1.0, length(q)) : [Float64(sqrt(p(x) * left(x)) * (left(x) - p(x)) / 2) for x in big.(q)]
+    @test value ≈ Float64(sum(x -> name === :shapes ? -x : sqrt(p(x) * left(x)), big.(q))) rtol = 8 * eps(T)
+    @test all(@. abs(slopes - exact) <= 16 * eps(T) * abs(exact))
 end
 @testset "slopes through logistic and tanh in JavaScript: $name" for name in (:chance, :chance_in_a_loop, :bent)
     g, q, y = gradient_kernel(getglobal(FlatLoops, name); active = :q, want = :lp), [0.3, -1.2, 40, -800], [1, 0, 0.5, 0.25]

@@ -43,6 +43,10 @@ end
 @kernel dotted_exp(q::V, y::V) = begin
     lp = sum(y .* q[1] .- exp.(q[2] .* y))
 end
+# The slope of `tanh`, whose `cosh` C++ did not take.
+@kernel bent_rows(q::V, y::V) = begin
+    lp = sum(y .* tanh.(q))
+end
 @kernel log_of_quotient(q::V) = begin
     lp::Float64 = sum(log.(1 ./ (1 .+ exp.(-q))))
 end
@@ -1372,7 +1376,7 @@ end
     q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
     for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
         (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"),
-        (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"))
+        (Shorter.bent_rows, ([0.3, -1.2, 40.0], y), "abs2"), (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"))
         g = gradient_kernel(kernel; active = :q)
         @test occursin(called, source_of(g))
         cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)

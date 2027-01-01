@@ -9,7 +9,8 @@
   now calls a `logistic` without a branch, which gives the same bits, and computes the slope
   of `tanh` from one `exp`, which can change its last digit. A method of yours for
   `logistic` still runs. Beside a method of yours for the dots of `exp`, `tanh.(q)` is now
-  refused, as `logistic.(q)` was. `log1pexp`, `loglogistic` and a Bernoulli likelihood with
+  refused, as `logistic.(q)` was. C++ now takes a gradient with `tanh`, which was refused
+  for the `cosh` in its slope. `log1pexp`, `loglogistic` and a Bernoulli likelihood with
   a logit are as before.
 
 ## 0.1.24

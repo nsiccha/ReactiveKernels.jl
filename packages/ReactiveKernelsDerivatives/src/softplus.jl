@@ -22,6 +22,8 @@ entries at a time. LogExpFunctions gives 0 and 1 outside of the same two bounds.
     ifelse(x < first_above_0(x), zero(x), ifelse(x > last_below_1(x), one(x), q / (1 + q)))
 end
 flat_logistic(x) = logistic(x)
+# The core finds `1 - logistic(x)` and others, which cancel as they are written, by the function that is called.
+RK._metadata_function(::typeof(flat_logistic)) = logistic
 first_above_0(::Float64) = -744.4400719213812
 first_above_0(::Float32) = -103.27893f0
 last_below_1(::Float64) = 36.7368005696771
