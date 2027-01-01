@@ -97,11 +97,15 @@ With two compartments, seven doses and 481 times, a kernel in this form had a la
 
 ## What is refused
 
-The shader is made from the code that Julia's compiler leaves for one item, once every function in it is known. `WGSLEmissionError` names what WGSL cannot do: a call whose method Julia would look up while it runs, a function that calls C or itself, whole numbers of 8 or 16 bits, a key of 64 bits outside a draw, an item that throws whatever its inputs are, dictionaries, text, and automatic differentiation. An array of an item is an `AbstractVector` and no `Vector`, so code that needs a `Vector` is refused too, such as `Vector{Float64}[x]`, or `x isa Vector` in a kernel. A function that a kernel calls [is not read for such questions](procedures.md).
+The shader comes from Julia's compiled code for one item. `WGSLEmissionError` identifies calls that need runtime method lookup, calls to C, recursion, 8- or 16-bit integers, 64-bit keys outside draws, items that always throw, dictionaries, text and automatic differentiation.
 
 Loops, branches, comprehensions, plates, scans, broadcasts, reductions (nested, or with `dims`) and running sums translate, also over tuples and records. So do products of matrices and vectors, `LowerTriangular` and `UpperTriangular` included, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number, as in `(sin, cos)[k](x)`.
 
-[A function of your own](webgpu-populations.md#Functions-of-your-own) can make arrays if it is marked `@traceable`.
+For a named positional call such as [`twice(x)`](webgpu-populations.md#Functions-of-your-own) with a vector and concrete argument types, `wgsl_source` can translate the method Julia selects. If dispatch still needs Julia's own array, the refusal names the function and argument types even when the example takes the other branch.
+
+The kernel can test `x isa Vector` with Julia's answer. Storing the item's array in `Vector{Float64}[x]` is refused because it would copy the array.
+
+`vcat`, `hcat` and `[a b; c d]` join matrices and vectors, also one that all items share with one that an item calculates. A number beside a matrix, as in `hcat(1.0, m)`, is refused: write `fill(1.0, 1, 1)`.
 
 Loading SparseArrays can change the Julia method that joins two dense matrices
 with `vcat`. The shader still treats the arrays in its own storage as dense.

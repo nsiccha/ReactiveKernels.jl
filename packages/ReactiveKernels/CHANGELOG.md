@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.513
+## 0.2.518
 
 - On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
   operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
@@ -34,6 +34,58 @@ are recorded in the git history only.
   where that is a type, and a call that returns a type is no finding.
 - On Julia 1.14, measuring the test coverage of this package again leaves its kernels as they are. Julia
   took the calls that the package generates for lines of it, and no longer proved them free of effects.
+
+## 0.2.517
+
+- **Fixed, false warning:** `prepare_nonallocating` could warn that
+  `_keeps_result` is not type stable for a kernel with `Z * b`, where `Z` is a
+  bound selection of columns of a sparse matrix, such as `view(S, :, 1:3)`.
+  Whether it warned depended on what the process had prepared before. The
+  values were right. The warning came from the package's own check for shared
+  storage, not from the kernel.
+
+## 0.2.516
+
+- In a WebGPU shader and in the other device forms, `vcat`, `hcat` and
+  `[a b; c d]` join a matrix that all items share with one that an item
+  calculates, in any order. `wgsl_source` refused this as "an array chosen from
+  several of different types". It also works for transposed, reshaped and
+  triangular matrices, ranges, more than 32 arrays, and in a function that a
+  kernel calls. On Julia 1.12 and 1.13, with SparseArrays loaded, a shader of
+  such a function needs ReactiveKernelsWGSL 0.1.13.
+- `prepare_nonallocating(::Procedure)` allocates nothing for `[a b; c d]`, nor
+  for a `vcat` or `hcat` of four or more matrices, when a kernel's own code
+  joins them.
+
+## 0.2.515
+
+- When preparing a WebGPU shader, the source reader can translate a positional
+  method that takes a Julia array, such as `twice(x::Vector{Float64}) = 2 .* x`,
+  including calls through another helper. It uses the method Julia selects for
+  the original argument types.
+
+## 0.2.514
+
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slopes in
+  the start time and in every output time where the right-hand side jumps at a
+  fixed time. The slopes in the start time and the last output time were wrong
+  there, without an error. They now come from the right-hand side at those times.
+  At the start and at the last output its limit from inside the solve counts.
+- One call for value and gradient of these solves returns the value of the plain
+  call, and every slope that exists, where the right-hand side is not finite at an
+  output, such as `(t^2 - c^2) / (t - c)` at `t = c`. It returned `NaN` or threw.
+- An output time in which the solution has no slope, or none that the values beside
+  it confirm, has the slope `NaN`. The value and all other slopes are right. At the
+  start time the gradient throws `ReactiveKernels.ODESolveFailure` with the return
+  code `:UnconfirmedSlope` instead.
+
+## 0.2.513
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. After a first `jax_source`, a method for
+  `isequal` like the one in NLopt discarded 87 functions since 0.2.488, and 1990 since 0.2.493. A method
+  for `similar` like the one in CategoricalArrays discarded the function that reads a plain Julia function
+  with a `for` loop. None is discarded now. Values and generated code are unchanged.
 
 ## 0.2.512
 
