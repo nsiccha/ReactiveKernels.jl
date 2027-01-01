@@ -1050,8 +1050,8 @@ _density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))
 
 A procedure that runs for one item in storage it keeps and allocates nothing
-once that storage is there. It needs no extension. A call can run a step more than
-once: see "One run in reused storage" in the manual and
+once that storage is there. It needs no extension. A call can run a step
+[more than once](@ref "One run in reused storage"). See
 [`ProceduresDevice.prepare_single`](@ref).
 """
 prepare_nonallocating(p::Procedures.Procedure; externals::NamedTuple = NamedTuple()) =

@@ -34,8 +34,7 @@ A procedure ready to run for one item. After the first call it allocates
 nothing until a size changes: every array it makes is in storage it keeps. A
 call that needs more storage gets it and runs again from its inputs, so one
 preparation serves every size, and a result of another size gets a new array.
-The steps before that then run a second time, so what a function of theirs counts,
-prints or stores is there twice.
+A step can then run [more than once](@ref "One run in reused storage").
 What an open call takes from `externals` must depend on its arguments alone. A
 function there that is only for an `Array` gets copies, as with [`OnArrays`](@ref).
 That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
