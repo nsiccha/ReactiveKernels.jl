@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.68
+## 0.1.70
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's
   compiler merges such a product with the sum that reads it and rounds once, which gave `NaN`
@@ -12,8 +12,30 @@
   can still differ in the last digit. Other sums are compiled as before. Export a module again
   to have this.
 - **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
-  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 or
-  0.1.67 gives the same numbers with the slower solver and a warning. Export it again.
+  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 to
+  0.1.69 gives the same numbers with the slower solver and a warning. Export it again.
+
+## 0.1.69
+
+- On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  so does the module. Before, it filled the slice. On earlier versions nothing changes.
+- On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
+  before it computes `v`, as Julia does from 1.14 on.
+
+## 0.1.68
+
+- **Fixed:** `jax_source` wrote the value of a global that is not `const` into the module, so the
+  module kept the old result after the global changed. Such a global is now an input. For
+  `scaled(x) = SCALE * x` with `SCALE = 2.0`, call `kernel(x, SCALE=2.0)`. A module with `data` takes it
+  in `prepare_data`. Numbers, arrays and tuples of them can be inputs. Declare the global `const` to
+  keep its value in the module.
+- **Changed:** export stops and names a global that is not `const` if it holds a string, a symbol or a
+  struct of numbers, if a derivative rule reads it, or if its value decides a type, a method or the
+  length of an array. An integer can also be named in `static`, and `prepare_data` fixes lengths itself.
+- **Changed:** a loop with `1:N` for a global `N` that is not `const` has no reverse-mode gradient in a
+  module without `data`. Name `N` in `static` or declare it `const`.
 
 ## 0.1.67
 

@@ -22,6 +22,111 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.526
+
+- On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
+  operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
+  Julia has from 1.14 on: `f(x)` first. They began with `g(x)`, as Julia did before. The result
+  differed only where one operand changes what another one reads.
+- On Julia 1.14, `cpp_source` and `jax_source` pass the field of a name, as in `f(p.a; by = (p = q; 1.0))`,
+  as Julia does from 1.14 on: it is read before the keyword is computed. Before 1.14 Julia reads it after.
+- On Julia 1.14, `type_stability_level = :all` again looks into the default of `get!(T, dictionary, key)`
+  where that is a type, and a call that returns a type is no finding.
+- **Fixed, wrong number on Julia 1.14:** the sum of a `plate` over a number type of a package that is
+  a whole number inside, such as a fixed-point number of 8 bits, could wrap around. For
+  `sum(a * x[i] + a * y[i])` the sums were formed in that type before the floating-point factor was
+  applied. `Int`, `Rational` and floating-point numbers were right.
+- On Julia 1.14, a type that a kernel computes, as in `T = eltype(x)`, again counts as concretely typed
+  for `type_stability`, and the generated gradient of a `plate` over one axis again reads its cells by
+  their linear range.
+- On Julia 1.14, measuring the test coverage of this package again leaves its kernels as they are. Julia
+  took the calls that the package generates for lines of it, and no longer proved them free of effects.
+
+## 0.2.525
+
+- `prepare_nonallocating` now reuses the result array of comprehensions
+  such as `[add(v[j], w) for j in eachindex(v)]`, where the kernel `add`
+  adds two numbers. This also works when the cell selects one of several
+  scalar results from a kernel. Copy the array to keep it across calls.
+
+## 0.2.524
+
+- **Fixed, false warning:** preparing a program that calls
+  `rk_try_largest_eigenvalue` warned three times that KrylovKit's solver is
+  not type stable, and `type_stability = :error` refused it. The values were
+  right. The untyped storage belongs to Julia's own `deepcopy` and `@sync`. The
+  check leaves Julia's functions out, but counted their storage as the caller's
+  wherever Julia had inlined them. It no longer does, in any package's code. An
+  untyped value that the caller or another call reads is still reported, and so
+  is every call dispatched at run time.
+
+## 0.2.523
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with
+  default arguments, such as `f(x, s, n = length(x))`, as it does for one without. Such a helper
+  made its array anew in every call, 112 bytes at 6 entries. A default is computed once per call,
+  and a method that you write yourself for fewer arguments still runs as written. A helper that
+  also declares the type of its result, or has keywords, still allocates. So does one that reads
+  a variable of the `let` or function it is defined in, and a call that leaves out a default that
+  is itself an array, assigns a name or passes on a quoted symbol. In `g(x) + f(x)`, if `g(x)`
+  still has to run, a helper `f` with defaults also keeps its ordinary call so that `g` runs
+  first. Copy a reused array before you keep it.
+- **Fixed:** the result of a `@traceable` helper with a declared result type, such as
+  `f(x)::Vector{Float32}` or `f(x)::Int`, is converted to it in a kernel of
+  `prepare_nonallocating` too. The kernel left the conversion out, so it returned the body's own
+  type and digits, and no error where the conversion throws one. A helper whose result needs the
+  conversion now allocates.
+- **Fixed:** a kernel of `prepare_nonallocating` runs the method of a `@traceable` helper that
+  Julia calls. It ran the recorded source of another one where a plain method had replaced the
+  recorded one, and where the type of an argument is not known before the call and its value
+  chooses the method, or fits two methods equally well, which Julia refuses. Such a call now
+  runs as written. Where two recorded methods fit equally well and a third one is called,
+  `prepare_nonallocating` threw a `MethodError`.
+
+## 0.2.522
+
+- `data_split` keeps repeated rows of a data table together when row-wise steps
+  follow it. Before, a step such as `table .- a`, `mask .* table` or
+  `hcat(cos.(angles), sin.(angles))` stored every row. The prepared fields of
+  such a matrix `basis` are now `basis_compact` and `basis_index` in place of
+  `basis`: regenerate a caller that lists them, or pass `compact_rows = false`.
+  `cpp_data_split` needs ReactiveKernelsCpp 0.1.34.
+- **Fixed:** the data half of `data_split` was not type stable when the rows of
+  a data table read columns of different types, such as a vector and a matrix.
+- **Fixed:** the size check of a called kernel (`input_check!`) also runs when the
+  table it checks has repeated rows, in `data_split`, `cpp_data_split` and a
+  binding. Such a table is kept whole. Before, the product read the joined rows
+  and a wrong size raised no error.
+
+## 0.2.521
+
+- **Fixed** a wrong value without an error where a kernel calls `D.logpdf(z)`,
+  `D(a).logpdf(z)` or `Mod.child(x)`, and `D` or `Mod` is an input or a local
+  name of that kernel. If a kernel object `D` with an endpoint `logpdf`, or a
+  module `Mod` with a `@kernel child`, was also in scope, the call ran that
+  kernel instead of the function in the given value. Recompute such results.
+  **Breaking:** a kernel that has a value with the name of a distribution and also
+  calls that distribution, such as an input `beta` and `beta(a, b).logpdf(x)`,
+  worked before and now stops with a `MethodError`. Rename the value, or write the
+  distribution with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
+  Models of ReactiveKernelsPPL with such a parameter need its version 0.2.188.
+- **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
+  or called through its module, as in `r = Mod.child(q)`, now gives the same
+  program as a call by its name alone.** Before, the caller held it as an
+  opaque call. A device method that replaced an entry in the array
+  that such a child had computed at binding stopped with
+  `MethodError: no method matching write_slice!(::Vector{Float64}, …)`, and a
+  kernel of `prepare_nonallocating` allocated the child's results in each
+  call. An interpolated kernel definition already worked this way since 0.1.587.
+  In a device method this error remains for a new array that is computed in
+  the same expression as the call, `r = child(q) .+ q[1]`, in all these forms.
+  Give the call a statement of its own there.
+- **Fixed:** a partition accepts the plan that `partition_plan_kernel(spec; …)`
+  computed for its label. At least since 0.2.476 the kernel stopped with
+  `labels (1,) differ from the plan's labels`. `partition_plan` and
+  `partition_plan_kernel(kernel)` were not affected. A plan shares arrays
+  with the kernel's stored data, so only read it.
+
 ## 0.2.520
 
 - **Breaking:** `@kernel` now refuses more writes into inputs and shared

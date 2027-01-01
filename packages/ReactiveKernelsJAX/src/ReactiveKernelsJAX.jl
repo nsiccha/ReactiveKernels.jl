@@ -73,11 +73,12 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _RwNonNegative, _ShapedKernel, _StoreMemo, _TypeOperation, _ad_kernel_active, _ad_kernel_active_names,
     _ad_kernel_constructor, _ad_kernel_operand, _all_of, _any_of, _assigned_type,
     _assignment_children, _authored_argument_checks, _authored_boundary_declarations,
-    _authored_check, _authored_names, _authored_plate_op, _authored_recipe_line,
+    _authored_check, _authored_names, _authored_plate_op, _authored_recipe_line, _binding_holder,
     _bound_shape_context, _bound_shape_type, _broadcast_operator_callee, _call_effect, _cell_gather_alone,
     _cell_row_plan, _check_arguments_known, _check_given, _cholesky_lower, _concrete_value_type,
     _dict_from,
     _display_text, _each, _emission_graph_copy, _emit_ready_checks!, _export_type, _field, _gathered_sum_plan,
+    _global_isconst,
     _has_plate_cells, _has_source, _held_operands, _hoist_plan_plates, _holds_label, _identity_array_eltype,
     _input_check, _is_authored_plate_op, _items, _jax_text_checks, _join_first_cell_guards!,
     _kernel_assignment_head, _kernel_branch_unwrap, _kernel_collect_symbols!,
@@ -116,6 +117,8 @@ export jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource,
     JAXEmissionError, jax_driver
 
 include("jax.jl")
+include("jax_python_names.jl")
+include("jax_globals.jl")
 include("jax_plate_cell.jl")
 include("jax_plate_partition.jl")
 include("jax_records.jl")
