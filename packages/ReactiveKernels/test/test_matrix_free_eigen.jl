@@ -54,9 +54,9 @@ end
     @test check(0.8) == (3., true)
     @test failed(check(prevfloat(0.8)))
     @test failed(check(Inf))
-    # Check RK's generated code and the numerical wrapper separately from
-    # KrylovKit's internal deepcopy and threaded work queues.
-    strict = prepare(relative_scale; want = requested, type_stability = :error, type_stability_level = :rk)
+    # The full audit covers KrylovKit's solver too (snag `largest-eigenval-0e9032d8`).
+    strict = @test_logs min_level = Base.CoreLogging.Warn prepare(relative_scale;
+        want = requested, type_stability = :error, type_stability_level = :all)
     sample, _ = cases(8)
     @test last(strict(first(sample)...))
     for n in sizes

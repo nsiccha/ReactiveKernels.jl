@@ -74,6 +74,7 @@ include("authored_loops.jl")
 include("statement_writes.jl")
 include("statement_draws.jl")
 include("authoring.jl")
+include("cell_checks.jl")
 include("merge_definitions.jl")
 include("runtime_helpers.jl")
 include("prepare_into.jl")
@@ -237,6 +238,8 @@ export reactive_program
 
 _mark_source_call_recursion!()
 _mark_prepared_call_recursion!()
+include("entry_specialization.jl")
+_mark_entries!()
 
 include("deepcopy_code.jl")
 include("precompile.jl")

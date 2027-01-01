@@ -330,6 +330,167 @@ _RowReduceStep(f, dims) = _RowReduceStep(f, dims, identity)
 @inline _row_reduce(f, g, A, dims) = f(g, A; dims)
 @inline _row_reduce(f, ::typeof(identity), A, dims) = f(A; dims)
 
+# The two preparations share this test of the authored call. Only names of
+# inputs are moved into the sum, never an expression that might write or throw.
+function _difference_sum_call(source, mod, params)
+    length(params) == 2 && Meta.isexpr(source, :call, 4) || return nothing
+    f, a, b, c = source.args
+    # A semicolon puts the keyword first, a comma leaves it last.
+    g, diff, kw = Meta.isexpr(a, :parameters, 1) ? (b, c, only(a.args)) : (a, b, c)
+    Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims || return nothing
+    d = kw.args[2]
+    d === 1 || d === 2 || return nothing
+    Meta.isexpr(diff, :call, 3) || return nothing
+    # The kernel can declare m before X. Keep the order of the subtraction.
+    x = diff.args[2] === params[1] ? 1 : 2
+    m = 3 - x
+    diff.args[2] === params[x] && diff.args[3] === params[m] || return nothing
+    sub = _broadcast_operator_callee(diff.args[1])
+    for (name, fn) in ((f, sum), (g, abs2), (sub, -))
+        !_native_callee_shadowed(name, params) && _rw_resolve(name, mod) === fn || return nothing
+    end
+    (; dims = d, x, m)
+end
+
+# Keep Float32 on its original path. With two arrays to read, Julia 1.10
+# can group its SIMD additions differently and change the last digits.
+# Check the keyword call on the matrix that materializing the difference gives.
+function _difference_sum_types(A, B)
+    A === Matrix{Float64} && (B === A || B === Vector{Float64}) || return false
+    kw = NamedTuple{(:dims,),Tuple{Int}}
+    style = Base.Broadcast.DefaultArrayStyle{2}
+    lazy = Base.Broadcast.Broadcasted{style,Nothing,typeof(-),Tuple{A,B}}
+    ready = Base.Broadcast.Broadcasted{style,NTuple{2,Base.OneTo{Int}},typeof(-),Tuple{A,B}}
+    for (f, types) in ((Core.kwcall, (kw, typeof(sum), typeof(abs2), A)),
+                       (abs2, (Float64,)), (-, (Float64, Float64)),
+                       (Base.broadcasted, (typeof(-), A, B)),
+                       (Base.broadcasted, (style, typeof(-), A, B)),
+                       (Base.materialize, (lazy,)), (Base.Broadcast.instantiate, (lazy,)),
+                       (copy, (ready,)))
+        method = _unique_method(f, types)
+        method !== nothing && method.module in (Base, Base.Broadcast) || return false
+    end
+    true
+end
+
+@inline _column_center(m::Vector, j) = m
+@inline _column_center(m::Matrix, j) = @inbounds m[1, j]
+
+# Keep Base's short-column loop out of line. If the compiler sees the
+# limit of 16, it can split the sum differently and change the last digits.
+@noinline function _short_square_columns!(out, X, m)
+    @inbounds for j in axes(X, 2)
+        r = out[1, j]
+        c = _column_center(m, j)
+        @simd for i in axes(X, 1)
+            r = Base.add_sum(r, abs2(X[i, j] - _direct_at(c, i)))
+        end
+        out[1, j] = r
+    end
+    out
+end
+
+# Index a dense column directly. Passing a view to the reduction can allocate
+# per column and change the order of the SIMD additions on Julia 1.10.
+struct _SquareColumn
+    data::Matrix{Float64}
+    j::Int
+end
+@inline _square_column(A::Matrix, j) = _SquareColumn(A, size(A, 2) == 1 ? 1 : j)
+@inline _square_column(v::Vector, j) = v
+Base.@propagate_inbounds _direct_at(c::_SquareColumn, i) = c.data[i, c.j]
+@inline _square_operand(a) = length(a) == 1 ? @inbounds(a[1]) : a
+@noinline function _short_square_column(x, m, n)
+    r = 0.0
+    @inbounds @simd for i in 1:n
+        r = Base.add_sum(r, abs2(_direct_at(x, i) - _direct_at(m, i)))
+    end
+    r
+end
+
+# For a single short row Base's @simd loop over each column allows a
+# fused multiply-add. Separate multiplication and addition can round twice.
+# Keep this loop out of line so another use of the product cannot prevent fusion.
+@noinline function _short_square_row(x, m, n)
+    r = 0.0
+    @inbounds for j in 1:n
+        d = _direct_at(x, j) - _direct_at(m, j)
+        r = muladd(d, d, r)
+    end
+    r
+end
+
+# For longer columns Base._mapreducedim! adds a pairwise sum to zero.
+@inline _sum_square_column(f, rows) =
+    0.0 + Base.mapreduce_impl(f, Base.add_sum, rows, 1, length(rows))
+@inline function _sum_square_column(x, m, n)
+    n <= 16 && return _short_square_column(x, m, n)
+    _sum_square_column(Base.OneTo(n)) do i
+        @inbounds abs2(_direct_at(x, i) - _direct_at(m, i))
+    end
+end
+
+@inline _difference_sums(d, X, m) = _difference_sums(nothing, d, X, m)
+@inline _difference_sums(cache, d, X, m) = sum(abs2, X .- m; dims = d)
+@inline function _difference_sums(cache, d, X::Matrix{Float64},
+                                  m::Union{Vector{Float64},Matrix{Float64}})
+    bc = Base.Broadcast.instantiate(Base.broadcasted(-, X, m))
+    rows, cols = axes(bc)
+    shape = d == 1 ? (1, length(cols)) : (length(rows), 1)
+    out = cache isa Matrix{Float64} && size(cache) == shape &&
+        !_shares_storage(cache, X) && !_shares_storage(cache, m) ? cache : Matrix{Float64}(undef, shape)
+    # A singleton dimension can expand on either side, also on a later call.
+    direct = axes(X) == axes(bc) &&
+        (m isa Vector ? axes(m, 1) == rows : size(m) == (1, length(cols)))
+    if d == 1 && !direct
+        @inbounds for j in cols
+            x, c = _square_column(X, j), _square_column(m, j)
+            # Hoist singleton reads and keep both operands concrete.
+            out[1, j] = if size(X, 1) == 1
+                _sum_square_column(_direct_at(x, 1), c, length(rows))
+            elseif size(m, 1) == 1
+                _sum_square_column(x, _direct_at(c, 1), length(rows))
+            else
+                _sum_square_column(x, c, length(rows))
+            end
+        end
+    elseif d == 1
+        if length(rows) <= 16
+            fill!(out, 0.0)
+            return _short_square_columns!(out, X, m)
+        end
+        @inbounds for j in cols
+            c = _column_center(m, j)
+            out[1, j] = _sum_square_column(rows) do i
+                @inbounds abs2(X[i, j] - _direct_at(c, i))
+            end
+        end
+    elseif length(rows) == 1
+        # Base treats a single long row as one contiguous reduction too.
+        out[1, 1] = length(cols) <= 16 ?
+            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
+            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
+    else
+        fill!(out, 0.0)
+        @inbounds for j in cols
+            if direct
+                c = _column_center(m, j)
+                @simd for i in rows
+                    out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
+                end
+            else
+                @simd for i in rows
+                    out[i, 1] += abs2(bc[i, j])
+                end
+            end
+        end
+    end
+    out
+end
+
+const _DifferenceSumStep = _RowReduceStep{typeof(sum),Int,typeof(abs2)}
+@inline (op::_DifferenceSumStep)(X, m) = _difference_sums(op.dims, X, m)
+
 # The entries for a fused sum are still a broadcast when the reduction
 # receives them. A fresh destination follows the same path as a reused one.
 struct _RowSumEntries{B}
@@ -1051,7 +1212,8 @@ _fill_constructor_value(::_FillConstructorStep{typeof(ones),T}) where {T} = one(
 # helper then fills with indexed stores. The first `N` operands are its
 # dimensions. The rest are the helper's other arguments, which the stores may
 # read: as for `_CopyForUpdate`, they let the destination driver refuse a
-# previous result passed back as one of them.
+# previous result passed back as one of them. The array of `fill(v, …)` in a body
+# (`_decompose_body_array`) has the number `v` between the two.
 struct _FillForUpdate{F,N,T}
     f::F
 end
@@ -1068,6 +1230,12 @@ _FillForUpdate(f::F, ::Val{N}, ::Type{T}) where {F,N,T} = _FillForUpdate{F,N,T}(
     op.f(T, _fill_update_dims(Val(N), args)...)
 _fill_constructor_value(::_FillForUpdate{typeof(zeros),N,T}) where {N,T} = zero(T)
 _fill_constructor_value(::_FillForUpdate{typeof(ones),N,T}) where {N,T} = one(T)
+@inline (op::_FillForUpdate{typeof(fill),N,T})(args::Vararg{Any,M}) where {N,T,M} =
+    fill(_fill_update_value(op, args), _fill_update_dims(Val(N), args)...)
+# The number every entry starts with.
+@inline _fill_update_value(op::_FillForUpdate, args::Tuple) = _fill_constructor_value(op)
+@inline _fill_update_value(::_FillForUpdate{typeof(fill),N,T}, args::Tuple) where {N,T} =
+    getfield(args, N + 1)::T
 
 # The array of a comprehension (`_decompose_comprehension`), given its size and
 # then every array and number its loops read: as for `_CopyForUpdate`, those
@@ -1377,8 +1545,10 @@ struct _ActiveHelpers
     # How many calls of a helper within its outermost one counted up in their
     # types (`_traceable_outgrown!`).
     climbs::IdDict{Method,Int}
+    # An earlier operand still has to run inside the enclosing expression.
+    pending_operand::Bool
 end
-_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}())
+_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}(), false)
 
 struct _FusedDecomposition
     mod::Module
@@ -1656,11 +1826,25 @@ _nonalloc_field_bundle(T, name) = T isa DataType && isconcretetype(T) && isstruc
     !ismutabletype(T) && hasfield(T, name) && isconcretetype(fieldtype(T, name)) &&
     (T <: NamedTuple || _update_plain_properties(T))
 
-function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing)
+# In `first(x) + helper(x)`, expanding a default of `helper` into a statement
+# would run it before `first(x)` if that call is still inline. Keep the helper
+# call inline too. The restriction follows nested operands, and ends with the
+# argument list. A value already computed into a temporary needs no such care.
+function _after_operand(ctx::_FusedDecomposition, value)
+    active = ctx.active
+    (value isa Expr && active !== nothing && !active.pending_operand) || return ctx
+    _FusedDecomposition(ctx.mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops, ctx.caches,
+                        ctx.offset, ctx.cache_apply, ctx.guards,
+                        _ActiveHelpers(active.signatures, active.climbs, true))
+end
+
+function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing, fuse_scale = nothing)
     args = Any[]
     types = Any[]
     for (i, raw) in enumerate(rawargs)
-        d = _decompose(ctx, raw, i === dotted)
+        i === 1 || (ctx = _after_operand(ctx, last(args)))
+        d = fuse_scale === nothing ? _decompose(ctx, raw, i === dotted) :
+            _decompose_broadcast_operand(ctx, raw, fuse_scale)
         d === nothing && return nothing
         push!(args, d[1])
         push!(types, d[2])
@@ -1929,7 +2113,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             types[2] === Vector{T}
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
     end
+    # A reader of a composed value can arrive as native source, with
+    # _native_hcat joining the dense matrices its slices produced. An
+    # operand with a user-defined element or index can have its own hcat.
     (f === Base.vcat || f === Base.hcat ||
+     (f === _native_hcat && T isa DataType && isconcretetype(T) &&
+      T <: Matrix{<:_NativeBroadcastNumber} && !isempty(types) &&
+      all(t -> t isa DataType && isconcretetype(t) && t <: _BufferedHcatOperand &&
+          (t <: _NativeBroadcastNumber || _julia_array(t)), types)) ||
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
@@ -1993,15 +2184,29 @@ end
 function _fill_sizes(args, types, T)
     T isa DataType && T <: Array && eltype(T) <: _NativeBroadcastNumber && !isempty(types) ||
         return nothing
-    first(types) === Type{eltype(T)} && ((args, types) = (args[2:end], types[2:end]))
+    _type_value(first(types)) == eltype(T) && ((args, types) = (args[2:end], types[2:end]))
     !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
         T === Array{eltype(T),length(types)} ? (args, types) : nothing
+end
+
+# Whether `fill` of these argument types, with integer sizes or a tuple of them, runs
+# Julia's own methods. An author may have written one for a type of their own, such as a
+# size.
+function _julias_fill(types)
+    length(types) >= 2 && all(t -> t isa Type, types) || return false
+    V, sizes = first(types), Tuple(types[2:end])
+    tupled = length(sizes) == 1 && first(sizes) <: Tuple
+    D = tupled ? first(sizes) : Tuple{sizes...}
+    D <: Tuple{Vararg{Integer}} && isconcretetype(D) || return false
+    ints = NTuple{fieldcount(D),Int}
+    which(fill, Tuple{V,D}) === which(fill, Tuple{Any,ints}) &&
+        (tupled || which(fill, Tuple{V,sizes...}) === which(fill, Tuple{Any,fieldtypes(ints)...}))
 end
 
 # The step of such a call takes no element type. One whose reading could fail, as in
 # `zeros(typeof(x[1]), n)`, is read by a statement of its own before the step.
 _fill_type!(ctx::_FusedDecomposition, args, types, T) =
-    first(types) !== Type{eltype(T)} || _fill_type_operand(first(args)) ||
+    _type_value(first(types)) != eltype(T) || _fill_type_operand(first(args)) ||
     _traced_value!(ctx, (first(args), first(types)))
 
 # A type, a name, or `eltype` or `typeof` of names and their fields.
@@ -2029,11 +2234,20 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     signatures = ctx.active.signatures
     any(S -> S === signature, signatures) && return nothing
     push!(signatures, signature)
-    try
-        return _decompose_traceable_source(ctx, f, args, types)
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = try
+        _decompose_traceable_source(ctx, f, args, types)
     finally
         pop!(signatures)
     end
+    d === nothing && return nothing
+    if _converts_result(f, types, d[2])
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+        return nothing
+    end
+    d
 end
 
 # Whether the call decomposed last in `active`, one of `method`, belongs to a
@@ -2079,20 +2293,147 @@ function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}
     n
 end
 
-function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
-    source = _traceable_source(typeof(f), types...)
-    source === nothing && return nothing
-    names, body, mod, traced = source
-    # The source is the `@traceable` method's. A more specific plain method
-    # (a `Float64` specialization, say) is the one these arguments call, so
-    # the source stands for the call only when its method is the one called.
-    called = try
-        which(f, Tuple{types...})
-    catch
-        return nothing
+# Whether a call of `f(x)::T` can convert the result of its body, of type `R`, which the
+# recorded body does not say: the call then runs as written.
+_converts_result(@nospecialize(f), types, @nospecialize(R)) =
+    _recorded_source(_traceable_result, f, types) !== nothing &&
+    !(R isa Type && isconcretetype(R) && R === _static_type(f, types...))
+
+# What `registry` holds for the arguments' types: `nothing` without a record, `missing`
+# where two records fit and neither is more specific. The method called may be one that
+# has no record.
+_recorded_source(registry, @nospecialize(f), types) = try
+    registry(typeof(f), types...)
+catch err
+    err isa MethodError && err.f === registry ? missing : rethrow()
+end
+
+# The method that arguments of `types` call and its recorded source, or `nothing`.
+# The source is the `@traceable` method's, and stands for the call only when that method is
+# the one called:
+# - A more specific plain method (a `Float64` specialization, say) can be.
+# - So can another method for the values of an argument whose type is not known.
+# - An author can define a method anew, also the shorter one that Julia makes for a default
+#   argument: a record that is older than the method belongs to one that this has replaced.
+function _called_traceable_source(@nospecialize(f), types, pending_operand)
+    for registry in (_traceable_source, _traceable_default_source)
+        pending_operand && registry === _traceable_default_source && continue
+        source = _recorded_source(registry, f, types)
+        # A record written by hand can hold less, as that of a FourierTools plan does.
+        source isa Tuple && length(source) >= 4 || continue
+        world = _task_world()
+        signature = Tuple{typeof(f),types...}
+        Base.isdispatchtuple(signature) || _one_method(signature, world) || return nothing
+        called = Base._which(signature; world, raise = false)
+        called === nothing && return nothing
+        called.method.sig == source[4] || continue
+        record = Base._which(Tuple{typeof(registry),Type{typeof(f)},(Type{T} for T in types)...}; world, raise = false)
+        record !== nothing && record.method.primary_world >= called.method.primary_world || continue
+        return called.method, source
     end
-    called.sig == traced || return nothing
+    nothing
+end
+
+# Whether every call of `signature`, whose types are not all known, reaches one method:
+# no other one takes some of its values, and for none are two ambiguous.
+function _one_method(@nospecialize(signature), world)
+    ambiguous = Ref{Int32}(0)
+    found = Base._methods_by_ftype(signature, nothing, -1, world, false,
+                                   Ref(typemin(UInt)), Ref(typemax(UInt)), ambiguous)
+    found !== nothing && length(found) == 1 && iszero(ambiguous[])
+end
+
+# How many defaults the method Julia made for a shorter call computes before it calls `f`
+# again: all that are left, or the next one only when a default reads another argument that
+# is left out. That call then takes another method. `0` where the method is not of this form.
+function _defaults_passed(method::Method, given::Int)
+    isdefined(method, :source) && method.source !== nothing || return 0
+    code = Base.uncompressed_ast(method).code
+    k = findlast(st -> Meta.isexpr(st, :call) && first(st.args) === Core.SlotNumber(1), code)
+    k === nothing ? 0 : length(code[k].args) - 1 - given
+end
+
+# A shorter call of a helper with default arguments: the defaults are computed from the
+# arguments given and passed on to `f`, as the method Julia made does. The call runs as
+# written where a default
+# - is an array or anything else that can be written into, since the helper may return it,
+#   or its type is not known;
+# - assigns a name: Julia computes the defaults in one scope, where the next one reads it;
+# - passes a quoted symbol on, which has another type here (`_decompose`);
+# - reads a `where` parameter that has no value, or whose value the types known here do not
+#   say.
+function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
+    names, _, mod, _, statics, _, omitted = source
+    defaults = _items(omitted)
+    count = _defaults_passed(method, length(names))
+    1 <= count <= length(defaults) || return nothing
+    # Julia computes these together, where the names of the others are globals.
+    count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
+        return nothing
+    _any_of(k -> _assigns_name(last(defaults[k])) || _passes_symbol(last(defaults[k])), 1:count) && return nothing
+    known = Base.isdispatchtuple(Tuple{typeof(f),types...})
+    parameters = Dict{Symbol,Any}()
+    # Without `where` parameters the record holds `()`.
+    wheres = statics isa NamedTuple ? _named_values(keys(statics), values(statics)) : Dict{Symbol,Any}()
+    for (name, value) in wheres
+        _any_of(k -> _kernel_mentions(last(defaults[k]), name), 1:count) || continue
+        known && (value isa Type || isbits(value) && value !== nothing) || return nothing
+        parameters[name] = value
+    end
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    given, passed_types = Any[], copy(_items(types))
+    for (arg, T) in _zip(args, types)
+        push!(given, first(_traced_value!(ctx, (arg, T))))
+    end
+    passed = copy(given)
+    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
+    named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
+    d = nothing
+    for k in 1:count+1
+        if k > count
+            d = _decompose_traceable(ctx, f, passed, passed_types)
+            break
+        end
+        inner = _FusedDecomposition(mod, _named_values(names, given), _named_values(names, types),
+                                    ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
+                                    ctx.cache_apply, ctx.guards, ctx.active)
+        default = last(defaults[k])
+        for (name, value) in parameters
+            _kernel_mentions(default, name) || continue
+            inner.argmap[name] = value isa Type ? value : named(value)
+            inner.argtypes[name] = Core.Typeof(value)
+        end
+        default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
+        default !== nothing && _default_type(default[2]) || break
+        push!(passed, named(default[1]))
+        push!(passed_types, default[2])
+    end
+    if d === nothing
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+    end
+    d
+end
+# Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
+_assigns_name(ex) = ex isa Expr &&
+    (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
+# Whether `ex` holds a quoted symbol or expression that is neither all of it nor the name of
+# a field. A broadcast `f.(x)` has the head of `x.name`.
+_passes_symbol(ex) = ex isa Expr && (ex.head in (:quote, :inert) ||
+    _any_of(a -> a isa QuoteNode || _passes_symbol(a),
+            Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ? ex.args[1:1] : ex.args))
+# The types a default may have: known, and nothing of it can be written into.
+_default_type(@nospecialize(T)) = T isa DataType &&
+    (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
+
+function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
+    found = _called_traceable_source(f, types, ctx.active.pending_operand)
+    found === nothing && return nothing
+    called, source = found
+    names, body, mod = source
     _traceable_outgrown!(ctx.active, called) && return nothing
+    length(source) >= 7 && return _decompose_default_call(ctx, f, called, source, args, types)
     formal_types = _traceable_arguments(source, types, rest -> Tuple{rest...})
     formal_types === nothing && return nothing
     lines = _nonalloc_straight_line(body)
@@ -3323,8 +3664,6 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fref = GlobalRef(Base, :literal_pow)
         ftype = _nonalloc_constant_type(f)
     end
-    args = Any[]
-    types = Any[]
     # In `other .+ a * f.(row)` the product must evaluate over row's own
     # axes, even when other expands the result or makes it empty. Only let
     # a scale join this dotted tree if no sibling can change its axes.
@@ -3332,12 +3671,9 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
                            rawargs) <= 1
     end
-    for raw in rawargs
-        d = _decompose_broadcast_operand(ctx, raw, fuse_scale)
-        d === nothing && return nothing
-        push!(args, d[1])
-        push!(types, d[2])
-    end
+    decomposed = _decompose_arguments(ctx, rawargs; fuse_scale)
+    decomposed === nothing && return nothing
+    args, types = decomposed
     # The source supplies an Int literal here. Inferring Val from Int alone
     # forgets that literal, widening the broadcast's result and its cache slot.
     # Keep the emitted Val call, but retain its exact type for preparation.
@@ -3711,9 +4047,16 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                               _lane_source_arguments(params, input_types),
                               Any[], Any[], Any[], length(prog.ops),
                               prog.cache_apply)
-    d = Meta.isexpr(r.source, (:block, :let)) ?
-        _decompose_fused_update!(ctx, r.source, op, input_types, params) :
+    call = _difference_sum_call(r.source, ctx.mod, params)
+    d = if call !== nothing && _difference_sum_types(input_types[call.x], input_types[call.m])
+        T = input_types[call.x]
+        step = _RowReduceStep(sum, call.dims, abs2)
+        (_emit_step!(ctx, step, T, callargs[call.x], callargs[call.m]), T)
+    elseif Meta.isexpr(r.source, (:block, :let))
+        _decompose_fused_update!(ctx, r.source, op, input_types, params)
+    else
         _decompose(ctx, r.source, false)
+    end
     d === nothing && return nothing
     append!(prog.ops, ctx.ops)
     append!(prog.caches, ctx.caches)
@@ -4671,8 +5014,9 @@ function _nonalloc_plate_output!(prog::_StepProgram, types::Dict{Symbol,Any}, st
     lhs, call = stmt.args
     _, marker, element_type, output_axes = call.args
     E = _nonalloc_expr_type(types, element_type, prog.ops)
-    E isa DataType && Base.isType(E) && E.parameters[1] isa Type || return Any[stmt]
-    op = _PlateOutputStep{E.parameters[1]}()
+    S = _type_value(E)
+    S === nothing && return Any[stmt]
+    op = _PlateOutputStep{S}()
     argtypes = Any[_nonalloc_expr_type(types, a, prog.ops) for a in (marker, output_axes)]
     T = _static_type(op, argtypes...)
     _nonalloc_destination(prog.cache_apply, op, T, argtypes) || return Any[stmt]
@@ -6023,13 +6367,17 @@ _nonalloc_entries_type(T) = T isa DataType &&
 
 # The type of a reader's operand. The generated temporary of a step, unlike a
 # planned value, has no type of its own: it has the type of the step's buffer.
-function _nonalloc_operand_type(prog, arg, types, definitions, constants)
+function _nonalloc_operand_type(prog, arg, types, definitions, constants, step_types = nothing)
     T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
-    T === nothing && arg isa Symbol && haskey(definitions, arg) || return T
-    j = _nonalloc_step_index(definitions[arg], length(prog.ops))
-    j !== nothing && prog.caches[j] isa Base.RefValue || return nothing
-    T = _nonalloc_slot_value(eltype(prog.caches[j]))
-    isconcretetype(T) ? T : nothing
+    T === nothing && arg isa Symbol || return T
+    if haskey(definitions, arg)
+        j = _nonalloc_step_index(definitions[arg], length(prog.ops))
+        if j !== nothing && prog.caches[j] isa Base.RefValue
+            T = _nonalloc_slot_value(eltype(prog.caches[j]))
+            isconcretetype(T) && return T
+        end
+    end
+    step_types === nothing ? nothing : get(step_types, arg, nothing)
 end
 
 # How often a broadcast tree reads a name as an operand.
@@ -6044,7 +6392,7 @@ _nonalloc_broadcast_reads(ex, name) = _sweep_broadcasted(ex) ?
 # A gather keeps its buffer beside a matrix, which would repeat its indexed
 # reads for every column, and under a function that is not arithmetic.
 function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants;
-                                 gather = false)
+                                 gather = false, step_types = nothing)
     if Meta.isexpr(reader, :call) && last(reader.args) === call &&
             _nonalloc_callee(first(reader.args), prog.ops) === sum
         return length(reader.args) == 2 || length(reader.args) == 3 &&
@@ -6059,7 +6407,7 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
             (_EntrywiseFunction, _nonalloc_entries_type)
         return _nonalloc_numeric_broadcast(last(outer.args), prog.ops, F) do leaf
             leaf === call ||
-                isentries(_nonalloc_operand_type(prog, leaf, types, definitions, constants))
+                isentries(_nonalloc_operand_type(prog, leaf, types, definitions, constants, step_types))
         end
     end
     j = _nonalloc_step_index(reader, length(prog.ops))
@@ -6116,22 +6464,24 @@ end
 # `_nonalloc_header_call!` takes them, when statements `i + 1` to the end read the name
 # `reads` times and each of them in place. The last reader stands for the others,
 # which are checked here. `E` is the vector's element type.
-function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definitions, constants)
-    reader = outer = nothing
+function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definitions, constants,
+                                  step_types)
     for st in @view stmts[i+1:end]
         Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call) || continue
-        call = st.args[2]
+        call = _nonalloc_header_reader(st.args[2])
         dotted = length(call.args) == 4 && _sweep_broadcasted(call.args[4])
         n = dotted ? _nonalloc_broadcast_reads(call.args[4], name) :
             _count_of(a -> a === name, call.args)
         n == 0 && continue
         reader, outer = dotted ? call.args[4] : call, call
-        (dotted ? _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants) :
+        (dotted ? _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants;
+                                             step_types) :
             _nonalloc_product_reader(prog, name, reader, E, types, definitions, constants)) ||
             return nothing, nothing
         reads -= n
+        reads == 0 && return reader, outer
     end
-    reads == 0 ? (reader, outer) : (nothing, nothing)
+    nothing, nothing
 end
 
 # Whether `name` holds the buffer of step `j` itself once it is assigned. A declaration
@@ -6169,14 +6519,24 @@ function _nonalloc_row_reshape(prog, call, owners, types, unsettled)
     Expr(:call, GlobalRef(Base, :reshape), name, 1, Colon())
 end
 
-# The names whose array may have another type at another place of the program: the
-# assignments reach different kinds of steps, or anything else that differs, also
-# through another name (`u = v`). What a step last gave such a name does not say
-# what it holds.
-function _nonalloc_unsettled(prog, body)
+# Follow assignments, including aliases, through the whole program. The
+# last step to assign a name need not describe every read. Conversely, the
+# different steps of a peeled scan can all give a name the same array type.
+# Do not infer this type through an input or a declaration that may convert.
+function _nonalloc_header_facts(prog, body, ports)
+    excluded = Set{Symbol}()
+    for port in ports
+        push!(excluded, Meta.isexpr(port, :(::), 2) ? first(port.args) : port)
+    end
     held, aliases = Dict{Symbol,Vector{Any}}(), Tuple{Symbol,Symbol}[]
     note!(given, @nospecialize(x)) = _identical_in(x, given) || push!(given, x)
     _index_run_visit(body) do ex
+        if ex.head === :local
+            for target in ex.args
+                Meta.isexpr(target, :(::), 2) && first(target.args) isa Symbol &&
+                    push!(excluded, first(target.args))
+            end
+        end
         ex.head in _BODY_STORES && length(ex.args) == 2 || return
         lhs, rhs = ex.args
         j = ex.head === :(=) ? _nonalloc_step_index(rhs, length(prog.ops)) : nothing
@@ -6184,6 +6544,7 @@ function _nonalloc_unsettled(prog, body)
         for target in (Meta.isexpr(lhs, :tuple) ? lhs.args : (lhs,))
             name = Meta.isexpr(target, :(::), 2) ? first(target.args) : target
             name isa Symbol || continue
+            target === name || push!(excluded, name)
             given = get!(Vector{Any}, held, name)
             if ex.head === :(=) && target === lhs && rhs isa Symbol
                 push!(aliases, (name, rhs))
@@ -6198,16 +6559,28 @@ function _nonalloc_unsettled(prog, body)
         changed = false
         for (name, source) in aliases
             # A name the program does not assign is an input.
+            if source in excluded && !(name in excluded)
+                push!(excluded, name)
+                changed = true
+            end
             given, before = held[name], length(held[name])
             foreach(x -> note!(given, x), haskey(held, source) ? held[source] : Any[source])
             changed |= length(given) > before
         end
     end
-    Set{Symbol}(name for (name, given) in pairs(held) if length(given) > 1)
+    unsettled, step_types = Set{Symbol}(), Dict{Symbol,DataType}()
+    for (name, given) in held
+        length(given) > 1 && push!(unsettled, name)
+        length(given) == 1 && !(name in excluded) || continue
+        T = only(given)
+        T isa DataType && isconcretetype(T) && T <: Array && (step_types[name] = T)
+    end
+    (; unsettled, step_types)
 end
 
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
-                                reader, outer, operand, unsettled)
+                                reader, outer, operand, facts)
+    unsettled = facts.unsettled
     Meta.isexpr(call, :call) || return call
     f = _nonalloc_callee(first(call.args), prog.ops)
     (f === reshape || f === vec || f === dropdims) || return call
@@ -6232,11 +6605,13 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     A isa DataType && A <: _ReshapedByHeader && isconcretetype(A) || return call
     matrix = !(parent in unsettled) && f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
         (_sweep_broadcasted(reader) ?
-            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) :
+            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants;
+                                    step_types = facts.step_types) :
             _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants))
     matrix || slot isa Base.RefValue || return call
     if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} && !(parent in unsettled)
-        _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants) &&
+        _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants;
+                                step_types = facts.step_types) &&
             return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
         Meta.isexpr(reader, :call, 5) && last(reader.args) === operand &&
             _nonalloc_product_reader(prog, operand, reader, eltype(A), types, definitions, constants) &&
@@ -6389,6 +6764,21 @@ function _nonalloc_spread_operands!(prog, types, constants, body)
     body
 end
 
+# A broadcast reading a composed array may reach the step in its native
+# spelling. For up to 32 operands _native_broadcasted forwards to Base, and
+# _cell_array_materialize keeps the numeric operands the reader checks.
+# Inspect it as an ordinary broadcast without changing the emitted calls.
+function _nonalloc_header_reader(outer)
+    Meta.isexpr(outer, :call, 4) || return outer
+    wrapper = outer.args[4]
+    Meta.isexpr(wrapper, :call, 2) &&
+        first(wrapper.args) == GlobalRef(@__MODULE__, :_cell_array_materialize) || return outer
+    bc = wrapper.args[2]
+    _lane_broadcasted_call(bc) && length(bc.args) <= 34 || return outer
+    plain = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), bc.args[2:end]...)
+    Expr(:call, outer.args[1:3]..., plain)
+end
+
 # Only straight-line storage is shared between calls. A loop iteration may
 # retain its own array results, and its body and nested lexical scopes stay
 # intact, except in the body of a loop the loop rule rewrote, whose steps
@@ -6397,9 +6787,8 @@ end
 # long as the buffer it reads, which the rule has already checked. A branch
 # reaches such a loop through its arms.
 function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
-                            counts = _program_symbol_counts(body; declarations = false),
-                            declared = _nonalloc_typed_locals(body),
-                            unsettled = _nonalloc_unsettled(prog, body))
+                            counts, declared, facts)
+    unsettled = facts.unsettled
     function rewrite(x, reader = nothing, outer = nothing, operand = x)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
@@ -6419,7 +6808,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         end
         call = _nonalloc_row_reshape(prog, replacement, owners, types, unsettled)
         header = _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
-                                        reader, outer, operand, unsettled)
+                                        reader, outer, operand, facts)
         header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
@@ -6429,13 +6818,13 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             for arm in branch.args[2:end]
                 Meta.isexpr(arm, :block) &&
                     _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
-                                       declared, unsettled)
+                                       declared, facts)
             end
             branch === st && continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
             _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,
-                               declared, unsettled)
+                               declared, facts)
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
@@ -6454,6 +6843,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 _nonalloc_keeps_declared(prog, declared, name, rhs, owners, types, definitions, constants)
         if gather || header
             outer = _nonalloc_next_call(body.args, i)
+            header && (outer = _nonalloc_header_reader(outer))
             if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
                 bc = outer.args[4]
                 # The same element can occur twice, e.g. x .* x. A read
@@ -6468,17 +6858,16 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 reader = outer
             end
         end
-        # The row or column of a vector without a slot, such as an input, has no
-        # header to keep. Several statements can still read the vector in place.
-        if header && reader === nothing && counts[name] > 2 && length(rhs.args) == 4 &&
+        # A later product or several statements can read the vector in place.
+        # Even a stored header would be rebuilt in the differentiated program.
+        if header && reader === nothing && length(rhs.args) == 4 &&
                 _nonalloc_callee(first(rhs.args), prog.ops) === reshape
             parent = rhs.args[2]::Symbol
-            owner = get(owners, parent, nothing)
             A = _nonalloc_array_type(prog, parent, owners, types)
-            if !(owner !== nothing && prog.caches[owner] isa Base.RefValue) &&
-                    A isa DataType && A <: Vector{<:Base.IEEEFloat}
+            if A isa DataType && A <: Vector{<:Base.IEEEFloat}
                 reader, shared = _nonalloc_shared_reader(prog, body.args, i, name, counts[name] - 1,
-                                                         eltype(A), types, definitions, constants)
+                                                         eltype(A), types, definitions, constants,
+                                                         facts.step_types)
                 reader === nothing || (outer = shared)
             end
         end
@@ -6624,7 +7013,11 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     definitions = _nonalloc_all_definitions(body)
     owners = Dict(name => lane_slots[cid] for (name, cid) in value_ids
                   if haskey(lane_slots, cid) && _nonalloc_holds_buffer(prog, name, lane_slots[cid]))
-    _nonalloc_headers!(prog, body, owners, types, definitions, constants)
+    ports = ast.args[1].args[3:2 + length(lowered.have)]
+    declared = _nonalloc_typed_locals(body)
+    facts = _nonalloc_header_facts(prog, body, ports)
+    counts = _program_symbol_counts(body; declarations = false)
+    _nonalloc_headers!(prog, body, owners, types, definitions, constants, counts, declared, facts)
     for (lane, root) in table_lanes
         lane in mentioned || continue
         R = _nonalloc_static_type(root, types, definitions, constants, prog.ops)
@@ -6648,7 +7041,6 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     steps = length(prog.ops)
     expanded = BitSet()
     swept = _nonalloc_sweeps!(prog, types, recipe_list, constants, body, expanded)
-    ports = ast.args[1].args[3:2 + length(lowered.have)]
     row_ports === nothing || (row_ports[] = _nonalloc_row_ports(prog.row_choices, ports))
     program(stmts) = _extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,

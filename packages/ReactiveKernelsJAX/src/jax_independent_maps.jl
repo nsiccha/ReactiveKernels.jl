@@ -209,8 +209,7 @@ end
 function _jax_plain_copy_array(ctx, value)
     value !== nothing && value.T isa Type && value.T <: Array &&
         eltype(value.T) <: _JaxBranchReal &&
-        isempty(value.extent) && !_jax_slots(value) && !(value.origin isa _JaxRowView ||
-        value.origin isa _JaxRowShape && (value.origin.stored || _jax_borrowed_buffer(ctx, value)))
+        isempty(value.extent) && !_jax_slots(value) && !(value.origin isa _JaxRowView || _jax_stored_row(value))
 end
 
 # A read-only reshape of a dense array still reads later writes to its
@@ -1089,7 +1088,8 @@ function _jax_added_entries(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
     var isa Symbol && ctx.host === nothing && ctx.mod.layout !== :chains && lo.static && hi.static || return nothing
     added = _jax_added_entry(ctx, var, body)
     added === nothing && return nothing
-    name, indices, value = added
+    # Looked up with an unknown type, a name is compared by `isequal`, which other packages extend.
+    name, indices, value = added[1]::Symbol, added[2], added[3]
     target, k = ctx.locals[name], findfirst(i -> _kernel_mentions(i, var), indices)::Int
     range, entries = gensym(:range), gensym(:entries)
     saved, emitted, mark = copy(ctx.locals), length(ctx.scope.lines), _jax_effects_mark()
@@ -1184,8 +1184,11 @@ function _jax_all_steps(ex, var, range::Symbol, whole)
     ex === var && return range, whole
     _kernel_mentions(ex, var) || return ex, ex
     values = Any[_jax_all_steps(a, var, range, whole) for a in ex.args]
-    all = ex.head === :ref ? Expr(:ref, ex.args[1], last.(values[2:end])...) :
-        ex.head === :call ? Expr(:., ex.args[1], Expr(:tuple, first.(values[2:end])...)) : Expr(ex.head, first.(values)...)
+    # Not `first.(values)`: a broadcast whose element type inference does not know calls `similar`,
+    # which other packages extend.
+    all = ex.head === :ref ? Expr(:ref, ex.args[1], _vector(last, Any, values[2:end])...) :
+        ex.head === :call ? Expr(:., ex.args[1], Expr(:tuple, _vector(first, Any, values[2:end])...)) :
+        Expr(ex.head, _vector(first, Any, values)...)
     all, all
 end
 

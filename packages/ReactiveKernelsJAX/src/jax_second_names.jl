@@ -4956,7 +4956,7 @@ function _jax_followed_store(ctx::_JaxContext, key, target::_PyVal)
     !isempty(wholes) && _all_of(wholes) do s
         _symbol_haskey(ctx.locals, s) || return false
         a = ctx.locals[s::Symbol]
-        !(a.origin isa _JaxRowView || a.origin isa _JaxRowShape && a.origin.stored) &&
+        !(a.origin isa _JaxRowView || _jax_stored_row(a)) &&
             !_jax_borrowed_buffer(ctx, a)
     end
 end

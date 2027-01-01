@@ -7,7 +7,9 @@ or a step budget `maxsteps` between two requested outputs ran out.
 
 - `method::String`: the solver, for example `"native DP5"`.
 - `retcode::Symbol`: the name of the SciML return code, for example
-  `:Unstable` or `:DtLessThanMin`; `:MaxIters` when `maxsteps` ran out.
+  `:Unstable` or `:DtLessThanMin`; `:MaxIters` when `maxsteps` ran out;
+  `:UnconfirmedSlope` when a gradient finds no slope in the start time (see
+  [`rk_ode_bdf_tol`](@ref)).
 - `t::Float64`: the time, in the caller's units, the solver had reached.
 """
 struct ODESolveFailure <: NumericalFailure
@@ -74,8 +76,19 @@ follows the caller tolerances, comparably to CVODES with sensitivity error
 control. A gradient costs one dual solve per chunk of at most 12 packed
 floating values, data and captured values included, plus one per chunk of at
 most 12 states. No
-consumer AD rule or activity setting is required. Initial and output times
-participate in differentiation. On Julia 1.10, a gradient whose RHS reads a
+consumer AD rule or activity setting is required.
+
+Initial and output times participate in differentiation. The slope in an output
+time is the right-hand side at that output, and the slope in the start time
+follows from the right-hand side at the start. The right-hand side is not
+differentiated in time, so it may jump. At the start and at the last output its
+limit from inside the solve counts, not a different value that it has at that one
+time only. If a few values next to the time do not confirm such a limit, the
+gradient throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the
+start. An output time without a slope, or without one that the values beside it
+confirm, has the slope `NaN`. The value and all other slopes are as usual.
+
+On Julia 1.10, a gradient whose RHS reads a
 constant that is not plain bits, such as an integer array, a `Symbol`, or a
 closure over one, needs Enzyme's dogfood repair `inference_recursion`
 (registered Enzyme raises `EnzymeRuntimeActivityError` there): the gradient
@@ -133,6 +146,25 @@ function _native_ode_steps_to_outputs end
 # default. Each solver extension defines it for its algorithm; the SciML
 # extension explains why.
 function _native_ode_controller end
+
+# The way that an output's state moves with the output's own time: the time `d` past the
+# output, which is zero, times the `rate` of the state. A state without a slope has the
+# rate `NaN`. Its value must stay, and a loss that does not read it must not get that
+# `NaN` in the slope of the time, so zero times `NaN` is zero here. Both derivatives are
+# the same product again. They are written here because an AD package would multiply a zero
+# by that `NaN`. A `NaN` made from overflowing factors instead is not reliable: registered
+# Enzyme's derivative code may reorder factors and assume that nothing overflows.
+@_record_source @inline _zero_wins(a::Real, b::Real) = ifelse(iszero(a), zero(a * b), a * b)
+@kernel _rate_times_graph(d::Float64, rate::Float64, d_dot::Float64, rate_dot::Float64,
+        y_bar::Float64) = begin
+    y::Float64 = _zero_wins(d, rate)
+    y_dot::Float64 = _zero_wins(d_dot, rate) + _zero_wins(d, rate_dot)
+    d_bar::Float64 = _zero_wins(y_bar, rate)
+    rate_bar::Float64 = _zero_wins(d, y_bar)
+end
+const _rate_times = derivative_rule(_rate_times_graph; primal = :y,
+    directions = (d = :d_dot, rate = :rate_dot), tangent = :y_dot,
+    covector = :y_bar, cotangents = (d = :d_bar, rate = :rate_bar), name = :_rate_times)
 
 # Without its solver package an entry's call throws, naming what to load (a
 # `MethodError` once the extension is loaded and no method matches). Its

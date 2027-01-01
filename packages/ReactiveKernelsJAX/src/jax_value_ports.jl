@@ -219,10 +219,12 @@ function _jax_carry_lengths(ctx::_JaxContext, carried, initial)
 end
 # The local that enters a loop's body as `name`, and what it leaves a step as. An array enters with
 # its Julia type where types are compared, and each step has to leave it that (`_jax_carry_arrays`).
-_jax_carried_local(ctx, name, v::_PyVal) =
-    _jax_moving(v) ? _jax_length_unport(ctx, name, v.T, v.origin.layout) :
+function _jax_carried_local(ctx, name, v::_PyVal)
+    _jax_moving(v) && return _jax_length_unport(ctx, name, v.T, v.origin.layout)
+    _jax_note_same_rows!(ctx, name, v)
     _PyVal(name, v.T, false, v.extent, v.limit, v.padded,
            something(_jax_typed_origin(ctx, v), Some(_jax_keeps_types(ctx) ? _jax_kept_array(v) : nothing)), v.field_extents)
+end
 _jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
     _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
 

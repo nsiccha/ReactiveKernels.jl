@@ -369,15 +369,209 @@ include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
     InputCheckAnywhere.input_check_everywhere(prepare)
 end
 
-# A binding does not check a value that the kernel computes, bound or live.
-@kernel _input_check_inside(v::Vector{Float64}) = begin
-    X = reshape(v, 1, :)
-    y = _input_check_product(X, 9, v)
+# A kernel's own check is of an input. Where the kernel computes the value instead, no
+# cut runs the check.
+@kernel _input_check_own(X::Matrix{Float64}, n::Int, v::Vector{Float64}) = begin
+    M = 2 .* X
+    y = sum(M * v)
 end
-@testset "a check of a computed value stays out of a binding" begin
-    v = [1.0, 2.0]
-    @test prepare(_input_check_inside; want = :y)(v) == 5.0
-    @test prepare(_input_check_inside; want = :y, bound = (; v))() == 5.0
+RK.input_check!(_input_check_own, :M, input_check_rows, :M, :n)
+@testset "a cut that computes a value does not check it" begin
+    X, v = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0]
+    @test prepare(_input_check_own; want = :y)(X, 9, v) == 2sum(X * v)
+    @test prepare(_input_check_own; want = :y, bound = (; X, n = 9))(v) == 2sum(X * v)
+    cut = prepare(_input_check_own; have = (:M, :n, :v), want = :y)
+    @test cut(2X, 3, v) == 2sum(X * v)
+    @test_throws DimensionMismatch cut(2X, 9, v)
+end
+
+# A called kernel checks what each call gives it. A computed array, an argument without
+# a declared type and any call in a plate or scan skipped the check without a message.
+include(joinpath(@__DIR__, "fixtures", "called_input_checks.jl"))
+const Called = CalledInputChecks
+@testset "every call of a kernel runs its input checks" begin
+    (; X, n, ts) = Called.data
+    for (name, (spec, expected)) in pairs(Called.kernels)
+        cut = prepare(spec; want = :y)
+        @testset "$name" begin
+            @test cut(X, n, ts) ≈ expected
+            for wrong in (n - 1, n + 6)
+                @test_throws DimensionMismatch cut(X, wrong, ts)
+            end
+            @test_throws DimensionMismatch cut([X; 4.0], n, ts)
+        end
+    end
+    # No cell or step, no call.
+    for (spec, _) in Called.in_cells
+        @test prepare(spec; want = :y)(X, n + 6, Float64[]) == Float64[]
+    end
+end
+
+@testset "the check of a call runs, whichever inputs are bound" begin
+    all_names = keys(Called.data)
+    tried = 0
+    for name in (:straight, :cells, :cell_value, :carried), bits in 0:7
+        spec, expected = Called.kernels[name]
+        ports = Tuple(k for (i, k) in enumerate(all_names) if isodd(bits >> (i - 1)))
+        cache = PreparationCache()
+        function run(n)
+            values = merge(Called.data, (; n))
+            live = Tuple(values[k] for k in all_names if !(k in ports))
+            prepare!(cache, spec; want = :y, bound = values[ports])(live...)
+        end
+        @test run(3) ≈ expected
+        @test_throws DimensionMismatch run(9)
+        @test run(3) ≈ expected
+        tried += 1
+    end
+    @test tried == 32
+end
+
+# A binding can store what a statement makes of the checked value, so that no statement of
+# the kernel reads the value itself: a least-squares fit in place of the product, and the
+# number of equal cells in place of the gathered index. The check runs all the same.
+@kernel _input_check_times(X::Matrix{Float64}, n::Int, v::Vector{Float64}) = begin
+    r = X * v
+end
+RK.input_check!(_input_check_times, :X, input_check_rows, :X, :n)
+@kernel _input_check_fit(X::Matrix{Float64}, y::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    T = 2 .* X
+    mu = _input_check_times(T, n, v)
+    terms = plate(y, mu) do yi, mi
+        -abs2((yi - mi) / s) / 2 - log(s)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@kernel _input_check_gather(v::Vector{Float64}, g::Vector{Int}, n::Int) = begin
+    r = ReactiveKernels._readonly_gather(v, g)
+end
+RK.input_check!(_input_check_gather, :g, input_check_length, :g, :n)
+@kernel _input_check_counts(g::Vector{Int}, x::Vector{Float64}, v::Vector{Float64}, s::Float64, n::Int) = begin
+    h::Vector{Int} = g .+ 0
+    a = _input_check_gather(v, h, n)
+    terms = plate(a, s, x) do ai, si, xi
+        -log1p(exp(ai + si * xi))
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+@testset "a check runs where a binding stores what reads its value" begin
+    N = 60
+    X = [sin(i * (j + 0.3)) for i in 1:N, j in 1:2]
+    y, g, x = cos.(1.7 .* (1:N)), repeat(1:2, inner = N ÷ 2), repeat([0.1, 0.5, 0.9], N ÷ 3)
+    v, s = [0.3, -0.2], 0.7
+    fit(k) = any(r -> r.op isa RK._LSRegion, k.plan.recipes)
+    counts(k) = any(r -> any(o -> o.name === :terms_multiplicity, r.outputs), k.plan.recipes)
+    for (spec, data, stored) in ((_input_check_fit, (; X, y), fit), (_input_check_counts, (; g, x), counts))
+        expected = prepare(spec; want = :total)(data..., v, s, N)
+        @test_throws DimensionMismatch prepare(spec; want = :total)(data..., v, s, N + 1)
+        live = prepare(spec; want = :total, bound = data)
+        @test stored(live)
+        @test live(v, s, N) ≈ expected
+        @test_throws DimensionMismatch live(v, s, N + 1)
+        given(n) = prepare(spec; want = :total, bound = (; data..., n))
+        @test stored(given(N))
+        @test given(N)(v, s) ≈ expected
+        @test_throws DimensionMismatch given(N + 1)(v, s)
+    end
+end
+
+# A scan whose steps call a kernel with a check, assigned to a local of an author's array
+# type: the check runs, and the local still gets that type's conversion.
+struct _InputCheckHalves <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::_InputCheckHalves) = size(x.data)
+Base.getindex(x::_InputCheckHalves, i::Int) = x.data[i]
+Base.convert(::Type{_InputCheckHalves}, x::Vector{Float64}) = _InputCheckHalves(x ./ 2)
+const _input_check_weighted = Called.weighted
+@kernel _input_check_steps_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do total, t
+        next = total + _input_check_weighted(X, n, t)
+        (next, next)
+    end
+end
+@kernel _input_check_carried_halved(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y::_InputCheckHalves = scan(ts; init = 0.0) do last_value, t
+        next = _input_check_weighted(X .+ last_value, n, t)
+        (next, next)
+    end
+end
+@testset "a checked scan keeps the conversion of the local it is assigned to" begin
+    names = keys(Called.data)
+    for (spec, like) in ((_input_check_steps_halved, :steps), (_input_check_carried_halved, :carried)), bits in 0:7
+        ports = Tuple(k for (i, k) in enumerate(names) if isodd(bits >> (i - 1)))
+        function run(n)
+            values = merge(Called.data, (; n))
+            prepare(spec; want = :y, bound = values[ports])((values[k] for k in names if !(k in ports))...)
+        end
+        y = run(3)
+        @test y isa _InputCheckHalves && y == Called.kernels[like][2] ./ 2
+        @test_throws DimensionMismatch run(9)
+    end
+end
+
+# What a check costs, counted: the cells share its work where they share its arguments,
+# and work that they share stays outside the cells beside a check of each cell.
+const input_check_calls, input_check_sums = Ref(0), Ref(0)
+input_check_counted(X, n) = (input_check_calls[] += 1; input_check_rows(X, n))
+input_check_sum(X) = (input_check_sums[] += 1; sum(X))
+@kernel _input_check_counted(X::Matrix{Float64}, n::Int, t::Float64) = begin
+    s = input_check_sum(X)
+    y = s * t
+end
+RK.input_check!(_input_check_counted, :X, input_check_counted, :X, :n)
+@kernel _input_check_shared_size(X::Matrix{Float64}, n::Int, ts::Vector{Float64}) = begin
+    y = plate(ts) do t
+        _input_check_counted(X, n, t)
+    end
+end
+@kernel _input_check_cell_size(X::Matrix{Float64}, ns::Vector{Int}, ts::Vector{Float64}) = begin
+    y = plate(ns, ts) do n, t
+        _input_check_counted(X, n, t)
+    end
+end
+@testset "a check does not repeat the work that cells share" begin
+    X, ts = [1.0 2.0; 2.0 -1.0; 3.0 0.5], [2.0, -1.0, 0.5, 4.0]
+    for (spec, right, wrong, checks) in ((_input_check_shared_size, 3, 9, 1),
+                                         (_input_check_cell_size, fill(3, 4), [3, 3, 9, 3], 4))
+        cut = prepare(spec; want = :y)
+        input_check_calls[] = input_check_sums[] = 0
+        @test cut(X, right, ts) ≈ sum(X) .* ts
+        @test (input_check_calls[], input_check_sums[]) == (checks, 1)
+        @test_throws DimensionMismatch cut(X, wrong, ts)
+    end
+end
+
+@testset "kernels derived from a call keep its check" begin
+    (; X, n, ts) = Called.data
+    for name in (:cells, :cell_size, :cell_value, :straight)
+        spec, expected = Called.kernels[name]
+        cut = prepare(spec; want = :y)
+        lanes = vectorize(cut; batched = :ts)
+        @test lanes(X, n, hcat(ts, 2ts)) ≈ hcat(expected, 2expected)
+        @test_throws DimensionMismatch lanes(X, n + 6, hcat(ts, 2ts))
+        name === :straight && continue
+        cell = prepare(plate_cell(spec, :y; index = :i); have = (:X, :n, :ts, :i), want = :y_cell)
+        @test cell(X, n, ts, 2) ≈ expected[2]
+        @test_throws DimensionMismatch cell(X, n + 6, ts, 2)
+    end
+    split = RK.data_split(Called.straight; data = (:X,), want = :y)
+    @test !isempty(split.prepared)
+    run(n) = prepare(split.varying)(X, n, ts, prepare(split.data)(X)...)
+    @test run(n) ≈ last(Called.kernels.straight)
+    @test_throws DimensionMismatch run(n + 6)
+    @kernel total(X::Vector{Float64}, n::Int, ts::Vector{Float64}) = begin
+        shared = CalledInputChecks.cells(X, n, ts)
+        own = CalledInputChecks.cell_size(X, n, ts)
+        y = sum(shared) + sum(own)
+    end
+    cut = prepare(total; want = :y)
+    ad = prepare_ad(cut, AutoEnzyme(; mode = Enzyme.Reverse), X, n, ts; active = :ts)
+    value, gradient = ad_value_and_gradient(ad, X, n, ts)
+    @test value ≈ 2sum(X) * sum(ts) && gradient ≈ fill(2sum(X), 2)
+    @test_throws DimensionMismatch ad_value_and_gradient(ad, X, n + 6, ts)
 end
 
 @kernel _input_check_names(x::Vector{Float64}) = begin

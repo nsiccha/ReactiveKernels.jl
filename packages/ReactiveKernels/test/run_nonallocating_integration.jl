@@ -32,6 +32,8 @@ const FILES = [
     "test_nonallocating_triangular_solves.jl",
     "test_nonallocating_nested_buffers.jl",
     "test_nonallocating_array_readers.jl",
+    "test_nonallocating_matrix_hcat.jl",
+    "test_nonallocating_scan_readers.jl",
     "test_nonallocating_authored_forms.jl",
     "test_nonallocating_scalar_products.jl",
     "test_nonallocating_readonly_cells.jl",

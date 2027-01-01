@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.1.67
+
+- **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
+  module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules.
+- **Fixed:** a write to a range whose length is data, as in `rows[1:k] = vs`, `x[1:k] .= 0` or
+  `add!(view(x, 1:k), c)`, works under `jax.jit`, where it stopped for every `k`, and raises
+  `BoundsError` for an end outside the array. Without `jit`, such an end could write other entries.
+  Columns of a matrix, as in `a[:, 1:k] .= 0`, still have both faults.
+- **Fixed:** fewer rows than places, as in `rows[1:2] = [v]`, raise `DimensionMismatch`. Before, the
+  module repeated the row. A row of another length than the others in such a list stops with a message.
+- **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
+  under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
+  the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
+  The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+  Slices of rows that a `plate` computes still have both faults.
+- A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
+  Before, the export was refused.
+- **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
+  traced it, and so did `rows[ks[ks .> 0]]`.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with such a write or slice
+  now has a check, so it needs our JAX fork and refuses other JAX on import. It needs neither
+  if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
+  has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
+  only for a table without rows.
+
+## 0.1.66
+
+- **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
+  others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
+  `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
+  had the entries of the first cell only, and its sum and gradient were wrong without an
+  error. A later plate over `z` stopped with an error about sizes. Beside an argument with a
+  row for every cell, it read the entries of the first cell in all of them, without an error.
+  A plate with cells `vcat(x, y)` where one of the two repeats stopped too. The same faults
+  are gone where such rows are selected with `z[k]`, or one selected row stands beside
+  several entries. Modules whose plate arguments all have the same number of entries compute
+  what they did. Export the others again.
+- **Fixed, wrong values:** a sum over the entries of each row, as in
+  `plate(a, p) do x, t; sum(plate(e -> e * t, x)); end`, now raises an error if `a` has two rows
+  and `p` three entries, as Julia does. With padded rows, which are the default, the module
+  gave a number for more entries than rows and `NaN` for fewer.
+- **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
+  It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
+  gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of
+  `x^0.5` at 0 stays infinite, as in Julia. Export a module again to have this.
+- **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
+  `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
+  function.
+
+## 0.1.65
+
+- **Fixed:** on Julia 1.10, loading a package such as NLopt or CategoricalArrays after an export discarded
+  up to 11 compiled functions of `jax_source`, since 0.1.54. Julia compiled them again when they were next
+  needed. It is none now. ReactiveKernels 0.2.513 repairs the same fault in the core. The generated
+  modules are unchanged.
+
+## 0.1.64
+
+- **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
+  function that fills it, such as `solve(x, f) = solve!(zeros(size(x)), x, f)`. It prints there now, as on
+  Julia 1.10. On every version the array can also come from a qualified name, as in `Base.zeros(n)`.
+
+## 0.1.63
+
+- `jax_source` prints a call that writes into an array whose size is written out, such as
+  `a = zeros(3); add!(a, c)` or `add!(view(a, 1:2), c)`. Before, only `zeros(length(x))` and other
+  arrays were accepted there. A write into an array that a `Vector{Vector{Float64}}` holds is still refused.
+- `LinearAlgebra.checksquare`, `tr` of a plain matrix and `I.λ` translate. With ReactiveKernelsDerivatives
+  0.1.17, slopes of `A + s * I`, of products of two vectors in a loop, and of `Symmetric(A) * x` print too.
+
+## 0.1.62
+
+- **Fixed:** in a module from `jax_source` with `data`, an input check (`input_check!`) was
+  left out without a message when `prepare_data` alone read the input, so data of a wrong
+  size gave a wrong number. `prepare_data` now runs it if it has all that the check reads,
+  and otherwise each function that uses what was prepared from the input does. Regenerate
+  affected modules. An export with `data` now stops if such a check has no JAX translation,
+  as it does without `data`.
+- **Fixed:** a kernel called in a `scan` step failed in the module with a `NameError` if part of
+  its work was the same in every step.
+- The checks of a kernel that another one calls are in the module, also in a plate or scan
+  (ReactiveKernels 0.2.505, which this version requires).
+
 ## 0.1.61
 
 - `jax_source` prints a call that writes into a view without a name, such as `add!(view(a, :, k), c)`,
