@@ -1938,6 +1938,13 @@ function _pr_gather_dot(x::AbstractVector, buffer::SubArray)
     p, q = _pr_gather_value(typeof(buffer)) ? (_pr_gather_root(x), _pr_gather_root(buffer)) : (x, buffer)
     acc = zero(eltype(p)) * zero(eltype(q))
     @inbounds for j in eachindex(p, q)
+        acc += p[j] * q[j]
+    end
+    # A product that is not finite leaves the sum not finite, whatever is added
+    # later. So a finite sum had no entry for `_pr_scaled` to leave out.
+    isfinite(acc) && return acc
+    acc = zero(eltype(p)) * zero(eltype(q))
+    @inbounds for j in eachindex(p, q)
         acc += _pr_scaled(p[j], q[j])
     end
     acc
@@ -1961,8 +1968,14 @@ _pr_scale_buffer!(::Nothing, k) = nothing
 _pr_scale_buffer!(buffer::SubArray, k) = _pr_scale_owned!(_pr_gather_root(buffer), k)
 _pr_scale_buffer!(buffer::Array, k) = _pr_scale_owned!(buffer, k)
 function _pr_scale_owned!(q, k)
-    @inbounds for j in eachindex(q)
-        q[j] = _pr_scaled(k, q[j])
+    if isfinite(k)
+        @inbounds for j in eachindex(q)
+            q[j] = k * q[j]
+        end
+    else
+        @inbounds for j in eachindex(q)
+            q[j] = _pr_scaled(k, q[j])
+        end
     end
     nothing
 end
@@ -1978,7 +1991,9 @@ end
 
 # A partial sum scaled by its coefficient; a sum that received nothing adds
 # nothing, even when the coefficient is not finite (an arm no cell took).
-@inline _pr_scaled(k, acc) = iszero(acc) ? zero(k * acc) : k * acc
+# With a finite coefficient the product is taken also for a zero sum: in
+# forward over reverse a sum that is zero at the point can carry a tangent.
+@inline _pr_scaled(k, acc) = iszero(acc) & !isfinite(k) ? zero(k * acc) : k * acc
 
 # ------------------------------------------------------- direct operand reads
 #
