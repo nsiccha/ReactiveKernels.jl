@@ -7,7 +7,7 @@
 #   have       :: Tuple    — prepare have-ports (first is :unconstrained)
 #   bind       :: d::AbstractDict -> NamedTuple  — PosteriorDB data -> bound ports (FULL data)
 #   off_rk     :: Float64  — EXPECTED (Stan - RK) log-density offset (0 = faithful same density)
-#   off_tu     :: Float64  — EXPECTED (Stan - upstream-Turing) offset
+#   off_tu     :: Float64  — EXPECTED (Stan - upstream-Turing) offset, or `nothing`, where nobody compared with Turing
 #   off_reason :: String
 #   boundary   :: nothing | q::Vector -> q_boundary  — probe OUTSIDE a restricted prior support
 #   stan_perm  :: nothing | Vector{Int} — RK-order q -> artifact-Stan-order q. The reference
@@ -475,7 +475,8 @@ reg!("hmm_gaussian_simulated-hmm_gaussian"; mod = :HmmGaussianExample, build = :
 reg!("gp_pois_regr-gp_pois_regr"; mod = :GPPoisRegrExample, build = :build_gp_pois_regr_graph,
     have = (:unconstrained, :x, :k), bind = d -> (x = F(d, "x"), k = Iv(d, "k")),
     off_tu = nothing, off_reason = _no_turing("gp_gate.jl"))
-const _accel_gp_slambda = ReactiveKernelsPPLExamples.AccelGPExample._accel_gp_slambda_vector
+# Looked up in the call, as in `_dogs_ports`: a run can load some examples only, without this one.
+_accel_gp_slambda(port, x) = ReactiveKernelsPPLExamples.AccelGPExample._accel_gp_slambda_vector(port, x)
 reg!("mcycle_gp-accel_gp"; mod = :AccelGPExample, build = :build_accel_gp_graph,
     have = (:unconstrained, :Y, :Xgp_1, :slambda_1, :Xgp_sigma_1, :slambda_sigma_1),
     bind = d -> (Y = F(d, "Y"), Xgp_1 = _mat(d["Xgp_1"]), slambda_1 = _accel_gp_slambda(:slambda_1, d["slambda_1"]),
