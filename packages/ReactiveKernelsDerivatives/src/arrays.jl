@@ -19,7 +19,7 @@ end
     out[i, j] += value
     out
 end
-function add_at!(out::AbstractVector, values::AbstractVector, index::AbstractVector{<:Integer})
+function add_at!(out::AbstractVector, values::AbstractVecOrMat, index::AbstractVecOrMat{<:Integer})
     for k in 1:length(index)
         out[index[k]] += values[k]
     end
@@ -34,7 +34,7 @@ function add_at!(out::AbstractVector, values::AbstractVector, index::AbstractUni
     end
     out
 end
-function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Integer})
+function add_at!(out::AbstractVector, value::Number, index::AbstractVecOrMat{<:Integer})
     for k in 1:length(index)
         out[index[k]] += value
     end

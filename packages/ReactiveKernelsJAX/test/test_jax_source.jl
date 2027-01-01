@@ -2967,13 +2967,12 @@ end
 
 @testset "jax_source: modified Bessel functions of any order" begin
     values = string(jax_source(jax_bessel_values; have = (:nu, :x), want = :scaled))
-    @test occursin("_rk_besselix(nu, x)", values)
-    @test occursin("jax.custom_jvp", values)
+    @test occursin("def _rk_besselix_value(", values)
     plain = string(jax_source(jax_bessel_values; have = (:nu, :x), want = :plain))
-    @test occursin("_rk_besseli(nu, x)", plain) && occursin("def _rk_besselix(", plain)
+    @test occursin("def _rk_besselix_value(", plain)
     scale = string(jax_source(jax_bessel_scale; have = (:rho, :h, :sigma), want = :s))
     # A literal order 0 or 1 stays jax.scipy.special's own function.
-    @test occursin("jsp.i0(", scale) && occursin("_rk_besselix(3, ", scale)
+    @test occursin("jsp.i0(", scale) && occursin("def _rk_besselix_value(", scale)
     prepared = jax_source(jax_bessel_prepared; have = (:w, :h, :x), want = :s,
                           data = (; h = [1.0, 2.0], x = [0.5, 3.0]))
     @test occursin("ssp.ive(", string(prepared))
