@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.532
+
+- **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows
+  shares a loop with `hcat` or dotted calls, as in `sum(cumsum(hcat(x, y, z); dims = 2))`. The loop
+  went through the table row by row and looked for the joined column at every entry. It now takes
+  up to 128 rows at a time, goes down their columns, and looks once per column. With 1024 rows of
+  31 joined vectors the loop takes a twentieth of the time or less. Every entry keeps its bits. A
+  table of one row can take some tens of nanoseconds longer. Gradients do not use this loop.
+
 ## 0.2.531
 
 - **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or

@@ -284,6 +284,49 @@ plain_scaled(Y, m, u) = (sigma = exp.(u); sum(abs2, sigma .* (Y .- m)))
     @test (@allocated k(Y, 0.3, u)) <= 16
 end
 
+# A running sum along the rows of a table joined from columns. Plain Julia
+# reuses both tables, and goes down their columns.
+const RUNNING_COLUMNS = [isodd(j) ? :x : :y for j in 1:31]
+@eval @kernel running_columns(x::Vector{Float64}, y::Vector{Float64}) = begin
+    a = hcat($(RUNNING_COLUMNS...))
+    b = cumsum(a; dims = 2)
+    total = sum(b)
+    return total
+end
+@eval @kernel running_nested(x::Vector{Float64}, y::Vector{Float64}) = begin
+    a = hcat(hcat($(RUNNING_COLUMNS[1:16]...)), hcat($(RUNNING_COLUMNS[17:31]...)))
+    b = cumsum(a; dims = 2)
+    total = sum(b)
+    return total
+end
+struct RunningColumns
+    a::Matrix{Float64}
+    b::Matrix{Float64}
+end
+function (plain::RunningColumns)(x, y)
+    (; a, b) = plain
+    for j in axes(a, 2)
+        copyto!(a, (j - 1) * size(a, 1) + 1, isodd(j) ? x : y, 1, size(a, 1))
+    end
+    @inbounds for j in axes(a, 2)
+        @simd for i in axes(a, 1)
+            b[i, j] = j == 1 ? a[i, j] : b[i, j-1] + a[i, j]
+        end
+    end
+    sum(b)
+end
+@testset "a running sum along joined columns, $m rows" for m in (8, 1024)
+    x, y = [sin(3i) for i in 1:m], [cos(5i) for i in 1:m]
+    plain = RunningColumns(zeros(m, 31), zeros(m, 31))
+    for spec in (running_columns, running_nested)
+        k = prepare_nonallocating(spec)
+        @test any(op -> op isa ReactiveKernels._SweepStep, k.callables)
+        @test k(x, y) === plain(x, y)
+        @test least_ratio(k, plain, x, y) < 2
+        @test (@allocated k(x, y)) <= 16
+    end
+end
+
 # What the cells share in a branch's condition or under an adjoint runs once.
 @kernel shared_condition(y::Vector{Float64}, theta::Vector{Float64}) = begin
     cells = plate(y) do yi
