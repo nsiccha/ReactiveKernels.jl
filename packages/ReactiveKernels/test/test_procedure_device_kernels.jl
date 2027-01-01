@@ -2766,7 +2766,9 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
-        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
+        # These make arrays of Julia's own.
+        may = want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
+        @test (want => bytes_of(alone, (x,))) in ((want => 0), (may ? want => bytes_of(alone, (x,)) : want => 0))
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]

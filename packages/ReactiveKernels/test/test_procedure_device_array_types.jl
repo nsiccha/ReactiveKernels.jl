@@ -425,6 +425,29 @@ function stacked_entries(x::Vector{T}, n) where {T}
     y .*= 2
     y
 end
+# Dotted arithmetic makes a new array, and `reshape` and `vec` give its entries another shape.
+function dotted_entries(x)
+    r = 2 .* x
+    y::Matrix{Float64} = reshape(r, 1, length(r))
+    r[1] = 0.0
+    y[2] = 5.0
+    r
+end
+function dotted_columns(x)
+    total = 0.0
+    for k in 1:3
+        A = k .* [x x] .+ 1
+        y::Vector{Float64} = vec(A)
+        A[1] = 0.0
+        total += y[1]
+    end
+    total
+end
+# Any other dotted call can give back what a `Ref` holds, and a `reshape` the entries of the argument.
+dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
+dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
+reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
+vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
 # And these to something else: in the function of a comprehension, to the argument or a row of
 # it, to what a function gives back, and to a global. The last one draws.
 counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
@@ -450,6 +473,10 @@ end
     @test writes(separate_declaration)
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
+    @test !writes(dotted_entries) && !writes(dotted_columns)
+    for f in (dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
+        @test writes(f)
+    end
     for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())
         @test writes(f)
     end
