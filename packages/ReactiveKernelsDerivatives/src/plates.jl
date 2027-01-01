@@ -58,6 +58,8 @@ function cell_inputs(b::Builder, r::Recipe, inputs)
     for (k, (v, a)) in enumerate(zip(cell.have, inputs))
         T = atom_type(b, a)
         if !(k in shared) && !is_number(T)
+            entries = entries_of_tuple!(b, a)
+            entries === nothing || ((a, T) = (entries, b.types[entries]))
             column = moving ? column_of_cell(b, a) : nothing
             if column !== nothing
                 like === nothing && (like = column.cells)
@@ -75,6 +77,20 @@ function cell_inputs(b::Builder, r::Recipe, inputs)
         values[id(v)] = a
     end
     cell, values, like
+end
+
+"""
+An array with the entries of the tuple `a`, or `nothing` where it is no tuple of numbers of
+one type. Julia runs a plate over either one in the same way. An array of numbers of several
+types would have one type for all of them, and the cells of the author's plate see each its own.
+"""
+function entries_of_tuple!(b::Builder, a)
+    T = atom_type(b, a)
+    T <: Tuple && isconcretetype(T) && fieldcount(T) > 0 && allequal(fieldtypes(T)) && is_number(fieldtype(T, 1)) || return nothing
+    # How long a tuple of the data is does not show in the text.
+    a isa Parts || return is_active(b, a) ? nothing : write_instead!(b, collect, a)
+    any(x -> x isa Union{Each,Column}, a.atoms) && refuse_without_loop("a plate over a tuple with a value of its own for each cell of a plate")
+    write_instead!(b, Base.vect, a.atoms...)
 end
 
 "The steps of a plate. Its result is an array with an entry for each cell."

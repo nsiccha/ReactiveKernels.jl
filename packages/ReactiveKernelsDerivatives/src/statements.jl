@@ -199,7 +199,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol &&
-            own_fold(b, sum, typeof(identity), only(args)) === nothing && !has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, only(args))])
+            own_fold(b, sum, typeof(identity), only(args)) === nothing && !may_sum_in_an_own_way(b, only(args))
         total = sum_in_the_loop!(b, only(args))
         total === nothing || return total
     end
@@ -252,8 +252,17 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    # On Julia 1.10 promote_op can give Any for sum(D) even when Julia infers a concrete
+    # result for that very call. Ask for its code, keeping the sum on the diagonal.
+    if T === Any && moves && !dotted && f === sum && length(types) == 1 && only(types) <: Diagonal
+        bodies = Base.code_typed_by_type(Tuple{typeof(sum),only(types)}; optimize = false)
+        if length(bodies) == 1
+            code, result = only(bodies)
+            code isa Core.CodeInfo && isconcretetype(result) && (T = result)
+        end
+    end
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
-    N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
+    N = Base.isType(T) && T <: Type{<:Number} ? named_type(T) : nothing
     N isa DataType && isempty(N.parameters) && pure_nothrow(g, over) && return type_name(N)
     isconcretetype(T) || T === Union{} || only_read_one_at_a_time(b, ref, dotted, args)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),

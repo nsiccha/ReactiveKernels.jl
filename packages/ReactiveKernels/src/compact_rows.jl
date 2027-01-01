@@ -180,6 +180,9 @@ end
 _row_array(T) = T isa DataType && isconcretetype(T) && T <: Array &&
     ndims(T) in (1, 2) && isconcretetype(eltype(T)) && eltype(T) <: Union{Float32,Float64,Base.BitInteger,Bool}
 
+# The row-wise steps after a table, in the order they run (`_row_definition`).
+const _RowSteps = Vector{@NamedTuple{r::Recipe, roles::Vector{Symbol}, table::ValueId}}
+
 # The data input of the first generator can be shortened only if the
 # remaining expression never reads that input (including as a second axis).
 function _row_generator(r, ex, params, types)
@@ -266,18 +269,20 @@ function _row_step(r, types)
     end
     slots = _lane_source_arguments(params, eachindex(params))
     T = Any[_bound_shape_type(types, v) for v in r.inputs]
-    tables = _row_step_part!(roles, ex, (; slots, T, mod, params, ctx = _LaneSourceContext(mod, slots)))
+    tables = _row_step_part!(roles, ex, (; slots, T, mod, params, ctx = _LaneSourceContext(mod, slots))
+                             )::Union{Nothing,Vector{Int}}
     tables === nothing ? nothing : (; r, roles, tables)
 end
 
 # A slot's one role: an input that is read both by row and as a whole (say,
 # `table .- sum(table)`) cannot be shortened.
-_row_role!(roles, slot, role) = (roles[slot] in (:unread, role) || return false; roles[slot] = role; true)
+_row_role!(roles::Vector{Symbol}, slot::Int, role::Symbol) = (roles[slot] in (:unread, role) || return false; roles[slot] = role; true)
 
 # The slots that a part with an array result reads by row, or `nothing`.
 function _row_step_part!(roles, ex, s)
     ex = _bound_shape_unblock(ex)
     ex isa Symbol && return _row_operand!(roles, ex, s)
+    ex isa Expr || return nothing
     if Meta.isexpr(ex, (:if, :elseif), 3)
         condition = _row_whole!(roles, ex.args[1], s)
         parts = ex.args[2:3]
@@ -293,7 +298,7 @@ function _row_step_part!(roles, ex, s)
     # Every arm and every block has the table's rows only if it reads the table.
     found = nothing
     for part in parts
-        slots = _row_step_part!(roles, part, s)
+        slots = _row_step_part!(roles, part, s)::Union{Nothing,Vector{Int}}
         slots === nothing && return nothing
         found = found === nothing ? slots : intersect(found, slots)
     end
@@ -304,7 +309,7 @@ end
 # it is not known to have one row or the rows of its inputs.
 function _row_operand!(roles, ex, s)
     ex isa Number && return Int[]
-    slot = ex isa Symbol ? get(s.slots, ex, nothing) : nothing
+    slot = ex isa Symbol ? get(s.slots, ex, nothing)::Union{Nothing,Int} : nothing
     if slot !== nothing
         T = s.T[slot]
         rows = _row_values(T)
@@ -318,7 +323,7 @@ function _row_operand!(roles, ex, s)
         _cell_free_of(ex.args[2], keys(s.slots)) || return nothing
         found = Int[]
         for a in args
-            slots = _row_operand!(roles, a, s)
+            slots = _row_operand!(roles, a, s)::Union{Nothing,Vector{Int}}
             slots === nothing && return nothing
             union!(found, slots)
         end
@@ -332,7 +337,7 @@ end
 # `transpose(v)` is one row, and so is `transpose(m[k, :])`. Row `i` of
 # `transpose(m[:, groups])` is column `groups[i]` of `m`.
 function _row_turned!(roles, ex, s)
-    slot(x) = x isa Symbol ? get(s.slots, x, nothing) : nothing
+    slot(x) = x isa Symbol ? get(s.slots, x, nothing)::Union{Nothing,Int} : nothing
     i = slot(ex)
     if i !== nothing
         return _row_values(s.T[i]) && s.T[i] <: AbstractVector && _row_role!(roles, i, :whole) ? Int[] : nothing
@@ -351,13 +356,13 @@ end
 # One entry of an array, such as `c[1]`.
 function _row_entry!(roles, ex, s)
     Meta.isexpr(ex, :ref) && length(ex.args) in (2, 3) || return nothing
-    i = ex.args[1] isa Symbol ? get(s.slots, ex.args[1], nothing) : nothing
+    i = ex.args[1] isa Symbol ? get(s.slots, ex.args[1], nothing)::Union{Nothing,Int} : nothing
     i !== nothing && _row_values(s.T[i]) && _row_role!(roles, i, :whole) || return nothing
     all(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
 end
 function _row_position!(roles, x, s)
     x isa Int && return true
-    i = x isa Symbol ? get(s.slots, x, nothing) : nothing
+    i = x isa Symbol ? get(s.slots, x, nothing)::Union{Nothing,Int} : nothing
     i !== nothing && s.T[i] isa Type && s.T[i] <: Base.BitInteger && _row_role!(roles, i, :whole)
 end
 
@@ -391,9 +396,9 @@ function _row_table_source(r, split)
     native = _cell_native(r; branches = true)
     native !== nothing && _row_mentions_turn(native[1])
 end
-_row_mentions_turn(x) = _identical_in(x, (:transpose, :adjoint)) ||
+_row_mentions_turn(x) = _symbol_in(x, (:transpose, :adjoint)) ||
     x isa GlobalRef && x.name in (:transpose, :adjoint) ||
-    x isa Expr && (x.head === Symbol("'") || any(_row_mentions_turn, x.args))
+    x isa Expr && (x.head === Symbol("'") || _any_of(_row_mentions_turn, x.args))
 
 # A plain product can carry a computed right operand, e.g. A * (v .* w).
 # Keep the entire authored operation, replacing only its left argument.
@@ -475,10 +480,11 @@ function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{Va
             push!(checks, c)
         end
         found = before(only(r.inputs), held)
-        return found === nothing ? nothing : (; found..., checks = [checks; found.checks])
+        return found === nothing ? nothing :
+            (; found.form, found.steps, checks = append!(checks, found.checks::Vector{InputCheck}))
     end
     form = _row_producer(p, r, ctx)
-    form === nothing || return (; form, steps = [], checks = InputCheck[])
+    form === nothing || return (; form, steps = _RowSteps(), checks = InputCheck[])
     split || return nothing
     step = _row_step(r, ctx)
     step === nothing && return nothing
@@ -488,16 +494,17 @@ function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{Va
         found = before(r.inputs[slot], Set{ValueId}())
         found === nothing && continue
         table = canon_id(p.graph, r.inputs[slot].id)
-        return (; found..., steps = [found.steps; (; step.r, step.roles, table)])
+        steps = push!(copy(found.steps::_RowSteps), (; step.r, step.roles, table))
+        return (; found.form, steps, found.checks)
     end
     form = _row_product(step, ctx)
-    form === nothing ? nothing : (; form, steps = [], checks = InputCheck[])
+    form === nothing ? nothing : (; form, steps = _RowSteps(), checks = InputCheck[])
 end
 
 # Clone the row producer under a fresh id. Other readers (notably projections
 # fitted on the original observations) and explicit requests keep their rows.
 # `clones` maps each value a step read as the table to its short form.
-function _make_row_table!(g, form, steps, name)
+function _make_row_table!(g, form, steps::_RowSteps, name)
     cid(v) = canon_id(g, v.id)
     fresh(suffix) = value!(g, Symbol(name, suffix), Any)
     make!(inputs, outputs, op) = _push_recipe!(g, inputs, outputs, op, 1.0, nothing, false, _NO_KERNEL_SOURCE)
@@ -615,7 +622,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         id in data || continue
         definition = _row_definition(p, id, fixed, held, data, ctx, split)
         definition === nothing && continue
-        computed = Recipe[definition.form.producer; [s.r for s in definition.steps]]
+        computed = _push_each!(Recipe[definition.form.producer::Recipe], s.r for s in definition.steps::_RowSteps)
         any(q -> _row_may_write(q, memo) ||
                  any(v -> _type_may_store(_bound_shape_type(ctx, v), memo), q.inputs), computed) && continue
         T = _bound_shape_type(ctx, a)
@@ -636,7 +643,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         before = length(g.recipes)
         table, index = get!(tables, id) do
             table, index, clones = _make_row_table!(g, definition.form, definition.steps, a.name)
-            for c in definition.checks
+            for c in definition.checks::Vector{InputCheck}
                 # A call's check reads types alone, which the short form shares.
                 args = map(v -> get(clones, cid(v), v), c.args)
                 push!(g.checks, _moved_check(c, table.id, c.f, args))

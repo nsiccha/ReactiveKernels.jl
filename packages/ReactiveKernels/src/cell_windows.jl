@@ -3745,7 +3745,7 @@ const _CELL_INDEX_PROGRAMS = :reactivekernels_cell_index_programs
 _cell_index_programs() = get(task_local_storage(), _CELL_INDEX_PROGRAMS, :all)::Symbol
 _cell_captured_enabled() = _cell_index_programs() === :all
 # Whether prepared kernel `k` runs such a program; and `f()`, planned as `k` was.
-_cell_runs_captured(k::PreparedKernel) = _any_of(r -> r.op isa _KernelSource, k.lowered_recipes)
+_cell_runs_captured(@nospecialize(k::PreparedKernel)) = _any_of(r -> r.op isa _KernelSource, k.lowered_recipes)
 _cell_planned_as(f, k::PreparedKernel) =
     _cell_runs_captured(k) ? f() : task_local_storage(f, _CELL_INDEX_PROGRAMS, :plain)
 function _cell_captured_rewrites(rewrites, p::Plan)

@@ -2711,12 +2711,21 @@ function _cpp_expr(ctx, ex; final = false)
         # Arms that return `nothing` run for their effects (`_cpp_lambda`).
         return value.T === Nothing ? _cpp_effects!(ctx, value) : value
     elseif ex.head === :comparison
-        # Julia evaluates the shared operand once before the first comparison.
+        # Julia evaluates the shared operand once before the first comparison,
+        # and from 1.14 on the first operand before that one. Before 1.14 it
+        # reads a shared operand that is a name again in the next comparison.
         # Keep each later operand inside the existing lazy && lowering, so a
         # failed comparison skips its effects and checked operations as well.
-        right = _cpp_argument!(ctx, _cpp_expr(ctx, ex.args[3]), false)
-        _cpp_is_bottom(right) && return _cpp_bottom!(ctx, right)
-        condition = Expr(:call, ex.args[2], ex.args[1], right)
+        left, right = ex.args[1], ex.args[3]
+        if VERSION >= v"1.14-" && left isa Union{Symbol,Expr} && right isa Expr
+            left = _cpp_argument!(ctx, _cpp_expr(ctx, left), false)
+            _cpp_is_bottom(left) && return _cpp_bottom!(ctx, left)
+        end
+        if VERSION >= v"1.14-" || !(right isa Symbol)
+            right = _cpp_argument!(ctx, _cpp_expr(ctx, right), false)
+            _cpp_is_bottom(right) && return _cpp_bottom!(ctx, right)
+        end
+        condition = Expr(:call, ex.args[2], left, right)
         length(ex.args) == 3 && return _cpp_expr(ctx, condition)
         rest = Expr(:comparison, right, ex.args[4:end]...)
         return _cpp_expr(ctx, Expr(:&&, condition, rest))

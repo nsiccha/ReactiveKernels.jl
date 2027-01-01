@@ -373,15 +373,12 @@ function _difference_sum_types(A, B)
     true
 end
 
-@inline _column_center(m::Vector, j) = m
-@inline _column_center(m::Matrix, j) = @inbounds m[1, j]
-
 # Keep Base's short-column loop out of line. If the compiler sees the
 # limit of 16, it can split the sum differently and change the last digits.
-@noinline function _short_square_columns!(out, X, m)
+@noinline function _short_square_columns!(out, X, m, offset::F) where {F}
     @inbounds for j in axes(X, 2)
         r = out[1, j]
-        c = _column_center(m, j)
+        c = offset(m, j)
         @simd for i in axes(X, 1)
             r = Base.add_sum(r, abs2(X[i, j] - _direct_at(c, i)))
         end
@@ -439,10 +436,62 @@ end
     shape = d == 1 ? (1, length(cols)) : (length(rows), 1)
     out = cache isa Matrix{Float64} && size(cache) == shape &&
         !_shares_storage(cache, X) && !_shares_storage(cache, m) ? cache : Matrix{Float64}(undef, shape)
+    if d == 2 && length(rows) == 1
+        # Base treats a single long row as one contiguous reduction too.
+        out[1, 1] = length(cols) <= 16 ?
+            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
+            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
+        return out
+    end
     # A singleton dimension can expand on either side, also on a later call.
-    direct = axes(X) == axes(bc) &&
-        (m isa Vector ? axes(m, 1) == rows : size(m) == (1, length(cols)))
-    if d == 1 && !direct
+    axes(X) == axes(bc) || return _expanded_difference_sums!(out, d, X, m, bc)
+    if m isa Vector
+        axes(m, 1) == rows && return _direct_difference_sums!(out, d, X, m, _offset_per_row)
+    elseif size(m) == (1, length(cols))
+        return _direct_difference_sums!(out, d, X, m, _offset_per_column)
+    elseif axes(m) == axes(X)
+        return _direct_difference_sums!(out, d, X, m, _offset_per_entry)
+    elseif size(m) == (length(rows), 1)
+        return _direct_difference_sums!(out, d, X, m, _offset_per_row)
+    end
+    _expanded_difference_sums!(out, d, X, m, bc)
+end
+
+# What the direct loops subtract in column `j`: an entry for each row (from a
+# vector or a matrix of one column), one entry for the whole column, or the
+# column of a matrix of X's own size.
+@inline _offset_per_row(m::Vector, j) = m
+@inline _offset_per_row(m::Matrix, j) = _SquareColumn(m, 1)
+@inline _offset_per_column(m, j) = @inbounds m[1, j]
+@inline _offset_per_entry(m, j) = _SquareColumn(m, j)
+
+# X has the size of the differences.
+@inline function _direct_difference_sums!(out, d, X, m, offset::F) where {F}
+    rows, cols = axes(X)
+    if d == 1 && length(rows) > 16
+        @inbounds for j in cols
+            c = offset(m, j)
+            out[1, j] = _sum_square_column(rows) do i
+                @inbounds abs2(X[i, j] - _direct_at(c, i))
+            end
+        end
+        return out
+    end
+    fill!(out, 0.0)
+    d == 1 && return _short_square_columns!(out, X, m, offset)
+    @inbounds for j in cols
+        c = offset(m, j)
+        @simd for i in rows
+            out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
+        end
+    end
+    out
+end
+
+# X or m has one row or one column that stands for all of them.
+@inline function _expanded_difference_sums!(out, d, X, m, bc)
+    rows, cols = axes(bc)
+    if d == 1
         @inbounds for j in cols
             x, c = _square_column(X, j), _square_column(m, j)
             # Hoist singleton reads and keep both operands concrete.
@@ -454,35 +503,12 @@ end
                 _sum_square_column(x, c, length(rows))
             end
         end
-    elseif d == 1
-        if length(rows) <= 16
-            fill!(out, 0.0)
-            return _short_square_columns!(out, X, m)
-        end
-        @inbounds for j in cols
-            c = _column_center(m, j)
-            out[1, j] = _sum_square_column(rows) do i
-                @inbounds abs2(X[i, j] - _direct_at(c, i))
-            end
-        end
-    elseif length(rows) == 1
-        # Base treats a single long row as one contiguous reduction too.
-        out[1, 1] = length(cols) <= 16 ?
-            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
-            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
-    else
-        fill!(out, 0.0)
-        @inbounds for j in cols
-            if direct
-                c = _column_center(m, j)
-                @simd for i in rows
-                    out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
-                end
-            else
-                @simd for i in rows
-                    out[i, 1] += abs2(bc[i, j])
-                end
-            end
+        return out
+    end
+    fill!(out, 0.0)
+    @inbounds for j in cols
+        @simd for i in rows
+            out[i, 1] += abs2(bc[i, j])
         end
     end
     out
@@ -1630,6 +1656,10 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         callee = node.args[1]
         callee isa QuoteNode && callee.value isa _KernelPreparedChild &&
             return _decompose_child(ctx, callee.value, node.args[2:end])
+        # A spliced kernel can name its operation by value. It is already
+        # resolved in the child, even if the caller binds the name differently.
+        callee isa QuoteNode && callee.value isa Function &&
+            return _decompose_call_resolved(ctx, callee, callee.value, callee, node.args[2:end])
         names = _named_tuple_constructor(callee)
         names === nothing || length(node.args) != 2 ||
             return _decompose_named_tuple(ctx, names, node.args[2])
@@ -2731,6 +2761,9 @@ function _update_expr_type(ex, env)
         end
         f = if callee isa GlobalRef
             isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
+        elseif callee isa QuoteNode
+            # The emitted loop can call a spliced operation or a prepared child.
+            callee.value
         elseif Meta.isexpr(callee, :call, 3) && callee.args[1] == GlobalRef(Core, :getglobal)
             getglobal(callee.args[2], callee.args[3].value)
         end
