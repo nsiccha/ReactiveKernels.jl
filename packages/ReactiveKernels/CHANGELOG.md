@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.533
+
+- **Faster:** a division by `exp(u)` in a branch of a plain `for` loop no longer computes the
+  exponential in every step, where `u` is one number for all steps. It is computed once before
+  the loop, as it already was for a division outside a branch. The generated gradient of a law
+  that divides behind a guard on its scale, as `student_t` does, is such a loop. Values and
+  slopes keep every digit, and everything else in the branch stays there, so what the guard
+  protects still does not run where the guard is false. A loop whose branch is never taken now
+  computes that one exponential.
+
 ## 0.2.532
 
 - **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its

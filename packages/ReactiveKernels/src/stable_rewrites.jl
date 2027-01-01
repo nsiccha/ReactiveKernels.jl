@@ -289,6 +289,22 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
 @_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
+# The same factor for a division in a branch inside a plain loop (`_rw_loop_half`).
+# It is computed before the loop also when no step takes the branch, so it is finite
+# in any case: reverse mode would multiply the zero adjoint of an infinite one by
+# an infinite slope, NaN where the slope is 0. Where the factor is not finite, a
+# step that takes the branch computes what it does without one.
+@_record_source @inline _rk_finite_half_scale(f, x) = nothing
+@_record_source @inline _rk_finite_half_scale(::_RwExp, x::_RwPlainNumber) = _rk_finite_exp(-float(x) / 2)
+@_record_source @inline _rk_div_by_half_of(y::Real, f::_RwExp, x::_RwPlainNumber,
+                                         half::NamedTuple{(:ok, :scale)}) =
+    half.ok ? y * half.scale * half.scale : _rk_div_by_of(y, f, x)
+@_record_source @inline _rk_unit_finite_half_scale(c, f, x) = nothing
+@_record_source @inline _rk_unit_finite_half_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
+    _rk_finite_exp(-convert(_rw_float(c, float(x)), x) / 2)
+@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, f::_RwExp, x::_RwPlainNumber,
+                                              half::NamedTuple{(:ok, :scale)}) =
+    half.ok ? y * half.scale * half.scale / c : _rk_div_by_unit_of(y, c, f, x)
 
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
 # only where it is finite (`ok`). The plate then runs in two copies
@@ -518,7 +534,8 @@ const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p
     _rk_one_minus_of, _rk_logistic_complement, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
     _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_half_scale, _rk_div_by_half_of,
-    _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_pow_of,
+    _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_finite_half_scale,
+    _rk_unit_finite_half_scale, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
     _rk_at_exp_std, _rk_gamma_increment)
 
@@ -538,12 +555,16 @@ struct _RwLoop
     prelude::Vector{Any}
     hoist::Bool                 # a plate loop, whose prelude runs before its cells
     versions::Vector{Pair{Symbol,Symbol}}  # cell operand => its prelude part (`_rw_loop_version`)
-    # A branch arm inside a plate cell: the plate whose copy where a part is
-    # finite the arm's cells may read it (`_rw_arm_version`), or `nothing`.
+    # A branch arm inside a loop: the plate whose copy where a part is finite the
+    # arm's cells may read it (`_rw_arm_version`), or the plain `for` before which
+    # the factors of the arm's divisions are computed (`_rw_loop_half`), or `nothing`.
     plate::Union{Nothing,_RwLoop}
     # A plain `for`, as a scan's steps run in: only the two factors of a
     # division by an exponential may be computed before it (`_rw_loop_half`).
     halves::Bool
+    # Of a plain `for`: the names that stand for the same value in every step, also
+    # an array whose entries a step writes. Only a number may be read through them.
+    steady::Set{Symbol}
 end
 
 struct _RwContext
@@ -562,18 +583,23 @@ struct _RwContext
                                 # defined as such a local so far (`rounded`), whether
                                 # the program asks for matrices, or the types of its
                                 # names (`asks`), and the parameters to which it gives
-                                # one other value (`reassigned`)
+                                # one other value (`reassigned`), and how many factors
+                                # stand before plain loops (`halves`, `_rw_loop_half`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
 _rw_barrier(plate = nothing) =
-    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false)
+    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate, false, Set{Symbol}())
 # A plain `for`, whose steps may read what is defined before it and the loop does
 # not assign.
 _rw_plain_loop(assigned, ctx, scope) =
     _RwLoop(_rw_steady(assigned, ctx, scope),
-            Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true)
+            Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true,
+            _rw_unassigned(assigned, ctx, scope))
+# The plain loop `loop` for a scope in which some of its `steady` names are other variables.
+_rw_without_steady(loop::_RwLoop) = _RwLoop(loop.available, loop.scales, loop.prelude, loop.hoist,
+    loop.versions, loop.plate, loop.halves, Set{Symbol}())
 # The names that hold the same value in every pass of a loop that writes `assigned`.
 function _rw_steady(assigned, ctx, scope)
     since = _rw_since(scope.writes, assigned)
@@ -581,9 +607,13 @@ function _rw_steady(assigned, ctx, scope)
     names = setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
     since == typemax(Int) ? names : filter!(name -> _rw_made_before(scope.writes, name, since), names)
 end
-# The plate around a branch arm entered from `loops`: the innermost loop if it
-# is a plate, or the plate around the arm it is.
-_rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist ? l : l.plate)
+# The names with a value before a loop that the loop, which writes `assigned`, does not
+# assign. A name that only a branch before the loop gives a value has no definition here.
+_rw_unassigned(assigned, ctx, scope) =
+    setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
+# The loop around a branch arm entered from `loops`: the innermost loop if it is a
+# plate or a plain `for`, or the one around the arm it is.
+_rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist || l.halves ? l : l.plate)
 
 # A name defined outside the loop being rewritten, under `hoisted`: readable
 # there, but its definition is not, so no rewrite moves the work that computed
@@ -1854,7 +1884,7 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         part = outer.broadcast ? nothing :
             _rw_plate_version(around, env, :_rk_div_by_unit_scale, operands)
         half = part === nothing && lazy === nothing && !outer.broadcast ?
-            _rw_loop_half(ctx, env, :_rk_unit_half_scale, operands) : nothing
+            _rw_loop_half(ctx, env, :_rk_unit_half_scale, :_rk_unit_finite_half_scale, operands) : nothing
         half === nothing ||
             return _rw_emit(ctx, outer, :_rk_div_by_unit_half_of, outer.args[1], c, f, x, half)
         return part === nothing ?
@@ -1870,7 +1900,7 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     scale = outer.broadcast ? nothing :
         _rw_plate_version(around, env, :_rk_div_by_finite_scale, Any[f, x])
     half = scale === nothing && lazy === nothing && !outer.broadcast ?
-        _rw_loop_half(ctx, env, :_rk_half_scale, Any[f, x]) : nothing
+        _rw_loop_half(ctx, env, :_rk_half_scale, :_rk_finite_half_scale, Any[f, x]) : nothing
     half === nothing ||
         return _rw_emit(ctx, outer, :_rk_div_by_half_of, outer.args[1], f, x, half)
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
@@ -2035,7 +2065,7 @@ end
 function _rw_plate_expr(ex, plate, ctx, scope)
     assigned = _rw_assigned(scope.writes, ex)
     loop = _RwLoop(_rw_steady(assigned, ctx, scope),
-                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing, false)
+                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing, false, Set{Symbol}())
     push!(ctx.loops, loop)
     mark = _rw_mark(scope)
     # A name the loop assigns has no definition from before it, and no
@@ -2150,10 +2180,36 @@ end
 
 # The two equal factors of a division by an exponential (`_rk_times_exp`),
 # computed once before the plain loop whose steps divide. Each step multiplies
-# by them as by its own, so its value is the same. Not in a branch arm.
-_rw_loop_half(ctx::_RwContext, env, helper::Symbol, operands) =
-    ctx.parts && !isempty(ctx.loops) && last(ctx.loops).halves ?
-        _rw_loop_part(ctx, env, helper, operands; halves = true) : nothing
+# by them as by its own, so its value is the same. In a branch arm of a step the
+# factor is that of `in_arm`, which is finite (`_rk_finite_half_scale`).
+function _rw_loop_half(ctx::_RwContext, env, helper::Symbol, in_arm::Symbol, operands)
+    ctx.parts && !isempty(ctx.loops) || return nothing
+    last(ctx.loops).halves && return _rw_loop_part(ctx, env, helper, operands; halves = true)
+    loop = last(ctx.loops).plate
+    loop !== nothing && loop.halves || return nothing
+    resolved = Any[_rw_arm_operand(a, env, loop) for a in operands]
+    _any_of(isnothing, resolved) && return nothing
+    call = Expr(:call, _rw_helper(in_arm), resolved...)
+    get!(loop.scales, call) do
+        # Numbered apart from the other names, whose count starts again with each
+        # form that `_rw_number_arms` tries.
+        name = Symbol("#stable_half#", (ctx.program.halves::Base.RefValue{Int})[] += 1)
+        push!(loop.prelude, Expr(:(=), name, call))
+        name
+    end
+end
+# An operand of a branch arm as the part before the plain loop reads it: a literal, a
+# constant that is there, or a name that stands for the same value in every step. No
+# call, which could throw where no step takes the arm. The part reads the value only
+# of a number, which no write into an array changes.
+function _rw_arm_operand(a, env, loop::_RwLoop, depth::Int = 0)
+    a isa Number && return a
+    a isa GlobalRef && return _rw_resolve(a, @__MODULE__) === nothing ? nothing : a
+    a isa Symbol && depth < 16 || return nothing
+    a in loop.steady && return a
+    d = get(env, a, nothing)
+    d isa Union{Symbol,Number} ? _rw_arm_operand(d, env, loop, depth + 1) : nothing
+end
 
 # A cell operand for a part computed once before the nearest plate's cells
 # (`_rw_loop_part`) that only some calls of it allow: the plate then runs in
@@ -2537,9 +2593,10 @@ _rw_inner_scope(ex, ctx::_RwContext, scope::_RwScope) = ex isa Expr ?
 function _rw_with_own_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, names::Set{Symbol}) where {F}
     isempty(names) && return rewrite(ex, ctx, scope)
     loop = isempty(ctx.loops) ? nothing : last(ctx.loops)
-    before_loop(name) = loop !== nothing &&
-        (name in loop.available || loop.plate !== nothing && name in loop.plate.available)
-    filter!(name -> haskey(scope.defs, name) || haskey(scope.readers, name) || before_loop(name), names)
+    before_loop(name) = loop !== nothing && (name in loop.available ||
+        loop.plate !== nothing && (name in loop.plate.available || name in loop.plate.steady))
+    in_arms(name) = loop !== nothing && name in loop.steady
+    filter!(name -> haskey(scope.defs, name) || haskey(scope.readers, name) || before_loop(name) || in_arms(name), names)
     isempty(names) && return rewrite(ex, ctx, scope)
     mark = _rw_mark(scope)
     for name in names
@@ -2547,9 +2604,10 @@ function _rw_with_own_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, na
         haskey(scope.defs, name) && _rw_set!(scope, name, _RwAbsent())
     end
     stays = _any_of(before_loop, names)
-    stays && push!(ctx.loops, _rw_barrier())
+    hidden = stays || _any_of(in_arms, names)
+    hidden && push!(ctx.loops, stays ? _rw_barrier() : _rw_without_steady(loop))
     result = rewrite(ex, ctx, scope)
-    stays && pop!(ctx.loops)
+    hidden && pop!(ctx.loops)
     _rw_restore!(scope, mark)
     result
 end
@@ -2576,7 +2634,8 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         empty!(ctx.loops)
         # A branch inside a loop is still repeated, but nothing in it moves
         # before the loop, except a part its cells read only in the copy of
-        # their plate where the part is finite (`_rw_arm_version`).
+        # their plate where the part is finite (`_rw_arm_version`), and the
+        # finite factor of a division in a plain loop (`_rw_loop_half`).
         isempty(loops) || push!(ctx.loops, _rw_barrier(_rw_arm_plate(loops)))
         for a in ex.args[2:end]
             push!(args, _rw_expr(a, ctx, scope))
@@ -2745,10 +2804,12 @@ function _rw_number_arms(ex::Expr, ctx::_RwContext, scope::_RwScope)
     _any_of(name -> env[name] isa _RwBeforeWrite, names) || return arms
     tests = Dict{Symbol,Vector{Any}}()
     filter!(name -> (test = _rw_number_tests(name, ctx, env)) !== nothing && (tests[name] = test; true), names)
-    # Nothing in an arm moves before the loop around it (as in `_rw_expr`).
+    # Nothing in an arm moves before the loop around it (as in `_rw_expr`), except
+    # the factor of a division in a plain loop, and that only in the forms that stay.
     loops = copy(ctx.loops)
     empty!(ctx.loops)
     isempty(loops) || push!(ctx.loops, _rw_barrier())
+    around = _rw_arm_plate(loops)
     count = ctx.reads[]
     function form(few)
         ctx.reads[] = count
@@ -2781,6 +2842,7 @@ function _rw_number_arms(ex::Expr, ctx::_RwContext, scope::_RwScope)
         few = needed(filter(!=(name), names))
         few === nothing || few in sets || push!(sets, few)
     end
+    around !== nothing && around.halves && (ctx.loops[1] = _rw_barrier(around))
     for few in sets
         rewritten = form(few)
         test = foldr((a, b) -> Expr(:&&, a, b), _unique!(identity, reduce(vcat, [tests[name] for name in few])))
@@ -3880,7 +3942,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks, reassigned,
-               origins = _RwOrigins(ast.args[1], ast.args[2]))
+               origins = _RwOrigins(ast.args[1], ast.args[2]), halves = Ref(0))
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions
