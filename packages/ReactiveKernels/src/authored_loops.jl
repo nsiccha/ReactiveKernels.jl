@@ -66,7 +66,7 @@ end
 # `0qvzfus`). A cell's statements become recipes, so a second assignment would
 # otherwise be an alternative producer the planner does not select. Checked on
 # the body as written, before the loops are desugared.
-function _kernel_check_cell_bodies(ex, mod, outer)
+function _kernel_check_cell_bodies(ex, mod, outer, checks = nothing)
     ex isa Expr || return nothing
     ex.head in (:quote, :inert) && return nothing
     if ex.head === :block
@@ -75,7 +75,7 @@ function _kernel_check_cell_bodies(ex, mod, outer)
         visible = copy(outer)
         for statement in ex.args
             _kernel_is_line(statement) && continue
-            _kernel_check_cell_bodies(statement, mod, visible)
+            _kernel_check_cell_bodies(statement, mod, visible, checks)
             if Meta.isexpr(statement, :macrocall) && !isempty(statement.args) &&
                first(statement.args) === Symbol("@recipe")
                 statement = first(_kernel_recipe(statement))
@@ -88,32 +88,32 @@ function _kernel_check_cell_bodies(ex, mod, outer)
         end
         return nothing
     elseif Meta.isexpr(ex, :do, 2)
-        _kernel_check_cell_lambda(ex.args[2], ex.args[1], mod, outer)
+        _kernel_check_cell_lambda(ex.args[2], ex.args[1], mod, outer, checks)
     elseif ex.head === :call && length(ex.args) >= 2
         # A semicolon puts the keyword block before the first positional.
         first_arg = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
         length(ex.args) >= first_arg &&
-            _kernel_check_cell_lambda(ex.args[first_arg], ex, mod, outer)
+            _kernel_check_cell_lambda(ex.args[first_arg], ex, mod, outer, checks)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                      "an `@plate for` body", mod, outer; outputs = _loop_outputs(ex, mod))
+                                      "an `@plate for` body", mod, outer; checks, outputs = _loop_outputs(ex, mod))
     elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
         items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body", mod, outer; outputs = _loop_outputs(ex, mod))
+                                          "an `@scan` loop body", mod, outer; checks, outputs = _loop_outputs(ex, mod))
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
         # its locals as well as ports from the enclosing kernel.
         inner = copy(outer)
         _kernel_collect_binders!(inner, ex.args[1])
-        return _kernel_check_cell_bodies(ex.args[2], mod, inner)
+        return _kernel_check_cell_bodies(ex.args[2], mod, inner, checks)
     end
     for a in ex.args
-        _kernel_check_cell_bodies(a, mod, outer)
+        _kernel_check_cell_bodies(a, mod, outer, checks)
     end
     nothing
 end
@@ -144,7 +144,7 @@ function _kernel_collect_binders!(names, ex)
     names
 end
 
-function _kernel_check_cell_lambda(lambda, call, mod, outer)
+function _kernel_check_cell_lambda(lambda, call, mod, outer, checks)
     Meta.isexpr(lambda, :->, 2) || return nothing
     callee = _kernel_call_binding(mod, call, outer)
     (callee === plate || callee === scan) || return nothing
@@ -152,13 +152,13 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     _kernel_collect_binders!(params, lambda.args[1])
     what = callee === scan ? "a scan step" : "a plate cell"
     counters = _counting_parameters(lambda.args[1], _entry_ranges(callee, call, lambda))
-    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer; counters)
+    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer; counters, checks)
 end
 
 # `outputs` are the arrays that the body's own loop makes, one entry in each turn,
 # and `counters` those of `params` that count.
 function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ();
-                                       outputs = (), counters = isempty(outputs) ? () : params)
+                                       checks = nothing, outputs = (), counters = isempty(outputs) ? () : params)
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -181,7 +181,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
         _check_statement_writes(makes ? statement.args[2] : statement, mod, values, name ->
             name in outputs ? "whose entries the loop makes once each" :
             name in made ? "which another statement makes" :
-            string(name in params ? "an argument of " : "which comes from outside ", what); counters)
+            string(name in params ? "an argument of " : "which comes from outside ", what); counters, checks)
     end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)

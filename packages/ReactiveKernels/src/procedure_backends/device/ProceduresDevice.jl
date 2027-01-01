@@ -16,6 +16,7 @@ using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
 import .._canonical_locals, .._displaces, .._native_cat_block!, .._native_cat_height_sum, .._native_cat_heights, .._native_cat_heights_equal,
     .._native_cat_width_sum, .._native_cat_widths, .._native_cat_widths_equal, .._native_hcat_copy!, .._native_hvcat_copy!, .._native_vcat_copy!, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._any_storage_shared, .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -169,7 +170,7 @@ function _device_function(p::Procedure, sliced)
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
-    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
+    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
@@ -356,29 +357,57 @@ end
 @inline _start!(arena, ::Tuple{}, k::Int = 1) = nothing
 @inline _start!(arena, counts::Tuple, k::Int = 1) = (_count!(arena, k, first(counts)); _start!(arena, Base.tail(counts), k + 1))
 
+# Where a slot runs, for a function that catches what is thrown there. A failure is also
+# written at `failed`. An arena stands for one where the caller reads the counters.
+struct Room{B<:Tuple,S}
+    buffers::B
+    shadows::B
+    slot::Int
+    slots::S
+    failed::Ptr{Int}
+end
+# As `run_slot!`, in a room: gives the number and the status. The counters are made here,
+# in the function that runs the code, and no other one gets their address. So the compiler
+# sees that a write into an array leaves them as they are. Elsewhere it reads them again
+# after each write, and an array's place with them.
+@inline function _run_in!(f::F, callees, room::Room{B}, results, inputs, taken) where {F,N,B<:NTuple{N,Any}}
+    own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
+    GC.@preserve own begin
+        counters = OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), N + 1, room.failed)
+        arena = Arena(room.buffers, counters, room.slot, room.slots, room.shadows)
+        number = _run_slot!(f, callees, arena, results, inputs, taken)
+        (number, status(arena))
+    end
+end
+@inline _run_in!(f::F, callees, arena::Arena, results, inputs, taken) where {F} =
+    (number = _run_slot!(f, callees, arena, results, inputs, taken); (number, status(arena)))
+# A function of its own: Julia keeps what lives across a `try` in memory, which
+# would slow every step of a method inlined there.
+@noinline _run_apart!(f::F, callees::C, room, results::R, inputs::I, taken) where {F,C,R,I} =
+    _run_in!(f, callees, room, results, inputs, taken)
 # On the CPU the code of a callee can throw, also because of an earlier failure:
 # an array that found no storage has no entries, and `view(x, 1:3)` of it throws.
 # The failure is then what the slot reports.
-@inline function _run_caught!(f::F, callees, arena, results, inputs, taken = map(_ -> 0, arena.buffers)) where {F}
+@inline function _run_caught!(f::F, callees, room, results, inputs, taken) where {F}
     try
-        _run_apart!(f, callees, arena, results, inputs, taken)
+        _run_apart!(f, callees, room, results, inputs, taken)
     catch
-        status(arena) == 0 && rethrow()
-        status(arena)
+        _failed_before(room)
     end
 end
-# A function of its own: Julia keeps what lives across a `try` in memory, which
-# would slow every step of a method inlined there.
-@noinline _run_apart!(f::F, callees::C, arena, results::R, inputs::I, taken) where {F,C,R,I} =
-    _run_slot!(f, callees, arena, results, inputs, taken)
-# `run_slot!` with that rule.
-@inline function _run_slot_caught!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs, taken = map(_ -> 0, buffers)) where {F,N,B<:NTuple{N,Any}}
-    own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
-    GC.@preserve own begin
-        arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), N + 1), slot, slots, shadows)
-        number = _run_caught!(f, callees, arena, results, inputs, taken)
-        (number, status(arena))
-    end
+@inline function _failed_before(room)
+    failure = _failure(room)
+    failure == 0 && rethrow()
+    (failure, failure)
+end
+@inline _failure(room::Room) = unsafe_load(room.failed)
+@inline _failure(arena::Arena) = status(arena)
+@inline _no_failure!(room::Room) = unsafe_store!(room.failed, 0)
+@inline _no_failure!(::Arena) = nothing
+# `run_slot!` with that rule. Gives the status too.
+@inline function _run_slot_caught!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs, taken = map(_ -> 0, buffers)) where {F,B<:Tuple}
+    failed = Ref(0)
+    GC.@preserve failed _run_caught!(f, callees, Room(buffers, shadows, slot, slots, Ptr{Int}(pointer_from_objref(failed))), results, inputs, taken)
 end
 @inline run_slot_caught!(arguments...) = first(_run_slot_caught!(arguments...))
 
@@ -422,7 +451,6 @@ function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
 end
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
-device_callee(c, externals, calls, retry) = device_callee(c, externals)
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -456,7 +484,12 @@ function _add_sources!(names, s)
 end
 _with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
-device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
+# `calls` are the types that it is called with (`argument_types`), and `retry` tells whether the item
+# may start again.
+device_callee(c::Callee, externals, calls) = device_callee(c, externals)
+device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, calls)
+device_callee(c::Mapped, externals, calls, retry) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls), retry), c.mapped)
+_calls_of_a_slice(c::Mapped, calls) = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
 
 # What a callee calls in turn, as far as this module knows it.
 within(x) = ()
@@ -573,7 +606,7 @@ function _run_measured(p::Procedure, f, called, types::Tuple, taken::Tuple, fill
         fill_kept!(filled)
         number = GC.@preserve numbers begin
             arena = Arena(filled, OwnCounters{true}(pointer(numbers), n), 1, 1, buffers())
-            try _run_caught!(f, called, arena, results, inputs, taken) catch e; e isa KeptChanged ? nothing : rethrow() end
+            try first(_run_caught!(f, called, arena, results, inputs, taken)) catch e; e isa KeptChanged ? nothing : rethrow() end
         end
         # Once more with what the slot keeps as it was. The first launch needs room for this
         # run too, so its counts stay.
@@ -619,13 +652,21 @@ function _observed_inputs(p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
     isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
+    sources = _sources(s -> (_asks_input(s.callee) || any(in(functions), s.inputs)) && union!(observed, s.inputs), p)
+    _follow_sources!(p, observed, sources)
+    # Assigning a shared array to an owned name also copies it (assign!).
+    # A call can return that same array only if the two names have its type.
+    copied = intersect(observed, union(own, updated))
+    _follow_sources!(p, copied, sources; same_type = true)
+    observed, copied
+end
+# The names whose array each name can refer to. `at_call` sees every call.
+function _sources(at_call, p)
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
         for s in steps
             if s isa Call
-                if _asks_input(s.callee) || any(in(functions), s.inputs)
-                    union!(observed, s.inputs)
-                end
+                at_call(s)
                 for n in s.outputs
                     append!(get!(Vector{Symbol}, sources, n), s.inputs)
                 end
@@ -638,12 +679,7 @@ function _observed_inputs(p, own, updated)
         end
     end
     visit(p.body)
-    _follow_sources!(p, observed, sources)
-    # Assigning a shared array to an owned name also copies it (assign!).
-    # A call can return that same array only if the two names have its type.
-    copied = intersect(observed, union(own, updated))
-    _follow_sources!(p, copied, sources; same_type = true)
-    observed, copied
+    sources
 end
 function _follow_sources!(p, names, sources; same_type = false)
     pending = collect(names)
@@ -730,6 +766,7 @@ include("bound.jl")
 include("needs.jl")
 include("cut.jl")
 include("julias.jl")
+include("rule_inputs.jl")
 include("single.jl")
 
 end

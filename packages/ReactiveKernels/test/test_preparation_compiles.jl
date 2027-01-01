@@ -8,9 +8,11 @@ using ReactiveKernels, Test
 const _PC = ReactiveKernels
 
 # The versions Julia holds of the methods of `f` (one per signature it
-# compiled or inferred them for).
-_pc_versions(f) = sum(m -> length(collect(Base.specializations(m))), methods(f))
-_pc_versions(m::Method) = length(collect(Base.specializations(m)))
+# compiled or inferred them for). Julia 1.14 also notes the types of a method's
+# first call, without code.
+_pc_held(m::Method) = [version for version in Base.specializations(m) if isdefined(version, :cache)]
+_pc_versions(f) = sum(_pc_versions, methods(f))
+_pc_versions(m::Method) = length(_pc_held(m))
 
 # The arguments Julia may compile a method again for: those neither declared
 # with one type nor marked `@nospecialize`. Julia records the mark for the
@@ -24,9 +26,9 @@ function _pc_open_arguments(m::Method)
 end
 
 # The function that holds the body of a function with keywords: Julia names it
-# `#<function>#<number>`.
+# `#<function>#<number>`, and `#<function>#kw_body#<number>` from 1.14 on.
 function _pc_keyword_body(name::Symbol)
-    pattern = Regex("^#" * replace(String(name), "!" => "\\!") * "#\\d+\$")
+    pattern = Regex("^#" * replace(String(name), "!" => "\\!") * "#(kw_body#)?\\d+\$")
     only(getfield(_PC, n) for n in names(_PC; all = true) if occursin(pattern, String(n)))
 end
 
@@ -189,7 +191,7 @@ end
     @test _PC._nonalloc_recipe_type(recipe.op, types) === Vector{Float64}
     # None of them is compiled for this plate's own type.
     for f in (_PC._plate_result_type, _PC._nonalloc_plate_eltype, _PC._nonalloc_plate_rank),
-            m in methods(f), version in Base.specializations(m)
+            m in methods(f), version in _pc_held(m)
         @test !any(T -> T isa Type && T <: _PC._AuthoredPlateOp && isconcretetype(T),
                    Base.unwrap_unionall(version.specTypes).parameters)
     end
@@ -218,7 +220,7 @@ end
     @test isempty(_pc_open_arguments(cells))
     @test _pc_open_arguments(loop) == [:index, :previous, :first_coordinate, :root_positions,
         :dependencies, :locals, :op_offset, :scan_offsets, :plate_type_exprs, :lane_arms]
-    versions = [version for m in (native, cells, loop) for version in Base.specializations(m)]
+    versions = [version for m in (native, cells, loop) for version in _pc_held(m)]
     @test length(versions) >= 3
     # No version is compiled for one plate's own operation or kernel type.
     for version in versions

@@ -412,6 +412,69 @@ why_not(name) = try Base.invokelatest(gradient_kernel, getglobal(BesideAPackage,
         @test all(contains("may come to a method of yours for `similar`"), with)
     end
 end
+@testset "a similar for other axes beside a scalar sum" begin
+    @kernel sum_alone32(q::Vector{Float32}) = begin; lp = sum(q); end
+    # The bare sin leaves the author's module open. Only the reverse needs sum(y).
+    @kernel sum_in_reverse(q::Vector{Float64}, y::Vector{Float64}) = begin
+        x = q[1]
+        shift = sin(x)
+        lp::Float64 = dot(y .- shift, y)
+    end
+    # The names in a program end in numbers that go on from one program to the next.
+    function numbered(text)
+        seen = Dict{String,Int}()
+        replace(text, r"#\d+\b" => n -> "#$(get!(seen, String(n), length(seen) + 1))")
+    end
+    program() = numbered(string(code_expr(gradient_kernel(BesideAPackage.with_a_scan; active = :q, want = :lp))))
+    alone = program()
+    axis = Union{Integer,Base.OneTo,UnitRange{Int}}
+    shape = Tuple{axis,Vararg{axis}}
+    by_type = similar => :(Base.similar(::Type{T}, ::$shape) where {T<:AbstractArray} = error("other axes"))
+    by_value = similar => :(Base.similar(::AbstractArray, ::Type{T}, ::$shape) where {T} = error("other axes"))
+    D, own = ReactiveKernelsDerivatives, BesideAPackage
+    beside(EXTENDS_IT, by_type, by_value) do
+        for (T, kernel, order) in ((Float64, own.sum_alone, (true, false, true)), (Float32, sum_alone32, (false, true, false)))
+            V = Vector{T}
+            for args in ((Type{V},), (V, Type{T}))
+                @test which(similar, (args..., Tuple{Int})).module === Base
+                @test which(similar, (args..., Tuple{Base.OneTo{Int}})).module === Base
+                @test which(similar, (args..., Tuple{UnitRange{Int}})).module === EXTENDS_IT
+            end
+            # A question about a possible rewrite and one about a refusal share the same operand types.
+            task_local_storage(D.AUTHORS, D.authors_of(Any[own, nothing])) do
+                b = D.Builder(own)
+                for scalar_sum in order
+                    answer = D.own_way(b, sum, typeof(identity), Any[V]; scalar_sum)
+                    @test scalar_sum ? answer === nothing : answer !== nothing && answer.f === similar
+                end
+            end
+            run = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+            for n in (0, 1, 15, 16, 1024, 1025)
+                q = fill(T(0.5), n)
+                @test run(q) == (sum(q), ones(T, n))
+            end
+        end
+        q, y = [0.3], [1.0, 2.0]
+        value, slope = gradient(own.plate_with_do, q, y)
+        @test value ≈ own.plate_with_do(q, y)
+        @test slope ≈ [sum(y .- q[1]) - q[1]]
+        @test gradient(sum_in_reverse, [0.0], y) == (5.0, [-3.0])
+        # The loop adds up what it would store, with such a package too.
+        @test program() == alone && !contains(alone, r"\bsum\(")
+    end
+    wins = similar => :(Base.similar(::Type{Vector{Float64}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
+    first_entry = Base.mapreduce_first => :(Base.mapreduce_first(::typeof(identity), ::typeof(Base.add_sum), x::Float64) = 2x)
+    beside(EXTENDS_IT, by_type, wins) do
+        @test which(similar, (Type{Vector{Float64}}, Tuple{Base.OneTo{Int}})).module === EXTENDS_IT
+        @test contains(why_not(:sum_alone), "may come to a method of yours for `similar`")
+    end
+    beside(EXTENDS_IT, by_type, by_value, first_entry) do
+        @test sum([1.0]) == 2.0
+        @test contains(why_not(:sum_alone), "may come to a method of yours for `mapreduce_first`")
+        reason = answer(sum_in_reverse, [0.0], [1.0, 2.0])
+        @test reason isa String && contains(reason, "may come to a method of yours for `mapreduce_first`")
+    end
+end
 # CategoricalArrays has such a method. Julia has no module for a union, and asking for it stopped the gradient of nearly every kernel with a `MethodError`.
 const FOR_THEIR_UNION = similar => :(Base.similar(x::Vector, ::Type{Union{$(P.Theirs){T},Missing}}, n::Dims) where {T} = Vector{Union{$(P.Theirs){T},Missing}}(undef, n))
 @testset "a method for the type of a union" begin
@@ -500,6 +563,51 @@ end
     # One of two types.
     @test why(Union{Type{Kept},Type{Other}}) !== nothing
     @test why(Union{Type{Float64},Type{Float32}}) === nothing
+end
+# `x in v` calls the author's `==`, which writes into `x`. With entries of the type `Union{A{T},B{T}} where T` the slopes were half of the right ones, without an error.
+# Such an `==` breaks the rule for authors, as the `convert` above does. The gradient refuses it where it sees it.
+module HoldsAUnion
+using ReactiveKernels
+const V = Vector{Float64}
+for S in (:A, :B)
+    @eval struct $S{T}
+        v::Vector{T}
+    end
+    @eval Base.:(==)(x::V, ::$S) = (x .= 2 .* x; false)
+    @eval Base.:(==)(::$S, x::V) = (x .= 2 .* x; false)
+    @eval Base.isequal(x::V, ::$S) = (x .= 2 .* x; false)
+    @eval Base.convert(::Type{$S{Float64}}, x::V) = (x .= 2 .* x; $S(x))
+end
+const PLAIN = Union{A{Float64},B{Float64}}
+const OPEN = Union{A{T},B{T}} where T
+Base.convert(::Type{OPEN}, x::V) = (x .= 2 .* x; A(x))
+within(x, v) = (x in v) + sum(abs2, x)
+set(x, v) = (w = similar(v); w[1] = x; sum(abs2, x))
+pushed(x, v) = (w = empty(v); push!(w, x); sum(abs2, x))
+listed(x, v) = (w = eltype(v)[x]; sum(abs2, x))
+same(x, v) = ([x] == v) + sum(abs2, x)
+alike(x, v) = isequal([x], v) + sum(abs2, x)
+in_a_tuple(x, v) = ((x,) == (v[1],)) + sum(abs2, x)
+counted(x, v) = count(==(x), v) + sum(abs2, x)
+const CALLS = (:within, :set, :pushed, :listed, :same, :alike, :in_a_tuple, :counted)
+for (h, U) in [(:within, :PLAIN); [(h, :OPEN) for h in CALLS]]
+    @eval @kernel $(Symbol(h, :_, U))(q::V, v::Vector{$U}) = begin
+        y::V = 3.0 .* q
+        lp::Float64 = $h(y, v)
+    end
+end
+end
+@testset "a list whose entries are of a union, with a method that writes: $h, $U" for (h, U) in [(:within, :PLAIN); [(h, :OPEN) for h in HoldsAUnion.CALLS]]
+    q, v = [0.5, -1.0, 2.0], getglobal(HoldsAUnion, U)[HoldsAUnion.A([1.0])]
+    answer = try gradient(getglobal(HoldsAUnion, Symbol(h, :_, U)), q, v) catch e; e isa GradientError ? :refused : rethrow() end
+    @test answer in (h === :within ? (:refused,) : (:refused, (189.0, 72q)))
+end
+@testset "the types of the author's that a union with a `where` names" begin
+    (; A, B, OPEN) = HoldsAUnion
+    own(T) = ReactiveKernelsDerivatives.own_data_in(T)
+    @test Set(own(Vector{OPEN})) == Set(own(OPEN)) == Set([A, B])
+    @test Set(own(Vector{Union{Missing,OPEN}})) == Set([A, B])
+    @test isempty(own(Vector{Union{Vector{T},Matrix{T}} where T}))
 end
 
 # The callable has the same name as LinearAlgebra.norm, and compares equal to sum.

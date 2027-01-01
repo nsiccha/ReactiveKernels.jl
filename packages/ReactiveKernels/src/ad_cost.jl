@@ -581,7 +581,8 @@ end
 # `name (file)`: its first named frame (not a `macro expansion`) of a package,
 # RK included, so the time Base spends for the driver (`Array`, `getproperty`)
 # names the driver's function; else its first frame of Julia's own code; else
-# its first native one. A keyword method's body `#f#12` reads as `f`.
+# its first native one. A keyword method's body `#f#12` reads as `f`, as does
+# `#f#kw_body#12` of Julia 1.14.
 function _outside_callee(frames::AbstractVector)
     named = filter(frame -> !isempty(String(frame.func)) &&
                             frame.func !== Symbol("macro expansion"), frames)
@@ -589,7 +590,7 @@ function _outside_callee(frames::AbstractVector)
     julia = filter(!_native_frame, named)
     index = findfirst(frame -> !_julia_own_file(String(frame.file)), julia)
     frame = index !== nothing ? julia[index] : !isempty(julia) ? julia[1] : named[1]
-    name = replace(String(frame.func), r"^#(.+)#\d+$" => s"\1")
+    name = replace(String(frame.func), r"^#(.+?)(#kw_body)?#\d+$" => s"\1")
     string(name, " (", basename(String(frame.file)), ")")
 end
 

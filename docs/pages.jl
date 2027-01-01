@@ -55,6 +55,7 @@ const SITE_PAGES = [
         "Install what a JAX module needs" => "jax-install.md",
         "JAX helpers" => "jax-helpers.md",
         "Local functions in JAX" => "jax-local-functions.md",
+        "Globals in JAX modules" => "jax-globals.md",
         "JAX array operations and loops" => "jax-array-loops.md",
         "Loops with independent steps in JAX" => "jax-independent-loops.md",
         "JAX matrices of varying size" => "jax-matrices.md",
