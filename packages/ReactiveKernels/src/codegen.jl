@@ -11134,6 +11134,8 @@ function _replicated_parts(p::Plan, analysis)
     prefix, residual, prefix_owned = _partial_split(p, shared)
     p = _owe_checks(p, shared, prefix_owned)
     g = p.graph
+    # A call that gives the same value at every position, with an argument of each one.
+    _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     prefix_want = Value[v for v in constants if !(canon_id(g, v.id) in have_ids)]
