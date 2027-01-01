@@ -42,6 +42,7 @@ const FILES = [
     "beta_ends.jl",
     "entries_in_jax.jl",
     "own_writes.jl",
+    "open_fields.jl",
     "fresh_destinations.jl",
     "writes_among_operands.jl",
     "bare_lines.jl",

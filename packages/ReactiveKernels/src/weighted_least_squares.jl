@@ -315,6 +315,7 @@ end
 struct _LSWeightedStatistics{F}
     fit::F
     logsum::Float64
+    logsize::Float64
     smallest::Float64
     largest::Float64
     # Conservative bounds for the triangular product and its squared norm.
@@ -330,11 +331,11 @@ struct _LSWeightedBind{S,W,R} end
         data = args
         n = response isa AbstractVector ? length(response) : 0
         if $R && !_ls_runtime_cells(response, data)
-            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
+            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN, NaN)
         end
         scales = $(_ls_column_expr(W))
         if scales === nothing || isempty(scales) || !all(_ls_positive_scale, scales)
-            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN)
+            return _LSWeightedStatistics($missing, NaN, NaN, NaN, NaN, NaN, NaN)
         end
         fit = _ls_bind(Val($(QuoteNode(S))), response, data, scales)
         _ls_weighted_statistics(fit, scales)
@@ -362,7 +363,8 @@ _ls_factor_bound(fit::_LSMixedStatistics) = _ls_factor_bound(fit.shared) +
 function _ls_weighted_statistics(fit, scales)
     lo, hi = extrema(scales)
     centre = _ls_centre_bound(fit)
-    _LSWeightedStatistics(fit, sum(log, scales), lo, hi, _ls_factor_bound(fit), centre)
+    _LSWeightedStatistics(fit, sum(log, scales), sum(abs ∘ log, scales),
+                          lo, hi, _ls_factor_bound(fit), centre)
 end
 
 _ls_magnitude(x) = Inf
@@ -393,6 +395,7 @@ end
 struct _LSScaleGuard{I,P,R}
     maxnorm::Float64
     maxrows::Float64
+    square::Float64
 end
 # Inlined: as a call, ordinary reverse paid for the guard's active arguments on
 # every evaluation (about 5 ns of a 40 ns gradient), although it returns a Bool.
@@ -403,6 +406,9 @@ end
     w.fit.rows <= guard.maxrows || return false
     small, large = sigma*w.smallest, sigma*w.largest
     floatmin(Float64) <= small && isfinite(large) || return false
+    # Reverse traverses the divisions with the coefficient as its seed.
+    # Even where inv(sigma)^2 is normal, this multiplier can overflow.
+    _plate_factor_usable(guard.square / sigma / sigma) || return false
     m = _ls_magnitude(live)
     radius = w.factor_norm * (m + w.centre) + sqrt(_ls_rss0(w.fit))
     isfinite(radius * w.largest) && radius < sqrt(floatmax(Float64)) &&
@@ -414,11 +420,43 @@ struct _LSWeightedTotal{S,ND}
     logscale::Float64
     square::Float64
 end
+# Normal log densities can be close to zero throughout the neighbourhood
+# of a fit (e.g. at residual scale 0.242). Keep those calls. At this limit
+# perturbing each of the four parts by eps(Float64) times its magnitude
+# costs at most 4 * eps(Float64) * 2^20 = 2^-30 of the total. This limits
+# amplification, not the error of the fit.
+@inline _ls_weighted_retains(total, largest) =
+    isfinite(total) && abs(total) >= largest * 2.0^-20
+
+# Test the sum before either division. A square rounded to zero can stand
+# for a large answer after scaling. Share the log term, whose derivative is
+# finite under the entry guard. Keep the divisions in the accepted arm so
+# reverse never multiplies a zero seed by a discarded overflowing quotient.
+@inline function _ls_weighted_square(f, w, sigma, loc)
+    n = w.fit.rows
+    rss = _ls_rss(loc)
+    # A proven zero at the centre is exact. The authored mean can itself
+    # round away a term there, which a small sigma would magnify.
+    # Inlined: as a call it takes the location, so every call would copy the
+    # whole record to the stack for a check that only a zero `rss` reaches.
+    exact = iszero(rss) && _ls_proven(w.fit) && iszero(@inline _ls_farthest(loc))
+    exact || _plate_square_sum_usable(rss, n) || return false, rss, 0.0
+    scaled = rss / sigma / sigma
+    exact || _plate_square_sum_usable(scaled, n) || return false, rss, 0.0
+    constant = f.constant * n
+    logs = n * log(sigma)
+    quadratic = f.square * scaled
+    total = constant + f.logscale * (logs + w.logsum) + quadratic
+    # Opposite row logs can cancel even before the shared scale enters.
+    largest = max(abs(constant), abs(f.logscale) * max(abs(logs), w.logsize), abs(quadratic))
+    _ls_weighted_retains(total, largest), rss, logs
+end
 @inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
                                              args::Vararg{Any,N}) where {S,ND,N}
     loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
-    f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
-        f.square * (_ls_rss(loc) / sigma / sigma)
+    usable, rss, logs = _ls_weighted_square(f, w, sigma, loc)
+    usable || return NaN   # the region takes the authored cells
+    f.constant * w.fit.rows + f.logscale * (logs + w.logsum) + f.square * (rss / sigma / sigma)
 end
 
 function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)
@@ -524,7 +562,7 @@ end
 _LSPendingStatistics(guard, fast, output, factor) =
     _LSPendingStatistics(guard, fast, output, factor, Value[])
 # A marker no binding closed computes nothing the program reads.
-(::_LSPendingStatistics)(stats, live) = false
+(::_LSPendingStatistics)(stats, rest...) = false
 
 function _ls_weighted_recipes(g, w, id)
     output = only(w.total.outputs)
@@ -537,7 +575,7 @@ function _ls_weighted_recipes(g, w, id)
     # |log(s)| is at most about 745 on positive finite Float64 scales,
     # including subnormals. Budget this much log-scale contribution per row.
     guard = _LSScaleGuard{w.scalars,w.products,w.runtime}(sqrt(headroom / max(1.0, abs(w.law.square))),
-        headroom / max(1.0, abs(w.law.constant), 750 * abs(w.law.logscale)))
+        headroom / max(1.0, abs(w.law.constant), 750 * abs(w.law.logscale)), w.law.square)
     check = Recipe(id-1, (stats, w.sigma, live...), (usable,), guard, 0.0, nothing, false)
     fast = Recipe(id-2, (stats, w.sigma, w.response, data..., live...), (output,),
         _LSWeightedTotal{w.S,length(data)}(w.law...), 0.0, nothing, false)
@@ -577,7 +615,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
         _ls_location_type(datavalues, livevalues))
     flag = value!(g, Symbol(stem, :_least_squares_pending), Bool)
     a = Recipe(id, (response, datavalues...), (stats,), _LSStatisticsOp{S}(), 0.0, nothing, false)
-    read = Recipe(id-2, (stats, response, datavalues..., livevalues...), (loc,),
+    recipes = Recipe[a]
+    bounds = _ls_integer_bounds!(recipes, g, stem, S, datavalues, id-3)
+    read = Recipe(id-2, (stats, response, datavalues..., livevalues..., bounds...), (loc,),
         _LSLocationCall(S, length(data), length(live), ()), 0.0, nothing, false)
     inputs = collect(Value, r.inputs)
     inputs[position] = loc
@@ -585,8 +625,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
     guarded = Value[livevalues[i] for i in products]
     pending = _LSPendingStatistics(nothing, Recipe[read, plate, total],
         canon_id(g, only(total.outputs).id), 1, guarded)
-    b = Recipe(id-1, (stats, first(livevalues)), (flag,), pending, 0.0, nothing, false)
-    (; first = first(selected), recipes = (a, b))
+    b = Recipe(id-1, (stats, bounds..., first(livevalues)), (flag,), pending, 0.0, nothing, false)
+    push!(recipes, b)
+    (; first = first(selected), recipes)
 end
 
 # --- one binding's choice -----------------------------------------------------
@@ -774,7 +815,9 @@ function _ls_pending_abandon!(g::Graph, recipes::Vector{Recipe}, pending::Vector
                               want, marker::Recipe)
     at = findfirst(r -> r === marker, recipes)
     at === nothing || deleteat!(recipes, at)
-    stale = Set{ValueId}((canon_id(g, first(marker.inputs).id),))
+    # The marker reads the bound fit, any column endpoints and one
+    # live input. Keep the latter and drop unread binding data.
+    stale = Set{ValueId}(canon_id(g, v.id) for v in Base.front(marker.inputs))
     _cell_group_drop_unread!(g, recipes, pending, want, stale)
     :rows
 end

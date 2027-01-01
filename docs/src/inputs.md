@@ -1,7 +1,8 @@
 # Inputs stay as they are
 
-A prepared native kernel does not write into the arrays it is given, bound data
-included. `@kernel` refuses a statement that
+With the [author's responsibilities](#Responsibilities-of-the-author) met, a
+prepared native kernel leaves its input arrays unchanged, including bound data.
+`@kernel` refuses a statement that
 [spells out such a write](index.md#A-statement-writes-only-into-its-own-arrays).
 It does not see a write inside a function that the statement calls: in a
 `@traceable` helper, also through the helpers and kernels this calls, or into a
@@ -77,6 +78,22 @@ Copy an array before writing to it or passing it back as an input.
   its arguments: ReactiveKernels does not look into it. The same goes for a C
   function, and for a function that arrives in an input whose type does not name
   it, such as an entry of a `Vector{Function}`.
+- If ReactiveKernels cannot inspect a helper, you are also responsible for
+  writes through its result. A helper can **return** an input or a view of
+  it without writing anything. For `g(x) = x`, the check can miss that
+  `b = g(x); b[1] = v` writes into `x`.
+  Even `copy` of a broadcast with no dimensions returns the scalar result,
+  which can itself be the input array. With `w = Base.broadcasted(identity, Ref(x))`,
+  `b = copy(w)` gives `b === x`, so `b[1] = 7` changes `x`.
+- A direct call such as `float(x)` can return `x` or make a separate array.
+  The check uses the declared type of `x` where that settles the question.
+  With an untyped input or an intervening operation, check which array the
+  result shares before writing into it.
+- For ordinary arrays the check relies on Julia's `copy` and `similar` giving
+  the new array its own storage. This holds whether you name that array or
+  put it in a tuple. The check does not detect a replacement method such as
+  `Base.copy(a::Array{Float64,4}) = a`. Such a method also changes the
+  behaviour of other Julia code.
 - A mutable object that is no array, such as a random number generator, is
   passed as it is, and a call can change its state.
 - A kernel reads its helpers when it is prepared. If you redefine one so that it
