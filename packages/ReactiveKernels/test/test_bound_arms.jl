@@ -370,6 +370,21 @@ end
         @test_throws ReactiveKernels.UnboundNameError prepare(kernel; bound = (; n), unbound_names = :error)
     end
 end
+# A kernel that an arm calls checks its arguments in the call, also those that preparation computed.
+@kernel ba_calls_half(q::Float64, n::Int) = begin y = n >= 0 ? counted_part(q, n / 2) : -q end
+@kernel ba_calls_on_data(q::Float64, n::Int) = begin y = n >= 0 ? q * counted_part(n / 2, n / 2) : -q end
+@kernel ba_calls_next(q, n::Int) = begin y = n >= 0 ? counted_part(q, n + 1) : -q end
+@testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    for kernel in (ba_calls_half, ba_calls_on_data)
+        @test_throws MethodError prepare(kernel)(1.3, 3)
+        @test_throws MethodError prepared(kernel; bound = (; n = 3))(1.3)
+        @test prepared(kernel; bound = (; n = -1))(1.3) == -1.3
+    end
+    next = prepared(ba_calls_next; bound = (; n = 3))
+    @test next(1.3) == prepare(ba_calls_next)(1.3, 3) == 2.6 - costly(4)
+    @test_throws MethodError prepare(ba_calls_next)(1, 3)
+    @test_throws MethodError next(1)
+end
 # One expression object in two places of a statement, as a program that builds its source can
 # give it: each place has the value of its own arm.
 const TERM, TEST = :(costly(n)), :(n > 1)
