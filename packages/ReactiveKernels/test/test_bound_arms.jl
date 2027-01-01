@@ -440,6 +440,10 @@ end
 end
 @kernel ba_calls_stated(q::Float64, n::Int) = begin y = n >= 0 ? stated_part(q * 0.5, n) : -q end
 @kernel ba_calls_stated_half(q::Float64, n::Int) = begin y = n >= 0 ? stated_part(q * 0.5, n / 2) : -q end
+# Without declared types a called kernel has no checks, so its plan does not keep a branch whole.
+@kernel loose_part(s, k) = begin; t = 2.0 * s; z = t - costly(k); end
+@kernel ba_calls_loose(q::Float64, n::Int) = begin y = n >= 0 ? loose_part(q, n) : (let r = q * 2; r - costly(n) end) end
+@kernel ba_calls_loose_below(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? (q > 0 ? loose_part(q, m) : q) : (let r = q * 2; r - costly(n) end) end
 @testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     for kernel in (ba_calls_half, ba_calls_on_data)
         @test_throws MethodError prepare(kernel)(1.3, 3)
@@ -478,6 +482,16 @@ end
         call = prepared(ba_calls_stated; bound = (; n))
         binds, COUNTED[] = COUNTED[], 0
         @test call(1.3) ≈ value rtol = 1e-14
+        @test (n, binds, COUNTED[]) == (n, counts...)
+    end
+    # The plan of the first arm is divided, so the `let` beside it works in the call. Below a live
+    # condition there is nothing to divide with a live `m`, and the branch is read as a block.
+    for (kernel, live, n, value, counts) in ((ba_calls_loose, (1.3,), 3, 2.6 - log(4.0), (1, 0)), (ba_calls_loose, (1.3,), -1, 2.6 - log(2.0), (0, 1)),
+            (ba_calls_loose_below, (1.3, 4), 3, 2.6 - log(5.0), (0, 1)), (ba_calls_loose_below, (1.3, 4), -1, 2.6 - log(2.0), (1, 0)))
+        COUNTED[] = 0
+        call = prepared(kernel; bound = (; n))
+        binds, COUNTED[] = COUNTED[], 0
+        @test call(live...) ≈ value rtol = 1e-14
         @test (n, binds, COUNTED[]) == (n, counts...)
     end
     half = prepared(ba_calls_stated_half; bound = (; n = 3))
