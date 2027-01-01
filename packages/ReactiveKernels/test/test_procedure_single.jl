@@ -210,6 +210,58 @@ end
     @test m(a, b) == interpret(p, a, b)
 end
 
+# A product of an author's own matrix type, whose source is registered for kernels.
+struct ScaledRows <: AbstractMatrix{Float64}
+    scale::Float64
+    rows::Matrix{Float64}
+end
+Base.size(A::ScaledRows) = size(A.rows)
+Base.getindex(A::ScaledRows, i::Int, j::Int) = A.scale * A.rows[i, j]
+@traceable Base.:*(A::ScaledRows, b::AbstractVector{Float64}) = A.scale .* (A.rows * b)
+@kernel multiply_row(row::Vector{Float64}, x::Vector{Float64}) = begin
+    result = row .* x
+end
+@testset "a registered product of another type leaves numbers to Julia's" begin
+    F = Vector{Float32}
+    p = Procedure(:two_steps; inputs = [:a => F, :b => F], outputs = :x,
+        body = [Call(:x, KernelCallee(two_steps), (:a, :b))])
+    m = prepare_single(p)
+    # The product is bound to the slot's storage now, and the path without a handler takes its plain name.
+    @test any(!isnothing, only(m.callees).callables)
+    @test m.status_inputs === Tuple{F,F}
+    @test all(isnothing, only(m.by_status.calls).callables)
+    a, b = collect(1f0:100f0), fill(3f0, 100)
+    space = map(length, m.buffers)
+    @test m(a, b) == interpret(p, a, b)
+    @test map(length, m.buffers) != space
+    @test bytes(m, (a, b)) == 0
+    @test_throws DimensionMismatch m(a, b[1:end-1])
+    @test m(a, b) == interpret(p, a, b)
+
+    # A loop over rows still collects its product in the result.
+    p = Procedure(:rows; inputs = [:a => Matrix{Float64}, :x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
+            Call(:x, KernelCallee(multiply_row), (:row, :x))]; index = :i)])
+    m = prepare_single(p)
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
+    @test m.by_status.accumulate === Val((1, 3, 2))
+    a, x = 1 .+ reshape(collect(1.0:60), 6, 10) ./ 60, collect(1.0:10)
+    for n in (6, 0, 3)
+        @test m(a, x, n) == interpret(p, a, x, n)
+        @test bytes(m, (a, x, n)) == 0
+    end
+
+    # A registered method that takes these numbers itself keeps the handler.
+    marked(S) = ReactiveKernels._TracedFunction(min, (ReactiveKernels._TracedMethod{S,2}(nothing),), Any[])
+    leaves(S, op = :min) = ReactiveKernels._leaves_floats(marked(S), GlobalRef(Base, op))
+    @test leaves(Tuple{typeof(min),ScaledRows,Vector{Float64}})
+    @test leaves(Tuple{typeof(min),Int,Float64})
+    @test !leaves(Tuple{typeof(min),ScaledRows,Vector{Float64}}, :max)
+    @test !leaves(Tuple{typeof(min),Float32,Float32})
+    @test !leaves(Tuple{typeof(min),T,T} where {T<:Real})
+    @test !leaves(Tuple{typeof(min),Vararg{Any}})
+end
+
 only_arrays(v::Vector{Float64}) = sum(v)
 @kernel later_array(v::Vector{Float64}) = begin
     result = v[1] < 0 ? only_arrays(v) : sum(v)

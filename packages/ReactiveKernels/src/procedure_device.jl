@@ -30,15 +30,40 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     asks::Bool
 end
 
+# `k` for the path without an exception handler, or `nothing` if it needs the handler.
 # Inspect the program the slot runs. With ordinary floating-point arrays,
 # input checks come first, and a broadcast of Base arithmetic checks its
 # shape and storage in the arena. Only local names can supply its operands.
-function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
-    k.asks && return false
-    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
-    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
-    args, body = _program_expression(k.native).args
-    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+function ProceduresDevice._on_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return nothing
+    all(isnothing, k.constants) && all(f -> f isa Union{Nothing,_TracedFunction}, k.callables) || return nothing
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
+    program = _program_expression(k.native)
+    args, body = program.args
+    plain = _with_base_arithmetic(body, k.callables)
+    _status_arithmetic(plain, first(args.args), Set{Symbol}(args.args[4:end])) || return nothing
+    plain === body && return k
+    _DeviceKernel(compile(Expr(program.head, args, plain)), k.constants, map(Returns(nothing), k.callables), k.lends, k.asks)
+end
+# One `@traceable` method of a Base operator, such as the product of an author's own matrix
+# type, binds that operator to the arena in every kernel (`_bound_traced`). For numbers that
+# no such method takes, the operator's name alone calls the same method.
+function _with_base_arithmetic(ex, callables)
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :call, 4) && ex.args[1] === GlobalRef(@__MODULE__, :_bound_traced)
+        read, op = ex.args[3], ex.args[4]
+        return Meta.isexpr(read, :ref, 2) && read.args[1] === _CALLABLES_ARG && read.args[2] isa Int &&
+            _leaves_floats(callables[read.args[2]], op) ? op : ex
+    end
+    args = Any[_with_base_arithmetic(a, callables) for a in ex.args]
+    all(i -> args[i] === ex.args[i], eachindex(args)) ? ex : Expr(ex.head, args...)
+end
+# Whether `t` is `op` and none of its marked methods takes two numbers of this path's arrays.
+function _leaves_floats(@nospecialize(t), op)
+    t isa _TracedFunction && op isa GlobalRef || return false
+    f = getglobal(op.mod, op.name)
+    numbers = Tuple{typeof(f),Union{Float32,Float64},Union{Float32,Float64}}
+    f === t.f && all(M -> typeintersect(M.parameters[1], numbers) === Union{}, fieldtypes(typeof(t.methods)))
 end
 function _status_arithmetic(ex, arena, names)
     ex isa Symbol && return ex in names
@@ -67,7 +92,7 @@ function _status_arithmetic(ex, arena, names)
         local_name(bc.args[3]) && local_name(bc.args[4])
 end
 
-# A stricter case of _uses_status: the only use of the arena is the
+# A stricter case of _on_status: the only use of the arena is the
 # materialization of the returned broadcast. Keep the kernel's own argument
 # checks and arithmetic, giving that materialization a possible destination.
 function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
