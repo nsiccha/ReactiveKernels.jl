@@ -20,8 +20,8 @@ options on nested jits. See [JAX's compiler-option documentation](https://docs.j
 
 On CPU, JAX's compiler can merge a product with the sum that reads it and round once, where
 Julia rounds twice. With `a == b`, `sqrt(a*a - b*b)` would be `NaN` or about `1e-8` and not 0.
-So where a function with a limited range, such as `sqrt`, `log`, `asin` or a fractional power,
-reads such a sum, the module passes each product through its helper `_rk_rounded`, also the
+So where a function with a limited range, such as `sqrt`, `log`, `asin`, a fractional power or
+`Int(x)`, reads such a sum, the module passes each product through its helper `_rk_rounded`, also the
 products that `sum` adds. No compiler option is needed. Other sums can differ from Julia's by
 that one rounding.
 

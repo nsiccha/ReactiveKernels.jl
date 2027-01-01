@@ -6,7 +6,8 @@
 # 1e-8, `log` of it is finite, and a check of the operand need not see the same
 # number, as XLA computes it again for each reader. So where a function with a
 # limited range (`sqrt`, `log`, `asin`, a fractional power, a check that raises a
-# `DomainError`) reads such a sum, `_rk_rounded` keeps XLA from merging it.
+# `DomainError` or the `InexactError` of `Int(x)`) reads such a sum, `_rk_rounded`
+# keeps XLA from merging it.
 #
 # The function and the sum are often apart: a sum named first, a cell's argument
 # computed in an earlier plate, a helper's parameter or result, a scan's carry.
@@ -427,7 +428,9 @@ const _PY_LIMITED = Dict{String,Bool}("_rk_sqrt" => true, "jnp.sqrt" => true, "j
 const _PY_POSITIVE = Set{String}(("exp", "exp2", "cosh", "erfc", "softplus", "sigmoid", "sqrt", "_rk_sqrt"))
 const _PY_FUNCTIONS = union(_PY_POSITIVE, ("log", "log2", "log10", "log1p", "arcsin", "arccos", "arctanh", "arccosh", "expm1",
     "sin", "cos", "tan", "arctan", "arctan2", "sinh", "tanh", "arcsinh", "cbrt", "erf", "erfinv", "gammaln", "lgamma",
-    "digamma", "logsumexp", "logit", "floor", "ceil", "round", "trunc", "sign"))
+    "digamma", "logsumexp", "logit", "floor", "ceil", "round", "trunc", "sign",
+    # These jump as `floor` does: the remainder of 1 is 0, and that of the number below it is not.
+    "fmod", "mod", "_rk_mod", "_rk_rem_nearest", "frexp", "nextafter"))
 # Functions that do not read the value of their operand. The solution of an ODE is none of
 # the sums in its right-hand side.
 const _PY_UNREAD = Set{String}(("argsort", "argmax", "argmin", "searchsorted", "nonzero", "zeros", "ones", "arange",
@@ -706,7 +709,7 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
     elseif n.kind === :call
         called = _py_library(s, n, r.scope, r.frame)
         (called in _PY_UNREAD || positive && called in _PY_POSITIVE) && return positive
-        if called in _PY_FUNCTIONS
+        if called in _PY_FUNCTIONS || called in ("asarray", "astype") && _py_to_integer(s, n)
             positive = false
         elseif occursin(_PY_SUMS, called) && !s.m.fixed[s.m.blocks[n.id]]
             arguments = [a for a in @view(n.operands[2:end]) if a.kind !== :named]
@@ -719,6 +722,10 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
     end
     positive
 end
+# Whether a conversion, `jnp.asarray(x, dtype=jnp.int64)` or `x.astype(jnp.int64)`, is one to
+# an integer or a `Bool`: it cuts off what is below the next whole number.
+_py_to_integer(s::_PySearch, n::_PyNode) =
+    any(a -> occursin(r"^(dtype=)?jnp\.(u?int\d*|bool_?)$", _py_text(s.m, a)), @view n.operands[2:end])
 # Mark the products that the sum `r` over an array adds, where they are computed.
 function _py_mark_products!(s::_PySearch, r::_PyRead)
     reads = _PyRead[]
@@ -834,7 +841,7 @@ end
 # `texts` with every product marked that a sum before a limited function reads,
 # each as a call of `name`; nothing where there is none.
 function _jax_rounded_products(texts::Vector{String}, fixed::Vector{Bool}, name::String)
-    any(t -> occursin(" ** ", t) || occursin("DomainError", t) || any(f -> occursin(f, t), keys(_PY_LIMITED)), texts) ||
+    any(t -> occursin(" ** ", t) || occursin(r"DomainError|InexactError", t) || any(f -> occursin(f, t), keys(_PY_LIMITED)), texts) ||
         return nothing
     m = _py_read(texts, fixed)
     s = _PySearch(m)
@@ -845,7 +852,7 @@ function _jax_rounded_products(texts::Vector{String}, fixed::Vector{Bool}, name:
         operands = [_PyRead(a, scope, nothing, 0) for a in @view call.operands[2:end]]
         if haskey(_PY_LIMITED, callee)
             foreach(r -> _py_mark!(s, r, _PY_LIMITED[callee]), startswith(callee, "jsp.xlog") ? operands[2:end] : operands[1:1])
-        elseif callee == "_rk_check" && length(operands) >= 2 && occursin("DomainError", _py_text(m, operands[2].node))
+        elseif callee == "_rk_check" && length(operands) >= 2 && occursin(r"DomainError|InexactError", _py_text(m, operands[2].node))
             _py_mark!(s, operands[1], false)
         end
         # A function that runs on the other arguments: `jax.lax.map(jnp.log, x)`.

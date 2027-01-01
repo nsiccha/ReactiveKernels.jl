@@ -40,6 +40,10 @@ end
 @kernel unit_two(a::V, b::V) = y = plate(a, b) do s, t; sqrt(1 - (s * s + t * t)); end
 @kernel unit_log(a::V, b::V) = y = plate(a, b) do s, t; sqrt(-log(s * s + t * t)); end
 @kernel unit_exp(a::V, b::V) = y = plate(a, b) do s, t; sqrt(1 - exp(s * s - s^2 + s * t - t * s)); end
+# The next number below 1 has another remainder and is no whole number.
+@kernel unit_rem(a::V, b::V) = y = plate(a, b) do s, t; sqrt(ifelse(rem(s^2 + t^2, 1.0) == 0, s, t)); end
+@kernel unit_mod(a::V, b::V) = y = plate(a, b) do s, t; sqrt(ifelse(mod(s * s + t * t, 1.0) == 0, s, t)); end
+@kernel unit_integer(a::V, b::V) = y = plate(a, b) do s, t; s * Int(s * s + t * t); end
 @kernel unit_dotted(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(r .* r)); end
 @kernel unit_function(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(abs2, r)); end
 @kernel unit_log1p(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * log1p(-sum(r .* r)); end
@@ -64,7 +68,7 @@ end
     ragged = (; product_rows, product_row_logs, product_row_plates)
     # Calls of the helper, without its definition.
     marked(src) = count("_rk_rounded(", string(src)) - count("def _rk_rounded(", string(src))
-    pairwise = (; unit_two, unit_log, unit_exp)
+    pairwise = (; unit_two, unit_log, unit_exp, unit_rem, unit_mod, unit_integer)
     summed = (; unit_dotted, unit_function, unit_log1p, unit_cells)
     cases = NamedTuple[]
     for (kernels, a, b) in ((plain, a, copy(a)), (ragged, a, rows), (pairwise, ua, ub), (summed, ua, unit_rows)), (name, kernel) in pairs(kernels)
@@ -111,6 +115,18 @@ end
     @test marked(kernel(checked("jnp.exp(a * b - 2)", 0), checked("a * a + b * b", 0))) === nothing
     @test only(marked(kernel(checked("a * a + b * b", 1), checked("a * a - b", 0)))) ==
           kernel(checked("R(a * a) + R(b * b)", 1), checked("R(a * a) - b", 0))
+    # Rounding does not move such a sum across 0, but it can move one across a whole number.
+    chosen(x) = kernel("return jnp.sqrt(jnp.where($x, a, b))")
+    for unmarked in ("(a * a + b * b) > 0", "(a * a + b * b).astype(a.dtype) == 0")
+        @test marked(chosen(unmarked)) === nothing
+    end
+    for jump in ("jnp.fmod(x, 1.0) == 0", "_rk_mod(x, 1.0) == 0", "_rk_rem_nearest(x, 1.0) == 0", "jnp.floor(x) > 0",
+                 "jnp.asarray(x, dtype=jnp.int64) > 0", "(x).astype(jnp.bool_) == 0", "(x) % 1.0 == 0", "(x) < 1")
+        @test only(marked(chosen(replace(jump, "x" => "a * a + b * b")))) ==
+              chosen(replace(jump, "x" => "R(a * a) + R(b * b)"))
+    end
+    whole(x) = """_rk_check(jnp.all(jnp.trunc($x) == $x), "InexactError: inexact conversion to Int64")"""
+    @test only(marked(kernel(whole("(a * a + b * b)")))) == kernel(whole("(R(a * a) + R(b * b))"))
     # Native kernels sum a plate with `@simd`, which merges the product as well.
     cells(x) = kernel("def v_cell(e, m):", "    plate_value = $x", "    return plate_value", "v = jax.vmap(v_cell)(a, b)", "return jnp.sqrt(1 - jnp.sum(v))")
     @test only(marked(cells("e * m"))) == cells("R(e * m)")
