@@ -1628,6 +1628,10 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         callee = node.args[1]
         callee isa QuoteNode && callee.value isa _KernelPreparedChild &&
             return _decompose_child(ctx, callee.value, node.args[2:end])
+        # A spliced kernel can name its operation by value. It is already
+        # resolved in the child, even if the caller binds the name differently.
+        callee isa QuoteNode && callee.value isa Function &&
+            return _decompose_call_resolved(ctx, callee, callee.value, callee, node.args[2:end])
         names = _named_tuple_constructor(callee)
         names === nothing || length(node.args) != 2 ||
             return _decompose_named_tuple(ctx, names, node.args[2])
@@ -2579,6 +2583,9 @@ function _update_expr_type(ex, env)
         end
         f = if callee isa GlobalRef
             isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
+        elseif callee isa QuoteNode
+            # The emitted loop can call a spliced operation or a prepared child.
+            callee.value
         elseif Meta.isexpr(callee, :call, 3) && callee.args[1] == GlobalRef(Core, :getglobal)
             getglobal(callee.args[2], callee.args[3].value)
         end
