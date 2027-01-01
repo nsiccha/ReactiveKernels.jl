@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.34
+## 0.1.35
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
   `cpp_source` checks how the operand was computed before omitting the broadcast.
@@ -8,6 +8,15 @@
   `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
   If the caller supplies `a`, the multiplication no longer establishes its type.
   A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
+## 0.1.34
+
+- `cpp_data_split` stores each distinct row once when row-wise steps follow a
+  data table, such as `table .- a` or `mask .* table`, as `data_split` of
+  ReactiveKernels 0.2.522 does. The prepared fields of such a matrix `basis`
+  are `basis_compact` and `basis_index` in place of `basis`, so the C records
+  change: regenerate both entries and their bindings together, or pass
+  `compact_rows = false`.
 
 ## 0.1.33
 

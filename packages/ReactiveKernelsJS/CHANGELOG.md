@@ -1,10 +1,17 @@
 # Changelog
 
-## 0.1.20
+## 0.1.21
 
-- With ReactiveKernels 0.2.519, `js_source` checks the operand of the
+- With ReactiveKernels 0.2.525, `js_source` checks the operand of the
   minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
   the unsupported negation of a tuple. Use `.-` for elementwise negation.
+
+## 0.1.20
+
+- `js_source` translates broadcasts over a `BitMatrix`, the result of a comparison such as
+  `M .> 1`, and reads its size and entries. A `BitMatrix` known while translating becomes a
+  constant of the module, as other arrays do. With this, the gradient of the example model
+  `bones_model` becomes a module.
 
 ## 0.1.19
 

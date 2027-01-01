@@ -266,7 +266,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
                       ", " * _js_number(last(x)) * ")", typeof(x); ref = false)
     elseif x isa Exception
         return _js_rt(_js_exception(mod, x), typeof(x); pure = true)
-    elseif _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement)
+    elseif _js_isconstant_array(x)
         # An array known while translating (a `const` global the code reads):
         # a module-level array holding its value at emission, which the module
         # reads and writes as the kernel does the global.
@@ -4076,12 +4076,15 @@ end
 # Module prefixes (`_rk_...`) are distinct from generated locals (`_local_...`).
 _js_module_name!(mod::_JsModule, prefix, hint) = _js_unique!(mod.taken, hint, prefix)
 
+# Whether an array known while translating can be such a constant.
+_js_isconstant_array(x) = _js_isvector_type(typeof(x)) || x isa Union{Vector{ComplexF64},BitMatrix} ||
+    (x isa Matrix && eltype(x) <: _JsMatrixElement)
 # An array known while translating as a module-level constant `prefix * hint`,
 # emitted once per array: a vector is an array, a matrix an array of row
 # arrays (one without rows keeps its column count as `cols`), as values cross
 # the module's boundary. Its numbers are exact (`Float64` literals round-trip,
 # an `Int64` beyond 2^53 is refused). `frozen` freezes it and its rows.
-function _js_constant(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, prefix, hint;
+function _js_constant(mod::_JsModule, x::Union{Vector,Matrix,BitVector,BitMatrix}, prefix, hint;
                       frozen::Bool)
     key = (Symbol(prefix), objectid(x))
     name, _ = get(mod.helpers, key, ("", nothing))
@@ -4127,9 +4130,8 @@ function _js_bound(mod::_JsModule, x::ComplexF64, hint)
     push!(mod.defs, "const " * name * " = Object.freeze(" * _js_complex_literal(x) * ");")
     _js_rt(name, ComplexF64; ref = true)
 end
-_js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
-    _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
-    _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
+_js_bound(mod::_JsModule, x::Union{Vector,Matrix,BitVector,BitMatrix}, hint) =
+    _js_isconstant_array(x) ? _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
 # A transposed vector is the vector, and a transposed matrix an array of its own rows.
 function _js_bound(mod::_JsModule, x::LinearAlgebra.AdjOrTrans{<:_JsMatrixElement,<:Union{Vector,Matrix}}, hint)
     entries = parent(x) isa Vector ? parent(x) : Matrix(x)

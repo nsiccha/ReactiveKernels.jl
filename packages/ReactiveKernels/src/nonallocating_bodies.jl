@@ -897,6 +897,7 @@ Base.@nospecializeinfer function _decompose_body!(
     code, env, value, guards, declared = translated
     f === nothing && (S = env[value])
     S isa Type && isconcretetype(S) || return nothing
+    f === nothing || !_converts_result(f, types, env[value]) || return nothing
     nested = ctx.guards !== nothing
     marks = (length(ctx.ops), length(ctx.caches))
     out = Any[]
