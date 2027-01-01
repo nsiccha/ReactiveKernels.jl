@@ -212,6 +212,50 @@ end
     struck::Float64 = entry_in_struct(q, twice)
     two::Float64 = two_entries_in_closure(q, twice)
 end
+# A struct of someone's own holds the array, and what it does with it depends on the array's type: by a
+# type parameter, by the method that is called, or in a method on a function of Julia.
+struct ByParameter{A}; held::A; end
+(f::ByParameter{A})(v) where {A} = A === V ? v * f.held[1] : -1.0
+struct ByMethod{A}; held::A; end
+(f::ByMethod{<:Vector})(v) = v * f.held[1]
+(f::ByMethod)(v) = -1.0
+struct OfJulia{A}; held::A; end
+first_held(k::OfJulia) = k.held isa Vector ? k.held[1] : -1.0
+Base.:*(x::Float64, k::OfJulia) = k.held isa Vector ? x * k.held[1] : -1.0
+Base.sum(k::OfJulia) = k.held isa Vector ? sum(k.held) : -1.0
+Base.getindex(k::OfJulia, i) = k.held isa Vector ? k.held[i] : -1.0
+Base.iterate(k::OfJulia, state = 1) = state > 1 ? nothing : (first_held(k), 2)
+Base.length(k::OfJulia) = 1
+parameter_of(k::OfJulia{A}, v) where {A} = A === V ? v * k.held[1] : -1.0
+struct AddsHeld{A} <: Number; c::A; end
+Base.:+(x::Float64, n::AddsHeld) = n.c isa Vector ? x + n.c[1] : -1.0
+Base.:+(n::AddsHeld, x::Float64) = x + n
+by_parameter(x, a) = sum(v -> ByParameter(a)(v), x)
+by_method(x, a) = sum(v -> ByMethod(a)(v), x)
+by_operator(x, a) = sum(v -> v * OfJulia(a), x)
+by_sum(x, a) = sum(v -> v * sum(OfJulia(a)), x)
+by_index(x, a) = sum(v -> v * OfJulia(a)[1], x)
+by_iteration(x, a) = sum(v -> v * first(OfJulia(a)), x)
+by_given_parameter(x, a) = sum(v -> parameter_of(OfJulia(a), v), x)
+by_number(x, a) = sum(v -> v + AddsHeld(a), x)
+by_captured(x, a) = (k = OfJulia(a); sum(v -> v * k, x))
+by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
+@kernel holds_in_closures(q) = begin
+    twice = 2 .* q
+    parameter::Float64 = by_parameter(q, twice)
+    method::Float64 = by_method(q, twice)
+    operator::Float64 = by_operator(q, twice)
+    summed::Float64 = by_sum(q, twice)
+    indexed::Float64 = by_index(q, twice)
+    iterated::Float64 = by_iteration(q, twice)
+    given_parameter::Float64 = by_given_parameter(q, twice)
+    number::Float64 = by_number(q, twice)
+    captured::Float64 = by_captured(q, twice)
+    captured_parameter::Float64 = by_captured_parameter(q, twice)
+end
+# To make a closure, Julia 1.10 asks for the type of each value that it captures. Any such kernel runs on
+# Julia's own arrays there, which also gives the questions above, that no search finds yet, their answer.
+const captures_ask = VERSION < v"1.11"
 @testset "A question in a closure or a callable struct that a function makes" begin
     asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
     for f in (type_in_map, isa_in_map, in_comprehension, in_generator, in_closure_of_closure, in_helper_of_closure, in_struct, of_argument, of_struct_argument)
@@ -220,12 +264,12 @@ end
     for want in asks_in_closures.want_names
         want === :twice || @test all(>(0), check(asks_in_closures, want; on_julias = true))
     end
-    # Julia 1.10 asks for the type of what a closure captures to make it, which is no question of the author's.
-    for f in (entry_in_closure, entry_in_struct, two_entries_in_closure)
-        @test !asks(f)
-    end
+    @test !asks(entry_in_struct) && asks(entry_in_closure) == asks(two_entries_in_closure) == captures_ask
     for want in reads_in_closures.want_names
-        want === :twice || check(reads_in_closures, want; in_storage = true)
+        want === :twice || check(reads_in_closures, want; in_storage = want === :struck || !captures_ask)
+    end
+    for want in (captures_ask ? holds_in_closures.want_names : ())
+        want === :twice || @test all(>(0), check(holds_in_closures, want; on_julias = true))
     end
 end
 @testset "Statistics is Julia's own library, also from the registry" begin
