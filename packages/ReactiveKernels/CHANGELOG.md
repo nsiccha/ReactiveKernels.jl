@@ -27,11 +27,12 @@ are recorded in the git history only.
 - **Faster:** a regression with bound data whose table is written row by row, as
   `X = [sin(e * f) for e in x, f in v]` or as the `stack` of a `plate`, stores
   its least-squares fit, as `X = sin.(x .* transpose(v))` did. Values and
-  gradients of `mu = X * b` under a normal law no longer read the rows: 1,871
-  instead of 74,318 instructions for a value with 5,000 different rows and 10
-  columns, and no memory per call. This also holds with a scale per row.
-  - The binding stores the full table beside its different rows, as it does for
-    the dotted form.
+  gradients of `mu = X * b` under a normal law no longer read the rows. With
+  5,000 different rows and 10 columns, a value takes 1,864 instead of 73,066
+  instructions and a gradient 5,436 instead of 136,855, without memory per call.
+  This also holds with a scale per row.
+  - A binding costs more, 24 instead of 9 million instructions in that example,
+    and it stores the full table beside its different rows.
   - Where no fit can be used, or where something else reads `mu` in every call,
     equal rows are still computed once.
 
