@@ -52,12 +52,18 @@ function logs!(out::AbstractVector, values::AbstractVector, index::AbstractVecto
     out
 end
 weigh(x) = x .* [1.0, 10.0, 100.0]
+@kernel untaken(x::Vector{Float64}, group::Vector{Int}) = begin r = x[1] < 9 ? x[2] : sum(each!(zeros(length(x)), x, group)) end
+@kernel a_column(x::Vector{Float64}, group::Vector{Int}, j::Int) = begin r = sum(in_column!(zeros(length(x), 2), x[group], group, j)) end
 @kernel nested(x::Vector{Float64}, group::Vector{Int}) = begin r = sum(weigh(one!(one!(one!(zero(x), x[1], 1), x[2]^2, 2), x[3], 1))) end
 @kernel branched(x::Vector{Float64}, group::Vector{Int}) = begin
     r = sum(weigh(one_if!(one_if!(zero(x), x[1] > 0, x[2], 2), x[1] <= 0, x[3]^2, 3)))
 end
 @kernel grouped(x::Vector{Float64}, group::Vector{Int}) = begin r = sum(weigh(each!(zeros(length(x)), x[group] .^ 2, group))) end
 @kernel shared(x::Vector{Float64}, group::Vector{Int}) = begin r = sum(weigh(same!(copy(x), x[2], group))) end
+@kernel unnamed(x::Vector{Float64}, group::Vector{Int}) = begin
+    r = sum(weigh(each!(x .+ 1, x[group], group))) + sum(in_column!(reshape(x, 3, 1) .+ 1, x[group] .^ 2, group, 1)) +
+        sum(weigh(one!(x .* 2, x[1]^2, 3)))
+end
 @kernel in_a_row(x::Vector{Float64}, group::Vector{Int}) = begin r = sum(weigh(shifted!(zeros(length(x)), x[1:2], 1))) end
 @kernel rows(x::Vector{Float64}, group::Vector{Int}) = begin
     A = in_row!(zeros(length(x) - 1, length(x)), x, 2)
@@ -81,12 +87,12 @@ end
 
 @testset "jax_source: adding to entries of a new array" begin
     K = JAXAddedEntries
-    names = (:nested, :branched, :grouped, :shared, :in_a_row, :rows, :columns, :dependent, :logarithms, :per_cell)
+    names = (:nested, :branched, :grouped, :shared, :in_a_row, :unnamed, :rows, :columns, :dependent, :logarithms, :per_cell, :untaken)
     rk_jax_test_cases([(; name = "$name $x $group $data", kernel = getfield(K, name), args = (x, group), have = (:x, :group), data, want = :r, grad = true)
                        for name in names for (x, group) in (([0.5, -2.0, 3.0], [3, 1, 3, 2, 3]), ([-0.5, 2.0, 1.5], Int[])) for data in ((), (:group,))])
     # One operation for all terms, and a loop where a step reads what an earlier one left.
     source(name) = string(jax_source(getfield(K, name); have = (:x, :group), want = :r))
-    @testset "$name adds at once" for name in (:grouped, :shared, :in_a_row); @test occursin("_rk_add_entries(", source(name)) end
+    @testset "$name adds at once" for name in (:grouped, :shared, :in_a_row, :unnamed); @test occursin("_rk_add_entries(", source(name)) end
     @testset "$name has no loop" for name in (:rows, :columns); @test occursin(".add(", source(name)) && !occursin("fori_loop", source(name)) end
     @testset "$name keeps its loop" for name in (:dependent, :logarithms); @test occursin("fori_loop", source(name)) && !occursin("_rk_add_entries(", source(name)) end
     if rk_jax_available()
@@ -96,5 +102,12 @@ end
         @test good.value == 2.0
         @test occursin("BoundsError", bad.error)
         @test_throws BoundsError prepare(K.unchecked; want = :r)([-1.0, 2.0, 3.0], [1, 3])
+        # A loop without steps does not look at the column.
+        src, x = jax_source(K.a_column; want = :r), [1.0, 2.0, 3.0]
+        some, none = rk_jax_evaluate_cases([(; src, args = (x, group, 3), grad = false, prepare = false) for group in ([1, 3], Int[])])
+        @test occursin("BoundsError", some.error)
+        @test get(none, :value, none) == 0.0
+        @test_throws BoundsError prepare(K.a_column; want = :r)(x, [1, 3], 3)
+        @test prepare(K.a_column; want = :r)(x, Int[], 3) == 0.0
     end
 end

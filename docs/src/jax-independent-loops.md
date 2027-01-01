@@ -53,13 +53,23 @@ The emitter maps a loop when it can prove all of the following:
   `break` or `return`.
 
 Any other loop keeps its order, one step after another. That includes a
-running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, a write
-through an index vector, and an array that a caller passes in.
+running total, a recurrence such as `out[i] = out[i - 1] + x[i]`, and an array
+that a caller passes in. A write through an index vector has rules of its own.
 
 A loop that only adds to one entry in each step, `out[group[i]] += x[i]`, may add
 to an entry more than once. From ReactiveKernelsJAX 0.1.54 a GPU adds all terms
 in one operation, so the last digits of a sum can differ there. A CPU adds them
 in order, which is as fast there or faster.
+
+A loop that only replaces one entry in each step, `out[index[i]] = x[i]`, may
+write an entry more than once, and the last step counts. From ReactiveKernelsJAX
+0.1.74 a GPU stores all entries in one operation with the same result, and the
+same gradient: an overwritten `x[i]` has slope zero. This also holds for an entry
+of one column or row, `out[index[i], j] = x[i]`, and for whole rows and columns,
+`out[index[i], :] = x[i, :]`. What a step stores or adds may be an entry, a sum,
+a difference or a product of entries. With any other function, such as
+`out[index[i]] = exp(x[i])`, the loop keeps its order. Compute `y = exp.(x)`
+before the loop and store `y[i]`.
 
 Such a loop still need not carry an array it stores (since 0.2.317). For each
 array that meets the first three points, it carries only the entries that a
