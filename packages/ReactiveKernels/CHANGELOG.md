@@ -29,7 +29,8 @@ are recorded in the git history only.
   `wgsl_source` gives its shader. Before, it stopped with `a kernel can keep the
   same vector under several names` if the helper also named a type, as in
   `floor(Int, x)`. The array can come from `zeros`, `ones`, `fill`, `similar`,
-  `copy` or `Vector{T}(undef, n)`, also for an `Array` of another rank.
+  `copy`, a dotted expression or `Vector{T}(undef, n)`, also for an `Array` of
+  another rank.
 
 ## 0.2.520
 

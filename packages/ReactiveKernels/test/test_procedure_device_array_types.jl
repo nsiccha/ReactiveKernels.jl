@@ -438,7 +438,8 @@ const made_new = (x -> (y = zeros(2); y[1] = floor(Int, x[1]); y), x -> (y = one
     x -> (y = fill(0.0, 2); y[1] = floor(Int, x[1]); y), x -> (y = similar(x, 2); y[1] = floor(Int, x[1]); y),
     x -> (y = copy(x); y[1] = floor(Int, x[1]); y), x -> (y = Vector{Float64}(undef, 2); y[1] = floor(Int, x[1]); y),
     x -> (y = V(undef, 2); y[1] = floor(Int, x[1]); y), x -> (y = Vector{eltype(x)}(undef, 2); y[1] = floor(Int, x[1]); y),
-    x -> (y = Array{Float64,2}(undef, 2, 1); y[1, 1] = floor(Int, x[1]); y))
+    x -> (y = Array{Float64,2}(undef, 2, 1); y[1, 1] = floor(Int, x[1]); y),
+    x -> (y = 2 .* x; y[1] = floor(Int, x[1]); y .+= 1; y))
 function new_of_type(x::Vector{T}) where {T}
     y = Vector{T}(undef, length(x))
     y[1] = floor(Int, x[1])

@@ -398,8 +398,9 @@ function _only_local_writes(named, method)
 end
 # By Julia's convention a function that writes into its first argument has a name that ends in `!`.
 _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
-# Each call of these gives a new array. Writing into it changes none of the arguments.
-const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
+# Each call of these gives a new array, `materialize` for a dotted expression. Writing into it
+# changes none of the arguments.
+const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy, Base.materialize)
 # Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
 # `Vector{T}(undef, n)`, a comprehension or `stack` of one, also where a declaration as a `Vector{T}`
 # converts it. The conversion to another declared type could return a borrowed array. A variable that
