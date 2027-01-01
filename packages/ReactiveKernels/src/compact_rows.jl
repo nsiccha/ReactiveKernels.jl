@@ -281,7 +281,8 @@ function _row_step_part!(roles, ex, s)
     if Meta.isexpr(ex, (:if, :elseif), 3)
         condition = _row_whole!(roles, ex.args[1], s)
         parts = ex.args[2:3]
-    elseif Meta.isexpr(ex, :call) && length(ex.args) > 1 && _cell_binding(ex.args[1], s.mod) in (hcat, _native_hcat) &&
+    elseif Meta.isexpr(ex, :call) && length(ex.args) > 1 &&
+            _identical_in(_cell_binding(ex.args[1], s.mod), (hcat, _native_hcat)) &&
             !_native_callee_shadowed(ex.args[1], s.params)
         condition = true
         parts = ex.args[2:end]
@@ -324,7 +325,7 @@ function _row_operand!(roles, ex, s)
         return found
     end
     turned = Meta.isexpr(ex, Symbol("'"), 1) ? ex.args[1] :
-        Meta.isexpr(ex, :call, 2) && _lane_binding(s.ctx, ex.args[1]) in (transpose, adjoint) ? ex.args[2] : nothing
+        Meta.isexpr(ex, :call, 2) && _identical_in(_lane_binding(s.ctx, ex.args[1]), (transpose, adjoint)) ? ex.args[2] : nothing
     turned === nothing ? _row_entry!(roles, ex, s) : _row_turned!(roles, turned, s)
 end
 
@@ -390,7 +391,7 @@ function _row_table_source(r, split)
     native = _cell_native(r; branches = true)
     native !== nothing && _row_mentions_turn(native[1])
 end
-_row_mentions_turn(x) = x in (:transpose, :adjoint) ||
+_row_mentions_turn(x) = _identical_in(x, (:transpose, :adjoint)) ||
     x isa GlobalRef && x.name in (:transpose, :adjoint) ||
     x isa Expr && (x.head === Symbol("'") || any(_row_mentions_turn, x.args))
 

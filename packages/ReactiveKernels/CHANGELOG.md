@@ -33,7 +33,10 @@ are recorded in the git history only.
   - with bound data and a spread for each row, a callable equal to `*` was
     computed as `*`;
   - in a kernel made by `plate_cell`, a helper that calls a callable equal to
-    `zeros` or `axes` read the wrong row.
+    `zeros` or `axes` read the wrong row;
+  - in `data_split`, rows that repeat in a data table were stored once behind a
+    callable equal to `transpose`, `adjoint` or `hcat`, also where that callable
+    does not treat each row by itself.
 - `prepare_nonallocating` no longer stops with “TypeError: in Type, in
   parameter” for a callable that holds state and claims to be equal to a
   function such as `abs`.

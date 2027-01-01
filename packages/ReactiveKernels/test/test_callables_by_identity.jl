@@ -4,6 +4,7 @@
 # function it equals, and ran a method of the author's.
 module CallablesByIdentityTests
 using ReactiveKernels, MutatingFunctions, Test
+using ReactiveKernels: data_split
 
 const ASKED = Ref(0)
 macro equals(T, f)
@@ -155,6 +156,67 @@ const ASKED_BY_DEFINITIONS = ASKED[] - ASKED_BEFORE
     @test same(up, Shift(1.0)) && !same(up, down) && !same(sin, tenfold)
     @test same(Vector{T} where T<:Real, Vector{S} where S<:Real)
     @test ASKED[] == 0
+end
+
+# `data_split` keeps the repeated rows of a data table once, also behind steps that treat
+# each row by itself (`compact_rows.jl`). `hcat` and `transpose` are such steps, these
+# callables are not. The rows repeat in no regular order: in a periodic one, turning the
+# distinct rows round and turning all rows round give the same.
+struct Beside <: Function end
+(::Beside)(a, b) = hcat(a, b)[end:-1:1, :]
+@equals(Beside, hcat)
+struct Column <: Function end
+(::Column)(c) = reshape(c, :, 1)
+@equals(Column, transpose)
+struct Turned <: Function end
+(::Turned)(M) = permutedims(M)[end:-1:1, :]
+@equals(Turned, transpose)
+const beside, column, turned = Beside(), Column(), Turned()
+@kernel waves_by_hcat(x::Vector{Float64}, v::Vector{Float64}, c::Vector{Float64}, C::Matrix{Float64},
+                      g::Vector{Int}, w::Vector{Float64}) = begin
+    angles = [a * b for a in x, b in v]
+    basis = hcat(cos.(angles), sin.(angles))
+    out = basis * w
+end
+@kernel waves_beside(x::Vector{Float64}, v::Vector{Float64}, c::Vector{Float64}, C::Matrix{Float64},
+                     g::Vector{Int}, w::Vector{Float64}) = begin
+    angles = [a * b for a in x, b in v]
+    basis = beside(cos.(angles), sin.(angles))
+    out = basis * w
+end
+@kernel less_column(x::Vector{Float64}, v::Vector{Float64}, c::Vector{Float64}, C::Matrix{Float64},
+                    g::Vector{Int}, w::Vector{Float64}) = begin
+    angles = [a * b for a in x, b in v]
+    moved = angles .- column(c)
+    basis = hcat(moved, moved)
+    out = basis * w
+end
+@kernel less_turned(x::Vector{Float64}, v::Vector{Float64}, c::Vector{Float64}, C::Matrix{Float64},
+                    g::Vector{Int}, w::Vector{Float64}) = begin
+    angles = [a * b for a in x, b in v]
+    moved = angles .- turned(C[:, g])
+    basis = hcat(moved, moved)
+    out = basis * w
+end
+@testset "data_split and a callable equal to `hcat` or `transpose`" begin
+    x, v, w = [0.1, 0.4, 0.1, 0.7, 0.4, 0.4], [1.0, 2.0], [0.3, -0.8, 0.5, 1.1]
+    c, C, g = [0.1, 0.5, 0.2, 0.9, 0.3, 0.7], [0.5 0.1; 0.25 0.3], [1, 2, 1, 1, 2, 2]
+    once = fill(0.4, 6)
+    data = (:x, :v, :c, :C, :g)
+    both(M) = hcat(M, M)
+    for (kernel, x, joined, basis) in (
+            (waves_by_hcat, x, true, hcat(cos.(x .* v'), sin.(x .* v'))),
+            (waves_beside, x, false, hcat(cos.(x .* v'), sin.(x .* v'))[end:-1:1, :]),
+            (less_column, once, false, both(once .* v' .- c)),
+            (less_turned, x, false, both(x .* v' .- permutedims(C[:, g])[end:-1:1, :])))
+        ASKED[] = 0
+        split = data_split(kernel; data)
+        @test any(name -> endswith(string(name), "_index"), split.prepared) == joined
+        stored = prepare(split.data)(x, v, c, C, g)
+        out = prepare(split.varying)(x, v, c, C, g, w, (stored isa Tuple ? stored : (stored,))...)
+        @test out ≈ basis * w
+        @test ASKED[] == 0
+    end
 end
 
 @testset "a lookup by identity asks nothing of the callable" begin
