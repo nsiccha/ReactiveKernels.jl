@@ -5,7 +5,7 @@
 # entry, which only `A[...] .= v` does in Julia, and stops where Julia stores a vector into
 # several columns. The shapes are known where JAX traces the module, so the check is no part of
 # the compiled program.
-const _JAX_ASSIGNED = raw"""
+const _JAX_ASSIGNED_EARLIER = raw"""
 def _rk_assigned(v, a, at, one_index=False):
     # `v` in the shape of the entries `a[at]` that Julia's `A[...] = v` writes.
     import math
@@ -30,11 +30,23 @@ def _rk_assigned(v, a, at, one_index=False):
         return jnp.reshape(v, want, order="F")
     raise ValueError(f"DimensionMismatch: an array of size {have} assigned to entries of size {want}")
 """
+# From 1.14 on Julia leaves the numbers among the indices out, and of two shapes with more than
+# one axis it skips only the last axes of length one.
+const _JAX_ASSIGNED = VERSION < v"1.14-" ? _JAX_ASSIGNED_EARLIER : replace(_JAX_ASSIGNED_EARLIER,
+    "with the lengths of all indices." => "with the lengths of the indices that are no numbers.",
+    "for k, n in zip(at, a.shape)]" => "for k, n in zip(at, a.shape) if isinstance(k, slice) or jnp.ndim(k)]",
+    r"    while len.*?            break\n"s => """
+        if len(given) > 1 and len(written) > 1:
+            axes = max(len(given), len(written))
+            given, written = ([*n, *[1] * (axes - len(n))] for n in (given, written))
+            if given == written:
+                given = written = [math.prod(given)]
+    """)
 # The same for a NumPy array, written in place, which NumPy fills as JAX does.
 const _HOST_ASSIGNED = replace(_JAX_ASSIGNED,
     "jax.eval_shape(lambda a: a[at], a).shape" => "np.shape(a[at])",
     "        len(range(n)[k]) if isinstance(k, slice) else math.prod(jnp.shape(k))\n        for" =>
-        "        np.size(np.arange(n)[k]) for")
+        "        np.size(np.arange(n)[k]) for", "jnp.ndim(k)" => "np.ndim(k)")
 # A store that the program reaches only under a condition on the data checks where it runs.
 const _JAX_ASSIGNED_IF = raw"""
 def _rk_assigned_if(skip, v, a, at, one_index=False):

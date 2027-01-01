@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.65
+
+- On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  so does the module. Before, it filled the slice. On earlier versions nothing changes.
+
 ## 0.1.64
 
 - **Fixed:** on Julia 1.12 and later, `jax_source` refused a plain function that hands a new array to a
