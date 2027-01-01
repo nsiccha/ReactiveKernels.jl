@@ -327,6 +327,7 @@ end
 end
 @kernel two_alike(q::V) = begin; n::V = q .* 3.0; m::V = q .* 3.0; pair = (n, m); return pair; end
 @kernel one_view_twice(q::V) = begin; n::V = q .* 3.0; part = view(n, 1:2); pair = (part, part); return pair; end
+@kernel one_reshaped(q::V) = begin; n::V = q .* 3.0; pair = (n, reshape(n, length(q))); return pair; end
 @kernel none_twice(q::V) = begin; n::V = q[q .> 1e9]; pair = (n, n); return pair; end
 @kernel one_alone(q::V) = begin; n::V = q .* 3.0; return n; end
 @traceable pair_of(n) = (n, n)
@@ -348,6 +349,12 @@ end
             value === nothing || @test interpret(p, q[:, 1]).s == value
         end
     end
+    # A reshape to the size that the array has is the same entries. Compared with Julia: the
+    # interpreter copies the two arrays apart.
+    p = Procedure(:reshaped; inputs = [:q => V], outputs = (:s,), types = (; s = Float64),
+        body = [Call(:pair, KernelCallee(one_reshaped), :q), Call(:s, FunctionCallee(:write_first!, write_first!), (:pair,))])
+    n = 3.0 .* q[:, 1]
+    @test only(Tuple(prepare_nonallocating(p)(q[:, 1]))) == write_first!((n, reshape(n, length(n)))) == 7.0
 end
 
 @testset "a division by an exponential" begin
