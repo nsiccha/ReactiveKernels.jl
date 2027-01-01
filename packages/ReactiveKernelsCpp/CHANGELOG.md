@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.34
+
+- `cpp_data_split` stores each distinct row once when row-wise steps follow a
+  data table, such as `table .- a` or `mask .* table`, as `data_split` of
+  ReactiveKernels 0.2.522 does. The prepared fields of such a matrix `basis`
+  are `basis_compact` and `basis_index` in place of `basis`, so the C records
+  change: regenerate both entries and their bindings together, or pass
+  `compact_rows = false`.
+
 ## 0.1.33
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another

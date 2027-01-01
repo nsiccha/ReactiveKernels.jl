@@ -213,9 +213,35 @@ function _cpp_row_compare(key, matrix)
     header * "{\n" * body * "\n}"
 end
 
-# A stable index sort needs linear scratch space in both runtimes, including
-# WebAssembly. Map each position to the first of its run, then number these
-# representatives in observation order (the native _bound_row_groups order).
+# The groups of `n` positions under a comparison: the lambda body `compare`
+# returns the order of positions `i` and `j`. A stable index sort needs linear
+# scratch space in both runtimes, including WebAssembly. Map each position to
+# the first of its run (`ids`), of which there are `count`. The caller numbers
+# these representatives in observation order (the native _bound_row_groups order).
+function _cpp_group_rows!(ctx, compare)
+    emit(line) = _cpp_line!(ctx, line)
+    emit("auto order = rk_cpp::filled<int64_t>(n, 0);")
+    emit("auto ids = rk_cpp::filled<int64_t>(n, 0);")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    _cpp_store!(ctx, "order", "i", "i")
+    emit("}")
+    push!(ctx.lines, """
+    const auto compare = [&](int64_t i, int64_t j) {
+        $compare
+        return 0;
+    };
+    if (n > 1) std::sort(order.begin(), order.end(), [&](int64_t i, int64_t j) {
+        const int cmp = compare(i, j);
+        return cmp < 0 || (cmp == 0 && i < j);
+    });""")
+    emit("int64_t count = 0, leader = 0;")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    emit("  const int64_t row = rk_cpp::at(order, i);")
+    emit("  if (!leader || compare(leader, row)) { leader = row; ++count; }")
+    _cpp_store!(ctx, "ids", "row", "leader")
+    emit("}")
+end
+
 function _cpp_call(ctx, ::_DistinctRows{Kind}, args) where {Kind}
     child = _cpp_subcontext(ctx)
     arrays = [_cpp_value(ctx, a) for a in args]
@@ -238,11 +264,6 @@ function _cpp_call(ctx, ::_DistinctRows{Kind}, args) where {Kind}
         emit("  return std::make_tuple(rk_cpp::copy($domain), rk_cpp::copy($group), ids);")
         emit("}")
     end
-    emit("auto order = rk_cpp::filled<int64_t>(n, 0);")
-    emit("auto ids = rk_cpp::filled<int64_t>(n, 0);")
-    emit("for (int64_t i = 1; i <= n; ++i) {")
-    _cpp_store!(child, "order", "i", "i")
-    emit("}")
     indices = Kind === :indices
     keys = indices ? (2:length(inputs)) : eachindex(inputs)
     if indices
@@ -265,22 +286,7 @@ function _cpp_call(ctx, ::_DistinctRows{Kind}, args) where {Kind}
         if (!valid) return i < j ? -1 : (i > j ? 1 : 0);
         const auto first = rk_cpp::at($domain, i), second = rk_cpp::at($domain, j);""" :
         "const auto first = i, second = j;"
-    push!(child.lines, """
-    const auto compare = [&](int64_t i, int64_t j) {
-        $positions
-        $compare
-        return 0;
-    };
-    if (n > 1) std::sort(order.begin(), order.end(), [&](int64_t i, int64_t j) {
-        const int cmp = compare(i, j);
-        return cmp < 0 || (cmp == 0 && i < j);
-    });""")
-    emit("int64_t count = 0, leader = 0;")
-    emit("for (int64_t i = 1; i <= n; ++i) {")
-    emit("  const int64_t row = rk_cpp::at(order, i);")
-    emit("  if (!leader || compare(leader, row)) { leader = row; ++count; }")
-    _cpp_store!(child, "ids", "row", "leader")
-    emit("}")
+    _cpp_group_rows!(child, positions * "\n" * compare)
     kept = pairs ? (1, 2) : (1,)
     outputs = _CppValue[]
     for j in kept
@@ -301,6 +307,75 @@ function _cpp_call(ctx, ::_DistinctRows{Kind}, args) where {Kind}
     _cpp_store!(child, "ids", "i", "row == i ? count : rk_cpp::at(ids, row)")
     emit("}")
     result = _cpp_tuple(push!(outputs, _CppValue("ids", Vector{Int64}, true)))
+    emit("return $(result.code);")
+    _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
+end
+
+function _cpp_call(ctx, ::_JoinedRows, args)
+    child = _cpp_subcontext(ctx)
+    arrays = [_cpp_value(ctx, a) for a in args]
+    inputs = [_cpp_name!(ctx, :row_key) for a in arrays]
+    emit(line) = _cpp_line!(child, line)
+    for (x, a) in zip(inputs, arrays)
+        emit("const auto& $x = $(a.code);")
+    end
+    lanes, index = inputs
+    operands = 3:length(inputs)
+    matrix(j) = arrays[j].T <: AbstractMatrix
+    any(matrix, operands) && push!(ctx.features, :matrix)
+    function filled(j, n)
+        E = _cpp_array_element(ctx, eltype(arrays[j].T))
+        matrix(j) ? "rk_cpp::filled_matrix<$E>($n, rk_cpp::size($(inputs[j]), int64_t(2)), $E{})" :
+            "rk_cpp::filled<$E>($n, $E{})"
+    end
+    # Row `to` of the result is row `i` of the operand.
+    function take!(j, to)
+        matrix(j) && emit("for (int64_t column = 1; column <= rk_cpp::size($(inputs[j]), int64_t(2)); ++column) {")
+        col = matrix(j) ? ", column" : ""
+        _cpp_store!(child, "selected$j", to * col, "rk_cpp::at($(inputs[j]), i$col)")
+        matrix(j) && emit("}")
+    end
+    emit("const int64_t n = rk_cpp::length($index);")
+    for j in operands
+        emit("const int64_t rows$j = " *
+             (matrix(j) ? "rk_cpp::size($(inputs[j]), int64_t(1));" : "rk_cpp::length($(inputs[j]));"))
+    end
+    emit("const bool joined = " * join(["n > 1"; ["(rows$j == 1 || rows$j == n)" for j in operands]], " && ") * ";")
+    compare = join(("if (rows$j != 1) " * _cpp_row_compare(inputs[j], matrix(j)) for j in operands), "\n")
+    _cpp_group_rows!(child, """
+        if (!joined) return i < j ? -1 : (i > j ? 1 : 0);
+        const auto first = i, second = j;
+        if (rk_cpp::at($index, i) != rk_cpp::at($index, j)) return rk_cpp::at($index, i) < rk_cpp::at($index, j) ? -1 : 1;
+        $compare""")
+    emit("auto selected1 = $(filled(1, "count"));")
+    emit("auto selected2 = rk_cpp::filled<int64_t>(joined ? n : 0, 0);")
+    for j in operands
+        # An operand without a row for each position is copied as it is.
+        emit("const bool every$j = !joined || rows$j == 1;")
+        emit("auto selected$j = $(filled(j, "every$j ? rows$j : count"));")
+        emit("if (every$j) for (int64_t i = 1; i <= rows$j; ++i) {")
+        take!(j, "i")
+        emit("}")
+    end
+    emit("count = 0;")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    emit("  const int64_t row = rk_cpp::at(ids, i);")
+    emit("  if (row == i) {")
+    emit("    ++count;")
+    _cpp_store!(child, "selected1", "count", "rk_cpp::at($lanes, rk_cpp::at($index, i))")
+    for j in operands
+        emit("if (!every$j) {")
+        take!(j, "count")
+        emit("}")
+    end
+    emit("  }")
+    _cpp_store!(child, "ids", "i", "row == i ? count : rk_cpp::at(ids, row)")
+    emit("if (joined) {")
+    _cpp_store!(child, "selected2", "i", "rk_cpp::at(ids, i)")
+    emit("}")
+    emit("}")
+    kept(j) = _CppValue("selected$j", Array{eltype(arrays[j].T),ndims(arrays[j].T)}, true)
+    result = _cpp_tuple([kept(1); _CppValue("selected2", Vector{Int64}, true); [kept(j) for j in operands]])
     emit("return $(result.code);")
     _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end

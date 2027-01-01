@@ -90,13 +90,13 @@ end
 end
 
 if ReactiveKernelsJS.default_node() !== nothing
-    @testset "the same gradient in JavaScript: $name" for name in (:by_column, :by_row, :column_and_row, :sums_of_rows, :sums_of_columns)
+    @testset "the same gradient in JavaScript: $name" for name in (:by_column, :by_row, :column_and_row, :sums_of_rows, :sums_of_columns, :log_softmax)
         g, args = gradient_kernel(Axes.KERNELS[name]; active = (:A, :x, :y)), points_with(4, 3)
         printed = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         @test all(close_to(a, b; tolerance = 1e-12) for (a, b) in zip(Tuple(printed)[2:end], Tuple(prepare(g)(args...))[2:end]))
     end
 end
-@testset "no JavaScript: $name" for name in (:log_softmax, :shapes, :products, :plus_identity, :rows)
+@testset "no JavaScript: $name" for name in (:shapes, :products, :plus_identity, :rows)
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(gradient_kernel(Axes.KERNELS[name]; active = (:A, :x, :y)); name = :f)
 end
 # This shows nothing about the printer of WebGPU: these kernels are declared for numbers of

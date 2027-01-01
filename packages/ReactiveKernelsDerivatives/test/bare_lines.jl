@@ -501,6 +501,51 @@ end
     @test why(Union{Type{Kept},Type{Other}}) !== nothing
     @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
+# `x in v` calls the author's `==`, which writes into `x`. With entries of the type `Union{A{T},B{T}} where T` the slopes were half of the right ones, without an error.
+# Such an `==` breaks the rule for authors, as the `convert` above does. The gradient refuses it where it sees it.
+module HoldsAUnion
+using ReactiveKernels
+const V = Vector{Float64}
+for S in (:A, :B)
+    @eval struct $S{T}
+        v::Vector{T}
+    end
+    @eval Base.:(==)(x::V, ::$S) = (x .= 2 .* x; false)
+    @eval Base.:(==)(::$S, x::V) = (x .= 2 .* x; false)
+    @eval Base.isequal(x::V, ::$S) = (x .= 2 .* x; false)
+    @eval Base.convert(::Type{$S{Float64}}, x::V) = (x .= 2 .* x; $S(x))
+end
+const PLAIN = Union{A{Float64},B{Float64}}
+const OPEN = Union{A{T},B{T}} where T
+Base.convert(::Type{OPEN}, x::V) = (x .= 2 .* x; A(x))
+within(x, v) = (x in v) + sum(abs2, x)
+set(x, v) = (w = similar(v); w[1] = x; sum(abs2, x))
+pushed(x, v) = (w = empty(v); push!(w, x); sum(abs2, x))
+listed(x, v) = (w = eltype(v)[x]; sum(abs2, x))
+same(x, v) = ([x] == v) + sum(abs2, x)
+alike(x, v) = isequal([x], v) + sum(abs2, x)
+in_a_tuple(x, v) = ((x,) == (v[1],)) + sum(abs2, x)
+counted(x, v) = count(==(x), v) + sum(abs2, x)
+const CALLS = (:within, :set, :pushed, :listed, :same, :alike, :in_a_tuple, :counted)
+for (h, U) in [(:within, :PLAIN); [(h, :OPEN) for h in CALLS]]
+    @eval @kernel $(Symbol(h, :_, U))(q::V, v::Vector{$U}) = begin
+        y::V = 3.0 .* q
+        lp::Float64 = $h(y, v)
+    end
+end
+end
+@testset "a list whose entries are of a union, with a method that writes: $h, $U" for (h, U) in [(:within, :PLAIN); [(h, :OPEN) for h in HoldsAUnion.CALLS]]
+    q, v = [0.5, -1.0, 2.0], getglobal(HoldsAUnion, U)[HoldsAUnion.A([1.0])]
+    answer = try gradient(getglobal(HoldsAUnion, Symbol(h, :_, U)), q, v) catch e; e isa GradientError ? :refused : rethrow() end
+    @test answer in (h === :within ? (:refused,) : (:refused, (189.0, 72q)))
+end
+@testset "the types of the author's that a union with a `where` names" begin
+    (; A, B, OPEN) = HoldsAUnion
+    own(T) = ReactiveKernelsDerivatives.own_data_in(T)
+    @test Set(own(Vector{OPEN})) == Set(own(OPEN)) == Set([A, B])
+    @test Set(own(Vector{Union{Missing,OPEN}})) == Set([A, B])
+    @test isempty(own(Vector{Union{Vector{T},Matrix{T}} where T}))
+end
 
 # The callable has the same name as LinearAlgebra.norm, and compares equal to sum.
 # Neither of those is what the author wrote.
