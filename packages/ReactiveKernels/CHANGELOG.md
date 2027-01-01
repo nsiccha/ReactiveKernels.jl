@@ -24,13 +24,14 @@ are recorded in the git history only.
 
 ## 0.2.539
 
-- **Fixed:** a helper that writes into the result of a dotted expression counts as
-  one that can keep state where that result can be an array it was given, as in
-  `r = getindex.(Ref(rows), 1); r[1] = 0.0`. Since 0.2.535 such a step could run
-  twice. Dotted `+`, `-`, `*` and `/` of two or more values and dotted `exp`,
-  `log`, `sqrt`, `sin`, `cos`, `tanh`, `abs` and `abs2` still give a new array.
-- **Fixed:** the same for a call of LinearAlgebra that writes to its second
-  argument, as `rotate!(y, x, c, s)`, if the helper did not make that one itself.
+- **Fixed:** a helper that writes into the result of a dotted expression counts
+  as one that can keep state where that result can be an array it was given, as
+  in `r::Vector{Float64} = getindex.(Ref(rows), 1); r[1] = 0.0`. Since 0.2.535 it
+  counted as one that keeps none. Dotted arithmetic, powers, comparisons and
+  functions of numbers still give a new array, as `x .^ 2` and `max.(x, 0.0)`.
+- **Fixed:** the same for a helper that calls a function of LinearAlgebra which
+  writes to its second argument, as `rotate!(y, x, c, s)`, if it did not make
+  that one itself.
 - **Fixed:** beside a step that can keep state, a kernel no longer allocates
   Julia's own arrays only because a helper writes into a `reshape` or `vec` of an
   array that it made, or because of a comprehension whose entries are proven to

@@ -404,7 +404,9 @@ _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String
 # export keeps to that. Of LinearAlgebra, `lmul!(A, b)`, `ldiv!(A, b)` and `rotate!(x, y, c, s)`
 # write to `b` and `y`.
 _writes_first_only(@nospecialize(f), n) = Base.moduleroot(parentmodule(f)) in (Base, Core) ||
-    f === LinearAlgebra.mul! || f === LinearAlgebra.kron! || f === LinearAlgebra.rmul! || f === LinearAlgebra.rdiv! || f === LinearAlgebra.ldiv! && n > 2
+    _any_of(g -> f === g, _LINEAR_FIRST) || f === LinearAlgebra.ldiv! && n > 2
+const _LINEAR_FIRST = (LinearAlgebra.mul!, LinearAlgebra.kron!, LinearAlgebra.rmul!, LinearAlgebra.rdiv!,
+    LinearAlgebra.transpose!, LinearAlgebra.adjoint!, LinearAlgebra.triu!, LinearAlgebra.tril!)
 # Each call of these gives a new array. Writing into it changes none of the arguments.
 const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
 # The two calls of a dotted expression, as Julia lowers it and as `@traceable` writes it. Without
@@ -439,14 +441,21 @@ end
 # Whether the dotted expression `x` gives a new array for any arguments. Where they all are a `Ref`
 # or a number, its value is that of the function: `getindex.(Ref(rows), 1)`, `identity.(Ref(a))`,
 # `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. These functions never do.
-const _DOTTED_PAIRS = (+, -, *, /)
-const _DOTTED_ALONE = (exp, log, sqrt, sin, cos, tanh, abs, abs2)
+const _DOTTED_PAIRS = (+, -, *, /, \, ^, Base.literal_pow, muladd, fma, div, rem, mod, hypot, atan, log, <, <=, >, >=, ==, !=)
+# These do not either where the code gives them a number, which Julia cannot compare with an array.
+# `clamp` has to get it as the upper bound: since Julia 1.12 it looks at the lower one only later.
+const _DOTTED_BESIDE_A_NUMBER = (max, min)
+const _DOTTED_ALONE = (-, !, inv, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p, sin, cos, tan, asin,
+    acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, abs, abs2, sign, round, floor, ceil, trunc, isnan, isfinite)
 function _dots_make(x, code)
     x isa Core.SSAValue && (x = code[x.id])
     Meta.isexpr(x, :call) && length(x.args) > 2 || return false
     among(g, fs) = _any_of(h -> h === g, fs)
     f = _fixed(x.args[2], code)
-    among(_fixed(x.args[1], code), _BROADCASTED) && (among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS))
+    among(_fixed(x.args[1], code), _BROADCASTED) || return false
+    f === clamp && return last(x.args) isa Number
+    among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS) ||
+        among(f, _DOTTED_BESIDE_A_NUMBER) && any(a -> a isa Number, x.args)
 end
 # Julia 1.12 reads a global in a statement of its own.
 _fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)

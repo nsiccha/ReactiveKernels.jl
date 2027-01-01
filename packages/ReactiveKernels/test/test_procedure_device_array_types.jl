@@ -3,7 +3,7 @@ module ProcedureDeviceArrayTypeTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
-using LinearAlgebra: Symmetric, ldiv!, lmul!, mul!
+using LinearAlgebra: Symmetric, ldiv!, lmul!, mul!, transpose!
 using SparseArrays: sparse
 using Test
 
@@ -451,7 +451,16 @@ dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
 dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
 dotted_row(rows) = (r = getindex.(Ref(rows), 1); r[1] = Float64(0); r)
 dotted_larger(a, b) = (r = max.(Ref(a), Ref(b)); r[1] = Float64(0); r)
+dotted_bounded(a, b) = (r::V = clamp.(Ref(a), 0, Ref(b)); r[1] = 0.0; r)
 dotted_exp(x) = (r = exp.(x); r[1] = Float64(0); r)
+# These never give back an array, or not beside a number.
+dotted_square(x) = (r::V = x .^ 2; r[1] = 0.0; r)
+dotted_power(x, p) = (r::V = x .^ p; r[1] = 0.0; r)
+dotted_positive(x) = (r::V = max.(x, 0.0); r[1] = 1.0; r)
+dotted_clamped(x) = (r::V = clamp.(x, 0.0, 1.0); r[1] = 1.0; r)
+dotted_inverse(x) = (r::V = inv.(x); r[1] = 0.0; r)
+dotted_negative(x) = (r::V = .-x; r[1] = 0.0; r)
+transposed(A) = (B = zeros(Float64, 2, 2); transpose!(B, A); B)
 reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
 vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
 # `mul!` writes to its first argument alone. `lmul!` and `ldiv!` of two write to the second one.
@@ -514,9 +523,12 @@ end
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
     @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
-    @test !writes(dotted_exp) && !writes(multiplied) && !writes(calls_generated)
+    @test !writes(multiplied) && !writes(transposed) && !writes(calls_generated)
+    for f in (dotted_exp, dotted_square, dotted_power, dotted_positive, dotted_clamped, dotted_inverse, dotted_negative)
+        @test !writes(f)
+    end
     for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product,
-        dotted_row, dotted_larger, reshaped_argument, vec_of_argument)
+        dotted_row, dotted_larger, dotted_bounded, reshaped_argument, vec_of_argument)
         @test writes(f)
     end
     for f in (made_new..., new_of_type, new_by_dots)
