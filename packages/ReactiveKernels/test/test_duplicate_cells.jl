@@ -657,7 +657,8 @@ end
         both = prepare!(cache, kernel; bound = (; x, y), want = (:total, :mu))
         @test length(only(multiplicities(both))) == 3
         @test count(op -> op === RK._readonly_gather, RK._kernel_ops(both)) == read
-        @test any(r -> any(v -> v.name == :grouped_x, r.outputs), both.plan.recipes) == !read
+        # The column that a compact step starts from: `x`, or what binding has made of it.
+        @test any(r -> any(v -> v.name in (:grouped_x, :grouped_mu_part1), r.outputs), both.plan.recipes) == !read
         value, own = both(coef)
         @test value ≈ sum(abs2, y .- mu) && own ≈ mu
         verify(prepare!(cache, kernel; bound = (; x, y), want = :total), coef,
