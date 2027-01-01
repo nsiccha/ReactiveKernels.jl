@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.22
+## 0.1.23
 
 - A read at a range that keeps its own numbering, such as
   `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
@@ -9,6 +9,13 @@
   that reads `part[i]` added its slopes one place too far. The first two are right now, and such
   a loop is refused, as is a loop over the part itself, which stopped with a `BoundsError`.
   Ranges such as `2:3` and lists of positions were right.
+
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
 
 ## 0.1.21
 

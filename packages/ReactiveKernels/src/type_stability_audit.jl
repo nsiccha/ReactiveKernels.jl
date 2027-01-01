@@ -17,11 +17,12 @@
 # instability and is reported as `:root`. Statements inlined from a call chain
 # in `_CODE_FINDINGS_JUSTIFIED` are exempt; each entry carries its
 # justification. So are the statements of an expansion of Julia's logging
-# macros (`_code_logging`). The audit does not enter a deliberate dynamic
-# boundary of RK's own; it audits the call the boundary makes instead
-# (`_code_boundary_calls`). A finding records where its statement was written
-# (`_code_frames`): after inlining, its method alone does not say. It also
-# records the calls through which the audit reached that method from the
+# macros (`_code_logging`), and a non-concrete value that an inlined function of
+# Julia's own keeps to itself (`_code_julia_private`). The audit does not enter
+# a deliberate dynamic boundary of RK's own; it audits the call the boundary
+# makes instead (`_code_boundary_calls`). A finding records where its statement
+# was written (`_code_frames`): after inlining, its method alone does not say.
+# It also records the calls through which the audit reached that method from the
 # audited call (`_CodeCall`): a callee's own frames do not say which statement
 # of the prepared program calls it, nor with which argument types. A recursion
 # whose argument types grow at every call is followed for a few calls only
@@ -188,28 +189,40 @@ function _code_returning(ci::Core.CodeInfo)
     live
 end
 
-# SSA values some statement reads.
-function _code_used(ci::Core.CodeInfo)
-    reads = falses(length(ci.code))
-    function walk(x)
-        x isa Core.SSAValue && 1 <= x.id <= length(reads) && (reads[x.id] = true)
-        if x isa Expr
-            foreach(walk, x.args)
-        elseif x isa Core.PhiNode
-            foreach(i -> isassigned(x.values, i) && walk(x.values[i]), eachindex(x.values))
-        elseif x isa Core.PhiCNode
-            foreach(walk, x.values)
-        elseif x isa Core.PiNode || x isa Core.UpsilonNode
-            isdefined(x, :val) && walk(x.val)
-        elseif x isa Core.ReturnNode
-            isdefined(x, :val) && walk(x.val)
-        elseif x isa Core.GotoIfNot
-            walk(x.cond)
-        end
-        nothing
+# Record statement j as a reader of each tracked SSA value in its operands.
+function _code_reads!(readers, j, @nospecialize(x))
+    if x isa Core.SSAValue
+        uses = get(readers, x.id, nothing)
+        uses === nothing || push!(uses, j)
+    elseif x isa Expr
+        foreach(a -> _code_reads!(readers, j, a), x.args)
+    elseif x isa Core.PhiNode
+        foreach(i -> isassigned(x.values, i) && _code_reads!(readers, j, x.values[i]),
+                eachindex(x.values))
+    elseif x isa Core.PhiCNode
+        foreach(a -> _code_reads!(readers, j, a), x.values)
+    elseif x isa Core.PiNode || x isa Core.UpsilonNode || x isa Core.ReturnNode
+        isdefined(x, :val) && _code_reads!(readers, j, x.val)
+    elseif x isa Core.GotoIfNot
+        _code_reads!(readers, j, x.cond)
     end
-    foreach(walk, ci.code)
-    reads
+    nothing
+end
+
+# Collect uses once per body, only for values the audit could report. A
+# concrete body needs no operand walk. A constant return can have an SSA
+# count instead of a type vector, so check the statement before indexing it.
+function _code_unstable_readers(ci::Core.CodeInfo, live)
+    readers = Dict{Int,Vector{Int}}()
+    for (i, statement) in enumerate(ci.code)
+        live[i] && _code_valued(statement) || continue
+        _code_stable(_code_widen(ci.ssavaluetypes[i])) || (readers[i] = Int[])
+    end
+    isempty(readers) && return readers
+    for (j, statement) in enumerate(ci.code)
+        _code_reads!(readers, j, statement)
+    end
+    readers
 end
 
 _code_argument_type(ci, x::Core.SSAValue) = _code_widen(ci.ssavaluetypes[x.id])
@@ -312,13 +325,17 @@ _code_frame(@nospecialize(method), file, line) =
 # frames are the `DebugInfo` line tables and inlining edges, which the compiler's
 # own walk (`append_scopes!`) lists outermost first; before, a `LineInfoNode`
 # chain from the innermost frame.
-function _code_frames(ci::Core.CodeInfo, i)
-    frames = _CodeFrame[]
+_code_frames(ci::Core.CodeInfo, i) = _code_frames!(_CodeFrame[], nothing, ci, i)
+
+# The same, with the module of each frame's function in `modules`, or `nothing`
+# for a macro expansion where the debug info does not say (from Julia 1.12).
+function _code_frames!(frames, modules, ci::Core.CodeInfo, i)
     if isdefined(ci, :debuginfo)
         scopes = Base.IRShow.LineInfoNode[]
         Base.IRShow.append_scopes!(scopes, i, ci.debuginfo, nothing)
         for node in Iterators.reverse(scopes)
             push!(frames, _code_frame(node.method, node.file, node.line))
+            modules === nothing || push!(modules, _code_frame_module(node.method))
         end
         return frames
     end
@@ -326,9 +343,48 @@ function _code_frames(ci::Core.CodeInfo, i)
     while location != 0
         node = ci.linetable[location]
         push!(frames, _code_frame(node.method, node.file, node.line))
+        modules === nothing || push!(modules, node.module)
         location = node.inlined_at
     end
     frames
+end
+
+_code_frame_module(m::Core.CodeInstance) = _code_frame_module(m.def)
+_code_frame_module(m::Core.MethodInstance) = _code_frame_module(m.def)
+_code_frame_module(m::Method) = m.module
+_code_frame_module(m) = nothing
+
+# The inlined call of a function of Julia's own (Base, Core, a standard library)
+# that statement `i` belongs to: that function's name and the frames that call
+# it. `nothing` for a statement written in any other function, also in one that
+# such a call calls back. A macro expansion belongs to the function it is in.
+function _code_julia_call(ci::Core.CodeInfo, i)
+    frames, modules = _CodeFrame[], Union{Nothing,Module}[]
+    _code_frames!(frames, modules, ci, i)
+    depth = 0
+    for (k, m) in enumerate(modules)
+        m === nothing && continue
+        _julia_own_module(m) || break
+        depth = k
+    end
+    # A body that is Julia's own throughout was audited by name, not inlined.
+    0 < depth < length(frames) || return nothing
+    (frames[depth].name, frames[depth+1:end])
+end
+
+# Whether value `i` belongs to an inlined call of a function of Julia's own and
+# only that call reads it. The audit does not enter such a function where Julia
+# calls it, and whether Julia inlines it instead is no property of the program:
+# the untyped buffer of the `Channel` that `@sync` makes, or of the `IdDict` that
+# `deepcopy` makes, is then a statement of the caller, and was reported as the
+# caller's (snag `largest-eigenval-0e9032d8`: KrylovKit's Lanczos solver, which
+# `rk_try_largest_eigenvalue` calls). A value that the caller or another call
+# reads is the caller's own. This is about values only: the audit reports a call
+# dispatched at run time wherever it is written.
+function _code_julia_private(ci::Core.CodeInfo, i, uses)
+    call = _code_julia_call(ci, i)
+    call === nothing && return false
+    all(j -> _code_julia_call(ci, j) == call, uses)
 end
 
 _code_justified(frames) = let chain = (f.name for f in frames)
@@ -579,16 +635,18 @@ function _code_audit!(found, path, @nospecialize(tt), where, recurse)
     push!(path.seen, tt)
     for (ci, _) in _code_typed_by_type(tt; optimize = true, debuginfo = :source)
         ci isa Core.CodeInfo || continue
-        live, reads = _code_returning(ci), _code_used(ci)
+        live = _code_returning(ci)
+        readers = _code_unstable_readers(ci, live)
         for (i, statement) in enumerate(ci.code)
             live[i] || continue
             # A return produces no SSA value or call to audit; its operand's
             # producer is checked separately. Julia can synthesize a lone
             # constant return with an SSA count instead of a type vector.
             statement isa Core.ReturnNode && continue
-            T = _code_widen(ci.ssavaluetypes[i])
-            unstable = reads[i] && _code_valued(statement) && !_code_stable(T)
+            uses = get(readers, i, nothing)
+            unstable = uses !== nothing && !isempty(uses)
             dynamic = statement isa Expr && _code_dynamic(ci, statement)
+            unstable && !dynamic && _code_julia_private(ci, i, uses) && (unstable = false)
             mi = statement isa Expr && statement.head === :invoke ?
                 _code_method_instance(statement) : nothing
             callee = mi === nothing ? nothing : mi.def
@@ -601,6 +659,7 @@ function _code_audit!(found, path, @nospecialize(tt), where, recurse)
             unstable || dynamic || recursing || boundary !== nothing || continue
             frames = _code_frames(ci, i)
             (_code_justified(frames) || _code_logging(frames)) && continue
+            T = _code_widen(ci.ssavaluetypes[i])
             if unstable
                 root = statement isa Expr && statement.head in (:call, :invoke) &&
                     all(x -> _code_stable(_code_argument_type(ci, x)),
