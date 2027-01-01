@@ -2168,7 +2168,7 @@ end
 function _fill_sizes(args, types, T)
     T isa DataType && T <: Array && eltype(T) <: _NativeBroadcastNumber && !isempty(types) ||
         return nothing
-    first(types) === Type{eltype(T)} && ((args, types) = (args[2:end], types[2:end]))
+    _type_value(first(types)) == eltype(T) && ((args, types) = (args[2:end], types[2:end]))
     !isempty(types) && all(t -> t isa Type && t <: Integer, types) &&
         T === Array{eltype(T),length(types)} ? (args, types) : nothing
 end
@@ -2190,7 +2190,7 @@ end
 # The step of such a call takes no element type. One whose reading could fail, as in
 # `zeros(typeof(x[1]), n)`, is read by a statement of its own before the step.
 _fill_type!(ctx::_FusedDecomposition, args, types, T) =
-    first(types) !== Type{eltype(T)} || _fill_type_operand(first(args)) ||
+    _type_value(first(types)) != eltype(T) || _fill_type_operand(first(args)) ||
     _traced_value!(ctx, (first(args), first(types)))
 
 # A type, a name, or `eltype` or `typeof` of names and their fields.
@@ -4867,8 +4867,9 @@ function _nonalloc_plate_output!(prog::_StepProgram, types::Dict{Symbol,Any}, st
     lhs, call = stmt.args
     _, marker, element_type, output_axes = call.args
     E = _nonalloc_expr_type(types, element_type, prog.ops)
-    E isa DataType && Base.isType(E) && E.parameters[1] isa Type || return Any[stmt]
-    op = _PlateOutputStep{E.parameters[1]}()
+    S = _type_value(E)
+    S === nothing && return Any[stmt]
+    op = _PlateOutputStep{S}()
     argtypes = Any[_nonalloc_expr_type(types, a, prog.ops) for a in (marker, output_axes)]
     T = _static_type(op, argtypes...)
     _nonalloc_destination(prog.cache_apply, op, T, argtypes) || return Any[stmt]

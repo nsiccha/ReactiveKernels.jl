@@ -2701,3 +2701,38 @@ end
     @test !(F.select_exp in called_ops(captured))
     @test port_allocations(captured, closure, xs[2], keeps[2]) > 0
 end
+
+module NamedElementTypes
+using ReactiveKernels
+@kernel zeroed(xs::Vector{Float64}) = begin
+    z::Vector{Float64} = zeros(eltype(xs), length(xs))
+    out::Float64 = sum(z .+ xs)
+    return out
+end
+@kernel looped(xs::Vector{Float64}, n::Int) = begin
+    path = scan(1:n; init = 0.0) do carry, i
+        cells = plate(xs) do x; x + carry; end
+        s = sum(abs2, cells) + cells[1]
+        (s / 1e6, s)
+    end
+    out::Float64 = sum(path)
+    return out
+end
+end
+
+# Julia 1.14 infers another type for a type that is an argument (`_type_value`). There
+# each of these made its array anew: the plate in the scan at every step.
+@testset "an array is reused where the program names its element type" begin
+    F = NamedElementTypes
+    xs = [1 / 3 + k / 7 for k in 1:100]
+    zeroed = prepare_nonallocating(F.zeroed, xs)
+    @test zeroed(xs) ≈ sum(xs)
+    @test kernel_allocations(zeroed, xs) == 0
+    looped = prepare_nonallocating(F.looped, xs, 50)
+    @test looped(xs, 50) ≈ prepare(F.looped)(xs, 50)
+    @test kernel_allocations(looped, xs, 100) == kernel_allocations(looped, xs, 50)
+    # A type in a loop's body holds no array that an earlier pass made; a vector may.
+    reached(x) = ReactiveKernels._body_reached!(Set{Int}(), x, Dict{Symbol,Any}(), Dict{Symbol,Any}())
+    @test isempty(reached(GlobalRef(Core, :Float64)))
+    @test !isempty(reached([1.0]))
+end
