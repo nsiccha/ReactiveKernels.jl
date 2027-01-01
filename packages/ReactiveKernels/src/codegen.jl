@@ -15058,7 +15058,9 @@ have the declared result type already, if a default left out is anything but a
 number or an immutable value made of numbers, assigns a name or passes on a
 quoted symbol, if it has a default argument and reads a variable of the `let` or
 function that it is defined in, or if the types of the arguments
-do not say which of its methods is called. An array still read in the
+do not say which of its methods is called. In `g(x) + f(x)`, a helper `f` with
+defaults also keeps its ordinary call if `g(x)` still has to run, so that
+the default cannot run first. An array still read in the
 next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,

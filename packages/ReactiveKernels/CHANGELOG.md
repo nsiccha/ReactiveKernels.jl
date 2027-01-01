@@ -30,8 +30,9 @@ are recorded in the git history only.
   and a method that you write yourself for fewer arguments still runs as written. A helper that
   also declares the type of its result, or has keywords, still allocates. So does one that reads
   a variable of the `let` or function it is defined in, and a call that leaves out a default that
-  is itself an array, assigns a name or passes on a quoted symbol. The array now belongs to the
-  program: copy it before you keep it.
+  is itself an array, assigns a name or passes on a quoted symbol. In `g(x) + f(x)`, if `g(x)`
+  still has to run, a helper `f` with defaults also keeps its ordinary call so that `g` runs
+  first. Copy a reused array before you keep it.
 - **Fixed:** the result of a `@traceable` helper with a declared result type, such as
   `f(x)::Vector{Float32}` or `f(x)::Int`, is converted to it in a kernel of
   `prepare_nonallocating` too. The kernel left the conversion out, so it returned the body's own

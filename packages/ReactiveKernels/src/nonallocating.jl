@@ -1545,8 +1545,10 @@ struct _ActiveHelpers
     # How many calls of a helper within its outermost one counted up in their
     # types (`_traceable_outgrown!`).
     climbs::IdDict{Method,Int}
+    # An earlier operand still has to run inside the enclosing expression.
+    pending_operand::Bool
 end
-_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}())
+_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}(), false)
 
 struct _FusedDecomposition
     mod::Module
@@ -1824,11 +1826,25 @@ _nonalloc_field_bundle(T, name) = T isa DataType && isconcretetype(T) && isstruc
     !ismutabletype(T) && hasfield(T, name) && isconcretetype(fieldtype(T, name)) &&
     (T <: NamedTuple || _update_plain_properties(T))
 
-function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing)
+# In `first(x) + helper(x)`, expanding a default of `helper` into a statement
+# would run it before `first(x)` if that call is still inline. Keep the helper
+# call inline too. The restriction follows nested operands, and ends with the
+# argument list. A value already computed into a temporary needs no such care.
+function _after_operand(ctx::_FusedDecomposition, value)
+    active = ctx.active
+    (value isa Expr && active !== nothing && !active.pending_operand) || return ctx
+    _FusedDecomposition(ctx.mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops, ctx.caches,
+                        ctx.offset, ctx.cache_apply, ctx.guards,
+                        _ActiveHelpers(active.signatures, active.climbs, true))
+end
+
+function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing, fuse_scale = nothing)
     args = Any[]
     types = Any[]
     for (i, raw) in enumerate(rawargs)
-        d = _decompose(ctx, raw, i === dotted)
+        i === 1 || (ctx = _after_operand(ctx, last(args)))
+        d = fuse_scale === nothing ? _decompose(ctx, raw, i === dotted) :
+            _decompose_broadcast_operand(ctx, raw, fuse_scale)
         d === nothing && return nothing
         push!(args, d[1])
         push!(types, d[2])
@@ -2299,8 +2315,9 @@ end
 # - So can another method for the values of an argument whose type is not known.
 # - An author can define a method anew, also the shorter one that Julia makes for a default
 #   argument: a record that is older than the method belongs to one that this has replaced.
-function _called_traceable_source(@nospecialize(f), types)
+function _called_traceable_source(@nospecialize(f), types, pending_operand)
     for registry in (_traceable_source, _traceable_default_source)
+        pending_operand && registry === _traceable_default_source && continue
         source = _recorded_source(registry, f, types)
         # A record written by hand can hold less, as that of a FourierTools plan does.
         source isa Tuple && length(source) >= 4 || continue
@@ -2411,7 +2428,7 @@ _default_type(@nospecialize(T)) = T isa DataType &&
     (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
 
 function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
-    found = _called_traceable_source(f, types)
+    found = _called_traceable_source(f, types, ctx.active.pending_operand)
     found === nothing && return nothing
     called, source = found
     names, body, mod = source
@@ -3647,8 +3664,6 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fref = GlobalRef(Base, :literal_pow)
         ftype = _nonalloc_constant_type(f)
     end
-    args = Any[]
-    types = Any[]
     # In `other .+ a * f.(row)` the product must evaluate over row's own
     # axes, even when other expands the result or makes it empty. Only let
     # a scale join this dotted tree if no sibling can change its axes.
@@ -3656,12 +3671,9 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
                            rawargs) <= 1
     end
-    for raw in rawargs
-        d = _decompose_broadcast_operand(ctx, raw, fuse_scale)
-        d === nothing && return nothing
-        push!(args, d[1])
-        push!(types, d[2])
-    end
+    decomposed = _decompose_arguments(ctx, rawargs; fuse_scale)
+    decomposed === nothing && return nothing
+    args, types = decomposed
     # The source supplies an Int literal here. Inferring Val from Int alone
     # forgets that literal, widening the broadcast's result and its cache slot.
     # Keep the emitted Val call, but retain its exact type for preparation.

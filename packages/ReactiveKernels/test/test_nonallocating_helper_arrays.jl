@@ -877,6 +877,38 @@ end
     @test prepare_nonallocating(ha_default_forwarded_kernel, x)(x) == 3 .+ x
 end
 
+# A default still belongs to the second operand, even inside another call or
+# a broadcast. If both operands throw, only the first should have run.
+const HA_DEFAULT_ORDER = Int[]
+function ha_note_operand(i, x)
+    push!(HA_DEFAULT_ORDER, i)
+    x < 0 && error("operand $i")
+    x
+end
+@traceable ha_default_scale(x, n = ha_note_operand(2, x[1])) = x[1] * n
+@kernel ha_default_order(x::Vector{Float64}) = begin
+    y = ha_note_operand(1, x[1]) + ha_default_scale(x)
+end
+@kernel ha_default_broadcast_order(x::Vector{Float64}) = begin
+    y = ha_note_operand(1, x[1]) .+ abs(ha_default_scale(x)) .* x
+end
+@testset "a default follows earlier operands" begin
+    x = [2.0, 3.0]
+    for spec in (ha_default_order, ha_default_broadcast_order)
+        plain = prepare(spec)
+        kept = prepare_nonallocating(spec, x)
+        expected = plain(x)
+        for f in (plain, kept)
+            empty!(HA_DEFAULT_ORDER)
+            @test f(x) == expected
+            @test HA_DEFAULT_ORDER == [1, 2]
+            empty!(HA_DEFAULT_ORDER)
+            @test_throws ErrorException("operand 1") f(-x)
+            @test HA_DEFAULT_ORDER == [1]
+        end
+    end
+end
+
 # --- the method a call runs --------------------------------------------------
 
 # The second default reads the first, so Julia's shorter method computes the first alone
