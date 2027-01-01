@@ -28,6 +28,9 @@ are recorded in the git history only.
   translate kernels: the source of an operation as its author wrote it, where its generated body
   makes a generator or a function. `jax_source` (ReactiveKernelsJAX 0.1.70) and `cpp_source`
   (ReactiveKernelsCpp 0.1.42) use it for a kernel built from an expression that another kernel calls.
+- **Changed:** `ReactiveKernels.Emission.translates_whole_branch(branch, source)` is also true for a
+  branch with a closure that Julia owns, such as a comprehension in an arm of a `@kernel`. No part of
+  such a branch has a generated body, so a target has to read the source of the whole conditional.
 
 ## 0.2.544
 

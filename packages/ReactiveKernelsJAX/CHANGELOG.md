@@ -7,6 +7,9 @@
   message was "constructing a generator over this iterator", or "a derivative region's argument
   count differs from its source plan" if `f` has a derivative rule. The called kernel alone had its
   module. Both now do. Needs ReactiveKernels 0.2.545.
+- **Fixed:** `jax_source` refused the kernel of a `Procedure` that calls a `@kernel` with a comprehension
+  or a function in an arm or the condition of a branch, such as `a > 0 ? [a * x for x in w] : w`.
+  The message was "`a` is not defined in module `Main`". The called kernel alone had its module.
 
 ## 0.1.74
 

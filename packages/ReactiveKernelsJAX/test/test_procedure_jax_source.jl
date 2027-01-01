@@ -106,18 +106,28 @@ const CELLS = [
     :nested => :([sum([ruled(x * v) for v in xs]) + x for x in xs]),
     :mapped => :(map(x -> ruled(x) * s, xs)),
     :in_an_arm => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs])]
-function spliced(name, body)
-    callee = KernelSpec(:($name(xs::Vector{Float64}, s::Float64) = begin
-        out = $body
-        total = sum(out .* out) + 0.5 * sum(out)
-        return total
-    end); mod = @__MODULE__)
+# The same of a `@kernel`, whose closures are Julia's own. A branch with one of them in a part was
+# refused in a procedure's kernel, with "`s` is not defined in module" where an arm does not read `s`.
+const BRANCHES = [
+    :branch_arms => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs]),
+    :branch_one_arm => :(s > 0 ? [ruled(x) for x in xs] : xs),
+    :branch_nested => :(s > 1 ? [x * s for x in xs] : s > 0 ? xs .+ s : [halves(x) for x in xs]),
+    :branch_mapped => :(s > 0 ? map(x -> ruled(x) * s, xs) : xs),
+    :branch_condition => :(sum(x * x for x in xs) > s ? xs .* s : xs)]
+definition(name, body) = :($name(xs::Vector{Float64}, s::Float64) = begin
+    out = $body
+    total = sum(out .* out) + 0.5 * sum(out)
+    return total
+end)
+function spliced(name, callee)
     (callee, :total), (KernelSpec(Procedure(name; inputs = [:xs => V, :s => Float64], outputs = :total,
         body = [Call(:total, KernelCallee(callee; want = :total), (:xs, :s))])), :result)
 end
-@testset "a callee built from an expression: $part" for (part, data) in (("plain", ()), ("prepared", (:s,)))
+const CALLEES = [[name => KernelSpec(definition(name, body); mod = @__MODULE__) for (name, body) in CELLS];
+                 [name => Core.eval(@__MODULE__, :(@kernel $(definition(name, body)))) for (name, body) in BRANCHES]]
+@testset "a callee with comprehensions: $part" for (part, data) in (("plain", ()), ("prepared", (:s,)))
     cases = [(; name = "$name, $form, $(length(xs)) entries, s = $s", kernel, args = (xs, s), have = (:xs, :s), data, want, grad = !isempty(xs))
-             for (name, body) in CELLS for (form, (kernel, want)) in zip(("callee", "procedure"), spliced(name, body))
+             for (name, callee) in CALLEES for (form, (kernel, want)) in zip(("callee", "procedure"), spliced(name, callee))
              for (xs, s) in (([0.3, -1.2, 2.0], 1.5), ([-0.4], -0.5), (Float64[], 1.5))]
     rk_jax_test_cases(cases)
 end

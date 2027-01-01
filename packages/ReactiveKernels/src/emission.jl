@@ -279,14 +279,16 @@ end
 """
     translates_whole_branch(branch, source) -> Bool
 
-Whether a target reads the companion of the whole conditional instead of one
-arm at a time. A branch retains one source for the whole conditional; the
-companion of that same expression keeps each arm lazy.
+Whether a target reads the whole conditional instead of one arm at a time.
+`source` is the recipe source, which a branch retains for the whole conditional
+only; that expression keeps each arm lazy. An arm that holds a generator, or a
+closure that Julia owns (a comprehension or a local function of a `@kernel`), is
+written nowhere else: in the latter case no part has a generated body.
 """
 Base.@nospecializeinfer function translates_whole_branch(@nospecialize(b::_KernelBranch), source)
-    _has_generator(source) || return false
     call = getfield(b, :call)
-    call isa _KernelSource && getfield(call, :companion) !== nothing
+    source isa Expr && call isa _KernelSource || return false
+    getfield(call, :companion) === nothing || _has_generator(source)
 end
 
 """

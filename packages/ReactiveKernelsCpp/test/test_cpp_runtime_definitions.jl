@@ -53,6 +53,9 @@ const STEPS = [
     :sum_filtered => :(sum(a * x for x in w if x > 0; init = 0.0)),
     :sum_two => :(sum(w[i] * w[j] for i in 1:length(w), j in 1:length(w))),
     :arm => :(a > 0 ? [a * x for x in w] : [x for x in w]),
+    :arm_nested => :(a > 1 ? [a * x for x in w] : a > 0.5 ? w .+ a : [x - a for x in w]),
+    :arm_mapped => :(a > 0.5 ? map(x -> recorded(x) * a, w) : w),
+    :arm_condition => :(sum(x * x for x in w) > 10 * a ? w .+ a : w),
     :plate => :(plate(w, Ref(o), a) do x, v, s
         sum([x * u * s for u in v])
     end)]
@@ -126,8 +129,8 @@ const BOUND = [
     :hidden_by_let => :([let f = x + 1; 2f end for x in w] .* f(a)),
     :hidden_by_variable => :([f + 1 for f in w] .* f(a)),
     :arms => :(a > 0.5 ? [f(x) for x in w] : [child(x) for x in w]),
-    # `cpp_source` refused a rule in a function until 0.1.37, with "a derivative
-    # region's argument count differs from its source plan".
+    # `cpp_source` refused a rule in a function, with "a derivative region's
+    # argument count differs from its source plan".
     :rule => :([squashed(x) for x in w]),
     :rule_mapped => :(map(x -> squashed(x) * a, w)),
     :rule_summed => :(sum(x -> squashed(x), [a, 0.5]) .* w)]
@@ -157,6 +160,10 @@ end
         ((:portable, ["-fno-exceptions"]), (:exceptions, String[]))
     alone = [name => KernelSpec(bound_definition(Symbol(:bound_, name), body); mod = Home, bindings = BINDINGS)
              for (name, body) in BOUND]
+    # The branches of a `@kernel`, which a procedure's kernel splices. Their closures are
+    # Julia's own. The inputs take every arm.
+    append!(alone, [Symbol(:authored_, name) => Core.eval(Home, :(@kernel $(bound_definition(Symbol(:authored_, name), body))))
+                    for (name, body) in STEPS if startswith(String(name), "arm_")])
     kernels = [[(name, kernel, :total) for (name, kernel) in alone];
                [(Symbol(:called_, name), procedure(kernel), :result) for (name, kernel) in alone]]
     sources = [string(cpp_source(kernel; have = HAVE, want, types = TYPES, runtime, name = Symbol(:bound_, name)))
@@ -181,8 +188,7 @@ end
     end
 end
 
-# A definition that a procedure calls has the C++ of its `@kernel` there. `cpp_source`
-# refuses the `@kernel` of `:arm` there, a branch whose arms hold comprehensions.
+# A definition that a procedure calls has the C++ of its `@kernel` there.
 @testset "a definition called by a procedure, $runtime" for runtime in (:portable, :exceptions)
     @testset "$name" for (name, body) in STEPS
         step = bound_definition(Symbol(:called_, name), body)
@@ -195,7 +201,7 @@ end
             end
         end
         @test !startswith(texts[1], "refused")
-        @test texts[1] == texts[2] broken = name === :arm
+        @test texts[1] == texts[2]
     end
 end
 
