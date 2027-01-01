@@ -648,6 +648,23 @@ end
     end
     lp::Float64 = sum(cells) + q[4]
 end
+# Beside a tuple, which becomes an array in front of the loop: with a law of arithmetic alone, and with one that calls a function.
+@kernel mean_beside_a_tuple(q::V, y::V, a::V, w::NTuple{7,Float64}) = begin
+    s::Float64 = exp(q[3])
+    mean = q[1] .+ q[2] .* a
+    cells = plate(y, mean, w, s) do yi, m, wi, sd
+        wi * normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_beside_a_tuple_and_a_call(q::V, y::V, a::V, w::NTuple{7,Float64}) = begin
+    s::Float64 = exp(q[3])
+    mean = q[1] .+ q[2] .* a
+    cells = plate(y, mean, w, s) do yi, m, wi, sd
+        yi > 0 ? -wi * log1p(((yi - m) / sd)^2) : -((yi - m) / sd)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel mean_read_twice(q::V, y::V, a::V, b::V) = begin
     s::Float64 = exp(q[5])
     mean = q[1] .+ q[2] .* a .+ q[3] .* b
@@ -900,6 +917,14 @@ const MEAN_AS_AN_ARRAY = (mean_beside_a_call = MEAN_IN_THE_LOOP.mean_of_three, m
         args = Base.setindex((toy(n, 0.7), data_of(n)...), (toy(other, 0.7), data_of(other)...)[k], k)
         @test_throws DimensionMismatch g(q, args...)
     end
+end
+# The array made of the tuple stands in front of what a refused loop takes back, so both ways read it.
+@testset "the mean of each row, beside a tuple: $name" for (name, in_the_loop) in (:mean_beside_a_tuple => true, :mean_beside_a_tuple_and_a_call => false)
+    kernel, q, y, a, w = getglobal(LoopedPlates, name), [0.7, -0.4, 0.2], toy(7, 0.7), toy(7, 0.4), ntuple(i -> 0.5 + 0.1i, 7)
+    text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test occursin("add_entry!(", text) == !in_the_loop
+    check(kernel, q, y, a, w; name, tolerance = 1e-9, js = false)
+    @test_throws DimensionMismatch prepare(gradient(kernel))(q, y[1:6], a[1:6], w)
 end
 # With all the data bound, the loop reads bound arrays and numbers alone, and what it takes from the arrays only,
 # their common length, is computed once at preparation. The core refused that before 0.2.498 where a program keeps

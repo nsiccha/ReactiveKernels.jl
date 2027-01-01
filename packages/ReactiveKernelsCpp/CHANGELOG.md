@@ -3,7 +3,7 @@
 ## 0.1.40
 
 - `cpp_source` translates `sum(abs2, A; dims = 1)` and `sum(abs2, A; dims = 2)` of a matrix.
-  ReactiveKernelsDerivatives 0.1.27 writes this sum in gradients.
+  ReactiveKernelsDerivatives 0.1.28 writes this sum in gradients.
 
 ## 0.1.39
 
