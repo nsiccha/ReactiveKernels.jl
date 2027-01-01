@@ -1049,12 +1049,11 @@ function converts_by_writing(T, types, given, asked)
     isempty(makes) && return nothing
     handed = unique!(Any[X for (Y, g) in zip(types, given) if g for X in named_in(Y) if can_be_written(X) && !(X <: Function)])
     found(sig) = something(Base._methods_by_ftype(sig, -1, Base.get_world_counter()), ())
-    # Of all that is loaded only the author's modules count where the type is not known.
-    own(m, N) = !by_convention(m.method.module) && (N !== Type || haskey(asked.from, Base.moduleroot(m.method.module)))
+    # An operand whose type is open may be an array of any package that is loaded. Where the type to make is one of Julia's, or not known, only the
+    # methods in the author's modules count. Reading another one would also add its package to these.
+    own(m, N) = !by_convention(m.method.module) && (haskey(asked.from, Base.moduleroot(m.method.module)) || any(is_read, named_in(N)))
     writes(m, n) = first(code_writes(m.method, m.spec_types, Bool[falses(n - 1); true], falses(n), asked))
     for N in makes, X in handed
-        # For a type of Julia's and an operand that is not known, these would be the methods of every loaded package.
-        X === Any && N !== Type && by_convention(home_of(N)) && continue
         of = N === Type ? Type : Type{N}
         ways = found(Tuple{typeof(convert),of,X})
         any(m -> own(m, N) && writes(m, 3), ways) && return N

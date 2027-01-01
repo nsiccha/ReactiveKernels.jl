@@ -619,6 +619,23 @@ end
     @test outcome(:Writes) === :refused
     form in ConvertsWhatItHolds.REFUSED ? (@test outcome(:Reads) in (:refused, (3.5, [2.0, 4.0]))) : @test outcome(:Reads) == (3.5, [2.0, 4.0])
 end
+# An operand of an open type may be an array of any package that is loaded, and such a package may convert its own by writing. Nothing in these kernels
+# names one. They stand in a module of their own at the top: under `Main` the other types of this file would count as theirs.
+const OpenOperands = Core.eval(Base.__toplevel__, Expr(:module, true, :BareLinesWithOpenOperands, quote
+    using ReactiveKernels
+    const V = Vector{Float64}
+    of_a_vector(y) = convert(V, Base.inferencebarrier(y)::AbstractVector{Float64})[2]::Float64
+    of_anything(y) = convert(V, Base.inferencebarrier(y))[2]::Float64
+    @kernel a_vector(q::V, y::V) = begin; s = sum(q .* y); c = of_a_vector(y); lp::Float64 = s * c; end
+    @kernel anything(q::V, y::V) = begin; s = sum(q .* y); c = of_anything(y); lp::Float64 = s * c; end
+end))
+@testset "a conversion that another package has for its own arrays, and that writes: $name" for name in (:a_vector, :anything)
+    writes = convert => :(Base.convert(::Type{Vector{Float64}}, x::$(P.Theirs){Float64}) = (x.v[1] = 7.0; x.v))
+    asked() = try gradient(getglobal(OpenOperands, name), [0.25, 0.75], [1.0, 2.0]) catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end
+    alone = asked()
+    @test beside(asked, EXTENDS_IT, writes) == alone
+    @test alone == (3.5, [2.0, 4.0])
+end
 # `x in v` calls the author's `==`, which writes into `x`. With entries of the type `Union{A{T},B{T}} where T` the slopes were half of the right ones, without an error.
 # Such an `==` breaks the rule for authors, as the `convert` above does. The gradient refuses it where it sees it.
 module HoldsAUnion
