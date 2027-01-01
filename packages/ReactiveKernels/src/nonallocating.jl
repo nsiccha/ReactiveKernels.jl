@@ -6707,10 +6707,14 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
             name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
         end
     end
+    # A step's value has the type of its buffer, also where the step has a name of its own.
     function value_type(x)
-        j = x isa Expr ? _nonalloc_step_index(x, length(prog.ops)) : nothing
-        j !== nothing && prog.caches[j] isa Base.RefValue && return _nonalloc_slot_value(eltype(prog.caches[j]))
-        _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+        call = x isa Symbol ? get(definitions, x, nothing) : x
+        j = call isa Expr ? _nonalloc_step_index(call, length(prog.ops)) : nothing
+        j !== nothing && prog.caches[j] isa Base.RefValue ||
+            return _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+        T = _nonalloc_slot_value(eltype(prog.caches[j]))
+        x isa Symbol ? _nonalloc_local_type(prog, x, T) : T
     end
     statements = Any[]
     assign!(name, value) = push!(statements, Expr(:(=), name, value))

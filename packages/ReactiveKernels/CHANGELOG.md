@@ -36,6 +36,16 @@ are recorded in the git history only.
   without a logarithm. The total of such a term now adds in the order of the loop,
   so its last digit can change.
 
+- **A typed local of another float type makes no new array at each call.** With
+  MutatingFunctions loaded, `p::Vector{Float32} = x + w` of `Float64` entries, or
+  `p::Vector{Float32} = x .* w .+ 1`, now fills an array that
+  `prepare_nonallocating` uses again, in one loop with the steps and sums beside it.
+  This holds between `Float16`, `Float32` and `Float64`. The values are the same; a
+  sum beside it can differ in its last digit. If the kernel returns `p`, the next
+  call writes over it, as over its other arrays: `copy` it to keep it. Other
+  conversions, such as to `Vector{Int}` or to an author's array type, stay as they
+  were.
+
 ## 0.2.524
 
 - **Fixed, false warning:** preparing a program that calls

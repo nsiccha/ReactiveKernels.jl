@@ -530,6 +530,23 @@ push!(_float_conversions, (_float_back, (x, w) -> (_Doubles(_Singles(x)) .+ w, _
     r = (sum(P), P)
 end
 push!(_float_conversions, (_float_matrix, (x, w) -> (P = Matrix{Float32}(x .* w' + (x .+ w')); (sum(P), P))))
+# The cells of a plate read the converted entries, of arithmetic and of a logarithm.
+@kernel _float_cells(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x .* w .+ 1
+    terms = plate(p, w) do a, b
+        a * b
+    end
+    r::Float64 = sum(terms)
+end
+push!(_float_conversions, (_float_cells, (x, w) -> sum(_Singles(x .* w .+ 1) .* w)))
+@kernel _float_log_cells(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = log.(x) .+ 1
+    terms = plate(p, w) do a, b
+        a * b
+    end
+    r = (sum(terms), p)
+end
+push!(_float_conversions, (_float_log_cells, (x, w) -> (p = _Singles(log.(x) .+ 1); (sum(p .* w), p))))
 # These stay Julia's: whole numbers can throw, and a name with two values has two arrays.
 @kernel _whole_step(x::_Doubles, w::_Doubles) = begin
     p::Vector{Int} = x + w
@@ -563,10 +580,10 @@ _same_floats(a, b) = a === b
             @test _same_floats(k(2 .* x, w), plain(2 .* x, w))
         end
         @test _converted_bytes(k, points(300)...) == 0
-        # Here a column and a row make a matrix of any two lengths.
-        spec === _float_matrix && continue
-        @test count("_joined_run!", string(code_expr(k))) == 1
-        @test_throws DimensionMismatch k(ones(3), ones(2))
+        # There a column and a row make a matrix of any two lengths.
+        spec === _float_matrix || @test_throws DimensionMismatch k(ones(3), ones(2))
+        spec in (_float_matrix, _float_cells, _float_log_cells) ||
+            @test count("_joined_run!", string(code_expr(k))) == 1
     end
     k = prepare_nonallocating(_whole_step, [1.0], [2.0]; want = :r)
     @test _same_floats(k([1.0, 2.0], [3.0, 4.0]), (10, [4, 6]))
