@@ -59,8 +59,8 @@ const _MATRIX_CORE_TESTS = (
     "test_bound_partition_fusion.jl",
     "test_inner_plate_split.jl",
     "test_ad.jl",
-    # Not in `test_ad.jl`: Julia's profiler sometimes ends the process that it samples. A run
-    # on GitHub, where each file has a process of its own, then lacks only this file.
+    # Not in `test_ad.jl`: Julia's profiler sometimes ends the process that it samples. So it
+    # also runs last (`_TEST_FILE_ORDER`), and no other file is lost with it.
     "test_ad_cost_profile.jl",
     "test_prepare_progress.jl",
     "test_ad_exception.jl",
@@ -402,7 +402,8 @@ const _TEST_FILE_ORDER = let files = (
         _FULL_TESTS...,
         "test_handwritten_benchmarks.jl",
     )
-    (filter(!_loads_extension, files)..., filter(_loads_extension, files)...)
+    others = filter(!=("test_ad_cost_profile.jl"), files)
+    (filter(!_loads_extension, others)..., filter(_loads_extension, others)..., "test_ad_cost_profile.jl")
 end
 
 const _TEST_GROUPS = (
