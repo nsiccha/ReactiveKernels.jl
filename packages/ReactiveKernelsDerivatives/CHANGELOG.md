@@ -45,6 +45,14 @@
   gradient can differ there from the kernel's own in the last digit, as the two functions round
   differently. Any function for which a package defines `ReactiveKernels._metadata_function`
   to be LogExpFunctions' `logistic` is taken in this way.
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at these sums in a kernel
+  with a plate, a `scan` or a called kernel: `sum(f, q)` such as `sum(abs2, q)`, and the `sum` of a
+  matrix, of one of its rows or columns, or of `q'`, each of `Float64` or `Float32`. Since 0.1.24 this
+  held for the `sum` of a plain vector alone. It also holds for the sums that the gradient itself adds, as for
+  `q[1] .* X`. Still refused beside such a package are a sum over an axis as in
+  `logsumexp(A; dims = 2)`, the sum of an `UpperTriangular`, and some `for` loops of your own, such as
+  `for k in 1:length(rows)` with `rows = eachrow(A)`. A method of yours that Julia would run
+  inside the sum is still refused, and the error now names the same method each time.
 
 ## 0.1.27
 
