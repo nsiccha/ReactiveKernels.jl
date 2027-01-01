@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.70
+
+- **Fixed, wrong value without an error:** `jax_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs, and reads a name among them when Julia does. It matters where a later
+  operand gives the name another value. In `n < (n = 9.0; 5.0) < 10.0`, Julia compares the new `n` with 5
+  before 1.14, and the old one from 1.14 on. In `0.0 < m < (m = 50.0; 3.0) < 9.0`, it compares the new `m` with
+  3 before 1.14, and the old one from 1.14 on. The module took the old value in both, on every version.
+
 ## 0.1.69
 
 - On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
