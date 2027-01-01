@@ -606,7 +606,9 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
         value === nothing || return Opened(value)
     end
     result = opened!(b, f, ref, args, dotted)
-    result === nothing ? call!(b, f, ref, args; dotted) : Opened(result)
+    result === nothing || return Opened(result)
+    looks = look_inside!(b, f, args, dotted)
+    checked!(b, call!(b, f, ref, args; dotted), looks)
 end
 
 """
