@@ -1856,10 +1856,13 @@ end
     for want in nested_reductions.want_names
         alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x, rows)))
         @test alone(x, rows) ≈ prepare(nested_reductions; want)(x, rows)
-        # Julia 1.10 asks for the type of what a closure captures, here in a function without a
-        # mark, which then gets Julia's own arrays.
-        bytes = (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows)))
-        @test bytes == 0 || want === :same_helper && VERSION < v"1.11"
+        if want === :same_helper && VERSION < v"1.11"
+            # Julia 1.10 asks for the type of what a closure captures, here in a function without
+            # a mark, which then gets Julia's own arrays.
+            @test occursin("a plain function asks for a type of an array", string(alone))
+        else
+            @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
+        end
     end
 end
 
@@ -2769,6 +2772,12 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
+        if want === :zeroes
+            # A helper writes into an array that it is given, under a declared name. That counts as
+            # a write to outside state, so the kernel takes Julia's own arrays from the start.
+            @test occursin("beside a step that can keep state", string(alone))
+            continue
+        end
         # These make arrays of Julia's own.
         may = want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
         @test (want => bytes_of(alone, (x,))) in ((want => 0), (may ? want => bytes_of(alone, (x,)) : want => 0))

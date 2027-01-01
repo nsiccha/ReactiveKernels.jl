@@ -3,7 +3,7 @@ module ProcedureDeviceArrayTypeTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
-using LinearAlgebra: Symmetric
+using LinearAlgebra: Symmetric, ldiv!, lmul!, mul!
 using SparseArrays: sparse
 using Test
 
@@ -451,15 +451,18 @@ dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
 dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
 reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
 vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
-# A helper that writes into its argument stays in a function that gives it only what it made.
+# `mul!` writes to its first argument alone. `lmul!` and `ldiv!` of two write to the second one.
+multiplied(A, x) = (y = zeros(Float64, 2); mul!(y, A, x); y[1] = Float64(3); y)
+scaled_second(D, b) = (W = 2 .* D; W[1, 1] = Float64(3); lmul!(W, b); W)
+solved_second(U, b) = (W = 2 .* U; W[1, 1] = Float64(3); ldiv!(W, b); W)
+# What a helper writes into its argument counts, also where the caller has made that array: the
+# helper can reach more than it is given, here a row by the default of its second argument.
 first_zero!(x) = (y::V = x; y[1] = 0.0; nothing)
-first_zero!(x, n) = (x[n] = Float64(0); nothing)
-zeroed_entries(x) = (y = [2v for v in x]; first_zero!(y); first_zero!(y, 2); y)
-zeroed_argument(x) = (y = [2v for v in x]; first_zero!(y); first_zero!(x); y)
-zeroed_row(rows) = (y = [v for v in rows]; first_zero!(y[1]); y)
-zeroed_later(x) = (y = [2v for v in x]; first_zero!(y); foreach(first_zero!, (x,)); y)
-first_of_rows!(rows) = (r::Vector{V} = rows; r[1][1] = 0.0; nothing)
-zeroed_rows(rows) = (y = [v for v in rows]; first_of_rows!(y); y)
+zeroed_entries(x) = (y = [2v for v in x]; first_zero!(y); y)
+zero_row!(ys, z = first(ys)) = (z[1] = Float64(0); nothing)
+zeroed_row(rows) = (y = [r for r in rows]; zero_row!(y); y)
+@generated generated_sum(x) = :(x + 1)
+calls_generated(x) = generated_sum(x)
 # And these to something else: in the function of a comprehension, to the argument or a row of
 # it, to what a function gives back, and to a global. The last one draws.
 counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
@@ -486,8 +489,8 @@ end
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
     @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
-    @test writes(first_zero!) && !writes(zeroed_entries)
-    for f in (zeroed_argument, zeroed_row, zeroed_later, zeroed_rows, marked_identity, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
+    @test !writes(multiplied) && !writes(calls_generated)
+    for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
         @test writes(f)
     end
     for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())

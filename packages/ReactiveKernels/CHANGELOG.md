@@ -27,9 +27,11 @@ are recorded in the git history only.
 - **Fixed:** beside a step that can keep state, a kernel no longer allocates
   Julia's own arrays only because a helper writes into an array that it made by
   dotted arithmetic, as `2 .* q`, or into a `reshape` or `vec` of one. The same
-  holds for a function that fills an array which its caller has just made, and
-  for a kernel with a comprehension whose entries are proven to hold no array,
-  as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
+  holds for a kernel with a comprehension whose entries are proven to hold no
+  array, as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
+- **Fixed:** a helper that calls a function of LinearAlgebra which writes to its
+  second argument, as `rotate!(y, x, c, s)`, counts as one that can keep state
+  if it did not make that argument itself. Such a step could run twice.
 - **Documented:** a call of a prepared method, and `storage_needed`, can run a
   step more than once. The results are right, but a function that counts or
   prints does so twice. See "One run in reused storage" in the manual.
