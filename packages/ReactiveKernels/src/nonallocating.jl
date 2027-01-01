@@ -373,15 +373,12 @@ function _difference_sum_types(A, B)
     true
 end
 
-@inline _column_center(m::Vector, j) = m
-@inline _column_center(m::Matrix, j) = @inbounds m[1, j]
-
 # Keep Base's short-column loop out of line. If the compiler sees the
 # limit of 16, it can split the sum differently and change the last digits.
-@noinline function _short_square_columns!(out, X, m)
+@noinline function _short_square_columns!(out, X, m, offset::F) where {F}
     @inbounds for j in axes(X, 2)
         r = out[1, j]
-        c = _column_center(m, j)
+        c = offset(m, j)
         @simd for i in axes(X, 1)
             r = Base.add_sum(r, abs2(X[i, j] - _direct_at(c, i)))
         end
@@ -439,10 +436,62 @@ end
     shape = d == 1 ? (1, length(cols)) : (length(rows), 1)
     out = cache isa Matrix{Float64} && size(cache) == shape &&
         !_shares_storage(cache, X) && !_shares_storage(cache, m) ? cache : Matrix{Float64}(undef, shape)
+    if d == 2 && length(rows) == 1
+        # Base treats a single long row as one contiguous reduction too.
+        out[1, 1] = length(cols) <= 16 ?
+            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
+            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
+        return out
+    end
     # A singleton dimension can expand on either side, also on a later call.
-    direct = axes(X) == axes(bc) &&
-        (m isa Vector ? axes(m, 1) == rows : size(m) == (1, length(cols)))
-    if d == 1 && !direct
+    axes(X) == axes(bc) || return _expanded_difference_sums!(out, d, X, m, bc)
+    if m isa Vector
+        axes(m, 1) == rows && return _direct_difference_sums!(out, d, X, m, _offset_per_row)
+    elseif size(m) == (1, length(cols))
+        return _direct_difference_sums!(out, d, X, m, _offset_per_column)
+    elseif axes(m) == axes(X)
+        return _direct_difference_sums!(out, d, X, m, _offset_per_entry)
+    elseif size(m) == (length(rows), 1)
+        return _direct_difference_sums!(out, d, X, m, _offset_per_row)
+    end
+    _expanded_difference_sums!(out, d, X, m, bc)
+end
+
+# What the direct loops subtract in column `j`: an entry for each row (from a
+# vector or a matrix of one column), one entry for the whole column, or the
+# column of a matrix of X's own size.
+@inline _offset_per_row(m::Vector, j) = m
+@inline _offset_per_row(m::Matrix, j) = _SquareColumn(m, 1)
+@inline _offset_per_column(m, j) = @inbounds m[1, j]
+@inline _offset_per_entry(m, j) = _SquareColumn(m, j)
+
+# X has the size of the differences.
+@inline function _direct_difference_sums!(out, d, X, m, offset::F) where {F}
+    rows, cols = axes(X)
+    if d == 1 && length(rows) > 16
+        @inbounds for j in cols
+            c = offset(m, j)
+            out[1, j] = _sum_square_column(rows) do i
+                @inbounds abs2(X[i, j] - _direct_at(c, i))
+            end
+        end
+        return out
+    end
+    fill!(out, 0.0)
+    d == 1 && return _short_square_columns!(out, X, m, offset)
+    @inbounds for j in cols
+        c = offset(m, j)
+        @simd for i in rows
+            out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
+        end
+    end
+    out
+end
+
+# X or m has one row or one column that stands for all of them.
+@inline function _expanded_difference_sums!(out, d, X, m, bc)
+    rows, cols = axes(bc)
+    if d == 1
         @inbounds for j in cols
             x, c = _square_column(X, j), _square_column(m, j)
             # Hoist singleton reads and keep both operands concrete.
@@ -454,35 +503,12 @@ end
                 _sum_square_column(x, c, length(rows))
             end
         end
-    elseif d == 1
-        if length(rows) <= 16
-            fill!(out, 0.0)
-            return _short_square_columns!(out, X, m)
-        end
-        @inbounds for j in cols
-            c = _column_center(m, j)
-            out[1, j] = _sum_square_column(rows) do i
-                @inbounds abs2(X[i, j] - _direct_at(c, i))
-            end
-        end
-    elseif length(rows) == 1
-        # Base treats a single long row as one contiguous reduction too.
-        out[1, 1] = length(cols) <= 16 ?
-            _short_square_row(_square_operand(X), _square_operand(m), length(cols)) :
-            _sum_square_column(_square_operand(X), _square_operand(m), length(cols))
-    else
-        fill!(out, 0.0)
-        @inbounds for j in cols
-            if direct
-                c = _column_center(m, j)
-                @simd for i in rows
-                    out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
-                end
-            else
-                @simd for i in rows
-                    out[i, 1] += abs2(bc[i, j])
-                end
-            end
+        return out
+    end
+    fill!(out, 0.0)
+    @inbounds for j in cols
+        @simd for i in rows
+            out[i, 1] += abs2(bc[i, j])
         end
     end
     out
@@ -1923,6 +1949,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
         end
+        kwargs = Any[_written_axis(ctx, kw) for kw in kwargs]
         for kw in kwargs
             kw isa Expr && kw.head === :kw && length(kw.args) == 2 &&
                 kw.args[1] === :dims || return nothing
@@ -2048,10 +2075,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     decomposed = _decompose_arguments(ctx, rawargs; dotted)
     decomposed === nothing && return nothing
     args, types = decomposed
+    f === (^) && _name_exponent!(ctx, callee, rawargs, args)
     BT = dotted === nothing ? nothing : types[dotted]
     _gives_one_result(BT) && return nothing
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
-    T = _static_type(f, types...)
+    # `n^-1` of an integer `n` is a float, and `n^p` is not.
+    T = _kernel_literal_power(fref, args) ?
+        _static_type(Base.literal_pow, _nonalloc_constant_type(f), first(types), Val{last(args)}) :
+        _static_type(f, types...)
     if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
         op = _scalar_array_op(f, types)
         if op !== nothing
@@ -2168,6 +2199,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     # A call without a destination-passing method returns its own result,
     # which may alias an argument: run it inline, never as a cache step.
     (Expr(:call, fref, args...), T)
+end
+
+# Julia calls `literal_pow` for an integer exponent that the source writes, as in `x^-1`, and
+# `^` for a name that holds one, as in `x^p` with `p = -1`. A name of a helper can stand for
+# the integer itself here. The call then gets a name again, or Julia would take it for `x^-1`.
+function _name_exponent!(ctx::_FusedDecomposition, callee, rawargs, args)
+    length(args) == 2 && args[2] isa Int && !_kernel_literal_power(callee, rawargs) || return
+    name = gensym(:exponent)
+    push!(ctx.stmts, Expr(:(=), name, args[2]))
+    args[2] = name
+    nothing
 end
 
 # The operands of `zeros` and `ones` with sizes given as a tuple
@@ -2390,7 +2432,6 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         push!(given, first(_traced_value!(ctx, (arg, T))))
     end
     passed = copy(given)
-    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
     named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
     d = nothing
     for k in 1:count+1
@@ -2409,7 +2450,8 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         end
         default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
-        push!(passed, named(default[1]))
+        # An integer stays visible, as one given in the call does: it can be an axis.
+        push!(passed, default[1] isa Int ? default[1] : named(default[1]))
         push!(passed_types, default[2])
     end
     if d === nothing
@@ -3482,6 +3524,16 @@ function _decompose_positions(ctx::_FusedDecomposition, f, dims, operand)
     T = _static_type(getindex, TA, K)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     (Expr(:tuple, _emit_step!(ctx, _GatherStep(), T, A, at), at), Tuple{T,K})
+end
+
+# The keyword `dims = d` with the integer that the name `d` of a helper stands for, also in a
+# tuple, as if the source wrote it. `dims` alone is `dims = dims`. Any other name stays.
+function _written_axis(ctx::_FusedDecomposition, kw)
+    kw === :dims && (kw = Expr(:kw, :dims, :dims))
+    Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims || return kw
+    written(v) = v isa Symbol && get(ctx.argmap, v, nothing) isa Int ? ctx.argmap[v] : v
+    v = kw.args[2]
+    Expr(:kw, :dims, Meta.isexpr(v, :tuple) ? Expr(:tuple, _runtime_map(written, v.args)...) : written(v))
 end
 
 # A preparation-constant reduction axis: an `Int`, `Colon`, or a tuple of

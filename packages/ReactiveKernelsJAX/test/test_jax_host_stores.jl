@@ -986,11 +986,21 @@ end
 
 # The JAX functions evaluate the operands of a comparison in Julia's order, too.
 @traceable compared_in_order(x) = begin v = 2 .* x; (v[1] < second_after_store(v) < 10.0 ? 1.0 : 0.0) + v[1] end
+# So do they read a name: from 1.14 on where it stands, and before 1.14 a name in the middle again for the second comparison.
+@traceable names_compared_in_order(x) = begin
+    n = 2x[1]; a = n < (n = 9.0; 5.0) < 10.0 ? 1.0 : 0.0; m = 3x[1]; b = 0.0 < m < (m = 50.0; 3.0) < 9.0 ? 1.0 : 0.0
+    l = 4x[1]; c = (l = 3l; 1.0) < l - 3.0 < 20.0 ? 1.0 : 0.0; a + 10b + 100c + n + m + l
+end
+# A chain that stops early computes no later operand, and the name keeps its value.
+@traceable names_of_a_chain_that_stops(x) = begin
+    n = 2x[1]; a = 5.0 < n < (n = 50.0; 60.0) ? 1.0 : 0.0; m = 3x[1]; b = 0.0 < m < 1.0 < (m = 50.0; 60.0) ? 1.0 : 0.0
+    l = 3x[1]; c = 0.0 < l < (l = 50.0; 60.0) < 90.0 ? 1.0 : 0.0; a + 10b + 100c + n + 100m + 1000l
+end
 # An index of a dotted store is the one before its value, and a generator runs after `init`.
 @traceable index_before_the_value(x) = begin
     v, w = 2 .* x, 2 .* x; i = 1; v[i:3] .= (begin i = 2; 9.0 end); i = 1; w[i] += (begin i = 2; 9.0 end); v[1] + 10v[2] + 100w[1] + 1000w[2]
 end
-@testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers, index_before_the_value, started_after_a_store,
+@testset "$f in the JAX functions" for f in (compared_in_order, names_compared_in_order, names_of_a_chain_that_stops, functions_of_several_numbers, index_before_the_value, started_after_a_store,
                                              name_of_another_function, qualified_calls, started_beside_a_slice,
                                              lengths_in_an_index, factor_from_init, logs_of_a_base, names_of_a_generator, captured_and_written)
     k = @eval @kernel $(Symbol(:on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end

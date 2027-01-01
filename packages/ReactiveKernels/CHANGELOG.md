@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.534
+## 0.2.539
 
 - **Fixed:** a kernel, function or `DeviceGradient` in a procedure that asks
   whether two of its arrays are one array, or share memory, gets Julia's
@@ -51,6 +51,62 @@ are recorded in the git history only.
 - **Fixed:** `DeviceGradient` finds a derivative rule that a function names with
   its module, as `Rules.f(x)` on Julia 1.12 or `Rules.Inner.f(x)` on any. Such a
   density could fail with a misleading error.
+
+## 0.2.538
+
+- **Fixed:** in a `@traceable` helper, `prepare_nonallocating` computed `x[1]^p` as the literal
+  power `x[1]^-1` where `p` stood for the integer `-1`, as an argument `f(x, -1)` or a local
+  `p = -1`. Julia calls `^` there, so with `x = [2, 3]` the kernel gave `0.5` and now throws
+  Julia's `DomainError`. The same held for `Base.:^(x[1], -1)` and for `^` under another name.
+  `x[1]^-1` in the source is still the literal power.
+- **Fixed:** an array made from a literal power of an integer, such as `fill(x[1]^-1, 3)` or
+  `x[1]^-1 .* x`, no longer throws an `InexactError` in a kernel of `prepare_nonallocating`.
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a sum along an axis that a
+  `@traceable` helper names, such as `sum(m; dims = d)` or `sum(m; dims)`, where the name stands
+  for a whole number: an argument `f(x, 1)`, a default or a local `d = 1`. It made the array anew
+  in every call, 208 bytes for three sums. The same holds for the other functions with `dims`,
+  such as `cumsum`, `maximum` and `dropdims`. Copy a reused array before you keep it.
+
+## 0.2.537
+
+- **Fixed, wrong result:** in a `plate` prepared with bound data, a cell could give a number
+  where it has to throw a `MethodError`. It happened in an arm below a condition on a live
+  value, such as `x > 0 ? part(x, k / 2) : -x` with `part(s::Float64, k::Int)` and `k` from
+  bound data. Preparation computed `k / 2` once, and the call of `part` then checked none of
+  its arguments. It checks all of them again, in a cell that takes the arm.
+
+## 0.2.536
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. Since 0.2.505, a method for `nameof` discarded
+  91 functions after a first `jax_source`, and a method for `similar` like the one in CategoricalArrays
+  discarded up to 82 functions of the package image. Since 0.2.518, a method for `isequal` like those in
+  NLopt discarded up to 24, and since 0.2.522 one for `zip` like the one in DataStructures discarded 67.
+  None is discarded now. Values and generated code are unchanged.
+
+## 0.2.535
+
+- **Fixed:** a kernel that makes a list of vectors and calls a helper which fills
+  a new array no longer needs Julia's own arrays because of that helper, so
+  `wgsl_source` gives its shader. Before, it stopped with `a kernel can keep the
+  same vector under several names` if the helper also named a type, as in
+  `floor(Int, x)`. The array can come from `zeros`, `ones`, `fill`, `similar`,
+  `copy`, a dotted expression or `Vector{T}(undef, n)`, also for an `Array` of
+  another rank.
+
+## 0.2.534
+
+- **Fixed** sums of squared differences along one axis,
+  `sum(abs2, X .- m; dims)`, that had become slower with 0.2.510. An `m` of
+  the size of `X`, or with one column, went through the loop for operands
+  that expand. On Julia 1.12 column sums of two 40×40 matrices took 1.7
+  times as long as before 0.2.510. They now read both arrays directly, as
+  with a vector `m`. Results keep Julia's digits.
+  Two things are still slower than before 0.2.510. On Julia 1.12 the sum
+  itself can take about twice as long when `X` has one row or one column and
+  `m` has more. Some gradients through Enzyme take longer, for column sums
+  and for row sums. The cause is in Enzyme: the same gradients written by
+  hand are not slower.
 
 ## 0.2.533
 

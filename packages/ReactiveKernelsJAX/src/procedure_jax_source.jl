@@ -92,7 +92,9 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     passed, open_calls, total, reducing = String[], String[], Procedures.Callee[], Procedures.Callee[]
     # The globals that the kernels take as inputs (jax_globals.jl), with their Python names here.
     globals = Pair{_JaxGlobal,String}[]
-    used = Set{String}(ProceduresJAX._spelling(n) for n in [[v.name for v in p.variables]; [Procedures.callee_name(c) for c in Procedures.callees(p)]])
+    taken_names = _push_each!(Symbol[v.name for v in p.variables],
+                              Procedures.callee_name(c)::Symbol for c in Procedures.callees(p))
+    used = Set{String}(ProceduresJAX._spelling(n) for n in taken_names)
     for (k, callee) in enumerate(Procedures.callees(p))
         c, use = _unmapped(callee, _CalleeUse((), ()))
         use = uses[c]
@@ -136,8 +138,9 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
                 both ? helpers("_by_arms") * "(_kernel_$k(), _kernel_$k(True))" : "_kernel_$k()")
     end
     print(out, "\n\n", text)
-    JAXSource(String(take!(out)), [JAXFunction(String(name),
-        Pair{String,Any}[[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)]; [n => g.T for (g, n) in globals]],
+    inputs = Pair{String,Any}[_named_type(i, Procedures.type_of(p, n)) for (i, n) in zip(names, p.inputs)]
+    _push_each!(inputs, _named_type(n, g.T) for (g, n) in globals)
+    JAXSource(String(take!(out)), [JAXFunction(String(name), inputs,
         [returns_error ? _named_types("error" => Any) : Pair{String,Any}[];
             Pair{String,Any}[String(f) => Procedures.type_of(p, n) for (f, n) in zip(p.output_names, p.outputs)]])], Dict{Symbol,String}())
 end
