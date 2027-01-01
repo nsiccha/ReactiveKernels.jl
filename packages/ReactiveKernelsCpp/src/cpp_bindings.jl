@@ -720,8 +720,9 @@ function _cpp_r_list!(lines, v, labels, values)
 end
 
 # The R binding of a record-ABI entry: `rk_r_name(inputs)` fills the input
-# record from the list `inputs`, evaluates the entry, and returns the WANT (a list for a tuple or named tuple, an R matrix for a
-# matrix), or a list named by WANT for several WANTs.
+# record from the list `inputs`, evaluates the entry, and returns the WANT (a
+# list for a tuple or named tuple, an R matrix for a matrix), or a list named by
+# WANT for several WANTs.
 function _cpp_r_record_bindings(e::CppEntry)
     name = string(e.name)
     entry = _cpp_c_literal(name)
