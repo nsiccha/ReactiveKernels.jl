@@ -30,6 +30,8 @@ are recorded in the git history only.
   differed only where one operand changes what another one reads.
 - On Julia 1.14, `cpp_source` and `jax_source` pass the field of a name, as in `f(p.a; by = (p = q; 1.0))`,
   as Julia does from 1.14 on: it is read before the keyword is computed. Before 1.14 Julia reads it after.
+- On Julia 1.14, `type_stability_level = :all` again looks into the default of `get!(T, dictionary, key)`
+  where that is a type, and a call that returns a type is no finding.
 
 ## 0.2.512
 
