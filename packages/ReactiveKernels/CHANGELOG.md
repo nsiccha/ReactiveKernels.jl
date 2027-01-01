@@ -46,8 +46,8 @@ are recorded in the git history only.
   the same expression as the call, `r = child(q) .+ q[1]`, in all these forms.
   Give the call a statement of its own there.
 - **Fixed:** a partition accepts the plan that `partition_plan_kernel(spec; …)`
-  computed for its label. Since 0.2.471 the kernel stopped with `labels (1,)
-  differ from the plan's labels`. `partition_plan` and
+  computed for its label. At least since 0.2.476 the kernel stopped with
+  `labels (1,) differ from the plan's labels`. `partition_plan` and
   `partition_plan_kernel(kernel)` were not affected. A plan shares arrays
   with the kernel's stored data, so only read it.
 
