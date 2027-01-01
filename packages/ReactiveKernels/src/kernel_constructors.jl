@@ -241,13 +241,15 @@ end
 # A plain NamedTuple stores Float64 as a DataType, so a call through the
 # field infers Any. Keep the type itself in the field type. Both the recipe
 # and its inlined form read the original value with getfield. A type with
-# free variables cannot parameterize a concrete environment.
+# free variables cannot parameterize a concrete environment. `Core.Typeof(T)`
+# is `Type{T}` before Julia 1.14. From there on a read of a `Type{T}` field no
+# longer tells inference which type it is, and one of `Core.TypeEgal{T}` does.
 _constructor_type_binding(@nospecialize(x)) = x isa Type && !Base.has_free_typevars(x)
 
 Base.@nospecializeinfer function _constructor_environment(@nospecialize(captures::NamedTuple))
     fields = values(captures)
     _any_of(_constructor_type_binding, fields) || return captures
-    types = Any[_constructor_type_binding(x) ? Type{x} : typeof(x) for x in fields]
+    types = Any[_constructor_type_binding(x) ? Core.Typeof(x) : typeof(x) for x in fields]
     _kernel_new_instance(NamedTuple{keys(captures),Tuple{types...}}, fields)
 end
 

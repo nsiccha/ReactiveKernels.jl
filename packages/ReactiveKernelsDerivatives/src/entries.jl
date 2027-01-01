@@ -164,6 +164,8 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
         call!(b, s.f, s.ref, operands; dotted = true, by_entry = true)
     end
     for s in steps
+        # What asks for the type that stands there. In a loop it is asked for the entries that Julia would run.
+        s isa Written && refuse_without_loop("a field without a full type, read inside a function that runs over entries")
         if s isa Statement
             any(a -> is_array(atom_type(cell, a)), s.args) && refuse("an array inside a function that runs over entries")
             chosen && can_throw(cell, s) &&
