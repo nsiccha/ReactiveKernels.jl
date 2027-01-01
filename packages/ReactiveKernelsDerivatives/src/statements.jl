@@ -412,10 +412,14 @@ function spelled(b::Builder, s::Statement, args)
     end
     # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
     is_one_of(s.f, (sum, dot)) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
-    s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP : spelled(b, s.ref), args...)
+    s.dotted || return Expr(:call, is_number(b.types[s.name]) ? in_a_loop(b, s) : spelled(b, s.ref), args...)
     s.f === raised && return called(spelled(b, GlobalRef(Base, :+)), Any[Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3]], true)
-    called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
+    called(in_a_loop(b, s), args, true)
 end
+"The name by which the program calls the function of `s` where a loop may run several entries at a time."
+in_a_loop(b::Builder, s::Statement) = s.f === exp ? NATIVE_EXP :
+    s.f === logistic && eltype(b.types[s.name]) <: Union{Float32,Float64} && !runs_an_own_method(b, logistic, Any[eltype(atom_type(b, only(s.args)))]) ?
+    FLAT_LOGISTIC : spelled(b, s.ref)
 function called(head, args, dotted::Bool)
     dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
@@ -433,7 +437,7 @@ is_cheap(f) = is_one_of(f, (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, 
 
 # Of these the compiler makes a loop that runs several entries at a time. Any other
 # function is called entry by entry.
-is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp))
+is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp, logistic))
 calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
 reads_an_array(f) = f === exp
 # Whether it makes floating-point numbers of the whole numbers in an array.

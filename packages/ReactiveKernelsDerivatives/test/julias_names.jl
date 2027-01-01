@@ -280,6 +280,16 @@ end
     @test verdict(kernel, plain) === :right
     @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), body)) === v
 end
+# A loop calls `flat_logistic` for LogExpFunctions' `logistic`, but not for a method of the author's. The gradient
+# takes such a method apart, and knows nothing of an `exp` inside LogExpFunctions' own.
+@testset "an author's own method for logistic, $what: $line" for (line, v) in (("(y = [1.4, 1.3]; sum(logistic.(y)) * q[1])", :right), ("(y = 1.4; logistic(y) * q[1])", :right),
+        ("sum(logistic.(q)) * q[1]", :refused), ("logistic(q[1]) * q[2]", :refused)), (what, f) in (("logistic", ReactiveKernels.LogExpFunctions.logistic), ("the exp inside", exp))
+    m = a_module()
+    Core.eval(m, :(const logistic = $(ReactiveKernels.LogExpFunctions.logistic)))
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), :x1)) === (f === exp ? v : :right)
+end
 # A loop keeps the arrays of its passes in the columns of a matrix, and the gradient reads such a column through a `view`. The kernel has a `Vector`
 # there, so a method of the author's for a view does not run in it.
 const IN_LOOPS = ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; sum(x))",

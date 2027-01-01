@@ -470,6 +470,8 @@ result_of(value) = value isa Opened ? value.value : value
 "Write the call `f(args...)` of the kernel, or `f.(args...)`, and return its value."
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+    # A gradient's own program, of which the gradient is taken again.
+    f === flat_logistic && return apply!(b, logistic, GlobalRef(RK.LogExpFunctions, :logistic), args, dotted)
     written = written!(b, f, ref, args, dotted; in_the_text)
     keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
     result_of(written)
