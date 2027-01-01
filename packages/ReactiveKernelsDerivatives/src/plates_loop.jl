@@ -44,7 +44,7 @@ function in_one_loop!(value, b::Builder, arrays, base; in_pass = Symbol[])
     end
     array = Ref{Any}(nothing)
     loop!(b, passes, Symbol[], Any[]) do body, k, _
-        body.definitions[k] = AnyOrder(read)
+        body.definitions[k] = AnyOrder(read; computes = !isempty(computed))
         entry = Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in read)
         foreach(x -> entry[x] = entry_behind!(body, x, entry), computed)
         a = value(body, entry)

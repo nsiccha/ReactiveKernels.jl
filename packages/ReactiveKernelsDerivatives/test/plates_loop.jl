@@ -885,6 +885,8 @@ const MEAN_AS_AN_ARRAY = (mean_beside_a_call = MEAN_IN_THE_LOOP.mean_of_three, m
     kernel, q = getglobal(LoopedPlates, name), [0.7, -0.4, 0.9, 1.3, 0.2]
     text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
     @test occursin("add_entry!(", text) == !haskey(MEAN_IN_THE_LOOP, name)
+    # It only reads, and asks for all lengths in front all the same: Julia needs that where the data is bound.
+    haskey(MEAN_IN_THE_LOOP, name) && @test all(occursin(text), ("passes_of(", "entry_at(", "simdloop"))
     for n in (1, 7, 1000)
         check(kernel, q, toy(n, 0.7), data_of(n)...; name = "$name, $n rows", tolerance = 1e-9, js = NODE && name !== :mean_of_other_data)
     end
