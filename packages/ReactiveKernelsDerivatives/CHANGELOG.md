@@ -12,6 +12,12 @@
   refused, as `logistic.(q)` was. C++ now takes a gradient with `tanh`, which was refused
   for the `cosh` in its slope. `log1pexp`, `loglogistic` and a Bernoulli likelihood with
   a logit are as before.
+- The `logistic` of a model in ReactiveKernelsPPL gains too, which is a function of that
+  package. For a growth curve with 10,000 rows, `Normal.(top .* logistic.(rate .* (t .- middle)), sigma)`,
+  the gradient takes 31 instructions per row in place of 111. The value that comes with the
+  gradient can differ there from the kernel's own in the last digit, as the two functions round
+  differently. Any function for which a package defines `ReactiveKernels._metadata_function`
+  to be LogExpFunctions' `logistic` is taken in this way.
 
 ## 0.1.24
 
