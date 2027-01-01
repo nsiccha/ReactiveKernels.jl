@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.513
+
+- On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
+  operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
+  Julia has from 1.14 on: `f(x)` first. They began with `g(x)`, as Julia did before. The result
+  differed only where one operand changes what another one reads.
+
 ## 0.2.512
 
 - On Julia 1.14, `@kernel f(x) =` with its value on the next line works again.
