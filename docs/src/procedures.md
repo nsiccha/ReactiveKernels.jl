@@ -155,23 +155,7 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 
 `packages/ReactiveKernels/test/procedure_table.txt` in the repository lists every order of these transforms against the targets. A test rebuilds it, so it states what holds today. An order that loses something is refused with the reason, such as a cut after `batched` without `at_once`.
 
-[Cut methods and batches](procedure-drivers.md) prints such a driver for Python and JavaScript.
-
-## Printing a method directly
-
-Three printers read a form without going through a kernel. The callees are parameters of what they print.
-
-- `julia_function(procedure)` is an ordinary Julia function.
-- `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
-- After `using ReactiveKernelsJAX`, `ReactiveKernelsJAX.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
-
-```@example methods
-print(Base.remove_linenums!(julia_function(descent)))
-```
-
-`jax_source(procedure)` goes one step further for JAX. It writes the function, the kernels it calls and what they need as one Python module. An open call is filled from `externals = (; name = kernel)`, or stays a Python callable that the caller passes. `static` names the integer inputs that set the size of an array.
-
-`error_sites(procedure)` numbers every failure a method can report, in the order of its text. A target that returns a status uses these numbers.
+[Cut methods and batches](procedure-drivers.md) prints such a driver for Python and JavaScript, and a method as plain Julia, C++ or JAX [without a kernel](procedure-drivers.md#Printing-a-method-directly).
 
 ## One run in reused storage
 
