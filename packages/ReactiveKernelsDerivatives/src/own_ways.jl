@@ -425,7 +425,9 @@ name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_union
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
 function refuse_an_own_way(b::Builder, f, g, types; scalar_sum = false)
     way = own_way(b, f, g, types; scalar_sum)
-    way === nothing && return
+    way === nothing || refuse_a_way(f, way)
+end
+function refuse_a_way(f, way::OwnWay)
     way.f in ways_of(f) && refuse("`", nameof(f), "` runs a method of yours here, which the gradient does not take")
     refuse("`", nameof(f), "` may come to a method of yours for `", name_of(way), "` here, which the gradient does not take")
 end
