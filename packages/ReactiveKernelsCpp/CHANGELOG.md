@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.38
+## 0.1.40
 
 - With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or
   `view(v, idx)` of a vector whose elements are vectors, matrices, tuples or named tuples of
@@ -8,6 +8,22 @@
   took only numbers, vectors of numbers, and tuples of numbers as elements. `reduce(vcat, rows)`
   joins vectors of such elements too. The result holds the same inner arrays, as in Julia, so a
   write into one of them stops the export with a `CppEmissionError`.
+
+## 0.1.39
+
+- `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body
+  assigns, as Julia allows where `local part` stands before the loop. Such a loop runs at least one
+  round, so the local has a value when every path to a `break` assigns it. Before, the export stopped
+  with "read before assignment". It still stops where a `break` can come before the assignment. The
+  `KernelSpec` of a procedure with `peeled_repeat(...; captured, positive = :any)` prints this form.
+
+## 0.1.38
+
+- **Fixed, wrong value without an error:** `cpp_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs. It matters where an operand gives a name another value. From Julia 1.14
+  on, `a` comes before `b`: with `k = 1`, `(k = 2k; k) < (k += 3; k) < 9` compares 2 with 5. Before 1.14, `b` comes
+  first, and a `b` that is a name is read again for the second comparison: in `0 < k < (k = 50; 3) < 9`, 50 is
+  compared with 3. The C++ had read such a name once.
 
 ## 0.1.37
 
