@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.20
+
+- `js_source` translates broadcasts over a `BitMatrix`, the result of a comparison such as
+  `M .> 1`, and reads its size and entries. A `BitMatrix` known while translating becomes a
+  constant of the module, as other arrays do. With this, the gradient of the example model
+  `bones_model` becomes a module.
+
+## 0.1.19
+
+- `js_source` translates more operations on matrices. With them the example models `bones_model`,
+  `gpcm_latent_reg_irt` and `lda` become modules, with their data passed in the call or bound.
+  - `repeat(x, m)` and `repeat(x, m, n)` of a vector, a range or a matrix, and `permutedims(1:n)`.
+  - `plate(eachcol(M))` and `plate(eachrow(M))`. `logsumexp` of such a column or row translates too.
+  - `logsumexp(M; dims)`, and `reduce(op, M; dims, init)` for `+`, `*`, `max` and `min`. Other
+    operators stop, because Julia leaves the order of the calls open.
+  - A matrix times a part of a vector, `A * view(x, a:b)`, and such a part read at several positions.
+  - `M[I]` for a matrix `I` of positions, `similar(M)`, `similar(x, n)`, `M[:, j] .= x` and `x .= 2`.
+  - `collect(0.0:n)` where the start is a whole number written in the source, `Int[f(k) for k in x]`,
+    and a transposed vector or matrix computed from bound data.
+
 ## 0.1.18
 
 - **Fixed:** the module from `js_source` could leave out a call whose value Julia knows ahead

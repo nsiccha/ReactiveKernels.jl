@@ -1632,6 +1632,25 @@ end
         kind === :plain && @test (want, string(alone)) == (want, "SingleMethod(evaluate)")
     end
 end
+# Bound matrices, which all items share, below and beside those that come from the active input.
+@kernel density_of_joined(q::V, X::M) = begin
+    m = exp.(reshape(q, 1, 3))
+    rows = vcat(X, m)
+    blocks = [X X[:, 1:2]; m m[:, 1:2]]
+    beside = hcat(q, X[1, :], exp.(q))
+    lp = sum(abs2, blocks) / 2 + sum(sin.(rows)) + sum(beside[:, 1] .* beside[:, 2] .+ abs2.(beside[:, 3]))
+end
+@testset "a gradient through joined matrices" begin
+    X, q = [1.0 2.0 3.0; 0.5 -1.0 0.25], [0.1i + 0.2s for i in 1:3, s in 1:3]
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:lp, :g),
+        body = [Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    native = ad_value_and_gradient_kernel(density_of_joined, AutoEnzyme(); active = :q, want = :lp)
+    results = (zeros(3), zeros(3, 3))
+    same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(density_of_joined; have = (:q,), want = :lp, bound = (; X)))),
+        ordinary = (; slope = q -> native(q, X)), named = false)
+    e = exp.(q)
+    @test results[2] ≈ e .^ 2 .* [2, 2, 1] .+ cos.(e) .* e .+ X[1, :] .+ 2 .* e .^ 2
+end
 # A child with a gradient that runs with Julia's own arrays, because it asks something itself. Its
 # `Symmetric` stays one for the kernel around.
 @traceable said_by_keyword(; x) = x isa Vector ? 1.0 : 2.0
