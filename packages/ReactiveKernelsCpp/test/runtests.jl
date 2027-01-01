@@ -42,6 +42,7 @@ const FILES = [
     "test_cpp_nested_inputs.jl",
     "test_cpp_categorical_labels.jl",
     "test_cpp_nested_outputs.jl",
+    "test_cpp_held_results.jl",
     "test_cpp_complex_abi.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_comparisons.jl",

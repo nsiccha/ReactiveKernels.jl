@@ -98,12 +98,14 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 // a derivative rule's own passes in the running gradient call, which its entry
 // returns (`rule_failed`). An entry called without a workspace
 // has one of its own for that error alone: `unkept` says that its blocks come
-// from `malloc` and go back to `free`, as for a null workspace. The two words
-// take the place of the lists of the four smallest classes, which no block has:
-// files of other ReactiveKernels versions in one program share this layout.
+// from `malloc` and go back to `free`, as for a null workspace. `held` lists
+// the blocks of the result that `name_hold` keeps for `name_take`, linked as the
+// blocks of a size class are. These words take the place of the lists of the
+// four smallest classes, which no block has: files of other ReactiveKernels
+// versions in one program share this layout.
 struct rk_cpp_workspace {
-  int derivative_error; int unkept;
-  void* unused[4 - 2 * sizeof(int) / sizeof(void*)];
+  int derivative_error; int unkept; void* held;
+  void* unused[3 - 2 * sizeof(int) / sizeof(void*)];
   void* blocks[60]; void* derivative_pool; void (*derivative_pool_destroy)(void*);
 };
 namespace rk_cpp {
@@ -161,19 +163,22 @@ RK_CPP_NOINLINE static inline void workspace_give(void* p, workspace* ws) {
   *reinterpret_cast<void**>(block + sizeof(size_t)) = ws->blocks[c - 4];
   ws->blocks[c - 4] = block;
 }
-// Frees every block a workspace keeps, Enzyme's pool included; it stays usable.
+static inline void workspace_free_list(void*& head) {
+  while (head) {
+    unsigned char* block = static_cast<unsigned char*>(head);
+    head = *reinterpret_cast<void**>(block + sizeof(size_t));
+    std::free(block);
+  }
+}
+// Frees every block a workspace keeps, a held result and Enzyme's pool
+// included; it stays usable.
 static inline void workspace_clear(workspace* ws) {
   if (!ws) return;
   if (ws->derivative_pool_destroy) ws->derivative_pool_destroy(ws->derivative_pool);
   ws->derivative_pool = nullptr;
   ws->derivative_pool_destroy = nullptr;
-  for (void*& head : ws->blocks) {
-    while (head) {
-      unsigned char* block = static_cast<unsigned char*>(head);
-      head = *reinterpret_cast<void**>(block + sizeof(size_t));
-      std::free(block);
-    }
-  }
+  for (void*& head : ws->blocks) workspace_free_list(head);
+  workspace_free_list(ws->held);
 }
 static inline workspace* workspace_new() { return static_cast<workspace*>(std::calloc(1, sizeof(workspace))); }
 static inline void workspace_free(workspace* ws) {
@@ -735,30 +740,33 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); label
     output = _cpp_name!(ctx, :result_data)
     capacity, count = _cpp_name!(ctx, :result_capacity), _cpp_name!(ctx, :result_length)
     result_names = (output, capacity, count)
-    lines = String[]
-    push!(lines, scalar ? "if ($output == nullptr) return 1;" : "if ($count == nullptr) return 1;")
-    push!(lines, "rk_cpp::context rk_context{0, nullptr, rk_workspace};")
-    push!(lines, "auto rk_result_value = $value;")
-    push!(lines, "if (!rk_context.error) {")
     if scalar
-        push!(lines, "  *$output = rk_result_value;")
+        lines = ["if ($output == nullptr) return 1;", "rk_cpp::context rk_context{0, nullptr, rk_workspace};",
+                 "auto rk_result_value = $value;", "if (!rk_context.error) {", "  *$output = rk_result_value;", "}",
+                 "rk_cpp::release(rk_context);", "return rk_context.error;"]
+        functions, hold_prototypes, hold_definitions = "", String[], ""
     else
-        push!(lines, "  const int64_t n = rk_cpp::length(rk_context, rk_result_value);")
-        push!(lines, "  if (rk_context.error) { /* no result is published */ }")
-        push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
-        push!(lines, "  else if (RK_CPP_UNLIKELY($capacity < n || $output == nullptr)) rk_context.error = 6;")
-        push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::in_range_get(rk_result_value, i + 1); *$count = n; }")
+        publish = ["const int64_t n = rk_cpp::length(rk_context, rk_result_value);",
+            "if (rk_context.error) return;",
+            "if ($output == nullptr && $capacity == 0) { *$count = n; return; }",
+            "if (RK_CPP_UNLIKELY($capacity < n || $output == nullptr)) { rk_context.error = 6; return; }",
+            "for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::in_range_get(rk_result_value, i + 1);", "*$count = n;"]
+        input_params = _cpp_entry_params(inputs)
+        outs = ["$(_cpp_type(eltype(result.T)))* $output", "int64_t $capacity", "int64_t* $count"]
+        (; functions, call, hold_prototypes, hold_definitions) = _cpp_array_entry(name,
+            _cpp_portable_body(_cpp_result_type(ctx, result.T, result.owned)), value, publish;
+            inputs = input_params, arguments = _cpp_param_names(input_params), outs,
+            hold_inputs = input_params, hold_outs = [last(outs)], hold_published = ["nullptr", "0", count],
+            checks = ["if ($count == nullptr) return 1;"], take_checks = ["if ($count == nullptr) return 1;"])
+        lines = ["if ($count == nullptr) return 1;"; call]
     end
-    push!(lines, "}")
-    push!(lines, "rk_cpp::release(rk_context);")
-    push!(lines, "return rk_context.error;")
     # The header's prototypes and the definitions are rendered from the one
     # layout: the body is `name_ws`, which takes the caller's workspace
     # (`cpp_entry.jl`), and `name` passes it none.
     params = _cpp_entry_signature(inputs, result.T, result_names)
     prototype = _cpp_ws_prototype(name, params)
     prototypes = join([_cpp_entry_prototype(name, inputs, result.T, result_names); prototype;
-                       _cpp_workspace_prototypes(name)], ";\n")
+                       _cpp_workspace_prototypes(name); hold_prototypes], ";\n")
     entry = ""
     derivatives = Pair{Symbol,String}[]
     if !isempty(ports)
@@ -769,8 +777,9 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); label
     end
     header = _cpp_c_header("", prototypes, name)
     source = "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) *
-        _cpp_separately_rounded(_cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_portable_body(_cpp_helper_text(ctx, lines..., entry)) *
-        "\nextern \"C\" " * prototype * " {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" *
-        _cpp_forward_definition(name, params) * _cpp_workspace_definitions(name) * entry)
+        _cpp_separately_rounded(_cpp_portable_runtime() * _cpp_feature_runtime(ctx) * (scalar ? "" : _cpp_hold_runtime()) *
+        _cpp_portable_body(_cpp_helper_text(ctx, functions, lines..., entry)) * "\n" * functions *
+        "extern \"C\" " * prototype * " {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" *
+        _cpp_forward_definition(name, params) * _cpp_workspace_definitions(name) * hold_definitions * entry)
     CppEntry(Symbol(name), source, inputs, want, result.T, result_names, derivatives, nothing, labels)
 end

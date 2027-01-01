@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.41
+## 0.1.42
 
 - Exported C++ rounds a product before it is added or subtracted, as Julia does, also when it is
   compiled for a processor with fused multiply-add instructions (`-march=native`, arm64). Before,
@@ -13,6 +13,20 @@
 - GCC no longer inlines a printed function into C++ of your own in the same file, because the two
   have different settings. A call costs about 1 ns there, which only a loop over a very small
   function shows.
+
+## 0.1.41
+
+- The R and JavaScript functions from `cpp_r_bindings` and `cpp_wasm_bindings` evaluate the C++ entry
+  once per call. They evaluated it twice at the first call and three times whenever a result was
+  larger than the one before. Write the C++ and the bindings again and compile both to get this.
+  New JavaScript also works with a module that is already compiled: it then allocates the largest
+  sizes so far, so only the first call and results larger than all earlier ones cost more than one
+  evaluation.
+- A portable C++ entry `name` with a vector, matrix or nested result has two more functions for a caller
+  that does not know the sizes: `name_hold` evaluates the entry, writes the sizes and keeps the
+  result in the workspace, and `name_take` copies it into buffers of these sizes. The existing functions
+  behave as before. Bindings refuse two entries whose generated names collide, such as `f` and
+  `f_hold`.
 
 ## 0.1.40
 

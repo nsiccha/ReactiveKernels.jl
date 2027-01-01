@@ -30,7 +30,7 @@ multiply-add instructions (arm64, or x86-64 with `-march=native`), GCC and clang
 merge the two into one operation. `sqrt(a*a - b*b)` with `a == b` is then the root of
 a rounding error instead of 0.
 
-A source from ReactiveKernelsCpp 0.1.41 or later turns this off for its own code and
+A source from ReactiveKernelsCpp 0.1.42 or later turns this off for its own code and
 gives the compiler's setting back at its end, so it needs no flag. C++ of your own in
 the same file, and libraries such as Eigen, are compiled as before. Only GCC no longer
 inlines a function of the source into your own code, which costs about 1 ns per call.

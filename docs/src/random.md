@@ -197,7 +197,7 @@ Folds, uniforms, indices and Bools agree bit for bit across all four, with
 JavaScript, a normal whose uniform lies within 0.425 of 1/2, about 85% of
 them, uses only products, sums and one division, and agrees bit for bit where
 the compiler does not fuse a multiply and an add (JavaScript never fuses). C++
-from ReactiveKernelsCpp 0.1.41 or later turns that off itself. C++ from an older
+from ReactiveKernelsCpp 0.1.42 or later turns that off itself. C++ from an older
 version needs `-ffp-contract=off` when the target has fused multiply-add
 instructions (arm64, or x86-64 with `-march=native`). The other normals also call
 `log` and `sqrt`, whose last bit can differ between math libraries. XLA fuses
