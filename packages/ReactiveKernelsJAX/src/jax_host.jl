@@ -1171,7 +1171,8 @@ function _host_operands(f, ex; fused = false, dotted = false)
 end
 # The places in `ex.args` of its operands, in the order in which Julia evaluates them. With a
 # keyword a call reads last the arguments that are only names (`Emission.call_order`); of these a
-# dotted call reads a field `p.a` with the others, and it takes its keywords after those.
+# dotted call reads a field `p.a` with the others, and it takes its keywords after those. From
+# Julia 1.14 on it also reads the splat `p.a...` with the others.
 function _host_operand_places(ex; dotted = false)
     places = collect(Int, (ex.head === :call ? 2 : 1):length(ex.args))
     of(test) = filter(k -> test(ex.args[k])::Bool, places)
@@ -1180,7 +1181,8 @@ function _host_operand_places(ex; dotted = false)
     keywords, positional = of(a -> Meta.isexpr(a, :kw)), of(a -> !Meta.isexpr(a, (:kw, :parameters)))
     isempty(keywords) && isempty(parameters) && return positional
     if dotted
-        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) || Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
+        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) ||
+            VERSION < v"1.14-" && Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
         return Int[filter(k -> !name(ex.args[k]), positional); keywords; parameters; filter(k -> name(ex.args[k]), positional)]
     end
     listed = Int[positional; keywords]
@@ -6369,6 +6371,37 @@ _host_record_rows!(ctx::_JaxContext, code::AbstractString, @nospecialize(E)) =
         "(" * code * ", " * _jax_field_names_code(E) *
         (_jax_nested_records(Vector{E}) ? ", numbers=True)" : ")") : code
 
+# The value `code` of type `T` as `prepare_data` returns it under `name`, for a type that
+# takes one entry of its dict and is not kept as it is; else `nothing`.
+function _jax_prepared_entry!(ctx::_JaxContext, name::AbstractString, code::AbstractString, @nospecialize(T))
+    mod = ctx.mod
+    if _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
+        return "np.asarray(" * code * ", dtype=" * _host_dtype(eltype(T)) * ")"
+    elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
+        # A prepared integer scalar the functions read only in arithmetic
+        # is traced: a NumPy scalar of its dtype, which `PreparedData`
+        # packs into that dtype's array (`_JaxPreparedScalar`).
+        push!(mod.traced_entries, name)
+        return "np.asarray(" * code * ", dtype=" * _host_dtype(T) * ")[()]"
+    elseif T === Char
+        return "np.uint32(" * code * ")"
+    elseif T isa Type && T <: Integer
+        _host_static_int!(mod)
+        return "StaticInt(" * code * _jax_static_dtype_argument(T) * ")"
+    elseif _host_only(T)
+        # A string or an array of host values: static (`_host_only`).
+        return _host_static_value(mod, code)
+    elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
+        # A record whose integer leaves a use needs while tracing returns
+        # them as `StaticInt`s (`_JaxPreparedRecord`), and its strings
+        # and arrays of host values static (`_host_only`).
+        record = _jax_fresh(ctx, Symbol(name, :_record))
+        _jax_emit!(ctx, record * " = " * code)
+        return _host_static_record(mod, record, T, name)
+    end
+    nothing
+end
+
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged
 # value padded, with its `<name>_lengths`). `types` are the boundary values'
@@ -6541,31 +6574,8 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             outputs = [_jax_fresh(ctx, Symbol(name, isempty(s) ? label : s)) for s in suffixes]
             _jax_emit!(ctx, join(outputs, ", ") * " = " * call)
             append!(entries, (repr(name * s) * ": " * out for (s, out) in _zip(suffixes, outputs)))
-        elseif _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
-            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
-                           _host_dtype(eltype(T)) * ")")
-        elseif _jax_traceable_integer(T) && !(name in mod.static_scalars)
-            # A prepared integer scalar the functions read only in arithmetic
-            # is traced: a NumPy scalar of its dtype, which `PreparedData`
-            # packs into that dtype's array (`_JaxPreparedScalar`).
-            push!(mod.traced_entries, name)
-            push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
-                           _host_dtype(T) * ")[()]")
-        elseif T === Char
-            push!(entries, "\"" * name * "\": np.uint32(" * v.code * ")")
-        elseif T isa Type && T <: Integer
-            _host_static_int!(mod)
-            push!(entries, "\"" * name * "\": StaticInt(" * v.code * _jax_static_dtype_argument(T) * ")")
-        elseif _host_only(T)
-            # A string or an array of host values: static (`_host_only`).
-            push!(entries, "\"" * name * "\": " * _host_static_value(mod, v.code))
-        elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
-            # A record whose integer leaves a use needs while tracing returns
-            # them as `StaticInt`s (`_JaxPreparedRecord`), and its strings
-            # and arrays of host values static (`_host_only`).
-            record = _jax_fresh(ctx, Symbol(name, :_record))
-            _jax_emit!(ctx, record * " = " * v.code)
-            push!(entries, "\"" * name * "\": " * _host_static_record(mod, record, T, name))
+        elseif (entry = _jax_prepared_entry!(ctx, name, v.code, T)) !== nothing
+            push!(entries, "\"" * name * "\": " * entry)
         elseif _jax_record_lengths(T)
             # Vector fields of one length per record: padded columns and the
             # tuple of their lengths (`_jax_record_lengths`).

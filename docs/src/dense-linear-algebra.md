@@ -153,10 +153,6 @@ original product. The solvers can converge to different values or take
 different numbers of steps. Storage grows linearly with the vector length
 for a product like the one above. These calls have no derivative support.
 
-On Julia 1.10 with KrylovKit 0.10.4 the default type audit warns about
-`Vector{Any}` storage used in deep copies and threaded work queues inside
-the solver. With `type_stability = :error` the full audit rejects this kernel.
-
 ## Least squares
 
 `(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.258 and later) solves
