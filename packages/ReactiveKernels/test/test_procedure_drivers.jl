@@ -83,7 +83,12 @@ near(a::NamedTuple, b::NamedTuple) = keys(a) == keys(b) && all(map(near, values(
 near(a, b) = false
 
 function check_js(c, arguments, expected, host)
-    source = string(js_source(KernelSpec(c.procedure)), "\n", js_driver(c; name = :driven), "\n", host,
+    # `RETURNS` declares what the kernel returns, and `run` returns what the driver does.
+    # Without it `js_run` reads the driver's values as they are.
+    kernel = js_source(KernelSpec(c.procedure))
+    @test count("\nexport const RETURNS = ", kernel) == 1
+    kernel = replace(kernel, "\nexport const RETURNS = " => "\nconst RETURNS = ")
+    source = string(kernel, "\n", js_driver(c; name = :driven), "\n", host,
         "\nexport const run = (...given) => driven(kernel, HOST, ...given);\n")
     for (outcome, e) in zip(js_run(source, :run, arguments), expected)
         @test outcome.error === nothing && !outcome.inputs_mutated && near(outcome.value, as_js(e))
@@ -313,9 +318,8 @@ end
                 push!(unprinted, c.procedure.name)
             end
         end
-        # A kernel's input cannot have the name `result`, and `js_source` has no
-        # translation for adding to a slice of a matrix.
-        @test unprinted == [:swaps_at_pair, :binned_at_scale_and_total]
+        # A kernel's input cannot have the name `result`.
+        @test unprinted == [:swaps_at_pair]
     else
         @test_skip "no node on the PATH"
     end
