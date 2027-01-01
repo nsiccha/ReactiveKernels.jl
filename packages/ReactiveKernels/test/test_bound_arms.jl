@@ -586,7 +586,8 @@ end
 # the last data the loop's term would throw.
 costly_log(x) = (COUNTED[] += 1; log(x))
 @kernel arm_with_loop(q::Float64, y::V, n::Int) = begin
-    out = let r = q
+    out = begin
+        r = q
         if n > 0
             for i in eachindex(y)
                 r += q * costly_log(y[i])
