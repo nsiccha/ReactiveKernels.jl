@@ -393,6 +393,62 @@ end
     @test b == STORED(q) == exp.(INNER.y0)
 end
 
+# Interpolated, `$child(q)`, or called through its module, `Mod.child(q)`, a prepared kernel is the
+# one that its name gives: one program, whose results the caller owns.
+@eval @kernel spliced_live(q::Vector{Float64}) = begin; r = $LIVE(q); lp::Float64 = sum(r) + sum(q); end
+@eval @kernel spliced_stored(q::Vector{Float64}) = begin; r = $STORED(q); lp::Float64 = sum(r .* q); end
+@eval @kernel spliced_both(q::Vector{Float64}) = begin; (r, s) = $BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+module Kept
+    import ..STORED, ..BOTH
+    module Inner; import ..STORED; end
+end
+@kernel module_stored(q::Vector{Float64}) = begin; r = Kept.STORED(q); lp::Float64 = sum(r .* q); end
+@kernel inner_stored(q::Vector{Float64}) = begin; r = Kept.Inner.STORED(q); lp::Float64 = sum(r .* q); end
+@kernel module_both(q::Vector{Float64}) = begin; (r, s) = Kept.BOTH(q); lp::Float64 = sum(r .* s) + sum(q); end
+@eval @kernel global_stored(q::Vector{Float64}) = begin; r = $(GlobalRef(Kept, :STORED))(q); lp::Float64 = sum(r .* q); end
+# Here `Kept` is the input, and the call goes through its field.
+struct HasStored; STORED::Function; end
+@kernel input_stored(Kept::HasStored) = begin; r = Kept.STORED(Kept); return r; end
+@testset "an interpolated kernel, or one of a module, gives the program of its name" begin
+    q, backend = [1.0, 0.5], AutoEnzyme(; mode = Enzyme.Reverse, function_annotation = Enzyme.Const)
+    written(kernel) = replace(string(code_expr(prepare(kernel))), r"#\d+" => "#")
+    for (named, spliced) in ((reads_live, spliced_live), (reads_stored, spliced_stored), (reads_both, spliced_both),
+                             (reads_stored, module_stored), (reads_stored, inner_stored), (reads_stored, global_stored), (reads_both, module_both))
+        @test written(spliced) == written(named)
+        f, expected = prepare(spliced; want = (:r, :lp)), prepare(named; want = (:r, :lp))(q)
+        r, lp = f(q)
+        @test (r, lp) == expected
+        fill!(r, NaN)
+        @test f(q) == expected && STORED(q) == exp.(INNER.y0)
+        gradient(kernel) = ad_value_and_gradient_kernel(kernel, backend; active = :q, want = :lp)(q)
+        @test gradient(spliced) == gradient(named)
+    end
+    @test prepare(input_stored)(HasStored(_ -> 7.0)) == 7.0
+end
+
+# Only the plan of a partition is lent. A kernel without a plan port, and one that is prepared
+# while a planner binds its data, give their ordinary results.
+const BUILT = Ref{Any}(nothing)
+@noinline builds(w) = (BUILT[] = prepare(plain_stored; bound = (; y0 = w)); 2 .* w)
+@kernel plain_stored(q::Vector{Float64}, y0::Vector{Float64}) = begin; w::Vector{Float64} = exp.(y0); return w; end
+@kernel weighted_cells(q::Vector{Float64}, w::Vector{Float64}, group::Vector{Int}) = begin
+    v::Vector{Float64} = builds(w)
+    dens = plate(q[group], v) do a, b
+        a * b
+    end
+    return dens
+end
+@testset "a kernel prepared as a planner still owns its ordinary results" begin
+    q, w, group = [1.0, 0.5], [0.5, 1.5, 0.25], [1, 1, 2]
+    spec = plate_partition(weighted_cells, :dens; by = :group, index = :label, plan = :plan)
+    partition_plan_kernel(spec; have = (:q, :w, :group, :label, :plan), want = :partition_total, bound = (; w, group))
+    for f in (partition_plan_kernel(plain_stored; bound = (; y0 = w)), BUILT[])
+        @test f(q) == exp.(w)
+        fill!(f(q), NaN)
+        @test f(q) == exp.(w)
+    end
+end
+
 @kernel counts_hidden(q::Vector{Float64}, y0::Vector{Float64}, none::Tuple) = begin
     w = exp.(y0)
     same_kw = repeat(w; inner = nothing, outer = nothing)

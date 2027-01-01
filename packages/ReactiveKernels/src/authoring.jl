@@ -2551,11 +2551,12 @@ end
 # path, so argument lifting and child-value lifting have one graph boundary.
 # `scoped` are the names the enclosing loops, generators, closures and `let`
 # blocks bind: a callee one of them names is that value, as in Julia, and
-# never the module's graph of the same name.
+# never the module's graph of the same name. So is `Mod.child` where one of them, or a
+# caller port, is named `Mod`.
 function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
-    callee isa Symbol && (callee in locals || callee in scoped) && return nothing
+    (_native_callee_shadowed(callee, locals) || _native_callee_shadowed(callee, scoped)) && return nothing
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated === nothing ?
         (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing) : generated
@@ -3135,11 +3136,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # application.  Resolve the object and endpoint while the macro expands,
     # retarget its implicit owner signature to the caller ports, and let the
     # established nested-KernelSpec splicer clone the complete endpoint graph.
+    # An input or a local name hides an object of its name, as in Julia.
     if ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
+        hidden(object) = _native_callee_shadowed(object, locals) || _native_callee_shadowed(object, scoped)
         if callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
                 callee.args[2] isa QuoteNode && !(callee.args[1] isa Expr &&
-                callee.args[1].head === :call) && !(_symbol_in(callee.args[1], scoped))
+                callee.args[1].head === :call) && !hidden(callee.args[1])
             object = _kernel_resolve_binding(mod, callee.args[1])
             name = callee.args[2].value
             if object isa Union{KernelObjectSpec,_KernelObjectSkeleton} &&
@@ -3158,7 +3161,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         end
         if callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[1] isa Expr && callee.args[1].head === :call &&
-           callee.args[2] isa QuoteNode && !(_symbol_in(callee.args[1].args[1], scoped))
+           callee.args[2] isa QuoteNode && !hidden(callee.args[1].args[1])
             constructor = callee.args[1]
             object = _kernel_resolve_binding(mod, constructor.args[1])
             endpoint_name = callee.args[2].value
@@ -6222,7 +6225,8 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
     if rhs isa Expr && rhs.head === :call && !isempty(rhs.args)
         callee = rhs.args[1]
         args = rhs.args[2:end]
-        callee_is_port = callee isa Symbol && callee in known
+        # Also `Mod.child` where `Mod` names a port: the call goes through that value.
+        callee_is_port = _native_callee_shadowed(callee, known)
         generated_spec = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
         resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
                    _kernel_resolve_binding(mod, callee) : generated_spec
@@ -6244,7 +6248,11 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
             _runtime_expansion() !== nothing && return resolved
             return generated_spec === nothing ? callee : generated_spec
         end
-        if callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
+        # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
+        # that kernel, as its name alone would be. As the source of a call they hid its program
+        # and its stored arrays from the caller.
+        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
+        if (named || callee isa PreparedKernel || resolved isa PreparedKernel) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&
            length(args) == length(deps) &&
@@ -6945,7 +6953,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     callee = rhs.args[1]
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated isa KernelSpec ? generated :
-           (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing)
+           (mod isa Module && !_native_callee_shadowed(callee, known) ? _kernel_resolve_binding(mod, callee) : nothing)
     spec isa KernelSpec || return deps
     signature = getfield(spec, :call_signature)
     signature isa _KernelEndpointCallSignature || return deps
