@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.527
+
+- On Julia 1.13 and later, a `plate` that reads the entries of a matrix many times, as in
+  `event[j] ? log(p[j, 2]) : log1p(-p[j, 2])` for many events, computes each logarithm, `exp` or
+  softplus of an entry once again, as on Julia 1.10 to 1.12. For one column of a matrix it was
+  computed at every read. For whole matrices it was computed for every entry, also where only a few
+  are read. Values were right in both cases.
+
 ## 0.2.526
 
 - On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
