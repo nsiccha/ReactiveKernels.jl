@@ -6,9 +6,10 @@
   log density of a normal law, the gradient now computes the mean of each row in the
   loop that uses it, and adds up the slopes of `a` and `b` there. It used to keep the
   means and their slopes in two arrays and to go over the rows once more for each sum.
-  A scale of each row, as in `s .* z`, is computed there in the same way. This is done
-  for 64-bit means and scales made of sums, differences, products and quotients, of
-  together at most four columns of data, that nothing else reads. Where slopes nearly
+  This is done for 64-bit means made of sums, differences, products and quotients, of
+  at most four columns of data, that nothing else reads, and only if the cells are
+  arithmetic alone. The arrays stay where a cell calls a function, such as `loggamma` in
+  a Poisson law, `log` for a scale of its own, or `exp`. Where slopes nearly
   cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.498, which
   prepares such a loop with bound data for reusable storage.
 

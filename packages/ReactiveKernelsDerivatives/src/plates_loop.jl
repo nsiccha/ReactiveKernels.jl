@@ -48,6 +48,7 @@ function in_one_loop!(value, b::Builder, arrays, base; in_pass = Symbol[])
         entry = Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in read)
         foreach(x -> entry[x] = entry_behind!(body, x, entry), computed)
         a = value(body, entry)
+        isempty(computed) || is_arithmetic_alone(body.steps) || refuse("a mean that is computed beside a call of a function")
         T = atom_type(body, a)
         T <: AbstractFloat && isconcretetype(T) || refuse("a plate whose cells give a ", T)
         # The array is made before the loop, by the time its entries' type is known.
@@ -64,6 +65,24 @@ end
 # into an array, and those of `a` and `b` are sums over it: several passes over the rows, where
 # the density makes one. If the pass computes its entry of `mean` itself, the gradient flows
 # into numbers alone, and the loop adds up their slopes as it goes.
+# This pays where a row is arithmetic alone. Where it calls a function the array stays. Timed in turns on a
+# loaded Zen 5 with Julia 1.12, six copies of each program, at 1,000 and at 10,000 rows, one loop took 0.62 and 0.47
+# times as long for a normal law, but 1.07 and 1.02 times for a Poisson law (`loggamma`), with three columns 1.24 and
+# 1.05 times. With a scale for each row (`log`) it took 1.04 and 0.98 times, with an `exp` in a branch 1.10 and 0.98.
+# A student t law (`log1p`) took 0.38 times: its program with the array is slow for a reason that is not known yet.
+
+"""
+Whether the `steps` of a pass are arithmetic alone, also in their branches. What is not known here counts as a call
+of a function, and so do `exp` and `sqrt`.
+"""
+function is_arithmetic_alone(steps)
+    alone = true
+    each_step(steps) do s
+        s isa Statement || return
+        alone &= is_arithmetic(s.f) && !is_one_of(s.f, (exp, sqrt)) || s.f === getindex || s.f === (^) && last(s.args) isa Integer
+    end
+    alone
+end
 
 "How many times the steps of `b` read `x`."
 reads_of(b::Builder, x::Symbol) = (uses = Dict{Symbol,Int}(); foreach(s -> count_names!(uses, s), b.steps); get(uses, x, 0))
@@ -71,7 +90,8 @@ reads_of(b::Builder, x::Symbol) = (uses = Dict{Symbol,Int}(); foreach(s -> count
 """
 The arrays among the `inputs` of the plate `r` whose entries its loop may compute itself. They
 are made of sums, differences, products and quotients of data and of numbers that the gradient
-flows through, and nothing but this plate reads them. In 32 bits the array stays: a running sum
+flows through, and nothing but this plate reads them. The loop takes them only if its cells are
+arithmetic alone (`is_arithmetic_alone`). In 32 bits the array stays: a running sum
 of the slopes has fewer digits than the `sum` over an array of them. Behind them are at most
 `COLUMNS_IN_A_PASS` arrays of data.
 """

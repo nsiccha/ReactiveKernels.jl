@@ -639,6 +639,15 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# A row calls a function, here and for its `log` in `mean_and_scale`: the mean stays an array.
+@kernel mean_beside_a_call(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* a .- q[3] .* b
+    cells = plate(y, mean, s) do yi, m, sd
+        yi > 0 ? -log1p(((yi - m) / sd)^2) : -((yi - m) / sd)^2 / 2
+    end
+    lp::Float64 = sum(cells) + q[4]
+end
 @kernel mean_read_twice(q::V, y::V, a::V, b::V) = begin
     s::Float64 = exp(q[5])
     mean = q[1] .+ q[2] .* a .+ q[3] .* b
@@ -868,9 +877,9 @@ end # module
 end
 # A loop that computes its entry of the mean writes no slope for each row: the gradient flows into numbers alone.
 const MEAN_IN_THE_LOOP = (mean_of_three = n -> (toy(n, 0.4), toy(n, 0.1)), mean_in_front = n -> (toy(n, 0.4), toy(n, 0.1)), mean_in_parts = n -> (toy(n, 0.4), toy(n, 0.1)),
-    mean_of_other_data = n -> ([i % 7 for i in 1:n], Float32.(toy(n, 0.1)), toy(n, 0.4), [2.0]), mean_of_four = n -> ntuple(j -> toy(n, 0.1j), 4),
-    mean_and_scale = n -> (toy(n, 0.4), 0.5 .+ toy(n, 0.1) .^ 2))
-const MEAN_AS_AN_ARRAY = (mean_read_twice = MEAN_IN_THE_LOOP.mean_of_three, part_read_twice = MEAN_IN_THE_LOOP.mean_of_three,
+    mean_of_other_data = n -> ([i % 7 for i in 1:n], Float32.(toy(n, 0.1)), toy(n, 0.4), [2.0]), mean_of_four = n -> ntuple(j -> toy(n, 0.1j), 4))
+const MEAN_AS_AN_ARRAY = (mean_beside_a_call = MEAN_IN_THE_LOOP.mean_of_three, mean_read_twice = MEAN_IN_THE_LOOP.mean_of_three,
+    part_read_twice = MEAN_IN_THE_LOOP.mean_of_three, mean_and_scale = n -> (toy(n, 0.4), 0.5 .+ toy(n, 0.1) .^ 2),
     mean_by_group = n -> ([mod1(i, 3) for i in 1:n], toy(n, 0.4)), mean_with_exp = MEAN_IN_THE_LOOP.mean_of_three, mean_of_five = n -> ntuple(j -> toy(n, 0.1j), 5))
 @testset "the mean of each row: $name" for (name, data_of) in pairs(merge(MEAN_IN_THE_LOOP, MEAN_AS_AN_ARRAY))
     kernel, q = getglobal(LoopedPlates, name), [0.7, -0.4, 0.9, 1.3, 0.2]
