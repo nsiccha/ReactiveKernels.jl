@@ -5,6 +5,7 @@ module ProcedureDeviceMadeTests
 
 using ReactiveKernels
 using ReactiveKernels.Procedures
+using LinearAlgebra: LowerTriangular, UnitUpperTriangular
 using Test
 
 @kernel literal(a::Float64, n::Int) = begin
@@ -142,5 +143,60 @@ end
 @testset "a bound function whose name the code also gives to something else" begin
     kernel = bound(:(out = f(a, n, 8.0) .+ sum(f -> 2f, 1:n)); f = shifted)
     @test prepare_nonallocating(method(:bound, kernel))(1.5, 3) == prepare(kernel; want = :out)(1.5, 3) == shifted(1.5, 3, 20.0)
+end
+
+# Matrices below and beside each other: each may have a type of its own.
+stacked(a, b) = vcat(a, b)
+@kernel joined_matrices(x::Vector{Float64}, z::Matrix{Float64}) = begin
+    m = exp.(z .* x[1])
+    blocks = [m z; z[1:1, :] 2 .* m[1:1, :]; m m]
+    typed = Float64[z; m; true .* z]
+    turned = vcat(z', m', view(m, :, 1:2)', transpose(z .+ 1))
+    beside = hcat(x, m, 1:length(x), z, LowerTriangular(m * m'), UnitUpperTriangular(z * z'))
+    # A turned vector, whose product with a vector is a number.
+    product = hcat(x', 2.0, m[1, :]') * vcat(x, 0.5, z[1, :])
+    called = stacked(z, m)
+    empty = vcat(z[1:0, :], hcat(m, m[:, 1:0]))
+    out = (; blocks, typed, turned, beside, product, called, empty)
+end
+matrix_method(kernel) = Procedure(:matrices; inputs = [:x => Vector{Float64}, :z => Matrix{Float64}], outputs = (:out,),
+    body = [Call(:out, KernelCallee(kernel; want = :out), (:x, :z))])
+@testset "joined matrices" begin
+    held, native = prepare_nonallocating(matrix_method(joined_matrices)), prepare(joined_matrices; want = :out)
+    for given in (([0.5, -1.0], [1.0 2.0 3.0; 4.0 5.0 6.0]), ([0.25], [0.5 1.5;]))
+        got, expected = held(given...), native(given...)
+        @test keys(got) == keys(expected) && all(size(got[k]) == size(expected[k]) && collect(got[k]) ≈ collect(expected[k]) for k in keys(got) if k !== :product)
+        @test got.product ≈ expected.product && got.product isa Float64
+        bytes_with(held, given)
+        @test bytes_with(held, given) == 0
+    end
+end
+@eval @kernel many_matrices(x::Vector{Float64}, z::Matrix{Float64}) = begin
+    m = z .+ x[1]
+    below = vcat($((isodd(k) ? :m : :z for k in 1:35)...))
+    beside = hcat($((isodd(k) ? :m : :z for k in 1:35)...))
+    out = (; below, beside)
+end
+@kernel wrong_below(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = vcat(exp.(z), z[:, 1:1]); end
+@kernel wrong_beside(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = hcat(exp.(z), z[1:1, :]); end
+@kernel wrong_blocks(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = [z z; exp.(z) z[:, 1:1]]; end
+@kernel caught_sizes(x::Vector{Float64}, z::Matrix{Float64}) = begin
+    out = try
+        sum(vcat(exp.(z), z[:, 1:1]))
+    catch e
+        e isa DimensionMismatch ? x[1] : 0.0
+    end
+end
+@testset "more joined matrices than Julia splats, and sizes that do not fit" begin
+    x, z = [0.5, -1.0], [1.0 2.0; 4.0 5.0]
+    held = prepare_nonallocating(matrix_method(many_matrices))
+    @test map(collect, held(x, z)) == prepare(many_matrices; want = :out)(x, z)
+    bytes_with(held, (x, z))
+    @test bytes_with(held, (x, z)) == 0
+    for kernel in (wrong_below, wrong_beside, wrong_blocks)
+        @test_throws DimensionMismatch prepare(kernel; want = :out)(x, z)
+        @test_throws DimensionMismatch prepare_nonallocating(matrix_method(kernel))(x, z)
+    end
+    @test prepare_nonallocating(matrix_method(caught_sizes))(x, z) == prepare(caught_sizes; want = :out)(x, z) == 0.5
 end
 end
