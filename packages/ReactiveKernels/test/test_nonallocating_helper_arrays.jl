@@ -1036,6 +1036,86 @@ end
     @test_throws DomainError prepare_nonallocating(ha_method_power_kernel, [2, 3])([2, 3])
 end
 
+# --- integer exponents -------------------------------------------------------
+
+# Julia lowers `x^-1` to `literal_pow`, which gives a float. With `p = -1` it lowers `x^p`
+# to `^`, which for a whole number gives a whole number or throws.
+const ha_power_alias = ^
+@traceable ha_power(x, p) = x[1]^p
+@traceable ha_power_local(x) = (p = -1; x[1]^p)
+@traceable ha_power_pair(x) = ((a, p) = (x[1], -1); a^p)
+@traceable ha_power_inner(x, p) = 2 * ha_power(x, p)
+@traceable ha_power_arm(x, p) = x[1] == 0 ? 1 : x[1]^p
+@traceable ha_power_renamed(x) = ha_power_alias(x[1], -1)
+@traceable ha_power_qualified(x) = Base.:^(x[1], -1)
+@traceable ha_power_passed(g, x) = g(x[1], -1)
+@traceable ha_power_dotted(x, p) = x .^ p
+@traceable ha_power_dotted_local(x) = (p = -1; 1 .+ x .^ p)
+@traceable ha_power_scaled(x, p) = x[1]^p .* x
+@traceable function ha_power_loop(x, p)
+    out, kept = zeros(length(x)), zeros(length(x))
+    for i in 1:length(x)
+        out[i] = ha_power(x, p) + x[i]^p
+        kept[i] = out[i]
+    end
+    kept
+end
+# The source writes the integer in these.
+@traceable ha_power_written(x) = x[1]^-1
+@traceable ha_power_square(x) = x[1]^2
+@traceable ha_power_written_dotted(x) = x .^ -1
+@traceable ha_power_written_filled(x) = fill(x[1]^-1, 3)
+@traceable ha_power_written_scaled(x) = x[1]^-1 .* x
+
+const HA_POWER_CALLS = (
+    :(ha_power(x, -1)), :(ha_power(x, 2)), :(ha_power(x, 0)), :(ha_power_local(x)), :(ha_power_pair(x)),
+    :(ha_power_inner(x, -1)), :(ha_power_arm(x, -1)), :(ha_power_renamed(x)), :(ha_power_qualified(x)),
+    :(ha_power_passed(^, x)), :(ha_power_dotted(x, -1)), :(ha_power_dotted(x, 2)), :(ha_power_dotted_local(x)),
+    :(ha_power_scaled(x, -1)), :(ha_power_loop(x, -1)), :(ha_power_written(x)), :(ha_power_square(x)),
+    :(ha_power_written_dotted(x)), :(ha_power_written_filled(x)), :(ha_power_written_scaled(x)),
+    :(x[1]^-1), :(fill(x[1]^-1, 3)))
+for (k, call) in pairs(HA_POWER_CALLS)
+    @eval @kernel $(Symbol(:ha_power_kernel_, k))(x::Vector{Int}) = begin
+        y = $call
+    end
+    @eval $(Symbol(:ha_power_plain_, k))(x) = $call
+end
+# The value and its type, or the type of the error.
+ha_power_outcome(f, x) = try
+    y = f(x)
+    (typeof(y), copy(y))
+catch err
+    typeof(err)
+end
+# The axis of a sum has to be known before the call.
+@traceable ha_power_axis(x, d) = sum(x .* x'; dims = d)
+@traceable ha_power_axis_local(x) = (d = 1; sum(x .* x'; dims = d))
+@kernel ha_power_axis_kernel(x::Vector{Float64}) = begin
+    y = ha_power_axis(x, 1)
+end
+@kernel ha_power_axis_local_kernel(x::Vector{Float64}) = begin
+    y = ha_power_axis_local(x)
+end
+
+@testset "a name for an integer exponent is no literal power" begin
+    @test ha_power_outcome(ha_power_plain_1, [2, 3]) === DomainError
+    @test ha_power_outcome(ha_power_plain_1, [1, 1]) === (Int, 1)
+    @test ha_power_outcome(ha_power_written, [2, 3]) === (Float64, 0.5)
+    @testset "$call" for (k, call) in pairs(HA_POWER_CALLS)
+        f = getfield(@__MODULE__, Symbol(:ha_power_plain_, k))
+        kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_power_kernel_, k)))
+        for x in ([2, 3], [1, -1], [4, 5, 6], [2, 3])
+            @test isequal(ha_power_outcome(kept, x), ha_power_outcome(f, x))
+        end
+    end
+    x = [1.0, 2.0, 4.0]
+    for spec in (ha_power_axis_kernel, ha_power_axis_local_kernel)
+        kept = prepare_nonallocating(spec, x)
+        @test kept(x) == [7.0 14.0 28.0]
+        @test ha_allocations(kept, (x,)) == 0
+    end
+end
+
 # Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only
 # when the kernel is called, and a parameter without a value.
 @traceable ha_parameter_symbol(::Val{S}, x, m = S) where {S} = m === :neg ? -x[1] : x[1]

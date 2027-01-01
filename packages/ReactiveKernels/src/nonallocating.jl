@@ -2044,10 +2044,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     decomposed = _decompose_arguments(ctx, rawargs; dotted)
     decomposed === nothing && return nothing
     args, types = decomposed
+    f === (^) && _name_exponent!(ctx, callee, rawargs, args)
     BT = dotted === nothing ? nothing : types[dotted]
     _gives_one_result(BT) && return nothing
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
-    T = _static_type(f, types...)
+    # `n^-1` of an integer `n` is a float, and `n^p` is not.
+    T = _kernel_literal_power(fref, args) ?
+        _static_type(Base.literal_pow, _nonalloc_constant_type(f), first(types), Val{last(args)}) :
+        _static_type(f, types...)
     if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
         op = _scalar_array_op(f, types)
         if op !== nothing
@@ -2164,6 +2168,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     # A call without a destination-passing method returns its own result,
     # which may alias an argument: run it inline, never as a cache step.
     (Expr(:call, fref, args...), T)
+end
+
+# Julia calls `literal_pow` for an integer exponent that the source writes, as in `x^-1`, and
+# `^` for a name that holds one, as in `x^p` with `p = -1`. A name of a helper can stand for
+# the integer itself here. The call then gets a name again, or Julia would take it for `x^-1`.
+function _name_exponent!(ctx::_FusedDecomposition, callee, rawargs, args)
+    length(args) == 2 && args[2] isa Int && !_kernel_literal_power(callee, rawargs) || return
+    name = gensym(:exponent)
+    push!(ctx.stmts, Expr(:(=), name, args[2]))
+    args[2] = name
+    nothing
 end
 
 # The operands of `zeros` and `ones` with sizes given as a tuple

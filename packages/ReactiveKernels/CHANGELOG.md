@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.525
+
+- **Fixed:** in a `@traceable` helper, `prepare_nonallocating` computed `x[1]^p` as the literal
+  power `x[1]^-1` where `p` stood for the integer `-1`, as an argument `f(x, -1)` or a local
+  `p = -1`. Julia calls `^` there, so with `x = [2, 3]` the kernel gave `0.5` and now throws
+  Julia's `DomainError`. The same held for `Base.:^(x[1], -1)` and for `^` under another name.
+  `x[1]^-1` in the source is still the literal power.
+- **Fixed:** an array made from a literal power of an integer, such as `fill(x[1]^-1, 3)` or
+  `x[1]^-1 .* x`, no longer throws an `InexactError` in a kernel of `prepare_nonallocating`.
+
 ## 0.2.524
 
 - **Fixed, false warning:** preparing a program that calls
