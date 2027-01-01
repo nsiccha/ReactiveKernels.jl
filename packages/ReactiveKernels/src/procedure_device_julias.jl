@@ -439,16 +439,18 @@ function _made_here(x, code, nargs, given = false, seen = Int[])
     f === zeros || f === Core.Box && length(x.args) == 1 ||
         (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
         (f === reshape || f === vec) && length(x.args) > 1 && made(x.args[2]) ||
-        f === Base.materialize && length(x.args) == 2 && _dotted_arithmetic(x.args[2], code) ||
+        (f === Base.materialize || f === _native_broadcast_materialize) && length(x.args) == 2 && _dotted_arithmetic(x.args[2], code) ||
         f === Core.typeassert && made(x.args[2]) ||
         f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && made(x.args[3])
 end
 # Whether `x` is `a .* b` or the like. Its value is a new array for any arrays `a` and `b`. Another
-# dotted call can return what a `Ref` holds, as `identity.(Ref(a))` and `(*).(Ref(a))` do.
+# dotted call can return what a `Ref` holds, as `identity.(Ref(a))` and `(*).(Ref(a))` do. In a
+# function with the mark `@traceable` the package's own functions stand for Julia's.
 function _dotted_arithmetic(x, code)
     x isa Core.SSAValue && (x = code[x.id])
-    Meta.isexpr(x, :call) && length(x.args) > 3 && _fixed(x.args[1], code) === Base.broadcasted || return false
-    f = _fixed(x.args[2], code)
+    Meta.isexpr(x, :call) && length(x.args) > 3 || return false
+    makes, f = _fixed(x.args[1], code), _fixed(x.args[2], code)
+    makes === Base.broadcasted || makes === _native_broadcasted || return false
     f === (+) || f === (-) || f === (*) || f === (/)
 end
 # Julia 1.12 reads a global in a statement of its own.

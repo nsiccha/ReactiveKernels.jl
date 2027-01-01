@@ -443,6 +443,9 @@ function dotted_columns(x)
     end
     total
 end
+# The mark gives the dotted calls of a function other names.
+@traceable marked_entries(x) = (y::V = x .* 2; z = vec(y .+ 1); y[1] = 7.0; z[1] = y[2]; z)
+@traceable marked_identity(x) = (y::V = identity.(Ref(x)); y[1] = 7.0; y)
 # Any other dotted call can give back what a `Ref` holds, and a `reshape` the entries of the argument.
 dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
 dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
@@ -482,9 +485,9 @@ end
     @test writes(separate_declaration)
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
-    @test !writes(dotted_entries) && !writes(dotted_columns)
+    @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
     @test writes(first_zero!) && !writes(zeroed_entries)
-    for f in (zeroed_argument, zeroed_row, zeroed_later, zeroed_rows, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
+    for f in (zeroed_argument, zeroed_row, zeroed_later, zeroed_rows, marked_identity, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
         @test writes(f)
     end
     for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())
