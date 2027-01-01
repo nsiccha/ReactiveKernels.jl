@@ -116,6 +116,19 @@ Values and derivatives agree with the per-row plate to rounding. Binding can
 improve accuracy when a large common offset in the response and the location
 would otherwise cost digits in each residual.
 
+In two cases that rounding is visible:
+
+- **Nearly dependent columns.** With an intercept beside the calendar years
+  2024 to 2025, values and derivatives from the statistics keep about 11
+  correct digits, and with two columns that differ by `1e-8` of their size
+  about 7. `bound_statistics = false` reads the rows, which can keep up to
+  two digits more.
+- **A scale below about `1e-13` of the largest term of the mean.** With a few
+  hundred rows, rounding can then change the log density by 0.01 or more.
+  Binding rounds an offset or a computed column, such as `x / 3` in
+  `a .+ (b / 3) .* x`, once per row, and the per-row plate rounds the mean in
+  each call, so the two can differ. In general neither is more accurate.
+
 The live vector can itself be computed. For example, `X * (s .* z)` and
 `w = s .* z` followed by `X * w` use the same eligibility checks. Only the
 design and observations are bound. The product `s .* z` still runs on each
@@ -155,12 +168,6 @@ example at a scale of zero.
 Per-row and per-cell queries use the original plate. To keep that evaluation
 for all bindings, pass `bound_statistics = false` to preparation or set it
 under `[ReactiveKernels]` in the project's `LocalPreferences.toml`.
-
-For a mean such as `a .+ (b / 3) .* x`, binding stores the column `x / 3`
-rounded to Float64, while the per-row evaluation divides `b` first. With a
-few thousand rows, the difference in the log density reaches 0.01 only when
-the scale is below about 1e-13 of the largest term of the mean. Use
-`bound_statistics = false` for such data.
 
 ### Sparse matrices and lazy products
 
