@@ -507,8 +507,8 @@ end
     raw = RK.KernelSpec(graph, Dict{Symbol,Value}(:total => total), [:total], Symbol[], [:total])
     stored = RK._build_program_kept(compose(raw, raw), copied, IdDict{Any,Nothing}())
     plain = recipe(RK._build_memo_copy(stored))
-    @test plain.cse_key[2] === plain.op
-    @test plain.cse_key[2] !== recipe(stored.spec).op
+    @test plain.cse_key[2].value === plain.op
+    @test plain.cse_key[2].value !== recipe(stored.spec).op
 end
 
 @testset "a staged declaration reads a changed type binding" begin

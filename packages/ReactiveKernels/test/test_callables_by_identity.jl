@@ -109,6 +109,50 @@ end
     @test ASKED[] == 0
 end
 
+# A kernel that another one calls is copied into it, and there two calls with one key
+# are one call. These callables call themselves equal and compute different values. The
+# keys are compared while `@kernel` defines the caller, so the count starts before that.
+struct Shift <: Function
+    by::Float64
+end
+(s::Shift)(x) = x + s.by
+Base.:(==)(::Shift, ::Shift) = (ASKED[] += 1; true)
+Base.hash(::Shift, h::UInt) = (ASKED[] += 1; hash(:Shift, h))
+struct Tenfold <: Function end
+(::Tenfold)(x) = 10x
+@equals(Tenfold, sin)
+const up, down, tenfold = Shift(1.0), Shift(-1.0), Tenfold()
+const ASKED_BEFORE = ASKED[]
+@kernel shifts(x::Float64) = begin; a::Float64 = up(x); b::Float64 = down(x); y::Float64 = a - 10b; end
+@kernel beside_sin(x::Float64) = begin; a::Float64 = sin(x); b::Float64 = tenfold(x); y::Float64 = a - 10b; end
+@kernel goes_up(x::Float64) = begin; y::Float64 = up(x); end
+@kernel goes_down(x::Float64) = begin; y::Float64 = down(x); end
+@kernel untyped_up(x::Float64) = begin; a = up(x); y::Float64 = 2a; end
+@kernel calls_shifts(x::Float64) = begin; y::Float64 = shifts(x); end
+@kernel calls_beside_sin(x::Float64) = begin; y::Float64 = beside_sin(x); end
+@kernel calls_both(x::Float64) = begin; a::Float64 = goes_up(x); b::Float64 = goes_down(x); y::Float64 = a - 10b; end
+@kernel calls_untyped(x::Float64) = begin; a::Float64 = untyped_up(x); b::Float64 = goes_down(x); y::Float64 = a - 10b; end
+@kernel calls_twice(x::Float64) = begin; a::Float64 = goes_up(x); b::Float64 = goes_up(x); y::Float64 = a - 10b; end
+const ASKED_BY_DEFINITIONS = ASKED[] - ASKED_BEFORE
+@testset "calls of callables that call themselves equal stay apart" begin
+    @test ASKED_BY_DEFINITIONS == 0
+    ASKED[] = 0
+    for (kernel, f) in ((calls_shifts, x -> (x + 1) - 10 * (x - 1)), (calls_beside_sin, x -> sin(x) - 100x),
+            (calls_both, x -> (x + 1) - 10 * (x - 1)), (calls_untyped, x -> 2 * (x + 1) - 10 * (x - 1)),
+            (calls_twice, x -> -9 * (x + 1)))
+        @test prepare(kernel)(0.7) ≈ f(0.7)
+        @test prepare_nonallocating(kernel, 0.7)(0.7) ≈ f(0.7)
+    end
+    # The same callable twice is still one call.
+    calls(kernel, f) = count(r -> ReactiveKernels._kernel_operation_identity(r) === f, kernel.graph.recipes)
+    @test calls(calls_twice, up) == 1
+    @test calls(calls_both, up) == calls(calls_both, down) == 1
+    same(a, b) = ReactiveKernels._kernel_same_operation(a, b)
+    @test same(up, Shift(1.0)) && !same(up, down) && !same(sin, tenfold)
+    @test same(Vector{T} where T<:Real, Vector{S} where S<:Real)
+    @test ASKED[] == 0
+end
+
 @testset "a lookup by identity asks nothing of the callable" begin
     ASKED[] = 0
     for items in ((*, +), Any[*, +])

@@ -650,6 +650,14 @@ function _kernel_operation_identity(recipe::Recipe)
     call_identity === nothing ? op : getfield(call_identity, 1)
 end
 
+# The callable of an exact call or a raw operation in a key that graph assembly
+# makes. Julia compares this struct by `===` and hashes it by `objectid`. The
+# callable itself would be asked by its author's `==` and `hash`, and two that
+# call themselves equal can still compute different values.
+struct _ByIdentity
+    value::Any
+end
+
 # Provenance CSE key assigned when a child recipe is cloned into a parent
 # graph (nested-spec splice and merge/compose). An explicit `cse_key` always
 # wins and effectful recipes keep `nothing` (`add!` never CSE-merges those).
@@ -658,10 +666,10 @@ end
 # (`_KernelProvenanceKey`), except exact calls retained through lowering.
 # Those calls, like raw operations, key on callable identity, cost and output
 # types, and on the lowering mode (whether the recipe is pure).
-# Every other operation keys on
-# `(op, cost, output types)` so that repeated splices of the same pure call
-# merge instead of manufacturing one alternative producer per call site (the
-# planner's exact search is exponential in the number of such producers).
+# Every other operation keys on `(op, cost, output types)`, the operation by
+# identity (`_ByIdentity`), so that repeated splices of the same pure call merge
+# instead of manufacturing one alternative producer per call site (the planner's
+# exact search is exponential in the number of such producers).
 # Cost rides along so a cheaper spelling still wins the plan instead of being
 # absorbed by an earlier expensive one; output types ride along so a
 # narrower/wider redeclaration never aliases (which `add!` would reject).
@@ -674,10 +682,10 @@ function _kernel_provenance_key(recipe::Recipe)
         call_identity === nothing &&
             return _KernelProvenanceKey(_kernel_source_token(op),
                                         _kernel_provenance_captures(op))
-        return (:kernel_lowered_call, call_identity, recipe.cost,
+        return (:kernel_lowered_call, _ByIdentity(call_identity), recipe.cost,
                 map(valtype, recipe.outputs))
     end
-    (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
+    (:kernel_plain_op, _ByIdentity(op), recipe.cost, map(valtype, recipe.outputs))
 end
 
 # The key of one of the two identity recipes around a guarded call's private

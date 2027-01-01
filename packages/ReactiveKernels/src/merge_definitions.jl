@@ -319,7 +319,9 @@ Base.@nospecializeinfer function _kernel_same_operation(@nospecialize(a), @nospe
             _kernel_same_cell(getfield(getfield(a, :kernel), :plan),
                               getfield(getfield(b, :kernel), :plan))
     end
-    isequal(a, b)
+    # Not `isequal`, which would ask an author's `==` whether two callables are one.
+    # A type can equal another that is not the same object.
+    a isa Type && b isa Type && a == b
 end
 
 # The values two closures captured. A native closure is its own record: its
