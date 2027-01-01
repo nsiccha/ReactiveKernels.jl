@@ -504,7 +504,7 @@ _left(known) = get(known, :left, nothing)
 # A kernel as a callee: its code in the arena, or where that asks something that only Julia's
 # own arrays answer, `itself` as Julia runs it. Of a function that no code here has read the
 # answer can also be to a type.
-function _in_arena_or_julia(@nospecialize(k::PreparedKernel), @nospecialize(in_arena), @nospecialize(itself) = k, known = IdDict{Any,Any}())
+function _in_arena_or_julia(@nospecialize(k::PreparedKernel), @nospecialize(in_arena), @nospecialize(itself = k), known = IdDict{Any,Any}())
     asks = _compares(k)
     form = nothing
     if asks === nothing || _found_at(_calls_unread, k) === nothing
