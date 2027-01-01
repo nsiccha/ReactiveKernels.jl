@@ -58,6 +58,10 @@ are recorded in the git history only.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.
+- **Fixed, wrong result:** a kernel called in the step of a `scan` with bound
+  data, or in a batched call (`vectorize`), did not check its arguments if its
+  result was computed ahead. A wrong argument gave a number. It throws a
+  `MethodError` again.
 
 ## 0.2.538
 
