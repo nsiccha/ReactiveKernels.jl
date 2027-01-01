@@ -106,14 +106,16 @@ const CELLS = [
     :nested => :([sum([ruled(x * v) for v in xs]) + x for x in xs]),
     :mapped => :(map(x -> ruled(x) * s, xs)),
     :in_an_arm => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs])]
-# The same of a `@kernel`, whose closures are Julia's own. A branch with one of them in a part was
-# refused in a procedure's kernel, with "`s` is not defined in module" where an arm does not read `s`.
+# The same of a `@kernel`, whose closures are Julia's own. In a procedure's kernel, a part of a branch
+# that holds one was translated as the whole branch. An arm that does not read `s` was refused, with
+# "`s` is not defined in module". A condition had the value of the branch: the module took a number
+# but zero as true, and gave the wrong arm of `branch_number`.
 const BRANCHES = [
     :branch_arms => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs]),
     :branch_one_arm => :(s > 0 ? [ruled(x) for x in xs] : xs),
     :branch_nested => :(s > 1 ? [x * s for x in xs] : s > 0 ? xs .+ s : [halves(x) for x in xs]),
     :branch_mapped => :(s > 0 ? map(x -> ruled(x) * s, xs) : xs),
-    :branch_condition => :(sum(x * x for x in xs) > s ? xs .* s : xs)]
+    :branch_condition => :(sum(x * x for x in xs; init = 0.0) > s ? xs .* s : xs)]
 definition(name, body) = :($name(xs::Vector{Float64}, s::Float64) = begin
     out = $body
     total = sum(out .* out) + 0.5 * sum(out)
@@ -123,8 +125,14 @@ function spliced(name, callee)
     (callee, :total), (KernelSpec(Procedure(name; inputs = [:xs => V, :s => Float64], outputs = :total,
         body = [Call(:total, KernelCallee(callee; want = :total), (:xs, :s))])), :result)
 end
+@kernel branch_number(xs::Vector{Float64}, s::Float64) = begin
+    k = sum(x * x for x in xs; init = 0.0) > 4 * s ? s : 2 * s + 1
+    total = sum(k .* xs) + k
+    return total
+end
 const CALLEES = [[name => KernelSpec(definition(name, body); mod = @__MODULE__) for (name, body) in CELLS];
-                 [name => Core.eval(@__MODULE__, :(@kernel $(definition(name, body)))) for (name, body) in BRANCHES]]
+                 [name => Core.eval(@__MODULE__, :(@kernel $(definition(name, body)))) for (name, body) in BRANCHES];
+                 [:branch_number => branch_number]]
 @testset "a callee with comprehensions: $part" for (part, data) in (("plain", ()), ("prepared", (:s,)))
     cases = [(; name = "$name, $form, $(length(xs)) entries, s = $s", kernel, args = (xs, s), have = (:xs, :s), data, want, grad = !isempty(xs))
              for (name, callee) in CALLEES for (form, (kernel, want)) in zip(("callee", "procedure"), spliced(name, callee))

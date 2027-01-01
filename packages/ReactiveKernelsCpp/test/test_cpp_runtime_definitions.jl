@@ -55,7 +55,7 @@ const STEPS = [
     :arm => :(a > 0 ? [a * x for x in w] : [x for x in w]),
     :arm_nested => :(a > 1 ? [a * x for x in w] : a > 0.5 ? w .+ a : [x - a for x in w]),
     :arm_mapped => :(a > 0.5 ? map(x -> recorded(x) * a, w) : w),
-    :arm_condition => :(sum(x * x for x in w) > 10 * a ? w .+ a : w),
+    :arm_condition => :(sum(x * x for x in w; init = 0.0) > 10 * a ? w .+ a : w),
     :plate => :(plate(w, Ref(o), a) do x, v, s
         sum([x * u * s for u in v])
     end)]
