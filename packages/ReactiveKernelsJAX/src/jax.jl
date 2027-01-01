@@ -3440,12 +3440,37 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comparison}, ex)
         _jax_conditional(ctx, condition, () -> compare(right, i + 2),
                          () -> _jax_literal(false))
     end
-    # Julia takes `b` first in `a < b < c`.
+    length(ex.args) > 3 && !isempty(_jax_rebound_names(Expr(:block, ex.args[3:2:end]...))) &&
+        return _jax_expr(ctx, _jax_written_chain(ctx, ex))
+    # Before 1.14 Julia takes `b` first in `a < b < c`, and from then on `a`.
     if length(ex.args) > 3 && ex.args[1] isa Expr && ex.args[3] isa Expr
-        second = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[3]))
-        return compare(_jax_expr(ctx, ex.args[1]), 2, second)
+        early = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[VERSION < v"1.14-" ? 3 : 1]))
+        return VERSION < v"1.14-" ? compare(_jax_expr(ctx, ex.args[1]), 2, early) : compare(early, 2)
     end
     compare(_jax_expr(ctx, ex.args[1]), 2)
+end
+
+# `a < b < c` as Julia computes it, where an operand gives a name another value. From 1.14 on that is
+# `p = a; q = b; p < q && (r = c; q < r)`, and before `q = b; a < q && q < c`, where a `b` that is a name
+# stands in both comparisons and is read again for the second.
+function _jax_written_chain(ctx::_JaxContext, ex)
+    symbols = union!(_jax_all_symbols!(Set{Symbol}(), ex), keys(ctx.locals))
+    operands, from_the_left = Any[ex.args[1:2:end]...], VERSION >= v"1.14-"
+    function kept!(statements, k)
+        from_the_left || operands[k] isa Expr || return
+        name = _jax_unused_name(symbols, "compared")
+        push!(statements, Expr(:(=), name, operands[k]))
+        operands[k] = name
+    end
+    function from(k)
+        statements = Any[]
+        (from_the_left || k < length(operands)) && kept!(statements, k)
+        test = Expr(:call, ex.args[2k-2], operands[k-1], operands[k])
+        Expr(:block, statements..., k == length(operands) ? test : Expr(:&&, test, from(k + 1)))
+    end
+    statements = Any[]
+    from_the_left && kept!(statements, 1)
+    Expr(:block, statements..., from(2))
 end
 
 function _jax_short_circuit(ctx::_JaxContext, ex, is_or::Bool)

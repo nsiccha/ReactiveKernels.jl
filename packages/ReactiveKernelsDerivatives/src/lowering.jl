@@ -115,6 +115,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         # An operand in the middle stands in two comparisons, and Julia computes it once.
         any(sets_or_writes, args[3:2:end-2]) &&
             refuse("`", ex, "`, which sets or writes in its middle; do that on a line of its own")
+        # Before 1.14 Julia computes the second operand ahead of the first, unless it is a name.
+        VERSION < v"1.14-" && length(args) > 3 && args[3] isa Expr && sets_or_writes(args[1]) &&
+            refuse("`", ex, "`, which sets or writes at its start, and this Julia computes `", args[3], "` before that; do that on a line of its own")
         lower!(b, s, Expr(:&&, (Expr(:call, args[k], args[k-1], args[k+1]) for k in 2:2:length(args)-1)...))
     elseif head === :call
         lower_call!(b, s, args[1], args[2:end], false)
