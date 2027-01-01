@@ -2175,19 +2175,28 @@ end
 # may return it, and where its type is not known. So it does where a default reads a `where`
 # parameter that has no value, or whose value the types known here do not say.
 function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
-    names, _, mod, _, statics, _, defaults = source
+    names, _, mod, _, statics, _, omitted = source
+    defaults = _items(omitted)
     count = _defaults_passed(method, length(names))
     1 <= count <= length(defaults) || return nothing
-    left_out = first.(defaults)
     # Julia computes these together, where the names of the others are globals.
-    count > 1 && any(d -> any(name -> _kernel_mentions(last(d), name), left_out), defaults) && return nothing
+    count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
+        return nothing
     known = Base.isdispatchtuple(Tuple{typeof(f),types...})
-    parameters = Dict{Symbol,Any}(name => value for (name, value) in pairs(statics)
-                                  if any(d -> _kernel_mentions(last(d), name), defaults[1:count]))
-    all(value -> known && (value isa Type || isbits(value) && value !== nothing), values(parameters)) || return nothing
+    parameters = Dict{Symbol,Any}()
+    # Without `where` parameters the record holds `()`.
+    wheres = statics isa NamedTuple ? _named_values(keys(statics), values(statics)) : Dict{Symbol,Any}()
+    for (name, value) in wheres
+        _any_of(k -> _kernel_mentions(last(defaults[k]), name), 1:count) || continue
+        known && (value isa Type || isbits(value) && value !== nothing) || return nothing
+        parameters[name] = value
+    end
     marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
-    given = Any[first(_traced_value!(ctx, (arg, T))) for (arg, T) in zip(args, types)]
-    passed, passed_types = copy(given), collect(Any, types)
+    given, passed_types = Any[], copy(_items(types))
+    for (arg, T) in _zip(args, types)
+        push!(given, first(_traced_value!(ctx, (arg, T))))
+    end
+    passed = copy(given)
     # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
     named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
     d = nothing

@@ -5167,7 +5167,7 @@ function _traceable_default_methods(callee, formals, wheres, body, mod)
     for count in first_default-1:fixed-1
         given = Expr(:tuple, plain[1:count]...)
         all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
-        defaults = Tuple((_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed)
+        defaults = (Any[(_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed]...,)
         append!(records, _traceable_source_method(callee, plain[1:count], wheres, nothing, mod; registry, defaults))
     end
     records
