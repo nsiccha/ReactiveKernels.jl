@@ -382,8 +382,9 @@ _always_state(@nospecialize(x)) = x === setglobal! || _any_of(draw -> draw === x
 _fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
 # DataType itself is mutable. A result declaration or the type of a
 # comprehension's closure can therefore look like state. Check every
-# write against Julia's lowered code before allowing retry.
-function _only_local_writes(named, method)
+# write against Julia's lowered code before allowing retry. With `given` a
+# write to an argument is allowed too (`_writes_to_ours`).
+function _only_local_writes(named, method, given = false)
     any(x -> _always_state(x) || _user_function(x) ||
         !(x isa Type || Meta.isexpr(x, :static_parameter)) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
     code, remaining = Base.uncompressed_ir(method).code, count(_writes_first, named)
@@ -391,10 +392,30 @@ function _only_local_writes(named, method)
         Meta.isexpr(st, :call) && length(st.args) >= 2 || continue
         f = st.args[1]
         _writes_first(_value_named(f isa Core.SSAValue ? code[f.id] : f, nothing)) || continue
-        _made_here(st.args[2], code, method.nargs) || return false
+        _made_here(st.args[2], code, method.nargs, given) || return false
         remaining -= 1
     end
     remaining == 0
+end
+# Whether `f`, as `fill_it!(y, x)`, writes only to arrays that it makes or is given, and every
+# mention of it in `method` is a call that gives it nothing but arrays made there and plain
+# numbers. What it writes then stays in that method.
+function _writes_to_ours(@nospecialize(f), method)
+    all(methods(f)) do m
+        named = _lowered_names(m)
+        !any(_closure_type, named) && _only_local_writes(named, m, true)
+    end || return false
+    code = Base.uncompressed_ir(method).code
+    mentions(@nospecialize(x)) = x === f || _fixed_global(x) === f ? 1 : x isa Expr ? sum(mentions, x.args; init = 0) :
+        x isa QuoteNode ? mentions(x.value) : x isa Core.ReturnNode && isdefined(x, :val) ? mentions(x.val) : 0
+    calls = 0
+    for st in code
+        ex = Meta.isexpr(st, :(=), 2) ? st.args[2] : st
+        Meta.isexpr(ex, :call) && _fixed(first(ex.args), code) === f || continue
+        all(a -> a isa Number || _made_here(a, code, method.nargs), @view ex.args[2:end]) || return false
+        calls += 1
+    end
+    calls > 0 && calls == sum(mentions, code)
 end
 # By Julia's convention a function that writes into its first argument has a name that ends in `!`.
 _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
@@ -402,24 +423,25 @@ _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String
 # comprehension or `stack` of one, or dotted arithmetic of two values, also where a declaration as
 # a `Vector{T}` converts it or where `reshape` or `vec` gives its entries another shape. The
 # conversion to another declared type could return a borrowed array. A variable that a closure
-# takes can be in a `Core.Box`.
-function _made_here(x, code, nargs, seen = Int[])
-    x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
+# takes can be in a `Core.Box`. With `given` an argument counts as such an array.
+function _made_here(x, code, nargs, given = false, seen = Int[])
+    made(y) = _made_here(y, code, nargs, given, seen)
+    x isa Core.SSAValue && return made(code[x.id])
     if x isa Core.SlotNumber
-        x.id > nargs || return false
+        x.id > nargs || given || return false
         x.id in seen && return true
         push!(seen, x.id)
-        given = [st.args[2] for st in code if Meta.isexpr(st, :(=), 2) && st.args[1] == x]
-        return !isempty(given) && all(v -> _made_here(v, code, nargs, seen), given)
+        assigned = [st.args[2] for st in code if Meta.isexpr(st, :(=), 2) && st.args[1] == x]
+        return (x.id <= nargs || !isempty(assigned)) && all(made, assigned)
     end
     called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
     f = called(x)
     f === zeros || f === Core.Box && length(x.args) == 1 ||
         (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
-        (f === reshape || f === vec) && length(x.args) > 1 && _made_here(x.args[2], code, nargs, seen) ||
+        (f === reshape || f === vec) && length(x.args) > 1 && made(x.args[2]) ||
         f === Base.materialize && length(x.args) == 2 && _dotted_arithmetic(x.args[2], code) ||
-        f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
-        f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
+        f === Core.typeassert && made(x.args[2]) ||
+        f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && made(x.args[3])
 end
 # Whether `x` is `a .* b` or the like. Its value is a new array for any arrays `a` and `b`. Another
 # dotted call can return what a `Ref` holds, as `identity.(Ref(a))` and `(*).(Ref(a))` do.
@@ -464,7 +486,7 @@ function _in_methods(test, @nospecialize(F), known)
                 found = test(named, T)
                 found && !(test === _writes_state && _only_local_writes(named, match.method)) && return true
                 for x in named
-                    _user_function(x) && push!(open, typeof(x))
+                    _user_function(x) && !(test === _writes_state && _writes_to_ours(x, match.method)) && push!(open, typeof(x))
                     # A closure can still write to something outside.
                     (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
                 end

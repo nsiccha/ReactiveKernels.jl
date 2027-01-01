@@ -118,7 +118,8 @@ end
     FunctionCallee(name, f; outputs = 1)
 
 A Julia function as a callee, for native Julia only. With several outputs `f`
-returns a tuple of that length.
+returns a tuple of that length. A prepared method can call `f` more than once for
+one step, so its result should depend on its arguments alone.
 """
 struct FunctionCallee{F} <: Callee
     name::Symbol

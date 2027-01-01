@@ -448,6 +448,15 @@ dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
 dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
 reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
 vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
+# A helper that writes into its argument stays in a function that gives it only what it made.
+first_zero!(x) = (y::V = x; y[1] = 0.0; nothing)
+first_zero!(x, n) = (x[n] = Float64(0); nothing)
+zeroed_entries(x) = (y = [2v for v in x]; first_zero!(y); first_zero!(y, 2); y)
+zeroed_argument(x) = (y = [2v for v in x]; first_zero!(y); first_zero!(x); y)
+zeroed_row(rows) = (y = [v for v in rows]; first_zero!(y[1]); y)
+zeroed_later(x) = (y = [2v for v in x]; first_zero!(y); foreach(first_zero!, (x,)); y)
+first_of_rows!(rows) = (r::Vector{V} = rows; r[1][1] = 0.0; nothing)
+zeroed_rows(rows) = (y = [v for v in rows]; first_of_rows!(y); y)
 # And these to something else: in the function of a comprehension, to the argument or a row of
 # it, to what a function gives back, and to a global. The last one draws.
 counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
@@ -474,7 +483,8 @@ end
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
     @test !writes(dotted_entries) && !writes(dotted_columns)
-    for f in (dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
+    @test writes(first_zero!) && !writes(zeroed_entries)
+    for f in (zeroed_argument, zeroed_row, zeroed_later, zeroed_rows, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
         @test writes(f)
     end
     for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())

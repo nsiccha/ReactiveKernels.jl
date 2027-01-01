@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.534
+
+- **Fixed:** beside a step that can keep state, a kernel no longer allocates
+  Julia's own arrays only because a helper writes into an array that it made by
+  dotted arithmetic, as `2 .* q`, or into a `reshape` or `vec` of one. The same
+  holds for a kernel with a comprehension whose entries are proven to hold no
+  array, as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
+- **Documented:** a call of a prepared method, and `storage_needed`, can run a
+  step more than once. The results are right, but a function that counts or
+  prints does so twice. See "One run in reused storage" in the manual.
+
 ## 0.2.533
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
@@ -31,7 +42,7 @@ are recorded in the git history only.
 - **Fixed:** a procedure on a processor no longer repeats a step that keeps
   state when a later kernel collects parts of different vectors.
   A step that assigns to a global, or draws a random number, now counts as
-  such a step too, so it runs once per item.
+  such a step too. A call that needs more storage still runs its steps again.
 - **Fixed:** an array that a procedure passes twice to a kernel that needs
   Julia's own arrays stays one array where the steps prove that it is one.
 - **Fixed:** a bound kernel that asks for the type of an array sees the array

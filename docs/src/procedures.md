@@ -185,6 +185,8 @@ For a vector of numbers in the method's storage, `list = [q, q]` keeps two names
 
 A comprehension such as `[q for k in 1:n]` or a `plate` can need Julia arrays to preserve sharing. Replacing a vector in the list can allocate too. Call the method once and show it to see why it allocates.
 
+**A call can run a step more than once.** It starts again from its inputs when it needs more storage than the method has, as the first call with larger arrays does, and when it finds that a kernel needs Julia arrays. The result comes from the last run alone, so it is right for functions whose results depend only on their arguments. But a function that counts, prints or stores something then does so twice, and a draw from one of Julia's random generators gives other numbers on that call. Draw with a key and a counter instead ([Random draws](random.md)), and let the method return what you want to count. `storage_needed` can start again for the same reasons, and the first `launch!` on a processor when a kernel needs Julia arrays.
+
 The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method.
 
 ```@example methods

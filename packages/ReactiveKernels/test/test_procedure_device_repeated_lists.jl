@@ -315,10 +315,15 @@ end
         @test on_julias(m) && why(m) == [PARTS]
         @test m(x, 7) == interpret(p, x, 7) == value
     end
-    # In the kernel's own code any comprehension beside such a step takes Julia's own arrays.
+    # The same holds for a comprehension in the kernel's own code.
     p, m = prepared(written_out, :scale, xs)
-    @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
+    @test !on_julias(m) && isempty(why(m))
     @test m(xs, 7) == interpret(p, xs, 7) == 15.0
+    bytes(m, (xs, 7))
+    @test bytes(m, (xs, 7)) == 0
+    p, m = prepared(written_out, :rows, [ones(3)])
+    @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
+    @test m([ones(3)], 7) == interpret(p, [ones(3)], 7)
 end
 
 end
