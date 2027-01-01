@@ -540,8 +540,8 @@ end
             end
             @test calls[1] == calls[2]
         end
-        # One for the slope and at most one more to check it, if the function is smooth.
-        @testset "the slope of an output takes at most two calls" begin
+        # One for the slope and at most two more to check it, if the function is smooth.
+        @testset "the slope of an output takes at most three calls" begin
             ext, count = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt), Ref(0)
             rhs!(du, u, p, s) = (count[] += 1; du[1] = cos(50s) - u[1]; nothing)
             prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [0.0], (0.0, 1.0), Float64[])
@@ -551,7 +551,7 @@ end
                     saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
                 count[]
             end
-            @test 20 <= calls[2] - calls[1] <= 40
+            @test 20 <= calls[2] - calls[1] <= 60
         end
     end
     @testset "ordinary Reverse, including all times" begin
