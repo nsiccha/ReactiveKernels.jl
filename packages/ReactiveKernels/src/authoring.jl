@@ -2293,8 +2293,10 @@ Base.@nospecializeinfer function _kernel_endpoint_source_module(@nospecialize(op
 end
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranch)) =
     _kernel_endpoint_source_module(getfield(op, :call))
-# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored parts
-# (the condition, like each arm, a closure of the source) name the module.
+# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored condition,
+# a closure of the source, names the module. Not so where the branch reads the
+# condition's answer from binding (`_partial_hold_conditions!`): the condition is
+# `identity` then, and only the operation around the branch knows the module.
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranchCall)) =
     _kernel_endpoint_source_module(getfield(op, :condition))
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =

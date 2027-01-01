@@ -341,7 +341,8 @@ function _take_if_parts!(x::_BlockParts, ex, data, used::Bool)
     if source isa Expr && known in x.needed
         condition = known
         union!(x.needed, first.(x.conditions[known]))
-    elseif source isa Expr && length(x.nodes) > count
+    elseif known !== nothing && source isa Expr && length(x.nodes) > count
+        # Not where the condition threw at binding: it has no part then.
         _drop_last_part!(x, source)
     end
     _forget!(data, ex)

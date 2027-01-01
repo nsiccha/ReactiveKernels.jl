@@ -202,6 +202,11 @@ undecided(n) = n > 2 ? error("no answer") : n > 0
 @kernel bl_fails_deeper(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if q > 100; r = failing(n); else; r = q; end; end; r end end
 @kernel ba_undecided(q::Float64, n::Int) = begin y = undecided(n) ? q - costly(n) : q end
 @kernel bl_undecided(q::Float64, n::Int) = begin y = let r = q; if undecided(n); r = r - costly(n); end; r end end
+# One that throws below another condition on bound data.
+@kernel ba_undecided_deeper(q::Float64, n::Int) = begin y = n > 0 ? (q > 100 ? (undecided(n) ? q - costly(n) : -q) : q) : -q end
+@kernel bl_undecided_deeper(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if q > 100; if undecided(n); r = q - costly(n); end; else; r = q; end; end; r end end
+@kernel ba_undecided_below(q::Float64, n::Int) = begin y = n > 0 ? (undecided(n) ? q - costly(n) : -q) : -q end
+@kernel bl_undecided_below(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if undecided(n); r = q - costly(n); end; end; r end end
 # No value stands for one of this type in an arm that is not taken: it stays there.
 struct Opaque
     x::V
@@ -239,6 +244,19 @@ opened(a::Opaque, q) = a.x[1] * q
         @test COUNTED[] == 0
         @test prepared(kernel; bound = (; n = -1))(1.3) == 1.3
         @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - costly(2)
+    end
+    for kernel in (ba_undecided_deeper, bl_undecided_deeper)
+        failed, taken = prepared(kernel; bound = (; n = 3)), prepared(kernel; bound = (; n = 2))
+        @test failed(1.3) == taken(1.3) == 1.3
+        @test_throws "no answer" failed(150.0)
+        @test taken(150.0) == 150.0 - costly(2)
+        @test prepared(kernel; bound = (; n = -1))(150.0) == -150.0
+    end
+    for kernel in (ba_undecided_below, bl_undecided_below)
+        failed = prepared(kernel; bound = (; n = 3))
+        @test_throws "no answer" failed(1.3)
+        @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - costly(2)
+        @test prepared(kernel; bound = (; n = -1))(1.3) == -1.3
     end
     for kernel in (ba_opaque, bl_opaque)
         COUNTED[] = 0

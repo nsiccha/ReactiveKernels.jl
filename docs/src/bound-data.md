@@ -39,12 +39,12 @@ computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error in that arm
 waits until a call reaches it.
 
 If the outermost condition of the branch reads bound data alone, preparation
-asks each condition on bound data above such a value once, and a call reads
-the answers. So a call keeps to the arm chosen at binding, even if a condition
-also reads something that changes later, such as a global `Ref`. If the
-outermost condition throws, it and its arms stay in the call. Below a further
-condition that reads a live value or throws, preparation can compute a value
-that no call reads.
+asks each condition on bound data above such a value once, or again if
+something in an arm throws, and a call reads the answers. So a call keeps to
+the arm chosen at binding, even if a condition also reads something that
+changes later, such as a global `Ref`. If the outermost condition throws, it
+and its arms stay in the call. Below a further condition that reads a live
+value or throws, preparation can compute a value that no call reads.
 
 If the outermost condition reads a live value, a call asks the conditions of a
 statement such as `c ? a : b` itself, and the work in the arms of a block stays

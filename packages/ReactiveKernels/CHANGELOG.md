@@ -34,12 +34,12 @@ are recorded in the git history only.
   discarded, and a call that gets to it throws as before.
 - Where preparation takes a value out of an arm of such a branch, whose
   outermost condition reads bound data alone, it also asks the conditions on
-  bound data above that value once, and a call reads the answers instead of
-  asking again. An author sees this if a condition has an effect, such as a
-  counter or a print, or reads something that changes after binding, such as a
-  global `Ref`: a call keeps to the arm chosen at binding until the data is
-  bound again. A condition in a block that calls a function already worked this
-  way.
+  bound data above that value once, or again if something in an arm throws, and
+  a call reads the answers instead of asking. An author sees this if a
+  condition has an effect, such as a counter or a print, or reads something
+  that changes after binding, such as a global `Ref`: a call keeps to the arm
+  chosen at binding until the data is bound again. A condition in a block that
+  calls a function already worked this way.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.
