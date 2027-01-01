@@ -152,6 +152,11 @@ alike(a, b) = a[1] === b[1] === :number ? isapprox(a[3], b[3]; rtol = 1e-13) : i
         f = prepare(kernel; want = :lp, bound = (; y, data...))
         f, prepare_nonallocating(f, first(points)...)
     end
+    # Without this the numbers below would say nothing about a shared program. The second
+    # binding has a term that stays in its loop, and may have a program of its own.
+    for other in (3, 4), i in 1:2
+        @test getfield(bindings[other][i], :ast) === getfield(bindings[1][i], :ast)
+    end
     # All are bound before the first is called.
     for (y, (f, k)) in zip(ROWS, bindings), x in points
         right = outcome(unbound, y, data..., x...)
