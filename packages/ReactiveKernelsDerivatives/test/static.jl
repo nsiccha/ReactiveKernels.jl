@@ -128,11 +128,11 @@ end
     @test_throws DimensionMismatch gradient_kernel(Static.of_one_entry; active = :q)([0.3, 0.8], Static.S1(0.7))
     @test_throws DimensionMismatch gradient_kernel(Static.data_under_a_dot; active = :q)([0.3], [1.5], S2(0.7, -1.2))
 end
-# With a `Ref` or a tuple beside it the methods of the type run the dots, and get the vector in that.
 @testset "static: a loop over a part picked by an `SVector`" begin
     @test prepare(gradient_kernel(Static.picked_in_a_loop; active = :q, want = :lp))([0.5, 9.0, -1.5]) == (4.75, [1.0, 0.0, -6.0])
 end
 
+# With a `Ref` or a tuple beside it the methods of the type run the dots, and get the vector in that.
 @testset "static: refused" begin
     for kernel in (Static.in_a_ref, Static.in_a_tuple)
         @test_throws "is run by the methods for `StaticArrayStyle`, which may write into" gradient_kernel(kernel; active = :q)

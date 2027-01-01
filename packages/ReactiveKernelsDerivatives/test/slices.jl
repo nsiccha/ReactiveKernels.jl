@@ -23,6 +23,9 @@ end
     part = view(w, Base.IdentityUnitRange(2:4))
     lp::Float64 = dot(view(X, :, 1), part) + dot(view(X, 2, :), part)
 end
+@kernel with_parts(X::M, w::V) = begin
+    lp::Float64 = dot(view(X, :, 1), view(w, 2:4)) + dot(view(X, 2, :), view(w, 3:5))
+end
 @kernel numbered_entries(q::V, n::Int) = begin
     part = view(q, Base.IdentityUnitRange(2:4))
     lp::Float64 = begin
@@ -250,6 +253,18 @@ end
 
 @testset "slices: a row that only one arm of a branch hands on is refused" begin
     @test_throws "after one arm of a branch" gradient_kernel(SK.carries_some_rows; active = :q, want = :lp)
+end
+
+@testset "slices: JavaScript, a part as the slope of a column and of a row" begin
+    # JavaScript has no `dot` of two parts, so it gets the slope alone.
+    slope = extract(gradient_kernel(SK.with_parts; active = :X, want = :lp); want = :X_bar)
+    args = ([0.1i + j for i in 1:3, j in 1:3], [0.5, 1.5, -2.0, 0.25, 9.0])
+    here = prepare(slope)(args...)
+    @test here ≈ [1.5 0 0; -4.0 0.25 9.0; 0.25 0 0]
+    if ReactiveKernelsJS.default_node() !== nothing
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(slope; name = :f), :f, [args])).value
+        @test vec(collect(there)) ≈ vec(here)
+    end
 end
 
 @testset "slices: JavaScript, $name in $active" for name in (:entries, :states, :two_sequences), active in (:q, :X)
