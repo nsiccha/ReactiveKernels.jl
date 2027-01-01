@@ -213,6 +213,10 @@ const STORED_AND_LIVE, STORED_ALONE, STORED_HEAD = stored_part((:x, :w)), stored
 @noinline overlap(a, b) = Base.mightalias(a, b) ? 1.0 : 0.0
 @kernel around_stored(q::V) = begin; (x, w) = STORED_AND_LIVE(q); lp = sum(x .* w) + sum(q); end
 @kernel gives_stored(q::V) = begin; r = STORED_ALONE(q); return r; end
+# Interpolated, or called through its module, it is the kernel that its name gives.
+@eval @kernel gives_spliced(q::V) = begin; r = $STORED_ALONE(q); return r; end
+module KeptKernels; import ..STORED_ALONE; end
+@kernel gives_of_module(q::V) = begin; r = KeptKernels.STORED_ALONE(q); return r; end
 @kernel two_stored(q::V) = begin; a = STORED_ALONE(q); b = STORED_ALONE(q); s::Float64 = alike(a, b) + sum(a .* b); end
 @kernel head_stays(q::V) = begin; (w, h) = STORED_HEAD(q); s::Float64 = sum(w) + 10 * h[1]; end
 @kernel gives_head(q::V) = begin; (w, h) = STORED_HEAD(q); return w, h; end
@@ -258,7 +262,7 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         @test only(results) == [10.0, 10.0]
     end
     # A step that writes to the result leaves the stored array as it was, also for the next launch.
-    for first in (KernelCallee(gives_stored), bound)
+    for first in (KernelCallee(gives_stored), KernelCallee(gives_spliced), KernelCallee(gives_of_module), bound)
         p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = (:t, :u), types = (; t = Float64, u = Float64),
             body = [Literal(:i, 1), Call(:a, first, :q), Call(:t, FunctionCallee(:head_of, a -> a[1]), (:a,)),
                     ReplaceSlice(:a, :a, :i, :z; dimension = 1, in_place = true), Call(:u, FunctionCallee(:head_of, a -> a[1]), (:a,))])
@@ -283,6 +287,33 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         check(gives(k), 2, (q,))
     end
     check(Procedure(:stays; inputs = [:q => V], outputs = :s, body = [Call(:s, KernelCallee(own_stays; want = :s), :q)]), 2, (q,))
+end
+
+# In Julia the array of such a step and its view are one storage. The interpreter keeps every value
+# apart, and so does a slot, where a step replaces a slice and where a helper writes.
+@kernel stored_and_part(q::V, y0::V) = begin; w::V = exp.(y0); part = view(w, 2:4); return w, part; end
+@traceable function shift!(part, whole)
+    part .= view(whole, 1:length(part))
+    sum(part)
+end
+@testset "writing to the array of a step with bound data, or to a view of it" begin
+    step(want) = KernelCallee(stored_and_part; have = (:q,), want, bound = (; y0 = [0.1, 0.2, 0.3, 0.4]))
+    both, array, part = step((:w, :part)), step(:w), step(:part)
+    replace_first(x) = ReplaceSlice(x, x, :i, :z; dimension = 1)
+    cases = (([:a, :c], [Call((:a, :c), both, :q), replace_first(:a)]),
+        ([:a, :c], [Call((:a, :c), both, :q), replace_first(:c)]),
+        ([:c, :d, :e], [Call((:a, :c), both, :q), replace_first(:c), Call((:d, :e), both, :q)]),
+        ([:a, :b], [Call(:a, part, :q), Call(:b, part, :q), replace_first(:a)]),
+        ([:a, :b], [Call(:a, array, :q), Call(:b, array, :q), replace_first(:a)]),
+        ([:moved, :c], [Call((:a, :c), both, :q), Call(:moved, FunctionCallee(:shift!, shift!), (:c, :a))]))
+    for (read, body) in cases
+        sums = Tuple(Symbol(:sum_, name) for name in read)
+        p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = sums, types = NamedTuple{sums}(map(_ -> Float64, sums)),
+            body = [Literal(:i, 1); body; [Call(s, FunctionCallee(:sum, sum), (name,)) for (s, name) in zip(sums, read)]])
+        for form in (p, update_in_place(p))
+            check(form, 2, ([1.0 2.0; 3.0 4.0], [-1.0, -2.0]))
+        end
+    end
 end
 
 @testset "a division by an exponential" begin

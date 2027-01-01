@@ -22,6 +22,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.521
+
+- **Fixed** a wrong value without an error where a kernel calls `D.logpdf(z)`,
+  `D(a).logpdf(z)` or `Mod.child(x)`, and `D` or `Mod` is an input or a local
+  name of that kernel. If a kernel object `D` with an endpoint `logpdf`, or a
+  module `Mod` with a `@kernel child`, was also in scope, the call ran that
+  kernel instead of the function in the given value. Recompute such results.
+  **Breaking:** a kernel that has a value with the name of a distribution and also
+  calls that distribution, such as an input `beta` and `beta(a, b).logpdf(x)`,
+  worked before and now stops with a `MethodError`. Rename the value, or write the
+  distribution with its module, `DistributionKernelSources.beta(a, b).logpdf(x)`.
+  Models of ReactiveKernelsPPL with such a parameter need its version 0.2.188.
+- **A prepared kernel that is interpolated into a kernel, as in `r = $child(q)`,
+  or called through its module, as in `r = Mod.child(q)`, now gives the same
+  program as a call by its name alone.** Before, the caller held it as an
+  opaque call. A device method that replaced an entry in the array
+  that such a child had computed at binding stopped with
+  `MethodError: no method matching write_slice!(::Vector{Float64}, …)`, and a
+  kernel of `prepare_nonallocating` allocated the child's results in each
+  call. An interpolated kernel definition already worked this way since 0.1.587.
+  In a device method this error remains for a new array that is computed in
+  the same expression as the call, `r = child(q) .+ q[1]`, in all these forms.
+  Give the call a statement of its own there.
+- **Fixed:** a partition accepts the plan that `partition_plan_kernel(spec; …)`
+  computed for its label. At least since 0.2.476 the kernel stopped with
+  `labels (1,) differ from the plan's labels`. `partition_plan` and
+  `partition_plan_kernel(kernel)` were not affected. A plan shares arrays
+  with the kernel's stored data, so only read it.
+
 ## 0.2.520
 
 - **Breaking:** `@kernel` now refuses more writes into inputs and shared
