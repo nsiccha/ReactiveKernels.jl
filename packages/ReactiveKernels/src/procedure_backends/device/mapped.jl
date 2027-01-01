@@ -45,7 +45,7 @@ end
     out
 end
 # The positions are those of the callee within it (`_same_operands`).
-@inline _with_repetitions(c::MappedFunction, positions::Val, pairs::Val = Val(())) = _mapped_like(c, _with_repetitions(c.f, positions, pairs))
+@inline _with_repetitions(c::MappedFunction, same::Val...) = _mapped_like(c, _with_repetitions(c.f, same...))
 @inline _mapped_like(c::MappedFunction{F}, ::F) where {F} = c
 @inline _mapped_like(c::MappedFunction, f) = MappedFunction(f, c.mapped)
 # The number of what failed: the call's own three, then what its callee reports.

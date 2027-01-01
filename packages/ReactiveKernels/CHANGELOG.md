@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.521
+
+- **Fixed:** a kernel, function or `DeviceGradient` in a procedure that asks
+  whether two of its arrays are one array, or share memory, gets Julia's
+  answer. One array given for two ordinary inputs counted as two, and a list
+  lost that it held one array twice, so the result could be wrong without an
+  error. Such an array now stays one.
+- **Changed:** where a method cannot keep that answer, the call fails before
+  its first step: for an input that the code also captures or names, for an
+  ordinary one that is also in its data, for a list with one array twice, for
+  the array that a `DeviceGradient` differentiates, and, if the code asks about
+  memory, for two arrays that share it. Code that compares no arrays is not
+  affected. Pass a separate `copy`, or both constants as `Shared`.
+- **Fixed:** `DeviceGradient` finds a derivative rule that a function names with
+  its module, as `Rules.f(x)` on Julia 1.12 or `Rules.Inner.f(x)` on any. Such a
+  density could fail with a misleading error.
+
 ## 0.2.520
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`

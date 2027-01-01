@@ -127,9 +127,12 @@ end
 # The rules; what can change of the values that functions hold; and every array on the way, the data
 # among them. What a function captured or its code names is not among the data of a kernel. The operations
 # of a rule are such functions, too. A rule in the graph of another one is none that the density calls.
+# Then what the code on the way asks of two arrays (`_COMPARES_NOTHING`), with the arrays of any kind, also views
+# and ranges, and those among them that functions hold.
 function _reached_from(@nospecialize(x), in_rules = false)
-    rules, held, seen = Any[], Base.IdSet{Any}(), Base.IdSet{Any}()
+    rules, held, seen, asks = Any[], Base.IdSet{Any}(), Base.IdSet{Any}(), Ref(_COMPARES_NOTHING)
     function look(ex, value)
+        asks[] |= _compares_arrays(ex, value)
         Meta.isexpr(ex, (:call, :block)) || look_at(ex isa Function ? ex : value(ex), true)
         # Nothing is what is looked for, so the search goes on to the end.
         false
@@ -171,12 +174,90 @@ function _reached_from(@nospecialize(x), in_rules = false)
     function look_in(@nospecialize(F))
         (_ours_or_julias(parentmodule(F)) || F in seen) && return
         push!(seen, F)
-        for match in something(Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()), ()), named in _names_in_method(match.method)
-            named isa Type ? _has_values(named) && look_in(named) : look_at(named, true)
+        for match in something(Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()), ())
+            asks[] |= _compares_arrays(match.method)
+            for named in _names_in_method(match.method)
+                named isa Type ? _has_values(named) && look_in(named) : look_at(named, true)
+            end
         end
     end
     look_at(x, false)
-    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage]
+    of_any_kind(ys) = Any[y for y in ys if y isa AbstractArray]
+    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage],
+        (; asks = asks[], arrays = of_any_kind(union(seen, held)), by_functions = of_any_kind(held))
+end
+# What code asks of two arrays: nothing, whether they are one (`===`), whether they share memory, or both.
+const _COMPARES_NOTHING, _COMPARES_OBJECTS, _COMPARES_MEMORY = 0, 1, 2
+const _TELL_MEMORY = (Base.mightalias, Base.dataids, Base.pointer)
+const _TELL_OBJECTS = (===, !==, Base.objectid, Base.pointer_from_objref, IdDict, Base.IdSet)
+_tells_memory(@nospecialize(f)) = any(g -> g === f, _TELL_MEMORY)
+_tells_objects(@nospecialize(f)) = any(g -> g === f, _TELL_OBJECTS)
+# What a value that `===` compares with can be and is no array, so that the answer is no for each array.
+const _NO_ARRAY = Union{Number,Nothing,Missing,Symbol,AbstractString,AbstractChar,Type,Function,Module}
+const _GIVE_NO_ARRAY = (typeof, eltype, length, ndims, size, firstindex, lastindex, sizeof, nameof)
+_gives_no_array(@nospecialize(f)) = any(g -> g === f, _GIVE_NO_ARRAY)
+# In the code of a kernel.
+function _compares_arrays(ex, value)
+    named(a) = a isa Function ? a : value(a)
+    Meta.isexpr(ex, (:call, :block)) || !_tells_memory(named(ex)) || return _COMPARES_MEMORY
+    # Of a function alone, nothing says what it gets.
+    ex isa Expr || return ex isa Function && _tells_objects(ex) ? _COMPARES_OBJECTS : _COMPARES_NOTHING
+    none(a) = a isa QuoteNode ? a.value isa _NO_ARRAY : a isa _NO_ARRAY && !(a isa Symbol) || a === :nothing || a === :missing ||
+        (v = value(a); v !== nothing && v isa _NO_ARRAY) || Meta.isexpr(a, :call) && _gives_no_array(named(a.args[1]))
+    asks = if ex.head === :comparison
+        any(k -> _tells_objects(named(ex.args[k])) && !none(ex.args[k-1]) && !none(ex.args[k+1]), 2:2:length(ex.args)-1)
+    elseif ex.head === :call
+        _tells_objects(named(ex.args[1])) && !(length(ex.args) == 3 && any(none, ex.args[2:3])) || any(a -> _tells_objects(named(a)), ex.args[2:end])
+    else
+        # As a value, in any other place.
+        any(a -> _tells_objects(named(a)), ex.args)
+    end
+    asks ? _COMPARES_OBJECTS : _COMPARES_NOTHING
+end
+# In the code that Julia has lowered a method to.
+function _compares_arrays(m::Method)
+    isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return _COMPARES_NOTHING
+    code, found = Base.uncompressed_ir(m).code, _COMPARES_NOTHING
+    function none(x)
+        x isa Core.SSAValue && (x = code[x.id])
+        x isa GlobalRef && !_global_isconst(x.mod, x.name) && return false
+        x === nothing || x isa QuoteNode && x.value === nothing || x isa GlobalRef && x.name === :nothing || Meta.isexpr(x, :static_parameter) ||
+            Meta.isexpr(x, :call) && _gives_no_array(_lowered_value(x.args[1], code)) || (v = _lowered_value(x, code); v !== nothing && v isa _NO_ARRAY)
+    end
+    function look(x)
+        f = _lowered_value(x, code)
+        if f isa Union{Function,Type}
+            _tells_memory(f) ? (found |= _COMPARES_MEMORY) : _tells_objects(f) && (found |= _COMPARES_OBJECTS)
+        elseif Meta.isexpr(x, :call, 3) && _tells_objects(_lowered_value(x.args[1], code))
+            any(none, x.args[2:3]) || (found |= _COMPARES_OBJECTS)
+        elseif x isa Expr
+            foreach(look, x.args)
+        elseif x isa Core.GotoIfNot
+            look(x.cond)
+        elseif x isa Core.ReturnNode
+            isdefined(x, :val) && look(x.val)
+        end
+        nothing
+    end
+    # A name in a statement of its own counts where it is used.
+    foreach(x -> _lowered_value(x, code) isa Union{Function,Type} || look(x), code)
+    found
+end
+# What lowered code reads at one place, if that is a name or a constant, else `nothing`. From Julia 1.12 on,
+# a global has a statement of its own, and so has one with the name of its module.
+function _lowered_value(@nospecialize(x), code)
+    x isa Core.SSAValue && (x = code[x.id])
+    x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+    x isa QuoteNode && return x.value
+    Meta.isexpr(x, :call, 3) && _lowered_value(x.args[1], code) === getproperty || return x isa Expr || parentmodule(typeof(x)) === Core && !(x isa Union{Function,Type,AbstractArray}) ? nothing : x
+    mod, name = _lowered_value(x.args[2], code), _lowered_value(x.args[3], code)
+    mod isa Module && name isa Symbol && isdefined(mod, name) ? getglobal(mod, name) : nothing
+end
+# For a method of arrays (procedure_backends/device/one_array.jl), with the code of the rules.
+function ProceduresDevice._comparison(@nospecialize(f))
+    (; asks, arrays, by_functions) = last(_reached_from(f isa ProceduresDevice.DeviceGradient ? (_native_density(f.density), f.data...) : f, true))
+    asks == _COMPARES_NOTHING ? nothing :
+        ProceduresDevice._Comparison(asks & _COMPARES_OBJECTS != 0, asks & _COMPARES_MEMORY != 0, _by_type(arrays), _by_type(by_functions))
 end
 _has_values(@nospecialize(T)) = (D = Base.unwrap_unionall(T); D isa DataType && (D <: Function || isstructtype(D) && !isabstracttype(D)))
 # Those of a gradient: one can also be among the data that its density is called with.
@@ -184,10 +265,14 @@ _rules_of(c::ProceduresDevice.DeviceGradient) = (native = _native_density(c.dens
 function _names_in_method(m::Method)
     named = Any[]
     isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return named
-    look(x) = x isa GlobalRef ? (isdefined(x.mod, x.name) && push!(named, getglobal(x.mod, x.name))) : x isa QuoteNode ? push!(named, x.value) :
-        x isa Union{Function,Type} ? push!(named, x) : x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) :
-        x isa Core.ReturnNode ? isdefined(x, :val) && look(x.val) : nothing
-    foreach(look, Base.uncompressed_ir(m).code)
+    code = Base.uncompressed_ir(m).code
+    function look(x)
+        value = _lowered_value(x, code)
+        value === nothing || push!(named, value)
+        x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) : x isa Core.ReturnNode && isdefined(x, :val) && look(x.val)
+        nothing
+    end
+    foreach(look, code)
     named
 end
 _rule_name(::DerivativeRule{Name}) where {Name} = Name

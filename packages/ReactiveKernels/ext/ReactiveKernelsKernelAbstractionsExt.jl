@@ -11,9 +11,12 @@ using ReactiveKernels: DerivativeRule, ScalarDerivativeRule, _DeviceKernel, _InA
 using ReactiveKernels.Procedures: MappedFunction
 
 # Every field of these moves to the device, also one that is added later.
-for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :FlatLists, :SlotLists, :Both)
+for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :Both)
     @eval Adapt.@adapt_structure $T
 end
+# The vectors that a list was packed from stay behind: a launch compares them before it starts.
+Adapt.adapt_structure(to, l::FlatLists) = FlatLists(Adapt.adapt(to, l.entries), Adapt.adapt(to, l.ends))
+Adapt.adapt_structure(to, l::SlotLists) = SlotLists(Adapt.adapt(to, l.lists), Adapt.adapt(to, l.before), Adapt.adapt(to, l.count))
 # And of a kernel's callables the data of the derivatives and the rules in them.
 Adapt.adapt_structure(to, f::Union{_InArena,_LoopInArena,_PlainBranch,_SlotGradient,_TracedFunction,DerivativeRule,ScalarDerivativeRule}) = _with_moved(x -> Adapt.adapt(to, x), f)
 
@@ -39,6 +42,7 @@ ProceduresDevice.launch!(backend::Backend, d::DeviceCut, supply!::F, numbers::Ab
     ProceduresDevice._launch_cut!((m, arrays...) -> launch!(backend, m, arrays...), d, supply!, numbers, results, inputs)
 function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::AbstractArray{Int}, results::Tuple, inputs::Tuple)
     ProceduresDevice.check_slots(m.slots, numbers, results, inputs)
+    ProceduresDevice._check_compared(m.checks, inputs, m.slots)
     # Work the caller queued on the same arrays has to end first: another
     # library may own them and know nothing of this queue.
     synchronize(backend)

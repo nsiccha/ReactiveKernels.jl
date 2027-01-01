@@ -5,18 +5,9 @@
 # a call is refused before the first step. An input reaches an argument if an assignment or a call
 # leads there, in any branch or pass: what a call returns can be an array that it was given.
 function _sharing_checks(p, updated)
-    calls, checks = Call[], Any[]
-    sources = _sources(s -> _can_be_gradient(s.callee) && push!(calls, s), p)
-    filter!(((n, _),) -> _holds_array(type_of(p, n)), sources)
+    checks = Any[]
+    calls, reaching = _reaching(p, updated, _can_be_gradient)
     one_array(n) = type_of(p, n) <: AbstractArray{<:Number}
-    function reaching(s, a)
-        n = s.inputs[a]
-        # A mapped call copies each slice of such an array, as it does in Julia.
-        _holds_array(type_of(p, n)) && !(_takes_slice(s.callee, a) && one_array(n)) || return Int[]
-        names = Set{Symbol}((n,))
-        _follow_sources!(p, names, sources)
-        findall(m -> m in names && !(m in updated) && _holds_array(type_of(p, m)), collect(p.inputs))
-    end
     input(i) = Expr(:call, GlobalRef(Core, :getfield), :inputs, i)
     for s in calls
         f, reach = Expr(:ref, :callees, findfirst(c -> c === s.callee, callees(p))), [reaching(s, a) for a in eachindex(s.inputs)]
@@ -30,6 +21,22 @@ function _sharing_checks(p, updated)
         end
     end
     unique!(checks)
+end
+# The calls of some callees, and the positions of the inputs that can reach argument `a` of one.
+function _reaching(p, updated, wanted = Returns(true); counts = _holds_array)
+    calls = Call[]
+    sources = _sources(s -> wanted(s.callee) && push!(calls, s), p)
+    filter!(((n, _),) -> counts(type_of(p, n)), sources)
+    one_array(n) = type_of(p, n) <: AbstractArray{<:Number}
+    function reaching(s, a)
+        n = s.inputs[a]
+        # A mapped call copies each slice of such an array, as it does in Julia.
+        counts(type_of(p, n)) && !(_takes_slice(s.callee, a) && one_array(n)) || return Int[]
+        names = Set{Symbol}((n,))
+        _follow_sources!(p, names, sources)
+        findall(m -> m in names && !(m in updated) && counts(type_of(p, m)), collect(p.inputs))
+    end
+    calls, reaching
 end
 # What an `External` stands for is known only when the procedure is prepared.
 _can_be_gradient(c) = c isa Mapped ? _can_be_gradient(c.callee) : c isa External || c isa FunctionCallee && c.f isa DeviceGradient
@@ -65,16 +72,17 @@ end
 # A constant that the density gets twice stays one array. Empty ones look alike here, so they are made anew.
 # Two that a step put in one place, as a `reshape` does, would be two arrays: such a call is refused here.
 @inline function _given_constants(d::OnJulias, q, constants)
-    d.rule_arrays === nothing && return map(_constant_of_julia, constants)
+    d.rule_arrays === nothing && return _given_once(constants, (), (), false)
     any(x -> _in_one_place(x, q), constants) && _share_memory()
-    _given_once(constants, (), ())
+    _given_once(constants, (), (), true)
 end
 @inline _constant_of_julia(x) = _without_one_of_a_slot(_given_to_julia(x))
-@inline _given_once(::Tuple{}, seen, made) = made
-@inline _given_once(xs, seen, made) = _given_once(Base.tail(xs), (seen..., first(xs)), (made..., _given_before(first(xs), seen, made)))
-@inline _given_before(x, ::Tuple{}, made) = _constant_of_julia(x)
-@inline _given_before(x, seen, made) = _is_same(x, first(seen)) ? first(made) :
-    (_in_one_place(x, first(seen)) && _share_memory(); _given_before(x, Base.tail(seen), Base.tail(made)))
+@inline _given_once(::Tuple{}, seen, made, with_a_rule) = made
+@inline _given_once(xs, seen, made, with_a_rule) =
+    _given_once(Base.tail(xs), (seen..., first(xs)), (made..., _given_before(first(xs), seen, made, with_a_rule)), with_a_rule)
+@inline _given_before(x, ::Tuple{}, made, with_a_rule) = _constant_of_julia(x)
+@inline _given_before(x, seen, made, with_a_rule) = _is_same(x, first(seen)) ? first(made) :
+    (with_a_rule && _in_one_place(x, first(seen)) && _share_memory(); _given_before(x, Base.tail(seen), Base.tail(made), with_a_rule))
 @inline _is_same(x, y) = x isa Union{AbstractArray,Several} && x === y && !isempty(x)
 @inline _in_one_place(x, y) = false
 @inline _in_one_place(x::ArenaArray{T}, y::ArenaArray{T}) where {T} = !isempty(x) && !isempty(y) && _overlap(x, y)

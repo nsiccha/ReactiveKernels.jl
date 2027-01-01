@@ -56,6 +56,17 @@ On the CPU without a backend, `rows::Vector{@NamedTuple{a::Float64, b::Vector{Fl
 
 On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
 
+## Code that compares arrays
+
+A method copies each ordinary input. Code that it calls can still ask whether two arrays are one (`a === b`) or share memory (`Base.mightalias(a, b)`): it gets Julia's answer, or the call fails before its first step.
+
+- One array given for two inputs stays one array, unless a step writes to it or a branch or loop reassigns its name.
+- Two `Shared` inputs are compared as they are. One given as `Shared` and once more as an ordinary input is refused.
+- A call is refused if the code would get another answer: for an input that the code also captures or names as a global, for an ordinary one that is also in its data, for a list with one array twice, and for the array that a `DeviceGradient` differentiates. Two arrays in the same memory, as an array and its `reshape`, are refused only if the code asks about memory.
+- To avoid a refusal, pass a separate `copy`, pass both constants as `Shared`, or let the code get the array only as an argument.
+- Code that compares no arrays takes any of these. Its source and that of your functions which it calls are searched for `===`, `!==`, `objectid`, `IdDict`, `mightalias`, `dataids` and `pointer`, in every branch. A question inside a Julia function that gets the arrays is not seen.
+- Two empty arrays can count as one. So can an array and what a step makes of it with `vec(reshape(a, :, 1))`.
+
 ## How much storage
 
 An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for the loops of a method and for a `for` or `while` in the code of a kernel. So measure with a few passes, at least two, and run any number of them. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.

@@ -59,9 +59,12 @@ struct DeviceTarget{F,G} <: JuliaStatements
     # The calls still to come, in the order of the steps, or none where no call has
     # one array for several arguments (positions.jl).
     calls::Vector{Any}
+    # For a call the pairs of arguments that are one array if the caller gave one for two
+    # inputs (one_array.jl).
+    given::IdDict{Call,Vector{Tuple{Int,Int}}}
 end
-DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
-    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0), Any[])
+DeviceTarget(given = IdDict{Call,Vector{Tuple{Int,Int}}}()) = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
+    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0), Any[], given)
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
 # Inlined where it is called: a call that stays a call passes every array through
@@ -72,7 +75,7 @@ function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
     if !isempty(t.calls)
         call = popfirst!(t.calls)
         call.step.callee === c || error("the calls of a procedure are not in the order of its steps")
-        same = _same_operands(call)
+        same = _same_operands(call, t.given)
         isempty(same) || (target = Expr(:call, _own(:_with_repetitions), target, same...))
     end
     Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
@@ -172,14 +175,14 @@ functions of arrays: their array operations take storage from the arena of
 their arguments.
 """
 device_function(p::Procedure) = _device_function(p, ())
-function _device_function(p::Procedure, sliced)
+function _device_function(p::Procedure, sliced, compared = nothing)
     updated = _updated_inputs(p)
     p = isempty(updated) ? p : Procedures.with_body(p, p.body[_first_step(p):end])
-    t, own = DeviceTarget(), _own_names(p)
+    t, own = compared === nothing ? DeviceTarget() : DeviceTarget(compared.given), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
     calls = _can_repeat(p) ? _direct_occurrences(p) : _Occurrence[]
-    all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
+    all(x -> isempty(_same_operands(x, t.given)), calls) || append!(t.calls, calls)
     w = statements(t, p)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
@@ -198,6 +201,10 @@ function _device_function(p::Procedure, sliced)
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
             Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
+        for j in _loaded_earlier(compared, k)
+            before = Expr(:call, GlobalRef(Core, :getfield), :inputs, j)
+            given = Expr(:if, Expr(:call, _own(:_is_one_input), before, entry), Expr(:call, _own(:_loaded_before), :arena, w.names[p.inputs[j]], entry), given)
+        end
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -409,7 +416,7 @@ derivatives taken inside, the storage of those. [`launch!`](@ref) runs it.
 `kept` has the values that stay in that storage from one launch to the next, by
 name, each to be passed to `launch!` where an array of all slots could stand.
 """
-struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N,L}
+struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N,L,Q<:Tuple}
     f::F
     callees::C
     buffers::B
@@ -420,6 +427,8 @@ struct DeviceMethod{F,C<:Tuple,B<:Tuple,K<:NamedTuple,N,L}
     taken::NTuple{N,Int}
     # What gives the callees Julia's own arrays, or `nothing` where there are none (`OrOnJulias`).
     later::L
+    # What is asked of the inputs before a launch (one_array.jl).
+    checks::Q
 end
 
 # The element types that ordinary code over a procedure's values makes arrays of.
@@ -617,9 +626,10 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     callees = processor ? _processor_callees(p, externals) : device_callees(p; externals)
     processor || check_compiles(callees)
     buffers, called = vectors(), map(c -> moved(to, c), callees)
-    DeviceMethod(compiled(device_function(p)), called, buffers,
+    compared = _compared(p, externals, called)
+    DeviceMethod(compiled(_device_function(p, (), compared)), called, buffers,
         something(derivatives, any(takes_derivative, callees)) ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken,
-        processor ? OnJuliasLater(p, externals) : nothing)
+        processor ? OnJuliasLater(p, externals) : nothing, _checks(compared))
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x
@@ -647,8 +657,11 @@ slot's storage. The two take different storage, and without `to` it is that of a
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity) =
     _storage_needed(p, inputs, _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals), externals, keep)
-_storage_needed(p, inputs, bound, externals, keep = ()) =
-    storage_used(p, compiled(device_function(p)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
+function _storage_needed(p, inputs, bound, externals, keep = ())
+    compared = _compared(p, externals, bound)
+    _check_compared(_checks(compared), map(_whole, inputs))
+    storage_used(p, compiled(_device_function(p, (), compared)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
+end
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
 function _kept_names(p::Procedure, keep)
     foreach(n -> n in p.inputs || n in p.outputs || throw(ProcedureError(
@@ -855,6 +868,7 @@ comes first for a [`DeviceCut`](@ref).
 """
 function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::Tuple)
     check_slots(m.slots, numbers, results, inputs)
+    _check_compared(m.checks, inputs, m.slots)
     for slot in 1:m.slots
         numbers[slot], _ = _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, slot, _in_turn(m.kept, m.slots), results, inputs, m.taken)
     end
@@ -884,6 +898,7 @@ include("needs.jl")
 include("cut.jl")
 include("julias.jl")
 include("rule_inputs.jl")
+include("one_array.jl")
 include("single.jl")
 
 end

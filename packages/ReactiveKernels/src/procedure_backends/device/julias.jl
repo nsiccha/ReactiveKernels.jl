@@ -24,19 +24,21 @@ OnJulias(f, why, by_place = false) = OnJulias(f, why, by_place, nothing)
 @inline _check_form(f::OnJulias, reads) = nothing
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
 # The conversion of argument `i`, unless it is one that is converted already.
-function _converted(names, pairs, i)
-    code = :(_given_to_julia(arguments[$i]))
+function _converted(names, pairs, i, given = (), code = :(_given_to_julia(arguments[$i])), by_place = :(c.by_place))
     for (j, k) in pairs
-        k == i && (code = :(c.by_place && arguments[$j] === arguments[$i] ? $(names[j]) : $code))
+        k == i && (code = :($by_place && arguments[$j] === arguments[$i] ? $(names[j]) : $code))
+    end
+    for (j, k) in given
+        k == i && (code = :(arguments[$j] === arguments[$i] && !isempty(arguments[$i]) ? $(names[j]) : $code))
     end
     code
 end
 # One conversion for the arguments that are one array (positions.jl).
-@inline _with_repetitions(c, ::Val, ::Val = Val(())) = c
-@inline _with_repetitions(c::OnJulias{F}, ::Val{I}, ::Val{P} = Val(())) where {F,I,P} = _RepeatedOperands{I,P,F}(c.f, c.by_place)
-@inline @generated function called(arena::Arena, c::_RepeatedOperands{I,P}, arguments...) where {I,P}
+@inline _with_repetitions(c, ::Val...) = c
+@inline _with_repetitions(c::OnJulias{F}, ::Val{I}, ::Val{P} = Val(()), ::Val{G} = Val(())) where {F,I,P,G} = _RepeatedOperands{I,P,G,F}(c.f, c.by_place)
+@inline @generated function called(arena::Arena, c::_RepeatedOperands{I,P,G}, arguments...) where {I,P,G}
     names = [Symbol("_given", i) for i in eachindex(I)]
-    given = (:($(names[i]) = $(_converted(names, P, i))) for i in eachindex(I) if I[i] == i)
+    given = (:($(names[i]) = $(_converted(names, P, i, G))) for i in eachindex(I) if I[i] == i)
     :($(given...); _stored_in(arena, c.f($((names[i] for i in I)...))))
 end
 # Data that all slots share stays where it is.
