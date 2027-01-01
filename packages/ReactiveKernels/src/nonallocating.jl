@@ -1949,6 +1949,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
         end
+        kwargs = Any[_written_axis(ctx, kw) for kw in kwargs]
         for kw in kwargs
             kw isa Expr && kw.head === :kw && length(kw.args) == 2 &&
                 kw.args[1] === :dims || return nothing
@@ -2074,10 +2075,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     decomposed = _decompose_arguments(ctx, rawargs; dotted)
     decomposed === nothing && return nothing
     args, types = decomposed
+    f === (^) && _name_exponent!(ctx, callee, rawargs, args)
     BT = dotted === nothing ? nothing : types[dotted]
     _gives_one_result(BT) && return nothing
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
-    T = _static_type(f, types...)
+    # `n^-1` of an integer `n` is a float, and `n^p` is not.
+    T = _kernel_literal_power(fref, args) ?
+        _static_type(Base.literal_pow, _nonalloc_constant_type(f), first(types), Val{last(args)}) :
+        _static_type(f, types...)
     if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
         op = _scalar_array_op(f, types)
         if op !== nothing
@@ -2194,6 +2199,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     # A call without a destination-passing method returns its own result,
     # which may alias an argument: run it inline, never as a cache step.
     (Expr(:call, fref, args...), T)
+end
+
+# Julia calls `literal_pow` for an integer exponent that the source writes, as in `x^-1`, and
+# `^` for a name that holds one, as in `x^p` with `p = -1`. A name of a helper can stand for
+# the integer itself here. The call then gets a name again, or Julia would take it for `x^-1`.
+function _name_exponent!(ctx::_FusedDecomposition, callee, rawargs, args)
+    length(args) == 2 && args[2] isa Int && !_kernel_literal_power(callee, rawargs) || return
+    name = gensym(:exponent)
+    push!(ctx.stmts, Expr(:(=), name, args[2]))
+    args[2] = name
+    nothing
 end
 
 # The operands of `zeros` and `ones` with sizes given as a tuple
@@ -2416,7 +2432,6 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         push!(given, first(_traced_value!(ctx, (arg, T))))
     end
     passed = copy(given)
-    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
     named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
     d = nothing
     for k in 1:count+1
@@ -2435,7 +2450,8 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         end
         default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
-        push!(passed, named(default[1]))
+        # An integer stays visible, as one given in the call does: it can be an axis.
+        push!(passed, default[1] isa Int ? default[1] : named(default[1]))
         push!(passed_types, default[2])
     end
     if d === nothing
@@ -3508,6 +3524,16 @@ function _decompose_positions(ctx::_FusedDecomposition, f, dims, operand)
     T = _static_type(getindex, TA, K)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     (Expr(:tuple, _emit_step!(ctx, _GatherStep(), T, A, at), at), Tuple{T,K})
+end
+
+# The keyword `dims = d` with the integer that the name `d` of a helper stands for, also in a
+# tuple, as if the source wrote it. `dims` alone is `dims = dims`. Any other name stays.
+function _written_axis(ctx::_FusedDecomposition, kw)
+    kw === :dims && (kw = Expr(:kw, :dims, :dims))
+    Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims || return kw
+    written(v) = v isa Symbol && get(ctx.argmap, v, nothing) isa Int ? ctx.argmap[v] : v
+    v = kw.args[2]
+    Expr(:kw, :dims, Meta.isexpr(v, :tuple) ? Expr(:tuple, _runtime_map(written, v.args)...) : written(v))
 end
 
 # A preparation-constant reduction axis: an `Int`, `Colon`, or a tuple of
