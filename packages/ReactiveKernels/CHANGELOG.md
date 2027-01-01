@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.522
+## 0.2.523
 
 - A callable of yours with its own `==` or `hash` no longer changes what a
   kernel computes. ReactiveKernels now recognizes functions by identity
@@ -45,6 +45,21 @@ are recorded in the git history only.
   definition and ignore the other, so the result could be wrong without an
   error. Use the same object in both, or choose one with
   `replace = (:name,)`.
+
+## 0.2.522
+
+- `data_split` keeps repeated rows of a data table together when row-wise steps
+  follow it. Before, a step such as `table .- a`, `mask .* table` or
+  `hcat(cos.(angles), sin.(angles))` stored every row. The prepared fields of
+  such a matrix `basis` are now `basis_compact` and `basis_index` in place of
+  `basis`: regenerate a caller that lists them, or pass `compact_rows = false`.
+  `cpp_data_split` needs ReactiveKernelsCpp 0.1.34.
+- **Fixed:** the data half of `data_split` was not type stable when the rows of
+  a data table read columns of different types, such as a vector and a matrix.
+- **Fixed:** the size check of a called kernel (`input_check!`) also runs when the
+  table it checks has repeated rows, in `data_split`, `cpp_data_split` and a
+  binding. Such a table is kept whole. Before, the product read the joined rows
+  and a wrong size raised no error.
 
 ## 0.2.521
 
