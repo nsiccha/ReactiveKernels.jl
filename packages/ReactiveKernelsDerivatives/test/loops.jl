@@ -5,6 +5,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 # Two functions of one maker have one name, and neither a name of its own in a module.
 module Twice
@@ -1844,7 +1845,7 @@ central(f, args, k; h = 1e-5) = map(args[k] isa Number ? 1 : LinearIndices(args[
     (at(h) - at(-h)) / 2h
 end
 near(a, b, tolerance) = all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
-bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+bytes_of(f, args) = kept_bytes(f, args...)
 
 # `Ref(2.0)` is a new object on every call, in the density too.
 const NOT_REUSED = (LK.beside_a_ref,)
