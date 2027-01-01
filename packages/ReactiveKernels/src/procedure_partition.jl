@@ -228,7 +228,7 @@ _with_op(r::Recipe, inputs, op) = Recipe(r.id, Tuple(inputs), r.outputs, op, r.c
 # program calling captured functions (`_cell_captured_rewrites`) is prepared without: that
 # program lists as many positions as the cell reads, so the storage of one slot, measured
 # with one cell, need not suffice for another.
-function _device_prepared(k::PreparedKernel)
+function _device_prepared(@nospecialize(k::PreparedKernel))
     _cell_runs_captured(k) || return k
     S = _exact_signature(k)
     types = S === Nothing ? nothing : Tuple(S.parameters)

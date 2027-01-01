@@ -37,7 +37,9 @@ unless `types` says otherwise, and `AbstractMatrix{Float64}` as `Matrix{Float64}
 A wider type, such as `Real`, has to be named in `types`.
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier that C++ and the headers of the
-source leave free: `cpp_source` refuses `double`, `size_t` and `round`.
+source leave free: `cpp_source` refuses `double`, `size_t` and `round`. It refuses
+the names that the headers of Linux, macOS or Windows use on all three, such as
+`time`, which only macOS declares for a plain source.
 
 The same plan and arguments emit identical bytes across Julia processes,
 independent of earlier emissions. Generated names follow emission order.

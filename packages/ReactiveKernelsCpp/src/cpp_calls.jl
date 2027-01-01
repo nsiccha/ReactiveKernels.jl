@@ -486,6 +486,12 @@ end
 
 function _cpp_mixed_comparison(ctx, f, values)
     f in (<, <=, >, >=, ==, !=) && length(values) == 2 || return nothing
+    # Julia's `==` of a `Symbol` and a value of another type is `===`: false,
+    # also of a string, though C++ holds both as text.
+    if f in (==, !=) && count(v -> v.T === Symbol, values) == 1 && !any(_cpp_is_bottom, values)
+        foreach(v -> _cpp_evaluated!(ctx, v), values)
+        return _cpp_static_bool(f === (!=))
+    end
     _cpp_mixed_signedness(values) || return _cpp_integer_float_comparison(ctx, f, values)
     _cpp_mixed_comparison_helpers!(ctx)
     a, b = (v.code for v in values)
