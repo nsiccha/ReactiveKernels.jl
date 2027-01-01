@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.21
+
+- Where `gradient_kernel` refuses a function because it cannot read it, for a `while` loop, a `try` or a
+  call of C, the error now says what to write instead. A `scalar_derivative_rule`, or a `derivative_rule`
+  for arrays, keeps the function as it is. If a function of Julia's does the same, call that one. That also
+  helps where a function with a whole number as its result "may hand out the bits of a number". Since 0.1.18
+  this concerns functions that equal one of Julia's by a `==` of their own, which were taken for it before.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
 ## 0.1.19
 
 - `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with

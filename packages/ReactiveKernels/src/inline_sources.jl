@@ -133,7 +133,13 @@ function _inline_source_form(r::Recipe, callargs, slot::Int)
     mod = _kernel_endpoint_source_module(op)
     mod isa Module || return nothing
     names = keys(captures)
-    native = _kernel_native_body(source, mod, Set{Symbol}(params))
+    call = isempty(captures) ? _difference_sum_call(source, mod, params) : nothing
+    native = if call !== nothing &&
+            _difference_sum_types(valtype(r.inputs[call.x]), valtype(r.inputs[call.m]))
+        Expr(:call, GlobalRef(@__MODULE__, :_difference_sums), call.dims, params[call.x], params[call.m])
+    else
+        _kernel_native_body(source, mod, Set{Symbol}(params))
+    end
     # Only exp(::Matrix{Float64}) needs the owned matrix primitive, and
     # that method returns a matrix. Either end of a real-valued recipe
     # therefore identifies the scalar call, including a composed endpoint
