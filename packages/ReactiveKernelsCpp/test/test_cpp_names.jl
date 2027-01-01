@@ -49,9 +49,10 @@ end
             exceptions = runtime === :exceptions
             joined = join(cpp_source(kernel; want, name, runtime) for name in FREE)
             @test isfile(cpp_library(joined; exceptions))
-            # The names above are refused for a reason: the compiler's word on two.
+            # The names above are refused for a reason: the compiler's word on two that
+            # the headers of every system have. MinGW has no `index`, for example.
             source = cpp_source(kernel; want, name = :rounded, runtime)
-            for name in ("index", "size_t")
+            for name in ("malloc", "size_t")
                 @test_throws CppBuildError cpp_library(replace(source, "rounded" => name); exceptions)
             end
         end
