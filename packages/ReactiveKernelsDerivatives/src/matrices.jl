@@ -408,8 +408,8 @@ matrix_call!(b::Builder, f, args) = nothing
 
 """
 The step for `sum(identity, x)` of a triangle or a diagonal matrix `x`, which for a triangle is `sum(x)` too, or `nothing` where
-Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for an array type that
-is not Julia's, on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
+Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for storage that
+is not an array or a part of one, turned or in another shape (`is_julias_storage`), on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
 """
 function sum_of_stored!(b::Builder, x)
     T, id = atom_type(b, x), typeof(identity)
