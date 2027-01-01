@@ -1905,6 +1905,17 @@ end
     again = into(two, (b, b))
     @test again == (b, b) && again[1] === again[2]
     @test all(z -> z !== a && z !== b, (once..., two..., again...))
+    # Two equal views are the same entries of one array.
+    c = [1.0, 2.0, 3.0, 4.0]
+    left, right = view(c, 1:2), view(c, 3:4)
+    once = copied((left, left))
+    @test once == (left, left) && once[1] === once[2]
+    once[1][1] = 7.0
+    @test once[2][1] == 7.0 && c == [1.0, 2.0, 3.0, 4.0]
+    two = into(once, (left, right))
+    @test two == (left, right) && !Base.mightalias(two...)
+    again = into(two, (right, right))
+    @test again == (right, right) && again[1] === again[2] && !Base.mightalias(again[1], c)
 end
 
 @testset "positions of a batch share no copy" begin
