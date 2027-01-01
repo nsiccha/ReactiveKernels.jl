@@ -46,6 +46,13 @@ are recorded in the git history only.
   conversions, such as to `Vector{Int}` or to an author's array type, stay as they
   were.
 
+- With bound data in which rows repeat, a kernel that returns its fitted
+  values, such as `mu = exp.(a .+ b .* x)`, and also sums over them now
+  computes them once. The sum reads one row of `mu` for each distinct row of
+  the data. It used to compute those rows a second time.
+  Values that take only sums and products, such as `mu = a .+ b .* x`, are
+  computed again as before: for the value, that takes less time than the read.
+
 ## 0.2.524
 
 - **Fixed, false warning:** preparing a program that calls
