@@ -21,5 +21,15 @@ options on nested jits. See [JAX's compiler-option documentation](https://docs.j
 On CPU, JAX's compiler can merge a product with the sum that reads it and round once, where
 Julia rounds twice. With `a == b`, `sqrt(a*a - b*b)` would be `NaN` or about `1e-8` and not 0.
 So where a function with a limited range, such as `sqrt`, `log`, `asin` or a fractional power,
-reads such a sum, the module passes each product through its helper `_rk_rounded`. No compiler
-option is needed. Other sums can differ from Julia's by that one rounding.
+reads such a sum, the module passes each product through its helper `_rk_rounded`, also the
+products that `sum` adds. No compiler option is needed. Other sums can differ from Julia's by
+that one rounding.
+
+Three sums can differ even there, in the last digit:
+
+- A sum over three or more entries, such as `1 - sum(p .* p)`, if JAX adds them in another
+  order than Julia. It does so for many rows at a time.
+- The sums inside `dot` and a matrix product.
+- The pivots inside `cholesky`, whose operand is not changed.
+
+Where such a sum can reach the end of the function's range, limit it: `sqrt(max(1 - sum(p .* p), 0))`.

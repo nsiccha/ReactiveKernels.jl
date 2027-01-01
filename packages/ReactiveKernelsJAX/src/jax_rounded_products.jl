@@ -422,14 +422,19 @@ const _PY_LIMITED = Dict{String,Bool}("_rk_sqrt" => true, "jnp.sqrt" => true, "j
     "jnp.log2" => true, "jnp.log10" => true, "jnp.power" => true, "jnp.log1p" => false, "jnp.arcsin" => false,
     "jnp.arccos" => false, "jnp.arctanh" => false, "jnp.arccosh" => false, "jsp.erfinv" => false,
     "jsp.logit" => true, "jsp.xlogy" => true, "jsp.xlog1py" => false)
-# Functions whose value does not grow a small difference of their operand, or
-# does not read its value: the search ends there. The solution of an ODE is none of
+# Functions of numbers: their value is no product, whatever their operand is. One that gives
+# only positive numbers, or its own limited search, ends the search of such a function.
+const _PY_POSITIVE = Set{String}(("exp", "exp2", "cosh", "erfc", "softplus", "sigmoid", "sqrt", "_rk_sqrt"))
+const _PY_FUNCTIONS = union(_PY_POSITIVE, ("log", "log2", "log10", "log1p", "arcsin", "arccos", "arctanh", "arccosh", "expm1",
+    "sin", "cos", "tan", "arctan", "arctan2", "sinh", "tanh", "arcsinh", "cbrt", "erf", "erfinv", "gammaln", "lgamma",
+    "digamma", "logsumexp", "logit", "floor", "ceil", "round", "trunc", "sign"))
+# Functions that do not read the value of their operand. The solution of an ODE is none of
 # the sums in its right-hand side.
-const _PY_SMOOTH = Set{String}(("sqrt", "_rk_sqrt", "log", "log2", "log10", "log1p", "arcsin", "arccos", "arctanh",
-    "arccosh", "exp", "exp2", "expm1", "sin", "cos", "tan", "arctan", "arctan2", "sinh", "cosh", "tanh", "arcsinh",
-    "cbrt", "erf", "erfc", "erfinv", "gammaln", "lgamma", "digamma", "logsumexp", "softplus", "sigmoid", "logit",
-    "floor", "ceil", "round", "trunc", "sign", "argsort", "argmax", "argmin", "searchsorted", "nonzero",
-    "zeros", "ones", "full", "_rk_ode_solve", "arange", "zeros_like", "ones_like", "len", "range", "isinstance", "int", "repr"))
+const _PY_UNREAD = Set{String}(("argsort", "argmax", "argmin", "searchsorted", "nonzero", "zeros", "ones", "arange",
+    "zeros_like", "ones_like", "len", "range", "isinstance", "int", "repr", "_rk_ode_solve"))
+# Functions that add the entries of an array, or the values of a function they run, one by
+# one: each product among them is merged with the running sum.
+const _PY_SUMS = r"sum|mean|diff$|^add$|^_rk_map_rows$"
 
 # A call being read: the parameters of `f` are the arguments of `call`, whose own
 # names belong to the function `scope`, read within `outer`. Only the innermost
@@ -464,10 +469,11 @@ struct _PySearch
     uses::Dict{Int,Vector{Tuple{_PyNode,Int}}}    # the calls that run each function
     seen::Set{Tuple{UInt,Bool}}
     isproduct::Dict{UInt,Bool}                   # the answers of `_py_product`
+    added::Set{UInt}                             # what `_py_mark_products!` has read
     products::Dict{Int,_PyNode}                  # to mark
 end
 _PySearch(m::_PyModule) = _PySearch(m, Dict{Int,Vector{Tuple{_PyNode,Int}}}(), Set{Tuple{UInt,Bool}}(),
-                                    Dict{UInt,Bool}(), Dict{Int,_PyNode}())
+                                    Dict{UInt,Bool}(), Set{UInt}(), Dict{Int,_PyNode}())
 # The call of `frame` that runs the function `f`, if one of them does.
 function _py_frame_of(frame::Union{Nothing,_PyFrame}, f::Int)
     while frame !== nothing && frame.f != f
@@ -623,6 +629,9 @@ function _py_results(s::_PySearch, n::_PyNode, scope::Int, frame::Union{Nothing,
     found
 end
 _py_called(s::_PySearch, n::_PyNode) = (callee = n.operands[1]; callee.kind in (:name, :field) ? callee.name : "")
+# The same, or "" for a function of the program, whose name says nothing of what it does.
+_py_library(s::_PySearch, n::_PyNode, scope::Int, frame::Union{Nothing,_PyFrame} = nothing) =
+    isempty(_py_callees(s, n.operands[1], scope, frame)) ? _py_called(s, n) : ""
 # `x[0]` of a tuple is that entry of it.
 function _py_position(n::_PyNode)
     length(n.operands) == 2 && n.operands[2].kind === :literal || return 0
@@ -631,18 +640,22 @@ function _py_position(n::_PyNode)
 end
 
 # Mark the products of the sums that the value of `r` is computed from. A sum of
-# numbers that are not negative keeps its products where `positive`.
+# numbers that are not negative keeps its products where `positive`: the function
+# takes every number that is not negative, and nothing between it and the sum subtracts.
 function _py_mark!(s::_PySearch, r::_PyRead, positive::Bool)
-    reads = [r]
+    reads = [(r, positive)]
     while !isempty(reads)
-        next = pop!(reads)
+        next, positive = pop!(reads)
         key = (_py_key(next), positive)
         key in s.seen && continue
         push!(s.seen, key)
-        _py_mark_sums!(reads, s, next, positive)
+        found = _PyRead[]
+        positive = _py_mark_sums!(found, s, next, positive)
+        append!(reads, ((r, positive) for r in found))
     end
 end
-# Mark those of the sum `r`, or add what its value is computed from to `reads`.
+# Mark those of the sum `r`, and add what its value is computed from to `reads`. Returns
+# `positive` for these.
 function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positive::Bool)
     n = r.node
     read(node, position = 0) = push!(reads, _PyRead(node, r.scope, r.frame, position))
@@ -651,15 +664,18 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
     elseif n.kind === :binary
         # What the exporter's own code computes before its limited functions is in
         # their range: only a parameter that it passes on can lead to a sum.
-        (n.name == "**" || s.m.fixed[s.m.blocks[n.id]]) && return nothing
-        if n.name in ("+", "-") && !(positive && n.name == "+" && all(a -> _py_nonnegative(s, a, r.scope, 0), n.operands))
+        s.m.fixed[s.m.blocks[n.id]] && return positive
+        if n.name in ("+", "-")
+            positive = positive && n.name == "+" && all(a -> _py_nonnegative(s, a, r.scope, 0), n.operands)
             for (k, a) in enumerate(n.operands)
-                !haskey(s.products, a.id) && _py_product(s, _PyRead(a, r.scope, r.frame, 0)) || continue
+                !positive && !haskey(s.products, a.id) && _py_product(s, _PyRead(a, r.scope, r.frame, 0)) || continue
                 # The same sum can be written again, in the check or condition of this one.
                 for same in get(s.m.sums, (s.m.blocks[n.id], hash(_py_text(s.m, n))), _PyNode[])
                     s.products[same.operands[k].id] = same.operands[k]
                 end
             end
+        else
+            positive = positive && n.name in ("*", "/")
         end
         foreach(read, n.operands)
     elseif n.kind === :added
@@ -669,10 +685,52 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
             value.node.kind === :added || value.position != 0 || s.m.fixed[s.m.blocks[value.node.id]] ||
                 _py_product(s, value) && (s.products[value.node.id] = value.node)
         end
+        positive = false
         foreach(read, n.operands)
     elseif n.kind in (:compared, :named)
+        positive = positive && n.kind === :named
         foreach(read, n.operands)
-    elseif !(n.kind === :call && _py_called(s, n) in _PY_SMOOTH)
+    elseif n.kind === :call
+        called = _py_library(s, n, r.scope, r.frame)
+        (called in _PY_UNREAD || positive && called in _PY_POSITIVE) && return positive
+        if called in _PY_FUNCTIONS
+            positive = false
+        elseif occursin(_PY_SUMS, called) && !s.m.fixed[s.m.blocks[n.id]]
+            arguments = [a for a in @view(n.operands[2:end]) if a.kind !== :named]
+            positive = positive && all(a -> _py_nonnegative(s, a, r.scope, 0), arguments)
+            positive || _py_mark_products!(s, r)
+        end
+        _py_parts!(reads, s, r)
+    else
+        _py_parts!(reads, s, r)
+    end
+    positive
+end
+# Mark the products that the sum `r` over an array adds, where they are computed.
+function _py_mark_products!(s::_PySearch, r::_PyRead)
+    reads = _PyRead[]
+    _py_parts!(reads, s, r)
+    while !isempty(reads)
+        next = pop!(reads)
+        n, key = next.node, _py_key(next)
+        (key in s.added || get(s.isproduct, key, true) === false) && continue
+        push!(s.added, key)
+        if _py_multiplies(s, n)
+            s.m.fixed[s.m.blocks[n.id]] || (s.products[n.id] = n)
+        else
+            _py_product_parts!(reads, s, next)
+        end
+    end
+end
+# Add to `reads` what the value of `r` can be, if that can be a product.
+function _py_product_parts!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead)
+    n = r.node
+    if n.kind === :name
+        append!(reads, _py_values(s, n, r.scope, r.frame, r.position))
+    elseif n.kind === :named
+        push!(reads, _PyRead(only(n.operands), r.scope, r.frame, 0))
+    elseif n.kind !== :call || (called = _py_library(s, n, r.scope, r.frame);
+                              !(called in _PY_FUNCTIONS || called in _PY_UNREAD || occursin(_PY_SUMS, called)))
         _py_parts!(reads, s, r)
     end
     nothing
@@ -691,13 +749,8 @@ function _py_product(s::_PySearch, r::_PyRead)
         known === false && continue
         if known === true || _py_multiplies(s, n)
             return s.isproduct[asked] = true
-        elseif n.kind === :name
-            append!(reads, _py_values(s, n, next.scope, next.frame, next.position))
-        elseif n.kind === :named
-            push!(reads, _PyRead(only(n.operands), next.scope, next.frame, 0))
-        elseif !(n.kind === :call && _py_called(s, n) in _PY_SMOOTH)
-            _py_parts!(reads, s, next)
         end
+        _py_product_parts!(reads, s, next)
     end
     for key in seen
         s.isproduct[key] = false
@@ -707,7 +760,7 @@ end
 _py_multiplies(s::_PySearch, n::_PyNode) =
     n.kind === :binary ? n.name == "*" ? !all(a -> a.kind === :literal, n.operands) :
                          n.name == "**" && _py_whole(n.operands[2]) :
-    n.kind === :call && _py_called(s, n) in ("square", "multiply")
+    n.kind === :call && _py_called(s, n) in ("square", "multiply", "outer", "dot", "vdot", "matmul", "tensordot", "einsum")
 # Add to `reads` what the value of `r` is made of, if it is neither a name nor computed
 # by an operator: parts of a tuple, a result of a function, an array with other indices.
 function _py_parts!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead)
@@ -747,7 +800,13 @@ function _py_nonnegative(s::_PySearch, n::_PyNode, scope::Int, depth::Int)
             return iseven(parse(Int, replace(_py_text(s.m, n.operands[2]), r"[^\d]" => ""))) || same(n.operands[1])
         return n.name in ("+", "*", "/") && all(same, n.operands)
     end
-    n.kind === :call && return _py_called(s, n) in ("square", "abs", "exp", "exp2", "sqrt", "_rk_sqrt")
+    if n.kind === :call
+        called = _py_library(s, n, scope)
+        called in ("square", "abs") || called in _PY_POSITIVE ? (return true) :
+            called in ("sum", "cumsum", "mean", "asarray") ? (return length(n.operands) > 1 && same(n.operands[2])) :
+            called == "where" && return length(n.operands) == 4 && same(n.operands[3]) && same(n.operands[4])
+        return false
+    end
     if n.kind === :name
         f = s.m.functions[scope]
         n.name in f.parameters && return false

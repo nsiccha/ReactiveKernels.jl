@@ -35,24 +35,43 @@ end
     y = plate(d) do e; sum(sqrt.(e)); end
 end
 @kernel product_scale(a::V, b::V) = total = sum(plate(a, b) do s, t; s * sqrt(4 - t * t) + log(1 + s * t); end)
+# Two numbers whose squares add up to 1: both products of a sum below another, the entries
+# of a sum over a row, and a sum that a function between passes on.
+@kernel unit_two(a::V, b::V) = y = plate(a, b) do s, t; sqrt(1 - (s * s + t * t)); end
+@kernel unit_log(a::V, b::V) = y = plate(a, b) do s, t; sqrt(-log(s * s + t * t)); end
+@kernel unit_exp(a::V, b::V) = y = plate(a, b) do s, t; sqrt(1 - exp(s * s - s^2 + s * t - t * s)); end
+@kernel unit_dotted(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(r .* r)); end
+@kernel unit_function(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(abs2, r)); end
+@kernel unit_plate(a::V, b::Vector{V}) = y = plate(a, b) do s, r; v = plate(r) do q; q * q; end; s * log1p(-sum(v)); end
+@kernel unit_cells(a::V, b::Vector{V}) = begin
+    d = plate(a, b) do s, r; sum(r .^ 2) + 0 * s; end
+    y = plate(d) do e; sqrt(1 - e); end
+end
 # Nothing here can leave the range of its function, and no sum of `mu` is read by one.
-@kernel product_free(a::V, b::V) = y = plate(a, b) do s, t; mu = s + t * s; mu + sqrt(s^2 + t^2) + log(s / t); end
+@kernel product_free(a::V, b::V) = y = plate(a, b) do s, t; mu = s + t * s; mu + sqrt(s^2 + t^2) + log(s / t) + log(exp(s * t - 1)); end
 
 @testset "jax_source: products before a function with a limited range" begin
     # Half of these squares are not exact, so a merged `a*a - a*a` is not 0.
     a = [0.5 + 1.5 * mod(k * 0.6180339887498949, 1) for k in 1:64]
     rows = [fill(s, 1 + mod(k, 4)) for (k, s) in enumerate(a)]
+    # Their rounded squares add up to 1, and to another number where one is merged with the sum.
+    unit = [(i / hypot(i, j), j / hypot(i, j)) for i in 1:60 for j in 1:60]
+    unit = first(filter(((s, t),) -> s * s + t * t == 1 && fma(s, s, t * t) != 1 && fma(t, t, s * s) != 1, unit), 64)
+    ua, ub = first.(unit), last.(unit)
+    unit_rows = [[s; t; zeros(mod(k, 3))] for (k, (s, t)) in enumerate(unit)]
     plain = (; product_direct, product_power, product_named, product_bounded, product_fraction, product_helpers,
              product_condition, product_dotted, product_plates, product_scan)
     ragged = (; product_rows, product_row_logs, product_row_plates)
     # Calls of the helper, without its definition.
     marked(src) = count("_rk_rounded(", string(src)) - count("def _rk_rounded(", string(src))
+    pairwise = (; unit_two, unit_log, unit_exp)
+    summed = (; unit_dotted, unit_function, unit_plate, unit_cells)
     cases = NamedTuple[]
-    for (kernels, b) in ((plain, copy(a)), (ragged, rows)), (name, kernel) in pairs(kernels)
+    for (kernels, a, b) in ((plain, a, copy(a)), (ragged, a, rows), (pairwise, ua, ub), (summed, ua, unit_rows)), (name, kernel) in pairs(kernels)
         want = prepare(kernel; have = (:a, :b), want = :y)(a, b)
         for layout in (:padded, :groups, :chains, :rounds)
             # `:groups` needs the lengths of the rows, so there `b` is data.
-            prepared = layout === :groups || b === rows
+            prepared = layout === :groups || b isa Vector{V}
             src = jax_source(kernel; have = (:a, :b), want = :y, plate_layout = layout, (prepared ? (; data = (:b,)) : (;))...)
             for way in (prepared ? ("jit",) : ("jit", "batched"))
                 push!(cases, (; name = string(name, " ", layout, " ", way), want, src, args = prepared ? (; a, b) : (a, b),
@@ -61,7 +80,7 @@ end
         end
     end
     @testset "$(c.name)" for c in cases
-        @test marked(c.src) >= 2
+        @test marked(c.src) >= (startswith(c.name, "unit") ? 1 : 2)
     end
     @test marked(jax_source(product_free; want = :y)) == 0
     if !rk_jax_available()
@@ -84,6 +103,12 @@ end
     @test marked(kernel("return jnp.sqrt(a * a + b ** 2)")) === nothing
     @test only(marked(kernel("return jnp.sqrt(a * a - 1) + a * b - 1"))) == kernel("return jnp.sqrt(R(a * a) - 1) + a * b - 1")
     @test only(marked(kernel("return (a * b - 1) ** 2 + (a * b - 2) ** 0.5"))) == kernel("return (a * b - 1) ** 2 + (R(a * b) - 2) ** 0.5")
+    @test only(marked(kernel("return jnp.sqrt(1 - (a * a + b * b)) + jnp.sqrt(a * a + b ** 2)"))) ==
+          kernel("return jnp.sqrt(1 - (R(a * a) + R(b * b))) + jnp.sqrt(a * a + b ** 2)")
+    @test only(marked(kernel("return jnp.sqrt(1 - jnp.sum(a ** 2, axis=0)) + jnp.sqrt(jnp.sum(a * a)) + jnp.sum(a * b)"))) ==
+          kernel("return jnp.sqrt(1 - jnp.sum(R(a ** 2), axis=0)) + jnp.sqrt(jnp.sum(a * a)) + jnp.sum(a * b)")
+    @test only(marked(kernel("return jnp.sqrt(1 - jnp.exp(a * b - 2)) + jnp.log(jnp.exp(a * b - 2))"))) ==
+          kernel("return jnp.sqrt(1 - jnp.exp(R(a * b) - 2)) + jnp.log(jnp.exp(a * b - 2))")
     @test only(marked(kernel("t = a * a", "t -= (b * b)", "return jax.lax.map(jnp.log, t)"))) ==
           kernel("t = R(a * a)", "t -= R(b * b)", "return jax.lax.map(jnp.log, t)")
     # Many statements, and a sum far inside helpers that are each called several times.
