@@ -64,7 +64,7 @@ const GIVEN = (:given2, :given4)
 const GROUPS = (:groups4, :groupsmiddle, :groupsback, :groupsown)
 have(want) = want in GROUPS ? (:p, :g) :
     want in (:wide2, :wide4, :widek) ? (:p, :y, :k) :
-    want in (:columnsk, :columnsj, :rowsk) ? (:p, :A, :j, :k) : (:p, :j, :k, :use, :a)
+    want in (:columnsk, :columnsj, :columnsnext, :rowsk) ? (:p, :A, :j, :k) : (:p, :j, :k, :use, :a)
 spec(want) = want in GROUPS ? sliceends_groups : sliceends
 data(want) = Tuple(intersect(have(want), (:a, :g)))
 source(mode, want) = jax_source(spec(want); have = have(want), functions = (; density = want),
