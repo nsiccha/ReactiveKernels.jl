@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.519
+
+- **Fixed** sums of squared differences along one axis,
+  `sum(abs2, X .- m; dims)`, that had become slower with 0.2.510. An `m` of
+  the size of `X`, or with one column, went through the loop for operands
+  that expand. On Julia 1.12 column sums of two 40×40 matrices took 1.7
+  times as long as before 0.2.510. They now read both arrays directly, as
+  with a vector `m`. Results keep Julia's digits.
+  Some gradients through Enzyme along columns can still take longer than
+  before 0.2.510, because Enzyme's reverse pass costs extra for each column.
+  The same gradients written by hand are faster than before.
+
 ## 0.2.518
 
 - **Fixed** a wrong sum from a weighted least-squares fit with bound data.
