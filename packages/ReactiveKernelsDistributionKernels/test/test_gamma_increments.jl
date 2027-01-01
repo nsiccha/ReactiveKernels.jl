@@ -279,7 +279,7 @@ end
 end
 
 # The product runs through 32 factors, where it is no slower than two
-# log-gammas. A longer count takes the two log-gammas below a shape of 256 and
+# log-gammas. A longer count takes the two log-gammas below a shape of 11 and
 # the series from there on. The value and the value with its slope take the same
 # path, so both return the same value.
 @testset "the rising factorial multiplies up to 32 factors" begin

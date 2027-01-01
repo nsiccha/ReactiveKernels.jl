@@ -53,10 +53,54 @@ end
         @test value ≈ expected rtol = 4eps(Float32)
         @test slope ≈ expected_slope rtol = 4eps(Float32)
     end
-    # Check both endpoints, the half-shape guard and a wider count.
-    for (a, m) in ((prevfloat(8f0), 0.5f0), (prevfloat(8.5f0), -0.5f0),
-            (32f0, -17f0), (200f0, -0.5))
+    # Check the half-shape guard and a wider count.
+    for (a, m) in ((32f0, -17f0), (200f0, -0.5))
         @test !ReactiveKernels._logrising_stirling_domain(a, m)
+    end
+end
+
+# Below the first shape of the series, 11 in Float64 and 8 in Float32, the recurrence of
+# the gamma function moves both arguments up. The difference of the two log-gammas lost
+# the increment: at a = 200 and m = 2^-24 it was 5.8e-7 off, and in Float32 8.8 % just
+# above 8 with m = -1e-5.
+@testset "a small count keeps its increment at every shape" begin
+    for T in (Float64, Float32), a in T[1e-30, 1e-3, 0.3, 1, 1.5, 2, 2.5, 7, prevfloat(T(8)),
+                8, 8.5, prevfloat(T(11)), 11, 11.5, 33.25, 200, prevfloat(T(256)), 256, 300],
+            size in (2.0^-40, 2.0^-24, 1e-5, 1e-2, 0.25, 0.5, 1.0), sign in (-1, 1)
+        m = T(sign * size * min(a, 1))
+        m = sign < 0 ? max(m, -a / 2) : m
+        @test ReactiveKernels._logrising_stirling_domain(a, m)
+        value, slope = @inferred shape_cut(a, m)
+        expected, expected_slope = reference(a, m)
+        @test value === rising(a, m)
+        # The value passes zero near a = 1.46, so its error is measured against its changes
+        # with the shape and with the count.
+        in_count = Float64(SpecialFunctions.digamma(big(a) + big(m)))
+        scale = max(abs(expected), abs(expected_slope) * a, abs(in_count * m))
+        @test abs(value - expected) <= 10eps(T) * scale
+        @test slope ≈ expected_slope rtol = 4eps(T)
+    end
+    # Two small arguments whose logarithms are large against their difference, and the
+    # bounds of the range: a larger one above twice and above the root of the smaller.
+    for (a, m) in ((1e-287, 1.2e-287), (2.1339748556087505e-287, -1.1688352649479302e-287),
+            (1e-30, 1e-20), (1e-20, -9.9e-21), (1e-30, 9e-16), (0.01, 0.08), (0.09, -0.08))
+        @test ReactiveKernels._logrising_stirling_domain(a, m)
+        value, slope = shape_cut(a, m)
+        expected, expected_slope = reference(a, m)
+        @test value ≈ expected rtol = 4eps()
+        @test slope ≈ expected_slope rtol = 4eps()
+    end
+    for (a, m) in ((1e-30, 1.1e-15), (0.01, 0.1), (0.5, 0.6), (5e-324, 1.0), (0.0, 0.5), (2.5, -2.5))
+        @test !ReactiveKernels._logrising_stirling_domain(a, m)
+    end
+    # The written difference in a kernel, at a shape of 64 bits.
+    step = ReactiveKernels._rk_gamma_increment
+    f = SpecialFunctions.loggamma
+    for (a, m) in ((200.0, 2.0^-24), (7.0, -1e-9), (0.3, 1e-12)), count_first in (false, true)
+        expected = reference(a, m)[1]
+        @test step(f, a, m, count_first, false) ≈ expected rtol = 4eps()
+        @test step(f, a, m, count_first, true) ≈ -expected rtol = 4eps()
+        @test !isapprox(f(a + m) - f(a), expected; rtol = 1e-9)
     end
 end
 
@@ -69,7 +113,8 @@ end
     end
     # Also differentiate the value recipe itself on its product and Stirling
     # paths, independently of the callable's generated derivative adapter.
-    for (a, m) in ((2.5, 0), (2.5, 17), (256.0, 65), (1e12, 33))
+    for (a, m) in ((2.5, 0), (2.5, 17), (256.0, 65), (1e12, 33),
+            (2.5, 1.5), (7.0, -1e-9), (40.0, 65))
         reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal,
             Enzyme.Const(ReactiveKernels._logrising_value), Enzyme.Active,
             Enzyme.Active(a), Enzyme.Const(m))
@@ -151,8 +196,9 @@ end
     end
     # The plain difference is what loses it.
     @test !isapprox(f(1e16 + 40.5) - f(1e16), reference(1e16, 40.5)[1]; rtol = 1e-2)
-    # Below the expansion's first shape the plain difference stands, and it is accurate there.
-    for a in (0.7, 2.5, 240.0), m in (32.5, 40.5, 1000.75)
+    # Below the expansion's first shape the plain difference stands for a count above
+    # the shape, and it is accurate there.
+    for a in (0.7, 2.5, 10.5), m in (32.5, 40.5, 1000.75)
         @test step(f, a, m, false, false) === f(a + m) - f(a)
         @test step(f, a, m, true, false) === f(m + a) - f(a)
         @test step(f, a, m, false, true) === f(a) - f(a + m)
@@ -197,9 +243,9 @@ end
         @test dm ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
     end
     @test !isapprox(f(1e16 - 40.5) - f(1e16), reference(1e16, -40.5)[1]; rtol = 1e-2)
-    # Where a + m is below 256 or below half the shape the plain difference stands,
-    # and it is accurate there.
-    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (300.0, -44.5), (2.5, -1), (240.0, -3.5))
+    # Where a + m is below half the shape the plain difference stands, and it is
+    # accurate there.
+    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (20.0, -10.5), (2.5, -1.5))
         @test rising(a, m) === f(a + m) - f(a)
         @test step(f, a, m, false, false) === f(a + m) - f(a)
         @test rising(a, m) ≈ reference(a, m)[1] rtol = 2e-13
@@ -211,10 +257,11 @@ end
         @test !ReactiveKernels._logrising_stirling_domain(a, m)
         @test da ≈ reference(a, m)[2] rtol = 2e-13
     end
-    # A count above zero answers as before the change of the domain.
-    for a in (0.7, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
-        before = (a >= 256) & isfinite(a) & (m >= 0) & isfinite(zero(a) + m)
-        @test ReactiveKernels._logrising_stirling_domain(a, m) === before
+    # A count from zero on: every finite one from a shape of 11 on, below that one
+    # up to the shape.
+    for a in (0.7, 7.0, prevfloat(11.0), 11.0, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
+        expected = isfinite(m) & ((a >= 11) | (m <= a))
+        @test ReactiveKernels._logrising_stirling_domain(a, m) === expected
     end
     @test !ReactiveKernels._logrising_stirling_domain(1e6, -Inf)
     @test !ReactiveKernels._logrising_stirling_domain(Inf, -1.0)

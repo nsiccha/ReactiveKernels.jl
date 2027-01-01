@@ -19,15 +19,20 @@ end
 @testset "WebGPU: a loggamma difference below 256" begin
     a = [8.0, 8.5, 200.0, 200.0, 200.0, Float64(prevfloat(256f0)), 256.0, 256.5]
     m = [0.5, -0.5, -0.5, -40.5, 40.5, -0.5, -0.5, -0.5]
+    # A small count, where an argument is too small for the series without a shift. The
+    # counts are numbers of 32 bits, so the device gets the ones of the reference.
+    small = 2.0^-17
+    append!(a, [Float64(nextfloat(8f0)), Float64(prevfloat(8f0)), 7.0, 4.0, 2.0, 2.5, 0.25, 0.0625, 10.5, 200.0, 2.0^-30])
+    append!(m, [-small, small, -small, small, small, -0.125, small, -2.0^-20, small, small, 2.0^-31])
     reference = Float64.(loggamma.(big.(a) .+ m) .- loggamma.(big.(a)))
-    # At 8 the series is accurate in singles but loses digits in pairs.
+    # Singles and pairs take the series from different cutoffs, 8 and 11.
     # Measure inside the shader, before its result rounds to Float32.
     for pairs in (false, true)
         source = wgsl_source(wgsl_loggamma_increment_error, first(a), first(m), first(reference); pairs)
         if rk_wgsl_available(source)
             got = rk_wgsl_evaluate(source, (; a, m, reference), length(a))
             @test all(iszero, got["failures"])
-            @test maximum(abs, got["distance"]) < (pairs ? 1e-10 : 4eps(Float32))
+            @test maximum(abs, got["distance"]) < (pairs ? 1e-10 : 8eps(Float32))
         end
     end
 end

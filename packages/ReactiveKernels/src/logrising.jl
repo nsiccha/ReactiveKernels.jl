@@ -6,10 +6,11 @@
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
 # below. Longer whole counts, fractional counts, and counts below zero down
-# to half the shape use a differenced Stirling expansion once both
-# arguments are large enough for their precision. Subtracting the two
-# log-gammas or digammas there loses the increment. Other counts and
-# shapes take the `loggamma`/`digamma` difference.
+# to half the shape use a differenced Stirling expansion. Where an argument
+# is too small for it and the two are close, the recurrence of the gamma
+# function moves both up first. Subtracting the two log-gammas or
+# digammas there loses the increment. Other counts and shapes take the
+# `loggamma`/`digamma` difference.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
@@ -20,7 +21,9 @@
 @_record_source @inline _logrising_float32_max() = floatmax(Float32)
 @_record_source @inline _logrising_stirling_min() = 256
 @_record_source @inline _logrising_stirling_limit(a, high) = _logrising_stirling_min()
-@_record_source @inline _logrising_stirling_limit(a::Float32, high::Float32) = 8
+@_record_source @inline _logrising_stirling_limit(a::Float64, high::Float64) = 11
+@_record_source @inline _logrising_stirling_limit(a::Float32, high::Float32) = _logrising_stirling_min32()
+@_record_source @inline _logrising_stirling_min32() = 8
 # For all admitted counts, (m/a)^3 <= eps(T)/64 beyond these thresholds:
 # 4 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
 # written out as the literals every backend reads. Both are Float64 (the
@@ -47,12 +50,14 @@ const _LOGRISING_LARGE32 = Float32(_logrising_large32())
 # Subtract the Stirling expansions (DLMF 5.11.1–2) at a and a+m. log1p(m/a)
 # retains their separation even if a+m rounds to a. The correction uses
 # d = 1/a - 1/(a+m) and the factored differences of their higher powers.
-# For x = min(a, a+m), the first omitted terms in the two differences are
+# For x = min(a, a+m), the first omitted terms after the two corrections are
 # bounded by |m|/(252x^6) for the value and 6|log1p(m/a)|/(252x^6) for the
 # shape partial, by integrating their derivatives. At x = 8 the latter
 # factor 6/(252x^6) is below eps(Float32), while at 7 it is not.
-@_record_source @inline function _logrising_stirling(a, m, partial::Bool)
-    q = zero(a) + m
+# Float64 needs more terms below 256. The same bounds after them are
+# |m|/(12x^14) and (3617/510)|log1p(m/a)|/x^16. At x = 11 the latter factor
+# is below eps(Float64), while at 10 the value of 7e-16 is not.
+@_record_source @inline function _logrising_expansion(a, q, more::Bool, partial::Bool)
     ratio = q / a
     growth = log1p(ratio)
     scale = one(a) + ratio
@@ -62,10 +67,93 @@ const _LOGRISING_LARGE32 = Float32(_logrising_large32())
     squares = lo * lo + hi * hi
     twelfth = one(a) / 12
     half = one(a) / 2
-    correction = d * (twelfth - (squares + lo * hi) / 360)
-    value = q * (log(a) - one(a) + growth) + (a - half) * growth - correction
-    slope = partial ? growth + d * (half + (lo + hi) * (twelfth - squares / 120)) : zero(a)
+    third = squares + lo * hi
+    inner = twelfth - third / 360
+    outer = partial ? twelfth - squares / 120 : zero(a)
+    if more
+        values, slopes = _logrising_more_terms(squares, third, lo * hi, partial)
+        inner = inner + values
+        outer = outer + slopes
+    end
+    value = q * (log(a) - one(a) + growth) + (a - half) * growth - d * inner
+    slope = partial ? growth + d * (half + (lo + hi) * outer) : zero(a)
     return value, slope
+end
+
+# The terms from B₆ on. With s = lo^2 + hi^2 and p = lo*hi, both
+# (lo^n - hi^n)/(lo - hi) for odd n and (lo^n - hi^n)/(lo^2 - hi^2) for even n
+# follow x_(n+2) = s*x_n - p^2*x_(n-2), without a subtraction of close numbers.
+@_record_source @inline function _logrising_more_terms(s, third, p, partial::Bool)
+    w = one(s)
+    p2 = p * p
+    h5 = muladd(s, third, -p2)
+    h7 = muladd(s, h5, -(p2 * third))
+    h9 = muladd(s, h7, -(p2 * h5))
+    h11 = muladd(s, h9, -(p2 * h7))
+    values = (h5 * (w / 1260) - h7 * (w / 1680)) + (h9 * (w / 1188) - h11 * (691 * w / 360360))
+    partial || return values, zero(s)
+    g6 = muladd(s, s, -p2)
+    g8 = muladd(s, g6, -(p2 * s))
+    g10 = muladd(s, g8, -(p2 * g6))
+    g12 = muladd(s, g10, -(p2 * g8))
+    g14 = muladd(s, g12, -(p2 * g10))
+    slopes = (g6 * (w / 252) - g8 * (w / 240)) + (g10 * (w / 132) - g12 * (691 * w / 32760)) + g14 * (w / 12)
+    return values, slopes
+end
+
+# log Π_{j<11} (a+m+j)/(a+j) and its partial in a without the sign,
+# Σ_{j<11} m/((a+j)(a+m+j)). The factors j and 11-j pair up as
+# x(x+11) + j(11-j), at a and at a+m. Their difference gap = m(2a+m+11) and
+# 2a(a+m) + 11(2a+m) + 121 - 2j(11-j) in the partial hold m as a factor, and all
+# terms of a sum have one sign, so the increment keeps its digits. Five steps
+# do for every shape. The logarithm starts at the smaller argument, where its
+# own argument is not below zero: log1p(x) loses digits for x close to -1.
+@_record_source @inline function _logrising_pair(c, low, high, gap, wide, state, partial::Bool)
+    Q, E, N, B = state
+    below = low + c
+    above = high + c
+    if partial
+        both = below * above
+        N = muladd(N, both, (wide - 2 * c) * B)
+        B = B * both
+    end
+    return (Q * below, muladd(E, above, gap * Q), N, B)
+end
+@_record_source @inline function _logrising_steps(a, q, partial::Bool)
+    x = a + q
+    low = a * (a + 11)
+    high = x * (x + 11)
+    gap = q * (a + x + 11)
+    wide = 2 * a * x + 11 * (a + x) + 121
+    state = (one(a), zero(a), zero(a), one(a))
+    state = _logrising_pair(10, low, high, gap, wide, state, partial)
+    state = _logrising_pair(18, low, high, gap, wide, state, partial)
+    state = _logrising_pair(24, low, high, gap, wide, state, partial)
+    state = _logrising_pair(28, low, high, gap, wide, state, partial)
+    Q, E, N, B = _logrising_pair(30, low, high, gap, wide, state, partial)
+    down = q < 0
+    ratio = (down ? -q : q) / (down ? x : a)
+    rest = (down ? -E : E) / (down ? Q + E : Q)
+    total = log1p(ratio + (one(a) + ratio) * rest)
+    slope = partial ? (down ? -ratio : ratio) / (down ? a : x) + q * (N / B) : zero(a)
+    return down ? -total : total, slope
+end
+
+# An argument below the limit moves both up by 11 first, where the expansion
+# holds in Float64 and Float32. Off that range the steps read a shape of one and a count
+# of zero, so an evaluation of both arms meets no number out of range.
+@_record_source @inline function _logrising_stirling(a, m, partial::Bool)
+    q = zero(a) + m
+    high = a + q
+    limit = _logrising_stirling_limit(a, high)
+    near = (a < limit) | (high < limit)
+    base = near ? a + 11 : a
+    more = (limit > _logrising_stirling_min32()) &
+        (near | (a < _logrising_stirling_min()) | (high < _logrising_stirling_min()))
+    value, slope = _logrising_expansion(base, q, more, partial)
+    near || return value, slope
+    step, partial_step = _logrising_steps(near ? a : one(a), near ? q : zero(q), partial)
+    return value - step, slope + partial_step
 end
 
 # For a bounded count, write log(a+j) as log(a) + log1p(j/a). Summing the
@@ -184,14 +272,21 @@ function _logrising_count_partial end
         (m >= 0) & (m == floor(m)) & isfinite(zero(a) + m)
 end
 
-# Use the lower cutoff only when both arguments have single precision.
+# The lower cutoffs need both arguments in one precision, Float64 or Float32.
 # For a count below zero, stop at half the shape. Further down, log1p(m/a)
 # loses the slope while the two log-gammas are accurate.
+# Below the cutoff the two log-gammas lose digits where the arguments lo <= hi are
+# close, and for small shapes also where both logarithms are large against
+# their difference log(hi/lo). That is at least half of -log(lo) once hi^2 > lo.
+# Up to there hi/lo is at most 1/sqrt(lo), which cannot overflow.
 @_record_source @inline function _logrising_stirling_domain(a, m)
     high = a + m
     limit = _logrising_stirling_limit(a, high)
-    return (a >= limit) & isfinite(a) & isfinite(zero(a) + m) &
-        (high >= limit) & (high >= a / 2)
+    lo = min(a, high)
+    hi = max(a, high)
+    steps = (limit < _logrising_stirling_min()) & (lo > 0) & (lo < limit) &
+        ((hi <= 2 * lo) | (hi * hi <= lo))
+    return isfinite(a) & isfinite(zero(a) + m) & (((lo >= limit) & (high >= a / 2)) | steps)
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
