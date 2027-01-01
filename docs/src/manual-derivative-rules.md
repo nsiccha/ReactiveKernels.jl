@@ -24,7 +24,22 @@ The rule owns a callable. It does not attach a method to somebody else's primiti
 
 A rule's graph may call a prepared kernel, for instance as its primal: `y = child(x)`. That kernel may hold bound values natively. `jax_source` and `cpp_source` translate the call when the kernel has none, and refuse bound values as they do in any kernel.
 
-`wgsl_source` and `prepare_device` translate an ordinary call of a rule, which asks for its value only, as they translate a kernel with the code of the primal. A `DeviceGradient` of a kernel that calls the rule takes the derivative from the graph.
+For a value alone, `wgsl_source` and `prepare_device` translate the rule's primal like any other kernel.
+
+## Rules in a DeviceGradient
+
+On CPU, `DeviceGradient` of a kernel or function uses the graph's derivative, even for an array built by comprehension. Use `prepare_nonallocating` or [`launch!` without a backend](procedures-devices.md). Compiled launches refuse these gradients because Enzyme can silently differentiate the formula. Preparation searches the density, user functions and their captures, constants and data, including containers and `Ref`s. Name the rule up front. Inserting one later can bypass the check.
+
+Declare numeric inputs to keep scalar rules in the method's storage. Otherwise preparation checks inferred types. An array argument needs in-place derivative accumulation, so the density allocates Julia arrays per call. Unknown types count as possible arrays.
+
+**Writes.** On this path, if the density or rule calls a user function or holds one in its data, calls copy inputs and bound data. A changed size or value raises an error, even if the call throws. This check misses restored or unchanged values, writes to local, captured or global arrays, and writes by constructors or callable objects. It excludes plain calls outside `DeviceGradient` and calls on bound data alone, which run on the originals at preparation.
+
+**Sharing.** The copies preserve views and reshapes as they reach the density. Partial overlap from `unsafe_wrap` or sharing with a capture or global can be rejected. Pass arrays only as arguments.
+
+- Repeated arrays stay shared in bound data, `DeviceGradient` data and read-only `Shared` inputs.
+- The method copies ordinary inputs separately. If two that can reach the gradient share memory, or one shares it with an array that the density holds or names, the call fails before its first step. If a step reshapes an array and the density gets both, it fails at the gradient. Pass constants as `Shared`, or a separate `copy`. The differentiated input always needs separate memory.
+- The check counts every branch and every array passed to a call, so it can refuse too much. If a step reads a `Shared` array on the way to the differentiated argument and the density also holds it, pass the step a separate `copy`.
+- The check uses the arrays that captures, globals and `Ref`s hold at preparation. Prepare again after replacing one.
 
 ## Vector directions
 
