@@ -120,8 +120,9 @@ end
     else
         source = cpp_source(read_egal; have = (:v, :i), want = :r, name = :read_egal)
         body = """
+        const double v[] = {1.0};
         for (int64_t i : {1, 2}) {
-          try { std::printf("%g\\n", read_egal(std::vector<double>{1.0}, i)); }
+          try { std::printf("%g\\n", read_egal(v, 1, i)); }
           catch (const std::out_of_range&) { std::printf("bounds\\n"); }
         }"""
         @test printed(compiler, source, body) == ["2", "bounds"]
