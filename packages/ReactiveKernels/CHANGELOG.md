@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.532
+## 0.2.533
 
 - **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
   of ReactiveKernels again, which Julia then compiled again. Since 0.2.505, a method for `nameof` discarded
@@ -30,6 +30,13 @@ are recorded in the git history only.
   discarded up to 82 functions of the package image. Since 0.2.518, a method for `isequal` like those in
   NLopt discarded up to 24, and since 0.2.522 one for `zip` like the one in DataStructures discarded 67.
   None is discarded now. Values and generated code are unchanged.
+
+## 0.2.532
+
+- **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
+  result to its declared type. For example, `f(x)::Int = x[1]` used to return `1.0`
+  for `[1.0]` and `1.5` for `[1.5]`. It now returns `1` and throws `InexactError`,
+  respectively. The policy still skips visible `throw` calls and assertions.
 
 ## 0.2.531
 
