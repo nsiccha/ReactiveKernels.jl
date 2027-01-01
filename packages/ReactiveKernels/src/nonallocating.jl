@@ -196,8 +196,11 @@ Base.IndexStyle(::Type{<:_BroadcastConstant}) = IndexLinear()
 @inline Base.getindex(c::_BroadcastConstant, ::Int) = c.value
 
 # Wrap each operand of a `broadcasted` call in `ex` (Base's, or
-# `_native_broadcasted`, which forwards to it) that names a function or a
-# literal `Val` in a `_BroadcastConstant`. Run once the step program is final:
+# `_native_broadcasted`, which forwards to it) that names a function, or is the
+# `Val` of a literal power, in a `_BroadcastConstant`. The stable rewrites make
+# `_rk_pow_of(exp, x, Val(-2))` of such a power of `exp(x)`. Any other `Val` is the
+# author's own operand, which a `broadcasted` method of theirs may dispatch on and a
+# `Diagonal` reads to keep its type. Run once the step program is final:
 # the stable rewrites match `literal_pow(^, x, Val(k))` as the source spells
 # it, and the static types read before then are those of the source.
 function _nonalloc_broadcast_constants(ex)
@@ -207,8 +210,10 @@ function _nonalloc_broadcast_constants(ex)
     if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
        isdefined(args[1].mod, args[1].name) &&
        getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+        power = length(args) > 1 &&
+            args[2] in (GlobalRef(Base, :literal_pow), GlobalRef(@__MODULE__, :_rk_pow_of))
         for i in 3:length(args)
-            _nonalloc_constant_operand(args[i]) || continue
+            (power || args[i] isa GlobalRef) && _nonalloc_constant_operand(args[i]) || continue
             args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
         end
     end
@@ -222,6 +227,26 @@ function _nonalloc_constant_operand(arg)
     end
     Meta.isexpr(arg, :call, 2) && arg.args[1] == GlobalRef(Base, :Val) &&
         arg.args[2] isa Int
+end
+
+# The type of `Val` of a literal, the integer of `Val(2)` or the quoted symbol of
+# `Val(:fused)`, or `nothing` for any other argument. Inferred from the type of
+# its argument, `Val(2)` would be a `Val` of any value.
+_literal_val_type(literal) = literal isa Integer && isbits(literal) ? Val{literal} :
+    literal isa QuoteNode && literal.value isa Symbol ? Val{literal.value} : nothing
+# The literal of `Val(2)` or `Val{2}()` as source of the module `mod` spells it, or
+# `nothing` for any other expression. A name in `bindings` hides the module's.
+function _val_literal(mod, ex, bindings)
+    callee, literal = if Meta.isexpr(ex, :call, 2)
+        ex.args
+    elseif Meta.isexpr(ex, :call, 1) && Meta.isexpr(ex.args[1], :curly, 2)
+        ex.args[1].args
+    else
+        return nothing
+    end
+    _literal_val_type(literal) === nothing && return nothing
+    resolved = _update_callee(mod, callee, bindings)
+    resolved !== nothing && first(resolved) === Val ? literal : nothing
 end
 
 "Concatenate arrays; in-place layers may copy segments into a destination."
@@ -1648,9 +1673,11 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     end
     # A quoted symbol is the symbol, which may choose the method of a call.
     node isa Expr || return (node, _nonalloc_constant_type(node isa QuoteNode ? node.value : node))
-    # The exponent of a literal power that is lowered already, `Val(2)`. Inferred
-    # from an `Int`, its type would lose the number (`_decompose_broadcast`).
-    _nonalloc_constant_operand(node) && return (node, Val{node.args[2]})
+    # `Val` of a literal, such as an argument that selects a helper's method, or the
+    # exponent of a literal power that is lowered already (`_decompose_broadcast`).
+    literal = _val_literal(ctx.mod, node, ctx.argmap)
+    literal === nothing ||
+        return (Expr(:call, GlobalRef(Base, :Val), literal), _literal_val_type(literal))
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -2837,12 +2864,10 @@ function _update_expr_type(ex, env)
             T isa DataType && T <: Tuple && isconcretetype(T) && 1 <= ex.args[3] <= fieldcount(T) &&
                 return fieldtype(T, ex.args[3])
         end
-        # `Val` of a literal, the integer of a power (`Val(2)`) or a quoted
-        # symbol (`Val(:square)`), is that literal's type.
+        # `Val` of a literal, such as the integer of a power.
         if f === Val && length(ex.args) == 2
-            literal = ex.args[2]
-            literal isa Integer && return Val{literal}
-            literal isa QuoteNode && literal.value isa Symbol && return Val{literal.value}
+            V = _literal_val_type(ex.args[2])
+            V === nothing || return V
         end
         return _update_call_type(f, Any[_update_expr_type(a, env) for a in ex.args[2:end]])
     elseif ex.head === :body_value
@@ -3465,12 +3490,8 @@ function _traced_singleton_type(ctx::_FusedDecomposition, ex)
         name = ex.args[2].value
         R isa DataType && isconcretetype(R) && hasfield(R, name) &&
             (R <: NamedTuple || _update_plain_properties(R)) ? fieldtype(R, name) : nothing
-    elseif Meta.isexpr(ex, :call, 2)
-        resolved = _update_callee(ctx.mod, ex.args[1], ctx.argmap)
-        literal = ex.args[2]
-        resolved !== nothing && first(resolved) === Val &&
-            (literal isa QuoteNode && literal.value isa Symbol || literal isa Integer) ?
-            Val{literal isa QuoteNode ? literal.value : literal} : nothing
+    else
+        _literal_val_type(_val_literal(ctx.mod, ex, ctx.argmap))
     end
     T isa Type && Base.issingletontype(T) ? T : nothing
 end
@@ -5312,8 +5333,12 @@ function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex, ops = nothing)
     # A `Val` of a literal, such as the positions a plate's marker skips
     # (`_authored_plate_marker`), has its value in its type.
     value = getglobal(f.mod, f.name)
-    value === Val && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
-        isbits(ex.args[2].value) && return Val{ex.args[2].value}
+    if value === Val && length(ex.args) == 2
+        literal = ex.args[2]
+        literal isa QuoteNode && isbits(literal.value) && return Val{literal.value}
+        V = _literal_val_type(literal)
+        V === nothing || return V
+    end
     _static_type(value, (_nonalloc_expr_type(types, a, ops) for a in ex.args[2:end])...)
 end
 # The type of an operation table entry as the program reads it. A nested
