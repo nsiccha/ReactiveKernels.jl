@@ -6,6 +6,8 @@
   two or more axes must have the extents of the slice in the same order, apart from last axes of
   extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
   so does the module. Before, it filled the slice. On earlier versions nothing changes.
+- On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
+  before it computes `v`, as Julia does from 1.14 on.
 
 ## 0.1.64
 

@@ -28,6 +28,8 @@ are recorded in the git history only.
   operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
   Julia has from 1.14 on: `f(x)` first. They began with `g(x)`, as Julia did before. The result
   differed only where one operand changes what another one reads.
+- On Julia 1.14, `cpp_source` and `jax_source` pass the field of a name, as in `f(p.a; by = (p = q; 1.0))`,
+  as Julia does from 1.14 on: it is read before the keyword is computed. Before 1.14 Julia reads it after.
 
 ## 0.2.512
 

@@ -571,7 +571,7 @@ Without a keyword that is the order as written. With one, Julia computes
 
 1. the positional arguments and the keywords before the `;`, as written, but not
    those that only read a name: `k`, a field `p.a` of one, or a splat `t...` or
-   `p.a...` of these;
+   `p.a...` of these. From Julia 1.14 on `p.a` and `p.a...` are computed here;
 2. the keywords before the `;` that only read a name;
 3. the keywords after the `;`;
 4. the positional arguments that only read a name.
