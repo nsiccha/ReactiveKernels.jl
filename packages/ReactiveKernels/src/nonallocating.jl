@@ -380,7 +380,7 @@ end
         r = out[1, j]
         c = offset(m, j)
         @simd for i in axes(X, 1)
-            r = Base.add_sum(r, abs2(X[i, j] - _direct_at(c, i)))
+            r = Base.add_sum(r, abs2(_direct_at(c, i) - X[i, j]))
         end
         out[1, j] = r
     end
@@ -393,8 +393,6 @@ struct _SquareColumn
     data::Matrix{Float64}
     j::Int
 end
-@inline _square_column(A::Matrix, j) = _SquareColumn(A, size(A, 2) == 1 ? 1 : j)
-@inline _square_column(v::Vector, j) = v
 Base.@propagate_inbounds _direct_at(c::_SquareColumn, i) = c.data[i, c.j]
 @inline _square_operand(a) = length(a) == 1 ? @inbounds(a[1]) : a
 @noinline function _short_square_column(x, m, n)
@@ -444,35 +442,53 @@ end
         return out
     end
     # A singleton dimension can expand on either side, also on a later call.
-    axes(X) == axes(bc) || return _expanded_difference_sums!(out, d, X, m, bc)
-    if m isa Vector
-        axes(m, 1) == rows && return _direct_difference_sums!(out, d, X, m, _offset_per_row)
-    elseif size(m) == (1, length(cols))
-        return _direct_difference_sums!(out, d, X, m, _offset_per_column)
-    elseif axes(m) == axes(X)
-        return _direct_difference_sums!(out, d, X, m, _offset_per_entry)
-    elseif size(m) == (length(rows), 1)
-        return _direct_difference_sums!(out, d, X, m, _offset_per_row)
-    end
-    _expanded_difference_sums!(out, d, X, m, bc)
+    axes(X) == axes(bc) ? _offset_difference_sums!(out, d, X, m) :
+        _expanded_difference_sums!(out, d, X, m, rows, cols)
 end
 
-# What the direct loops subtract in column `j`: an entry for each row (from a
-# vector or a matrix of one column), one entry for the whole column, or the
-# column of a matrix of X's own size.
+# X stands for fewer entries than the differences have. `abs2(x - m)` and
+# `abs2(m - x)` are the same number, so the loops can run over m instead.
+# Out of line: a call with a full X should not carry these loops.
+@noinline function _expanded_difference_sums!(out, d, X, m, rows, cols)
+    m isa Matrix && axes(m) == (rows, cols) && return _offset_difference_sums!(out, d, m, X)
+    # One operand is a row, the other a column.
+    size(X, 1) == 1 ? _outer_difference_sums!(out, d, m, X) : _outer_difference_sums!(out, d, X, m)
+end
+
+# What the loops subtract in column `j` of a full matrix: an entry for each row
+# (from a vector or a matrix of one column), one entry for the whole column,
+# the column of a matrix of the same size, or the same entry everywhere.
 @inline _offset_per_row(m::Vector, j) = m
 @inline _offset_per_row(m::Matrix, j) = _SquareColumn(m, 1)
 @inline _offset_per_column(m, j) = @inbounds m[1, j]
 @inline _offset_per_entry(m, j) = _SquareColumn(m, j)
+@inline _offset_everywhere(m::Float64, j) = m
 
-# X has the size of the differences.
+# Choose the offset once, before the loop over the columns. With the choice
+# inside that loop a column of 40 rows took twice as long on Julia 1.12.
+@inline function _offset_difference_sums!(out, d, X, m)
+    if size(m, 1) == size(X, 1) && size(m, 2) == 1
+        _direct_difference_sums!(out, d, X, m, _offset_per_row)
+    elseif m isa Vector
+        _direct_difference_sums!(out, d, X, @inbounds(m[1]), _offset_everywhere)
+    elseif size(m) == (1, size(X, 2))
+        _direct_difference_sums!(out, d, X, m, _offset_per_column)
+    elseif axes(m) == axes(X)
+        _direct_difference_sums!(out, d, X, m, _offset_per_entry)
+    else
+        _direct_difference_sums!(out, d, X, @inbounds(m[1]), _offset_everywhere)
+    end
+end
+
+# X has the size of the differences. `abs2(c - x)` is the same number as
+# `abs2(x - c)`. With one number c per column it takes an instruction less.
 @inline function _direct_difference_sums!(out, d, X, m, offset::F) where {F}
     rows, cols = axes(X)
     if d == 1 && length(rows) > 16
         @inbounds for j in cols
             c = offset(m, j)
             out[1, j] = _sum_square_column(rows) do i
-                @inbounds abs2(X[i, j] - _direct_at(c, i))
+                @inbounds abs2(_direct_at(c, i) - X[i, j])
             end
         end
         return out
@@ -482,33 +498,29 @@ end
     @inbounds for j in cols
         c = offset(m, j)
         @simd for i in rows
-            out[i, 1] += abs2(X[i, j] - _direct_at(c, i))
+            out[i, 1] += abs2(_direct_at(c, i) - X[i, j])
         end
     end
     out
 end
 
-# X or m has one row or one column that stands for all of them.
-@inline function _expanded_difference_sums!(out, d, X, m, bc)
-    rows, cols = axes(bc)
+# Every entry of `column` (a vector or a matrix of one column) minus every
+# entry of the one-row matrix `row`.
+@inline function _outer_difference_sums!(out, d, column, row)
+    n = length(column)
     if d == 1
-        @inbounds for j in cols
-            x, c = _square_column(X, j), _square_column(m, j)
-            # Hoist singleton reads and keep both operands concrete.
-            out[1, j] = if size(X, 1) == 1
-                _sum_square_column(_direct_at(x, 1), c, length(rows))
-            elseif size(m, 1) == 1
-                _sum_square_column(x, _direct_at(c, 1), length(rows))
-            else
-                _sum_square_column(x, c, length(rows))
-            end
+        @inbounds for j in axes(row, 2)
+            r = row[1, j]
+            out[1, j] = n <= 16 ? _short_square_column(r, column, n) :
+                _sum_square_column(i -> @inbounds(abs2(r - column[i])), Base.OneTo(n))
         end
         return out
     end
     fill!(out, 0.0)
-    @inbounds for j in cols
-        @simd for i in rows
-            out[i, 1] += abs2(bc[i, j])
+    @inbounds for j in axes(row, 2)
+        r = row[1, j]
+        @simd for i in 1:n
+            out[i, 1] += abs2(r - column[i])
         end
     end
     out
