@@ -289,22 +289,26 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
 @_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
-# The same factor for a division in a branch inside a plain loop (`_rw_loop_half`).
+# The same factor for a division in a branch inside a plain loop (`_rw_arm_half`).
 # It is computed before the loop also when no step takes the branch, so it is finite
 # in any case: reverse mode would multiply the zero adjoint of an infinite one by
-# an infinite slope, NaN where the slope is 0. Where the factor is not finite, a
-# step that takes the branch computes what it does without one.
+# an infinite slope, NaN where the slope is 0. Where the factor is not finite, -1
+# stands for it, which no exponential is, and a step that takes the branch computes
+# what it does without one. A number, not a pair as `_rk_finite_exp` gives: `js_source`
+# reads the program of a loop, and has no translation for a constant pair.
 @_record_source @inline _rk_finite_half_scale(f, x) = nothing
-@_record_source @inline _rk_finite_half_scale(::_RwExp, x::_RwPlainNumber) = _rk_finite_exp(-float(x) / 2)
-@_record_source @inline _rk_div_by_half_of(y::Real, f::_RwExp, x::_RwPlainNumber,
-                                         half::NamedTuple{(:ok, :scale)}) =
-    half.ok ? y * half.scale * half.scale : _rk_div_by_of(y, f, x)
+@_record_source @inline _rk_finite_half_scale(::_RwExp, x::_RwPlainNumber) = _rk_exp_or_minus_one(-float(x) / 2)
+@_record_source @inline _rk_exp_or_minus_one(t::Base.IEEEFloat) = t < log(floatmax(t)) ? exp(t) : -one(t)
+@_record_source @inline _rk_div_by_finite_half_of(y, f, x, half) = _rk_div_by_of(y, f, x)
+@_record_source @inline _rk_div_by_finite_half_of(y::Real, f::_RwExp, x::_RwPlainNumber, half::Base.IEEEFloat) =
+    half < 0 ? _rk_div_by_of(y, f, x) : y * half * half
 @_record_source @inline _rk_unit_finite_half_scale(c, f, x) = nothing
 @_record_source @inline _rk_unit_finite_half_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
-    _rk_finite_exp(-convert(_rw_float(c, float(x)), x) / 2)
-@_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, f::_RwExp, x::_RwPlainNumber,
-                                              half::NamedTuple{(:ok, :scale)}) =
-    half.ok ? y * half.scale * half.scale / c : _rk_div_by_unit_of(y, c, f, x)
+    _rk_exp_or_minus_one(-convert(_rw_float(c, float(x)), x) / 2)
+@_record_source @inline _rk_div_by_unit_finite_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
+@_record_source @inline _rk_div_by_unit_finite_half_of(y::Real, c::Real, f::_RwExp, x::_RwPlainNumber,
+                                                     half::Base.IEEEFloat) =
+    half < 0 ? _rk_div_by_unit_of(y, c, f, x) : y * half * half / c
 
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
 # only where it is finite (`ok`). The plate then runs in two copies
@@ -535,7 +539,7 @@ const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
     _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_half_scale, _rk_div_by_half_of,
     _rk_unit_half_scale, _rk_div_by_unit_half_of, _rk_finite_half_scale,
-    _rk_unit_finite_half_scale, _rk_pow_of,
+    _rk_div_by_finite_half_of, _rk_unit_finite_half_scale, _rk_div_by_unit_finite_half_of, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
     _rk_at_exp_std, _rk_gamma_increment)
 
@@ -557,7 +561,7 @@ struct _RwLoop
     versions::Vector{Pair{Symbol,Symbol}}  # cell operand => its prelude part (`_rw_loop_version`)
     # A branch arm inside a loop: the plate whose copy where a part is finite the
     # arm's cells may read it (`_rw_arm_version`), or the plain `for` before which
-    # the factors of the arm's divisions are computed (`_rw_loop_half`), or `nothing`.
+    # the factors of the arm's divisions are computed (`_rw_arm_half`), or `nothing`.
     plate::Union{Nothing,_RwLoop}
     # A plain `for`, as a scan's steps run in: only the two factors of a
     # division by an exponential may be computed before it (`_rw_loop_half`).
@@ -584,7 +588,7 @@ struct _RwContext
                                 # the program asks for matrices, or the types of its
                                 # names (`asks`), and the parameters to which it gives
                                 # one other value (`reassigned`), how many factors stand
-                                # before plain loops (`halves`, `_rw_loop_half`), and the
+                                # before plain loops (`halves`, `_rw_arm_half`), and the
                                 # parameters whose names are other variables in the scope
                                 # being read (`own`)
 end
@@ -1888,9 +1892,13 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         part = outer.broadcast ? nothing :
             _rw_plate_version(around, env, :_rk_div_by_unit_scale, operands)
         half = part === nothing && lazy === nothing && !outer.broadcast ?
-            _rw_loop_half(ctx, env, :_rk_unit_half_scale, :_rk_unit_finite_half_scale, operands) : nothing
+            _rw_loop_half(ctx, env, :_rk_unit_half_scale, operands) : nothing
         half === nothing ||
             return _rw_emit(ctx, outer, :_rk_div_by_unit_half_of, outer.args[1], c, f, x, half)
+        half = part === nothing && lazy === nothing && !outer.broadcast ?
+            _rw_arm_half(ctx, env, :_rk_unit_finite_half_scale, operands) : nothing
+        half === nothing ||
+            return _rw_emit(ctx, outer, :_rk_div_by_unit_finite_half_of, outer.args[1], c, f, x, half)
         return part === nothing ?
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x) :
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
@@ -1904,9 +1912,13 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     scale = outer.broadcast ? nothing :
         _rw_plate_version(around, env, :_rk_div_by_finite_scale, Any[f, x])
     half = scale === nothing && lazy === nothing && !outer.broadcast ?
-        _rw_loop_half(ctx, env, :_rk_half_scale, :_rk_finite_half_scale, Any[f, x]) : nothing
+        _rw_loop_half(ctx, env, :_rk_half_scale, Any[f, x]) : nothing
     half === nothing ||
         return _rw_emit(ctx, outer, :_rk_div_by_half_of, outer.args[1], f, x, half)
+    half = scale === nothing && lazy === nothing && !outer.broadcast ?
+        _rw_arm_half(ctx, env, :_rk_finite_half_scale, Any[f, x]) : nothing
+    half === nothing ||
+        return _rw_emit(ctx, outer, :_rk_div_by_finite_half_of, outer.args[1], f, x, half)
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
 end
@@ -2184,16 +2196,20 @@ end
 
 # The two equal factors of a division by an exponential (`_rk_times_exp`),
 # computed once before the plain loop whose steps divide. Each step multiplies
-# by them as by its own, so its value is the same. In a branch arm of a step the
-# factor is that of `in_arm`, which is finite (`_rk_finite_half_scale`).
-function _rw_loop_half(ctx::_RwContext, env, helper::Symbol, in_arm::Symbol, operands)
+# by them as by its own, so its value is the same. Not in a branch arm.
+_rw_loop_half(ctx::_RwContext, env, helper::Symbol, operands) =
+    ctx.parts && !isempty(ctx.loops) && last(ctx.loops).halves ?
+        _rw_loop_part(ctx, env, helper, operands; halves = true) : nothing
+
+# The same for a division in a branch arm of a step, by a factor that is finite or
+# marked (`_rk_finite_half_scale`).
+function _rw_arm_half(ctx::_RwContext, env, helper::Symbol, operands)
     ctx.parts && !isempty(ctx.loops) || return nothing
-    last(ctx.loops).halves && return _rw_loop_part(ctx, env, helper, operands; halves = true)
     loop = last(ctx.loops).plate
     loop !== nothing && loop.halves || return nothing
     resolved = Any[_rw_arm_operand(a, env, loop) for a in operands]
     _any_of(isnothing, resolved) && return nothing
-    call = Expr(:call, _rw_helper(in_arm), resolved...)
+    call = Expr(:call, _rw_helper(helper), resolved...)
     get!(loop.scales, call) do
         # Numbered apart from the other names, whose count starts again with each
         # form that `_rw_number_arms` tries.
@@ -2647,7 +2663,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         # A branch inside a loop is still repeated, but nothing in it moves
         # before the loop, except a part its cells read only in the copy of
         # their plate where the part is finite (`_rw_arm_version`), and the
-        # finite factor of a division in a plain loop (`_rw_loop_half`).
+        # finite factor of a division in a plain loop (`_rw_arm_half`).
         isempty(loops) || push!(ctx.loops, _rw_barrier(_rw_arm_plate(loops)))
         for a in ex.args[2:end]
             push!(args, _rw_expr(a, ctx, scope))
