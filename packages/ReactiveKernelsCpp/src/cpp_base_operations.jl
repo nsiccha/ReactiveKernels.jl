@@ -817,7 +817,8 @@ function _cpp_tuple_loop!(ctx, symbol, x, body)
         element = Expr(:(=), symbol, Expr(:call, getindex, sequence, i))
         child, value = _cpp_let_scope(ctx, Any[element], body)
         if value === nothing
-            child.locals[_CPP_TUPLE_BREAK] = i < n ? broken : nothing
+            child.locals[_CPP_BREAK_KEY] = broken === nothing || i == n ? nothing :
+                at -> _cpp_line!(at, broken * " = true;")
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, body)
             _cpp_settle_owned!(ctx, mark)
@@ -836,9 +837,10 @@ function _cpp_tuple_loop!(ctx, symbol, x, body)
     end
     return
 end
-# The key of a tuple loop's `break` flag among the locals of its iteration's
-# body: the flag's C++ name, or `nothing` where `break` needs no flag.
-const _CPP_TUPLE_BREAK = gensym(:cpp_tuple_break)
+# The key, among the locals of a loop's body, of what a `break` of that loop
+# emits first, a function of the context it stands in, or `nothing`: a loop over a
+# tuple sets its flag, and a `while true` loop stores the locals it defines.
+const _CPP_BREAK_KEY = gensym(:cpp_break)
 # Whether `ex` has one of `heads`, `break` or `continue`, of the loop around
 # it: outside a nested function or loop.
 function _cpp_leaves_loop(ex, heads = (:break, :continue))

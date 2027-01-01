@@ -7,16 +7,38 @@
 
 A callee that gets each array as one of Julia's own and whose result goes into the item's
 storage as a copy, so that it gives what it gives in Julia. `why` says which part of its
-code needs that. It takes a heap, which a shader and a graphics card do not have. For a
-density that uses a derivative rule, `rule_arrays` has the arrays that it holds or names.
+code needs that. It takes a heap, which a shader and a graphics card do not have.
+`by_place` says that two arguments are one array where they have one place in the slot, if
+the steps do not settle it. That is what `===` says of the slot's own arrays, so it is for
+a callee that could run on those too. It is no proof: two empty arrays, or `a` and
+`vec(reshape(a, :, 1))`, can have one place as well.
+For a density that uses a derivative rule, `rule_arrays` has the arrays that it holds or names.
 """
 struct OnJulias{F}
     f::F
     why::String
+    by_place::Bool
     rule_arrays::Union{Nothing,Vector{Any}}
 end
-OnJulias(f, why) = OnJulias(f, why, nothing)
+OnJulias(f, why, by_place = false) = OnJulias(f, why, by_place, nothing)
+@inline _check_form(f::OnJulias, reads) = nothing
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
+# The conversion of argument `i`, unless it is one that is converted already.
+function _converted(names, pairs, i)
+    code = :(_given_to_julia(arguments[$i]))
+    for (j, k) in pairs
+        k == i && (code = :(c.by_place && arguments[$j] === arguments[$i] ? $(names[j]) : $code))
+    end
+    code
+end
+# One conversion for the arguments that are one array (positions.jl).
+@inline _with_repetitions(c, ::Val, ::Val = Val(())) = c
+@inline _with_repetitions(c::OnJulias{F}, ::Val{I}, ::Val{P} = Val(())) where {F,I,P} = _RepeatedOperands{I,P,F}(c.f, c.by_place)
+@inline @generated function called(arena::Arena, c::_RepeatedOperands{I,P}, arguments...) where {I,P}
+    names = [Symbol("_given", i) for i in eachindex(I)]
+    given = (:($(names[i]) = $(_converted(names, P, i))) for i in eachindex(I) if I[i] == i)
+    :($(given...); _stored_in(arena, c.f($((names[i] for i in I)...))))
+end
 # Data that all slots share stays where it is.
 @inline _given_to_julia(x) = _as_julias(x)
 @inline _given_to_julia(x::SharedArray) = x.array isa Constant ? _as_julias(x) : x.array
