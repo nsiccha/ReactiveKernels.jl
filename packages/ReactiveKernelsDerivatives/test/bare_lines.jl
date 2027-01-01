@@ -328,8 +328,17 @@ end
 end
 @kernel sum_alone(q::V) = begin; lp = sum(q); end
 # The gradient writes `sum(f, x)` as the sum of `f.(x)`, and the sum of `q'` as that of `q`.
-@kernel squares_alone(q::V) = begin; lp = sum(abs2, q); end
-@kernel lying_alone(q::V) = begin; lp = sum(q'); end
+# In these two it is the only sum. The bare `sin` leaves the author's module open, without which no other package is asked.
+@kernel squares_alone(q::V) = begin
+    x = q[1]
+    bare = sin(x)
+    lp::Float64 = sum(abs2, q) * bare
+end
+@kernel lying_alone(q::V) = begin
+    x = q[1]
+    bare = sin(x)
+    lp::Float64 = sum(q') * bare
+end
 @kernel squares_beside_cells(q::V, y::V) = begin
     cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
     lp::Float64 = sum(cells) - sum(abs2, q) / 2
@@ -505,7 +514,6 @@ end
         @test program() == alone && !contains(alone, r"\bsum\(")
     end
     two = ([0.3, 0.8], [1.0, 2.0])
-    # The first two have no other sum, which would be refused for itself.
     rewritten = (:squares_alone => ([0.3, 0.8],), :lying_alone => ([0.3, 0.8],), :squares_beside_cells => two, :cells_twice => two, :lying_down => two, :calls_two_kernels => ([1.1, 0.4, -0.3], [0.5, 1.5], [0.2, 0.7], [2.0 0.3; 0.3 1.0]))
     wide = ([0.3, 0.8], [1.0 2.0; 0.5 0.1; 0.2 0.4])
     of_matrices = (:matrix_alone => wide, :row_alone => wide, :matrix_by_a_number => wide, :row_by_row => wide)
