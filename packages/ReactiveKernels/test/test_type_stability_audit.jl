@@ -81,6 +81,56 @@ end
     @test any(f -> f.kind === :dynamic, found)
 end
 
+# Each of these checks whether arrays share memory. On Julia 1.11 that check asks
+# the runtime for the owner of an array's memory, whose type is not inferred.
+module Aliasing
+using ReactiveKernels
+
+gathered(a, i) = sum(view(a, i))
+dotted(x, y) = x .+ y
+assigned(x, y) = (x .= y .* 2.0; nothing)
+
+@kernel group_effects(coefficients::Vector{Float64}, effects::Vector{Float64},
+        design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64}) = begin
+    location = design * coefficients .+ effects[group]
+    squares = plate(location, observed) do mu, y
+        square::Float64 = (y - mu)^2
+        square
+    end
+    total::Float64 = sum(squares)
+    return total
+end
+
+@static if isdefined(Core, :GenericMemory)
+    owner(x) = ccall(:jl_genericmemory_owner, Any, (Any,), x.ref.mem)
+    dispatched(x) = length(owner(x))::Int
+    function merged(x, other)
+        value = length(other) > 1 ? owner(x) : other
+        return value === x ? 1.0 : 2.0
+    end
+end
+end
+
+@testset "Julia's check for shared memory is type stable" begin
+    A = Aliasing
+    all_code = ReactiveKernels._code_recursion(Val(:all))
+    V = Vector{Float64}
+    for (f, types) in ((A.gathered, (V, Vector{Int})), (A.dotted, (V, V)),
+                       (A.assigned, (V, V)))
+        @test isempty(ReactiveKernels._code_findings(f, types; recurse = all_code))
+    end
+    kernel = @test_logs min_level = Base.CoreLogging.Warn prepare(
+        A.group_effects; type_stability = :error)
+    @test kernel([1.0, 2.0], [10.0, 20.0], [1.0 0.0; 0.0 1.0], [2, 1], [20.0, 10.0]) == 5.0
+    # What a program does with the owner is still reported.
+    @static if isdefined(Core, :GenericMemory)
+        found = ReactiveKernels._code_findings(A.dispatched, (V,))
+        @test any(f -> f.kind === :dynamic, found)
+        found = ReactiveKernels._code_findings(A.merged, (V, V))
+        @test any(f -> f.kind === :nonconcrete && !occursin("owner", f.statement), found)
+    end
+end
+
 module InlinedJulia
 const hidden = Ref{Any}(2.0)
 

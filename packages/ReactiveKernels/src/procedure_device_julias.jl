@@ -405,11 +405,17 @@ _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String
 # write to `b` and `y`.
 _writes_first_only(@nospecialize(f), n) = Base.moduleroot(parentmodule(f)) in (Base, Core) ||
     f === LinearAlgebra.mul! || f === LinearAlgebra.kron! || f === LinearAlgebra.rmul! || f === LinearAlgebra.rdiv! || f === LinearAlgebra.ldiv! && n > 2
-# Whether every way to `x` in lowered code is an array that the method makes itself: by `zeros`, a
-# comprehension or `stack` of one, or dotted arithmetic of two values, also where a declaration as
-# a `Vector{T}` converts it or where `reshape` or `vec` gives its entries another shape. The
-# conversion to another declared type could return a borrowed array. A variable that a closure
-# takes can be in a `Core.Box`.
+# Each call of these gives a new array. Writing into it changes none of the arguments.
+const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
+# The two calls of a dotted expression, as Julia lowers it and as `@traceable` writes it. Without
+# the inner one, `materialize` can give back an array as it is.
+const _MATERIALIZE = (Base.materialize, _native_broadcast_materialize)
+const _BROADCASTED = (Base.broadcasted, _native_broadcasted)
+# Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
+# a dotted expression (`_dots_make`), `Vector{T}(undef, n)`, a comprehension or `stack` of one, also
+# where a declaration as a `Vector{T}` converts it or where `reshape` or `vec` gives its entries
+# another shape. The conversion to another declared type could return a borrowed array. A variable
+# that a closure takes can be in a `Core.Box`.
 function _made_here(x, code, nargs, seen = Int[])
     x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
     if x isa Core.SlotNumber
@@ -421,22 +427,26 @@ function _made_here(x, code, nargs, seen = Int[])
     end
     called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
     f = called(x)
-    f === zeros || f === Core.Box && length(x.args) == 1 ||
+    among(g, fs) = _any_of(h -> h === g, fs)
+    among(f, _MAKE_ARRAYS) || among(f, _MATERIALIZE) && length(x.args) == 2 && _dots_make(x.args[2], code) ||
+        f === Core.Box && length(x.args) == 1 ||
+        Meta.isexpr(x, :call) && length(x.args) > 2 && _fixed(x.args[2], code) === undef && _is_array_type(x.args[1], code) ||
         (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
         (f === reshape || f === vec) && length(x.args) > 1 && _made_here(x.args[2], code, nargs, seen) ||
-        (f === Base.materialize || f === _native_broadcast_materialize) && length(x.args) == 2 && _dotted_arithmetic(x.args[2], code) ||
         f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
         f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
 end
-# Whether `x` is `a .* b` or the like. Its value is a new array for any arrays `a` and `b`. Another
-# dotted call can return what a `Ref` holds, as `identity.(Ref(a))` and `(*).(Ref(a))` do. In a
-# function with the mark `@traceable` the package's own functions stand for Julia's.
-function _dotted_arithmetic(x, code)
+# Whether the dotted expression `x` gives a new array for any arguments. Where they all are a `Ref`
+# or a number, its value is that of the function: `getindex.(Ref(rows), 1)`, `identity.(Ref(a))`,
+# `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. These functions never do.
+const _DOTTED_PAIRS = (+, -, *, /)
+const _DOTTED_ALONE = (exp, log, sqrt, sin, cos, tanh, abs, abs2)
+function _dots_make(x, code)
     x isa Core.SSAValue && (x = code[x.id])
-    Meta.isexpr(x, :call) && length(x.args) > 3 || return false
-    makes, f = _fixed(x.args[1], code), _fixed(x.args[2], code)
-    makes === Base.broadcasted || makes === _native_broadcasted || return false
-    f === (+) || f === (-) || f === (*) || f === (/)
+    Meta.isexpr(x, :call) && length(x.args) > 2 || return false
+    among(g, fs) = _any_of(h -> h === g, fs)
+    f = _fixed(x.args[2], code)
+    among(_fixed(x.args[1], code), _BROADCASTED) && (among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS))
 end
 # Julia 1.12 reads a global in a statement of its own.
 _fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)

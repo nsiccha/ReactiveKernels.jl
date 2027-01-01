@@ -3129,12 +3129,50 @@ function _jax_orthogonal_parts(ctx::_JaxContext, x::_PyVal, parts, values, keeps
     end
 end
 
+# The size of `x` along `dim` as Julia has it: the number of a group's rows, or the length
+# of a padded axis, and not the number of stored entries.
+function _jax_axis_size(ctx::_JaxContext, x::_PyVal, dim::Int)
+    isempty(x.extent) && return _PyVal(_jax_dim_code(ctx, x, dim), Int, true)
+    _jax_rank(x.T) == 1 ? _jax_call(ctx, length, [x]) : _jax_call(ctx, size, [x, _jax_literal(dim)])
+end
+# The check, when the module runs, that Julia has the entries `lo:hi` of an axis with `n`.
+_jax_range_check!(ctx::_JaxContext, lo::_PyVal, hi::_PyVal, n::_PyVal) =
+    _jax_call(ctx, _runtime_check,
+        [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
+                lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
+         _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+# An end of a slice that is data, under a name. It has to be a constant while JAX traces, and
+# arithmetic on a constant leaves it one there only where JAX computes it at once.
+const _JAX_CONSTANT = """
+def _rk_constant(value):
+    with jax.ensure_compile_time_eval(): return value()
+"""
+function _jax_bind_slice_end!(ctx::_JaxContext, hint, v::_PyVal)
+    v.static || occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code) ||
+        (v = _PyVal(_jax_helper!(ctx, "_rk_constant", _JAX_CONSTANT) * "(lambda: " * v.code * ")", v.T))
+    _jax_bind!(ctx, hint, v)
+end
+# The Python slice of `lo:hi`. A negative Python stop counts from the end, where Julia's range
+# is empty. An end that is data stays the constant that it is.
+const _JAX_SLICE_END = """
+def _rk_slice_end(end):
+    try: return max(end.__index__(), 0)
+    except TypeError: return end  # JAX reports a traced end at the slice.
+"""
+function _jax_slice_text(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
+    constant(v) = _PyVal(_jax_helper!(ctx, "_rk_slice_end", _JAX_SLICE_END) * "(" * v.code * ")", Int)
+    start = _jax_minus_one(lo.static ? lo : constant(lo))
+    stop = !hi.static ? constant(hi).code : occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
+    start * ":" * stop
+end
 # The slice `lo:hi` of an axis, whose ends are known while tracing, as an index part;
-# `nothing` for other ends. Python checks the ends while JAX traces.
+# `nothing` for other ends. Python checks the ends while JAX traces, unless the size of
+# the axis is data.
 function _jax_static_slice(ctx::_JaxContext, x::_PyVal, dim::Int, lo::_PyVal, hi::_PyVal)
     _jax_known(ctx, lo) && _jax_known(ctx, hi) || return nothing
-    if isempty(x.extent)
-        n = _jax_dim_code(ctx, x, dim)
+    len = _jax_axis_size(ctx, x, dim)
+    if len.static
+        n = len.code
         a, b = _py_atom(lo.code), _py_atom(hi.code)
         _jax_call(ctx, _runtime_check, [
             _PyVal("(($b < $a) or (1 <= $a and $b <= $n))", Bool, true),
@@ -3143,19 +3181,13 @@ function _jax_static_slice(ctx::_JaxContext, x::_PyVal, dim::Int, lo::_PyVal, hi
         # empty whenever its stop precedes its start.
         return ("(" * _jax_minus_one(lo) * " if $a <= $b else 0):($b if $a <= $b else 0)", 1, nothing)
     end
-    ctx.host === nothing && x.T isa Type && x.T <: AbstractVector{<:Number} || return nothing
-    # Read from a padded vector: a slice of its static length. Within the
-    # vector's length it holds valid entries alone, and Julia refuses any
-    # other, so the slice is not padded: its positions are the static range's.
-    n = _jax_call(ctx, length, [x])::_PyVal
-    _jax_call(ctx, _runtime_check,
-        [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
-                lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
-         _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
-    # A negative Python stop counts from the end; Julia's range is empty.
-    stop = occursin(r"^[0-9]+$", hi.code) ? hi.code : "max(" * hi.code * ", 0)"
-    (_jax_minus_one(lo) * ":" * stop, 1,
-     _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true))
+    # Read from padded entries: a slice of its static length. Within the axis's length
+    # it holds valid entries alone, and Julia refuses any other, so the slice is not
+    # padded: its positions are the static range's.
+    _jax_range_check!(ctx, lo, hi, len)
+    (_jax_slice_text(ctx, lo, hi), 1,
+     x.T isa Type && x.T <: AbstractVector{<:Number} ?
+         _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true) : nothing)
 end
 
 # One index position: the Python index text, how many dimensions it keeps (an
@@ -3199,7 +3231,9 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         end
         part = _jax_static_slice(ctx, x, dim, lo, hi)
         part === nothing || return part
-        return (_jax_minus_one(lo) * ":" * hi.code, 1, nothing)
+        lo, hi = _jax_bind_slice_end!(ctx, :slice_start, lo), _jax_bind_slice_end!(ctx, :slice_stop, hi)
+        _jax_range_check!(ctx, lo, hi, _jax_axis_size(ctx, x, dim))
+        return (_jax_slice_text(ctx, lo, hi), 1, nothing)
     end
     i = _jax_bound_expr(ctx, x, dim, index)
     i.T === Colon && return (":", 1, i)
@@ -3476,12 +3510,37 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comparison}, ex)
         _jax_conditional(ctx, condition, () -> compare(right, i + 2),
                          () -> _jax_literal(false))
     end
-    # Julia takes `b` first in `a < b < c`.
+    length(ex.args) > 3 && !isempty(_jax_rebound_names(Expr(:block, ex.args[3:2:end]...))) &&
+        return _jax_expr(ctx, _jax_written_chain(ctx, ex))
+    # Before 1.14 Julia takes `b` first in `a < b < c`, and from then on `a`.
     if length(ex.args) > 3 && ex.args[1] isa Expr && ex.args[3] isa Expr
-        second = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[3]))
-        return compare(_jax_expr(ctx, ex.args[1]), 2, second)
+        early = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[VERSION < v"1.14-" ? 3 : 1]))
+        return VERSION < v"1.14-" ? compare(_jax_expr(ctx, ex.args[1]), 2, early) : compare(early, 2)
     end
     compare(_jax_expr(ctx, ex.args[1]), 2)
+end
+
+# `a < b < c` as Julia computes it, where an operand gives a name another value. From 1.14 on that is
+# `p = a; q = b; p < q && (r = c; q < r)`, and before `q = b; a < q && q < c`, where a `b` that is a name
+# stands in both comparisons and is read again for the second.
+function _jax_written_chain(ctx::_JaxContext, ex)
+    symbols = union!(_jax_all_symbols!(Set{Symbol}(), ex), keys(ctx.locals))
+    operands, from_the_left = Any[ex.args[1:2:end]...], VERSION >= v"1.14-"
+    function kept!(statements, k)
+        from_the_left || operands[k] isa Expr || return
+        name = _jax_unused_name(symbols, "compared")
+        push!(statements, Expr(:(=), name, operands[k]))
+        operands[k] = name
+    end
+    function from(k)
+        statements = Any[]
+        (from_the_left || k < length(operands)) && kept!(statements, k)
+        test = Expr(:call, ex.args[2k-2], operands[k-1], operands[k])
+        Expr(:block, statements..., k == length(operands) ? test : Expr(:&&, test, from(k + 1)))
+    end
+    statements = Any[]
+    from_the_left && kept!(statements, 1)
+    Expr(:block, statements..., from(2))
 end
 
 function _jax_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
@@ -9663,11 +9722,13 @@ end
 # Native Julia's derivative of `sqrt` at 0 is 0, where JAX's is infinite: a scale such as
 # `s * sqrt(1 - rho^2)` at `rho = 1` then has a NaN gradient, infinity times the zero slope
 # of its operand. A zero is its own square root, sign included (`sqrt(-0.0) == -0.0`), and
-# is taken without a slope, so JAX differentiates every order of this by its own rules.
+# `sign` gives that zero without any slope: `0 * x` would pass the infinite slope of `1 / r` on
+# as NaN. A right-hand side with `stop_gradient` would not run as one kernel on a GPU
+# (`_RK_SOA_ELEMENTWISE`).
 const _JAX_SQRT = """
 def _rk_sqrt(x):
     zero = x == 0
-    return jnp.where(zero, jax.lax.stop_gradient(x), jnp.sqrt(jnp.where(zero, 1, x)))
+    return jnp.where(zero, jnp.sign(x), jnp.sqrt(jnp.where(zero, 1, x)))
 """
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
@@ -17929,7 +17990,8 @@ end
 # (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
 function _jax_key_rows(ctx, parts, cell_scope, params, args)
     rows = String[]
-    for part in parts
+    for entry in parts
+        part = _field(String, entry)
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(isempty(selector) ? source : selector), params)
         i === nothing && return nothing
@@ -17939,7 +18001,10 @@ function _jax_key_rows(ctx, parts, cell_scope, params, args)
 end
 # Rows of a plate that repeats a one-entry argument are recorded with the row lengths
 # they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
-_jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+function _jax_base_rows(ctx, extent::AbstractString)
+    name = _field(String, extent)
+    get(() -> String[name], ctx.scope.base_rows, name)
+end
 # The names under which the rows of `extent` are recorded: their own, and that of the row
 # lengths which a plate only repeats in them.
 function _jax_row_names(ctx, extent::AbstractString)
@@ -19733,6 +19798,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
+    _jax_round_products!(mod, bodies)
     _each(_jax_check_placeholders, mod.helpers)
     _each(_jax_check_placeholders, bodies)
     for block in [mod.helpers; bodies]
@@ -19949,9 +20015,9 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
         bodies[prepare_body] = join(prepare_lines, "\n")
         params = Any[params; [(; name = g.name) for g in globals]]
         param_names = String[param_names; [g.key for g in globals]]
-        raw_types = Any[raw_types; [g.T for g in globals]]
+        raw_types = Any[raw_types; Any[g.T for g in globals]]
         prepared_names = String[prepared_names; [g.key for g in returned]]
-        prepared_types = Any[prepared_types; [g.T for g in returned]]
+        prepared_types = Any[prepared_types; Any[g.T for g in returned]]
     end
     # Static bounds of prepared integer arrays that ranges over their entries
     # read (`_jax_trip_bound`): `prepare_data` computes and returns them too.

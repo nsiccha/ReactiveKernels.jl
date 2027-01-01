@@ -449,6 +449,9 @@ end
 # Any other dotted call can give back what a `Ref` holds, and a `reshape` the entries of the argument.
 dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
 dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
+dotted_row(rows) = (r = getindex.(Ref(rows), 1); r[1] = Float64(0); r)
+dotted_larger(a, b) = (r = max.(Ref(a), Ref(b)); r[1] = Float64(0); r)
+dotted_exp(x) = (r = exp.(x); r[1] = Float64(0); r)
 reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
 vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
 # `mul!` writes to its first argument alone. `lmul!` and `ldiv!` of two write to the second one.
@@ -471,6 +474,28 @@ in_argument(x) = (y = zeros(Float64, 2); x .+= 1; y[1] = 1.0; y)
 first_row(rows, n) = (y = zeros(Float64, n); rows[1][1] = 2.0; y[1] = 1.0; y)
 same_array(x) = (y = identity(x); y[1] = Float64(2); y)
 draws(n) = (y = zeros(Float64, n); y[1] = rand(); y)
+# Each way to make a new array, beside a type that the function names.
+const made_new = (x -> (y = zeros(2); y[1] = floor(Int, x[1]); y), x -> (y = ones(2); y[1] = floor(Int, x[1]); y),
+    x -> (y = fill(0.0, 2); y[1] = floor(Int, x[1]); y), x -> (y = similar(x, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = copy(x); y[1] = floor(Int, x[1]); y), x -> (y = Vector{Float64}(undef, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = V(undef, 2); y[1] = floor(Int, x[1]); y), x -> (y = Vector{eltype(x)}(undef, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = Array{Float64,2}(undef, 2, 1); y[1, 1] = floor(Int, x[1]); y),
+    x -> (y = 2 .* x; y[1] = floor(Int, x[1]); y .+= 1; y))
+function new_of_type(x::Vector{T}) where {T}
+    y = Vector{T}(undef, length(x))
+    y[1] = floor(Int, x[1])
+    y
+end
+# `@traceable` writes a dotted expression with calls of its own.
+@traceable new_by_dots(x) = (y = 2 .* x .+ 1; y[1] = floor(Int, x[1]); y)
+# An entry of a new array can be an old one, and the second of two ways can give the argument.
+# `materialize` gives an array back as it is.
+entry_of_new(x) = (y = fill(x, 2); y[1][1] = floor(Int, x[1]); y)
+entry_of_copy(rows) = (y = copy(rows); y[1][1] = Float64(2); y)
+new_or_given(x) = (y = V(undef, 2); length(x) > 2 && (y = x); y[1] = floor(Int, x[1]); y)
+made_by_argument(make, x) = (y = make(undef, 2); y[1] = floor(Int, x[1]); y)
+beside_global(x) = (y = V(undef, 2); y[1] = floor(Int, x[1]); ticks[] += 1; y)
+given_back(x) = (y = Base.materialize(x); y[1] = floor(Int, x[1]); y)
 const type_query = Core.Typeof
 real_query(x) = type_query(x) === V
 only_vector(x::V) = real_query(x)
@@ -489,11 +514,16 @@ end
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
     @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
-    @test !writes(multiplied) && !writes(calls_generated)
-    for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product, reshaped_argument, vec_of_argument)
+    @test !writes(dotted_exp) && !writes(multiplied) && !writes(calls_generated)
+    for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product,
+        dotted_row, dotted_larger, reshaped_argument, vec_of_argument)
         @test writes(f)
     end
-    for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())
+    for f in (made_new..., new_of_type, new_by_dots)
+        @test !writes(f)
+    end
+    for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand(),
+        entry_of_new, entry_of_copy, new_or_given, made_by_argument, beside_global, given_back)
         @test writes(f)
     end
     @test R._lowered_asks(real_query, IdDict{Any,Any}())
