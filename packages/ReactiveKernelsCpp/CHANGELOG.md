@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.38
+
+- **Fixed, wrong value without an error:** `cpp_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs. It matters where an operand gives a name another value. From Julia 1.14
+  on, `a` comes before `b`: with `k = 1`, `(k = 2k; k) < (k += 3; k) < 9` compares 2 with 5. Before 1.14, `b` comes
+  first, and a `b` that is a name is read again for the second comparison: in `0 < k < (k = 50; 3) < 9`, 50 is
+  compared with 3. The C++ had read such a name once.
+
 ## 0.1.37
 
 - `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or

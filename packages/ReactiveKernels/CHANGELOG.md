@@ -22,6 +22,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.537
+
+- **Fixed, wrong result:** in a `plate` prepared with bound data, a cell could give a number
+  where it has to throw a `MethodError`. It happened in an arm below a condition on a live
+  value, such as `x > 0 ? part(x, k / 2) : -x` with `part(s::Float64, k::Int)` and `k` from
+  bound data. Preparation computed `k / 2` once, and the call of `part` then checked none of
+  its arguments. It checks all of them again, in a cell that takes the arm.
+
+## 0.2.536
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. Since 0.2.505, a method for `nameof` discarded
+  91 functions after a first `jax_source`, and a method for `similar` like the one in CategoricalArrays
+  discarded up to 82 functions of the package image. Since 0.2.518, a method for `isequal` like those in
+  NLopt discarded up to 24, and since 0.2.522 one for `zip` like the one in DataStructures discarded 67.
+  None is discarded now. Values and generated code are unchanged.
+
+## 0.2.535
+
+- **Fixed:** a kernel that makes a list of vectors and calls a helper which fills
+  a new array no longer needs Julia's own arrays because of that helper, so
+  `wgsl_source` gives its shader. Before, it stopped with `a kernel can keep the
+  same vector under several names` if the helper also named a type, as in
+  `floor(Int, x)`. The array can come from `zeros`, `ones`, `fill`, `similar`,
+  `copy`, a dotted expression or `Vector{T}(undef, n)`, also for an `Array` of
+  another rank.
+
 ## 0.2.534
 
 - **Fixed** sums of squared differences along one axis,

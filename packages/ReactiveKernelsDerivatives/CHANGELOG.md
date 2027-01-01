@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.25
+
+- **Fixed, wrong gradient without an error:** before Julia 1.14, `gradient_kernel` refuses a chain such as
+  `(k += 1) < 2k - 1 < 9`, whose first operand sets or writes. Julia computes the second operand first there,
+  and the gradient computed the first one first. Set the name on a line of its own. From 1.14 on Julia
+  begins with the first operand, and the gradient takes the chain.
+
 ## 0.1.24
 
 - A read at a range that keeps its own numbering, such as

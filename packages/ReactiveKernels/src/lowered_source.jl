@@ -138,7 +138,7 @@ end
 # `code` where both tests leave the loop at `%b` and `%f` is `nothing`, as on Julia 1.13. A `break`
 # goes to `%d`. Where another jump reaches one of these statements, or anything but a declaration
 # (`NewvarNode`) names `v` or `w`, the code stays as it is, and `_lowered_loops` refuses it.
-function _lowered_loop_values(code)
+function _lowered_loop_values(code::Vector{Any})
     sets_nothing(st) = Meta.isexpr(st, :(=)) && st.args[1] isa Core.SlotNumber && st.args[2] === nothing
     jump(st) = st isa Core.GotoNode ? Int(st.label) : st isa Core.GotoIfNot ? Int(st.dest) : 0
     mentions(x, slot) = x === slot || x isa Expr && any(y -> mentions(y, slot), x.args) ||

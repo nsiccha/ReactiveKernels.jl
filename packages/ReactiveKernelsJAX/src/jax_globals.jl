@@ -325,8 +325,11 @@ function _jax_prepare_globals(mod::_JaxModule, lines::Vector{String}, returned)
     parameters = [_jax_global_key(g.key) * ": " * _jax_annotation(g.T) for g in globals]
     inside = chopprefix(last_line, prefix)
     isempty(entries) || inside == "}" || (inside = ", " * inside)
-    [_py_with_parameters(head, parameters); lines[2] * _jax_globals_comment(globals); scope.lines; lines[3:end-1];
-     prefix * join(entries, ", ") * inside], globals
+    text = String[_py_with_parameters(head, parameters), lines[2] * _jax_globals_comment(globals)]
+    append!(text, scope.lines)
+    append!(text, lines[3:end-1])
+    push!(text, prefix * join(entries, ", ") * inside)
+    text, globals
 end
 _jax_globals_comment(globals) =
     "\n    # Not constant in the Julia program: " * join((g.key for g in globals), ", ")
