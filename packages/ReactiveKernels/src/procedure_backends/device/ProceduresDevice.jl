@@ -661,8 +661,9 @@ storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = Named
     _storage_needed(p, inputs, _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals), externals, keep)
 function _storage_needed(p, inputs, bound, externals, keep = ())
     compared = _compared(p, externals, bound)
-    _check_compared(_checks(compared), map(_whole, inputs))
-    storage_used(p, compiled(_device_function(p, (), compared)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
+    called = OrOnJulias(bound, p, externals)
+    _check_compared(_checks(compared), map(_whole, inputs), 1, called.later)
+    storage_used(p, compiled(_device_function(p, (), compared)), called, inputs, _kept_names(p, keep))
 end
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
 function _kept_names(p::Procedure, keep)
@@ -870,7 +871,7 @@ comes first for a [`DeviceCut`](@ref).
 """
 function launch!(m::DeviceMethod, numbers::Array{Int}, results::Tuple, inputs::Tuple)
     check_slots(m.slots, numbers, results, inputs)
-    _check_compared(m.checks, inputs, m.slots)
+    _check_compared(m.checks, inputs, m.slots, m.later)
     for slot in 1:m.slots
         numbers[slot], _ = _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, slot, _in_turn(m.kept, m.slots), results, inputs, m.taken)
     end

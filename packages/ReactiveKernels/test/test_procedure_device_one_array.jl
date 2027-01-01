@@ -153,6 +153,21 @@ names_one(q, d, y) = (d === named ? 2.0 : 3.0) * (Base.mightalias(y, named) ? 5.
         m = single(f, q, d, d)
         refused(m, q, named, d)
         gives(m, f, q, d, copy(d))
+        # Julia's code gets a `Shared` one as it is, so this runs on Julia's own arrays from the start.
+        steps[] = 0
+        @test value(m(q, Shared(named), d)) == native(f)(q, named, d)
+        @test steps[] == 1
+        @test occursin("gets it as `Shared`", string(m))
+        for args in ((q, Shared(named), d), (q, Shared(d), d .+ 1), (q, d, d))
+            gives(m, f, args...)
+        end
+        refused(m, q, named, d)
+        p, inputs = procedure(V, V, V; gradient = f isa DeviceGradient), (q, Shared(named), d)
+        @test_throws "needs Julia's own arrays (code that holds" storage_bound(p, inputs...; externals = bound(f))
+        storage = storage_needed(p, inputs...; externals = bound(f))
+        numbers, out, slopes = fill(-1, 2), fill(NaN, 2), fill(NaN, 3, 2)
+        launch!(prepare_device(p, 2; storage, externals = bound(f)), numbers, f isa DeviceGradient ? (out, slopes) : (out,), ([q q], Shared(named), [d d]))
+        @test numbers == [0, 0] && out == fill(native(f)(q, named, d), 2)
     end
     for f in (names_one, DeviceGradient(names_one))
         refused(single(f, q, d, d), q, d, named)

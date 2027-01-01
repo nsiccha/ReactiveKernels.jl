@@ -134,9 +134,9 @@ struct OrOnJulias{C<:Tuple}
     later::OnJuliasLater
 end
 OrOnJulias(callees::Tuple, p::Procedure, externals) = OrOnJulias(callees, OnJuliasLater(p, externals))
-# For a measurement of storage: a launch also takes the run that finds the need.
+# For a measurement of storage: a launch also takes the run that finds the need, if none was found before.
 _undecided(callees) = callees
-_undecided(c::OrOnJulias) = OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c.later.updated))
+_undecided(c::OrOnJulias) = (@atomic c.later.callees) !== nothing ? c : OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c.later.updated))
 @inline _or_on_julias(m) = m.later === nothing ? m.callees : OrOnJulias(m.callees, m.later)
 @inline function _run_caught!(f::F, c::OrOnJulias, arena, results, inputs, taken = map(_ -> 0, arena.buffers)) where {F}
     (@atomic c.later.callees) === nothing || return _run_on_julias!(f, c.later, arena, results, inputs, taken)

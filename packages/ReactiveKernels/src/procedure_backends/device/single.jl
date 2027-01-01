@@ -316,7 +316,7 @@ end
     _run_single(m, inputs, Val(false))
 end
 function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
-    ByStatus || _check_compared(m.checks, _whole(inputs))
+    ByStatus || _check_compared(m.checks, _whole(inputs), 1, m.later)
     runner = ByStatus ? m : _or_on_julias(m)
     while true
         number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))

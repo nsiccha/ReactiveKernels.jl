@@ -41,11 +41,11 @@ ProceduresDevice.launch!(backend::Backend, d::DeviceCut, supply!::F, numbers::Ab
     ProceduresDevice._launch_cut!((m, arrays...) -> launch!(backend, m, arrays...), d, supply!, numbers, results, inputs)
 function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::AbstractArray{Int}, results::Tuple, inputs::Tuple)
     ProceduresDevice.check_slots(m.slots, numbers, results, inputs)
-    ProceduresDevice._check_compared(m.checks, inputs, m.slots)
+    run = _runner(backend)
+    ProceduresDevice._check_compared(m.checks, inputs, m.slots, run === run_slot! ? nothing : m.later)
     # Work the caller queued on the same arrays has to end first: another
     # library may own them and know nothing of this queue.
     synchronize(backend)
-    run = _runner(backend)
     run === run_slot! && (ProceduresDevice.check_compiles(m.callees); check_rules_compile(m.callees))
     # Without a `catch` there is no second run, with Julia's own arrays.
     callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)

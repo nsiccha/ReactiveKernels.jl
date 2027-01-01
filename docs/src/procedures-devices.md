@@ -62,7 +62,8 @@ A method copies each ordinary input. Code that it calls can still ask whether tw
 
 - One array given for two inputs stays one array, unless a step writes to it or a branch or loop reassigns its name.
 - Two `Shared` inputs are compared as they are. One given as `Shared` and once more as an ordinary input is refused.
-- A call is refused if the code would get another answer: for an input that the code also captures or names as a global, for an ordinary one that is also in its data, for a list with one array twice, and for the array that a `DeviceGradient` differentiates. Two arrays in the same memory, as an array and its `reshape`, are refused only if the code asks about memory.
+- A call is refused if the code would get another answer: for an ordinary input that the code also captures, names as a global or has in its data, for a list with one array twice, and for the array that a `DeviceGradient` differentiates. Two arrays in the same memory, as an array and its `reshape`, are refused only if the code asks about memory.
+- Code that captures or names an array and also gets it as `Shared` compares the two on Julia's own arrays. So the method allocates, and a graphics card refuses it.
 - A `Shared` input that a branch or loop can give another name is copied for each slot, if the code could compare the two.
 - A `cut_at` method keeps each array that it assigns in a place of its own between its calls. If code compares two such arrays, as after `y = x`, and they are one array when a slot stops for a call, that slot fails. Use `Copy`, or do not cut the method.
 - To avoid a refusal, pass a separate `copy`, pass both constants as `Shared`, or let the code get the array only as an argument.

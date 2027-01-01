@@ -438,7 +438,8 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
     bound = _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     compared, whole = _compared(p, externals, bound; updated), map(_whole, inputs)
-    _check_compared(_checks(compared), whole)
+    held = Ref(false)
+    _check_compared(_checks(compared), whole, 1, held)
     types = storage_types(p)
     n = length(types) + 1
     numbers = zeros(Int, _own_numbers(n))
@@ -471,6 +472,7 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
             at.held[name] = _Held(value, map(_ -> 0, places), places, _sets_sizes(x))
         end
         _walk!(w, at, p.body, facts)
+        held[] && _no_bound(w, "it needs Julia's own arrays (", _HELD_AND_GIVEN, ")")
         # A result in the place of another one that is kept is moved out of the way.
         for name in p.outputs
             name in keep || continue

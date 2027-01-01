@@ -221,32 +221,39 @@ end
 @inline _arrays_given(x::_CopiedInput) = (_GivenArray{false,false}(_before_packing(x.array)),)
 @inline _arrays_given(x::Several) = foldl((xs, ys) -> (xs..., ys...), map(_arrays_given, Tuple(x)); init = ())
 
-@inline _check_compared(::Tuple{}, inputs, slots = 1) = nothing
-@inline _check_compared(checks::Tuple, inputs, slots = 1) = (_check_one(first(checks), inputs, slots); _check_compared(Base.tail(checks), inputs, slots))
-@inline _check_compared(checks::Tuple{_CopiedInputs,Vararg}, inputs, slots = 1) =
-    _check_compared(Base.tail(checks), _with_copied(first(checks), inputs), slots)
+# `later` is what gives the callees Julia's own arrays (`OrOnJulias`), or `nothing` on a device, which has none.
+@inline _check_compared(::Tuple{}, inputs, slots, later) = nothing
+@inline _check_compared(checks::Tuple, inputs, slots, later) =
+    (_check_one(first(checks), inputs, slots, later); _check_compared(Base.tail(checks), inputs, slots, later))
+@inline _check_compared(checks::Tuple{_CopiedInputs,Vararg}, inputs, slots, later) =
+    _check_compared(Base.tail(checks), _with_copied(first(checks), inputs), slots, later)
 @inline @generated _with_copied(::_CopiedInputs{I}, inputs::Tuple) where {I} =
     Expr(:tuple, (i in I ? :(_as_copied(getfield(inputs, $i))) : :(getfield(inputs, $i)) for i in 1:fieldcount(inputs))...)
-@inline _check_one(c::_ComparedAlways, inputs, slots) = _cannot_keep((c.name,))
-@inline function _check_one(c::_ComparedInputs{I,J,Memory,Loaded,Active}, inputs, slots) where {I,J,Memory,Loaded,Active}
+@inline _check_one(c::_ComparedAlways, inputs, slots, later) = _cannot_keep((c.name,))
+@inline function _check_one(c::_ComparedInputs{I,J,Memory,Loaded,Active}, inputs, slots, later) where {I,J,Memory,Loaded,Active}
     Loaded && _is_one_input(inputs[I], inputs[J]) && return
     _each_pair(_arrays_given(inputs[I]), _arrays_given(inputs[J])) do a, b
         # Each slot reads two `Shared` arrays where they are.
         !Active && _is_shared(a) && _is_shared(b) || _would_differ(a, b, Val(Memory), slots) && _cannot_keep(c.names)
     end
 end
-@inline function _check_one(c::_ComparedHeld{I,Memory,AsGiven}, inputs, slots) where {I,Memory,AsGiven}
+@inline function _check_one(c::_ComparedHeld{I,Memory,AsGiven}, inputs, slots, later) where {I,Memory,AsGiven}
     _each_pair(_arrays_given(inputs[I]), (nothing,)) do a, _
         # Where a `Shared` array is another object in the slot, it still says which memory it reads.
         _is_shared(a) && (AsGiven || !c.with.objects) && return
         # A kernel gets its data and a `Shared` input in the same form.
         for same_type in (_is_shared(a) ? c.with.by_functions : c.with.arrays)
-            _would_meet(a, same_type, Val(Memory), slots)::Bool && _cannot_keep((c.name,))
+            _would_meet(a, same_type, Val(Memory), slots)::Bool && (_is_shared(a) ? _as_given_to_julia(later, c.name) : _cannot_keep((c.name,)))
         end
     end
 end
+# Julia's code gets a `Shared` array as it is, so the method runs on Julia's own arrays, from before its first step.
+const _HELD_AND_GIVEN = "code that holds or names an array gets it as `Shared` and compares it"
+@inline _as_given_to_julia(::Nothing, name) = _cannot_keep((name,))
+@inline _as_given_to_julia(later::OnJuliasLater, name) = (@atomic later.callees) === nothing ? _made!(later, _HELD_AND_GIVEN) : nothing
+@inline _as_given_to_julia(found::Ref{Bool}, name) = (found[] = true; nothing)
 _would_meet(a, same_type, memory, slots) = any(y -> _would_differ(a, _GivenArray{true,false}(y), memory, slots), same_type)
-@inline function _check_one(c::_ComparedWithin{I,Memory}, inputs, slots) where {I,Memory}
+@inline function _check_one(c::_ComparedWithin{I,Memory}, inputs, slots, later) where {I,Memory}
     arrays = _arrays_given(inputs[I])
     _each_pair(arrays, (nothing,)) do a, _
         _has_twice(a, Val(Memory), slots) && _cannot_keep((c.name,))

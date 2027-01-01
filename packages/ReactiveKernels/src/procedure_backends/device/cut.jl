@@ -48,9 +48,8 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     # Measure the forms that the method below runs. A card has no other than the arena's.
     bound = _on_processor(to) ? _processor_callees(r, externals) : device_callees(r; externals)
     compared = _compared(r, externals, bound)
-    checks = _checks_of_cut(run, compared)
-    _check_compared(checks, _inputs_given(run, map(_whole, inputs)))
-    f, called = compiled(_device_function(r, (), compared)), OrOnJulias(bound, r, externals)
+    f, called, checks = compiled(_device_function(r, (), compared)), OrOnJulias(bound, r, externals), _checks_of_cut(run, compared)
+    _check_compared(checks, _inputs_given(run, map(_whole, inputs)), 1, _on_processor(to) ? called.later : nothing)
     values = Procedures.first_values(c, inputs)
     for (n, size) in sizes
         n in c.inputs || n === c.phase || (values[n] = _zeros(Procedures.type_of(q, n), size))
@@ -138,7 +137,7 @@ function _launch_cut!(run!, d::DeviceCut, supply!::F, numbers::AbstractVector{In
         "procedure `$(q.name)` has $(length(c.inputs)) inputs and $(length(c.results)) results, not $(length(inputs)) and $(length(results))"))
     check_slots(d.method.slots, numbers, results, inputs)
     m, at = d.method, copy(d.values)
-    _check_compared(d.checks, _inputs_given(c, inputs), m.slots)
+    _check_compared(d.checks, _inputs_given(c, inputs), m.slots, m.later)
     # A result that stays in the arena is written when all slots have finished.
     late = [(x, at[n]) for (n, x) in zip(c.results, results) if haskey(at, n)]
     foreach((x, k) -> _check_room(x, m.slots, k), first.(late), last.(late))

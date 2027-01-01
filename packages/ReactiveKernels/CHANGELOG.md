@@ -30,13 +30,14 @@ are recorded in the git history only.
   lost that it held one array twice, so the result could be wrong without an
   error. Such an array now stays one.
 - **Changed:** where a method cannot keep that answer, the call fails before
-  its first step: for an input that the code also captures or names, for an
-  ordinary one that is also in its data, for a list with one array twice, for
-  the array that a `DeviceGradient` differentiates, and, if the code asks about
-  memory, for two arrays that share it. Code that compares no arrays is not
-  affected. Pass a separate `copy`, or both constants as `Shared`. In a
-  device method of a `cut_at`, a slot fails that keeps one array under two
-  names between its calls, if such code gets both.
+  its first step: for an ordinary input that the code also captures, names or
+  has in its data, for a list with one array twice, for the array that a
+  `DeviceGradient` differentiates, and, if the code asks about memory, for two
+  arrays that share it. A `Shared` input that a function also captures or names
+  works on a processor and allocates there; a graphics card refuses it. Code
+  that compares no arrays is not affected. Pass a separate `copy`, or both
+  constants as `Shared`. In a device method of a `cut_at`, a slot fails that
+  keeps one array under two names between its calls, if such code gets both.
 - **Fixed:** `prepare_device` of a `cut_at` method could measure too little
   storage for a slot, and each launch then failed with an error number. It left
   out the results of the calls at the first entry.
