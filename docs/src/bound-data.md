@@ -36,8 +36,9 @@ Outside a plate and the step of a scan, preparation also computes what an arm
 of a branch reads from bound data alone, as in
 `n >= 0 ? n * log(rate) - loggamma(n + 1.0) : -Inf`. If `n` is bound, it
 computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error in that arm
-waits until a call reaches it. An arm that calls a kernel with a computed
-argument, as `part(exp(q), n)`, still works in the call.
+waits until a call reaches it. If an arm calls a kernel with a computed
+argument, as `part(exp(q), n)`, preparation takes out only whole statements of
+that kernel that read bound data alone.
 
 If the outermost condition reads bound data alone, preparation asks each
 condition on bound data above such a value once, or again if an arm throws,
@@ -48,7 +49,7 @@ condition that reads a live value or throws, preparation can compute a value
 that no call reads.
 
 If the outermost condition reads a live value, a call asks the conditions of
-`c ? a : b` itself, and the arms of a block keep their work.
+`c ? a : b`, and the arms of a block keep their work.
 
 If a block contains a macro such as `@inbounds`, a generator expression,
 a local function or a `try`, ReactiveKernels keeps the whole block in a
@@ -57,9 +58,8 @@ repeat even when its inputs are bound. The same holds for a statement such as
 `c ? a : b`, unless the only such part is a generator that reads bound data
 alone, which preparation takes out. A `sum` over a range counts as a loop.
 
-With `on_error = :ignore`, a statement `c ? a : b` outside a plate stays as
-written, and a call does the work in its arms. Preparation still divides a
-block.
+With `on_error = :ignore`, `c ? a : b` outside a plate stays in the call as
+written. Preparation still divides a block.
 
 ## Rebinding
 

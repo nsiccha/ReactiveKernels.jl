@@ -31,9 +31,9 @@ are recorded in the git history only.
   call. The values are unchanged. Preparation runs nothing from an arm that a
   condition on bound data excludes. Below a further condition that reads a live
   value or throws, it can run work that no call reaches. An error there is
-  discarded, and a call that gets to it throws as before. An arm that calls a
-  kernel with a computed argument, such as `part(exp(q), n)`, still does its
-  work in the call.
+  discarded, and a call that gets to it throws as before. If an arm calls a
+  kernel with a computed argument, such as `part(exp(q), n)`, preparation takes
+  out only whole statements of that kernel that read bound data alone.
 - Where preparation takes a value out of an arm of such a branch, whose
   outermost condition reads bound data alone, it also asks the conditions on
   bound data above that value once, or again if something in an arm throws, and

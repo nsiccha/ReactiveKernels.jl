@@ -385,8 +385,10 @@ function capturing()
 end
 @testset "the source of a branch, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     kernels, c = capturing(), log(4.0)
-    # `in_kernel`: outside a plate, an arm that calls a kernel with a computed argument keeps its
-    # work in the call, as the calls it is written out as hide it (todo 0ff4bou).
+    # `in_kernel`: outside a plate, an arm that calls a kernel with a computed argument is written
+    # out as one operation for each statement of that kernel. Binding takes out a whole one that
+    # reads bound data alone (`ba_calls_stated`). The one here reads a live value too, so its work
+    # stays in the call (todo 0ff4bou).
     for (name, value, binds, calls) in ((:in_arm, 0.65 - c, 1, 0), (:in_condition, 1.3 - c, 1, 0), (:in_nested, 1.3 * 1.5 - c, 1, 0),
             (:in_sequence, 0.65 * 0.65 - c, 1, 0), (:in_block, 0.65 - c, 1, 0), (:in_kernel, 1.3 - c, 0, 1),
             (:generator, 6 * 0.65 - c, 1, 0), (:kept_generator, 6 * 0.65 - c, 0, 1),
@@ -432,6 +434,12 @@ end
 @kernel ba_calls_above_let(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? counted_part(q, m) : (let r = q * 2; r - costly(n) end) end
 @kernel ba_calls_deeper(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? (q > 0 ? counted_part(q, m) : q) : (let r = q * 2; r - costly(n) end) end
 @kernel ba_calls_inside(q, m::Int, n::Int) = begin y = n >= 0 ? q + (q > 0 ? counted_part(q, m) : q) : (let r = q * 2; r - costly(n) end) end
+@kernel stated_part(s::Float64, k::Int) = begin
+    c = costly(k)
+    z::Float64 = s - c
+end
+@kernel ba_calls_stated(q::Float64, n::Int) = begin y = n >= 0 ? stated_part(q * 0.5, n) : -q end
+@kernel ba_calls_stated_half(q::Float64, n::Int) = begin y = n >= 0 ? stated_part(q * 0.5, n / 2) : -q end
 @testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     for kernel in (ba_calls_half, ba_calls_on_data)
         @test_throws MethodError prepare(kernel)(1.3, 3)
@@ -464,6 +472,17 @@ end
         @test COUNTED[] == 1
         @test prepared(kernel; bound = (; n = 3))(1.3, 4) == 2.6 - costly(4)
     end
+    # A statement of the called kernel that reads bound data alone runs once, at binding.
+    for (n, value, counts) in ((3, 0.65 - log(4.0), (1, 0)), (-1, -1.3, (0, 0)))
+        COUNTED[] = 0
+        call = prepared(ba_calls_stated; bound = (; n))
+        binds, COUNTED[] = COUNTED[], 0
+        @test call(1.3) ≈ value rtol = 1e-14
+        @test (n, binds, COUNTED[]) == (n, counts...)
+    end
+    half = prepared(ba_calls_stated_half; bound = (; n = 3))
+    @test_throws MethodError half(1.3)
+    @test prepared(ba_calls_stated_half; bound = (; n = -1))(1.3) == -1.3
     inside = prepared(ba_calls_inside; bound = (; n = 3))
     @test inside(1.3, 4) ≈ 3.9 - costly(4) rtol = 1e-14
     @test prepared(ba_calls_inside; bound = (; n = -1))(1.3, 4) == 2.6 - log(2.0)
