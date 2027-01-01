@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.532
+## 0.2.535
 
 - **Faster:** a regression with bound data whose table is written row by row, as
   `X = [sin(e * f) for e in x, f in v]` or as the `stack` of a `plate`, stores
@@ -35,6 +35,49 @@ are recorded in the git history only.
     and it stores the full table beside its different rows.
   - Where no fit can be used, or where something else reads `mu` in every call,
     equal rows are still computed once.
+  - With nearly dependent columns, values and gradients of such a table now have
+    fewer correct digits, as with the broadcast form. `bound_statistics = false`
+    reads the rows (see "Nearly dependent columns" in the guide on bound data).
+
+## 0.2.534
+
+- **Fixed** sums of squared differences along one axis,
+  `sum(abs2, X .- m; dims)`, that had become slower with 0.2.510. An `m` of
+  the size of `X`, or with one column, went through the loop for operands
+  that expand. On Julia 1.12 column sums of two 40×40 matrices took 1.7
+  times as long as before 0.2.510. They now read both arrays directly, as
+  with a vector `m`. Results keep Julia's digits.
+  Two things are still slower than before 0.2.510. On Julia 1.12 the sum
+  itself can take about twice as long when `X` has one row or one column and
+  `m` has more. Some gradients through Enzyme take longer, for column sums
+  and for row sums. The cause is in Enzyme: the same gradients written by
+  hand are not slower.
+
+## 0.2.533
+
+- **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
+  does. Beside a function that can keep state, a processor and a graphics card
+  can need different storage. Without `to` the number is that of a processor,
+  so pass the same `to` to all three for a card.
+- **Fixed:** a procedure on a processor no longer repeats a step that keeps
+  state when a later kernel collects parts of different vectors.
+  A step that assigns to a global, or draws a random number, now counts as
+  such a step too, so it runs once per item.
+- **Fixed:** an array that a procedure passes twice to a kernel that needs
+  Julia's own arrays stays one array where the steps prove that it is one.
+- **Fixed:** a bound kernel that asks for the type of an array sees the array
+  that Julia would pass. Where the method would have to copy that input, it
+  refuses before its first step.
+- **Changed:** `storage_bound` refuses a method where two arguments of a
+  function are one array on one path only and what the function returns or
+  needs depends on it, and names the step.
+
+## 0.2.532
+
+- **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
+  result to its declared type. For example, `f(x)::Int = x[1]` used to return `1.0`
+  for `[1.0]` and `1.5` for `[1.5]`. It now returns `1` and throws `InexactError`,
+  respectively. The policy still skips visible `throw` calls and assertions.
 
 ## 0.2.531
 
