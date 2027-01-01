@@ -327,6 +327,69 @@ end
     lp::Float64 = sum(seen)
 end
 @kernel sum_alone(q::V) = begin; lp = sum(q); end
+# The gradient writes `sum(f, x)` as the sum of `f.(x)`, and the sum of `q'` as that of `q`.
+# In these two it is the only sum. The bare `sin` leaves the author's module open, without which no other package is asked.
+@kernel squares_alone(q::V) = begin
+    x = q[1]
+    bare = sin(x)
+    lp::Float64 = sum(abs2, q) * bare
+end
+@kernel lying_alone(q::V) = begin
+    x = q[1]
+    bare = sin(x)
+    lp::Float64 = sum(q') * bare
+end
+@kernel squares_beside_cells(q::V, y::V) = begin
+    cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
+    lp::Float64 = sum(cells) - sum(abs2, q) / 2
+end
+@kernel cells_twice(q::V, y::V) = begin
+    cells = plate(y) do yi; yi > 0 ? log(yi) * q[1] : q[2]^2 * yi; end
+    lp::Float64 = sum(cells) + sum(abs2, cells)
+end
+@kernel lying_down(q::V, y::V) = begin
+    cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
+    lp::Float64 = sum(cells) - sum(q') * sum(transpose(q))
+end
+@kernel squares_of_data(q::V, y::V) = begin
+    cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
+    lp::Float64 = sum(cells) * sum(abs2, y) - q[2]
+end
+# The way back of a product with a number adds up a whole matrix, and a row or a column of one is a view.
+@kernel matrix_alone(q::V, X::M) = begin
+    x = q[2]
+    bare = sin(x)
+    lp::Float64 = sum(q[1] .* X) * bare
+end
+@kernel row_alone(q::V, X::M) = begin
+    x = q[2]
+    bare = sin(x)
+    A = q[1] .* X
+    lp::Float64 = sum(view(A, 2, :)) * bare
+end
+@kernel column_alone(q::V, X::M) = begin
+    x = q[2]
+    bare = sin(x)
+    A = q[1] .* X
+    lp::Float64 = sum(view(A, :, 2)) * bare
+end
+@kernel matrix_by_a_number(q::V, X::M) = begin
+    A = X .* q[1]
+    rows = eachrow(A)
+    lp::Float64 = sum(plate(1:size(X, 1)) do k; sum(sin.(rows[k])) * q[2]; end)
+end
+@kernel row_by_row(q::V, X::M) = begin
+    A = X .* q[1]
+    s = scan(eachrow(A); init = 0.0) do carry, row
+        next = carry * 0.5 + sum(row) * row[1]
+        next, next
+    end
+    lp::Float64 = sum(s) * q[2]
+end
+@kernel of_a_triangle(q::V, y::V) = begin
+    cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
+    lp::Float64 = sum(cells) - sum(UpperTriangular(q * q'))
+end
 @kernel sum_over_an_axis(q::V, X::M) = begin
     seen::V = scan(eachrow(X); init = q[1]) do s, row
         (s * q[2] + row[1], sin(s) + row[2])
@@ -462,15 +525,40 @@ end
         # The loop adds up what it would store, with such a package too.
         @test program() == alone && !contains(alone, r"\bsum\(")
     end
+    two = ([0.3, 0.8], [1.0, 2.0])
+    rewritten = (:squares_alone => ([0.3, 0.8],), :lying_alone => ([0.3, 0.8],), :squares_beside_cells => two, :cells_twice => two, :lying_down => two, :calls_two_kernels => ([1.1, 0.4, -0.3], [0.5, 1.5], [0.2, 0.7], [2.0 0.3; 0.3 1.0]))
+    wide = ([0.3, 0.8], [1.0 2.0; 0.5 0.1; 0.2 0.4])
+    of_matrices = (:matrix_alone => wide, :row_alone => wide, :column_alone => wide, :matrix_by_a_number => wide, :row_by_row => wide)
+    of_each(kernels) = [gradient(getglobal(own, name), args...) for (name, args) in kernels]
+    with_data = (rewritten..., of_matrices..., :squares_of_data => two)
+    without = of_each(with_data)
+    for ((name, (q, data...)), (value, slopes)) in zip(with_data, without)
+        kernel = getglobal(own, name)
+        moved(i, by) = kernel([q[j] + (j == i) * by for j in eachindex(q)], data...)
+        @test value ≈ kernel(q, data...)
+        @test slopes ≈ [(moved(i, 1e-5) - moved(i, -1e-5)) / 2e-5 for i in eachindex(q)] rtol = 1e-7
+    end
+    beside(EXTENDS_IT, by_type, by_value) do
+        @test of_each(with_data) == without
+        # Julia's sum of a triangle goes over the whole matrix, which this is not about.
+        @test contains(why_not(:of_a_triangle), "may come to a method of yours for `similar`")
+    end
     wins = similar => :(Base.similar(::Type{Vector{Float64}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
     first_entry = Base.mapreduce_first => :(Base.mapreduce_first(::typeof(identity), ::typeof(Base.add_sum), x::Float64) = 2x)
     beside(EXTENDS_IT, by_type, wins) do
         @test which(similar, (Type{Vector{Float64}}, Tuple{Base.OneTo{Int}})).module === EXTENDS_IT
         @test contains(why_not(:sum_alone), "may come to a method of yours for `similar`")
+        @test all(((name, _),) -> contains(why_not(name), "may come to a method of yours for `similar`"), rewritten)
+    end
+    wins_for_a_matrix = similar => :(Base.similar(::Type{Matrix{Float64}}, n::NTuple{2,Base.OneTo{Int}}) = Matrix{Float64}(undef, map(length, n)))
+    wins_for_a_view = similar => :(Base.similar(::Type{<:SubArray{Float64,1}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
+    for (method, name) in ((wins_for_a_matrix, :matrix_alone), (wins_for_a_view, :row_alone), (wins_for_a_view, :column_alone))
+        @test beside(() -> contains(why_not(name), "may come to a method of yours for `similar`"), EXTENDS_IT, by_type, method)
     end
     beside(EXTENDS_IT, by_type, by_value, first_entry) do
         @test sum([1.0]) == 2.0
         @test contains(why_not(:sum_alone), "may come to a method of yours for `mapreduce_first`")
+        @test all(((name, _),) -> contains(why_not(name), "may come to a method of yours for `mapreduce_first`"), (rewritten..., of_matrices...))
         reason = answer(sum_in_reverse, [0.0], [1.0, 2.0])
         @test reason isa String && contains(reason, "may come to a method of yours for `mapreduce_first`")
     end
