@@ -345,9 +345,10 @@ Base.@nospecializeinfer function _KernelSourceOp(
     _KernelSourceOp(token, form, f, ignored_throws, call_identity, mod)
 end
 
-# A generated function whose cache-owning method is not yet visible during
-# consumer precompilation. Define the type before the source-call generator:
-# its definition world must see this binding even when RK loads from source.
+# A generated function that a package image compiles. Its cache-owning method may
+# not yet be visible to a caller during consumer precompilation. Define the type
+# before the source-call generator: its definition world must see this binding
+# even when RK loads from source.
 struct _PrecompileWarmFunction{F} <: Function
     f::F
 end

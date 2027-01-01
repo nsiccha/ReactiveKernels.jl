@@ -12239,11 +12239,14 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # inlined, such as a prepared lazy-arm child, Julia passes the callable by
     # reference; ordinary Enzyme reverse then cannot prove it read-only.
     native = Base.invokelatest(RuntimeGeneratedFunctions.drop_expr, native)
-    _record_image_program!(cache_module, f, native)
-    # Only functions prepared before the new context method becomes visible
-    # need this barrier, e.g. a builder that immediately warms its first kernel.
-    _runtime_call(applicable, RuntimeGeneratedFunctions.generated_callfunc, native)::Bool ?
-        native : _PrecompileWarmFunction(native)
+    # A function built before the new context method becomes visible needs this
+    # barrier, e.g. in a builder that immediately warms its first kernel. Every
+    # function of an image has it, whether this caller needs it or not: a
+    # program that calls this one holds its type, barrier included, in its own
+    # body and so in its id, which must not depend on the caller's world.
+    program = _PrecompileWarmFunction(native)
+    _record_image_program!(cache_module, f, program)
+    program
 end
 
 macro _native_context(ast)
@@ -12929,6 +12932,14 @@ end
 # its argument names and the content id RuntimeGeneratedFunctions computes from
 # the body, which is the same in every process. Loading the image registers
 # that table, and `compile` returns the image's function for a program in it.
+#
+# The table keeps the function in the `_PrecompileWarmFunction` that `_compile`
+# returned it in. A program that calls it was compiled with that type in its
+# body, and a loading process finds it only by building the same body. While the
+# wrapper was there only for a caller that could not see the method yet, and
+# the table held the bare function, the programs a package built within the call
+# that compiled its first one, and that call others, had another id in every
+# loading process, which compiled them again.
 struct _ImagePrograms
     functions::Dict{Any,Any}
 end
@@ -13018,25 +13029,26 @@ Base.@nospecializeinfer function _image_program(@nospecialize(f::RuntimeGenerate
     isempty(tables) && return nothing
     key = _image_program_key(f)
     for table in tables
-        native = get(table.functions, key, nothing)
+        program = get(table.functions, key, nothing)
         # A caller whose world predates the image cannot call its function.
         # Asked at run time: each package that caches generated functions adds
         # a method to `generated_callfunc`, which would invalidate this one.
-        native !== nothing &&
-            _runtime_call(applicable, RuntimeGeneratedFunctions.generated_callfunc, native)::Bool &&
-            return native
+        program !== nothing &&
+            _runtime_call(applicable, RuntimeGeneratedFunctions.generated_callfunc,
+                          _native_generated_function(program))::Bool &&
+            return program
     end
     nothing
 end
 
 # Record, in the image being generated, its function for the program `f` names.
 Base.@nospecializeinfer function _record_image_program!(target::Module,
-        @nospecialize(f::RuntimeGeneratedFunction), @nospecialize(native))
+        @nospecialize(f::RuntimeGeneratedFunction), @nospecialize(program))
     @lock _LOADED_IMAGE_PROGRAMS.lock begin
         Base.invokelatest(isdefined, target, _IMAGE_PROGRAMS) ||
             Core.eval(target, :(const $_IMAGE_PROGRAMS = $(_ImagePrograms(Dict{Any,Any}()))))
         table = Base.invokelatest(getglobal, target, _IMAGE_PROGRAMS)::_ImagePrograms
-        table.functions[_image_program_key(f)] = native
+        table.functions[_image_program_key(f)] = program
     end
     nothing
 end

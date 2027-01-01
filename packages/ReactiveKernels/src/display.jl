@@ -123,7 +123,7 @@ function _display_capture_names!(renamed, x, captured)
 end
 
 function _display_object(f::_KernelSource)
-    f.companion isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction ||
+    _native_generated_function(f.companion) isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction ||
         return _opaque_object(f)
     lambda = _program_expression(f.companion)
     lambda isa Expr && lambda.head === :-> && lambda.args[1] isa Expr &&
