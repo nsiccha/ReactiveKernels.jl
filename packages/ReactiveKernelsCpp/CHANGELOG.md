@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.37
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or
+  Windows use, such as `time`, `signal`, `wait` and `itoa`. C++ exported under such a name on Linux
+  did not compile on the other system. They are refused on every system, because a source is often
+  compiled on another one than it was exported on. A kernel exported as `time` or `signal` needs
+  another name from this version on, such as `time_kernel`.
+- `cpp_function` refuses the types, variables and macros among them, such as `timezone`, `DOMAIN`
+  and `HUGE`. It still takes `time`, because a C++ function may share the name of a C function.
+
 ## 0.1.36
 
 - **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
