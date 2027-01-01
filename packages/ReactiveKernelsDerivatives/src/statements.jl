@@ -492,16 +492,17 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     several_steps(a) = waits(a) && any(waits, b.definitions[a].args)
     # The steps that wait for their reader, and have a call or a conversion inside.
     calling, converting = Set{Symbol}(), Set{Symbol}()
-    # Those with one entry for each row or column that are not to run in each entry of a matrix.
-    costly = Set{Symbol}()
+    # Those with one entry for each row or column that are not to run in each entry of a matrix,
+    # and those that must run there and nowhere else.
+    costly, bound = Set{Symbol}(), Set{Symbol}()
     is_thin(a) = axes_of(b, a) in (:row, :column)
     has_its_own_array(a) = any(x -> Meta.isexpr(x, :(=)) && x.args[1] === a, assignments)
-    has_a_slow_call(s) = is_slow(s) && isdisjoint(s.args, called_in_a_matrix(has_its_own_array, b))
+    must_stay(s) = reads_one_of(b, s, called_in_a_matrix(has_its_own_array, b))
     function keep!(names, args)
         for a in args
             a isa Symbol && a in names && haskey(moved, a) || continue
             push!(assignments, Expr(:(=), a, pop!(moved, a)))
-            foreach(set -> delete!(set, a), (calling, converting, cheap, costly))
+            foreach(set -> delete!(set, a), (calling, converting, cheap, costly, bound))
         end
     end
     for s in steps
@@ -525,8 +526,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 again(s) && push!(cheap, s.name)
                 s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
                 s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
-                s.dotted && is_thin(s.name) && !(s.name in b.own) && (inside(costly) || has_a_slow_call(s)) &&
-                    push!(costly, s.name)
+                if s.dotted && is_thin(s.name) && !(s.name in b.own)
+                    inside(bound) || is_slow(s) && must_stay(s) ? push!(bound, s.name) :
+                        (inside(costly) || is_slow(s)) && push!(costly, s.name)
+                end
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))
@@ -564,6 +567,15 @@ function called_in_a_matrix(has_its_own_array, b::Builder)
         end
     end
     found
+end
+# Whether the slope's step `s` reads one of `names`, itself or through other steps of the
+# slope: that of `asin.(u)` takes the `sqrt` of `(1 .- u) .* (1 .+ u)`.
+reads_one_of(b::Builder, s::Statement, names, seen = Set{Symbol}()) = any(s.args) do a
+    a isa Symbol && !(a in seen) || return false
+    a in names && return true
+    push!(seen, a)
+    made = a in b.own ? nothing : get(b.definitions, a, nothing)
+    made isa Statement && made.dotted && reads_one_of(b, made, names, seen)
 end
 # Whether the number `a` waits for its reader and has a `dot` inside.
 function has_dot(b::Builder, a, moved)

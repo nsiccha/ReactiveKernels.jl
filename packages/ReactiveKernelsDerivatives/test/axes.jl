@@ -282,6 +282,16 @@ end
     u = sum(A; dims = 2) .+ c
     lp::Float64 = sum(sin.(u) .* B)
 end
+# Its slope takes the `sqrt` of `(1 .- u) .* (1 .+ u)`.
+@kernel arcsine_in_a_matrix(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) ./ 20 .- c
+    lp::Float64 = sum(asin.(u) .* B)
+end
+# The inner `asin` has an array of its own. Its slope may, but not together with that of the outer one.
+@kernel arcsine_of_an_arcsine(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) ./ 20 .- c
+    lp::Float64 = sum(asin.(asin.(u)) .* B)
+end
 @kernel power_in_a_matrix(A::M, B::M, c::Float64) = begin
     lp::Float64 = sum(2 .* (sum(A; dims = 2) .- 1) .^ 1.5 .* B) + c
 end
@@ -295,7 +305,10 @@ end
         t
     end
 end
-const IN_A_MATRIX = (; sine_in_a_matrix, power_in_a_matrix, in_a_loop_over_passes)
+# Each with a `c` for which the function would throw, if it ran.
+const IN_A_MATRIX = (; sine_in_a_matrix = (sine_in_a_matrix, Inf), arcsine_in_a_matrix = (arcsine_in_a_matrix, 2.0),
+    arcsine_of_an_arcsine = (arcsine_of_an_arcsine, 1.0), power_in_a_matrix = (power_in_a_matrix, 2.0),
+    in_a_loop_over_passes = (in_a_loop_over_passes, 2.0))
 end
 @testset "a call for each row or column runs once for each" begin
 slope_lines(kernel) = split(join((string(r.source) for r in gradient_kernel(kernel; active = :A).graph.recipes), "\n"), "\n")
@@ -324,9 +337,8 @@ end
     A, x, B = ones(2, 3), [-1.0, 1.0], zeros(2, 0)
     @test prepare(gradient_kernel(ThinSlopes.authors; active = :A))(A, x, B) == (6.0, 2 .* A)
 end
-@testset "no columns, and a function that runs in a matrix: $name" for (name, kernel) in pairs(ThinSlopes.IN_A_MATRIX)
+@testset "no columns, and a function that runs in a matrix: $name" for (name, (kernel, c)) in pairs(ThinSlopes.IN_A_MATRIX)
     g = prepare(gradient_kernel(kernel; active = :A))
-    c = name === :sine_in_a_matrix ? Inf : 2.0
     empty = (zeros(4, 0), zeros(4, 0), c)
     value, slope = g(empty...)
     @test value === prepare(kernel)(empty...) && size(slope) == (4, 0)
