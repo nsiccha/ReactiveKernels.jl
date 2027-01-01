@@ -687,8 +687,11 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
         end
         positive = false
         foreach(read, n.operands)
-    elseif n.kind in (:compared, :named)
-        positive = positive && n.kind === :named
+    elseif n.kind === :named
+        foreach(read, n.operands)
+    elseif n.kind === :compared
+        # No rounding takes a sum of such numbers to the other side of 0.
+        positive = any(a -> a.kind === :literal && tryparse(Float64, a.name) == 0, n.operands)
         foreach(read, n.operands)
     elseif n.kind === :call
         called = _py_library(s, n, r.scope, r.frame)

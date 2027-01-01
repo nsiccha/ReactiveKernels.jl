@@ -42,7 +42,7 @@ end
 @kernel unit_exp(a::V, b::V) = y = plate(a, b) do s, t; sqrt(1 - exp(s * s - s^2 + s * t - t * s)); end
 @kernel unit_dotted(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(r .* r)); end
 @kernel unit_function(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * sqrt(1 - sum(abs2, r)); end
-@kernel unit_plate(a::V, b::Vector{V}) = y = plate(a, b) do s, r; v = plate(r) do q; q * q; end; s * log1p(-sum(v)); end
+@kernel unit_log1p(a::V, b::Vector{V}) = y = plate(a, b) do s, r; s * log1p(-sum(r .* r)); end
 @kernel unit_cells(a::V, b::Vector{V}) = begin
     d = plate(a, b) do s, r; sum(r .^ 2) + 0 * s; end
     y = plate(d) do e; sqrt(1 - e); end
@@ -65,7 +65,7 @@ end
     # Calls of the helper, without its definition.
     marked(src) = count("_rk_rounded(", string(src)) - count("def _rk_rounded(", string(src))
     pairwise = (; unit_two, unit_log, unit_exp)
-    summed = (; unit_dotted, unit_function, unit_plate, unit_cells)
+    summed = (; unit_dotted, unit_function, unit_log1p, unit_cells)
     cases = NamedTuple[]
     for (kernels, a, b) in ((plain, a, copy(a)), (ragged, a, rows), (pairwise, ua, ub), (summed, ua, unit_rows)), (name, kernel) in pairs(kernels)
         want = prepare(kernel; have = (:a, :b), want = :y)(a, b)
@@ -107,6 +107,13 @@ end
           kernel("return jnp.sqrt(1 - (R(a * a) + R(b * b))) + jnp.sqrt(a * a + b ** 2)")
     @test only(marked(kernel("return jnp.sqrt(1 - jnp.sum(a ** 2, axis=0)) + jnp.sqrt(jnp.sum(a * a)) + jnp.sum(a * b)"))) ==
           kernel("return jnp.sqrt(1 - jnp.sum(R(a ** 2), axis=0)) + jnp.sqrt(jnp.sum(a * a)) + jnp.sum(a * b)")
+    checked(x, low) = """_rk_check(jnp.all(jnp.logical_not(($x) < $low)), "DomainError: negative")"""
+    @test marked(kernel(checked("jnp.exp(a * b - 2)", 0), checked("a * a + b * b", 0))) === nothing
+    @test only(marked(kernel(checked("a * a + b * b", 1), checked("a * a - b", 0)))) ==
+          kernel(checked("R(a * a) + R(b * b)", 1), checked("R(a * a) - b", 0))
+    # Native kernels sum a plate with `@simd`, which merges the product as well.
+    cells(x) = kernel("def v_cell(e, m):", "    plate_value = $x", "    return plate_value", "v = jax.vmap(v_cell)(a, b)", "return jnp.sqrt(1 - jnp.sum(v))")
+    @test only(marked(cells("e * m"))) == cells("R(e * m)")
     @test only(marked(kernel("return jnp.sqrt(1 - jnp.exp(a * b - 2)) + jnp.log(jnp.exp(a * b - 2))"))) ==
           kernel("return jnp.sqrt(1 - jnp.exp(R(a * b) - 2)) + jnp.log(jnp.exp(a * b - 2))")
     @test only(marked(kernel("t = a * a", "t -= (b * b)", "return jax.lax.map(jnp.log, t)"))) ==
