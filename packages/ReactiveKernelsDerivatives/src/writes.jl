@@ -785,7 +785,7 @@ const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isf
 # `x^-1` in the text `inv`. Which one calls which differs between the versions of Julia.
 const INSIDE_JULIAS = Any[conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
 # These come to none of them. A product of two arrays can.
-const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, reshape, vec, transpose])
+const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, stored_sum, identity, copy, similar, view, reshape, vec, transpose])
 const JULIAS_NUMBERS = Base.uniontypes(Union{Base.IEEEFloat,Base.BitInteger,Bool})
 "With which operands Julia calls the function `f` of these two lists for a number of the type `T`."
 operands_inside(f, T) = f in (copysign, flipsign, max, min, ==, !=, <, <=, >, >=, +, *, /) ? ((T, T),) : f === (-) ? ((T,), (T, T)) : f in (muladd, fma) ? ((T, T, T),) :

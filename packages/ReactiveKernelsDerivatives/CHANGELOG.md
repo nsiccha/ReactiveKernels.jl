@@ -10,6 +10,27 @@
 - The documentation of `gradient_kernel` says where an infinite or `NaN` multiplier behind a
   loop gives `NaN` for an entry that no pass reads, and how to write the loop instead.
 
+## 0.1.24
+
+- A read at a range that keeps its own numbering, such as
+  `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
+  in place of rows 2 and 3, without an error. With `part = view(x, Base.IdentityUnitRange(2:4))`
+  the slope of `dot(view(A, :, 1), part)` by `A` was `x[1:3]` in place of `x[2:4]`, and a loop
+  that reads `part[i]` added its slopes one place too far. The first two are right now, and such
+  a loop is refused, as is a loop over the part itself, which stopped with a `BoundsError`.
+  Ranges such as `2:3` and lists of positions were right.
+- `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
+  triangle or diagonal matrix. Summing a plain matrix with the same entries could
+  change a cancellation, select the other branch and give a different slope.
+  The gradient reads only the entries that are stored and adds them in Julia's order.
+  Julia's own sum stays for `BigFloat`, for number and array types that are not Julia's, and
+  where Julia may run a method of yours on the way. It walks the zeros too, so with such an
+  array type or method the gradient of a large matrix can take longer than before.
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
+  `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
+  a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
+  of a matrix are still refused while such a package is loaded.
+
 ## 0.1.23
 
 - On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's

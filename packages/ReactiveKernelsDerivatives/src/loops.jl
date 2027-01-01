@@ -723,6 +723,16 @@ function steps_through(b::Builder, T)
     T
 end
 """
+Whether the entries of an array of the type `T` are counted from 1 in every direction, as the loops here count them. Those of
+`view(x, Base.IdentityUnitRange(2:3))` are its entries 2 and 3. The one range that StaticArrays has as an axis, `SOneTo`, starts at 1.
+"""
+function counted_from_1(T)
+    T <: Array && return true
+    R = Base.promote_op(axes, T)
+    R <: Tuple{Vararg{Base.OneTo}} ||
+        R isa DataType && R <: Tuple && all(I -> I isa DataType && (I <: Base.OneTo || I <: AbstractUnitRange && is_static_arrays(Base.moduleroot(home_of(I)))), R.parameters)
+end
+"""
 How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
 """
@@ -743,6 +753,7 @@ function each_entry!(b::Builder, each)
     end
     # Of a part of an array too: what goes to its entries goes on to that array.
     T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
+    counted_from_1(T) || refuse("a loop over a ", T, ", whose first entry does not have the number 1")
     passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
@@ -909,9 +920,9 @@ end
 # and what was computed from it before is a value of its own: no step may stand for that
 # call again. Only the number of entries is what it was.
 earlier(xs...) = nothing
-is_sum(s::Statement) = is_one_of(s.f, (sum, dot)) || s.f === earlier && !s.dotted
+is_sum(s::Statement) = is_one_of(s.f, (sum, stored_sum, dot)) || s.f === earlier && !s.dotted
 is_read_from(name, s, array) =
-    s isa Statement && (s.dotted || s.f === sum) && s.f !== earlier && (name === array || array in s.args)
+    s isa Statement && (s.dotted || is_one_of(s.f, (sum, stored_sum))) && s.f !== earlier && (name === array || array in s.args)
 function out_of_date!(b::Builder, array::Symbol)
     for (name, s) in collect(b.definitions)
         is_read_from(name, s, array) || continue
