@@ -6,7 +6,8 @@
   where the slope of the sums needs a call, as in `sum(sin, sum(abs2, X .- m; dims = 1))`. The
   `cos` ran again for every entry of `X`; now it runs once for each column. With `prepare` the
   gradient makes one more small array, with one entry for each column or row. Your own lines
-  stay as you wrote them, and arithmetic stays in the loop over the matrix.
+  stay as you wrote them, and arithmetic stays in the loop over the matrix. So does the slope of a
+  function that you call inside such a loop, as the `cos` for `sum(sin.(u) .* B)`.
 
 ## 0.1.21
 

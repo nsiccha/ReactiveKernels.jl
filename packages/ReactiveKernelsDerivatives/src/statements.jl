@@ -449,7 +449,8 @@ over the whole matrix reads it, if it calls a function (`is_slow`). With `s = su
 1)` the slope of `sum(sin, s)` has a `cos` for each column, which would run for each entry of
 `A`. Arithmetic, a division too, stays in the loop over the matrix: with an array for it, 3
 by 40 entries took up to twice as long. The author's own steps stay where they are: `log.(x)
-.* A` takes no `log` of a negative `x` if `A` has no columns.
+.* A` takes no `log` of a negative `x` if `A` has no columns. So does the slope of a function
+that the author calls inside such a loop (`called_in_a_matrix`).
 
 The operand of `exp` goes to an array first if it takes several steps. The loop that
 Julia fills an array with picks each entry's index anew, and with both in it, it runs
@@ -494,6 +495,8 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     # Those with one entry for each row or column that are not to run in each entry of a matrix.
     costly = Set{Symbol}()
     is_thin(a) = axes_of(b, a) in (:row, :column)
+    has_its_own_array(a) = any(x -> Meta.isexpr(x, :(=)) && x.args[1] === a, assignments)
+    has_a_slow_call(s) = is_slow(s) && isdisjoint(s.args, called_in_a_matrix(has_its_own_array, b))
     function keep!(names, args)
         for a in args
             a isa Symbol && a in names && haskey(moved, a) || continue
@@ -522,7 +525,7 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 again(s) && push!(cheap, s.name)
                 s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
                 s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
-                s.dotted && is_thin(s.name) && !(s.name in b.own) && (is_slow(s) || inside(costly)) &&
+                s.dotted && is_thin(s.name) && !(s.name in b.own) && (inside(costly) || has_a_slow_call(s)) &&
                     push!(costly, s.name)
                 moved[s.name] = ex
             else
@@ -543,6 +546,24 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
+end
+# What the author passes to a function inside a loop over a matrix, as `u` in `sin.(u) .* A`.
+# If `A` has no columns, that `sin` never runs, and `cos.(u)` must not run either: `u` can be
+# infinite. A `sin.(u)` with an array of its own always runs, and so may the `cos`.
+function called_in_a_matrix(has_its_own_array, b::Builder)
+    found, seen = Set{Any}(), Set{Symbol}()
+    # Of any name: a check of the sizes takes over the name of the author's step.
+    steps = Any[s for s in values(b.definitions) if s isa Statement && s.dotted && axes_of(b, s.name) === :full]
+    while !isempty(steps)
+        for a in pop!(steps).args
+            a isa Symbol && a in b.own && !(a in seen) && axes_of(b, a) in (:row, :column) &&
+                !has_its_own_array(a) || continue
+            push!(seen, a); s = get(b.definitions, a, nothing)
+            s isa Statement && s.dotted || continue
+            push!(steps, s); is_slow(s) && union!(found, Symbol[x for x in s.args if x isa Symbol])
+        end
+    end
+    found
 end
 # Whether the number `a` waits for its reader and has a `dot` inside.
 function has_dot(b::Builder, a, moved)

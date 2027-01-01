@@ -258,7 +258,12 @@ end
         sum(sin, sum(A .* x; dims = 2))
     end
 end
-const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm)
+# The `sin` has an array of its own, as the slope reads it too. So it runs for each column, and its slope may.
+@kernel gated(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(A .* sin.(s)) + n
+end
+const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm, gated)
 # Arithmetic takes less time in the loop over the matrix than an array of its own does.
 @kernel squared(A::M, x::V, n::Int) = begin
     s = sum(A; dims = 1)
@@ -272,6 +277,25 @@ end
 @kernel authors(A::M, x::V, B::M) = begin
     lp::Float64 = sum(log.(x) .* B) + sum(abs2, A)
 end
+# So does the slope of a function in such a line: with no columns in `B`, neither runs.
+@kernel sine_in_a_matrix(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) .+ c
+    lp::Float64 = sum(sin.(u) .* B)
+end
+@kernel power_in_a_matrix(A::M, B::M, c::Float64) = begin
+    lp::Float64 = sum(2 .* (sum(A; dims = 2) .- 1) .^ 1.5 .* B) + c
+end
+@kernel in_a_loop_over_passes(A::M, B::M, c::Float64) = begin
+    lp::Float64 = begin
+        t = c
+        for i in 1:2
+            u = sum(A; dims = 2) .- i
+            t += sum(u .^ 1.5 .* B) * t
+        end
+        t
+    end
+end
+const IN_A_MATRIX = (; sine_in_a_matrix, power_in_a_matrix, in_a_loop_over_passes)
 end
 @testset "a call for each row or column runs once for each" begin
 slope_lines(kernel) = split(join((string(r.source) for r in gradient_kernel(kernel; active = :A).graph.recipes), "\n"), "\n")
@@ -299,6 +323,15 @@ end
     @test any(contains("log.(x) .* B"), slope_lines(ThinSlopes.authors))
     A, x, B = ones(2, 3), [-1.0, 1.0], zeros(2, 0)
     @test prepare(gradient_kernel(ThinSlopes.authors; active = :A))(A, x, B) == (6.0, 2 .* A)
+end
+@testset "no columns, and a function that runs in a matrix: $name" for (name, kernel) in pairs(ThinSlopes.IN_A_MATRIX)
+    g = prepare(gradient_kernel(kernel; active = :A))
+    c = name === :sine_in_a_matrix ? Inf : 2.0
+    empty = (zeros(4, 0), zeros(4, 0), c)
+    value, slope = g(empty...)
+    @test value === prepare(kernel)(empty...) && size(slope) == (4, 0)
+    args = ([sin(i + 2j) + 4 for i in 1:4, j in 1:3], [cos(i * j) for i in 1:4, j in 1:3], 0.5)
+    @test close_to(g(args...)[2], difference(prepare(kernel), args, 1); tolerance = 1e-7)
 end
 end
 
