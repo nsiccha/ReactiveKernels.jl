@@ -42,7 +42,10 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVecOrMat{<:I
 end
 # The entries of a part that is read at `Base.IdentityUnitRange(2:3)` are its entries 2 and 3. The
 # loops below count from 1, and get a view that does too. Any other array is handed on as it is.
-@inline numbered_from_1(c::Union{Number,Array,Base.OneTo,UnitRange,StepRange}) = c
+# The first method names the types that JavaScript has, which cannot ask for `axes` there.
+const OrdinaryIndex = Union{Integer,Base.OneTo,UnitRange,StepRange,Base.Slice{<:Base.OneTo},Array{<:Integer}}
+const OrdinaryView = SubArray{<:Any,<:Any,<:Any,<:Tuple{Vararg{OrdinaryIndex}}}
+@inline numbered_from_1(c::Union{Number,Array,Base.OneTo,UnitRange,StepRange,OrdinaryView,Base.ReshapedArray}) = c
 @inline numbered_from_1(c) = numbered_from_1(c, axes(c))
 @inline numbered_from_1(c, ::Tuple{Vararg{Base.OneTo}}) = c
 @inline numbered_from_1(c, own) = view(c, map(r -> first(r):last(r), own)...)
