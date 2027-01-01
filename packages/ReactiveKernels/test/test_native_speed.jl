@@ -284,46 +284,67 @@ plain_scaled(Y, m, u) = (sigma = exp.(u); sum(abs2, sigma .* (Y .- m)))
     @test (@allocated k(Y, 0.3, u)) <= 16
 end
 
-# A running sum along the rows of a table joined from columns. Plain Julia
-# reuses both tables, and goes down their columns.
-const RUNNING_COLUMNS = [isodd(j) ? :x : :y for j in 1:31]
-@eval @kernel running_columns(x::Vector{Float64}, y::Vector{Float64}) = begin
-    a = hcat($(RUNNING_COLUMNS...))
-    b = cumsum(a; dims = 2)
-    total = sum(b)
+# Running sums and products along the rows of a table, in one loop with `hcat`:
+# ordered vectors, one in each row, and what is left of an effect by start day
+# (row) and lag (column). Plain Julia goes down the columns of tables it reuses.
+@kernel ordered_rows(U::Matrix{Float64}, y::Vector{Float64}) = begin
+    v = cumsum(hcat(U[:, 1:1], exp.(U[:, 2:end])); dims = 2)
+    r = v .- y
+    total = sum(r)
     return total
 end
-@eval @kernel running_nested(x::Vector{Float64}, y::Vector{Float64}) = begin
-    a = hcat(hcat($(RUNNING_COLUMNS[1:16]...)), hcat($(RUNNING_COLUMNS[17:31]...)))
-    b = cumsum(a; dims = 2)
-    total = sum(b)
+@kernel left_by_lag(h::Vector{Float64}, k::Float64, W::Matrix{Int}, w::Matrix{Float64}) = begin
+    S = cumprod(1.0 .- h[W]; dims = 2)
+    P = hcat(ones(size(W, 1)), cumprod(1.0 .- k .* S; dims = 2))
+    t = w .* P
+    total = sum(t)
     return total
 end
-struct RunningColumns
-    a::Matrix{Float64}
-    b::Matrix{Float64}
-end
-function (plain::RunningColumns)(x, y)
-    (; a, b) = plain
-    for j in axes(a, 2)
-        copyto!(a, (j - 1) * size(a, 1) + 1, isodd(j) ? x : y, 1, size(a, 1))
-    end
+function running!(op::F, b, a) where {F}
     @inbounds for j in axes(a, 2)
         @simd for i in axes(a, 1)
-            b[i, j] = j == 1 ? a[i, j] : b[i, j-1] + a[i, j]
+            b[i, j] = j == 1 ? a[i, j] : op(b[i, j-1], a[i, j])
         end
     end
+    b
+end
+struct PlainRunning
+    a::Matrix{Float64}
+    b::Matrix{Float64}
+    c::Matrix{Float64}
+end
+PlainRunning(m, n) = PlainRunning(zeros(m, n), zeros(m, n), zeros(m, n + 1))
+function (plain::PlainRunning)(U, y)
+    (; a, b) = plain
+    @views a[:, 1] .= U[:, 1]
+    @views a[:, 2:end] .= exp.(U[:, 2:end])
+    running!(+, b, a)
+    b .-= y
     sum(b)
 end
-@testset "a running sum along joined columns, $m rows" for m in (8, 1024)
-    x, y = [sin(3i) for i in 1:m], [cos(5i) for i in 1:m]
-    plain = RunningColumns(zeros(m, 31), zeros(m, 31))
-    for spec in (running_columns, running_nested)
+function (plain::PlainRunning)(h, k, W, w)
+    (; a, b, c) = plain
+    @inbounds for i in eachindex(a, W)
+        a[i] = 1.0 - h[W[i]]
+    end
+    running!(*, b, a)
+    a .= 1.0 .- k .* b
+    running!(*, b, a)
+    @views c[:, 1] .= w[:, 1]
+    @views c[:, 2:end] .= w[:, 2:end] .* b
+    sum(c)
+end
+@testset "running sums and products along rows, $m rows" for m in (8, 295, 1024)
+    U, y = [sin(3i + j) for i in 1:m, j in 1:4], [cos(5i) for i in 1:m]
+    h = [0.01 + 0.002d for d in 1:9]
+    W, w = [mod1(i + j, 9) for i in 1:m, j in 1:27], [1.0 + cos(i * j) / 4 for i in 1:m, j in 1:28]
+    for (spec, plain, args) in ((ordered_rows, PlainRunning(m, 4), (U, y)),
+                                (left_by_lag, PlainRunning(m, 27), (h, 0.3, W, w)))
         k = prepare_nonallocating(spec)
         @test any(op -> op isa ReactiveKernels._SweepStep, k.callables)
-        @test k(x, y) === plain(x, y)
-        @test least_ratio(k, plain, x, y) < 2
-        @test (@allocated k(x, y)) <= 16
+        @test k(args...) ≈ plain(args...) rtol = 1e-13
+        @test least_ratio(k, plain, args...) < 2
+        @test (@allocated k(args...)) <= 16
     end
 end
 
