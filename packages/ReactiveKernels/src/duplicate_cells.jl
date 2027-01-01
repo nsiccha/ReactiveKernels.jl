@@ -611,20 +611,25 @@ function _cell_group_sources(g, have, recipes, recipe, positions, known)
 end
 
 # Whether an entry of the step is only sums and products of its operands' entries.
-# The compact columns lie side by side: to compute such an entry again from them takes
-# less time than to read it from the full vector at the group's first row.
+# The compact columns lie side by side: for the value, to compute such an entry again
+# from them takes less time than to read it from the full vector at the group's first row.
 function _cell_group_arithmetic(r::Recipe)
     r.op isa _AuthoredPlateOp && return false
     r.source isa Symbol && return true
     source = _cell_native(r)
     source === nothing && return false
-    native, _, mod = source
+    native, params, mod = source
     function cheap(ex)
         _cell_materialize(ex) && return cheap(ex.args[2])
-        _cell_broadcasted(ex) || return !(ex isa Expr)
-        f = _cell_binding(ex.args[2], mod)
-        _any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul)) &&
-            all(cheap, @view ex.args[3:end])
+        if _cell_broadcasted(ex)
+            f = _cell_binding(ex.args[2], mod)
+            return _any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul, Base.muladd)) &&
+                all(cheap, @view ex.args[3:end])
+        end
+        # A name, or a number that all rows share, such as `sqrt(2)`.
+        ex isa Expr && _cell_constant_number(ex, params, mod) === nothing || return true
+        # `-(a .+ b .* x)`, the minus of a whole array (`_cell_broadcast_wrapper`).
+        Meta.isexpr(ex, :call, 2) && _cell_binding(ex.args[1], mod) === Base.:- && cheap(ex.args[2])
     end
     cheap(native)
 end

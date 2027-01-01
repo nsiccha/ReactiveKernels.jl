@@ -151,7 +151,48 @@ end
     total::Float64 = sum(terms)
     return total, mu
 end
-# The step that gives `mu` is a sum, but of values that take an exponential.
+# Still sums and products: a number that all rows share, the minus of a whole array, `muladd`.
+@kernel constant_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = a .+ b .* (sqrt(2) .* x .- log(70))
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+@kernel minus_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = -(a .+ b .* x)
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+@kernel muladd_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = muladd.(b, x, a)
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+# These cost more than a read: a division, and a sum of values that take an exponential.
+@kernel divided_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = (a .+ x) ./ b
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
 @kernel shifted_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
     a::Float64 = coef[1]
     b::Float64 = coef[2]
@@ -602,9 +643,15 @@ end
     coef = [0.1, 0.2]
     order = repeat([3, 3, 2, 1, 1, 2], 10)
     x, y = [0., 1., 1.][order], [1., 1., 2.][order]
-    for (kernel, fitted, slope, read) in (
-            (linear_rows, x -> coef[1] + coef[2] * x, x -> x, false),
-            (shifted_rows, x -> coef[1] + exp(coef[2] * x), x -> x * exp(coef[2] * x), true))
+    a, b = coef
+    # The fitted value and its slopes by `a` and `b`, and whether the total reads it.
+    for (kernel, fitted, by_a, by_b, read) in (
+            (linear_rows, x -> a + b * x, x -> 1.0, x -> x, false),
+            (constant_rows, x -> a + b * (sqrt(2) * x - log(70)), x -> 1.0, x -> sqrt(2) * x - log(70), false),
+            (minus_rows, x -> -(a + b * x), x -> -1.0, x -> -x, false),
+            (muladd_rows, x -> a + b * x, x -> 1.0, x -> x, false),
+            (divided_rows, x -> (a + x) / b, x -> 1 / b, x -> -(a + x) / b^2, true),
+            (shifted_rows, x -> a + exp(b * x), x -> 1.0, x -> x * exp(b * x), true))
         mu = fitted.(x)
         d = 2 .* (mu .- y)
         both = prepare!(cache, kernel; bound = (; x, y), want = (:total, :mu))
@@ -614,7 +661,7 @@ end
         value, own = both(coef)
         @test value ≈ sum(abs2, y .- mu) && own ≈ mu
         verify(prepare!(cache, kernel; bound = (; x, y), want = :total), coef,
-               (sum(abs2, y .- mu), [sum(d), dot(d, slope.(x))]))
+               (sum(abs2, y .- mu), [dot(d, by_a.(x)), dot(d, by_b.(x))]))
     end
 end
 
