@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.523
+
+- **Fixed, false warning:** preparing a program that calls
+  `rk_try_largest_eigenvalue` warned three times that KrylovKit's solver is
+  not type stable, and `type_stability = :error` refused it. The values were
+  right. The untyped storage belongs to Julia's own `deepcopy` and `@sync`. The
+  check leaves Julia's functions out, but counted their storage as the caller's
+  wherever Julia had inlined them. It no longer does, in any package's code. An
+  untyped value that the caller or another call reads is still reported, and so
+  is every call dispatched at run time.
+
 ## 0.2.522
 
 - `data_split` keeps repeated rows of a data table together when row-wise steps

@@ -14801,7 +14801,9 @@ checks is `type_stability_level`:
   return a concrete type.
 - `:all` (the default) also audits every function that code calls, a client
   function's body included, except Julia's own Base, Core and standard
-  libraries, which stay leaves.
+  libraries, which stay leaves. Where Julia inlines such a function, an untyped
+  value that only this function reads is not reported either, such as the
+  buffer of the `Channel` that `@sync` makes.
 
 Every recipe and plate cell that reads a non-concrete value dispatches
 dynamically. Native reverse-mode AD may refuse the program or return an
