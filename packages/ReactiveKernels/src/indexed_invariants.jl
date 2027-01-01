@@ -533,7 +533,7 @@ function _indexed_row_totals(g, recipes, isbound)
         column === nothing && continue
         source = _IndexedRowTotal(ids, column)
         any(t -> first(t) === source, totals) ||
-            push!(totals, (source, Value[r.inputs[pos]; domain]))
+            push!(totals, (source, _push_each!(Value[r.inputs[pos]], domain)))
     end
     totals
 end

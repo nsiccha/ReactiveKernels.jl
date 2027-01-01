@@ -958,6 +958,8 @@ Clears(v::Vector{Float64}) = (v[1] = 0.0; true)
 struct Totals end
 Totals(v::Vector{Float64}) = sum(v)
 total(v::Vector{Float64}) = sum(v)
+# A call for it leaves `B` open in the types that its signature names.
+struct Two{A,B}; v::Vector{A}; end
 const V = Vector{Float64}
 # Each reads `y` before the call, so the reverse would read what the constructor has left there.
 @kernel mapped(q::V, y::V) = begin; s = sum(y .* q); t = map(Wipes, (y,))[1]; lp = s + t * q[1]; end
@@ -985,8 +987,10 @@ end
     @test RKD.home_of(asked(WritingTypes.Wipes)) === WritingTypes && RKD.home_of(asked(Float64)) === Core
     @test RKD.of_the_author_inside(asked(Tuple{WritingTypes.Wipes})) && !RKD.of_the_author_inside(asked(Tuple{Float64}))
     @test RKD.may_be_julias(asked(Float64)) && !RKD.may_be_julias(asked(WritingTypes.Wipes))
-    # A type that leaves a parameter open, as one out of a method's signature.
+    # Types that leave a parameter open, as those out of a method's signature.
     @test length(RKD.named_in(Base.unwrap_unionall(Type{<:Vector}))) == 1
+    open = Base.unwrap_unionall(Tuple{WritingTypes.Two{W},Vector{WritingTypes.Two{W}}} where W)
+    @test only(RKD.own_data_in(open)) == open.parameters[1]
 end
 @testset "calls: a helper that writes only into its own array, $name, $(M.T)" for M in (In64, In32), name in keys(M.OWN_WRITES)
     for q in ([0.3, 0.4], [1.5, -0.75])

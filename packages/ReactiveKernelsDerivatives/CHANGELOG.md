@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.25
+## 0.1.27
 
 - A statement that depends on data alone may make an array with dots and then write into it,
   as in `x = 2 .* y; x[1] += 1`. `gradient_kernel` refused it with "writes into an array
@@ -15,6 +15,19 @@
   same. The latter also helps where a function with a whole number as its result "may hand out the bits of
   a number". Since 0.1.18 such a function is refused also if it has a `==` by which it equals one of
   Julia's, such as `sign` or `length`. Before, it was taken for that one.
+
+## 0.1.26
+
+- On Julia 1.14.0-rc2, `gradient_kernel` refused kernels that call `rk_cholesky_lower`,
+  and some with a `scan`, with "its code could not be read (MethodError: Cannot
+  `convert` an object of type ...)". It now reads that code as on earlier versions.
+
+## 0.1.25
+
+- **Fixed, wrong gradient without an error:** before Julia 1.14, `gradient_kernel` refuses a chain such as
+  `(k += 1) < 2k - 1 < 9`, whose first operand sets or writes. Julia computes the second operand first there,
+  and the gradient computed the first one first. Set the name on a line of its own. From 1.14 on Julia
+  begins with the first operand, and the gradient takes the chain.
 
 ## 0.1.24
 

@@ -270,7 +270,8 @@ end
     @test map(line -> verdict(a_kernel(m, line)...), lines) == [:right, :right]
     Core.eval(m, :(LogExpFunctions.logsumexp(L::LowerTriangular{Float64,Matrix{Float64}}) = 2.0 * sum(L)))
     try
-        @test_broken verdict(a_kernel(m, lines[1])...) in (:right, :refused)
+        # On 1.14 `gradient_kernel` does not read compiled code yet, and refuses this line.
+        @test verdict(a_kernel(m, lines[1])...) in (:right, :refused) broken = VERSION < v"1.14-"
         @test verdict(a_kernel(m, lines[2])...) in (:right, :refused)
     finally
         Base.delete_method(which(Core.eval(m, :logsumexp), Tuple{LowerTriangular{Float64,Matrix{Float64}}}))
