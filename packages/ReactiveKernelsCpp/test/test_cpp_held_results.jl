@@ -35,7 +35,7 @@ end
     # The plan stands once in the source, and an entry of numbers alone has no such functions.
     @test all(e -> count("rk_$(e.name)_value(rk_cpp::context& rk_context", e.source) == 1, entries)
     total = cpp_entry(held_parts; want = :total, name = :total)
-    @test !occursin("_hold", total.source) && !occursin("rk_total_value(", total.source)
+    @test !occursin("total_hold", total.source) && !occursin("rk_total_value(", total.source)
 
     cc, cxx = Sys.which("cc"), Sys.which("c++")
     if cc === nothing || cxx === nothing

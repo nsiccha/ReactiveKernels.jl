@@ -76,62 +76,6 @@ end
 (; same_values = true)
 ```
 
-## Results of unknown size
-
-A caller allocates the buffers of a vector, matrix or nested result. If it does
-not know their sizes, a [length query](cpp.md#Portable-status-interface)
-answers them, but evaluates the entry, and the call that fills the buffers
-evaluates it again. An entry with such a result therefore has two more functions
-(ReactiveKernelsCpp 0.1.38):
-
-- `name_hold(workspace, ...)` evaluates the entry, writes the sizes and keeps the
-  result in the workspace. It takes the inputs, then `int64_t* length` for a
-  vector, or the output record of a [record entry](cpp-aggregate.md) with null
-  buffers of capacity 0. It also writes the record's numbers.
-- `name_take(workspace, ...)` copies the result into buffers. It takes the
-  output arguments of `name`.
-
-This host allocates a result after the only evaluation:
-
-```@example cppworkspace
-@kernel positive_part(x::Vector{Float64}) = begin
-    kept = x[findall(>(0.0), x)]
-end
-kept_source = cpp_source(positive_part; want = :kept, name = :positive_part, runtime = :portable)
-kept_host = raw"""
-#include "positive_part.h"
-#include <vector>
-int main() {
-    const double x[] = {0.5, -1.0, 2.0};
-    rk_cpp_workspace* workspace = positive_part_workspace_new();
-    int64_t n = 0;
-    if (positive_part_hold(workspace, x, 3, &n) != 0) return 1;
-    std::vector<double> kept(n);
-    if (positive_part_take(workspace, kept.data(), n, &n) != 0) return 2;
-    positive_part_workspace_free(workspace);
-    return n == 2 && kept[0] == 0.5 && kept[1] == 2.0 ? 0 : 3;
-}
-"""
-mktempdir() do directory
-    write(joinpath(directory, "positive_part.cpp"), kept_source)
-    write(joinpath(directory, "positive_part.h"), cpp_header(kept_source))
-    write(joinpath(directory, "host.cpp"), kept_host)
-    executable = joinpath(directory, "host")
-    run(`$compiler -std=c++17 $(joinpath(directory, "positive_part.cpp")) $(joinpath(directory, "host.cpp")) -o $executable`)
-    run(`$executable`)
-end
-(; evaluations = 1)
-```
-
-Keep the input arrays in place and unchanged until `name_take`, because a result
-can read them, such as a view or an input that the entry returns. A workspace
-keeps one result. It stays there while other entries use the workspace, until
-`name_take` has copied it, another `name_hold` replaces it, or the workspace is
-freed. If `name_take` fails, for example with status 6 for a buffer that is too
-small, the result stays and the call can be repeated. Without a result of this
-entry it returns status 1. `name_hold` needs a workspace and returns status 5
-for a null one.
-
 ## Gradients
 
 Use `name_gradient_ws(workspace, ...)` to reuse storage for the primal's
