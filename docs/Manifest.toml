@@ -1292,7 +1292,7 @@ weakdeps = ["SpecialFunctions"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsJAX"
 uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
-version = "0.1.69"
+version = "0.1.71"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJAX.extensions]

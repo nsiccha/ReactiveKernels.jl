@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.71
+
+- **Fixed, wrong values:** in a plate inside a plate's cell, a row of one entry beside a longer
+  row repeats its entry, as in Julia. The module took the length of the first row: `:groups`
+  and `:padded` summed too few entries without an error, and `:chains` and `:rounds` stopped
+  where such rows were joined. Rows of other different lengths now raise an error where the
+  plate runs, as in Julia.
+- **Fixed, wrong values:** `scan` over rows of different lengths raises Julia's
+  `DimensionMismatch` in `:groups` and `:padded`, which gave a number for the shorter length.
+  Where the row lengths are prepared data, `prepare_data` decides both, and a call checks
+  nothing. Export a module again to have this.
+
 ## 0.1.69
 
 - On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
