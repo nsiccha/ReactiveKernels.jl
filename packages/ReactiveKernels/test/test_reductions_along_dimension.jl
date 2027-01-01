@@ -206,6 +206,26 @@ end
     s = sum(abs2, X .- m; dims = 2)
     total = sum(sin, s)
 end
+# The offset is a matrix of X's own size, and on later calls one row, one column or one entry.
+@testset "squared differences from a full matrix along dimension $d" for (d, spec) in ((1, matrix_total_1), (2, matrix_total_2))
+    full(n, k) = ([sin(i * j) for i in 1:n, j in 1:k], [cos(i + 2j) for i in 1:n, j in 1:k])
+    p = prepare(spec; want = :s)
+    q = prepare_nonallocating(spec, full(10, 5)...; want = :s)
+    for n in (0, 1, 2, 5, 15, 16, 17, 40, 1024, 1025), k in (1, 5, 29)
+        X, m = full(n, k)
+        for offset in (m, m[1:min(1, n), :], m[:, 1:1], m[1:min(1, n), 1:1])
+            expected = sum(abs2, X .- offset; dims = d)
+            @test same_square_sums(p(X, offset), expected)
+            @test same_square_sums(q(X, offset), expected)
+            @test value_bytes(q, (X, offset)) == 0
+        end
+    end
+    X, m = full(23, 6)
+    for bad in (m[1:22, :], m[:, 1:5])
+        @test_throws DimensionMismatch p(X, bad)
+        @test_throws DimensionMismatch q(X, bad)
+    end
+end
 # The slopes are checked with either Enzyme, the bytes with its `dogfood` line and own library.
 const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
 gradient_bytes(ad::A, g, args::T) where {A,T} =
