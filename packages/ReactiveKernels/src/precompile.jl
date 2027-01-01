@@ -40,10 +40,8 @@ function _precompile_procedure(kernel)
     p = P.update_in_place(p)
     P.julia_function(p)
     sprint(show, MIME("text/plain"), p)
-    # Prepared as a kernel, and for one item in storage that it keeps.
-    for run in (prepare(KernelSpec(p)), prepare_nonallocating(p))
-        Base.invokelatest(run, [1.0 2.0; 3.0 4.0], [1.0, 2.0], 2, true)
-    end
+    run = prepare(KernelSpec(p))
+    Base.invokelatest(run, [1.0 2.0; 3.0 4.0], [1.0, 2.0], 2, true)
     nothing
 end
 
