@@ -2,8 +2,11 @@
 
 ## 0.1.42
 
-- **Changed:** a function such as `x -> f(x)` in a kernel built from an expression is read from the
-  source of its step, as a comprehension is since 0.1.9. Needs ReactiveKernels 0.2.545.
+- **Fixed:** `cpp_source` refused a kernel built from an expression, `KernelSpec(expr)`, that calls a
+  kernel `f` with a derivative rule in a function, such as `map(x -> f(x), xs)` or
+  `sum(x -> f(x), xs)`. The message was "a derivative region's argument count differs from its
+  source plan". Such a function is now read from the source of its step, as a comprehension is since
+  0.1.9. Needs ReactiveKernels 0.2.545.
 
 ## 0.1.41
 
