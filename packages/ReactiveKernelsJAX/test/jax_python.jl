@@ -77,10 +77,12 @@ _rk_py_input(x) = _rk_py(x)
 # The args file of a call through `prepare_data`: `ARGS`, and `NAMES`, the
 # names `prepare_data` takes its inputs by, which `raw_data` pairs with the
 # raw values (in that order) for the documented call `prepare_data(**raw)`.
-function _rk_jax_args(inputs, src::Union{Nothing,JAXSource} = nothing)
-    text = "ARGS = [" * join(map(_rk_py_input, inputs), ", ") * "]\n"
+# `globals` are the values of Julia's globals, by name.
+function _rk_jax_args(inputs, src::Union{Nothing,JAXSource} = nothing; globals::NamedTuple = (;))
+    text = "ARGS = [" * join(map(_rk_py_input, inputs), ", ") * "]\nGLOBALS = " * _rk_py_input(globals) * "\n"
     src === nothing && return text
     names = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
+    names = filter(n -> !(Symbol(n) in keys(globals)), names)
     text * "NAMES = [" * join(repr.(String.(names)), ", ") * "]\n" * raw"""
 def raw_data(values):
     if len(values) != len(NAMES):
@@ -205,10 +207,10 @@ def run(path):
     exec(open(os.path.join(path, "args.py")).read(), scope)
     first, rest = scope["ARGS"][0], scope["ARGS"][1:]
     if "NAMES" in scope:
-        prepared = _rk_forced_layout(module, module.prepare_data(**scope["raw_data"](rest)))
+        prepared = _rk_forced_layout(module, module.prepare_data(**scope["raw_data"](rest), **scope["GLOBALS"]))
         call = lambda u: module.kernel(u, **prepared)
     else:
-        call = lambda u: module.kernel(u, *rest)
+        call = lambda u: module.kernel(u, *rest, **scope["GLOBALS"])
     way = open(os.path.join(path, "way")).read()
     def compiled(f):
         if way == "batched":
@@ -232,6 +234,7 @@ for path in sys.argv[1:]:
 process. A case is `(; src, args, grad, prepare)`; one whose module raises
 gives the error's text, and the others still run. With `way = "plain"` a case runs
 without `jax.jit`, and with `way = "batched"` for two copies of its first argument at once.
+`globals = (; SCALE = 2.0)` gives the values of Julia's globals that are no constants.
 """
 function rk_jax_evaluate_cases(cases)
     root = mktempdir()
@@ -239,7 +242,8 @@ function rk_jax_evaluate_cases(cases)
         dir = mkpath(joinpath(root, "case_" * string(k)))
         write(joinpath(dir, "rk_module.py"), c.src)
         inputs = c.prepare ? Any[c.args...] : rk_jax_inputs(c.args)
-        write(joinpath(dir, "args.py"), _rk_jax_args(inputs, c.prepare ? c.src : nothing))
+        write(joinpath(dir, "args.py"), _rk_jax_args(inputs, c.prepare ? c.src : nothing;
+                                                     globals = get(c, :globals, (;))))
         c.grad && write(joinpath(dir, "grad"), "")
         write(joinpath(dir, "way"), get(c, :way, "jit"))
         dir

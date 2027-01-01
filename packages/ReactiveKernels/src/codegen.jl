@@ -14801,7 +14801,9 @@ checks is `type_stability_level`:
   return a concrete type.
 - `:all` (the default) also audits every function that code calls, a client
   function's body included, except Julia's own Base, Core and standard
-  libraries, which stay leaves.
+  libraries, which stay leaves. Where Julia inlines such a function, an untyped
+  value that only this function reads is not reported either, such as the
+  buffer of the `Channel` that `@sync` makes.
 
 Every recipe and plate cell that reads a non-concrete value dispatches
 dynamically. Native reverse-mode AD may refuse the program or return an
@@ -15051,8 +15053,17 @@ A [`@traceable`](@ref) helper with loops and indexed stores gets a buffer for
 each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
-written. An array still read in the next iteration, or passed to a function
-that may keep it, is allocated afresh. So is a returned array of another
+written, and a default argument that the call leaves out is computed as in the
+call. A helper is called as written and allocates its arrays if it has keywords,
+if it has a default argument and a declared result type, if its body does not
+have the declared result type already, if a default left out is anything but a
+number or an immutable value made of numbers, assigns a name or passes on a
+quoted symbol, if it has a default argument and reads a variable of the `let` or
+function that it is defined in, or if the types of the arguments
+do not say which of its methods is called. In `g(x) + f(x)`, a helper `f` with
+defaults also keeps its ordinary call if `g(x)` still has to run, so that
+the default cannot run first. An array still read in the
+next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
 and `A * x` with such an argument. In a loop such an array keeps its buffer, and
