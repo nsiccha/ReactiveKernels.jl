@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.21
+## 0.1.22
 
 - A read at a range that keeps its own numbering, such as
   `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
