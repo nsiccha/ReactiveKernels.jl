@@ -1042,15 +1042,19 @@ Base.@nospecializeinfer _branch_call_names(@nospecialize(call::_KernelBranchCall
 # not rebuilt keeps its graph (`then_spec`/`else_spec`), which the shared
 # branch lowering may splice. Rebuilt graph arms keep their residual plan;
 # expression-only split arms have no graph metadata.
-function _partial_rebuild_branch(native::_KernelBranch, path, plans, count, added, names)
+# A condition in `held` is read from its slot.
+function _partial_rebuild_branch(native::_KernelBranch, path, plans, count, added, names, held)
     CI, TI, EI = typeof(native).parameters[1:3]
+    slot = get(held, _untyped(path), nothing)
+    condition = slot === nothing ? native.condition : identity
+    slot === nothing || (CI = (slot,))
     all_positions = Tuple(1:(count + added))
     spec_field(side) = side === :then_arm ? :then_spec : :else_spec
     arm(side, positions) = begin
         n = getfield(native, side)
         key = (path..., side)
         if n isa _KernelBranch
-            (_partial_rebuild_branch(n, key, plans, count, added, names),
+            (_partial_rebuild_branch(n, key, plans, count, added, names, held),
              all_positions, nothing)
         elseif haskey(plans, _untyped(key))
             plan = plans[_untyped(key)]
@@ -1070,9 +1074,9 @@ function _partial_rebuild_branch(native::_KernelBranch, path, plans, count, adde
     tn, TI2, tns = arm(:then_arm, TI)
     en, EI2, ens = arm(:else_arm, EI)
     _KernelBranch(Val(CI), Val(TI2), Val(EI2),
-        _KernelBranchCall(Val(CI), Val(TI2), Val(EI2), Val(names), native.condition,
+        _KernelBranchCall(Val(CI), Val(TI2), Val(EI2), Val(names), condition,
                           tn, en),
-        native.condition, tn, en, tns, ens)
+        condition, tn, en, tns, ens)
 end
 
 """
@@ -1089,7 +1093,7 @@ in `refused` are not split out. Returns `inner` itself when nothing changes.
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
                                     readable, refused; bound_guards::Bool = false,
                                     selected_arms::Bool = false, blocks::Bool = false,
-                                    bound_arms::Bool = false)
+                                    bound_arms::Bool = false, hold::Bool = false)
     speculative = Dict{Int,Any}()
     if selected_arms && !any(inner.recipes) do r
             r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
@@ -1113,7 +1117,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
         elseif selected_arms
             _partial_selected_literals(r, reads, refused)
         else
-            branch = _partial_speculate_recipe(r, reads, refused; bound_guards, bound_arms)
+            branch = _partial_speculate_recipe(r, reads, refused; bound_guards, bound_arms, hold)
             branch === nothing && blocks ? _partial_block_recipe(r, reads, refused; bound_arms) : branch
         end
         if rebuilt === nothing
@@ -1238,21 +1242,57 @@ function _partial_selected_literals(r::Recipe, reads, refused)
     (; nodes, op, positions=root_positions, source=_kernel_split_replace(r.source, mapping))
 end
 
+# The conditions of the branch recipe `r` that read bound data alone, each as a node
+# of its own, which binding runs once: the slot of each by its path, and by the path of
+# each arm the guards above it, over those slots. The call reads the slots as well and
+# does not ask again. So it only takes an arm that binding admitted, also where a
+# condition would answer differently by then. One that threw at binding (`refused`) is
+# left to the call and guards nothing, as one that reads a live value.
+function _partial_hold_conditions!(nodes, names, mapping, r::Recipe, reads, refused)
+    held, guards, count = Dict{Any,Int}(), Dict{Any,Vector{Any}}(), length(r.inputs)
+    function visit(native, source, path, above)
+        guards[path] = above
+        native isa _KernelBranch || return
+        condition, then_arm, else_arm = _kernel_branch_parts(source)
+        CI, key = typeof(native).parameters[1], (r.id, path, :condition)
+        position = nothing
+        if !isempty(CI) && _all_of(i -> reads[i], CI) && !(_untyped(key) in refused)
+            if condition isa Symbol
+                position = only(CI)          # the bound value itself
+            else
+                position = held[path] = count + length(nodes) + 1
+                mapping[condition] = _kernel_split_placeholder(position)
+                push!(names, mapping[condition])
+                push!(nodes, (; inputs = collect(Int, CI), native = getfield(native, :condition),
+                                source = condition, key, guards = above))
+            end
+        end
+        for (side, arm, taken) in ((:then_arm, then_arm, true), (:else_arm, else_arm, false))
+            visit(getfield(native, side), arm, (path..., side), position === nothing ? above :
+                Any[above..., (; inputs = [position], condition = identity, taken)])
+        end
+    end
+    visit(getfield(r.op, :f), r.source, (), Any[])
+    held, guards
+end
+
 # Recipe `r` rebuilt around the speculative nodes of its branch arms, given
 # which of its inputs read bound data only (`reads`), or `nothing`.
 function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
-                                   bound_guards::Bool = false, bound_arms::Bool = false)
+                                   bound_guards::Bool = false, bound_arms::Bool = false,
+                                   hold::Bool = false)
     r.op isa _KernelSourceOp || return nothing
     native = getfield(r.op, :f)
     native isa _KernelBranch || return nothing
     count = length(r.inputs)
     # The outer cell's bound branch belongs to the lane partition. Inside
     # an unpartitioned arm graph it can use the same protected speculation.
-    # A branch outside a plate has no lanes (`bound_arms`): its guards run first.
+    # A branch outside a plate has no lanes (`bound_arms`): binding decides it, and
+    # every condition on bound data below it (`hold`).
     CI = typeof(native).parameters[1]
     bound = _all_of(i -> reads[i], CI)
-    guards_first = bound_arms && bound && !isempty(CI)
-    bound && !bound_guards && !guards_first && return nothing
+    hold |= bound_arms && bound && !isempty(CI) && !(_untyped((r.id, (), :condition)) in refused)
+    bound && !bound_guards && !hold && return nothing
     leaves = _partial_branch_leaves!(Any[], native, r.source, (), count)
     leaves === nothing && return nothing
     names = _recipe_source_names(r)
@@ -1261,15 +1301,19 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     nodes = Any[]
     plans = Dict{Any,Any}()
     mapping = IdDict{Any,Any}()
+    held, held_guards = hold ? _partial_hold_conditions!(nodes, names, mapping, r, reads, refused) :
+        (Dict{Any,Int}(), nothing)
     for leaf in leaves
         parts = _partial_split_leaf(leaf.native, leaf.source, length(leaf.positions), nothing)
+        guards = held_guards === nothing ? _partial_arm_guards(r, leaf.path, reads, original_names) :
+            held_guards[leaf.path]
         # A compound arm can have strict split nodes AND an inline endpoint.
         # Prefer its expanded graph when it exposes more than one recipe, so
         # splitting the surrounding arithmetic does not hide the endpoint.
         if parts === nothing ||
            (leaf.spec !== nothing && length(_plate_arm_plan(leaf.spec).recipes) > 1)
             _partial_speculate_graph_arm!(nodes, plans, names, mapping,
-                                          r, leaf, reads, refused, guards_first)
+                                          r, leaf, reads, refused, guards, hold)
             haskey(plans, leaf.path) && continue
             parts === nothing && continue
         end
@@ -1295,7 +1339,6 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         end
         slots = Int[]
         slot = Dict{Int,Int}()
-        guards = _partial_arm_guards(r, leaf.path, reads, original_names)
         for i in chosen
             node = split.nodes[i]
             name = _kernel_split_placeholder(count + length(nodes) + 1)
@@ -1315,12 +1358,12 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
             (; plan = Tuple(plan(k) for k in split.root.kids), slots) :
             (; native = residual, positions, spec = nothing)
     end
-    isempty(nodes) && return nothing
-    native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names))
+    length(nodes) == length(held) && return nothing
+    native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names), held)
     op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
                          Val(kernel_sourceop_form(r.op)), native2, nothing, nothing,
                          _kernel_endpoint_source_module(r.op))
-    (; nodes, op, source = _kernel_split_replace(r.source, mapping), guards_first)
+    (; nodes, op, source = _kernel_split_replace(r.source, mapping), guards_first = hold)
 end
 
 # A split arm normally calls its remaining operators through the split
@@ -1433,7 +1476,7 @@ end
 # the atlas `problem` stage).
 Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, names, mapping,
                                        r::Recipe, @nospecialize(leaf), reads, refused,
-                                       guards_first::Bool)
+                                       guards, hold::Bool)
     getfield(leaf, :spec) === nothing && return
     arm = _plate_arm_plan(getfield(leaf, :spec))
     length(arm.want) == 1 || return
@@ -1463,7 +1506,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     # Split-created ids are deterministic too and may have been refused.
     union!(excluded, (q.id for q in arm.recipes if _untyped((prefix_key..., q.id)) in refused))
     arm, speculative = _partial_speculate_recipes(arm, bound, excluded, readable,
-                                                  nested_refused; bound_guards = true)
+                                                  nested_refused; bound_guards = true, hold)
     prefix, residual, owned = _partial_split(arm, bound, excluded)
     canon_id(arm.graph, only(arm.want).id) in owned && return
     frontier = filter(v -> !(canon_id(g, v.id) in bound),
@@ -1481,7 +1524,6 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     selected = _partial_frontier_prefix(arm, prefix, frontier)
     available = Dict(canon_id(arm.graph, v.id) => positions[v.name::Symbol] for v in arm.have)
     count = length(r.inputs)
-    guards = _partial_arm_guards(r, getfield(leaf, :path), reads, original_names)
     for q in selected
         slot = count + length(nodes) + 1
         push!(names, _kernel_split_placeholder(slot))
@@ -1509,7 +1551,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
         push!(names, _kernel_split_placeholder(slot))
         push!(nodes, (; inputs = Int[available[id] for id in branch.ids],
                         native = _HeldCondition(branch.condition), source = branch.source, key,
-                        guards = guards_first ? guards : ()))
+                        guards = hold ? guards : ()))
         held[q.id] = (; branch, slot)
     end
     copied = _graph_copy(ag)
@@ -3653,9 +3695,9 @@ end
 # reads the bound count and trials alone, a Beta prior's `logbeta(a, b)` its
 # bound shapes alone. A branch whose condition reads bound data alone is split
 # as well (`bound_arms`), as a Poisson count's check that it is a whole number:
-# there the condition runs first, and nothing of an arm that it excludes. The
-# call still decides with the condition itself, so a program serves every
-# binding. The prefix then computes each such node once per
+# there the condition is a node too and runs first, and nothing of an arm that it
+# excludes. The call reads its answer, so a program serves every binding. The
+# prefix then computes each such node once per
 # binding, speculatively, and the arm reads its value where it is taken and
 # computes everything else exactly where the authored arm does. A node whose
 # evaluation throws on a binding's values, though its guards admit them

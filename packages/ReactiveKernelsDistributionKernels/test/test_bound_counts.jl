@@ -15,7 +15,9 @@ end
 Base.:+(a::Count, b::Float64) = (ASKED[] += 1; a.n + b)
 Base.:*(a::Count, b::Float64) = a.n * b
 Base.isfinite(a::Count) = isfinite(a.n)
-Base.floor(a::Count) = Count(floor(a.n))
+# Whether the law takes the count for a whole number.
+const IS_WHOLE = Ref(true)
+Base.floor(a::Count) = Count(IS_WHOLE[] ? floor(a.n) : a.n - 0.5)
 Base.:(==)(a::Count, b::Count) = a.n == b.n
 Base.:(==)(a::Count, b::Int) = a.n == b
 Base.:<(a::Int, b::Count) = a < b.n
@@ -44,6 +46,24 @@ const COUNTS = ((11, 1), (1, 1), (0, 0), (-1, 0), (11.0, 1), (11.5, 0), (-1.5, 0
         free(y, 7.3)
         @test ASKED[] == times
     end
+end
+
+# The law's own condition changes after binding. A call gives the density or `-Inf`, and never a
+# number made with what stands for a factorial that was not computed, also where the law is
+# called in an arm.
+@kernel counted_in_arm(y, m::Float64) = begin lp::Float64 = y >= 0 ? poisson(m).logpdf(y) : -m end
+@testset "a law's condition that changes after binding, $kernel" for kernel in (counted, counted_log_rate, counted_in_arm)
+    y = Count(11)
+    density = prepare(kernel)(y, 1.5)
+    @test isfinite(density)
+    for taken in (false, true)
+        IS_WHOLE[] = taken
+        bound = prepare(kernel; bound = (; y))
+        @test bound(1.5) == (taken ? density : -Inf)
+        IS_WHOLE[] = !taken
+        @test bound(1.5) in (density, -Inf)
+    end
+    IS_WHOLE[] = true
 end
 
 @kernel whole(y::Int, m::Float64) = begin lp::Float64 = poisson(m).logpdf(y) end

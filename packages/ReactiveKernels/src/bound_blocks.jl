@@ -45,15 +45,9 @@ _assigned_names(ex) = _assigned_in_block!(Set{Symbol}(), Set{Symbol}(), ex)
 # What leaves an expression, or changes a name, where it is evaluated.
 _tied_to_block(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :local, :global) || _any_of(_tied_to_block, ex.args))
 
-# A condition on data alone above a place in the block: its source in terms of inputs and
-# parts, the same as an operation over those at `inputs`, and whether the place is in the
-# arm where it holds.
-struct _DataCondition
-    source::Any
-    taken::Bool
-    inputs::Vector{Int}
-    condition::Any
-end
+# The conditions on data alone above a place in the block, outermost first: the input or part
+# that holds the answer of each, and whether the place is in the arm where it holds.
+const _DataConditions = Vector{Pair{Symbol,Bool}}
 
 # The parts of recipe `r`. `data` maps a name that stands for data alone to the input or part
 # that holds its value, or to an expression of those that is no part by itself, as `S * 2.0`:
@@ -73,10 +67,11 @@ struct _BlockParts
     nodes::Vector{Any}
     found::Dict{_ExactSource,Vector{Symbol}}
     # Whether an `if` on data alone gives the parts of its arms, the conditions above the
-    # place that is read, and those above each part.
+    # place that is read, those above each part, and the conditions above any part that is read.
     arms::Bool
-    above::Vector{_DataCondition}
-    conditions::Dict{Symbol,Vector{_DataCondition}}
+    above::_DataConditions
+    conditions::Dict{Symbol,_DataConditions}
+    needed::Set{Symbol}
     # By a name of its own, the value of each assignment that a name stands for and that is
     # no part, and the names that took a value. The check for writes reads the block with these
     # names in place of the values.
@@ -183,11 +178,18 @@ end
 # The name of the part that computes `source`, an expression of inputs and parts, or `nothing`
 # if it is refused. Where a condition excludes a part, binding keeps a placeholder for it. So
 # a place reads a part that is there only if the conditions above that part are above the
-# place too; another place, as the other arm, gets a part of its own.
-function _new_part!(x::_BlockParts, source)
+# place too; another place, as the other arm, gets a part of its own. `read`: whether the block
+# reads the part for certain (`_take_if_parts!`).
+function _new_part!(x::_BlockParts, source, read::Bool = true)
+    name = _found_or_new_part!(x, source)
+    read && name !== nothing && union!(x.needed, first.(x.conditions[name]))
+    name
+end
+function _found_or_new_part!(x::_BlockParts, source)
     exact = _ExactSource(source)
     for name in get(x.found, exact, ())
-        _all_above(x.conditions[name], x.above) && return name
+        above = x.conditions[name]
+        length(above) <= length(x.above) && above == x.above[1:length(above)] && return name
     end
     key = _part_key(x, source)
     _untyped(key) in x.refused && return nothing
@@ -200,16 +202,19 @@ function _new_part!(x::_BlockParts, source)
     op = _partial_source_op(kernel_sourceop_token(x.recipe.op), Symbol(:_block, length(x.nodes) + 1),
         x.names[inputs], body, x.mod; captures)::_KernelSourceOp
     push!(x.nodes, (; inputs, native = getfield(op, :f), source = body, key,
-        guards = Any[(; c.inputs, c.condition, c.taken) for c in x.above]))
+        guards = Any[(; inputs = [findfirst(==(n), x.names)::Int], condition = identity, taken) for (n, taken) in x.above]))
     name = _fresh_name(x, _kernel_split_placeholder, length(x.names) + 1)
     push!(x.names, name)
     x.conditions[name] = copy(x.above)
     push!(get!(Vector{Symbol}, x.found, exact), name)
     name
 end
-# Whether the conditions of a part are the first of those above a place, in their order.
-_all_above(part::Vector{_DataCondition}, place::Vector{_DataCondition}) = length(part) <= length(place) &&
-    _all_of(k -> part[k].taken === place[k].taken && _exact_equal(part[k].source, place[k].source), eachindex(part))
+# Undo the last part, of `source`, that nothing reads.
+function _drop_last_part!(x::_BlockParts, source)
+    pop!(x.nodes)
+    pop!(x.found[_ExactSource(source)])
+    delete!(x.conditions, pop!(x.names))
+end
 function _fresh_name(x::_BlockParts, spelled, k)
     while spelled(k) in x.names || spelled(k) in x.assigned
         k += 1
@@ -220,8 +225,8 @@ end
 # are numbered.
 function _part_key(x::_BlockParts, source)
     h = zero(UInt)
-    for c in x.above
-        h = hash(c.taken, _exact_hash(_numbered(x, c.source), h))
+    for (name, taken) in x.above
+        h = hash(taken, _exact_hash(_numbered(x, name), h))
     end
     (x.recipe.id, :block, _exact_hash(_numbered(x, source), h))
 end
@@ -312,24 +317,32 @@ function _take_statement_parts!(x::_BlockParts, ex, data, last::Bool)
     ex
 end
 # An `if`. An arm keeps its own work where the outermost condition reads a live value: the call
-# alone knows whether it gets there. Where that condition reads data alone, binding runs it
-# first, and the parts of the arm only if it admits the arm. A condition further in that reads
-# data alone joins it, and a live one changes nothing. The `if` itself stays and decides at
-# every call, so the block serves other data too. `used`: whether anything takes the value.
+# alone knows whether it gets there. Where that condition reads data alone, it is a part itself,
+# and binding computes the parts of an arm only if it admits the arm. The block reads the same
+# answer, so it only takes an arm that binding admitted, and serves other data too. A condition
+# further in that reads data alone joins it, and a live one changes nothing. One that threw at
+# binding counts as live. If no part needs the answer, the `if` asks itself, as before. `used`:
+# whether anything takes the value.
 function _take_if_parts!(x::_BlockParts, ex, data, used::Bool)
-    test = ex.args[1]
-    before = copy(data)
+    test, before = ex.args[1], copy(data)
     condition = _take_inner_parts!(x, test, data)
-    known = x.arms ? _data_condition(x, test, condition, before) : nothing
+    source, count = x.arms ? _data_condition(x, test, condition, before) : nothing, length(x.nodes)
+    known = source isa Expr ? _new_part!(x, source, false) : source
     if known === nothing && isempty(x.above)
         _forget!(data, ex)
         return Expr(ex.head, condition, ex.args[2:end]...)
     end
     arms = Any[]
     for (k, arm) in enumerate(@view ex.args[2:end])
-        known === nothing || push!(x.above, _DataCondition(known.source, k == 1, known.inputs, known.condition))
+        known === nothing || push!(x.above, known => (k == 1))
         push!(arms, _take_arm_parts!(x, arm, copy(data), used))
         known === nothing || pop!(x.above)
+    end
+    if source isa Expr && known in x.needed
+        condition = known
+        union!(x.needed, first.(x.conditions[known]))
+    elseif source isa Expr && length(x.nodes) > count
+        _drop_last_part!(x, source)
     end
     _forget!(data, ex)
     Expr(ex.head, condition, arms...)
@@ -340,7 +353,7 @@ function _take_arm_parts!(x::_BlockParts, arm, data, used::Bool)
     Expr(:block, Any[_take_statement_parts!(x, a, data, used && k == length(arm.args))
         for (k, a) in enumerate(arm.args)]...)
 end
-# The condition `test` as `(; source, inputs, condition)` if it reads data alone, or `nothing`.
+# The condition `test` in terms of inputs and parts if it reads data alone, or `nothing`.
 # `condition` is `test` with its parts taken out. What a name of the block stands for there
 # takes its place, as `n - 1` for `m` in `m = n - 1; if m > 0`. One that cannot be written so
 # counts as live.
@@ -350,14 +363,7 @@ function _data_condition(x::_BlockParts, test, condition, data)
         Meta.isexpr(test, (:call, :ref, :., Symbol("'"), :comparison, :&&, :||)) && _data_alone(x, test, data)
     alone || return nothing
     source = _expression_of(_kernel_branch_unwrap(condition), data)
-    source === nothing && return nothing
-    read = _kernel_collect_symbols!(Set{Symbol}(), source)
-    inputs = Int[i for i in eachindex(x.names) if x.names[i] in read]
-    isempty(inputs) && return nothing
-    captures = NamedTuple{_tuple(n for n in keys(x.captures) if (n::Symbol) in read)}(x.captures)
-    op = _partial_source_op(kernel_sourceop_token(x.recipe.op), :_condition, x.names[inputs],
-        Expr(:block, source), x.mod; captures)
-    op === nothing ? nothing : (; source, inputs, condition = op)
+    source isa Expr || source in x.names ? source : nothing
 end
 _is_statement(ex) = Meta.isexpr(ex, (:block, :(=), :let, :for, :while, :if, :local)) ||
     ex isa Expr && (_write_updating(ex.head) || _write_dotted(ex.head))
@@ -428,7 +434,7 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_ar
     count, refused = length(names), Set{Any}(refused)
     while true
         x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
-            Dict{_ExactSource,Vector{Symbol}}(), bound_arms, _DataCondition[], Dict{Symbol,Vector{_DataCondition}}(),
+            Dict{_ExactSource,Vector{Symbol}}(), bound_arms, _DataConditions(), Dict{Symbol,_DataConditions}(), Set{Symbol}(),
             Dict{Symbol,Any}(), Dict{Symbol,Set{Symbol}}())
         data = Dict{Symbol,Any}(n => n for (n, bound) in zip(names, reads) if bound && !(n in fixed))
         source = _take_block_parts!(x, whole, data)

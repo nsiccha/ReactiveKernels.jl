@@ -29,14 +29,15 @@ are recorded in the git history only.
   outermost condition reads bound data alone. With one bound count, a Poisson
   density and its generated slope no longer compute the log factorial in every
   call. The values are unchanged. Preparation runs nothing from an arm that a
-  condition on bound data excludes. Below a condition that reads a live value,
-  or where a condition throws, it can run work that no call reaches. An error
-  there is discarded, and a call that gets to it throws as before.
-- A condition on bound data also runs when the data is bound, once for each
-  value taken out of its arm, and then in every call as before. An author sees
-  this if the condition has an effect, such as a counter or a print. If it
-  reads something that changes after binding, such as a global `Ref`, a call
-  can now take an arm that preparation left out and return a wrong number.
+  condition on bound data excludes. Below a further condition that reads a live
+  value or throws, it can run work that no call reaches. An error there is
+  discarded, and a call that gets to it throws as before.
+- Where preparation takes a value out of an arm this way, it also asks the
+  condition on bound data once, and a call reads the answer instead of asking
+  again. An author sees this if the condition has an effect, such as a counter
+  or a print, or reads something that changes after binding, such as a global
+  `Ref`: a call keeps to the arm chosen at binding until the data is bound
+  again. A condition in a block that calls a function already worked this way.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.

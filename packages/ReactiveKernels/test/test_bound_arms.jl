@@ -231,12 +231,12 @@ opened(a::Opaque, q) = a.x[1] * q
         @test_throws "too large" failed(150.0)
         @test prepared(kernel; bound = (; n = -1))(150.0) == -150.0
     end
-    # A condition that throws excludes nothing, so its arm is computed once, and no call gets there.
+    # Where the condition throws, its arm stays in the call, which asks the condition first.
     for kernel in (ba_undecided, bl_undecided)
         COUNTED[] = 0
         failed = prepared(kernel; bound = (; n = 3))
-        @test COUNTED[] == 1
         @test_throws "no answer" failed(1.3)
+        @test COUNTED[] == 0
         @test prepared(kernel; bound = (; n = -1))(1.3) == 1.3
         @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - costly(2)
     end
@@ -270,25 +270,50 @@ end
     end
 end
 
-# How often the condition itself runs: at a preparation once for each value that it guards, and
-# in a call as often as without bound data. In a block, a condition that does more than cheap
-# arithmetic is such a value itself.
+# How often the condition itself runs: once at a preparation, however many values it guards, and
+# not in a call, which reads the answer. If it guards none, a statement asks it in the call.
 const ASKED = Ref(0)
 asked(n) = (ASKED[] += 1; n >= 0)
 @kernel ba_asked(q::Float64, n::Int) = begin y = asked(n) ? q - costly(n) : -Inf end
 @kernel ba_asked_twice(q::Float64, n::Int) = begin y = asked(n) ? (q + costly(n)) * (q - costly(n + 1)) : -Inf end
+@kernel ba_asked_inside(q::Float64, n::Int) = begin y = n < 5 ? (asked(n) ? q - costly(n) : -Inf) : q end
 @kernel bl_asked(q::Float64, n::Int) = begin y = let r = -Inf; if asked(n); r = (q + costly(n)) * (q - costly(n + 1)); end; r end end
+@kernel ba_asked_for_none(q::Float64, n::Int) = begin y = asked(n) ? q : -q end
 @testset "the condition" begin
     asks(f) = (ASKED[] = 0; f(); ASKED[])
-    for n in (3, -1), (kernel, guarded) in ((ba_asked, 1), (ba_asked_twice, 2))
-        @test asks(() -> prepare(kernel; bound = (; n))) == guarded
+    for n in (3, -1), (kernel, binds, calls) in ((ba_asked, 1, 0), (ba_asked_twice, 1, 0), (ba_asked_inside, 1, 0), (bl_asked, 1, 0),
+            (ba_asked_for_none, 0, 1))
+        @test asks(() -> prepare(kernel; bound = (; n))) == binds
         bound, free = prepare(kernel; bound = (; n)), prepare(kernel)
-        @test asks(() -> bound(1.3)) == asks(() -> free(1.3, n)) == 1
+        @test asks(() -> bound(1.3)) == calls
+        @test asks(() -> free(1.3, n)) == 1
     end
-    for n in (3, -1)
-        @test asks(() -> prepare(bl_asked; bound = (; n))) == 1
-        bound = prepare(bl_asked; bound = (; n))
-        @test asks(() -> bound(1.3)) == 0
+end
+
+# A condition on bound data that also reads something else, which changes after binding. A call
+# keeps to the arm that was chosen at binding, and so never reads what stands for a value of
+# the other one. Here that is the range `0:0`, and `first_entries` reads without a check.
+const OPEN = Ref(false)
+is_open(n) = OPEN[] && n > 0
+first_entries(q, s) = (t = 0.0; @inbounds for i in s; t += q[i]; end; t)
+@kernel ba_switch(q::V, n::Int) = begin y = is_open(n) ? first_entries(q, span(n)) : -q[1] end
+@kernel ba_switch_inside(q::V, n::Int) = begin y = n > 0 ? (is_open(n) ? first_entries(q, span(n)) : -q[1]) : 0.0 end
+@kernel ba_switch_below_live(q::V, n::Int) = begin y = n > 0 ? (q[1] > 0 ? (is_open(n) ? first_entries(q, span(n)) : -q[1]) : 0.0) : 0.0 end
+@kernel bl_switch(q::V, n::Int) = begin y = let r = -q[1]; if is_open(n); r = first_entries(q, span(n)); end; r end end
+@kernel bl_switch_written(q::V, n::Int) = begin y = let r = -q[1]; if OPEN[] && n > 0; r = first_entries(q, span(n)); end; r end end
+@kernel bl_switch_inside(q::V, n::Int) = begin y = let r = 0.0; if n > 0; r = -q[1]; if OPEN[] && n > 0; r = first_entries(q, span(n)); end; end; r end end
+@testset "a condition that changes after binding, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    q = [1.0, 2.0, 3.0]
+    value(opened) = opened ? 6.0 : -1.0
+    for kernel in (ba_switch, ba_switch_inside, ba_switch_below_live, bl_switch, bl_switch_written, bl_switch_inside), opened in (false, true)
+        OPEN[] = opened
+        bound = prepared(kernel; bound = (; n = 3))
+        @test bound(q) == value(opened)
+        OPEN[] = !opened
+        COUNTED[] = 0
+        @test bound(q) == value(opened)
+        @test COUNTED[] == 0
+        @test prepared(kernel; bound = (; n = 3))(q) == value(!opened)
     end
 end
 
