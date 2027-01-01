@@ -355,7 +355,8 @@ end
 
 # What reads the source of a branch still finds it where preparation took values out of an arm: the
 # locals that the kernel captured, here under the name of a global too, and the names that nothing
-# defines. Julia alone compiles a source with a generator; that branch stays as it is written.
+# defines. A `sum` over a range is a loop, and its branch is divided like any other. Julia alone
+# compiles a source with a generator over something else; that branch stays as it is written.
 const offset = (; a = [100.0, 200.0], least = 50)
 @traceable function positive_square(q)
     q > 0 || throw(ArgumentError("positive number required"))
@@ -375,16 +376,21 @@ function capturing()
     @kernel in_block(q::Float64, n::Int) = begin y = let r = -q; if n >= 0; r = q * offset.a[1] - costly(n); end; r end end
     @kernel in_kernel(q::Float64, n::Int) = begin y = n >= 0 ? counted_part(q * offset.a[1], n) : -q end
     @kernel generator(q::Float64, n::Int) = begin y = n >= 0 ? sum(q * k * offset.a[1] for k in 1:3) - costly(n) : -q end
+    @kernel kept_generator(q::Float64, n::Int) = begin y = n >= 0 ? sum(q * k * offset.a[1] for k in (1, 2, 3)) - costly(n) : -q end
+    @kernel in_let_loop(q::Float64, n::Int) = begin y = n >= 0 ? (let r = q; for _ in 1:2; r += offset.a[1] * costly(n); end; r end) : -q end
     @kernel bound_generator(q::Float64, n::Int) = begin y = n >= 0 ? q - sum(costly(n) * k for k in 1:3) : -q end
     @kernel writes(q::V, n::Int) = begin y = n >= 0 ? sum(raise!(Base.copy(q))) - costly(n) : sum(q) end
     @kernel writes_bound(q::V, n::Int) = begin y = n >= 0 ? q[1] * sum(raise!(costly_rows(n))) : sum(q) end
-    (; in_arm, in_condition, in_nested, in_sequence, in_block, in_kernel, generator, bound_generator, writes, writes_bound)
+    (; in_arm, in_condition, in_nested, in_sequence, in_block, in_kernel, generator, kept_generator, in_let_loop, bound_generator, writes, writes_bound)
 end
 @testset "the source of a branch, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     kernels, c = capturing(), log(4.0)
+    # `in_kernel`: outside a plate, an arm that calls a kernel with a computed argument keeps its
+    # work in the call, as the calls it is written out as hide it (todo 0ff4bou).
     for (name, value, binds, calls) in ((:in_arm, 0.65 - c, 1, 0), (:in_condition, 1.3 - c, 1, 0), (:in_nested, 1.3 * 1.5 - c, 1, 0),
-            (:in_sequence, 0.65 * 0.65 - c, 1, 0), (:in_block, 0.65 - c, 1, 0), (:in_kernel, 1.3 - c, 2, 0),
-            (:generator, 6 * 0.65 - c, 0, 1), (:bound_generator, 1.3 - 6c, 3, 0))
+            (:in_sequence, 0.65 * 0.65 - c, 1, 0), (:in_block, 0.65 - c, 1, 0), (:in_kernel, 1.3 - c, 0, 1),
+            (:generator, 6 * 0.65 - c, 1, 0), (:kept_generator, 6 * 0.65 - c, 0, 1),
+            (:in_let_loop, 1.3 + c, 1, 0), (:bound_generator, 1.3 - 6c, 3, 0))
         kernel = getfield(kernels, name)
         COUNTED[] = 0
         taken = prepared(kernel; bound = (; n = 3))
@@ -423,6 +429,9 @@ end
 @kernel ba_calls_next(q, n::Int) = begin y = n >= 0 ? counted_part(q, n + 1) : -q end
 @kernel ba_calls_results(q::Float64, n::Int) = begin (y, slope) = if n >= 0; r = counted_part(q, n / 2); (r, 2.0); else; (-q, -1.0); end end
 @kernel ba_calls_beside(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? counted_part(q, m) : (r = q * 2; r - costly(n)) end
+@kernel ba_calls_above_let(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? counted_part(q, m) : (let r = q * 2; r - costly(n) end) end
+@kernel ba_calls_deeper(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? (q > 0 ? counted_part(q, m) : q) : (let r = q * 2; r - costly(n) end) end
+@kernel ba_calls_inside(q, m::Int, n::Int) = begin y = n >= 0 ? q + (q > 0 ? counted_part(q, m) : q) : (let r = q * 2; r - costly(n) end) end
 @testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     for kernel in (ba_calls_half, ba_calls_on_data)
         @test_throws MethodError prepare(kernel)(1.3, 3)
@@ -445,6 +454,21 @@ end
         @test call(1.3, 4) == value
         @test COUNTED[] == 1
     end
+    # Read as a block, this branch would lose the plan of the arm that calls a kernel, also of one
+    # further down. So it stays whole, and the `let` beside it does its work in the call.
+    for kernel in (ba_calls_above_let, ba_calls_deeper)
+        COUNTED[] = 0
+        call = prepared(kernel; bound = (; n = -1))
+        @test COUNTED[] == 0
+        @test call(1.3, 4) == 2.6 - log(2.0)
+        @test COUNTED[] == 1
+        @test prepared(kernel; bound = (; n = 3))(1.3, 4) == 2.6 - costly(4)
+    end
+    inside = prepared(ba_calls_inside; bound = (; n = 3))
+    @test inside(1.3, 4) ≈ 3.9 - costly(4) rtol = 1e-14
+    @test prepared(ba_calls_inside; bound = (; n = -1))(1.3, 4) == 2.6 - log(2.0)
+    @test_throws MethodError prepare(ba_calls_inside)(1, 4, 3)
+    @test_throws MethodError inside(1, 4)
     next = prepared(ba_calls_next; bound = (; n = 3))
     @test next(1.3) == prepare(ba_calls_next)(1.3, 3) == 2.6 - costly(4)
     @test_throws MethodError prepare(ba_calls_next)(1, 3)

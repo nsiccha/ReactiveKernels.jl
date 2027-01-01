@@ -36,30 +36,30 @@ Outside a plate and the step of a scan, preparation also computes what an arm
 of a branch reads from bound data alone, as in
 `n >= 0 ? n * log(rate) - loggamma(n + 1.0) : -Inf`. If `n` is bound, it
 computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error in that arm
-waits until a call reaches it.
+waits until a call reaches it. An arm that calls a kernel with a computed
+argument, as `part(exp(q), n)`, still works in the call.
 
-If the outermost condition of the branch reads bound data alone, preparation
-asks each condition on bound data above such a value once, or again if
-something in an arm throws, and a call reads the answers. So a call keeps to
-the arm chosen at binding, even if a condition also reads something that
-changes later, such as a global `Ref`. If the outermost condition throws, it
-and its arms stay in the call. Below a further condition that reads a live
-value or throws, preparation can compute a value that no call reads.
+If the outermost condition reads bound data alone, preparation asks each
+condition on bound data above such a value once, or again if an arm throws,
+and a call reads the answers. So a call keeps to the arm chosen at binding,
+even if a condition also reads a global `Ref` that changes later. If the
+outermost condition throws, the branch stays in the call. Below a further
+condition that reads a live value or throws, preparation can compute a value
+that no call reads.
 
-If the outermost condition reads a live value, a call asks the conditions of a
-statement such as `c ? a : b` itself, and the work in the arms of a block stays
-in the call.
+If the outermost condition reads a live value, a call asks the conditions of
+`c ? a : b` itself, and the arms of a block keep their work.
 
 If a block contains a macro such as `@inbounds`, a generator expression,
 a local function or a `try`, ReactiveKernels keeps the whole block in a
 Julia closure to preserve its scoping rules. Work inside that block can
 repeat even when its inputs are bound. The same holds for a statement such as
 `c ? a : b`, unless the only such part is a generator that reads bound data
-alone, which preparation takes out.
+alone, which preparation takes out. A `sum` over a range counts as a loop.
 
-With `on_error = :ignore`, a statement `c ? a : b` outside a plate stays as it
-is written, and a call does the work in its arms. Preparation still takes the
-parts that read bound data alone out of a block.
+With `on_error = :ignore`, a statement `c ? a : b` outside a plate stays as
+written, and a call does the work in its arms. Preparation still divides a
+block.
 
 ## Rebinding
 

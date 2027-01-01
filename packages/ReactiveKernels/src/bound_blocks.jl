@@ -30,14 +30,28 @@ _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 # Whether recipe `r` is a branch on bound data alone with an arm of several statements, as
 # `gradient_kernel` writes a value and its slopes. It is asked only where the branch could not
 # be divided, so beside an arm that was, one of several statements keeps its work. A branch
-# with an arm that has a plan of its own stays a branch: that plan holds the program and the
-# argument checks of a called kernel. With `on_error = :ignore` the operation is not its
-# source, and the branch stays as written (`_partial_recorded_branch`).
+# with an arm whose plan a block would lose stays a branch (`_branch_plan_stays`). With
+# `on_error = :ignore` the operation is not its source, and the branch stays as written
+# (`_partial_recorded_branch`).
 function _bound_block_branch(r::Recipe, reads::Vector{Bool})
     branch = getfield(r.op, :f)
-    branch isa _KernelBranch && _is_source(r.op) && !_plate_branch_has_graph(branch) || return false
+    branch isa _KernelBranch && _is_source(r.op) || return false
     CI = typeof(branch).parameters[1]
-    !isempty(CI) && _all_of(i -> reads[i], CI) && _has_block_arm(r.source)
+    !isempty(CI) && _all_of(i -> reads[i], CI) && _has_block_arm(r.source) && !_branch_plan_stays(branch)
+end
+# Whether the plan of an arm of `branch`, at any depth, checks the arguments of a called kernel
+# or holds a plate, a scan or an embedded kernel. Nearly every arm that is one expression has a
+# plan, as `-q`, so that alone does not count.
+Base.@nospecializeinfer function _branch_plan_stays(@nospecialize(branch))
+    branch isa _KernelBranch || return false
+    for field in (:then_spec, :else_spec)
+        spec = getfield(branch, field)
+        spec === nothing && continue
+        p = _plate_arm_plan(spec)
+        isempty(p.checks) && !_branch_spec_has_region(p) || return true
+        _any_of(q -> _plate_branch_operation(q.op) && _branch_plan_stays(getfield(q.op, :f)), p.recipes) && return true
+    end
+    _branch_plan_stays(getfield(branch, :then_arm)) || _branch_plan_stays(getfield(branch, :else_arm))
 end
 function _has_block_arm(ex)
     ex = _kernel_branch_unwrap(ex)
