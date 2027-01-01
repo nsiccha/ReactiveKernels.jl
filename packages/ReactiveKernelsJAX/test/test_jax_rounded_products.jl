@@ -114,8 +114,8 @@ end
     # Native kernels sum a plate with `@simd`, which merges the product as well.
     cells(x) = kernel("def v_cell(e, m):", "    plate_value = $x", "    return plate_value", "v = jax.vmap(v_cell)(a, b)", "return jnp.sqrt(1 - jnp.sum(v))")
     @test only(marked(cells("e * m"))) == cells("R(e * m)")
-    @test only(marked(kernel("return jnp.sqrt(1 - jnp.exp(a * b - 2)) + jnp.log(jnp.exp(a * b - 2))"))) ==
-          kernel("return jnp.sqrt(1 - jnp.exp(R(a * b) - 2)) + jnp.log(jnp.exp(a * b - 2))")
+    @test only(marked(kernel("return jnp.sqrt(1 - jnp.exp(a * b - 2)) + jnp.log(jnp.exp(a * b - 3))"))) ==
+          kernel("return jnp.sqrt(1 - jnp.exp(R(a * b) - 2)) + jnp.log(jnp.exp(a * b - 3))")
     @test only(marked(kernel("t = a * a", "t -= (b * b)", "return jax.lax.map(jnp.log, t)"))) ==
           kernel("t = R(a * a)", "t -= R(b * b)", "return jax.lax.map(jnp.log, t)")
     # Many statements, and a sum far inside helpers that are each called several times.
