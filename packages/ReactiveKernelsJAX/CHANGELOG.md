@@ -13,8 +13,9 @@
   module without `jax.jit`. Slices of a vector and of rows from `map` have no such limit.
 - **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with a slice whose ends are
   data, or with a slice of a group's rows, has a check and so needs our JAX fork. Fixed
-  ends of other rows are checked while JAX traces, which needs no fork. In these modes an end
-  that is computed from data, as in `a[1:k-1]`, no longer works without `jax.jit` either.
+  ends of other rows are checked while JAX traces, which needs no fork.
+- **Fixed:** such a slice with a start or an end that is computed, as in `a[j:k]` or `a[1:k-1]`,
+  works under `jax.jit` where `j` and `k` are constants. Before, JAX stopped.
 
 ## 0.1.68
 

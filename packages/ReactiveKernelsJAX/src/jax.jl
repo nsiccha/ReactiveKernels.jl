@@ -3141,9 +3141,19 @@ _jax_range_check!(ctx::_JaxContext, lo::_PyVal, hi::_PyVal, n::_PyVal) =
         [_PyVal("jnp.logical_or(" * hi.code * " < " * lo.code * ", jnp.logical_and(" *
                 lo.code * " >= 1, " * hi.code * " <= " * n.code * "))", Bool),
          _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+# An end of a slice that is data, under a name. It has to be a constant while JAX traces, and
+# arithmetic on a constant leaves it one there only where JAX computes it at once.
+const _JAX_CONSTANT = """
+def _rk_constant(value):
+    with jax.ensure_compile_time_eval(): return value()
+"""
+function _jax_bind_slice_end!(ctx::_JaxContext, hint, v::_PyVal)
+    v.static || occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code) ||
+        (v = _PyVal(_jax_helper!(ctx, "_rk_constant", _JAX_CONSTANT) * "(lambda: " * v.code * ")", v.T))
+    _jax_bind!(ctx, hint, v)
+end
 # The Python slice of `lo:hi`. A negative Python stop counts from the end, where Julia's range
-# is empty. An end that is data has to be a constant while JAX traces, and arithmetic on it
-# there would not leave it one.
+# is empty. An end that is data stays the constant that it is.
 const _JAX_SLICE_END = """
 def _rk_slice_end(end):
     try: return max(end.__index__(), 0)
@@ -3221,7 +3231,7 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
         end
         part = _jax_static_slice(ctx, x, dim, lo, hi)
         part === nothing || return part
-        lo, hi = _jax_bind!(ctx, :slice_start, lo), _jax_bind!(ctx, :slice_stop, hi)
+        lo, hi = _jax_bind_slice_end!(ctx, :slice_start, lo), _jax_bind_slice_end!(ctx, :slice_stop, hi)
         _jax_range_check!(ctx, lo, hi, _jax_axis_size(ctx, x, dim))
         return (_jax_slice_text(ctx, lo, hi), 1, nothing)
     end

@@ -38,6 +38,7 @@ end
     # Columns and rows of a matrix.
     columnsk = sum(p) * sum(A[:, 1:k])
     columnsj = sum(p) * sum(A[:, j:k])
+    columnsnext = sum(p) * sum(A[:, j+1:k+1])
     rowsk = sum(p) * sum(A[1:k, 2])
 end
 # The rows of each group, which are stored as wide as the largest group: an end within that
@@ -57,10 +58,8 @@ end
 end
 const FIXED = (:cells2, :cells4, :cellslast, :cellszero, :cellsback, :cellseach, :cellsarm, :wide2, :wide4)
 # Ends that are data. JAX has to know them while it traces, so they are constants there.
-const CONSTANT = (:cellsk, :widek, :givenk, :columnsk, :rowsk)
-const BOTH = (:givenj, :columnsj)
-# JAX computes such an end as it traces, so it is no constant: this works without `jax.jit` only.
-const COMPUTED = (:givenbefore,)
+const CONSTANT = (:cellsk, :widek, :givenk, :givenbefore, :columnsk, :rowsk)
+const BOTH = (:givenj, :columnsj, :columnsnext)
 const GIVEN = (:given2, :given4)
 const GROUPS = (:groups4, :groupsmiddle, :groupsback, :groupsown)
 have(want) = want in GROUPS ? (:p, :g) :
@@ -74,7 +73,7 @@ source(mode, want) = jax_source(spec(want); have = have(want), functions = (; de
     (mode === :nan ? (; rejecting = (:density,)) : (;))...)
 
 @testset "which slices have a check that runs with the module" begin
-    for want in (FIXED..., CONSTANT..., BOTH..., COMPUTED..., GROUPS...)
+    for want in (FIXED..., CONSTANT..., BOTH..., GROUPS...)
         @test (want, occursin("BoundsError: range exceeds array bounds", source(:raise, want).text)) == (want, true)
     end
     # JAX checks fixed ends of whole tables while it traces. A group's number of rows is data.
@@ -120,7 +119,7 @@ def outcome(call, mode):
 
 
 wrong = []
-for name, mode, names, traced, constant, cases in CASES:
+for name, mode, names, traced, cases in CASES:
     module = importlib.import_module(f"{name}_{mode}")
     for given, want, slope in cases:
         arrays = {n: jnp.array(v, float) for n, v in given.items() if n in ("p", "y", "A")}
@@ -141,7 +140,7 @@ for name, mode, names, traced, constant, cases in CASES:
             return {"traced": lambda: jax.jit(density)(p, at), "constant": lambda: jax.jit(lambda p: density(p, at))(p),
                     "eager": lambda: density(p, at)}[how]()
 
-        for how in (["traced"] if traced else []) + (["constant"] if constant else []) + ["eager"]:
+        for how in (["traced"] if traced else []) + ["constant", "eager"]:
             got = outcome(lambda: call(how), mode)
             if not (got is None if want is None else got is not None and abs(got - want) < 1e-12):
                 wrong.append((name, mode, how, given, got, want))
@@ -166,11 +165,11 @@ else
                    (; p = [0.7, -0.4], g = [map(row, 1:5), map(row, 5:8)]))
         mktempdir() do dir
             lines = String[]
-            for want in (FIXED..., CONSTANT..., BOTH..., COMPUTED..., GIVEN..., GROUPS...)
+            for want in (FIXED..., CONSTANT..., BOTH..., GIVEN..., GROUPS...)
                 f = prepare(spec(want); have = have(want), want)
                 inputs = want in GROUPS ? collect(grouped) :
                     [(; t..., y, A, j, k, use) for t in (want in (FIXED..., :cellsk, :widek) ? (table, none) : (table,))
-                     for (j, k) in (want in (CONSTANT..., COMPUTED...) ? ((1, 2), (1, 3), (1, 4), (1, 5), (1, 0), (1, -1)) :
+                     for (j, k) in (want in CONSTANT ? ((1, 2), (1, 3), (1, 4), (1, 5), (1, 0), (1, -1)) :
                                     want in BOTH ? ((1, 2), (2, 3), (0, 2), (3, 1), (2, 4), (5, 4)) : ((1, 2),))
                      for use in (want === :cellsarm ? (true, false) : (true,))]
                 cases = map(inputs) do input
@@ -185,12 +184,11 @@ else
                     "(" * join((python(NamedTuple{have(want)}(input)), python(value),
                                 python(slope)), ", ") * ")"
                 end
-                for mode in (want in GROUPS || want in (:cells4, :cellsk) ? (:raise, :nan, :chains) :
-                             want in COMPUTED ? (:raise,) : (:raise, :nan))
+                for mode in (want in GROUPS || want in (:cells4, :cellsk) ? (:raise, :nan, :chains) : (:raise, :nan))
                     write(joinpath(dir, "$(want)_$mode.py"), source(mode, want))
                     push!(lines, "(\"$want\", \"$mode\", (" * join(("\"$h\"" for h in have(want)), ", ") * ",), " *
-                        python(!(want in (CONSTANT..., BOTH..., COMPUTED...))) * ", " * python(!(want in COMPUTED)) *
-                        ", [" * join(cases, ", ") * "]),")
+                        python(!(want in (CONSTANT..., BOTH...))) * ", " *
+                        "[" * join(cases, ", ") * "]),")
                 end
             end
             write(joinpath(dir, "cases.py"), "CASES = [\n" * join(lines, "\n") * "\n]\n")
