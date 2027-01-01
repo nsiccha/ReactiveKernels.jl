@@ -780,7 +780,8 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
     copied === nothing && return inner
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    _partial_subplan(template, inner.have, inner.want, recipes)
+    # A cut arm has checks that its graph does not name (`_partial_speculate_graph_arm!`).
+    _with_checks(_partial_subplan(template, inner.have, inner.want, recipes), inner.checks)
 end
 
 # ---------------------------------------------------------------------------
@@ -1134,7 +1135,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
     copied === nothing && return inner, speculative
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    _partial_subplan(template, inner.have, inner.want, recipes), speculative
+    _with_checks(_partial_subplan(template, inner.have, inner.want, recipes), inner.checks), speculative
 end
 
 # An already selected arm may have a fixed operand inside another data-only
@@ -3736,7 +3737,7 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     old = p.graph
     g = _graph_copy(old; recipes = map(replace, old.recipes))
     producer = Dict(id => replace(r) for (id,r) in p.producer)
-    Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
+    Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates),p.checks)
 end
 
 # A call whose results are all computed from bound inputs, while one of its

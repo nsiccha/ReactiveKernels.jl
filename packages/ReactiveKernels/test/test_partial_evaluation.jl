@@ -430,8 +430,25 @@ counted_log(n) = (COUNTED[] += 1; log(n))
     t = 2.0 * s
     z::Float64 = t > 0 ? t - counted_log(k + 1.0) : t
 end
+# `exp(s)` is the same in all cells, so the arm is divided once more where the cells share it.
+@kernel shared_part(s::Float64, k::Int) = begin z::Float64 = exp(s) + k end
 @kernel half(x::Float64, n::Vector{Int}) = begin
     rows = plate(n) do k; x > 0 ? part(x, k / 2) : -x; end
+    y::Float64 = sum(rows)
+end
+@kernel shared_half(x::Float64, n::Vector{Int}) = begin
+    rows = plate(n) do k; x > 0 ? shared_part(x, k / 2) : -x; end
+    y::Float64 = sum(rows)
+end
+@kernel own_half(x::Vector{Float64}, n::Vector{Int}) = begin
+    rows = plate(x, n) do q, k; q > 0 ? shared_part(q, k / 2) : -q; end
+    y::Float64 = sum(rows)
+end
+@kernel nested_half(x::Float64, n::Vector{Vector{Int}}) = begin
+    rows = plate(n) do group
+        cells = plate(group) do k; x > 0 ? shared_part(x, k / 2) : -x; end
+        sum(cells)
+    end
     y::Float64 = sum(rows)
 end
 @kernel on_data(x::Float64, n::Vector{Int}) = begin
@@ -446,11 +463,13 @@ end
 @testset "the arguments of a kernel that a cell's arm calls" begin
     cache = PreparationCache()
     for bind in ((spec, n) -> prepare(spec; want = :y, bound = (; n)), (spec, n) -> prepare!(cache, spec; want = :y, bound = (; n)))
-        for spec in (ArmArguments.half, ArmArguments.on_data)
-            free, bound = prepare(spec; want = :y), bind(spec, [3, 5])
-            @test_throws MethodError free(1.3, [3, 5])
-            @test_throws MethodError bound(1.3)
-            @test bound(-1.3) == free(-1.3, [3, 5]) == 2.6
+        for spec in (ArmArguments.half, ArmArguments.shared_half, ArmArguments.own_half, ArmArguments.nested_half, ArmArguments.on_data)
+            x = spec === ArmArguments.own_half ? [1.3, -1.3] : 1.3
+            n = spec === ArmArguments.nested_half ? [[3], [5]] : [3, 5]
+            free, bound = prepare(spec; want = :y), bind(spec, n)
+            @test_throws MethodError free(x, n)
+            @test_throws MethodError bound(x)
+            @test bound(-abs.(x)) == free(-abs.(x), n) == 2.6
         end
         free, bound = prepare(ArmArguments.next; want = :y), bind(ArmArguments.next, [3, 5])
         @test_throws MethodError free(1, [3, 5])
