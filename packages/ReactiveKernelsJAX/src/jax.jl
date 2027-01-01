@@ -523,6 +523,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
     # storage alignment below, since equal logical lengths can have different
     # padded widths.
     extent = first(padded).extent
+    stretch = several && !equal_sizes ? ", True)" : ")"
     if !equal_sizes
         lengths = unique(vcat([a.extent for a in padded], sizes))
         extent = _jax_broadcast_extent(ctx, lengths)
@@ -531,9 +532,12 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         # lengths, so (x .* y) .- y needs only the first check of x and y
         # in the same scope under the same guards.
         message = repr(_JAX_BROADCAST_MISMATCH)
+        # Rows of equal lengths are read as they are stored.
+        equal = several ? _jax_equal_lengths_proof(ctx, lengths) : nothing
+        equal === nothing || (stretch = ", not " * equal * ")")
         _jax_check_once!(ctx, extent, message) do
             valid = join(("(($n == $extent) | ($n == 1))" for n in lengths), " & ")
-            _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+            _jax_check_lengths!(ctx, valid, _jax_broadcast_proof(ctx, lengths), message)
         end
     end
     # Padded vectors may also be stored with different widths (a window of
@@ -545,7 +549,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         widened = _jax_fresh(ctx, :rows)
         _jax_emit!(ctx, widened * " = " * _jax_helper!(ctx, "_rk_same_width", _JAX_SAME_WIDTH) *
             "((" * join((first(r) for r in rows), ", ") * ",), (" *
-            join((last(r) for r in rows), ", ") * ",)" * (several && !equal_sizes ? ", True)" : ")"))
+            join((last(r) for r in rows), ", ") * ",)" * stretch)
         for (k, row) in enumerate(rows)
             codes[first(row)] = widened * "[" * string(k - 1) * "]"
         end
@@ -17452,6 +17456,12 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         result = _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
         result === nothing || return result
     end
+    # Rows of several lengths run along their common length, as in a dotted call: the one
+    # entry of a row repeats beside a longer row. `:chains` counts its cells below.
+    if R == 1 && ctx.mod.layout !== :chains
+        rows = [i for i in eachindex(inputs) if mapped[i] && inputs[i].T <: AbstractVector{<:Number}]
+        inputs[rows] = _jax_common_extent(ctx, inputs[rows]; unpadded = true)
+    end
     # Arguments whose cell value is padded: a ragged array's rows, and the
     # padded entries of an array of tuples (a shared cell plate's values).
     # Entries whose fields are all numbers have no lengths of their own, so
@@ -17795,7 +17805,9 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             _jax_emit!(ctx, result * ", " * lengths * " = " * call)
             extents = _tuple(begin
                 extent = _jax_field_extent(want, k, fieldtype(E, k))
-                result_extent(extent, lengths * "[" * string(k - 1) * "]")
+                rows = result_extent(extent, lengths * "[" * string(k - 1) * "]")
+                isempty(extent) || _jax_shadow_returned!(ctx, cell_scope, extent, rows)
+                rows
             end for k in 1:fieldcount(E))
             return [_PyVal(result, Array{E,R}, false, lengths, "", _jax_padded_fields(want),
                            layout, extents)]
@@ -17824,7 +17836,10 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             # The cell's length in terms of the plate's arguments (an input's
             # lengths, or their gather by the plate index) keeps their link
             # to the input, whose flat positions a flattening reads.
-            _jax_packed_matrix(want) || (lengths = result_extent(want.extent, lengths))
+            if !_jax_packed_matrix(want)
+                lengths = result_extent(want.extent, lengths)
+                _jax_shadow_returned!(ctx, cell_scope, want.extent, lengths)
+            end
         else
             _jax_emit!(ctx, result * " = " * call)
             # A cell vector of tuples (a scan's step outputs) is the tuple of
@@ -17934,6 +17949,10 @@ function _jax_repeat_rows!(ctx, source::AbstractString, shape::AbstractString)
     rows = _jax_fresh(ctx, :plate_rows)
     _jax_emit!(ctx, rows * " = " * widen * "(" * source * ", " * shape * ")")
     ctx.scope.base_rows[rows] = _jax_base_rows(ctx, source)
+    # The host compares lengths as Julia broadcasts them, so the one entry of `source` stands
+    # for all cells there too.
+    shadow = _jax_shadow(ctx, source)
+    shadow === nothing || _jax_register_shadow!(ctx, ctx.scope, rows, shadow)
     # Of rows that `source` only selects, the total of the rows it selects from is kept as
     # it is, and not the positions of their entries.
     flat = get(ctx.scope.flat_positions, source, nothing)
@@ -18314,6 +18333,7 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     unpack = String[]
     padded_inputs = [i for i in iterated if !isempty(inputs[i].extent)]
     extent = isempty(padded_inputs) ? "" : inputs[first(padded_inputs)].extent
+    _jax_scan_lengths!(ctx, inputs, iterated)
     scan_rows = _JaxScanRowInputs(Set{String}(), Dict{String,_PyVal}(), _JaxScanRowRead[];
                                   padded = !isempty(extent), stacked = Dict{String,String}())
     inner.scan_rows = scan_rows
@@ -18540,6 +18560,21 @@ def _rk_repeat_last(rows, n):
     return jax.tree.map(fill, rows)
 """
 
+# A scan's sequences share their length, as in Julia, which does not repeat the one entry of
+# a sequence here. `:chains` checks the rows' schedule (`_jax_chain_schedule`).
+function _jax_scan_lengths!(ctx::_JaxContext, inputs, iterated)
+    ctx.host === nothing && ctx.mod.layout !== :chains || return nothing
+    _any_of(i -> !isempty(inputs[i].extent), iterated) || return nothing
+    lengths = _unique(isempty(v.extent) ? _py_atom(v.code) * ".shape[0]" : v.extent
+                      for v in inputs[iterated] if !isempty(v.extent) || _jax_unpadded_array(v))
+    length(lengths) > 1 || return nothing
+    valid = join(("(" * first(lengths) * " == " * n * ")" for n in lengths[2:end]), " & ")
+    message = repr("DimensionMismatch: iterated inputs must share axes in each row")
+    _jax_check_once!(ctx, valid, message) do
+        _jax_check_lengths!(ctx, valid, _jax_equal_lengths_proof(ctx, lengths), message)
+    end
+    nothing
+end
 # Padded sequences of one length may be stored with different widths (a
 # window of one row beside another row of its length). A scan runs them to
 # the narrowest, which holds every valid entry of each: its name, bound in
@@ -18601,6 +18636,7 @@ Base.@nospecializeinfer function _jax_history_scan(ctx::_JaxContext, recipe::Rec
     # `_jax_stepped_for`, are skipped the same way).
     padded_inputs = [i for i in iterated if !isempty(args[i].extent)]
     extent = isempty(padded_inputs) ? "" : args[first(padded_inputs)].extent
+    _jax_scan_lengths!(ctx, args, iterated)
     HT = history.T
     E = HT isa Type && HT <: Number ? HT :
         HT isa Type && HT <: AbstractVector{<:Number} ? eltype(HT) :
@@ -20329,9 +20365,11 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
                     (push!(scope.used, flat_key); flat_key)
                 push!(params, flat); push!(inputs, _named_type(flat_key, Vector{Int})); push!(input_locals, flat)
                 scope.flat_positions[extent] = _JaxFlatRows(flat * ".shape[0]", 0, flat, param * ".shape[1]")
-                if keyed && mod.layout === :padded && T <: AbstractVector{<:AbstractVector{<:Number}}
-                    mod.helper_names[(:ragged_port, scope, param)] = key
-                    _jax_shadow_input!(ctx, scope, param, key, 2)
+                if keyed && T <: AbstractVector{<:AbstractVector{<:Number}}
+                    if mod.layout === :padded
+                        mod.helper_names[(:ragged_port, scope, param)] = key
+                        _jax_shadow_input!(ctx, scope, param, key, 2)
+                    end
                     _jax_shadow_input!(ctx, scope, extent, extent_key, 1)
                 end
                 keyed && (scope.prepared_keys[extent] = extent_key)
@@ -20344,7 +20382,8 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         prepared = keyword_from !== nothing && k > keyword_from &&
             _stored_array(T) && _jax_integer_data(T)
         keyed && _stored_array(T) && T <: AbstractVector{<:Real} && (scope.prepared_keys[param] = key)
-        keyed && _stored_array(T) && T <: AbstractVector{<:Real} && _jax_shadow_input!(ctx, scope, param, key, 1)
+        keyed && mod.layout === :padded && _stored_array(T) && T <: AbstractVector{<:Real} &&
+            _jax_shadow_input!(ctx, scope, param, key, 1)
         # Its origin names the array by its key in the prepared data, which
         # `prepare_data` reads to compute the bound.
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,

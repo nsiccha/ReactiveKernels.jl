@@ -1,0 +1,135 @@
+module JAXSingleEntryRowsTests
+using ReactiveKernels, Test
+include("jax_python.jl")
+
+# A row of one entry beside a longer row in a nested plate repeats its entry, as in Julia (todo
+# jax-source-a-row-05vqmat). The nested plate took the length of its first row: the padded
+# layouts summed too few entries without an error, and the packed ones counted too few.
+const Rows = Vector{Vector{Float64}}
+const V = Vector{Float64}
+@kernel direct_sum(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t; v = plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+@kernel direct_rows(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t; plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end; end
+    f = reduce(vcat, w)
+    total = sum(f .* (1:length(f))) + sum(length.(w) .^ 2)
+end
+# One side is computed from the parameters, and the other is data.
+@kernel computed_sum(p::V, a::Rows, y::Rows) = begin
+    z = plate(a, p) do x, t; x .* t; end
+    w = plate(z, y, p) do l, o, t; v = plate(l, o, Ref(t)) do m, e, s; e * exp(-m^2) * s + m; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+# Three rows, and a later plate that reads the rows of an earlier one.
+@kernel computed_twice(p::V, a::Rows, y::Rows) = begin
+    z = plate(a, p) do x, t; x .* t; end
+    u = plate(y, z) do o, l; plate(o, l) do e, m; e + m; end; end
+    w = plate(u, z, y) do r, l, o; v = plate(r, l, o) do i, m, e; i * exp(-m^2) + e * m; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+@kernel computed_pair(p::V, a::Rows, y::Rows) = begin
+    c = plate(a, p) do x, t; (x .* t, x .+ t); end
+    w = plate(y, c) do o, l; v = plate(o, l[1], l[2]) do e, m, i; e * exp(-m^2) + m * i; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+# The nested plate runs for some cells only, so its rows have to fit in those cells only.
+@kernel under_branch(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t
+        if t > 0
+            v = plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end
+            sum(v) * t
+        else
+            t^2
+        end
+    end
+    total = sum(w .* (1:length(w)))
+end
+# Two nested plates over the same rows in the other order, and a dotted call over them.
+@kernel two_plates(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t
+        u = plate(o, l) do e, m; e + m^2; end
+        v = plate(l, o, Ref(t)) do m, e, s; e * exp(-m^2) * s + m; end
+        sum(u .* l) * t + sum(v) + length(u)
+    end
+    total = sum(w .* (1:length(w)))
+end
+# A vector that all cells share, and rows that an index selects.
+@kernel beside_vector(p::V, b::V, y::Rows) = begin
+    w = plate(y, p, Ref(b)) do o, t, c; v = plate(o, c, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+@kernel selected_sum(p::V, k::Vector{Int}, a::Rows, y::Rows) = begin
+    z = plate(a, p) do x, t; x .* t; end
+    w = plate(y, k, Ref(z)) do o, i, r; v = plate(o, r[i]) do e, m; e * exp(-m^2) + m; end; sum(v); end
+    total = sum(w .* (1:length(w)))
+end
+# A scan repeats no entry: Julia refuses sequences of different lengths.
+@kernel scanned_rows(p::V, a::Rows, y::Rows) = begin
+    w = plate(a, y, p) do l, o, t
+        q = scan(l, o, Ref(t); init = 0.0) do s, m, e, g; n = s * m + e * g; (n, n); end
+        sum(q)
+    end
+    total = sum(w .* (1:length(w)))
+end
+@kernel scanned_computed(p::V, a::Rows, y::Rows) = begin
+    z = plate(a, p) do x, t; x .* t; end
+    h = plate(y, z) do o, l; q = scan(o, l; init = 0.0) do s, e, m; n = s * m + e; (n, n * m); end; q; end
+    f = reduce(vcat, h)
+    total = sum(f .* (1:length(f)))
+end
+
+const P3 = [0.7, -0.4, 1.3]
+const PAIRS, WIDE, GAP = [[1.0, 2.0], [0.4, 0.9], [-0.2, 0.3]], [[0.5], [0.6, 0.7], [0.2, 0.1, -0.3, 0.4]], [[0.5], Float64[], [0.2, 0.1, -0.3, 0.4]]
+const SINGLES = [[0.8], [-0.6], [0.5]]
+const MISFIT, SECOND = [[0.8, 0.1, 0.5], [-0.6, 0.2], [0.5, 0.7]], [[0.8, 0.1], [-0.6, 0.2, 0.9], [0.5, 0.7]]
+const LAYOUTS = (:padded, :groups, :chains, :rounds)
+const ABOVE = (direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, under_branch, two_plates)
+const CASES = NamedTuple[]
+for kernel in ABOVE, (a, y) in ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS))
+    push!(CASES, (; kernel, have = (:p, :a, :y), args = (P3, a, y)))
+end
+# Only one entry repeats: other lengths that differ are an error in Julia, where the plate runs.
+for kernel in ABOVE
+    push!(CASES, (; kernel, have = (:p, :a, :y), args = (P3, PAIRS, MISFIT), raises = "DimensionMismatch"))
+end
+for kernel in (scanned_rows, scanned_computed), y in (SINGLES, MISFIT, PAIRS)
+    case = (; kernel, have = (:p, :a, :y), args = (P3, PAIRS, y))
+    push!(CASES, y === PAIRS ? case : (; case..., raises = "DimensionMismatch"))
+end
+push!(CASES, (; kernel = under_branch, have = (:p, :a, :y), args = (P3, PAIRS, SECOND)))
+for (b, y) in (([0.3, -0.2, 0.9], SINGLES), ([0.3], WIDE))
+    push!(CASES, (; kernel = beside_vector, have = (:p, :b, :y), args = (P3, b, y)))
+end
+for (k, a, y) in (([3, 1, 2], WIDE, SINGLES), ([3, 3, 1], SINGLES, WIDE))
+    push!(CASES, (; kernel = selected_sum, have = (:p, :k, :a, :y), args = (P3, k, a, y)))
+end
+
+@testset "jax_source: a row of one entry beside a longer row" begin
+    # `prepare_data` decides whether the rows fit, so a call copies no flag from the device.
+    for kernel in (direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, scanned_rows, scanned_computed),
+        layout in (:padded, :groups)
+        src = string(jax_source(kernel; have = (:p, :a, :y), want = :total, data = (:a, :y), plate_layout = layout))
+        @test !occursin("_rk_check(", src)
+    end
+    if !rk_jax_available()
+        @test_skip false
+    else
+        runs = [(; c, layout, src = jax_source(c.kernel; c.have, want = :total, data = Base.tail(c.have), plate_layout = layout))
+                for c in CASES for layout in LAYOUTS]
+        got = rk_jax_evaluate_cases([(; r.src, r.c.args, grad = true, prepare = true) for r in runs])
+        @testset "$(r.c.kernel), $(Base.tail(r.c.args)), $(r.layout)" for (r, g) in zip(runs, got)
+            native = prepare(r.c.kernel; r.c.have, want = :total)
+            if haskey(r.c, :raises)
+                @test_throws DimensionMismatch native(r.c.args...)
+                @test occursin(r.c.raises, get(g, :error, ""))
+                continue
+            end
+            @test haskey(g, :value) && isapprox(g.value, native(r.c.args...); rtol = 1e-12)
+            @test haskey(g, :grad) && isapprox(collect(g.grad),
+                rk_fd_gradient(v -> native(v, Base.tail(r.c.args)...), r.c.args[1]); rtol = 1e-6, atol = 1e-8)
+        end
+    end
+end
+end

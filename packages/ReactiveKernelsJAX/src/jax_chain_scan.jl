@@ -462,7 +462,13 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     # same fallback boundaries as _rk_map_rows until its guarded check runs.
     length_expr = length(each) == 1 ? args[only(each)].extent :
         "(" * layout * "[0] if " * layout * " is not None else " * args[first(each)].extent * ")"
-    length(each) == 1 || (ctx.scope.prepared_keys[length_expr] = layout)
+    if length(each) > 1
+        ctx.scope.prepared_keys[length_expr] = layout
+        # One entry of a row repeats beside a longer row, so the rows have as many entries as
+        # the layout has places, and not those of the first argument.
+        ctx.scope.flat_positions[length_expr] = _JaxFlatRows("(" * layout * "[3].shape[0] if " * layout *
+            " is not None else _rk_flat_count(" * first(columns) * "))", 0)
+    end
     _PyVal(call, Vector{Vector{E}}, false, length_expr)
 end
 
