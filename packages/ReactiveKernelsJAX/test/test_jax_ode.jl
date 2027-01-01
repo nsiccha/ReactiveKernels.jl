@@ -93,6 +93,15 @@ _jax_ode_decay(t, y, k) = [-k * y[1]]
     return total
 end
 
+# A square root of a sum of products that `_rk_rounded` keeps apart, in a right-hand side.
+# `abs` spares the check of the root's operand, which the per-lane solve does not run.
+_jax_ode_root(t, y, k) = [-sqrt(abs(k * k - t * t)) * y[1]]
+@kernel jax_ode_root(u::Vector{Float64}, ts::Vector{Float64}) = begin
+    sol = rk_ode_rk45_tol(_jax_ode_root, [1.0], 0.0, ts, 1e-9, 1e-9, 10^4, exp(u[1]))
+    total = sum(sol[:, 1])
+    return total
+end
+
 @kernel jax_ode_stiff(u::Vector{Float64}, ts::Vector{Float64}) = begin
     sol = rk_ode_bdf_tol(_jax_ode_robertson, [1.0, 0.0, 0.0], 0.0, ts, 1e-8, 1e-10, 10^6,
                          exp(u[1]), 3e7, 1e4)
@@ -843,6 +852,19 @@ end
         @test got.dtype == "float32" && !got.x64 && !got.f64
         @test got.value ≈ -2e4 rtol = 1e-5
         @test got.grad ≈ [-2e4, 2e4] rtol = 1e-4
+        # A square root, and products that keep their own rounding, still run as one kernel.
+        # The solver's own sums and the sums of a right-hand side it solves are not marked.
+        root = jax_source(jax_ode_root; have = (:u, :ts), want = :total)
+        root_native = prepare(jax_ode_root; have = (:u, :ts), want = :total)
+        u, ts = [0.9], [0.5, 1.0, 2.0]
+        @test occursin("_rk_rounded(k * k) - _rk_rounded(t * t)", string(root))
+        @test count("_rk_rounded(", string(root)) == 3
+        @test !occursin("_rk_rounded(", string(source))
+        got = lanes(() -> rk_jax_evaluate(root, "kernel", (u, ts); grad = true))
+        @test got.value ≈ root_native(u, ts) rtol = 1e-8
+        @test got.grad ≈ gradient(x -> root_native(x, ts), backend, u) rtol = 1e-6
+        selects = lanes(() -> jax_ode_triton_selects(root, "kernel", (u, ts)))
+        @test selects.kernels > 0 && selects.refused == 0
         # A right-hand side reached through a splatting helper.
         wrapped = jax_source(jax_ode_wrapped; have = (:u, :doses, :times), want = :total)
         wrapped_native = prepare(jax_ode_wrapped; have = (:u, :doses, :times), want = :total)

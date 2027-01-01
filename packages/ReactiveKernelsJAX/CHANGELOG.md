@@ -12,6 +12,22 @@
   Where the row lengths are prepared data, `prepare_data` decides both, and a call checks
   nothing. Export a module again to have this.
 
+## 0.1.70
+
+- **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's
+  compiler merges such a product with the sum that reads it and rounds once, which gave `NaN`
+  or about `1e-8`. Each product now keeps its own rounding where `sqrt`, a logarithm, `asin`,
+  `acos`, `atanh`, `acosh`, `logit`, `erfinv` or a fractional power reads the sum, also through
+  names, plates, scans, helper functions and sums over an array such as `1 - sum(p .* p)`. The
+  same holds for `Int(x)`, which could stop with a false `InexactError` for a sum that is a whole
+  number in Julia. A module calls `_rk_rounded` there. The products inside `dot` and a matrix product are not
+  kept apart, and JAX can add three or more entries in another order than Julia, so these sums
+  can still differ in the last digit. Other sums are compiled as before. Export a module again
+  to have this.
+- **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
+  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 to
+  0.1.69 gives the same numbers with the slower solver and a warning. Export it again.
+
 ## 0.1.69
 
 - On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
