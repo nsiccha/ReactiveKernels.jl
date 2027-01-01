@@ -51,8 +51,9 @@ end
 # The first zero makes it `0.0`, and no later entry makes it `-0.0` again. The `L` of a factorization is held as the other triangle, turned.
 stores_its_entries(T) = T <: Triangle{<:Base.IEEEFloat} ? is_julias_storage(fieldtype(T, :data)) :
     T <: Diagonal{<:Base.IEEEFloat} && is_julias_storage(fieldtype(T, :diag))
-"Whether an `M` is an `Array`, or a part of one, turned or in another shape."
-is_julias_storage(M) = M <: Array || M <: Union{SubArray,Base.ReshapedArray,Transpose,Adjoint} && is_julias_storage(fieldtype(M, :parent))
+"Whether an `M` is an `Array`, or one that Julia reads in another way: a part of it, turned, in another shape, or one half for both."
+is_julias_storage(M) = M <: Array || M <: Union{SubArray,Base.ReshapedArray,Transpose,Adjoint} && is_julias_storage(fieldtype(M, :parent)) ||
+    M <: Union{Symmetric,Hermitian} && is_julias_storage(fieldtype(M, :data))
 function stored_sum(L::LowerTriangular)
     A, n = L.data, size(L.data, 1)
     n == 0 && return zero(eltype(A))
@@ -409,7 +410,7 @@ matrix_call!(b::Builder, f, args) = nothing
 """
 The step for `sum(identity, x)` of a triangle or a diagonal matrix `x`, which for a triangle is `sum(x)` too, or `nothing` where
 Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for storage that
-is not an array or a part of one, turned or in another shape (`is_julias_storage`), on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
+`is_julias_storage` does not know, on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
 """
 function sum_of_stored!(b::Builder, x)
     T, id = atom_type(b, x), typeof(identity)
