@@ -196,6 +196,26 @@ const chain_slope = ad_value_and_gradient_kernel(posterior, AutoEnzyme(); active
     same_as_julia(p, (Q, control), (zeros(3), zeros(2, 3)))
 end
 
+# The work of an arm on the bound count is done when the kernel is prepared.
+@testset "a bound count that selects an arm" begin
+    @kernel counted(m::Float64, n::Int) = begin
+        lp::Float64 = n >= 0 ? n * log(m) - m - exp(0.1 * n) : -m
+    end
+    @kernel counted_in_a_block(m::Float64, n::Int) = begin
+        lp::Float64 = let r = -m
+            if n >= 0
+                r = n * log(m) - m - exp(0.1 * n)
+            end
+            r
+        end
+    end
+    for kernel in (counted, counted_in_a_block), n in (3, -1)
+        callee = KernelCallee(kernel; have = (:m,), want = :lp, bound = (; n))
+        p = Procedure(:evaluate; inputs = [:m => Float64], outputs = (:lp,), body = [Call(:lp, callee, (:m,))])
+        same_as_julia(p, ([0.5, 1.3, 7.0],), (zeros(3),))
+    end
+end
+
 @testset "a kernel among the constants" begin
     @kernel shifted(x::V) = begin
         y = x .- 1.0

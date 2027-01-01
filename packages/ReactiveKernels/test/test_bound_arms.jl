@@ -12,6 +12,10 @@ const V = Vector{Float64}
 const COUNTED = Ref(0)
 costly(n) = (COUNTED[] += 1; log(abs(n) + 1.0))
 costly_rows(n) = (COUNTED[] += 1; [1.0 * n, 2.0 * n, 3.0 * n])
+span(n) = (COUNTED[] += 1; 1:n)
+two_numbers(n) = (COUNTED[] += 1; (1.0 * n, 2.0 * n))
+along(q, s) = sum(view(q, s))
+on_line(q, (a, b)) = a * q + b
 
 # `binds`: how often a preparation calls these for each of `DATA`; `calls`: how often a call does.
 const DATA = (3, -1, 0)
@@ -33,6 +37,8 @@ const NEVER = (0, 0, 0)
 @arm_case ba_live_inside (1, 0, 1) NEVER (q::Float64) n >= 0 ? (q > 100 ? -q : costly(n) * q) : -Inf
 @arm_case ba_two (2, 0, 2) NEVER (q::Float64) n >= 0 ? (q + costly(n)) * (q - costly(n + 1)) : -Inf
 @arm_case ba_rows (1, 0, 0) NEVER (q::V) n > 0 ? q .* costly_rows(n) : q .+ 1.0
+@arm_case ba_rows_range (1, 0, 0) NEVER (q::V) n > 0 ? along(q, span(n)) : -q[1]
+@arm_case ba_tuple (1, 0, 0) NEVER (q::Float64) n > 0 ? on_line(q, two_numbers(n)) : -q
 # It stands in a block.
 @arm_case bl_arm (1, 0, 0) NEVER (q::Float64) let r = q; if n > 0; r = r * costly(n); end; r end
 @arm_case bl_else (0, 1, 1) NEVER (q::Float64) let r = q; if n > 0; r = -r; else; r = r * costly(n); end; r end
@@ -68,6 +74,8 @@ const NEVER = (0, 0, 0)
 # Arrays. One that the block writes into or gives back stays in its arm.
 @arm_case bl_rows (1, 0, 0) NEVER (q::V) let r = q; if n > 0; r = q .* costly_rows(n); end; r .+ 1.0 end
 @arm_case bl_rows_name (1, 0, 0) NEVER (q::V) let r = q; if n > 0; a = costly_rows(n); r = q .* a .+ sum(a); end; r .+ 1.0 end
+@arm_case bl_rows_range (1, 0, 0) NEVER (q::V) let r = -q[1]; if n > 0; r = along(q, span(n)); end; r end
+@arm_case bl_tuple (1, 0, 0) NEVER (q::Float64) let r = -q; if n > 0; r = on_line(q, two_numbers(n)); end; r end
 @arm_case bl_written NEVER (1, 0, 0) (q::V) let a = zeros(3); if n > 0; a = costly_rows(n); end; a[1] += q[1]; a .* 2.0 end
 @arm_case bl_given NEVER (1, 0, 0) (q::V) let r = q; if n > 0; costly_rows(n); else; r .+ 1.0; end end
 
@@ -90,8 +98,11 @@ end
 
 @testset "other data: $(case.name)" for case in CASES
     cache = PreparationCache()
-    for n in (3, -1, 3, 0, -1, 3), q in live(case)
-        @test prepare!(cache, case.kernel; bound = (; n))(q) == case.plain(q, n)
+    for n in (3, -1, 3, 0, -1, 3)
+        kernel = prepare!(cache, case.kernel; bound = (; n))
+        for k in (kernel, prepare_nonallocating(kernel)), q in live(case)
+            @test k(q) == case.plain(q, n)
+        end
     end
 end
 
@@ -103,12 +114,38 @@ end
     end
 end
 
+# What stands for a value of an arm that is not taken is the same in every process, since an
+# exported program holds it as a constant.
+@testset "what stands for a range or a tuple" begin
+    for (kernel, value) in ((ba_rows_range, 0:0), (bl_rows_range, 0:0), (ba_tuple, (0.0, 0.0)), (bl_tuple, (0.0, 0.0)))
+        @test any(x -> x === value, prepare(kernel; bound = (; n = -1)).constants)
+    end
+end
+
+# An arm hands a stored array to a function that gives it back, or the arm gives a view of it.
+picked(a, b) = length(b) > 2 ? a : b
+@kernel ba_picked(q::V, n::Int) = begin y = n > 0 ? picked(costly_rows(n), q) : q .+ 1.0 end
+@kernel bl_picked(q::V, n::Int) = begin y = let r = q .+ 1.0; if n > 0; r = picked(costly_rows(n), q); end; r end end
+@kernel ba_viewed(q::V, n::Int, k::Int) = begin y = n > 0 ? view(costly_rows(n), 1:k) : view(q .+ 1.0, 1:k) end
 @testset "what a call gives is the caller's" begin
-    for kernel in (ba_rows, bl_rows, bl_given), n in (3, -1)
+    for (kernel, k) in ((ba_rows, ()), (bl_rows, ()), (bl_given, ()), (ba_picked, ()), (bl_picked, ()), (ba_viewed, (2,))), n in (3, -1)
         prepared, q = prepare(kernel; bound = (; n)), [1.0, 2.0, 3.0]
-        before = copy(prepared(q))
-        prepared(q) .= NaN
-        @test prepared(q) == before
+        before = copy(prepared(q, k...))
+        prepared(q, k...) .= NaN
+        @test prepared(q, k...) == before
+        @test q == [1.0, 2.0, 3.0]
+    end
+end
+
+# A function writes into the array that the arm hands it.
+scaled!(a, s) = (a .*= s; a)
+@kernel ba_writes(q::V, n::Int) = begin y = n > 0 ? scaled!(costly_rows(n), q[1]) : q .+ 1.0 end
+@kernel bl_writes(q::V, n::Int) = begin y = let r = q .+ 1.0; if n > 0; r = scaled!(costly_rows(n), q[1]); end; r end end
+@testset "a function that writes, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    for kernel in (ba_writes, bl_writes), (n, value) in ((3, [6.0, 12.0, 18.0]), (-1, [3.0, 2.0, 4.0]))
+        bound = prepared(kernel; bound = (; n))
+        @test copy(bound([2.0, 1.0, 3.0])) == value
+        @test copy(bound([2.0, 1.0, 3.0])) == value
     end
 end
 
@@ -154,6 +191,8 @@ undecided(n) = n > 2 ? error("no answer") : n > 0
 @kernel bl_fails(q::Float64, n::Int) = begin y = let r = q; if n >= 0; r = r - failing(n); else; r = -Inf; end; r end end
 @kernel ba_would_fail(q::Float64, n::Int) = begin y = n < 0 ? q - failing(-3n) : q end
 @kernel bl_would_fail(q::Float64, n::Int) = begin y = let r = q; if n < 0; r = r - failing(-3n); end; r end end
+@kernel ba_fails_deeper(q::Float64, n::Int) = begin y = n > 0 ? (q > 100 ? failing(n) : q) : -q end
+@kernel bl_fails_deeper(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if q > 100; r = failing(n); else; r = q; end; end; r end end
 @kernel ba_undecided(q::Float64, n::Int) = begin y = undecided(n) ? q - costly(n) : q end
 @kernel bl_undecided(q::Float64, n::Int) = begin y = let r = q; if undecided(n); r = r - costly(n); end; r end end
 # No value stands for one of this type in an arm that is not taken: it stays there.
@@ -179,8 +218,17 @@ opened(a::Opaque, q) = a.x[1] * q
         failed = prepared(kernel; bound = (; n = -1))
         @test_throws "too large" failed(1.3)
     end
-    for kernel in (ba_undecided, bl_undecided)
+    for kernel in (ba_fails_deeper, bl_fails_deeper)
         failed = prepared(kernel; bound = (; n = 3))
+        @test failed(1.3) == 1.3
+        @test_throws "too large" failed(150.0)
+        @test prepared(kernel; bound = (; n = -1))(150.0) == -150.0
+    end
+    # A condition that throws excludes nothing, so its arm is computed once, and no call gets there.
+    for kernel in (ba_undecided, bl_undecided)
+        COUNTED[] = 0
+        failed = prepared(kernel; bound = (; n = 3))
+        @test COUNTED[] == 1
         @test_throws "no answer" failed(1.3)
         @test prepared(kernel; bound = (; n = -1))(1.3) == 1.3
         @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - costly(2)
@@ -191,6 +239,27 @@ opened(a::Opaque, q) = a.x[1] * q
         @test excluded(1.3) == -1.3
         @test COUNTED[] == 0
         @test prepared(kernel; bound = (; n = 3))(1.3) == 3.0 * 1.3
+    end
+end
+
+# Data for which a computation stays in its arm have a program of their own beside the others.
+@testset "errors and other data in turn" begin
+    cases = ((ba_fails, n -> n >= 0 ? 1.3 - n : -Inf), (bl_fails, n -> n >= 0 ? 1.3 - n : -Inf),
+        (ba_undecided, n -> n > 0 ? 1.3 - costly(n) : 1.3), (bl_undecided, n -> n > 0 ? 1.3 - costly(n) : 1.3))
+    for (kernel, value) in cases
+        cache = PreparationCache()
+        for n in (2, 3, 2, -1, 3)
+            bound = prepare!(cache, kernel; bound = (; n))
+            for k in (bound, prepare_nonallocating(bound))
+                n == 3 ? (@test_throws ErrorException k(1.3)) : (@test k(1.3) == value(n))
+            end
+        end
+    end
+    for kernel in (ba_opaque, bl_opaque)
+        cache = PreparationCache()
+        for n in (-1, 3, -1)
+            @test prepare!(cache, kernel; bound = (; n))(1.3) == (n > 0 ? 3.0 * 1.3 : -1.3)
+        end
     end
 end
 

@@ -2085,7 +2085,16 @@ end
 # without evaluating anything; the plate is then left as it is.
 _empty_domain_shared(::Type{T}) where {T} =
     T <: Number && hasmethod(zero, Tuple{Type{T}}) ? Some(zero(T)) :
-    isbitstype(T) ? Some(Ref{T}()[]) : _empty_domain_container(T)
+    isbitstype(T) ? Some(_zeroed_bits(T)) : _empty_domain_container(T)
+
+# A range or a tuple of zeros, the same in every process: an exported program holds the
+# value as a constant, though nothing reads it.
+function _zeroed_bits(::Type{T}) where {T}
+    bits = Ref{T}()
+    GC.@preserve bits ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t),
+                            Base.unsafe_convert(Ptr{T}, bits), 0, sizeof(T))
+    bits[]
+end
 
 _empty_domain_container(::Type) = nothing
 _empty_domain_container(::Type{Array{E,N}}) where {E,N} =
@@ -3642,7 +3651,7 @@ end
 # reads the bound count and trials alone, a Beta prior's `logbeta(a, b)` its
 # bound shapes alone. A branch whose condition reads bound data alone is split
 # as well (`bound_arms`), as a Poisson count's check that it is a whole number:
-# there the condition runs first, and nothing of an arm that is not taken. The
+# there the condition runs first, and nothing of an arm that it excludes. The
 # call still decides with the condition itself, so a program serves every
 # binding. The prefix then computes each such node once per
 # binding, speculatively, and the arm reads its value where it is taken and

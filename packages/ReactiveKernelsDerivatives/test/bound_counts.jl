@@ -12,6 +12,9 @@ using .PreparedProgramCalls: calls_of
 @kernel part(y::Float64, m::Float64) = begin lp::Float64 = poisson(m).logpdf(y) end
 @kernel part_log_rate(y::Float64, m::Float64) = begin lp::Float64 = poisson(; log_rate = m).logpdf(y) end
 
+# What a call allocates. Its result is kept, and the call stays a call.
+@noinline kept_call(f::F, args::T) where {F,T} = f(args...)
+bytes(f::F, args::T) where {F,T} = (kept_call(f, args); @allocated Base.donotdelete(kept_call(f, args)))
 same(a, b) = all(isequal(x, y) || x == y for (x, y) in zip(a, b))
 @testset "a bound count, $density" for (density, log_rate, counts) in ((whole, false, (11, -1, 0, 1, 11)),
         (whole_log_rate, true, (11, -1, 0, 1, 11)), (part, false, (11.0, 11.5, -1.0, 0.0, NaN, 11.0)),
@@ -23,7 +26,9 @@ same(a, b) = all(isequal(x, y) || x == y for (x, y) in zip(a, b))
     for y in counts
         alone = prepare(gradient; want, bound = (; y))
         @test isempty(calls_of(loggamma, alone))
-        for bound in (alone, prepare_nonallocating(gradient; want, bound = (; y)), prepare!(cache, gradient; want, bound = (; y)))
+        own, again = prepare_nonallocating(gradient; want, bound = (; y)), prepare!(cache, gradient; want, bound = (; y))
+        @test bytes(own, (7.3,)) == 0
+        for bound in (alone, own, again, prepare_nonallocating(again))
             @test all(same(bound(m), free(y, m)) for m in (1e-10, 0.5, 1.5, 7.3, Inf))
         end
         # The slopes by hand, and `-Inf` with slope 0 for what is no count.
