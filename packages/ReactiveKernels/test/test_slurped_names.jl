@@ -7,7 +7,7 @@ using ReactiveKernels, Test
 
 const scale_or_entry = 100.0
 
-const BODIES = (;
+const FORMS = (;
     assigned = :(begin
         a, slurped_rest... = x
         sum(slurped_rest) - a
@@ -100,6 +100,9 @@ const BODIES = (;
         (; values, first) = (values = x, first = 2.0)
         sum(values) + first
     end))
+# Julia 1.14.0-rc2 refuses the form of `within`, also outside a kernel.
+const BODIES = Meta.isexpr(Meta.lower(@__MODULE__, :((a, (b, c...)...) = x)), :error) ?
+    Base.structdiff(FORMS, (; within = nothing)) : FORMS
 
 @eval begin
     $([:(@kernel $(Symbol(:slurp_, name))(x::Vector{Float64}) = y = $(copy(body))) for (name, body) in pairs(BODIES)]...)

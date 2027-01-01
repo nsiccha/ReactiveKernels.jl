@@ -32,6 +32,8 @@ are recorded in the git history only.
   as Julia does from 1.14 on: it is read before the keyword is computed. Before 1.14 Julia reads it after.
 - On Julia 1.14, `type_stability_level = :all` again looks into the default of `get!(T, dictionary, key)`
   where that is a type, and a call that returns a type is no finding.
+- On Julia 1.14, measuring the test coverage of this package again leaves its kernels as they are. Julia
+  took the calls that the package generates for lines of it, and no longer proved them free of effects.
 
 ## 0.2.512
 
