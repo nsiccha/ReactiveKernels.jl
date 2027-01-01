@@ -137,7 +137,8 @@ function _code_boundary_calls(::Type{typeof(get!)}, ci, statement)
     mi !== nothing && mi.def isa Method && mi.def.module === Base || return nothing
     F = _code_argument_type(ci, statement.args[3])
     D = _code_argument_type(ci, statement.args[4])
-    F isa DataType && F <: Union{Function,Type} && D <: Dict || return nothing
+    # The type of a type is no `DataType` from Julia 1.14 on.
+    (F isa DataType || Base.isType(F)) && F <: Union{Function,Type} && D <: Dict || return nothing
     target = Tuple{F}
     Core._hasmethod(target) ? (target,) : ()
 end
@@ -150,6 +151,7 @@ function _code_stable(@nospecialize(T))
         members = Base.uniontypes(T)
         return length(members) <= _CODE_FINDINGS_MAX_UNION && all(_code_stable, members)
     end
+    Base.isType(T) && return true
     T isa DataType || return false
     T <: Type && return true
     isconcretetype(T) || return false

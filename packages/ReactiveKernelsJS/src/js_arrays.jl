@@ -118,7 +118,13 @@ function _rk_repeat_matrix(m, ...counts) {
   if (out.length === 0) out.cols = cols * across;
   return out;
 }""", [:_rk_ncols, :_rk_repeat_counts]),
-    :_rk_newshape => ("""
+    # From 1.14 on Julia refuses a negative extent first, also for a view.
+    :_rk_newshape => (VERSION >= v"1.14-" ? """
+function _rk_newshape(length, rows, cols) {
+  if (rows < 0 || cols < 0) throw new JuliaError("ArgumentError", "invalid Array dimensions");
+  if (rows * cols !== length)
+    throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
+}""" : """
 function _rk_newshape(length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
     throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
