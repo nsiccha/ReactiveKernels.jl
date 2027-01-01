@@ -17,29 +17,16 @@
 # value a name can have, and a statement it cannot read is left as it is.
 
 # `jax.lax.optimization_barrier` does not do this: XLA drops it before LLVM compiles
-# the body of a loop, which merges the two there. So the product passes through an
-# integer operation on its bits that changes none of them.
+# the body of a loop, which merges the two there. A selection stays, and it uses no
+# operation that `_rk_sqrt` does not: the modules for a GPU and the selected reads of
+# a row translate traced programs from fixed lists of operations.
 const _JAX_ROUNDED = """
 def _rk_rounded(x):
     # The product `x`, rounded on its own. XLA on CPU would merge it with the sum that
     # reads it and round once: `x*x - y*y` of equal `x` and `y` would not be 0.
     if isinstance(x, jax.Array) and jnp.issubdtype(x.dtype, jnp.floating):
-        return _rk_separate(x)
+        return jnp.where(x == x, x, jnp.nan)
     return x
-
-
-@jax.custom_jvp
-def _rk_separate(x):
-    # Only the last bit of a NaN changes, which stays one. No compiler can
-    # merge a product and a sum across an operation on the bits.
-    whole = jnp.dtype("uint" + str(8 * x.dtype.itemsize))
-    bits = jax.lax.bitcast_convert_type(x, whole) | jnp.asarray(x != x, dtype=whole)
-    return jax.lax.bitcast_convert_type(bits, x.dtype)
-
-
-@_rk_separate.defjvp
-def _rk_separate_jvp(primals, tangents):
-    return _rk_separate(*primals), tangents[0]
 """
 
 # --- the module as expressions ----------------------------------------------
@@ -436,12 +423,13 @@ const _PY_LIMITED = Dict{String,Bool}("_rk_sqrt" => true, "jnp.sqrt" => true, "j
     "jnp.arccos" => false, "jnp.arctanh" => false, "jnp.arccosh" => false, "jsp.erfinv" => false,
     "jsp.logit" => true, "jsp.xlogy" => true, "jsp.xlog1py" => false)
 # Functions whose value does not grow a small difference of their operand, or
-# does not read its value: the search ends there.
+# does not read its value: the search ends there. The solution of an ODE is none of
+# the sums in its right-hand side.
 const _PY_SMOOTH = Set{String}(("sqrt", "_rk_sqrt", "log", "log2", "log10", "log1p", "arcsin", "arccos", "arctanh",
     "arccosh", "exp", "exp2", "expm1", "sin", "cos", "tan", "arctan", "arctan2", "sinh", "cosh", "tanh", "arcsinh",
     "cbrt", "erf", "erfc", "erfinv", "gammaln", "lgamma", "digamma", "logsumexp", "softplus", "sigmoid", "logit",
     "floor", "ceil", "round", "trunc", "sign", "argsort", "argmax", "argmin", "searchsorted", "nonzero",
-    "zeros", "ones", "full", "arange", "zeros_like", "ones_like", "len", "range", "isinstance", "int", "repr"))
+    "zeros", "ones", "full", "_rk_ode_solve", "arange", "zeros_like", "ones_like", "len", "range", "isinstance", "int", "repr"))
 
 # A call being read: the parameters of `f` are the arguments of `call`, whose own
 # names belong to the function `scope`, read within `outer`. Only the innermost
@@ -661,7 +649,9 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
     if n.kind === :name
         append!(reads, _py_values(s, n, r.scope, r.frame, r.position))
     elseif n.kind === :binary
-        n.name == "**" && return nothing
+        # What the exporter's own code computes before its limited functions is in
+        # their range: only a parameter that it passes on can lead to a sum.
+        (n.name == "**" || s.m.fixed[s.m.blocks[n.id]]) && return nothing
         if n.name in ("+", "-") && !(positive && n.name == "+" && all(a -> _py_nonnegative(s, a, r.scope, 0), n.operands))
             for (k, a) in enumerate(n.operands)
                 !haskey(s.products, a.id) && _py_product(s, _PyRead(a, r.scope, r.frame, 0)) || continue
@@ -676,7 +666,7 @@ function _py_mark_sums!(reads::Vector{_PyRead}, s::_PySearch, r::_PyRead, positi
         # The product `x` of `x -= y` is marked where it is computed.
         x, y = n.operands
         for value in push!(_py_values(s, x, r.scope, r.frame, 0), _PyRead(y, r.scope, r.frame, 0))
-            value.node.kind === :added || value.position != 0 ||
+            value.node.kind === :added || value.position != 0 || s.m.fixed[s.m.blocks[value.node.id]] ||
                 _py_product(s, value) && (s.products[value.node.id] = value.node)
         end
         foreach(read, n.operands)

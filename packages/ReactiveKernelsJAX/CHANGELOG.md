@@ -8,6 +8,9 @@
   `acos`, `atanh`, `acosh`, `logit`, `erfinv` or a fractional power reads the sum, also through names, plates, scans and
   helper functions. A module calls `_rk_rounded` there. Other sums are compiled as before.
   Export a module again to have this.
+- **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
+  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 gives
+  the same numbers with the slower solver and a warning. Export it again.
 
 ## 0.1.66
 

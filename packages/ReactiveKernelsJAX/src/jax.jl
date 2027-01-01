@@ -9600,11 +9600,12 @@ end
 # Native Julia's derivative of `sqrt` at 0 is 0, where JAX's is infinite: a scale such as
 # `s * sqrt(1 - rho^2)` at `rho = 1` then has a NaN gradient, infinity times the zero slope
 # of its operand. A zero is its own square root, sign included (`sqrt(-0.0) == -0.0`), and
-# is taken without a slope, so JAX differentiates every order of this by its own rules.
+# `0 * x` is that zero with slope 0 in every order. This is plain arithmetic, as a right-hand
+# side with `stop_gradient` would not run as one kernel on a GPU (`_RK_SOA_ELEMENTWISE`).
 const _JAX_SQRT = """
 def _rk_sqrt(x):
     zero = x == 0
-    return jnp.where(zero, jax.lax.stop_gradient(x), jnp.sqrt(jnp.where(zero, 1, x)))
+    return jnp.where(zero, 0 * x, jnp.sqrt(jnp.where(zero, 1, x)))
 """
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
