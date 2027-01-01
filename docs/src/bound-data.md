@@ -36,14 +36,19 @@ Outside a plate and the step of a scan, preparation also computes what an arm
 of a branch reads from bound data alone, as in
 `n >= 0 ? n * log(rate) - loggamma(n + 1.0) : -Inf`. If `n` is bound, it
 computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error in that arm
-waits until a call reaches it. Where preparation takes a value out of an arm,
-it also asks the condition once, and a call reads that answer. So a call keeps
-to the arm chosen at binding, even if the condition also reads something that
-changes later, such as a global `Ref`. If the condition throws, it and its
-arms stay in the call. Below a further condition that reads a live value or
-throws, preparation can compute a value that no call reads. If the outermost
-condition reads a live value as well, the work in the arms of a block stays in
-the call.
+waits until a call reaches it.
+
+If the outermost condition of the branch reads bound data alone, preparation
+asks each condition on bound data above such a value once, and a call reads
+the answers. So a call keeps to the arm chosen at binding, even if a condition
+also reads something that changes later, such as a global `Ref`. If the
+outermost condition throws, it and its arms stay in the call. Below a further
+condition that reads a live value or throws, preparation can compute a value
+that no call reads.
+
+If the outermost condition reads a live value, a call asks the conditions of a
+statement such as `c ? a : b` itself, and the work in the arms of a block stays
+in the call.
 
 If a block contains a macro such as `@inbounds`, a generator expression,
 a local function or a `try`, ReactiveKernels keeps the whole block in a

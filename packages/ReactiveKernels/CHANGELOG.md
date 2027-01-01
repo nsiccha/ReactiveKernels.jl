@@ -32,12 +32,14 @@ are recorded in the git history only.
   condition on bound data excludes. Below a further condition that reads a live
   value or throws, it can run work that no call reaches. An error there is
   discarded, and a call that gets to it throws as before.
-- Where preparation takes a value out of an arm this way, it also asks the
-  condition on bound data once, and a call reads the answer instead of asking
-  again. An author sees this if the condition has an effect, such as a counter
-  or a print, or reads something that changes after binding, such as a global
-  `Ref`: a call keeps to the arm chosen at binding until the data is bound
-  again. A condition in a block that calls a function already worked this way.
+- Where preparation takes a value out of an arm of such a branch, whose
+  outermost condition reads bound data alone, it also asks the conditions on
+  bound data above that value once, and a call reads the answers instead of
+  asking again. An author sees this if a condition has an effect, such as a
+  counter or a print, or reads something that changes after binding, such as a
+  global `Ref`: a call keeps to the arm chosen at binding until the data is
+  bound again. A condition in a block that calls a function already worked this
+  way.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.
