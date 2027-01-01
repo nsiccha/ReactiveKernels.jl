@@ -723,6 +723,11 @@ function steps_through(b::Builder, T)
     T
 end
 """
+Whether the entries of an array of the type `T` are counted from 1 in every direction, as the loops here count them. Those of
+`view(x, Base.IdentityUnitRange(2:3))` are its entries 2 and 3.
+"""
+counted_from_1(T) = T <: Array || Base.promote_op(axes, T) <: Tuple{Vararg{Base.OneTo}}
+"""
 How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
 """
@@ -743,6 +748,7 @@ function each_entry!(b::Builder, each)
     end
     # Of a part of an array too: what goes to its entries goes on to that array.
     T <: Array || T <: AbstractRange || T <: SubArray{<:Number,1,<:Array} || refuse("a loop over a ", T)
+    counted_from_1(T) || refuse("a loop over a ", T, ", whose first entry does not have the number 1")
     passes, (inner, k, base) -> read_at!(inner, each, k; base)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)

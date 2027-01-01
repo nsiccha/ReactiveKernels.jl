@@ -41,15 +41,17 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVecOrMat{<:I
     out
 end
 # What was read as `out[i, j]`: a row, a column or a block. (`:` is a function, and Julia compiles
-# a method for one that is only handed on where its type has a name.)
+# a method for one that is only handed on where its type has a name.) The entries of a range with its
+# own numbering, such as `Base.IdentityUnitRange(2:3)`, are not counted from 1.
 function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
     rows, columns = along(out, 1, i), along(out, 2, j)
     checkbounds(out, rows, columns)
     n = length(rows)
     c isa Number || length(c) == n * length(columns) || sizes_differ(c, view(out, rows, columns))
+    row_0, c_0 = firstindex(rows) - 1, c isa Number ? 0 : firstindex(c) - 1
     for (before, column) in enumerate(columns)
         @inbounds for k in 1:n
-            out[rows[k], column] += c isa Number ? c : c[n*(before-1)+k]
+            out[rows[row_0+k], column] += c isa Number ? c : c[c_0+n*(before-1)+k]
         end
     end
     out

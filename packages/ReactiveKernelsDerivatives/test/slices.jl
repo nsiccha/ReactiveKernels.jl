@@ -12,6 +12,31 @@ using ReactiveKernels
 using LogExpFunctions: logsumexp
 const V, M = Vector{Float64}, Matrix{Float64}
 
+# Parts of an array that keep the numbers their entries have in it: the first row of `view(X, Base.IdentityUnitRange(2:3), :)` is its row 2.
+@kernel numbered_rows(X::M) = begin lp::Float64 = sum(view(X, Base.IdentityUnitRange(2:3), :)) end
+@kernel numbered_block(X::M) = begin
+    lp::Float64 = 3.0 * sum(view(X, Base.IdentityUnitRange(2:4), Base.IdentityUnitRange(2:2))) + sum(view(X, 2:3, 3)) * X[1, 1]
+end
+@kernel numbered_entries(q::V, n::Int) = begin
+    part = view(q, Base.IdentityUnitRange(2:4))
+    lp::Float64 = begin
+        s = 0.0
+        for i in 2:n
+            s += part[i]^2
+        end
+        s
+    end
+end
+@kernel over_a_numbered_part(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for v in view(q, Base.IdentityUnitRange(2:4))
+            s += v^2
+        end
+        s
+    end
+end
+
 @kernel entries(q::V, X::M, y::V) = begin
     lp::Float64 = begin
         s = 0.0
@@ -198,6 +223,19 @@ end
 
 @testset "slices: rows that the values choose are refused" begin
     @test_throws "number of passes depends" gradient_kernel(SK.rows_by_their_sums; active = :q, want = :lp)
+end
+
+# A wrong row shows with and without `--check-bounds=yes`: as an error, and as another slope.
+@testset "slices: a part whose entries keep their numbers" begin
+    X = [0.3 1.1 -0.4; 0.7 -0.2 0.9; 1.3 0.5 -0.8; 0.1 0.6 0.2]
+    value, slope = prepare(gradient_kernel(SK.numbered_rows; active = :X, want = :lp))(X)
+    @test value ≈ sum(X[2:3, :]) && slope == [0 0 0; 1 1 1; 1 1 1; 0 0 0]
+    value, slope = prepare(gradient_kernel(SK.numbered_block; active = :X, want = :lp))(X)
+    @test value ≈ 3 * sum(X[2:4, 2]) + sum(X[2:3, 3]) * X[1, 1]
+    @test slope ≈ [sum(X[2:3, 3]) 0 0; 0 3 X[1, 1]; 0 3 X[1, 1]; 0 3 0]
+    for kernel in (SK.numbered_entries, SK.over_a_numbered_part)
+        @test_throws "does not have the number 1" gradient_kernel(kernel; active = :q, want = :lp)
+    end
 end
 
 @testset "slices: a row that only one arm of a branch hands on is refused" begin
