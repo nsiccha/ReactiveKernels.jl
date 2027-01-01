@@ -1360,10 +1360,63 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     end
     length(nodes) == length(held) && return nothing
     native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names), held)
+    source = _kernel_split_replace(r.source, mapping)
+    if hold
+        native2 = _partial_recorded_branch(native2, r.op, names, source)
+        native2 === nothing && return nothing
+    end
     op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
                          Val(kernel_sourceop_form(r.op)), native2, nothing, nothing,
                          _kernel_endpoint_source_module(r.op))
-    (; nodes, op, source = _kernel_split_replace(r.source, mapping), guards_first = hold)
+    (; nodes, op, source, guards_first = hold)
+end
+
+# The rebuilt `branch` of `op` with a record of its whole `source` over `names`, as an
+# authored branch has one. Without bound arms this branch would have stayed as written, and
+# many read its record: the exporters, `gradient_kernel`, the check for undefined names and
+# the search for stores. So they find the source and what it captured there, as before.
+# `nothing` where the operation is not its source, or where only Julia can compile that (a
+# generator, a local function, a macro, a captured variable that is assigned again): the
+# branch then stays as written.
+function _partial_recorded_branch(branch::_KernelBranch, op::_KernelSourceOp, names::Vector{Symbol}, source)
+    _is_source(op) && allunique(names) || return nothing
+    captures = _operation_captures(op)
+    any(value -> value isa Core.Box, values(captures)) && return nothing
+    mod = _kernel_endpoint_source_module(op)
+    whole = _partial_source_op(kernel_sourceop_token(op), :_speculative, names, source, mod; captures)
+    whole === nothing && return nothing
+    CI, TI, EI = typeof(branch).parameters[1:3]
+    _KernelBranch(Val(CI), Val(TI), Val(EI), getfield(whole, :f), branch.condition,
+                  branch.then_arm, branch.else_arm, branch.then_spec, branch.else_spec)
+end
+
+# The plan `p` of an arm as source: a `let` that calls its operations in order, each with its
+# own source, as an arm that calls another kernel is written (`_kernel_inline_endpoint_call`).
+# The inputs go by their names, and a value by its own unless that is taken or generated.
+function _partial_arm_source(p::Plan)
+    g = p.graph
+    read = Dict{ValueId,Any}(canon_id(g, v.id) => v.name for v in p.have)
+    taken = Set{Symbol}(v.name for v in p.have)
+    statements, checks = Any[], copy(p.checks)
+    known(a) = haskey(read, canon_id(g, a.id))
+    check!() = _emit_ready_checks!(checks, c -> _check_arguments_known(known, c)) do c
+        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(_program_check(c.f)),
+                               (a isa Value ? read[canon_id(g, a.id)] : a for a in c.args)...))
+    end
+    for (k, q) in enumerate(p.recipes)
+        check!()
+        output = only(q.outputs)
+        op = q.op isa _KernelSourceOp ? _KernelSourceOp(Val(q.op.token), Val(q.op.form), q.op.f,
+            q.op.ignored_throws, q.op.call_identity, q.op.mod, q.source) : q.op
+        name, T = output.name, _assigned_type(q, output)
+        (_generated_value_name(name) || name in taken) && (name = Symbol("##arm#", k))
+        push!(taken, name)
+        push!(statements, Expr(:local, T === Any ? name : Expr(:(::), name, T)),
+              Expr(:(=), name, Expr(:call, QuoteNode(op), (read[canon_id(g, v.id)] for v in q.inputs)...)))
+        read[canon_id(g, output.id)] = name
+    end
+    check!()
+    Expr(:let, Expr(:block), Expr(:block, statements..., read[canon_id(g, only(p.want).id)]))
 end
 
 # A split arm normally calls its remaining operators through the split
@@ -1580,7 +1633,8 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     end
     indices = Tuple(slots)
     plans[getfield(leaf, :path)] = (; native, positions = indices, spec = cut)
-    mapping[getfield(leaf, :source)] = Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
+    mapping[getfield(leaf, :source)] = hold ? _partial_arm_source(cut) :
+        Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
     nothing
 end
 

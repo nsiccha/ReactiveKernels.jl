@@ -46,6 +46,10 @@ changes later, such as a global `Ref`. If the outermost condition throws, it
 and its arms stay in the call. Below a further condition that reads a live
 value or throws, preparation can compute a value that no call reads.
 
+A branch or a block that holds a generator or a local function, as in
+`sum(rate * k for k in 1:3)`, can stay as it is written. A call then does all
+of its work.
+
 If the outermost condition reads a live value, a call asks the conditions of a
 statement such as `c ? a : b` itself, and the work in the arms of a block stays
 in the call.

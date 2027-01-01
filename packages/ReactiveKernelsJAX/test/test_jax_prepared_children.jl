@@ -318,6 +318,36 @@ const BLOCK_TAKEN, BLOCK_OTHER = prepare(one_count_block; bound = (; n = 3)), pr
     end
 end
 
+# Children with a bound count that read a local of the function that defines them, here under
+# the name of a constant of this module too. The module gets the local's value in each place.
+const offset = (; a = [100.0, 200.0], least = 50)
+function capturing_counts()
+    offset = (; a = [0.5, 1.5], least = 0)
+    @kernel in_arm(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? x * offset.a[1] - loggamma(n + 1.0) : -x end
+    @kernel in_condition(x::Float64, n::Int) = begin y::Float64 = n >= offset.least ? x - loggamma(n + 1.0) : -x end
+    @kernel in_nested(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? (x > offset.a[1] ? x * offset.a[2] - loggamma(n + 1.0) : x) : -x end
+    @kernel in_sequence(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? (let s = x * offset.a[1]; s * s - loggamma(n + 1.0) end) : -x end
+    @kernel in_block(x::Float64, n::Int) = begin y::Float64 = let r = -x; if n >= 0; r = x * offset.a[1] - loggamma(n + 1.0); end; r end end
+    (in_arm, in_condition, in_nested, in_sequence, in_block)
+end
+const IN_ARM, IN_CONDITION, IN_NESTED, IN_SEQUENCE, IN_BLOCK = map(k -> prepare(k; want = :y, bound = (; n = 3)), capturing_counts())
+@kernel calls_in_arm(x::Float64) = begin y::Float64 = IN_ARM(x) + 2.0 * x end
+@kernel calls_in_condition(x::Float64) = begin y::Float64 = IN_CONDITION(x) + 2.0 * x end
+@kernel calls_in_nested(x::Float64) = begin y::Float64 = IN_NESTED(x) + 2.0 * x end
+@kernel calls_in_sequence(x::Float64) = begin y::Float64 = IN_SEQUENCE(x) + 2.0 * x end
+@kernel calls_in_block(x::Float64) = begin y::Float64 = IN_BLOCK(x) + 2.0 * x end
+@testset "children with a bound count and a captured local: $name" for (name, spec, value) in (
+        ("arm", calls_in_arm, 0.65), ("condition", calls_in_condition, 1.3), ("nested", calls_in_nested, 1.95),
+        ("sequence", calls_in_sequence, 0.65^2), ("block", calls_in_block, 0.65))
+    @test prepare(spec; want = :y)(1.3) ≈ value - loggamma(4.0) + 2.6 rtol = 1e-14
+    if rk_jax_available()
+        @test agrees(spec, (:x,), (1.3,))
+    else
+        @test jax_source(spec; have = (:x,), want = :y) isa Any
+        @test_skip "JAX Python unavailable"
+    end
+end
+
 # A literal child that receives a literal size and a signed zero, known while
 # tracing, keeps them static through its jitted call: `fill` gets its size,
 # and the two signed zeros, equal in Python, are not served by one trace.

@@ -311,6 +311,84 @@ asked(n) = (ASKED[] += 1; n >= 0)
     end
 end
 
+# What reads the source of a branch still finds it where preparation took values out of an arm: the
+# locals that the kernel captured, here under the name of a global too, and the names that nothing
+# defines. Julia alone compiles a source with a generator; that branch stays as it is written.
+const offset = (; a = [100.0, 200.0], least = 50)
+@traceable function positive_square(q)
+    q > 0 || throw(ArgumentError("positive number required"))
+    q * q
+end
+@kernel counted_part(s::Float64, k::Int) = begin
+    t = 2.0 * s
+    z::Float64 = t > 0 ? t - costly(k) : t * costly(k)
+end
+function capturing()
+    offset = (; a = [0.5, 1.5], least = 0)
+    raise!(v) = (v .+= offset.a[1]; v)
+    @kernel in_arm(q::Float64, n::Int) = begin y = n >= 0 ? q * offset.a[1] - costly(n) : -q end
+    @kernel in_condition(q::Float64, n::Int) = begin y = n >= offset.least ? q - costly(n) : -q end
+    @kernel in_nested(q::Float64, n::Int) = begin y = n >= 0 ? (q > offset.a[1] ? q * offset.a[2] - costly(n) : q) : -q end
+    @kernel in_sequence(q::Float64, n::Int) = begin y = n >= 0 ? (let s = q * offset.a[1]; s * s - costly(n) end) : -q end
+    @kernel in_block(q::Float64, n::Int) = begin y = let r = -q; if n >= 0; r = q * offset.a[1] - costly(n); end; r end end
+    @kernel in_kernel(q::Float64, n::Int) = begin y = n >= 0 ? counted_part(q * offset.a[1], n) : -q end
+    @kernel generator(q::Float64, n::Int) = begin y = n >= 0 ? sum(q * k * offset.a[1] for k in 1:3) - costly(n) : -q end
+    @kernel bound_generator(q::Float64, n::Int) = begin y = n >= 0 ? q - sum(costly(n) * k for k in 1:3) : -q end
+    @kernel writes(q::V, n::Int) = begin y = n >= 0 ? sum(raise!(q)) - costly(n) : sum(q) end
+    (; in_arm, in_condition, in_nested, in_sequence, in_block, in_kernel, generator, bound_generator, writes)
+end
+@testset "the source of a branch, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    kernels, c = capturing(), log(4.0)
+    for (name, value, binds, calls) in ((:in_arm, 0.65 - c, 1, 0), (:in_condition, 1.3 - c, 1, 0), (:in_nested, 1.3 * 1.5 - c, 1, 0),
+            (:in_sequence, 0.65 * 0.65 - c, 1, 0), (:in_block, 0.65 - c, 1, 0), (:in_kernel, 1.3 - c, 2, 0),
+            (:generator, 6 * 0.65 - c, 0, 1), (:bound_generator, 1.3 - 6c, 3, 0))
+        kernel = getfield(kernels, name)
+        COUNTED[] = 0
+        taken = prepared(kernel; bound = (; n = 3))
+        @test (name, COUNTED[]) == (name, binds)
+        COUNTED[] = 0
+        @test taken(1.3) ≈ value rtol = 1e-14
+        @test (name, COUNTED[]) == (name, calls)
+        @test prepared(kernel; bound = (; n = -1))(1.3) == -1.3
+    end
+    q = [1.0, 2.0, 3.0]
+    @test prepared(kernels.writes; bound = (; n = 3))(q) ≈ 7.5 - c rtol = 1e-14
+    @test q == [1.0, 2.0, 3.0]
+end
+@testset "the captured locals of a branch" begin
+    kernels = capturing()
+    for name in (:in_arm, :in_condition, :in_nested, :in_sequence, :in_block, :in_kernel), n in (3, -1)
+        bound = prepare(getfield(kernels, name); bound = (; n))
+        branch = last(bound.plan.recipes[findall(r -> r.source isa Expr, bound.plan.recipes)])
+        @test recipe_source(branch).captures.offset.a == [0.5, 1.5]
+    end
+end
+@kernel ba_unknown(q::Float64, n::Int) = begin y = n >= 0 ? nowhere(q) - costly(n) : -q end
+@kernel bl_unknown(q::Float64, n::Int) = begin y = let r = -q; if n >= 0; r = nowhere(q) - costly(n); end; r end end
+@testset "an undefined name in an arm" begin
+    for kernel in (ba_unknown, bl_unknown), n in (3, -1)
+        @test_throws ReactiveKernels.UnboundNameError prepare(kernel; bound = (; n), unbound_names = :error)
+    end
+end
+# With `on_error = :ignore` the throws of a source are left out, also of one that is rewritten.
+@kernel ba_checked(q::Float64, n::Int) = begin y = n > 0 ? positive_square(q) - costly(n) : -q end
+@kernel bl_checked(q::Float64, n::Int) = begin y = let r = -q; if n > 0; r = positive_square(q) - costly(n); end; r end end
+@kernel bl_checked_first(q::Float64, n::Int) = begin
+    y = let c = costly(n)
+        q > 0 || throw(ArgumentError("positive number required"))
+        q * q - c
+    end
+end
+@testset "throws that are left out stay out" begin
+    for kernel in (ba_checked, bl_checked, bl_checked_first)
+        for (bound, rest) in (((; n = 3), ()), ((;), (3,)))
+            strict, lenient = prepare(kernel; bound), prepare(kernel; bound, on_error = :ignore)
+            @test strict(2.0, rest...) == lenient(-2.0, rest...) == 4.0 - log(4.0)
+            @test_throws "positive number required" strict(-2.0, rest...)
+        end
+    end
+end
+
 # A condition on bound data that also reads something else, which changes after binding. A call
 # keeps to the arm that was chosen at binding, and so never reads what stands for a value of
 # the other one. Here that is the range `0:0`, and `first_entries` reads without a check.

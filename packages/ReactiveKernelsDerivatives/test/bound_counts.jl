@@ -38,6 +38,29 @@ same(a, b) = all(isequal(x, y) || x == y for (x, y) in zip(a, b))
     end
 end
 
+# The slope of a kernel that calls one with a bound count is written from the source of that one.
+# Its branch reads a local of the function that defines it, here under the name of a constant too.
+const offset = (; a = [100.0, 200.0], least = 50)
+function capturing_counts()
+    offset = (; a = [0.5, 1.5], least = 0)
+    @kernel in_arm(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? x * offset.a[1] - loggamma(n + 1.0) : -x end
+    @kernel in_condition(x::Float64, n::Int) = begin y::Float64 = n >= offset.least ? x - loggamma(n + 1.0) : -x end
+    @kernel in_nested(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? (x > offset.a[1] ? x * offset.a[2] - loggamma(n + 1.0) : x) : -x end
+    @kernel in_sequence(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? (let s = x * offset.a[1]; s * s - loggamma(n + 1.0) end) : -x end
+    (in_arm, in_condition, in_nested, in_sequence)
+end
+const IN_ARM, IN_CONDITION, IN_NESTED, IN_SEQUENCE = map(k -> prepare(k; want = :y, bound = (; n = 3)), capturing_counts())
+@kernel calls_in_arm(x::Float64) = begin y::Float64 = IN_ARM(x) + 2.0 * x end
+@kernel calls_in_condition(x::Float64) = begin y::Float64 = IN_CONDITION(x) + 2.0 * x end
+@kernel calls_in_nested(x::Float64) = begin y::Float64 = IN_NESTED(x) + 2.0 * x end
+@kernel calls_in_sequence(x::Float64) = begin y::Float64 = IN_SEQUENCE(x) + 2.0 * x end
+@testset "a caller of a bound count, $name" for (name, kernel, value, slope) in (("arm", calls_in_arm, 0.65, 0.5),
+        ("condition", calls_in_condition, 1.3, 1.0), ("nested", calls_in_nested, 1.95, 1.5), ("sequence", calls_in_sequence, 0.65^2, 0.65))
+    y, x_bar = prepare(gradient_kernel(kernel; active = :x, want = :y); want = (:y, :x_bar))(1.3)
+    @test y ≈ value - loggamma(4.0) + 2.6 rtol = 1e-14
+    @test x_bar ≈ slope + 2.0 rtol = 1e-14
+end
+
 # A condition that also reads something else than the count. Binding asks it once, and every call
 # of the value and slope keeps to that answer. Binding the same count again asks it again.
 const ASKED, LEAST = Ref(0), Ref(0)

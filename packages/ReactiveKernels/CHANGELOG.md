@@ -40,6 +40,9 @@ are recorded in the git history only.
   that changes after binding, such as a global `Ref`: a call keeps to the arm
   chosen at binding until the data is bound again. A condition in a block that
   calls a function already worked this way.
+- **Fixed** an error that `on_error = :ignore` should have left out. With bound
+  data, a block such as `let c = log(n); x > 0 || throw(...); x * c end` threw
+  it again after preparation had computed the part that reads that data alone.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.

@@ -366,4 +366,21 @@ end
     check(checked, (; table, b=2.0); fixed=(:table,))
 end
 
+# A branch that preparation rewrote for a bound count still has its source, with the local that the
+# kernel read when it was defined. Here a constant of this module has that name too.
+const offset = (; a = [100.0, 200.0], least = 50)
+function capturing_counts()
+    offset = (; a = [0.5, 1.5], least = 0)
+    @kernel in_arm(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? x * offset.a[1] - log(n + 1.0) : -x end
+    @kernel in_condition(x::Float64, n::Int) = begin y::Float64 = n >= offset.least ? x - log(n + 1.0) : -x end
+    @kernel in_nested(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? (x > offset.a[1] ? x * offset.a[2] - log(n + 1.0) : x) : -x end
+    (; in_arm, in_condition, in_nested)
+end
+@testset "a bound count and a captured local: $name" for (name, kernel) in pairs(capturing_counts())
+    for n in (3, -1)
+        bound = prepare(kernel; want=:y, bound=(; n))
+        @test evaluate(RK.flatppl_source(bound.plan, (; x=1.3)), (; x=1.3)) ≈ bound(1.3) rtol=1e-14
+    end
+end
+
 end

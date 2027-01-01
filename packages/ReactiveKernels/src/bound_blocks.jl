@@ -472,7 +472,12 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_ar
         positions = Int[i for i in eachindex(x.names) if x.names[i] in read]
         op = _partial_source_op(kernel_sourceop_token(r.op), :_blocked, x.names[positions], source, mod;
             form = kernel_sourceop_form(r.op), captures)
-        return op === nothing ? nothing : (; x.nodes, op, source, positions, guards_first = bound_arms)
+        op === nothing && return nothing
+        # With `on_error = :ignore`, `r.op` is a twin without the throws that its source still
+        # has, and has no twin itself. So the new operation is the one without them.
+        getfield(r.op, :ignored_throws) === nothing && get(task_local_storage(), _INLINE_SOURCES_OFF, false) &&
+            (op = getfield(op, :ignored_throws))
+        return (; x.nodes, op, source, positions, guards_first = bound_arms)
     end
 end
 # `source` with a copy of its value.
