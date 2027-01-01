@@ -17844,12 +17844,13 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         if only(with_length)
             lengths = _jax_fresh(ctx, :plate_lengths)
             _jax_emit!(ctx, result * ", " * lengths * " = " * call)
-            extents = _tuple(begin
-                extent = _jax_field_extent(want, k, fieldtype(E, k))
-                rows = result_extent(extent, lengths * "[" * string(k - 1) * "]")
-                isempty(extent) || _jax_shadow_returned!(ctx, cell_scope, extent, rows)
-                rows
-            end for k in 1:fieldcount(E))
+            fields = [_jax_field_extent(want, k, fieldtype(E, k)) for k in 1:fieldcount(E)]
+            known = [_jax_returned_lengths(ctx, cell_scope, extent) for extent in fields]
+            extents = _tuple(result_extent(extent, lengths * "[" * string(k - 1) * "]")
+                             for (k, extent) in enumerate(fields))
+            for (rows, shadow) in _zip(extents, known)
+                _jax_shadow_returned!(ctx, rows, shadow)
+            end
             return [_PyVal(result, Array{E,R}, false, lengths, "", _jax_padded_fields(want),
                            layout, extents)]
         end
@@ -17878,8 +17879,9 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             # lengths, or their gather by the plate index) keeps their link
             # to the input, whose flat positions a flattening reads.
             if !_jax_packed_matrix(want)
+                known = _jax_returned_lengths(ctx, cell_scope, want.extent)
                 lengths = result_extent(want.extent, lengths)
-                _jax_shadow_returned!(ctx, cell_scope, want.extent, lengths)
+                _jax_shadow_returned!(ctx, lengths, known)
             end
         else
             _jax_emit!(ctx, result * " = " * call)

@@ -65,6 +65,18 @@ end
     w = plate(y, k, Ref(z)) do o, i, r; v = plate(o, r[i]) do e, m; e * exp(-m^2) + m; end; sum(v); end
     total = sum(w .* (1:length(w)))
 end
+# A plate with no prepared rows of its own stands between the two.
+@kernel plate_between(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t
+        c = plate(1:2, Ref(o)) do j, r; r .* j; end
+        v = plate(c, Ref(l)) do m, q
+            u = plate(m, q, Ref(t)) do e, i, s; e * exp(-i^2) * s + i; end
+            sum(u)
+        end
+        sum(v)
+    end
+    total = sum(w .* (1:length(w)))
+end
 # A scan repeats no entry: Julia refuses sequences of different lengths.
 @kernel scanned_rows(p::V, a::Rows, y::Rows) = begin
     w = plate(a, y, p) do l, o, t
@@ -90,6 +102,9 @@ const CASES = NamedTuple[]
 for kernel in ABOVE, (a, y) in ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS))
     push!(CASES, (; kernel, have = (:p, :a, :y), args = (P3, a, y)))
 end
+for (a, y) in ((SINGLES, WIDE), (PAIRS, SINGLES), (PAIRS, PAIRS))
+    push!(CASES, (; kernel = plate_between, have = (:p, :a, :y), args = (P3, a, y)))
+end
 # Only one entry repeats: other lengths that differ are an error in Julia, where the plate runs.
 for kernel in ABOVE
     push!(CASES, (; kernel, have = (:p, :a, :y), args = (P3, PAIRS, MISFIT), raises = "DimensionMismatch"))
@@ -102,7 +117,10 @@ push!(CASES, (; kernel = under_branch, have = (:p, :a, :y), args = (P3, PAIRS, S
 for (b, y) in (([0.3, -0.2, 0.9], SINGLES), ([0.3], WIDE))
     push!(CASES, (; kernel = beside_vector, have = (:p, :b, :y), args = (P3, b, y)))
 end
-for (k, a, y) in (([3, 1, 2], WIDE, SINGLES), ([3, 3, 1], SINGLES, WIDE))
+# The last two have one row in `a`, which the plate over `p` repeats, so the host knows one length
+# where the device has three.
+for (k, a, y) in (([3, 1, 2], WIDE, SINGLES), ([3, 3, 1], SINGLES, WIDE), ([3, 1, 2], SINGLES[1:1], WIDE),
+                  ([3, 1, 2], PAIRS[1:1], SINGLES))
     push!(CASES, (; kernel = selected_sum, have = (:p, :k, :a, :y), args = (P3, k, a, y)))
 end
 

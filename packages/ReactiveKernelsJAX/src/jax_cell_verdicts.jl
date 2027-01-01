@@ -384,10 +384,11 @@ function _jax_register_cell_shadows!(ctx, scope, param, extent, shadow)
     nothing
 end
 
-# The shadow of `rows`, the lengths of the rows that a plate's cells return, where the host
-# knows the length `extent` in each cell.
-function _jax_shadow_returned!(ctx, cell_scope, extent::AbstractString, rows::AbstractString)
-    _jax_shadows_apply(ctx) && occursin(r"^\w+(\[\d+\])?$", rows) && _jax_shadow(ctx, rows) === nothing || return nothing
+# The lengths of the rows that a plate's cells return, for all cells, where the host knows the
+# length `extent` in each cell. Read it before the plate's results get shadows of their own: a
+# local of the cell can have the name of a result, and would be taken for it.
+function _jax_returned_lengths(ctx, cell_scope, extent::AbstractString)
+    _jax_shadows_apply(ctx) && !isempty(extent) || return nothing
     outer = ctx.scope
     ctx.scope = cell_scope
     n = try
@@ -395,8 +396,11 @@ function _jax_shadow_returned!(ctx, cell_scope, extent::AbstractString, rows::Ab
     finally
         ctx.scope = outer
     end
-    n === nothing || n.rank != 0 ||
-        _jax_register_shadow!(ctx, outer, rows, _JaxShadow("np.reshape(" * n.code * ", -1)", false, 1))
+    n === nothing || n.rank != 0 ? nothing : _JaxShadow("np.reshape(" * n.code * ", -1)", false, 1)
+end
+function _jax_shadow_returned!(ctx, rows::AbstractString, shadow)
+    shadow === nothing || !occursin(r"^\w+(\[\d+\])?$", rows) || _jax_shadow(ctx, rows) !== nothing ||
+        _jax_register_shadow!(ctx, ctx.scope, rows, shadow)
     nothing
 end
 
