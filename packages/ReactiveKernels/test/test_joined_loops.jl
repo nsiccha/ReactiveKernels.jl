@@ -423,6 +423,30 @@ end
     @test close_to(g, [2.0, 2.0, 2.0])
 end
 
+# A declaration that changes the float type is a step of the loop. The slopes go back
+# through it: with `p = 2q + y` and `t = q .* y + 1`, both rounded to `Float32`.
+@kernel joined_rounded(q::Vector{Float64}, y::Vector{Float64}) = begin
+    u = 2 .* q
+    p::Vector{Float32} = u + y
+    t::Vector{Float32} = q .* y .+ 1
+    lp::Float64 = sum(abs2, p) + sum(t) + sum(q)
+end
+@testset "joined loops: gradients where a declaration changes the float type" begin
+    near(a, b) = isapprox(a, b; rtol = 32eps(Float32))
+    for (q, y) in (([0.1, 1.7, -0.6], [0.25, 1.5, 0.7]), ([0.3], [1.25]))
+        k = prepare_nonallocating(joined_rounded, q, y; want = :lp)
+        @test count("_joined_run!", string(code_expr(k))) == 1
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q, y; active = :q)
+        g = similar(q)
+        for scale in (1.0, -2.0)
+            value, _ = ad_value_and_gradient!(p, g, scale .* q, y)
+            sums = 2scale .* q .+ y
+            @test near(value, sum(abs2, sums) + sum(scale .* q .* y .+ 1) + scale * sum(q))
+            @test near(g, 4 .* sums .+ y .+ 1)
+        end
+    end
+end
+
 @testset "joined loops: gradients where a vector of length 1 repeats" begin
     x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
     reference = prepare(joined_repeats; want = :lp)
