@@ -99,14 +99,15 @@ end
 # step of any length with the state where it was. The error of the step is half the
 # difference from `h * f(t, u)`, the movement with the slope at the start. The step is
 # wrong if that is over the tolerance. In a step of the returned length the movement
-# itself is not.
+# itself is twice the tolerance, so nothing larger can be lost there.
 function _shorter_start(integrator, prob)
     (; opts, u, t) = integrator
     start, rate = first(prob.tspan), similar(prob.u0)
     prob.f(rate, prob.u0, prob.p, start)
     h = t - start
     scaled(move) =
-        opts.internalnorm(move ./ (opts.abstol .+ opts.reltol .* abs.(prob.u0)), t) / 2
+        opts.internalnorm(move ./ (opts.abstol .+
+            opts.reltol .* opts.internalnorm.(prob.u0, t)), t) / 2
     moved = scaled(h .* rate)
     isfinite(moved) && moved > 1 && scaled(u .- prob.u0 .- h .* rate) > 1 ? h / moved : nothing
 end
@@ -276,11 +277,14 @@ end
 #   costs no call of the right-hand side. Not if the step ends there: the solver has
 #   then read the value, and the end slope of its polynomial can be that value. It
 #   always is for DP5, and for FBDF after steps of equal length. Neither after a step
-#   shorter than `h`, by which the polynomial divides the solver's error.
+#   shorter than 16 `h`: the polynomial divides the solver's error by its length.
 # - The right-hand side a little before the output, and then a little after, at states
-#   moved with that slope. The value fits if it agrees with one of them, as
-#   at a jump, or with their mean, as on a steep slope. An output closer to an end of
-#   the solve is not compared: the right-hand side may have no value outside.
+#   moved with that slope, which are in the step and where the solver itself goes on.
+#   After a short step they could be outside of what the right-hand side accepts, as
+#   below zero after a dose into an empty compartment, so the state is not moved then.
+#   The value fits if it agrees with one of them, as at a jump, or with their mean, as
+#   on a steep slope. An output closer to an end of the solve is not compared: the
+#   right-hand side may have no value outside.
 # This must run while the integrator still holds that step. A rate that is not finite
 # always counts.
 function _doubtful_rates(rate, state, integrator, prob, time)
@@ -290,8 +294,8 @@ function _doubtful_rates(rate, state, integrator, prob, time)
     start <= time - h && time + h <= stop || return open
     fits(x, r) = isfinite(r) && abs(x - r) <= 10 * (opts.abstol + opts.reltol * abs(r))
     unsure() = any(i -> open[i] && isfinite(rate[i]), eachindex(rate))
-    slope = copy(rate)
-    long = integrator.t - integrator.tprev > h
+    slope = zero(rate)
+    long = integrator.t - integrator.tprev > 16 * h
     long && integrator(slope, time, Val{1})
     long && integrator.t > time ? (open .= .!fits.(slope, rate)) : fill!(open, true)
     unsure() || return open
@@ -324,10 +328,11 @@ end
 
 # The `doubtful` rates. The solution has a rate at an output where the right-hand side
 # has the same limit from both sides (`_side_limit`), as `(t^2 - c^2) / (t - c)` at `c`.
-# That limit replaces the value, unless the value is within 24 times the tolerance of
-# the limit from one side at any of a few distances. So a value stays at a jump and in
-# a narrow pulse. A finite value also stays if no distance gives a limit: nothing shows
-# another. One that is not finite becomes `NaN`.
+# That limit replaces a value that is not finite, and a finite one more than 24 times
+# the tolerance away, if the right-hand side closest to the output is on both sides
+# closer to the limit than to the value. So a value stays at a jump, and in a pulse
+# that is narrow but wider than the smallest distance. It also stays if no distance
+# gives a limit: nothing shows another. One that is not finite becomes `NaN` then.
 #
 # The size of the state must not count in the comparison: a large one would hide a
 # jump. The last output, after which there is nothing, is not for this check
@@ -363,11 +368,14 @@ function _rates_beside!(rates, states, doubtful, sol, prob, budget, opts)
 end
 
 # Replaces the entries `open` of `rate` by the limit at `time` on the path moved by
-# `shift`, if it has one there and the value is not confirmed.
+# `shift`, where it has one and the value closest to the output does not speak for
+# the entry.
 function _rate_beside!(rate, open, prob, path, shift, time, limit)
-    near(x, r) = isfinite(x) && abs(x - r) <= 2.4 * limit(x)
+    next = (similar(rate), similar(rate))
+    h = last(_RATE_DISTANCES)
+    _path_rates!(next, prob, path, shift, (time - h, time + h)) || return rate
     before, after = ntuple(_ -> ntuple(_ -> similar(rate), 5), 2)
-    found, left = copy(rate), copy(open)
+    left = copy(open)
     for h in _RATE_DISTANCES
         any(left) || break
         _path_rates!(before, prob, path, shift, map(k -> time - k * h, (1, 2, 4, 8, 16))) &&
@@ -376,16 +384,16 @@ function _rate_beside!(rate, open, prob, path, shift, time, limit)
         for i in eachindex(rate)
             left[i] || continue
             a, b = map(side -> _side_limit(map(v -> v[i], side), limit), (before, after))
-            mean = (a + b) / 2
-            if near(a, rate[i]) || near(b, rate[i])
-                found[i], left[i] = rate[i], false
-            elseif isequal(found[i], rate[i]) && isfinite(mean) && abs(a - b) <= limit(mean)
-                # A smaller distance can still confirm a finite value.
-                found[i], left[i] = mean, isfinite(rate[i])
+            x, r = (a + b) / 2, rate[i]
+            isfinite(x) && abs(a - b) <= limit(x) || continue
+            if isfinite(r)
+                left[i] = abs(x - r) > 2.4 * limit(x)
+                left[i] && all(v -> abs(v[i] - x) < abs(v[i] - r), next) || continue
             end
+            rate[i], left[i] = x, false
         end
     end
-    copyto!(rate, found)
+    rate
 end
 
 # The states of the solution at the times `around`. This solve does not end a step
@@ -401,12 +409,14 @@ function _path(sol, prob, budget, opts, skipped, around)
 end
 
 # The right-hand side on the path, moved by `shift`, at `times`, or `false` if the path
-# has no state at one of them.
+# has no state at one of them. A state is not moved across zero, where a right-hand side
+# like `u^1.5` ends.
 function _path_rates!(sides, prob, path, shift, times)
     for (side, time) in zip(sides, times)
         j = searchsortedfirst(path.t, time)
         j <= length(path.t) && path.t[j] == time || return false
-        prob.f(side, path.u[j] .+ shift, prob.p, time)
+        prob.f(side, map((u, d) -> sign(u + d) == sign(u) ? u + d : u, path.u[j], shift),
+            prob.p, time)
     end
     true
 end

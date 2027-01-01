@@ -24,12 +24,14 @@ are recorded in the git history only.
 
 ## 0.2.523
 
-- `rk_ode_bdf_tol` returns no wrong states any more where the right-hand side is zero
-  for the start state at the end of the solver's first step. The solver took a step of
-  any length for right there, with the state where it was. An infusion that ended
-  before the first output could be lost, as in `y' = t < 1 ? 1 : 0` from `y(0) = 5`:
-  the value at `t = 2` was 5 and is now 6. Such a solve now starts again with a short
-  step. All other solves are the same.
+- `rk_ode_bdf_tol` no longer loses what happens in the solver's first step. Where the
+  right-hand side is not zero at the start, but is at the end of that step for the
+  start state, a step of any length counted as exact, with the state where it was.
+  So an infusion from the start time could be lost that ended before the first output,
+  as in `y' = t < 1 ? 1 : 0` from `y(0) = 5`: the value at `t = 2` was 5 and is now 6.
+  Such a solve now starts again with a short step. All other solves are the same. An
+  infusion that starts later, while no state changes, can still be stepped over: put
+  an output into it.
 - Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slope in an
   output time between the start and the last output where the right-hand side has
   another value at that one time than beside it, as a wrong number filled in for

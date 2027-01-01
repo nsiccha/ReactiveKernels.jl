@@ -88,8 +88,9 @@ the limit that it has from both sides. Where it jumps at such an output, its val
 there counts. If a few values next to the time do not confirm a limit, the gradient
 throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the start, and
 the last output time has the slope `NaN`. So has an output time in between if the
-right-hand side is not finite there. A finite value there stays. The value and all
-other slopes are as usual.
+right-hand side is not finite there. A finite value there stays, as does one at an
+output within 1e-9 of the solve's length from its start or end. The value and all other
+slopes are as usual.
 
 On Julia 1.10, a gradient whose RHS reads a
 constant that is not plain bits, such as an integer array, a `Symbol`, or a

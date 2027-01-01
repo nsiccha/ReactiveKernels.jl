@@ -101,6 +101,8 @@ _ode_centre(t, u, k, c) = [t == 0 ? 1.0 : 1 + k * (1 - u[1] / t)]
 # No value before t = 0 and after t = 2.
 _ode_within(t, u, k, c) = [k * (sqrt(t) + sqrt(2 - t)) - 1.3 * u[1]]
 _ode_infusion(t, u, k, c) = [t < c ? k : 0.0]
+# No value for a negative amount.
+_ode_dose(t, u, k, c) = [(t >= c ? k : 0.0) - u[1]^1.5]
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -428,9 +430,9 @@ end
         @test 0.5 in times
         @test all(rate -> isapprox(rate[1], 0.25; atol = 2e-5), sol.interp.du)
     end
-    @testset "a right value in a narrow pulse stays" begin
+    @testset "a right value in a pulse of the width $width stays" for width in (1e-6, 5e-7, 1e-7)
         ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
-        rhs!(du, u, p, s) = (du[1] = exp(-((s - 0.5) / 1e-6)^2); nothing)
+        rhs!(du, u, p, s) = (du[1] = exp(-((s - 0.5) / width)^2); nothing)
         prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [0.0], (0.0, 1.0), Float64[])
         times = [0.5, 1.0]
         sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, times, 10000, 0.0, 1.0);
@@ -459,6 +461,14 @@ end
         for i in eachindex(ts)
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
         end
+    end
+    # The step to the dose is so short that the state before it would be negative.
+    alg isa FBDF && @testset "a dose into an empty compartment at an output" begin
+        u, p, ts = [0.0], [0.0, 10.0], [1.0, 2.0]
+        got = _ode_saved_gradient(solve, _ode_dose, u, p, ts, 1.0)
+        states = solve(_ode_dose, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], 1.0)
+        @test got.value == sum(states)
+        @test got.dt ≈ 10 .- states[:, 1] .^ 1.5 rtol=1e-6
     end
     @testset "no slope at the start" begin
         u, p, ts = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9]
