@@ -2401,9 +2401,11 @@ end
 # Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
 _assigns_name(ex) = ex isa Expr &&
     (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
-# Whether `ex` holds a quoted symbol that is neither all of it nor the name of a field.
-_passes_symbol(ex) = ex isa Expr &&
-    _any_of(a -> a isa QuoteNode || _passes_symbol(a), Meta.isexpr(ex, :., 2) ? ex.args[1:1] : ex.args)
+# Whether `ex` holds a quoted symbol or expression that is neither all of it nor the name of
+# a field. A broadcast `f.(x)` has the head of `x.name`.
+_passes_symbol(ex) = ex isa Expr && (ex.head in (:quote, :inert) ||
+    _any_of(a -> a isa QuoteNode || _passes_symbol(a),
+            Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ? ex.args[1:1] : ex.args))
 # The types a default may have: known, and nothing of it can be written into.
 _default_type(@nospecialize(T)) = T isa DataType &&
     (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)

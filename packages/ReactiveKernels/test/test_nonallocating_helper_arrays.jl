@@ -950,6 +950,8 @@ ha_method_pick(::Symbol) = 3
 ha_method_pick(x) = 2.0
 @traceable ha_method_quoted(x, n = ha_method_pick(:three)) = n .* x
 ha_method_quoted(x, n::Int) = -x
+@traceable ha_method_quoted_each(x, n = ha_method_pick.(:three)) = n .* x
+ha_method_quoted_each(x, n::Int) = -x
 # For a type given as an argument `T` is `DataType`.
 @traceable ha_method_kind(v::T, x, S = T) where {T} = S === DataType ? x[1] : 2 * x[1]
 
@@ -959,7 +961,7 @@ const HA_METHOD_CALLS = (
     :(ha_method_unnamed(1, 1.0, x)), :(ha_method_result(x, 2)), :(ha_method_source(x, 2)),
     :(ha_method_anew(x)), :(ha_method_declared(x)), :(ha_method_scope(x)),
     :(ha_method_given(x, 5.0)), :(ha_method_captured(x)), :(ha_method_captured_default(x)),
-    :(ha_method_quoted(x)), :(ha_method_kind(Float64, x)))
+    :(ha_method_quoted(x)), :(ha_method_quoted_each(x)), :(ha_method_kind(Float64, x)))
 for (k, call) in pairs(HA_METHOD_CALLS)
     @eval @kernel $(Symbol(:ha_method_kernel_, k))(x::Vector{Float64}) = begin
         y = $call
