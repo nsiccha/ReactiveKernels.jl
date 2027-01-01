@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.71
+
+- **Fixed:** on Julia 1.10, loading a package such as CategoricalArrays or DataStructures after an export
+  discarded up to 74 compiled functions of `jax_source`, since 0.1.66. Julia compiled them again when they
+  were next needed. It is none now. ReactiveKernels 0.2.536 repairs the same fault in the core. The
+  generated modules are unchanged.
+
 ## 0.1.70
 
 - **Fixed, wrong values:** a slice with fixed ends of rows that a `plate` computes, as in

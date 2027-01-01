@@ -1799,7 +1799,7 @@ end
 _ls_may_wrap(p, x::Real) = x isa Integer
 _ls_may_wrap(p, id::ValueId) =
     typeintersect(_ls_entry_type(valtype(p.graph.values[id])), Integer) !== Union{}
-_ls_may_wrap(p, x::Tuple) = first(x) in (:+, :-, :*, :muladd) &&
+_ls_may_wrap(p, x::Tuple) = _symbol_in(first(x), (:+, :-, :*, :muladd)) &&
     all(a -> _ls_may_wrap(p, a), Base.tail(x))
 _ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
 
@@ -1831,8 +1831,8 @@ function _ls_integer_form(p, x::_LSLinearForm, op, operands)
         args = _tuple(o isa _LSCoefficient ? (:bound, o.tree) : prior for o in operands)
         # One operation with one integer column is monotone in that
         # column. Its two endpoints suffice, including for negative b.
-        tree = first(prior) in (:column, :rows) ? (:rows,) : (op, args...)
-        if length(args) == 2 && prior == (:live,)
+        tree = _symbol_in(first(prior), (:column, :rows)) ? (:rows,) : (op, args...)
+        if length(args) == 2 && prior === (:live,)
             for o in operands
                 o isa _LSCoefficient && o.tree isa ValueId || continue
                 D = valtype(p.graph.values[o.tree])

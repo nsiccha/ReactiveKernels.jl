@@ -17963,7 +17963,8 @@ end
 # (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
 function _jax_key_rows(ctx, parts, cell_scope, params, args)
     rows = String[]
-    for part in parts
+    for entry in parts
+        part = _field(String, entry)
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(isempty(selector) ? source : selector), params)
         i === nothing && return nothing
@@ -17973,7 +17974,10 @@ function _jax_key_rows(ctx, parts, cell_scope, params, args)
 end
 # Rows of a plate that repeats a one-entry argument are recorded with the row lengths
 # they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
-_jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+function _jax_base_rows(ctx, extent::AbstractString)
+    name = _field(String, extent)
+    get(() -> String[name], ctx.scope.base_rows, name)
+end
 # The names under which the rows of `extent` are recorded: their own, and that of the row
 # lengths which a plate only repeats in them.
 function _jax_row_names(ctx, extent::AbstractString)
@@ -19983,9 +19987,9 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
         bodies[prepare_body] = join(prepare_lines, "\n")
         params = Any[params; [(; name = g.name) for g in globals]]
         param_names = String[param_names; [g.key for g in globals]]
-        raw_types = Any[raw_types; [g.T for g in globals]]
+        raw_types = Any[raw_types; Any[g.T for g in globals]]
         prepared_names = String[prepared_names; [g.key for g in returned]]
-        prepared_types = Any[prepared_types; [g.T for g in returned]]
+        prepared_types = Any[prepared_types; Any[g.T for g in returned]]
     end
     # Static bounds of prepared integer arrays that ranges over their entries
     # read (`_jax_trip_bound`): `prepare_data` computes and returns them too.
