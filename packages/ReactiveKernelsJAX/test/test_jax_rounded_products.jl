@@ -121,8 +121,17 @@ end
     # Many statements, and a sum far inside helpers that are each called several times.
     steps = ["x_$i = $(i == 1 ? "a" : "x_$(i - 1)") + a * b" for i in 1:3000]
     @test count("R(a * b)", only(marked(body(push!(steps, "return jnp.sqrt(x_3000)"))))) == 3000
-    helpers = ["def f_$i(x):\n    return " * join(("f_$(i - 1)(x + $k)" for k in 1:4), " + ") for i in 1:12]
-    @test first(marked("def f_0(x):\n    return x * x - 1", helpers..., kernel("return jnp.sqrt(f_12(a))"))) ==
+    nested = ["def f_$i(x):\n    return " * join(("f_$(i - 1)(x + $k)" for k in 1:4), " + ") for i in 1:12]
+    @test first(marked("def f_0(x):\n    return x * x - 1", nested..., kernel("return jnp.sqrt(f_12(a))"))) ==
           "def f_0(x):\n    return R(x * x) - 1"
+    # So many calls that reading each way through them does not end within a minute.
+    helpers(call) = ["def f_$i(x):\n    return " * join((replace(call, "f" => "f_$(i - 1)", "k" => k) for k in 1:20), " + ") for i in 1:40]
+    low = "def f_0(x):\n    return x * x - 1"
+    @test first(marked(low, helpers("f(x + k)")..., kernel("return jnp.sqrt(f_40(a))"))) == "def f_0(x):\n    return R(x * x) - 1"
+    # The same in code of the exporter that passes its functions on, as its ODE solver does.
+    solver = [low; helpers("jax.lax.cond(x > k, f, f, x)"); "def f_41(x):\n    return jnp.sqrt(f_40(x))"]
+    own = kernel("return f_41(a * b - 1)")
+    @test ReactiveKernelsJAX._jax_rounded_products([solver; own], [fill(true, 42); false], "R") ==
+          [solver; kernel("return f_41(R(a * b) - 1)")]
 end
 end

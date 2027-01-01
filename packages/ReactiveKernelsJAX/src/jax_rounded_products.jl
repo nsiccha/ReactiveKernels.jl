@@ -448,6 +448,9 @@ struct _PyFrame
     outer::Union{Nothing,_PyFrame}
 end
 const _PY_FRAMES = 4
+# After so many reads only the innermost call is kept: each level of helpers that
+# call each other from several places multiplies the reads.
+const _PY_READS = 200_000
 function _PyFrame(call::_PyNode, scope::Int, f::Int, outer::Union{Nothing,_PyFrame}, kept::Int = _PY_FRAMES)
     outer = outer === nothing || kept == 1 ? nothing : _PyFrame(outer.call, outer.scope, outer.f, outer.outer, kept - 1)
     _PyFrame(call, scope, f, hash((call.id, f), _py_frame_key(outer)), outer)
@@ -471,9 +474,15 @@ struct _PySearch
     isproduct::Dict{UInt,Bool}                   # the answers of `_py_product`
     added::Set{UInt}                             # what `_py_mark_products!` has read
     products::Dict{Int,_PyNode}                  # to mark
+    reads::Base.RefValue{Int}                    # how many expressions were read
 end
 _PySearch(m::_PyModule) = _PySearch(m, Dict{Int,Vector{Tuple{_PyNode,Int}}}(), Set{Tuple{UInt,Bool}}(),
-                                    Dict{UInt,Bool}(), Set{UInt}(), Dict{Int,_PyNode}())
+                                    Dict{UInt,Bool}(), Set{UInt}(), Dict{Int,_PyNode}(), Ref(0))
+# What `f` is read within when `call` runs it. Calls in the exporter's own code are not
+# kept apart: no product there is marked, and its ODE solver nests too many of them.
+_py_within(s::_PySearch, call::_PyNode, scope::Int, f::Int, outer::Union{Nothing,_PyFrame}) =
+    scope != 0 && s.m.functions[scope].fixed ? nothing :
+        _PyFrame(call, scope, f, outer, s.reads[] > _PY_READS ? 1 : _PY_FRAMES)
 # The call of `frame` that runs the function `f`, if one of them does.
 function _py_frame_of(frame::Union{Nothing,_PyFrame}, f::Int)
     while frame !== nothing && frame.f != f
@@ -578,7 +587,7 @@ function _py_arguments!(found::Vector{_PyRead}, s::_PySearch, call::_PyNode, sco
         end
         if !passed && occursin(_PY_REPEATS, _py_called(s, call))
             for value in s.m.functions[f].returned
-                push!(found, _PyRead(value, f, _PyFrame(call, scope, f, outer), 0))
+                push!(found, _PyRead(value, f, _py_within(s, call, scope, f, outer), 0))
             end
         end
     end
@@ -624,7 +633,7 @@ function _py_results(s::_PySearch, n::_PyNode, scope::Int, frame::Union{Nothing,
         end
     end
     for f in callees, value in s.m.functions[f].returned
-        push!(found, _PyRead(value, f, _PyFrame(n, scope, f, frame), direct ? position : 0))
+        push!(found, _PyRead(value, f, _py_within(s, n, scope, f, frame), direct ? position : 0))
     end
     found
 end
@@ -649,6 +658,7 @@ function _py_mark!(s::_PySearch, r::_PyRead, positive::Bool)
         key = (_py_key(next), positive)
         key in s.seen && continue
         push!(s.seen, key)
+        s.reads[] += 1
         found = _PyRead[]
         positive = _py_mark_sums!(found, s, next, positive)
         append!(reads, ((r, positive) for r in found))
@@ -718,6 +728,7 @@ function _py_mark_products!(s::_PySearch, r::_PyRead)
         n, key = next.node, _py_key(next)
         (key in s.added || get(s.isproduct, key, true) === false) && continue
         push!(s.added, key)
+        s.reads[] += 1
         if _py_multiplies(s, n)
             s.m.fixed[s.m.blocks[n.id]] || (s.products[n.id] = n)
         else
@@ -748,6 +759,7 @@ function _py_product(s::_PySearch, r::_PyRead)
         n, key = next.node, _py_key(next)
         key in seen && continue
         push!(seen, key)
+        s.reads[] += 1
         known = get(s.isproduct, key, nothing)
         known === false && continue
         if known === true || _py_multiplies(s, n)
