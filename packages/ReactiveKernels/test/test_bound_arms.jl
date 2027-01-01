@@ -377,7 +377,8 @@ end
 @testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     for kernel in (ba_calls_half, ba_calls_on_data)
         @test_throws MethodError prepare(kernel)(1.3, 3)
-        @test_throws MethodError prepared(kernel; bound = (; n = 3))(1.3)
+        call = prepared(kernel; bound = (; n = 3))
+        @test_throws MethodError call(1.3)
         @test prepared(kernel; bound = (; n = -1))(1.3) == -1.3
     end
     next = prepared(ba_calls_next; bound = (; n = 3))

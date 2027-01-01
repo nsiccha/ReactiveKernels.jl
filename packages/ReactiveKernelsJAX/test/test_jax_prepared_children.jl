@@ -321,6 +321,14 @@ end
 # Children with a bound count that read a local of the function that defines them, here under
 # the name of a constant of this module too. The module gets the local's value in each place.
 const offset = (; a = [100.0, 200.0], least = 50)
+# An arm that calls this kernel with a value from preparation has the check of its arguments in its source.
+@kernel counted_part(s::Float64, k::Int) = begin
+    t = 2.0 * s
+    z::Float64 = t > 0 ? t - loggamma(k + 1.0) : t
+end
+@kernel in_called(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? counted_part(x, n + 1) : -x end
+const IN_CALLED = prepare(in_called; want = :y, bound = (; n = 3))
+@kernel calls_in_called(x::Float64) = begin y::Float64 = IN_CALLED(x) + 2.0 * x + loggamma(5.0) - loggamma(4.0) end
 function capturing_counts()
     offset = (; a = [0.5, 1.5], least = 0)
     @kernel in_arm(x::Float64, n::Int) = begin y::Float64 = n >= 0 ? x * offset.a[1] - loggamma(n + 1.0) : -x end
@@ -336,9 +344,9 @@ const IN_ARM, IN_CONDITION, IN_NESTED, IN_SEQUENCE, IN_BLOCK = map(k -> prepare(
 @kernel calls_in_nested(x::Float64) = begin y::Float64 = IN_NESTED(x) + 2.0 * x end
 @kernel calls_in_sequence(x::Float64) = begin y::Float64 = IN_SEQUENCE(x) + 2.0 * x end
 @kernel calls_in_block(x::Float64) = begin y::Float64 = IN_BLOCK(x) + 2.0 * x end
-@testset "children with a bound count and a captured local: $name" for (name, spec, value) in (
+@testset "children with a bound count, a captured local or a called kernel: $name" for (name, spec, value) in (
         ("arm", calls_in_arm, 0.65), ("condition", calls_in_condition, 1.3), ("nested", calls_in_nested, 1.95),
-        ("sequence", calls_in_sequence, 0.65^2), ("block", calls_in_block, 0.65))
+        ("sequence", calls_in_sequence, 0.65^2), ("block", calls_in_block, 0.65), ("called kernel", calls_in_called, 2.6))
     @test prepare(spec; want = :y)(1.3) ≈ value - loggamma(4.0) + 2.6 rtol = 1e-14
     if rk_jax_available()
         @test agrees(spec, (:x,), (1.3,))
