@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.38
+
+- `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body
+  assigns, as Julia allows where `local part` stands before the loop. Such a loop runs at least one
+  round, so the local has a value when every path to a `break` assigns it. Before, the export stopped
+  with "read before assignment". It still stops where a `break` can come before the assignment. The
+  `KernelSpec` of a procedure with `peeled_repeat(...; captured, positive = :any)` prints this form.
+
 ## 0.1.37
 
 - `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or

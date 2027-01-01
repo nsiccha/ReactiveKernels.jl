@@ -965,6 +965,8 @@ end
 # - `stores`: the dotted assignments into a name that no other name can have
 #   come to share its storage with (`_cpp_alone_stores`), by identity, each
 #   with the callees whose calls read that name whole.
+# - `rounds`: the names that a `while true` loop assigns and that are read after
+#   it (`_cpp_read_after_rounds`).
 struct _CppLastReads
     whole::Set{Symbol}
     elements::Set{Symbol}
@@ -973,9 +975,11 @@ struct _CppLastReads
     assigned_once::Set{Symbol}
     dotted::Dict{Symbol,Any}
     stores::IdDict{Any,Vector{Any}}
+    rounds::Set{Symbol}
 end
-_CppLastReads(sole = Dict{Symbol,Vector{Any}}(), stores = IdDict{Any,Vector{Any}}()) =
-    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}(), Dict{Symbol,Any}(), stores)
+_CppLastReads(sole = Dict{Symbol,Vector{Any}}(), stores = IdDict{Any,Vector{Any}}(), rounds = Set{Symbol}()) =
+    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}(), Dict{Symbol,Any}(), stores,
+                  rounds)
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -1125,7 +1129,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads(_cpp_sole_elements(body, params), _cpp_alone_stores(body, params))
+    reads = _CppLastReads(_cpp_sole_elements(body, params), _cpp_alone_stores(body, params), _cpp_read_after_rounds(body))
     for (name, uses) in seen
         marks = dotted_uses[name]
         if name in params
@@ -1160,6 +1164,44 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             (reads.fields[name] = fields)
     end
     reads
+end
+# Whether `ex` is a `while true` loop: its body runs at least once, and nothing
+# but a `break`, a `return` or an error ends it.
+_cpp_is_endless(ex) = Meta.isexpr(ex, :while, 2) && ex.args[1] === true
+_cpp_has_endless(ex) = ex isa Expr && (_cpp_is_endless(ex) || any(_cpp_has_endless, ex.args))
+# The names that a `while true` loop of `body` assigns and that `body` may read
+# after that loop, before a statement of the same block assigns them anew. A name
+# that merely shadows one counts too.
+function _cpp_read_after_rounds(body)
+    found = Set{Symbol}()
+    _cpp_has_endless(body) || return found
+    # The names that the loops so far assigned.
+    made = Set{Symbol}()
+    function visit(ex)
+        ex isa Symbol && (ex in made && push!(found, ex); return)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return
+        if ex.head === :block
+            _each(visit, ex.args)
+        elseif ex.head === :local
+            _each(x -> x isa Symbol || visit(x), ex.args)
+        elseif ex.head === :(=)
+            target = ex.args[1]
+            visit(ex.args[2])
+            target isa Symbol || Meta.isexpr(target, :(::)) || Meta.isexpr(target, :tuple) &&
+                all(x -> x isa Symbol, target.args) ? setdiff!(made, _cpp_local_names(target)) : visit(target)
+        else
+            # Each part may run on some paths only, or any number of times.
+            for x in ex.args
+                before = copy(made)
+                visit(x)
+                union!(made, before)
+            end
+            _cpp_is_endless(ex) && _cpp_bound_names!(made, ex.args[2])
+        end
+        nothing
+    end
+    visit(body)
+    found
 end
 # The callees of a header read: each reads an array's extents, never an entry
 # or an element of it.
@@ -1804,6 +1846,29 @@ function _cpp_assigned_names!(names, ex)
     _each(x -> _cpp_assigned_names!(names, x), _assignment_children(ex))
     names
 end
+# The names that `ex` assigns and that are locals after it: those of its own
+# scope, and those of the scopes around it that a `while true` loop in it assigns.
+function _cpp_defined_names!(ctx, names, ex)
+    _cpp_assigned_names!(names, ex)
+    _cpp_round_names!(ctx, names, ex)
+end
+function _cpp_round_names!(ctx, names, ex)
+    ex isa Expr || return names
+    if _cpp_is_endless(ex)
+        # A loop's body is a scope: what it assigns is its own unless a scope
+        # around it has that local. One that nothing reads after the loop stays
+        # in the body.
+        own, read = _cpp_declared_locals!(Symbol[], ex.args[2]), _cpp_last_read_names(ctx).rounds
+        for name in _cpp_defined_names!(ctx, Symbol[], ex.args[2])
+            name in read && !(name in own) && !(name in names) &&
+                any(table -> haskey(table, name), (ctx.locals, ctx.declarations, ctx.pending, ctx.unbound)) &&
+                push!(names, name)
+        end
+    elseif !(ex.head in _CPP_SCOPE_HEADS)
+        _each(x -> _cpp_round_names!(ctx, names, x), _assignment_children(ex))
+    end
+    names
+end
 # Whether a statement arm always leaves its block by `return`, `break` or
 # `continue`; lowering finds the arms that always throw.
 function _cpp_exits(ex)
@@ -1847,6 +1912,11 @@ end
 # assigns. When the arms disagree on an array's ownership, the declared local
 # borrows, as before; an arm that assigned an owned array keeps it in a local of
 # its own, writable there, and stores it in the declared one where it completes.
+#
+# A `while true` loop is such a conditional for the locals of the scopes around
+# it that its body assigns first: its body runs at least once, and each `break`
+# is where a path completes. So a local that every path to a `break` assigns in
+# its last round is defined after the loop.
 mutable struct _CppBranchLocal
     name::Symbol
     id::Int
@@ -1857,8 +1927,6 @@ mutable struct _CppBranchLocal
     # A conditional's local: its C++ declaration type, once every completing
     # arm assigns it one type this runtime has a local for.
     type::Union{Nothing,String}
-    # The conditional's local whose arm completes with this one's value.
-    into::Any
     # Once resolved: `nothing` or the storage's code, type, ownership and
     # the id of the branch local declaring it, whether that is this one, and
     # the storage the branch locals under this one may live in.
@@ -1873,13 +1941,16 @@ _cpp_branch_locals(ctx) = get!(() -> _CppBranchLocal[], ctx.helpers.cache, :bran
 _cpp_branch_escapes(ctx) = get!(() -> Any[], ctx.helpers.cache, :branch_escapes)::Vector{Any}
 function _cpp_branch_local!(ctx, name, parent; slot = false, T = nothing, owned = nothing)
     levels = _cpp_branch_locals(ctx)
-    level = _CppBranchLocal(name, length(levels) + 1, parent, slot, T, owned, nothing, nothing, false, nothing, false, nothing)
+    level = _CppBranchLocal(name, length(levels) + 1, parent, slot, T, owned, nothing, false, nothing, false, nothing)
     push!(levels, level)
     level
 end
 # `n`: the C++ name; `a`: an assignment's `auto`; `d`: a conditional's
-# declaration line; `e`: the line storing an arm's value where it completes.
+# declaration line; `e`: the line storing the value `level` holds in the
+# conditional's local `slot`, where a path completes. Paths that complete in
+# several places, such as the `break`s of a loop in an arm, may each store one.
 _cpp_branch_token(kind, level) = string('\x01', kind, level.id, '\x02')
+_cpp_branch_store(level, slot) = string("\x01e", level.id, ',', slot.id, '\x02')
 _cpp_branch_code(level) = _cpp_branch_token('n', level)
 # The branch local whose C++ name `code` is, if it is one.
 function _cpp_branch_level(ctx, code)
@@ -1889,13 +1960,20 @@ end
 # Whether `code` names a C++ local, a branch local's included.
 _cpp_is_local_name(ctx, code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) || _cpp_branch_level(ctx, code) !== nothing
 
+const _CPP_ARMS = "in the arms of a conditional"
+const _CPP_ROUNDS = "in a `while true` loop"
+const _CPP_SOME_BREAKS = "is read after a `while true` loop that can reach a `break` before it assigns it, " *
+    "where it may have no value yet and Julia raises UndefVarError; C++ emission does not translate that yet"
 const _CPP_SOME_PATHS = "is assigned on only some paths through a conditional and read after it, " *
     "where Julia raises UndefVarError on the others; C++ emission does not translate that yet"
 # The locals the arms of a conditional with two arms may assign first, each with
 # its declaration's token before the conditional; the arms see them pending.
 function _cpp_branch_open!(ctx, arms)
     names = Symbol[]
-    _each(arm -> _cpp_assigned_names!(names, arm), arms)
+    _each(arm -> _cpp_defined_names!(ctx, names, arm), arms)
+    _cpp_branch_slots!(ctx, names)
+end
+function _cpp_branch_slots!(ctx, names)
     slots = _CppBranchLocal[]
     for name in names
         haskey(ctx.locals, name) && continue
@@ -1912,16 +1990,14 @@ function _cpp_branch_epilogue!(ctx, slots)
     for slot in slots
         value = get(ctx.locals, slot.name, nothing)
         level = value isa _CppValue ? _cpp_branch_level(ctx, value.code) : nothing
-        level === nothing && continue
-        level.into = slot
-        push!(ctx.lines, _cpp_branch_token('e', level))
+        level === nothing || push!(ctx.lines, _cpp_branch_store(level, slot))
     end
 end
 # After the arms: `completing` holds the locals of each arm that completes. A
 # local every completing arm assigned one type that this runtime has a C++
 # local for is defined after the conditional; any other stays unassigned, and a
-# read of it refuses with the reason.
-function _cpp_branch_close!(ctx, slots, completing)
+# read of it refuses with the reason. `place` tells where they are assigned.
+function _cpp_branch_close!(ctx, slots, completing, place = _CPP_ARMS)
     for slot in slots
         name = slot.name
         slot.parent === nothing ? delete!(ctx.pending, name) : (ctx.pending[name] = slot.parent)
@@ -1929,24 +2005,24 @@ function _cpp_branch_close!(ctx, slots, completing)
         isempty(values) && continue
         delete!(ctx.unbound, name)
         if any(ismissing, values)
-            ctx.unbound[name] = _CPP_SOME_PATHS
+            ctx.unbound[name] = place === _CPP_ARMS ? _CPP_SOME_PATHS : _CPP_SOME_BREAKS
             continue
         end
         if any(v -> v isa _CppTransposed, values)
-            ctx.unbound[name] = "is assigned a transposed array in the arms of a conditional and read after " *
+            ctx.unbound[name] = "is assigned a transposed array $place and read after " *
                 "it; copy it there, with `permutedims(x)` or `Matrix(transpose(M))`, to keep it"
             continue
         end
         if any(v -> v isa _CppSlices, values)
-            ctx.unbound[name] = "is assigned a matrix slice or collection of slices in the arms of a " *
-                "conditional and read after it; a C++ local cannot store this view"
+            ctx.unbound[name] = "is assigned a matrix slice or collection of slices $place " *
+                "and read after it; a C++ local cannot store this view"
             continue
         end
         # `_cpp_assign!` binds only numerical values otherwise.
         values = _CppValue[values...]
         T = first(values).T
         if !all(v -> v.T == T, values)
-            ctx.unbound[name] = "is assigned different types in the arms of a conditional (" *
+            ctx.unbound[name] = "is assigned different types $place (" *
                 join(unique(String[string(v.T) for v in values]), ", ") * "); a C++ local keeps one type"
             continue
         end
@@ -1963,7 +2039,7 @@ function _cpp_branch_close!(ctx, slots, completing)
             nothing
         end
         if type === nothing
-            ctx.unbound[name] = "holds a $T that the arms of a conditional assign; " *
+            ctx.unbound[name] = "holds a $T that is assigned $place; " *
                 "this runtime has no C++ local for it yet"
             continue
         end
@@ -1976,7 +2052,7 @@ end
 # A conditional with one arm (`if` without `else`, `&&`, `||`) leaves the locals
 # its arm assigns first unassigned on the path that skips the arm.
 function _cpp_branch_unbound!(ctx, arm)
-    for name in _cpp_assigned_names!(Symbol[], arm)
+    for name in _cpp_defined_names!(ctx, Symbol[], arm)
         haskey(ctx.locals, name) || (ctx.unbound[name] = _CPP_SOME_PATHS)
     end
 end
@@ -1999,14 +2075,14 @@ function _cpp_branch_resolve!(ctx, level)
     level
 end
 _cpp_branch_storage(ctx, level) = _cpp_branch_resolve!(ctx, level).storage
-function _cpp_branch_text(ctx, kind, level)
+function _cpp_branch_text(ctx, kind, level, into = nothing)
     storage = _cpp_branch_storage(ctx, level)
     kind == 'a' && return level.own ? "auto " : ""
     kind == 'd' && return level.own ? level.type * " " * storage[1] * "{};" : ""
     storage === nothing && throw(CppEmissionError("C++ local `$(level.name)` has no storage"))
     kind == 'n' && return storage[1]
     # An arm's local kept apart from the conditional's declared one.
-    into = level.into === nothing ? nothing : _cpp_branch_storage(ctx, level.into)
+    into = _cpp_branch_storage(ctx, into)
     into === nothing || into[1] == storage[1] ? "" : into[1] * " = " * storage[1] * ";"
 end
 # The finished text of a function body: its branch locals resolved, then each
@@ -2055,7 +2131,8 @@ function _cpp_resolve_branch_locals(ctx, source::String)
     while (j = findnext(==(0x01), bytes, i)) !== nothing
         k = findnext(==(0x02), bytes, j)
         kind = Char(bytes[j+1])
-        text = _cpp_branch_text(ctx, kind, levels[parse(Int, String(bytes[j+2:k-1]))])
+        ids = eachsplit(String(bytes[j+2:k-1]), ',')
+        text = _cpp_branch_text(ctx, kind, (levels[parse(Int, id)] for id in ids)...)
         stop = j - 1
         if isempty(text) && kind in ('d', 'e')
             s = stop
@@ -2414,7 +2491,7 @@ function _cpp_statement!(ctx, ex)
                        " : " * sequence * ") {")
             child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
-                delete!(child.locals, _CPP_TUPLE_BREAK)
+                delete!(child.locals, _CPP_BREAK_KEY)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
                 _cpp_shadow!(child, iterator.args[1])
                 delete!(child.declarations, iterator.args[1])
@@ -2459,14 +2536,24 @@ function _cpp_statement!(ctx, ex)
             _cpp_collect_declarations!(declarations, ex.args[1])
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
+            # What a `while true` loop leaves in the locals around it, as it does
+            # at each `break` (`_CppBranchLocal`).
+            slots = _cpp_is_endless(ex) ? _cpp_branch_slots!(ctx, _cpp_round_names!(ctx, Symbol[], ex)) : _CppBranchLocal[]
+            paths = Dict{Symbol,Any}[]
+            leave = isempty(slots) ? nothing : function (at)
+                _cpp_branch_epilogue!(at, slots)
+                push!(paths, copy(at.locals))
+            end
             condition, child = _cpp_loop!(ctx, ex) do
+                empty!(paths)
                 local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]; lazy = true))
                 local child = _cpp_subcontext(ctx)
-                delete!(child.locals, _CPP_TUPLE_BREAK)
+                child.locals[_CPP_BREAK_KEY] = leave
                 _cpp_shadow_locals!(child, ex.args[2])
                 _cpp_body!(child, ex.args[2])
                 condition, child
             end
+            _cpp_branch_close!(ctx, slots, paths, _CPP_ROUNDS)
             mark = _cpp_loop_mark!(ctx, condition, child.lines)
             if mark !== nothing
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
@@ -2479,9 +2566,8 @@ function _cpp_statement!(ctx, ex)
             mark === nothing || push!(ctx.lines, release)
             return
         elseif ex.head in (:break, :continue)
-            # A `break` of a loop over a tuple also skips its later elements (`_cpp_tuple_loop!`).
-            broken = ex.head === :break ? get(ctx.locals, _CPP_TUPLE_BREAK, nothing) : nothing
-            broken === nothing || _cpp_line!(ctx, broken * " = true;")
+            leave = ex.head === :break ? get(ctx.locals, _CPP_BREAK_KEY, nothing) : nothing
+            leave === nothing || leave(ctx)
             _cpp_line!(ctx, string(ex.head) * ";")
             return
         end
