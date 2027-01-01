@@ -33,6 +33,17 @@ end
         exp(si * q[1]) * yi
     end) + sum(abs2, q)
 end
+# The part has the axes of an `SVector`, which start at 1 too.
+@kernel picked_in_a_loop(q::V) = begin
+    part = view(q, SVector(1, 3))
+    lp::Float64 = begin
+        s = 0.0
+        for i in 1:2
+            s += i * part[i]^2
+        end
+        s
+    end
+end
 # The kernel has an `MVector` for the cells, and the gradient a `SizedVector`. For Julia's functions that is the same.
 @kernel cells_beside_each_other(q::V, y::V, s::S2) = begin
     a = plate(s, y) do si, yi
@@ -117,6 +128,10 @@ end
     @test_throws DimensionMismatch gradient_kernel(Static.of_one_entry; active = :q)([0.3, 0.8], Static.S1(0.7))
     @test_throws DimensionMismatch gradient_kernel(Static.data_under_a_dot; active = :q)([0.3], [1.5], S2(0.7, -1.2))
 end
+@testset "static: a loop over a part picked by an `SVector`" begin
+    @test prepare(gradient_kernel(Static.picked_in_a_loop; active = :q, want = :lp))([0.5, 9.0, -1.5]) == (4.75, [1.0, 0.0, -6.0])
+end
+
 # With a `Ref` or a tuple beside it the methods of the type run the dots, and get the vector in that.
 @testset "static: refused" begin
     for kernel in (Static.in_a_ref, Static.in_a_tuple)
@@ -490,6 +505,9 @@ end
     @test Rewritten.three(q, y, A, p) ≈ 0.3 * 5 + 0.8 * 11 + 0.73
     @test Rewritten.own_row(q, y, A, Rewritten.Turned(1.0, 2.0)) ≈ 5.7 + 0.73
     @test Rewritten.of_a_triangle(Float16[0.5], Float16[1 2; 3 4]) == 4
+    # Only the slope in q needs a sum of a plain matrix, for which the author has a method.
+    triangle = prepare(gradient_kernel(Rewritten.of_a_triangle; active = :A))
+    @test triangle(Float16[0.5], Float16[1 2; 3 4]) == (4, Float16[0.5 0; 0.5 0.5])
     @test Rewritten.borrowed(q, y, A, Rewritten.Borrowed(1.0, 2.0)) ≈ 14.73
     @test Rewritten.over_an_axis(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 60.73
     @test Rewritten.in_bits(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 0.6 + 0.73

@@ -1,4 +1,9 @@
 using Pkg
+# Pkg changes the active project, which without `--project=packages` is Julia's default
+# environment, shared by every program of this user.
+Base.samefile(dirname(something(Base.active_project(), "")), @__DIR__) || error(
+    "packages/setup.jl changes the active project, which is $(Base.active_project()). To set up packages/, run\n",
+    "    julia --startup-file=no --project=packages packages/setup.jl\nin the root of the repository.")
 include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 
 const LOCAL_PACKAGE_PATHS = (
