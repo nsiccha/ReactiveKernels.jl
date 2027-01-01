@@ -242,7 +242,8 @@ const MADE_CALLS = (([2, 0, 3], [3, 1, 3]), ([1, 3], [2]), ([0], [1, 2]), ([3, 1
         @test_throws CppEmissionError cpp_source(kernel; want=:v, runtime=:portable)
     end
     @test prepare(gather_written_rows; want=:v)([1.0], [2, 1], [1]) == 5.0
-    @test_throws "which only one name may hold" cpp_source(gather_written_rows; want=:v, runtime=:portable)
+    # Both gathers hold the written row, so the write into it is refused.
+    @test_throws "which another name may hold" cpp_source(gather_written_rows; want=:v, runtime=:portable)
     @test_throws "reference-preserving portable storage" cpp_source(flatten_made; want=:total, runtime=:exceptions)
     @test_throws "of a vector of numbers, or of vectors, matrices, tuples" cpp_source(
         gather_strings; want=:n, runtime=:portable)
