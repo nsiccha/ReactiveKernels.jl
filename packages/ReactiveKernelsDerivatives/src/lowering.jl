@@ -470,9 +470,27 @@ struct Opened
     value::Any
 end
 result_of(value) = value isa Opened ? value.value : value
+"""
+`x[i]` for `readonly_gather(x, i)` with one place `i`, or `nothing`. With several it stays a call. For a `Vector`, or for entries
+of one that stand in a row, at an `Array` of whole numbers the core makes the view itself. Everything else goes through `view`,
+for which the author can have a method.
+"""
+function gathered!(b::Builder, args)
+    types = Type[atom_type(b, a) for a in args]
+    length(types) == 2 && types[1] <: AbstractVector || return nothing
+    types[2] <: Integer && return apply!(b, getindex, GlobalRef(Base, :getindex), args, false)
+    is_active(b, args[1]) && hasmethod(readonly_gather, Tuple{types...}) && runs_an_own_method(b, view, types) &&
+        which(readonly_gather, Tuple{types...}) === which(readonly_gather, Tuple{AbstractVector,AbstractVector{<:Integer}}) &&
+        refuse("`view` runs a method of yours for ", join(types, ", "), " here, which the gradient does not take apart")
+    nothing
+end
 "Write the call `f(args...)` of the kernel, or `f.(args...)`, and return its value."
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+    if f === readonly_gather && !dotted
+        entry = gathered!(b, args)
+        entry === nothing || return entry
+    end
     written = written!(b, f, ref, args, dotted; in_the_text)
     keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
     result_of(written)

@@ -373,7 +373,7 @@ writes_first!(copy_entries!)
 function is_costly(b::Builder, made, a)
     s = a isa Symbol ? get(made, a, nothing) : nothing
     s isa Statement && is_array(b.types[a]) || return false
-    any(f -> f === s.f, AGAIN) || is_one_of(s.f, (getindex, view, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd)) ||
+    any(f -> f === s.f, AGAIN) || is_one_of(s.f, (getindex, view, readonly_gather, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd)) ||
         return true
     any(x -> is_costly(b, made, x), s.args)
 end
@@ -717,7 +717,7 @@ function memory(b::Builder, a, found = Set{Symbol}())
         # What checks a size hands on its first argument.
         memory(b, first(d.args), found)
     else
-        d isa Statement && any(f -> f === d.f, (vec, view, reshape, adjoint, transpose, identity, getindex, getproperty)) && does_as_named(b, d) ||
+        d isa Statement && any(f -> f === d.f, (vec, view, readonly_gather, reshape, adjoint, transpose, identity, getindex, getproperty)) && does_as_named(b, d) ||
             push!(found, :elsewhere)
         foreach(x -> memory(b, x, found), names_read((d,)))
     end

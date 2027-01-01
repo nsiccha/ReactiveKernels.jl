@@ -12,6 +12,13 @@
   a Poisson law, `log` for a scale of its own, or `exp`. Where slopes nearly
   cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.498, which
   prepares such a loop with bound data for reusable storage.
+- `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
+  BayesianRegressionModels get the effect of a group in every row,
+  `ReactiveKernels._readonly_gather(effect, group)`. It was refused with "no reverse is written
+  for `SubArray`", or with "a loop whose number of passes depends on an input" where a plate
+  with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
+- It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
+  `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
 
 ## 0.1.27
 
