@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.68
+## 0.1.69
 
 - **Fixed, wrong values:** a slice with fixed ends of rows that a `plate` computes, as in
   `z[1:4]` of three rows, raises `BoundsError` for an end outside the rows. Before, the module
@@ -15,6 +15,19 @@
   data, or with a slice of a group's rows, has a check and so needs our JAX fork. Fixed
   ends of other rows are checked while JAX traces, which needs no fork. In these modes an end
   that is computed from data, as in `a[1:k-1]`, no longer works without `jax.jit` either.
+
+## 0.1.68
+
+- **Fixed:** `jax_source` wrote the value of a global that is not `const` into the module, so the
+  module kept the old result after the global changed. Such a global is now an input. For
+  `scaled(x) = SCALE * x` with `SCALE = 2.0`, call `kernel(x, SCALE=2.0)`. A module with `data` takes it
+  in `prepare_data`. Numbers, arrays and tuples of them can be inputs. Declare the global `const` to
+  keep its value in the module.
+- **Changed:** export stops and names a global that is not `const` if it holds a string, a symbol or a
+  struct of numbers, if a derivative rule reads it, or if its value decides a type, a method or the
+  length of an array. An integer can also be named in `static`, and `prepare_data` fixes lengths itself.
+- **Changed:** a loop with `1:N` for a global `N` that is not `const` has no reverse-mode gradient in a
+  module without `data`. Name `N` in `static` or declare it `const`.
 
 ## 0.1.67
 
