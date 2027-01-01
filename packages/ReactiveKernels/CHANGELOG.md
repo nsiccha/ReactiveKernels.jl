@@ -34,6 +34,9 @@ are recorded in the git history only.
     computed as `*`;
   - in a kernel made by `plate_cell`, a helper that calls a callable equal to
     `zeros` or `axes` read the wrong row.
+- `prepare_nonallocating` no longer stops with “TypeError: in Type, in
+  parameter” for a callable that holds state and claims to be equal to a
+  function such as `abs`.
 - Two separate objects with equal content now count as two callables if their
   type defines `==` itself: a called kernel calls both, where it used to call
   one. Use the same object in both places to keep one call.
