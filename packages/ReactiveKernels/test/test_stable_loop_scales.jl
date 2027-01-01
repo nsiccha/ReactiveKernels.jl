@@ -1406,6 +1406,32 @@ end
     ast = rewritten_loop(conditional)
     @test run_loop(ast, 0.3, [0.25, 0.5], false) === 0.0
     @test run_loop(ast, 0.3, [0.25, 0.5], true) ≈ 0.75 * exp(-0.6)
+    # A parameter's name that a scope declares again, which then has no value, or has one
+    # only in a branch. Outside a branch of the loop it is read only if the loop takes a step.
+    for given in (:(nothing), :(ok && (u = 0.7)), :(if ok; u = 0.7; end)), declared in (true, false)
+        inner = :(for i in eachindex(x)
+            if ok
+                t = t + x[i] / exp(u)
+            end
+        end)
+        ast = rewritten_loop(:((u, x, ok) -> begin
+            t = 0.0
+            $(declared ? :(let; local u; $given; $inner; end) : :(let u; $given; $inner; end))
+            t
+        end))
+        @test run_loop(ast, 0.3, [0.25, 0.5], false) === 0.0
+        given === :nothing || @test run_loop(ast, 0.3, [0.25, 0.5], true) ≈ 0.75 * exp(-0.7)
+    end
+    unread = rewritten_loop(:((u, x) -> begin
+        t = 0.0
+        let u
+            for i in eachindex(x)
+                t = t + x[i] / exp(u)
+            end
+        end
+        t
+    end))
+    @test run_loop(unread, 0.3, Float64[]) === 0.0
 end
 
 @testset "a factor before a plain loop is that of every step" begin

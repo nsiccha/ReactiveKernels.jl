@@ -583,8 +583,10 @@ struct _RwContext
                                 # defined as such a local so far (`rounded`), whether
                                 # the program asks for matrices, or the types of its
                                 # names (`asks`), and the parameters to which it gives
-                                # one other value (`reassigned`), and how many factors
-                                # stand before plain loops (`halves`, `_rw_loop_half`)
+                                # one other value (`reassigned`), how many factors stand
+                                # before plain loops (`halves`, `_rw_loop_half`), and the
+                                # parameters whose names are other variables in the scope
+                                # being read (`own`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -604,13 +606,15 @@ _rw_without_steady(loop::_RwLoop) = _RwLoop(loop.available, loop.scales, loop.pr
 function _rw_steady(assigned, ctx, scope)
     since = _rw_since(scope.writes, assigned)
     since == 0 && return Set{Symbol}()
-    names = setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
+    names = _rw_unassigned(assigned, ctx, scope)
     since == typemax(Int) ? names : filter!(name -> _rw_made_before(scope.writes, name, since), names)
 end
 # The names with a value before a loop that the loop, which writes `assigned`, does not
-# assign. A name that only a branch before the loop gives a value has no definition here.
+# assign. A name that only a branch before the loop gives a value has no definition here,
+# and a parameter's name that the scope declares again (`local a`) has one once it is given.
 _rw_unassigned(assigned, ctx, scope) =
-    setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
+    setdiff!(setdiff!(union(setdiff(ctx.params, ctx.program.own::Set{Symbol}), keys(scope.defs)), assigned),
+             scope.writes.unsteady)
 # The loop around a branch arm entered from `loops`: the innermost loop if it is a
 # plate or a plain `for`, or the one around the arm it is.
 _rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist || l.halves ? l : l.plate)
@@ -2592,6 +2596,14 @@ _rw_inner_scope(ex, ctx::_RwContext, scope::_RwScope) = ex isa Expr ?
 # it is computed before a loop outside.
 function _rw_with_own_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, names::Set{Symbol}) where {F}
     isempty(names) && return rewrite(ex, ctx, scope)
+    own = ctx.program.own::Set{Symbol}
+    parameters = setdiff!(intersect(ctx.params, names), own)
+    union!(own, parameters)
+    result = _rw_with_other_names(rewrite, ex, ctx, scope, names)
+    setdiff!(own, parameters)
+    result
+end
+function _rw_with_other_names(rewrite::F, ex, ctx::_RwContext, scope::_RwScope, names::Set{Symbol}) where {F}
     loop = isempty(ctx.loops) ? nothing : last(ctx.loops)
     before_loop(name) = loop !== nothing && (name in loop.available ||
         loop.plate !== nothing && (name in loop.plate.available || name in loop.plate.steady))
@@ -3942,7 +3954,8 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks, reassigned,
-               origins = _RwOrigins(ast.args[1], ast.args[2]), halves = Ref(0))
+               origins = _RwOrigins(ast.args[1], ast.args[2]), halves = Ref(0),
+               own = Set{Symbol}())
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions
