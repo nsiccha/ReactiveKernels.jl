@@ -22,6 +22,38 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.519
+
+- `DeviceGradient` now uses the derivative supplied by a rule when the rule
+  builds an array with a comprehension. This used to fail with “writes into
+  an argument”. A plain function used as a density also uses the supplied
+  derivative. Previously it could silently differentiate the formula instead.
+- When a rule takes an array, the density runs on the CPU with ordinary Julia
+  arrays and allocates on each call. Preparation selects this path up front,
+  so the rule no longer causes earlier steps to run twice. Declare numeric
+  inputs on rules that take only numbers to keep them in the slot's storage.
+- **Breaking:** When such a density calls user functions, changing an input
+  array in a protected copy raises an error. Create a fresh array or modify
+  a `copy`. If a function also holds the same memory through a capture or
+  global, the call fails before the density runs. Pass that array only as an
+  argument. The [manual](https://nsiccha.github.io/ReactiveKernels.jl/dev/manual-derivative-rules)
+  explains which writes the check detects.
+- **Breaking:** When such a density gets two inputs of the method that share memory,
+  or an input that shares it with an array the density holds or names, the call fails
+  before its first step. The method copies its inputs separately, so a density that
+  asks `===` or `Base.mightalias` could silently get a wrong value and gradient. Pass
+  constants as `Shared`, or a separate `copy`. The input that the derivative is taken in
+  always needs separate memory.
+- **Breaking:** `launch!` refuses to compile a gradient for a device if the
+  density uses a derivative rule, including one held in a struct or `Ref`.
+  The compiled kernel could silently differentiate the formula. Use the
+  CPU path without a backend for these gradients.
+- **Breaking:** Vector rules reject reverse derivatives that could silently
+  lose contributions. For arrays read by a rule, use `Duplicated` or
+  `BatchDuplicated` in place of `DuplicatedNoNeed` or `BatchDuplicatedNoNeed`.
+  If a lazy array stores a number alongside an array and needs a mixed
+  shadow, pass a materialized copy to the rule.
+
 ## 0.2.518
 
 - **Fixed** a wrong sum from a weighted least-squares fit with bound data.

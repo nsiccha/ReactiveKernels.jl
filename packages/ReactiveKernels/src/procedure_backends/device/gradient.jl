@@ -26,8 +26,22 @@ The method needs storage for derivatives, the `shadows` of a
 [`DeviceMethod`](@ref), which [`prepare_device`](@ref) sets aside. Without it the
 call is a failure of its slot.
 
-The arguments of the density and what elementwise expressions make of them are
-computed where they are read, not stored, and the gradient allocates nothing.
+A density that passes an array to a derivative rule runs on the CPU with ordinary
+Julia arrays and allocates at every call. If the density could write to its inputs,
+it gets copies. In that case, if a function also holds memory that reaches the
+density through a captured variable or a global, the call fails before the
+density runs. `launch!` refuses to compile a gradient for a device if the density
+uses any derivative rule, including one that takes only numbers.
+
+The method copies each ordinary `Array` input separately. If the density uses such a
+rule, a call is refused before its first step where two inputs that can reach the
+gradient share memory, or one of them and an array that the density holds or names.
+Pass constants that share memory as `Shared`, or a separate `copy`. The array that the
+derivative is taken in always needs its own memory. Without a rule, the same array given
+as two inputs is two distinct arrays for the density.
+
+In every other density the arguments and what elementwise expressions make of them
+are computed where they are read, not stored, and the gradient allocates nothing.
 Such an array cannot be written; `copy(2 .* q)` can. For arrays that are stored,
 a matrix product among them, Enzyme saves numbers in memory it allocates, which is
 slow on a GPU. `@allocated` does not count that memory.
