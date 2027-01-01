@@ -419,3 +419,45 @@ end
             active = :q, want = :density, bound = (; data = dval))
     end
 end
+
+# A cell's arm calls a kernel, and preparation computes an argument of that call. The call still
+# checks its arguments as without bound data, and only in a cell that takes the arm.
+module ArmArguments
+using ReactiveKernels
+const COUNTED = Ref(0)
+counted_log(n) = (COUNTED[] += 1; log(n))
+@kernel part(s::Float64, k::Int) = begin
+    t = 2.0 * s
+    z::Float64 = t > 0 ? t - counted_log(k + 1.0) : t
+end
+@kernel half(x::Float64, n::Vector{Int}) = begin
+    rows = plate(n) do k; x > 0 ? part(x, k / 2) : -x; end
+    y::Float64 = sum(rows)
+end
+@kernel on_data(x::Float64, n::Vector{Int}) = begin
+    rows = plate(n) do k; x > 0 ? x * part(k / 2, k / 2) : -x; end
+    y::Float64 = sum(rows)
+end
+@kernel next(x, n::Vector{Int}) = begin
+    rows = plate(n) do k; x > 0 ? part(x, k + 1) : -x; end
+    y = sum(rows)
+end
+end
+@testset "the arguments of a kernel that a cell's arm calls" begin
+    cache = PreparationCache()
+    for bind in ((spec, n) -> prepare(spec; want = :y, bound = (; n)), (spec, n) -> prepare!(cache, spec; want = :y, bound = (; n)))
+        for spec in (ArmArguments.half, ArmArguments.on_data)
+            free, bound = prepare(spec; want = :y), bind(spec, [3, 5])
+            @test_throws MethodError free(1.3, [3, 5])
+            @test_throws MethodError bound(1.3)
+            @test bound(-1.3) == free(-1.3, [3, 5]) == 2.6
+        end
+        free, bound = prepare(ArmArguments.next; want = :y), bind(ArmArguments.next, [3, 5])
+        @test_throws MethodError free(1, [3, 5])
+        @test_throws MethodError bound(1)
+        ArmArguments.COUNTED[] = 0
+        @test bound(1.3) ≈ 5.2 - log(5.0) - log(7.0)
+        @test ArmArguments.COUNTED[] == 0
+        @test bound(-1.3) == free(-1.3, [3, 5]) == 2.6
+    end
+end
