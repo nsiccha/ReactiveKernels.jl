@@ -2447,8 +2447,9 @@ function _jax_names_call!(w::_JaxNamesPass, ex, call = ex)
         # A returned update to an anonymous list has nowhere to go.
         # Name the list first, so that a store into a row of [y, z]
         # reaches y or z exactly as it does in rows = [y, z]; f!(rows).
-        if Meta.isexpr(a, :vect) && any(s -> s isa Symbol && s in w.known, a.args) &&
-           _jax_may_write(f, k, w.memo; perhaps = true, w.returned)
+        # So does one to a view: `f!(view(a, :, k))` is `v = view(a, :, k); f!(v)`.
+        if (Meta.isexpr(a, :vect) && any(s -> s isa Symbol && s in w.known, a.args) ||
+            a isa Expr && _jax_names_view(w, a)) && _jax_may_write(f, k, w.memo; perhaps = true, w.returned)
             w.unordered[call] = true
             continue
         end
@@ -4955,7 +4956,7 @@ function _jax_followed_store(ctx::_JaxContext, key, target::_PyVal)
     !isempty(wholes) && _all_of(wholes) do s
         _symbol_haskey(ctx.locals, s) || return false
         a = ctx.locals[s::Symbol]
-        !(a.origin isa _JaxRowView || a.origin isa _JaxRowShape && a.origin.stored) &&
+        !(a.origin isa _JaxRowView || _jax_stored_row(a)) &&
             !_jax_borrowed_buffer(ctx, a)
     end
 end

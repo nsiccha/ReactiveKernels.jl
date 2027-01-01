@@ -5,11 +5,14 @@
 
 """
 What `definitions` says of the position of a loop over all entries of `arrays`, whose
-passes may run in any order.
+passes may run in any order. `in_pairs` are arrays that the loop fills and whose `sum` Julia
+adds up in pairs: it stays that `sum`, and is no running total in the loop.
 """
 struct AnyOrder
     arrays::Vector{Symbol}
+    in_pairs::Vector{Symbol}
 end
+AnyOrder(arrays) = AnyOrder(arrays, Symbol[])
 """
 What `definitions` says of an array of zeros that the gradient makes itself: it has an entry
 for each one of the array `other`, or for each of `other` passes.
@@ -50,7 +53,7 @@ function asked_in_front(b::Builder, l::Loop, loop::Expr)
     l.counter === nothing && !any_part(x -> x.head in (:for, :while), body) || return loop
     getindex_here, setting = spelled(b, GlobalRef(Base, :getindex)), (:(=), :(+=))
     entry(x) = Meta.isexpr(x, :ref, 2) && x.args[2] === k ? x.args[1] :
-        Meta.isexpr(x, :call, 3) && x.args[1] == getindex_here && x.args[3] === k ? x.args[2] : nothing
+        Meta.isexpr(x, :call, 3) && x.args[1] isa Union{Symbol,GlobalRef} && x.args[1] == getindex_here && x.args[3] === k ? x.args[2] : nothing
     is_an_array(x) = x isa Symbol && is_array(get(b.types, x, Any))
     asked, shown, writes = Symbol[], true, false
     ask(x, all_there) = x isa Symbol && has_positions_from_one(get(b.types, x, Any)) && all_there ? (x in asked || push!(asked, x)) : (shown = false)
@@ -93,7 +96,7 @@ end
 keep_nothing!(add_entry!, set_entry!)
 writes_first!(add_entry!, set_entry!)
 is_asked_in_front(loop::Expr) = loop.head === :for &&
-    any_part(x -> x.head === :call && x.args[1] == GlobalRef(@__MODULE__, :passes_of), loop.args[1])
+    any_part(x -> x.head === :call && x.args[1] isa GlobalRef && x.args[1] == GlobalRef(@__MODULE__, :passes_of), loop.args[1])
 
 """
 `x`, a part of a source whose own parts are done, as an author would write it, where a gradient has one of the
@@ -104,11 +107,13 @@ function in_plain_words(x::Expr)
     x == SIMD && return nothing
     if Meta.isexpr(x, :(=), 2) && Meta.isexpr(x.args[2], :call, 4) && x.args[2].args[2] === x.args[1]
         f, array, k, value = x.args[2].args
+        f isa GlobalRef || return x
         f == GlobalRef(@__MODULE__, :add_entry!) && return Expr(:(+=), Expr(:ref, array, k), value)
         f == GlobalRef(@__MODULE__, :set_entry!) && return Expr(:(=), Expr(:ref, array, k), value)
     end
     Meta.isexpr(x, :call, 3) || return x
     f, a, k = x.args
+    f isa GlobalRef || return x
     f == GlobalRef(@__MODULE__, :entry_at) ? Expr(:ref, a, k) : f == GlobalRef(@__MODULE__, :passes_of) ? a : x
 end
 
@@ -138,7 +143,7 @@ function uses_memory(x::Expr)
     Base.isoperator(name) ? startswith(String(name), '.') : endswith(String(name), '!') || any(g -> nameof(g) === name, MAKES_ARRAY)
 end
 unmarked(x) = x
-unmarked(x::Expr) = is_asked_in_front(x) ? x : Expr(x.head, (unmarked(a) for a in x.args if a != SIMD)...)
+unmarked(x::Expr) = is_asked_in_front(x) ? x : Expr(x.head, (unmarked(a) for a in x.args if !(a isa Expr && a == SIMD))...)
 any_part(f, x) = false
 any_part(f, x::Expr) = f(x) || any(a -> any_part(f, a), x.args)
 

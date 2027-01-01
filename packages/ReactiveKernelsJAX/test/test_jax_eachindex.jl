@@ -64,7 +64,7 @@ end
                                      functions = (value = :total,))
     prepared = bound([1], [2])
     @test string(bound(Int[], Int[])) == string(bound(fill(1, 37), fill(1, 37))) == string(prepared)
-    @test occursin("jax.vmap(", string(direct))
+    @test occursin("jax.vmap(", model_code(direct))
     @test occursin("range(1,", string(prepared))
 
     x = [1.5, 2.0, -3.0, -0.5]

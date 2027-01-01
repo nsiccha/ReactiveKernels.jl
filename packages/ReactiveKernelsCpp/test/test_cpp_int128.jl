@@ -14,6 +14,7 @@ module CppInt128Tests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # Whether `labels` span few enough values for a dense table. The range is
 # formed in Int128, where `typemax(Int) - typemin(Int) + 1` does not wrap.
@@ -92,16 +93,6 @@ const NUMBERS = (0, 1, -1, 7, -12, Int64(typemax(Int32)), Int64(typemin(Int32)),
                  typemax(Int), typemin(Int), typemax(Int) - 5, typemin(Int) + 9)
 const UNSIGNED = (UInt64(0), UInt64(5), typemax(UInt64), UInt64(2)^63)
 const SMALL = (Int32(0), Int32(-4), typemax(Int32), typemin(Int32))
-
-# Each distinct C++ compiler of the host among these names.
-function compilers()
-    found = Dict{String,String}()
-    for name in ("c++", "clang++")
-        path = Sys.which(name)
-        path === nothing || get!(found, realpath(path), path)
-    end
-    sort!(collect(values(found)))
-end
 
 # The native value, or `nothing` where Julia raises the InexactError.
 const PREPARED = Dict{Any,Any}()
@@ -216,7 +207,7 @@ end
         @test_throws r"`x` of type Int128 does not cross the entry ABI" cpp_entry(wide_input; want = :y)
     end
 
-    available = compilers()
+    available = cpp_compilers()
     if isempty(available)
         @test_skip "a C++17 compiler is needed to compile the emitted sources"
         return

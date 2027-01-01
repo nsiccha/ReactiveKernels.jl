@@ -69,6 +69,28 @@ const RUN = [
         @test outcome(plain, kernel) === :refused
     end
 end
+# A method may change Julia's map, or the dots the gradient would use for it.
+@testset "inside vector iteration" begin
+    for (method, call, changes) in [
+            (:(Base.collect_similar(::Vector{Float64}, ::Base.Generator{Vector{Float64},typeof(abs2)}) = [7.0]), :(sum(map(abs2, q))), true),
+            (:(Base.zip(::Vector{Float64}, ::Vector{Float64}) = zip((2.0,), (3.0,))), :(sum(map(*, q, q))), true),
+            (:(Base.mapfoldl_impl(::typeof(identity), ::typeof(-), ::Base._InitialValue, ::Vector{Float64}) = 7.0), :(foldl(-, q)), true),
+            (:(Base.mapfoldr_impl(::typeof(identity), ::typeof(-), ::Base._InitialValue, ::Vector{Float64}) = 7.0), :(foldr(-, q)), true),
+            (:(Base._reverse_iter(::Vector{Float64}) = (7.0,)), :(foldr(-, q)), true),
+            (:(Base.iterate(::Base.Iterators.Reverse{Vector{Float64}}) = (7.0, (1:0,))), :(foldr(-, q)), true),
+            (:(Base.iterate(::Base.Iterators.Reverse{Vector{Float64}}, ::Tuple{Any,Any}) = nothing), :(foldr(-, q)), true),
+            (:(Base.Iterators.Take(::Vector{Float64}, ::Int) = Base.Iterators.Take((7.0,), 1)), :(sum(Iterators.take(q, 1))), true),
+            (:(Base.sum(::Vector{Float64}) = 7.0), :(sum(skipmissing(q))), false),
+            (:(Base.broadcasted(::typeof(abs2), ::Vector{Float64}) = [7.0]), :(sum(map(abs2, q))), false)]
+        plain, kernel = with_call(call)
+        before = value(plain)
+        @test outcome(plain, kernel) === :right
+        beside(defined_in(plain, method)) do
+            @test (value(plain) != before) == changes
+            @test outcome(plain, kernel) in (:right, :refused)
+        end
+    end
+end
 # The same methods for another function, for which the call does not come to them.
 @testset "taken beside $(method.args[1]) in $call" for (method, call) in [
         :(Base._mapreduce(::typeof(half), op, ::IndexLinear, ::Vector{Float64}) = 7.0) => :(sum(q) + sum(other, q) + sum(half, q * q') + sum(half.(q))),

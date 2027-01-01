@@ -326,8 +326,10 @@ end
     @test src.text == emit(larger).text
     @test occursin(" = _rk_ragged_lane_sum(", src.text)
     # The sum reads the selected rows' lengths as the projected field's,
-    # which the subject plate computes.
-    @test occursin(r"jnp\.broadcast_arrays\(\w+, plate_lengths\w*\[1\]\[which - 1\]\)", plain_reads(src.text))
+    # which the subject plate computes. The next plate gives every cell its own,
+    # as it could repeat one of them.
+    @test occursin(r"plate_rows = _rk_broadcast_cell_axis\(plate_lengths\w*\[1\], \w+\)", src.text)
+    @test occursin(r"jnp\.broadcast_arrays\(\w+, plate_rows\[which - 1\]\)", plain_reads(src.text))
     # `prepare_data` builds those rows' layout from the prepared rows they
     # broadcast and proves the sum's lengths from it.
     @test occursin(r"= _rk_prepare_row_layout\(_rk_prepared\[\"base_lengths\"\], _rk_prepared\[\"subject\"\], _rk_prepared\[\"t_lengths\"\], _rk_prepared\[\"subject\"\]\)", src.text)
@@ -420,8 +422,9 @@ traces = []
 for t, base, subject, which, y, value, gradient in cases:
     args = located.prepare_data(t=t, base=base, subject=subject, which=which, y=y)
     # Proven lengths run the grouped sum with no check and no layout branch.
+    # The one check is that of the subject plate's own broadcast of two rows.
     assert args[proofs[0]] == 1, (which, args[proofs[0]])
-    assert checks_and_branches(vg, args)[0] == 0, checks_and_branches(vg, args)
+    assert checks_and_branches(vg, args)[0] == 1, checks_and_branches(vg, args)
     np.testing.assert_allclose(compiled(0.4, **args), (value, gradient), rtol=2e-12, atol=2e-12)
     traces.append(inventory(jax.make_jaxpr(vg)(0.4, **args)))
 # Seven times the data rows repeat no body or control-flow region.
@@ -438,7 +441,7 @@ def unproven(**changed):
 # which fails when the function runs, and the layout branch.
 bad = unproven(y=[[1., 2.]])
 callbacks, branches = checks_and_branches(vg, bad)
-assert callbacks > 0 and branches > checks_and_branches(vg, good)[1], (callbacks, branches)
+assert callbacks > 1 and branches > checks_and_branches(vg, good)[1], (callbacks, branches)
 try:
     jax.block_until_ready(compiled(0.4, **bad))
 except Exception as err:
@@ -481,7 +484,7 @@ args = whole.prepare_data(**dict(zip(("t", "base", "subject", "y"), data)))
 proofs = [k for k in whole.PREPARED if k.startswith("_rk_ragged_counts")]
 assert len(proofs) == 1 and args[proofs[0]] == 1, (list(whole.PREPARED), args.get(proofs[0]))
 vg = jax.value_and_grad(whole.score)
-assert checks_and_branches(vg, args)[0] == 0, checks_and_branches(vg, args)
+assert checks_and_branches(vg, args)[0] == 1, checks_and_branches(vg, args)
 np.testing.assert_allclose(jax.jit(vg)(0.4, **args), (value, gradient), rtol=2e-12, atol=2e-12)
 """)
             @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`, stderr=stderr))

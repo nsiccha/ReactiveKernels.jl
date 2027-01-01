@@ -630,6 +630,252 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
     @test NAAD_KEPT[1] == [1.0, 2.0] && NAAD_KEPT[end] == [5.0, 7.0]
 end
 
+# The same helpers with `fill(v, n)`: every entry starts as the number `v`, a
+# literal, an argument or computed from the inputs. It is read once, before the
+# array is made. Entries the stores leave alone carry its derivative.
+@traceable function naad_fill_literal(x, s)
+    out = fill(0.0, length(x))
+    for i in eachindex(x)
+        out[i] = s * x[i]
+    end
+    out
+end
+@traceable function naad_fill_computed(x, s)
+    out = fill(x[1] * s, length(x) + 1)
+    for i in 2:length(x)
+        out[i] += x[i]^2
+    end
+    out
+end
+# The stores read the number and the size again.
+@traceable function naad_fill_argument(x, s)
+    n = length(x)
+    out = fill(s, (n,))
+    for i in 1:2:n
+        out[i] = out[i] * x[i] + s / n
+    end
+    out
+end
+@traceable function naad_fill_local(x, s)
+    total = 0.0
+    for i in eachindex(x)
+        total += x[i]
+    end
+    out = fill(total / 2, length(x), 2)
+    for i in eachindex(x)
+        total -= s
+        out[i, 2] = total * x[i]
+    end
+    out
+end
+# A size of an author's own type, with a method of its own for `fill`.
+struct NaadCount <: Integer
+    n::Int
+end
+Base.fill(v::Float64, c::NaadCount) = fill(v + 1, c.n)
+@traceable function naad_fill_counted(x, c)
+    out = fill(0.0, c)
+    for i in 2:length(x)
+        out[i] = x[i]
+    end
+    out
+end
+@traceable function naad_fill_counted_total(x, c)
+    out = fill(0.0, c)
+    for i in 2:length(x)
+        out[i] = x[i]
+    end
+    out[1] + out[end]
+end
+# A function of an author's own named `fill`, and one array in every entry.
+module NaadOwnFill
+using ReactiveKernels
+fill(v, n) = [v + i for i in 1:n]
+@traceable function filled(x)
+    out = fill(0.5, length(x))
+    for i in 2:length(x)
+        out[i] *= x[i]
+    end
+    out
+end
+end
+@traceable function naad_fill_vectors(x)
+    out = fill([0.5], length(x))
+    for i in 2:length(x)
+        out[i] = [x[i]]
+    end
+    out[1][1] + out[2][1]
+end
+
+@testset "reverse through helpers that fill a vector with a number and then store" begin
+    literal = @kernel naad_fill_literal_kernel(x::Vector{Float64}, s::Float64) = begin
+        y = naad_fill_literal(x, s)
+        score = sum(abs2, y)
+    end
+    computed = @kernel naad_fill_computed_kernel(x::Vector{Float64}, s::Float64) = begin
+        y = naad_fill_computed(x, s)
+        score = sum(abs2, y)
+    end
+    argument = @kernel naad_fill_argument_kernel(x::Vector{Float64}, s::Float64) = begin
+        y = naad_fill_argument(x, s)
+        score = sum(abs2, y)
+    end
+    local_number = @kernel naad_fill_local_kernel(x::Vector{Float64}, s::Float64) = begin
+        y = naad_fill_local(x, s)
+        score = sum(abs2, y)
+    end
+    block = @kernel naad_fill_block_kernel(x::Vector{Float64}, s::Float64) = begin
+        y = begin
+            out = fill(x[1] * s, length(x))
+            for i in 2:length(x)
+                out[i] += x[i]
+            end
+            out
+        end
+        score = sum(abs2, y)
+    end
+    warm_value(k, x, s) = (k(x, s); @allocated k(x, s))
+    warm_bytes(prep, g, x, s) = (ad_value_and_gradient!(prep, g, x, s);
+                                 @allocated ad_value_and_gradient!(prep, g, x, s))
+    x, s = 2.0 .+ sin.(1:6), 0.7
+    @testset "$name" for (name, spec) in pairs((; literal, computed, argument, local_number, block))
+        plain = prepare(spec; have = (:x, :s), want = :score)
+        buffered = prepare_nonallocating(plain, x, s)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        # Another number, another length, and back.
+        for (point, t) in ((x, s), (x, -0.3), (1.5 .+ cos.(1:9), 0.4), (x, s))
+            @test buffered(point, t) == plain(point, t)
+            @test warm_value(buffered, point, t) == 0
+        end
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, s; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, s; active = :x)
+        grad, reference = similar(x), similar(x)
+        for (point, t) in ((x, s), (1.0 .- cos.(1:6), -0.3), (x, s))
+            value, _ = ad_value_and_gradient!(actual, grad, point, t)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, t)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        @test warm_bytes(actual, grad, x, s) == 0
+        # The slope of the number itself.
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, s; active = :s)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, s; active = :s)
+        for t in (s, -0.3, s)
+            value, slope = ad_value_and_gradient(actual, x, t)
+            oracle, reference_slope = ad_value_and_gradient(expected, x, t)
+            @test value == oracle
+            @test slope ≈ reference_slope
+        end
+    end
+    # A previous result passed back in is never the array the next one is written to.
+    let plain = prepare(computed; have = (:x, :s), want = :y)
+        k = prepare_nonallocating(plain, x[1:5], s)
+        old = k(x[1:5], s)
+        saved = copy(old)
+        result = k(old, s)
+        @test result == plain(saved, s)
+        @test old == saved
+        same = prepare(argument; have = (:x, :s), want = :y)
+        k = prepare_nonallocating(same, x, s)
+        old = k(x, s)
+        saved = copy(old)
+        result = k(old, 0.2)
+        @test result == same(saved, 0.2)
+        @test !Base.mightalias(result, old)
+        @test old == saved
+    end
+    # An author's own method and own function run, and so does `fill` of an array.
+    counted = @kernel naad_fill_counted_kernel(x::Vector{Float64}, c::NaadCount) = begin
+        y = naad_fill_counted(x, c)
+    end
+    k = prepare_nonallocating(counted, x, NaadCount(6))
+    for _ in 1:3
+        @test k(x, NaadCount(6)) == [1.0; x[2:end]]
+    end
+    # Also where the array does not leave the helper.
+    total = @kernel naad_fill_counted_total_kernel(x::Vector{Float64}, c::NaadCount) = begin
+        score = naad_fill_counted_total(x, c)
+    end
+    k = prepare_nonallocating(total, x, NaadCount(6))
+    for _ in 1:3
+        @test k(x, NaadCount(6)) == 1.0 + x[6]
+    end
+    own = @kernel naad_fill_own_kernel(x::Vector{Float64}) = begin
+        y = NaadOwnFill.filled(x)
+    end
+    k = prepare_nonallocating(own, x)
+    @test k(x) == k(x) == [1.5; (0.5 .+ (2:6)) .* x[2:end]]
+    vectors = @kernel naad_fill_vectors_kernel(x::Vector{Float64}) = begin
+        score = naad_fill_vectors(x)
+    end
+    k = prepare_nonallocating(vectors, x)
+    @test k(x) == k(x) == 0.5 + x[2]
+    @test !any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
+end
+
+# A number, or a size, whose call changes something: it counts how often it runs. The
+# array `w` keeps its buffer, so the helper is lowered also where `out` gets no step.
+const NAAD_DRAWS = Ref(0)
+naad_draw(a) = (NAAD_DRAWS[] += 1; a + NAAD_DRAWS[])
+@traceable function naad_fill_drawn(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), length(x))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    out
+end
+@traceable function naad_fill_drawn_tuple(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), (length(x), 2))
+    for i in 2:length(x)
+        out[i, 2] += w[i]
+    end
+    out
+end
+@traceable function naad_fill_drawn_total(x, other)
+    w = x .* 2
+    out = fill(naad_draw(x[1]), length(x))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    sum(out)
+end
+@traceable function naad_fill_drawn_size(x, other)
+    w = x .* 2
+    out = fill(0.5, (length(x) + Int(naad_draw(0)),))
+    for i in 2:length(x)
+        out[i] += w[i]
+    end
+    out
+end
+
+@testset "a helper computes the number and the sizes of its fill once per call" begin
+    # Beside an input whose declared type is not concrete, no step can make the array and
+    # the call runs as written. With example arguments, their own types count.
+    @testset "$f, $O" for f in (:naad_fill_drawn, :naad_fill_drawn_tuple, :naad_fill_drawn_total,
+                                :naad_fill_drawn_size),
+                          O in (Vector{Float64}, StridedVector{Float64}, Array{Float64}, AbstractVector)
+        spec = @eval @kernel $(Symbol(f, :_kernel))(x::Vector{Float64}, other::$O) = begin
+            y = $f(x, other)
+        end
+        plain = prepare(spec; have = (:x, :other), want = :y)
+        other = [0.5, 1.0]
+        points = ([1.0, 2.0, 3.0], [2.0, 1.0, 4.0, 5.0], [3.0, 2.0], [1.0, 2.0, 3.0])
+        NAAD_DRAWS[] = 0
+        wanted = [copy(plain(x, other)) for x in points]
+        @test NAAD_DRAWS[] == length(points)
+        for k in (prepare_nonallocating(plain), prepare_nonallocating(plain, first(points), other))
+            NAAD_DRAWS[] = 0
+            @test [copy(k(x, other)) for x in points] == wanted
+            @test NAAD_DRAWS[] == length(points)
+        end
+        concrete = isconcretetype(O)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate,
+                    prepare_nonallocating(plain).callables) == concrete
+    end
+end
+
 # A helper may take its index data whole, as a named tuple or an immutable
 # struct of sizes and integer vectors, read its fields (`D.n`, `D.ro[g]`), and
 # put its loops and reads under `@inbounds`: the array stays owned storage, for
@@ -2511,7 +2757,9 @@ end
 # kernel's slot, the header the exemplar call cached had a shadow of its own,
 # not a view of its parent's, so the gradient, pushforward and Hessian-vector
 # product read zero (snag nonallocating-pr-c4018422). The AD copy runs the
-# cell over slots of its own, without header slots.
+# cell over slots of its own, without header slots. The product in the first
+# cell reads the reshape from its parent and needs no header. The second cell
+# returns the reshape and has one.
 @kernel naad_reshaped_cells(u::Vector{Float64}, scale::Float64, who::Vector{Int}) = begin
     eta = reshape(view(u, 1:8), 4, 2)
     cells = plate(who) do j
@@ -2520,14 +2768,22 @@ end
     end
     total::Float64 = sum(c -> sum(c), cells)
 end
+@kernel naad_returned_reshapes(u::Vector{Float64}, scale::Float64, who::Vector{Int}) = begin
+    eta = reshape(view(u, 1:8), 4, 2)
+    cells = plate(who) do j
+        reshape(exp.(scale .* eta[:, j]), 2, 2)
+    end
+    total::Float64 = sum(c -> sum(abs2, c), cells)
+end
 
-@testset "reshaped array cells of a nested plate keep their derivative" begin
+@testset "reshaped array cells of a nested plate keep their derivative" for (cells, headers) in
+        ((naad_reshaped_cells, 0), (naad_returned_reshapes, 1))
     ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
     u = [0.1, -0.2, 0.3, 0.05, 0.5, 0.7, 0.2, 0.9]
     have = (:u, :scale, :who)
     bound = (; scale = 0.8, who = [1, 2, 1, 2, 2])
-    kb = prepare(naad_reshaped_cells; have, want = :total, bound)
-    kbna = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total, bound)
+    kb = prepare(cells; have, want = :total, bound)
+    kbna = prepare_nonallocating(cells, u; have, want = :total, bound)
     prep = prepare_ad(kb, NA_AD_BACKEND, u; active = :u)
     prepna = prepare_ad(kbna, NA_AD_BACKEND, u; active = :u)
     v, g = ad_value_and_gradient(prep, u)
@@ -2545,14 +2801,16 @@ end
         @test a !== p && a.kernel !== p.kernel && a.result !== p.result
         pc, ac = getfield(p.kernel, :caches), getfield(a.kernel, :caches)
         @test !any(j -> pc[j] isa Base.RefValue && ac[j] === pc[j], eachindex(pc))
-        @test count(isnothing, ac) > count(isnothing, pc)
+        dropped = ReactiveKernels._ad_na_header_slots!(Set{Int}(), code_expr(p.kernel))
+        @test length(dropped) == headers && all(s -> ac[s] === nothing, dropped)
+        @test count(isnothing, ac) == count(isnothing, pc) + headers
     end
     # A primal call at another point between gradients changes nothing.
     kbna(u .+ 0.3)
     @test ad_value_and_gradient(prepna, u)[2] == gna
     @test ad_value_and_gradient(prepna, 2 .* u)[2] ≈ ad_value_and_gradient(prep, 2 .* u)[2]
     # One differentiated type across bound numbers.
-    other = prepare_nonallocating(naad_reshaped_cells, u; have, want = :total,
+    other = prepare_nonallocating(cells, u; have, want = :total,
                                   bound = (; bound..., scale = 1.7))
     @test typeof(prepare_ad(other, NA_AD_BACKEND, u; active = :u)) == typeof(prepna)
     # Forward mode and the Hessian-vector product run the same cell copy. They

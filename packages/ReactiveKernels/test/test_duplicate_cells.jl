@@ -32,6 +32,16 @@ end
     total::Float64 = sum(terms)
     return total
 end
+# Ragged rows with an undeclared result, which may be a stored array.
+@kernel undeclared_histories(histories::Vector{Vector{Bool}}, p::Vector{Float64}) = begin
+    terms = plate(histories) do history
+        cells = plate(eachindex(history)) do j
+            history[j] ? log(p[j]) : log1p(-p[j])
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
 # A direct total and its optional sum of equal cells are two producers of
 # the same port. The direct calculation also works without a binding.
 @kernel alternative_total(q::Float64, x::Vector{Float64}) = begin
@@ -274,6 +284,22 @@ end
     k0 = prepare!(cache, logit_rows; bound = (x = Float64[], y = Bool[]))
     @test !grouped(k0)
     @test k0(coef) == 0.0
+end
+
+@testset "duplicate cells: rebinding shares the vectorized program" begin
+    p = [0.3 0.1; 0.7 0.4; 0.2 0.6]
+    for reuse in (false, true)
+        cache = PreparationCache()
+        for rows in ([[true, false, true], [false, true]], [[true], [false, false, true]])
+            histories = repeat(rows, 30)
+            k = prepare!(cache, undeclared_histories; bound = (; histories))
+            @test grouped(k)
+            expected = [sum(sum(h[j] ? log(q[j]) : log1p(-q[j]) for j in eachindex(h))
+                            for h in histories) for q in eachcol(p)]
+            @test vectorize(k; batched = :p, reuse)(p) ≈ expected
+            @test length(k.rebinding.products) == 1
+        end
+    end
 end
 
 @testset "duplicate cells: gathers through a bound index" begin

@@ -467,6 +467,19 @@ end
     launch!(m, numbers, results, (q[1:2, :],))
     @test numbers == [1, 1, 1]
 end
+# A kernel with bound data that a density runs in place, one result stored at binding.
+@kernel with_stored(q::V, y0::V) = begin; w = exp.(y0); x::V = q .* w; end
+const WITH_STORED = prepare(with_stored; want = (:x, :w), bound = (; y0 = [0.5, 1.5, 1.2]))
+@kernel around_stored(q::V) = begin; (x, w) = WITH_STORED(q); lp = sum(x .* w) + sum(abs2, q); end
+@testset "a density that runs a kernel with bound data" begin
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:lp, :g),
+        body = [Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    native = ad_value_and_gradient_kernel(around_stored, AutoEnzyme(); active = :q, want = :lp)
+    q, results = [i + 3.0 * s for i in 1:3, s in 0:2], (zeros(3), zeros(3, 3))
+    same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(around_stored; want = :lp))),
+        ordinary = (; slope = native), named = false)
+    @test results[2] ≈ exp.(2 .* [0.5, 1.5, 1.2]) .+ 2 .* q
+end
 # Those cells' entries of an argument, against the ones that ordinary Julia picks.
 @testset "the entries that an arm reads" begin
     numbers = zeros(Int, 40)
@@ -1618,6 +1631,25 @@ end
         @test (want, alone(x)) == (want, value)
         kind === :plain && @test (want, string(alone)) == (want, "SingleMethod(evaluate)")
     end
+end
+# Bound matrices, which all items share, below and beside those that come from the active input.
+@kernel density_of_joined(q::V, X::M) = begin
+    m = exp.(reshape(q, 1, 3))
+    rows = vcat(X, m)
+    blocks = [X X[:, 1:2]; m m[:, 1:2]]
+    beside = hcat(q, X[1, :], exp.(q))
+    lp = sum(abs2, blocks) / 2 + sum(sin.(rows)) + sum(beside[:, 1] .* beside[:, 2] .+ abs2.(beside[:, 3]))
+end
+@testset "a gradient through joined matrices" begin
+    X, q = [1.0 2.0 3.0; 0.5 -1.0 0.25], [0.1i + 0.2s for i in 1:3, s in 1:3]
+    p = Procedure(:evaluate; inputs = [:q => V], outputs = (:lp, :g),
+        body = [Call((:lp, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), (:q,))])
+    native = ad_value_and_gradient_kernel(density_of_joined, AutoEnzyme(); active = :q, want = :lp)
+    results = (zeros(3), zeros(3, 3))
+    same_as_julia(p, (q,), results; externals = (; slope = DeviceGradient(KernelCallee(density_of_joined; have = (:q,), want = :lp, bound = (; X)))),
+        ordinary = (; slope = q -> native(q, X)), named = false)
+    e = exp.(q)
+    @test results[2] ≈ e .^ 2 .* [2, 2, 1] .+ cos.(e) .* e .+ X[1, :] .+ 2 .* e .^ 2
 end
 # A child with a gradient that runs with Julia's own arrays, because it asks something itself. Its
 # `Symmetric` stays one for the kernel around.

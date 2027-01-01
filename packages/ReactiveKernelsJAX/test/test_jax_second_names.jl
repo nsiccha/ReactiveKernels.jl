@@ -485,9 +485,19 @@ end
     for spec in (jax_second_either, jax_second_returned, jax_second_hidden)
         @test occursin("shares, and `a` is read afterwards", refused(spec))
     end
-    @test occursin("takes a local name or a new array", refused(jax_second_views))
     @test occursin("`second_raised` writes its argument `x` in place", refused(jax_second_input))
     @test occursin("writes into `x`, which the kernel reads afterwards", refused(jax_second_given_back))
+end
+
+# The view gets a name of its own, through which `a` has the new entries.
+@testset "jax_source: a function writes into a view without a name" begin
+    source = jax_source(jax_second_views; want = :y)
+    if rk_jax_available()
+        x = [0.5, -1.0, 2.0]
+        @test rk_jax_evaluate(source, :kernel, (x,)).value == prepare(jax_second_views; want = :y)(x)
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
 end
 
 # A helper that names the fields as they are named, one that writes its first

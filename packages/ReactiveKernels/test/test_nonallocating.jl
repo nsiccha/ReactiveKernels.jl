@@ -448,8 +448,12 @@ const UNTYPED = @kernel port_untyped(f, x::Vector{Float64}, keep::Vector{Int}) =
 end
 end
 
-# Specialized on the function argument, which the caller only passes on.
+# Specialized on the function argument, which the caller only passes on. Julia 1.10
+# inlines the kernel here, and the `@allocated` of 1.12 does not.
 port_allocations(k, f::F, x, y) where {F} = (k(f, x, y); @allocated k(f, x, y))
+# The kernel compiled apart from its caller, on every version.
+port_allocations_apart(k, f::F, x, y) where {F} =
+    (k(f, x, y); @allocated @noinline k(f, x, y))
 
 # Composed children whose formals are not the caller's argument names. The
 # const binding shares the name of a formal, which shadows it in the child.
@@ -2498,6 +2502,16 @@ include(joinpath(@__DIR__, "fixtures", "input_check_anywhere.jl"))
 @testset "a non-allocating kernel's check can read any value" begin
     InputCheckAnywhere.input_check_everywhere(prepare_nonallocating)
 end
+include(joinpath(@__DIR__, "fixtures", "called_input_checks.jl"))
+@testset "a non-allocating kernel runs the input checks of its calls" begin
+    (; X, n, ts) = CalledInputChecks.data
+    for (spec, expected) in CalledInputChecks.kernels
+        reused = prepare_nonallocating(prepare(spec; want = :y), X, n, ts)
+        @test reused(X, n, ts) ≈ expected
+        @test_throws DimensionMismatch reused(X, n + 6, ts)
+        @test reused(X, n, ts) ≈ expected
+    end
+end
 
 function materialize_allocations(cache, bc)
     MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(), bc)
@@ -2609,13 +2623,14 @@ end
 end
 
 # Every method the step can take, an empty slot's and the fallbacks' included.
-@testset "a concatenation step of $n operands holds no run-time splat" for n in (32, 33, 40)
+@testset "a concatenation step of $n operands holds no run-time splat" for n in (2, 18, 32, 33, 40, 200)
     splats(types) = count(
         x -> Meta.isexpr(x, :call) && x.args[1] in (Core._apply_iterate, GlobalRef(Core, :_apply_iterate)),
         only(code_typed(MutatingFunctions.apply!!, types)).first.code)
     vectors = ntuple(i -> collect(i .+ (1.0:3.0)), n)
     strided = ntuple(i -> view(reshape(collect(i .+ (1.0:8.0)), 4, 2), 1:2:3, :), n)
     for (f, args) in ((hcat, vectors), (hcat, strided), (vcat, vectors), (vcat, strided),
+                      (ReactiveKernels._native_hcat, vectors), (ReactiveKernels._native_hcat, strided),
                       (ReactiveKernels._native_vcat, vectors))
         step, expected = ReactiveKernels._ConcatenateStep(f), f(args...)
         for cache in (nothing, fill!(similar(expected), NaN), similar(expected, 0, size(expected)[2:end]...))
@@ -2676,11 +2691,48 @@ end
     @test F.select_exp in called_ops(nested)
     @test F.select_exp in called_ops(by_exemplar)
     @test kernel_allocations(by_name, xs[2], keeps[2]) == 0
-    @test port_allocations(by_port, F.select_exp, xs[2], keeps[2]) == 0
-    @test port_allocations(nested, F.select_exp, xs[2], keeps[2]) == 0
-    @test port_allocations(by_exemplar, F.select_exp, xs[2], keeps[2]) == 0
+    for bytes in (port_allocations, port_allocations_apart)
+        @test bytes(by_port, F.select_exp, xs[2], keeps[2]) == 0
+        @test bytes(nested, F.select_exp, xs[2], keeps[2]) == 0
+        @test bytes(by_exemplar, F.select_exp, xs[2], keeps[2]) == 0
+    end
     # A port whose type does not name its function keeps the plain call.
     @test !(F.select_exp in called_ops(untyped))
     @test !(F.select_exp in called_ops(captured))
     @test port_allocations(captured, closure, xs[2], keeps[2]) > 0
+end
+
+module NamedElementTypes
+using ReactiveKernels
+@kernel zeroed(xs::Vector{Float64}) = begin
+    z::Vector{Float64} = zeros(eltype(xs), length(xs))
+    out::Float64 = sum(z .+ xs)
+    return out
+end
+@kernel looped(xs::Vector{Float64}, n::Int) = begin
+    path = scan(1:n; init = 0.0) do carry, i
+        cells = plate(xs) do x; x + carry; end
+        s = sum(abs2, cells) + cells[1]
+        (s / 1e6, s)
+    end
+    out::Float64 = sum(path)
+    return out
+end
+end
+
+# Julia 1.14 infers another type for a type that is an argument (`_type_value`). There
+# each of these made its array anew: the plate in the scan at every step.
+@testset "an array is reused where the program names its element type" begin
+    F = NamedElementTypes
+    xs = [1 / 3 + k / 7 for k in 1:100]
+    zeroed = prepare_nonallocating(F.zeroed, xs)
+    @test zeroed(xs) ≈ sum(xs)
+    @test kernel_allocations(zeroed, xs) == 0
+    looped = prepare_nonallocating(F.looped, xs, 50)
+    @test looped(xs, 50) ≈ prepare(F.looped)(xs, 50)
+    @test kernel_allocations(looped, xs, 100) == kernel_allocations(looped, xs, 50)
+    # A type in a loop's body holds no array that an earlier pass made; a vector may.
+    reached(x) = ReactiveKernels._body_reached!(Set{Int}(), x, Dict{Symbol,Any}(), Dict{Symbol,Any}())
+    @test isempty(reached(GlobalRef(Core, :Float64)))
+    @test !isempty(reached([1.0]))
 end

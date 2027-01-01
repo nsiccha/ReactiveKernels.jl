@@ -957,7 +957,7 @@ function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false, shared::Bool = f
         any(r -> any(v -> cid(v) == id, r.inputs), fused) && continue
         filter!(r -> r !== recipes[g], fused)
     end
-    _partial_subplan(p, p.have, p.want, fused)
+    _with_checks(_partial_subplan(p, p.have, p.want, fused), p.checks)
 end
 
 # The plan a target lowers its gathered row sums from: every plan of a native

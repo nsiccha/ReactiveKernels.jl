@@ -1,11 +1,17 @@
 # Reference-element vectors need an assignment bitmap as well as numerical
 # storage. Both are leaves of the loop/branch carry, so `isassigned` observes
 # the writes that actually ran. No Julia values are inspected to size a row.
+# `known_array` says that the array has the type `Array` in Julia too (`_jax_array_type`).
 mutable struct _JaxRowShape
     dims::Tuple{Vararg{Int}}
     stored::Bool
+    known_array::Bool
+    _JaxRowShape(dims, stored, known_array = true) = new(dims, stored, known_array)
 end
-struct _JaxRowView end
+# A view, or another shape, of the row `of`.
+struct _JaxRowView
+    of::_JaxRowShape
+end
 mutable struct _JaxSlotLayout
     scope::_JaxScope
     line::Int
@@ -17,11 +23,16 @@ struct _JaxDenseRows end
 _jax_slots(v::_PyVal) = v.origin isa _JaxSlotLayout
 _jax_carried_origin(v::_PyVal) = v.origin isa Union{_JaxSlotLayout,_JaxRowShape,_JaxRowView,_JaxDenseRows} ? v.origin : nothing
 _jax_row_metadata(v::_PyVal) = v.origin isa Union{_JaxRowShape,_JaxRowView}
+# Whether a vector of arrays holds the row that `v` is, or is a view of.
+_jax_stored_row(v::_PyVal) = v.origin isa _JaxRowShape ? v.origin.stored :
+    v.origin isa _JaxRowView && v.origin.of.stored
 Base.@nospecializeinfer function _jax_row_alias(@nospecialize(f), args, result)
     _jax_one_of(f, (view, Base.maybeview, reshape, vec, dropdims, transpose, adjoint)) &&
         !isempty(args) && _jax_row_metadata(first(args)) && _jax_is_array(result.T) ?
-        _jax_with_origin(result, _JaxRowView()) : result
+        _jax_with_origin(result, _JaxRowView(_jax_row_of(first(args).origin))) : result
 end
+_jax_row_of(o::_JaxRowShape) = o
+_jax_row_of(o::_JaxRowView) = o.of
 _jax_outer_rows(v::_PyVal) = _jax_slots(v) || v.origin isa _JaxDenseRows
 _jax_slot_data(v::_PyVal) = _py_atom(v.code) * "[0]"
 _jax_slot_mask(v::_PyVal) = _py_atom(v.code) * "[1]"
@@ -109,11 +120,22 @@ function _jax_slots_write!(ctx, lhs, target, row)
     end
 end
 
+# The buffers that a function is given, whose writes do not reach its caller. A write to
+# an array of numbers does (`_jax_writeback!`), also where its size is written out.
 function _jax_slots_inputs!(ctx, inputs)
-    layouts = [v.origin for v in inputs if _jax_slots(v) || _jax_row_metadata(v)]
+    layouts = [v.origin for v in inputs if _jax_slots(v)]
     isempty(layouts) && return
     frames = get!(IdDict{Any,Any}, ctx.mod.helper_names, :borrowed_slot_frames)
     frames[ctx.locals] = layouts
+end
+# In the function that is given it, a view of a row is an array like any other: what the
+# function writes, its caller hands on to the row. A row that a vector of arrays holds
+# keeps the note, and with it the refusal of a write.
+function _jax_given_views!(ctx)
+    for (n, v) in ctx.locals
+        v.origin isa _JaxRowView && !_jax_stored_row(v) &&
+            (ctx.locals[n] = _jax_with_origin(v, _jax_kept_array(v)))
+    end
 end
 
 # Rebinding one alias writes the same Julia vector. Branches and loops carry

@@ -241,13 +241,15 @@ end
 # A plain NamedTuple stores Float64 as a DataType, so a call through the
 # field infers Any. Keep the type itself in the field type. Both the recipe
 # and its inlined form read the original value with getfield. A type with
-# free variables cannot parameterize a concrete environment.
+# free variables cannot parameterize a concrete environment. `Core.Typeof(T)`
+# is `Type{T}` before Julia 1.14. From there on a read of a `Type{T}` field no
+# longer tells inference which type it is, and one of `Core.TypeEgal{T}` does.
 _constructor_type_binding(@nospecialize(x)) = x isa Type && !Base.has_free_typevars(x)
 
 Base.@nospecializeinfer function _constructor_environment(@nospecialize(captures::NamedTuple))
     fields = values(captures)
     _any_of(_constructor_type_binding, fields) || return captures
-    types = Any[_constructor_type_binding(x) ? Type{x} : typeof(x) for x in fields]
+    types = Any[_constructor_type_binding(x) ? Core.Typeof(x) : typeof(x) for x in fields]
     _kernel_new_instance(NamedTuple{keys(captures),Tuple{types...}}, fields)
 end
 
@@ -377,8 +379,13 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
         return _constructor_form(x.args[1].args[2], inputs, locals, mod, mode, captures)
     if Meta.isexpr(x, :call, 4) && x.args[1] === GlobalRef(@__MODULE__, :_kernel_source_function)
         f, source, quoted_scope = x.args[2], x.args[3], x.args[4]
-        if Meta.isexpr(f, :->, 2) && source isa QuoteNode && isequal(f, source.value) &&
-                quoted_scope isa QuoteNode && quoted_scope.value === mod
+        if Meta.isexpr(f, :->, 2) && source isa QuoteNode && Meta.isexpr(source.value, :->, 2) &&
+                quoted_scope isa QuoteNode && quoted_scope.value === mod &&
+                (_exact_equal(f, source.value) ||
+                 (!_has_macrocall(source.value) && _exact_equal(f, _statement_locals(source.value, mod))))
+            # The explicit locals protect the closure at the definition site.
+            # Build the same companion as an ordinary call, from authored source.
+            f = source.value
             _kernel_mentions_any(f, locals) && throw(_UnsupportedConstructor())
             if mode === :stage
                 _kernel_source_native_scope(f.args[2]) && throw(_UnsupportedConstructor())

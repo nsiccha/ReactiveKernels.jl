@@ -428,6 +428,99 @@ end
     end
     total = sum(event_terms)
 end
+@kernel indexed_reversed_choices(events, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        components = plate(axes(p, 2)) do k
+            cells = plate(eachindex(event)) do j
+                value = p[j,k]
+                event[j] ? log1p(-value) : log(value)
+            end
+            sum(cells)
+        end
+        sum(components)
+    end
+    total = sum(event_terms)
+    return total
+end
+
+# A prepared call may keep the loop in a separate plate program.
+visit_table_exprs(f, x) = nothing
+visit_table_exprs(f, x::ReactiveKernels._PlateProgram) = visit_table_exprs(f, x.ast)
+function visit_table_exprs(f, x::Expr)
+    x.head in (:quote, :inert) && return
+    f(x)
+    foreach(a -> visit_table_exprs(f, a), x.args)
+end
+
+function indexed_table_uses(ast)
+    tables = Set{Symbol}()
+    reads = Symbol[]
+    visit_table_exprs(ast) do x
+        if Meta.isexpr(x, :(=), 2) && Meta.isexpr(x.args[2], :call) &&
+                first(x.args[2].args) == GlobalRef(ReactiveKernels, :_indexed_map)
+            push!(tables, x.args[1])
+        elseif x.head === :ref && first(x.args) in tables
+            push!(reads, first(x.args))
+        end
+    end
+    tables, reads
+end
+
+@testset "both arms read their tables" begin
+    for (kernel, yes) in ((indexed_log_choices, true), (indexed_reversed_choices, false))
+        reader = prepare(kernel)
+        # A table can be filled and never read. Check the reads themselves.
+        tables, reads = indexed_table_uses(reader.ast)
+        @test length(tables) == 2
+        @test !isempty(reads)
+        @test Set(reads) == tables
+
+        p = reshape([0.25, 0.75, 0.5], 3, 1)
+        invalid = reshape([-0.25, 1.25, 0.5], 3, 1)
+        @test reader(fill(Bool[], 20), invalid) == 0.0
+        for n in (59, 60)
+            rows = [fill(Bool[yes, !yes, yes], 19); fill(Bool[yes], n - 57)]
+            @test reader(rows, p) ≈ 19 * (2log(0.25) + log(0.5)) + (n - 57) * log(0.25)
+            inactive = [fill(Bool[!yes, yes], n ÷ 2); [fill(!yes, n % 2)]]
+            @test reader(inactive, invalid) ≈ n * log(1.25)
+            long = Bool[!yes, yes, yes, yes]
+            bad = fill(Bool[yes], n - 4)
+            @test_throws BoundsError reader([[long]; bad], invalid)
+            @test_throws DomainError reader([bad; [long]], invalid)
+        end
+    end
+end
+
+@testset "an arm read needs the same assignment and guard with no earlier effect" begin
+    for which in (:same, :copy, :guard, :effect), i in (2, 3)
+        child = :(v = let a = x; log1p(-a) end)
+        arm = Expr(:block, LineNumberNode(1), child, :v)
+        which === :effect && insert!(arm.args, 2, :(touch!()))
+        rhs = Expr(:if, :condition, :x, :x)
+        rhs.args[i] = arm
+        parent = Expr(:(=), :value, rhs)
+        fast = Expr(:if, rhs.args...)
+        fast.args[5-i] = :from_table
+        entry = :(table[j])
+        guard(x) = Expr(:call, GlobalRef(Core, :isa), x, :(Union{Float32,Float64}))
+        replacement(s, x, value) = Expr(:(=), s.args[1], Expr(:if, guard(x), value, s.args[2]))
+        key = which === :copy ? deepcopy(child) : child
+        transformed = IdDict(parent => fast, key => entry)
+        replacements = IdDict(parent => replacement(parent, :x, fast),
+                              key => replacement(key, which === :guard ? :y : :x, entry))
+        original = deepcopy(rhs)
+        ReactiveKernels._indexed_arm_reads!(transformed, replacements)
+        branch = replacements[parent].args[2]
+        @test branch.args[3] === rhs && isequal(rhs, original)
+        @test branch.args[2] === transformed[parent]
+        if which === :same
+            @test branch.args[2].args[i].args[2].args[2] === entry
+        else
+            @test branch.args[2].args[i] === arm
+        end
+    end
+end
+
 # The number of table entries that a call fills, counted on the program itself:
 # each table is made by a call of `_indexed_map` with the part it covers.
 const FILLS = Int[]
@@ -611,6 +704,272 @@ end
         @test reader([true; falses(m - 1)], fill(event, m), weights, p) ≈ one
         @test_throws DimensionMismatch reader(fill(true, m), fill(event, m), weights, p)
     end
+end
+
+# A retained plate can receive the count and the table buffers as arguments.
+# Resolve those arguments on a copy for inspection. A program may stay where a
+# plate only asks for the types of its cells (`_plate_moves_no_whole`), which
+# never runs it, but none may still be called.
+calls_program(x) = x isa Expr && x.head !== :quote &&
+    (x.head === :call && first(x.args) isa ReactiveKernels._PlateProgram || any(calls_program, x.args))
+function table_body(k)
+    body = ReactiveKernels._inline_plate_programs(k.ast;
+        expand = (node, call, declared) -> ReactiveKernels._inline_plate_program(call, declared))
+    @test !calls_program(body)
+    body
+end
+
+function bound_counts(k)
+    counts = Any[]
+    comparisons = 0
+    ReactiveKernels._index_run_visit(table_body(k)) do x
+        ReactiveKernels._index_run_call(x, GlobalRef(Base, :>=), 2) || return
+        comparisons += 1
+        slot = ReactiveKernels._constant_slot(x.args[2])
+        slot === nothing || push!(counts, k.constants[slot])
+    end
+    @test comparisons > 0
+    counts
+end
+counts_rows(k) = occursin("indexed_reads#", sprint(show, code_expr(k; cells=true)))
+
+# On a new non-allocating reader each table slot starts empty. After one
+# call only the tables that were filled have a buffer.
+function table_buffer_sizes(k)
+    definitions = ReactiveKernels._nonalloc_table_definitions(table_body(k))
+    sizes = Int[]
+    for expr in values(definitions)
+        ReactiveKernels._index_run_call(expr, GlobalRef(ReactiveKernels, :_indexed_map), 3) ||
+            continue
+        slot = ReactiveKernels._cache_slot(definitions[expr.args[4]])
+        buffer = k.caches[slot][]
+        push!(sizes, buffer === nothing ? 0 : length(buffer))
+    end
+    sizes
+end
+
+@kernel cheap_column(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? value : -value
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+
+# Preparation caches `log(size + m)`, and the plate then drops its operand `n`.
+# The count stays, although no recipe reads it. The program still reads `n`.
+@kernel column_beside_sizes(events::Vector{Vector{Bool}}, sizes::Vector{Float64}, n::Int,
+                            p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    shifted = plate(sizes, Ref(n), Ref(p)) do size, m, q
+        weight = log(size + m)
+        weight * q[1, 1]
+    end
+    total = sum(terms) + sum(shifted) + n * p[1, 1]
+end
+@kernel column_of_any_rows(events, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+
+@testset "A later binding computes only the count of its rows" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    rows(n) = push!([Bool[isodd(i >> j) for j in 0:4] for i in 1:19],
+                    Bool[false, false], Bool[j == 1 for j in 1:n])
+    cache = PreparationCache()
+    bind(events) = prepare!(cache, column_of_any_rows; bound=(; events))
+    original = bind(rows(2))
+    # Other row types keep the live counter, in a program of their own.
+    ranges = bind([view(row, :) for row in rows(3)])
+    @test counts_rows(ranges) && isempty(bound_counts(ranges))
+    @test length(ReactiveKernels._bound_constants(ranges.plan)) == 1
+    @test ranges.f !== original.f
+    @test ranges(p) ≈ reference(p[:, 2:2], rows(3), false)
+    k = bind(rows(3))
+    @test k.f === original.f
+    @test only(bound_counts(k)) === 100
+    # The inner-plate pass leaves a plan with distinct rows alone. The last
+    # part of a template's key is its signature, empty for such a plan.
+    entry = only(values(cache.bound))
+    @test length(entry.templates) == 2
+    @test all(key -> last(key.key) === (), keys(entry.templates))
+
+    # A bound integer equal to the count must not cost the template. The
+    # programs would still be shared, so the template itself is checked.
+    sizes = [1.0, 2.0, 3.0]
+    for first_n in (99, 7)
+        cache = PreparationCache()
+        beside(events, n) = prepare!(cache, column_beside_sizes; bound=(; events, sizes, n))
+        original = beside(rows(2), first_n)
+        @test only(values(only(values(cache.bound)).templates)) isa ReactiveKernels._BoundTemplate
+        kept = prepare_nonallocating(original, p)
+        for (n, m) in ((2, 99), (3, 99), (3, 100), (2, 7))
+            k = beside(rows(n), m)
+            reused = prepare_nonallocating(k, p)
+            @test k.f === original.f
+            @test reused.f === kept.f
+            @test only(bound_counts(k)) === only(bound_counts(reused)) === 97 + n
+            expected = reference(p[:, 2:2], rows(n), false) +
+                p[1, 1] * (sum(log.(sizes .+ m)) + m)
+            @test k(p) ≈ reused(p) ≈ expected
+        end
+    end
+
+    # A vectorized product is kept only if its table holds every constant of
+    # the plan, the count included.
+    batch = cat(p, 0.9 .* p; dims=3)
+    for (spec, extra) in ((one_column_choices, (;)), (column_beside_sizes, (; sizes, n=99))),
+        reuse in (false, true)
+
+        cache = PreparationCache()
+        for n in (2, 3)
+            k = prepare!(cache, spec; bound=(; events=rows(n), extra...))
+            @test vectorize(k; batched=:p, reuse)(batch) ≈ [k(p), k(0.9 .* p)]
+            @test length(k.rebinding.products) == 1
+        end
+    end
+end
+
+# The stored count reads the rows ahead of the plate, so the binding's own
+# program runs a check of the rows (`_partial_boundary`).
+checked_row_number(events, m) = (length(events) == m ||
+    throw(DimensionMismatch("$(length(events)) rows, not $m")); nothing)
+@kernel checked_choices(events::Vector{Vector{Bool}}, m::Int, p::Matrix{Float64}) = begin
+    terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(terms)
+end
+ReactiveKernels.input_check!(checked_choices, :events, checked_row_number, :events, :m)
+
+@testset "A check of the bound rows runs beside their stored count" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    rows(n) = push!([Bool[isodd(i >> j) for j in 0:4] for i in 1:19],
+                    Bool[false, false], Bool[j == 1 for j in 1:n])
+    cache = PreparationCache()
+    bind(events; number...) = prepare!(cache, checked_choices; bound=(; events, number...))
+    # The first binding, before the cache holds a program, and later ones.
+    @test_throws DimensionMismatch bind(rows(2); m=20)
+    for n in (2, 3)
+        k = bind(rows(n); m=21)
+        @test only(bound_counts(k)) === 97 + n
+        @test k(p) ≈ reference(p[:, 2:2], rows(n), false)
+        @test_throws DimensionMismatch bind(rows(n); m=20)
+        @test_throws DimensionMismatch bind(rows(n)[1:20]; m=21)
+    end
+    # Without the number the binding cannot check its rows, so each call does.
+    for n in (2, 3)
+        k = bind(rows(n))
+        for reader in (k, prepare_nonallocating(k, 21, p))
+            @test only(bound_counts(reader)) === 97 + n
+            @test reader(21, p) ≈ reference(p[:, 2:2], rows(n), false)
+            @test_throws DimensionMismatch reader(20, p)
+        end
+    end
+end
+
+@testset "A fixed column counts the bound rows once per binding" begin
+    p = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:5, k in 1:2]
+    cache = PreparationCache()
+    bind(events) = prepare!(cache, one_column_choices; bound=(; events))
+    # Keep both the types and the number of distinct rows fixed. Only the
+    # length of the last row moves us across the cutoff of 20 * 5 reads.
+    full(m) = [Bool[isodd(i >> j) for j in 0:4] for i in 1:m]
+    rows(n) = push!(full(19), Bool[false, false], Bool[j == 1 for j in 1:n])
+    a, b = rows(2), rows(3)
+    original = bind(a)
+    kept = prepare_nonallocating(original, p)
+    for (events, total) in ((a, 99), (b, 100), (a, 99), (rows(4), 101))
+        k = bind(events)
+        reused = prepare_nonallocating(k, p)
+        @test k.f === original.f
+        @test reused.f === kept.f
+        expected, slope = reference_gradient(p[:, 2:2], events, false)
+        for reader in (k, reused)
+            @test only(bound_counts(reader)) === total
+            @test !counts_rows(reader)
+            @test ReactiveKernels._indexed_data_safe((reader.constants, p))
+            @test table_depths!(Int[], reader.ast) == [0, 0]
+            @test reader(p) ≈ expected
+        end
+        @test filled_entries(k, p)[2] == (total >= 100 ? 10 : 0)
+        @test filled_entries(k, vcat(p, p[1:1, :]))[2] == 0
+        ad = prepare_ad(k, backend, p; active=:p)
+        actual, gradient = ad_value_and_gradient(ad, p)
+        @test actual ≈ expected
+        @test gradient ≈ hcat(zero(slope), slope)
+        @test only(bound_counts(original)) === only(bound_counts(kept)) === 99
+        @test original(p) ≈ reference(p[:, 2:2], a, false)
+        @test kept(p) ≈ original(p)
+    end
+    @test nodes(original.ast) == nodes(bind(full(25)).ast)
+    # Multiplicity affects the value and slope. Only the representatives
+    # contribute to the table decision, including exactly at the cutoff.
+    for n in (19, 20, 25)
+        events = [Bool[isodd(mod(i, n) >> j) for j in 0:4] for i in 0:3n-1]
+        grouped = bind(events)
+        reused = prepare_nonallocating(grouped, p)
+        value, slope = reference_gradient(p[:, 2:2], events, false)
+        for reader in (grouped, reused)
+            @test only(bound_counts(reader)) === 5n
+            @test !counts_rows(reader)
+            @test ReactiveKernels._indexed_data_safe((reader.constants, p))
+            @test reader(p) ≈ value
+        end
+        @test filled_entries(grouped, p)[2] == (n < 20 ? 0 : 10)
+        @test table_buffer_sizes(reused) == (n < 20 ? [0, 0] : [5, 5])
+        for reader in (grouped, reused)
+            ad = prepare_ad(reader, backend, p; active=:p)
+            @test ad_gradient(ad, p) ≈ hcat(zero(slope), slope)
+        end
+    end
+    @test_throws BoundsError bind(b)(p[:, 1:1])
+    bad = copy(p)
+    bad[1, 2] = -1.0
+    @test_throws DomainError bind(b)(bad)
+    for data in (Vector{Bool}[], [Bool[]])
+        @test filled_entries(bind(data), p[:, 1:1]) == (0.0, 0)
+    end
+    @test ReactiveKernels._indexed_row_total(Vector{Vector{Bool}}(undef, 2)) === nothing
+    # A zero-size element lets the total overflow with no large allocation.
+    huge = Vector{Nothing}(undef, typemax(Int) ÷ 2 + 1)
+    @test ReactiveKernels._indexed_row_total([huge, huge]) === nothing
+
+    # A live column extent or an unbound outer domain keeps the original
+    # counter and adds no bound value. The same holds for a live weight row.
+    both = prepare(indexed_log_choices; bound=(; events=b))
+    weighted = prepare(weighted_column; bound=(; events=b))
+    for reader in (prepare(one_column_choices), both, prepare_nonallocating(both, p), weighted)
+        @test counts_rows(reader)
+        @test isempty(bound_counts(reader))
+        @test !any(r -> r.source isa ReactiveKernels._IndexedRowTotal, reader.plan.recipes)
+    end
+    @test filled_entries(both, p)[2] == 2length(p)
+    cheap = prepare(cheap_column; bound=(; events=b))
+    @test !any(r -> r.source isa ReactiveKernels._IndexedRowTotal, cheap.plan.recipes)
+    @test isempty(table_depths!(Int[], cheap.ast))
+    weights = [ones(length(row)) for row in b]
+    pop!(weights[end])
+    @test_throws DimensionMismatch weighted(weights, p)
 end
 
 end
