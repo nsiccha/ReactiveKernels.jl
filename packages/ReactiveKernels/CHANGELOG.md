@@ -33,7 +33,7 @@ are recorded in the git history only.
   - The slot handed on the storage of an array that such a number still held, and the
     next array overwrote it. This needed no question about a type.
   - A result of a launch or a `Vector` of such numbers from `prepare_nonallocating`, also one
-    with `missing` in it, still held the slot's array, so several items got the values of the
+    with `missing` or with lists in it, still held the slot's array, so several items got the values of the
     last one. The array of such a number that the slots keep could be overwritten by the next
     launch while that launch read it. Such a method now runs on Julia's own arrays, from the
     start where a step can keep state.

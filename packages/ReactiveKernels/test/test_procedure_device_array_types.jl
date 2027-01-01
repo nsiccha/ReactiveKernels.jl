@@ -770,6 +770,28 @@ end
         end
     end
 end
+# Within a list of lists: only a method for one item gives one. Each result is looked at before the next
+# call, which writes over it.
+@kernel gives_lists(q::V) = begin; out::Vector{Vector{Untyped}} = [[Untyped((j * k) .* q) for k in 1:2] for j in 1:2]; end
+@kernel gives_plain_lists(q::V) = begin; out::Vector{V} = [k .* q for k in 1:2]; end
+@kernel gives_matrix(q::V) = begin; out::Matrix{Untyped} = [Untyped((j * k) .* q) for k in 1:2, j in 1:2]; end
+inner(x) = x isa Untyped ? copy(x.c) : x isa V ? copy(x) : map(inner, x)
+@testset "A list of lists with numbers that hold an array: $T" for (k, T, value) in (
+        (gives_lists, Vector{Vector{Untyped}}, q -> [[q, 2 .* q], [2 .* q, 4 .* q]]), (gives_plain_lists, Vector{V}, q -> [q, 2 .* q]),
+        (gives_matrix, Matrix{Untyped}, q -> [(j * k) .* q for k in 1:2, j in 1:2]))
+    with_state([Call(:out, KernelCallee(k), (:q,))], (:out,), (; out = T)) do p, rest, ran
+        one = prepare_nonallocating(p)
+        isempty(rest) || ran()
+        for q in eachcol(Q)
+            result = one(collect(q), rest...)
+            @test inner(result) == value(q)
+            @test in_julia(result)
+            isempty(rest) || ran(1)
+        end
+        # Without such a number the arrays stay in the method's storage.
+        T === Vector{V} && isempty(rest) && @test !occursin("Julia's own arrays", sprint(show, one))
+    end
+end
 @testset "A later step asks for the type of an array in a number" begin
     steps = [Call(:made, KernelCallee(gives_number), (:q,)), Call(:later, KernelCallee(makes_another), (:q,)), Call(:out, KernelCallee(asks_given), (:made, :later))]
     with_state(steps, (:out,), (; made = Untyped, later = V, out = Float64)) do p, rest, ran
