@@ -523,10 +523,12 @@ end
 # proven pure while this package measured its own coverage: its plates kept the
 # work that purity lets them share, and a least-squares plate lost its bound
 # statistics (snag `rk-0-2-69-loses-1117c95c`). The location names no authored
-# line, so a count of it would say nothing.
+# line, so a count of it would say nothing. From Julia 1.14 on a method without
+# a line gets that of the macro call, so the empty one is written out.
 macro _custom_generated(generator, definition)
     Base.remove_linenums!(definition)
     pushfirst!(definition.args[2].args,
+        LineNumberNode(0, :none),
         Expr(:meta, :generated_only),
         Expr(:meta, :generated, getfield(__module__, generator)))
     esc(definition)
@@ -538,7 +540,12 @@ end
 # nothing but call another function, so that coverage of this package does not
 # change which kernels are proven pure.
 macro _without_location(definition)
-    esc(Base.remove_linenums!(definition))
+    method = Base.remove_linenums!(definition)
+    while Meta.isexpr(method, :macrocall)  # `@inline f(x) = …`
+        method = method.args[end]
+    end
+    method.args[2] = Expr(:block, LineNumberNode(0, :none), method.args[2])
+    esc(definition)
 end
 
 # Whether this runs in a generated function's generator, where Julia refuses a

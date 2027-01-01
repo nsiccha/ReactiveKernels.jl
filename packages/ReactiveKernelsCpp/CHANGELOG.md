@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.35
+
+- On Julia 1.14, `cpp_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  the C++ returns status 1 or throws. Before, it filled the slice. On earlier versions nothing changes.
+
 ## 0.1.34
 
 - `cpp_data_split` stores each distinct row once when row-wise steps follow a

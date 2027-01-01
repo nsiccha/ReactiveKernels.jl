@@ -1,11 +1,18 @@
 # Changelog
 
-## 0.1.22
+## 0.1.23
 
 - Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
   `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
   a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
   of a matrix are still refused while such a package is loaded.
+
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
 
 ## 0.1.21
 
