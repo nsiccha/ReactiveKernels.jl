@@ -67,7 +67,7 @@ An item needs room for what one pass of a loop makes and for what later passes r
 storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)
 ```
 
-Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. So it does if two arguments are one array on one path only and results or storage depend on that. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
+Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. So it does if results or storage depend on two arguments being one array on one path only. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
 
 ## State that stays between launches
 
@@ -91,7 +91,7 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `storage_needed`, `storage_bound` and `prepare_device`, and give `launch!` device arrays. Storage measured without `to` can be too small for a card.
+Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `storage_needed`, `storage_bound` and `prepare_device`, and give `launch!` device arrays. Without `to`, the storage can be too small.
 
 With ordinary arrays, `launch!(CPU(), many, failures, results, inputs)` runs Julia on KernelAbstractions 0.9. On 0.10 it compiles an OpenCL kernel and runs it on the CPU with PoCL. Check GPU support separately.
 
