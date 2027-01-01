@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.25
+## 0.1.28
 
 - `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
   BayesianRegressionModels get the effect of a group in every row,
@@ -9,6 +9,35 @@
   with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
 - It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
   `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+
+## 0.1.27
+
+- A statement that depends on data alone may make an array with dots and then write into it,
+  as in `x = 2 .* y; x[1] += 1`. `gradient_kernel` refused it with "writes into an array
+  it is given".
+- A loop may take its number of passes from a statement that also adds up the input of
+  the gradient, if the number itself depends on data alone.
+- The documentation of `gradient_kernel` says where an infinite or `NaN` multiplier behind a
+  loop gives `NaN` for an entry that no pass reads, and how to write the loop instead.
+- Where `gradient_kernel` refuses a function because it cannot read it, for a `while` loop, a `try` or a
+  call of C, the error now says what to write instead: keep the function as it is inside a
+  `scalar_derivative_rule`, or a `derivative_rule` for arrays, or call Julia's own function if one does the
+  same. The latter also helps where a function with a whole number as its result "may hand out the bits of
+  a number". Since 0.1.18 such a function is refused also if it has a `==` by which it equals one of
+  Julia's, such as `sign` or `length`. Before, it was taken for that one.
+
+## 0.1.26
+
+- On Julia 1.14.0-rc2, `gradient_kernel` refused kernels that call `rk_cholesky_lower`,
+  and some with a `scan`, with "its code could not be read (MethodError: Cannot
+  `convert` an object of type ...)". It now reads that code as on earlier versions.
+
+## 0.1.25
+
+- **Fixed, wrong gradient without an error:** before Julia 1.14, `gradient_kernel` refuses a chain such as
+  `(k += 1) < 2k - 1 < 9`, whose first operand sets or writes. Julia computes the second operand first there,
+  and the gradient computed the first one first. Set the name on a line of its own. From 1.14 on Julia
+  begins with the first operand, and the gradient takes the chain.
 
 ## 0.1.24
 

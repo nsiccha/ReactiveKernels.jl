@@ -22,6 +22,8 @@ const native_mul = RK._native_mul
 # work out all the places in `q` in every call, in a new array, and this looks into the part instead.
 const readonly_gather = RK._readonly_gather
 is_a_view(f) = f === view || f === readonly_gather
+# What computes a dot of a kernel's own. It gives what `Base.materialize` gives.
+const native_materialize = RK._native_broadcast_materialize
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =

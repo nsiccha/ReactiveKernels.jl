@@ -4,6 +4,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 import Enzyme, MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module SetInAnExpression
 using ReactiveKernels, LinearAlgebra
@@ -19,7 +20,7 @@ function read_with(line)
     plain = Core.eval(SetInAnExpression, :((q, y) -> $(deepcopy(ex))))
     Core.eval(SetInAnExpression, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
 end
-bytes_of_a_read(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
+bytes_of_a_read(f, q, y) = kept_bytes(f, q, y)
 function check_read((kernel, plain), inputs; bytes = 0)
     g = gradient_kernel(kernel; active = :q, want = :lp)
     ours, enzyme = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
@@ -94,6 +95,8 @@ end
 @testset "a name set in an expression, refused: $line" for (line, why) in [
         # An operand in the middle of a chain stands in two comparisons, and Julia computes it once.
         "k = 1; s = 1 < (k += 1) < 5 ? q[1] : q[2]; s * k" => "sets or writes in its middle", "k = 1; s = 0 < (k += 1) < (k += 1) < 9 ? q[1] : q[2]; s * k" => "sets or writes in its middle",
+        # Before 1.14 Julia computes the second operand of a chain ahead of the first.
+        (VERSION < v"1.14-" ? ["k = 1; s = (k += 1) < 2k - 1 < 9 ? q[1] : q[2]; s * k" => "sets or writes at its start"] : [])...,
         "k = 0; s = 0.0; for i in 1:2; s += 0 < (k += 1) < 3 ? q[1] : q[2]; end; s * q[k]" => "sets or writes in its middle", "k = 0; s = sum(product, zip((k += 1; q), q)); s * k" => "sets or writes what the `sum` runs over",
         "k = 0; let k = (k += 1; 5); end; q[k + 1]" => "whose head sets `k` of the outside", "k = 0; s = 0.0; for j in 1:3; let k = (k += 1; 2); s += q[k]; end; end; s * k" => "whose head sets `k` of the outside",
         "x = copy(q); s = x[(x .= y[1] .* x; 1)]; s * sum(x)" => "stands before the write as an operand",
@@ -110,7 +113,9 @@ end
         "k = 2.0; let k; k * q[1]; end" => "is read before it is set"]
     @test_throws why Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
 end
-@testset "a name set on a line of its own" for line in ["k = 1; k += 1; s = 1 < k < 5 ? q[1] : q[2]; s * k", "k = 0; k += 1; s = sum(product, zip(q, q)); s * k", "k = 0; k += 1; let k = 5; end; q[k + 1]",
+@testset "a name set on a line of its own" for line in [# From 1.14 on Julia begins a chain with its first operand, and a name in the middle has no value to compute first.
+        (VERSION >= v"1.14-" ? ["k = 1; s = (k += 1) < 2k - 1 < 9 ? q[1] : q[2]; s * k"] : [])..., "k = 1; s = (k += 1) < k < 9 ? q[1] : q[2]; s * k", "k = 1; s = 0 < k < (k += 1) ? q[1] : q[2]; s * k",
+        "k = 1; k += 1; s = 1 < k < 5 ? q[1] : q[2]; s * k", "k = 0; k += 1; s = sum(product, zip(q, q)); s * k", "k = 0; k += 1; let k = 5; end; q[k + 1]",
         "x = copy(q); z = copy(y); z[1] += 1.0; x[1] += q[2]; sum(x) * z[1]", "x = copy(q); x .*= 2.0; x[1] = q[3]; sum(x)", "x = copy(q[1:3]); x .*= 2.0; s = 0.0; for (v, w) in zip(x, y); s += v * w; end; s",
         "z = copy(y); z[1] += 1.0; s = sum(abs2, q; init = 0.0); s * z[1]",
         # The write goes into the array that had the name, and nothing shows it then.

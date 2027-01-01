@@ -117,7 +117,7 @@ function own_data_in(T, found = Any[])
     T isa Core.TypeofVararg && return own_data_in(isdefined(T, :T) ? T.T : Any, found)
     T isa Type && !(T <: Type) || return found
     named = Base.unwrap_unionall(T)
-    of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || T in found ? found : push!(found, T)
+    of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || is_among(T, found) ? found : push!(found, T)
     # `Union{A{T},B{T}} where T`: each part with its own `where`.
     named isa Union && return (own_data_in(Base.rewrap_unionall(named.a, T), found); own_data_in(Base.rewrap_unionall(named.b, T), found))
     named isa DataType || return found
@@ -248,7 +248,7 @@ end
 # One for each place in `T` where `F` stands.
 function entries_for!(found, F, T)
     T === F && return push!(found, Any)
-    has_parameters(T) || return T isa Type && F in named_in(T) ? push!(found, Any) : found
+    has_parameters(T) || return T isa Type && is_among(F, named_in(T)) ? push!(found, Any) : found
     over, own = T <: Base.Generator && length(T.parameters) == 2 ? T.parameters : T <: Base.Iterators.Filter && length(T.parameters) == 2 ? reverse(collect(T.parameters)) : (nothing, nothing)
     own === F && over isa Type && return entries_for!(push!(found, entry_type(over)), F, over)
     foreach(X -> entries_for!(found, F, X), parameters_of(T))
@@ -939,6 +939,8 @@ function call_writes(f, types, given, veiled, T, asked)
     asked.meets === nothing || any(X -> any(P -> can_come_from(X, P), asked.meets.open), types) && met!(asked)
     veiled = Bool[v && leaves_open(X, asked) for (v, X) in zip(veiled, types)]
     any(given) || return false, false, false, leaves_open(T, asked) && makes_veiled(types, given, veiled, asked)
+    # In a kernel's own code the core computes the dots, and asks for the same array.
+    f === native_materialize && return call_writes(Base.materialize, Any[typeof(Base.materialize); types[2:end]], given, veiled, T, asked)
     types[1] <: Core.OpaqueClosure && return not_known(asked, " hands an array it is given to a function that is not known")
     # With the real types Julia picks the methods that run, such as one that a package has for its own array.
     k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && (given[k] || !veiled[k]) && stand_in(types[k], asked) != [], eachindex(types))

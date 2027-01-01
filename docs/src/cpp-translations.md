@@ -161,11 +161,11 @@ bindings keep their scopes, and an assignment expression returns its original
 right-hand side. Local declarations in a `while` condition are not translated
 yet.
 
-A conditional opens no scope, so a local first assigned in its arms is defined
-after it (0.1.533 and later). When every arm that completes assigns it one
-type, it is declared before the conditional. Reading it after a conditional
-that leaves it unassigned on some path, where Julia raises `UndefVarError`, or
-whose arms assign it different types, raises `CppEmissionError`.
+A conditional opens no scope, so a local that every completing arm assigns one
+type is defined after it. So is an outer local that a `while true` loop assigns
+on every path to a `break` (ReactiveKernelsCpp 0.1.39+). Reading one that some
+path leaves unassigned, where Julia raises `UndefVarError`, or that gets
+different types, raises `CppEmissionError`.
 
 Assigning an array to a local rebinds the local, as in Julia (0.1.533 and
 later). A local that holds an owned array and is assigned a borrowed input

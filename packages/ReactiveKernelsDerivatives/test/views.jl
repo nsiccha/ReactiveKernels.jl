@@ -5,6 +5,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module ViewKernels
 using ReactiveKernels
@@ -309,7 +310,7 @@ views_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     (at(h) - at(-h)) / 2h
 end
 views_near(a, b, tolerance) = all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
-views_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+views_bytes(f, args) = kept_bytes(f, args...)
 
 @testset "views: kernel $k, in $active" for (k, (kernel, active, inputs)) in enumerate(VIEWS)
     g = gradient_kernel(kernel; active, want = :lp)

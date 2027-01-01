@@ -769,7 +769,11 @@ function reads_active(b::Builder, a, seen = Set{Symbol}())
     s isa Statement && any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex, ndims, common_length)) &&
         return any(x -> size_reads_active(b, x, seen), s.args)
     s isa Statement && return any(x -> reads_active(b, x, seen), s.args)
-    any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
+    everything() = any(x -> haskey(b.types, x) && reads_active(b, x, seen), names_read((s,)))
+    s isa Region || return everything()
+    any(k -> reads_active(b, s.results[k], seen), findall(==(a), s.names)) && return true
+    # What is written into an array does not show in the step that made it.
+    !isdisjoint(stored_arrays(s.steps), seen) && everything()
 end
 # The size of what these give follows from the sizes of the arrays they read. A number beside
 # them is a value.
