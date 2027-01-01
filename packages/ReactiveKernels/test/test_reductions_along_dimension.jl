@@ -206,6 +206,39 @@ end
     s = sum(abs2, X .- m; dims = 2)
     total = sum(sin, s)
 end
+# X and the offset have the same size, and on later calls either can be one row, one column or one entry.
+with_singletons(A) = (A, A[1:min(1, end), :], A[:, 1:min(1, end)], A[1:min(1, end), 1:min(1, end)])
+@testset "squared differences from a full matrix along dimension $d" for (d, spec) in ((1, matrix_total_1), (2, matrix_total_2))
+    full(n, k) = ([sin(i * j) for i in 1:n, j in 1:k], [cos(i + 2j) for i in 1:n, j in 1:k])
+    p = prepare(spec; want = :s)
+    q = prepare_nonallocating(spec, full(10, 5)...; want = :s)
+    for n in (0, 1, 2, 5, 15, 16, 17, 40, 1024, 1025), k in (0, 1, 5, 29)
+        X, m = full(n, k)
+        for x in with_singletons(X), offset in with_singletons(m)
+            expected = sum(abs2, x .- offset; dims = d)
+            @test same_square_sums(p(x, offset), expected)
+            @test same_square_sums(q(x, offset), expected)
+            @test value_bytes(q, (x, offset)) == 0
+        end
+    end
+    X, m = full(23, 6)
+    for bad in (m[1:22, :], m[:, 1:5])
+        @test_throws DimensionMismatch p(X, bad)
+        @test_throws DimensionMismatch q(X, bad)
+    end
+end
+@testset "squared differences from a vector along dimension $d" for (d, spec) in ((1, vector_total_1), (2, vector_total_2))
+    p = prepare(spec; want = :s)
+    q = prepare_nonallocating(spec, ones(10, 5), ones(10); want = :s)
+    for n in (1, 2, 16, 17, 40, 1025), k in (0, 1, 5, 29)
+        for x in with_singletons([sin(i * j) for i in 1:n, j in 1:k]), offset in (cos.(1:n), [0.3])
+            expected = sum(abs2, x .- offset; dims = d)
+            @test same_square_sums(p(x, offset), expected)
+            @test same_square_sums(q(x, offset), expected)
+            @test value_bytes(q, (x, offset)) == 0
+        end
+    end
+end
 # The slopes are checked with either Enzyme, the bytes with its `dogfood` line and own library.
 const ENZYME_REPAIRED = isdefined(Enzyme, :dogfood_libenzyme) && Enzyme.dogfood_libenzyme().matches
 gradient_bytes(ad::A, g, args::T) where {A,T} =
@@ -215,19 +248,26 @@ gradient_bytes(ad::A, g, args::T) where {A,T} =
 # check. The `dogfood` line has to give every gradient.
 stops_in_registered(e, d) = d == 1 && !isdefined(Enzyme, :require_dogfood_repairs) &&
     e isa Enzyme.Compiler.EnzymeRuntimeActivityError
-@testset "gradient of squared differences along dimension $d, $name" for (name, spec, d, m) in (
-        ("a vector", vector_total_1, 1, cos.(1:17)),
-        ("a vector", vector_total_2, 2, cos.(1:17)),
-        ("one row", matrix_total_1, 1, [cos(j) for _ in 1:1, j in 1:5]),
-        ("one row", matrix_total_2, 2, [cos(j) for _ in 1:1, j in 1:5]),
-        ("a full matrix", matrix_total_1, 1, [cos(i + 2j) for i in 1:17, j in 1:5]),
-        ("a full matrix", matrix_total_2, 2, [cos(i + 2j) for i in 1:17, j in 1:5]))
-    X = [sin(i * j) for i in 1:17, j in 1:5]
+# An entry that stands for several entries collects their slopes.
+function collected_slopes(a, slopes)
+    a isa Vector && return vec(sum(slopes; dims = 2))
+    sum(slopes; dims = Tuple(i for i in 1:2 if size(a, i) != size(slopes, i)))
+end
+const MATRIX = [sin(i * j) for i in 1:17, j in 1:5]
+const OFFSETS = [cos(i + 2j) for i in 1:17, j in 1:5]
+@testset "gradient of squared differences along dimension $d, $name" for (name, X, m) in (
+            ("a vector", MATRIX, cos.(1:17)),
+            ("one row", MATRIX, [cos(j) for _ in 1:1, j in 1:5]),
+            ("one column", MATRIX, reshape(cos.(1:17), 17, 1)),
+            ("a full matrix", MATRIX, OFFSETS),
+            ("one row minus a full matrix", MATRIX[1:1, :], OFFSETS),
+            ("one column minus a full matrix", MATRIX[:, 1:1], OFFSETS),
+            ("one row minus a vector", MATRIX[1:1, :], cos.(1:17))), d in (1, 2)
+    spec = m isa Vector ? (vector_total_1, vector_total_2)[d] : (matrix_total_1, matrix_total_2)[d]
     D = X .- m
     s = sum(abs2, D; dims = d)
-    dX = 2 .* D .* cos.(s)
-    # An entry of `m` that stands for several entries collects their slopes.
-    dm = m isa Vector ? -vec(sum(dX; dims = 2)) : size(m) == size(X) ? -dX : -sum(dX; dims = 1)
+    slopes = 2 .* D .* cos.(s)
+    dX, dm = collected_slopes(X, slopes), -collected_slopes(m, slopes)
     k = prepare_nonallocating(spec, X, m; want = :total)
     for (active, slope) in ((:X, dX), (:m, dm))
         ad = prepare_ad(k, AutoEnzyme(), X, m; active)
