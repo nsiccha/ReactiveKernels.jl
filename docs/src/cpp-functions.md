@@ -93,7 +93,11 @@ A `Symbol` that a run-time operation reads is its name, as Julia prints it
 `[:x, :group, :axis]` a data check holds, is a vector of those names. An
 element read at a run-time position can be passed to helpers that declare
 `::Symbol` and interpolated into an error message, which the exception
-runtime prints as Julia does.
+runtime prints as Julia does. Comparisons such as `t.mode === :plain` and
+`t.mode == :plain` compare the names. As in Julia, a `Symbol` never equals a
+string, even with the same text. Before ReactiveKernelsCpp 0.1.34, `===`
+with a literal `Symbol` could give `false` where Julia gives `true`, and `==`
+with a string could give `true`.
 
 ## Messages written as calls
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.34
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` was right. Two such `Symbol`s can now be
+  compared by `===` too. Print the C++ again with `cpp_source` to get the repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
+
 ## 0.1.33
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
