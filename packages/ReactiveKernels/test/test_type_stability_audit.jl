@@ -121,7 +121,9 @@ end
         @test !isempty(stored)
         @test all(i -> any(frame -> frame.name === makes, ReactiveKernels._code_frames(ci, i)),
                   stored)
-        @test all(i -> ReactiveKernels._code_julia_private(ci, i), stored)
+        readers = ReactiveKernels._code_unstable_readers(ci, ReactiveKernels._code_returning(ci))
+        @test all(i -> !isempty(readers[i]) &&
+                       ReactiveKernels._code_julia_private(ci, i, readers[i]), stored)
         @test isempty(audit(f, (Vector{Float64},)))
     end
     @test J.duplicate([1.0, 2.0]) == 3.0

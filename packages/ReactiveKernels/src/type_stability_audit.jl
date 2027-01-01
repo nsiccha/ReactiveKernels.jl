@@ -189,30 +189,40 @@ function _code_returning(ci::Core.CodeInfo)
     live
 end
 
-# Mark in `reads` the SSA values that statement `x` reads.
-function _code_reads!(reads::BitVector, @nospecialize(x))
+# Record statement j as a reader of each tracked SSA value in its operands.
+function _code_reads!(readers, j, @nospecialize(x))
     if x isa Core.SSAValue
-        1 <= x.id <= length(reads) && (reads[x.id] = true)
+        uses = get(readers, x.id, nothing)
+        uses === nothing || push!(uses, j)
     elseif x isa Expr
-        foreach(a -> _code_reads!(reads, a), x.args)
+        foreach(a -> _code_reads!(readers, j, a), x.args)
     elseif x isa Core.PhiNode
-        foreach(i -> isassigned(x.values, i) && _code_reads!(reads, x.values[i]),
+        foreach(i -> isassigned(x.values, i) && _code_reads!(readers, j, x.values[i]),
                 eachindex(x.values))
     elseif x isa Core.PhiCNode
-        foreach(a -> _code_reads!(reads, a), x.values)
+        foreach(a -> _code_reads!(readers, j, a), x.values)
     elseif x isa Core.PiNode || x isa Core.UpsilonNode || x isa Core.ReturnNode
-        isdefined(x, :val) && _code_reads!(reads, x.val)
+        isdefined(x, :val) && _code_reads!(readers, j, x.val)
     elseif x isa Core.GotoIfNot
-        _code_reads!(reads, x.cond)
+        _code_reads!(readers, j, x.cond)
     end
-    reads
+    nothing
 end
 
-# SSA values some statement reads.
-function _code_used(ci::Core.CodeInfo)
-    reads = falses(length(ci.code))
-    foreach(x -> _code_reads!(reads, x), ci.code)
-    reads
+# Collect uses once per body, only for values the audit could report. A
+# concrete body needs no operand walk. A constant return can have an SSA
+# count instead of a type vector, so check the statement before indexing it.
+function _code_unstable_readers(ci::Core.CodeInfo, live)
+    readers = Dict{Int,Vector{Int}}()
+    for (i, statement) in enumerate(ci.code)
+        live[i] && _code_valued(statement) || continue
+        _code_stable(_code_widen(ci.ssavaluetypes[i])) || (readers[i] = Int[])
+    end
+    isempty(readers) && return readers
+    for (j, statement) in enumerate(ci.code)
+        _code_reads!(readers, j, statement)
+    end
+    readers
 end
 
 _code_argument_type(ci, x::Core.SSAValue) = _code_widen(ci.ssavaluetypes[x.id])
@@ -371,16 +381,10 @@ end
 # `rk_try_largest_eigenvalue` calls). A value that the caller or another call
 # reads is the caller's own. This is about values only: the audit reports a call
 # dispatched at run time wherever it is written.
-function _code_julia_private(ci::Core.CodeInfo, i)
+function _code_julia_private(ci::Core.CodeInfo, i, uses)
     call = _code_julia_call(ci, i)
     call === nothing && return false
-    reads = falses(length(ci.code))
-    for (j, statement) in enumerate(ci.code)
-        reads[i] = false
-        _code_reads!(reads, statement)
-        reads[i] && _code_julia_call(ci, j) != call && return false
-    end
-    true
+    all(j -> _code_julia_call(ci, j) == call, uses)
 end
 
 _code_justified(frames) = let chain = (f.name for f in frames)
@@ -631,17 +635,18 @@ function _code_audit!(found, path, @nospecialize(tt), where, recurse)
     push!(path.seen, tt)
     for (ci, _) in _code_typed_by_type(tt; optimize = true, debuginfo = :source)
         ci isa Core.CodeInfo || continue
-        live, reads = _code_returning(ci), _code_used(ci)
+        live = _code_returning(ci)
+        readers = _code_unstable_readers(ci, live)
         for (i, statement) in enumerate(ci.code)
             live[i] || continue
             # A return produces no SSA value or call to audit; its operand's
             # producer is checked separately. Julia can synthesize a lone
             # constant return with an SSA count instead of a type vector.
             statement isa Core.ReturnNode && continue
-            T = _code_widen(ci.ssavaluetypes[i])
-            unstable = reads[i] && _code_valued(statement) && !_code_stable(T)
+            uses = get(readers, i, nothing)
+            unstable = uses !== nothing && !isempty(uses)
             dynamic = statement isa Expr && _code_dynamic(ci, statement)
-            unstable && !dynamic && _code_julia_private(ci, i) && (unstable = false)
+            unstable && !dynamic && _code_julia_private(ci, i, uses) && (unstable = false)
             mi = statement isa Expr && statement.head === :invoke ?
                 _code_method_instance(statement) : nothing
             callee = mi === nothing ? nothing : mi.def
@@ -654,6 +659,7 @@ function _code_audit!(found, path, @nospecialize(tt), where, recurse)
             unstable || dynamic || recursing || boundary !== nothing || continue
             frames = _code_frames(ci, i)
             (_code_justified(frames) || _code_logging(frames)) && continue
+            T = _code_widen(ci.ssavaluetypes[i])
             if unstable
                 root = statement isa Expr && statement.head in (:call, :invoke) &&
                     all(x -> _code_stable(_code_argument_type(ci, x)),
