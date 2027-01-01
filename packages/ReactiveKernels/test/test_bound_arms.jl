@@ -581,6 +581,36 @@ end
     end
 end
 
+# A loop over bound data beside other bound work in one arm: the loop's terms and the other part
+# are computed once, when the kernel is prepared, and only where the condition admits the arm. For
+# the last data the loop's term would throw.
+costly_log(x) = (COUNTED[] += 1; log(x))
+@kernel arm_with_loop(q::Float64, y::V, n::Int) = begin
+    out = let r = q
+        if n > 0
+            for i in eachindex(y)
+                r += q * costly_log(y[i])
+            end
+            r = r * costly(n)
+        end
+        r
+    end
+end
+@testset "a loop over bound data in an arm: n = $n, y = $y" for (n, y, binds) in
+        ((3, [0.5, 1.5, 2.5], 4), (-1, [0.5, 1.5, 2.5], 0), (-1, [0.5, -1.5, 2.5], 0))
+    plain(q) = (r = q; if n > 0; for x in y; r += q * log(x); end; r = r * log(n + 1.0); end; r)
+    for prepared in (prepare, prepare_nonallocating)
+        COUNTED[] = 0
+        kernel = prepared(arm_with_loop; bound = (; y, n))
+        @test COUNTED[] == binds
+        for q in (1.3, 150.0)
+            COUNTED[] = 0
+            @test kernel(q) == plain(q)
+            @test COUNTED[] == 0
+        end
+    end
+end
+
 # The step of a scan keeps the work of its arms.
 @kernel scanned(q::Float64, n::Int) = begin
     out = scan(1:3; init = q) do r, i
