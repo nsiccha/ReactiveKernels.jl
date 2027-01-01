@@ -105,13 +105,15 @@ function _kernel_ignore_throw_source(ex, mod, names; statement = false)
     Expr(ex.head, (_kernel_ignore_throw_source(arg, mod, names) for arg in ex.args)...)
 end
 
-function _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
+function _kernel_ignored_traceable_methods(callee, formals, wheres, result, body, mod, names)
     ignored = _kernel_ignore_throw_source(body, mod, names)
     native = _kernel_native_body(ignored, mod, names)
     params = Any[a for a in formals if a isa Expr && a.head === :parameters]
     rest = Any[a for a in formals if !(a isa Expr && a.head === :parameters)]
     signature = Expr(:call, GlobalRef(@__MODULE__, :_ignored_throw_call), params...,
         Expr(:(::), Expr(:call, GlobalRef(Core, :typeof), callee)), rest...)
+    # Keep Julia's return conversion inside the scope of any where parameters.
+    result === nothing || (signature = Expr(:(::), signature, result))
     for layer in reverse(wheres)
         signature = Expr(:where, signature, layer...)
     end

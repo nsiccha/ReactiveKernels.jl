@@ -46,6 +46,49 @@ function diagonal_sum(A)
     end
     total
 end
+# What Julia's `sum(identity, D)` gives, bit for bit, from the entries that `D` stores. Julia walks the whole matrix column by
+# column and adds one entry after the other. What is not stored is a zero, which changes a total only where that is `-0.0`.
+# The first zero makes it `0.0`, and no later entry makes it `-0.0` again. The `L` of a factorization is held as the other triangle, turned.
+stores_its_entries(T) = T <: Triangle{<:Base.IEEEFloat} ? is_julias_storage(fieldtype(T, :data)) :
+    T <: Diagonal{<:Base.IEEEFloat} && is_julias_storage(fieldtype(T, :diag))
+"Whether an `M` is an `Array`, or one that Julia reads in another way: a part of it, turned, in another shape, or one half for both."
+is_julias_storage(M) = M <: Array || M <: Union{SubArray,Base.ReshapedArray,Transpose,Adjoint} && is_julias_storage(fieldtype(M, :parent)) ||
+    M <: Union{Symmetric,Hermitian} && is_julias_storage(fieldtype(M, :data))
+function stored_sum(L::LowerTriangular)
+    A, n = L.data, size(L.data, 1)
+    n == 0 && return zero(eltype(A))
+    total = A[1, 1]
+    for i in 2:n
+        total += A[i, 1]
+    end
+    n == 1 || (total += zero(total))
+    for j in 2:n, i in j:n
+        total += A[i, j]
+    end
+    total
+end
+function stored_sum(U::UpperTriangular)
+    A, n = U.data, size(U.data, 1)
+    n == 0 && return zero(eltype(A))
+    total = A[1, 1]
+    n == 1 || (total += zero(total))
+    for j in 2:n, i in 1:j
+        total += A[i, j]
+    end
+    total
+end
+function stored_sum(D::Diagonal)
+    d = D.diag
+    isempty(d) && return zero(eltype(d))
+    total = d[1]
+    length(d) == 1 || (total += zero(total))
+    for i in 2:length(d)
+        total += d[i]
+    end
+    total
+end
+# The versions of Julia on which the two were compared, 1.14 as a beta. `test/triangle_sums.jl` compares them wherever it runs.
+const ADDS_IN_THIS_ORDER = v"1.10" <= VERSION < v"1.15-"
 # `A` with the check that `cholesky(A)` makes of a matrix not marked as symmetric.
 checked_symmetric(A) = LinearAlgebra.ishermitian(A) ? A : throw(LinearAlgebra.PosDefException(-1))
 # `cholesky(Diagonal(d))` in steps that have a reverse and need no matrix: `d` with the check that Julia
@@ -349,7 +392,7 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
+    from_lower, checked_symmetric, diagonal, dense, stored_sum, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
     many_columns, squares_solved, checked_positive, checked_nonzero, factored_diagonal, checked_rows])
 # These give arrays of their own, so what they read may be written into afterwards.
 append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, lower_part, upper_part,
@@ -364,13 +407,31 @@ append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, sol
 "The step for a call that is written in another way than its author wrote it, or `nothing`."
 matrix_call!(b::Builder, f, args) = nothing
 
-# These read a triangle as the plain matrix with its entries, which gets a buffer.
+"""
+The step for `sum(identity, x)` of a triangle or a diagonal matrix `x`, which for a triangle is `sum(x)` too, or `nothing` where
+Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for storage that
+`is_julias_storage` does not know, on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
+"""
+function sum_of_stored!(b::Builder, x)
+    T, id = atom_type(b, x), typeof(identity)
+    ADDS_IN_THIS_ORDER && is_active(b, x) && stores_its_entries(T) || return nothing
+    E = eltype(T)
+    own_fold(b, sum, id, x) === nothing && !has_an_own_way(b, sum, id, Any[T]) && !runs_an_own_method(b, identity, Any[E]) &&
+        !runs_an_own_method(b, Base.add_sum, Any[E, E]) || return nothing
+    write!(b, stored_sum, x)
+end
+# A triangle and a plain matrix with the same entries can sum in a different order. Keep the order of the sum Julia wrote.
 function matrix_call!(b::Builder, ::typeof(sum), args)
     length(args) == 1 && is_active(b, only(args)) || return nothing
     x = only(args)
-    keeps_zeros(atom_type(b, x)) && return write_instead!(b, sum, write!(b, dense, x))
+    T = atom_type(b, x)
+    # LinearAlgebra sums the stored vector for sum(D), but walks the matrix for sum(identity, D).
+    T <: Diagonal && runs_an_own_reduction(b, sum, fieldtype(T, :diag)) &&
+        refuse("`sum` of a diagonal runs a method of yours for its vector")
+    stored = T <: Diagonal ? nothing : sum_of_stored!(b, x)
+    stored === nothing || return stored
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
-    row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
+    row = T <: RowVector ? get(b.definitions, x, nothing) : nothing
     row isa Statement && is_one_of(row.f, (adjoint, transpose)) ? write_instead!(b, sum, only(row.args)) : nothing
 end
 function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
@@ -804,7 +865,7 @@ function array_rule!(w::Sweep, ::typeof(scaled_unit), s::Statement, c)
     give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
 array_rule!(w::Sweep, ::typeof(tr), s::Statement, c) = give_update!(w, only(s.args), add_to_diagonal!, c)
-array_rule!(w::Sweep, ::typeof(dense), s::Statement, c) = give!(w, only(s.args), c)
+array_rule!(w::Sweep, ::Union{typeof(dense),typeof(stored_sum)}, s::Statement, c) = give!(w, only(s.args), c)
 
 array_rule!(w::Sweep, ::Union{Type{LowerTriangular},typeof(lower_part)}, s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
 array_rule!(w::Sweep, ::Union{Type{UpperTriangular},typeof(upper_part)}, s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)

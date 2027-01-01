@@ -117,7 +117,7 @@ function own_data_in(T, found = Any[])
     T isa Core.TypeofVararg && return own_data_in(isdefined(T, :T) ? T.T : Any, found)
     T isa Type && !(T <: Type) || return found
     named = Base.unwrap_unionall(T)
-    of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || T in found ? found : push!(found, T)
+    of_the_author(T) && !by_convention(home_of(T)) && !is_without_memory(T) && return T <: Function || is_among(T, found) ? found : push!(found, T)
     # `Union{A{T},B{T}} where T`: each part with its own `where`.
     named isa Union && return (own_data_in(Base.rewrap_unionall(named.a, T), found); own_data_in(Base.rewrap_unionall(named.b, T), found))
     named isa DataType || return found
@@ -248,7 +248,7 @@ end
 # One for each place in `T` where `F` stands.
 function entries_for!(found, F, T)
     T === F && return push!(found, Any)
-    has_parameters(T) || return T isa Type && F in named_in(T) ? push!(found, Any) : found
+    has_parameters(T) || return T isa Type && is_among(F, named_in(T)) ? push!(found, Any) : found
     over, own = T <: Base.Generator && length(T.parameters) == 2 ? T.parameters : T <: Base.Iterators.Filter && length(T.parameters) == 2 ? reverse(collect(T.parameters)) : (nothing, nothing)
     own === F && over isa Type && return entries_for!(push!(found, entry_type(over)), F, over)
     foreach(X -> entries_for!(found, F, X), parameters_of(T))
@@ -785,7 +785,7 @@ const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isf
 # `x^-1` in the text `inv`. Which one calls which differs between the versions of Julia.
 const INSIDE_JULIAS = Any[conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
 # These come to none of them. A product of two arrays can.
-const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, reshape, vec, transpose])
+const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, stored_sum, identity, copy, similar, view, reshape, vec, transpose])
 const JULIAS_NUMBERS = Base.uniontypes(Union{Base.IEEEFloat,Base.BitInteger,Bool})
 "With which operands Julia calls the function `f` of these two lists for a number of the type `T`."
 operands_inside(f, T) = f in (copysign, flipsign, max, min, ==, !=, <, <=, >, >=, +, *, /) ? ((T, T),) : f === (-) ? ((T,), (T, T)) : f in (muladd, fma) ? ((T, T, T),) :
