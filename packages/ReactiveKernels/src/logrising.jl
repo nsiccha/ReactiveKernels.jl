@@ -6,10 +6,10 @@
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
 # below. Longer whole counts, fractional counts, and counts below zero down
-# to half the shape, of a shape of at least _LOGRISING_STIRLING_MIN use a
-# differenced Stirling expansion, where subtracting the two log-gammas or
-# digammas loses the increment; other counts and shapes take the
-# `loggamma`/`digamma` difference.
+# to half the shape use a differenced Stirling expansion once both
+# arguments are large enough for their precision. Subtracting the two
+# log-gammas or digammas there loses the increment. Other counts and
+# shapes take the `loggamma`/`digamma` difference.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
@@ -19,6 +19,8 @@
 @_record_source @inline _logrising_shape_max() = 1073741824.0
 @_record_source @inline _logrising_float32_max() = floatmax(Float32)
 @_record_source @inline _logrising_stirling_min() = 256
+@_record_source @inline _logrising_stirling_limit(a, high) = _logrising_stirling_min()
+@_record_source @inline _logrising_stirling_limit(a::Float32, high::Float32) = 8
 # For all admitted counts, (m/a)^3 <= eps(T)/8 beyond these thresholds:
 # 2 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
 # written out as the literals every backend reads. Both are Float64 (the
@@ -45,9 +47,10 @@ const _LOGRISING_LARGE32 = Float32(_logrising_large32())
 # Subtract the Stirling expansions (DLMF 5.11.1–2) at a and a+m. log1p(m/a)
 # retains their separation even if a+m rounds to a. The correction uses
 # d = 1/a - 1/(a+m) and the factored differences of their higher powers.
-# At a >= 256 the first omitted log-gamma correction is at most 1/(1260a^5).
-# In the digamma difference the omitted inverse-sixth-power term is at most
-# 6/(252a^6) times log1p(m/a), by integrating its derivative.
+# For x = min(a, a+m), the first omitted terms in the two differences are
+# bounded by |m|/(252x^6) for the value and 6|log1p(m/a)|/(252x^6) for the
+# shape partial, by integrating their derivatives. At x = 8 the latter
+# factor 6/(252x^6) is below eps(Float32), while at 7 it is not.
 @_record_source @inline function _logrising_stirling(a, m, partial::Bool)
     q = zero(a) + m
     ratio = q / a
@@ -193,7 +196,7 @@ end
 # `_LOGRISING_SHORT_MAX` factors, which costs one logarithm and is no slower
 # than two log-gammas whatever the counts. A second chunk is slower for the
 # value where the counts vary from cell to cell, so a longer count takes the
-# two log-gammas, which are accurate at these shapes. From
+# series if accurate at this precision, or the two log-gammas. From
 # `_LOGRISING_STIRLING_MIN` on, their difference starts to lose the increment
 # and the product keeps the whole range. The value and the value with its
 # slope use one range, so both return the same value.
@@ -203,17 +206,14 @@ const _LOGRISING_SHORT_MAX = _logrising_short_max()
     _logrising_product_domain(a, m) &
         ((m <= _logrising_short_max()) | (a >= _logrising_stirling_min()))
 
-# The expansion holds for any finite count once both a and a + m are at least
-# _LOGRISING_STIRLING_MIN; whole counts are not required. A count below zero
-# is taken down to half the shape: there the two log-gammas lose the increment
-# as they do for a count above zero, and further down `log1p(m / a)` loses the
-# slope while the two log-gammas are accurate. It takes what
-# `_logrising_large_domain` leaves: a fractional count, a count below zero,
-# and a shape of a number type that has no large-shape threshold of its own.
+# Use the lower cutoff only when both arguments have single precision.
+# For a count below zero, stop at half the shape. Further down, log1p(m/a)
+# loses the slope while the two log-gammas are accurate.
 @_record_source @inline function _logrising_stirling_domain(a, m)
     high = a + m
-    return (a >= _logrising_stirling_min()) & isfinite(a) & isfinite(zero(a) + m) &
-        (high >= _logrising_stirling_min()) & (high >= a / 2)
+    limit = _logrising_stirling_limit(a, high)
+    return (a >= limit) & isfinite(a) & isfinite(zero(a) + m) &
+        (high >= limit) & (high >= a / 2)
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
