@@ -14,7 +14,8 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._canonical_locals, .._displaces, .._native_cat_block!, .._native_cat_height_sum, .._native_cat_heights, .._native_cat_heights_equal,
+    .._native_cat_width_sum, .._native_cat_widths, .._native_cat_widths_equal, .._native_hcat_copy!, .._native_hvcat_copy!, .._native_vcat_copy!, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -25,6 +26,7 @@ RuntimeGeneratedFunctions.init(@__MODULE__)
 
 include("arena.jl")
 include("products.jl")
+include("joins.jl")
 include("order.jl")
 
 _own(name::Symbol) = GlobalRef(@__MODULE__, name)

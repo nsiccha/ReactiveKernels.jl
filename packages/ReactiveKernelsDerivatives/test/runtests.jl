@@ -8,6 +8,7 @@ const FILES = [
     "constant_arrays.jl",
     "checks.jl",
     "entries_of_ranges.jl",
+    "gathers.jl",
     "loops.jl",
     "loop_heads.jl",
     "vectors.jl",
