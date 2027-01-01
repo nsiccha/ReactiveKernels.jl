@@ -37,4 +37,31 @@ same(a, b) = all(isequal(x, y) || x == y for (x, y) in zip(a, b))
         isinteger(y) && y >= 0 ? (@test slope ≈ (log_rate ? y - 7.3 : y / 7.3 - 1) rtol = 1e-14) : (@test lp == -Inf && slope == 0)
     end
 end
+
+# A condition that also reads something else than the count. Binding asks it once, and every call
+# of the value and slope keeps to that answer. Binding the same count again asks it again.
+const ASKED, LEAST = Ref(0), Ref(0)
+reaches(y) = (ASKED[] += 1; y >= LEAST[])
+@kernel from_least(y::Int, m::Float64) = begin lp::Float64 = reaches(y) ? y * log(m) - m - loggamma(y + 1.0) : -m end
+@testset "a condition that changes between bindings" begin
+    gradient, want, cache = gradient_kernel(from_least; active = :m, want = :lp), (:lp, :m_bar), PreparationCache()
+    LEAST[] = 0
+    density = prepare(gradient; want)(11, 7.3)
+    @test density[2] ≈ 11 / 7.3 - 1 rtol = 1e-14
+    for bind in (() -> prepare(gradient; want, bound = (; y = 11)), () -> prepare_nonallocating(gradient; want, bound = (; y = 11)),
+            () -> prepare!(cache, gradient; want, bound = (; y = 11)))
+        bound = map((0, 20, 0)) do least
+            LEAST[], ASKED[] = least, 0
+            f = bind()
+            @test ASKED[] == 1
+            f
+        end
+        for least in (0, 20)
+            LEAST[], ASKED[] = least, 0
+            @test map(f -> same(f(7.3), density), bound) == (true, false, true)
+            @test bound[2](7.3) == (-7.3, -1.0)
+            @test ASKED[] == 0
+        end
+    end
+end
 end

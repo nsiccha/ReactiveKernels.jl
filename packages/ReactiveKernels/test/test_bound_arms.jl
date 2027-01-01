@@ -283,9 +283,12 @@ asked(n) = (ASKED[] += 1; n >= 0)
     asks(f) = (ASKED[] = 0; f(); ASKED[])
     for n in (3, -1), (kernel, binds, calls) in ((ba_asked, 1, 0), (ba_asked_twice, 1, 0), (ba_asked_inside, 1, 0), (bl_asked, 1, 0),
             (ba_asked_for_none, 0, 1))
-        @test asks(() -> prepare(kernel; bound = (; n))) == binds
-        bound, free = prepare(kernel; bound = (; n)), prepare(kernel)
-        @test asks(() -> bound(1.3)) == calls
+        for prepared in (prepare, prepare_nonallocating)
+            @test asks(() -> prepared(kernel; bound = (; n))) == binds
+            bound = prepared(kernel; bound = (; n))
+            @test asks(() -> bound(1.3)) == calls
+        end
+        free = prepare(kernel)
         @test asks(() -> free(1.3, n)) == 1
     end
 end
@@ -314,6 +317,20 @@ first_entries(q, s) = (t = 0.0; @inbounds for i in s; t += q[i]; end; t)
         @test bound(q) == value(opened)
         @test COUNTED[] == 0
         @test prepared(kernel; bound = (; n = 3))(q) == value(!opened)
+    end
+end
+# Binding the same data again asks the condition again.
+@testset "a condition that changes between bindings" begin
+    q = [1.0, 2.0, 3.0]
+    for kernel in (ba_switch, ba_switch_inside, ba_switch_below_live, bl_switch, bl_switch_written, bl_switch_inside)
+        cache = PreparationCache()
+        for opened in (false, true, false)
+            OPEN[] = opened
+            bound = prepare!(cache, kernel; bound = (; n = 3))
+            for k in (bound, prepare_nonallocating(bound))
+                @test k(q) == (opened ? 6.0 : -1.0)
+            end
+        end
     end
 end
 
