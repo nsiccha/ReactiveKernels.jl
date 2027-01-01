@@ -284,8 +284,10 @@ def _rk_ragged_lane_sum(cells, entries, groups, rows, cols, data_lengths, length
 function _jax_ragged_counts_proof(ctx, sizes)
     ctx.host === nothing && _jax_plate_layout() in (:padded, :groups) || return nothing
     keys = String[]
+    # A proof of prepared rows holds for rows that no plate repeats.
+    once = [repeats * " == 1" for repeats in (_jax_row_repeats(ctx, size) for size in sizes) if !isempty(repeats)]
     for (i, size) in enumerate(sizes)
-        key = get(ctx.scope.prepared_keys, size, nothing)
+        key = _jax_rows_key(ctx, size)
         if key !== nothing
             i == 1 ? push!(keys, key) : push!(keys, key, "")
             continue
@@ -295,7 +297,8 @@ function _jax_ragged_counts_proof(ctx, sizes)
         operands === nothing && return nothing
         append!(keys, operands)
     end
-    _jax_prepared_bound!(ctx, :ragged_counts, keys...)
+    proof = _jax_prepared_bound!(ctx, :ragged_counts, keys...)
+    isempty(once) ? proof : "(" * join([proof; once], " and ") * ")"
 end
 
 # `_rk_ragged_counts`'s operands for the row lengths `size` that are not a

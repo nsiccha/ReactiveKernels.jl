@@ -358,7 +358,9 @@ end
                 np.testing.assert_allclose(value, v)
                 np.testing.assert_allclose(grad, g)
                 np.testing.assert_allclose(value[:3], $(_rk_py([native([a]) for a in (0., -1., -2.)])))
-                assert np.isnan(grad[:3]).all()
+                # The slope of sin(z) * sqrt(z) at 0 is 0, as in native Julia, and that of the sum 1.
+                assert grad[0, 0] == 1
+                assert np.isnan(grad[1:3]).all()
                 assert np.isnan(value[3]) and np.isneginf(value[4]) and np.isnan(value[5])
                 assert np.isneginf(value[6]) and np.isnan(grad[8, 0])
                 np.testing.assert_allclose((value[7], grad[7, 0]),
