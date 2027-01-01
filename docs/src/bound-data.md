@@ -156,6 +156,12 @@ Per-row and per-cell queries use the original plate. To keep that evaluation
 for all bindings, pass `bound_statistics = false` to preparation or set it
 under `[ReactiveKernels]` in the project's `LocalPreferences.toml`.
 
+For a mean such as `a .+ (b / 3) .* x`, binding stores the column `x / 3`
+rounded to Float64, while the per-row evaluation divides `b` first. With a
+few thousand rows, the difference in the log density reaches 0.01 only when
+the scale is below about 1e-13 of the largest term of the mean. Use
+`bound_statistics = false` for such data.
+
 ### Sparse matrices and lazy products
 
 For `mu = X * beta` in the example above, a Float64 `SparseMatrixCSC`, its
