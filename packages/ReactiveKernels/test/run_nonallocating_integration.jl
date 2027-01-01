@@ -54,6 +54,7 @@ const FILES = [
     "test_nonallocating_inactive_plate_ad.jl",
     "test_nonallocating_sweep_order.jl",
     "test_nonallocating_sparse_product_ad.jl",
+    "test_nonallocating_array_kinds.jl",
     "test_nonallocating_nonfinite_ad.jl",
     "test_nonallocating_repeated.jl",
     "test_nonallocating_ownership.jl",

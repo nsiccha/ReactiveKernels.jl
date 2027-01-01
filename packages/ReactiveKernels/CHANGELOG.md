@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.528
+
+- **Fixed, wrong value and gradient without an error:** `prepare_ad` on a
+  non-allocating kernel could go on with a dense `Matrix` where the kernel
+  computes a `Diagonal`, a triangular, tridiagonal or sparse matrix, as in
+  `2.0 .* Diagonal(u)` or `Diagonal(u) * Diagonal(x)`, and with a `Vector` for
+  a static one, as in `SVector(1.0, 2.0) .* u`. A later function with different
+  methods for these types took the wrong one, and `E.diag` stopped with an
+  error. Code that only reads the entries was right.
+- **Fixed, wrong value without an error:** `prepare_nonallocating` went on with
+  the matrix type of the call that prepared the kernel where the value of an
+  input decides the type. `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a
+  `Diagonal` for `c = 0.0`. In the other order it stopped with an error, and so
+  did a broadcast over a `Bidiagonal` whose side, `:U` or `:L`, had changed.
+- A matrix whose type the values decide, and a `Bidiagonal`, is now made anew
+  in every call of the kernel. In a gradient that holds for every matrix that
+  is not a plain one. In the cells of a plate that return arrays, the rule of
+  the kernel applies. So these calls allocate where they did not before, or
+  more. The gradient of `sum(Diagonal(u) .+ 1.0)` takes 256 bytes per call at
+  three entries, before it took none. Broadcasts over plain arrays, and in a
+  kernel all whose type is known, reuse their buffers as before.
+- On Julia 1.12 Enzyme stops with an error at two of these gradients with reused
+  arrays, where the slope was wrong: through a scaled `Diagonal`, as in
+  `2.0 .* Diagonal(u)`, and through `Diagonal(u) .+ c` in a call with `c = 0.0`.
+  Written as `Diagonal(2.0 .* u)` the first one is right.
+
 ## 0.2.527
 
 - On Julia 1.13 and later, a `plate` that reads the entries of a matrix many times, as in
