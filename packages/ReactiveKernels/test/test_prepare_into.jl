@@ -206,6 +206,20 @@ first_scaled(set, s) = s .* reverse(first(set))
     return y
 end
 
+# Julia 1.14 infers `Core.TypeEgal{T}` where earlier versions infer `Type{T}`. Checks for
+# either lost the direct writes above and the reused arrays of `prepare_nonallocating`.
+@testset "the type of a known type names it on every Julia version" begin
+    named = ReactiveKernels._type_value
+    for T in (Float64, Vector{Int}, Vector, Union{Int,Nothing}, Union{})
+        @test named(Core.Typeof(T)) === T
+        @test named(Type{T}) === T
+    end
+    @test named(only(Base.return_types(eltype, (Vector{Float64},)))) === Float64
+    for X in (Float64, DataType, Type, Type{<:Real}, Any, Union{Type{Int},Type{Float64}}, 1.0)
+        @test named(X) === nothing
+    end
+end
+
 @testset "a destination that a dictionary or a set holds is refused" begin
     for (kernel, port, hold) in (
             (scaled_entry, :t, a -> Dict{Symbol,Vector{Float64}}(:a => a)),

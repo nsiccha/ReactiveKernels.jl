@@ -1,10 +1,23 @@
 # Changelog
 
-## 0.1.19
+## 0.1.20
 
-- With ReactiveKernels 0.2.508, `js_source` checks the operand of the
+- With ReactiveKernels 0.2.519, `js_source` checks the operand of the
   minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
   the unsupported negation of a tuple. Use `.-` for elementwise negation.
+
+## 0.1.19
+
+- `js_source` translates more operations on matrices. With them the example models `bones_model`,
+  `gpcm_latent_reg_irt` and `lda` become modules, with their data passed in the call or bound.
+  - `repeat(x, m)` and `repeat(x, m, n)` of a vector, a range or a matrix, and `permutedims(1:n)`.
+  - `plate(eachcol(M))` and `plate(eachrow(M))`. `logsumexp` of such a column or row translates too.
+  - `logsumexp(M; dims)`, and `reduce(op, M; dims, init)` for `+`, `*`, `max` and `min`. Other
+    operators stop, because Julia leaves the order of the calls open.
+  - A matrix times a part of a vector, `A * view(x, a:b)`, and such a part read at several positions.
+  - `M[I]` for a matrix `I` of positions, `similar(M)`, `similar(x, n)`, `M[:, j] .= x` and `x .= 2`.
+  - `collect(0.0:n)` where the start is a whole number written in the source, `Int[f(k) for k in x]`,
+    and a transposed vector or matrix computed from bound data.
 
 ## 0.1.18
 

@@ -473,20 +473,24 @@ function _type_names(code, mod, given = (), arguments = ())
     walk(code)
     setdiff!(types, others)
 end
-# What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
-const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
+# What `ProceduresDevice` does not know: how a kernel's own code joins numbers and arrays.
 for f in (:vcat, :_native_vcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Number...) =
         ProceduresDevice.made(arena, Base.vect, a, others...)
-    # Base goes through the vectors in a loop, and each may have a type of its own.
-    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::_DeviceColumn, others::_DeviceColumn...)
-        T = Base.promote_eltypeof(a, others...)
-        ProceduresDevice._holds(arena, T) ? ProceduresDevice._joined(arena, T, (a, others...)) : $f(a, others...)
-    end
 end
 for f in (:hcat, :_native_hcat)
     @eval @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::Number, others::Vararg{Number,N}) where {N} =
         ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (1, N + 1), (a, others...))
+end
+# Base's functions come to the arena's too (joins.jl), but not for a range before the arrays,
+# and for many arrays with a call whose method Julia looks up while it runs.
+for (f, join) in ((:vcat, :_below), (:_native_vcat, :_below), (:hcat, :_in_a_row), (:_native_hcat, :_in_a_row))
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), a::ProceduresDevice._Part, others::Vararg{ProceduresDevice._Part,N}) where {N}
+        parts = _operands_tuple(a, others)
+        T = _native_cat_eltype(parts)
+        ProceduresDevice._holds(arena, T) && ProceduresDevice._stand(ProceduresDevice.$join, parts) ?
+            ProceduresDevice.$join(arena, T, parts) : _operands_call($f, parts)
+    end
 end
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
@@ -518,6 +522,12 @@ for f in (:hvcat, :_native_hvcat)
         all(map(==(columns), rows)) && columns * height == N + 1 || return $f(rows, a, others...)
         ProceduresDevice._made_of(arena, Base.promote_typeof(a, others...), (height, columns), (a, others...),
                                   k -> mod(k - 1, height) * columns + div(k - 1, height) + 1)
+    end
+    @eval @inline function ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof($f), rows::Tuple{Int,Vararg{Int}},
+                                                 a::ProceduresDevice._MoreBlocks, others::Vararg{ProceduresDevice._MoreBlocks,N}) where {N}
+        parts = _operands_tuple(a, others)
+        T = _native_cat_eltype(parts)
+        ProceduresDevice._holds(arena, T) ? ProceduresDevice._in_rows(arena, T, rows, parts) : _operands_call($f, _operands_tuple(rows, parts))
     end
 end
 
