@@ -491,7 +491,7 @@ end
 
 # --- broadcasts over matrices ------------------------------------------------------------
 
-_js_bcmatrix(l) = _js_matlike(l) || _js_positions_matrix(l) || _js_tuples_matrix(l)
+_js_bcmatrix(l) = _js_matlike(l) || _js_type(l) === BitMatrix || _js_positions_matrix(l) || _js_tuples_matrix(l)
 # A matrix of tuples of numbers, such as the states of a reduction over one dimension.
 _js_tuples_matrix(v) = (T = _js_type(v); T isa Type && T <: Matrix && _js_uniform_tuple(eltype(T)) &&
                         eltype(eltype(T)) <: _JsNumber)

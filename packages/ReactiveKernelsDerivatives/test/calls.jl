@@ -882,6 +882,46 @@ end
 @testset "calls: refused where it writes, for another reason, $name" for name in keys(In64.WRITING_ELSEWHERE)
     @test_throws GradientError gradient_kernel(getglobal(In64, name); active = :q)
 end
+# A constructor can write as a function can. Julia 1.14 has other types for types than the versions before.
+module WritingTypes
+using ReactiveKernels
+struct Wipes end
+Wipes(v::Vector{Float64}) = (s = sum(v); v[1] = 0.0; s)
+struct Clears end
+Clears(v::Vector{Float64}) = (v[1] = 0.0; true)
+struct Totals end
+Totals(v::Vector{Float64}) = sum(v)
+total(v::Vector{Float64}) = sum(v)
+const V = Vector{Float64}
+# Each reads `y` before the call, so the reverse would read what the constructor has left there.
+@kernel mapped(q::V, y::V) = begin; s = sum(y .* q); t = map(Wipes, (y,))[1]; lp = s + t * q[1]; end
+@kernel summed(q::V, y::V) = begin; s = sum(y .* q); t = sum(Wipes, (y,)); lp = s + t * q[1]; end
+@kernel mapped_lazily(q::V, y::V) = begin; s = sum(y .* q); t = only(Iterators.map(Wipes, (y,))); lp = s + t * q[1]; end
+@kernel counted(q::V, y::V) = begin; s = sum(y .* q); t = count(Clears, (y,)); lp = s + t * q[1]; end
+@kernel all_of_them(q::V, y::V) = begin; s = sum(y .* q); t = all(Clears, (y,)) ? 2.0 : 1.0; lp = s + t * q[1]; end
+@kernel called(q::V, y::V) = begin; s = sum(y .* q); t = Wipes(y); lp = s + t * q[1]; end
+@kernel mapped_and_reads(q::V, y::V) = begin; s = sum(y .* q); t = map(Totals, (y,))[1]; lp = s + t * q[1]; end
+@kernel called_and_reads(q::V, y::V) = begin; s = sum(y .* q); t = Totals(y); lp = s + t * q[1]; end
+@kernel function_reads(q::V, y::V) = begin; s = sum(y .* q); t = total(y); lp = s + t * q[1]; end
+end
+@testset "calls: refused for a type whose constructor writes, $name" for name in (:mapped, :summed, :mapped_lazily, :counted, :all_of_them, :called)
+    @test_throws "writes into an array it is given" gradient_kernel(getglobal(WritingTypes, name); active = :q, want = :lp)
+end
+@testset "calls: taken for a type or a function that only reads, $name" for name in (:mapped_and_reads, :called_and_reads, :function_reads)
+    q, y = [0.7, -1.3, 0.4], [1.5, 2.5, -0.5]
+    value, slope = prepare(gradient_kernel(getglobal(WritingTypes, name); active = :q, want = :lp))(q, y)
+    @test value ≈ sum(y .* q) + sum(y) * q[1]
+    @test slope ≈ y .+ [sum(y), 0.0, 0.0]
+end
+@testset "calls: whose a type is, asked by the type of the type, $asked" for asked in (Core.Typeof, T -> Type{T})
+    RKD = ReactiveKernelsDerivatives
+    @test RKD.of_the_author(asked(WritingTypes.Wipes)) && !RKD.of_the_author(asked(Float64))
+    @test RKD.home_of(asked(WritingTypes.Wipes)) === WritingTypes && RKD.home_of(asked(Float64)) === Core
+    @test RKD.of_the_author_inside(asked(Tuple{WritingTypes.Wipes})) && !RKD.of_the_author_inside(asked(Tuple{Float64}))
+    @test RKD.may_be_julias(asked(Float64)) && !RKD.may_be_julias(asked(WritingTypes.Wipes))
+    # A type that leaves a parameter open, as one out of a method's signature.
+    @test length(RKD.named_in(Base.unwrap_unionall(Type{<:Vector}))) == 1
+end
 @testset "calls: a helper that writes only into its own array, $name, $(M.T)" for M in (In64, In32), name in keys(M.OWN_WRITES)
     for q in ([0.3, 0.4], [1.5, -0.75])
         compare(getglobal(M, name), M.T.(q), M.T[2.0])

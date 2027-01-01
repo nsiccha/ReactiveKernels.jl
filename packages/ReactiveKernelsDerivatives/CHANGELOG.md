@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.22
+## 0.1.24
 
 - The gradient of a kernel that sums over the rows or the columns of a matrix takes less time,
   as in `sum(sin, sum(abs2, X .- m; dims = 1))`.
@@ -12,6 +12,28 @@
     needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.36.
   - Your own lines stay as you wrote them, and arithmetic stays in the loop over the matrix. So does
     the slope of a function that you call inside such a loop, as the `cos` for `sum(sin.(u) .* B)`.
+
+## 0.1.23
+
+- On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
+  functions a type of yours whose constructor writes into an array, such as
+  `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
+  It also refuses again a conversion of data to a union with a type of yours, such as
+  `convert(Union{Nothing,Mine}, y)`, whose own `convert` may write into the data.
+- On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
+  a function or a type of yours and a data array. It now takes such a call as on
+  earlier versions.
+- On Julia 1.14, the products `s * A' * x`, `A' * x * s`, `s * x' * A` and `x' * A * s`
+  of a number, a matrix and a vector follow the order that Julia has from 1.14 on. It
+  shows only for small whole numbers that leave their range, such as `Int8`, where the
+  value and the slope were those of the other order.
+
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
 
 ## 0.1.21
 
