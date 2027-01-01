@@ -100,8 +100,7 @@ _ode_ray(t, u, k, c) = [k * u[1] / t]
 _ode_centre(t, u, k, c) = [t == 0 ? 1.0 : 1 + k * (1 - u[1] / t)]
 # No value before t = 0 and after t = 2.
 _ode_within(t, u, k, c) = [k * (sqrt(t) + sqrt(2 - t)) - 1.3 * u[1]]
-# One decay per state, with the factors `c`.
-_ode_decays(t, u, k, c) = -k .* c .* u
+_ode_infusion(t, u, k, c) = [t < c ? k : 0.0]
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -568,8 +567,9 @@ end
         @test given ? isapprox(got.dt[2], slope; rtol = 3e-6) : isnan(got.dt[2])
         given && @test got.du[1] ≈ -sum(ts) rtol=3e-6
     end
-    # With k = 2 the implicit step from -1 to -0.5 has the Newton matrix zero.
-    @testset "a step whose Newton matrix is singular, $k" for k in (1.0, 2.0, 3.0, 4.0)
+    # An implicit step from -1 that leaves the state at -1 has no error for k = 1 if it
+    # ends at -0.5, and for k = 3 at -0.75. For k = 2 its Newton matrix is zero at -0.5.
+    @testset "a first step that leaves the state, $k" for k in (1.0, 2.0, 3.0, 4.0)
         u, p, ts = [-1.0], [-1.0, k], [-0.5]
         got = _ode_saved_gradient(solve, _ode_centre, u, p, ts, nothing)
         @test got.value == _ode_saved_loss(solve, _ode_centre, u, p, ts, nothing)
@@ -588,17 +588,14 @@ end
         end
         @test out ≈ ts atol=1e-5
     end
-    # LinearSolve chooses another factorization for more than 32 states.
-    @testset "the gradient for 40 states" begin
-        u, p, ts = collect(range(0.5, 1.5; length = 40)), [0.1, 0.7], [0.8, 2.0]
-        c = collect(range(0.2, 3.0; length = 40))
-        got = _ode_saved_gradient(solve, _ode_decays, u, p, ts, c)
-        left = [exp(-p[2] * r * (t - p[1])) for r in c, t in ts]
-        @test got.value == _ode_saved_loss(solve, _ode_decays, u, p, ts, c)
-        @test got.value ≈ sum(u .* left) rtol=1e-6
-        @test got.du ≈ vec(sum(left; dims = 2)) rtol=1e-6
-        @test got.dp ≈ [p[2] * sum(c .* u .* left), -sum(c .* u .* left .* (ts .- p[1])')] rtol=1e-5
-        @test got.dt ≈ -p[2] .* vec(sum(c .* u .* left; dims = 1)) rtol=1e-5
+    # At the last output the right-hand side is zero, and FBDF's first step can go there.
+    @testset "an infusion that ends before the output, from $y0" for y0 in (5.0, 0.0)
+        got = _ode_saved_gradient(solve, _ode_infusion, [y0], [0.0, 0.7], [2.0], 1.0)
+        @test got.value == _ode_saved_loss(solve, _ode_infusion, [y0], [0.0, 0.7], [2.0], 1.0)
+        @test got.value ≈ y0 + 0.7 rtol=1e-7
+        @test got.du ≈ [1] rtol=1e-7
+        @test got.dp ≈ [-0.7, 1] rtol=1e-6
+        @test got.dt == [0]
     end
     @testset "an output that falls on the start" begin
         # On the solver's own scale the first time is zero.

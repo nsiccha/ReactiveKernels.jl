@@ -1227,7 +1227,7 @@ version = "0.2.515"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
-    ReactiveKernelsBDFExt = ["LinearSolve", "OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
+    ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
     ReactiveKernelsEnzymeExt = "Enzyme"
     ReactiveKernelsFourierToolsExt = ["FourierTools", "AbstractFFTs"]
@@ -1246,7 +1246,6 @@ version = "0.2.515"
     Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
     FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
     KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
-    LinearSolve = "7ed4a6bd-45f5-4d41-b270-4a48e9bafcae"
     MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
     OrdinaryDiffEqBDF = "6ad6398a-0878-4a85-9266-38940aa047c8"
     OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"

@@ -1,7 +1,7 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, _native_ode_algorithm, _rate_times, ODESolveFailure,
+    _native_ode_controller, _native_ode_checks_start, _rate_times, ODESolveFailure,
     _require_loaded_enzyme_repairs
 using ReactiveKernels: EnzymeCore
 using SciMLBase
@@ -15,7 +15,7 @@ _name(alg) = string("native ", nameof(typeof(alg)))
 # count independent of how many outputs are requested; ending a step at each
 # output multiplies it on a dense output grid.
 _native_ode_steps_to_outputs(::SciMLBase.AbstractODEAlgorithm) = false
-_native_ode_algorithm(alg::SciMLBase.AbstractODEAlgorithm, u0) = alg
+_native_ode_checks_start(::SciMLBase.AbstractODEAlgorithm) = true
 
 # Owned solver adapter: the numerical integration and its history remain the
 # wrapped algorithm's. Stepping explicitly keeps each output budget in local
@@ -53,12 +53,22 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
     primal = eltype(prob.u0) <: AbstractFloat
     releases = !primal && _native_ode_steps_to_outputs(budget.alg)
     failures, checked = integrator.stats.nnonlinconvfail, first(prob.tspan)
+    started = _native_ode_checks_start(budget.alg)
     rates, doubtful = R && primal ?
         ([zero(prob.u0) for _ in budget.times], Tuple{Int,BitVector}[]) : (nothing, nothing)
     for (i, output) in pairs(budget.times)
         previous = integrator.stats.naccept
         while integrator.t < output
             step!(integrator)
+            if !started && integrator.stats.naccept > 0
+                started, shorter = true, _shorter_start(integrator, prob)
+                if !isnothing(shorter)
+                    integrator = SciMLBase.__init(prob, budget; tstops = stops, kwargs...,
+                        dt = shorter)::typeof(integrator)
+                    failures = integrator.stats.nnonlinconvfail
+                    continue
+                end
+            end
             if releases && integrator.stats.nnonlinconvfail > failures
                 failures = integrator.stats.nnonlinconvfail
                 checked = _release_stop!(integrator, prob, checked)
@@ -80,6 +90,25 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
     solve!(integrator)
     isnothing(rates) ? integrator.sol :
         _with_rates(integrator.sol, rates, doubtful, prob, budget, integrator.opts)
+end
+
+# The step length with which a solve must start again, or `nothing` if its first step is
+# right. An implicit Euler step moves the state by `h * f(t + h, u)`. A solver without a
+# history that estimates its error from this movement alone finds none where the
+# right-hand side is zero at the end of the step, as after an infusion, and accepts a
+# step of any length with the state where it was. The error of the step is half the
+# difference from `h * f(t, u)`, the movement with the slope at the start. The step is
+# wrong if that is over the tolerance. In a step of the returned length the movement
+# itself is not.
+function _shorter_start(integrator, prob)
+    (; opts, u, t) = integrator
+    start, rate = first(prob.tspan), similar(prob.u0)
+    prob.f(rate, prob.u0, prob.p, start)
+    h = t - start
+    scaled(move) =
+        opts.internalnorm(move ./ (opts.abstol .+ opts.reltol .* abs.(prob.u0)), t) / 2
+    moved = scaled(h .* rate)
+    isfinite(moved) && moved > 1 && scaled(u .- prob.u0 .- h .* rate) > 1 ? h / moved : nothing
 end
 
 # A step cannot end where the right-hand side, or its derivative, is not finite:
@@ -393,8 +422,8 @@ end
 # `type_stability = :error` refuse it (snag preparing-the-de-e74275a6). FBDF
 # keeps the solver's default; its extension says why.
 SciMLBase.__init(prob::ODEProblem, budget::OutputBudget; kwargs...) =
-    SciMLBase.__init(prob, _native_ode_algorithm(budget.alg, prob.u0);
-        controller = _native_ode_controller(budget.alg), kwargs...)
+    SciMLBase.__init(prob, budget.alg; controller = _native_ode_controller(budget.alg),
+        kwargs...)
 
 # A solve the method cannot complete from valid inputs is a numerical failure
 # (`ReactiveKernels.ODESolveFailure`), distinct from invalid input and from
