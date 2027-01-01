@@ -246,7 +246,7 @@ end
 
 const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
     _joined_product, _joined_plus, _joined_minus, <, <=, >, >=, ==, !=, !, &, |,
-    zero, one, identity, isnan,
+    zero, one, identity, isnan, Float16, Float32, Float64,
     _rk_div_by_half_of, _rk_div_by_unit_half_of])
 # Calls that a step's loop does not take but may read the entries of: functions
 # of Base on floats, which have no effect that a call more or less would show.
@@ -435,7 +435,8 @@ function _joined_step(ctx::_JoinedContext, statement)
     j = _nonalloc_step_index(call, length(ctx.prog.ops))
     j !== nothing && _joined_op(ctx.prog.ops[j]) && ctx.prog.caches[j] isa Base.RefValue || return nothing
     # The loop has the entries of the step's buffer. A typed local whose assignment
-    # converts them has others: `p::Vector{Float32} = x + w` of `Float64` entries.
+    # converts them has others: `p::Vector{Int} = x + w` of `Float64` entries. Between
+    # two float types the conversion is a step too (`_nonalloc_convert_declared!`).
     _nonalloc_holds_buffer(ctx.prog, name, j) || return nothing
     value = _joined_value(ctx, ctx.prog.ops[j], @view call.args[4:end])
     value === nothing && return nothing

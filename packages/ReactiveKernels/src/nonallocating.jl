@@ -6680,9 +6680,14 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
 const _LazyArray = Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose,AbstractRange}
 
 # A typed local of the program's own block that holds an `Array` and is assigned
-# a lazy array: Julia's assignment makes a new `Array` at every call. The copy
-# goes into the buffer of a step instead. Other conversions stay as they are:
-# those of the entries, and those that a package's array defines itself.
+# another one: Julia's assignment makes a new `Array` at every call. The copy goes
+# into the buffer of a step instead, for
+# - a lazy array with the same entries;
+# - an `Array` of another float type, `p::Vector{Float32} = x + w`. The step that
+#   computes `x + w` then has a name of its own, and the conversion of its entries
+#   is a broadcast, which joins a loop as any other does (`_nonalloc_joined_loops!`).
+# Other conversions stay as they are: of other entries, which may throw, and those
+# that a package's array defines itself.
 function _nonalloc_convert_declared!(prog, types, constants, body)
     declared = _nonalloc_typed_locals(body)
     any(d -> last(d) isa Type && last(d) <: Array, values(declared)) || return body
@@ -6696,18 +6701,41 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
             name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
         end
     end
-    for (i, st) in pairs(body.args)
-        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol && Meta.isexpr(st.args[2], :call) || continue
-        name = st.args[1]::Symbol
-        _symbol_haskey(declared, name) && get(assigned, name, 0) == 1 || continue
-        D = last(declared[name])
-        D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) || continue
-        T = _nonalloc_static_type(st.args[2], types, definitions, constants, prog.ops)
-        T isa DataType && isconcretetype(T) && T <: _LazyArray &&
-            eltype(T) === eltype(D) && ndims(T) == ndims(D) || continue
-        body.args[i] = Expr(:(=), name,
-            _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), st.args[2]))
+    function value_type(x)
+        j = x isa Expr ? _nonalloc_step_index(x, length(prog.ops)) : nothing
+        j !== nothing && prog.caches[j] isa Base.RefValue && return _nonalloc_slot_value(eltype(prog.caches[j]))
+        _nonalloc_static_type(x, types, definitions, constants, prog.ops)
     end
+    as = GlobalRef(@__MODULE__, :_cell_array_as)
+    statements = Any[]
+    assign!(name, value) = push!(statements, Expr(:(=), name, value))
+    for st in body.args
+        target, value = Meta.isexpr(st, :(=), 2) ? st.args : (nothing, nothing)
+        # The declaration of a broadcast is spelled out (`_nonalloc_declared_broadcast!`).
+        spelled = Meta.isexpr(value, :call, 3) && first(value.args) == as
+        spelled && (value = last(value.args))
+        D = target isa Symbol && _symbol_haskey(declared, target) && get(assigned, target, 0) == 1 ?
+            last(declared[target]) : nothing
+        T = D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) &&
+            (value isa Symbol || Meta.isexpr(value, :call)) ? value_type(value) : nothing
+        if !(T isa DataType && isconcretetype(T) && T <: AbstractArray && ndims(T) == ndims(D))
+            push!(statements, st)
+        elseif T <: _LazyArray && eltype(T) === eltype(D) && value isa Expr && !spelled
+            assign!(target, _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), value))
+        elseif T <: Array{<:Base.IEEEFloat} && D <: Array{<:Base.IEEEFloat} && T !== D && ndims(D) > 0
+            if value isa Expr
+                computed = gensym(:declared_value)
+                types[computed] = T
+                assign!(computed, value)
+                value = computed
+            end
+            entries = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), GlobalRef(Core, nameof(eltype(D))), value)
+            assign!(target, _step_call(_step!(prog, _MaterializeStep(), _nonalloc_slot(D)), entries))
+        else
+            push!(statements, st)
+        end
+    end
+    copy!(body.args, statements)
     body
 end
 
