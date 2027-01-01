@@ -629,6 +629,7 @@ end
 @kernel gives_plain_number(q::V) = begin; out::Untyped = Untyped(q[1]); end
 @kernel gives_several(q::V) = begin; out::Vector{Untyped} = [Untyped(k .* q) for k in 1:2]; end
 @kernel gives_reals(q::V) = begin; out::Vector{Real} = Real[Untyped(2 .* q), 1.0]; end
+@kernel gives_missing(q::V) = begin; out::Vector{Union{Missing,Untyped}} = Union{Missing,Untyped}[Untyped(2 .* q), missing]; end
 @kernel gives_big(q::V) = begin; out::BigFloat = big(q[1]); end
 @kernel makes_another(q::V) = begin; out::V = 3 .* q; end
 @kernel asks_given(x, later::V) = begin; out::Float64 = total_of(x) + 0 * sum(later); end
@@ -640,7 +641,7 @@ function crossed(kept, q)
 end
 @kernel adds_crossed(kept::Untyped, q::V) = begin; out::Untyped = crossed(kept, q); end
 @kernel first_and_last(x::Untyped) = begin; out::Float64 = x.c[1] + 10 * x.c[2]; end
-within(x) = x isa Untyped ? within(x.c) : x isa Array{<:Union{Real,V}} && !(x isa V) ? map(within, x) : x
+within(x) = x isa Untyped ? within(x.c) : x isa Array{<:Union{Missing,Real,V}} && !(x isa V) ? map(within, x) : x
 in_julia(x) = x isa Untyped ? !(x.c isa AbstractArray) || x.c isa V : !(x isa Array) || all(in_julia, x)
 # Each with and without a step that keeps state, which has to run once for an item.
 function with_state(run, steps, outputs, types)
@@ -652,7 +653,8 @@ function with_state(run, steps, outputs, types)
 end
 @testset "A result with a number that holds an array: $T" for (k, T, value) in (
         (gives_number, Untyped, q -> 2 .* q), (gives_plain_number, Untyped, first), (gives_big, BigFloat, q -> big(q[1])),
-        (gives_several, Vector{Untyped}, q -> [q, 2 .* q]), (gives_reals, Vector{Real}, q -> [2 .* q, 1.0]))
+        (gives_several, Vector{Untyped}, q -> [q, 2 .* q]), (gives_reals, Vector{Real}, q -> [2 .* q, 1.0]),
+        (gives_missing, Vector{Union{Missing,Untyped}}, q -> [2 .* q, missing]))
     with_state([Call(:out, KernelCallee(k), (:q,))], (:out,), (; out = T)) do p, rest, ran
         many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1], rest...))
         numbers, results = fill(-1, 3), T <: Vector ? Matrix{eltype(T)}(undef, 2, 3) : Vector{T}(undef, 3)
@@ -660,14 +662,14 @@ end
         launch!(many, numbers, (results,), (Q, rest...))
         isempty(rest) || ran(3)
         @test all(iszero, numbers)
-        @test [within(T <: Vector ? results[:, j] : results[j]) for j in 1:3] == [value(q) for q in eachcol(Q)]
+        @test isequal([within(T <: Vector ? results[:, j] : results[j]) for j in 1:3], [value(q) for q in eachcol(Q)])
         @test in_julia(results)
         if T <: Vector
             one = prepare_nonallocating(p)
             isempty(rest) || ran()
             for (runs, q) in enumerate(eachcol(Q))
                 result = one(collect(q), rest...)
-                @test within(result) == value(q)
+                @test isequal(within(result), value(q))
                 @test in_julia(result)
                 isempty(rest) || ran(1)
             end
@@ -717,6 +719,9 @@ end
     for T in (Untyped, Optional, Around, Entries, Changing, Real)
         @test looked_into(T) === (true, true, true, true)
     end
+    may_hold = ProceduresDevice._may_hold_in_number
+    @test all(may_hold, (Untyped, Vector{Untyped}, Vector{Union{Missing,Untyped}}, Vector{Vector{Untyped}}, Tuple{Untyped,Float64}))
+    @test !any(may_hold, (Float64, V, Vector{Union{Missing,Float64}}, Vector{V}, Vector{Tuple{Float64,Int}}, Tuple{V,Float64}))
 end
 
 end

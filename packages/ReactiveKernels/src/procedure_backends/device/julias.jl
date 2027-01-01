@@ -464,7 +464,8 @@ _is_as_given(own::_Memory, given::_Memory, copies) = size(own) == size(given) &&
 _is_as_given(own::AbstractDict, given::AbstractDict, copies) = length(own) == length(given) &&
     all(((key, value),) -> (k = haskey(own, key) ? key : get(copies, key, key); haskey(own, k) && _is_same(own[k], value, copies)), pairs(given))
 # A number of many digits, and what else is reached by an address, has a new address in the copy.
-_is_as_given(own::Number, given::Number, copies) = isequal(own, given)
+# Another number can hold an array, so its fields are compared, as those of any value.
+_is_as_given(own::_PlainNumber, given::_PlainNumber, copies) = isequal(own, given)
 _is_same(own::Ptr, given::Ptr, copies) = true
 _is_same(own, given, copies) = own === given || !isbits(given) && (haskey(copies, given) ? copies[given] === own :
     !ismutable(given) && typeof(own) === typeof(given) && _is_as_given(own, given, copies))

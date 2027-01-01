@@ -359,23 +359,8 @@ function _lowered_names(m::Method)
             v === nothing || push!(named, v)
         end
     end
-    own = _asked_for_closures(code)
-    foreach(((k, x),) -> constant(x) || k in own || look(x), enumerate(code))
+    foreach(x -> constant(x) || look(x), code)
     named
-end
-# To make a closure, Julia 1.10 asks for the type of each value it captures. A later version has
-# a function of its own for that. A `typeof` that the author wrote is a name in the author's module.
-function _asked_for_closures(code)
-    asked = BitSet()
-    called(x, name) = Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Core, name)
-    for x in code
-        Meta.isexpr(x, :(=), 2) && (x = x.args[2])
-        Meta.isexpr(x, :new) && x.args[1] isa Core.SSAValue && called(code[x.args[1].id], :apply_type) || continue
-        for y in code[x.args[1].id].args
-            y isa Core.SSAValue && called(code[y.id], :typeof) && push!(asked, y.id)
-        end
-    end
-    asked
 end
 # A closure, or a callable struct of the author's, is named by its type where a method makes one.
 # What it does when it is called is part of what that method does.

@@ -270,15 +270,18 @@ end
 @inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); _holds_no_array(value))
 # A number can hold an array that its type does not name, as one of `struct Open <: Real; c::Any; end`
 # does. In a result it would stay in the slot's storage, which the next item overwrites. The types of
-# other numbers say that they hold none, and nothing is looked at.
+# other numbers say that they hold none, and nothing is looked at. An entry can also be `missing`, or
+# of any type that does not say it. Entries that are arrays by their type are delivered as such.
 @inline _holds_no_array(value) = value
-@generated function _holds_no_array(value::Union{Number,AbstractArray{<:Number}})
-    held = _of_a_slot(value <: Number ? value : eltype(value), :value)
-    Expr(:block, Expr(:meta, :inline), held === false ? :value : :(_look_into_result(value)))
+@generated function _holds_no_array(value::Union{Number,AbstractArray})
+    T = value <: Number ? value : eltype(value)
+    held = _of_a_slot(T, :value)
+    Expr(:block, Expr(:meta, :inline), held === false || held === true && !(T <: Number) ? :value : :(_look_into_result(value)))
 end
-@noinline _look_into_result(x::Number) = _holds_one_of_a_slot(x) ?
+@noinline _look_into_result(x::Number) = _look_at_result(x)
+@noinline _look_into_result(a::AbstractArray) = (_reserved(a) || foreach(k -> _look_at_result(_read(a, k)), 1:length(a)); a)
+@noinline _look_at_result(x) = _holds_one_of_a_slot(x) ?
     _needs_julias(string("a result is a `", nameof(typeof(x)), "` that holds an array of an item's storage")) : x
-@noinline _look_into_result(a::AbstractArray) = (_reserved(a) || foreach(k -> _look_into_result(_read(a, k)), 1:length(a)); a)
 @inline settle!(arena::Arena, destination, value) = nothing
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.
@@ -436,7 +439,7 @@ function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
     _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
 end
 _may_hold_in_number(@nospecialize(T)) = T <: Number ? _of_a_slot(T, :x) !== false :
-    T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _may_hold_in_number(eltype(T))
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _of_a_slot(eltype(T), :x) !== false
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
 function _device_callees(bind, p::Procedure)
