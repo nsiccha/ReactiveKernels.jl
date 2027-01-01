@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.517
+
+- **Fixed, false warning:** `prepare_nonallocating` could warn that
+  `_keeps_result` is not type stable for a kernel with `Z * b`, where `Z` is a
+  bound selection of columns of a sparse matrix, such as `view(S, :, 1:3)`.
+  Whether it warned depended on what the process had prepared before. The
+  values were right. The warning came from the package's own check for shared
+  storage, not from the kernel.
+
 ## 0.2.516
 
 - In a WebGPU shader and in the other device forms, `vcat`, `hcat` and
