@@ -453,7 +453,7 @@ function _batch_vec_row_product(c::_BatchContext, ex)
     vec_arg = if Meta.isexpr(lhs, Symbol("'"), 1)
         lhs.args[1]
     elseif Meta.isexpr(lhs, :call, 2) &&
-            _batch_callee(c, lhs.args[1]) in (Base.transpose, Base.adjoint)
+            _identical_in(_batch_callee(c, lhs.args[1]), (Base.transpose, Base.adjoint))
         lhs.args[2]
     else
         return nothing

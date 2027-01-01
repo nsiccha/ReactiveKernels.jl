@@ -244,10 +244,10 @@ end
 
 # --- which statements join ---------------------------------------------------
 
-const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
+const _JOINED_ARITHMETIC = Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
     _joined_product, _joined_plus, _joined_minus, <, <=, >, >=, ==, !=, !, &, |,
     zero, one, identity, isnan, Float16, Float32, Float64,
-    _rk_div_by_half_of, _rk_div_by_unit_half_of])
+    _rk_div_by_half_of, _rk_div_by_unit_half_of]
 # Calls that a step's loop does not take but may read the entries of: functions
 # of Base on floats, which have no effect that a call more or less would show.
 # No `exp`: a loop over a whole term with one can take several rows at a time, and
@@ -338,7 +338,7 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex; ahead = false
     call = _joined_call(ctx, ex)
     if call !== nothing
         f, operands = call
-        f in _JOINED_ARITHMETIC || f === Base.literal_pow && _joined_power(ctx, ex) ||
+        _identical_in(f, _JOINED_ARITHMETIC) || f === Base.literal_pow && _joined_power(ctx, ex) ||
             ahead && _joined_ahead(f) || return false
         # A division by `exp(x)`: of a matrix `x`, that is the matrix exponential, which
         # no entry of `x` gives.
@@ -518,7 +518,7 @@ function _joined_sum(ctx::_JoinedContext, ex)
         vectors = Symbol[_joined_name(ctx, x)]
         value = only(vectors)
     elseif f === Base.sum && length(ex.args) == 3 && ex.args[3] isa Symbol &&
-            _nonalloc_callee(ex.args[2], ctx.prog.ops) in (abs2, abs, identity)
+            _identical_in(_nonalloc_callee(ex.args[2], ctx.prog.ops), (abs2, abs, identity))
         # `sum(abs2, x)`. For any other function the sum over nothing throws.
         vectors = Symbol[_joined_name(ctx, ex.args[3])]
         value = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), ex.args[2], only(vectors))

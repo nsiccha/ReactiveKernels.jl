@@ -22,7 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.540
+## 0.2.539
+
+- A callable of yours with its own `==` or `hash` no longer changes what a
+  kernel computes. ReactiveKernels now recognizes functions by identity
+  (`===`). Before, a callable that claims to be equal to another function could
+  be taken for it, and the kernel returned a wrong number without an error:
+  - in a kernel called inside another kernel, two calls on the same input
+    became one call if their callables claim to be equal;
+  - with bound data and a spread for each row, a callable equal to `*` was
+    computed as `*`;
+  - in a kernel made by `plate_cell`, a helper that calls a callable equal to
+    `zeros` or `axes` read the wrong row;
+  - in `data_split`, rows that repeat in a data table were stored once behind a
+    callable equal to `transpose`, `adjoint` or `hcat`, also where that callable
+    does not treat each row by itself.
+- `prepare_nonallocating` no longer stops with “TypeError: in Type, in
+  parameter” for a callable that holds state and claims to be equal to a
+  function such as `abs`.
+- Two separate objects with equal content now count as two callables if their
+  type defines `==` itself: a called kernel calls both, where it used to call
+  one. Use the same object in both places to keep one call.
+- **Breaking:** `merge` now refuses two kernels that define one name by
+  callables that are equal only by such an `==`. It used to keep one
+  definition and ignore the other, so the result could be wrong without an
+  error. Use the same object in both, or choose one with
+  `replace = (:name,)`.
 
 - **A logarithm in a dotted term no longer costs extra passes.** With
   MutatingFunctions loaded, `prepare_nonallocating` runs elementwise steps and

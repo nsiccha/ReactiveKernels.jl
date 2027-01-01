@@ -970,7 +970,7 @@ end
 function _cell_array_throws(x)
     x isa Expr || return false
     x.head === :block && return !isempty(x.args) && _cell_array_throws(last(x.args))
-    x.head === :call && _cell_array_function(first(x.args)) in (throw, error)
+    x.head === :call && _identical_in(_cell_array_function(first(x.args)), (throw, error))
 end
 
 # A nonescaping recipe represents the dense array its producer would have
@@ -1021,7 +1021,7 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
         return all(a -> !_cell_array_has(a, names), x.args[2:end])
     elseif x.head === :call
         fn = _cell_array_function(first(x.args))
-        if fn in (size, axes, length, ndims, eltype, firstindex, lastindex) ||
+        if _identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex)) ||
                 (internal && fn === typeof)
             return length(x.args) >= 2 && x.args[2] isa Symbol &&
                 _symbol_in(x.args[2], names) && all(a -> !_cell_array_has(a, names), x.args[3:end])
@@ -1030,7 +1030,7 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
                 _cell_array_reads(a, names; internal, authored_checks), x.args[2:end])
         elseif fn === _cell_array_as
             return _cell_array_reads(x.args[3], names; alias, internal, authored_checks)
-        elseif fn in (_input_check, _cell_array_input_check) && length(x.args) >= 3 && authored_checks &&
+        elseif _identical_in(fn, (_input_check, _cell_array_input_check)) && length(x.args) >= 3 && authored_checks &&
                 _cell_array_authored_check(x.args[2])
             return all(a -> !_cell_array_has(a, names) ||
                 a isa Symbol && _symbol_in(a, names), x.args[3:end])
@@ -1071,8 +1071,7 @@ function _cell_array_broadcast_reads(x, names)
     !_cell_array_has(x, names) && return true
     x isa Symbol && return x in names
     x isa Expr && x.head === :call &&
-        _cell_array_function(x.args[1]) in (Base.Broadcast.broadcasted,
-                                          _native_broadcasted) || return false
+        _identical_in(_cell_array_function(x.args[1]), (Base.Broadcast.broadcasted, _native_broadcasted)) || return false
     !_cell_array_has(x.args[2], names) &&
         _all_of(a -> _cell_array_broadcast_reads(a, names), x.args[3:end])
 end
@@ -1117,8 +1116,7 @@ function _cell_array_child(x)
     producer = _cell_array_producer(x)
     producer === nothing || return producer
     if x isa Expr && x.head === :call &&
-            _cell_array_function(first(x.args)) in (Base.Broadcast.broadcasted,
-                                                  _native_broadcasted)
+            _identical_in(_cell_array_function(first(x.args)), (Base.Broadcast.broadcasted, _native_broadcasted))
         return Expr(:call, x.args[1], x.args[2], _runtime_map(_cell_array_child, x.args[3:end])...)
     end
     x
@@ -1135,7 +1133,7 @@ end
 
 # The bare names an authored argument check reads.
 function _cell_array_checked_names!(out, ex::Expr)
-    _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
+    _identical_in(_cell_array_function(first(ex.args)), (_input_check, _cell_array_input_check)) &&
         length(ex.args) >= 3 && _cell_array_authored_check(ex.args[2]) || return out
     _cell_array_operand_names!(out, ex)
 end
@@ -1415,7 +1413,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
     end
     _index_run_replace(lowered) do ex
         if ex.head === :call && length(ex.args) >= 3 &&
-                _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
+                _identical_in(_cell_array_function(first(ex.args)), (_input_check, _cell_array_input_check)) &&
                 _cell_array_authored_check(ex.args[2]) &&
                 any(a -> _cell_array_has(a, changed), ex.args[3:end])
             arguments = _runtime_map(ex.args[3:end]) do a

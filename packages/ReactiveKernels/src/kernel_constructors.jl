@@ -1265,8 +1265,8 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
             if key isa _KernelProvenanceKey && op isa _KernelSourceOp
                 key = _KernelProvenanceKey(key.token, _kernel_provenance_captures(op))
             elseif key isa Tuple && length(key) == 4 && key[1] === :kernel_plain_op &&
-                   key[2] === r.op
-                key = (:kernel_plain_op, op, key[3], key[4])
+                   key[2] === _ByIdentity(r.op)
+                key = (:kernel_plain_op, _ByIdentity(op), key[3], key[4])
             end
             nextop += 1
         end

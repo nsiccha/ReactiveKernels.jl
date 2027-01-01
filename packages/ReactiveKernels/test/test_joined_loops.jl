@@ -893,3 +893,78 @@ end
     foreach(((active, at),) -> check(joined_logs, (q, [1.0, 2.0, 4.0], [1.5]), active, at), ((:q, 1), (:s, 3)))
     foreach(((active, at),) -> check(joined_matrix_logs, (q, wavy_matrix(5, 4), 2 .+ wavy_matrix(5, 4)), active, at), ((:q, 1), (:S, 3)))
 end
+
+# Which calls join is asked by identity: no `==` and no `hash` of an author's callable
+# runs, and one that equals `abs` or `abs2` keeps a loop of its own.
+module EqualToJulias
+const ASKED = Ref(0)
+struct Twice <: Function end
+(::Twice)(x) = 2x
+struct Unhashed <: Function end
+(::Unhashed)(x) = 3x
+for (T, f) in ((Twice, abs), (Unhashed, abs2))
+    @eval Base.:(==)(::$T, ::typeof($f)) = (ASKED[] += 1; true)
+    @eval Base.:(==)(::typeof($f), ::$T) = (ASKED[] += 1; true)
+end
+Base.hash(::Twice, h::UInt) = (ASKED[] += 1; hash(abs, h))
+Base.hash(::Unhashed, ::UInt) = error("the author's `hash` runs")
+const twice, unhashed = Twice(), Unhashed()
+end
+using .EqualToJulias: twice, unhashed
+@kernel joined_equal_to_abs(x::Vector{Float64}) = begin
+    z = twice.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w)
+end
+@kernel joined_equal_to_abs2(x::Vector{Float64}) = begin
+    z = unhashed.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w) + sum(unhashed, w)
+end
+@testset "an author's callable that equals one of Julia's" begin
+    x = [0.3, -1.2, 2.5, -0.7, 1.1]
+    EqualToJulias.ASKED[] = 0
+    z = 2 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs, x)(x) ≈ sum(z) + sum(z .* x)
+    z = 3 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs2, x)(x) ≈ sum(z) + 4 * sum(z .* x)
+    @test EqualToJulias.ASKED[] == 0
+end
+
+# Bound rows that repeat, a logarithm of a parameter inside a dotted term, and a
+# declaration that converts, whose array the kernel returns: all in one kernel.
+@kernel joined_fitted_logs(a::Float64, b::Float64, c::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
+    mu::Vector{Float32} = a .- b .* log.(x .+ c)
+    terms = plate(mu, y) do m, yi
+        (yi - m)^2
+    end
+    lp::Float64 = sum(terms) + sum(mu)
+    return lp, mu
+end
+@testset "joined loops: a converted logarithm of repeated rows that is returned" begin
+    for (distinct, copies) in ((40, 30), (5, 2), (7, 1))
+        x = repeat([2 + sin(3.0i) for i in 1:distinct], copies)
+        y = repeat([cos(7.0i) for i in 1:distinct], copies)
+        args = (0.4, 0.7, 1.5)
+        kernels = (prepare(joined_fitted_logs; bound = (; x, y)),
+                   prepare_nonallocating(joined_fitted_logs, args...; bound = (; x, y)))
+        for k in kernels
+            p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active = (:a, :b, :c), retain = (:mu,))
+            slopes = (Ref(NaN), Ref(NaN), Ref(NaN))
+            # The second call meets what the first one left in its arrays.
+            for (a, b, c) in (args, (-0.3, 1.1, 2.5))
+                fitted = Float32.(a .- b .* log.(x .+ c))
+                weights = 2 .* (fitted .- y) .+ 1
+                lp = sum((y .- fitted) .^ 2) + sum(Float64, fitted)
+                wanted = (sum(weights), -sum(weights .* log.(x .+ c)), -b * sum(weights ./ (x .+ c)))
+                value, mu = k(a, b, c)
+                @test value ≈ lp rtol = 1e-5
+                @test mu == fitted && eltype(mu) === Float32
+                value, _, kept = ad_value_gradient_and_retained!(p, slopes, a, b, c)
+                @test value ≈ lp rtol = 1e-5
+                @test kept.mu == fitted
+                @test all(isapprox.(getindex.(slopes), wanted; rtol = 1e-5))
+            end
+        end
+    end
+end

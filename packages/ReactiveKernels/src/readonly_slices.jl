@@ -474,7 +474,7 @@ function _readonly_index_type(ex, input_types, params, mod)
         if f === Base.getindex
             _readonly_index_container_type(arg_Ts[1]) &&
                 all(_readonly_index_arg_type, @view arg_Ts[2:end]) || return nothing
-        elseif f in (first, last, firstindex, lastindex, length, size, axes)
+        elseif _identical_in(f, (first, last, firstindex, lastindex, length, size, axes))
             _readonly_index_container_type(arg_Ts[1]) &&
                 all(T -> T isa Type && T <: Integer, @view arg_Ts[2:end]) || return nothing
         else

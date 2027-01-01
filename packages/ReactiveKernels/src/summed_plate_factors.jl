@@ -603,7 +603,7 @@ end
 # A plate cell's read of an argument at its index: one local per distinct read,
 # computed first in the cell.
 function _spf_read!(call::Expr, env, ctx::_SPFCtx)
-    _rw_resolve(call.args[1], @__MODULE__) in (Base.Broadcast._broadcast_getindex, _plate_read) ||
+    _identical_in(_rw_resolve(call.args[1], @__MODULE__), (Base.Broadcast._broadcast_getindex, _plate_read)) ||
         throw(_SPFAbort())
     for a in call.args[2:end]
         a === ctx.index && continue
@@ -865,7 +865,7 @@ function _spf_mul_factors!(factors::Vector{Any}, c)
     if _spf_negated(c)
         return !_spf_mul_factors!(factors, c.args[2])
     elseif Meta.isexpr(c, :call) &&
-            _rw_resolve(c.args[1], @__MODULE__) in (Base.:*, _native_mul)
+            _identical_in(_rw_resolve(c.args[1], @__MODULE__), (Base.:*, _native_mul))
         neg = false
         for a in @view c.args[2:end]
             neg = xor(neg, _spf_mul_factors!(factors, a))
@@ -1188,7 +1188,7 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
         used[step] = step === computed ? Symbol(prefix, "_shared_", step, "_used") : Symbol(step, "_used")
     end
     # `-` and `abs` have no name of their own, stand around the name of a step, and change no size.
-    signed(x) = length(x.args) == 2 && _rw_resolve(x.args[1], @__MODULE__) in (Base.:-, Base.abs)
+    signed(x) = length(x.args) == 2 && _identical_in(_rw_resolve(x.args[1], @__MODULE__), (Base.:-, Base.abs))
     sized(a) = known(a) && signed(a) ? sized(a.args[2]) :
         Expr(:call, GlobalRef(@__MODULE__, :_plate_size), a isa Symbol ? get(tried, a, a) : a)
     try_call(x) = signed(x) ? sized(x) : Expr(:call, GlobalRef(@__MODULE__, :_plate_step), through(sized, x).args...)
