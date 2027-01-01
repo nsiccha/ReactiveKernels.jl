@@ -554,9 +554,7 @@ end
         sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, ts, 10000, -1.0, 2.0);
             saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
         rate = sol.interp.du[2][1]
-        # Any slope fits the second one at 0, and FBDF leaves the point with another.
-        given = f === _ode_path || !(alg isa FBDF)
-        @test given ? isapprox(rate, slope; rtol = 3e-6) : isnan(rate)
+        @test rate ≈ slope rtol=3e-6
         # `_ode_path` has no slope in the start state: solutions beside `y = t` leave
         # the bad point 38 times as far from it on one side, and 1/38 on the other.
         # So only its rate is tested, not a gradient call. FBDF throws there. DP5
@@ -564,8 +562,9 @@ end
         # `y = t` to rounding, and there the right-hand side has slope 0 in the state.
         f === _ode_path && continue
         got = _ode_saved_gradient(solve, f, [y0], [-1.0, 1.0], ts, nothing)
-        @test given ? isapprox(got.dt[2], slope; rtol = 3e-6) : isnan(got.dt[2])
-        given && @test got.du[1] ≈ -sum(ts) rtol=3e-6
+        @test got.dt[2] ≈ slope rtol=3e-6
+        # Any slope fits this one beyond 0, and FBDF leaves the point with another.
+        alg isa FBDF || @test got.du[1] ≈ -sum(ts) rtol=3e-6
     end
     # An implicit step from -1 that leaves the state at -1 has no error for k = 1 if it
     # ends at -0.5, and for k = 3 at -0.75. For k = 2 its Newton matrix is zero at -0.5.
