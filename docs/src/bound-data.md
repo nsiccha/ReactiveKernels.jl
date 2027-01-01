@@ -38,6 +38,8 @@ of a branch reads from bound data alone, as in
 computes `loggamma(n + 1.0)` once, and only if `n >= 0`. An error in that arm
 waits until a call reaches it. The condition also runs during preparation,
 once for each value taken out of its arm, and then in every call as before.
+It must not read anything that changes after binding, such as a global `Ref`:
+a call that takes another arm than preparation did can return a wrong number.
 Below a condition that reads a live value, or if the condition itself throws,
 preparation can compute a value that no call reads. If the outermost condition
 reads a live value as well, the work in the arms of a block stays in the call.

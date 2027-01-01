@@ -34,7 +34,9 @@ are recorded in the git history only.
   there is discarded, and a call that gets to it throws as before.
 - A condition on bound data also runs when the data is bound, once for each
   value taken out of its arm, and then in every call as before. An author sees
-  this if the condition has an effect, such as a counter or a print.
+  this if the condition has an effect, such as a counter or a print. If it
+  reads something that changes after binding, such as a global `Ref`, a call
+  can now take an arm that preparation left out and return a wrong number.
 - A range or a tuple that stands for a computation no call reads is now zero.
   It was uninitialized memory, which an exported program could hold as a
   constant.
