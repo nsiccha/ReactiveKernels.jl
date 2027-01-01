@@ -105,7 +105,10 @@ _ode_centre(t, u, k, c) = [t == 0 ? 1.0 : 1 + k * (1 - u[1] / t)]
 _ode_within(t, u, k, c) = [k * (sqrt(t) + sqrt(2 - t)) - 1.3 * u[1]]
 _ode_infusion(t, u, k, c) = [t < c ? k : 0.0]
 # No value for a negative amount.
-_ode_dose(t, u, k, c) = [(t >= c ? k : 0.0) - u[1]^1.5]
+function _ode_dose(t, u, k, c)
+    u[1] < 0 && throw(DomainError(u[1], "a negative amount"))
+    [(t >= c ? k : 0.0) - u[1]]
+end
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -465,13 +468,13 @@ end
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
         end
     end
-    # The step to the dose is so short that the state before it would be negative.
+    # The step to the dose is so short that the state moved to just before it would be negative.
     alg isa FBDF && @testset "a dose into an empty compartment at an output" begin
         u, p, ts = [0.0], [0.0, 10.0], [1.0, 2.0]
         got = _ode_saved_gradient(solve, _ode_dose, u, p, ts, 1.0)
         states = solve(_ode_dose, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], 1.0)
         @test got.value == _ode_total(states)
-        @test got.dt ≈ 10 .- states[:, 1] .^ 1.5 rtol=1e-6
+        @test got.dt ≈ 10 .- states[:, 1] rtol=1e-6
     end
     @testset "no slope at the start" begin
         u, p, ts = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9]
