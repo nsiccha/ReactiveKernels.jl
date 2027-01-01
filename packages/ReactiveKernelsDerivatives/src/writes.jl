@@ -1053,6 +1053,8 @@ function converts_by_writing(T, types, given, asked)
     own(m, N) = !by_convention(m.method.module) && (N !== Type || haskey(asked.from, Base.moduleroot(m.method.module)))
     writes(m, n) = first(code_writes(m.method, m.spec_types, Bool[falses(n - 1); true], falses(n), asked))
     for N in makes, X in handed
+        # For a type of Julia's and an operand that is not known, these would be the methods of every loaded package.
+        X === Any && N !== Type && by_convention(home_of(N)) && continue
         of = N === Type ? Type : Type{N}
         ways = found(Tuple{typeof(convert),of,X})
         any(m -> own(m, N) && writes(m, 3), ways) && return N
