@@ -9,7 +9,7 @@
     or row. If a column has only one entry, this saves nothing and takes a little longer.
   - Where you wrote `sum(abs2, X .- m; dims)` or `sum(abs2, X; dims)`, the gradient no longer
     makes an array of the squares, which was as large as `X`. For such a gradient, `js_source`
-    needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.36.
+    needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.37.
   - Your own lines stay as you wrote them, and arithmetic stays in the loop over the matrix. So does
     the slope of a function that you call inside such a loop, as the `cos` for `sum(sin.(u) .* B)`.
 
