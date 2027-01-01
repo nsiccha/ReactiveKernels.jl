@@ -451,13 +451,17 @@ end
         return _direct_difference_sums!(out, d, X, m, _offset_per_column)
     elseif axes(m) == axes(X)
         return _direct_difference_sums!(out, d, X, m, _offset_per_entry)
+    elseif size(m) == (length(rows), 1)
+        return _direct_difference_sums!(out, d, X, m, _offset_per_row)
     end
     _expanded_difference_sums!(out, d, X, m, bc)
 end
 
-# What the direct loops subtract in column `j`: a vector's entry for each row,
-# one entry for the whole column, or the column of a matrix of X's own size.
-@inline _offset_per_row(m, j) = m
+# What the direct loops subtract in column `j`: an entry for each row (from a
+# vector or a matrix of one column), one entry for the whole column, or the
+# column of a matrix of X's own size.
+@inline _offset_per_row(m::Vector, j) = m
+@inline _offset_per_row(m::Matrix, j) = _SquareColumn(m, 1)
 @inline _offset_per_column(m, j) = @inbounds m[1, j]
 @inline _offset_per_entry(m, j) = _SquareColumn(m, j)
 

@@ -540,6 +540,8 @@ end
         ("columns", column_distances, plain_column_distances, (1000, 50), cos.(1:1000), 1),
         ("short columns of two matrices", matrix_column_distances, plain_matrix_column_distances, (3, 400),
          [cos(i + 2j) for i in 1:3, j in 1:400], 1),
+        ("short columns and one column of offsets", matrix_column_distances, plain_column_distances, (3, 400),
+         reshape(cos.(1:3), 3, 1), 1),
         ("rows", centered_rows, plain_centered_rows, (1000, 50), [cos(j) for _ in 1:1, j in 1:50], 2))
     X = [sin(i * j) for i in 1:n, j in 1:c]
     expected = sum(abs2, X .- m; dims = d)
