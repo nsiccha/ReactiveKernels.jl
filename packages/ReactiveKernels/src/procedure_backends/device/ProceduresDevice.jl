@@ -16,6 +16,7 @@ using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
 import .._canonical_locals, .._displaces, .._native_cat_block!, .._native_cat_height_sum, .._native_cat_heights, .._native_cat_heights_equal,
     .._native_cat_width_sum, .._native_cat_widths, .._native_cat_widths_equal, .._native_hcat_copy!, .._native_hvcat_copy!, .._native_vcat_copy!, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._any_storage_shared, .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -169,7 +170,7 @@ function _device_function(p::Procedure, sliced)
     w = statements(t, p)
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
-    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
+    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
@@ -422,7 +423,6 @@ function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
 end
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
-device_callee(c, externals, calls, retry) = device_callee(c, externals)
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -456,7 +456,12 @@ function _add_sources!(names, s)
 end
 _with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
-device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
+# `calls` are the types that it is called with (`argument_types`), and `retry` tells whether the item
+# may start again.
+device_callee(c::Callee, externals, calls) = device_callee(c, externals)
+device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, calls)
+device_callee(c::Mapped, externals, calls, retry) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls), retry), c.mapped)
+_calls_of_a_slice(c::Mapped, calls) = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
 
 # What a callee calls in turn, as far as this module knows it.
 within(x) = ()
@@ -619,13 +624,21 @@ function _observed_inputs(p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
     isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
+    sources = _sources(s -> (_asks_input(s.callee) || any(in(functions), s.inputs)) && union!(observed, s.inputs), p)
+    _follow_sources!(p, observed, sources)
+    # Assigning a shared array to an owned name also copies it (assign!).
+    # A call can return that same array only if the two names have its type.
+    copied = intersect(observed, union(own, updated))
+    _follow_sources!(p, copied, sources; same_type = true)
+    observed, copied
+end
+# The names whose array each name can refer to. `at_call` sees every call.
+function _sources(at_call, p)
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
         for s in steps
             if s isa Call
-                if _asks_input(s.callee) || any(in(functions), s.inputs)
-                    union!(observed, s.inputs)
-                end
+                at_call(s)
                 for n in s.outputs
                     append!(get!(Vector{Symbol}, sources, n), s.inputs)
                 end
@@ -638,12 +651,7 @@ function _observed_inputs(p, own, updated)
         end
     end
     visit(p.body)
-    _follow_sources!(p, observed, sources)
-    # Assigning a shared array to an owned name also copies it (assign!).
-    # A call can return that same array only if the two names have its type.
-    copied = intersect(observed, union(own, updated))
-    _follow_sources!(p, copied, sources; same_type = true)
-    observed, copied
+    sources
 end
 function _follow_sources!(p, names, sources; same_type = false)
     pending = collect(names)
@@ -730,6 +738,7 @@ include("bound.jl")
 include("needs.jl")
 include("cut.jl")
 include("julias.jl")
+include("rule_inputs.jl")
 include("single.jl")
 
 end
