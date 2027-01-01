@@ -103,6 +103,20 @@ end
     @test !occursin(r"\[\w+ \+ 1, \w+ \+ 1\]", js) && !occursin("null", js)
 end
 
+# The gradient writes this sum as its author does.
+@kernel column_squares(X::M, m::V) = begin total::Float64 = sum(sin.(sum(abs2, X .- m; dims = 1))) end
+@kernel row_squares(X::M, m::V) = begin total::Float64 = sum(sin.(sum(abs2, X; dims = 2))) + sum(m) end
+@testset "the gradient of $name" for (name, kernel) in pairs((; column_squares, row_squares))
+    gradient = gradient_kernel(kernel; active = :X)
+    js, native = ReactiveKernels.js_source(gradient; name = :kernel), prepare(gradient)
+    @test occursin("v * v", js)
+    cases = [([sin(i + 2j) for i in 1:n, j in 1:k], cos.(1:n)) for (n, k) in ((3, 4), (1, 3), (3, 1), (40, 2), (3, 0))]
+    results = NODE === nothing ? [] : ReactiveKernels.js_run(js, :kernel, cases)
+    for (args, r) in zip(cases, results)
+        @test r.error === nothing && all(a ≈ b for (a, b) in zip(Tuple(r.value), native(args...)))
+    end
+end
+
 @testset "shared work in a branch runs on the first pass that needs it" begin
     js = entry(source(gam, :y))
     @test occursin(r"if \((\w+) === undefined\) \1 = .*_rk_log\(rate\)", js)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.22
+
+- `js_source` translates `sum(abs2, M; dims = 1)` and `sum(abs2, M; dims = 2)` of a matrix of
+  `Float64`s. ReactiveKernelsDerivatives 0.1.27 writes this sum in gradients.
+
 ## 0.1.21
 
 - On Julia 1.14, `js_source` exports `+` and `-` of `Bool`s again. Julia computes them there with

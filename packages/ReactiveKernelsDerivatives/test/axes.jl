@@ -224,6 +224,181 @@ end
 end
 end
 
+# A sum over rows or columns gives one number for each, and so does the slope of what follows.
+# A call in that slope runs once for each of them, and not for every entry of the matrix.
+module ThinSlopes
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel of_columns(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A .- x; dims = 1)
+    lp::Float64 = sum(sin, s)
+end
+@kernel of_rows(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A .- x; dims = 2)
+    lp::Float64 = sum(sin, s)
+end
+@kernel of_roots(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A; dims = 1)
+    lp::Float64 = sum(sin.(sqrt.(s)))
+end
+@kernel in_a_loop(A::M, x::V, n::Int) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in 1:n
+            s = sum(A .* x[i]; dims = 1)
+            t += sum(sin, s)
+        end
+        t
+    end
+end
+@kernel in_an_arm(A::M, x::V, n::Int) = begin
+    lp::Float64 = if n > 2
+        sum(sin, sum(abs2, A .- x; dims = 1))
+    else
+        sum(sin, sum(A .* x; dims = 2))
+    end
+end
+# The `sin` has an array of its own, as the slope reads it too. So it runs for each column, and its slope may.
+@kernel gated(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(A .* sin.(s)) + n
+end
+# The squares are read again, so they have an array.
+@kernel squares_read_twice(A::M, x::V, n::Int) = begin
+    q = abs2.(A .- x)
+    lp::Float64 = sum(sin, sum(q; dims = 1)) + sum(abs2, q)
+end
+const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm, gated, squares_read_twice)
+# Arithmetic takes less time in the loop over the matrix than an array of its own does.
+@kernel squared(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(abs2, s)
+end
+@kernel divided(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(log, s)
+end
+# The author's own line, which Julia runs for each entry of `B`, and for none if there is none.
+@kernel authors(A::M, x::V, B::M) = begin
+    lp::Float64 = sum(log.(x) .* B) + sum(abs2, A)
+end
+# So does the slope of a function in such a line: with no columns in `B`, neither runs.
+@kernel sine_in_a_matrix(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) .+ c
+    lp::Float64 = sum(sin.(u) .* B)
+end
+# Its slope takes the `sqrt` of `(1 .- u) .* (1 .+ u)`.
+@kernel arcsine_in_a_matrix(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) ./ 20 .- c
+    lp::Float64 = sum(asin.(u) .* B)
+end
+# The inner `asin` has an array of its own. Its slope may, but not together with that of the outer one.
+@kernel arcsine_of_an_arcsine(A::M, B::M, c::Float64) = begin
+    u = sum(A; dims = 2) ./ 20 .- c
+    lp::Float64 = sum(asin.(asin.(u)) .* B)
+end
+@kernel power_in_a_matrix(A::M, B::M, c::Float64) = begin
+    lp::Float64 = sum(2 .* (sum(A; dims = 2) .- 1) .^ 1.5 .* B) + c
+end
+@kernel in_a_loop_over_passes(A::M, B::M, c::Float64) = begin
+    lp::Float64 = begin
+        t = c
+        for i in 1:2
+            u = sum(A; dims = 2) .- i
+            t += sum(u .^ 1.5 .* B) * t
+        end
+        t
+    end
+end
+# Each with a `c` for which the function would throw, if it ran.
+const IN_A_MATRIX = (; sine_in_a_matrix = (sine_in_a_matrix, Inf), arcsine_in_a_matrix = (arcsine_in_a_matrix, 2.0),
+    arcsine_of_an_arcsine = (arcsine_of_an_arcsine, 1.0), power_in_a_matrix = (power_in_a_matrix, 2.0),
+    in_a_loop_over_passes = (in_a_loop_over_passes, 2.0))
+end
+@testset "a call for each row or column runs once for each" begin
+slope_lines(kernel) = split(join((string(r.source) for r in gradient_kernel(kernel; active = :A).graph.recipes), "\n"), "\n")
+points(n) = ([sin(i + 2j) + 2 for i in 1:4, j in 1:3], [0.3, 1.2, 0.7, 2.0], n)
+@testset "$name, $n" for (name, kernel) in pairs(ThinSlopes.KERNELS), n in (1, 3)
+    args, g, density = points(n), gradient_kernel(kernel; active = :A), prepare(kernel)
+    value, slope = prepare(g)(args...)
+    @test value ≈ density(args...)
+    @test close_to(slope, difference(density, args, 1); tolerance = 1e-8)
+    reusing = prepare_nonallocating(g, args...)
+    @test same_with_reused(reusing(args...), (value, slope))
+    @test allocated(reusing, args) == 0
+    # The line that makes an array of the cosines reads no matrix, and no other line has one.
+    cosines = filter(contains("cos."), slope_lines(kernel))
+    @test !isempty(cosines) && !any(contains("of_kind"), cosines)
+end
+# The slopes are as large as `A`. The squares would be too.
+@testset "no array for the squares: $name, $n rows" for name in (:of_columns, :of_rows, :of_roots), n in (1, 2, 40)
+    kernel = ThinSlopes.KERNELS[name]
+    args = ([sin(i + 2j) + 2 for i in 1:n, j in 1:60], [cos(i) for i in 1:n], 1)
+    g, density = gradient_kernel(kernel; active = :A), prepare(kernel)
+    value, slope = prepare(g)(args...)
+    @test value ≈ density(args...)
+    @test close_to(slope, difference(density, args, 1); tolerance = 1e-7)
+    @test same_with_reused(prepare_nonallocating(g, args...)(args...), (value, slope))
+    n == 40 && @test allocated(prepare(g), args) < 1.5 * sizeof(args[1])
+end
+@testset "Enzyme: $name" for name in (:of_columns, :of_rows)
+    args, kernel = points(1), ThinSlopes.KERNELS[name]
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :A, want = :lp)(args...)
+    @test close_to(prepare(gradient_kernel(kernel; active = :A))(args...)[2], last(theirs); tolerance = 1e-11)
+end
+@testset "what stays in its loop" begin
+    @test any(contains("of_kind.(A, 2 .* "), slope_lines(ThinSlopes.squared))
+    @test any(contains(r"of_kind\.\(A, .* \./ v\)"), slope_lines(ThinSlopes.divided))
+    @test any(contains("log.(x) .* B"), slope_lines(ThinSlopes.authors))
+    A, x, B = ones(2, 3), [-1.0, 1.0], zeros(2, 0)
+    @test prepare(gradient_kernel(ThinSlopes.authors; active = :A))(A, x, B) == (6.0, 2 .* A)
+end
+@testset "no columns, and a function that runs in a matrix: $name" for (name, (kernel, c)) in pairs(ThinSlopes.IN_A_MATRIX)
+    g = prepare(gradient_kernel(kernel; active = :A))
+    empty = (zeros(4, 0), zeros(4, 0), c)
+    value, slope = g(empty...)
+    @test value === prepare(kernel)(empty...) && size(slope) == (4, 0)
+    args = ([sin(i + 2j) + 4 for i in 1:4, j in 1:3], [cos(i * j) for i in 1:4, j in 1:3], 0.5)
+    @test close_to(g(args...)[2], difference(prepare(kernel), args, 1); tolerance = 1e-7)
+end
+end
+
+# The gradient writes the sum of squares as its author does, so `cpp_source` has to know it with a broadcast inside.
+module SquaresInCpp
+using ReactiveKernels, ReactiveKernelsDerivatives
+import ReactiveKernelsCpp
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel of_columns(X::M, m::V) = begin lp::Float64 = sum(sin, sum(abs2, X .- m; dims = 1)) end
+@kernel of_rows(X::M, m::V) = begin lp::Float64 = sum(sin, sum(abs2, X .- m; dims = 2)) end
+const COLUMNS, ROWS = gradient_kernel(of_columns; active = :X), gradient_kernel(of_rows; active = :X)
+# The value and all slopes as one number.
+@kernel columns_in_one(X::M, m::V, w::M) = begin both = COLUMNS(X, m); result::Float64 = both[1] + sum(both[2] .* w) end
+@kernel rows_in_one(X::M, m::V, w::M) = begin both = ROWS(X, m); result::Float64 = both[1] + sum(both[2] .* w) end
+end
+@testset "the gradient with a sum of squares in C++: $name" for (name, kernel, gradient) in ((:columns_in_one, SquaresInCpp.columns_in_one, SquaresInCpp.COLUMNS), (:rows_in_one, SquaresInCpp.rows_in_one, SquaresInCpp.ROWS))
+    source, native, compiler = ReactiveKernels.cpp_source(kernel; want = :result, name, runtime = :portable), prepare(kernel; want = :result), Sys.which("c++")
+    @test any(r -> occursin("sum(abs2, X .- m;", string(r.source)), gradient.graph.recipes)
+    compiler === nothing ? (@test_skip "running the gradient requires a C++ compiler") : mktempdir() do folder
+        file(ending) = joinpath(folder, "kernel." * ending)
+        write(file("cpp"), source)
+        run(`$compiler -std=c++17 -O1 -fPIC -shared $(file("cpp")) -o $(file("so"))`)
+        library = Libc.Libdl.dlopen(file("so"))
+        try
+            for n in (1, 3, 40), k in (1, 4)
+                X, m, w, there = [sin(i + 2j) for i in 1:n, j in 1:k], cos.(1:n), [cos(3i - j) for i in 1:n, j in 1:k], Ref(NaN)
+                # The record of the inputs: each array's address and its sizes.
+                status = GC.@preserve X m w begin
+                    inputs = Ref(((pointer(X), n, k), (pointer(m), n), (pointer(w), n, k)))
+                    ccall(Libc.Libdl.dlsym(library, name), Cint, (Ptr{Cvoid}, Ref{Float64}), inputs, there)
+                end
+                @test status == 0 && isapprox(there[], native(X, m, w); rtol = 1e-12)
+            end
+        finally
+            Libc.Libdl.dlclose(library)
+        end
+    end
+end
+
 @testset "a number that counts for each of no rows" begin
     @kernel no_columns(A::Matrix{Float64}, x::Vector{Float64}, w::Vector{Float64}) = begin
         lp::Float64 = sum(A .+ x) * w[1] + sum(abs2, x)

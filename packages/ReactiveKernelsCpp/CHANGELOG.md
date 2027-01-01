@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.40
+
+- `cpp_source` translates `sum(abs2, A; dims = 1)` and `sum(abs2, A; dims = 2)` of a matrix.
+  ReactiveKernelsDerivatives 0.1.27 writes this sum in gradients.
+
 ## 0.1.39
 
 - `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body

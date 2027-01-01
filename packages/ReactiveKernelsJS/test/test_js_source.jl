@@ -515,6 +515,8 @@ end
     rows = sum(A; dims = 2)
     colprod = prod(A; dims = 1)
     rowprod = prod(A; dims = 2)
+    colsquares = sum(abs2, A; dims = 1)
+    rowsquares = sum(abs2, A'; dims = 2)
     flat = vec(A)
     vprod = prod(v)
     return total
@@ -733,7 +735,7 @@ const CASES = [
      (; A = M, B = M, x = Float64),
      [(MA, MA .^ 2, -1.5), (MA, MA[:, 1:3], 2.0), (zeros(0, 3), zeros(0, 3), 1.0)]),
     (:js_matrix_sums, js_matrix_sums, (:A, :v),
-     (:total, :product, :cols, :rows, :colprod, :rowprod, :flat, :vprod), (; A = M, v = V),
+     (:total, :product, :cols, :rows, :colprod, :rowprod, :colsquares, :rowsquares, :flat, :vprod), (; A = M, v = V),
      [(MA, [1.5, -2.0, 0.5]), ([-0.0 -0.0; -0.0 NaN], Float64[]), (zeros(0, 3), [2.0]),
       (zeros(3, 0), [1.0, 2.0]), (zeros(0, 0), Float64[]), (collect(reshape(range(-1, 1; length = 2400), 40, 60)), [1.0])]),
     (:js_matrix_extrema, js_matrix_extrema, (:A,), (:top, :bottom, :rowmax, :colmin), (; A = M),

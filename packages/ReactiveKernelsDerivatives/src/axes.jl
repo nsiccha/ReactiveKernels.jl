@@ -343,6 +343,31 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     end
     whole_call(write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x))
 end
+"""
+`sum(abs2, X .- m; dims)` or `sum(abs2, X; dims)` for the sum `s`, or `nothing`.
+
+ReactiveKernels adds up these squares in one loop. As the sum of `abs2.(X .- m)` they take an
+array as large as `X` first. Only where the author wrote this sum: a target that compiles the
+kernel has it then, and the gradient's total is the kernel's, to the last digit.
+"""
+function sum_of_squares(b::Builder, s::Statement, args)
+    axis = s.f === totals_of_rows ? 2 : 1
+    squares, of = only(s.args), only(args)
+    # As a name the squares have an array already, which something else reads too.
+    squares isa Symbol && Meta.isexpr(of, :., 2) || return nothing
+    any(m -> m isa MadeBy && m.f isa OverAnAxis{axis,typeof(sum),typeof(abs2)}, get(Vector{Any}, b.held.makers, s.name)) || return nothing
+    made = get(b.definitions, squares, nothing)
+    made isa Statement && made.dotted && made.f === abs2 || return nothing
+    X = only(of.args[2].args)
+    if X isa Symbol
+        atom_type(b, X) <: Matrix{<:Base.IEEEFloat} || return nothing
+    else
+        # The differences that the core has this loop for.
+        Meta.isexpr(X, :call, 3) && X.args[1] === :.- && all(a -> a isa Symbol, X.args[2:3]) || return nothing
+        atom_type(b, X.args[2]) === Matrix{Float64} && atom_type(b, X.args[3]) <: Union{Vector{Float64},Matrix{Float64}} || return nothing
+    end
+    Expr(:call, GlobalRef(Base, :sum), Expr(:parameters, Expr(:kw, :dims, axis)), spelled(b, GlobalRef(Base, :abs2)), X)
+end
 # The types that the author's array `x` has where it is added up: its own, and that of the plain matrix the gradient makes of it.
 added_up(b::Builder, x) = unique(Any[atom_type(b, x), total_type(atom_type(b, x))])
 "Whether a method of the author's runs where Julia computes `f(x)` or `f(x; dims)` for an `x` of type `T`. One for `maximum` is none for a `sum`; both come to `mapreduce`."
@@ -363,7 +388,15 @@ const OVER_AN_AXIS = IdDict{Any,Tuple{Function,Function}}(sum => (totals_of_colu
 
 array_rule!(w::Sweep, ::Union{typeof(with_rows_of),typeof(with_columns_of)}, s::Statement, c) = give!(w, s.args[1], c)
 array_rule!(w::Sweep, ::Union{typeof(totals_of_rows),typeof(totals_of_columns)}, s::Statement, c) =
-    give!(w, only(s.args), is_number(atom_type(w.b, c)) ? c : over_entries!(w.b, of_kind, only(s.args), c))
+    give!(w, only(s.args), is_number(atom_type(w.b, c)) ? c : over_entries!(w.b, of_kind, unsquared(w.b, only(s.args)), c))
+# `D` for `abs2.(D)` of a plain matrix: the slope needs the kind and the axes of its entries only,
+# and those of `D` are the same. Then nothing but the sum reads the squares (`sum_of_squares`).
+function unsquared(b::Builder, A)
+    made = A isa Symbol ? get(b.definitions, A, nothing) : nothing
+    made isa Statement && made.dotted && made.f === abs2 || return A
+    D = only(made.args)
+    atom_type(b, D) === atom_type(b, A) && atom_type(b, A) <: Matrix{<:AbstractFloat} ? D : A
+end
 array_rule!(w::Sweep, ::Union{typeof(logsumexp_of_rows),typeof(logsumexp_of_columns)}, s::Statement, c) =
     give!(w, only(s.args), over_entries!(w.b, share_of, only(s.args), s.name, c))
 array_rule!(w::Sweep, ::Union{typeof(reshape),typeof(vec)}, s::Statement, c) =

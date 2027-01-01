@@ -19,6 +19,16 @@
   with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
 - It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
   `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+- The gradient of a kernel that sums over the rows or the columns of a matrix takes less time,
+  as in `sum(sin, sum(abs2, X .- m; dims = 1))`.
+  - The `cos` in its slope ran again for every entry of `X`; now it runs once for each column. With
+    `prepare` the gradient makes one more small array for that, with one entry for each column
+    or row. If a column has only one entry, this saves nothing and takes a little longer.
+  - Where you wrote `sum(abs2, X .- m; dims)` or `sum(abs2, X; dims)`, the gradient no longer
+    makes an array of the squares, which was as large as `X`. For such a gradient, `js_source`
+    needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.40.
+  - Your own lines stay as you wrote them, and arithmetic stays in the loop over the matrix. So does
+    the slope of a function that you call inside such a loop, as the `cos` for `sum(sin.(u) .* B)`.
 
 ## 0.1.27
 
