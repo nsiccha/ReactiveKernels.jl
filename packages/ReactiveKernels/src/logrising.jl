@@ -139,18 +139,18 @@ end
     return down ? -total : total, slope
 end
 
-# An argument below the limit moves both up by 11 first, where the expansion
-# holds in Float64 and Float32. Off that range the steps read a shape of one and a count
-# of zero, so an evaluation of both arms meets no number out of range.
+# From 256 on two corrections do in every precision, and this path comes first.
+# An argument below the limit moves both up by 11, where the expansion holds in
+# Float64 and Float32. Off that range the steps read a shape of one and a count of
+# zero, so an evaluation of both arms meets no number out of range.
 @_record_source @inline function _logrising_stirling(a, m, partial::Bool)
     q = zero(a) + m
     high = a + q
+    (a >= _logrising_stirling_min()) & (high >= _logrising_stirling_min()) &&
+        return _logrising_expansion(a, q, false, partial)
     limit = _logrising_stirling_limit(a, high)
     near = (a < limit) | (high < limit)
-    base = near ? a + 11 : a
-    more = (limit > _logrising_stirling_min32()) &
-        (near | (a < _logrising_stirling_min()) | (high < _logrising_stirling_min()))
-    value, slope = _logrising_expansion(base, q, more, partial)
+    value, slope = _logrising_expansion(near ? a + 11 : a, q, limit > _logrising_stirling_min32(), partial)
     near || return value, slope
     step, partial_step = _logrising_steps(near ? a : one(a), near ? q : zero(q), partial)
     return value - step, slope + partial_step
@@ -275,18 +275,24 @@ end
 # The lower cutoffs need both arguments in one precision, Float64 or Float32.
 # For a count below zero, stop at half the shape. Further down, log1p(m/a)
 # loses the slope while the two log-gammas are accurate.
-# Below the cutoff the two log-gammas lose digits where the arguments lo <= hi are
-# close, and for small shapes also where both logarithms are large against
-# their difference log(hi/lo). That is at least half of -log(lo) once hi^2 > lo.
-# Up to there hi/lo is at most 1/sqrt(lo), which cannot overflow.
 @_record_source @inline function _logrising_stirling_domain(a, m)
     high = a + m
     limit = _logrising_stirling_limit(a, high)
-    lo = min(a, high)
-    hi = max(a, high)
-    steps = (limit < _logrising_stirling_min()) & (lo > 0) & (lo < limit) &
-        ((hi <= 2 * lo) | (hi * hi <= lo))
-    return isfinite(a) & isfinite(zero(a) + m) & (((lo >= limit) & (high >= a / 2)) | steps)
+    return (a >= limit) & (high >= limit) ?
+        isfinite(a) & isfinite(zero(a) + m) & (high >= a / 2) :
+        (limit < _logrising_stirling_min()) && _logrising_steps_domain(a, high, zero(a) + m)
+end
+
+# Below the cutoff the two log-gammas are faster for the value alone. They lose the
+# increment only for a small count: from 1/4 on they keep all but the last two digits.
+# A smaller count takes the steps where the arguments lo <= hi are close, and for
+# small shapes also where both logarithms are large against their difference
+# log(hi/lo). That is at least half of -log(lo) once hi^2 > lo. Up to there hi/lo is at
+# most 1/sqrt(lo), which cannot overflow.
+@_record_source @inline function _logrising_steps_domain(a, high, q)
+    lo = ifelse(q < 0, high, a)
+    hi = ifelse(q < 0, a, high)
+    return (4 * abs(q) < 1) & (lo > 0) & ((hi <= 2 * lo) | (hi * hi <= lo))
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
