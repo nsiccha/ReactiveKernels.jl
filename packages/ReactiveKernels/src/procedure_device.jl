@@ -949,8 +949,9 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 @inline _copied_results(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
-ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
-    _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) = _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals, calls) =
+    _device_binding(_with_rules_of_arrays(Procedures.callable(c, externals), calls))
 
 ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
 ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
@@ -976,10 +977,19 @@ struct _Density{D,K}
 end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, d::_Density, arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice.called(arena, d.in_arena, arguments...)
-_device_binding(d::_Density) = d.in_arena
-_device_binding(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_device_binding(c.density), c.data)
+_native_density(d::_Density) = d.given isa KernelCallee ? d.given.prepared : d.given
+_native_density(f) = f
+_in_arena_density(d::_Density) = d.in_arena
+_in_arena_density(f) = _device_binding(f)
+# A function as the density: a rule that its code calls gives the derivative, as in a kernel.
+_in_arena_density(f::Function) = _device_binding(f, _for_a_derivative())
+_device_binding(c::ProceduresDevice.DeviceGradient) =
+    ProceduresDevice.DeviceGradient(_on_own_arrays(_naming_a_rule(_in_arena_density(c.density), _rules_of(c)), c.data), c.data)
+# One that `_with_rules_of_arrays` has decided on.
+_device_binding(c::ProceduresDevice.DeviceGradient{<:ProceduresDevice.OnJulias}) = c
 ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
-ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_density_on_julias(ProceduresDevice.on_julias(c.density), _rules_of(c), c.data), c.data)
+_density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))
