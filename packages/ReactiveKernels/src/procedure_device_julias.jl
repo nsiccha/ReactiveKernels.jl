@@ -398,10 +398,12 @@ function _only_local_writes(named, method)
 end
 # By Julia's convention a function that writes into its first argument has a name that ends in `!`.
 _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
-# Whether every way to `x` in lowered code is an array that the method makes itself: by `zeros`, a
-# comprehension or `stack` of one, also where a declaration as a `Vector{T}` converts it. The
-# conversion to another declared type could return a borrowed array. A variable that a closure
-# takes can be in a `Core.Box`.
+# Each call of these gives a new array. Writing into it changes none of the arguments.
+const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
+# Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
+# `Vector{T}(undef, n)`, a comprehension or `stack` of one, also where a declaration as a `Vector{T}`
+# converts it. The conversion to another declared type could return a borrowed array. A variable that
+# a closure takes can be in a `Core.Box`.
 function _made_here(x, code, nargs, seen = Int[])
     x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
     if x isa Core.SlotNumber
@@ -413,7 +415,8 @@ function _made_here(x, code, nargs, seen = Int[])
     end
     called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
     f = called(x)
-    f === zeros || f === Core.Box && length(x.args) == 1 ||
+    _any_of(make -> make === f, _MAKE_ARRAYS) || f === Core.Box && length(x.args) == 1 ||
+        Meta.isexpr(x, :call) && length(x.args) > 2 && _fixed(x.args[2], code) === undef && _is_array_type(x.args[1], code) ||
         (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
         f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
         f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)

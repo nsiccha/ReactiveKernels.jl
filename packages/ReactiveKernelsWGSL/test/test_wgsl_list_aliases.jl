@@ -64,3 +64,36 @@ end
 @testset "WebGPU refuses a comprehension that needs a shared vector" begin
     @test_throws "a comprehension keeps a shared vector" wgsl_source(wgsl_shared_list, [1.0], 2; want = :total, shared = (:x,))
 end
+
+# Helpers that fill a new array and name a type. They keep nothing, so the list beside them has a shader.
+@traceable function wgsl_pair_sums(x)
+    out = zeros(2)
+    for i in eachindex(x)
+        out[floor(Int, (i - 1) / 2) + 1] += x[i]
+    end
+    out
+end
+@traceable function wgsl_doubled(x)
+    out = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        out[i] = 2 * x[i] + floor(Int, x[i])
+    end
+    out
+end
+@traceable wgsl_shifted(x, k) = x .+ k
+@kernel wgsl_lists_of_new(x::Vector{Float64}) = begin
+    sums = wgsl_pair_sums(x)
+    by_zeros::Float64 = sum(sum, [wgsl_shifted(sums, k) for k in 1:3])
+    doubled = wgsl_doubled(x)
+    by_undef::Float64 = sum(sum, [wgsl_shifted(doubled, k) for k in 1:3])
+end
+@testset "WebGPU lists beside a helper that fills a new array" for want in (:by_zeros, :by_undef)
+    items = [[0.5, 1.25, 2.0], [3.0, -1.5, 0.25]]
+    source = wgsl_source(wgsl_lists_of_new, items[1]; want)
+    @test isempty(wgsl_precision(wgsl_lists_of_new, [(x,) for x in items]; want).failures)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x = reduce(vcat, items)), 2)
+        @test got["failures"] == [0, 0]
+        @test got[string(want)] == [prepare(wgsl_lists_of_new; want)(x) for x in items]
+    end
+end

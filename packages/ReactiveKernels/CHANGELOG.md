@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.521
+
+- **Fixed:** a kernel that makes a list of vectors and calls a helper which fills
+  a new array no longer needs Julia's own arrays because of that helper, so
+  `wgsl_source` gives its shader. Before, it stopped with `a kernel can keep the
+  same vector under several names` if the helper also named a type, as in
+  `floor(Int, x)`. The array can come from `zeros`, `ones`, `fill`, `similar`,
+  `copy` or `Vector{T}(undef, n)`, also for an `Array` of another rank.
+
 ## 0.2.520
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
