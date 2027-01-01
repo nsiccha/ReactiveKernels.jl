@@ -32,15 +32,16 @@ are recorded in the git history only.
     became one call if their callables claim to be equal;
   - with bound data and a spread for each row, a callable equal to `*` was
     computed as `*`;
-  - in a plate evaluated at one cell, a helper that calls a callable equal to
+  - in a kernel made by `plate_cell`, a helper that calls a callable equal to
     `zeros` or `axes` read the wrong row.
 - Two separate objects with equal content now count as two callables if their
   type defines `==` itself: a called kernel calls both, where it used to call
   one. Use the same object in both places to keep one call.
 - **Breaking:** `merge` now refuses two kernels that define one name by
   callables that are equal only by such an `==`. It used to keep one
-  definition and ignore the other. Use the same object in both, or choose one
-  with `replace = (:name,)`.
+  definition and ignore the other, so the result could be wrong without an
+  error. Use the same object in both, or choose one with
+  `replace = (:name,)`.
 
 ## 0.2.520
 
