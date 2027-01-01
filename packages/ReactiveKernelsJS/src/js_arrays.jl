@@ -598,7 +598,7 @@ function _js_array_call(ir, f, args, T)
     end
     if !_js_ismatrix(m)
         f in (size, length, firstindex, lastindex, axes, getindex) || return nothing
-        _js_rowlike(m) || _js_matlike(m) || return nothing
+        _js_rowlike(m) || _js_matlike(m) || _js_type(m) === BitMatrix || return nothing
         _js_rowlike(m) && (m = _js_row_matrix(mod, m))
     end
     if f === getindex && length(args) == 2 && _js_isint(args[2])

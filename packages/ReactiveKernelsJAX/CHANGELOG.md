@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.68
+
+- **Fixed:** `jax_source` wrote the value of a global that is not `const` into the module, so the
+  module kept the old result after the global changed. Such a global is now an input. For
+  `scaled(x) = SCALE * x` with `SCALE = 2.0`, call `kernel(x, SCALE=2.0)`. A module with `data` takes it
+  in `prepare_data`. Numbers, arrays and tuples of them can be inputs. Declare the global `const` to
+  keep its value in the module.
+- **Changed:** export stops and names a global that is not `const` if it holds a string, a symbol or a
+  struct of numbers, if a derivative rule reads it, or if its value decides a type, a method or the
+  length of an array. An integer can also be named in `static`, and `prepare_data` fixes lengths itself.
+- **Changed:** a loop with `1:N` for a global `N` that is not `const` has no reverse-mode gradient in a
+  module without `data`. Name `N` in `static` or declare it `const`.
+
 ## 0.1.67
 
 - **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
