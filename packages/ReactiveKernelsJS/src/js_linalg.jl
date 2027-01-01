@@ -452,13 +452,16 @@ function _js_mul_chain!(ir, args, T)
 end
 
 # `sum(m; dims = d)` and kin are keyword calls: `Core.kwcall((dims = d,), sum, m)`.
+# `sum(abs2, m; dims = d)` of floats runs the same loops and squares each entry they read.
 function _js_kwcall(ir, args, T)
     mod = ir.fn.mod
-    length(args) == 3 || return nothing
-    kw, g, m = args
+    squares = length(args) == 4 && args[3] isa _JsVal && args[3].static && args[3].value === abs2
+    length(args) == 3 || squares || return nothing
+    kw, g, m = args[1], args[2], last(args)
     kw isa _JsVal && kw.static && kw.value isa NamedTuple && g isa _JsVal && g.static || return nothing
     f = g.value
     f in (sum, prod, maximum, minimum) && _js_matlike(m) || return nothing
+    squares && !(f === sum && eltype(_js_type(m)) === Float64) && return nothing
     keys(kw.value) == (:dims,) && kw.value.dims in (1, 2) ||
         _js_error(mod, "`", f, "` of a matrix with keywords ", kw.value,
                   " has no JavaScript translation; `dims = 1` and `dims = 2` translate")
@@ -471,8 +474,10 @@ function _js_kwcall(ir, args, T)
         # From the initial value, as Julia's per-dimension reduction starts.
         init, op = f === sum ? ("0", "+") : ("1", "*")
         whole = use(f === sum ? :_rk_sum : :_rk_prod)
+        squares && (whole = "((c) => " * whole * "(c.map((v) => v * v)))")
+        entry = squares ? "v * v" : "v"
         call = d == 1 ? use(:_rk_reduce1) * "(" * x * ", " * whole * ", (s) => " * init * " " * op * " s, null)" :
-               use(:_rk_reduce2) * "(" * x * ", (s, v) => s " * op * " v, " * init * ", null)"
+               use(:_rk_reduce2) * "(" * x * ", (s, v) => s " * op * " " * entry * ", " * init * ", null)"
     else
         empty = _js_julia_error(f, Matrix{eltype(_js_type(m))}(undef, 0, 0); dims = d)
         pick = _JS_EXTREMA[f]

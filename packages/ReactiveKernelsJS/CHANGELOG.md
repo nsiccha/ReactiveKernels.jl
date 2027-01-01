@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.22
+
+- `js_source` translates `sum(abs2, M; dims = 1)` and `sum(abs2, M; dims = 2)` of a matrix of
+  `Float64`s. ReactiveKernelsDerivatives 0.1.24 writes this sum in gradients.
+
 ## 0.1.19
 
 - `js_source` translates more operations on matrices. With them the example models `bones_model`,

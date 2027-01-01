@@ -263,7 +263,12 @@ end
     s = sum(A; dims = 1)
     lp::Float64 = sum(A .* sin.(s)) + n
 end
-const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm, gated)
+# The squares are read again, so they have an array.
+@kernel squares_read_twice(A::M, x::V, n::Int) = begin
+    q = abs2.(A .- x)
+    lp::Float64 = sum(sin, sum(q; dims = 1)) + sum(abs2, q)
+end
+const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm, gated, squares_read_twice)
 # Arithmetic takes less time in the loop over the matrix than an array of its own does.
 @kernel squared(A::M, x::V, n::Int) = begin
     s = sum(A; dims = 1)
@@ -321,9 +326,22 @@ points(n) = ([sin(i + 2j) + 2 for i in 1:4, j in 1:3], [0.3, 1.2, 0.7, 2.0], n)
     reusing = prepare_nonallocating(g, args...)
     @test same_with_reused(reusing(args...), (value, slope))
     @test allocated(reusing, args) == 0
-    # The line that makes an array of the cosines reads no matrix, and no other line has one.
+    # A line that makes an array of the cosines reads no matrix. Beside it there is at most the
+    # other arm, for one entry in each column or row, which takes each `cos` where it is used.
     cosines = filter(contains("cos."), slope_lines(kernel))
-    @test !isempty(cosines) && !any(contains("of_kind"), cosines)
+    arrays = filter(!contains("of_kind"), cosines)
+    @test !isempty(arrays) && length(cosines) == 2 * length(arrays)
+end
+# The slopes are as large as `A`. The squares would be too.
+@testset "no array for the squares: $name, $n rows" for name in (:of_columns, :of_rows, :of_roots), n in (1, 2, 40)
+    kernel = ThinSlopes.KERNELS[name]
+    args = ([sin(i + 2j) + 2 for i in 1:n, j in 1:60], [cos(i) for i in 1:n], 1)
+    g, density = gradient_kernel(kernel; active = :A), prepare(kernel)
+    value, slope = prepare(g)(args...)
+    @test value ≈ density(args...)
+    @test close_to(slope, difference(density, args, 1); tolerance = 1e-7)
+    @test same_with_reused(prepare_nonallocating(g, args...)(args...), (value, slope))
+    n == 40 && @test allocated(prepare(g), args) < 1.5 * sizeof(args[1])
 end
 @testset "Enzyme: $name" for name in (:of_columns, :of_rows)
     args, kernel = points(1), ThinSlopes.KERNELS[name]

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.36
+
+- `cpp_source` translates `sum(abs2, A; dims = 1)` and `sum(abs2, A; dims = 2)` of a matrix.
+  ReactiveKernelsDerivatives 0.1.24 writes this sum in gradients.
+
 ## 0.1.33
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
