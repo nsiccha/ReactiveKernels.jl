@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.533
+## 0.2.534
 
 - **Fixed:** a kernel, function or `DeviceGradient` in a procedure that asks
   whether two of its arrays are one array, or share memory, gets Julia's
@@ -51,7 +51,7 @@ are recorded in the git history only.
   its module, as `Rules.f(x)` on Julia 1.12 or `Rules.Inner.f(x)` on any. Such a
   density could fail with a misleading error.
 
-## 0.2.532
+## 0.2.533
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
   does. Beside a function that can keep state, a processor and a graphics card
@@ -69,6 +69,13 @@ are recorded in the git history only.
 - **Changed:** `storage_bound` refuses a method where two arguments of a
   function are one array on one path only and what the function returns or
   needs depends on it, and names the step.
+
+## 0.2.532
+
+- **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
+  result to its declared type. For example, `f(x)::Int = x[1]` used to return `1.0`
+  for `[1.0]` and `1.5` for `[1.5]`. It now returns `1` and throws `InexactError`,
+  respectively. The policy still skips visible `throw` calls and assertions.
 
 ## 0.2.531
 
