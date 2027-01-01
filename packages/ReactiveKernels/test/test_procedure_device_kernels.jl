@@ -2761,7 +2761,7 @@ end
         alone, expected = prepare_nonallocating(p), interpret(p, x)
         @test alone(x) ≈ expected && alone(x) ≈ expected
         # On Julia's heap are a list of arrays, one that grows, one that a filter fills, and `Float32`.
-        @test (want => bytes_of(alone, (x,))) in ((want => 0), (want in (:replaced, :grown, :narrow, :filtered) ? want => bytes_of(alone, (x,)) : want => 0))
+        want in (:replaced, :grown, :narrow, :filtered) || @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     for want in calls_julias.want_names
         @test prepare_nonallocating(plated_method(calls_julias, (want,), (x,)))(x) == prepare(calls_julias; want)(x)
@@ -2779,8 +2779,8 @@ end
             continue
         end
         # These make arrays of Julia's own.
-        may = want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
-        @test (want => bytes_of(alone, (x,))) in ((want => 0), (may ? want => bytes_of(alone, (x,)) : want => 0))
+        want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large) ||
+            @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
