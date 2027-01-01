@@ -10,12 +10,18 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
 module SliceKernels
 using ReactiveKernels
 using LogExpFunctions: logsumexp
+using LinearAlgebra: dot
 const V, M = Vector{Float64}, Matrix{Float64}
 
 # Parts of an array that keep the numbers their entries have in it: the first row of `view(X, Base.IdentityUnitRange(2:3), :)` is its row 2.
 @kernel numbered_rows(X::M) = begin lp::Float64 = sum(view(X, Base.IdentityUnitRange(2:3), :)) end
 @kernel numbered_block(X::M) = begin
     lp::Float64 = 3.0 * sum(view(X, Base.IdentityUnitRange(2:4), Base.IdentityUnitRange(2:2))) + sum(view(X, 2:3, 3)) * X[1, 1]
+end
+# The slope for `X` is the part itself, for a whole column and for a whole row.
+@kernel numbered_factor(X::M, w::V) = begin
+    part = view(w, Base.IdentityUnitRange(2:4))
+    lp::Float64 = dot(view(X, :, 1), part) + dot(view(X, 2, :), part)
 end
 @kernel numbered_entries(q::V, n::Int) = begin
     part = view(q, Base.IdentityUnitRange(2:4))
@@ -233,6 +239,10 @@ end
     value, slope = prepare(gradient_kernel(SK.numbered_block; active = :X, want = :lp))(X)
     @test value ≈ 3 * sum(X[2:4, 2]) + sum(X[2:3, 3]) * X[1, 1]
     @test slope ≈ [sum(X[2:3, 3]) 0 0; 0 3 X[1, 1]; 0 3 X[1, 1]; 0 3 0]
+    X, w = X[1:3, :], [0.5, 1.5, -2.0, 0.25, 9.0]
+    value, slope = prepare(gradient_kernel(SK.numbered_factor; active = :X, want = :lp))(X, w)
+    @test value ≈ sum(X[:, 1] .* w[2:4]) + sum(X[2, :] .* w[2:4])
+    @test slope ≈ [1.5 0 0; -0.5 -2.0 0.25; 0.25 0 0]
     for kernel in (SK.numbered_entries, SK.over_a_numbered_part)
         @test_throws "does not have the number 1" gradient_kernel(kernel; active = :q, want = :lp)
     end

@@ -4,10 +4,11 @@
 
 - A read at a range that keeps its own numbering, such as
   `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
-  in place of rows 2 and 3, without an error. So did a loop that reads single entries of such a
-  part, `part = view(x, Base.IdentityUnitRange(2:4))` and `part[i]`. The sum of a block now has
-  the right slope, and such a loop is refused, as is a loop over the part itself, which stopped
-  with a `BoundsError`. Ranges such as `2:3` and lists of positions were right.
+  in place of rows 2 and 3, without an error. With `part = view(x, Base.IdentityUnitRange(2:4))`
+  the slope of `dot(view(A, :, 1), part)` by `A` was `x[1:3]` in place of `x[2:4]`, and a loop
+  that reads `part[i]` added its slopes one place too far. The first two are right now, and such
+  a loop is refused, as is a loop over the part itself, which stopped with a `BoundsError`.
+  Ranges such as `2:3` and lists of positions were right.
 
 ## 0.1.20
 

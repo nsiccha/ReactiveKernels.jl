@@ -61,8 +61,9 @@ function add_at!(out::AbstractMatrix, c, ::Colon, j::Integer)
     n = size(out, 1)
     c isa Number || length(c) == n || sizes_differ(out, c)
     n == 0 || out[n, j]
+    c_0 = c isa Number ? 0 : firstindex(c) - 1
     @inbounds for i in 1:n
-        out[i, j] += c isa Number ? c : c[i]
+        out[i, j] += c isa Number ? c : c[c_0+i]
     end
     out
 end
@@ -70,8 +71,9 @@ function add_at!(out::AbstractMatrix, c, i::Integer, ::Colon)
     n = size(out, 2)
     c isa Number || length(c) == n || sizes_differ(out, c)
     n == 0 || out[i, n]
+    c_0 = c isa Number ? 0 : firstindex(c) - 1
     @inbounds for j in 1:n
-        out[i, j] += c isa Number ? c : c[j]
+        out[i, j] += c isa Number ? c : c[c_0+j]
     end
     out
 end
