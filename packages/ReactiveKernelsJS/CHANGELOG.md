@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.19
+
+- On Julia 1.14, `js_source` exports `+` and `-` of `Bool`s again. Julia computes them there with
+  its new operators `+%` and `-%`, which the export refused. It now translates `+%`, `-%` and `*%`
+  of `Int64`s like `+`, `-` and `*`.
+
 ## 0.1.18
 
 - **Fixed:** the module from `js_source` could leave out a call whose value Julia knows ahead

@@ -3478,6 +3478,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_call!(ir, exp, Any[args[1]], T)
     elseif f === _native_mul && all(a -> _js_isnumber(a), args)
         return _js_call!(ir, *, Any[args...], T)
+    elseif haskey(_JS_WRAPPING, f) && all(_js_isint, args)
+        return _js_call!(ir, _JS_WRAPPING[f], Any[args...], T)
     elseif f === _runtime_check && length(args) == 2 && _js_isbool(args[1])
         e = _js_runtime(mod, args[2]).code
         c = _js_code(mod, args[1], _JS_UNARY + 1)
@@ -3487,6 +3489,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     end
     nothing
 end
+
+# Julia 1.14 names integer arithmetic that wraps around `+%`, `-%` and `*%`, and its
+# `+` and `-` of `Bool`s call them. `+`, `-` and `*` of integers do the same.
+const _JS_WRAPPING = IdDict{Any,Any}(getfield(Base, name) => op
+    for (name, op) in ((Symbol("+%"), +), (Symbol("-%"), -), (Symbol("*%"), *)) if isdefined(Base, name))
 
 # Core builtins and intrinsics
 const _JS_INTRINSIC_INFIX = Dict{Any,Tuple{String,Int}}(
