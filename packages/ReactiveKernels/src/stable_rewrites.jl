@@ -4246,8 +4246,9 @@ end
 # Where the only uses of p are the fallback reads above, keep its constructor
 # at the assignment, even if a branch skips every read. A custom constructor
 # can return an ordinary descriptor, so check the source operand too.
-@inline _rw_skip_logistic(x, bc) = _rw_log_input(x) && _rw_plain_entries(x) &&
-    _rw_default_unary(bc, LogExpFunctions.logistic) && _rw_sizes_meet(bc)
+@inline _rw_skip_logistic(x, bc) = _rw_sizes_decide(x, bc) && _rw_sizes_meet(bc)
+@inline _rw_sizes_decide(x, bc) = _rw_log_input(x) && _rw_plain_entries(x) &&
+    _rw_default_unary(bc, LogExpFunctions.logistic)
 function _rw_stored_logistic(rhs::Expr, ctx::_RwContext)
     bc = last(rhs.args)
     _rw_dotted_inner(bc) && _rw_resolve(bc.args[2], @__MODULE__) === LogExpFunctions.logistic || return nothing
@@ -4295,8 +4296,10 @@ function _rw_dotted_arithmetic(ex)
 end
 # Whether the types say that no entry of the broadcast `b` can throw. Its lengths may not
 # match, for which this throws as the broadcast does.
-@inline _rw_only_sizes(b) = _rw_plain_entries(b) && _rw_sizes_meet(b)
+@inline _rw_only_sizes(b) = _rw_sizes_decide(b) && _rw_sizes_meet(b)
 @inline _rw_sizes_meet(b) = (axes(b); true)
+# The part of both questions that the types answer (`_nonalloc_known_checks!`).
+@inline _rw_sizes_decide(b) = _rw_plain_entries(b)
 # A name of the program can hold a broadcast of any function. One operand at a time, for
 # the compiler.
 @inline _rw_plain_entries(b::Broadcast.Broadcasted) = _rw_never_throws(b.f, b.args...) && _rw_all_plain(b.args...)
