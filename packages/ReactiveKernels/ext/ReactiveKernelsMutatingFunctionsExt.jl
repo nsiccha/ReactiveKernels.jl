@@ -1191,6 +1191,8 @@ end
             return ReactiveKernels._native_gemv!(cache, A, B)
         cache isa StridedMatrix && ReactiveKernels._native_mul_matmat(A, B) &&
             return ReactiveKernels._native_matmat!(cache, A, B)
+        cache isa StridedMatrix && ReactiveKernels._native_mul_gemm(A, B) &&
+            return ReactiveKernels._native_gemm!(cache, A, B)
         return _LA.mul!(cache, A, B)
     end
     op(A, B)
