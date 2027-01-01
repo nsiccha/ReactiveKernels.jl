@@ -245,6 +245,7 @@ joined_loops(k) = count("_joined_run", string(code_expr(k)))
 close_to(a::Number, b::Number) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
 close_to(a::AbstractVector, b::AbstractVector) = length(a) == length(b) && all(map(close_to, a, b))
 close_to(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(close_to, a, b))
+wavy_matrix(rows, columns) = Float64[sin(3i + 0.7j) for i in 1:rows, j in 1:columns]
 function warm_bytes(f::F, args::Vararg{Any,N}) where {F,N}
     run() = (f(args...); nothing)
     run(); run()
@@ -447,6 +448,73 @@ end
     end
 end
 
+# The same where the conversion joins no loop: cells read it, or it follows a running product.
+@kernel rounded_cells(q::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float32} = q .* y .+ 1
+    terms = plate(p, y) do a, b
+        a * b
+    end
+    lp::Float64 = sum(terms)
+end
+@kernel rounded_log_cells(q::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float32} = log.(q) .+ 1
+    terms = plate(p, y) do a, b
+        a * b
+    end
+    lp::Float64 = sum(terms)
+end
+@kernel swept_rounded(h::Matrix{Float64}, s::Matrix{Float64}) = begin
+    U = cumprod(1 .- h; dims = 2)
+    P::Matrix{Float32} = U .* s
+    lp::Float64 = sum(abs2, P)
+end
+@kernel swept_converted(h::Matrix{Float64}, s::Matrix{Float64}) = begin
+    U = cumprod(1 .- h; dims = 2)
+    P = Float32.(U .* s)
+    lp::Float64 = sum(abs2, P)
+end
+@testset "joined loops: a conversion between float types after a running product" begin
+    plain(h, s) = Float32.(cumprod(1 .- h; dims = 2) .* s)
+    for kernel in (swept_rounded, swept_converted)
+        h, s = abs.(wavy_matrix(5, 4)) ./ 3, wavy_matrix(5, 4)
+        k = prepare_nonallocating(kernel, h, s; want = :P)
+        for (h, s) in ((h, s), (h[1:2, :], s[1:2, :]), (h[:, 1:1], s[:, 1:1]), (h[1:0, :], s[1:0, :]))
+            P = k(h, s)
+            @test P isa Matrix{Float32} && P == plain(h, s)
+        end
+        @test_throws DimensionMismatch k(h, s[:, 1:3])
+        @test warm_bytes(k, h, s) == 0
+    end
+end
+@testset "joined loops: gradients where a conversion joins no loop" begin
+    near(a, b) = isapprox(a, b; rtol = 64eps(Float32))
+    q, y = [0.4, 1.7, 0.6], [0.25, -1.5, 0.7]
+    h, s = abs.(wavy_matrix(3, 4)) ./ 3, wavy_matrix(3, 4)
+    # With `U` the running products and `P = U .* s`, for the sum of `P .^ 2`.
+    function swept(h, s)
+        U = cumprod(1 .- h; dims = 2)
+        later = reverse(cumsum(reverse(2 .* (U .* s) .^ 2; dims = 2); dims = 2); dims = 2)
+        sum(abs2, U .* s), .-later ./ (1 .- h)
+    end
+    for (kernel, args, expected) in (
+            (rounded_cells, (q, y), (q, y) -> (sum((q .* y .+ 1) .* y), y .^ 2)),
+            (rounded_log_cells, (q, y), (q, y) -> (sum((log.(q) .+ 1) .* y), y ./ q)),
+            (swept_rounded, (h, s), swept), (swept_converted, (h, s), swept))
+        k = prepare_nonallocating(kernel, args...; want = :lp)
+        active = kernel in (rounded_cells, rounded_log_cells) ? :q : :h
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active)
+        g = similar(first(args))
+        for scale in (1.0, 0.5)
+            at = scale .* first(args)
+            value, _ = ad_value_and_gradient!(p, g, at, last(args))
+            lp, slopes = expected(at, last(args))
+            @test near(value, lp) && near(g, slopes)
+        end
+        gradient!(g, args...) = (ad_value_and_gradient!(p, g, args...); nothing)
+        @test warm_bytes(gradient!, g, args...) == 0
+    end
+end
+
 @testset "joined loops: gradients where a vector of length 1 repeats" begin
     x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
     reference = prepare(joined_repeats; want = :lp)
@@ -620,7 +688,6 @@ end
     y = joined_last_pass(x, n)
     lp::Float64 = sum(y .* y)
 end
-wavy_matrix(rows, columns) = Float64[sin(3i + 0.7j) for i in 1:rows, j in 1:columns]
 close_to(a::AbstractMatrix, b::AbstractMatrix) = size(a) == size(b) && close_to(vec(a), vec(b))
 
 @testset "joined loops: matrices" begin
