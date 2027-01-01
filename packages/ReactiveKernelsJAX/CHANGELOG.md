@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.1.73
+
+- **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's
+  compiler merges such a product with the sum that reads it and rounds once, which gave `NaN`
+  or about `1e-8`. Each product now keeps its own rounding where `sqrt`, a logarithm, `asin`,
+  `acos`, `atanh`, `acosh`, `logit`, `erfinv` or a fractional power reads the sum, also through
+  names, plates, scans, helper functions and sums over an array such as `1 - sum(p .* p)`. The
+  same holds for `Int(x)`, which could stop with a false `InexactError` for a sum that is a whole
+  number in Julia. A module calls `_rk_rounded` there. The products inside `dot` and a matrix product are not
+  kept apart, and JAX can add three or more entries in another order than Julia, so these sums
+  can still differ in the last digit. Other sums are compiled as before. Export a module again
+  to have this.
+- **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
+  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 to
+  0.1.69 gives the same numbers with the slower solver and a warning. Export it again.
+
+## 0.1.72
+
+- **Fixed, wrong value without an error:** `jax_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs, and reads a name among them when Julia does. It matters where a later
+  operand gives the name another value. In `n < (n = 9.0; 5.0) < 10.0`, Julia compares the new `n` with 5
+  before 1.14, and the old one from 1.14 on. In `0.0 < m < (m = 50.0; 3.0) < 9.0`, it compares the new `m` with
+  3 before 1.14, and the old one from 1.14 on. The module took the old value in both, on every version.
+
+## 0.1.71
+
+- **Fixed:** on Julia 1.10, loading a package such as CategoricalArrays or DataStructures after an export
+  discarded up to 74 compiled functions of `jax_source`, since 0.1.66. Julia compiled them again when they
+  were next needed. It is none now. ReactiveKernels 0.2.536 repairs the same fault in the core. The
+  generated modules are unchanged.
+
+## 0.1.70
+
+- **Fixed, wrong values:** a slice with fixed ends of rows that a `plate` computes, as in
+  `z[1:4]` of three rows, raises `BoundsError` for an end outside the rows. Before, the module
+  computed with the rows that there are, also under `jax.jit`. In a plate's cell, `rows[1:4]` of
+  a group with three rows counted the group's padding as a fourth. Regenerate affected modules.
+- **Fixed, wrong values:** a slice whose ends are data, as in `a[1:k]` of prepared rows, `z[1:k]`
+  of a plate's rows, or `A[:, 1:k]` of a matrix, raises `BoundsError` for an end outside the
+  array, and is empty for a stop before its start. Before, a negative stop selected other
+  entries and one too large was cut off. As before, JAX needs such ends as constants, or the
+  module without `jax.jit`. Slices of a vector and of rows from `map` have no such limit.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with a slice whose ends are
+  data, or with a slice of a group's rows, has a check and so needs our JAX fork. Fixed
+  ends of other rows are checked while JAX traces, which needs no fork.
+- **Fixed:** such a slice with a start or an end that is computed, as in `a[j:k]` or `a[1:k-1]`,
+  works under `jax.jit` where `j` and `k` are constants. Before, JAX stopped.
+
+## 0.1.69
+
+- On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  so does the module. Before, it filled the slice. On earlier versions nothing changes.
+- On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
+  before it computes `v`, as Julia does from 1.14 on.
+
 ## 0.1.68
 
 - **Fixed:** `jax_source` wrote the value of a global that is not `const` into the module, so the

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.35
+## 0.1.40
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
   `cpp_source` checks how the operand was computed before omitting the broadcast.
@@ -8,6 +8,52 @@
   `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
   If the caller supplies `a`, the multiplication no longer establishes its type.
   A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
+## 0.1.39
+
+- `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body
+  assigns, as Julia allows where `local part` stands before the loop. Such a loop runs at least one
+  round, so the local has a value when every path to a `break` assigns it. Before, the export stopped
+  with "read before assignment". It still stops where a `break` can come before the assignment. The
+  `KernelSpec` of a procedure with `peeled_repeat(...; captured, positive = :any)` prints this form.
+
+## 0.1.38
+
+- **Fixed, wrong value without an error:** `cpp_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs. It matters where an operand gives a name another value. From Julia 1.14
+  on, `a` comes before `b`: with `k = 1`, `(k = 2k; k) < (k += 3; k) < 9` compares 2 with 5. Before 1.14, `b` comes
+  first, and a `b` that is a name is read again for the second comparison: in `0 < k < (k = 50; 3) < 9`, 50 is
+  compared with 3. The C++ had read such a name once.
+
+## 0.1.37
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or
+  Windows use, such as `time`, `signal`, `wait` and `itoa`. C++ exported under such a name on Linux
+  did not compile on the other system. They are refused on every system, because a source is often
+  compiled on another one than it was exported on. A kernel exported as `time` or `signal` needs
+  another name from this version on, such as `time_kernel`.
+- `cpp_function` refuses the types, variables and macros among them, such as `timezone`, `DOMAIN`
+  and `HUGE`. It still takes `time`, because a C++ function may share the name of a C function.
+
+## 0.1.36
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` of two `Symbol`s was right. Two such
+  `Symbol`s can now be compared by `===` too. Print the C++ again with `cpp_source` to get the
+  repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
+
+## 0.1.35
+
+- On Julia 1.14, `cpp_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  the C++ returns status 1 or throws. Before, it filled the slice. On earlier versions nothing changes.
 
 ## 0.1.34
 

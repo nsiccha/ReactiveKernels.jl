@@ -203,7 +203,7 @@ Two equal types are the same thing, but for one that says `Matrix` or `LowerTria
 """
 function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     # These give a type, as `typeof` does. What reads that is asked on its own.
-    fieldcount(A) > 0 && (signature_function(A) === Core.Compiler.return_type || fieldtype(A, 1) in (Type{UnionAll}, Type{TypeVar})) && return false
+    fieldcount(A) > 0 && (signature_function(A) === Core.Compiler.return_type || Base.isType(fieldtype(A, 1)) && named_type(fieldtype(A, 1)) in (UnionAll, TypeVar)) && return false
     known = all(is_known, fieldtypes(A)) && all(is_known, fieldtypes(B))
     same = A == B && !any(is_one_of_several, fieldtypes(A))
     same && known && !(halves && any(T -> has_a_half(T), fieldtypes(A))) && return false
@@ -303,7 +303,7 @@ function before_a_throw(code::Core.CodeInfo)
 end
 "Whether what the compiler has built in gives the same for operands of the types `As` and `Bs`, up to the type of what it hands on."
 function flows_on(f, As, Bs)
-    of(T) = T isa DataType && T <: Type && length(T.parameters) == 1 ? only(T.parameters) : nothing
+    of(T) = Base.isType(T) ? named_type(T) : nothing
     if f in (isa, typeassert)
         S, T = of(As[2]), of(Bs[2])
         return S !== nothing && T !== nothing && (As[1] <: S) == (Bs[1] <: T) && all(isconcretetype, (As[1], Bs[1]))
@@ -324,12 +324,12 @@ const ONLY_HAND_ON = known_names(Core, (:typeof, :tuple, :svec, :apply_type, :if
 # Half of a triangle or of a `Symmetric` does not count. What stands there differs between the two, and between versions of Julia.
 
 const HalfRead = Union{LinearAlgebra.AbstractTriangular,Symmetric,Hermitian}
-has_a_half(T) = T <: HalfRead || T isa DataType && any(p -> p isa Type && has_a_half(p), T.parameters)
+has_a_half(T) = T <: HalfRead || has_parameters(T) && any(p -> p isa Type && has_a_half(p), parameters_of(T))
 "Whether something of the type `A` can store other numbers than the same value as a `B`. `parent` of a `Diagonal` is its vector."
 function is_other_storage(A, B)
     # What `iterate` gives is `nothing` or a tuple.
     A, B = Base.typesplit(A, Nothing), Base.typesplit(B, Nothing)
-    A != B && (any(T -> T <: HalfRead, (A, B)) || !(A isa DataType && B isa DataType && A.name === B.name))
+    A != B && (any(T -> T <: HalfRead, (A, B)) || !(A isa DataType && B isa DataType && A.name === B.name || Base.isType(A) && Base.isType(B)))
 end
 "Whether a rule has made the triangle or the `Symmetric` `a`, or one in `a`. A constructor in the kernel hands on what it was given."
 stored_by_a_rule(b::Builder, a) = false

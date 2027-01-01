@@ -1,4 +1,4 @@
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
 
 module ErrorPolicyFixture
 using ReactiveKernels
@@ -31,6 +31,15 @@ end
 @kernel nested(X, mu) = checked_nested_difference(X, mu)
 @kernel dotted(X) = sum(checked_square.(X))
 @kernel converted(X) = sum(Float64.(view(X, 1:length(X))))
+@traceable third(x)::Float32 = x[1] / 3
+@traceable whole(x)::Int = x[1]
+@traceable function checked_third(x::Vector{T})::T where {T}
+    x[1] > 0 || throw(ArgumentError("positive entry required"))
+    return x[1] / 3.0
+end
+@kernel rounded(x) = third(x)
+@kernel integral(x) = whole(x)
+@kernel guarded(x) = checked_third(x)
 @kernel assertion(x) = begin
     result = begin
         @assert x != 2 "visible assertion"
@@ -103,6 +112,23 @@ end
     @test prepare!(cache, F.bound_score; bound = (; data = -2.0), on_error = :ignore)(3.0) == 7.0
     @test prepare!(cache, F.bound_score; bound = (; data = -3.0), on_error = :ignore)(3.0) == 12.0
     @test_throws ArgumentError prepare!(cache, F.bound_score; bound = (; data = -2.0))
+end
+
+@testset "visible checks and declared return types" begin
+    F = ErrorPolicyFixture
+    for on_error in (nothing, :ignore)
+        rounded = prepare(F.rounded; on_error)
+        integral = prepare(F.integral; on_error)
+        for kernel in (rounded, prepare_nonallocating(rounded, [1.0]))
+            @test kernel([1.0]) === Float32(1 / 3)
+        end
+        for kernel in (integral, prepare_nonallocating(integral, [1.0]))
+            @test kernel([1.0]) === 1
+            @test_throws InexactError kernel([1.5])
+        end
+    end
+    @test_throws ArgumentError prepare(F.guarded)(Float32[-1])
+    @test prepare(F.guarded; on_error = :ignore)(Float32[-1]) === Float32(-1 / 3)
 end
 
 @testset "a union of types as the callee, on_error = $on_error" for on_error in (nothing, :ignore)

@@ -1,10 +1,23 @@
 # Changelog
 
-## 0.1.21
+## 0.1.22
 
-- With ReactiveKernels 0.2.525, `js_source` checks the operand of the
+- With ReactiveKernels 0.2.539, `js_source` checks the operand of the
   minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
   the unsupported negation of a tuple. Use `.-` for elementwise negation.
+
+## 0.1.21
+
+- On Julia 1.14, `js_source` exports `+` and `-` of `Bool`s again. Julia computes them there with
+  its new operators `+%` and `-%`, which the export refused. It now translates `+%`, `-%` and `*%`
+  of `Int64`s like `+`, `-` and `*`.
+- On Julia 1.14, `js_source` again exports functions that it refused there: one that reads a local
+  after a test of its type, such as `k = findfirst(p, v); k === nothing ? 0 : v[k]`, or that declares
+  one (`y::Int = x`), the product of an irrational number and an array (`π * v`), and `getindex` of an
+  array type of your own with a bounds check.
+- On Julia 1.14, `reshape(v, rows, cols)` of a view with a negative extent raises an `ArgumentError`, as
+  Julia does there. Before, it was a `DimensionMismatch`. A helper made from a function with keywords has
+  the function's own name again, as on earlier versions.
 
 ## 0.1.20
 

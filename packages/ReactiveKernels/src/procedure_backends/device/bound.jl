@@ -30,6 +30,8 @@ mutable struct _Walk{A<:Arena}
     const numbers::Vector{Int}
     # The names whose arrays are always the slot's own.
     const own::Set{Symbol}
+    # What is known of each call, by the facts of its step (positions.jl).
+    const calls::IdDict{Any,_Occurrence}
     # Steps taken, and the most entries in use so far.
     steps::Int
     most::Vector{Int}
@@ -79,14 +81,14 @@ function _room!(w::_Walk, k::Int, entries::Int)
     fill!(resize!(shadow, entries), 0)
     nothing
 end
-function _try_step(run, w::_Walk, s)
+function _try_step(run, w::_Walk, s; when = "on a path that the examples do not take")
     try
         _measured(run, w)
     catch e
         e isa ProcedureError && rethrow()
         why = _why_julias(e)
         why === nothing || _no_bound(w, _step_name(s), " needs Julia's own arrays (", why, ")")
-        _no_bound(w, _step_name(s), " fails on a path that the examples do not take (", first(sprint(showerror, e), 200), ")")
+        _no_bound(w, _step_name(s), " fails ", when, " (", first(sprint(showerror, e), 200), ")")
     end
 end
 # Take the step: count what it used, and give its result a name.
@@ -141,33 +143,102 @@ end
 _other(x::ArrayList, l::_Look) = ArrayList(_other(x.entries, l), x.ends, x.before, length(x))
 _other(x::SharedArray, l::_Look) = _changes(l, eltype(x)) ? SharedArray(x.arena, map(y -> _other(y, l), Array(x.array))) : x
 _other(x::Several, l::_Look) = map(y -> _other(y, l), x)
+# The same for an argument whose type the callee can see: an array of that type, or
+# `nothing` where none could be made.
+_other_given(x, l::_Look) = _other_argument(x, l)
+_other_given(x::Several, l::_Look) = (parts = map(y -> _other_given(y, l), x); any(isnothing, Tuple(parts)) ? nothing : parts)
+function _other_given(x::SharedArray, l::_Look)
+    (x.array isa Union{Array,Constant} || !_changes(l, eltype(x))) && return _other(x, l)
+    out = _another(x.array)
+    out === nothing && return nothing
+    foreach(i -> out[i] = _other(x.array[i], l), eachindex(out))
+    SharedArray(x.arena, out)
+end
+_another(x) = nothing
+_another(x::SubArray{<:Any,<:Any,<:Array}) = (y = view(copy(parent(x)), parentindices(x)...); typeof(y) === typeof(x) ? y : nothing)
+# Other arguments for a call. Those that are one array stay one, as `first_use` says.
+function _other_arguments(w::_Walk, s::Call, call::_Occurrence, first_use, given, look)
+    others = Any[]
+    for (i, g) in enumerate(given)
+        k = first_use[i]
+        # The callee can see the type of an array at any place that it has in the call.
+        seen = any(l -> first_use[l] == i && _sees_type(call, l), eachindex(given))
+        x = k < i ? others[k] : g.fixed ? g.value : seen ? _other_given(g.value, look) : _other_argument(g.value, look)
+        x === nothing && _no_bound(w, _step_name(s), " can see the type of `", s.inputs[i], "`, and there are no other values of that type to try")
+        push!(others, x)
+    end
+    Tuple(others)
+end
 _sizes(x) = map(a -> _reserved(a) ? nothing : size(a), _arrays_in(x))
 
 _walk!(w::_Walk, at::_Point, steps, facts) =
     (foreach((s, f) -> (w.steps += 1; _walk!(w, at, s, f)), steps, facts); at)
 
 function _walk!(w::_Walk, at::_Point, s::Call, facts)
-    given, f = [at.held[n] for n in s.inputs], w.callees[s.callee]
+    given, f, call = [at.held[n] for n in s.inputs], w.callees[s.callee], w.calls[facts]
+    same = _same_operands(call)
+    isempty(same) || (f = _with_repetitions(f, same...))
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
     run(arguments) = () -> (r = result_of(w.arena, f, arguments...); several ? owned_where(Val(owns), r) : only(owns) ? owned(r) : r)
     start = _in_use(w)
     value, left, most = _try_step(run(Tuple(g.value for g in given)), w, s)
     results = several ? Tuple(value) : (value,)
-    fixed = all(g -> g.fixed, given) ? fill(true, length(results)) : _look_again(w, s, run, given, results, left, most)
+    first_use, pairs = _repeats(call) ? call.first_use : Tuple(eachindex(given)), _unproven_pairs(call)
+    fixed = isempty(pairs) ? _look_again(w, s, call, first_use, run, given, results, left, most) :
+        _each_way!(most, w, s, call, first_use, pairs, run, given, results, left)
     _used!(w, at, left, most)
     foreach((n, r, k) -> _hold!(w, at, n, r, start, given; fixed = k), s.outputs, results, fixed)
 end
+# Two arguments can be one array on one path to a call and two on another. The walk holds
+# those of the path that the examples take. So the callee also gets every such pair as two
+# arrays, and once for each pair that one as one array. What it leaves in use must be the
+# same each time, and `most` becomes the largest. Three arguments that are one array only
+# together are not tried.
+function _each_way!(most, w::_Walk, s::Call, call, first_use, pairs, run, given, results, left)
+    start, fixed = _in_use(w), fill(true, length(results))
+    apart, parted = copy(given), similar(pairs, 0)
+    for (j, i) in pairs
+        g = apart[i]
+        apart[j].value === g.value || continue
+        apart[i] = _Held(first(_measured(() -> _own_value(g.value), w)), g.made, g.places, g.fixed)
+        push!(parted, (j, i))
+    end
+    copied = _in_use(w)
+    # `changed` are the pairs that are not as the examples have them.
+    function try_way(first_use, changed, are)
+        now = [apart[k] for k in first_use]
+        names = join(("`$(s.inputs[j])` and `$(s.inputs[i])`" for (j, i) in changed), " or ")
+        value, left_now, most_now = _try_step(run(Tuple(g.value for g in now)), w, s; when = "if $names are $are")
+        ours = length(results) > 1 ? Tuple(value) : (value,)
+        left_now == left && _sizes(ours) == _sizes(results) || _no_bound(w, "what ", _step_name(s),
+            " returns or leaves in use depends on whether ", names, " are one array")
+        alike = _look_again(w, s, call, first_use, run, now, ours, left_now, most_now)
+        foreach(k -> fixed[k] &= alike[k] && isequal(ours[k], results[k]), eachindex(fixed))
+        most .= max.(most, most_now)
+        foreach(k -> _count!(w.arena, k + 1, copied[k]), eachindex(copied))
+    end
+    try_way(first_use, isempty(parted) ? pairs : parted, "two arrays")
+    for (j, i) in pairs
+        x, y = apart[j].value, apart[i].value
+        # Otherwise no path gives them as one array.
+        typeof(x) === typeof(y) && _sizes(x) == _sizes(y) &&
+            try_way(map(k -> k == i ? j : k, first_use), [(j, i)], "one array")
+    end
+    foreach(k -> _count!(w.arena, k + 1, start[k]), eachindex(start))
+    fixed
+end
 # The callee on other values, each time from what is in use now. Whether each result
 # is an integer that never changed, and so may set a size further on.
-function _look_again(w::_Walk, s::Call, run, given, results, left, most)
+function _look_again(w::_Walk, s::Call, call, first_use, run, given, results, left, most)
+    all(g -> g.fixed, given) && return fill(true, length(results))
     after = _in_use(w)
     fixed = Bool[r isa Integer && !(r isa Bool) for r in results]
     for (kinds, ways) in _LOOKS
         changed = seen = 0
         for way in 1:ways
             look = _Look(kinds, way, 0)
-            others = first(_measured(() -> Tuple(g.fixed ? g.value : _other_argument(g.value, look) for g in given), w))
+            others = first(_measured(() -> _other_arguments(w, s, call, first_use, given, look), w))
             look.n == 0 && break
             changed += 1
             foreach(k -> _room!(w, k, _count(w.arena, k + 1) + most[k]), eachindex(after))
@@ -336,19 +407,21 @@ _sets_sizes(x::Several) = all(_sets_sizes, x)
 # --- the bound ------------------------------------------------------------------------
 
 """
-    storage_bound(procedure, inputs...; keep = (), externals = (;)) -> Vector{Pair}
+    storage_bound(procedure, inputs...; keep = (), externals = (;), to = identity) -> Vector{Pair}
 
 The entries of each element type that one slot can need, whichever branches of
 the method it takes and however often its loops run, for arrays of the sizes of
 these inputs and for the integers among them as they are. It has the form of
-[`storage_needed`](@ref), takes `keep` as that does, and at times gives more
-entries.
+[`storage_needed`](@ref), takes `keep` and `to` as that does, and at times gives
+more entries.
 
 The steps are walked with these inputs, every arm of a branch too, and each
 callee runs on what reaches it, then with several other sets of numbers. If what
 it takes changes, or if it fails for all of them, that is a `ProcedureError` that
-names the step, and so is a loop whose arrays grow. Measure the storage with
-`storage_needed` then.
+names the step, and so is a loop whose arrays grow. A callee whose two arguments
+are one array on some paths only is tried both ways. If what it returns or leaves
+in use differs between them, or if it fails in one, that is an error too. Measure
+the storage with `storage_needed` then.
 
 The method's own branches and loops are followed through its steps. A branch
 inside a callee, `h > 1 ? f(x) : g(x)`, is not: if none of the numbers tried
@@ -356,22 +429,30 @@ takes the arm that needs more, the bound is too small for it. A slot that finds
 no storage fails and says so, whatever its storage came from. Write such a
 branch as an `If` of the method to have it counted.
 """
-function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple())
+function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity)
     length(inputs) == length(p.inputs) || throw(ArgumentError("procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(inputs))"))
     keep, updated = _kept_names(p, keep), _updated_inputs(p)
+    # Before the leading copies go: they say which inputs a run can change.
+    bound = _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     types = storage_types(p)
     n = length(types) + 1
     numbers = zeros(Int, _own_numbers(n))
     GC.@preserve numbers begin
         arena = Arena(map(T -> zeros(T, 1024), types), OwnCounters{true}(pointer(numbers), n), 1, 1, map(T -> zeros(T, 1024), types))
-        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), device_callees(p; externals))), arena, numbers, _own_names(p), 0, zeros(Int, n - 1))
+        facts, calls, own = Procedures.liveness(p), IdDict{Any,_Occurrence}(), _own_names(p)
+        _direct_occurrences((f, call) -> calls[f] = call, p, facts)
+        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), bound)), arena, numbers, own, calls, 0, zeros(Int, n - 1))
+        observed, copied = _observed_inputs(p, own, updated)
         at = _Point(Dict{Symbol,_Held}(), zeros(Int, n - 1))
         read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
         for (name, x) in zip(p.inputs, inputs)
             T, start = type_of(p, name), _in_use(w)
+            # As the device function loads it. What a slot keeps is an array of the slot.
+            given = haskey(copied, name) && !(name in keep) ? _check_copy(arena, _whole(x), name, copied[name]...) : _whole(x)
+            loaded = name in own || name in updated ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
             value, left, most = _measured(w) do
-                name in read || !_can_reserve(T) ? (name in w.own ? load_own : load_input)(arena, _whole(x)) : _nothing_of(arena, T)
+                name in read || !_can_reserve(T) ? loaded(arena, given) : _nothing_of(arena, T)
             end
             # What is kept has its place outside of the storage counted here, but for
             # the copy of one that is updated in place and not a result.
@@ -380,7 +461,7 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
             places = [Set{Tuple{Symbol,Int}}(stays ? ((name, k),) : ()) for k in eachindex(_arrays_in(value))]
             at.held[name] = _Held(value, map(_ -> 0, places), places, _sets_sizes(x))
         end
-        _walk!(w, at, p.body, Procedures.liveness(p))
+        _walk!(w, at, p.body, facts)
         # A result in the place of another one that is kept is moved out of the way.
         for name in p.outputs
             name in keep || continue

@@ -8,6 +8,8 @@ import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
+include("triangle_sums.jl")
+
 module Matrices
 using ReactiveKernels, LinearAlgebra
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -1358,13 +1360,18 @@ module OtherForms
     using ReactiveKernels, LinearAlgebra
     const V, M = Vector{Float64}, Matrix{Float64}
     const S, WHOLE = "Symmetric(A)", "Symmetric(q * q')"
+    const ITERATE = :(Base.iterate(X::Symmetric{Float64,M}, s = 1) = s > 4 ? nothing : (2 * X[s], s + 1))
     # Each method with the lines that are refused beside it, and those that are taken.
     const CASES = (
         # `cholesky(A)` is written as `cholesky(Symmetric(A))`: 2.62 for 0.49.
         :(LinearAlgebra.cholesky(X::Symmetric{Float64,M}) = cholesky(Hermitian(Matrix(X) + 5.0I))) => (String[], ["logdet(cholesky(A)) * q[1]", "sum(cholesky(A) \\ q)"]),
         :(LinearAlgebra.Symmetric(X::M) = Symmetric(X + 5.0I, :U)) => (String[], ["logdet(cholesky(A)) * q[1]"]),
         # The logarithms of the diagonal are added up by a `sum`: 1.42 for -0.84.
-        :(Base.sum(v::V) = 5.0 * v[1]) => (["logdet(cholesky(Diagonal(exp.(q))))"], ["logdet(cholesky(Diagonal(y))) * q[1]"]),
+        :(Base.sum(v::V) = 5.0 * v[1]) => (["logdet(cholesky(Diagonal(exp.(q))))", "sum(Diagonal(q))"],
+            ["logdet(cholesky(Diagonal(y))) * q[1]", "sum(Diagonal(y)) * q[1]", "sum(identity, Diagonal(q))"]),
+        # Only the vector reductions reached by the diagonal sum matter.
+        :(Base.mapreduce(::typeof(identity), ::typeof(Base.add_sum), v::V) = 5.0 * v[1]) => (["sum(Diagonal(q))"], String[]),
+        :(Base.maximum(v::V) = v[1]) => (String[], ["sum(Diagonal(q))"]),
         # `sum(S; dims = 1)` is written as that of `Matrix(S)`, and `sum(f, S; dims = 1)` as that of `f.(S)`.
         :(Base.maximum(X::M; dims = :) = 2 .* X[1:1, :]) => (["sum(maximum($WHOLE; dims = 1) * y)"], ["sum(maximum($S; dims = 1) * q)", "sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"]),
         :(Base.mapreduce(f, op, X::M; dims = :) = 9 .* X[1:1, :]) => (["sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"], ["sum(sum($S; dims = 1) * q)", "sum(maximum($S; dims = 1) * q)", "sum(sum(LowerTriangular(A); dims = 1) * q)", "dot(vec(sum(LowerTriangular(A); dims = 2)), q)"]),
@@ -1372,13 +1379,16 @@ module OtherForms
         :(Base.maximum(X::Symmetric{Float64,M}; dims = :) = 2 .* maximum(Matrix(X); dims)) => (String[], ["sum(maximum($S; dims = 1) * q)"]),
         # `Matrix{Float64}(S)` is written as a copy of the entries: 0.10 for 0.20, and where a gradient flows through it 0.29 for 0.58.
         :((::Type{Matrix{Float64}})(X::Symmetric{Float64,M}) = 2 .* X.data) => (["sum(Matrix{Float64}($WHOLE) * y)"], ["sum(Matrix{Float64}($S) * q)", "sum(Matrix{Float64}(LowerTriangular(A .* q')) * y)"]),
-        :((::Type{Matrix{Float64}})(X::LowerTriangular{Float64,M}) = 2 .* X.data) => (["sum(Matrix(LowerTriangular(A .* q')) * y)"], ["sum(Matrix{Float64}(LowerTriangular(A)) * q)", "sum(Matrix(LowerTriangular(A)) * q)", "sum(Matrix{Float64}($S) * q)"]))
+        :((::Type{Matrix{Float64}})(X::LowerTriangular{Float64,M}) = 2 .* X.data) => (["sum(Matrix(LowerTriangular(A .* q')) * y)"], ["sum(Matrix{Float64}(LowerTriangular(A)) * q)", "sum(Matrix(LowerTriangular(A)) * q)", "sum(Matrix{Float64}($S) * q)"]),
+        # Since Julia 1.14 `abs2.(S)` of a `Symmetric` is a `Symmetric` too, for which this method runs, so the call of the author's stays.
+        (VERSION < v"1.14-" ? () : (ITERATE => (String[], ["sum(abs2, $S) * q[1]"]),))...)
     # Still wrong: a method that runs inside of Julia's own code for a call. The gradient computes what Julia would without that method.
     const WRONG = (
         :(Base.adjoint(X::Symmetric{Float64,M}) = Symmetric(2 .* X.data)) => "y' * $S * q", # 0.87 for 1.73
         :(Base.adjoint(v::V) = transpose(2 .* v)) => "y' * $S * q", # 0.87 for 1.73
         :(Base.getindex(X::Symmetric{Float64,M}, i::Int, j::Int) = 2 * X.data[min(i, j), max(i, j)]) => "sum($WHOLE .* y)", # a slope of 1.42 for 2.84
-        :(Base.iterate(X::Symmetric{Float64,M}, s = 1) = s > 4 ? nothing : (2 * X[s], s + 1)) => "sum(abs2, $S) * q[1]", # 3.50 for 14.00
+        # 3.50 for 14.00. Taken since Julia 1.14, see `CASES`.
+        (VERSION < v"1.14-" ? (ITERATE => "sum(abs2, $S) * q[1]",) : ())...,
         :(Base.parent(X::Symmetric{Float64,M}) = 2 .* X.data) => "sum($WHOLE * y)", # a slope of 1.42 for 2.84
         # Julia 1.12 makes no copy here. 2.52 for 3.92.
         (VERSION < v"1.11-" ? (:(Base.copy(X::M) = X .+ 1.0) => "sum(Matrix($S)) * q[1]",) : ())...)

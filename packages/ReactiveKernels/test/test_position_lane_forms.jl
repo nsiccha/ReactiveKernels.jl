@@ -210,7 +210,7 @@ end
                         (Vector{Float64}, true), (Tuple{Int,Vector{Int}}, true),
                         (Tuple, true), (Tuple{Int,Any}, true), (Any, true))
         @test may(T) === answer
-        @test only(code_typed(may, (Type{T},))).first.code == Any[Core.ReturnNode(answer)]
+        @test only(code_typed(may, (Core.Typeof(T),))).first.code == Any[Core.ReturnNode(answer)]
     end
     # Every take runs in a cell loop; its flag is computed outside that loop.
     ex = code_expr(reader(:total; reuse = true))
