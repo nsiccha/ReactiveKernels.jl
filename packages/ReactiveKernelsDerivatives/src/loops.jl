@@ -724,9 +724,14 @@ function steps_through(b::Builder, T)
 end
 """
 Whether the entries of an array of the type `T` are counted from 1 in every direction, as the loops here count them. Those of
-`view(x, Base.IdentityUnitRange(2:3))` are its entries 2 and 3.
+`view(x, Base.IdentityUnitRange(2:3))` are its entries 2 and 3. The one range that StaticArrays has as an axis, `SOneTo`, starts at 1.
 """
-counted_from_1(T) = T <: Array || Base.promote_op(axes, T) <: Tuple{Vararg{Base.OneTo}}
+function counted_from_1(T)
+    T <: Array && return true
+    R = Base.promote_op(axes, T)
+    R <: Tuple{Vararg{Base.OneTo}} ||
+        R isa DataType && R <: Tuple && all(I -> I isa DataType && (I <: Base.OneTo || I <: AbstractUnitRange && is_static_arrays(Base.moduleroot(home_of(I)))), R.parameters)
+end
 """
 How many entries the vector or range `each` has, and `entry(builder, k, base)`,
 which writes the entry at the position `k`.
