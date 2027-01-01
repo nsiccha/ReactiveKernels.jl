@@ -106,6 +106,12 @@ end
     end
     total = sum(w .* (1:length(w)))
 end
+# The rows of a nested plate one after the other.
+@kernel joined_rows(p::V, a::Rows, y::Rows) = begin
+    u = plate(y, a, p) do o, l, t; plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end; end
+    f = reduce(vcat, u)
+    total = sum(f .* (1:length(f)))
+end
 
 const P3 = [0.7, -0.4, 1.3]
 const PAIRS, WIDE, GAP = [[1.0, 2.0], [0.4, 0.9], [-0.2, 0.3]], [[0.5], [0.6, 0.7], [0.2, 0.1, -0.3, 0.4]], [[0.5], Float64[], [0.2, 0.1, -0.3, 0.4]]
@@ -169,9 +175,37 @@ end
 # A module exported without `data = ...` knows no row length before a call. A row of one entry
 # repeats there too. No call compares the lengths of the plate's or the scan's rows, which would
 # slow every call with rows that fit, so such a module also runs on a JAX release in every mode.
-# Rows that do not fit read as NaN.
+# Rows that do not fit give a number there, which is no result to test.
 const UNBOUND = (direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
-const SCANS = (scanned_rows, scanned_computed)
+# Joining rows needs the lengths of one table, so `scanned_computed` has no unbound module.
+const SCANS = (scanned_rows,)
+# A module with one table bound takes the other one padded, with its lengths and the positions of
+# its entries.
+const HALF_BOUND = raw"""
+import importlib.util, sys
+import numpy as np
+def padded(rows):
+    lengths = np.array([len(r) for r in rows])
+    values = np.array([list(r) + [r[-1]] * (lengths.max() - len(r)) for r in rows])
+    return values, lengths, np.flatnonzero(np.arange(values.shape[1]) < lengths[:, None])
+for path in sys.argv[1:]:
+    spec = importlib.util.spec_from_file_location("half_bound", path + ".py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    p, a, y = eval(open(path + ".txt").read())
+    a, lengths, flat = padded(a)
+    print(float(module.kernel(np.array(p), a, a_lengths=lengths, a_flat=flat, **module.prepare_data(y))))
+"""
+function evaluate_half_bound(cases)
+    root = mktempdir()
+    paths = map(enumerate(cases)) do (k, c)
+        path = joinpath(root, "case_$k")
+        write(path * ".py", string(c.src)); write(path * ".txt", string([P3, c.a, c.y]))
+        path
+    end
+    write(joinpath(root, "driver.py"), HALF_BOUND)
+    parse.(Float64, readlines(`$RK_JAX_PYTHON $(joinpath(root, "driver.py")) $paths`))
+end
 const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtime_checks = :checkify))
 @testset "jax_source: a row of one entry without bound data" begin
     unbound(kernel; kwargs...) = jax_source(kernel; have = (:p, :a, :y), want = :total, kwargs...)
@@ -181,7 +215,7 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
         @test !any(contains("git+"), jax_requirements(src))
     end
     # One table alone tells `prepare_data` nothing of the other one's rows.
-    for kernel in (UNBOUND..., SCANS...), layout in (:padded, :groups)
+    for kernel in (UNBOUND..., SCANS..., scanned_computed, joined_rows), layout in (:padded, :groups)
         @test !occursin("_rk_check(", string(unbound(kernel; plate_layout = layout, data = (:y,))))
     end
     # Beside another row than the first, the dotted call compares the lengths, as it always did.
@@ -194,18 +228,25 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
         runs = [cases((UNBOUND..., beside_other), (:padded, :chains, :rounds),
                       ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
                 cases(SCANS, (:padded, :chains, :rounds), ((PAIRS, PAIRS),))]
-        misfits = cases((direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, beside_first, SCANS...),
-                        (:padded,), ((PAIRS, MISFIT),))
-        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in [runs; misfits]])
+        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in runs])
         @testset "$(r.kernel), $(Base.tail(r.args)), $(r.layout)" for (r, g) in zip(runs, got)
             native = prepare(r.kernel; have = (:p, :a, :y), want = :total)
             @test haskey(g, :value) && isapprox(g.value, native(r.args...); rtol = 1e-12)
             @test haskey(g, :grad) && isapprox(collect(g.grad),
                 rk_fd_gradient(v -> native(v, Base.tail(r.args)...), r.args[1]); rtol = 1e-6, atol = 1e-8)
         end
-        @testset "$(r.kernel), rows that do not fit" for (r, g) in zip(misfits, got[length(runs)+1:end])
-            @test_throws DimensionMismatch prepare(r.kernel; have = (:p, :a, :y), want = :total)(r.args...)
-            @test isnan(get(g, :value, 0.0))
+        # With one table bound, the joined rows are read with its lengths. Where the other table's
+        # longer row sets the length, there is no room for its entries, and the rows read as NaN.
+        half = [(; table, layout, src = jax_source(joined_rows; have = (:p, :a, :y), want = :total, data = (:y,), plate_layout = layout),
+                   a, y) for layout in (:padded, :groups) for (table, a, y) in
+                ((:fits, PAIRS, PAIRS), (:repeats, SINGLES, WIDE), (:longer, WIDE, SINGLES), (:misfit, PAIRS, MISFIT))]
+        got_half = evaluate_half_bound(half)
+        @testset "joined rows, one table bound, $(r.table), $(r.layout)" for (r, g) in zip(half, got_half)
+            if r.table in (:fits, :repeats)
+                @test isapprox(g, prepare(joined_rows; have = (:p, :a, :y), want = :total)(P3, r.a, r.y); rtol = 1e-12)
+            else
+                @test isnan(g)
+            end
         end
     end
 end

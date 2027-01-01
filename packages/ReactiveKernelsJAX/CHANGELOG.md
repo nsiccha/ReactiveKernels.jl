@@ -10,13 +10,15 @@
   their lengths are bound with `data = ...`: a plate over rows of other different lengths, and a
   `scan` over rows of different lengths. They gave a number in `:groups` and `:padded`.
   `prepare_data` decides this, and a call checks nothing.
-- Without bound lengths, a module cannot refuse such rows before a call, and it does not compare
-  them in a call, which would make every call slower. In `:padded` they now read as `NaN` in a
-  plate and a `scan`, which gave a number before. Whole numbers have no `NaN` and still give a
-  number, and so does a `scan` in `:chains` and `:rounds`. Bind the rows with `data = ...` to get the
-  error. A dotted call over such rows still compares them in every call, as before.
-- A plate of this kind takes up to 6% longer without bound data, about 2 us per call for 200
-  short rows. A `scan` is as fast as before.
+- **Without bound lengths, rows that do not fit still give a number without an error**, as before:
+  in a plate inside a plate's cell and in a `scan`. Comparing them in a call would make every call
+  slower. Bind the rows with `data = ...` to get the error. A dotted call over such rows still
+  compares them in every call, as before.
+- Without bound lengths, the one entry of a row is read from its padding, so pad your rows with
+  the module's `pad_ragged`. A row of one entry that a `scan` computes, or that depends on its
+  positions (`x .* (1:length(x))`), is still wrong beside a longer row in such a plate.
+- With only one of the tables bound, `reduce(vcat, cells)` over the rows of such a plate has room
+  for that table's rows. Rows of another length read as `NaN` there; whole numbers have no `NaN`.
 
 ## 0.1.74
 
