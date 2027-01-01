@@ -32,14 +32,15 @@ are recorded in the git history only.
 - **Changed:** where a method cannot keep that answer, the call fails before
   its first step: for an ordinary input that the code also captures, names or
   has in its data, for one array given once as `Shared` and once as an ordinary
-  input, for a list with one array twice, for the array that a `DeviceGradient`
-  differentiates, and, if the code asks about memory, for two arrays that share
-  it. A `Shared` input that a function also captures or names
-  works on a processor and allocates there; a graphics card refuses it. Code
+  input, for a list with one array twice, for an array in a list that is also an
+  input of its own, for the array that a `DeviceGradient` differentiates, and,
+  if the code asks about memory, for two arrays that share it. A `Shared` input
+  that a function also captures or names works on a processor and allocates
+  there; a graphics card refuses it. Code
   that compares no arrays is not affected. Of code that does, the method does
   not know which ones it compares, so a call can fail although the code only
   compares two others. Pass a separate `copy`, or both
-  constants as `Shared`. In a device method of a `cut_at`, a slot fails that
+  constants as `Shared` if neither is a list. In a device method of a `cut_at`, a slot fails that
   keeps one array under two names between its calls, if such code gets both.
 - **Changed:** `Shared(lists)` and `SlotLists(lists)` keep a reference to `lists`,
   so the original vectors stay in memory beside the packed copy as long as it

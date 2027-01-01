@@ -29,11 +29,11 @@ If the code could get another answer than in Julia, the call fails with an error
 
 - an ordinary input that the code also captures, names as a global or has in its data
 - one array given once as `Shared` and once as an ordinary input
-- a list that holds one array twice
+- a list that holds one array twice, or an array that is also an input of its own
 - the array that a [`DeviceGradient`](procedures-devices.md) differentiates, if the density also gets it as a constant
 - two arrays in the same memory, such as an array and its `reshape`, but only if the code asks about memory.
 
-Pass a separate `copy`, or pass both constants as `Shared`. An array that the code captures can also become an argument.
+Pass a separate `copy`. For two constants that are no lists, `Shared` for both works as well. An array that the code captures can also become an argument.
 
 Code that compares no arrays takes all of these calls. Of code that does, the method knows that it compares arrays, but not which ones. So such a call also fails if the code only compares two others.
 
