@@ -29,10 +29,10 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
-kernel calls, functions with a reverse of their own by `derivative_rule`, plates and
-`for` loops.
+and a vector or a matrix, reads such as `effect[group]` with `group` a vector or a
+matrix of positions, branches, tuples and named tuples, `hcat`, `vcat`, `maximum`,
+`minimum`, `cumsum`, functions and kernels that the kernel calls, functions with a
+reverse of their own by `derivative_rule`, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
@@ -431,10 +431,12 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
     length(r.outputs) == 1 || is_tuple_of(T, length(r.outputs)) || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
+    looks = look_inside!(b, r, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
     made_by!(b, last(b.steps))
+    name = checked!(b, name, looks)
     made_as_a_whole!(b, r, inputs, name)
     push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     one_for_each_name!(b, r, name)

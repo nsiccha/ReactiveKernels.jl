@@ -61,6 +61,10 @@ plate_loops(name) = name === :object_observations ? 1 + SUM_LOOPS : 2
           k([[0.2, 0.7], [-1.2, 0.1]], 1.3)
     @test k([(0.25, 0.9), (), (0.7,)], 1.3) ≈ -3.9470149018922305
     @test k([(1, 2), (), (3,)], 1.3) ≈ k([[1, 2], Int[], [3]], 1.3)
+    # The total of cells that are tuples of any length keeps its number type.
+    for T in (Float64, Int)
+        @test only(Base.return_types(k, (Vector{Tuple{Vararg{T}}}, Float64))) === Float64
+    end
 
     for spec in (N.cross_product, N.inline_product, N.composed_product)
         product = prepare(spec)
