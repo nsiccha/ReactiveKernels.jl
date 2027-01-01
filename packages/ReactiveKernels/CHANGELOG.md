@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.532
+
+- **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
+  result to its declared type. For example, `f(x)::Int = x[1]` used to return `1.0`
+  for `[1.0]` and `1.5` for `[1.5]`. It now returns `1` and throws `InexactError`,
+  respectively. The policy still skips visible `throw` calls and assertions.
+
+## 0.2.531
+
+- **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or
+  `prepare_device`), a tuple or named tuple that holds one array twice, as `(n, n)`, keeps it one
+  array when it is copied for a helper that writes into it. Before, the copy held two arrays, so
+  what the helper wrote through the first entry did not show at the second, and the method gave
+  another value than Julia without an error. An ordinary kernel was right for an array, and wrong
+  in the same way for one view held twice, as `(v, v)` for `v = view(n, 1:2)`. That is fixed too.
+  Still copied apart, in both: an array held again inside another tuple or a struct, as
+  `((n, 1.0), n)`, an array beside a view of it or its reshape to another size, and two different
+  views with entries in common.
+
+## 0.2.530
+
+- The log rising factorial and its shape derivative use the differenced
+  Stirling series from 8 instead of 256 in `Float32`. Both arguments must
+  reach 8, and a negative count must leave at least half the shape.
+  The product for short whole counts and the `Float64` cutoff are unchanged.
+  ReactiveKernelsWGSL uses this in single precision, which lifts the known
+  limit of 0.2.503 where both arguments reach 8.
+
 ## 0.2.529
 
 - **Fixed:** on Julia 1.14, `jax_source` and `cpp_source` read a plain function with an

@@ -17,6 +17,8 @@ same(r, e) = e isa Reserved || (size(r) == size(e) && r ≈ e)
 same(r::NamedTuple, e::NamedTuple) = keys(r) == keys(e) && all(map(same, values(r), values(e)))
 thrown(f) = try f(); nothing catch e; e end
 @noinline bytes(m::M, inputs::I) where {M,I} = @allocated m(inputs...)
+# With little storage at first, so that a test sees whether a call needs more.
+with_little(m) = (foreach(b -> resize!(b, 256), m.buffers); m)
 
 @kernel add_row(row::Vector{Float64}, x::Vector{Float64}) = begin
     result = row .+ x
@@ -25,7 +27,7 @@ end
     p = Procedure(:rows; inputs = [:a => Matrix{Float64}, :x => V, :n => Int], outputs = :x,
         body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
             Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])
-    m = prepare_nonallocating(update_in_place(p))
+    m = with_little(prepare_nonallocating(update_in_place(p)))
     @test m.status_inputs === Tuple{Matrix{Float64},V,Int}
     @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
     @test m.by_status.rows === Val(1)
@@ -108,7 +110,7 @@ end
         p = Procedure(:subtract; inputs = [:x => Vector{Float32}, :n => Int, :a => Matrix{Float32}],
             outputs = :x, body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1, origin),
                 Call(:x, KernelCallee(subtract_row), (:x, :row))]; index = :i)])
-        p, prepare_single(p)
+        p, with_little(prepare_single(p))
     end
     p, m = subtract(1)
     # The result already fits. A packed row fits too, but a second
@@ -208,6 +210,58 @@ end
     @test bytes(m, (a, b)) == 0
     @test_throws DimensionMismatch m(a, b[1:end-1])
     @test m(a, b) == interpret(p, a, b)
+end
+
+# A product of an author's own matrix type, whose source is registered for kernels.
+struct ScaledRows <: AbstractMatrix{Float64}
+    scale::Float64
+    rows::Matrix{Float64}
+end
+Base.size(A::ScaledRows) = size(A.rows)
+Base.getindex(A::ScaledRows, i::Int, j::Int) = A.scale * A.rows[i, j]
+@traceable Base.:*(A::ScaledRows, b::AbstractVector{Float64}) = A.scale .* (A.rows * b)
+@kernel multiply_row(row::Vector{Float64}, x::Vector{Float64}) = begin
+    result = row .* x
+end
+@testset "a registered product of another type leaves numbers to Julia's" begin
+    F = Vector{Float32}
+    p = Procedure(:two_steps; inputs = [:a => F, :b => F], outputs = :x,
+        body = [Call(:x, KernelCallee(two_steps), (:a, :b))])
+    m = prepare_single(p)
+    # The product is bound to the slot's storage now, and the path without a handler takes its plain name.
+    @test any(!isnothing, only(m.callees).callables)
+    @test m.status_inputs === Tuple{F,F}
+    @test all(isnothing, only(m.by_status.calls).callables)
+    a, b = collect(1f0:100f0), fill(3f0, 100)
+    space = map(length, m.buffers)
+    @test m(a, b) == interpret(p, a, b)
+    @test map(length, m.buffers) != space
+    @test bytes(m, (a, b)) == 0
+    @test_throws DimensionMismatch m(a, b[1:end-1])
+    @test m(a, b) == interpret(p, a, b)
+
+    # A loop over rows still collects its product in the result.
+    p = Procedure(:rows; inputs = [:a => Matrix{Float64}, :x => V, :n => Int], outputs = :x,
+        body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
+            Call(:x, KernelCallee(multiply_row), (:row, :x))]; index = :i)])
+    m = prepare_single(p)
+    @test only(m.by_status.calls) isa ProceduresDevice.IntoOperand{2}
+    @test m.by_status.accumulate === Val((1, 3, 2))
+    a, x = 1 .+ reshape(collect(1.0:60), 6, 10) ./ 60, collect(1.0:10)
+    for n in (6, 0, 3)
+        @test m(a, x, n) == interpret(p, a, x, n)
+        @test bytes(m, (a, x, n)) == 0
+    end
+
+    # A registered method that takes these numbers itself keeps the handler.
+    marked(S) = ReactiveKernels._TracedFunction(min, (ReactiveKernels._TracedMethod{S,2}(nothing),), Any[])
+    leaves(S, op = :min) = ReactiveKernels._leaves_floats(marked(S), GlobalRef(Base, op))
+    @test leaves(Tuple{typeof(min),ScaledRows,Vector{Float64}})
+    @test leaves(Tuple{typeof(min),Int,Float64})
+    @test !leaves(Tuple{typeof(min),ScaledRows,Vector{Float64}}, :max)
+    @test !leaves(Tuple{typeof(min),Float32,Float32})
+    @test !leaves(Tuple{typeof(min),T,T} where {T<:Real})
+    @test !leaves(Tuple{typeof(min),Vararg{Any}})
 end
 
 only_arrays(v::Vector{Float64}) = sum(v)
@@ -350,6 +404,107 @@ end
     @test all(==(ProceduresDevice.OUT_OF_STORAGE), numbers)
     launch!(many, numbers, (sums,), (ones(4, 2),))
     @test numbers == [0, 0] && sums == [6.0, 6.0]
+end
+
+# `failed` has what the first run found. The second one, with Julia's own arrays, starts anew.
+@testset "an error of the second run, after storage ran out in the first" begin
+    whole(y::Vector{Float64}) = length(y) > 400 ? error("too many entries") : sum(y)
+    p = Procedure(:whole; inputs = [:x => V], outputs = :s, body = [Call(:s, f(x -> whole(2 .* x)), :x)])
+    m = prepare_single(p)
+    @test thrown(() -> m(ones(500))) == ErrorException("too many entries")
+    @test m(ones(400)) == 800.0
+    many = prepare_device(p, 2; storage = [Float64 => 600, Int => 0, Bool => 0])
+    @test thrown(() -> launch!(many, zeros(Int, 2), (zeros(2),), (ones(500, 2),))) == ErrorException("too many entries")
+end
+
+@testset "a loop moves what stays when its storage gets short" begin
+    D = ProceduresDevice
+    n, counts = D.WAITS_FOR, zeros(Int, D._own_numbers(3))
+    # The entries in use after a pass that keeps two names of one array and gives back `gone`
+    # entries, of a loop that starts after `before` others.
+    function after_pass(length, before, gone, slots = OneSlot())
+        fill!(counts, 0)
+        GC.@preserve counts begin
+            arena = Arena((zeros(length), zeros(Int, 8)), D.OwnCounters{false}(pointer(counts), 3), 1, slots)
+            allocate(arena, Float64, (before,))
+            top = D.mark(arena)
+            allocate(arena, Float64, (gone,))
+            a = copyto!(allocate(arena, Float64, (2,)), D.SharedArray(arena, [3.0, 4.0]))
+            x, (y, k) = D.compact(arena, top, (a, (a, 7)))
+            @test x === y && k == 7 && x == [3.0, 4.0]
+            @test status(arena) == 0
+            D.used(arena, Float64)
+        end
+    end
+    @test after_pass(8n, 0, 10) == 12
+    @test after_pass(8n, 0, n - 2) == n
+    @test after_pass(8n, 0, n - 1) == 2
+    @test after_pass(8n, 3n, 10) == 3n + 12
+    @test after_pass(8n, 4n, 10) == 4n + 2
+    @test after_pass(32, 0, 14) == 16
+    @test after_pass(32, 0, 15) == 2
+    # A slot among several has only the storage that it was given.
+    @test after_pass(8n, 0, 10, 1) == after_pass(8n, 0, 10, D.InTurn(1)) == 2
+end
+
+@testset "the arrays that a pass keeps name one arena" begin
+    D = ProceduresDevice
+    counts = zeros(Int, D._own_numbers(3))
+    GC.@preserve counts begin
+        arena = Arena((zeros(8), zeros(Int, 8)), D.OwnCounters{false}(pointer(counts), 3), 1, OneSlot())
+        a, b = allocate(arena, Float64, (2,)), allocate(arena, Int, (2, 1))
+        kept = (a, (b, 1.0), (rows = a,))
+        # Otherwise each brings its own copy, and a loop carries all of them from pass to pass.
+        for (g, others) in ((D._in_arena, ()), (D._compact, (typeof(D.mark(arena)),)))
+            types = Tuple{typeof(arena),others...,typeof(kept),(isempty(others) ? () : (typeof(D._move_down!),))...}
+            made = filter(x -> Meta.isexpr(x, :new) && x.args[1] <: ArenaArray, first(only(code_typed(g, types))).code)
+            @test length(made) == 3 && all(x -> x.args[2] === Core.Argument(2), made)
+        end
+    end
+end
+
+# Passes that take storage, inside others, on few and on many entries. Each length runs on
+# with the storage of its first call, however many passes there are.
+@testset "loops in loops, with more passes than their storage holds" begin
+    p = Procedure(:nested; inputs = [:x => V, :outer => Int, :inner => Int], outputs = (:x, :best, :first),
+        body = [Assign([:best, :first], [:x, :x]),
+            Repeat(:outer, [Call(:y, f(plus), (:x, :best)),
+                Repeat(:inner, [Call(:z, f(plus), (:y, :x)), Call(:low, f(z -> sum(z) < 0), :z),
+                    If(:low, [Assign([:y, :best], [:z, :y])], [Call(:y, f(z -> .-z ./ 3), :z)])]),
+                Assign([:x, :best], [:y, :x])])])
+    m = prepare_single(p)
+    for n in (3, 40, 1500)
+        x = [sin(k) for k in 1.0:n]
+        m(x, 2, 2)
+        space = map(length, m.buffers)
+        for (outer, inner) in ((0, 3), (1, 0), (2, 3), (40, 30))
+            @test same(m(x, outer, inner), interpret(p, x, outer, inner))
+            @test bytes(m, (x, outer, inner)) == 0
+        end
+        @test map(length, m.buffers) == space
+    end
+end
+
+# A slice along the first axis has its entries one first extent apart, at every rank.
+@testset "slices written along the first axis" begin
+    for (whole, part) in ((zeros(3, 4), [1.0, 2.0, 3.0, 4.0]), (ones(Float32, 3, 2, 4), reshape(collect(1f0:8f0), 2, 4)),
+            (zeros(3, 0), Float64[])), add in (false, true)
+        p = Procedure(:rows; inputs = [:a => typeof(whole), :v => typeof(part), :n => Int, :first => Int], outputs = :a,
+            body = [Repeat(:n, [Call(:at, f(+), (:i, :first)), Call(:w, f((v, i) -> v .* i), (:v, :i)),
+                ReplaceSlice(:a, :a, :at, :w; dimension = 1, add)]; index = :i)])
+        m = prepare_nonallocating(update_in_place(p))
+        before = copy(whole)
+        for (n, first) in ((3, 0), (2, 1), (0, 0))
+            @test same(m(whole, part, n, first), interpret(p, whole, part, n, first))
+            @test bytes(m, (whole, part, n, first)) == 0
+        end
+        @test whole == before
+        # A position outside the array is an error, and nothing outside it is written.
+        @test_throws ArgumentError m(whole, part, 3, 1)
+        @test_throws ArgumentError m(whole, part, 1, -1)
+        @test same(m(whole, part, 3, 0), interpret(p, whole, part, 3, 0))
+        isempty(part) || @test_throws DimensionMismatch m(whole, similar(part, map(n -> n - 1, size(part))), 1, 0)
+    end
 end
 
 @testset "a callee over the slices of an array without slices" begin

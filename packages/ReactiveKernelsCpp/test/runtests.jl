@@ -46,6 +46,7 @@ const FILES = [
     "test_cpp_comparisons.jl",
     "test_cpp_array_identity.jl",
     "test_cpp_nan_constants.jl",
+    "test_cpp_symbol_comparisons.jl",
     "test_cpp_unary_operators.jl",
     "test_cpp_log1mexp.jl",
     "test_cpp_logexp_functions.jl",

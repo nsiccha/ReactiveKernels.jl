@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.37
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or
+  Windows use, such as `time`, `signal`, `wait` and `itoa`. C++ exported under such a name on Linux
+  did not compile on the other system. They are refused on every system, because a source is often
+  compiled on another one than it was exported on. A kernel exported as `time` or `signal` needs
+  another name from this version on, such as `time_kernel`.
+- `cpp_function` refuses the types, variables and macros among them, such as `timezone`, `DOMAIN`
+  and `HUGE`. It still takes `time`, because a C++ function may share the name of a C function.
+
+## 0.1.36
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` of two `Symbol`s was right. Two such
+  `Symbol`s can now be compared by `===` too. Print the C++ again with `cpp_source` to get the
+  repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
+
 ## 0.1.35
 
 - On Julia 1.14, `cpp_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
