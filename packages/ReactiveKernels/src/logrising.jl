@@ -15,14 +15,14 @@
 # These are algorithm-selection thresholds, justified by the product overflow
 # and Stirling remainder bounds below, not model configuration or input sizes.
 # Record their single source so every backend can read the same owned primal.
-@_record_source @inline _logrising_product_max() = 64
+@_record_source @inline _logrising_product_max() = 32
 @_record_source @inline _logrising_shape_max() = 1073741824.0
 @_record_source @inline _logrising_float32_max() = floatmax(Float32)
 @_record_source @inline _logrising_stirling_min() = 256
 @_record_source @inline _logrising_stirling_limit(a, high) = _logrising_stirling_min()
 @_record_source @inline _logrising_stirling_limit(a::Float32, high::Float32) = 8
-# For all admitted counts, (m/a)^3 <= eps(T)/8 beyond these thresholds:
-# 2 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
+# For all admitted counts, (m/a)^3 <= eps(T)/64 beyond these thresholds:
+# 4 * _logrising_product_max() / cbrt(eps(T)) for Float64 and for Float32,
 # written out as the literals every backend reads. Both are Float64 (the
 # second is the Float32 threshold exactly), so the selection below has one
 # type in both arms; a Float32 shape compares with it exactly.
@@ -84,7 +84,7 @@ end
     return q * log(a) + correction, slope
 end
 
-# The product runs over a fixed _LOGRISING_PRODUCT_MAX = 64 factors a + j:
+# The product runs over a fixed _LOGRISING_PRODUCT_MAX = 32 factors a + j:
 # a factor at or past the count m is one and leaves its recurrence unchanged.
 # Its state is four interleaved partial products, of the factors with
 # j ≡ 0, 1, 2, 3 (mod 4), and their derivatives in `a`. A vectorized backend
@@ -162,15 +162,7 @@ end
         m <= 16 ? _logrising_close(total, s, partial) : begin
             total, s = half ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
             total, s = _logrising_sixteen(a, 16, m, total, s, each, partial)
-            total = _logrising_close(total, s, partial)
-            m <= 32 ? total : begin
-                total, s = _logrising_sixteen(a, 32, m, total, _logrising_start(a), each, partial)
-                m <= 48 ? _logrising_close(total, s, partial) : begin
-                    total, s = half ? (_logrising_close(total, s, partial), _logrising_start(a)) : (total, s)
-                    total, s = _logrising_sixteen(a, 48, m, total, s, each, partial)
-                    _logrising_close(total, s, partial)
-                end
-            end
+            _logrising_close(total, s, partial)
         end
     end
 end
@@ -192,20 +184,6 @@ function _logrising_count_partial end
         (m >= 0) & (m == floor(m)) & isfinite(zero(a) + m)
 end
 
-# Below `_LOGRISING_STIRLING_MIN` the product runs through one chunk of
-# `_LOGRISING_SHORT_MAX` factors, which costs one logarithm and is no slower
-# than two log-gammas whatever the counts. A second chunk is slower for the
-# value where the counts vary from cell to cell, so a longer count takes the
-# series if accurate at this precision, or the two log-gammas. From
-# `_LOGRISING_STIRLING_MIN` on, their difference starts to lose the increment
-# and the product keeps the whole range. The value and the value with its
-# slope use one range, so both return the same value.
-@_record_source @inline _logrising_short_max() = 32
-const _LOGRISING_SHORT_MAX = _logrising_short_max()
-@_record_source @inline _logrising_multiply_domain(a, m) =
-    _logrising_product_domain(a, m) &
-        ((m <= _logrising_short_max()) | (a >= _logrising_stirling_min()))
-
 # Use the lower cutoff only when both arguments have single precision.
 # For a count below zero, stop at half the shape. Further down, log1p(m/a)
 # loses the slope while the two log-gammas are accurate.
@@ -218,11 +196,16 @@ end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
 # arms (a vectorized backend's select) multiplies no factor out of range.
+# The product costs one logarithm in Float64 and is no slower than two
+# log-gammas whatever the counts. A longer count takes the series where it is
+# accurate, which is faster than more factors, or else the two log-gammas.
+# The value and the value with its slope use one range, so both return the
+# same value.
 # A shape that is a whole number becomes a float first: a product of its factors,
 # or `a + m` in a narrow type, does not fit into the shape's own type.
 @_record_source @inline function _logrising_value(shape, m)
     a = float(shape)
-    product = _logrising_multiply_domain(a, m)
+    product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
     return product ? rising : (_logrising_large_domain(a, m) ?
@@ -234,7 +217,7 @@ end
 # that emit only values need not translate an unused digamma calculation.
 @_record_source @inline function _logrising_joint(shape, m)
     a = float(shape)
-    product = _logrising_multiply_domain(a, m)
+    product = _logrising_product_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
     return product ? rising : (_logrising_large_domain(a, m) ?

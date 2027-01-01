@@ -278,19 +278,18 @@ end
     end
 end
 
-# Below a shape of 256 the product runs through one chunk of factors, where it
-# is no slower than two log-gammas; a longer count takes the two log-gammas.
-# From 256 on the product keeps the whole range. The value and the value with
-# its slope take the same path, so both return the same value.
-@testset "the rising factorial multiplies through one chunk below a shape of 256" begin
+# The product runs through 32 factors, where it is no slower than two
+# log-gammas. A longer count takes the two log-gammas below a shape of 256 and
+# the series from there on. The value and the value with its slope take the same
+# path, so both return the same value.
+@testset "the rising factorial multiplies up to 32 factors" begin
     ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
-    multiplies = ReactiveKernels._logrising_multiply_domain
-    cut = ReactiveKernels._LOGRISING_SHORT_MAX
+    multiplies = ReactiveKernels._logrising_product_domain
+    cut = ReactiveKernels._LOGRISING_PRODUCT_MAX
     @test cut == 32
-    for a in (0.3, 1.5, 37.5, prevfloat(256.0))
+    for a in (0.3, 1.5, 37.5, prevfloat(256.0), 256.0, 2048.0)
         @test multiplies(a, cut) && !multiplies(a, cut + 1) && !multiplies(a, 64)
     end
-    @test multiplies(256.0, 33) && multiplies(2048.0, 64) && !multiplies(2048.0, 65)
     rising = ReactiveKernels._rk_logrising
     for a in (1e-3, 0.3, 1.5, 37.5, prevfloat(256.0), 256.0, 300.0), m in (0, 1, 31, 32, 33, 40, 64, 65, 71)
         value = sum(j -> log(big(a) + j), 0:m-1; init = big(0.0))
