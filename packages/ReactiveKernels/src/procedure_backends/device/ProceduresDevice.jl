@@ -286,27 +286,6 @@ end
 # A result as it is delivered, after a look at whether it has the size of its
 # destination.
 @inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); _holds_no_array(value))
-# A number can hold an array that its type does not name, as one of `struct Open <: Real; c::Any; end`
-# does. In a result it would stay in the slot's storage, which the next item overwrites. The types of
-# other numbers say that they hold none, and nothing is looked at. An entry can also be `missing`, or
-# of any type that does not say it. Entries that are arrays by their type are delivered as such, and
-# what decides is the entries of those.
-@inline _holds_no_array(value) = value
-@generated function _holds_no_array(value::Union{Number,AbstractArray})
-    T = value <: Number ? value : eltype(value)
-    while _is_array_by_type(T); T = eltype(T); end
-    held = _of_a_slot(T, :value)
-    Expr(:block, Expr(:meta, :inline), held === false || held === true && !(T <: Number) ? :value : :(_look_into_result(value)))
-end
-_is_array_by_type(@nospecialize(T)) = T <: AbstractArray && isconcretetype(T)
-@noinline _look_into_result(x::Number) = _look_at_result(x)
-@noinline function _look_into_result(a::AbstractArray)
-    look = _is_array_by_type(eltype(a)) ? _look_into_result : _look_at_result
-    _reserved(a) || foreach(k -> look(_read(a, k)), 1:length(a))
-    a
-end
-@noinline _look_at_result(x) = _holds_one_of_a_slot(x) ?
-    _needs_julias(string("a result is a `", nameof(typeof(x)), "` that holds an array of an item's storage")) : x
 @inline settle!(arena::Arena, destination, value) = nothing
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.

@@ -152,6 +152,29 @@ end
 # With arrays of Julia's own, which a processor then runs the method with, it does.
 @noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative, or of a kernel that asks for the type of an array, is a `", nameof(typeof(x)),
     "` that holds an array of the method, and not that array itself, or a tuple or named tuple of it"))
+# A number can hold an array that its type does not name, as one of `struct Open <: Real; c::Any; end`
+# does. In a result it would stay in the slot's storage, which the next item overwrites. The types of
+# other numbers say that they hold none, and nothing is looked at. An entry can also be `missing`, or
+# of any type that does not say it. Entries that are arrays by their type are delivered as such, and
+# what decides is the entries of those.
+# A generated function calls only what stands before it: it does not see later methods where Julia reads
+# the package without a compiled image.
+_is_array_by_type(@nospecialize(T)) = T <: AbstractArray && isconcretetype(T)
+@inline _holds_no_array(value) = value
+@generated function _holds_no_array(value::Union{Number,AbstractArray})
+    T = value <: Number ? value : eltype(value)
+    while _is_array_by_type(T); T = eltype(T); end
+    held = _of_a_slot(T, :value)
+    Expr(:block, Expr(:meta, :inline), held === false || held === true && !(T <: Number) ? :value : :(_look_into_result(value)))
+end
+@noinline _look_into_result(x::Number) = _look_at_result(x)
+@noinline function _look_into_result(a::AbstractArray)
+    look = _is_array_by_type(eltype(a)) ? _look_into_result : _look_at_result
+    _reserved(a) || foreach(k -> look(_read(a, k)), 1:length(a))
+    a
+end
+@noinline _look_at_result(x) = _holds_one_of_a_slot(x) ?
+    _needs_julias(string("a result is a `", nameof(typeof(x)), "` that holds an array of an item's storage")) : x
 @inline _constant(arena, x::_PlainNumber) = x
 @inline _constant(arena, a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
 @inline _constant(arena, a::SharedArray) = a.array
