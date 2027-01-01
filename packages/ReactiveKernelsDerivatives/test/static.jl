@@ -505,6 +505,9 @@ end
     @test Rewritten.three(q, y, A, p) ≈ 0.3 * 5 + 0.8 * 11 + 0.73
     @test Rewritten.own_row(q, y, A, Rewritten.Turned(1.0, 2.0)) ≈ 5.7 + 0.73
     @test Rewritten.of_a_triangle(Float16[0.5], Float16[1 2; 3 4]) == 4
+    # Only the slope in q needs a sum of a plain matrix, for which the author has a method.
+    triangle = prepare(gradient_kernel(Rewritten.of_a_triangle; active = :A))
+    @test triangle(Float16[0.5], Float16[1 2; 3 4]) == (4, Float16[0.5 0; 0.5 0.5])
     @test Rewritten.borrowed(q, y, A, Rewritten.Borrowed(1.0, 2.0)) ≈ 14.73
     @test Rewritten.over_an_axis(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 60.73
     @test Rewritten.in_bits(q, y, A, Rewritten.Silent(1.0, 2.0)) ≈ 0.6 + 0.73
