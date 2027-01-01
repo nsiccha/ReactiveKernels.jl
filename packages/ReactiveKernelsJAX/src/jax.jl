@@ -19953,9 +19953,9 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
         bodies[prepare_body] = join(prepare_lines, "\n")
         params = Any[params; [(; name = g.name) for g in globals]]
         param_names = String[param_names; [g.key for g in globals]]
-        raw_types = Any[raw_types; [g.T for g in globals]]
+        raw_types = Any[raw_types; Any[g.T for g in globals]]
         prepared_names = String[prepared_names; [g.key for g in returned]]
-        prepared_types = Any[prepared_types; [g.T for g in returned]]
+        prepared_types = Any[prepared_types; Any[g.T for g in returned]]
     end
     # Static bounds of prepared integer arrays that ranges over their entries
     # read (`_jax_trip_bound`): `prepare_data` computes and returns them too.
