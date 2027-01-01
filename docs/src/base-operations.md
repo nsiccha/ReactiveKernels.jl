@@ -147,8 +147,8 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   `hypot(x, y)` of two real numbers (0.2.110 and later), in the float type
   they promote to, within an ulp of Julia's value; `isequal` of
   numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
-  and `a !== b` of numbers (equal bits) and of values of two types, which are
-  never `===` (`d === nothing` of a tuple `d`; a `nothing` argument's own
+  and `a !== b` of numbers (equal bits), strings and `Symbol`s, and values of
+  two types, never `===` (`d === nothing` of a tuple `d`; a `nothing` argument's own
   tests are in [C++ arrays](cpp-arrays.md)); and types written with parameters
   (`Tuple{Real,Real}` in a type test, `Matrix{Float64}(undef, ...)`).
 - An interpolated message, `"need positive, got $x"`, evaluates its values in
