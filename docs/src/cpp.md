@@ -178,7 +178,8 @@ and call-owned storage; the numerical function does not throw C++ exceptions.
 Failures preserve output storage and length.
 The vector length query uses null result and zero
 capacity with a valid length pointer. As in the default mode, it evaluates
-the graph.
+the graph. To evaluate it only once, let the entry
+[keep its result](cpp-workspace.md#Results-of-unknown-size).
 
 | Status | Meaning |
 | --- | --- |
