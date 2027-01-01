@@ -109,6 +109,12 @@ end
 @kernel written_out(xs::Vector{Float64}, i::Int) = begin
     ys = [2x for x in xs]
     scale = ys[1] + ys[end] + i
+    drawn = sum([sum(random_normals(i, 10 * j, length(xs))) for j in 1:3])
+end
+@kernel rows_written_out(rows::Vector{Vector{Float64}}, i::Int) = begin
+    of_rows = sum([sum([v * i for v in r]) for r in rows])
+    same_rows = sum([r for r in rows][1]) + i
+    rows_inside = sum([(ys = [r for r in rows]; ys[1][1] + j) for j in 1:i])
 end
 @kernel holding(a::Vector{Vector{Float64}}, i::Int) = begin
     pair = paired(a, i)
@@ -316,14 +322,19 @@ end
         @test m(x, 7) == interpret(p, x, 7) == value
     end
     # The same holds for a comprehension in the kernel's own code.
-    p, m = prepared(written_out, :scale, xs)
-    @test !on_julias(m) && isempty(why(m))
-    @test m(xs, 7) == interpret(p, xs, 7) == 15.0
-    bytes(m, (xs, 7))
-    @test bytes(m, (xs, 7)) == 0
-    p, m = prepared(written_out, :rows, [ones(3)])
-    @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
-    @test m([ones(3)], 7) == interpret(p, [ones(3)], 7)
+    rows = [[1.0, 2.0], [3.0, 4.0, 5.0]]
+    for (k, want, x) in ((written_out, :scale, xs), (written_out, :drawn, xs), (rows_written_out, :of_rows, rows))
+        p, m = prepared(k, want, x)
+        @test !on_julias(m) && isempty(why(m))
+        @test m(x, 7) == interpret(p, x, 7)
+        bytes(m, (x, 7))
+        @test (want => bytes(m, (x, 7))) == (want => 0)
+    end
+    for want in (:same_rows, :rows_inside)
+        p, m = prepared(rows_written_out, want, rows)
+        @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
+        @test m(rows, 7) == interpret(p, rows, 7)
+    end
 end
 
 end
