@@ -26,11 +26,11 @@
 # Whether a value of type `T` is concretely typed: a concrete type whose array
 # elements are concretely typed too (`Vector{Any}` is a concrete container of
 # dynamically typed elements).
+# A type used as a value (`T = eltype(x)`) is the only value of `Type{T}`, or of
+# `Core.TypeEgal{T}` from Julia 1.14 on.
 _concrete_value_type(@nospecialize(T)) =
-    T isa DataType && isconcretetype(T) &&
+    Base.isType(T) || T isa DataType && isconcretetype(T) &&
     (!(T <: AbstractArray) || _concrete_value_type(eltype(T)))
-# A type used as a value (`T = eltype(x)`) is a singleton of `Type{T}`.
-_concrete_value_type(::Type{Type{T}}) where {T} = true
 
 # The value types of a plan, keyed by canonical value id: the HAVE ports'
 # `argument_types`, then each recipe's outputs in execution order.

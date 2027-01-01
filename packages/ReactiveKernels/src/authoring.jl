@@ -1865,9 +1865,9 @@ function _kernel_recipe(ex)
 end
 
 # In a call with keywords Julia delays these reads until after the computations
-# before the semicolon (see Emission.call_order).
+# before the semicolon (see Emission.call_order). From 1.14 on it reads a field in its place.
 _only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
-    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+    VERSION < v"1.14-" && Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
 
 # An argument can update a caller's local even inside a `let`. Tuple fields
 # and generator bindings do not assign in the caller.

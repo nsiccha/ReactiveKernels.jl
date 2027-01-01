@@ -20,6 +20,20 @@ function factor_kind(T)
 end
 
 """
+Whether Julia multiplies the number of `s * M * x` into the vector first, and not into `M * x`.
+`turned` where `M` is a transposed matrix. `x' * M * s` is `(M' * x * s)'` to Julia, so a row is the
+vector of the matrix turned the other way. One of the three factors has a floating point.
+"""
+function number_meets_the_vector(number, matrix, vector, turned)
+    turned || return true
+    VERSION < v"1.14-" && return false
+    # Since 1.14 the sums over the columns have the type of the whole product, as they have where a
+    # number that widens them came first.
+    sums = Base.promote_op(LinearAlgebra.matprod, eltype(matrix), eltype(vector))
+    Base.promote_op(*, sums, number) !== sums
+end
+
+"""
 `*(args...)` in the order in which Julia takes the pairs, where two factors of whole numbers can
 meet. `nothing` for other factors. `LinearAlgebra` has a method for each form of three and
 four factors that is not taken from the left (`matmul.jl`).
@@ -35,12 +49,19 @@ function in_julias_order!(b::Builder, ref, args)
     kinds = String(map(factor_kind, types))
     if length(args) == 3
         x, y, z = args
-        # Julia multiplies the number into the vector, but for a transposed matrix into the result.
-        kinds == "nmv" && return times(y, scaled(x, z))
-        kinds == "mvn" && return times(x, scaled(z, y))
-        kinds == "rtn" && return times(times(z, x), y)
-        occursin(r"^(tvn|rvn|vrn|nvr|rmv|r[mt][mt]|rmn|nrt)$", kinds) && return times(times(x, y), z)
-        occursin(r"^(ntv|nrv|[mt][mt]v|rtv|vr[mt]|nrm)$", kinds) && return times(x, times(y, z))
+        # One number, one matrix, and a vector or a row.
+        if kinds in ("nmv", "ntv", "nrm", "nrt", "mvn", "tvn", "rmn", "rtn")
+            first_one = kinds[1] == 'n'
+            number, left, right = first_one ? (x, y, z) : (z, x, y)
+            N, L, R = first_one ? types : (types[3], types[1], types[2])
+            row = kinds[first_one ? 2 : 1] == 'r'
+            matrix, vector, turned = row ? (R, L, !('t' in kinds)) : (L, R, 't' in kinds)
+            number_meets_the_vector(N, matrix, vector, turned) ||
+                return first_one ? times(number, times(left, right)) : times(times(left, right), number)
+            return row ? times(times(number, left), right) : times(left, scaled(number, right))
+        end
+        occursin(r"^(rvn|vrn|nvr|rmv|r[mt][mt])$", kinds) && return times(times(x, y), z)
+        occursin(r"^(nrv|[mt][mt]v|rtv|vr[mt])$", kinds) && return times(x, times(y, z))
     elseif length(args) == 4
         x, y, z, w = args
         occursin(r"^(nn[rmt]v|r[mt][mt][mtn])$", kinds) && return times(times(x, y), z, w)
