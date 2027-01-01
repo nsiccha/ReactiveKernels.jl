@@ -992,7 +992,7 @@ const _BufferedHcatOperand = Union{_NativeCatOperand,
     LinearAlgebra.Transpose{<:Any,<:_NativeMatrix}}
 const _NativeColumnOperand = Union{Number,_NativeVector}
 
-@inline _native_cat_width(a::_NativeColumnOperand) = 1
+@inline _native_cat_width(a::Union{Number,AbstractVector}) = 1
 @inline _native_cat_width(a::AbstractMatrix) = size(a, 2)
 
 # A layout `hcat`/`vcat` does not lay out calls Base for its error (or `vcat`'s
