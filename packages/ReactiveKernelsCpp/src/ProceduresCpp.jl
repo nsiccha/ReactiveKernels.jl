@@ -29,7 +29,7 @@ module ProceduresCpp
 
 using ReactiveKernels.Procedures
 import ..ReactiveKernels: _each, _zip
-import ..ReactiveKernelsCpp: _cpp_is_word, _cpp_is_other_nan, _cpp_float_of_bits, _cpp_float_bits_runtime
+import ..ReactiveKernelsCpp: _cpp_separately_rounded, _cpp_is_word, _cpp_is_other_nan, _cpp_float_of_bits, _cpp_float_bits_runtime
 import ReactiveKernels.Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
@@ -341,7 +341,7 @@ function cpp_function(p::Procedure; name::Union{Symbol,AbstractString} = cpp_spe
     end
     append!(lines, "  " .* w.body.lines)
     push!(lines, "  return $value;", "}")
-    join(lines, "\n") * "\n"
+    _cpp_separately_rounded(join(lines, "\n") * "\n")
 end
 
 """

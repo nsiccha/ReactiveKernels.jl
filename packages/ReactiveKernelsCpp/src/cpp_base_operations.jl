@@ -1094,15 +1094,16 @@ end
 
 # `muladd(x, y, z)` of real numbers, as Julia's: the operands promoted to one
 # type (`muladd(promote(x, y, z)...)`), then `x * y + z`, which Julia lets the
-# compiler fuse into one rounding or not. C++ has the same permission for
-# `x * y + z` written as one expression (`-ffp-contract`), so its result is
-# one of the two Julia allows; `std::fma` would demand the fused one, a
-# library call in wasm.
+# compiler fuse into one rounding or not. The emitted code asks for one
+# operation by name (`multiply_add`), because it turns the compiler's own merging
+# off (`_CPP_SEPARATE_ROUNDING`), and only where the processor has it: elsewhere,
+# as in wasm, `std::fma` is a slow library call.
 function _cpp_muladd(ctx, x, y, z)
     all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
         " and a ", z.T, " is not translated yet; of real numbers it is")
     T = promote_type(x.T, y.T, z.T)
     x, y, z = _cpp_converted(ctx, T, (x, y, z))
+    T <: AbstractFloat && return _CppValue("rk_cpp::multiply_add<$(_cpp_type(T))>($(x.code), $(y.code), $(z.code))", T)
     _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
 end
 

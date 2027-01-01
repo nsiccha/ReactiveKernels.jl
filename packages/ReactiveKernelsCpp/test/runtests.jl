@@ -31,6 +31,7 @@ const FILES = [
     "test_cpp_slice_writes.jl",
     "test_cpp_bool_operators.jl",
     "test_cpp_bool_arithmetic.jl",
+    "test_cpp_separate_rounding.jl",
     "test_cpp_loop_sequences.jl",
     "test_cpp_stepped_ranges.jl",
     "test_cpp_array_loops.jl",

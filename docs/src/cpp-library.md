@@ -23,6 +23,20 @@ them. Compiler flags go to `flags`, such as `["-isystem", eigen_include]` for
 [linear algebra](cpp-linear-algebra.md), and linker flags to `link_flags`. For
 code of `runtime = :exceptions` pass `exceptions = true`.
 
+## Rounding
+
+Julia rounds a product before it is added or subtracted. For a processor with fused
+multiply-add instructions (arm64, or x86-64 with `-march=native`), GCC and clang may
+merge the two into one operation. `sqrt(a*a - b*b)` with `a == b` is then the root of
+a rounding error instead of 0.
+
+A source from ReactiveKernelsCpp 0.1.40 or later turns this off for its own code and
+gives the compiler's setting back at its end, so it needs no flag. C++ of your own in
+the same file is compiled as before. `muladd` and `evalpoly` use one fused operation
+where the processor has it. Two cases still need `-ffp-contract=off`: a source from an
+older version, and C that `benchmark/cpp_export/export.py` wrote. `-ffast-math` allows
+the compiler to change results in other ways, so leave it out.
+
 ## With a gradient
 
 A source with `gradient = ...` ([C++ gradient entries](cpp-gradient.md)) also needs
