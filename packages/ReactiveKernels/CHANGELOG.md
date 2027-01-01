@@ -50,6 +50,9 @@ are recorded in the git history only.
   registry. On 1.10 it held for a function with a comprehension or closure over one of its
   arguments. `Statistics` and `DelimitedFiles` now count as Julia's own libraries everywhere,
   also in the check of type stability.
+- **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
+  for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
+  `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
 
 ## 0.2.516
 

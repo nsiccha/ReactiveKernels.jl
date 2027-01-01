@@ -584,6 +584,9 @@ end
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
 const _Adding = Union{typeof(+),typeof(Base.add_sum)}
 const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
+# From Julia 1.13 on, `any` and `all` along an axis have operations of their own.
+const _Either = isdefined(Base, :or_any) ? Union{typeof(|),typeof(Base.or_any)} : typeof(|)
+const _Both = isdefined(Base, :and_all) ? Union{typeof(&),typeof(Base.and_all)} : typeof(&)
 # In the order of the entries. Without `init`, a sum or product starts at its
 # neutral element, and any other operation at the first entry. Some have a result
 # for no entries (`_of_none`). With `dims`, along an axis (`along.jl`).
@@ -672,8 +675,8 @@ end
 @inline _of_none(f, op, ::Type) = nothing
 @inline _of_none(f, op::Union{_Adding,_Multiplying}, ::Type{T}) where {T} = _neutral(op, Core.Compiler.return_type(f, Tuple{T}))
 @inline _of_none(f::Union{typeof(abs),typeof(abs2)}, ::typeof(max), ::Type{T}) where {T} = f(zero(T))
-@inline _of_none(::typeof(identity), ::typeof(&), ::Type{Bool}) = true
-@inline _of_none(::typeof(identity), ::typeof(|), ::Type{Bool}) = false
+@inline _of_none(::typeof(identity), ::_Both, ::Type{Bool}) = true
+@inline _of_none(::typeof(identity), ::_Either, ::Type{Bool}) = false
 include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
