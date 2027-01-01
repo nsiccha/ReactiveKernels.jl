@@ -1087,7 +1087,7 @@ ha_power_outcome(f, x) = try
 catch err
     typeof(err)
 end
-# The axis of a sum has to be known before the call.
+# The axis of a sum is known only through its name.
 @traceable ha_power_axis(x, d) = sum(x .* x'; dims = d)
 @traceable ha_power_axis_local(x) = (d = 1; sum(x .* x'; dims = d))
 @kernel ha_power_axis_kernel(x::Vector{Float64}) = begin
@@ -1095,6 +1095,9 @@ end
 end
 @kernel ha_power_axis_local_kernel(x::Vector{Float64}) = begin
     y = ha_power_axis_local(x)
+end
+@kernel ha_power_reused_kernel(x::Vector{Float64}) = begin
+    y = ha_power_scaled(x, 3)
 end
 
 @testset "a name for an integer exponent is no literal power" begin
@@ -1110,10 +1113,12 @@ end
     end
     x = [1.0, 2.0, 4.0]
     for spec in (ha_power_axis_kernel, ha_power_axis_local_kernel)
-        kept = prepare_nonallocating(spec, x)
-        @test kept(x) == [7.0 14.0 28.0]
-        @test ha_allocations(kept, (x,)) == 0
+        @test prepare_nonallocating(spec, x)(x) == [7.0 14.0 28.0]
     end
+    # The array of a helper that takes the exponent is still reused.
+    kept = prepare_nonallocating(ha_power_reused_kernel, x)
+    @test kept([2.0, 3.0]) == [16.0, 24.0]
+    @test ha_allocations(kept, (x,)) == 0
 end
 
 # Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only
