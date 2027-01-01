@@ -224,6 +224,84 @@ end
 end
 end
 
+# A sum over rows or columns gives one number for each, and so does the slope of what follows.
+# A call in that slope runs once for each of them, and not for every entry of the matrix.
+module ThinSlopes
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel of_columns(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A .- x; dims = 1)
+    lp::Float64 = sum(sin, s)
+end
+@kernel of_rows(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A .- x; dims = 2)
+    lp::Float64 = sum(sin, s)
+end
+@kernel of_roots(A::M, x::V, n::Int) = begin
+    s = sum(abs2, A; dims = 1)
+    lp::Float64 = sum(sin.(sqrt.(s)))
+end
+@kernel in_a_loop(A::M, x::V, n::Int) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in 1:n
+            s = sum(A .* x[i]; dims = 1)
+            t += sum(sin, s)
+        end
+        t
+    end
+end
+@kernel in_an_arm(A::M, x::V, n::Int) = begin
+    lp::Float64 = if n > 2
+        sum(sin, sum(abs2, A .- x; dims = 1))
+    else
+        sum(sin, sum(A .* x; dims = 2))
+    end
+end
+const KERNELS = (; of_columns, of_rows, of_roots, in_a_loop, in_an_arm)
+# Arithmetic takes less time in the loop over the matrix than an array of its own does.
+@kernel squared(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(abs2, s)
+end
+@kernel divided(A::M, x::V, n::Int) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = sum(log, s)
+end
+# The author's own line, which Julia runs for each entry of `B`, and for none if there is none.
+@kernel authors(A::M, x::V, B::M) = begin
+    lp::Float64 = sum(log.(x) .* B) + sum(abs2, A)
+end
+end
+@testset "a call for each row or column runs once for each" begin
+slope_lines(kernel) = split(join((string(r.source) for r in gradient_kernel(kernel; active = :A).graph.recipes), "\n"), "\n")
+points(n) = ([sin(i + 2j) + 2 for i in 1:4, j in 1:3], [0.3, 1.2, 0.7, 2.0], n)
+@testset "$name, $n" for (name, kernel) in pairs(ThinSlopes.KERNELS), n in (1, 3)
+    args, g, density = points(n), gradient_kernel(kernel; active = :A), prepare(kernel)
+    value, slope = prepare(g)(args...)
+    @test value ≈ density(args...)
+    @test close_to(slope, difference(density, args, 1); tolerance = 1e-8)
+    reusing = prepare_nonallocating(g, args...)
+    @test same_with_reused(reusing(args...), (value, slope))
+    @test allocated(reusing, args) == 0
+    # The line that makes an array of the cosines reads no matrix, and no other line has one.
+    cosines = filter(contains("cos."), slope_lines(kernel))
+    @test !isempty(cosines) && !any(contains("of_kind"), cosines)
+end
+@testset "Enzyme: $name" for name in (:of_columns, :of_rows)
+    args, kernel = points(1), ThinSlopes.KERNELS[name]
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :A, want = :lp)(args...)
+    @test close_to(prepare(gradient_kernel(kernel; active = :A))(args...)[2], last(theirs); tolerance = 1e-11)
+end
+@testset "what stays in its loop" begin
+    @test any(contains("of_kind.(A, 2 .* "), slope_lines(ThinSlopes.squared))
+    @test any(contains(r"of_kind\.\(A, .* \./ v\)"), slope_lines(ThinSlopes.divided))
+    @test any(contains("log.(x) .* B"), slope_lines(ThinSlopes.authors))
+    A, x, B = ones(2, 3), [-1.0, 1.0], zeros(2, 0)
+    @test prepare(gradient_kernel(ThinSlopes.authors; active = :A))(A, x, B) == (6.0, 2 .* A)
+end
+end
+
 @testset "a number that counts for each of no rows" begin
     @kernel no_columns(A::Matrix{Float64}, x::Vector{Float64}, w::Vector{Float64}) = begin
         lp::Float64 = sum(A .+ x) * w[1] + sum(abs2, x)

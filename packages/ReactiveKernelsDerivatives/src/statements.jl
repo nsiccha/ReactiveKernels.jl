@@ -427,6 +427,9 @@ is_cheap(f) = is_one_of(f, (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, 
 is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp))
 calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
 reads_an_array(f) = f === exp
+# What takes longer in each entry of a matrix than an array for its rows or columns. `sqrt`
+# and `exp` run one entry at a time in a loop that does more; a division does not.
+is_slow(s::Statement) = s.dotted && s.f !== of_kind && (calls_out(s) || is_one_of(s.f, (sqrt, exp)))
 # Whether it makes floating-point numbers of the whole numbers in an array.
 whole(T::Type) = T <: AbstractArray{<:Integer} && !(eltype(T) <: Bool)
 converts(b::Builder, s::Statement) = s.dotted && eltype(b.types[s.name]) <: AbstractFloat &&
@@ -440,6 +443,13 @@ so that elementwise steps become one loop, as an author would write them. Cheap
 arithmetic goes there each time it is read, if only elementwise steps read it: that
 takes less time than an array of its own. So does a comparison of entries for every
 reader, as an array of `Bool` packs its bits.
+
+A step of the reverse with one entry for each row or column goes to an array before a step
+over the whole matrix reads it, if it calls a function (`is_slow`). With `s = sum(A; dims =
+1)` the slope of `sum(sin, s)` has a `cos` for each column, which would run for each entry of
+`A`. Arithmetic, a division too, stays in the loop over the matrix: with an array for it, 3
+by 40 entries took up to twice as long. The author's own steps stay where they are: `log.(x)
+.* A` takes no `log` of a negative `x` if `A` has no columns.
 
 The operand of `exp` goes to an array first if it takes several steps. The loop that
 Julia fills an array with picks each entry's index anew, and with both in it, it runs
@@ -481,17 +491,21 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     several_steps(a) = waits(a) && any(waits, b.definitions[a].args)
     # The steps that wait for their reader, and have a call or a conversion inside.
     calling, converting = Set{Symbol}(), Set{Symbol}()
+    # Those with one entry for each row or column that are not to run in each entry of a matrix.
+    costly = Set{Symbol}()
+    is_thin(a) = axes_of(b, a) in (:row, :column)
     function keep!(names, args)
         for a in args
             a isa Symbol && a in names && haskey(moved, a) || continue
             push!(assignments, Expr(:(=), a, pop!(moved, a)))
-            foreach(set -> delete!(set, a), (calling, converting, cheap))
+            foreach(set -> delete!(set, a), (calling, converting, cheap, costly))
         end
     end
     for s in steps
         if s isa Statement
             inside(names) = any(a -> a isa Symbol && a in names, s.args)
             if s.dotted
+                axes_of(b, s.name) === :full && keep!(costly, s.args)
                 reads_an_array(s.f) && keep!(Set{Symbol}(a for a in s.args if several_steps(a)), s.args)
                 calls_out(s) && keep!(converting, s.args)
                 (converts(b, s) || inside(converting)) && keep!(calling, s.args)
@@ -508,6 +522,8 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 again(s) && push!(cheap, s.name)
                 s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
                 s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
+                s.dotted && is_thin(s.name) && !(s.name in b.own) && (is_slow(s) || inside(costly)) &&
+                    push!(costly, s.name)
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))

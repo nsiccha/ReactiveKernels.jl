@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.22
+
+- The gradient of a kernel that sums over the rows or the columns of a matrix takes less time
+  where the slope of the sums needs a call, as in `sum(sin, sum(abs2, X .- m; dims = 1))`. The
+  `cos` ran again for every entry of `X`; now it runs once for each column. With `prepare` the
+  gradient makes one more small array, with one entry for each column or row. Your own lines
+  stay as you wrote them, and arithmetic stays in the loop over the matrix.
+
 ## 0.1.21
 
 - **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads
