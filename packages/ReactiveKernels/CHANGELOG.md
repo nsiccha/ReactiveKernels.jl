@@ -32,6 +32,15 @@ are recorded in the git history only.
   A loop whose branch is never taken now computes that one exponential. The gradient of a cell
   that reads an effect at a position from the data (`effects[group]` inside the plate) still
   computes it in every row, and a loop written in a kernel's body is unchanged.
+- **Faster:** the log rising factorial behind `loggamma(a + m) - loggamma(a)`,
+  the negative binomial and the beta-binomial takes the differenced Stirling
+  series in `Float64` from a shape of 11 on, for whole counts above 32 and for
+  fractional counts. It took two gamma functions below a shape of 256 and a
+  product for counts up to 64 above. The last digits can differ.
+- **Fixed:** in `Float64` the same difference and its derivative in `a` keep
+  their digits for a small fractional `m` from a shape of 11 on, before from
+  256 on. At `a = 200` and `m = 2^-24` the value was 5.8e-7 off. Below 11, a
+  fractional `m` close to zero still loses digits.
 
 ## 0.2.538
 
