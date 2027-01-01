@@ -6,7 +6,9 @@
 # call. Each such expression becomes a recipe of its own, which preparation runs once, and
 # the block reads its value. Only what `_partial_split_recipes` would take out of a plain
 # expression is taken out: a call that does more than cheap arithmetic. An `if` keeps the
-# work of its arms, unless its condition reads bound data alone (`_take_if_parts!`).
+# work of its arms, unless its condition reads bound data alone (`_take_if_parts!`). A statement
+# `y = if n > 0; a = f(q); a * g(n); else … end` is a branch, whose parts are metadata, and an arm
+# of several statements has none there. So it is read as a block too (`_bound_block_branch`).
 #
 # Four things are different from a plain expression:
 # - A loop may have no pass, and a statement ahead may throw. The parts are speculative
@@ -24,6 +26,21 @@
 _is_block(ex) = Meta.isexpr(ex, (:let, :block)) || _has_loop(ex)
 _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head in (:for, :while) || _any_of(_has_loop, ex.args))
+
+# Whether recipe `r` is a branch on bound data alone with an arm of several statements, as
+# `gradient_kernel` writes a value and its slopes. With `on_error = :ignore` the operation is
+# not its source, and the branch stays as written (`_partial_recorded_branch`).
+function _bound_block_branch(r::Recipe, reads::Vector{Bool})
+    branch = getfield(r.op, :f)
+    branch isa _KernelBranch && _is_source(r.op) || return false
+    CI = typeof(branch).parameters[1]
+    !isempty(CI) && _all_of(i -> reads[i], CI) && _has_block_arm(r.source)
+end
+function _has_block_arm(ex)
+    ex = _kernel_branch_unwrap(ex)
+    Meta.isexpr(ex, (:if, :elseif), 3) && _any_of(arm -> (arm = _kernel_branch_unwrap(arm);
+        _is_block(arm) || _has_block_arm(arm)), ex.args[2:3])
+end
 
 # The names that `ex` assigns, in any scope of it. `fixed` are those with a declared type,
 # which converts the value.
@@ -420,8 +437,13 @@ _expression_size(ex) = ex isa Expr ? 1 + sum(_expression_size, ex.args; init = 0
 # With `bound_arms`, also the parts in the arms of an `if` on bound data, whose conditions
 # run first.
 function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_arms::Bool = false)
-    r.op isa _KernelSourceOp && _is_block(r.source) && any(reads) || return nothing
+    r.op isa _KernelSourceOp && any(reads) || return nothing
     record = getfield(r.op, :f)
+    if bound_arms && _bound_block_branch(r, reads)
+        record = _source_record(record)
+    elseif !_is_block(r.source)
+        return nothing
+    end
     record isa _KernelSource && _source_native(record) === nothing || return nothing
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) && allunique(names) || return nothing

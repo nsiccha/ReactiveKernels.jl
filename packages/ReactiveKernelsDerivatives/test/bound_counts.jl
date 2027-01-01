@@ -1,5 +1,5 @@
-# The value and the slope of a law at one bound count, outside a plate. The two are a block with an
-# `if` on the count, and preparation computes the log factorial of its arm.
+# The value and the slope of a law at one bound count, outside a plate. The two are one `if` on the
+# count with a block in each arm, and preparation computes the log factorial of the arm.
 module BoundCounts
 using Test, ReactiveKernels, MutatingFunctions
 using ReactiveKernelsDerivatives

@@ -41,6 +41,12 @@ const NEVER = (0, 0, 0)
 @arm_case ba_rows_range (1, 0, 0) NEVER (q::V) n > 0 ? along(q, span(n)) : -q[1]
 @arm_case ba_rows_steps (1, 0, 0) NEVER (q::V) n > 0 ? along(q, steps(n)) : -q[1]
 @arm_case ba_tuple (1, 0, 0) NEVER (q::Float64) n > 0 ? on_line(q, two_numbers(n)) : -q
+# The statement is a branch, and its arms are several statements. Below a live condition they stay.
+@arm_case ba_statements (1, 0, 1) NEVER (q::Float64) if n >= 0; r = q * 2; r - costly(n); else; -Inf; end
+@arm_case ba_statements_else (0, 1, 0) NEVER (q::Float64) n >= 0 ? -q : (r = q * 2; r - costly(n))
+@arm_case ba_statements_nested (1, 1, 0) NEVER (q::Float64) if n > 0; r = q * 2; s = q > 100 ? -r : r * costly(n); s + 1; elseif n < 0; r = q - costly(n); r * 2; else; q; end
+@arm_case ba_statements_rows (1, 0, 0) NEVER (q::V) if n > 0; r = q .* costly_rows(n); r .+ 1.0; else; q .+ 1.0; end
+@arm_case ba_statements_live NEVER (1, 1, 1) (q::Float64) if q > 0; r = q * 2; r - costly(n); else; -q; end
 # It stands in a block.
 @arm_case bl_arm (1, 0, 0) NEVER (q::Float64) let r = q; if n > 0; r = r * costly(n); end; r end
 @arm_case bl_else (0, 1, 1) NEVER (q::Float64) let r = q; if n > 0; r = -r; else; r = r * costly(n); end; r end
@@ -156,8 +162,8 @@ scaled!(a, s) = (a .*= s; a)
     end
 end
 
-# Two results, as a value and its slope.
-@kernel two_results(q::Float64, n::Int) = begin
+# Two results, as a value and its slope: in a block, and as `gradient_kernel` writes them.
+@kernel bl_results(q::Float64, n::Int) = begin
     (value, slope) = let on = n >= 0
         if on
             (v, s) = n == 0 ? (-q, -1.0) : (n * log(q) - q - costly(n), n / q - 1)
@@ -167,15 +173,41 @@ end
         end
     end
 end
-@testset "two results" begin
-    for (n, binds) in zip(DATA, (1, 0, 0))
-        COUNTED[] = 0
-        kernel = prepare(two_results; want = (:value, :slope), bound = (; n))
-        @test COUNTED[] == binds
-        COUNTED[] = 0
-        value, slope = kernel(1.3)
-        @test COUNTED[] == 0
-        @test (value, slope) == (n == 0 ? (-1.3, -1.0) : n > 0 ? (n * log(1.3) - 1.3 - costly(n), n / 1.3 - 1) : (-Inf, 0.0))
+@kernel ba_results(q::Float64, n::Int) = begin
+    on = n >= 0
+    (value, slope) = if on
+        none = n == 0
+        (v, s) = if none
+            a = -q
+            (a, -1.0)
+        else
+            b = n * log(q) - q
+            c = b - costly(n)
+            (c, n / q - 1)
+        end
+        (v, s)
+    else
+        (-Inf, 0.0)
+    end
+end
+results(q, n) = n == 0 ? (-q, -1.0) : n > 0 ? (n * log(q) - q - costly(n), n / q - 1) : (-Inf, 0.0)
+@testset "two results, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    want = (:value, :slope)
+    for kernel in (bl_results, ba_results)
+        for (n, binds) in zip(DATA, (1, 0, 0))
+            COUNTED[] = 0
+            bound = prepared(kernel; want, bound = (; n))
+            @test COUNTED[] == binds
+            COUNTED[] = 0
+            @test bound(1.3) == bound(1.3)
+            @test COUNTED[] == 0
+            @test bound(1.3) == results(1.3, n)
+        end
+        # One preparation after another for data that takes another arm.
+        cache = PreparationCache()
+        for n in (3, -1, 0, 3, -1)
+            @test prepare!(cache, kernel; want, bound = (; n))(1.3) == results(1.3, n)
+        end
     end
 end
 
@@ -196,6 +228,7 @@ failing(n) = (COUNTED[] += 1; n > 2 ? error("too large") : 1.0 * n)
 undecided(n) = n > 2 ? error("no answer") : n > 0
 @kernel ba_fails(q::Float64, n::Int) = begin y = n >= 0 ? q - failing(n) : -Inf end
 @kernel bl_fails(q::Float64, n::Int) = begin y = let r = q; if n >= 0; r = r - failing(n); else; r = -Inf; end; r end end
+@kernel ba_fails_results(q::Float64, n::Int) = begin (y, slope) = if n >= 0; r = q - failing(n); (r, 1.0); else; (-Inf, 0.0); end end
 @kernel ba_would_fail(q::Float64, n::Int) = begin y = n < 0 ? q - failing(-3n) : q end
 @kernel bl_would_fail(q::Float64, n::Int) = begin y = let r = q; if n < 0; r = r - failing(-3n); end; r end end
 @kernel ba_fails_deeper(q::Float64, n::Int) = begin y = n > 0 ? (q > 100 ? failing(n) : q) : -q end
@@ -222,6 +255,12 @@ opened(a::Opaque, q) = a.x[1] * q
         @test_throws "too large" failed(1.3)
         @test prepared(kernel; bound = (; n = -1))(1.3) == -Inf
         @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - 2.0
+    end
+    let want = (:y, :slope), failed = prepared(ba_fails_results; want, bound = (; n = 3))
+        @test_throws "too large" failed(1.3)
+        @test_throws "too large" failed(1.3)
+        @test prepared(ba_fails_results; want, bound = (; n = -1))(1.3) == (-Inf, 0.0)
+        @test prepared(ba_fails_results; want, bound = (; n = 2))(1.3) == (1.3 - 2.0, 1.0)
     end
     for kernel in (ba_would_fail, bl_would_fail)
         COUNTED[] = 0
