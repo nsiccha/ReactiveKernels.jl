@@ -29,10 +29,10 @@ are recorded in the git history only.
   series in `Float64` from a shape of 11 on, for whole counts above 32 and for
   fractional counts. It took two gamma functions below a shape of 256 and a
   product for counts up to 64 above. The last digits can differ.
-- **Fixed:** the same difference and its derivative in `a` keep their digits
-  for a small fractional `m` at every shape. At `a = 200` and `m = 2^-24` the
-  value was 5.8e-7 off in `Float64`, and in 32-bit shaders one case near 8 was
-  8.8 % off.
+- **Fixed:** in `Float64` the same difference and its derivative in `a` keep
+  their digits for a small fractional `m` from a shape of 11 on, before from
+  256 on. At `a = 200` and `m = 2^-24` the value was 5.8e-7 off. Below 11, a
+  fractional `m` close to zero still loses digits.
 
 ## 0.2.531
 

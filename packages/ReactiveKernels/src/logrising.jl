@@ -6,11 +6,11 @@
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
 # below. Longer whole counts, fractional counts, and counts below zero down
-# to half the shape use a differenced Stirling expansion. Where an argument
-# is too small for it and the two are close, the recurrence of the gamma
-# function moves both up first. Subtracting the two log-gammas or
-# digammas there loses the increment. Other counts and shapes take the
-# `loggamma`/`digamma` difference.
+# to half the shape use a differenced Stirling expansion where both arguments
+# are large enough for it. Subtracting the two log-gammas or digammas there
+# can lose the increment. Other counts and shapes take the
+# `loggamma`/`digamma` difference, which still loses digits for a fractional
+# count close to zero.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
@@ -86,74 +86,29 @@ end
 @_record_source @inline function _logrising_more_terms(s, third, p, partial::Bool)
     w = one(s)
     p2 = p * p
-    h5 = muladd(s, third, -p2)
-    h7 = muladd(s, h5, -(p2 * third))
-    h9 = muladd(s, h7, -(p2 * h5))
-    h11 = muladd(s, h9, -(p2 * h7))
+    h5 = s * third - p2
+    h7 = s * h5 - p2 * third
+    h9 = s * h7 - p2 * h5
+    h11 = s * h9 - p2 * h7
     values = (h5 * (w / 1260) - h7 * (w / 1680)) + (h9 * (w / 1188) - h11 * (691 * w / 360360))
     partial || return values, zero(s)
-    g6 = muladd(s, s, -p2)
-    g8 = muladd(s, g6, -(p2 * s))
-    g10 = muladd(s, g8, -(p2 * g6))
-    g12 = muladd(s, g10, -(p2 * g8))
-    g14 = muladd(s, g12, -(p2 * g10))
+    g6 = s * s - p2
+    g8 = s * g6 - p2 * s
+    g10 = s * g8 - p2 * g6
+    g12 = s * g10 - p2 * g8
+    g14 = s * g12 - p2 * g10
     slopes = (g6 * (w / 252) - g8 * (w / 240)) + (g10 * (w / 132) - g12 * (691 * w / 32760)) + g14 * (w / 12)
     return values, slopes
 end
 
-# log Π_{j<11} (a+m+j)/(a+j) and its partial in a without the sign,
-# Σ_{j<11} m/((a+j)(a+m+j)). The factors j and 11-j pair up as
-# x(x+11) + j(11-j), at a and at a+m. Their difference gap = m(2a+m+11) and
-# 2a(a+m) + 11(2a+m) + 121 - 2j(11-j) in the partial hold m as a factor, and all
-# terms of a sum have one sign, so the increment keeps its digits. Five steps
-# do for every shape. The logarithm starts at the smaller argument, where its
-# own argument is not below zero: log1p(x) loses digits for x close to -1.
-@_record_source @inline function _logrising_pair(c, low, high, gap, wide, state, partial::Bool)
-    Q, E, N, B = state
-    below = low + c
-    above = high + c
-    if partial
-        both = below * above
-        N = muladd(N, both, (wide - 2 * c) * B)
-        B = B * both
-    end
-    return (Q * below, muladd(E, above, gap * Q), N, B)
-end
-@_record_source @inline function _logrising_steps(a, q, partial::Bool)
-    x = a + q
-    low = a * (a + 11)
-    high = x * (x + 11)
-    gap = q * (a + x + 11)
-    wide = 2 * a * x + 11 * (a + x) + 121
-    state = (one(a), zero(a), zero(a), one(a))
-    state = _logrising_pair(10, low, high, gap, wide, state, partial)
-    state = _logrising_pair(18, low, high, gap, wide, state, partial)
-    state = _logrising_pair(24, low, high, gap, wide, state, partial)
-    state = _logrising_pair(28, low, high, gap, wide, state, partial)
-    Q, E, N, B = _logrising_pair(30, low, high, gap, wide, state, partial)
-    down = q < 0
-    ratio = (down ? -q : q) / (down ? x : a)
-    rest = (down ? -E : E) / (down ? Q + E : Q)
-    total = log1p(ratio + (one(a) + ratio) * rest)
-    slope = partial ? (down ? -ratio : ratio) / (down ? a : x) + q * (N / B) : zero(a)
-    return down ? -total : total, slope
-end
-
 # From 256 on two corrections do in every precision, and this path comes first.
-# An argument below the limit moves both up by 11, where the expansion holds in
-# Float64 and Float32. Off that range the steps read a shape of one and a count of
-# zero, so an evaluation of both arms meets no number out of range.
 @_record_source @inline function _logrising_stirling(a, m, partial::Bool)
     q = zero(a) + m
     high = a + q
     (a >= _logrising_stirling_min()) & (high >= _logrising_stirling_min()) &&
         return _logrising_expansion(a, q, false, partial)
-    limit = _logrising_stirling_limit(a, high)
-    near = (a < limit) | (high < limit)
-    value, slope = _logrising_expansion(near ? a + 11 : a, q, limit > _logrising_stirling_min32(), partial)
-    near || return value, slope
-    step, partial_step = _logrising_steps(near ? a : one(a), near ? q : zero(q), partial)
-    return value - step, slope + partial_step
+    more = _logrising_stirling_limit(a, high) > _logrising_stirling_min32()
+    return _logrising_expansion(a, q, more, partial)
 end
 
 # For a bounded count, write log(a+j) as log(a) + log1p(j/a). Summing the
@@ -278,21 +233,8 @@ end
 @_record_source @inline function _logrising_stirling_domain(a, m)
     high = a + m
     limit = _logrising_stirling_limit(a, high)
-    return (a >= limit) & (high >= limit) ?
-        isfinite(a) & isfinite(zero(a) + m) & (high >= a / 2) :
-        (limit < _logrising_stirling_min()) && _logrising_steps_domain(a, high, zero(a) + m)
-end
-
-# Below the cutoff the two log-gammas are faster for the value alone. They lose the
-# increment only for a small count: from 1/4 on they keep all but the last two digits.
-# A smaller count takes the steps where the arguments lo <= hi are close, and for
-# small shapes also where both logarithms are large against their difference
-# log(hi/lo). That is at least half of -log(lo) once hi^2 > lo. Up to there hi/lo is at
-# most 1/sqrt(lo), which cannot overflow.
-@_record_source @inline function _logrising_steps_domain(a, high, q)
-    lo = ifelse(q < 0, high, a)
-    hi = ifelse(q < 0, a, high)
-    return (4 * abs(q) < 1) & (lo > 0) & ((hi <= 2 * lo) | (hi * hi <= lo))
+    return (a >= limit) & (high >= limit) & isfinite(a) & isfinite(zero(a) + m) &
+        (high >= a / 2)
 end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
