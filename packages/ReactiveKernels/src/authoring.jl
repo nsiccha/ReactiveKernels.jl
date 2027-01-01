@@ -5095,18 +5095,47 @@ _traceable_keyword_source(@nospecialize(args...)) = nothing
 # method Julia compiled.
 _traceable_default_source(@nospecialize(args...)) = nothing
 
-# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
+# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module, captures)`:
 # a definition of `f` as written, one method for each whose signature
 # `_traceable_source` does not describe: with a default, a keyword or an argument
 # that is taken apart. No translator reads it. `_owned_inputs` does, to see which
-# arguments the definition writes into.
+# arguments the definition writes into. `captures` are the variables of the `let` it
+# stands in, as a named tuple, for which the module may have another value or none. A
+# record that a package writes itself, for `Val{:writes}`, can leave them out.
 function _traceable_form end
 function _traceable_form_method(callee, formals, wheres, body, mod, source)
     isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
     signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
         Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
         Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))
-    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod))]
+    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod, _traceable_captures(formals, wheres, body, mod)))]
+end
+# The names of a definition that are variables around it, with their values. Only lowering
+# can tell which ones are (`:islocal`). One without a value yet is left out. An
+# all-underscore name cannot be read, nor can `.+`, which is no name, unlike `..`. A
+# `where` parameter hides the variable of its name.
+function _traceable_captures(formals, wheres, body, mod)
+    names = _nonalloc_mentions!(Set{Symbol}(), body)
+    foreach(formal -> _nonalloc_mentions!(names, formal), formals)
+    # The code of a macro may have names that its call does not show. A macro that fails
+    # does so in the definition itself, where Julia reports it.
+    for part in (body, formals...)
+        _has_macrocall(part) || continue
+        _nonalloc_mentions!(names, try macroexpand(mod, part) catch; nothing end)
+    end
+    for layer in wheres, arg in layer
+        delete!(names, Meta.isexpr(arg, (:<:, :>:)) ? arg.args[1] : Meta.isexpr(arg, :comparison) ? arg.args[3] : arg)
+    end
+    dotted(name) = name != ".." && startswith(name, '.') && Base.isoperator(Symbol(chop(name; head = 1, tail = 0)))
+    filter!(name -> !all(==('_'), string(name)) && !dotted(string(name)), names)
+    held = Any[Expr(:if, Expr(:islocal, name),
+                    Expr(:if, Expr(:isdefined, name), Expr(:tuple, QuoteNode(name), name), nothing), nothing)
+               for name in sort!(collect(names))]
+    Expr(:call, GlobalRef(@__MODULE__, :_captured_values), Expr(:tuple, held...))
+end
+function _captured_values(@nospecialize(held::Tuple))
+    found = Any[pair for pair in held if pair !== nothing]
+    NamedTuple{Tuple(Symbol[first(pair) for pair in found])}(Tuple(Any[last(pair) for pair in found]))
 end
 
 # The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
