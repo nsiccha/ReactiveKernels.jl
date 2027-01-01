@@ -1247,7 +1247,7 @@ function _cell_free_of(ex, params)
     ex isa Symbol && return !(ex in params)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
-    all(arg -> _cell_free_of(arg, params), ex.args)
+    _all_of(arg -> _cell_free_of(arg, params), ex.args)
 end
 
 # Every parameter read in `ex` (a plain expression), into `uses` as `role`.

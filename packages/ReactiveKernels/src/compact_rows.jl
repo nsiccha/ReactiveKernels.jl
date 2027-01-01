@@ -357,7 +357,7 @@ function _row_entry!(roles, ex, s)
     Meta.isexpr(ex, :ref) && length(ex.args) in (2, 3) || return nothing
     i = ex.args[1] isa Symbol ? get(s.slots, ex.args[1], nothing)::Union{Nothing,Int} : nothing
     i !== nothing && _row_values(s.T[i]) && _row_role!(roles, i, :whole) || return nothing
-    all(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
+    _all_of(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
 end
 function _row_position!(roles, x, s)
     x isa Int && return true
@@ -369,7 +369,7 @@ end
 function _row_whole!(roles, ex, s)
     ex isa Symbol && return !haskey(s.slots, ex) || _row_role!(roles, s.slots[ex], :whole)
     ex isa Expr || return true
-    ex.head in _CELL_PLAIN_HEADS && all(x -> _row_whole!(roles, x, s), ex.args)
+    ex.head in _CELL_PLAIN_HEADS && _all_of(x -> _row_whole!(roles, x, s), ex.args)
 end
 
 _row_values(T) = _row_array(T) || T isa Type && T <: Union{BitVector,BitMatrix}
