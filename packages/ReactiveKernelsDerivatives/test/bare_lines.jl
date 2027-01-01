@@ -356,10 +356,16 @@ end
     lp::Float64 = sum(cells) * sum(abs2, y) - q[2]
 end
 # The way back of a product with a number adds up a whole matrix, and a row of one is a view.
-@kernel matrix_alone(q::V, X::M) = begin; lp = sum(q[1] .* X); end
+@kernel matrix_alone(q::V, X::M) = begin
+    x = q[2]
+    bare = sin(x)
+    lp::Float64 = sum(q[1] .* X) * bare
+end
 @kernel row_alone(q::V, X::M) = begin
+    x = q[2]
+    bare = sin(x)
     A = q[1] .* X
-    lp = sum(view(A, 2, :))
+    lp::Float64 = sum(view(A, 2, :)) * bare
 end
 @kernel matrix_by_a_number(q::V, X::M) = begin
     A = X .* q[1]
