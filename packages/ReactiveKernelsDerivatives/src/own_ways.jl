@@ -64,7 +64,7 @@ end
 "The author's methods for the functions of `Base`, also those that `is_in_use` drops."
 own_ways(b::Builder) = answers(b).ways
 function add_ways!(ways, m::Method)
-    Fs = filter(F -> F isa DataType && may_be_julias(F), called_types(Base.unwrap_unionall(m.sig).parameters[1]))
+    Fs = filter(F -> has_parameters(F) && may_be_julias(F), called_types(Base.unwrap_unionall(m.sig).parameters[1]))
     (isempty(Fs) || any(only_on_a_device, Base.unwrap_unionall(m.sig).parameters)) && return
     for F in Fs
         f = named_by(F)
@@ -75,8 +75,8 @@ end
 # `LLVM`, which comes with Enzyme, has `UInt64(::Core.LLVMPtr)`.
 # `P` is what a method says of an argument, or of what is called: of a number or a pointer it can be the number.
 only_on_a_device(P) = P isa TypeVar ? only_on_a_device(P.ub) : P isa UnionAll ? only_on_a_device(P.body) :
-    P isa Union ? only_on_a_device(P.a) && only_on_a_device(P.b) : P isa DataType &&
-    (P.name === Base.unwrap_unionall(Core.LLVMPtr).name || P <: Type && length(P.parameters) == 1 && only_on_a_device(only(P.parameters)))
+    P isa Union ? only_on_a_device(P.a) && only_on_a_device(P.b) :
+    Base.isType(P) ? only_on_a_device(named_type(P)) : P isa DataType && P.name === Base.unwrap_unionall(Core.LLVMPtr).name
 # One that has been deleted or defined again still stands in the table. Asked for those that may run alone: beside a
 # line whose module is not known the methods of every package are in the list.
 is_in_use(m::Method) = any(x -> x.method === m, something(Base._methods_by_ftype(m.sig, -1, Base.get_world_counter()), ()))
@@ -84,18 +84,18 @@ is_in_use(m::Method) = any(x -> x.method === m, something(Base._methods_by_ftype
 called_types(F) = F isa TypeVar ? called_types(F.ub) : F isa UnionAll ? called_types(Base.unwrap_unionall(F)) :
     F isa Union ? mapreduce(called_types, vcat, Base.uniontypes(F)) : Any[F]
 "The function or the type that a method for the callee `F` is for, or `nothing` for one of several, or for an object."
-function named_by(F::DataType)
+function named_by(F)
     F <: Type || return isdefined(F, :instance) ? F.instance : nothing
     # `(::DataType)(x)` is for every type.
-    T = isempty(F.parameters) ? nothing : Base.unwrap_unionall(only(F.parameters))
+    T = Base.isType(F) ? Base.unwrap_unionall(named_type(F)) : nothing
     T isa Union{TypeVar,Union} ? nothing : T
 end
 # For `(::Type{T})(x) where {T<:Real}` the bound of `T` says it. A method for the type `Union{Int,Mine}` itself is
 # for that one alone, which Julia's code cannot name.
 function may_be_julias(F)
-    F isa DataType && F <: Type || return Base.moduleroot(home_of(F)) in (Base, Core)
-    isempty(F.parameters) && return true
-    T = only(F.parameters)
+    has_parameters(F) && F <: Type || return Base.moduleroot(home_of(F)) in (Base, Core)
+    Base.isType(F) || return true
+    T = named_type(F)
     (T isa TypeVar ? any : all)(may_be_julias, called_types(T))
 end
 # These three are written as `Iterators.map`, and not exported. A number type such as `Float64` is exported by `Core`, and
@@ -143,7 +143,7 @@ function fits(P, functions, inside, is_last = false)
     P isa TypeVar && return fits(P.ub, functions, inside, is_last)
     P isa UnionAll && return fits(P.body, functions, inside, is_last)
     P isa Union && return fits(P.a, functions, inside, is_last) || fits(P.b, functions, inside, is_last)
-    P isa DataType || return true
+    has_parameters(P) || return true
     # A constant of the author's, made by `Base.@irrational`, is a type of Julia's with a name that Julia's code never says.
     P <: Irrational && only(P.parameters) isa Symbol && !isdefined(MathConstants, only(P.parameters)) && return any(T -> T <: P, inside)
     P <: Type && functions === nothing && !is_last && return true
@@ -154,11 +154,11 @@ function fits(P, functions, inside, is_last = false)
         is_among(types) = any(T -> (N = Base.unwrap_unionall(T); N isa DataType && (is_kin(N, P) || is_kin(P, N))), types)
         (P <: Function ? functions === nothing || is_among(functions) : is_among(inside) || functions === nothing && can_be_called(P)) || return false
     end
-    all(X -> fits(X, functions, inside), P.parameters)
+    all(X -> fits(X, functions, inside), parameters_of(P))
 end
 # An array type of the author's, or a `Type{<:P}` of one, as in `IndexStyle(::Type{<:P})`.
 is_an_own_array(P) = P isa Union ? is_an_own_array(P.a) && is_an_own_array(P.b) :
-    P <: Type ? (X = Base.unwrap_unionall(P).parameters[1]; is_an_own_array(X isa TypeVar ? X.ub : X)) : P <: AbstractArray && is_read(P)
+    P <: Type ? (X = first(parameters_of(Base.unwrap_unionall(P))); is_an_own_array(X isa TypeVar ? X.ub : X)) : P <: AbstractArray && is_read(P)
 # Whether the type `T` or one above it has the name of `P`.
 is_kin(T, P) = T.name === P.name || T !== Any && is_kin(Base.unwrap_unionall(supertype(T)), P)
 """
@@ -183,7 +183,7 @@ function may_run(way::OwnWay, g, types)
     # `Any` stands for what the type leaves open, such as the function in a `Generator`.
     # The type of a rule such as `loggamma` names all that its graph computes with. Julia's functions get the rule alone.
     rules(T) = Any[N for N in named_in(T) if N isa DataType && N <: OwnedRule]
-    names(T) = Any[N for N in named_in(T, rules(T)) if N !== Any && Base.unwrap_unionall(N) isa DataType]
+    names(T) = Any[N for N in named_in(T, rules(T)) if N !== Any && has_parameters(Base.unwrap_unionall(N))]
     named = names(Tuple{types...})
     met(k, T) = typeintersect(m.sig, Tuple{Any,ntuple(_ -> Any, k - 1)...,T,Vararg{Any}})
     takes(k, T) = met(k, T) !== Union{}
@@ -306,8 +306,8 @@ function free_variables(N, found = TypeVar[], bound = ())
         free_variables(N.body, found, (bound..., N.var))
     elseif N isa Union
         foreach(X -> free_variables(X, found, bound), (N.a, N.b))
-    elseif N isa DataType
-        foreach(X -> free_variables(X, found, bound), N.parameters)
+    elseif has_parameters(N)
+        foreach(X -> free_variables(X, found, bound), parameters_of(N))
     elseif N isa Core.TypeofVararg
         isdefined(N, :T) && free_variables(N.T, found, bound)
         isdefined(N, :N) && free_variables(N.N, found, bound)
@@ -327,13 +327,13 @@ function own_way_for(b::Builder, V, T, at_hand)
     known, own, of_lines = answers(b), own_roots(b), roots(code_around(b).modules)
     is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
     # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
-    said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
+    said(P) = (U = Base.unwrap_unionall(P); Base.isType(U) ? named_type(U) : P)
     get!(known.of_a_call, (own_way_for, V, T, of_lines, at_hand)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
             # Julia runs `f(xs...; by = 1)` as `kwcall((; by = 1), f, xs...)`, so such a method is one for `f`: for Julia's `sum`, or for a function of the author's own.
             called === typeof(Core.kwcall) && length(given) > 1 && ((_, called, given...) = given)
-            root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
+            root in own && any(F -> has_parameters(F) && may_be_julias(F), called_types(called)) || continue
             lacks_an_object(m, of_lines, at_hand) && continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
             has(N, X) = N !== Any && typeintersect(closed(N), X) !== Union{}
@@ -361,7 +361,7 @@ Whether no value of the type `P`, out of a signature, gets by without a type tha
 needs(is_away, P) = P isa TypeVar ? needs(is_away, P.ub) : P isa UnionAll ? needs(is_away, P.body) :
     P isa Union ? needs(is_away, P.a) && needs(is_away, P.b) :
     P isa Core.TypeofVararg ? isdefined(P, :N) && P.N isa Int && P.N > 0 && needs(is_away, P.T) :
-    P isa DataType && (is_away(P) || any(X -> needs(is_away, X), P.parameters))
+    has_parameters(P) && (is_away(P) || any(X -> needs(is_away, X), parameters_of(P)))
 """
 The packages that the kernel has something of: a value, a constant, or a function in one of its `steps`, also as a part of another.
 `nothing` where a type leaves open what it holds, or where nobody asks.
@@ -388,9 +388,9 @@ function roots_named!(found, T, is_a_constant = false)
     for N in named_in(T, Any[], true)
         N = Base.unwrap_unionall(N)
         # The two of a `Union` are in the list themselves.
-        N isa DataType || continue
+        has_parameters(N) || continue
         if N <: Type
-            X = isempty(N.parameters) ? nothing : only(N.parameters)
+            X = Base.isType(N) ? named_type(N) : nothing
             X isa Type ? roots_named!(found, X, true) : (is_known = false)
             continue
         end

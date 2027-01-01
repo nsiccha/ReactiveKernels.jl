@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.23
+## 0.1.24
 
 - A read at a range that keeps its own numbering, such as
   `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
@@ -20,6 +20,21 @@
   `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
   a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
   of a matrix are still refused while such a package is loaded.
+
+## 0.1.23
+
+- On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
+  functions a type of yours whose constructor writes into an array, such as
+  `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
+  It also refuses again a conversion of data to a union with a type of yours, such as
+  `convert(Union{Nothing,Mine}, y)`, whose own `convert` may write into the data.
+- On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
+  a function or a type of yours and a data array. It now takes such a call as on
+  earlier versions.
+- On Julia 1.14, the products `s * A' * x`, `A' * x * s`, `s * x' * A` and `x' * A * s`
+  of a number, a matrix and a vector follow the order that Julia has from 1.14 on. It
+  shows only for small whole numbers that leave their range, such as `Int8`, where the
+  value and the slope were those of the other order.
 
 ## 0.1.22
 
