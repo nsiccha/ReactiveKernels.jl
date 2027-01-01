@@ -1998,8 +1998,9 @@ end
 @inline _pr_spans(_, cells) = false
 @inline _pr_spans_all(cells, operands...) = all(A -> _pr_spans(A, cells), operands)
 # The linear range whose entries a one-axis plate's cells address
-# (`_plate_cells`), for the checks of a loop that iterates those cells.
-@inline _pr_linear_cells(cells::Base.Generator{<:AbstractUnitRange{Int},Type{CartesianIndex}}) =
+# (`_plate_cells`), for the checks of a loop that iterates those cells. Julia 1.14
+# has another type than `Type{CartesianIndex}` there.
+@inline _pr_linear_cells(cells::Base.Generator{<:AbstractUnitRange{Int},Core.Typeof(CartesianIndex)}) =
     cells.iter
 @inline _pr_linear_cells(cells) = cells
 @inline _pr_direct_read(A::Base.Broadcast.Extruded, i) = Base.Broadcast._broadcast_getindex(A, i)

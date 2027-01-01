@@ -7,7 +7,7 @@ using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
 import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, THREW, launch!
-using ReactiveKernels: DerivativeRule, ScalarDerivativeRule, _DeviceKernel, _InArena, _LoopInArena, _OwnResults, _PlainBranch, _SlotGradient, _TracedFunction, _with_moved
+using ReactiveKernels: DerivativeRule, ScalarDerivativeRule, _DeviceKernel, _InArena, _LoopInArena, _OwnResults, _PlainBranch, _SlotGradient, _TracedFunction, _with_moved, check_rules_compile
 using ReactiveKernels.Procedures: MappedFunction
 
 # Every field of these moves to the device, also one that is added later.
@@ -43,7 +43,7 @@ function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::Ab
     # library may own them and know nothing of this queue.
     synchronize(backend)
     run = _runner(backend)
-    run === run_slot! && ProceduresDevice.check_compiles(m.callees)
+    run === run_slot! && (ProceduresDevice.check_compiles(m.callees); check_rules_compile(m.callees))
     # Without a `catch` there is no second run, with Julia's own arrays.
     callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
     try

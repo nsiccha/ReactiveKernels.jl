@@ -52,8 +52,8 @@ end
         differ = Any[]
         for operators in Iterators.product(fill((:<, :.<), n - 1)...), ks in Iterators.product(fill(kinds, n)...)
             :.< in operators || continue
-            # Julia reads a value that was never set where the first of these fails.
-            unset = operators in ((:<, :<, :<, :.<), (:<, :<, :.<, :.<))
+            # Before 1.14, Julia reads a value that was never set where the first of these fails.
+            unset = VERSION < v"1.14-" && operators in ((:<, :<, :<, :.<), (:<, :<, :.<, :.<))
             for values in (unset ? (1:n,) : (1:n, n:-1:1, [1; n:-1:2]))
                 ex = Chains.chain(operators, ks)
                 Chains.run_chain(written_comparisons(ex), values) == Chains.run_chain(ex, values) || push!(differ, (ex, values))

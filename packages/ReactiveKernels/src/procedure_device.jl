@@ -30,15 +30,40 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     asks::Bool
 end
 
+# `k` for the path without an exception handler, or `nothing` if it needs the handler.
 # Inspect the program the slot runs. With ordinary floating-point arrays,
 # input checks come first, and a broadcast of Base arithmetic checks its
 # shape and storage in the arena. Only local names can supply its operands.
-function ProceduresDevice._uses_status(@nospecialize(k::_DeviceKernel))
-    k.asks && return false
-    all(isnothing, k.constants) && all(isnothing, k.callables) || return false
-    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
-    args, body = _program_expression(k.native).args
-    _status_arithmetic(body, first(args.args), Set{Symbol}(args.args[4:end]))
+function ProceduresDevice._on_status(@nospecialize(k::_DeviceKernel))
+    k.asks && return nothing
+    all(isnothing, k.constants) && all(f -> f isa Union{Nothing,_TracedFunction}, k.callables) || return nothing
+    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
+    program = _program_expression(k.native)
+    args, body = program.args
+    plain = _with_base_arithmetic(body, k.callables)
+    _status_arithmetic(plain, first(args.args), Set{Symbol}(args.args[4:end])) || return nothing
+    plain === body && return k
+    _DeviceKernel(compile(Expr(program.head, args, plain)), k.constants, map(Returns(nothing), k.callables), k.lends, k.asks)
+end
+# One `@traceable` method of a Base operator, such as the product of an author's own matrix
+# type, binds that operator to the arena in every kernel (`_bound_traced`). For numbers that
+# no such method takes, the operator's name alone calls the same method.
+function _with_base_arithmetic(ex, callables)
+    ex isa Expr || return ex
+    if Meta.isexpr(ex, :call, 4) && ex.args[1] === GlobalRef(@__MODULE__, :_bound_traced)
+        read, op = ex.args[3], ex.args[4]
+        return Meta.isexpr(read, :ref, 2) && read.args[1] === _CALLABLES_ARG && read.args[2] isa Int &&
+            _leaves_floats(callables[read.args[2]], op) ? op : ex
+    end
+    args = Any[_with_base_arithmetic(a, callables) for a in ex.args]
+    all(i -> args[i] === ex.args[i], eachindex(args)) ? ex : Expr(ex.head, args...)
+end
+# Whether `t` is `op` and none of its marked methods takes two numbers of this path's arrays.
+function _leaves_floats(@nospecialize(t), op)
+    t isa _TracedFunction && op isa GlobalRef || return false
+    f = getglobal(op.mod, op.name)
+    numbers = Tuple{typeof(f),Union{Float32,Float64},Union{Float32,Float64}}
+    f === t.f && all(M -> typeintersect(M.parameters[1], numbers) === Union{}, fieldtypes(typeof(t.methods)))
 end
 function _status_arithmetic(ex, arena, names)
     ex isa Symbol && return ex in names
@@ -67,7 +92,7 @@ function _status_arithmetic(ex, arena, names)
         local_name(bc.args[3]) && local_name(bc.args[4])
 end
 
-# A stricter case of _uses_status: the only use of the arena is the
+# A stricter case of _on_status: the only use of the arena is the
 # materialization of the returned broadcast. Keep the kernel's own argument
 # checks and arithmetic, giving that materialization a possible destination.
 function ProceduresDevice._one_broadcast(@nospecialize(k::_DeviceKernel))
@@ -116,7 +141,10 @@ end
 end
 
 # `known` is what was found so far for the functions and children that its code calls.
-function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
+# Every kernel has a type of its own. So the functions that prepare one for a slot are compiled
+# once for all kernels (`@nospecialize`, also below). Otherwise the first use of a method waits
+# until Julia has compiled them again for each of its kernels.
+function _DeviceKernel(@nospecialize(k::PreparedKernel), known = IdDict{Any,Any}())
     k = _device_prepared(k)
     _leave!(known, _held_question(k.constants, known))
     known[:asks] = _asks_for_types(k)
@@ -624,10 +652,11 @@ end
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
 _device_ast(k) = _device_bound_copies(_inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared)), k.plan)
-function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
+function _arena_code(@nospecialize(k::PreparedKernel), constants, callables, known, may_be_one)
     ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.
-    ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
+    own = length(k.callables)
+    ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, own + n), known)
     callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
     get(known, :asks, false) && (ast = _with_answers(_plain_answers(ast, k.lowered_recipes), nothing))
@@ -890,7 +919,7 @@ function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_m
 end
 # A retry would repeat a write, even one in a helper of this kernel.
 # Decide before running the first step, using the original kernel for Julia.
-function _kernel_binding(k, original, known, retry)
+function _kernel_binding(@nospecialize(k), @nospecialize(original), known, retry)
     if !retry
         original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
         _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
@@ -949,8 +978,9 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 @inline _copied_results(x::ProceduresDevice.ArrayList) = ProceduresDevice.own_copy(x)
 @inline _copied_results(x::Union{Tuple,NamedTuple}) = map(_copied_results, x)
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
-ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) =
-    _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) = _device_binding(Procedures.callable(c, externals))
+ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals, calls) =
+    _device_binding(_with_rules_of_arrays(Procedures.callable(c, externals), calls))
 
 ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
 ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
@@ -976,10 +1006,19 @@ struct _Density{D,K}
 end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, d::_Density, arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice.called(arena, d.in_arena, arguments...)
-_device_binding(d::_Density) = d.in_arena
-_device_binding(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_device_binding(c.density), c.data)
+_native_density(d::_Density) = d.given isa KernelCallee ? d.given.prepared : d.given
+_native_density(f) = f
+_in_arena_density(d::_Density) = d.in_arena
+_in_arena_density(f) = _device_binding(f)
+# A function as the density: a rule that its code calls gives the derivative, as in a kernel.
+_in_arena_density(f::Function) = _device_binding(f, _for_a_derivative())
+_device_binding(c::ProceduresDevice.DeviceGradient) =
+    ProceduresDevice.DeviceGradient(_on_own_arrays(_naming_a_rule(_in_arena_density(c.density), _rules_of(c)), c.data), c.data)
+# One that `_with_rules_of_arrays` has decided on.
+_device_binding(c::ProceduresDevice.DeviceGradient{<:ProceduresDevice.OnJulias}) = c
 ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
-ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_density_on_julias(ProceduresDevice.on_julias(c.density), _rules_of(c), c.data), c.data)
+_density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))

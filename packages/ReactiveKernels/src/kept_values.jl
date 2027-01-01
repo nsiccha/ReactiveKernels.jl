@@ -150,7 +150,7 @@ end
     kept.result = isdefined(kept, :result) ? _kept_store(kept.result, result) : _kept_copy(result)
 end
 
-# The step for a call of `child`, or `nothing`: the call then stays as it is.
+# A call of `child` in the enclosing program, with a step if it needs storage.
 function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild, rawargs)
     decomposed = _decompose_arguments(ctx, rawargs)
     decomposed === nothing && return nothing
@@ -162,10 +162,12 @@ function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild,
     plan = child.kernel.plan
     length(plan.have) == length(types) && _nonallocating_plan_supported(plan) || return nothing
     kernel = _as_inner_program(_prepare_nonallocating, plan, ctx.cache_apply)
-    # Its results are the child's own. A program whose types differ there, or
-    # that keeps nothing, has no use.
+    # Its results are the child's own. A program whose types differ there has no use.
     _static_type(kernel, types...) === R || return nothing
-    all(isnothing, getfield(kernel, :caches)) && isbitstype(R) && return nothing
+    # Even when the child keeps nothing, the loop collecting its results
+    # can keep its array. Leave the original call in that loop.
+    all(isnothing, getfield(kernel, :caches)) && isbitstype(R) &&
+        return (Expr(:call, QuoteNode(child), args...), R)
     # A result that is an argument is that same array for the caller.
     _nonalloc_results_owned(kernel, types, R) || return nothing
     S = _static_type(_ad_shape, Tuple{types...})

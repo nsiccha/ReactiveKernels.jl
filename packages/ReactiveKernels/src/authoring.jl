@@ -1865,9 +1865,9 @@ function _kernel_recipe(ex)
 end
 
 # In a call with keywords Julia delays these reads until after the computations
-# before the semicolon (see Emission.call_order).
+# before the semicolon (see Emission.call_order). From 1.14 on it reads a field in its place.
 _only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
-    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+    VERSION < v"1.14-" && Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
 
 # An argument can update a caller's local even inside a `let`. Tuple fields
 # and generator bindings do not assign in the caller.
@@ -2544,11 +2544,12 @@ end
 # path, so argument lifting and child-value lifting have one graph boundary.
 # `scoped` are the names the enclosing loops, generators, closures and `let`
 # blocks bind: a callee one of them names is that value, as in Julia, and
-# never the module's graph of the same name.
+# never the module's graph of the same name. So is `Mod.child` where one of them, or a
+# caller port, is named `Mod`.
 function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     ex isa Expr && ex.head === :call && !isempty(ex.args) || return nothing
     callee = ex.args[1]
-    callee isa Symbol && (callee in locals || callee in scoped) && return nothing
+    (_native_callee_shadowed(callee, locals) || _native_callee_shadowed(callee, scoped)) && return nothing
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated === nothing ?
         (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing) : generated
@@ -3128,11 +3129,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # application.  Resolve the object and endpoint while the macro expands,
     # retarget its implicit owner signature to the caller ports, and let the
     # established nested-KernelSpec splicer clone the complete endpoint graph.
+    # An input or a local name hides an object of its name, as in Julia.
     if ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
+        hidden(object) = _native_callee_shadowed(object, locals) || _native_callee_shadowed(object, scoped)
         if callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
                 callee.args[2] isa QuoteNode && !(callee.args[1] isa Expr &&
-                callee.args[1].head === :call) && !(_symbol_in(callee.args[1], scoped))
+                callee.args[1].head === :call) && !hidden(callee.args[1])
             object = _kernel_resolve_binding(mod, callee.args[1])
             name = callee.args[2].value
             if object isa Union{KernelObjectSpec,_KernelObjectSkeleton} &&
@@ -3151,7 +3154,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         end
         if callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[1] isa Expr && callee.args[1].head === :call &&
-           callee.args[2] isa QuoteNode && !(_symbol_in(callee.args[1].args[1], scoped))
+           callee.args[2] isa QuoteNode && !hidden(callee.args[1].args[1])
             constructor = callee.args[1]
             object = _kernel_resolve_binding(mod, constructor.args[1])
             endpoint_name = callee.args[2].value
@@ -4991,6 +4994,8 @@ function _traceable_definition(def, mod::Module)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || _any_of(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
+    # The records do not say that a call converts its result to a declared type.
+    result === nothing && append!(source, _traceable_default_methods(callee, formals, wheres, sourcebody, mod))
     esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
@@ -5086,6 +5091,11 @@ _traceable_source(@nospecialize(args...)) = nothing
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
 
+# The records of a method with default arguments and no keywords, separate for the same
+# reason: `prepare_nonallocating` reads them, and other source readers go on with the
+# method Julia compiled.
+_traceable_default_source(@nospecialize(args...)) = nothing
+
 # `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
 # a definition of `f` as written, one method for each whose signature
 # `_traceable_source` does not describe: with a default, a keyword or an argument
@@ -5145,6 +5155,49 @@ function _traceable_arguments(source, args, group)
     push!(bound, group(values[fixed+1:end]))
 end
 
+# The records (`_traceable_default_source`) of a method with default arguments: one for
+# the method with all its arguments, and one for each shorter call Julia adds a method for,
+# which ends with the defaults of the arguments left out. How many of them the shorter
+# method computes itself is for Julia to say (`_defaults_passed`). A shorter call has no
+# record where a `where` parameter is not in the arguments left.
+function _traceable_default_methods(callee, formals, wheres, body, mod)
+    first_default = findfirst(a -> Meta.isexpr(a, :kw, 2), formals)
+    (first_default === nothing || any(a -> Meta.isexpr(a, :parameters), formals)) && return Any[]
+    registry = :_traceable_default_source
+    plain = Any[Meta.isexpr(a, :kw, 2) ? a.args[1] : a for a in formals]
+    records = _traceable_source_method(callee, plain, wheres, body, mod; registry)
+    isempty(records) && return records
+    fixed = length(plain) - (_traceable_vararg(last(plain), length(plain)) !== nothing)
+    for count in first_default-1:fixed-1
+        given = Expr(:tuple, plain[1:count]...)
+        all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
+        defaults = (Any[(_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed]...,)
+        append!(records, _traceable_source_method(callee, plain[1:count], wheres, nothing, mod; registry, defaults))
+    end
+    records
+end
+# The record of a definition in a local scope, or `nothing` where its source names a variable
+# of that scope: the method holds the variable, and the source would read the constant of the
+# module that has this name. `known` are the arguments and the `where` parameters.
+function _traceable_unless_captured(record, known::Vector{Symbol}, body, defaults)
+    mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
+    for default in _items(defaults)
+        _nonalloc_mentions!(mentioned, last(default))
+    end
+    for name in sort!(collect(setdiff!(mentioned, known)))
+        all(==('_'), string(name)) && continue
+        record = Expr(:if, Expr(:islocal, name), nothing, record)
+    end
+    record
+end
+# The name a record gives a formal, which has none in `::Val{1}`.
+_traceable_formal_name(formal, k) = formal isa Symbol ? formal :
+    length(formal.args) == 2 ? formal.args[1] : Symbol("_unnamed_", k)
+function _traceable_bound_parameter(parameter, formals)
+    parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
+    parameter isa Symbol && _kernel_mentions(formals, parameter)
+end
+
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
     (x isa Expr && x.head === :. && _symbol_in(x.args[1], (:Core, :Base)) && x.args[2] == QuoteNode(:Vararg))
 
@@ -5175,8 +5228,9 @@ end
 # formals as type bounds, so dispatch selects the source of the method that
 # values of those types call. A trailing Vararg formal bounds each trailing
 # argument type by its element type, and its count by the formal's. Keyword
-# methods also record their default-positional forwarding methods. Other
-# defaulted and destructured formals record no source.
+# methods also record their default-positional forwarding methods. Others with
+# defaults have records of their own (`_traceable_default_methods`), and
+# destructured formals record no source.
 function _traceable_source_method(callee, formals, wheres, body, mod;
                                   registry = :_traceable_source, keywords = nothing,
                                   defaults = ())
@@ -5246,20 +5300,28 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     # defines and this method is added to at run time.
     held = _image_gensym(:traceable_signature)
     statics = Any[]
+    parameters = Symbol[]
     for layer in wheres, parameter in layer
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol || continue
+        push!(parameters, parameter)
         push!(statics, Expr(:(=), parameter,
                             Expr(:if, Expr(:isdefined, parameter), parameter, nothing)))
     end
-    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, held,
+    # A definition with defaults may stand in a local scope (a `let`, a `@testset`), where
+    # Julia allows no constant. Its record makes the type, under `where` names of its own.
+    constant = registry !== :_traceable_default_source
+    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, constant ? held : method_type,
                   Expr(:tuple, statics...), vararg)
+    constant || isempty(defaults) || push!(record.args, QuoteNode(defaults))
+    constant || (record = _traceable_unless_captured(record, [names; parameters], body, defaults))
     if keywords !== nothing
         # A type annotation can be a call. Reading the record must not
         # evaluate it again. Prefix the already recorded positional signature.
         keyword_type = Expr(:call, GlobalRef(@__MODULE__, :_traceable_keyword_signature), held)
         append!(record.args, (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
     end
+    constant || return Any[Expr(:(=), signature, record)]
     Any[Expr(:const, Expr(:(=), held, method_type)), Expr(:(=), signature, record)]
 end
 
@@ -6219,7 +6281,8 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
     if rhs isa Expr && rhs.head === :call && !isempty(rhs.args)
         callee = rhs.args[1]
         args = rhs.args[2:end]
-        callee_is_port = callee isa Symbol && callee in known
+        # Also `Mod.child` where `Mod` names a port: the call goes through that value.
+        callee_is_port = _native_callee_shadowed(callee, known)
         generated_spec = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
         resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
                    _kernel_resolve_binding(mod, callee) : generated_spec
@@ -6241,7 +6304,11 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
             _runtime_expansion() !== nothing && return resolved
             return generated_spec === nothing ? callee : generated_spec
         end
-        if callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
+        # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
+        # that kernel, as its name alone would be. As the source of a call they hid its program
+        # and its stored arrays from the caller.
+        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
+        if (named || callee isa PreparedKernel || resolved isa PreparedKernel) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&
            length(args) == length(deps) &&
@@ -6942,7 +7009,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     callee = rhs.args[1]
     generated = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
     spec = generated isa KernelSpec ? generated :
-           (mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing)
+           (mod isa Module && !_native_callee_shadowed(callee, known) ? _kernel_resolve_binding(mod, callee) : nothing)
     spec isa KernelSpec || return deps
     signature = getfield(spec, :call_signature)
     signature isa _KernelEndpointCallSignature || return deps
@@ -7447,16 +7514,20 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
                         branch_arm_specs = nothing, authored_declarations = nothing,
-                        converted_argument = nothing, authored_order::Bool = false)
+                        converted_argument = nothing, authored_order::Bool = false,
+                        copy_checks = nothing)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
+    declared_writes = nothing
     if authored_order
+        copy_checks === nothing && (copy_checks = Dict{Symbol,String}())
         given = Set{Symbol}(first(f) for f in signature_inputs)
-        _kernel_check_cell_bodies(block, mod, given)
-        _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block], mod, authored_declarations)
+        _kernel_check_cell_bodies(block, mod, given, copy_checks)
+        declared_writes = _check_kernel_writes(block isa Expr && block.head === :block ? block.args : Any[block],
+                                               mod, authored_declarations, copy_checks)
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -7758,6 +7829,16 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # authored order. Repeated annotations are checked by `_kernel_declare!` so
     # incompatible declarations fail during construction with their real types.
     prelude = Any[]
+    if copy_checks !== nothing
+        for (f, msg) in copy_checks
+            # Runtime construction has explicit bindings instead of lexical variables.
+            scope = _runtime_expansion()
+            reader = scope === nothing ? Expr(:->, Expr(:tuple), f) : nothing
+            owner = scope !== nothing && haskey(scope.bindings, f) ? nothing : mod
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_copy_binding))(
+                $f, $(QuoteNode(f)), $reader, $(QuoteNode(owner)), $msg)))
+        end
+    end
     for name in port_order
         type_exprs = isempty(annotations[name]) ? Any[GlobalRef(Core, :Any)] :
                      annotations[name]
@@ -7771,6 +7852,15 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             push!(prelude, :($port_values_var[$(port_indices[name])] = $declare_ref(
                 $graph_var, $ports_var, $order_var, $(QuoteNode(name)), $type_expr,
                 $declaration, $(label...))))
+        end
+    end
+    if declared_writes !== nothing
+        # Use the declaration the graph already has. Never evaluate an
+        # annotation again or infer a type by running the author's code.
+        for (alias, msg) in declared_writes
+            haskey(authored_types, alias.port) && haskey(port_indices, alias.port) || continue
+            push!(prelude, :($(GlobalRef(@__MODULE__, :_kernel_check_declared_write))(
+                $(alias.callee), $(QuoteNode(alias.operation)), $port_values_var[$(port_indices[alias.port])], $msg)))
         end
     end
     for name in have_names
@@ -8254,7 +8344,8 @@ end
 
 function _kernel_stateless_definition(ex, definition, mod)
     name, inputs, call_signature, positional_names, signature, block = definition
-    _check_default_arguments(signature, mod)
+    copy_checks = Dict{Symbol,String}()
+    _check_default_arguments(signature, mod, copy_checks)
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))
@@ -8273,7 +8364,7 @@ function _kernel_stateless_definition(ex, definition, mod)
         call_signature = _kernel_source_functions(call_signature, mod)
     end
     _kernel_expand(stateless_body, inputs, call_signature, mod;
-                   authored_declarations, authored_order = true)
+                   authored_declarations, authored_order = true, copy_checks)
 end
 
 """

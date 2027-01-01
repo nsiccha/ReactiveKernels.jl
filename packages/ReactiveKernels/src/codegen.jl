@@ -33,8 +33,9 @@ _generated_value_name(name::Symbol) =
 # (`jax_source`, `cpp_source`) spell their identifiers from this name, so a
 # program emits one text whatever ran before it, and the numbering of repeated
 # names (`cell_2`) follows the emission order (snag `cpp-source-names-73c294bc`).
+# The body of a keyword function `f` is `#f#<n>`, and `#f#kw_body#<n>` from Julia 1.14 on.
 _stable_generated_name(hint) =
-    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+    replace(replace(String(Symbol(hint)), r"(#kw_body)?#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
 
 # The value whose name each alias class is shown by: its first-declared member
 # with an authored name. A kernel declares its ports before it clones a
@@ -932,7 +933,8 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 # locals whose values are kept as copies (`_kept_locals`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
-                              moved = nothing, prefix = nothing, kept = nothing)
+                              moved = nothing, prefix = nothing, kept = nothing,
+                              inline_tag = "")
     ast.head === :function || throw(ArgumentError(
         "nested preparation requires an RK-generated function expression"))
     signature, body = ast.args
@@ -962,11 +964,11 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     for local_name in locals
         haskey(names, local_name) && continue
         # An inline statement's locals carry their recipe's position, which
-        # moves with the recipes (`_inline_local_name`); every other local is
-        # renamed afresh.
+        # moves with the recipes (`_inline_local_name`). Copies sharing one
+        # table can distinguish their locals with a tag before that position.
         names[local_name] = _inline_local_index(local_name) === nothing ?
             gensym(Symbol(:embedded_, local_name)) :
-            _inline_shifted_local(local_name, op_offset)
+            _inline_shifted_local(local_name, op_offset, inline_tag)
     end
     # Retained regions belong to the caller's graph. Carry their value ids
     # through the same renaming as their code, for downstream storage planning.
@@ -7893,9 +7895,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         simd_loop = Expr(:for, Expr(:(=), linear,
             Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)),
             simd_body)
-        simd = Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
-            LineNumberNode(0), simd_loop)
-        cell_loop = macroexpand(@__MODULE__, simd)
+        cell_loop = _simd_loop(simd_loop)
     end
     if parallel_cells && !one
         cell_loop = _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body,
@@ -11735,9 +11735,8 @@ function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_argu
         _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
         Expr(:(=), result, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, value)))
     _plate_has_loop_control(cell) && return nothing
-    loop(cell) = macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
-        LineNumberNode(0), Expr(:for, Expr(:(=), linear,
-            Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell)))
+    loop(cell) = _simd_loop(Expr(:for, Expr(:(=), linear,
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell))
     decided = _batched_decided_cells(cell, value)
     decided === nothing && return loop(cell)
     condition, taken, otherwise = decided
@@ -12299,6 +12298,13 @@ function _single_loop_iterations(ex::Expr)
     end
     args === ex.args ? ex : Expr(ex.head, args...)
 end
+
+# `loop` as `Base.@simd` expands it. From Julia 1.13 on its outer loop comes back
+# with a block for its iteration too, and the passes over a program that is not
+# compiled yet read the assignment: `_lower_indexed_invariants` counts the reads of
+# a table by it.
+_simd_loop(loop::Expr) = _single_loop_iterations(macroexpand(@__MODULE__,
+    Expr(:macrocall, GlobalRef(Base, Symbol("@simd")), LineNumberNode(0), loop)))
 
 # `for j in a, i in b; body; end`, a loop over several iterations, is Julia's
 # loop nest: `i` runs fastest, `b` is evaluated anew for each `j` (it may read
@@ -14801,7 +14807,9 @@ checks is `type_stability_level`:
   return a concrete type.
 - `:all` (the default) also audits every function that code calls, a client
   function's body included, except Julia's own Base, Core and standard
-  libraries, which stay leaves.
+  libraries, which stay leaves. Where Julia inlines such a function, an untyped
+  value that only this function reads is not reported either, such as the
+  buffer of the `Channel` that `@sync` makes.
 
 Every recipe and plate cell that reads a non-concrete value dispatches
 dynamically. Native reverse-mode AD may refuse the program or return an
@@ -15051,8 +15059,17 @@ A [`@traceable`](@ref) helper with loops and indexed stores gets a buffer for
 each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
-written. An array still read in the next iteration, or passed to a function
-that may keep it, is allocated afresh. So is a returned array of another
+written, and a default argument that the call leaves out is computed as in the
+call. A helper is called as written and allocates its arrays if it has keywords,
+if it has a default argument and a declared result type, if its body does not
+have the declared result type already, if a default left out is anything but a
+number or an immutable value made of numbers, assigns a name or passes on a
+quoted symbol, if it has a default argument and reads a variable of the `let` or
+function that it is defined in, or if the types of the arguments
+do not say which of its methods is called. In `g(x) + f(x)`, a helper `f` with
+defaults also keeps its ordinary call if `g(x)` still has to run, so that
+the default cannot run first. An array still read in the
+next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
 and `A * x` with such an argument. In a loop such an array keeps its buffer, and

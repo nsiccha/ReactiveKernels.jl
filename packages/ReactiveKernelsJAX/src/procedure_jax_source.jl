@@ -77,6 +77,8 @@ run is compiled without them, and `jax.experimental.checkify.checkify` of the
 function returns the first failure beside the results. Where the map of a
 batch is the only step that can fail, the function returns `(error, results)`
 itself, and `outputs` in the source's `functions` begins with `"error"`.
+
+A global that is not `const` and that a kernel reads is a keyword of the function.
 """
 jax_source(p::Procedures.Procedure)
 
@@ -88,6 +90,9 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     println(out, _jax_docstring(_jax_module_docstring(doc, nothing), ""))
     kernels = Tuple{Int,Procedures.Callee,String,Bool}[]
     passed, open_calls, total, reducing = String[], String[], Procedures.Callee[], Procedures.Callee[]
+    # The globals that the kernels take as inputs (jax_globals.jl), with their Python names here.
+    globals = Pair{_JaxGlobal,String}[]
+    used = Set{String}(ProceduresJAX._spelling(n) for n in [[v.name for v in p.variables]; [Procedures.callee_name(c) for c in Procedures.callees(p)]])
     for (k, callee) in enumerate(Procedures.callees(p))
         c, use = _unmapped(callee, _CalleeUse((), ()))
         use = uses[c]
@@ -97,20 +102,27 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
             push!(open_calls, String(Procedures.callee_name(c)))
             continue
         end
-        source = _in_module_function(spec, use, runtime_checks)
+        source, taken = _in_module_function(spec, use, runtime_checks)
         loops = occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source)
         reduces = !loops && _checks_only_reductions(source)
         reduces && push!(reducing, callee)
         loops || !reduces && _jax_text_checks(source) || push!(total, callee)
         push!(kernels, (k, c, source, reduces))
-        push!(passed, "_callee_$k")
+        arguments = map(taken) do g
+            known = findfirst(x -> first(x).mod === g.mod && first(x).name === g.name, globals)
+            known === nothing && (push!(globals, g => _jax_identifier(used, g.name)); known = length(globals))
+            ", " * g.key * "=" * last(globals[known])
+        end
+        push!(passed, isempty(taken) ? "_callee_$k" : "functools.partial(_callee_$k" * join(arguments) * ")")
     end
     doc = "Compute " * join(("`$n`" for n in p.output_names), ", ") * "." *
-        (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".")
-    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total, reducing)
+        (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".") *
+        replace(_jax_globals_doc([_JaxGlobal(g.mod, g.name, n, g.T, g.static) for (g, n) in globals]), "\n\n" => " ")
+    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total, reducing, keywords = last.(globals))
     helpers(code) = ProceduresJAX.selected_names(code, name)
     selected = occursin(helpers(" = _selected("), text)
     selected && print(out, "from contextvars import ContextVar as _ContextVar\n")
+    isempty(globals) || print(out, "import functools\n")
     print(out, ProceduresJAX.jax_prelude())
     selected && print(out, "\n", helpers(ProceduresJAX.SELECTED_HELPER))
     for (k, c, source, reduces) in kernels
@@ -125,7 +137,7 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     end
     print(out, "\n\n", text)
     JAXSource(String(take!(out)), [JAXFunction(String(name),
-        Pair{String,Any}[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)],
+        Pair{String,Any}[[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)]; [n => g.T for (g, n) in globals]],
         [returns_error ? _named_types("error" => Any) : Pair{String,Any}[];
             Pair{String,Any}[String(f) => Procedures.type_of(p, n) for (f, n) in zip(p.output_names, p.outputs)]])], Dict{Symbol,String}())
 end
@@ -134,9 +146,9 @@ function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)
     length(have) == length(use.types) || throw(Procedures.ProcedureError("a kernel with the inputs ", have, " is called with ", length(use.types), " values"))
     fixed = Tuple(n for (n, k) in zip(have, use.known) if k)
     want = Tuple(spec.want_names)
-    source = task_local_storage(_JAX_METHOD_KERNEL_KEY, true) do
-        jax_source(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
+    source, globals = task_local_storage(_JAX_METHOD_KERNEL_KEY, true) do
+        _jax_with_globals(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
     end
     # A `from __future__` line is legal only at the start of a file.
-    replace(source.text, r"^from __future__ import .*\n"m => "")
+    replace(source.text, r"^from __future__ import .*\n"m => ""), globals
 end

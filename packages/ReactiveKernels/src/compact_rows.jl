@@ -26,7 +26,8 @@ _row_keys(x::AbstractMatrix, domain) = view(eachrow(x), domain)
 _row_projection(x::AbstractVector) = _bound_value_projection(x)
 _row_projection(x::AbstractMatrix) = _bound_array_contents
 
-function (::_DistinctRows{:indices})(domain, columns...)
+# Compiled for each column's type: a plate can read a vector and a matrix.
+function (::_DistinctRows{:indices})(domain, columns::Vararg{Any,N}) where {N}
     # An out-of-range position might not actually be read (a guard, or an
     # empty inner plate). Leave the check to the original cell, in order.
     if !all(x -> checkbounds(Bool, axes(x, 1), domain), columns)
@@ -35,6 +36,33 @@ function (::_DistinctRows{:indices})(domain, columns...)
     keys = map(x -> _row_keys(x, domain), columns)
     groups = _compute_row_groups(keys, map(_row_projection, columns))
     collect(domain[groups.lanes]), _row_inverse(groups, length(domain))
+end
+
+# A step after the table can read data of its own at each row, such as a mask.
+# Two rows are then equal only if those entries are equal too. Returns the
+# representatives' lanes, the index and each operand at the representatives; an
+# operand with one row applies to every row and stays as it is.
+#
+# The steps run as authored, on every row, where the operands' rows do not
+# match: broadcasting then reports the error, or a table with one row grows.
+# An empty index says so, since only the result has the number of rows
+# (`_table_index`).
+struct _JoinedRows end
+function (::_JoinedRows)(lanes, index, operands::Vararg{Any,N}) where {N}
+    n = length(index)
+    n > 1 && all(x -> size(x, 1) == 1 || size(x, 1) == n, operands) ||
+        return lanes[index], Int[], map(copy, operands)...
+    keys = map(x -> _row_keys(x, size(x, 1) == 1 ? fill(1, n) : collect(1:n)), operands)
+    groups = _compute_row_groups((index, keys...), (identity, map(_row_projection, operands)...))
+    lanes[index[groups.lanes]], _row_inverse(groups, n), map(x -> _rows_at(x, groups.lanes), operands)...
+end
+_rows_at(x::AbstractVector, rows) = length(x) == 1 ? copy(x) : x[rows]
+_rows_at(x::AbstractMatrix, rows) = size(x, 1) == 1 ? copy(x) : x[rows, :]
+
+@_record_source function _table_index(index, table)
+    every = isempty(index)
+    n = every ? size(table, 1) : length(index)
+    return [every ? i : index[i] for i in 1:n]
 end
 
 # Repeated (row, group) pairs need just one dot product too. Unequal lengths
@@ -219,6 +247,153 @@ function _row_producer(p::Plan, r::Recipe, types)
        stack = (r, findfirst(==(rows), r.inputs)))
 end
 
+# A row-wise step after a table: a broadcast such as `table .- a` or
+# `mask .* table`, `hcat` of such values, or a branch between them. It computes
+# row `i` from row `i` of the inputs marked `:rows` and from inputs marked
+# `:whole`, which every row reads alike. `tables` holds the inputs that each
+# part of the result reads by row, so the result has as many rows as they have.
+# Sizes are known only when the data half runs (`_JoinedRows`).
+function _row_step(r, types)
+    length(r.outputs) == 1 && !r.effectful || return nothing
+    roles = fill(:unread, length(r.inputs))
+    if r.op === hcat
+        params, mod = [Symbol(:_, i) for i in eachindex(r.inputs)], @__MODULE__
+        ex = Expr(:call, GlobalRef(@__MODULE__, :_native_hcat), params...)
+    else
+        native = _cell_native(r; branches = true)
+        native === nothing && return nothing
+        ex, params, mod = native
+    end
+    slots = _lane_source_arguments(params, eachindex(params))
+    T = Any[_bound_shape_type(types, v) for v in r.inputs]
+    tables = _row_step_part!(roles, ex, (; slots, T, mod, params, ctx = _LaneSourceContext(mod, slots)))
+    tables === nothing ? nothing : (; r, roles, tables)
+end
+
+# A slot's one role: an input that is read both by row and as a whole (say,
+# `table .- sum(table)`) cannot be shortened.
+_row_role!(roles, slot, role) = (roles[slot] in (:unread, role) || return false; roles[slot] = role; true)
+
+# The slots that a part with an array result reads by row, or `nothing`.
+function _row_step_part!(roles, ex, s)
+    ex = _bound_shape_unblock(ex)
+    ex isa Symbol && return _row_operand!(roles, ex, s)
+    if Meta.isexpr(ex, (:if, :elseif), 3)
+        condition = _row_whole!(roles, ex.args[1], s)
+        parts = ex.args[2:3]
+    elseif Meta.isexpr(ex, :call) && length(ex.args) > 1 && _cell_binding(ex.args[1], s.mod) in (hcat, _native_hcat) &&
+            !_native_callee_shadowed(ex.args[1], s.params)
+        condition = true
+        parts = ex.args[2:end]
+    else
+        return _cell_materialize(ex) ? _row_operand!(roles, ex, s) : nothing
+    end
+    condition || return nothing
+    # Every arm and every block has the table's rows only if it reads the table.
+    found = nothing
+    for part in parts
+        slots = _row_step_part!(roles, part, s)
+        slots === nothing && return nothing
+        found = found === nothing ? slots : intersect(found, slots)
+    end
+    found
+end
+
+# The slots that an operand of a broadcast reads by row, or `nothing` where
+# it is not known to have one row or the rows of its inputs.
+function _row_operand!(roles, ex, s)
+    ex isa Number && return Int[]
+    slot = ex isa Symbol ? get(s.slots, ex, nothing) : nothing
+    if slot !== nothing
+        T = s.T[slot]
+        rows = _row_values(T)
+        rows || T isa Type && (T <: Number || _one_row(T)) || return nothing
+        return _row_role!(roles, slot, rows ? :rows : :whole) ? (rows ? [slot] : Int[]) : nothing
+    end
+    ex isa Expr || return _cell_binding(ex, s.mod) isa Number ? Int[] : nothing
+    _cell_materialize(ex) && return _row_operand!(roles, ex.args[2], s)
+    if _cell_broadcasted(ex)
+        args = _cell_literal_power(ex, s.params, s.mod) ? ex.args[4:4] : ex.args[3:end]
+        _cell_free_of(ex.args[2], keys(s.slots)) || return nothing
+        found = Int[]
+        for a in args
+            slots = _row_operand!(roles, a, s)
+            slots === nothing && return nothing
+            union!(found, slots)
+        end
+        return found
+    end
+    turned = Meta.isexpr(ex, Symbol("'"), 1) ? ex.args[1] :
+        Meta.isexpr(ex, :call, 2) && _lane_binding(s.ctx, ex.args[1]) in (transpose, adjoint) ? ex.args[2] : nothing
+    turned === nothing ? _row_entry!(roles, ex, s) : _row_turned!(roles, turned, s)
+end
+
+# `transpose(v)` is one row, and so is `transpose(m[k, :])`. Row `i` of
+# `transpose(m[:, groups])` is column `groups[i]` of `m`.
+function _row_turned!(roles, ex, s)
+    slot(x) = x isa Symbol ? get(s.slots, x, nothing) : nothing
+    i = slot(ex)
+    if i !== nothing
+        return _row_values(s.T[i]) && s.T[i] <: AbstractVector && _row_role!(roles, i, :whole) ? Int[] : nothing
+    end
+    Meta.isexpr(ex, :ref, 3) || return nothing
+    m = slot(ex.args[1])
+    m !== nothing && _row_values(s.T[m]) && s.T[m] <: AbstractMatrix && _row_role!(roles, m, :whole) || return nothing
+    if _cell_colon(ex.args[2], s.mod)
+        g = slot(ex.args[3])
+        g !== nothing && _row_array(s.T[g]) && s.T[g] <: Vector{<:Base.BitInteger} || return nothing
+        return _row_role!(roles, g, :rows) ? [g] : nothing
+    end
+    _cell_colon(ex.args[3], s.mod) && _row_position!(roles, ex.args[2], s) ? Int[] : nothing
+end
+
+# One entry of an array, such as `c[1]`.
+function _row_entry!(roles, ex, s)
+    Meta.isexpr(ex, :ref) && length(ex.args) in (2, 3) || return nothing
+    i = ex.args[1] isa Symbol ? get(s.slots, ex.args[1], nothing) : nothing
+    i !== nothing && _row_values(s.T[i]) && _row_role!(roles, i, :whole) || return nothing
+    all(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
+end
+function _row_position!(roles, x, s)
+    x isa Int && return true
+    i = x isa Symbol ? get(s.slots, x, nothing) : nothing
+    i !== nothing && s.T[i] isa Type && s.T[i] <: Base.BitInteger && _row_role!(roles, i, :whole)
+end
+
+# A branch's condition may read anything but the rows.
+function _row_whole!(roles, ex, s)
+    ex isa Symbol && return !haskey(s.slots, ex) || _row_role!(roles, s.slots[ex], :whole)
+    ex isa Expr || return true
+    ex.head in _CELL_PLAIN_HEADS && all(x -> _row_whole!(roles, x, s), ex.args)
+end
+
+_row_values(T) = _row_array(T) || T isa Type && T <: Union{BitVector,BitMatrix}
+_one_row(T) = T <: Union{Transpose{<:Number,<:Vector},Adjoint{<:Number,<:Vector}}
+
+# `x .* transpose(v)` with a data vector `x` is a table by itself, like the
+# comprehension `[a * b for a in x, b in v]`.
+function _row_product(step, types)
+    slots = findall(==(:rows), step.roles)
+    length(slots) == 1 && slots == step.tables && any(==(:whole), step.roles) || return nothing
+    x = step.r.inputs[only(slots)]
+    T = _bound_shape_type(types, x)
+    _row_array(T) && T <: Vector || return nothing
+    S = _bound_shape_type(types, only(step.r.outputs))
+    _row_array(S) && S <: Matrix || return nothing
+    (; op = _DistinctRows{:values}(), args = (x,), slot = only(slots), producer = step.r, stack = nothing)
+end
+
+# Whether a recipe could compute a table's rows, before any type is known.
+function _row_table_source(r, split)
+    (r.op isa _AuthoredPlateOp || Meta.isexpr(r.source, :comprehension)) && return true
+    split || return false
+    native = _cell_native(r; branches = true)
+    native !== nothing && _row_mentions_turn(native[1])
+end
+_row_mentions_turn(x) = x in (:transpose, :adjoint) ||
+    x isa GlobalRef && x.name in (:transpose, :adjoint) ||
+    x isa Expr && (x.head === Symbol("'") || any(_row_mentions_turn, x.args))
+
 # A plain product can carry a computed right operand, e.g. A * (v .* w).
 # Keep the entire authored operation, replacing only its left argument.
 function _row_reader(r, types)
@@ -264,55 +439,112 @@ function _row_reader(r, types)
     (i, (r.inputs[j], r.inputs[k]))
 end
 
+# The table behind a product's matrix, and the row-wise steps from that table
+# to the matrix, in the order they run.
+#
 # An inlined typed call can pass its result through two identity recipes.
 # Its argument checks belong to that invocation, even after the caller
 # stops reading the full matrix. Retain them on the new table with the
 # original arguments. Do not look through conversions or move live checks.
-function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{ValueId}, data::Set{ValueId}, ctx)
-    checks = InputCheck[]
-    while !(id in fixed || id in held)
-        r = get(p.producer, id, nothing)
-        r === nothing && return nothing
-        if r.op !== identity
-            form = _row_producer(p, r, ctx)
-            return form === nothing ? nothing : (; form, checks)
-        end
+#
+# `held` values keep their rows, so a product reads them as they are. A step
+# reads the value before it from a clone, which changes no other reader.
+#
+# Without `split` only a table that the product reads itself counts. A binding
+# can store the least-squares fit of `y .- X * b` and then reads no row at all,
+# but it does not see `X` through an index.
+function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{ValueId}, data::Set{ValueId}, ctx,
+                         split::Bool, seen = Set{ValueId}())
+    (id in fixed || id in held || id in seen) && return nothing
+    push!(seen, id)
+    r = get(p.producer, id, nothing)
+    r === nothing && return nothing
+    # The check of a called kernel reads the shape of the whole table.
+    any(c -> c.called && !(c.f isa _AuthoredCallCheck) && canon_id(p.graph, c.input) == id, p.checks) &&
+        return nothing
+    before(v, held) = _row_definition(p, canon_id(p.graph, v.id), fixed, held, data, ctx, split, seen)
+    if r.op === identity
         length(r.inputs) == length(r.outputs) == 1 || return nothing
         valtype(only(r.outputs)) === Any || return nothing
+        checks = InputCheck[]
         for c in p.checks
             canon_id(p.graph, c.input) == id || continue
             c.f isa _AuthoredCallCheck && all(v -> canon_id(p.graph, v.id) in data, c.args) ||
                 return nothing
             push!(checks, c)
         end
-        id = canon_id(p.graph, only(r.inputs).id)
+        found = before(only(r.inputs), held)
+        return found === nothing ? nothing : (; found..., checks = [checks; found.checks])
     end
-    nothing
+    form = _row_producer(p, r, ctx)
+    form === nothing || return (; form, steps = [], checks = InputCheck[])
+    split || return nothing
+    step = _row_step(r, ctx)
+    step === nothing && return nothing
+    for slot in step.tables
+        T = _bound_shape_type(ctx, r.inputs[slot])
+        _row_array(T) && T <: Matrix || continue
+        found = before(r.inputs[slot], Set{ValueId}())
+        found === nothing && continue
+        table = canon_id(p.graph, r.inputs[slot].id)
+        return (; found..., steps = [found.steps; (; step.r, step.roles, table)])
+    end
+    form = _row_product(step, ctx)
+    form === nothing ? nothing : (; form, steps = [], checks = InputCheck[])
 end
 
 # Clone the row producer under a fresh id. Other readers (notably projections
 # fitted on the original observations) and explicit requests keep their rows.
-function _make_row_table!(g, form, name)
+# `clones` maps each value a step read as the table to its short form.
+function _make_row_table!(g, form, steps, name)
+    cid(v) = canon_id(g, v.id)
     fresh(suffix) = value!(g, Symbol(name, suffix), Any)
-    lanes, index = fresh(:_representatives), fresh(:_index)
-    _push_recipe!(g, form.args, (lanes, index), form.op, 1.0, nothing, false, _NO_KERNEL_SOURCE)
-    function clone(r, slot, arg, suffix)
+    make!(inputs, outputs, op) = _push_recipe!(g, inputs, outputs, op, 1.0, nothing, false, _NO_KERNEL_SOURCE)
+    # The data that the steps read by row, besides the table.
+    operands = Dict{ValueId,Value}()
+    order = Value[]
+    for s in steps, (v, role) in zip(s.r.inputs, s.roles)
+        role === :rows && cid(v) != s.table && !haskey(operands, cid(v)) || continue
+        operands[cid(v)] = fresh(Symbol(:_, v.name))
+        push!(order, v)
+    end
+    lanes, index = fresh(:_representatives), fresh(isempty(order) ? :_index : :_table_index)
+    make!(form.args, (lanes, index), form.op)
+    joined = index
+    if !isempty(order)
+        inputs = (lanes, index, order...)
+        lanes, joined = fresh(:_joined_representatives), fresh(:_joined_index)
+        make!(inputs, (lanes, joined, (operands[cid(v)] for v in order)...), _JoinedRows())
+    end
+    function clone(r, inputs, suffix)
         # A typed local converts the result of the recipe. Keep the
         # conversion at the original step, before stacking or multiplying.
         original = only(r.outputs)
         out = value!(g, Symbol(name, suffix), valtype(original); declaration = original.declaration)
-        inputs = Base.setindex(r.inputs, arg, slot)
         _push_recipe!(g, inputs, (out,), r.op, r.cost, nothing, false, r.source)
         out
     end
+    last = isempty(steps) ? :_compact : :_table
     table = if form.stack === nothing
-        clone(form.producer, form.slot, lanes, :_compact)
+        clone(form.producer, Base.setindex(form.producer.inputs, lanes, form.slot), last)
     else
-        rows = clone(form.producer, form.slot, lanes, :_rows)
+        rows = clone(form.producer, Base.setindex(form.producer.inputs, lanes, form.slot), :_rows)
         stack, slot = form.stack
-        clone(stack, slot, rows, :_compact)
+        clone(stack, Base.setindex(stack.inputs, rows, slot), last)
     end
-    table, index
+    clones = Dict{ValueId,Value}()
+    for (k, s) in enumerate(steps)
+        clones[s.table] = table
+        inputs = map(s.r.inputs, Tuple(s.roles)) do v, role
+            role !== :rows ? v : cid(v) == s.table ? table : operands[cid(v)]
+        end
+        table = clone(s.r, inputs, k == length(steps) ? :_compact : Symbol(:_step_, k))
+    end
+    if !isempty(order)
+        index = fresh(:_index)
+        make!((joined, table), (index,), _table_index)
+    end
+    table, index, clones
 end
 
 function _compact_product!(g, r, slot, grouped, table, index)
@@ -355,7 +587,7 @@ end
 
 function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[], split = false)
     (isempty(bound) || any(r -> r.effectful, p.recipes)) && return p
-    any(r -> r.op isa _AuthoredPlateOp || Meta.isexpr(r.source, :comprehension), p.recipes) || return p
+    any(r -> _row_table_source(r, split), p.recipes) || return p
     cid(v) = canon_id(p.graph, v.id)
     fixed = Set{ValueId}(cid(v) for v in bound)
     _, residual, data = _partial_split(p, fixed)
@@ -380,11 +612,11 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         a = r.inputs[slot]
         id = cid(a)
         id in data || continue
-        definition = _row_definition(p, id, fixed, held, data, ctx)
+        definition = _row_definition(p, id, fixed, held, data, ctx, split)
         definition === nothing && continue
-        producer = definition.form.producer
-        _row_may_write(producer, memo) && continue
-        any(v -> _type_may_store(_bound_shape_type(ctx, v), memo), producer.inputs) && continue
+        computed = Recipe[definition.form.producer; [s.r for s in definition.steps]]
+        any(q -> _row_may_write(q, memo) ||
+                 any(v -> _type_may_store(_bound_shape_type(ctx, v), memo), q.inputs), computed) && continue
         T = _bound_shape_type(ctx, a)
         _row_array(T) && T <: Matrix{<:AbstractFloat} || continue
         if grouped === nothing
@@ -402,11 +634,13 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         end
         before = length(g.recipes)
         table, index = get!(tables, id) do
-            pair = _make_row_table!(g, definition.form, a.name)
+            table, index, clones = _make_row_table!(g, definition.form, definition.steps, a.name)
             for c in definition.checks
-                push!(g.checks, _moved_check(c, first(pair).id, c.f, c.args))
+                # A call's check reads types alone, which the short form shares.
+                args = map(v -> get(clones, cid(v), v), c.args)
+                push!(g.checks, _moved_check(c, table.id, c.f, args))
             end
-            pair
+            (table, index)
         end
         replacement = _compact_product!(g, r, slot, grouped, table, index)
         if split

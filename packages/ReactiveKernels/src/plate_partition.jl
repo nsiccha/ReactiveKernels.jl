@@ -2827,6 +2827,17 @@ _partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quo
     Expr(:block, _runtime_map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
     Expr(ex.head, _runtime_map(_partition_plan_nothing, ex.args)...)
 
+# Whether the last statement of a lowered body returns a plan, in either form above. The
+# body says it: a plan recipe can lose its port when the cells are rewritten, and a kernel
+# without a port, or one prepared while a planner binds its data, returns its own results.
+function _returns_partition_plan(ret)
+    Meta.isexpr(ret, :block) && return last(ret.args) == Expr(:return, nothing)
+    Meta.isexpr(ret, :return, 1) && Meta.isexpr(only(ret.args), :call) || return false
+    made = first(only(ret.args).args)
+    Meta.isexpr(made, :curly, 2) && made.args[1] == GlobalRef(Core, :NamedTuple) &&
+        last(made.args[2].args) == QuoteNode(:partition_labels)
+end
+
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))
 # Both comparisons are unrolled over their tuples, one `getfield` per table:
@@ -2934,6 +2945,9 @@ process; a caller evaluating many labels prepares it once here and holds it.
 A kernel prepared from exemplars has its plan lowered from the same argument
 types, with `nothing` at the plan port as `prepare` documents, so the plan
 has the type `prepare` gave `kernel`'s plan port.
+
+A plan shares arrays with the data stored in the kernel. Only read it: a write
+to it changes what later calls return.
 """
 function partition_plan_kernel(kernel::PreparedKernel)
     p = _lowering_plan(kernel.plan)
@@ -2956,7 +2970,8 @@ The plan kernel of a partition prepared from `spec` with these arguments
 (`prepare`'s), without preparing the partition itself: it computes a label's
 plan from the exemplar's data, and the type of that plan declares the plan
 port of the partition to prepare (`plate_partition(…; plan = port => T)`),
-which then reads every plan field with that type.
+which then reads every plan field with that type. Only read the plan, as for a
+prepared kernel.
 """
 partition_plan_kernel(spec::KernelSpec; kwargs...) =
     task_local_storage(() -> prepare(spec; kwargs...), _PLAN_MODE, true)
