@@ -114,27 +114,28 @@ OrOnJulias(callees::Tuple, p::Procedure, externals) = OrOnJulias(callees, OnJuli
 _undecided(callees) = callees
 _undecided(c::OrOnJulias) = OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c.later.updated))
 @inline _or_on_julias(m) = m.later === nothing ? m.callees : OrOnJulias(m.callees, m.later)
-@inline function _run_caught!(f::F, c::OrOnJulias, arena, results, inputs, taken = map(_ -> 0, arena.buffers)) where {F}
-    (@atomic c.later.callees) === nothing || return _run_on_julias!(f, c.later, arena, results, inputs, taken)
+@inline _run_caught!(f::F, c::OrOnJulias, room, results, inputs, taken) where {F} = _run_or_on_julias!(f, c.in_arena, c.later, room, results, inputs, taken)
+@inline function _run_or_on_julias!(f::F, in_arena, later::OnJuliasLater, room, results, inputs, taken) where {F}
+    (@atomic later.callees) === nothing || return _run_on_julias!(f, later, room, results, inputs, taken)
     try
-        _run_apart!(f, c.in_arena, arena, results, inputs, taken)
+        _run_apart!(f, in_arena, room, results, inputs, taken)
     catch e
         why = _why_julias(e)
         if why !== nothing
-            _made!(c.later, why)
-            _changes_kept(c.later, results, inputs) && throw(KeptChanged(why))
-            return _run_on_julias!(f, c.later, arena, results, inputs, taken)
+            _made!(later, why)
+            _changes_kept(later, results, inputs) && throw(KeptChanged(why))
+            _no_failure!(room)
+            return _run_on_julias!(f, later, room, results, inputs, taken)
         end
-        status(arena) == 0 && rethrow()
-        status(arena)
+        _failed_before(room)
     end
 end
 # `invokelatest` keeps the second run out of what Julia compiles for the first. Seen from
 # there it could be a call of `_run_caught!` for `OrOnJulias` again, and then every run allocates.
-@noinline function _run_on_julias!(f::F, later::OnJuliasLater, arena, results, inputs, taken) where {F}
+@noinline function _run_on_julias!(f::F, later::OnJuliasLater, room, results, inputs, taken) where {F}
     # A child reached through a value may be the first to ask, after the slot
     # has taken a copy. Start again with the caller's own kinds of array.
-    Base.invokelatest(_run_caught!, f, (@atomic later.callees), arena, results, _as_given(inputs), taken)::Int
+    Base.invokelatest(_run_caught!, f, (@atomic later.callees), room, results, _as_given(inputs), taken)::Tuple{Int,Int}
 end
 @noinline _made!(later::OnJuliasLater, why::String) = @lock later.making if (@atomic later.callees) === nothing
     later.why = why

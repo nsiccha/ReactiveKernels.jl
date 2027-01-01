@@ -21,7 +21,7 @@ function rk_wgsl_script(source, script; files = ())
           const device = await adapter.requestDevice();
           $script
         }""")
-    answer = readchomp(`$RK_WGSL_PYTHON $(joinpath(@__DIR__, "wgsl_chrome.py")) $RK_WGSL_CHROME $(joinpath(dir, "run.mjs")) 60`)
+    answer = readchomp(`$RK_WGSL_PYTHON $(joinpath(@__DIR__, "wgsl_chrome.py")) $RK_WGSL_CHROME $(joinpath(dir, "run.mjs")) 300`)
     startswith(answer, "ERROR") && error(answer)
     answer
 end

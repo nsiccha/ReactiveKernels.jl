@@ -1,12 +1,25 @@
 # Changelog
 
-## 0.1.36
+## 0.1.37
 
 - **Fixed, wrong value without an error:** `cpp_source` computes the operands of a chain such as `a < b < c`
   in the order of the Julia that runs. It matters where an operand gives a name another value. From Julia 1.14
   on, `a` comes before `b`: with `k = 1`, `(k = 2k; k) < (k += 3; k) < 9` compares 2 with 5. Before 1.14, `b` comes
   first, and a `b` that is a name is read again for the second comparison: in `0 < k < (k = 50; 3) < 9`, 50 is
   compared with 3. The C++ had read such a name once.
+
+## 0.1.36
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` of two `Symbol`s was right. Two such
+  `Symbol`s can now be compared by `===` too. Print the C++ again with `cpp_source` to get the
+  repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
 
 ## 0.1.35
 

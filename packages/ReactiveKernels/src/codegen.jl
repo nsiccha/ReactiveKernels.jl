@@ -7895,9 +7895,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         simd_loop = Expr(:for, Expr(:(=), linear,
             Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)),
             simd_body)
-        simd = Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
-            LineNumberNode(0), simd_loop)
-        cell_loop = macroexpand(@__MODULE__, simd)
+        cell_loop = _simd_loop(simd_loop)
     end
     if parallel_cells && !one
         cell_loop = _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body,
@@ -11737,9 +11735,8 @@ function _batched_direct_loop(p::Plan, groups, group_statements!, name, raw_argu
         _inbounds_expr(Expr(:(=), Expr(:ref, result, index), value)) :
         Expr(:(=), result, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), result, value)))
     _plate_has_loop_control(cell) && return nothing
-    loop(cell) = macroexpand(@__MODULE__, Expr(:macrocall, GlobalRef(Base, Symbol("@simd")),
-        LineNumberNode(0), Expr(:for, Expr(:(=), linear,
-            Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell)))
+    loop(cell) = _simd_loop(Expr(:for, Expr(:(=), linear,
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_simd_cells), output_axes)), cell))
     decided = _batched_decided_cells(cell, value)
     decided === nothing && return loop(cell)
     condition, taken, otherwise = decided
@@ -12300,6 +12297,13 @@ function _single_loop_iterations(ex::Expr)
     end
     args === ex.args ? ex : Expr(ex.head, args...)
 end
+
+# `loop` as `Base.@simd` expands it. From Julia 1.13 on its outer loop comes back
+# with a block for its iteration too, and the passes over a program that is not
+# compiled yet read the assignment: `_lower_indexed_invariants` counts the reads of
+# a table by it.
+_simd_loop(loop::Expr) = _single_loop_iterations(macroexpand(@__MODULE__,
+    Expr(:macrocall, GlobalRef(Base, Symbol("@simd")), LineNumberNode(0), loop)))
 
 # `for j in a, i in b; body; end`, a loop over several iterations, is Julia's
 # loop nest: `i` runs fastest, `b` is evaluated anew for each `j` (it may read
