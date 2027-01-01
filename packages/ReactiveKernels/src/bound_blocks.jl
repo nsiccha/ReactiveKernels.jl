@@ -625,6 +625,7 @@ struct _CheckedEntry{F}
 end
 @inline (op::_CheckedEntry)(result, arguments::Vararg{Any,N}) where {N} =
     (_input_check(op.check, arguments...); result)
+_calls_others(op::_CheckedEntry, source) = false
 # The calls of `p` that are checked, by their entry. The declared types can prove a call,
 # which then has no check.
 function _checked_calls(p::Plan)
