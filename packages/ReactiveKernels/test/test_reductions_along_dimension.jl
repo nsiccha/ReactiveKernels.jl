@@ -240,6 +240,8 @@ stops_in_registered(e, d) = d == 1 && !isdefined(Enzyme, :require_dogfood_repair
         ("a vector", vector_total_2, 2, cos.(1:17)),
         ("one row", matrix_total_1, 1, [cos(j) for _ in 1:1, j in 1:5]),
         ("one row", matrix_total_2, 2, [cos(j) for _ in 1:1, j in 1:5]),
+        ("one column", matrix_total_1, 1, reshape(cos.(1:17), 17, 1)),
+        ("one column", matrix_total_2, 2, reshape(cos.(1:17), 17, 1)),
         ("a full matrix", matrix_total_1, 1, [cos(i + 2j) for i in 1:17, j in 1:5]),
         ("a full matrix", matrix_total_2, 2, [cos(i + 2j) for i in 1:17, j in 1:5]))
     X = [sin(i * j) for i in 1:17, j in 1:5]
@@ -247,7 +249,7 @@ stops_in_registered(e, d) = d == 1 && !isdefined(Enzyme, :require_dogfood_repair
     s = sum(abs2, D; dims = d)
     dX = 2 .* D .* cos.(s)
     # An entry of `m` that stands for several entries collects their slopes.
-    dm = m isa Vector ? -vec(sum(dX; dims = 2)) : size(m) == size(X) ? -dX : -sum(dX; dims = 1)
+    dm = m isa Vector ? -vec(sum(dX; dims = 2)) : size(m) == size(X) ? -dX : -sum(dX; dims = size(m, 1) == 1 ? 1 : 2)
     k = prepare_nonallocating(spec, X, m; want = :total)
     for (active, slope) in ((:X, dX), (:m, dm))
         ad = prepare_ad(k, AutoEnzyme(), X, m; active)
