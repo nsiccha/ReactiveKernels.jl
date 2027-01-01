@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.537
+
+- **Fixed, wrong result:** in a `plate` prepared with bound data, a cell could give a number
+  where it has to throw a `MethodError`. It happened in an arm below a condition on a live
+  value, such as `x > 0 ? part(x, k / 2) : -x` with `part(s::Float64, k::Int)` and `k` from
+  bound data. Preparation computed `k / 2` once, and the call of `part` then checked none of
+  its arguments. It checks all of them again, in a cell that takes the arm.
+
 ## 0.2.536
 
 - **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
