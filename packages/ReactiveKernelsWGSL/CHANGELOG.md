@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.14
+
+- In single precision, `loggamma(a + m) - loggamma(a)` could lose digits
+  below a shape of 256. At `a = 200` and `m = -0.5` it gave -2.647339
+  instead of -2.647281. Regenerate shaders to use the 32-bit series
+  cutoff. Paired precision keeps the 64-bit cutoff. A small `m` with an
+  argument below 8 still loses digits. Requires ReactiveKernels 0.2.530.
+
 ## 0.1.13
 
 - On Julia 1.12 and 1.13, loading SparseArrays could prevent export of a

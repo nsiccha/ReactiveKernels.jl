@@ -341,9 +341,8 @@ function _lower_index_runs_native(body::Expr,ops,keyed::Union{Nothing,Set{Symbol
                 _index_run_call(cell.args[2],GlobalRef(@__MODULE__,:_plate_total_add),2) ?
                 :($part=$(GlobalRef(@__MODULE__,:_plate_total_add))($part,$(cell.args[2].args[3]))) : cell
         end
-        simd(block)=macroexpand(@__MODULE__,Expr(:macrocall,GlobalRef(Base,Symbol("@simd")),
-            LineNumberNode(0),Expr(:for,Expr(:(=),linear,:($lo:$hi)),
-                Expr(:block,:($index=Base.CartesianIndex($linear)),block))))
+        simd(block)=_simd_loop(Expr(:for,Expr(:(=),linear,:($lo:$hi)),
+            Expr(:block,:($index=Base.CartesianIndex($linear)),block)))
         grouped=Expr(:block)
         for s in selected
             push!(grouped.args,:($(shared[s])=$(GlobalRef(Base.Broadcast,:_broadcast_getindex))($s,Base.CartesianIndex($lo))))
