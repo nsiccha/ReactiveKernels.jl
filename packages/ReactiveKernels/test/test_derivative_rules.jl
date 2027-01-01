@@ -750,6 +750,60 @@ end
     @test asks(Float32)
 end
 
+# A lazy array that holds a number beside an array.
+struct Scaled{A} <: AbstractVector{Float64}
+    factor::Float64
+    array::A
+end
+Base.size(x::Scaled) = size(x.array)
+Base.@propagate_inbounds Base.getindex(x::Scaled, i::Int) = x.factor * x.array[i]
+
+@testset "generated Enzyme adapter for vector rules: every annotation of an array" begin
+    # Three times the derivative of the formula, so that Enzyme's own would show.
+    calls = Ref(0)
+    counted(x) = (calls[] += 1; x)
+    @kernel tripled_graph(x::AbstractVector{Float64}, a::Float64, xdot::Vector{Float64}, adot::Float64, ybar::Vector{Float64}) = begin
+        y::Vector{Float64} = a .* counted(x)
+        ydot::Vector{Float64} = 3 .* (adot .* x .+ a .* xdot)
+        xbar::Vector{Float64} = 3 .* a .* ybar
+        abar::Float64 = 3 * sum(ybar .* x)
+        return y, ydot, xbar, abar
+    end
+    tripled = derivative_rule(tripled_graph; primal = :y, directions = (x = :xdot, a = :adot), tangent = :ydot,
+        covector = :ybar, cotangents = (x = :xbar, a = :abar), name = :tripled)
+    q = [1.0, 0.5, 2.0]
+    total(q, a) = sum(tripled(q, a))
+    # The rule reads an array that was written before it: 3 * a * 4q, and 3 * sum(2 .* q .^ 2).
+    filled(y, q, a) = (y .= 2 .* q .^ 2; total(y, a))
+    g = zeros(3)
+    ((_, _, da),) = Enzyme.autodiff(Reverse, Const(filled), Active, Duplicated(zeros(3), zeros(3)), Duplicated(q, g), Active(0.5))
+    @test g ≈ 6 .* q && da ≈ 6 * sum(abs2, q)
+    # Enzyme may skip that write for an array that is marked as only written, so there the rule is
+    # refused before it runs, whether or not another argument has a derivative.
+    stored(out, q, a) = (out[] = total(q, a); nothing)
+    calls[] = 0
+    for a in (Active(0.5), Const(0.5))
+        @test_throws r"input :x is a `DuplicatedNoNeed`.* use `Duplicated`" Enzyme.autodiff(Reverse, Const(total), Active, Enzyme.DuplicatedNoNeed(q, zeros(3)), a)
+    end
+    @test_throws r"input :x is a `BatchDuplicatedNoNeed`.* use `BatchDuplicated`" Enzyme.autodiff(Reverse, Const(stored), Const,
+        BatchDuplicated(Ref(0.0), (Ref(1.0), Ref(2.0))), Enzyme.BatchDuplicatedNoNeed(q, (zeros(3), zeros(3))), Const(0.5))
+    @test calls[] == 0
+    # Without a derivative through the rule, and in forward mode, nothing is refused.
+    g = zeros(3)
+    Enzyme.autodiff(Reverse, Const((q, a) -> (total(q, a); 1.0)), Active, Enzyme.DuplicatedNoNeed(q, g), Active(0.5))
+    @test iszero(g)
+    @test only(Enzyme.autodiff(Forward, Const(total), Enzyme.DuplicatedNoNeed(q, [1.0, 0.0, 0.0]), Const(0.5))) ≈ 1.5
+    # A number beside an array has no place for its part: refused before the rule runs. (With
+    # two directions at once, Enzyme 0.13.242 itself stops on such an argument.)
+    lazy(q) = sum(tripled(Scaled(q[1], q), 0.5))
+    calls[] = 0
+    @test_throws r"input :x is a `Scaled` .*give the rule an array of its own" Enzyme.autodiff(Reverse, Const(lazy), Active, Duplicated(q, zeros(3)))
+    @test calls[] == 0
+    g = zeros(3)
+    Enzyme.autodiff(Reverse, Const(q -> sum(tripled(copy(Scaled(q[1], q)), 0.5))), Active, Duplicated(q, g))
+    @test g ≈ [1.5 + 1.5 * sum(q), 1.5, 1.5]
+end
+
 @testset "vector derivative rule: bare-type callees stay inferable" begin
     # `UnitRange(h1, n)` has two bare-port arguments, so it lowers to the
     # `UnionAll` itself in the operation table. A generated cut body calling
