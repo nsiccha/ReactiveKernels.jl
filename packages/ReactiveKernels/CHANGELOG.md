@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.532
+
+- **Faster:** a regression with bound data whose table is written row by row, as
+  `X = [sin(e * f) for e in x, f in v]` or as the `stack` of a `plate`, stores
+  its least-squares fit, as `X = sin.(x .* transpose(v))` did. Values and
+  gradients of `mu = X * b` under a normal law no longer read the rows: 1,871
+  instead of 74,318 instructions for a value with 5,000 different rows and 10
+  columns, and no memory per call. This also holds with a scale per row.
+  - The binding stores the full table beside its different rows, as it does for
+    the dotted form.
+  - Where no fit can be used, or where something else reads `mu` in every call,
+    equal rows are still computed once.
+
 ## 0.2.531
 
 - **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or
