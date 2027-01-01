@@ -56,16 +56,27 @@ struct DeviceTarget{F,G} <: JuliaStatements
     # printed twice is one function to Julia and compiles once. They begin with
     # `_`, as no identifier of a method's own name does (`spelling`).
     loops::Base.RefValue{Int}
+    # The calls still to come, in the order of the steps, or none where no call has
+    # one array for several arguments (positions.jl).
+    calls::Vector{Any}
 end
 DeviceTarget() = DeviceTarget(k -> Expr(:ref, :callees, k), [:callees, :arena, :results, :inputs],
-    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0))
+    (site, number) -> Expr(:return, number), Set{Symbol}(), Ref(0), Any[])
 
 _holds_array(@nospecialize(T)) = !isbitstype(T)
 # Inlined where it is called: a call that stays a call passes every array through
 # the memory of the thread's stack, which on a GPU is device memory.
 _inlined(call) = Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), nothing, call)
-call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number) =
-    Fallible(_inlined(Expr(:call, _own(:result_of), :arena, t.callee(position), arguments...)), _number_of(c, number))
+function call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number)
+    target = t.callee(position)
+    if !isempty(t.calls)
+        call = popfirst!(t.calls)
+        call.step.callee === c || error("the calls of a procedure are not in the order of its steps")
+        same = _same_operands(call)
+        isempty(same) || (target = Expr(:call, _own(:_with_repetitions), target, same...))
+    end
+    Fallible(_inlined(Expr(:call, _own(:result_of), :arena, target, arguments...)), _number_of(c, number))
+end
 _number_of(c::Callee, number) = isempty(sites(c)) ? nothing : number
 _number_of(c::Mapped, number) = Expr(:call, _own(:mapped_number), :arena, number, isempty(sites(c.callee)))
 # A callee that holds arrays of its own needs the slot's arena for what it makes of them.
@@ -167,15 +178,22 @@ function _device_function(p::Procedure, sliced)
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
+    calls = _can_repeat(p) ? _direct_occurrences(p) : _Occurrence[]
+    all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
     w = statements(t, p)
+    isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
+    for (k, c) in enumerate(callees(p))
+        reads = _form_reads(c)
+        reads === nothing || push!(body, Expr(:call, _own(:_check_form), Expr(:ref, :callees, k), reads))
+    end
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
-        if n in copied
-            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n))
+        if haskey(copied, n)
+            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n), copied[n]...)
         end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
@@ -430,18 +448,97 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
-    # A retry starts the item again. A Julia function or an open call may
-    # keep state, and a write to kept storage may already be visible.
-    retry = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
-    # That a number which one step gives holds an array of the slot, a run finds only after that
-    # step. Where it cannot start again, the callees get Julia's own arrays from the start.
-    retry || !any(v -> !(v.name in p.inputs) && _may_hold_in_number(v.type), p.variables) || return callees_on_julias(p, externals)
+    retry = _can_retry(p)
+    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
     _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
 end
+# A retry starts the item again. A Julia function or an open call may
+# keep state, and a write to kept storage may already be visible.
+_can_retry(p) = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+# That a number which one step gives holds an array of the slot, a run finds only after that
+# step. Where it cannot start again, the callees get Julia's own arrays from the start.
+_on_julias_first(p, retry) = !retry && any(v -> !(v.name in p.inputs) && _may_hold_in_number(v.type), p.variables)
 _may_hold_in_number(@nospecialize(T)) = T <: Number ? _of_a_slot(T, :x) !== false :
     T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _of_a_slot(eltype(T), :x) !== false
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
+# Only a processor with a deferred Julia call can restart the item. Keep the
+# individual calls until binding: joining two vector types can hide the type
+# of a mapped function argument. The outer by_value still gets the original
+# argument_types, which it projects for its own copy decisions.
+struct _ProcessorCall
+    step::Call
+    types::Vector{Any}
+    # For each argument the first position with the same value.
+    first_use::Tuple
+    # Pairs of positions that come from one value but may be two arrays. A
+    # pair in neither field has no proof, which does not make it independent.
+    uncertain::Vector{Tuple{Int,Int}}
+end
+# Every call in the order of the blocks, a step that occurs twice as two, and
+# which of them call each callee. This does not depend on whether a run may
+# start again.
+struct _ProcessorCalls
+    occurrences::Vector{_ProcessorCall}
+    indices::IdDict{Callee,Vector{Int}}
+end
+# The types of the arguments in each call, for what needs no more of it.
+_types_of(calls) = calls
+_types_of(calls::Vector{_ProcessorCall}) = [call.types for call in calls]
+_calls_of(calls::_ProcessorCalls, c::Callee) = calls.occurrences[calls.indices[c]]
+function _processor_calls(p)
+    calls = _ProcessorCalls(_ProcessorCall[], IdDict{Callee,Vector{Int}}())
+    # With what the moves of the procedure prove of its names (positions.jl).
+    _direct_occurrences(p) do _, x
+        push!(calls.occurrences, _ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
+        push!(get!(() -> Int[], calls.indices, x.step.callee), length(calls.occurrences))
+    end
+    calls
+end
+function _processor_callees(p, externals, calls = _processor_calls(p))
+    retry = _can_retry(p)
+    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
+    _device_callees(p) do c, outer
+        given = retry && !(c isa Mapped) ? outer : _calls_of(calls, c)
+        device_callee(c, externals, given, retry)
+    end
+end
+
+# What the callee of a `Mapped` gets in one pass.
+function _project_call(call::_ProcessorCall, flags)
+    types = Any[!flags[i] ? T : isconcretetype(T) ? Procedures._slice_type(T) : Any for (i, T) in enumerate(call.types)]
+    first_use, uncertain = collect(1:length(types)), Tuple{Int,Int}[]
+    for i in eachindex(types), j in 1:i-1
+        same = call.first_use[i] == call.first_use[j]
+        same || (j, i) in call.uncertain || continue
+        relation = _slices_relate(call.types[j], flags[j], call.types[i], flags[i])
+        if relation === :same && same
+            first_use[i] = min(first_use[i], first_use[j])
+        elseif relation !== :separate
+            push!(uncertain, (j, i))
+        end
+    end
+    _ProcessorCall(call.step, types, Tuple(first_use), uncertain)
+end
+# Two arguments that are one value outside of the `Mapped`. A slice of an
+# `Array` with more dimensions is a new copy each time. An entry of a `Vector`
+# is the entry itself, and only a vector that can hold itself has one that is
+# the whole. Any other array may do either where it is indexed.
+function _slices_relate(S, s::Bool, T, t::Bool)
+    copied(A, mapped) = mapped && isconcretetype(A) && A <: Array && ndims(A) > 1
+    (copied(S, s) || copied(T, t)) && return :separate
+    s || t || return :same
+    plain(A, mapped) = !mapped || isconcretetype(A) && A <: Vector
+    plain(S, s) && plain(T, t) || return :uncertain
+    s && t && return :same
+    whole, vector = s ? (T, S) : (S, T)
+    typeintersect(whole, eltype(vector)) === Union{} ? :separate : :uncertain
+end
+function device_callee(c::Mapped, externals, calls::Vector{_ProcessorCall}, retry)
+    inner = _ProcessorCall[_project_call(call, c.mapped) for call in calls]
+    MappedFunction(device_callee(c.callee, externals, inner, retry), c.mapped)
+end
+
 function _device_callees(bind, p::Procedure)
     written = _written_results(p)
     function bound(c)
@@ -478,7 +575,7 @@ device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 # `calls` are the types that it is called with (`argument_types`), and `retry` tells whether the item
 # may start again.
 device_callee(c::Callee, externals, calls) = device_callee(c, externals)
-device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, calls)
+device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, _types_of(calls))
 device_callee(c::Mapped, externals, calls, retry) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls), retry), c.mapped)
 _calls_of_a_slice(c::Mapped, calls) = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
 
@@ -521,7 +618,7 @@ the next, each with an example of its size for one slot: `keep = (; q = zeros(3)
 They have the same size in every slot. Pass `method.kept.q` to `launch!` as the
 input `q`, which is then read where it is, as the result `q`, which is then
 written only if the method changed it, or as both. [`keep!`](@ref) sets such a
-value and [`kept`](@ref) reads it. Pass the same `keep` to `storage_needed`,
+value and [`kept`](@ref) reads it. Pass the same `keep` and `to` to `storage_needed`,
 which then leaves these values out of what it measures. It counts on a value that
 is both an input and a result to be passed as both: an input that
 [`update_in_place`](@ref) writes in place is copied first if its place is not that
@@ -537,12 +634,13 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     end
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
-    callees = device_callees(p; externals)
-    _on_processor(to) || check_compiles(callees)
+    processor = _on_processor(to)
+    callees = processor ? _processor_callees(p, externals) : device_callees(p; externals)
+    processor || check_compiles(callees)
     buffers, called = vectors(), map(c -> moved(to, c), callees)
     DeviceMethod(compiled(device_function(p)), called, buffers,
         something(derivatives, any(takes_derivative, callees)) ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken,
-        _on_processor(to) ? OnJuliasLater(p, externals) : nothing)
+        processor ? OnJuliasLater(p, externals) : nothing)
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x
@@ -552,7 +650,7 @@ moved(to, x::Union{Tuple,NamedTuple}) = map(y -> moved(to, y), x)
 moved(to, x::MappedFunction) = MappedFunction(moved(to, x.f), x.mapped)
 
 """
-    storage_needed(procedure, inputs...; keep = (), externals = (;)) -> Vector{Pair}
+    storage_needed(procedure, inputs...; keep = (), externals = (;), to = identity) -> Vector{Pair}
 
 The entries of each element type one slot needs for these inputs, by running
 the method once on the CPU: `[Float64 => 40, Int => 0, Bool => 0]`. Give
@@ -563,9 +661,13 @@ on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
 `keep` names the inputs and results that the slot keeps, as names or as given to
 [`prepare_device`](@ref); what they take is not counted.
+
+Pass the same `to` as to `prepare_device`. Beside a function that can keep state, a
+processor gives some kernels Julia's own arrays, and a graphics card runs them in the
+slot's storage. The two take different storage, and without `to` it is that of a processor.
 """
-storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    _storage_needed(p, inputs, device_callees(p; externals), externals, keep)
+storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity) =
+    _storage_needed(p, inputs, _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals), externals, keep)
 _storage_needed(p, inputs, bound, externals, keep = ()) =
     storage_used(p, compiled(device_function(p)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
@@ -636,14 +738,57 @@ end
 # just as for one array shared by several slots.
 _asks_input(c) = false
 _asks_input(c::Mapped) = _asks_input(c.callee)
+# Positions in the call, or nothing when any input can be observed.
+_observed_positions(c) = _asks_input(c) ? nothing : ()
+_observed_positions(c::Mapped) = _observed_positions(c.callee)
+# The same as long as each literal read of bound data selects what it did at
+# preparation. Those that this relies on are added to `reads`.
+_positions_as_prepared(c, reads) = _observed_positions(c)
+_positions_as_prepared(c::Mapped, reads) = _positions_as_prepared(c.callee, reads)
+
+# A read `x.a` or `x[1]` of bound data of type `T`. Julia infers what it gives when it
+# compiles the method, and again once a later definition changes that. So the check is
+# a constant in a run, and it runs no getter.
+struct _LiteralRead{T,K} end
+@inline _read_literally(::_LiteralRead{T,K}, x) where {T,K} = K isa Symbol ? getproperty(x, K) : getindex(x, K)
+@inline _as_prepared(read::_LiteralRead{T,K}) where {T,K} =
+    Core.Compiler.return_type(_read_literally, Tuple{typeof(read),T}) === fieldtype(T, K)
+@inline _as_prepared(::Tuple{}) = true
+@inline _as_prepared(reads::Tuple) = _as_prepared(first(reads)) && _as_prepared(Base.tail(reads))
+
+# The literal reads that a callee's code for the arena relies on, or `nothing`. Before the first
+# step, a method whose reads have changed since starts again with Julia's own arrays.
+_form_reads(c) = nothing
+_form_reads(c::Mapped) = _form_reads(c.callee)
+@inline _check_form(f, reads) = _as_prepared(reads) ? nothing : _needs_julias("a kernel that is bound to one that asks for the type of an array can call it since a later definition")
+@inline _check_form(f::MappedFunction, reads) = _check_form(f.f, reads)
+
+# The inputs that a kernel can see, and those of them that the method copies. For a
+# copied one that is seen only if a literal read has changed, those reads are given.
+function _observed_inputs(p, own, updated)
+    observed, copied = _observed_from(_observed_positions, p, own, updated)
+    reads = Any[]
+    always = isempty(copied) ? copied : last(_observed_from(c -> _positions_as_prepared(c, reads), p, own, updated))
+    observed, Dict{Symbol,Tuple}(n => n in always ? () : (Tuple(unique(reads)),) for n in copied)
+end
 # A question in a separate call does not constrain a joined input. Follow
 # names that can refer to the same array, including parallel assignments and
 # loop-carried names. A call may return any one of its arguments.
-function _observed_inputs(p, own, updated)
+function _observed_from(seen_by, p, own, updated)
     observed = Set{Symbol}()
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    isempty(functions) && !any(_asks_input, callees(p)) && return observed, Set{Symbol}()
-    sources = _sources(s -> (_asks_input(s.callee) || any(in(functions), s.inputs)) && union!(observed, s.inputs), p)
+    positions = IdDict{Procedures.Callee,Any}(c => seen_by(c) for c in callees(p))
+    isempty(functions) && all(x -> x !== nothing && isempty(x), values(positions)) && return observed, Set{Symbol}()
+    sources = _sources(p) do s
+        at = positions[s.callee]
+        if at === nothing || any(in(functions), s.inputs)
+            union!(observed, s.inputs)
+        else
+            for i in at
+                push!(observed, s.inputs[i])
+            end
+        end
+    end
     _follow_sources!(p, observed, sources)
     # Assigning a shared array to an owned name also copies it (assign!).
     # A call can return that same array only if the two names have its type.
@@ -684,6 +829,7 @@ function _follow_sources!(p, names, sources; same_type = false)
 end
 # A loop or branch that joins this name requires a single owned representation.
 # Refuse a copy that would change the answer before the first step runs.
+@inline _check_copy(arena, x, name, reads) = _as_prepared(reads) ? x : _check_copy(arena, x, name)
 @inline _check_copy(arena, x, name) = x
 @inline _check_copy(arena, x::Several, name) = (_entries((a, y) -> _check_copy(a, y, name), arena, x); x)
 @inline _check_copy(arena::_ProcessorArena, w::Shared, name) =
@@ -750,6 +896,7 @@ _check_slots(slots::Int, x::Several) = (_entries(_check_slots, slots, x); nothin
 _check_slots(slots::Int, x::AbstractArray) = size(x, ndims(x)) == slots || throw(DimensionMismatch(
     "a method of $slots slots got an array of the size $(size(x)), whose last axis is not the slots"))
 
+include("positions.jl")
 include("kept.jl")
 include("mapped.jl")
 include("gradient.jl")

@@ -285,7 +285,7 @@ function _protected(d::ProceduresDevice.OnJulias, data)
     d.f isa ProceduresDevice.OnCopies && return d
     _, held, arrays = _reached_from((d.f, data...), true)
     f = d.f isa PreparedKernel && !_can_write(d.f) ? d.f : ProceduresDevice.OnCopies(d.f, _by_type(held))
-    ProceduresDevice.OnJulias(f, d.why, _by_type(arrays))
+    ProceduresDevice.OnJulias(f, d.why, d.by_place, _by_type(arrays))
 end
 _can_write(k::PreparedKernel) = any(c -> _holds_a_function(typeof(c)), k.constants) || _found_at(_calls_someones, k) !== nothing
 function _calls_someones(ex, value)

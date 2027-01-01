@@ -337,18 +337,21 @@ function _in_arena(f, source, names, mod, captured, known, held)
         around = _Surroundings(mod, known, source, (names..., keys(captured)...), types)
         code = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, mod), around)
         _leave!(known, _still_asks(code, mod, Set{Symbol}((names..., keys(captured)...)), captured, known))
-        code, merge(captured, _traced_bindings(around)), !isempty(around.called)
+        code, merge(captured, _traced_bindings(around)), around
     end
     if _found_in(e -> e.head in _LOOPS, source)
-        code, captures, _ = rewritten(_expanded(source, mod, _WRITTEN_OUT))
+        code, captures, context = rewritten(_expanded(source, mod, _WRITTEN_OUT))
         code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod, f -> any(in(named), _source_symbols!(Set{Symbol}(), f)))
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
-        loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_slot_record(names, code, mod, captures), derivatives)
+        if loops > 0 && _lifts(names, code, keys(captures))
+            return _InArena(_marked_form(context, _slot_record(names, code, mod, captures)), derivatives)
+        end
     end
     makes = makes || !isempty(derivatives) || _makes_arrays(source, _type_names(source, mod, types, (names..., keys(captured)...))) || _calls_fill(source, mod) || _calls_one_of(source)
-    code, captures, calls = rewritten(_plain_macros(source))
-    makes || calls || return _without_plans(f)
-    _lifts(names, code, keys(captures)) ? _InArena(_slot_record(names, code, mod, captures), derivatives) : nothing
+    code, captures, context = rewritten(_plain_macros(source))
+    makes || !isempty(context.called) || return _without_plans(f)
+    _lifts(names, code, keys(captures)) || return nothing
+    _InArena(_marked_form(context, _slot_record(names, code, mod, captures)), derivatives)
 end
 # A cell calls the condition and the arms of a branch each for itself.
 function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known, held) where {CI,TI,EI}
@@ -662,7 +665,8 @@ function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
     asks(code) === nothing || _leave!(known, asks(_without_plain_calls(code, k, known)))
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
-    compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2]))), callables
+    native = compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
+    _marked_form(around, native), callables
 end
 # A step that is one call of `typeof` and the like, which the code writes out. What the code
 # itself asks for, as the type of a plate's cells, stays the type of the slot's arrays; a
@@ -727,6 +731,7 @@ function _with_arena_locals(ex, types, around)
     ex.head === :do && (_call_at(ex.args[1]) || _runs_at_once(ex.args[1], around) || _traced_call(ex.args[1], around) !== nothing) &&
         return go(Emission.desugar_do(ex.args...))
     if _sized_comprehension(ex) || _sized_stack(ex)
+        _sized_comprehension(ex) && _note_collection!(around, ex)
         parts = map(go, _plain_clauses(ex).args)
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : get(around.known, :told, false) ? :collected_as_told : :collected), _ARENA, parts[1:end-1]..., _lifted(parts[end], around))
     end
@@ -920,11 +925,21 @@ function _kernel_binding(k, original, known, retry)
         original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
         _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
     end
-    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), original, known)
+    form = _in_arena_or_julia(k, found -> _DeviceKernel(k, found), original, known)
+    # A translated helper may collect rows even with no captured vector
+    # and only an integer between iterations. Decide before any step runs.
+    parts = get(known, _keeps_parts, nothing)
+    if form isa _DeviceKernel && parts !== nothing && !isempty(parts) && _keeps_parts(form, parts) &&
+            !_collects_plain_data(k, get(known, _collects_plain_data, ()), known)
+        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state", true)
+    end
+    form
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
-ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
+ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c, _with_called!(IdDict{Any,Any}(), c))
 ProceduresDevice._asks_input(c::KernelCallee) = c.prepared.asks
+ProceduresDevice._observed_positions(c::KernelCallee) = _held_input_positions(c.prepared, length(c.inputs))
+ProceduresDevice._positions_as_prepared(c::KernelCallee, reads) = _held_input_positions(c.prepared, length(c.inputs), reads)
 ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
 function _may_write_state(k)
     known = IdDict{Any,Any}()
@@ -938,11 +953,20 @@ end
 # Its declared type may identify it, as for a named function or a closed lambda.
 function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry)
     known = IdDict{Any,Any}()
-    for types in calls, T in types
-        _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
+    processor = calls isa Vector{ProceduresDevice._ProcessorCall}
+    if processor && !retry
+        known[_keeps_parts] = Base.IdSet{Any}()
+        known[_collects_plain_data] = ProceduresDevice._types_of(calls)
     end
-    known[:calls] = calls
-    _device_binding(c, known, retry)
+    alternatives = ProceduresDevice._types_of(calls)
+    for types in alternatives, T in types
+        _input_function_asks(T, known) && return ProceduresDevice.OnJulias(c.prepared, "a function given to the kernel may ask for the type of an array")
+        # A mapped argument with unknown element type can hide a function.
+        processor && !retry && T === Any &&
+            return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state", true)
+    end
+    known[:calls] = alternatives
+    _device_binding(c, _with_called!(known, c), retry)
 end
 function _input_function_asks(@nospecialize(T), known, captured = false)
     if T <: Function
