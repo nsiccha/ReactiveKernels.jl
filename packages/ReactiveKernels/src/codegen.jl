@@ -933,7 +933,8 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 # locals whose values are kept as copies (`_kept_locals`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
-                              moved = nothing, prefix = nothing, kept = nothing)
+                              moved = nothing, prefix = nothing, kept = nothing,
+                              inline_tag = "")
     ast.head === :function || throw(ArgumentError(
         "nested preparation requires an RK-generated function expression"))
     signature, body = ast.args
@@ -963,11 +964,11 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     for local_name in locals
         haskey(names, local_name) && continue
         # An inline statement's locals carry their recipe's position, which
-        # moves with the recipes (`_inline_local_name`); every other local is
-        # renamed afresh.
+        # moves with the recipes (`_inline_local_name`). Copies sharing one
+        # table can distinguish their locals with a tag before that position.
         names[local_name] = _inline_local_index(local_name) === nothing ?
             gensym(Symbol(:embedded_, local_name)) :
-            _inline_shifted_local(local_name, op_offset)
+            _inline_shifted_local(local_name, op_offset, inline_tag)
     end
     # Retained regions belong to the caller's graph. Carry their value ids
     # through the same renaming as their code, for downstream storage planning.

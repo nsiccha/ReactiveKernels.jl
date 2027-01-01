@@ -4845,7 +4845,9 @@ def _rk_map_schedule(*operands, padded=False):
         else:
             base = np.cumsum(raw) - raw
             base = np.broadcast_to(base, counts.shape)
-            indices.append(base[tags] + np.where(sizes[tags] == 1, 0, local))
+            index = base[tags] + np.where(sizes[tags] == 1, 0, local)
+            # Of one row beside several, `_rk_map_rows` has to know that these are its positions.
+            indices.append((index,) if len(raw) == 1 < len(counts) else index)
     if padded:
         # Bound observation columns are gathered once here. Computed columns
         # use the same coordinates when the model runs.
@@ -4870,9 +4872,10 @@ def _rk_prepare_row_layout(*operands):
         if isinstance(lengths, tuple):
             lengths = lengths[0]
         if selector is not None:
-            if np.any(selector < 1) or np.any(selector > len(lengths)):
+            # A plate can repeat one prepared row. The read checks its own index.
+            if np.any(selector < 1) or np.any(selector > len(lengths)) and len(lengths) != 1:
                 return None
-            lengths = lengths[selector - 1]
+            lengths = lengths[np.minimum(selector, len(lengths)) - 1]
         if counts is None:
             counts = lengths
         else:

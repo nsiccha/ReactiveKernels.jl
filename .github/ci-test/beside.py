@@ -14,6 +14,7 @@
 # Anything else is NOT FINISHED. Two sides are the same if they loaded the same Enzyme and EnzymeCore from the same folders and the core from two different
 # folders, and if the same checks failed at the same lines, as often, and printed the same text. These have to account for every failed check that was counted.
 # The C++ library of Enzyme has to be the same file on both sides where the logs name it (LIBRARY). Logs that do not are read as before, and the line says so.
+# Where a text names the folder that its own commit was checked out to, as the comments in an expression of several lines do, the two folders count as the same.
 # A check that printed no value, such as `@test all(...)`, is the same as far as its expression says. The verdict counts these.
 # A test set that passed fewer checks on the change than on `main`, or is not there, has to be read too. Other differences between the counts are printed:
 # a new test makes some.
@@ -23,6 +24,10 @@ def text(path): return open(path, errors="replace").read() if os.path.exists(pat
 PART = lambda name: rf"(?:no {name}|{name} v\d\S* from /\S+)"
 WHOLE = re.compile(rf"({PART('Enzyme')}, {PART('EnzymeCore')}), ({PART('ReactiveKernels')})")
 folder = lambda loaded: loaded.split(" from ", 1)[1].rstrip("/") if " from " in loaded else None
+def own_folder(loaded):
+    "What puts `<checkout>` for the folder of the commit that the core was loaded from. Only that very folder: a folder that ends like it stays."
+    home = (folder(loaded) or "").removesuffix("/packages/ReactiveKernels")
+    return (lambda l: re.sub(rf"(?<![\w.~/-]){re.escape(home)}/", "<checkout>/", l)) if home and home != folder(loaded) else lambda l: l
 KINDS = ("passed", "failed", "error", "broken")
 def counts(path):
     found, n = collections.defaultdict(collections.Counter), 0
@@ -52,9 +57,9 @@ def read(side, name):
     elif n == 0 or n != int(ends[0][0]) or sum(c["failed"] + c["error"] for c in sets.values()) != int(ends[0][1]): why.append(f"the counts of the test sets do not fit the end: {n} sets, not {ends[0][0]}, or another number of failed checks than {ends[0][1]}")
     if len(loaded) != 1: why.append(f"{len(loaded)} lines of what was loaded")
     elif not whole: why.append(f"what was loaded is not complete: '{loaded[0][:120]}'")
-    at = collections.Counter(); where = collections.Counter()
+    at = collections.Counter(); where = collections.Counter(); same = own_folder(whole[2] if whole else "")
     for l in (text(f"{base}.log.at") or "").split("\n"):
-        m = re.fullmatch(re.escape(f"{file}.jl") + r"\t([^\t]*)\t(.*) \((\d+) times\)", l)
+        m = re.fullmatch(re.escape(f"{file}.jl") + r"\t([^\t]*)\t(.*) \((\d+) times\)", same(l))
         if m: at[m[1], m[2]] += int(m[3]); where[m[1]] += int(m[3])
     return dict(ran=True, why=why, red=red, at=at, where=where, named=sum(at.values()), sets=ends[0][1] if ends else "none", counts=sets, library=library[0] if library else None, enzyme=whole[1] if whole else "none", core=whole[2] if whole else "none")
 if args[0] == "--red":

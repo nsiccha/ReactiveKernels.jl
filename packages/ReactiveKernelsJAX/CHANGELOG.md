@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.66
+## 0.1.67
 
 - On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
   two or more axes must have the extents of the slice in the same order, apart from last axes of
@@ -8,6 +8,30 @@
   so does the module. Before, it filled the slice. On earlier versions nothing changes.
 - On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
   before it computes `v`, as Julia does from 1.14 on.
+
+## 0.1.66
+
+- **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the
+  others, as in `z = plate(a, b) do x, y; x .+ y[1]; end` with one row in `a` and three in
+  `b`. If the cells took their rows from the argument with one entry, `reduce(vcat, z)`
+  had the entries of the first cell only, and its sum and gradient were wrong without an
+  error. A later plate over `z` stopped with an error about sizes. Beside an argument with a
+  row for every cell, it read the entries of the first cell in all of them, without an error.
+  A plate with cells `vcat(x, y)` where one of the two repeats stopped too. The same faults
+  are gone where such rows are selected with `z[k]`, or one selected row stands beside
+  several entries. Modules whose plate arguments all have the same number of entries compute
+  what they did. Export the others again.
+- **Fixed, wrong values:** a sum over the entries of each row, as in
+  `plate(a, p) do x, t; sum(plate(e -> e * t, x)); end`, now raises an error if `a` has two rows
+  and `p` three entries, as Julia does. With padded rows, which are the default, the module
+  gave a number for more entries than rows and `NaN` for fewer.
+- **Fixed:** the derivative of `sqrt` at 0 is 0, as in native Julia, also in `sqrt.(x)`.
+  It was infinite, so a scale such as `s * sqrt(1 - rho^2)` at `rho = 1` made the whole
+  gradient `NaN`. The value does not change, and `sqrt(-0.0)` is still `-0.0`. The slope of
+  `x^0.5` at 0 stays infinite, as in Julia. Export a module again to have this.
+- **Fixed:** the second derivative of `besseli(n, x)` and `besselix(n, x)` was `NaN` near
+  `x = 0` for some orders `n`. All derivatives in `x` now come from the recurrence of the
+  function.
 
 ## 0.1.65
 

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.518
+## 0.2.519
 
 - On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
   operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
@@ -41,6 +41,40 @@ are recorded in the git history only.
   their linear range.
 - On Julia 1.14, measuring the test coverage of this package again leaves its kernels as they are. Julia
   took the calls that the package generates for lines of it, and no longer proved them free of effects.
+
+## 0.2.518
+
+- **Fixed** a wrong sum from a weighted least-squares fit with bound data.
+  Squaring a residual before dividing by a small scale could lose the whole
+  sum. A large constant that cancels the square in each cell could leave a
+  spurious remainder. These calls now evaluate the rows, as do calls where
+  the multiplier for the reverse pass goes out of range. Recompute affected
+  values and gradients with the new version.
+  A fit without groups takes 89 more instructions for a value, whatever
+  the number of rows (383 instead of 294 for 256 rows on Julia 1.10.12),
+  and about 140 more for a gradient, which is about 10 %. This was counted
+  against 0.2.484. Since 0.2.501 a fit with separate coefficients is
+  computed differently, so the totals have changed; they were not counted
+  again. The fits with 4 and 16 groups that were counted cost the same.
+- **Fixed** wrong sums and gradients of Gaussian totals prepared with
+  bound integer data, where a coefficient or offset can wrap. Recheck
+  earlier results of such totals. For example, with
+  `d = Int64(1) << 61`, a fit for `(b / (d * 4)) .* u` used the opposite
+  sign because it multiplied by `4.0`. Binding now preserves the integer
+  product and the initial sum in `d + e + b`. In `(b + d) * e` and
+  `muladd(d, e, b)` with `b::Float64`, binding now multiplies in
+  floating point even when both `d` and `e` are integers.
+  For a single live integer in `(b + d) * e`, each call checks the
+  sum and product in their promoted types. A call that would wrap
+  uses the original rows. Gathered integers and expressions with
+  several live operands can use the rows even for small values.
+  This costs more, also where nothing wraps, and the cost grows with the
+  number of rows. In one example with a gathered `Int8` input and 4,480
+  rows, on Julia 1.12.7 a value took about 100 times as many instructions
+  as before, and a value with its gradient about 14 times as many. These
+  checks do not affect floating-point inputs.
+  A product of an integer matrix with a live integer vector is not
+  checked yet, so it can still give a wrong sum if it wraps.
 
 ## 0.2.517
 
