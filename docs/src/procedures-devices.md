@@ -41,6 +41,7 @@ results[1]
 - An array's last axis indexes items. Here each column holds a position and each item has its own step count.
 - All items share plain numbers and arrays marked `Shared`, even inside tuples. An item copies a shared array only if a branch or loop reassigns its name or a step writes to it.
 - Pass tuples as tuples of arrays, preserving any field names.
+- Code that [compares arrays](procedures-comparing-arrays.md) gets Julia's answer, or the call fails.
 
 `failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 
@@ -56,23 +57,9 @@ On the CPU without a backend, `rows::Vector{@NamedTuple{a::Float64, b::Vector{Fl
 
 On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
 
-## Code that compares arrays
-
-A method copies each ordinary input. Code that it calls can still ask whether two arrays are one (`a === b`) or share memory (`Base.mightalias(a, b)`): it gets Julia's answer, or the call fails before its first step.
-
-- One array given for two inputs stays one array, unless a step writes to it or a branch or loop reassigns its name.
-- Two `Shared` inputs are compared as they are. One given as `Shared` and once more as an ordinary input is refused.
-- A call is refused if the code would get another answer: for an ordinary input that the code also captures, names as a global or has in its data, for a list with one array twice, and for the array that a `DeviceGradient` differentiates. Two arrays in the same memory, as an array and its `reshape`, are refused only if the code asks about memory.
-- Code that captures or names an array and also gets it as `Shared` compares the two on Julia's own arrays. So the method allocates, and a graphics card refuses it.
-- A `Shared` input that a branch or loop can give another name is copied for each slot, if the code could compare the two.
-- A `cut_at` method keeps each array that it assigns in a place of its own between its calls. If code compares two such arrays, as after `y = x`, and they are one array when a slot stops for a call, that slot fails. Use `Copy`, or do not cut the method.
-- To avoid a refusal, pass a separate `copy`, pass both constants as `Shared`, or let the code get the array only as an argument.
-- Code that compares no arrays takes any of these. Its source and that of your functions which it calls are searched for `===`, `!==`, `objectid`, `IdDict`, `mightalias`, `dataids` and `pointer`, in every branch. A question inside a Julia function that gets the arrays is not seen.
-- Two empty arrays can count as one. So can an array and what a step makes of it with `vec(reshape(a, :, 1))`.
-
 ## How much storage
 
-An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for the loops of a method and for a `for` or `while` in the code of a kernel. So measure with a few passes, at least two, and run any number of them. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
+An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for loops of a method and in a kernel's code. So measure with at least two passes, then run any number. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
 
 `storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
 

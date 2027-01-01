@@ -18,6 +18,7 @@ const SITE_PAGES = [
         "Methods as structured forms" => "procedures.md",
         "Cut methods and batches" => "procedure-drivers.md",
         "Methods for many items at once" => "procedures-devices.md",
+        "Methods whose code compares arrays" => "procedures-comparing-arrays.md",
         "Factorizations that report failure" => "dense-linear-algebra.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",

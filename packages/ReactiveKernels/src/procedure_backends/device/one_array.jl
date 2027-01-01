@@ -56,11 +56,15 @@ struct _CopiedInputs{I} end
 struct _ComparedInputs{I,J,Memory,Loaded,Active}
     names::Tuple{Symbol,Symbol}
 end
-# The input at `I` with arrays that the callee holds. With `AsGiven`, the callee gets a `Shared` array as it is.
-struct _ComparedHeld{I,Memory,AsGiven}
+# The input at `I` with arrays that the callee holds (`_Comparison`). With `AsGiven`, the callee gets a `Shared` array
+# as it is. The arrays have their types, so that a launch that checks them allocates nothing.
+struct _ComparedWithHeld{I,Memory,AsGiven,Objects,A<:Tuple,F<:Tuple}
     name::Symbol
-    with::_Comparison
+    arrays::A
+    by_functions::F
 end
+_ComparedWithHeld{I,Memory,AsGiven,Objects}(name, arrays::A, by_functions::F) where {I,Memory,AsGiven,Objects,A<:Tuple,F<:Tuple} =
+    _ComparedWithHeld{I,Memory,AsGiven,Objects,A,F}(name, arrays, by_functions)
 # The arrays in the input at `I` with each other.
 struct _ComparedWithin{I,Memory}
     name::Symbol
@@ -96,14 +100,14 @@ function _compared(p::Procedure, externals, forms; sliced = (), updated = _updat
         memory, gradient, with_a_rule = question.memory, _takes_gradient(form), _rule_arrays(form) !== nothing
         reach = [reaching(s, a) for a in eachindex(s.inputs)]
         gradient && !with_a_rule && first(s.inputs) in s.inputs[2:end] && push!(checks, _ComparedAlways(first(s.inputs)))
-        # `Shared` or not, the derivative is taken in a copy.
-        of_a_copy = _Comparison(true, memory, question.arrays, question.arrays)
+        held, by_functions = Tuple(question.arrays), Tuple(question.by_functions)
         for (a, from) in enumerate(reach), i in from
             active = gradient && a == 1
             is_array(i) && type_of(p, p.inputs[i]) <: AbstractArray{<:Number} || push!(checks, _ComparedWithin{i,memory}(p.inputs[i]))
             # These are refused with a rule whatever its density asks (rule_inputs.jl), but for `Shared` ones.
             with_a_rule && isempty(copied) && continue
-            isempty(question.arrays) || push!(checks, _ComparedHeld{i,memory,!active && _gets_as_given(form)}(p.inputs[i], active ? of_a_copy : question))
+            # `Shared` or not, the derivative is taken in a copy.
+            isempty(held) || push!(checks, _ComparedWithHeld{i,memory,!active && _gets_as_given(form),active || question.objects}(p.inputs[i], held, active ? held : by_functions))
             for b in a+1:length(reach), j in reach[b]
                 (i == j || !question.objects && any(k -> isbitstype(type_of(p, p.inputs[k])), (i, j))) && continue
                 # What a gradient is taken in is another array for its density than its constants.
@@ -237,13 +241,13 @@ end
         !Active && _is_shared(a) && _is_shared(b) || _would_differ(a, b, Val(Memory), slots) && _cannot_keep(c.names)
     end
 end
-@inline function _check_one(c::_ComparedHeld{I,Memory,AsGiven}, inputs, slots, later) where {I,Memory,AsGiven}
+@inline function _check_one(c::_ComparedWithHeld{I,Memory,AsGiven,Objects}, inputs, slots, later) where {I,Memory,AsGiven,Objects}
     _each_pair(_arrays_given(inputs[I]), (nothing,)) do a, _
         # Where a `Shared` array is another object in the slot, it still says which memory it reads.
-        _is_shared(a) && (AsGiven || !c.with.objects) && return
+        _is_shared(a) && (AsGiven || !Objects) && return
         # A kernel gets its data and a `Shared` input in the same form.
-        for same_type in (_is_shared(a) ? c.with.by_functions : c.with.arrays)
-            _would_meet(a, same_type, Val(Memory), slots)::Bool && (_is_shared(a) ? _as_given_to_julia(later, c.name) : _cannot_keep((c.name,)))
+        _with_each(a, _is_shared(a) ? c.by_functions : c.arrays) do a, same_type
+            _would_meet(a, same_type, Val(Memory), slots) && (_is_shared(a) ? _as_given_to_julia(later, c.name) : _cannot_keep((c.name,)))
         end
     end
 end
@@ -274,22 +278,30 @@ end
 # Whether code that compares the two in a slot, or an array in one with one in the other, would get another
 # answer for copies of them.
 @inline _would_differ(a::_GivenArray{<:Any,false}, b::_GivenArray{<:Any,false}, memory, slots) = _would_differ(a.array, b.array, memory)
-@inline _would_differ(a::_GivenArray, b::_GivenArray, memory, slots) = a.array === b.array || _can_differ(a.array, b.array, memory) &&
+@inline _would_differ(a::_GivenArray, b::_GivenArray, memory, slots) = a.array === b.array || _can_differ(a, b, memory) &&
     any(slot -> _would_differ(_part(a, slot), _part(b, slot), memory), 1:slots)
 @inline _would_differ(a, b, ::Val{true}) = _holds_one(a, b) || _one_memory(a, b)
 @inline _would_differ(a, b, ::Val{false}) = _holds_one(a, b)
-# The parts of two arrays of numbers are no objects that the caller has.
 const _Numbers = AbstractArray{<:Number}
-@inline _can_differ(a, b, memory) = true
-@inline _can_differ(a::_Numbers, b::_Numbers, ::Val{false}) = false
-@inline _can_differ(a::_Numbers, b::_Numbers, ::Val{true}) = _one_memory(a, b)
+# The part that a slot has of an array of numbers is no object that the caller has.
+@inline _can_differ(a, b, ::Val{false}) = !(_is_sliced_numbers(a) || _is_sliced_numbers(b))
+@inline _can_differ(a, b, ::Val{true}) = !(_is_sliced_numbers(a) || _is_sliced_numbers(b)) || _one_memory(a.array, b.array)
+@inline _is_sliced_numbers(a) = false
+@inline _is_sliced_numbers(a::_GivenArray{<:Any,true,<:_Numbers}) = true
 @inline _part(a::_GivenArray{<:Any,false}, slot) = a.array
 @inline _part(a::_GivenArray{<:Any,true,<:_Numbers}, slot) = selectdim(a.array, ndims(a.array), slot)
 @inline _part(a::_GivenArray{<:Any,true}, slot) = a.array[slot]
 @inline _holds_one(a, b) = a === b
-@inline _holds_one(a::AbstractArray{<:AbstractArray}, b::_Numbers) = any(x -> _holds_one(x, b), a)
-@inline _holds_one(a::_Numbers, b::AbstractArray{<:AbstractArray}) = _holds_one(b, a)
-@inline _holds_one(a::AbstractArray{<:AbstractArray}, b::AbstractArray{<:AbstractArray}) = a === b || any(x -> _holds_one(x, b), a)
+_holds_one(a::AbstractArray{<:AbstractArray}, b::_Numbers) = _in_a_list(a, b)
+_holds_one(a::_Numbers, b::AbstractArray{<:AbstractArray}) = _in_a_list(b, a)
+_holds_one(a::AbstractArray{<:AbstractArray}, b::AbstractArray{<:AbstractArray}) = a === b || _in_a_list(a, b)
+# A list without a type for its arrays, as a kernel holds its data in, is no reason to allocate.
+function _in_a_list(list, b)
+    for x in list
+        _holds_one(x, b)::Bool && return true
+    end
+    false
+end
 # Whether a list has one array in two places, or with `Memory` two that share memory. A range is the same
 # one wherever its numbers are.
 @inline _has_twice(a::_GivenArray{<:Any,<:Any,<:_Numbers}, memory, slots) = false

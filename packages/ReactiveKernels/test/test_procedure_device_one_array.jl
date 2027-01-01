@@ -50,6 +50,7 @@ native(f::KernelCallee) = f.prepared
 native(f::DeviceGradient) = (args...) -> f.density(args..., f.data...)
 native(f) = f
 plain(x) = x isa Shared ? PD._before_packing(x.array) : x
+@noinline launched(m::M, numbers, results::R, inputs::I) where {M,R,I} = @allocated launch!(m, numbers, results, inputs)
 # At the first call as at the next, and then without an allocation where `free`.
 @noinline bytes(m::F, args::A) where {F,A} = @allocated m(args...)
 function gives(m, f, args...; free = false)
@@ -152,7 +153,7 @@ names_one(q, d, y) = (d === named ? 2.0 : 3.0) * (Base.mightalias(y, named) ? 5.
     for f in (names_one, captures, DeviceGradient(names_one), DeviceGradient(captures))
         m = single(f, q, d, d)
         refused(m, q, named, d)
-        gives(m, f, q, d, copy(d))
+        gives(m, f, q, d, copy(d); free = true)
         # Julia's code gets a `Shared` one as it is, so this runs on Julia's own arrays from the start.
         steps[] = 0
         @test value(m(q, Shared(named), d)) == native(f)(q, named, d)
@@ -171,6 +172,21 @@ names_one(q, d, y) = (d === named ? 2.0 : 3.0) * (Base.mightalias(y, named) ? 5.
     end
     for f in (names_one, DeviceGradient(names_one))
         refused(single(f, q, d, d), q, d, named)
+    end
+    # Also for several slots, a later launch checks the inputs without an allocation. A kernel has its data in
+    # a list like this one, which does not say what its arrays are.
+    from_list = let held = AbstractArray[named, [1, 2]]; (q, d, y) -> (d === held[1] ? 2.0 : 3.0) * sum(q); end
+    for f in (names_one, captures, from_list)
+        m = single(f, q, d, d)
+        gives(m, f, q, d, d; free = true)
+        refused(m, q, named, d)
+        p, inputs = procedure(V, V, V), ([q q], [d d], [d 2d])
+        m = prepare_device(p, 2; storage = storage_needed(p, q, d, d; externals = bound(f)), externals = bound(f))
+        numbers, results = fill(-1, 2), (fill(NaN, 2),)
+        launch!(m, numbers, results, inputs)
+        launched(m, numbers, results, inputs)
+        @test launched(m, numbers, results, inputs) == 0
+        @test numbers == [0, 0] && only(results) == fill(native(f)(q, d, d), 2)
     end
 end
 
