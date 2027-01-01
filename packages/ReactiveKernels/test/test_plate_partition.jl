@@ -1385,6 +1385,35 @@ end
     end
 end
 
+@kernel _pp_stored_weights(u::Vector{Float64}, w::Vector{Float64}, subject::Vector{Int}) = begin
+    z = sqrt.(exp.(u))
+    v::Vector{Float64} = 2 .* w
+    dens = plate(z[subject], v) do a, b
+        a * b
+    end
+    return dens
+end
+
+@testset "a plan shares the stored arrays, from a spec as from a kernel" begin
+    u, w, subject = [0.1, 0.2, 0.3], [1.0, 2.0, 3.0, 4.0, 5.0], [1, 1, 2, 3, 3]
+    spec = plate_partition(_pp_stored_weights, :dens; by = :subject, index = :label, plan = :plan)
+    have, bound = (:u, :w, :subject, :label, :plan), (; w, subject)
+    expected = prepare(_pp_stored_weights)(u, w, subject)
+    own_rows((tables, rows)) = all(i -> tables[i][1] === rows[i], eachindex(tables))
+    # With a stored array as a second result, the plan is still a plan.
+    for want in (:partition_total, (:partition_total, :v))
+        planner = partition_plan_kernel(spec; have, want, bound)
+        k = prepare(spec; have, want, bound, exemplars = (u, 1, nothing))
+        for f in (planner, partition_plan_kernel(k))
+            p, again = f(u, 1, nothing), f(u, 1, nothing)
+            @test all(own_rows, p.partition_labels)
+            @test p.partition_labels[1][2][1] === again.partition_labels[1][2][1]
+            @test first(k(u, 1, p)) ≈ sum(expected[subject .== 1])
+            @test_throws "differ from the plan's labels" k(u, 2, p)
+        end
+    end
+end
+
 @kernel _pp_runtime_keys(u::AbstractVector{Float64}, subject::AbstractVector{Int}) = begin
     dens = plate(u) do x
         x^2
