@@ -40,6 +40,15 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVecOrMat{<:I
     end
     out
 end
+# The entries of a part that is read at `Base.IdentityUnitRange(2:3)` are its entries 2 and 3. The
+# loops below count from 1, and get a view that does too. Any other array is handed on as it is.
+# The first method names the types that JavaScript has, which cannot ask for `axes` there.
+const OrdinaryIndex = Union{Integer,Base.OneTo,UnitRange,StepRange,Base.Slice{<:Base.OneTo},Array{<:Integer}}
+const OrdinaryView = SubArray{<:Any,<:Any,<:Any,<:Tuple{Vararg{OrdinaryIndex}}}
+@inline numbered_from_1(c::Union{Number,Array,Base.OneTo,UnitRange,StepRange,OrdinaryView,Base.ReshapedArray}) = c
+@inline numbered_from_1(c) = numbered_from_1(c, axes(c))
+@inline numbered_from_1(c, ::Tuple{Vararg{Base.OneTo}}) = c
+@inline numbered_from_1(c, own) = view(c, map(r -> first(r):last(r), own)...)
 # What was read as `out[i, j]`: a row, a column or a block. (`:` is a function, and Julia compiles
 # a method for one that is only handed on where its type has a name.)
 function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
@@ -47,6 +56,7 @@ function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
     checkbounds(out, rows, columns)
     n = length(rows)
     c isa Number || length(c) == n * length(columns) || sizes_differ(c, view(out, rows, columns))
+    rows, c = numbered_from_1(rows), numbered_from_1(c)
     for (before, column) in enumerate(columns)
         @inbounds for k in 1:n
             out[rows[k], column] += c isa Number ? c : c[n*(before-1)+k]
@@ -59,6 +69,7 @@ function add_at!(out::AbstractMatrix, c, ::Colon, j::Integer)
     n = size(out, 1)
     c isa Number || length(c) == n || sizes_differ(out, c)
     n == 0 || out[n, j]
+    c = numbered_from_1(c)
     @inbounds for i in 1:n
         out[i, j] += c isa Number ? c : c[i]
     end
@@ -68,6 +79,7 @@ function add_at!(out::AbstractMatrix, c, i::Integer, ::Colon)
     n = size(out, 2)
     c isa Number || length(c) == n || sizes_differ(out, c)
     n == 0 || out[i, n]
+    c = numbered_from_1(c)
     @inbounds for j in 1:n
         out[i, j] += c isa Number ? c : c[j]
     end

@@ -138,11 +138,13 @@ end
         @test square == A
         # Julia's own errors.
         thrown(f) = try f() catch e; e end
+        # On Julia 1.12 the text of a `DimensionMismatch` is a `LazyString`, and two equal ones are not `==`.
+        kind_and_text(e) = (typeof(e), sprint(showerror, e))
         singular = LowerTriangular([1.0 0 0; 1 0 0; 1 1 1])
         for (M, r) in ((L, [1.0, 2.0]), (singular, b))
             expected = thrown(() -> M \ r)
             @test expected isa Exception
-            @test thrown(() -> triangular_apply!(similar(r), \, M, r)) == expected
+            @test kind_and_text(thrown(() -> triangular_apply!(similar(r), \, M, r))) == kind_and_text(expected)
         end
     end
 

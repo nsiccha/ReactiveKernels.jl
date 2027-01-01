@@ -362,11 +362,17 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         T = atom_type(b, x)
         own = of_an_own_reduction!(() -> lower!(b, s, args[1]), b, sum, ref, g, x)
         own === nothing || return own
+        # Mapping into an ordinary array first changes the order in which Julia adds the entries.
+        if g === identity && keeps_zeros(T) && is_active(b, x)
+            refuse_an_own_method(b, identity, Any[eltype(T)])
+            stored = sum_of_stored!(b, x)
+            return stored === nothing ? apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false) : stored
+        end
         x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         # Julia calls `f` for each entry, also of a range whose `f.(x)` is a range.
         entries = apply!(b, g, gref, entries_of_ranges!(b, g, Any[x], Type[T]), true)
-        # `abs2.(S)` of a `Symmetric` is a `Matrix`, for which the author can have a `mapreduce` that Julia's `sum(abs2, S)` does not run. Over data that call stays.
+        # `abs2.(S)` of a `Symmetric` is a `Matrix` up to Julia 1.13, for which the author can have a `mapreduce` that Julia's `sum(abs2, S)` does not run. Over data that call stays.
         !is_active(b, x) && (own_fold(b, sum, typeof(identity), entries) !== nothing || has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, entries)])) &&
             return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         added = for_a_sum!(b, entries)

@@ -48,6 +48,13 @@ end
 loops(ex) = ex isa Expr ?
     [ex.head === :for ? Any[ex] : Any[]; (l for a in ex.args for l in loops(a))...] : Any[]
 
+@testset "the loop that `@simd` expands to has one iteration" begin
+    # From Julia 1.13 on `@simd` gives the block. The passes over a plate's program
+    # read the assignment, before the program is compiled.
+    expanded = ReactiveKernels._simd_loop(:(for i in r; s += i; end))
+    @test Meta.isexpr(only(loops(expanded)).args[1], :(=), 2)
+end
+
 @testset "loop iterations of a compiled program" begin
     one = :((constants, callables, q, w) -> begin
         s = 0.0

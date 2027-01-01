@@ -316,6 +316,47 @@ end
     end
 end
 
+# One array twice in a tuple is one array in Julia, so a helper that writes into one entry reads
+# the new values in the other. The step's own value stays as it was.
+@kernel one_twice(q::V) = begin; n::V = q .* 3.0; pair = (n, n); return pair; end
+@kernel one_twice_named(q::V) = begin; n::V = q .* 3.0; pair = (; a = n, b = n); return pair; end
+@kernel one_twice_stored(q::V, y0::V) = begin
+    w::V = exp.(y0)
+    yes::Tuple{Bool,Bool} = (q[1] > 0, q[2] > 0)
+    pair = ifelse.(yes, (w, w), (w, w))
+end
+@kernel two_alike(q::V) = begin; n::V = q .* 3.0; m::V = q .* 3.0; pair = (n, m); return pair; end
+@kernel one_view_twice(q::V) = begin; n::V = q .* 3.0; part = view(n, 1:2); pair = (part, part); return pair; end
+@kernel one_reshaped(q::V) = begin; n::V = q .* 3.0; pair = (n, reshape(n, length(q))); return pair; end
+@kernel none_twice(q::V) = begin; n::V = q[q .> 1e9]; pair = (n, n); return pair; end
+@kernel one_alone(q::V) = begin; n::V = q .* 3.0; return n; end
+@traceable pair_of(n) = (n, n)
+@traceable function write_first!(pair); pair[1][1] = 7.0; pair[2][1]; end
+@traceable function fill_first!(pair); pair[1] .= 7.0; sum(pair[2]); end
+@testset "a helper writes into a tuple that holds one array twice" begin
+    q = [1.0 2.0; 0.5 4.0; 2.0 8.0]
+    stored = KernelCallee(one_twice_stored; have = (:q,), want = :pair, bound = (; y0 = [0.5, 1.5, 0.25]))
+    helped = [Call(:n, KernelCallee(one_alone), :q), Call(:pair, FunctionCallee(:pair_of, pair_of), (:n,))]
+    from(k) = [Call(:pair, k isa KernelCallee ? k : KernelCallee(k), :q)]
+    for (body, written, filled) in ((from(one_twice), 7.0, 21.0), (from(one_twice_named), 7.0, 21.0), (helped, 7.0, 21.0), (from(stored), 7.0, 21.0),
+                                    (from(one_view_twice), 7.0, 14.0), (from(two_alike), nothing, nothing), (from(none_twice), nothing, 0.0))
+        for (helper, value) in ((write_first!, written), (fill_first!, filled))
+            # No first entry to write where there are none.
+            helper === write_first! && filled === 0.0 && continue
+            p = Procedure(:twice; inputs = [:q => V], outputs = (:s, :kept), types = (; s = Float64, kept = Float64),
+                body = [body; Call(:s, FunctionCallee(:helper, helper), (:pair,)); Call(:kept, FunctionCallee(:total, pair -> sum(pair[1]) + sum(pair[2])), (:pair,))])
+            check(p, 2, (q,))
+            value === nothing || @test interpret(p, q[:, 1]).s == value
+        end
+    end
+    # A reshape to the size that the array has is the same entries. Compared with Julia: the
+    # interpreter copies the two arrays apart.
+    p = Procedure(:reshaped; inputs = [:q => V], outputs = (:s,), types = (; s = Float64),
+        body = [Call(:pair, KernelCallee(one_reshaped), :q), Call(:s, FunctionCallee(:write_first!, write_first!), (:pair,))])
+    n = 3.0 .* q[:, 1]
+    @test only(Tuple(prepare_nonallocating(p)(q[:, 1]))) == write_first!((n, reshape(n, length(n)))) == 7.0
+end
+
 @testset "a division by an exponential" begin
     p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
         body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])

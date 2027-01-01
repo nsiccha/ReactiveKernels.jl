@@ -608,6 +608,12 @@ end
     end
 end
 
+# What a slot holds for a step whose first result is no plain array but a
+# `Diagonal`, a triangular or sparse matrix, a range or the like. Filled again, a
+# dense copy would reach the later statements as a `Matrix` or a `Vector`, and
+# they could take another method. Such a step makes its result anew in every call.
+struct _ADNoBuffer end
+
 @inline function _ad_na_plate_loop!(
         slot::Base.RefValue, kernel, ::Val{A}, args...) where {A}
     wrapped = _authored_plate_arguments(Val(A), args...)
@@ -670,8 +676,8 @@ end
 # destination's memory at other places, and then the result is a new array
 # (`_ad_na_shares_operand`); the guard and the allocating fallback mirror the
 # extension's `apply!!` exactly.
-@inline function _ad_na_materialize_loop!(
-        slot::Base.RefValue, bc::Base.Broadcast.Broadcasted)
+@inline function _ad_na_materialize_loop!(slot::Base.RefValue,
+        bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle})
     cache = slot[]
     instantiated = Base.Broadcast.instantiate(bc)
     if cache isa AbstractArray &&
@@ -704,6 +710,18 @@ end
     end
     return Base.@noinline Base.Broadcast.materialize(bc)
 end
+# With another style than Julia's for plain arrays, Base decides in every call
+# what the result is: `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a
+# `Diagonal` for `c = 0.0`. The array of an earlier call cannot stand for it.
+# A method of its own: a test of the style in the loop above ran in every call
+# of the differentiated program and made the type it compares with each time.
+@inline _ad_na_materialize_loop!(slot::Base.RefValue, bc::Base.Broadcast.Broadcasted) =
+    Base.@noinline Base.Broadcast.materialize(bc)
+# A slot that never had a buffer. There is no filling arm here that could stand in
+# for the new array, so nothing is refused (`_ad_refuse_new_array`).
+@inline _ad_na_materialize_loop!(slot::Base.RefValue{_ADNoBuffer},
+        bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
+    Base.@noinline Base.Broadcast.materialize(bc)
 
 # Set by the Enzyme extension at load time. An affected derivative can lose
 # the allocating arm above and fill the stored array even when it cannot
@@ -1151,7 +1169,7 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
                 # The step's seeded value, appended to the constants table.
                 push!(slots.elided, step)
                 push!(fold_values,
-                      _ADFoldedStep(step, _ad_na_seed_value(caches[step], step, ops[step])))
+                      _ADFoldedStep(step, _ad_na_folded_value(caches[step], step, ops[step])))
                 slot = length(constants) + length(fold_values)
                 return Expr(:ref, _CONSTANTS_ARG, slot), false, true
             end
@@ -1420,6 +1438,16 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
     op === _owned_copy ? _owned_part(seeded) : _ad_na_owned_seed(seeded)
 end
 
+# The value of a step that no derivative reaches. Later statements read it in
+# place of the step's result, so it keeps the type of that result. A view is
+# copied to a plain array, as a bound one is (`_ad_kernel_call`).
+Base.@nospecializeinfer function _ad_na_folded_value(@nospecialize(slot::Base.RefValue),
+        step::Int, @nospecialize(op))
+    seeded = slot[]
+    seeded isa AbstractArray && !(seeded isa Union{_ADBufferArray,SubArray}) ? _owned_part(seeded) :
+        _ad_na_seed_value(slot, step, op)
+end
+
 # Keep the primal's array type when copying and renewing a buffer. In
 # particular, collect(::BitArray) would change dispatch on a comparison
 # mask, even though its axes and element type stay the same.
@@ -1430,7 +1458,8 @@ const _ADBufferArray = Union{Array,BitArray}
 # program's slots hold.
 _ad_na_owned_seed(@nospecialize(x)) = x
 _ad_na_owned_seed(x::_ADBufferArray) = copy(x)
-_ad_na_owned_seed(x::AbstractArray) = collect(x)
+_ad_na_owned_seed(@nospecialize(x::AbstractArray)) = _ADNoBuffer()
+_ad_na_owned_seed(x::SubArray) = collect(x)
 _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
     LinearAlgebra.LowerTriangular(copy(parent(x)))
@@ -2104,7 +2133,7 @@ end
 function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram, expanded)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
     ad_caches = _ad_na_caches(kernel, program.cache_plan, expanded)
-    fold_values = Any[_ad_na_seed_value(caches[step], step, ops[step])
+    fold_values = Any[_ad_na_folded_value(caches[step], step, ops[step])
                       for step in program.folded]
     ad_constants = isempty(fold_values) ? constants : (constants..., fold_values...)
     program.f, ad_caches, ad_constants, ops, program.stmts, program
