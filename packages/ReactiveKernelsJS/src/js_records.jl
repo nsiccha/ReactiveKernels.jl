@@ -76,6 +76,11 @@ function _js_record_call(ir, f, args, T)
             _js_flush!(ir)
             return first(_js_inline!(ir.fn, f, args, "value"))
         end
+        # From Julia 1.14 on the indices come one by one.
+        if VERSION >= v"1.14-" && f === Base._throw_boundserror_indices && length(args) >= 2
+            f, indices = Base.throw_boundserror, Any[args[2:end]...]
+            args = Any[args[1], _JsTuple(indices, Tuple{(_js_type(a) for a in indices)...})]
+        end
         if f === Base.throw_boundserror && length(args) == 2 &&
            _js_type(args[1]) <: AbstractArray && _js_type(args[2]) <: Tuple
             dims = _js_call!(ir, size, Any[args[1]], NTuple{ndims(_js_type(args[1])),Int})

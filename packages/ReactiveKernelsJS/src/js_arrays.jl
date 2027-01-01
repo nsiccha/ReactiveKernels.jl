@@ -84,7 +84,13 @@ function _rk_array_isequal(a, b, depth, matrix) {
   }
   return true;
 }""", [:_rk_ncols]),
-    :_rk_newshape => ("""
+    # From 1.14 on Julia refuses a negative extent first, also for a view.
+    :_rk_newshape => (VERSION >= v"1.14-" ? """
+function _rk_newshape(length, rows, cols) {
+  if (rows < 0 || cols < 0) throw new JuliaError("ArgumentError", "invalid Array dimensions");
+  if (rows * cols !== length)
+    throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
+}""" : """
 function _rk_newshape(length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
     throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
