@@ -28,37 +28,12 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
-In a `for` loop over `eachindex(y)`, preparation can compute `log(y[i])`
-once for each observation. Each call then reads those numbers from an array.
-
-```@example binding
-@kernel lognormal_loop(y::Vector{Float64}, m::Float64) = begin
-    lp::Float64 = begin
-        total = 0.0
-        for i in eachindex(y)
-            total -= (log(y[i]) - m)^2 / 2
-        end
-        total
-    end
-end
-fixed_loop = prepare(lognormal_loop; bound=(; y=x), want=:lp)
-fixed_loop(0.5) ≈ prepare(lognormal_loop; want=:lp)(x, 0.5)
-```
-
-The array costs one number per observation, even for a loop in a branch
-that no call takes. If a term throws during preparation, it stays in the
-loop so the call reaches it only when the original loop would. A condition
-inside the loop that depends on a parameter also keeps the terms it guards
-in the loop. The last digits of a sum can change with the order of addition.
-
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
 that step. A scan with zero steps can still return normally.
 
-If a block contains a macro such as `@inbounds`, a generator expression,
-a local function or a `try`, ReactiveKernels keeps the whole block in a
-Julia closure to preserve its scoping rules. Work inside that block can
-repeat even when its inputs are bound.
+Loops, branches and blocks with bound data have
+[a page of their own](bound-loops-and-branches.md).
 
 ## Rebinding
 

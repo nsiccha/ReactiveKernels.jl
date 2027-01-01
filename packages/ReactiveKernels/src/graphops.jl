@@ -498,8 +498,15 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     # none, not an enclosing preparation's.
     _with_partial_exemplars(exemplars) do
         _with_row_groups() do
-            _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
-                                  _data_cache, exemplars, nonallocating)
+            on_error === nothing && return _prepare_bound_entry!(cache, g, have, want, passes,
+                ports, data, key, on_error, _data_cache, exemplars, nonallocating)
+            # The operations are the twins without throws, and their sources still have them.
+            # The rest of the plan is prepared without the policy, so this says it there too,
+            # as `_prepare_plan` does.
+            task_local_storage(_INLINE_SOURCES_OFF, true) do
+                _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
+                                      _data_cache, exemplars, nonallocating)
+            end
         end
     end
 end
