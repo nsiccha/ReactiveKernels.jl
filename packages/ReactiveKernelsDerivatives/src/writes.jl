@@ -888,7 +888,7 @@ function write_instead!(b::Builder, f, args...)
     refuse_an_own_method(b, f, Any[atom_type(b, a) for a in args])
     # `call!` takes a `sum` of data for one that the author wrote.
     is_one_of(f, (sum, maximum, minimum)) && length(args) == 1 && refuse_an_own_fold(b, f, typeof(identity), only(args))
-    f in ADDING_UP && length(args) == 1 && refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))])
+    f in ADDING_UP && length(args) == 1 && refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))]; scalar_sum = is_scalar_sum(b, f, only(args)))
     write_asked!(b, f, args...)
 end
 """

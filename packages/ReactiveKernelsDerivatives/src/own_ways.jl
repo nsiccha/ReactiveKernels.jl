@@ -260,7 +260,7 @@ function way_among(ways, f, g, types, inner, alone, scalar_sum)
             way.f in RUNNING_OVER || (f === nothing ? way.f in ADDING_UP || way.f in COLLECTING : way.f in ways_of(f)) || continue
         end
         may_run(way, g, types) && is_in_use(way.method) || continue
-        scalar_sum && way.f === similar && similar_for_other_axes(way.method, only(types)) && continue
+        scalar_sum && way.f === similar && similar_for_other_axes(way.method, lies_in(only(types))) && continue
         return way
     end
     nothing
@@ -436,15 +436,18 @@ data in a line of the kernel Julia's own call stays, which runs what the author 
 function refuse_own_ways_inside(b::Builder, f, args)
     f in ADDING_UP && length(args) == 1 || return
     b.forward && !is_active(b, only(args)) && return
-    V = atom_type(b, only(args))
-    refuse_an_own_way(b, f, typeof(identity), Any[V]; scalar_sum = is_scalar_sum(f, V))
+    x = only(args)
+    refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, x)]; scalar_sum = is_scalar_sum(b, f, x))
 end
-is_scalar_sum(f, V) = f === sum && (V === Vector{Float64} || V === Vector{Float32})
+"""
+Whether `f(x)` is the sum of one ordinary vector, or of that vector lying down, which a slope goes through or which the way back
+adds up. Of data on the way there it is not: Julia's own call stays for what the author wrote.
+"""
+is_scalar_sum(b::Builder, f, x) = f === sum && (!b.forward || is_active(b, x)) && lies_in(atom_type(b, x)) in (Vector{Float64}, Vector{Float32})
+"The vector that `v'` and `transpose(v)` hold. Julia's `sum` of them runs over that one."
+lies_in(V) = V <: RowVector && V !== Union{} ? fieldtype(V, :parent) : V
 # The same question for `sum(x)`, before a loop that fills `x` adds it up instead (`sum_in_the_loop!`).
-function may_sum_in_an_own_way(b::Builder, x)
-    V = atom_type(b, x)
-    own_way(b, sum, typeof(identity), Any[V]; scalar_sum = is_active(b, x) && is_scalar_sum(sum, V)) !== nothing
-end
+may_sum_in_an_own_way(b::Builder, x) = own_way(b, sum, typeof(identity), Any[atom_type(b, x)]; scalar_sum = is_scalar_sum(b, sum, x)) !== nothing
 has_an_own_way(b::Builder, f, g, types) = own_way(b, f, g, types) !== nothing
 """
 The type `T` of an object that Julia makes to run over something, such as a `Zip` or a `Filter`, for the function `G`. A
