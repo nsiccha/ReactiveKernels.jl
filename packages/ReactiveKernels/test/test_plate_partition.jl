@@ -1257,12 +1257,12 @@ _pp_plan_contents(x::Base.Broadcast.Extruded) =
         statement = ReactiveKernels._partition_statement_call
         audit(T...) = ReactiveKernels._code_findings(statement, T)
         allocate = ReactiveKernels._plate_similar_output
-        @test isempty(audit(typeof(allocate), Vector{Float64}, Type{Float64},
+        @test isempty(audit(typeof(allocate), Vector{Float64}, Core.Typeof(Float64),
                             typeof(output_axes)))
         @test isempty(audit(typeof(map), typeof(abs2), Vector{Float64}))
         scaled = z -> scale * z
         @test isempty(audit(typeof(map), typeof(scaled), Vector{Float64}))
-        @test separated(typeof(allocate), Vector{Float64}, Type{Float64}, typeof(output_axes))
+        @test separated(typeof(allocate), Vector{Float64}, Core.Typeof(Float64), typeof(output_axes))
         @test separated(typeof(map), typeof(scaled), Vector{Float64})
         y = statement(allocate, x, Float32, output_axes)
         @test y isa Vector{Float32} && length(y) == 3
