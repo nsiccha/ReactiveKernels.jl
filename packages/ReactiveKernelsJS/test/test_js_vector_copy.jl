@@ -167,16 +167,7 @@ function check(spec, types, cases; want = :y)
     check(native, source, cases)
     source
 end
-function check_value(actual, expected::Tuple)
-    # Tuple-valued ports use JavaScript arrays; each numeric leaf retains its
-    # declared Julia type when js_run decodes it.
-    @test actual isa Vector
-    @test length(actual) == length(expected)
-    foreach(check_value, actual, expected)
-end
-# A matrix inside a tuple comes back as its rows.
-check_value(actual::Vector{Any}, expected::Matrix) =
-    @test actual == [expected[i, :] for i in axes(expected, 1)]
+# `js_run` gives a returned tuple its native types too, a matrix inside it included.
 function check_value(actual, expected)
     @test typeof(actual) === typeof(expected)
     @test isequal(actual, expected)

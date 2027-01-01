@@ -243,6 +243,106 @@ total_with(p, x) = p.a * x + p.b
     end
     lp::Float64 = sum(known) * q[1] + sum(known .* q[2])
 end
+# A plate over a tuple has a cell for each entry. As RKPPL writes the priors of several
+# parameters, beside vectors of constants.
+@kernel over_a_tuple(q::V, y::V) = begin
+    ab = (q[1], exp(q[2]))
+    location, scale = [0.5, -1.0], [10.0, 2.0]
+    cells = plate(ab, location, scale) do v, l, d
+        -((v - l) / d)^2 / 2 - log(d)
+    end
+    lp::Float64 = sum(cells) + sum(ab[1] .* y)
+end
+# The same with the type of the constants in the text, as RKPPL has it. The core makes such an
+# array anew in every call, with `prepare_nonallocating` too, so this one stands apart below.
+@kernel beside_typed_constants(q::V, y::V) = begin
+    ab = (q[1], exp(q[2]))
+    location, scale = Float64[0.5, -1.0], Float64[10.0, 2.0]
+    cells = plate(ab, location, scale) do v, l, d
+        -((v - l) / d)^2 / 2 - log(d)
+    end
+    lp::Float64 = sum(cells) + sum(ab[1] .* y)
+end
+@kernel over_a_tuple_alone(q::V, y::V) = begin
+    cells = plate((q[1], q[2] * q[1], 2.0, q[1])) do v
+        v^3 / 2
+    end
+    lp::Float64 = sum(cells) * cells[2] + sum(y)
+end
+# A tuple of data: written here, and one that the call is given.
+@kernel tuple_of_constants(q::V, y::V) = begin
+    m = (0.5, 1.5)
+    cells = plate(q, m) do v, l
+        -(v - l)^2 / 2
+    end
+    lp::Float64 = sum(cells) + sum(y) * q[1]
+end
+@kernel tuple_from_the_call(q::V, t::NTuple{2,Float64}) = begin
+    cells = plate(q, t) do v, l
+        exp(v) * l
+    end
+    lp::Float64 = sum(cells)
+end
+# Each cell decides for itself, so the cells are the passes of a loop.
+@kernel tuple_with_a_branch(q::V, y::V) = begin
+    cells = plate((q[1], -q[2], q[1] * q[2])) do v
+        v > 0 ? log(v) * q[2] : v^2
+    end
+    lp::Float64 = sum(cells) + sum(y)
+end
+# A tuple of data in a cell, which every cell reads.
+@kernel data_tuple_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        inner = plate((0.5, 1.5)) do v
+            v^2 * q[1] * yi + q[2]
+        end
+        sum(inner)
+    end
+    lp::Float64 = sum(cells)
+end
+# What a plate over a tuple does not take. In this one each cell would make an array that
+# the gradient flows through.
+@kernel tuple_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        inner = plate((yi * q[1], q[2])) do v
+            v^2 * q[1]
+        end
+        sum(inner)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel tuple_of_two_types(q::V, y::V) = begin
+    cells = plate((q[1], 2)) do v
+        v^2
+    end
+    lp::Float64 = sum(cells) + sum(y)
+end
+@kernel three_beside_two(q::V, t::NTuple{3,Float64}) = begin
+    cells = plate(q, t) do v, l
+        v * l
+    end
+    lp::Float64 = sum(cells)
+end
+# Beside data whose length the call decides. An axis of length one is not repeated, neither the
+# tuple's nor that of the data.
+@kernel tuple_beside_data(q::V, y::V) = begin
+    cells = plate((q[1], exp(q[2])), y) do v, yi
+        -(v - yi)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_beside_data(q::V, y::V) = begin
+    cells = plate((q[1] * q[2],), y) do v, yi
+        -(v - yi)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel tuple_of_singles(q::Vector{Float32}, k::Int32) = begin
+    cells = plate((q[1], q[2]), (2.0f0, 0.5f0)) do v, l
+        v^2 * l
+    end
+    lp::Float32 = sum(cells) * k
+end
 # A loop reads what a plate gives, and a plate what a loop gives.
 @kernel plate_and_loop(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -342,10 +442,19 @@ central(f, x::Vector) = map(eachindex(x)) do i
     down[i] -= h
     (f(up) - f(down)) / (up[i] - down[i])
 end
-bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
+# Each call stays a call, and its result is kept. The core compiles a kernel into its caller,
+# and Julia can leave out work there whose result nobody reads.
+@noinline once(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+kept(f::F, args::Vararg{Any,N}) where {F,N} = (Base.donotdelete(once(f, args...)); nothing)
+bytes(f::F, args::Vararg{Any,N}) where {F,N} = (kept(f, args...); @allocated kept(f, args...))
 near(a, b, tol) = all(isapprox.(a, b; rtol = tol, atol = tol))
 series(n) = [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
 const Q = [0.4, 0.7]
+@testset "tuples: the count of bytes sees an array" begin
+    @test bytes(copy, Q) >= sizeof(Q)
+    # Julia can leave a small result out if nobody keeps it.
+    @test bytes(q -> Ref(q[1]), Q) > 0
+end
 const CASES = [
     (K.parameters_by_name, (series(5), Float64[], series(1))),
     (K.in_an_array, (series(2),)),
@@ -361,6 +470,14 @@ const CASES = [
     (K.handed_on_active, (series(5), Float64[], series(1))),
     (K.in_a_cell, (series(5), Float64[], series(1))),
     (K.whole_in_a_plate_of_data, (series(5), Float64[])),
+    (K.over_a_tuple, (series(5), Float64[])),
+    (K.over_a_tuple_alone, (series(2),)),
+    (K.tuple_of_constants, (series(2),)),
+    (K.tuple_from_the_call, ((0.5, -1.5),)),
+    (K.tuple_with_a_branch, (series(2),)),
+    (K.data_tuple_in_a_cell, (series(5), Float64[], series(1))),
+    (K.tuple_beside_data, (series(2), -series(2))),
+    (K.one_beside_data, (series(1),)),
     (K.plate_and_loop, (series(5), Float64[], series(1))),
     (K.all_of_it, (series(3),)),
     (K.nested_from_a_loop, (series(5), Float64[], series(1))),
@@ -480,11 +597,19 @@ end
     @test value ≈ density(q, w) rtol = 1e-13
     @test slope ≈ central(x -> density(x, w), q) rtol = 1e-7 atol = 1e-9
 end
+@testset "tuples: a plate over one, beside typed constants" begin
+    typed, plain = (prepare(gradient_kernel(k; active = :q, want = :lp)) for k in (K.beside_typed_constants, K.over_a_tuple))
+    for y in (series(5), Float64[])
+        @test typed(Q, y) == plain(Q, y)
+    end
+end
 @testset "tuples: other number types and JavaScript" begin
     value, slope = prepare(gradient_kernel(K.of_singles; active = :q))(Float32[3, 5], Int32(4))
     @test (value, slope) === (46.0f0, slope) && slope == Float32[24, 2] && slope isa Vector{Float32}
+    value, slope = prepare(gradient_kernel(K.tuple_of_singles; active = :q))(Float32[3, 5], Int32(4))
+    @test (value, slope) === (122.0f0, slope) && slope == Float32[48, 20] && slope isa Vector{Float32}
     if ReactiveKernelsJS.default_node() !== nothing
-        for (kernel, other) in ((K.parameters_by_name, series(3)), (K.chosen_tuple, 2), (K.inside_a_statement, series(2)))
+        for (kernel, other) in ((K.over_a_tuple, series(3)), (K.parameters_by_name, series(3)), (K.chosen_tuple, 2), (K.inside_a_statement, series(2)))
             g = gradient_kernel(kernel; active = :q, want = :lp)
             value, slope = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(Q, other)])).value
             @test near(value, prepare(g)(Q, other)[1], 1e-13) && near(slope, prepare(g)(Q, other)[2], 1e-13)
@@ -502,6 +627,14 @@ end
     for kernel in (K.first_of_each, K.sum_of_each, K.compared_each)
         @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
     end
+    @test_throws "where a loop makes the array anew in every pass" gradient_kernel(K.tuple_in_a_cell; active = :q, want = :lp)
+    @test_throws "a plate over a Tuple{Float64, Int64}" gradient_kernel(K.tuple_of_two_types; active = :q, want = :lp)
+    @test_throws DimensionMismatch prepare(gradient_kernel(K.three_beside_two; active = :q, want = :lp))(Q, (1.0, 2.0, 3.0))
+    beside_data = prepare(gradient_kernel(K.tuple_beside_data; active = :q, want = :lp))
+    for n in (0, 1, 3)
+        @test_throws DimensionMismatch beside_data(Q, series(n))
+    end
+    @test_throws DimensionMismatch prepare(gradient_kernel(K.one_beside_data; active = :q, want = :lp))(Q, series(3))
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
     @test_throws "one expression with several results" gradient_kernel(K.an_array_of_a_function; active = :q, want = :lp)
     @test_throws ReactiveKernelsDerivatives.GradientError gradient_kernel(LinesOfTwoNames.sum_of_the_first; active = :q, want = :lp)
