@@ -38,7 +38,9 @@ are recorded in the git history only.
   hold no array, as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
 - **Documented:** a call of a prepared method, and `storage_needed`, can run a
   step more than once. The results are right, but a function that counts or
-  prints does so twice. See "One run in reused storage" in the manual.
+  prints does so twice. The entry of 0.2.533 promises one run per item, which
+  does not hold for a call that needs more storage. See "One run in reused
+  storage" in the manual.
 
 ## 0.2.538
 
@@ -105,7 +107,7 @@ are recorded in the git history only.
 - **Fixed:** a procedure on a processor no longer repeats a step that keeps
   state when a later kernel collects parts of different vectors.
   A step that assigns to a global, or draws a random number, now counts as
-  such a step too. A call that needs more storage still runs its steps again.
+  such a step too, so it runs once per item.
 - **Fixed:** an array that a procedure passes twice to a kernel that needs
   Julia's own arrays stays one array where the steps prove that it is one.
 - **Fixed:** a bound kernel that asks for the type of an array sees the array
