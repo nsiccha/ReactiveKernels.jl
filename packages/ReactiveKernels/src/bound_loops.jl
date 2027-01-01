@@ -147,8 +147,7 @@ function _partial_split_loops(p::Plan, bound_values::Vector{Value}, refused)
             push!(recipes, r)
             continue
         end
-        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
-            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        copied === nothing && (copied = _graph_copy(g))
         values = _symbol_dict(Value, zip(split.names, r.inputs))
         for (i, term) in enumerate(split.terms)
             value = value!(copied, Symbol(first(r.outputs).name, :_loop_term, i), Any)
