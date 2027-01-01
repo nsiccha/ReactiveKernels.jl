@@ -22,6 +22,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.539
+
+- **Fixed:** `prepare_nonallocating` read the wrong value for a name that a condition or an arm of
+  a branch sets, as in `f(x) = (m = x[1]; m > 0) ? m : 0.0`. Read outside that part, the name gave
+  a constant of the module with the same name, or the value it had before the branch. This held
+  for a `@traceable` helper and for a statement of the kernel itself. Such a call can now run as
+  written and allocate. Arrays can still be reused where only arms use the name, each after
+  setting it. The same went wrong for a name set in the range of a `for` or a comprehension, in the
+  condition of a `while`, or in an entry of a comprehension. One set in the header of a `let`
+  could fail at preparation with a `KeyError`. Where the body of a loop or a `let` sets a name and
+  code outside of it reads the constant of that name, such as the size of the array, the call
+  threw an `UndefVarError` or, between two `let`s, read the wrong value.
+- **Fixed:** in a kernel of `prepare_nonallocating`, `2.0 * Symmetric(A)` and `2.0 * Hermitian(A)`
+  threw an `ArgumentError` on the second call.
+- **Changed:** a helper with a loop also reuses its arrays where a comprehension has a variable
+  with the name that the helper gives a value only later, as in
+  `s = stack([i .* x for i in 1:3]); i = length(x)`. Before, such a call allocated.
+- **Fixed:** a quoted symbol such as `:three` is a `Symbol` when `prepare_nonallocating` looks for
+  the method a helper call runs. `g(x, pick(:three))` could run another method than in Julia.
+  Calls that depend on such a symbol also reuse their arrays now: `Symmetric(A, :L) * x`, and a
+  helper whose default passes a symbol on, such as `f(x, s = :two) = g(x, s)`.
+- **Fixed:** preparing a kernel threw a `KeyError` where a `@traceable` method calls the more
+  general method of the same helper with a longer type, such as `f(x, t::Tuple{Int}) = f(x, (t, 1))`.
+- **Fixed:** a kernel wrote into the array of its caller where a `@traceable` helper with a default,
+  or with an argument that it takes apart, calls a function that writes and is a variable of the
+  `let` around the helper, as in `let act = bump; global f; @traceable f(x, v = 1.0) = act(x, v); end`.
+  Such a call gets a copy now, as it does for a helper of the module. The same goes for a function
+  that only the code of a macro names. This held for `prepare` and for `prepare_nonallocating`.
+
 ## 0.2.538
 
 - **Fixed:** in a `@traceable` helper, `prepare_nonallocating` computed `x[1]^p` as the literal

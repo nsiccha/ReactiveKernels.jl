@@ -1764,6 +1764,9 @@ function ReactiveKernels._nonalloc_destination(::typeof(cache_apply!), op,
     T isa Type && isconcretetype(T) &&
         all(t -> t isa Type && isconcretetype(t), argtypes) || return false
     _gives_one_result(op, argtypes) && return false
+    # `2.0 * Symmetric(A, :L)`: the product cannot be written into such a matrix entry by
+    # entry, which refuses a store beside its diagonal.
+    op === (*) && T <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} && return false
     method = try
         which(MutatingFunctions.apply!!, Tuple{T,typeof(op),argtypes...})
     catch
