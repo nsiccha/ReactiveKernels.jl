@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.524
+
+- **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
+  result to its declared type. For example, `f(x)::Int = x[1]` used to return `1.0`
+  for `[1.0]` and `1.5` for `[1.5]`. It now returns `1` and throws `InexactError`,
+  respectively. The policy still skips visible `throw` calls and assertions.
+
 ## 0.2.523
 
 - **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with

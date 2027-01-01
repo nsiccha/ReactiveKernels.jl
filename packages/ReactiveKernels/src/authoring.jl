@@ -4988,7 +4988,7 @@ function _traceable_definition(def, mod::Module)
     body = _traceable_graph_calls(body, mod, names)
     sourcebody = _traceable_tail_body(_traceable_without_hints(body), signature)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
-    ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
+    ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, result, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
@@ -8838,8 +8838,9 @@ The default `on_error = nothing` preserves authored assertions and throws.
 Opt in with `on_error = :ignore` to replace visible `throw(...)` sites in
 captured `@kernel` and `@traceable` source with `nothing`, including expanded
 `@assert`s. The policy applies to native execution, tracing and bound-data
-mathematics. Ordinary opaque function bodies keep their behavior. This first
-policy continues execution; it does not catch exceptions or return a fallback.
+mathematics. Ordinary opaque function bodies keep their behavior. The policy
+does not catch exceptions or return a fallback. A helper still converts its
+result to the declared type, so returning `1.5` as `Int` throws `InexactError`.
 
 `type_stability` selects whether preparation warns about a type instability or
 refuses it, and `type_stability_level` how far it checks, as for
