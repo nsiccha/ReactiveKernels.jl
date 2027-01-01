@@ -3,7 +3,7 @@
 # call names. `f in (zeros, ones)` compared with `==`: it took such a callable for the
 # function it equals, and ran a method of the author's.
 module CallablesByIdentityTests
-using ReactiveKernels, Test
+using ReactiveKernels, MutatingFunctions, Test
 
 const ASKED = Ref(0)
 macro equals(T, f)
