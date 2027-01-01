@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.24
+
+- On Julia 1.14.0-rc2, `gradient_kernel` refused kernels that call `rk_cholesky_lower`,
+  and some with a `scan`, with "its code could not be read (MethodError: Cannot
+  `convert` an object of type ...)". It now reads that code as on earlier versions.
+
 ## 0.1.23
 
 - On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
