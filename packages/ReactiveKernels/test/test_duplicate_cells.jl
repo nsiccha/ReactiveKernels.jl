@@ -141,6 +141,29 @@ end
     return total, mu
 end
 
+@kernel linear_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = a .+ b .* x
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+# The step that gives `mu` is a sum, but of values that take an exponential.
+@kernel shifted_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    rate = exp.(b .* x)
+    mu = a .+ rate
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+
 flipped(x) = x
 Base.Broadcast.broadcasted(::typeof(flipped), xs::Vector{Float64}) = reverse(xs)
 @kernel reversed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
@@ -571,6 +594,27 @@ end
         @test v ≈ total
         @test retained.mu ≈ mu
         @test g ≈ expected
+    end
+end
+
+@testset "requested fitted values are read where their step costs more than a read" begin
+    cache = PreparationCache()
+    coef = [0.1, 0.2]
+    order = repeat([3, 3, 2, 1, 1, 2], 10)
+    x, y = [0., 1., 1.][order], [1., 1., 2.][order]
+    for (kernel, fitted, slope, read) in (
+            (linear_rows, x -> coef[1] + coef[2] * x, x -> x, false),
+            (shifted_rows, x -> coef[1] + exp(coef[2] * x), x -> x * exp(coef[2] * x), true))
+        mu = fitted.(x)
+        d = 2 .* (mu .- y)
+        both = prepare!(cache, kernel; bound = (; x, y), want = (:total, :mu))
+        @test length(only(multiplicities(both))) == 3
+        @test count(op -> op === RK._readonly_gather, RK._kernel_ops(both)) == read
+        @test any(r -> any(v -> v.name == :grouped_x, r.outputs), both.plan.recipes) == !read
+        value, own = both(coef)
+        @test value ≈ sum(abs2, y .- mu) && own ≈ mu
+        verify(prepare!(cache, kernel; bound = (; x, y), want = :total), coef,
+               (sum(abs2, y .- mu), [sum(d), dot(d, slope.(x))]))
     end
 end
 

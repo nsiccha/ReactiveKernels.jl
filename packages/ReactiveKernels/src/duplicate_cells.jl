@@ -610,15 +610,40 @@ function _cell_group_sources(g, have, recipes, recipe, positions, known)
     (; leaves, steps, roots)
 end
 
-# A requested broadcast is computed over every row anyway. Read its
-# representatives in the plate instead of repeating it on compact columns.
-# Only replace a direct plate input: a view in another broadcast could
+# Whether an entry of the step is only sums and products of its operands' entries.
+# The compact columns lie side by side: to compute such an entry again from them takes
+# less time than to read it from the full vector at the group's first row.
+function _cell_group_arithmetic(r::Recipe)
+    r.op isa _AuthoredPlateOp && return false
+    r.source isa Symbol && return true
+    source = _cell_native(r)
+    source === nothing && return false
+    native, _, mod = source
+    function cheap(ex)
+        _cell_materialize(ex) && return cheap(ex.args[2])
+        _cell_broadcasted(ex) || return !(ex isa Expr)
+        f = _cell_binding(ex.args[2], mod)
+        _any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul)) &&
+            all(cheap, @view ex.args[3:end])
+    end
+    cheap(native)
+end
+
+# A requested broadcast is computed over every row anyway. Where its entries cost more
+# than a read, the plate reads its representatives instead of repeating it on compact
+# columns. Only replace a direct plate input: a view in another broadcast could
 # change dispatch. Keep any producer that another compact step still needs.
 function _cell_group_program(g, recipe, sources, want)
     retained = Value[]
     if !_any_of(i -> _any_of(w -> canon_id(g, w.id) == canon_id(g, recipe.inputs[i].id), want),
                 sources.roots)
         return (; sources.leaves, sources.steps, retained)
+    end
+    # The steps whose entries cost more than a read, themselves or by what they read.
+    costly = Set{ValueId}()
+    for (r, changed) in sources.steps
+        _cell_group_arithmetic(r) && !_any_of(i -> canon_id(g, r.inputs[i].id) in costly, changed) ||
+            push!(costly, canon_id(g, only(r.outputs).id))
     end
     roots = Set{ValueId}(canon_id(g, recipe.inputs[i].id) for i in sources.roots)
     needed = Set{ValueId}()
@@ -627,7 +652,7 @@ function _cell_group_program(g, recipe, sources, want)
         v = only(r.outputs)
         id = canon_id(g, v.id)
         id in roots || id in needed || continue
-        if !(id in needed) && !(r.op isa _AuthoredPlateOp) && !(r.source isa Symbol) &&
+        if !(id in needed) && id in costly && !(r.op isa _AuthoredPlateOp) && !(r.source isa Symbol) &&
                 _any_of(w -> canon_id(g, w.id) == id, want)
             D = _assigned_type(r, v)
             if D === Any || D <: Vector

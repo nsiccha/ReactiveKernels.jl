@@ -28,6 +28,8 @@ are recorded in the git history only.
   values, such as `mu = exp.(a .+ b .* x)`, and also sums over them now
   computes them once. The sum reads one row of `mu` for each distinct row of
   the data. It used to compute those rows a second time.
+  Values that take only sums and products, such as `mu = a .+ b .* x`, are
+  computed again as before: that takes less time than the read.
 
 ## 0.2.521
 
