@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.525
+## 0.2.526
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
@@ -57,6 +57,13 @@ are recorded in the git history only.
 - **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
   for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
   `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.525
+
+- `prepare_nonallocating` now reuses the result array of comprehensions
+  such as `[add(v[j], w) for j in eachindex(v)]`, where the kernel `add`
+  adds two numbers. This also works when the cell selects one of several
+  scalar results from a kernel. Copy the array to keep it across calls.
 
 ## 0.2.524
 
