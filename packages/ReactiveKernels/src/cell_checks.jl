@@ -108,7 +108,7 @@ end
 # source like the author's own, so every lowering and target reads it as it reads theirs.
 function _checked_value!(g::Graph, checked::Value, value::Value, c::InputCheck)
     id(v) = canon_id(g, v.id)
-    operands = unique(id, Value[value; Value[a for a in c.args if a isa Value]])
+    operands = unique(id, _push_each!(Value[value], a::Value for a in c.args if a isa Value))
     # Fixed names: the compiled code of a source is shared by its text.
     name = Dict{ValueId,Symbol}(id(v) => Symbol(:operand_, k) for (k, v) in enumerate(operands))
     source = Expr(:block, _input_check_call(c, (a isa Value ? name[id(a)] : a for a in c.args)...),
@@ -155,9 +155,14 @@ function _read_checked!(g::Graph, recipes::Vector{Recipe}, want::Vector{Value}, 
         reads = r -> !all(in(common), _operand_ids(g, r.inputs))
     end
     readers = Set{Int}(r.id for r in recipes if !(r.id in asked) && reads(r))
-    held = unique(Iterators.flatten((
-        (cid for r in recipes if r.id in readers for cid in _operand_ids(g, r.inputs) if cid in checked),
-        (id(v) for v in want if id(v) in checked))))
+    held = ValueId[]
+    for r in recipes
+        r.id in readers && append!(held, filter(in(checked), _operand_ids(g, r.inputs)))
+    end
+    for v in want
+        id(v) in checked && push!(held, id(v))
+    end
+    unique!(held)
     # Nothing but the arguments reads the value: the cell's result waits for the check.
     isempty(held) && (held = ValueId[id(first(want))]; empty!(readers))
     replaced = Dict{ValueId,Value}()

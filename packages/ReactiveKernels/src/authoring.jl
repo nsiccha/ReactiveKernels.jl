@@ -1865,9 +1865,9 @@ function _kernel_recipe(ex)
 end
 
 # In a call with keywords Julia delays these reads until after the computations
-# before the semicolon (see Emission.call_order).
+# before the semicolon (see Emission.call_order). From 1.14 on it reads a field in its place.
 _only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
-    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+    VERSION < v"1.14-" && Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
 
 # An argument can update a caller's local even inside a `let`. Tuple fields
 # and generator bindings do not assign in the caller.
@@ -4988,7 +4988,7 @@ function _traceable_definition(def, mod::Module)
     body = _traceable_graph_calls(body, mod, names)
     sourcebody = _traceable_tail_body(_traceable_without_hints(body), signature)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
-    ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
+    ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, result, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
@@ -8840,8 +8840,9 @@ The default `on_error = nothing` preserves authored assertions and throws.
 Opt in with `on_error = :ignore` to replace visible `throw(...)` sites in
 captured `@kernel` and `@traceable` source with `nothing`, including expanded
 `@assert`s. The policy applies to native execution, tracing and bound-data
-mathematics. Ordinary opaque function bodies keep their behavior. This first
-policy continues execution; it does not catch exceptions or return a fallback.
+mathematics. Ordinary opaque function bodies keep their behavior. The policy
+does not catch exceptions or return a fallback. A helper still converts its
+result to the declared type, so returning `1.5` as `Int` throws `InexactError`.
 
 `type_stability` selects whether preparation warns about a type instability or
 refuses it, and `type_stability_level` how far it checks, as for

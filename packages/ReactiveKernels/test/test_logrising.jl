@@ -43,6 +43,23 @@ end
     end
 end
 
+@testset "Float32 increments near the Stirling cutoff" begin
+    for (a, m) in ((8f0, 0.5f0), (8.5f0, -0.5f0), (16f0, -8),
+            (200f0, -0.5f0), (200f0, -40.5f0), (200f0, 40.5f0),
+            (prevfloat(256f0), 1f-5), (256f0, -1f-5))
+        value, slope = @inferred shape_cut(a, m)
+        expected, expected_slope = reference(a, m)
+        @test value === rising(a, m)
+        @test value ≈ expected rtol = 4eps(Float32)
+        @test slope ≈ expected_slope rtol = 4eps(Float32)
+    end
+    # Check both endpoints, the half-shape guard and a wider count.
+    for (a, m) in ((prevfloat(8f0), 0.5f0), (prevfloat(8.5f0), -0.5f0),
+            (32f0, -17f0), (200f0, -0.5))
+        @test !ReactiveKernels._logrising_stirling_domain(a, m)
+    end
+end
+
 @testset "integer observations with ordinary continuous reverse AD" begin
     for (a, m) in ((2.5, 0), (2.5, 17), (2.5, 65), (256.0, 65), (1e12, 33))
         reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(rising),
@@ -84,7 +101,8 @@ end
 @testset "a Float32 shape has a Float32 cotangent of the Float64 partial" begin
     # The graph declares its value and partials Float64 for every real input;
     # the cotangent of an active Float32 shape is that partial in Float32.
-    for (a, m) in ((2.5f0, 3), (2.5f0, 17), (256f0, 65), (2.5f0, 3.5f0))
+    for (a, m) in ((2.5f0, 3), (2.5f0, 17), (256f0, 65), (2.5f0, 3.5f0),
+            (8.5f0, -0.5f0), (200f0, 40.5f0))
         reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(rising),
             Enzyme.Active, Enzyme.Active(a), Enzyme.Const(m))
         @test reverse[2] === rising(a, m)

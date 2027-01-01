@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.1.26
+
+- On Julia 1.14.0-rc2, `gradient_kernel` refused kernels that call `rk_cholesky_lower`,
+  and some with a `scan`, with "its code could not be read (MethodError: Cannot
+  `convert` an object of type ...)". It now reads that code as on earlier versions.
+
+## 0.1.25
+
+- **Fixed, wrong gradient without an error:** before Julia 1.14, `gradient_kernel` refuses a chain such as
+  `(k += 1) < 2k - 1 < 9`, whose first operand sets or writes. Julia computes the second operand first there,
+  and the gradient computed the first one first. Set the name on a line of its own. From 1.14 on Julia
+  begins with the first operand, and the gradient takes the chain.
+
+## 0.1.24
+
+- A read at a range that keeps its own numbering, such as
+  `view(A, Base.IdentityUnitRange(2:3), :)`, gave its slope to rows 1 and 2 of the matrix `A`
+  in place of rows 2 and 3, without an error. With `part = view(x, Base.IdentityUnitRange(2:4))`
+  the slope of `dot(view(A, :, 1), part)` by `A` was `x[1:3]` in place of `x[2:4]`, and a loop
+  that reads `part[i]` added its slopes one place too far. The first two are right now, and such
+  a loop is refused, as is a loop over the part itself, which stopped with a `BoundsError`.
+  Ranges such as `2:3` and lists of positions were right.
+- `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
+  triangle or diagonal matrix. Summing a plain matrix with the same entries could
+  change a cancellation, select the other branch and give a different slope.
+  The gradient reads only the entries that are stored and adds them in Julia's order.
+  Julia's own sum stays for `BigFloat`, for number and array types that are not Julia's, and
+  where Julia may run a method of yours on the way. It walks the zeros too, so with such an
+  array type or method the gradient of a large matrix can take longer than before.
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
+  `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
+  a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
+  of a matrix are still refused while such a package is loaded.
+
+## 0.1.23
+
+- On Julia 1.14, `gradient_kernel` refuses again a kernel that hands one of Julia's
+  functions a type of yours whose constructor writes into an array, such as
+  `map(Wipes, (y,))`. On Julia 1.14.0-rc2 it returned a wrong value and a wrong slope.
+  It also refuses again a conversion of data to a union with a type of yours, such as
+  `convert(Union{Nothing,Mine}, y)`, whose own `convert` may write into the data.
+- On Julia 1.14.0-rc2, `gradient_kernel` stopped with a `MethodError` on `t = f(y)` with
+  a function or a type of yours and a data array. It now takes such a call as on
+  earlier versions.
+- On Julia 1.14, the products `s * A' * x`, `A' * x * s`, `s * x' * A` and `x' * A * s`
+  of a number, a matrix and a vector follow the order that Julia has from 1.14 on. It
+  shows only for small whole numbers that leave their range, such as `Int8`, where the
+  value and the slope were those of the other order.
+
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
+
 ## 0.1.21
 
 - **Fixed, wrong value without an error:** `gradient_kernel` could be wrong where a helper reads

@@ -92,9 +92,10 @@ function _with_copies(T, copied)
                                        _alike_before(T, i); init = copied(i)))) for i in eachindex(names)]
     Expr(:block, steps..., _with_fields(T, names))
 end
-# The fields before `i` that may be the same array.
-_alike_before(T, i) = (F = fieldtype(T, i); F <: AbstractArray && ismutabletype(F)) ?
-    Int[j for j in 1:i-1 if fieldtype(T, j) === fieldtype(T, i)] : Int[]
+# The fields before `i` that may be the same array. An array of a slot and a view are
+# immutable: `===` says that two of them are the same entries of one storage.
+_alike_before(T, i) = (F = fieldtype(T, i); F <: AbstractArray && (!_holds_no_array(F) || _holds_handle(F))) ?
+    Int[j for j in 1:i-1 if fieldtype(T, j) === F] : Int[]
 # An array on a device may be a number and a size in the host's eyes. It has a
 # method of its own, also within a tuple.
 _holds_handle(@nospecialize(T)) = T isa DataType && isbitstype(T) && !(T <: Number) &&

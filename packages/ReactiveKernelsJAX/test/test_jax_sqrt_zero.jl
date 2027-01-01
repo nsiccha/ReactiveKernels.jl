@@ -37,16 +37,20 @@ end
         x = [0.0, -0.0, 4.0, Inf]
         @test isequal(rk_jax_evaluate(jax_source(sqrt_alone; want = :y), "kernel", (x,)).value, sqrt.(x))
         @test rk_jax_evaluate(jax_source(sqrt_reciprocal; want = :y), "kernel", (x,)).value == [Inf, -Inf, 0.5, 0.0]
-        slope(v) = only(only(Enzyme.autodiff(Enzyme.Reverse, sqrt, Enzyme.Active, Enzyme.Active(v))))
-        @test slope.(x[1:3]) == [0.0, 0.0, 0.25]
+        slope(f, v) = only(only(Enzyme.autodiff(Enzyme.Reverse, f, Enzyme.Active, Enzyme.Active(v))))
+        @test slope.(sqrt, x[1:3]) == [0.0, 0.0, 0.25]
+        # Also where the slope that comes from outside is infinite.
+        @test slope.(v -> 1 / sqrt(v), x[1:3]) == [0.0, 0.0, -1 / 16]
         mktempdir() do dir
             write(joinpath(dir, "rk_module.py"), jax_source(sqrt_alone; want = :y))
+            write(joinpath(dir, "rk_reciprocal.py"), jax_source(sqrt_reciprocal; want = :y))
             program = """
                 import sys
                 sys.path.insert(0, $(_rk_py(dir)))
-                import jax, numpy as np, rk_module as m
+                import jax, numpy as np, rk_module as m, rk_reciprocal as r
                 f = lambda x: m.kernel(x[None])[0]
                 x = np.array([0.0, -0.0, 4.0])
+                np.testing.assert_array_equal(jax.jit(jax.vmap(jax.grad(lambda x: r.kernel(x[None])[0])))(x), [0.0, 0.0, -1 / 16])
                 for outer in (jax.grad, jax.jacfwd):
                     np.testing.assert_array_equal(jax.jit(jax.vmap(outer(f)))(x), [0.0, 0.0, 0.25])
                     for inner in (jax.grad, jax.jacfwd):
