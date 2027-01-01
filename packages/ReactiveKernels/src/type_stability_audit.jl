@@ -17,9 +17,10 @@
 # instability and is reported as `:root`. Statements inlined from a call chain
 # in `_CODE_FINDINGS_JUSTIFIED` are exempt; each entry carries its
 # justification. So are the statements of an expansion of Julia's logging
-# macros (`_code_logging`). The audit does not enter a deliberate dynamic
-# boundary of RK's own; it audits the call the boundary makes instead
-# (`_code_boundary_calls`). A finding records where its statement was written
+# macros (`_code_logging`), and the untyped answer Julia gets when it asks who
+# owns an array's memory (`_code_memory_owner`). The audit does not enter a
+# deliberate dynamic boundary of RK's own; it audits the call the boundary makes
+# instead (`_code_boundary_calls`). A finding records where its statement was written
 # (`_code_frames`): after inlining, its method alone does not say. It also
 # records the calls through which the audit reached that method from the
 # audited call (`_CodeCall`): a callee's own frames do not say which statement
@@ -241,6 +242,18 @@ _code_call_arguments(statement::Expr) =
 _code_valued(statement) =
     statement isa Expr && statement.head in (:call, :invoke, :new, :foreigncall, :splatnew) ||
     statement isa Core.PhiNode || statement isa Core.PiNode || statement isa GlobalRef
+
+# Whether a statement asks Julia's runtime which object owns an array's memory.
+# Julia 1.11 asks this whenever it checks if two arrays share memory
+# (`Base.dataids(::Memory)`), code it inlines into dotted calls and into views at
+# a vector of positions. The answer is the memory itself or the string it belongs
+# to, and its type is not inferred. Julia only tests it with `isa` and reads a
+# pointer, so it dispatches nothing, and no client can make Julia's own code
+# concrete. Only the answer itself is exempt: the audit still reports a call
+# dispatched on it, and a value without a concrete type that it is merged into.
+_code_memory_owner(statement) =
+    statement isa Expr && statement.head === :foreigncall &&
+    statement.args[1] == QuoteNode(:jl_genericmemory_owner)
 
 # Julia 1.14 also embeds resolved global bindings in optimized IR. Query
 # the inferred partition, preserving its world, rather than the current global.
@@ -587,7 +600,8 @@ function _code_audit!(found, path, @nospecialize(tt), where, recurse)
             # constant return with an SSA count instead of a type vector.
             statement isa Core.ReturnNode && continue
             T = _code_widen(ci.ssavaluetypes[i])
-            unstable = reads[i] && _code_valued(statement) && !_code_stable(T)
+            unstable = reads[i] && _code_valued(statement) && !_code_stable(T) &&
+                !_code_memory_owner(statement)
             dynamic = statement isa Expr && _code_dynamic(ci, statement)
             mi = statement isa Expr && statement.head === :invoke ?
                 _code_method_instance(statement) : nothing

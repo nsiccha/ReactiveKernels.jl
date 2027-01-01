@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.517
+
+- **Fixed:** on Julia 1.11, preparing a kernel no longer warns that its code is not
+  type stable because Julia checks whether two arrays share memory, and
+  `type_stability = :error` no longer refuses it. This happened for dotted calls and for
+  views at a vector of positions, such as `design * b .+ effects[group]` before a `plate`.
+  It was a false alarm: Julia dispatches nothing at run time there.
+
 ## 0.2.516
 
 - In a WebGPU shader and in the other device forms, `vcat`, `hcat` and
