@@ -13,6 +13,7 @@ const COUNTED = Ref(0)
 costly(n) = (COUNTED[] += 1; log(abs(n) + 1.0))
 costly_rows(n) = (COUNTED[] += 1; [1.0 * n, 2.0 * n, 3.0 * n])
 span(n) = (COUNTED[] += 1; 1:n)
+steps(n) = (COUNTED[] += 1; 1:2:n)
 two_numbers(n) = (COUNTED[] += 1; (1.0 * n, 2.0 * n))
 along(q, s) = sum(view(q, s))
 on_line(q, (a, b)) = a * q + b
@@ -38,6 +39,7 @@ const NEVER = (0, 0, 0)
 @arm_case ba_two (2, 0, 2) NEVER (q::Float64) n >= 0 ? (q + costly(n)) * (q - costly(n + 1)) : -Inf
 @arm_case ba_rows (1, 0, 0) NEVER (q::V) n > 0 ? q .* costly_rows(n) : q .+ 1.0
 @arm_case ba_rows_range (1, 0, 0) NEVER (q::V) n > 0 ? along(q, span(n)) : -q[1]
+@arm_case ba_rows_steps (1, 0, 0) NEVER (q::V) n > 0 ? along(q, steps(n)) : -q[1]
 @arm_case ba_tuple (1, 0, 0) NEVER (q::Float64) n > 0 ? on_line(q, two_numbers(n)) : -q
 # It stands in a block.
 @arm_case bl_arm (1, 0, 0) NEVER (q::Float64) let r = q; if n > 0; r = r * costly(n); end; r end
@@ -75,6 +77,7 @@ const NEVER = (0, 0, 0)
 @arm_case bl_rows (1, 0, 0) NEVER (q::V) let r = q; if n > 0; r = q .* costly_rows(n); end; r .+ 1.0 end
 @arm_case bl_rows_name (1, 0, 0) NEVER (q::V) let r = q; if n > 0; a = costly_rows(n); r = q .* a .+ sum(a); end; r .+ 1.0 end
 @arm_case bl_rows_range (1, 0, 0) NEVER (q::V) let r = -q[1]; if n > 0; r = along(q, span(n)); end; r end
+@arm_case bl_rows_steps (1, 0, 0) NEVER (q::V) let r = -q[1]; if n > 0; r = along(q, steps(n)); end; r end
 @arm_case bl_tuple (1, 0, 0) NEVER (q::Float64) let r = -q; if n > 0; r = on_line(q, two_numbers(n)); end; r end
 @arm_case bl_written NEVER (1, 0, 0) (q::V) let a = zeros(3); if n > 0; a = costly_rows(n); end; a[1] += q[1]; a .* 2.0 end
 @arm_case bl_given NEVER (1, 0, 0) (q::V) let r = q; if n > 0; costly_rows(n); else; r .+ 1.0; end end
@@ -115,10 +118,14 @@ end
 end
 
 # What stands for a value of an arm that is not taken is the same in every process, since an
-# exported program holds it as a constant.
+# exported program holds it as a constant, and it can be shown.
 @testset "what stands for a range or a tuple" begin
-    for (kernel, value) in ((ba_rows_range, 0:0), (bl_rows_range, 0:0), (ba_tuple, (0.0, 0.0)), (bl_tuple, (0.0, 0.0)))
-        @test any(x -> x === value, prepare(kernel; bound = (; n = -1)).constants)
+    for (kernel, value) in ((ba_rows_range, 0:0), (bl_rows_range, 0:0), (ba_rows_steps, 0:1:0), (bl_rows_steps, 0:1:0),
+            (ba_tuple, (0.0, 0.0)), (bl_tuple, (0.0, 0.0)))
+        bound = prepare(kernel; bound = (; n = -1))
+        @test any(x -> x === value, bound.constants)
+        @test !isempty(sprint(show, MIME"text/plain"(), bound.plan))
+        @test any(r -> occursin(summary(value), repr(r.op)), bound.plan.recipes)
     end
 end
 

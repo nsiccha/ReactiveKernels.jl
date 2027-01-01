@@ -2093,7 +2093,9 @@ function _zeroed_bits(::Type{T}) where {T}
     bits = Ref{T}()
     GC.@preserve bits ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t),
                             Base.unsafe_convert(Ptr{T}, bits), 0, sizeof(T))
-    bits[]
+    x = bits[]
+    # No range has a step of zero: its length divides by it.
+    T <: StepRange ? T(x.start, oneunit(x.step), x.start) : x
 end
 
 _empty_domain_container(::Type) = nothing
