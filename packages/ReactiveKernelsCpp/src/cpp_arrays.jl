@@ -238,7 +238,8 @@ end
 
 # `a[I...] = x`. A number is Julia's ArgumentError (status 1): `=` stores one
 # value in one place, and `.=` stores it in many. An array must have the
-# slice's entries along axes that match but for axes of extent 1
+# slice's entries along axes that match but for axes of extent 1, from Julia
+# 1.14 on only but for the last ones
 # (`Base.setindex_shape_check`, a DimensionMismatch, status 1); its entries,
 # in linear order, fill the slice's positions in column-major order.
 function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
@@ -253,7 +254,8 @@ function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
     (value.T <: Union{AbstractVector,AbstractMatrix} || _cpp_is_cube(value.T)) && eltype(value.T) in _CPP_SCALAR_TYPES ||
         _cpp_error(ctx, "storing a ", value.T, " into a slice is not translated yet; ",
                    "a numerical vector or matrix is")
-    lengths = target.lengths
+    # From 1.14 on Julia does not count the axes of integer indices.
+    lengths = VERSION >= v"1.14-" ? target.counts : target.lengths
     source = _cpp_slice_source!(ctx, value, fresh)
     condition = if value.T <: AbstractVector || length(lengths) == 1
         "rk_cpp::length($(source.code)) != " * join(lengths, " * ")

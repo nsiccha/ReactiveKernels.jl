@@ -115,6 +115,15 @@ end
         A = reshape(x, r, c, s)
         B = zeros(r, c, s)
         B[:, :, 1:k] = A
+        B[i:i, :, :] = 2 .* reshape(A[i, :, :], 1, c, s)
+        vec(B .+ 0.0)
+    end
+end
+# The axis of extent 1 stands elsewhere: no fit from Julia 1.14 on, unless `c` is 1 too.
+@kernel cube_skips(x::V, r::Int64, c::Int64, s::Int64, i::Int64, j::Int64, k::Int64) = begin
+    y = begin
+        A = reshape(x, r, c, s)
+        B = zeros(r, c, s)
         B[i:i, :, :] = 2 .* reshape(A[i, :, :], c, 1, s)
         vec(B .+ 0.0)
     end
@@ -155,7 +164,7 @@ end
 const cube_method = KernelSpec(CUBE_METHOD; externals = (; geometry = metric_and_slope))
 
 const SPECS = (; cube_read, cube_made, cube_slices, cube_written, cube_loops, cube_shapes, cube_kept, cube_values,
-    cube_fits, cube_shared, cube_method)
+    cube_fits, cube_skips, cube_shared, cube_method)
 # A record holds a cube, and two names share one, in the portable runtime alone.
 const PORTABLE_ONLY = (:cube_kept, :cube_shared, :cube_method)
 answer(name) = name === :cube_method ? :result : :y

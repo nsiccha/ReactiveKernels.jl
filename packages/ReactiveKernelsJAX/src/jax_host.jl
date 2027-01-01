@@ -1171,7 +1171,8 @@ function _host_operands(f, ex; fused = false, dotted = false)
 end
 # The places in `ex.args` of its operands, in the order in which Julia evaluates them. With a
 # keyword a call reads last the arguments that are only names (`Emission.call_order`); of these a
-# dotted call reads a field `p.a` with the others, and it takes its keywords after those.
+# dotted call reads a field `p.a` with the others, and it takes its keywords after those. From
+# Julia 1.14 on it also reads the splat `p.a...` with the others.
 function _host_operand_places(ex; dotted = false)
     places = collect(Int, (ex.head === :call ? 2 : 1):length(ex.args))
     of(test) = filter(k -> test(ex.args[k])::Bool, places)
@@ -1180,7 +1181,8 @@ function _host_operand_places(ex; dotted = false)
     keywords, positional = of(a -> Meta.isexpr(a, :kw)), of(a -> !Meta.isexpr(a, (:kw, :parameters)))
     isempty(keywords) && isempty(parameters) && return positional
     if dotted
-        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) || Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
+        name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && (name(a.args[1]) ||
+            VERSION < v"1.14-" && Meta.isexpr(a.args[1], :., 2) && a.args[1].args[1] isa Symbol)
         return Int[filter(k -> !name(ex.args[k]), positional); keywords; parameters; filter(k -> name(ex.args[k]), positional)]
     end
     listed = Int[positional; keywords]

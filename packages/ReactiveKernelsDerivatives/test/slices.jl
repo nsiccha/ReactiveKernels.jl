@@ -10,7 +10,41 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
 module SliceKernels
 using ReactiveKernels
 using LogExpFunctions: logsumexp
+using LinearAlgebra: dot
 const V, M = Vector{Float64}, Matrix{Float64}
+
+# Parts of an array that keep the numbers their entries have in it: the first row of `view(X, Base.IdentityUnitRange(2:3), :)` is its row 2.
+@kernel numbered_rows(X::M) = begin lp::Float64 = sum(view(X, Base.IdentityUnitRange(2:3), :)) end
+@kernel numbered_block(X::M) = begin
+    lp::Float64 = 3.0 * sum(view(X, Base.IdentityUnitRange(2:4), Base.IdentityUnitRange(2:2))) + sum(view(X, 2:3, 3)) * X[1, 1]
+end
+# The slope for `X` is the part itself, for a whole column and for a whole row.
+@kernel numbered_factor(X::M, w::V) = begin
+    part = view(w, Base.IdentityUnitRange(2:4))
+    lp::Float64 = dot(view(X, :, 1), part) + dot(view(X, 2, :), part)
+end
+@kernel with_parts(X::M, w::V) = begin
+    lp::Float64 = dot(view(X, :, 1), view(w, 2:4)) + dot(view(X, 2, :), view(w, 3:5))
+end
+@kernel numbered_entries(q::V, n::Int) = begin
+    part = view(q, Base.IdentityUnitRange(2:4))
+    lp::Float64 = begin
+        s = 0.0
+        for i in 2:n
+            s += part[i]^2
+        end
+        s
+    end
+end
+@kernel over_a_numbered_part(q::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for v in view(q, Base.IdentityUnitRange(2:4))
+            s += v^2
+        end
+        s
+    end
+end
 
 @kernel entries(q::V, X::M, y::V) = begin
     lp::Float64 = begin
@@ -200,8 +234,37 @@ end
     @test_throws "number of passes depends" gradient_kernel(SK.rows_by_their_sums; active = :q, want = :lp)
 end
 
+# A wrong row shows with and without `--check-bounds=yes`: as an error, and as another slope.
+@testset "slices: a part whose entries keep their numbers" begin
+    X = [0.3 1.1 -0.4; 0.7 -0.2 0.9; 1.3 0.5 -0.8; 0.1 0.6 0.2]
+    value, slope = prepare(gradient_kernel(SK.numbered_rows; active = :X, want = :lp))(X)
+    @test value ≈ sum(X[2:3, :]) && slope == [0 0 0; 1 1 1; 1 1 1; 0 0 0]
+    value, slope = prepare(gradient_kernel(SK.numbered_block; active = :X, want = :lp))(X)
+    @test value ≈ 3 * sum(X[2:4, 2]) + sum(X[2:3, 3]) * X[1, 1]
+    @test slope ≈ [sum(X[2:3, 3]) 0 0; 0 3 X[1, 1]; 0 3 X[1, 1]; 0 3 0]
+    X, w = X[1:3, :], [0.5, 1.5, -2.0, 0.25, 9.0]
+    value, slope = prepare(gradient_kernel(SK.numbered_factor; active = :X, want = :lp))(X, w)
+    @test value ≈ sum(X[:, 1] .* w[2:4]) + sum(X[2, :] .* w[2:4])
+    @test slope ≈ [1.5 0 0; -0.5 -2.0 0.25; 0.25 0 0]
+    for kernel in (SK.numbered_entries, SK.over_a_numbered_part)
+        @test_throws "does not have the number 1" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+end
+
 @testset "slices: a row that only one arm of a branch hands on is refused" begin
     @test_throws "after one arm of a branch" gradient_kernel(SK.carries_some_rows; active = :q, want = :lp)
+end
+
+@testset "slices: JavaScript, a part as the slope of a column and of a row" begin
+    # JavaScript has no `dot` of two parts, so it gets the slope alone.
+    slope = extract(gradient_kernel(SK.with_parts; active = :X, want = :lp); want = :X_bar)
+    args = ([0.1i + j for i in 1:3, j in 1:3], [0.5, 1.5, -2.0, 0.25, 9.0])
+    here = prepare(slope)(args...)
+    @test here ≈ [1.5 0 0; -4.0 0.25 9.0; 0.25 0 0]
+    if ReactiveKernelsJS.default_node() !== nothing
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(slope; name = :f), :f, [args])).value
+        @test vec(collect(there)) ≈ vec(here)
+    end
 end
 
 @testset "slices: JavaScript, $name in $active" for name in (:entries, :states, :two_sequences), active in (:q, :X)

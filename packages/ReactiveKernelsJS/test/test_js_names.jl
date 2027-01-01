@@ -90,7 +90,8 @@ body(source, name) = (i = findfirst("function " * name * "(", source);
 @testset "js_source names helpers within the module" begin
     @testset "a keyword helper's name does not depend on what was lowered before it" begin
         # the lowered bodies are numbered differently, so the test can fail
-        lowered(m) = only(filter(n -> occursin(r"^#rinse#\d+$", String(n)), names(m; all = true)))
+        # (`#rinse#1`, and `#rinse#kw_body#1` from Julia 1.14 on)
+        lowered(m) = only(filter(n -> occursin(r"^#rinse#(kw_body#)?\d+$", String(n)), names(m; all = true)))
         @test lowered(First) != lowered(Later)
         a, b = rinse_source(First.picture), rinse_source(Later.picture)
         @test a == b
