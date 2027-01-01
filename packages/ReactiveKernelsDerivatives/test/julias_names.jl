@@ -280,6 +280,27 @@ end
     @test verdict(kernel, plain) === :right
     @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), body)) === v
 end
+# A loop calls `flat_logistic` for LogExpFunctions' `logistic`, but not for a method of the author's. The gradient
+# takes such a method apart, and knows nothing of an `exp` inside LogExpFunctions' own.
+@testset "an author's own method for logistic, $what: $line" for (line, v) in (("(y = [1.4, 1.3]; sum(logistic.(y)) * q[1])", :right), ("(y = 1.4; logistic(y) * q[1])", :right),
+        ("sum(logistic.(q)) * q[1]", :refused), ("logistic(q[1]) * q[2]", :refused)), (what, f) in (("logistic", ReactiveKernels.LogExpFunctions.logistic), ("the exp inside", exp))
+    m = a_module()
+    Core.eval(m, :(const logistic = $(ReactiveKernels.LogExpFunctions.logistic)))
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), :x1)) === (f === exp ? v : :right)
+end
+# ReactiveKernelsPPL has a `logistic` of its own and tells the core that it is one. The gradient then writes LogExpFunctions'
+# one, but not beside a method of the author's for that, which the package's own never runs. It is taken apart then, and refused.
+@testset "an author's own method for logistic does not run for a package's own one: $line" for line in ("sum(turned.(q)) * q[1]", "turned(q[1]) * q[2]")
+    m, logistic = a_module(), ReactiveKernels.LogExpFunctions.logistic
+    Core.eval(m, :(turned(x) = x >= 0 ? 1 / (1 + exp(-x)) : exp(x) / (1 + exp(x))))
+    Core.eval(m, :($ReactiveKernels._metadata_function(::typeof(turned)) = $logistic))
+    kernel, plain = a_kernel(m, line)
+    written() = occursin("flat_logistic", join((string(r.source) for r in gradient_kernel(kernel; active = :q, want = :lp).graph.recipes), "\n"))
+    @test Base.invokelatest(() -> verdict(kernel, plain)) === :right && Base.invokelatest(written)
+    @test beside_methods(() -> verdict(kernel, plain), m, logistic, () -> define_inside(m, logistic, (Float64,), :x1)) === :refused
+end
 # A loop keeps the arrays of its passes in the columns of a matrix, and the gradient reads such a column through a `view`. The kernel has a `Vector`
 # there, so a method of the author's for a view does not run in it.
 const IN_LOOPS = ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; sum(x))",

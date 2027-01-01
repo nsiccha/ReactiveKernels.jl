@@ -242,7 +242,8 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
     # Nor has its `sech`. With `q = exp(-abs(x))` the first is `logistic(x) * logistic(-x)`.
     f === logistic && (q = :(exp(-abs($(only(args))))); return Any[:($q / abs2(1 + $q))])
-    f === tanh && return Any[:(1 / cosh($(only(args)))^2)]
+    # The slope of `tanh` is `1 / cosh(x)^2`. With `q = exp(-2abs(x))` a loop runs several entries of it at a time.
+    f === tanh && (q = :(exp(-2 * abs($(only(args))))); return Any[:(4 * $q / abs2(1 + $q))])
     # As for `1 / x`. The square of a small `inv(x)` is 0.
     f === inv && return Any[:(-$result / $(only(args)))]
     try

@@ -11,7 +11,7 @@ isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Softplus
 using ReactiveKernels
-using LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic
+using LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
 for T in (Float64, Float32)
     V = Vector{T}
     named(name) = Symbol(name, T === Float64 ? "" : "32")
@@ -85,6 +85,119 @@ for T in (Float64, Float32)
         end
     end
 end
+end
+
+# `logistic` and `tanh` themselves. LogExpFunctions' `logistic` branches, and so does Julia's `cosh`.
+module FlatLoops
+using ReactiveKernels, ReactiveKernelsDerivatives
+using LogExpFunctions: logistic
+# The `logistic` of a model in ReactiveKernelsPPL, which tells the core that it is one.
+function turned(x::Real)
+    y = float(x)
+    y >= zero(y) && return inv(one(y) + exp(-y))
+    e = exp(y)
+    e / (one(y) + e)
+end
+ReactiveKernels._metadata_function(::typeof(turned)) = logistic
+for T in (Float64, Float32)
+    V = Vector{T}
+    named(name) = Symbol(name, T === Float64 ? "" : "32")
+    @eval begin
+        @kernel $(named(:chance))(q::$V, y::$V) = begin
+            lp::$T = -sum(abs2, y .- logistic.(q))
+        end
+        @kernel $(named(:chance_in_a_loop))(q::$V, y::$V) = begin
+            lp::$T = begin; s = zero($T); for i in eachindex(y); s -= (y[i] - logistic(q[i]))^2; end; s; end
+        end
+        @kernel $(named(:bent))(q::$V, y::$V) = begin
+            lp::$T = -sum(abs2, y .- tanh.(q))
+        end
+        @kernel $(named(:growth))(q::$V, y::$V) = begin
+            lp::$T = -sum(abs2, y .- turned.(q))
+        end
+        @kernel $(named(:growth_in_a_loop))(q::$V, y::$V) = begin
+            lp::$T = begin; s = zero($T); for i in eachindex(y); s -= (y[i] - turned(q[i]))^2; end; s; end
+        end
+        @kernel $(named(:turned_shapes))(q::$V) = begin
+            p = turned.(q)
+            lp::$T = sum(log.((1 .- p) .* 5) .- log.(p .* 5))
+        end
+        # Both shapes of a beta distribution with the mean `p`, and its standard deviation.
+        @kernel $(named(:shapes))(q::$V) = begin
+            p = logistic.(q)
+            lp::$T = sum(log.((1 .- p) .* 5) .- log.(p .* 5))
+        end
+        @kernel $(named(:deviation))(q::$V) = begin
+            p = logistic.(q)
+            lp::$T = sum(sqrt.(p .* (1 .- p)))
+        end
+    end
+end
+const chance_once = gradient_kernel(chance; active = :q, want = :lp)
+@kernel chance_outer(q::Vector{Float64}, y::Vector{Float64}) = begin
+    (value, slopes) = chance_once(q, y)
+    lp::Float64 = sum(abs2, slopes)
+end
+end
+@testset "logistic without a branch has its bits: $T" for T in (Float64, Float32)
+    flat = ReactiveKernelsDerivatives.flat_logistic
+    one_side = T === Float64 ? vcat(-800:0.37:800, 36.5:0.001:37, -746:0.01:-743) : vcat(-110:0.037:110, 16.5:0.0001:16.7, -104:0.001:-103)
+    @test all(x -> flat(x) === logistic(x), T.(one_side))
+    for x in T[-Inf, Inf, -0.0, 0, floatmin(T), -floatmax(T), floatmax(T)]; @test flat(x) === logistic(x); end
+    @test isnan(flat(T(NaN)))
+end
+@testset "slopes through logistic and tanh: $name, $T" for T in (Float64, Float32), name in (:chance, :chance_in_a_loop, :bent, :growth, :growth_in_a_loop)
+    kernel = getglobal(FlatLoops, Symbol(name, T === Float64 ? "" : "32"))
+    generated = gradient_kernel(kernel; active = :q, want = :lp)
+    f, slope = name === :bent ? (tanh, x -> 1 / cosh(x)^2) : (logistic, x -> 1 / ((1 + exp(x)) * (1 + exp(-x))))
+    # Where the value is rounded to 1 or -1 the slope is still a number.
+    q, y = T[0.3, -1.2, 20, -20, 30, 0, -0.0], T[1, 0, 0.5, 0.25, 0, 1, 1]
+    value, slopes = prepare(generated)(q, y)
+    own = only(prepare(extract(kernel; want = (:lp,)))(q, y))
+    # `turned` rounds otherwise than `logistic`.
+    @test name in (:growth, :growth_in_a_loop) ? value isa T && isapprox(value, own; rtol = 4 * eps(T)) : value === own
+    exact = [Float64(2 * (big(yi) - big(f(x))) * slope(big(x))) for (x, yi) in zip(q, y)]
+    @test slopes isa Vector{T} && all(@. abs(slopes - exact) <= 8 * eps(T) * abs(exact))
+    text = join((string(r.source) for r in generated.graph.recipes), "\n")
+    @test !occursin("cosh", text) && occursin("flat_logistic", text) == (name !== :bent)
+    fixed = prepare_nonallocating(generated, q, y)
+    bytes(f, q, y) = (kept = Ref(f(q, y)); @allocated kept[] = f(q, y))
+    @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
+end
+@testset "what is left of 1 beside logistic: $name, $T" for T in (Float64, Float32), name in (:shapes, :deviation, :turned_shapes)
+    kernel = getglobal(FlatLoops, Symbol(name, T === Float64 ? "" : "32"))
+    generated = gradient_kernel(kernel; active = :q, want = :lp)
+    @test occursin("flat_logistic", join((string(r.source) for r in generated.graph.recipes), "\n"))
+    # `logistic` is 1 at all but the first two.
+    q = T === Float64 ? T[0.3, -1.2, 37.5, 40, 100, 300, 700] : T[0.3, -1.2, 17, 20, 40, 80]
+    value, slopes = prepare(generated)(q)
+    own = only(prepare(extract(kernel; want = (:lp,)))(q))
+    @test name === :turned_shapes ? isapprox(value, own; rtol = 4 * eps(T)) : value === own
+    p(x) = 1 / (1 + exp(-x))
+    left(x) = 1 / (1 + exp(x))
+    exact = name !== :deviation ? fill(-1.0, length(q)) : [Float64(sqrt(p(x) * left(x)) * (left(x) - p(x)) / 2) for x in big.(q)]
+    @test value ≈ Float64(sum(x -> name !== :deviation ? -x : sqrt(p(x) * left(x)), big.(q))) rtol = 8 * eps(T)
+    @test all(@. abs(slopes - exact) <= 16 * eps(T) * abs(exact))
+end
+@testset "logistic far out: $name, $T" for T in (Float64, Float32), name in (:chance, :growth)
+    kernel = getglobal(FlatLoops, Symbol(name, T === Float64 ? "" : "32"))
+    q = T === Float64 ? T[37, 100, 700, 800, -37, -740, -744.5, -760, -800] : T[17, 80, 100, -17, -100, -103.5, -120]
+    y = fill(T(0.5), length(q))
+    value, slopes = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, y)
+    @test value ≈ only(prepare(extract(kernel; want = (:lp,)))(q, y)) rtol = 4 * eps(T)
+    exact = [2 * (big(yi) - 1 / (1 + exp(-big(x)))) / ((1 + exp(big(x))) * (1 + exp(-big(x)))) for (x, yi) in zip(q, y)]
+    # Next to 0 the numbers themselves are this far apart.
+    @test all(@. abs(slopes - exact) <= 8 * eps(T) * abs(exact) + 2 * nextfloat(zero(T)))
+end
+@testset "slopes through logistic and tanh in JavaScript: $name" for name in (:chance, :chance_in_a_loop, :bent)
+    g, q, y = gradient_kernel(getglobal(FlatLoops, name); active = :q, want = :lp), [0.3, -1.2, 40, -800], [1, 0, 0.5, 0.25]
+    there, here = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value, prepare(g)(q, y)
+    @test first(there) ≈ first(here) && last(there) ≈ last(here)
+end
+@testset "the gradient of a gradient with logistic" begin
+    q, y = [0.3, -1.2, 2.5], [1.0, 0.0, 0.5]
+    got = last(prepare(gradient_kernel(FlatLoops.chance_outer; active = :q, want = :lp))(q, y))
+    @test got ≈ difference(prepare(FlatLoops.chance_outer; want = :lp), (q, y), 1) rtol = 1e-7
 end
 
 const SLOPE = ReactiveKernelsDerivatives.softplus_slope
@@ -376,5 +489,20 @@ end
                 @test result === (-2.0, -1.0)
             end
         end
+    end
+end
+@testset "slopes through logistic and tanh in WebGPU: $name" for name in (:chance32, :bent32)
+    g, y = gradient_kernel(getglobal(FlatLoops, name); active = :q, want = :lp), Float32[1, 0, 0.5]
+    source = wgsl_source(g, Float32[0.3, -1.2, 4], y)
+    if rk_wgsl_available(source)
+        for q in (Float32[0.3, -1.2, 4], Float32[20, -20, 0])
+            got = rk_wgsl_evaluate(source, (; q, y), 1)
+            value, slopes = prepare(g)(q, y)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end

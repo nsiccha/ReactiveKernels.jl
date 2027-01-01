@@ -74,13 +74,13 @@ end
 
 """
 Whether the `steps` of a pass are arithmetic alone, also in their branches. What is not known here counts as a call
-of a function, and so do `exp` and `sqrt`.
+of a function, and so do `exp`, `sqrt` and `logistic`.
 """
 function is_arithmetic_alone(steps)
     alone = true
     each_step(steps) do s
         s isa Statement || return
-        alone &= is_arithmetic(s.f) && !is_one_of(s.f, (exp, sqrt)) || s.f === getindex || s.f === (^) && last(s.args) isa Integer
+        alone &= is_arithmetic(s.f) && !is_one_of(s.f, (exp, sqrt, logistic)) || s.f === getindex || s.f === (^) && last(s.args) isa Integer
     end
     alone
 end

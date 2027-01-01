@@ -337,7 +337,7 @@ a_call_of(f) = "a call of `$f`, for which you have a method"
 the_dots_of(f) = "the dots of `$f.`, for which you have a method"
 @testset "a method of the author's for what the gradient calls is refused: $line" for (method, name, why, lines) in (
         (TO_THE_FIFTH, :literal_pow, a_call_of("literal_pow"), ("q[1]^5 * q[2]", "sum(q .^ 5) * q[2]", "begin; s = 0.0; for a in q; s += a^5; end; s * q[2]; end", "q[1]^6 * q[2]", "sum(q .^ 6) * q[2]", "exp(-q[1]^6)", "begin; s = 1.0; for a in q; s = s * a + a^6; end; s; end")),
-        (TO_THE_SECOND, :literal_pow, a_call_of("literal_pow"), ("tanh(q[1]) * q[2]", "sum(tanh.(q)) * q[2]", "atan(q[1])", "q[1]^3")),
+        (TO_THE_SECOND, :literal_pow, a_call_of("literal_pow"), ("atan(q[1]) * q[2]", "sum(atan.(q)) * q[2]", "atan(q[1])", "q[1]^3")),
         # With a name for the exponent Julia calls `^`, and the gradient writes the number.
         (TO_THE_SECOND, :literal_pow, a_call_of("literal_pow"), ("begin; n = 2; q[1]^n; end", "begin; n = 2; sum(q .^ n); end", "by_name(q[1], 2)", "sum(by_name.(q, 2))", "begin; n = 2; s = 0.0; for a in q; s += a^n; end; s; end",
             "begin; n = 2; y = [1.1, 0.4, -0.6]; y[1]^n * q[1]; end", "begin; n = 2; y = [1.1, 0.4, -0.6]; sum(y .^ n) * q[1]; end")),
@@ -345,10 +345,10 @@ the_dots_of(f) = "the dots of `$f.`, for which you have a method"
         (:(Base.sum(x::Vector{Float64}) = 7.0), :sum, a_call_of("sum"), ("begin; y = [1.1, 0.4, -0.6]; dot(y, q[1] .+ y); end", "begin; y = [1.1, 0.4, -0.6]; sum(y) + dot(y, q[1] .+ y); end")),
         (:(Base.broadcasted(::typeof(cos), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q))",)),
         (:(Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(cos), x) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q)) ", "sum(sin.(2 .* q))")),
-        (:(Base.broadcasted(::typeof(cosh), x::Base.Broadcast.Broadcasted) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cosh"), ("sum(tanh.(2 .* q))",)),
+        (:(Base.broadcasted(::typeof(cosh), x::Base.Broadcast.Broadcasted) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cosh"), ("sum(sinh.(2 .* q))",)),
         (:(Base.broadcasted(::typeof(sin), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("sin"), ("sum(by_entry.(q))",)),
         (:(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("literal_pow"),
-            ("sum(tanh.(q))", "begin; y = [1.1, 0.4, -0.6]; sum(with_a_square.(q, y)); end")),
+            ("sum(atan.(q))", "begin; y = [1.1, 0.4, -0.6]; sum(with_a_square.(q, y)); end")),
         (:(Base.broadcasted(::typeof(==), x::Vector{Float64}, z::Float64) = Base.broadcasted(>, x, -Inf)), :broadcasted, the_dots_of("=="), ("sum(sqrt.(q .* q))",)),
         (:(Base.broadcasted(::typeof(ifelse), c, z::Float64, x::Vector{Float64}) = x), :broadcasted, the_dots_of("ifelse"), ("sum(sqrt.(q .* q)) ",)),
         (:(Base.max(x::Float64, y::Float64) = 7.0), :max, "you have a method for `max` of Julia's own numbers", ("sum(log.(exp.(q) .+ exp.(2 .* q)))", "log(1 + exp(q[1]))", "log(exp(q[1]) + exp(q[2]))")),

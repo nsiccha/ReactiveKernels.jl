@@ -56,6 +56,10 @@ end
 @kernel beside_the_unit_matrix(A::Matrix{Float64}, y::Vector{Float64}) = begin
     lp::Float64 = sum(sin, A + exp(y[1]) * I) + sum(cos, A * A' + y[2] * I)
 end
+# The program calls a `logistic` without a branch.
+@kernel curves(q::Vector{Float64}, y::Vector{Float64}) = begin
+    lp::Float64 = -sum(abs2, y .- ReactiveKernels.LogExpFunctions.logistic.(q)) - sum(abs2, y .- tanh.(q)) - (y[1] - ReactiveKernels.LogExpFunctions.logistic(q[2]))^2
+end
 @kernel less_the_unit_matrix(y::Vector{Float64}) = begin lp::Float64 = sum(sin, 2.0 * (y * y') - I) end
 # For two vectors, BLAS leaves the matrix as it is for a factor of 0, also beside an infinite entry.
 @kernel added_product(A::Matrix{Float64}, s::Float64, y::Vector{Float64}) = begin
@@ -71,7 +75,7 @@ const CASES = ((one_entry, :q, (Q, Y)), (two_entries, :q, (Q, Y)), (branch_of_en
     (far_out, (:q, :y), ([800.0, 801.0], [1e300, 2e300])), (entry_or_failure, :q, (Q, Y)), (entries_of_a_matrix, :A, ([0.5 -0.3; 1.2 0.8], Y)),
     (products_added, :A, ([0.5 -0.3; 1.2 0.8], [0.4, -0.7])), (symmetric_products, :A, ([0.5 -0.3; 1.2 0.8], [0.4, -0.7])),
     (beside_the_unit_matrix, :A, ([0.5 -0.3; 1.2 0.8], [0.4, 0.7])), (beside_the_unit_matrix, :y, ([0.5 -0.3; 1.2 0.8], [0.4, 0.7])),
-    (less_the_unit_matrix, :y, ([0.4, 0.7],)))
+    (less_the_unit_matrix, :y, ([0.4, 0.7],)), (curves, :q, ([0.3, -1.2, 40.0, -800.0], [1.0, 0.0, 0.5, 0.25])))
 
 # A matrix comes back from Python as a list of its rows.
 row_by_row(x) = x isa Number ? [x] : reduce(vcat, map(row_by_row, x); init = Float64[])

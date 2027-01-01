@@ -484,6 +484,19 @@ function gathered!(b::Builder, args)
         refuse("`view` runs a method of yours for ", join(types, ", "), " here, which the gradient does not take apart")
     nothing
 end
+"""
+Whether `f` is LogExpFunctions' `logistic` by another name: in a gradient's own program, of which the gradient is taken again,
+or in a package that writes its own and says so to the core, as ReactiveKernelsPPL does for the `logistic` of its models. Taken
+apart, that one branches in a loop, and the core no longer finds `1 - logistic(x)`. Data keeps the call that the author wrote.
+"""
+function stands_for_logistic(b::Builder, f, args, dotted::Bool)
+    f === flat_logistic && return true
+    f !== logistic && length(args) == 1 && RK._runtime_call(RK._metadata_function, f) === logistic && is_active(b, only(args)) || return false
+    T = atom_type(b, only(args))
+    E = dotted ? entries_under_a_dot(T) : T
+    # That package's function does not run a method of the author's for LogExpFunctions' one.
+    E <: Union{Float32,Float64} && !runs_an_own_method(b, logistic, Any[E])
+end
 "Write the call `f(args...)` of the kernel, or `f.(args...)`, and return its value."
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
@@ -491,6 +504,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         entry = gathered!(b, args)
         entry === nothing || return entry
     end
+    stands_for_logistic(b, f, args, dotted) && return apply!(b, logistic, GlobalRef(RK.LogExpFunctions, :logistic), args, dotted)
     written = written!(b, f, ref, args, dotted; in_the_text)
     keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
     result_of(written)
