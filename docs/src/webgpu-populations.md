@@ -106,7 +106,11 @@ A plate can stand in a plate, and one plate can read what another has made. The 
 
 ## Functions of your own
 
-A function of your own can make arrays if it is marked `@traceable` and the kernel calls it by its name, also for every entry as in `f.(x)` and `map(f, x)`:
+Suppose `twice(x::Vector{Float64}) = 2 .* x` and `adjust(x) = x[1] > 1 ? twice(x) : 3 .* x`. The shader uses the same method of `twice` as Julia. It tests the condition for each item. The example input to `wgsl_source` can take either branch.
+
+An item's storage gives the function an `AbstractVector`. For a positional call such as `twice(x)`, the printer can read the method Julia selected and translate it for that storage. If the method needs a Julia array and the printer cannot translate it, as with a `try` block, `wgsl_source` names the call. A branch where Julia itself throws still gives a failure for that item.
+
+`@traceable` keeps the source of a function, including loops and comprehensions that make arrays. A kernel can call it by name, also for every entry as in `f.(x)` and `map(f, x)`.
 
 ```@example webgpu
 @traceable function highest_mean(x, n)
@@ -120,6 +124,8 @@ smoothed_source = wgsl_source(smoothed, [0.3, 0.1, 0.2])
 nothing # hide
 ```
 
-`@traceable` keeps the source of the function, so that its arrays can take the item's storage. What a call takes goes back when it returns, except for an array that it returns. A loop in the function gives nothing back before that, so a long one stands better in the kernel. Mark a function that it calls as well if one of its methods declares an argument as a `Vector` or another `Array`. Without the mark, `zeros` or a comprehension in a function is refused. With it, these are refused still: a function that calls itself, also through a function it is given, as in `f(v -> f(w -> v * w, x), x)`, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays. An array in an item's storage is an `AbstractVector` and no `Vector`: a function without the mark that asks for the type of its argument can see this, as can any function that a kernel gives its own array to.
+What a call takes goes back when it returns, except for an array that it returns. A loop in the function gives nothing back before that, so a long one stands better in the kernel.
+
+Even with `@traceable`, the printer refuses a function that calls itself, also through a function it is given, as in `f(v -> f(w -> v * w, x), x)`, one with keyword arguments or with defaults for its arguments, an array that grows, as with `push!`, and a comprehension beside a macro other than `@inbounds` and `@simd`. On the processor, `prepare_nonallocating` runs these too, but Julia allocates their arrays. A function that inspects the type of its argument can see the item's storage if the printer leaves the function as written.
 
 A [derivative rule](manual-derivative-rules.md) needs no mark: called for its value, it runs the code of its primal.

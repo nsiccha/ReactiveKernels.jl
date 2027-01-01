@@ -370,7 +370,7 @@ end
 _scheduled_first_range(job::UnitRange{Int}, chunk_size) =
     first(job):min(last(job), first(job) + chunk_size - 1)
 
-(k::_ScheduledBatchedKernel)(args...) = _scheduled_read(k, nothing, args)
+(k::_ScheduledBatchedKernel)(args::Vararg{Any,N}) where {N} = _scheduled_read(k, nothing, args)
 function _scheduled_read(k::_ScheduledBatchedKernel{Reuse,S,B,BT,PS,N},
                          destinations, args) where {Reuse,S,B,BT,PS,N}
     length(args) == length(inputs(k)) || throw(MethodError(k, args))

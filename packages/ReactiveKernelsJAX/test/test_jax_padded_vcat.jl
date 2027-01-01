@@ -163,6 +163,23 @@ end
     total = s * sum(flat .* (1:length(flat))) + s^2 * sum(length.(z))
     return total
 end
+# `end` is the row's own last position, in a row shorter than the stored width and
+# in a joined one whose last part is empty.
+@kernel vcat_row_end(s::Float64, b::Rows) = begin
+    lp = plate(b, Ref(s)) do y, t
+        t * y[end - 1]
+    end
+    total = sum(lp)
+    return total
+end
+@kernel vcat_joined_end(s::Float64, b::Rows, c::Float64) = begin
+    lp = plate(b, Ref(s), Ref(c)) do y, t, v
+        x = vcat(v, t .* y)
+        x[end] + 10.0 * t * x[end]
+    end
+    total = sum(lp)
+    return total
+end
 const Point = @NamedTuple{u::Float64, v::Float64}
 @kernel vcat_records(s::Float64, a::Vector{Vector{Point}}, b::Vector{Vector{Point}}) = begin
     lp = plate(a, b, Ref(s)) do x, y, t
@@ -216,6 +233,22 @@ const EMPTY = ([Float64[], [4.0], Float64[]], [[0.5], Float64[], Float64[]])
         check(vcat_matrix_rows, (:s, :X, :i, :j),
               ((0.7, [1.0 2.0; 3.0 4.0; 5.0 6.0], [[1, 3], [2], Int[]], [[2], Int[], [3, 1, 2]]),);
               layouts = (:padded, :groups))
+    end
+end
+
+@testset "jax_source: the end of a short or joined row" begin
+    if !rk_jax_available()
+        @test_skip false
+    else
+        ends = ((vcat_row_end, (:s, :b), (0.7, [[0.5, 1.0, 3.0], [2.0, 7.0]])),
+                (vcat_joined_end, (:s, :b, :c), (0.7, [[0.5, 1.0], Float64[]], 0.2)))
+        for (kernel, have, args) in ends
+            check(kernel, have, (args,))
+            r = rk_jax_evaluate(jax_source(kernel; have, want = :total), "kernel", args; grad = true)
+            native = prepare(kernel; have, want = :total)
+            @test r.value ≈ native(args...) rtol = 1e-12
+            @test r.grad ≈ only(rk_fd_gradient(v -> native(only(v), Base.tail(args)...), [0.7])) rtol = 1e-6
+        end
     end
 end
 

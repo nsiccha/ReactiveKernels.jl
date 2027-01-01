@@ -400,6 +400,21 @@ def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
         return x if x.shape[:rank] == shape else jnp.broadcast_to(x, shape + x.shape[rank:])
     return jax.tree.map(widen, value)
 """
+# A plate argument with one entry repeats over the cells of the others, and so do the
+# rows it gives the cells. What is known of its rows before the plate (their total, the
+# positions of their entries) is known of one row, and holds `_rk_row_repeats` times.
+const _JAX_ROW_REPEATS = """
+def _rk_row_repeats(shape, *rows):
+    # `rows` are the shapes of the row lengths that a plate of `shape` cells broadcasts.
+    return 1 if np.broadcast_shapes(*rows) == tuple(shape) else shape[0]
+"""
+const _JAX_REPEATED_POSITIONS = """
+def _rk_repeated_positions(positions, width, repeats):
+    # The positions of one row's entries, for that row stored `repeats` times.
+    if repeats == 1:
+        return positions
+    return (positions + width * jnp.arange(repeats)[:, None]).ravel()
+"""
 const _JAX_SAME_WIDTH = """
 def _rk_same_width(rows, lengths, stretch=False):
     # Padded rows whose stored widths differ: each is widened to the widest,
@@ -762,6 +777,9 @@ mutable struct _JaxScope
     hints::Dict{ValueId,Symbol}
     named_hints::Dict{Symbol,Symbol}
     flat_positions::Dict{String,_JaxFlatRows}
+    # Row lengths of a plate that can repeat a one-entry argument, and the row lengths
+    # they repeat (`_jax_repeat_rows!`).
+    base_rows::Dict{String,Vector{String}}
     # The length of a `vcat` with padded rows inside a plate cell, by its
     # parts, before the plate substitutes its arguments and can identify which
     # prepared inputs own those rows.
@@ -806,6 +824,7 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               Dict{ValueId,_PyVal}(), parent, Dict{ValueId,Any}(), Dict{ValueId,Symbol}(),
               parent === nothing ? Dict{Symbol,Symbol}() : parent.named_hints,
               parent === nothing ? Dict{String,_JaxFlatRows}() : copy(parent.flat_positions),
+              parent === nothing ? Dict{String,Vector{String}}() : copy(parent.base_rows),
               parent === nothing ? Dict{String,_JaxJoinedLength}() : copy(parent.joined_lengths),
               parent === nothing ? Dict{String,String}() : parent.prepared_keys,
               parent === nothing ? Dict{String,String}() : copy(parent.chain_layouts),
@@ -1779,8 +1798,7 @@ function _jax_broadcast_store!(ctx, hint, target, v, ex)
     r = _jax_rank(target.T)
     r >= 1 && !_jax_slots(target) && !_jax_ragged(target.T) &&
         !(target.origin isa _JaxRowView && !_jax_followed_store(ctx, ex, target) ||
-          target.origin isa _JaxRowShape &&
-          (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
+          _jax_stored_row(target)) ||
         _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
     stored = _jax_broadcast_stored(ctx, target, v, ex)
@@ -1925,9 +1943,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
         target = _jax_one_entry_type(ctx, ctx.locals[array])
         _jax_slots(target) && return _jax_slots_write!(ctx, lhs, target, v)
         (target.origin isa _JaxRowView && !_jax_followed_store(ctx, lhs, target) ||
-            target.origin isa _JaxRowShape &&
-            (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
-            _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
+            _jax_stored_row(target)) &&
+            _jax_error("mutation through a row alias needs reference writeback", _jax_where(ctx))
         target = _jax_bound_row(ctx, target)
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
         position = _jax_store_position(ctx, target, lhs, indexed)
@@ -1948,7 +1965,9 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
             ctx.locals[array] = _jax_group_value(name, target.T, target.field_extents[1], sizes, target.origin)
             return
         end
-        if _jax_ragged(target.T) && _jax_vector_like(v.T) && !isempty(_jax_row_lengths(target))
+        # The extent of dense rows counts them.
+        if _jax_ragged(target.T) && !(target.origin isa _JaxDenseRows) && _jax_vector_like(v.T) &&
+                !isempty(_jax_row_lengths(target))
             # The rows keep their lengths, which a loop could not carry.
             v = _jax_bind!(ctx, :row, v)
             n = isempty(v.extent) ? "jnp.shape(" * v.code * ")[0]" : v.extent
@@ -1966,11 +1985,14 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = fals
             row, rows = stored.code, _py_atom(target.code)
             stored = _PyVal(_jax_rank(v.T) == 1 ? "jnp.reshape(" * row * ", " * rows * ".shape[1:])" :
                 "jnp.concatenate((" * _py_atom(row) * "[None], " * rows * "[:0]))[0]", stored.T)
+        elseif dense && _jax_ragged(v.T) && !_jax_is_scalar(indexed.T)
+            position, stored = _jax_stored_rows(ctx, target, position, indexed, stored, v)
         elseif !dense && !dotted
             position, stored = _jax_assigned(ctx, target, position, lhs, indexed, stored)
         end
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
         _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
+        _jax_note_same_rows!(ctx, name, target)
         ctx.locals[array] = _PyVal(name, target.T, false, target.extent, target.limit,
                                    target.padded, dense ? target.origin : _jax_kept_array(target),
                                    target.field_extents)
@@ -2333,6 +2355,9 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         lengths = join((isempty(a.extent) ? "None" : a.extent for a in values), ", ")
         _jax_emit!(ctx, name * ", " * sizes * " = " * stack * "([" * _jax_args(values) * "], [" * lengths * "])")
         count, row_lengths = _jax_length_pair(sizes)
+        # Stored among rows of one length, they are the rows as they stand (`_jax_stored_rows`).
+        layout === nothing && all(a -> isempty(a.extent), values) &&
+            (ctx.mod.helper_names[(:literal_rows, ctx.scope, name)] = "jnp.stack([" * _jax_args(values) * "])")
         return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
     values = _jax_joined_integers(ctx, values)
@@ -2697,14 +2722,16 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
                 _jax_empty_axis_read(ctx, x, parts, v, access)
         end
         v = _jax_gather_result(ctx, x, parts, T, values, kept; target)
-        return target ? v : _jax_empty_gather_read(ctx, x, parts, values, keeps_dims, v)
+        return target ? _jax_empty_gather_target(ctx, x, parts, values, keeps_dims, v) :
+            _jax_empty_gather_read(ctx, x, parts, values, keeps_dims, v)
     end
     # A scalar index into an axis that may be empty, in code that JAX may
     # trace and never run (`_jax_empty_axis_access`).
-    access = _jax_empty_axis_access(ctx, x, values, keeps_dims; target)
+    access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
     v = _jax_gather_result(ctx, x, parts, T, values, kept; target,
                            access = _jax_empty_axis_reports(access))
-    target && return _jax_empty_axis_target(v, access)
+    target && return access === nothing ? _jax_empty_gather_target(ctx, x, parts, values, keeps_dims, v) :
+        _jax_empty_axis_target(v, access)
     kept == 0 || return access === nothing ? _jax_empty_gather_read(ctx, x, parts, values, keeps_dims, v) :
         _jax_empty_axis_read(ctx, x, parts, v, access)
     hoisted = _jax_entry_before_branch(ctx, x, parts, v, access)
@@ -2899,8 +2926,8 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing,
         # already guards this read and can move with it before a branch.
         access !== nothing && scalar && (i.static || dense) && (i.code == "1" || i.code in lengths) && continue
         # Each element of `eachindex(rows)` names a row, also where the number of rows is data.
-        dense && scalar && (_jax_lower_end(i).code == "1" && _jax_upper_end(i).code == n ||
-                            _jax_noted_indices(ctx, i.code) == n) && continue
+        dense && scalar && (_jax_lower_end(i).code == "1" && _jax_same_rows(ctx, _jax_upper_end(i).code) == _jax_same_rows(ctx, n) ||
+                            _jax_same_rows(ctx, _jax_noted_indices(ctx, i.code)) == _jax_same_rows(ctx, n)) && continue
         index = _py_atom(_jax_tested_index(ctx, i).code)
         # A mask gathers at its zero-based positions, which are on the axis:
         # the mask was checked to be as long (`_jax_mask_part`).
@@ -2964,17 +2991,18 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     # The `empty_rows` stand-in below reads no row of an empty axis 1 and
     # reports any index that selects one.
     stand_in = !target && k == 1 && !(kept == 1 && !vector_read && !matrix_read)
-    # A write to dense rows has no such check yet.
-    _jax_array_bounds!(ctx, x, parts, values, access; rows = !target && x.origin isa _JaxDenseRows,
+    _jax_array_bounds!(ctx, x, parts, values, access; rows = x.origin isa _JaxDenseRows,
                        empty_rows = stand_in ? source * ".shape[0] == 0" : nothing)
     if target
         k === nothing || isempty(values[k].extent) || return _PyVal(code, T, false, values[k].extent, "",
             1 << sum(v -> v === nothing ? 1 : _jax_rank(v.T), values[1:k-1]; init = 0))
         return _PyVal(code, T)
     end
-    k === nothing && return _PyVal(code, T)
+    # Several of the rows that have one length have it too: an extent counts them.
+    origin = kept == 1 && x.origin isa _JaxDenseRows ? _JaxDenseRows() : nothing
+    k === nothing && return _jax_with_origin(_PyVal(code, T), origin)
     extent = values[k].extent
-    kept == 1 && !vector_read && !matrix_read && return _PyVal(code, T, false, extent)
+    kept == 1 && !vector_read && !matrix_read && return _jax_with_origin(_PyVal(code, T, false, extent), origin)
     k == 1 && count(array_index, values) == 1 ||
         _jax_error("a non-leading padded index or multiple array indices ",
                    "beside another kept dimension have no JAX translation", _jax_where(ctx))
@@ -3130,11 +3158,16 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
                 return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
             end
             # Ends that are data without a bound of their own, read from a
-            # vector: the slice lies within the vector, whose stored size
-            # bounds it (`_jax_window`).
-            if !target && x.T isa Type && x.T <: AbstractVector{<:Number}
+            # vector or from computed rows: the slice lies within them, and
+            # their stored size bounds it (`_jax_window`).
+            if x.T isa Type && x.T <: AbstractVector{<:Number} || x.origin isa _JaxDenseRows
                 i = _jax_window(ctx, x, lo, hi)
-                return (_py_infix("-", [i.code, "1"]), 1, i)
+                target && return (_jax_index_positions(ctx, x, dim, i; target), 1, i)
+                positions = _py_infix("-", [i.code, "1"])
+                x.origin isa _JaxDenseRows || return (positions, 1, i)
+                # The window's check covers each position, as a mask's does (`_jax_array_bounds!`).
+                i = _jax_bind!(ctx, :slice_positions, _PyVal(positions, i.T, false, i.extent))
+                return (i.code, 1, i)
             end
         end
         part = _jax_static_slice(ctx, x, dim, lo, hi)
@@ -3603,6 +3636,17 @@ function _jax_noted_indices(ctx::_JaxContext, code::AbstractString)
         scope = scope.parent
     end
     ""
+end
+# Dense rows have as many rows under the name `name` as `v` has: a loop that carries them and
+# a write to one of them keep their number. So `rows[i]` over `eachindex(rows)` needs no check
+# in a loop that writes them.
+function _jax_note_same_rows!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
+    v.origin isa _JaxDenseRows && isempty(v.extent) && ctx.host === nothing || return nothing
+    _jax_note_indices!(ctx, ctx.scope, _py_atom(name) * ".shape[0]", _jax_same_rows(ctx, _jax_dim_code(ctx, v, 1)))
+end
+function _jax_same_rows(ctx::_JaxContext, n::AbstractString)
+    noted = _jax_noted_indices(ctx, n)
+    isempty(noted) ? String(n) : noted
 end
 function _jax_index_count(ctx::_JaxContext, c::_PyVal)
     ctx.host === nothing && c.T isa Type && c.T <: AbstractUnitRange{<:Integer} || return ""
@@ -9580,6 +9624,15 @@ Base.@nospecializeinfer function _jax_nonnegative_result(ctx::_JaxContext, @nosp
     end
     nothing
 end
+# Native Julia's derivative of `sqrt` at 0 is 0, where JAX's is infinite: a scale such as
+# `s * sqrt(1 - rho^2)` at `rho = 1` then has a NaN gradient, infinity times the zero slope
+# of its operand. A zero is its own square root, sign included (`sqrt(-0.0) == -0.0`), and
+# is taken without a slope, so JAX differentiates every order of this by its own rules.
+const _JAX_SQRT = """
+def _rk_sqrt(x):
+    zero = x == 0
+    return jnp.where(zero, jax.lax.stop_gradient(x), jnp.sqrt(jnp.where(zero, 1, x)))
+"""
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
 function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
@@ -9610,7 +9663,9 @@ function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
         lower == 0 && literal === nothing && !x.static &&
             _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
-    code = _JAX_ELEMENTWISE[f] * "(" * x.code * ")"
+    name = f === sqrt && ctx.host === nothing && !x.static && _jax_eltype(x.T) <: AbstractFloat ?
+        _jax_helper!(ctx, "_rk_sqrt", _JAX_SQRT) : _JAX_ELEMENTWISE[f]
+    code = name * "(" * x.code * ")"
     # A broadcast hands its whole operand. Julia's result type then comes
     # from the scalar method, even for matrices with their own log and sqrt.
     _jax_is_array(x.T) || return _jax_result(f, [x], code)
@@ -11091,6 +11146,22 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.svd), args:
         _PyVal(repr("matrix contains Infs or NaNs"), ArgumentError)])
     matrix = api * ".asarray(" * A.code * ", dtype=" * (host ? _host_dtype : _jax_dtype)(eltype(T)) * ")"
     _jax_bind!(ctx, :singular, _PyVal(api * ".linalg.svd(" * matrix * ", full_matrices=False)", T, host))
+end
+
+# The size of a square matrix.
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.checksquare), args::Vector{_PyVal})
+    length(args) == 1 && _jax_rank(only(args).T) == 2 ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.checksquare, args)
+    n, m = (_jax_function_call(ctx, size, [only(args), _jax_literal(d)]) for d in (1, 2))
+    _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
+        _PyVal(repr("DimensionMismatch: matrix is not square"), DimensionMismatch)])
+    n
+end
+function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.tr), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: StridedMatrix{<:Number} ||
+        return _jax_traceable_or_lowered(ctx, LinearAlgebra.tr, args)
+    _jax_function_call(ctx, LinearAlgebra.checksquare, args)
+    _jax_function_call(ctx, sum, [_jax_function_call(ctx, LinearAlgebra.diag, args)])
 end
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.diag), args::Vector{_PyVal})
@@ -12631,6 +12702,7 @@ def _rk_located_entries(rows, positions, width):
 """) * "(" * padded.code * ", " * positions * ", " * width * ")", Vector{E})
     # The rows have the lengths of a prepared input, whose entries it has located.
     exact && !isempty(flat.positions) && return located_entries(flat.positions, flat.width)
+    repeats = _jax_row_repeats(ctx, x.extent)
     # `prepare_data` can locate the entries of rows whose lengths follow from several
     # inputs, or that it selected.
     key = grouped || in_cell || ctx.mod.layout === :chains ? nothing : _jax_padded_row_key(ctx, x.extent)
@@ -12638,7 +12710,7 @@ def _rk_located_entries(rows, positions, width):
         located = _jax_prepared_bound!(ctx, :row_positions, _jax_prepared_bound!(ctx, :row_layout, key, ""))
         _jax_call(ctx, _runtime_check, [_PyVal(located * "[1] > 0", Bool, true),
             _PyVal(repr("reduce(vcat, cells): the cells' rows are missing or do not fit together"), ArgumentError)])
-        return located_entries(located * "[0]", located * "[1]")
+        return located_entries(_jax_repeated_positions(ctx, located * "[0]", located * "[1]", repeats), located * "[1]")
     end
     flat === nothing && !grouped && !in_cell && _jax_error("flattening a ragged value whose lengths are not those of a ",
         "prepared ragged input (`prepare_data`) has no JAX translation", _jax_where(ctx))
@@ -15629,7 +15701,7 @@ function _jax_input_key(ctx, a::_PyVal)
                 Tuple(_jax_input_key(ctx, c) for c in f.captures),
                 _jax_source_captures_key(f.source_captures))
     end
-    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin,
+    (a.T, a.static, !isempty(a.extent), !isempty(a.limit), a.padded, a.origin, _jax_stored_row(a),
      get(ctx.scope.prepared_keys, a.code, nothing),
      Tuple(!isempty(e) for e in a.field_extents),
      Tuple(_jax_flat_kind(ctx, e) for e in (a.extent, a.field_extents...)))
@@ -16171,7 +16243,7 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
         current
     end
     # Whether `x` is a new array that nothing else reads: `zeros(n)` in `fill!(zeros(n), 1.0)`.
-    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code[x.id])
+    made(x) = x isa Core.SSAValue && uses[x.id] == 1 && _jax_lowered_new_array(ci.code, ci.code[x.id])
     function region(start)
         i = start
         while i <= length(ci.code)
@@ -16223,10 +16295,13 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
     end
     region(1)
 end
-# Whether the lowered statement `st` makes a new array.
-function _jax_lowered_new_array(st)
-    Meta.isexpr(st, :call) && st.args[1] isa GlobalRef && isdefined(st.args[1].mod, st.args[1].name) || return false
-    f = getglobal(st.args[1].mod, st.args[1].name)
+# Whether the statement `st` of the lowered `code` makes a new array. Its function can be named by a
+# statement of its own, as each is from Julia 1.12 on (`_jax_lowered_step`).
+function _jax_lowered_new_array(code::Vector{Any}, st)
+    Meta.isexpr(st, :call) || return false
+    name = _jax_lowered_name!(Int[], code, st.args[1])
+    name isa GlobalRef && isdefined(name.mod, name.name) || return false
+    f = getglobal(name.mod, name.name)
     any(g -> g === f, (zeros, ones, fill, similar, copy))
 end
 # The call `f(args...)` in lowered code, whose arguments are `given` there. A function that writes into
@@ -16430,6 +16505,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
     name = _jax_static_symbol(ctx, field)
     # `StanBlocks.jcall` in lowered code is `getproperty(StanBlocks, :jcall)`.
     x.T isa _JaxCallable{Module} && return _jax_module_global(ctx, x.T.f, name, getproperty)
+    x.T isa _JaxCallable{<:LinearAlgebra.UniformScaling} && name === :λ && return _jax_literal(x.T.f.λ)
     _jax_property(ctx, x, name)
 end
 
@@ -17014,6 +17090,7 @@ Base.@nospecializeinfer function _jax_source_expr(ctx::_JaxContext, source, name
     ctx.unbound = _JaxUnbound[]
     ctx.locals = Dict{Symbol,_PyVal}(_zip(names, inputs))
     _jax_slots_inputs!(ctx, inputs)
+    function_body && _jax_given_views!(ctx)
     ctx.source_module = mod
     ctx.captures = captures
     source = _local_functions_filled(_jax_without_loop_marks(source))
@@ -17537,11 +17614,12 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     shapes = [_py_atom(_jax_mapped_array(v)) * ".shape[:" * string(R) * "]"
               for (i, v) in enumerate(inputs) if mapped[i]]
     call_args, widen = args, ""
+    several = length(shapes) > 1 && isempty(chain_counts)
     # Chain-counted rows broadcast their logical lengths, checked above in
     # subject order. Their storage capacities can be incompatible even when
     # each subject broadcasts correctly; validating those shapes while
     # tracing would also hide an earlier subject's failure.
-    if length(shapes) > 1 && isempty(chain_counts)
+    if several
         # Every authored plate uses Julia's broadcast domain. A mapped
         # singleton repeats on that domain, including an empty one. Broadcast
         # only the mapped axes; a cell's stored trailing dimensions stay put.
@@ -17642,18 +17720,35 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     for shape in Iterators.drop(shapes, 1)
         empty *= " and " * shape * " == " * first(shapes)
     end
+    # Row lengths in the plate's own names: one for each cell, also those of an argument
+    # with one entry.
+    repeated = Dict{String,String}()
+    function cell_rows(source, lengths)
+        source === nothing && return lengths
+        several && !isempty(source) || return source
+        get!(() -> _jax_repeat_rows!(ctx, source, first(shapes)), repeated, source)
+    end
+    # What is known of the rows of `sources`, whose broadcast has the lengths `rows`.
+    function record_flat!(rows, flat, sources)
+        several && sources !== nothing || return (ctx.scope.flat_positions[rows] = flat; nothing)
+        get!(ctx.scope.base_rows, rows, sources)
+        ctx.scope.flat_positions[rows] = _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, first(shapes), sources))
+        nothing
+    end
     function result_extent(extent::String, lengths)
         outer(e; shared::Bool = false) = _jax_outer_extent(e, cell_params, args, axes; field_lengths, shared)
         if haskey(row_layouts, extent)
-            size_key = something(outer(extent), lengths)
+            size_key = cell_rows(outer(extent), lengths)
             ctx.scope.chain_layouts[size_key] = row_layouts[extent]
-            get!(ctx.scope.prepared_keys, size_key, row_layouts[extent])
-            ctx.scope.flat_positions[size_key] = _JaxFlatRows(row_layouts[extent] * "[3]", 0)
+            # The cells' lengths were known before the plate, which can repeat one of them.
+            before = row_layouts[extent] * "[0]"
+            get!(ctx.scope.prepared_keys, several ? before : size_key, row_layouts[extent])
+            record_flat!(size_key, _JaxFlatRows(row_layouts[extent] * "[3]", 0), [before])
             return size_key
         end
         if haskey(cell_scope.joined_lengths, extent)
             total = _jax_joined_cells_total!(ctx, cell_scope.joined_lengths[extent], lengths, outer,
-                                             cell_scope, cell_params, args, axes)
+                                             cell_scope, cell_params, args, axes; repeats = several)
             total === nothing || (ctx.scope.flat_positions[lengths] = total)
             return lengths
         end
@@ -17665,16 +17760,19 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             keys = _jax_row_length_keys(ctx, something(parts, [extent]), cell_scope, cell_params, args, axes;
                                         layouts = true)
             if keys !== nothing
-                key = parts === nothing ? something(outer(extent), lengths) : lengths
+                key = parts === nothing ? cell_rows(outer(extent), lengths) : lengths
                 ctx.mod.helper_names[(:row_sources, ctx.scope, key)] = keys
+                sources = several ? _jax_key_rows(ctx, something(parts, [extent]), cell_scope, cell_params, args) : nothing
+                sources === nothing || get!(ctx.scope.base_rows, key, sources)
             end
         end
         if parts !== nothing
             total = _jax_broadcast_total!(ctx, parts, cell_scope, cell_params, args, axes)
-            total === nothing || (ctx.scope.flat_positions[lengths] = _JaxFlatRows(total, 0))
+            total === nothing || record_flat!(lengths, _JaxFlatRows(total, 0),
+                                              _jax_key_rows(ctx, parts, cell_scope, cell_params, args))
             return lengths
         end
-        outer_length = something(outer(extent), lengths)
+        outer_length = cell_rows(outer(extent), lengths)
         # The next plate can trim a computed row when its length came from
         # an indexed prepared row, even though its values depend on parameters.
         if _jax_plate_layout() === :groups && haskey(cell_scope.selected_lengths, extent)
@@ -17766,7 +17864,7 @@ function _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes; layout
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(source), params)
         i === nothing && return nothing
-        lengths = get(ctx.scope.prepared_keys, args[i], nothing)
+        lengths = _jax_rows_key(ctx, args[i])
         lengths === nothing && layouts && (lengths = _jax_padded_row_key(ctx, args[i]))
         lengths === nothing && return nothing
         if isempty(selector)
@@ -17786,20 +17884,86 @@ function _jax_broadcast_total!(ctx, parts, cell_scope, params, args, axes; kind 
     keys = _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes)
     keys === nothing ? nothing : _jax_prepared_bound!(ctx, kind, keys...)
 end
+# The row lengths in this scope whose broadcast the prepared `keys` of `parts` describe
+# (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
+function _jax_key_rows(ctx, parts, cell_scope, params, args)
+    rows = String[]
+    for part in parts
+        source, selector = get(cell_scope.selected_lengths, part, (part, ""))
+        i = findfirst(==(isempty(selector) ? source : selector), params)
+        i === nothing && return nothing
+        append!(rows, isempty(selector) ? _jax_base_rows(ctx, args[i]) : [args[i]])
+    end
+    rows
+end
+# Rows of a plate that repeats a one-entry argument are recorded with the row lengths
+# they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
+_jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+# The names under which the rows of `extent` are recorded: their own, and that of the row
+# lengths which a plate only repeats in them.
+function _jax_row_names(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    length(rows) == 1 && only(rows) != extent ? String[extent, only(rows)] : String[extent]
+end
+# The prepared lengths of the rows of `extent`, or of the one row that a plate repeats
+# in them.
+function _jax_rows_key(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    length(rows) == 1 ? get(ctx.scope.prepared_keys, only(rows), nothing) : nothing
+end
+_jax_repeats(ctx, shape::AbstractString, rows) = _jax_helper!(ctx, "_rk_row_repeats", _JAX_ROW_REPEATS) *
+    "(" * shape * ", " * join((_py_atom(r) * ".shape" for r in rows), ", ") * ")"
+# How often the rows that are known before the plate stand in the rows of `extent`, as
+# code, or "" for rows that no plate repeats.
+function _jax_row_repeats(ctx, extent::AbstractString)
+    rows = _jax_base_rows(ctx, extent)
+    rows == [extent] ? "" : _jax_repeats(ctx, _py_atom(extent) * ".shape", rows)
+end
+_jax_repeated_positions(ctx, positions, width, repeats) = isempty(repeats) ? positions :
+    _jax_helper!(ctx, "_rk_repeated_positions", _JAX_REPEATED_POSITIONS) *
+        "(" * positions * ", " * width * ", " * repeats * ")"
+function _jax_repeated_flat(ctx, flat::_JaxFlatRows, repeats)
+    (isempty(repeats) || flat == _JAX_FULL_ROWS) && return flat
+    positions = isempty(flat.positions) ? "" : _jax_repeated_positions(ctx, flat.positions, flat.width, repeats)
+    _JaxFlatRows(_py_infix("*", ["(" * flat.total * ")", repeats]), flat.prefix, positions, flat.width)
+end
+# The lengths of a plate's rows from those of an argument, `source`: one per cell, also
+# where the argument has one entry and `shape`, the plate's cells, more.
+function _jax_repeat_rows!(ctx, source::AbstractString, shape::AbstractString)
+    widen = _jax_helper!(ctx, "_rk_broadcast_cell_axis", _JAX_BROADCAST_CELL_AXIS)
+    rows = _jax_fresh(ctx, :plate_rows)
+    _jax_emit!(ctx, rows * " = " * widen * "(" * source * ", " * shape * ")")
+    ctx.scope.base_rows[rows] = _jax_base_rows(ctx, source)
+    # Of rows that `source` only selects, the total of the rows it selects from is kept as
+    # it is, and not the positions of their entries.
+    flat = get(ctx.scope.flat_positions, source, nothing)
+    if flat === nothing
+        flat = _jax_flat_positions(ctx, source)
+        flat === nothing || flat == _JAX_FULL_ROWS || (flat = _JaxFlatRows(flat.total, flat.prefix))
+    end
+    flat === nothing || (ctx.scope.flat_positions[rows] =
+        _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, shape, [source])))
+    rows
+end
 # The static total of a plate's joined cells (`vcat` of padded rows), whose
 # lengths are `lengths`, from the plate's own operands: a row's from the
 # prepared input it is a row of, or as `prepare_data` counts the rows a prepared
 # index selects or a broadcast of rows gives. `outer` writes a cell's length as
 # the plate's.
-function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer, cell_scope, params, args, axes)
+function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer, cell_scope, params, args, axes;
+                                  repeats::Bool)
+    # Each part has the rows of its own arguments, which the plate can repeat.
+    each_cell(flat, rows) = !repeats || flat === nothing || rows === nothing ? flat :
+        _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, _py_atom(lengths) * ".shape", rows))
     function total(row)
         parts = get(ctx.mod.helper_names, (:broadcast_length, row), nothing)
         if parts !== nothing || haskey(cell_scope.selected_lengths, row)
             bound = _jax_broadcast_total!(ctx, something(parts, [row]), cell_scope, params, args, axes)
-            bound === nothing || return _JaxFlatRows(bound, 0)
+            bound === nothing || return each_cell(_JaxFlatRows(bound, 0),
+                _jax_key_rows(ctx, something(parts, [row]), cell_scope, params, args))
         end
         source = outer(row)
-        source === nothing ? nothing : _jax_flat_positions(ctx, source)
+        source === nothing ? nothing : each_cell(_jax_flat_positions(ctx, source), [source])
     end
     # A vector each cell receives whole has one length; one it receives as its
     # row of equal rows has their width.

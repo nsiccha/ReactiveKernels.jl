@@ -10,12 +10,288 @@ raise!(a, by) = (a[1] += by; sum(a))
 raise_by!(by, a) = (a[1] += by; sum(a))    # writes into its second argument
 scale_by(a) = b -> a .* b
 
-refusal(definition) = try
-    Core.eval(@__MODULE__, definition)
+refusal(definition) = refusal(() -> Core.eval(@__MODULE__, definition))
+refusal(build::Function) = try
+    build()
     "accepted"
 catch e
     e = e isa LoadError ? e.error : e
     e isa ArgumentError ? e.msg : rethrow()
+end
+
+# CONTRIBUTING.md, “Pure kernels and generated writes”. Each of the first
+# three statements writes v into x in Julia.
+@testset "which array a statement writes into" begin
+    written(ex) = statement_writes(ex, @__MODULE__, (:x,))
+    for ex in (
+        :(begin b = copy(x); (b[1], b) = (v, x) end),
+        :(begin p = (x, v); fill!(p...) end),
+        :(begin b = copy(x); f() = (b = x; v); b[1] = f() end),
+        # A call on the right delays the assignment to b until after the store.
+        :(begin b = x; (b[1], b) = (v, copy(x)) end),
+        :(begin b = copy(x); (b, b[1]) = (x, v) end),
+        :(begin p = (abs, x, copy(x)); map!(p...) end),
+        :(begin p = (x, v); q = p; fill!(q...) end),
+        :(begin p = (copy(x), v); p = (x, v); fill!(p...) end),
+        :(begin f() = (b = x; v); b = copy(x); b[1] = f() end),
+        :(begin b = copy(x); f(a) = (b = a; v); b[1] = f(x) end),
+        :(begin b = copy(x); f = () -> (b = x; v); g = f; b[1] = g() end),
+        :(begin b = copy(x); f() = (b = x); f(); b[1] = v end),
+    )
+        @test written(ex) == [:x]
+        k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+        @test occursin("writes into `x`, an input of the kernel", refusal(k))
+    end
+    for ex in (
+        :(begin b = copy(x); (b[1], b) = (v, identity(x)) end),
+        :(begin b = copy(x); (b[1], b, c) = (v, x, b) end),
+        :(begin b = copy(x); (b, b[1]) = (copy(x), v) end),
+        :(begin p = (copy(x), v); fill!(p...) end),
+        :(begin p = (copy(x), x); copyto!(p...) end),
+        :(begin p = (x, v); p = (copy(x), v); fill!(p...) end),
+        :(begin b = copy(x); f() = (b = x); b[1] = v end),
+        :(begin b = copy(x); f(b) = (b = x; v); b[1] = f(x) end),
+        :(begin b = copy(x); f() = (local b = x; v); b[1] = f() end),
+        :(begin b = copy(x); f(a) = (b = a; v); b[1] = f(copy(x)) end),
+    )
+        @test isempty(written(ex))
+        k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+        @test macroexpand(@__MODULE__, k) isa Expr
+    end
+end
+
+@testset "Julia functions that can return or share their argument" begin
+    for f in (:(*(reshape(a, 1, :))), :(dropdims(reshape(a, 1, :); dims = 1)))
+        for (src, expected) in ((:x, [:x]), (:(copy(x)), Symbol[]))
+            ex = :(begin a = $src; b = $f; b[1] = v end)
+            @test statement_writes(ex, @__MODULE__, (:x,)) == expected
+            k = :(@kernel k(x::V, v::Float64) = begin z = begin $ex; sum(x) end end)
+            if isempty(expected)
+                @test macroexpand(@__MODULE__, k) isa Expr
+            else
+                @test occursin("writes into `x`", refusal(k))
+            end
+        end
+    end
+    @test isempty(statement_writes(:(begin b = +x; b[1] = v end), @__MODULE__, (:x,)))
+    @test isempty(statement_writes(:(begin b = x + x; b[1] = v end), @__MODULE__, (:x,)))
+    @test isempty(statement_writes(:(begin b = g(x); b[1] = v end), @__MODULE__, (:x,)))
+end
+
+function converted(T, float)
+    @kernel k(x::T) = begin
+        z = begin b = float(x); b[1] = 0.5; sum(b) end
+    end
+    k
+end
+@testset "only a declared type establishes a type-dependent alias" begin
+    for (f, shared, separate) in (
+        (:float, V, Vector{Int}), (:real, V, Vector{ComplexF64}), (:conj, V, Vector{ComplexF64}),
+        (:complex, Vector{ComplexF64}, V), (:permutedims, V, Matrix{Float64}),
+        (:(Base.broadcastable), V, Set{Float64}),
+        (:(Base.materialize), V, typeof(Base.broadcasted(identity, [1.0]))),
+        (:values, V, nothing),
+    )
+        ex = :(begin b = $f(x); b[1] = v; sum(b) end)
+        @test isempty(statement_writes(ex, @__MODULE__, (:x,)))
+        def = :(k(x::T, v::Float64) = begin z = $ex end)
+        build(T) = KernelSpec(def; mod = @__MODULE__, bindings = (; T))
+        @test_throws "writes into `x`, an input of the kernel" build(shared)
+        @test build(Any) isa KernelSpec
+        if separate !== nothing
+            @test build(separate) isa KernelSpec
+        end
+        fresh = :(k(x::T, v::Float64) = begin z = begin b = $f(copy(x)); b[1] = v; sum(b) end end)
+        @test KernelSpec(fresh; mod = @__MODULE__, bindings = (; T = shared)) isa KernelSpec
+    end
+    @test_throws "writes into `x`" converted(V, float)
+    @test converted(V, copy) isa KernelSpec
+    counts = [1, 2]
+    @test prepare(converted(Vector{Int}, float); want = :z)(counts) == 2.5
+    @test counts == [1, 2]
+    @kernel matrix_copy(x::V) = begin
+        z = begin m = permutedims(reshape(x, 2, :)); m[1, 1] = 0.0; sum(m) end
+    end
+    x = [1.0, 2.0]
+    @test prepare(matrix_copy; want = :z)(x) == 2.0
+    @test x == [1.0, 2.0]
+end
+
+@testset "a conversion in a loop keeps the same possible alias across passes" begin
+    for f in (:float, :(Base.float))
+        def = :(k(x::T) = begin
+            z = begin
+                b = copy(x)
+                for i in 1:2
+                    b = $f(x)
+                end
+                b[1] = 0.5
+                sum(b)
+            end
+        end)
+        @test_throws "writes into `x`" KernelSpec(def; mod = @__MODULE__, bindings = (; T = V))
+        fresh = KernelSpec(def; mod = @__MODULE__, bindings = (; T = Vector{Int}))
+        counts = [1, 2]
+        @test prepare(fresh; want = :z)(counts) == 2.5
+        @test counts == [1, 2]
+    end
+end
+
+@testset "a name local to the statement hides the outer function" begin
+    for body in (
+        :(let copy = identity; b = copy(x); b[1] = v; sum(x) end),
+        :(let similar = identity; b = similar(x); b[1] = v; sum(x) end),
+        :(let copy = Base.copy; copy = identity; b = copy(x); b[1] = v; sum(x) end),
+        :(let copy = Base.copy; f() = (copy = identity); f(); b = copy(x); b[1] = v; sum(x) end),
+    )
+        @test statement_writes(body, @__MODULE__, (:x,)) == [:x]
+        k = :(@kernel k(x::V, v::Float64) = begin z = $body end)
+        @test occursin("writes into `x`, an input of the kernel", refusal(k))
+    end
+    for body in (
+        :(let copy = Base.copy; b = copy(x); b[1] = v; sum(x) end),
+        :(let similar = Base.similar; b = similar(x); b[1] = v; sum(x) end),
+        :(let copy = identity; b = Base.copy(x); b[1] = v; sum(x) end),
+        :(let g = identity; b = g(x); b[1] = v; sum(x) end),
+    )
+        @test isempty(statement_writes(body, @__MODULE__, (:x,)))
+        k = :(@kernel k(x::V, v::Float64) = begin z = $body end)
+        @test macroexpand(@__MODULE__, k) isa Expr
+    end
+end
+
+module ObjectBindings
+using ReactiveKernels
+const copy = identity
+end
+@testset "copy in a kernel object's defaults and methods" begin
+    # An indexed assignment excludes the entire method from pure endpoints
+    # before the write check. Use a dotted update to reach that check below.
+    indexed = :(object(x::Vector{Float64}) = begin
+        total(t::Float64)::Float64 = begin
+            s = begin b = copy(x); b[1] = t; sum(x) end
+            return s
+        end
+    end)
+    @test_throws "requires a pure endpoint for :total" kernel_from_expr(
+        indexed; mod = @__MODULE__, bindings = (; copy = identity))
+    for definition in (
+        :(object(x::Vector{Float64}, s = begin b = copy(x); b[1] = 7.0; sum(x) end) = begin
+            total(t::Float64)::Float64 = sum(x) + t + s
+        end),
+        :(object(x::Vector{Float64}) = begin
+            total(t::Float64)::Float64 = begin
+                s = begin b = copy(x); b .+= t; sum(x) end
+                return s
+            end
+        end),
+    )
+        k = :(@kernel $definition)
+        @test macroexpand(@__MODULE__, k) isa Expr
+        @test_throws "writes into `x`" macroexpand(ObjectBindings, k)
+        @test_throws "writes into `x`" kernel_from_expr(definition; mod = @__MODULE__, bindings = (; copy = identity))
+    end
+end
+
+function captured_copy(copy)
+    @kernel k(x::V) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+function captured_similar(similar)
+    @kernel k(x::V) = begin
+        z = begin b = similar(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+function rebound_copy(copy)
+    k = @kernel begin
+        x::V
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end
+    copy = identity
+    k
+end
+function captured_default(copy)
+    @kernel k(x::V, s = begin b = copy(x); b[1] = 7.0; sum(x) end) = begin
+        z = sum(x) + s
+    end
+    k
+end
+function captured_cell(copy)
+    @kernel k(xs::Vector{V}) = begin
+        ys = plate(xs) do x
+            z = begin b = copy(x); b[1] = 7.0; sum(x) end
+            z
+        end
+    end
+    k
+end
+function explicit_copy(copy)
+    @kernel k(x::V) = begin
+        z = begin b = Base.copy(x); b[1] = 7.0; sum(x) end
+    end
+    k
+end
+@testset "the captured function is checked when the kernel is built" begin
+    for make in (captured_copy, captured_similar)
+        @test_throws "writes into `x`, an input of the kernel" make(identity)
+        @test_throws "writes into `x`, an input of the kernel" make(_ -> error("called the argument"))
+    end
+    @test_throws "writes into `x`, an input of the kernel" rebound_copy(copy)
+    @test_throws "writes into `x`, an argument of the kernel" captured_default(identity)
+    @test_throws "writes into `x`, an argument of a plate cell" captured_cell(identity)
+    definition = :(k(x::V) = begin z = begin b = copy(x); b[1] = 7.0; sum(x) end end)
+    before = RK._construction_evaluations()
+    built = KernelSpec(definition; mod = @__MODULE__, bindings = (; copy))
+    @test_throws "writes into `x`" KernelSpec(definition; mod = @__MODULE__, bindings = (; copy = identity))
+    constructor = RK._stage_build(@__MODULE__, definition, 0)
+    staged = RK._replay_build(constructor, @__MODULE__, [])
+    @test RK._construction_evaluations() == before
+    for k in (captured_copy(copy), captured_similar(similar), explicit_copy(identity), built, staged)
+        x = [2.0]
+        @test prepare(k; want = :z)(x) == 2.0
+        @test x == [2.0]
+        @test prepare(k; want = :z, bound = (; x))() == 2.0
+        @test x == [2.0]
+    end
+end
+
+# These authors wrote `b = copy(x)`, so the advice has to name the function, not only a new array.
+module ReassignableNames
+using ReactiveKernels
+copy = Base.copy
+end
+module OwnCopy
+using ReactiveKernels
+copy(x) = x
+end
+@testset "the advice where `$f` may not be Julia's: $what" for (what, f, build) in (
+    ("a name of the kernel", :copy, () -> Core.eval(@__MODULE__, :(@kernel k(x::V, copy) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function of the module", :copy, () -> Core.eval(OwnCopy, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function around the kernel", :copy, () -> captured_copy(identity)),
+    ("a name that the function around the kernel assigns again", :copy, () -> rebound_copy(copy)),
+    ("a name that the module can assign again", :copy, () -> Core.eval(ReassignableNames, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end))),
+    ("another function around the kernel", :similar, () -> captured_similar(identity)),
+)
+    message = refusal(build)
+    @test startswith(message, "@kernel: `") && occursin("` writes into `x`, an input of the kernel.", message)
+    @test occursin("`$f` is not certain to be Julia's own here", message)
+    @test occursin("Write `Base.$f` in place of `$f`.", message)
+    @test !occursin("Make the array and write into it", message)
+end
+@testset "the advice where the module's `copy` is known to return its argument" begin
+    message = refusal(() -> Core.eval(ObjectBindings, :(@kernel k(x::Vector{Float64}) = begin
+        z = begin b = copy(x); b[1] = 7.0; sum(x) end
+    end)))
+    @test occursin("for example `y = begin a = Base.copy(x); a[1] = 0.0; sum(a) end`.", message)
 end
 
 @testset "refused: $(name)" for (name, written, whose, definition) in (
