@@ -266,8 +266,8 @@ function way_among(ways, f, g, types, inner, alone, scalar_sum)
     nothing
 end
 """
-Whether `m` accepts both the size and the axes of a vector of type `V` but Julia's own `similar` wins for both.
-Julia's scalar `sum` of this vector runs `mapreduce` over its entries, making no array with other axes. A method
+Whether `m` accepts both the size and the axes of an array of type `V` but Julia's own `similar` wins for both.
+Julia's scalar `sum` of this array runs `mapreduce` over its entries, making no array with other axes. A method
 that changes the reduction itself still counts. So does one that needs another object that the kernel holds.
 """
 function similar_for_other_axes(m::Method, V)
@@ -276,7 +276,7 @@ function similar_for_other_axes(m::Method, V)
         found = Base._which(sig; raise = false)
         found !== nothing && found.method.module === Base
     end
-    shapes = (Tuple{Int}, Tuple{Base.OneTo{Int}})
+    shapes = (NTuple{ndims(V),Int}, NTuple{ndims(V),Base.OneTo{Int}})
     if m.sig <: Tuple{typeof(similar),Type,Tuple}
         return all(S -> julias(Tuple{typeof(similar),Type{V},S}), shapes)
     elseif m.sig <: Tuple{typeof(similar),AbstractArray,Type,Tuple}
@@ -440,10 +440,13 @@ function refuse_own_ways_inside(b::Builder, f, args)
     refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, x)]; scalar_sum = is_scalar_sum(b, f, x))
 end
 """
-Whether `f(x)` is the sum of one ordinary vector, or of that vector lying down, which a slope goes through or which the way back
-adds up. Of data on the way there it is not: Julia's own call stays for what the author wrote.
+Whether `f(x)` is the sum of one ordinary vector, of that vector lying down, of a matrix or of one of its rows, which a slope
+goes through or which the way back adds up. Of data on the way there it is not: Julia's own call stays for what the author wrote.
 """
-is_scalar_sum(b::Builder, f, x) = f === sum && (!b.forward || is_active(b, x)) && lies_in(atom_type(b, x)) in (Vector{Float64}, Vector{Float32})
+is_scalar_sum(b::Builder, f, x) = f === sum && (!b.forward || is_active(b, x)) &&
+    any(T -> lies_in(atom_type(b, x)) in (Vector{T}, Matrix{T}, RowOf{T}), (Float64, Float32))
+"A row of a matrix, as `eachrow` and `view(A, i, :)` give it."
+const RowOf{T} = SubArray{T,1,Matrix{T},Tuple{Int,Base.Slice{Base.OneTo{Int}}},true}
 "The vector that `v'` and `transpose(v)` hold. Julia's `sum` of them runs over that one."
 lies_in(V) = V <: RowVector && V !== Union{} ? fieldtype(V, :parent) : V
 # The same question for `sum(x)`, before a loop that fills `x` adds it up instead (`sum_in_the_loop!`).

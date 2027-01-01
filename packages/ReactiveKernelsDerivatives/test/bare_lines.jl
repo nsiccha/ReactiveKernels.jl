@@ -346,6 +346,25 @@ end
     cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
     lp::Float64 = sum(cells) * sum(abs2, y) - q[2]
 end
+# The way back of a product with a number adds up a whole matrix, and a row of one is a view.
+@kernel matrix_alone(q::V, X::M) = begin; lp = sum(q[1] .* X); end
+@kernel row_alone(q::V, X::M) = begin
+    A = q[1] .* X
+    lp = sum(view(A, 2, :))
+end
+@kernel matrix_by_a_number(q::V, X::M) = begin
+    A = X .* q[1]
+    rows = eachrow(A)
+    lp::Float64 = sum(plate(1:size(X, 1)) do k; sum(sin.(rows[k])) * q[2]; end)
+end
+@kernel row_by_row(q::V, X::M) = begin
+    A = X .* q[1]
+    s = scan(eachrow(A); init = 0.0) do carry, row
+        next = carry * 0.5 + sum(row) * row[1]
+        next, next
+    end
+    lp::Float64 = sum(s) * q[2]
+end
 @kernel of_a_triangle(q::V, y::V) = begin
     cells = plate(y) do yi; -(yi - q[1])^2 / 2; end
     lp::Float64 = sum(cells) - sum(UpperTriangular(q * q'))
@@ -488,8 +507,10 @@ end
     two = ([0.3, 0.8], [1.0, 2.0])
     # The first two have no other sum, which would be refused for itself.
     rewritten = (:squares_alone => ([0.3, 0.8],), :lying_alone => ([0.3, 0.8],), :squares_beside_cells => two, :cells_twice => two, :lying_down => two, :calls_two_kernels => ([1.1, 0.4, -0.3], [0.5, 1.5], [0.2, 0.7], [2.0 0.3; 0.3 1.0]))
+    wide = ([0.3, 0.8], [1.0 2.0; 0.5 0.1; 0.2 0.4])
+    of_matrices = (:matrix_alone => wide, :row_alone => wide, :matrix_by_a_number => wide, :row_by_row => wide)
     of_each(kernels) = [gradient(getglobal(own, name), args...) for (name, args) in kernels]
-    with_data = (rewritten..., :squares_of_data => two)
+    with_data = (rewritten..., of_matrices..., :squares_of_data => two)
     without = of_each(with_data)
     for ((name, (q, data...)), (value, slopes)) in zip(with_data, without)
         kernel = getglobal(own, name)
@@ -509,10 +530,15 @@ end
         @test contains(why_not(:sum_alone), "may come to a method of yours for `similar`")
         @test all(((name, _),) -> contains(why_not(name), "may come to a method of yours for `similar`"), rewritten)
     end
+    wins_for_a_matrix = similar => :(Base.similar(::Type{Matrix{Float64}}, n::NTuple{2,Base.OneTo{Int}}) = Matrix{Float64}(undef, map(length, n)))
+    wins_for_a_row = similar => :(Base.similar(::Type{<:SubArray{Float64,1}}, n::Tuple{Base.OneTo{Int}}) = Vector{Float64}(undef, length(only(n))))
+    for (method, name) in ((wins_for_a_matrix, :matrix_alone), (wins_for_a_row, :row_alone))
+        @test beside(() -> contains(why_not(name), "may come to a method of yours for `similar`"), EXTENDS_IT, by_type, method)
+    end
     beside(EXTENDS_IT, by_type, by_value, first_entry) do
         @test sum([1.0]) == 2.0
         @test contains(why_not(:sum_alone), "may come to a method of yours for `mapreduce_first`")
-        @test all(((name, _),) -> contains(why_not(name), "may come to a method of yours for `mapreduce_first`"), rewritten)
+        @test all(((name, _),) -> contains(why_not(name), "may come to a method of yours for `mapreduce_first`"), (rewritten..., of_matrices...))
         reason = answer(sum_in_reverse, [0.0], [1.0, 2.0])
         @test reason isa String && contains(reason, "may come to a method of yours for `mapreduce_first`")
     end
