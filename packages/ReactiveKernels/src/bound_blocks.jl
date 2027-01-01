@@ -28,11 +28,14 @@ _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head in (:for, :while) || _any_of(_has_loop, ex.args))
 
 # Whether recipe `r` is a branch on bound data alone with an arm of several statements, as
-# `gradient_kernel` writes a value and its slopes. With `on_error = :ignore` the operation is
-# not its source, and the branch stays as written (`_partial_recorded_branch`).
+# `gradient_kernel` writes a value and its slopes. It is asked only where the branch could not
+# be divided, so beside an arm that was, one of several statements keeps its work. A branch
+# with an arm that has a plan of its own stays a branch: that plan holds the program and the
+# argument checks of a called kernel. With `on_error = :ignore` the operation is not its
+# source, and the branch stays as written (`_partial_recorded_branch`).
 function _bound_block_branch(r::Recipe, reads::Vector{Bool})
     branch = getfield(r.op, :f)
-    branch isa _KernelBranch && _is_source(r.op) || return false
+    branch isa _KernelBranch && _is_source(r.op) && !_plate_branch_has_graph(branch) || return false
     CI = typeof(branch).parameters[1]
     !isempty(CI) && _all_of(i -> reads[i], CI) && _has_block_arm(r.source)
 end

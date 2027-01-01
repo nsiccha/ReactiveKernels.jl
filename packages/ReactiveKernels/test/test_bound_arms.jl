@@ -235,10 +235,12 @@ undecided(n) = n > 2 ? error("no answer") : n > 0
 @kernel bl_fails_deeper(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if q > 100; r = failing(n); else; r = q; end; end; r end end
 @kernel ba_undecided(q::Float64, n::Int) = begin y = undecided(n) ? q - costly(n) : q end
 @kernel bl_undecided(q::Float64, n::Int) = begin y = let r = q; if undecided(n); r = r - costly(n); end; r end end
+@kernel ba_undecided_statements(q::Float64, n::Int) = begin y = if undecided(n); r = q; r - costly(n); else; r = q; r; end end
 # One that throws below another condition on bound data.
 @kernel ba_undecided_deeper(q::Float64, n::Int) = begin y = n > 0 ? (q > 100 ? (undecided(n) ? q - costly(n) : -q) : q) : -q end
 @kernel bl_undecided_deeper(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if q > 100; if undecided(n); r = q - costly(n); end; else; r = q; end; end; r end end
 @kernel ba_undecided_below(q::Float64, n::Int) = begin y = n > 0 ? (undecided(n) ? q - costly(n) : -q) : -q end
+@kernel ba_undecided_below_statements(q::Float64, n::Int) = begin y = if n > 0; r = undecided(n) ? q - costly(n) : -q; r; else; -q; end end
 @kernel bl_undecided_below(q::Float64, n::Int) = begin y = let r = -q; if n > 0; if undecided(n); r = q - costly(n); end; end; r end end
 # No value stands for one of this type in an arm that is not taken: it stays there.
 struct Opaque
@@ -276,7 +278,7 @@ opened(a::Opaque, q) = a.x[1] * q
         @test prepared(kernel; bound = (; n = -1))(150.0) == -150.0
     end
     # Where the condition throws, its arm stays in the call, which asks the condition first.
-    for kernel in (ba_undecided, bl_undecided)
+    for kernel in (ba_undecided, bl_undecided, ba_undecided_statements)
         COUNTED[] = 0
         failed = prepared(kernel; bound = (; n = 3))
         @test_throws "no answer" failed(1.3)
@@ -291,7 +293,7 @@ opened(a::Opaque, q) = a.x[1] * q
         @test taken(150.0) == 150.0 - costly(2)
         @test prepared(kernel; bound = (; n = -1))(150.0) == -150.0
     end
-    for kernel in (ba_undecided_below, bl_undecided_below)
+    for kernel in (ba_undecided_below, bl_undecided_below, ba_undecided_below_statements)
         failed = prepared(kernel; bound = (; n = 3))
         @test_throws "no answer" failed(1.3)
         @test prepared(kernel; bound = (; n = 2))(1.3) == 1.3 - costly(2)
@@ -413,12 +415,28 @@ end
 @kernel ba_calls_half(q::Float64, n::Int) = begin y = n >= 0 ? counted_part(q, n / 2) : -q end
 @kernel ba_calls_on_data(q::Float64, n::Int) = begin y = n >= 0 ? q * counted_part(n / 2, n / 2) : -q end
 @kernel ba_calls_next(q, n::Int) = begin y = n >= 0 ? counted_part(q, n + 1) : -q end
+@kernel ba_calls_results(q::Float64, n::Int) = begin (y, slope) = if n >= 0; r = counted_part(q, n / 2); (r, 2.0); else; (-q, -1.0); end end
+@kernel ba_calls_beside(q::Float64, m::Int, n::Int) = begin y = n >= 0 ? counted_part(q, m) : (r = q * 2; r - costly(n)) end
 @testset "the arguments of a called kernel, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     for kernel in (ba_calls_half, ba_calls_on_data)
         @test_throws MethodError prepare(kernel)(1.3, 3)
         call = prepared(kernel; bound = (; n = 3))
         @test_throws MethodError call(1.3)
         @test prepared(kernel; bound = (; n = -1))(1.3) == -1.3
+    end
+    let want = (:y, :slope), call = prepared(ba_calls_results; want, bound = (; n = 3))
+        @test_throws MethodError prepare(ba_calls_results; want)(1.3, 3)
+        @test_throws MethodError call(1.3)
+        @test prepared(ba_calls_results; want, bound = (; n = -1))(1.3) == (-1.3, -1.0)
+    end
+    # The arm that calls a kernel keeps its plan, so the other one keeps its work.
+    for (n, value) in ((3, 2.6 - costly(4)), (-1, 2.6 - costly(-1)))
+        COUNTED[] = 0
+        call = prepared(ba_calls_beside; bound = (; n))
+        @test COUNTED[] == 0
+        @test any(r -> r.op isa ReactiveKernels._KernelSourceOp && ReactiveKernels._plate_branch_has_graph(r.op.f), call.plan.recipes)
+        @test call(1.3, 4) == value
+        @test COUNTED[] == 1
     end
     next = prepared(ba_calls_next; bound = (; n = 3))
     @test next(1.3) == prepare(ba_calls_next)(1.3, 3) == 2.6 - costly(4)
