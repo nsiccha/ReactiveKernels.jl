@@ -132,6 +132,9 @@ def _rk_grouped_plate(cell, in_axes, args, padded, rows, layout):
         return whole(*args)
     # The plate's own shapes: every layout returns them, whatever its widths.
     shapes = jax.eval_shape(lambda: whole(*args))
+    if jax.tree_util.tree_leaves(shapes)[0].shape[0] != layout.order.shape[0]:
+        # The layout is of prepared rows, here one row that the plate repeats.
+        return whole(*args)
     parts = []
     for members, width in zip(layout.units, layout.widths):
         group = [a if axis is None else jax.tree_util.tree_map(lambda leaf: leaf[members], a)
@@ -592,9 +595,10 @@ function _jax_layout_arguments(ctx::_JaxContext, inputs, mapped, ragged)
     for (i, v) in enumerate(inputs)
         if ragged[i]
             if mapped[i] && _jax_ragged(v.T) && !_jax_tuple_valued(v.T) && eltype(eltype(v.T)) <: Number
-                key = get(ctx.scope.prepared_keys, v.extent::String, nothing)
-                if key === nothing
-                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, v.extent), nothing)
+                key = _jax_rows_key(ctx, v.extent::String)
+                for rows in _jax_row_names(ctx, v.extent)
+                    key === nothing || break
+                    key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, rows), nothing)
                 end
                 push!(found, (position, key))
             end
@@ -613,7 +617,7 @@ function _jax_layout_row(ctx::_JaxContext, (lengths, selector), params, args, ax
     j = findfirst(==(selector), params)
     (i === nothing || j === nothing || max(i, j) > length(args)) && return nothing
     axes[i] == "None" && axes[j] == "0" || return nothing
-    rows = get(ctx.scope.prepared_keys, args[i], nothing)
+    rows = _jax_rows_key(ctx, args[i])
     index = get(ctx.scope.prepared_keys, args[j], nothing)
     rows === nothing || index === nothing ? nothing : (rows, index)
 end

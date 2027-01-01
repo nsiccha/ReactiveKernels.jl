@@ -610,10 +610,21 @@ function _into_entries_alias(dst, value, seen)
     false
 end
 
+# A field that is a plain array of numbers is compared here. Where the search calls
+# itself, Julia may stop inferring and keep `Any` as the answer for that type in the
+# process, so only what can hold more is searched, and its answer's type is named.
+# An array of plain bits may be a pointer, so its `Base.mightalias` is asked as well.
 @generated function _into_fields_alias(dst, value::T, seen) where {T}
     (isbitstype(T) || !isstructtype(T)) && return false
-    checks = [:(isdefined(value, $i) && _into_aliases(dst, getfield(value, $i), seen))
-              for i in 1:fieldcount(T)]
+    checks = Any[]
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        isbitstype(F) && !(F <: AbstractArray) && continue
+        plain = isconcretetype(F) && F <: _ElementStorage && isbitstype(eltype(F))
+        push!(checks, plain ?
+            :(isdefined(value, $i) && _into_storage_overlap(dst, getfield(value, $i))) :
+            :(isdefined(value, $i) && _into_aliases(dst, getfield(value, $i), seen)::Bool))
+    end
     any_field = foldr((a, b) -> :($a || $b), checks; init = false)
     ismutabletype(T) && !all(isbitstype, fieldtypes(T)) || return any_field
     quote
