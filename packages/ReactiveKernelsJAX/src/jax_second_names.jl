@@ -2185,7 +2185,7 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
         _jax_names_call!(w, Expr(:call, call[1], ex.args[2], call[2:end]...), ex)
     elseif VERSION < v"1.14-" && head === :comparison && length(ex.args) > 3
         # Before 1.14 Julia takes `b` first in `a < b < c`, unless it is a name.
-        _each(k -> _jax_names_read!(w, ex.args[k]), (ex.args[3] isa Expr ? (3, 1) : (1, 3))..., 5:2:length(ex.args)...)
+        _each(k -> _jax_names_read!(w, ex.args[k]), ((ex.args[3] isa Expr ? (3, 1) : (1, 3))..., 5:2:length(ex.args)...))
     else
         _each(a -> _jax_names_read!(w, a), ex.args)
     end
