@@ -138,6 +138,8 @@ asks_types(f) = (f isa DeviceGradient ? f.density : f) === compares_others
     for f in (asks_nothing, compares_others, DeviceGradient(asks_nothing), DeviceGradient(compares_others))
         p = procedure(V, V, V; gradient = f isa DeviceGradient)
         @test PD._compared(p, bound(f), (count_step, f)) === nothing
+        @test prepare_nonallocating(p; externals = bound(f)).checks === ()
+        @test !occursin(r"_check_copy|_is_one_input|_loaded_before", string(device_function(p)))
         gives(single(f, q, d, d), f, q, d, d; free = !asks_types(f))
     end
     sums(q, d, y) = sum(q .* q) * sum(d) * sum(y)

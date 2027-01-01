@@ -41,6 +41,9 @@ are recorded in the git history only.
   compares two others. Pass a separate `copy`, or both
   constants as `Shared`. In a device method of a `cut_at`, a slot fails that
   keeps one array under two names between its calls, if such code gets both.
+- **Changed:** `Shared(lists)` and `SlotLists(lists)` keep a reference to `lists`,
+  so the original vectors stay in memory beside the packed copy as long as it
+  is used. Such a comparison needs them.
 - **Fixed:** `prepare_device` of a `cut_at` method could measure too little
   storage for a slot, and each launch then failed with an error number. It left
   out the results of the calls at the first entry.
