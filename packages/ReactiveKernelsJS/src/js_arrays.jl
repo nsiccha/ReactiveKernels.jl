@@ -118,7 +118,13 @@ function _rk_repeat_matrix(m, ...counts) {
   if (out.length === 0) out.cols = cols * across;
   return out;
 }""", [:_rk_ncols, :_rk_repeat_counts]),
-    :_rk_newshape => ("""
+    # From 1.14 on Julia refuses a negative extent first, also for a view.
+    :_rk_newshape => (VERSION >= v"1.14-" ? """
+function _rk_newshape(length, rows, cols) {
+  if (rows < 0 || cols < 0) throw new JuliaError("ArgumentError", "invalid Array dimensions");
+  if (rows * cols !== length)
+    throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
+}""" : """
 function _rk_newshape(length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
     throw new JuliaError("DimensionMismatch", "new dimensions must be consistent with array size");
@@ -598,7 +604,7 @@ function _js_array_call(ir, f, args, T)
     end
     if !_js_ismatrix(m)
         f in (size, length, firstindex, lastindex, axes, getindex) || return nothing
-        _js_rowlike(m) || _js_matlike(m) || return nothing
+        _js_rowlike(m) || _js_matlike(m) || _js_type(m) === BitMatrix || return nothing
         _js_rowlike(m) && (m = _js_row_matrix(mod, m))
     end
     if f === getindex && length(args) == 2 && _js_isint(args[2])

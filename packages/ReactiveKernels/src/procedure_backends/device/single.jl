@@ -61,7 +61,9 @@ together a `DimensionMismatch`.
 """
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
-    buffers = map(T -> zeros(T, 256), types)
+    # Enough for loops in loops to wait with what they give back (`_waits`).
+    entries = _loops(p.body) ? 4 * WAITS_FOR : 256
+    buffers = map(T -> zeros(T, entries), types)
     in_slot = _processor_callees(p, externals)
     derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
@@ -71,29 +73,35 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     sliced = _slice_sources(p)
     compared = _compared(p, externals, called; sliced)
     f = compiled(_device_function(p, sliced, compared))
-    inputs = _status_inputs(p, called)
-    direct = if inputs !== Union{}
-        calls = _reuse_operands(p, called)
-        rows = calls === called ? nothing : _read_only_rows(p, sliced)
+    # That path asks nothing of the inputs before its run.
+    on_status = isempty(_checks(compared)) ? _status_callees(p, called) : nothing
+    inputs = on_status === nothing ? Union{} : Tuple{map(n -> type_of(p, n), p.inputs)...}
+    direct = if on_status !== nothing
+        calls = _reuse_operands(p, on_status)
+        rows = calls === on_status ? nothing : _read_only_rows(p, sliced)
         empty = _empty_repeat(p)
         (; empty, calls, rows, accumulate = _row_accumulator(p, rows, empty))
     end
     SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct, _checks(compared))
 end
 
+_loops(steps) = any(s -> s isa Union{Repeat,While} || any(_loops, blocks(s)), steps)
+
 # Entering a catch and passing the arena across it costs as much as several
 # short vector operations. The steps below check storage and indices before
 # continuing. A callee must also use only operations that report failure in
 # the arena, including when a temporary got no storage. A successful call
-# alone says nothing about a later one.
-_uses_status(f) = false
-function _status_inputs(p, called)
+# alone says nothing about a later one. `_on_status` gives the form of a callee
+# for that path, and `nothing` for one that needs the handler.
+_on_status(f) = nothing
+function _status_callees(p, called)
     plain(T) = isconcretetype(T) && T <: Union{Int,Bool,Float32,Float64,Array{Float32},Array{Float64}}
     eligible(s) = s isa Union{ReadSlice,Assign,Copy} ||
         s isa Repeat && all(eligible, s.body) ||
         s isa Call && all(n -> type_of(p, n) <: Array && ndims(type_of(p, n)) > 0, s.inputs)
-    all(v -> plain(v.type), p.variables) && all(eligible, p.body) && all(_uses_status, called) || return Union{}
-    Tuple{map(n -> type_of(p, n), p.inputs)...}
+    all(v -> plain(v.type), p.variables) && all(eligible, p.body) || return nothing
+    found = map(_on_status, called)
+    any(isnothing, found) ? nothing : found
 end
 
 # If the whole procedure is a counted loop, zero passes can leave its sole
@@ -315,11 +323,11 @@ end
     end
     _run_single(m, inputs, Val(false))
 end
-function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tuple,ByStatus}
-    ByStatus || _check_compared(m.checks, _whole(inputs), 1, m.later)
-    runner = ByStatus ? m : _or_on_julias(m)
+function _run_single(m::SingleMethod, inputs::I, by_status::Val) where {I<:Tuple}
+    _check_compared(m.checks, _whole(inputs), 1, m.later)
     while true
-        number, state = _run_slot_caught!(m.f, runner, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+        failed = Ref(0)
+        number, state = GC.@preserve failed _run_whole!(m, Room(m.buffers, m.shadows, 1, OneSlot(), Ptr{Int}(pointer_from_objref(failed))), _whole(inputs), by_status)
         if state == OUT_OF_STORAGE
             _grow!(m)
         elseif number == 0
@@ -329,8 +337,8 @@ function _run_single(m::SingleMethod, inputs::I, ::Val{ByStatus}) where {I<:Tupl
         end
     end
 end
-@inline _run_caught!(f::F, m::SingleMethod, arena, results, inputs, taken) where {F} =
-    _run_slot!(f, m.by_status.calls, arena, results, inputs, taken)
+@inline _run_whole!(m, room, inputs, ::Val{true}) = _run_in!(m.f, m.by_status.calls, room, values(m.results), inputs, map(_ -> 0, m.buffers))
+@inline _run_whole!(m, room, inputs, ::Val{false}) = _run_or_on_julias!(m.f, m.callees, m.later, room, values(m.results), inputs, map(_ -> 0, m.buffers))
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))

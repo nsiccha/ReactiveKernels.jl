@@ -115,14 +115,13 @@ end
 
 # Dense rows and ragged rows both index the leading axis. A table with
 # rows but no columns still has valid row indices. The first and last of the
-# dense rows (`ends`) need no check of their index beside this one, and a write
-# to dense rows (`target`) has none yet.
-function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal; ends::Bool = false, target::Bool = false)
+# dense rows (`ends`) need no check of their index beside this one.
+function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal; ends::Bool = false)
     !x.static && x.T isa Type && x.T <: AbstractVector{<:AbstractArray{<:Number}} || return nothing
     dense = x.origin isa _JaxDenseRows
     _jax_access_form(ctx, [1], false,
-                     _jax_group_rows(x) || dense && !target && !isempty(x.extent) ? :length :
-                     dense && (ends || target) ? :none : :index; ends)
+                     _jax_group_rows(x) || dense && !isempty(x.extent) ? :length :
+                     dense && ends ? :none : :index; ends)
 end
 
 # Whether the index `i` of the rows `x` is written as `1`, `begin` or `end`.
@@ -135,9 +134,9 @@ _jax_end_position(ctx::_JaxContext, x::_PyVal, i::Union{Nothing,_PyVal}) =
         _jax_empty_axis_held(ctx) === nothing
 
 # Scalar indices beside literal colons and written ranges, no index arrays.
-function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps; target::Bool = false)
+function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
     x.origin isa _JaxDenseRows && length(keeps) == 1 && only(keeps) == 0 &&
-        return _jax_empty_row_access(ctx, x; ends = _jax_end_position(ctx, x, only(values)), target)
+        return _jax_empty_row_access(ctx, x; ends = _jax_end_position(ctx, x, only(values)))
     (x.static || !(x.T isa Type) || _jax_ragged(x.T) || !(eltype(x.T) <: Number)) &&
         return nothing
     axes = [d for d in eachindex(keeps) if keeps[d] == 0]
@@ -145,23 +144,32 @@ function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps; targ
     all(d -> keeps[d] == 0 || values[d] === nothing, eachindex(keeps)) || return nothing
     _jax_access_form(ctx, axes, length(axes) == length(keeps), isempty(x.extent) ? :index : :length)
 end
-# The gather `v`, a read of the plain array `x` at `parts` with an index array
+# A read of the plain array `x` at `parts` with an index array
 # among them. JAX cannot trace one from an axis without entries either, unless
 # the index array has none. The index check beside it reports the empty axis
 # wherever the gather runs, so it needs only the stand-in, in an arm too. A
 # mask's positions lie on the axis (`_jax_mask_part`), and a padded array's
 # gather has a form of its own (`_jax_gather_result`).
-function _jax_empty_gather_read(ctx::_JaxContext, x::_PyVal, parts, values, keeps, v::_PyVal)
+function _jax_empty_gather_access(ctx::_JaxContext, x::_PyVal, parts, values, keeps)
     dense = x.origin isa _JaxDenseRows
-    ctx.host === nothing && !x.static && x.T isa Type || return v
-    dense || isempty(x.extent) && !_jax_ragged(x.T) && eltype(x.T) <: Number || return v
+    ctx.host === nothing && !x.static && x.T isa Type || return nothing
+    dense || isempty(x.extent) && !_jax_ragged(x.T) && eltype(x.T) <: Number || return nothing
     index_array(d) = (i = values[d]; i !== nothing && _jax_is_array(i.T) && eltype(i.T) <: Integer)
     gathered = [d for d in eachindex(parts) if index_array(d) && parts[d] != values[d].code]
-    isempty(gathered) && return v
+    isempty(gathered) && return nothing
     axes = [d for d in eachindex(parts) if keeps[d] == 0 || d in gathered]
-    _jax_note_read!(ctx, x, _JaxEmptyAxisAccess(axes, false, nothing, true, gathered), parts, v.code)
+    _JaxEmptyAxisAccess(axes, false, nothing, true, gathered)
+end
+# The gather `v` that is such a read.
+function _jax_empty_gather_read(ctx::_JaxContext, x::_PyVal, parts, values, keeps, v::_PyVal)
+    access = _jax_empty_gather_access(ctx, x, parts, values, keeps)
+    access === nothing || _jax_note_read!(ctx, x, access, parts, v.code)
     v
 end
+# The write `v` to several dense rows. JAX traces it in a table without rows, but not its gradient.
+_jax_empty_gather_target(ctx::_JaxContext, x::_PyVal, parts, values, keeps, v::_PyVal) =
+    x.origin isa _JaxDenseRows ?
+        _jax_empty_axis_target(v, _jax_empty_gather_access(ctx, x, parts, values, keeps)) : v
 # The access whose own check stands in for the index checks beside it on an
 # empty axis (`_jax_array_bounds!`): none of a padded array's.
 _jax_empty_axis_reports(::Nothing) = nothing
@@ -326,8 +334,15 @@ function _jax_empty_axis_write(ctx::_JaxContext, target::_PyVal, indexed::_PyVal
     access isa _JaxEmptyAxisAccess || return update
     source = _py_atom(target.code)
     if access.noted
+        kept = source
+        if access.held !== nothing
+            _jax_end_check!(ctx, access)
+            kept = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS) * "(" * source * ", " *
+                   access.held * ", " * _jax_empty_axis_message(target.T) * ")"
+        end
         _jax_note_access!(ctx, target, source, update,
-                          ["(", update, " if " * _jax_empty_axis_nonempty(source, access) * " else " * source * ")"])
+                          ["(", update, " if " * _jax_empty_axis_nonempty(source, access) * " else " * kept * ")"];
+                          checks = access.held !== nothing)
         return update
     end
     _jax_empty_axis_select(ctx, source, access, target.T, update, source)

@@ -85,6 +85,172 @@ end
     mapx = sum(map(i -> sum(rows[i]), eachindex(x)))
     ends = sum(rows[1]) + sum(rows[end]) + sum(rows[begin])
 end
+# A write `rows[k] = v` has the check too, and a slice `rows[a:b]` whose ends are data. A row's
+# position counts here, so that another row gives another number.
+@traceable function rowbounds_total(rows::Vector{Vector{Float64}})
+    s = 0.0
+    for i in eachindex(rows)
+        s += i * (1.0 + sum(rows[i]))
+    end
+    s
+end
+@traceable function rowbounds_put(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[k] = 2 .* y
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putsome(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x[x .> 0])
+    rows[k] = 2 .* y
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putmany(x::V, y::V, ks::Vector{Int})
+    rows = map(v -> v .* y, x)
+    rows[ks] = [2 .* y, 3 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putsomemany(x::V, y::V, ks::Vector{Int})
+    rows = map(v -> v .* y, x[x .> 0])
+    rows[ks] = [2 .* y, 3 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putpair(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[k:k+1] = [2 .* y, 3 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putother(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    other = rows
+    other[k] = 2 .* y
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putif(x::V, y::V, k::Int, use::Bool)
+    rows = map(v -> v .* y, x)
+    if use
+        rows[k] = 2 .* y
+    end
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putloop(x::V, y::V, ks::Vector{Int})
+    rows = map(v -> v .* y, x)
+    for i in ks
+        rows[i] = 2 .* rows[i]
+    end
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_puteach(x::V, y::V)
+    rows = map(v -> v .* y, x)
+    for i in eachindex(rows)
+        rows[i] = 2 .* rows[i]
+    end
+    rowbounds_total(rows)
+end
+# Each write has a row, also where the loop reads the row it wrote.
+@traceable function rowbounds_putagain(x::V, y::V)
+    rows = map(v -> v .* y, x)
+    for i in 1:length(rows)
+        rows[i] = x[i] .* y
+        rows[i] = 2 .* rows[i]
+    end
+    for i in eachindex(rows)
+        rows[i] = rows[i] .+ sum(rows[i])
+    end
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putends(x::V, y::V)
+    rows = map(v -> v .* y, x)
+    rows[1] = 2 .* y
+    rows[end] = 3 .* y
+    rowbounds_total(rows)
+end
+# Writes to as many entries as `k` says, and through a view that a function is given.
+@traceable function rowbounds_putupto(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[1:k] = map(r -> 3 .* r, rows[1:k])
+    rowbounds_total(rows)
+end
+# One row is not enough for several places.
+@traceable function rowbounds_putfrom(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[k:end] = [2 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_putone(x::V, y::V, ks::Vector{Int}, use::Bool)
+    rows = map(v -> v .* y, x)
+    if use
+        rows[ks] = [2 .* y]
+    end
+    rowbounds_total(rows)
+end
+# Two lists that have the same name in Python. JAX knows the lengths of the rows in the first only.
+@traceable function rowbounds_firstlist(x::V, y::V)
+    rows = map(v -> v .* y, x)
+    rows[1:2] = [2 .* y, 3 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_otherlist(x::V, y::V, k::Int)
+    rows = map(v -> v .* y, x)
+    rows[1:2] = [5 .* y[y .> min(k, 0)], 7 .* y]
+    rowbounds_total(rows)
+end
+@traceable function rowbounds_fill(x::V, k::Int)
+    z = 2 .* x
+    z[1:k] .= 0.5
+    sum(z .* z)
+end
+# Two numbers for as many places as `k` says.
+@traceable function rowbounds_fillpair(x::V, y::V, k::Int)
+    z = 2 .* x
+    z[1:k] = y[1:2]
+    sum(z .* z) + 5 * z[1]
+end
+@traceable rowbounds_shift!(out, c) = (out .+= c; out)
+@traceable function rowbounds_column(x::V, k::Int)
+    a = hcat(x, 2 .* x)
+    rowbounds_shift!(view(a, :, k), 1.5)
+    sum(a .* a) + 3 * sum(a[:, 1])
+end
+@traceable function rowbounds_part(x::V, k::Int)
+    z = 2 .* x
+    rowbounds_shift!(view(z, 1:k), 1.5)
+    sum(z .* z)
+end
+@kernel rowbounds_writes(x::V, y::V, k::Int, ks::Vector{Int}, use::Bool) = begin
+    rows = map(v -> v .* y, x)
+    put = rowbounds_put(x, y, k)
+    putsome = rowbounds_putsome(x, y, k)
+    putmany = rowbounds_putmany(x, y, ks)
+    putsomemany = rowbounds_putsomemany(x, y, ks)
+    putpair = rowbounds_putpair(x, y, k)
+    putother = rowbounds_putother(x, y, k)
+    putif = rowbounds_putif(x, y, k, use)
+    putlane = sum(map(i -> rowbounds_put(x, y, i), ks))
+    putloop = rowbounds_putloop(x, y, ks)
+    puteach = rowbounds_puteach(x, y)
+    putagain = rowbounds_putagain(x, y)
+    putends = rowbounds_putends(x, y)
+    upto = sum(map(sum, rows[1:k]))
+    from = sum(map(sum, rows[k:end]))
+    uptolength = 1.0 * length(rows[1:k])
+    uptoif = use ? sum(map(sum, rows[1:k])) : -1.0
+    putupto = rowbounds_putupto(x, y, k)
+    putfrom = rowbounds_putfrom(x, y, k)
+    putone = rowbounds_putone(x, y, ks, use)
+    putlists = rowbounds_firstlist(x, y) + 1000 * rowbounds_otherlist(x, y, k)
+    fillupto = rowbounds_fill(x, k)
+    fillpair = rowbounds_fillpair(x, y, k)
+    viewcolumn = rowbounds_column(x, k)
+    viewpart = rowbounds_part(x, k)
+    # A function that is given several of the rows, whose number is data.
+    uptotal = rowbounds_total(rows[1:k])
+    gathered = rowbounds_total(rows[ks[ks .> 0]])
+    # Neither function has a value for a negative entry.
+    uptosqrt = sum(map(r -> sum(sqrt.(r)), rows[1:k]))
+    uptolog = sum(map(r -> sum(log.(r)), rows[1:k]))
+    # Fixed ends are checked while JAX traces the module.
+    without1 = sum(map(sum, rows[2:end]))
+end
 # Subjects read the rows at prepared indices: in a scan whose history each returns, where `0`
 # marks no visit, and in a helper's loop.
 const VI = Vector{Vector{Int}}
@@ -160,9 +326,15 @@ const CHECKED = (:rowk, :row2, :getk, :armk, :livek, :somek, :some1, :someend, :
 const PROVED = (:each, :eachsome, :mapeach, :mapsome, :doteach, :dotsome, :compeach, :compsome, :nestsome, :rowsnamed, :fullnamed, :walked)
 const NAMED = (:named, :dotnamed, :compnamed, :given)
 const OTHERS = (:mapx, :before, :odd, :plain, :dotplain, :ends, :oddnamed, :missnamed, :nested, :walksome)
+const WRITES = (:put, :putsome, :putmany, :putsomemany, :putpair, :putother, :putif, :putlane, :putloop,
+    :putupto, :putfrom, :putone, :fillupto, :fillpair, :viewcolumn, :viewpart)
+const SLICES = (:upto, :from, :uptolength, :uptoif, :uptotal, :gathered)
+# Fixed ends outside the rows stop JAX while it traces, in every check mode.
+const WHOLE = (:puteach, :putagain, :putends, :putlists, :without1)
+rowbounds_kernel(want) = want in (WRITES..., SLICES..., WHOLE..., :uptosqrt, :uptolog) ? rowbounds_writes : rowbounds_reads
 rowbounds_source(mode, want) = mode === :chains ?
-    jax_source(rowbounds_reads; have = HAVE, functions = (; density = want), plate_layout = :chains) :
-    jax_source(rowbounds_reads; have = HAVE, functions = (; density = want), runtime_checks = mode,
+    jax_source(rowbounds_kernel(want); have = HAVE, functions = (; density = want), plate_layout = :chains) :
+    jax_source(rowbounds_kernel(want); have = HAVE, functions = (; density = want), runtime_checks = mode,
         (mode === :nan ? (; rejecting = (:density,)) : (;))...)
 # The checks of the module's own functions, without those of its helpers.
 index_checks(src) = count("\"BoundsError: index outside", src.text)
@@ -184,9 +356,9 @@ index_checks(src) = count("\"BoundsError: index outside", src.text)
     src = rowbounds_source(:raise, :ends)
     @test index_checks(src) == 0 && jax_has_checks(src)
     # A JAX without our fork imports that module, and none that checks an index.
-    for mode in (:nan, :checkify)
-        @test !occursin("\n    raise ImportError(", rowbounds_source(mode, :ends).text)
-        @test occursin("\n    raise ImportError(", rowbounds_source(mode, :rowks).text)
+    for mode in (:nan, :checkify), (want, refuses) in
+            ((:ends, false), (:rowks, true), (:putends, false), (:put, true), (:upto, true), (:puteach, false), (:without1, false))
+        @test (want, occursin("\n    raise ImportError(", rowbounds_source(mode, want).text)) == (want, refuses)
     end
 end
 
@@ -325,13 +497,16 @@ logging.disable(logging.CRITICAL)
 from cases import CASES
 
 
+ERRORS = ("BoundsError: ", "DimensionMismatch: ")
+
+
 def raised(call):
     # The call's value, or None where it raises the error of an index.
     try:
         value = jax.block_until_ready(call())
         jax.effects_barrier()
     except Exception as e:
-        assert "BoundsError" in str(e), e
+        assert any(error in str(e) for error in ERRORS), e
         return None
     return value
 
@@ -350,12 +525,12 @@ def outcome(module, mode, f, args):
         try:
             module.raise_failed(int(status))
         except RuntimeError as e:
-            assert "BoundsError: " in str(e), e
+            assert any(error in str(e) for error in ERRORS), e
             return None
         raise AssertionError(f"status {status} has no error")
     error, value = f(*args)
     message = error.get()
-    assert message is None or "BoundsError" in message, message
+    assert message is None or any(error in message for error in ERRORS), message
     return float(value) if message is None else None
 
 
@@ -408,6 +583,22 @@ for name, first in (("early", "outside array axis 1"), ("late", "outside selecte
             assert first in str(e), (name, e)
         else:
             raise AssertionError(name)
+# A row that is written over has no gradient. The others keep theirs, times their position.
+put = importlib.import_module("put_raise").density
+for k in (1, 2, 3):
+    slope = jnp.array([3.5, 7.0, 10.5]).at[k - 1].set(0.0)
+    np.testing.assert_allclose(jax.jit(jax.grad(put))(x, y, k, ks, True), slope)
+# A slice without rows computes nothing, so the first row's error or slope does not count.
+x = jnp.array([-2.0, 3.0])
+for name in ("uptosqrt", "uptolog"):
+    f, nan = (importlib.import_module(f"{name}_{mode}") for mode in ("raise", "nan"))
+    for k in (0, -1):
+        value, slope = jax.jit(jax.value_and_grad(f.density))(x, y, k, ks, True)
+        jax.effects_barrier()
+        checked, grads, status = jax.jit(nan.checked_value_and_grad(nan.density))(x, y, k, ks, True)
+        assert value == 0.0 and checked == 0.0 and int(status) == 0, (name, k, value, checked, status)
+        for g in (slope, *jax.tree.leaves(grads)):
+            np.testing.assert_array_equal(g, jnp.zeros(2), err_msg=name)
 print("row bounds as in Julia")
 """
 if !rk_jax_available()
@@ -418,28 +609,32 @@ else
         indices = [(k, ks) for (k, ks) in ((1, [1, 1]), (2, [2, 1]), (3, [1, 3]), (0, [1, 0]), (-1, [-1, 1]), (4, [4, 1]), (1, Int[]))]
         mktempdir() do dir
             lines = String[]
-            for want in (CHECKED..., PROVED..., NAMED..., OTHERS...)
-                f = prepare(rowbounds_reads; have = HAVE, want)
+            for want in (CHECKED..., PROVED..., NAMED..., OTHERS..., WRITES..., SLICES..., WHOLE...)
+                f = prepare(rowbounds_kernel(want); have = HAVE, want)
                 cases = String[]
                 # Each shape compiles once more: rows without entries and no indices where they matter.
-                for x in tables, y in (want in (:rowk, :rowks) ? ([0.5, 2.0, 1.0], Float64[]) : ([0.5, 2.0, 1.0],)),
-                    (k, ks) in indices, use in (want in (:armk, :armks) ? (true, false) : (true,))
+                for x in tables, y in (want in (:rowk, :rowks, :put, :upto) ? ([0.5, 2.0, 1.0], Float64[]) : ([0.5, 2.0, 1.0],)),
+                    (k, ks) in indices, use in (want in (:armk, :armks, :putif, :putone, :uptoif) ? (true, false) : (true,))
                     isempty(ks) && !(want in (:rowks, :getks, :armks, :someks)) && continue
                     value = try
                         f(x, y, k, ks, use)
                     catch e
-                        e isa BoundsError || rethrow()
+                        e isa Union{BoundsError,DimensionMismatch} || rethrow()
                         nothing
                     end
                     push!(cases, "(" * python((x, y, k, ks, use)) * ", " * python(value) * ")")
                 end
                 for mode in (want in (:somek, :someks) ? (:raise, :nan, :chains, :checkify, :debug_check) :
-                             want in (:rowk, :rowks) ? (:raise, :nan, :checkify, :debug_check) :
+                             want in (:rowk, :rowks, :put, :upto) ? (:raise, :nan, :checkify, :debug_check) :
+                             want === :putsome ? (:raise, :nan, :chains) :
                              want === :some1 ? (:raise, :nan, :chains) :
-                             want in (CHECKED..., :before, :odd) ? (:raise, :nan) : (:raise,))
+                             want in (CHECKED..., WRITES..., SLICES..., :before, :odd) ? (:raise, :nan) : (:raise,))
                     write(joinpath(dir, "$(want)_$mode.py"), rowbounds_source(mode, want))
                     push!(lines, "(\"$want\", \"$mode\", [" * join(cases, ", ") * "]),")
                 end
+            end
+            for want in (:uptosqrt, :uptolog), mode in (:raise, :nan)
+                write(joinpath(dir, "$(want)_$mode.py"), rowbounds_source(mode, want))
             end
             write(joinpath(dir, "cases.py"), "CASES = [\n" * join(lines, "\n") * "\n]\n")
             write(joinpath(dir, "driver.py"), DRIVER)

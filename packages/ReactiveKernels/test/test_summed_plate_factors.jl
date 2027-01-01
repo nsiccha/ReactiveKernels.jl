@@ -731,7 +731,8 @@ end
     # overflow even when the authored weighted reduction is finite. Each cell's
     # term keeps the weight; only the shared normalizer and log scale leave.
     @test _factored(k)
-    @test occursin(r"factored_term\" = -0\.5 \* ", _code(k))
+    # Julia 1.14 prints the same call as `-(0.5)`.
+    @test occursin(r"factored_term\" = (-0\.5|-\(0\.5\)) \* ", _code(k))
     wide = [1e154, 1e154]
     @test !isfinite(sum(abs2, wide))
     @test k(wide, 0.0, 1.0) == literal(wide, 0.0, 1.0)

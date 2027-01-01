@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.1.69
+
+- On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  so does the module. Before, it filled the slice. On earlier versions nothing changes.
+- On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
+  before it computes `v`, as Julia does from 1.14 on.
+
+## 0.1.68
+
+- **Fixed:** `jax_source` wrote the value of a global that is not `const` into the module, so the
+  module kept the old result after the global changed. Such a global is now an input. For
+  `scaled(x) = SCALE * x` with `SCALE = 2.0`, call `kernel(x, SCALE=2.0)`. A module with `data` takes it
+  in `prepare_data`. Numbers, arrays and tuples of them can be inputs. Declare the global `const` to
+  keep its value in the module.
+- **Changed:** export stops and names a global that is not `const` if it holds a string, a symbol or a
+  struct of numbers, if a derivative rule reads it, or if its value decides a type, a method or the
+  length of an array. An integer can also be named in `static`, and `prepare_data` fixes lengths itself.
+- **Changed:** a loop with `1:N` for a global `N` that is not `const` has no reverse-mode gradient in a
+  module without `data`. Name `N` in `static` or declare it `const`.
+
+## 0.1.67
+
+- **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
+  module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules.
+- **Fixed:** a write to a range whose length is data, as in `rows[1:k] = vs`, `x[1:k] .= 0` or
+  `add!(view(x, 1:k), c)`, works under `jax.jit`, where it stopped for every `k`, and raises
+  `BoundsError` for an end outside the array. Without `jit`, such an end could write other entries.
+  Columns of a matrix, as in `a[:, 1:k] .= 0`, still have both faults.
+- **Fixed:** fewer rows than places, as in `rows[1:2] = [v]`, raise `DimensionMismatch`. Before, the
+  module repeated the row. A row of another length than the others in such a list stops with a message.
+- **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
+  under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
+  the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
+  The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+  Slices of rows that a `plate` computes still have both faults.
+- A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
+  Before, the export was refused.
+- **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
+  traced it, and so did `rows[ks[ks .> 0]]`.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with such a write or slice
+  now has a check, so it needs our JAX fork and refuses other JAX on import. It needs neither
+  if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
+  has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
+  only for a table without rows.
+
 ## 0.1.66
 
 - **Fixed, wrong values:** a plate argument with one entry repeats over the cells of the

@@ -6,7 +6,8 @@
     @test _select_test_files(["test_ad.jl", "test_stateful"]) ==
         ("test_stateful.jl", "test_ad.jl")
     @test _select_test_files(["test_ad", "test_ad.jl", "ad"]) ==
-        ("test_package_boundary.jl", "test_ci_compiled_modules.jl", "test_ad.jl")
+        ("test_package_boundary.jl", "test_ci_compiled_modules.jl", "test_ad.jl",
+         "test_ad_cost_profile.jl")
     # A back end's file runs here if it is named, on every system.
     @test _select_test_files(["test_js_run"]) == ("test_js_run.jl",)
     @test "ReactiveKernelsJS" in _loads(joinpath("..", "..", "ReactiveKernelsJS", "test", "test_js_run.jl"))

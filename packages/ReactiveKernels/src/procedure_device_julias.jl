@@ -496,8 +496,8 @@ function _default_in_slot(@nospecialize(f), known)
     lists || _any_of(x -> _answer_to(x) !== nothing || _is_unread(x), named) ? _DefaultInSlot{lists,typeof(f)}(f) : f
 end
 _calls_unread(ex, value) = !Meta.isexpr(ex, (:call, :block)) && _is_unread(ex isa Function ? ex : value(ex))
-_compares(x) = _found_at(_compares_types, x)
-_asks_for_types(x) = _found_at(_tells_a_type, x) !== nothing
+_compares(@nospecialize(x)) = _found_at(_compares_types, x)
+_asks_for_types(@nospecialize(x)) = _found_at(_tells_a_type, x) !== nothing
 # With what a function within the code is declared for, which decides whether Julia calls it.
 _asking_child(@nospecialize(x)) = x isa PreparedKernel && x.asks
 _asking_child(x::Union{Tuple,NamedTuple}) = any(_asking_child, x)
@@ -520,7 +520,7 @@ _left(known) = get(known, :left, nothing)
 # A kernel as a callee: its code in the arena, or where that asks something that only Julia's
 # own arrays answer, `itself` as Julia runs it. Of a function that no code here has read the
 # answer can also be to a type.
-function _in_arena_or_julia(k::PreparedKernel, in_arena, itself = k, known = IdDict{Any,Any}())
+function _in_arena_or_julia(@nospecialize(k::PreparedKernel), @nospecialize(in_arena), @nospecialize(itself = k), known = IdDict{Any,Any}())
     asks = _compares(k)
     form = nothing
     if asks === nothing || _found_at(_calls_unread, k) === nothing
