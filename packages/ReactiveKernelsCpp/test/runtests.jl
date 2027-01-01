@@ -83,6 +83,7 @@ const FILES = [
     "test_cpp_vararg_sources.jl",
     "test_cpp_declarations.jl",
     "test_cpp_branch_locals.jl",
+    "test_cpp_endless_loops.jl",
     "test_cpp_stable_names.jl",
     "test_cpp_called_functions.jl",
     "test_cpp_lowered_source.jl",

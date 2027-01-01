@@ -85,6 +85,10 @@ double refuses(context& ctx, double x, double limit) {
 const PROGRAM_HEAD = """
 #include <cstdio>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 // Values as raw bytes: a number as it is, an array as its sizes and entries,
 // a tuple as its fields. Arrays read stay in `inputs` until the run ends.
@@ -177,6 +181,10 @@ program(procedures) = join([
     """
     int main() {
       void (*const runs[])() = {$(join(("run_$k" for k in eachindex(procedures)), ", "))};
+    #ifdef _WIN32  // The numbers are bytes. In text mode, a byte 0x1A ends the input.
+      _setmode(_fileno(stdin), _O_BINARY);
+      _setmode(_fileno(stdout), _O_BINARY);
+    #endif
       int64_t k;
       while (std::fread(&k, sizeof k, 1, stdin) == 1) runs[k - 1]();
       return 0;

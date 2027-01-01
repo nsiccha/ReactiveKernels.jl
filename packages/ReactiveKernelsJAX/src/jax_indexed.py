@@ -612,13 +612,40 @@ def _rk_strict_batch(fn):
     sequential = jax.custom_batching.sequential_vmap
     def batched(*args):
         others = len(args) - 1
+        # The caller's checkify does not see a check in here: it has no rule
+        # for sequential_vmap, and it does not check a custom_vjp's forward
+        # pass. Each lane returns its first failure beside its value instead,
+        # and the check is made outside, where checkify finds it. Only a
+        # module that imports checkify has such checks.
+        checks = list(_rk_checks(jax.make_jaxpr(fn)(*args))) if 'checkify' in globals() else []
+        on_request = bool(checks) and all(eq.params['debug'] for eq in checks)
+        structure = None
+        def checked(*args):
+            nonlocal structure
+            from jax.experimental import checkify
+            error, value = checkify.checkify(fn)(*args)
+            # The structure holds the messages and the traceback of this trace.
+            # As an output it would differ between the value and forward pass.
+            failed, structure = jax.tree.flatten(error)
+            return value, failed
+        run = checked if checks and not on_request else lambda *args: (fn(*args), ())
         def forward(point, *rest):
-            return jax.vjp(lambda p: fn(p, *rest), point)
+            value, pullback, failed = jax.vjp(lambda p: run(p, *rest), point, has_aux=True)
+            return (value, failed), pullback
+        pull = sequential(lambda pullback, seed: pullback(seed))
         def backward(pullback, seed):
-            return (*pullback(seed), *([None] * others))
-        result = jax.custom_vjp(sequential(fn))
-        result.defvjp(sequential(forward), sequential(backward))
-        return result(*args)
+            return (*pull(pullback, seed[0]), *([None] * others))
+        result = jax.custom_vjp(sequential(run))
+        result.defvjp(sequential(forward), backward)
+        value, failed = result(*args)
+        if on_request:
+            # A debug_check does nothing unless checkify asks for it. Found
+            # apart from the value, its failure is then dead code, which XLA
+            # drops. In the loop over the lanes it would be computed for nothing.
+            failed = sequential(lambda *args: checked(*args)[1])(*jax.lax.stop_gradient(args))
+        if checks:
+            checks[0].primitive.bind(*failed, err_tree=structure, debug=on_request)
+        return value
     return batched
 
 
@@ -686,18 +713,31 @@ def _rk_batch_control(closed, varying):
     return False, [not isinstance(v, _rk_core.Literal) and flags[v] for v in graph.outvars]
 
 
-def _rk_params_have_cond(params):
+def _rk_param_graphs(params):
+    """The traced functions that an equation's parameters hold."""
     for param in params.values():
         for sub in param if isinstance(param, (tuple, list)) else (param,):
             graph = getattr(sub, 'jaxpr', sub)
-            if hasattr(graph, 'eqns') and _rk_has_cond(graph):
-                return True
-    return False
+            if hasattr(graph, 'eqns'):
+                yield graph
+
+
+def _rk_params_have_cond(params):
+    return any(map(_rk_has_cond, _rk_param_graphs(params)))
 
 
 def _rk_has_cond(closed):
     graph = getattr(closed, 'jaxpr', closed)
     return any(eq.primitive.name == 'cond' or _rk_params_have_cond(eq.params) for eq in graph.eqns)
+
+
+def _rk_checks(closed):
+    """The equations of a traced function that are checkify checks, at any depth."""
+    for eq in getattr(closed, 'jaxpr', closed).eqns:
+        if eq.primitive.name == 'check':
+            yield eq
+        for graph in _rk_param_graphs(eq.params):
+            yield from _rk_checks(graph)
 
 
 def _rk_prepare_axis(closed, point, prepared, rows, offsets, common, *, by_reuse=False, compact=False):

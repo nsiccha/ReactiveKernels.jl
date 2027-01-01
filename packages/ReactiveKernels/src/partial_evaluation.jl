@@ -780,7 +780,8 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
     copied === nothing && return inner
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    _partial_subplan(template, inner.have, inner.want, recipes)
+    # A cut arm has checks that its graph does not name (`_partial_speculate_graph_arm!`).
+    _with_checks(_partial_subplan(template, inner.have, inner.want, recipes), inner.checks)
 end
 
 # ---------------------------------------------------------------------------
@@ -1134,7 +1135,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
     copied === nothing && return inner, speculative
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
-    _partial_subplan(template, inner.have, inner.want, recipes), speculative
+    _with_checks(_partial_subplan(template, inner.have, inner.want, recipes), inner.checks), speculative
 end
 
 # An already selected arm may have a fixed operand inside another data-only
@@ -1446,6 +1447,18 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     canon_id(arm.graph, only(arm.want).id) in owned && return
     frontier = filter(v -> !(canon_id(g, v.id) in bound),
                       _partial_constants(arm, owned, residual))
+    if !isempty(frontier)
+        # A call runs the checks that the written arm runs, as of the arguments of a kernel
+        # it calls (see `cut`). So it reads every value they check, also one from binding.
+        kept = Set{ValueId}(canon_id(arm.graph, v.id) for v in frontier)
+        for c in arm.checks, a in c.args
+            a isa Value || continue
+            id = canon_id(arm.graph, a.id)
+            id in owned && !(id in bound) && !(id in kept) || continue
+            push!(kept, id)
+            push!(frontier, arm.graph.values[id])
+        end
+    end
     # A written literal the arm reads stays a literal in the arm, as it does
     # in a cell: read from a slot it would be a run-time value, and the arm's
     # code would no longer be specialized on it. Its producer stays in the
@@ -1506,6 +1519,10 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     flag_values = Value[flags[q.id] for q in residual if haskey(held, q.id)]
     cut = _partial_subplan(template, Value[arm.have..., _vector(mapped, Value, frontier)..., flag_values...],
                           Value[mapped(v) for v in arm.want], recipes)
+    # The graph's checks name the values of `arm`, so `cut` leaves out one that reads a value
+    # from binding, with its live arguments too.
+    cut = _with_checks(cut, InputCheck[_moved_check(c, c.input, c.f,
+        Tuple(a isa Value ? mapped(a) : a for a in c.args)) for c in arm.checks])
     native = _partial_arm_function(cut)
     slots = _vector(v -> positions[v.name::Symbol], Int, arm.have)
     for v in frontier
@@ -3723,7 +3740,7 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     old = p.graph
     g = _graph_copy(old; recipes = map(replace, old.recipes))
     producer = Dict(id => replace(r) for (id,r) in p.producer)
-    Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
+    Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates),p.checks)
 end
 
 # A call whose results are all computed from bound inputs, while one of its

@@ -115,6 +115,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         # An operand in the middle stands in two comparisons, and Julia computes it once.
         any(sets_or_writes, args[3:2:end-2]) &&
             refuse("`", ex, "`, which sets or writes in its middle; do that on a line of its own")
+        # Before 1.14 Julia computes the second operand ahead of the first, unless it is a name.
+        VERSION < v"1.14-" && length(args) > 3 && args[3] isa Expr && sets_or_writes(args[1]) &&
+            refuse("`", ex, "`, which sets or writes at its start, and this Julia computes `", args[3], "` before that; do that on a line of its own")
         lower!(b, s, Expr(:&&, (Expr(:call, args[k], args[k-1], args[k+1]) for k in 2:2:length(args)-1)...))
     elseif head === :call
         lower_call!(b, s, args[1], args[2:end], false)
@@ -362,6 +365,12 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         T = atom_type(b, x)
         own = of_an_own_reduction!(() -> lower!(b, s, args[1]), b, sum, ref, g, x)
         own === nothing || return own
+        # Mapping into an ordinary array first changes the order in which Julia adds the entries.
+        if g === identity && keeps_zeros(T) && is_active(b, x)
+            refuse_an_own_method(b, identity, Any[eltype(T)])
+            stored = sum_of_stored!(b, x)
+            return stored === nothing ? apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false) : stored
+        end
         x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         # Julia calls `f` for each entry, also of a range whose `f.(x)` is a range.
