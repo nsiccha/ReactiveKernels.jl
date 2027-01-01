@@ -31,6 +31,11 @@ are recorded in the git history only.
   `x[1]^-1` in the source is still the literal power.
 - **Fixed:** an array made from a literal power of an integer, such as `fill(x[1]^-1, 3)` or
   `x[1]^-1 .* x`, no longer throws an `InexactError` in a kernel of `prepare_nonallocating`.
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a sum along an axis that a
+  `@traceable` helper names, such as `sum(m; dims = d)` or `sum(m; dims)`, where the name stands
+  for a whole number: an argument `f(x, 1)`, a default or a local `d = 1`. It made the array anew
+  in every call, 208 bytes for three sums. The same holds for the other functions with `dims`,
+  such as `cumsum`, `maximum` and `dropdims`. Copy a reused array before you keep it.
 
 ## 0.2.531
 

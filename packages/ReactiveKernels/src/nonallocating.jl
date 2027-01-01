@@ -1923,6 +1923,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
             return (Expr(:call, fref,
                 Expr(:parameters, Expr(:kw, :init, init[1])), args...), T)
         end
+        kwargs = Any[_written_axis(ctx, kw) for kw in kwargs]
         for kw in kwargs
             kw isa Expr && kw.head === :kw && length(kw.args) == 2 &&
                 kw.args[1] === :dims || return nothing
@@ -2405,7 +2406,6 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         push!(given, first(_traced_value!(ctx, (arg, T))))
     end
     passed = copy(given)
-    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
     named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
     d = nothing
     for k in 1:count+1
@@ -2424,7 +2424,8 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
         end
         default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
-        push!(passed, named(default[1]))
+        # An integer stays visible, as one given in the call does: it can be an axis.
+        push!(passed, default[1] isa Int ? default[1] : named(default[1]))
         push!(passed_types, default[2])
     end
     if d === nothing
@@ -3497,6 +3498,16 @@ function _decompose_positions(ctx::_FusedDecomposition, f, dims, operand)
     T = _static_type(getindex, TA, K)
     T isa DataType && isconcretetype(T) && T <: Array || return nothing
     (Expr(:tuple, _emit_step!(ctx, _GatherStep(), T, A, at), at), Tuple{T,K})
+end
+
+# The keyword `dims = d` with the integer that the name `d` of a helper stands for, also in a
+# tuple, as if the source wrote it. `dims` alone is `dims = dims`. Any other name stays.
+function _written_axis(ctx::_FusedDecomposition, kw)
+    kw === :dims && (kw = Expr(:kw, :dims, :dims))
+    Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims || return kw
+    written(v) = v isa Symbol && get(ctx.argmap, v, nothing) isa Int ? ctx.argmap[v] : v
+    v = kw.args[2]
+    Expr(:kw, :dims, Meta.isexpr(v, :tuple) ? Expr(:tuple, _runtime_map(written, v.args)...) : written(v))
 end
 
 # A preparation-constant reduction axis: an `Int`, `Colon`, or a tuple of

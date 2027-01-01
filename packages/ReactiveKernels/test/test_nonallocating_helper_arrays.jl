@@ -1087,15 +1087,6 @@ ha_power_outcome(f, x) = try
 catch err
     typeof(err)
 end
-# The axis of a sum is known only through its name.
-@traceable ha_power_axis(x, d) = sum(x .* x'; dims = d)
-@traceable ha_power_axis_local(x) = (d = 1; sum(x .* x'; dims = d))
-@kernel ha_power_axis_kernel(x::Vector{Float64}) = begin
-    y = ha_power_axis(x, 1)
-end
-@kernel ha_power_axis_local_kernel(x::Vector{Float64}) = begin
-    y = ha_power_axis_local(x)
-end
 @kernel ha_power_reused_kernel(x::Vector{Float64}) = begin
     y = ha_power_scaled(x, 3)
 end
@@ -1112,13 +1103,65 @@ end
         end
     end
     x = [1.0, 2.0, 4.0]
-    for spec in (ha_power_axis_kernel, ha_power_axis_local_kernel)
-        @test prepare_nonallocating(spec, x)(x) == [7.0 14.0 28.0]
-    end
     # The array of a helper that takes the exponent is still reused.
     kept = prepare_nonallocating(ha_power_reused_kernel, x)
     @test kept([2.0, 3.0]) == [16.0, 24.0]
     @test ha_allocations(kept, (x,)) == 0
+end
+
+# --- an axis behind a name ---------------------------------------------------
+
+@traceable ha_axis_sum(x, d) = sum(x .* x'; dims = d)
+@traceable ha_axis_local(x) = (d = 1; sum(x .* x'; dims = d))
+@traceable ha_axis_twice(x) = (d = 1; a = sum(x .* x'; dims = d); d = 2; a .+ sum(x .* x'; dims = d)')
+@traceable ha_axis_short(x, dims = 2) = maximum(x .* x'; dims)
+@traceable ha_axis_running(x, d) = cumsum(x .* x'; dims = d)
+@traceable ha_axis_pair(x, a, b) = sum(x .* x'; dims = (a, b))
+@traceable ha_axis_dropped(x, d) = dropdims(sum(x .* x'; dims = d); dims = d)
+@traceable ha_axis_where(x, d) = argmax(x .* x'; dims = d)
+@traceable ha_axis_inner(x, d) = 2 .* ha_axis_sum(x, d)
+@traceable function ha_axis_loop(x, d)
+    out, m = zeros(length(x)), sum(x .* x'; dims = d)
+    for i in 1:length(x)
+        out[i] = m[i]
+    end
+    out
+end
+# The values decide this one.
+@traceable ha_axis_chosen(x) = (d = x[1] > 0 ? 1 : 2; sum(x .* x'; dims = d))
+
+const HA_AXIS_CALLS = (
+    :(ha_axis_sum(x, 1)), :(ha_axis_sum(x, 2)), :(ha_axis_sum(x, 3)), :(ha_axis_local(x)), :(ha_axis_twice(x)),
+    :(ha_axis_short(x)), :(ha_axis_short(x, 1)), :(ha_axis_running(x, 2)), :(ha_axis_pair(x, 1, 2)),
+    :(ha_axis_dropped(x, 2)), :(ha_axis_where(x, 1)), :(ha_axis_inner(x, 1)), :(ha_axis_loop(x, 1)))
+for (k, call) in pairs((HA_AXIS_CALLS..., :(ha_axis_chosen(x)), :(ha_axis_sum(x, 0))))
+    @eval @kernel $(Symbol(:ha_axis_kernel_, k))(x::Vector{Float64}) = begin
+        y = $call
+    end
+    @eval $(Symbol(:ha_axis_plain_, k))(x) = $call
+end
+@kernel ha_axis_given_kernel(x::Vector{Float64}, d::Int) = begin
+    y = ha_axis_sum(x, d)
+end
+
+@testset "a name for an axis reuses the array" begin
+    x = [1.0, 2.0, 4.0]
+    @testset "$call" for (k, call) in pairs(HA_AXIS_CALLS)
+        f = getfield(@__MODULE__, Symbol(:ha_axis_plain_, k))
+        kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, k)), x)
+        for v in (x, [3.0, -5.0], x)
+            @test isequal(kept(v), f(v))
+            @test typeof(kept(v)) === typeof(f(v))
+        end
+        @test ha_allocations(kept, (x,)) == 0
+    end
+    chosen, wrong = length(HA_AXIS_CALLS) .+ (1, 2)
+    kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, chosen)), x)
+    @test (size(kept(x)), size(kept(-x))) == ((1, 3), (3, 1))
+    @test_throws ArgumentError getfield(@__MODULE__, Symbol(:ha_axis_plain_, wrong))(x)
+    @test_throws ArgumentError prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, wrong)))(x)
+    kept = prepare_nonallocating(ha_axis_given_kernel, x, 1)
+    @test all(d -> kept(x, d) == ha_axis_sum(x, d), (1, 2, 1))
 end
 
 # Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only
