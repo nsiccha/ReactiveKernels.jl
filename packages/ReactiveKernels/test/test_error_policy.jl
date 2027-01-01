@@ -71,6 +71,16 @@ opaque(x) = (x > 0 || throw(ArgumentError("opaque")); x * x)
     result = seed + x
     return result
 end
+# What is left of these after preparation has the throw in an expression, a block and a cell.
+@kernel bound_statement(x, data) = y = data * checked_square(x)
+@kernel bound_branch(x, data) = y = data > 0 ? checked_square(x) : -x
+@kernel bound_block(x, data) = begin
+    y = let c = sin(data)
+        x > 0 || throw(ArgumentError("direct guard"))
+        x * x + c - c
+    end
+end
+@kernel bound_plate(X, data) = y = sum(plate(X) do x; data * checked_square(x); end)
 end
 
 @testset "opt-in visible throw stripping" begin
@@ -103,6 +113,22 @@ end
     @test prepare!(cache, F.bound_score; bound = (; data = -2.0), on_error = :ignore)(3.0) == 7.0
     @test prepare!(cache, F.bound_score; bound = (; data = -3.0), on_error = :ignore)(3.0) == 12.0
     @test_throws ArgumentError prepare!(cache, F.bound_score; bound = (; data = -2.0))
+end
+
+@testset "throws that a call of a bound kernel leaves out: $name" for name in (:bound_statement, :bound_branch, :bound_block, :bound_plate)
+    kernel, cache = getfield(ErrorPolicyFixture, name), PreparationCache()
+    argument(x) = name === :bound_plate ? [x] : x
+    # Strict and lenient in turn, each alone and with one cache for several data.
+    for data in (1.0, 1.0, 2.0)
+        factor = name in (:bound_statement, :bound_plate) ? data : 1.0
+        for bind in ((; kw...) -> prepare(kernel; bound = (; data), kw...), (; kw...) -> prepare!(cache, kernel; bound = (; data), kw...))
+            strict, lenient = bind(), bind(; on_error = :ignore)
+            @test strict(argument(3.0)) ≈ 9.0 * factor
+            @test lenient(argument(3.0)) ≈ 9.0 * factor
+            @test lenient(argument(-3.0)) ≈ 9.0 * factor
+            @test_throws ArgumentError strict(argument(-3.0))
+        end
+    end
 end
 
 @testset "a union of types as the callee, on_error = $on_error" for on_error in (nothing, :ignore)
