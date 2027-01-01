@@ -33,8 +33,9 @@ _generated_value_name(name::Symbol) =
 # (`jax_source`, `cpp_source`) spell their identifiers from this name, so a
 # program emits one text whatever ran before it, and the numbering of repeated
 # names (`cell_2`) follows the emission order (snag `cpp-source-names-73c294bc`).
+# The body of a keyword function `f` is `#f#<n>`, and `#f#kw_body#<n>` from Julia 1.14 on.
 _stable_generated_name(hint) =
-    replace(replace(String(Symbol(hint)), r"#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
+    replace(replace(String(Symbol(hint)), r"(#kw_body)?#\d+" => ""), r"_\d{6,}(?=_|$)" => "")
 
 # The value whose name each alias class is shown by: its first-declared member
 # with an authored name. A kernel declares its ports before it clones a

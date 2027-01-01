@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.22
+## 0.1.23
 
 - `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
@@ -9,6 +9,13 @@
   Julia's own sum stays for a triangle over a view, other numbers than `Float32` and
   `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the zeros too, so
   there the gradient of a large matrix can take longer than before.
+
+## 0.1.22
+
+- `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
+  `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
+  parameters. It stopped with "a plate over a Tuple{Float64, Float64}". A tuple with
+  numbers of several types is still refused.
 
 ## 0.1.21
 

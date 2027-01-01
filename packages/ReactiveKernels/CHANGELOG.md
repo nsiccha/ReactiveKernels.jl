@@ -22,6 +22,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.526
+
+- On Julia 1.14, `cpp_source`, `jax_source`, `flatppl_source` and `gradient_kernel` compute the
+  operands of a chain with a dotted comparison, such as `f(x) .< g(x) .< h(x)`, in the order that
+  Julia has from 1.14 on: `f(x)` first. They began with `g(x)`, as Julia did before. The result
+  differed only where one operand changes what another one reads.
+- On Julia 1.14, `cpp_source` and `jax_source` pass the field of a name, as in `f(p.a; by = (p = q; 1.0))`,
+  as Julia does from 1.14 on: it is read before the keyword is computed. Before 1.14 Julia reads it after.
+- On Julia 1.14, `type_stability_level = :all` again looks into the default of `get!(T, dictionary, key)`
+  where that is a type, and a call that returns a type is no finding.
+- **Fixed, wrong number on Julia 1.14:** the sum of a `plate` over a number type of a package that is
+  a whole number inside, such as a fixed-point number of 8 bits, could wrap around. For
+  `sum(a * x[i] + a * y[i])` the sums were formed in that type before the floating-point factor was
+  applied. `Int`, `Rational` and floating-point numbers were right.
+- On Julia 1.14, a type that a kernel computes, as in `T = eltype(x)`, again counts as concretely typed
+  for `type_stability`, and the generated gradient of a `plate` over one axis again reads its cells by
+  their linear range.
+- On Julia 1.14, measuring the test coverage of this package again leaves its kernels as they are. Julia
+  took the calls that the package generates for lines of it, and no longer proved them free of effects.
+
+## 0.2.525
+
+- `prepare_nonallocating` now reuses the result array of comprehensions
+  such as `[add(v[j], w) for j in eachindex(v)]`, where the kernel `add`
+  adds two numbers. This also works when the cell selects one of several
+  scalar results from a kernel. Copy the array to keep it across calls.
+
 ## 0.2.524
 
 - **Fixed, false warning:** preparing a program that calls

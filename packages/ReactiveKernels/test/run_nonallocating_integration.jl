@@ -64,6 +64,7 @@ const FILES = [
     "test_nonallocating_loop_order.jl",
     "test_nonallocating_loop_sizes.jl",
     "test_nonallocating_let_blocks.jl",
+    "test_nonallocating_comprehension_calls.jl",
     "test_nonallocating_dotted_stores.jl",
     "test_nonallocating_marked_loops.jl",
     "test_nonallocating_plate_steps.jl",
