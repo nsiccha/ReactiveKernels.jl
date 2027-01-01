@@ -17,8 +17,11 @@ _ode_two_gaps(t, u, k, c) = [k * ((t^2 - c[1]^2) / (t - c[1]) +
     (t^2 - c[2]^2) / (t - c[2]))]
 # Finite at c. Differentiating cbrt at zero can still produce 0/0.
 _ode_scaled_cbrt(t, u, k, c) = [cbrt(k * (t - c)^3)]
+# The tests compare the value of a plain call and of a gradient call to the last bit.
+# `sum` may add in another order under Enzyme, so this adds the states one by one.
+_ode_total(states) = foldl(+, states)
 function _ode_saved_loss(solve::S, f::F, u, p, ts, c) where {S,F}
-    sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c))
+    _ode_total(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c))
 end
 _ode_second_loss(solve::S, f::F, u, p, ts, c) where {S,F} =
     sum(solve(f, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], c)[:, 2])
@@ -382,7 +385,7 @@ end
         got = _ode_saved_gradient(solve, f, u, p, ts, c)
         states = solve(f, u, p[1], ts, 1e-9, 1e-9, 10000, p[2], c)
         shrink = sum(exp.(-a .* (ts .- p[1])))
-        @test got.value == sum(states)
+        @test got.value == _ode_total(states)
         @test got.du[1] ≈ shrink rtol=3e-6
         @test got.dp[1] ≈ -shrink * f(p[1], u, p[2], c)[1] rtol=3e-6
         for i in eachindex(ts)
@@ -399,7 +402,7 @@ end
         inside(t, y) = f !== _ode_filled && t == (start ? 0.1 : 1.9) ? limit - a * y :
             f(t, [y], p[2], start)[1]
         shrink = sum(exp.(-a .* (ts .- p[1])))
-        @test got.value == sum(states)
+        @test got.value == _ode_total(states)
         @test got.dp[1] ≈ -shrink * inside(p[1], u[1]) rtol=3e-6
         for i in eachindex(ts)
             @test got.dt[i] ≈ inside(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
@@ -413,7 +416,7 @@ end
         states = solve(_ode_odd_inside, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], Val(kind))
         rate(t, y) = t == 1.37 ? next * p[2] - a * y : _ode_odd_inside(t, [y], p[2], Val(kind))[1]
         shrink = sum(exp.(-a .* (ts .- p[1])))
-        @test got.value == sum(states)
+        @test got.value == _ode_total(states)
         @test got.dp[1] ≈ -shrink * rate(p[1], u[1]) rtol=3e-6
         for i in eachindex(ts)
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
@@ -456,7 +459,7 @@ end
         got = _ode_saved_gradient(solve, _ode_within, u, p, ts, nothing)
         states = solve(_ode_within, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], nothing)
         rate(t, y) = _ode_within(t, [y], p[2], nothing)[1]
-        @test got.value == sum(states)
+        @test got.value == _ode_total(states)
         @test got.dp[1] ≈ -sum(exp.(-a .* ts)) * rate(0.0, u[1]) rtol=3e-6
         for i in eachindex(ts)
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
@@ -467,7 +470,7 @@ end
         u, p, ts = [0.0], [0.0, 10.0], [1.0, 2.0]
         got = _ode_saved_gradient(solve, _ode_dose, u, p, ts, 1.0)
         states = solve(_ode_dose, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], 1.0)
-        @test got.value == sum(states)
+        @test got.value == _ode_total(states)
         @test got.dt ≈ 10 .- states[:, 1] .^ 1.5 rtol=1e-6
     end
     @testset "no slope at the start" begin
