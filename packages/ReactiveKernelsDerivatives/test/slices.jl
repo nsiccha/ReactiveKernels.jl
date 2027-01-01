@@ -206,8 +206,8 @@ end
 
 @testset "slices: JavaScript, $name in $active" for name in (:entries, :states, :two_sequences), active in (:q, :X)
     g = gradient_kernel(getfield(SK, name); active, want = :lp)
-    if name === :states
-        # The printer has no `logsumexp` of a vector that is part of a matrix.
+    if name === :states && active === :X
+        # The printer has no `dot` of a column of a matrix.
         @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
     elseif ReactiveKernelsJS.default_node() !== nothing
         args = slices_inputs(4, 3)

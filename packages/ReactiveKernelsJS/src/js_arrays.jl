@@ -84,6 +84,40 @@ function _rk_array_isequal(a, b, depth, matrix) {
   }
   return true;
 }""", [:_rk_ncols]),
+    # `repeat(x, down)` and `repeat(x, down, across)` of a vector (a column) or a matrix.
+    :_rk_repeat_counts => ("""
+function _rk_repeat_counts(counts) {
+  if (counts.some((c) => c < 0))
+    throw new JuliaError("ArgumentError", "no outer repetition count may be negative; got (" +
+      (counts.length === 1 ? counts[0] + "," : counts.join(", ")) + ")");
+}""", [:JuliaError]),
+    :_rk_repeat => ("""
+function _rk_repeat(x, down) {
+  _rk_repeat_counts([down]);
+  const n = x.length, out = new Array(n * down);
+  for (let i = 0; i < out.length; i++) out[i] = x[i % n];
+  return out;
+}""", [:_rk_repeat_counts]),
+    :_rk_repeat_column => ("""
+function _rk_repeat_column(x, down, across) {
+  _rk_repeat_counts([down, across]);
+  const n = x.length, out = new Array(n * down);
+  for (let i = 0; i < out.length; i++) out[i] = new Array(across).fill(x[i % n]);
+  if (out.length === 0) out.cols = across;
+  return out;
+}""", [:_rk_repeat_counts]),
+    :_rk_repeat_matrix => ("""
+function _rk_repeat_matrix(m, ...counts) {
+  _rk_repeat_counts(counts);
+  const rows = m.length, cols = _rk_ncols(m), [down, across = 1] = counts, out = new Array(rows * down);
+  for (let i = 0; i < out.length; i++) {
+    const r = m[i % rows], o = new Array(cols * across);
+    for (let j = 0; j < o.length; j++) o[j] = r[j % cols];
+    out[i] = o;
+  }
+  if (out.length === 0) out.cols = cols * across;
+  return out;
+}""", [:_rk_ncols, :_rk_repeat_counts]),
     :_rk_newshape => ("""
 function _rk_newshape(length, rows, cols) {
   if (!(Number.isInteger(rows) && Number.isInteger(cols) && rows * cols === length))
@@ -311,6 +345,30 @@ function _js_slice!(ir, m, i, j, T)
     _JsStruct(view, _js_iscolon(i) ? Any[x, i, k] : Any[x, k, j], T)
 end
 
+# `eachcol(m)` and `eachrow(m)`: the matrix itself, each of whose slices is read in place.
+for F in (eachcol, eachrow)
+    @eval function _js_function_call(ir::_JsIR, f::typeof($F), args, T)
+        length(args) == 1 && _js_ismatrix(only(args)) && T isa Type && T <: AbstractVector || return nothing
+        _JsStruct(f, Any[_js_simple!(ir, only(args), "m")], T)
+    end
+end
+_js_slices_length(mod, s) = (m = only(s.fields); s.T === eachcol ? _js_use!(mod, :_rk_ncols) * "(" * m.code * ")" :
+                                                                  m.code * ".length")
+_js_slices_entry(s, k, T) =
+    _JsStruct(view, s.T === eachcol ? Any[only(s.fields), _js_static(:), k] : Any[only(s.fields), k, _js_static(:)], T)
+
+# `repeat(x, down)` and `repeat(x, down, across)` of a vector, a range or a matrix.
+function _js_function_call(ir::_JsIR, ::typeof(repeat), args, T)
+    length(args) in (2, 3) && all(_js_isint, args[2:end]) && T isa Type && T <: AbstractArray || return nothing
+    x, mod = args[1], ir.fn.mod
+    make(helper, x) = _js_fcall(ir, _js_use!(mod, helper), Any[x, args[2:end]...], T; pure = false)
+    _js_isrange(x) && (x = _js_call!(ir, collect, Any[x], Vector{Int64}))
+    _js_number_window(x) && (x = _js_window_copy(ir, x))
+    _js_isflatvector(x) && return make(length(args) == 2 ? :_rk_repeat : :_rk_repeat_column, x)
+    _js_rowlike(x) && (x = _js_row_matrix(mod, x))
+    _js_matlike(x) || _js_type(x) === BitMatrix ? make(:_rk_repeat_matrix, x) : nothing
+end
+
 # The number of a slice's elements, and the one at the zero-based position
 # `index`, as a plate over the slice reads them.
 function _js_slice_length(mod, s)
@@ -328,6 +386,9 @@ function _js_slice_copy(ir, s)
     _js_iscolon(i) ? _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_col), Any[m, j], Vector{E}; pure = false) :
                      _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_row), Any[m, i], Vector{E}; pure = false)
 end
+
+# A part of a vector or a matrix slice, as a vector of its own.
+_js_window_copy(ir, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : _js_vector_view(v) ? _js_view_copy(ir, v) : v
 
 function _js_slice_call(ir, f, args, T)
     mod = ir.fn.mod
