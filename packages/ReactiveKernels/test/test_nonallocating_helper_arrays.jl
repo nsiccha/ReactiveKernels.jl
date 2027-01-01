@@ -1036,6 +1036,134 @@ end
     @test_throws DomainError prepare_nonallocating(ha_method_power_kernel, [2, 3])([2, 3])
 end
 
+# --- integer exponents -------------------------------------------------------
+
+# Julia lowers `x^-1` to `literal_pow`, which gives a float. With `p = -1` it lowers `x^p`
+# to `^`, which for a whole number gives a whole number or throws.
+const ha_power_alias = ^
+@traceable ha_power(x, p) = x[1]^p
+@traceable ha_power_local(x) = (p = -1; x[1]^p)
+@traceable ha_power_pair(x) = ((a, p) = (x[1], -1); a^p)
+@traceable ha_power_inner(x, p) = 2 * ha_power(x, p)
+@traceable ha_power_arm(x, p) = x[1] == 0 ? 1 : x[1]^p
+@traceable ha_power_renamed(x) = ha_power_alias(x[1], -1)
+@traceable ha_power_qualified(x) = Base.:^(x[1], -1)
+@traceable ha_power_passed(g, x) = g(x[1], -1)
+@traceable ha_power_dotted(x, p) = x .^ p
+@traceable ha_power_dotted_local(x) = (p = -1; 1 .+ x .^ p)
+@traceable ha_power_scaled(x, p) = x[1]^p .* x
+@traceable function ha_power_loop(x, p)
+    out, kept = zeros(length(x)), zeros(length(x))
+    for i in 1:length(x)
+        out[i] = ha_power(x, p) + x[i]^p
+        kept[i] = out[i]
+    end
+    kept
+end
+# The source writes the integer in these.
+@traceable ha_power_written(x) = x[1]^-1
+@traceable ha_power_square(x) = x[1]^2
+@traceable ha_power_written_dotted(x) = x .^ -1
+@traceable ha_power_written_filled(x) = fill(x[1]^-1, 3)
+@traceable ha_power_written_scaled(x) = x[1]^-1 .* x
+
+const HA_POWER_CALLS = (
+    :(ha_power(x, -1)), :(ha_power(x, 2)), :(ha_power(x, 0)), :(ha_power_local(x)), :(ha_power_pair(x)),
+    :(ha_power_inner(x, -1)), :(ha_power_arm(x, -1)), :(ha_power_renamed(x)), :(ha_power_qualified(x)),
+    :(ha_power_passed(^, x)), :(ha_power_dotted(x, -1)), :(ha_power_dotted(x, 2)), :(ha_power_dotted_local(x)),
+    :(ha_power_scaled(x, -1)), :(ha_power_loop(x, -1)), :(ha_power_written(x)), :(ha_power_square(x)),
+    :(ha_power_written_dotted(x)), :(ha_power_written_filled(x)), :(ha_power_written_scaled(x)),
+    :(x[1]^-1), :(fill(x[1]^-1, 3)))
+for (k, call) in pairs(HA_POWER_CALLS)
+    @eval @kernel $(Symbol(:ha_power_kernel_, k))(x::Vector{Int}) = begin
+        y = $call
+    end
+    @eval $(Symbol(:ha_power_plain_, k))(x) = $call
+end
+# The value and its type, or the type of the error.
+ha_power_outcome(f, x) = try
+    y = f(x)
+    (typeof(y), copy(y))
+catch err
+    typeof(err)
+end
+@kernel ha_power_reused_kernel(x::Vector{Float64}) = begin
+    y = ha_power_scaled(x, 3)
+end
+
+@testset "a name for an integer exponent is no literal power" begin
+    @test ha_power_outcome(ha_power_plain_1, [2, 3]) === DomainError
+    @test ha_power_outcome(ha_power_plain_1, [1, 1]) === (Int, 1)
+    @test ha_power_outcome(ha_power_written, [2, 3]) === (Float64, 0.5)
+    @testset "$call" for (k, call) in pairs(HA_POWER_CALLS)
+        f = getfield(@__MODULE__, Symbol(:ha_power_plain_, k))
+        kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_power_kernel_, k)))
+        for x in ([2, 3], [1, -1], [4, 5, 6], [2, 3])
+            @test isequal(ha_power_outcome(kept, x), ha_power_outcome(f, x))
+        end
+    end
+    x = [1.0, 2.0, 4.0]
+    # The array of a helper that takes the exponent is still reused.
+    kept = prepare_nonallocating(ha_power_reused_kernel, x)
+    @test kept([2.0, 3.0]) == [16.0, 24.0]
+    @test ha_allocations(kept, (x,)) == 0
+end
+
+# --- an axis behind a name ---------------------------------------------------
+
+@traceable ha_axis_sum(x, d) = sum(x .* x'; dims = d)
+@traceable ha_axis_local(x) = (d = 1; sum(x .* x'; dims = d))
+@traceable ha_axis_twice(x) = (d = 1; a = sum(x .* x'; dims = d); d = 2; a .+ sum(x .* x'; dims = d)')
+@traceable ha_axis_short(x, dims = 2) = maximum(x .* x'; dims)
+@traceable ha_axis_running(x, d) = cumsum(x .* x'; dims = d)
+@traceable ha_axis_pair(x, a, b) = sum(x .* x'; dims = (a, b))
+@traceable ha_axis_dropped(x, d) = dropdims(sum(x .* x'; dims = d); dims = d)
+@traceable ha_axis_where(x, d) = argmax(x .* x'; dims = d)
+@traceable ha_axis_inner(x, d) = 2 .* ha_axis_sum(x, d)
+@traceable function ha_axis_loop(x, d)
+    out, m = zeros(length(x)), sum(x .* x'; dims = d)
+    for i in 1:length(x)
+        out[i] = m[i]
+    end
+    out
+end
+# The values decide this one.
+@traceable ha_axis_chosen(x) = (d = x[1] > 0 ? 1 : 2; sum(x .* x'; dims = d))
+
+const HA_AXIS_CALLS = (
+    :(ha_axis_sum(x, 1)), :(ha_axis_sum(x, 2)), :(ha_axis_sum(x, 3)), :(ha_axis_local(x)), :(ha_axis_twice(x)),
+    :(ha_axis_short(x)), :(ha_axis_short(x, 1)), :(ha_axis_running(x, 2)), :(ha_axis_pair(x, 1, 2)),
+    :(ha_axis_dropped(x, 2)), :(ha_axis_where(x, 1)), :(ha_axis_inner(x, 1)), :(ha_axis_loop(x, 1)))
+for (k, call) in pairs((HA_AXIS_CALLS..., :(ha_axis_chosen(x)), :(ha_axis_sum(x, 0))))
+    @eval @kernel $(Symbol(:ha_axis_kernel_, k))(x::Vector{Float64}) = begin
+        y = $call
+    end
+    @eval $(Symbol(:ha_axis_plain_, k))(x) = $call
+end
+@kernel ha_axis_given_kernel(x::Vector{Float64}, d::Int) = begin
+    y = ha_axis_sum(x, d)
+end
+
+@testset "a name for an axis reuses the array" begin
+    x = [1.0, 2.0, 4.0]
+    @testset "$call" for (k, call) in pairs(HA_AXIS_CALLS)
+        f = getfield(@__MODULE__, Symbol(:ha_axis_plain_, k))
+        kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, k)), x)
+        for v in (x, [3.0, -5.0], x)
+            @test isequal(kept(v), f(v))
+            @test typeof(kept(v)) === typeof(f(v))
+        end
+        @test ha_allocations(kept, (x,)) == 0
+    end
+    chosen, wrong = length(HA_AXIS_CALLS) .+ (1, 2)
+    kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, chosen)), x)
+    @test (size(kept(x)), size(kept(-x))) == ((1, 3), (3, 1))
+    @test_throws ArgumentError getfield(@__MODULE__, Symbol(:ha_axis_plain_, wrong))(x)
+    @test_throws ArgumentError prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, wrong)))(x)
+    kept = prepare_nonallocating(ha_axis_given_kernel, x, 1)
+    @test all(d -> kept(x, d) == ha_axis_sum(x, d), (1, 2, 1))
+end
+
 # Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only
 # when the kernel is called, and a parameter without a value.
 @traceable ha_parameter_symbol(::Val{S}, x, m = S) where {S} = m === :neg ? -x[1] : x[1]

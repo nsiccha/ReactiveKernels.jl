@@ -3510,12 +3510,37 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comparison}, ex)
         _jax_conditional(ctx, condition, () -> compare(right, i + 2),
                          () -> _jax_literal(false))
     end
-    # Julia takes `b` first in `a < b < c`.
+    length(ex.args) > 3 && !isempty(_jax_rebound_names(Expr(:block, ex.args[3:2:end]...))) &&
+        return _jax_expr(ctx, _jax_written_chain(ctx, ex))
+    # Before 1.14 Julia takes `b` first in `a < b < c`, and from then on `a`.
     if length(ex.args) > 3 && ex.args[1] isa Expr && ex.args[3] isa Expr
-        second = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[3]))
-        return compare(_jax_expr(ctx, ex.args[1]), 2, second)
+        early = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[VERSION < v"1.14-" ? 3 : 1]))
+        return VERSION < v"1.14-" ? compare(_jax_expr(ctx, ex.args[1]), 2, early) : compare(early, 2)
     end
     compare(_jax_expr(ctx, ex.args[1]), 2)
+end
+
+# `a < b < c` as Julia computes it, where an operand gives a name another value. From 1.14 on that is
+# `p = a; q = b; p < q && (r = c; q < r)`, and before `q = b; a < q && q < c`, where a `b` that is a name
+# stands in both comparisons and is read again for the second.
+function _jax_written_chain(ctx::_JaxContext, ex)
+    symbols = union!(_jax_all_symbols!(Set{Symbol}(), ex), keys(ctx.locals))
+    operands, from_the_left = Any[ex.args[1:2:end]...], VERSION >= v"1.14-"
+    function kept!(statements, k)
+        from_the_left || operands[k] isa Expr || return
+        name = _jax_unused_name(symbols, "compared")
+        push!(statements, Expr(:(=), name, operands[k]))
+        operands[k] = name
+    end
+    function from(k)
+        statements = Any[]
+        (from_the_left || k < length(operands)) && kept!(statements, k)
+        test = Expr(:call, ex.args[2k-2], operands[k-1], operands[k])
+        Expr(:block, statements..., k == length(operands) ? test : Expr(:&&, test, from(k + 1)))
+    end
+    statements = Any[]
+    from_the_left && kept!(statements, 1)
+    Expr(:block, statements..., from(2))
 end
 
 function _jax_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
@@ -9697,11 +9722,13 @@ end
 # Native Julia's derivative of `sqrt` at 0 is 0, where JAX's is infinite: a scale such as
 # `s * sqrt(1 - rho^2)` at `rho = 1` then has a NaN gradient, infinity times the zero slope
 # of its operand. A zero is its own square root, sign included (`sqrt(-0.0) == -0.0`), and
-# is taken without a slope, so JAX differentiates every order of this by its own rules.
+# `sign` gives that zero without any slope: `0 * x` would pass the infinite slope of `1 / r` on
+# as NaN. A right-hand side with `stop_gradient` would not run as one kernel on a GPU
+# (`_RK_SOA_ELEMENTWISE`).
 const _JAX_SQRT = """
 def _rk_sqrt(x):
     zero = x == 0
-    return jnp.where(zero, jax.lax.stop_gradient(x), jnp.sqrt(jnp.where(zero, 1, x)))
+    return jnp.where(zero, jnp.sign(x), jnp.sqrt(jnp.where(zero, 1, x)))
 """
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
@@ -17963,7 +17990,8 @@ end
 # (`_jax_row_length_keys`): the plate's arguments, or what those repeat.
 function _jax_key_rows(ctx, parts, cell_scope, params, args)
     rows = String[]
-    for part in parts
+    for entry in parts
+        part = _field(String, entry)
         source, selector = get(cell_scope.selected_lengths, part, (part, ""))
         i = findfirst(==(isempty(selector) ? source : selector), params)
         i === nothing && return nothing
@@ -17973,7 +18001,10 @@ function _jax_key_rows(ctx, parts, cell_scope, params, args)
 end
 # Rows of a plate that repeats a one-entry argument are recorded with the row lengths
 # they repeat, by the name of their own lengths (`_jax_repeat_rows!`).
-_jax_base_rows(ctx, extent::AbstractString) = get(() -> String[extent], ctx.scope.base_rows, String(extent))
+function _jax_base_rows(ctx, extent::AbstractString)
+    name = _field(String, extent)
+    get(() -> String[name], ctx.scope.base_rows, name)
+end
 # The names under which the rows of `extent` are recorded: their own, and that of the row
 # lengths which a plate only repeats in them.
 function _jax_row_names(ctx, extent::AbstractString)
@@ -19767,6 +19798,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     _jax_checkified(mod) && _jax_checkify_helpers!(mod, bodies)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
+    _jax_round_products!(mod, bodies)
     _each(_jax_check_placeholders, mod.helpers)
     _each(_jax_check_placeholders, bodies)
     for block in [mod.helpers; bodies]
@@ -19983,9 +20015,9 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
         bodies[prepare_body] = join(prepare_lines, "\n")
         params = Any[params; [(; name = g.name) for g in globals]]
         param_names = String[param_names; [g.key for g in globals]]
-        raw_types = Any[raw_types; [g.T for g in globals]]
+        raw_types = Any[raw_types; Any[g.T for g in globals]]
         prepared_names = String[prepared_names; [g.key for g in returned]]
-        prepared_types = Any[prepared_types; [g.T for g in returned]]
+        prepared_types = Any[prepared_types; Any[g.T for g in returned]]
     end
     # Static bounds of prepared integer arrays that ranges over their entries
     # read (`_jax_trip_bound`): `prepare_data` computes and returns them too.

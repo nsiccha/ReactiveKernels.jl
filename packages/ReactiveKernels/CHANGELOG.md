@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.536
+## 0.2.539
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
@@ -57,6 +57,38 @@ are recorded in the git history only.
 - **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
   for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
   `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.538
+
+- **Fixed:** in a `@traceable` helper, `prepare_nonallocating` computed `x[1]^p` as the literal
+  power `x[1]^-1` where `p` stood for the integer `-1`, as an argument `f(x, -1)` or a local
+  `p = -1`. Julia calls `^` there, so with `x = [2, 3]` the kernel gave `0.5` and now throws
+  Julia's `DomainError`. The same held for `Base.:^(x[1], -1)` and for `^` under another name.
+  `x[1]^-1` in the source is still the literal power.
+- **Fixed:** an array made from a literal power of an integer, such as `fill(x[1]^-1, 3)` or
+  `x[1]^-1 .* x`, no longer throws an `InexactError` in a kernel of `prepare_nonallocating`.
+- **No bytes per call:** `prepare_nonallocating` reuses the array of a sum along an axis that a
+  `@traceable` helper names, such as `sum(m; dims = d)` or `sum(m; dims)`, where the name stands
+  for a whole number: an argument `f(x, 1)`, a default or a local `d = 1`. It made the array anew
+  in every call, 208 bytes for three sums. The same holds for the other functions with `dims`,
+  such as `cumsum`, `maximum` and `dropdims`. Copy a reused array before you keep it.
+
+## 0.2.537
+
+- **Fixed, wrong result:** in a `plate` prepared with bound data, a cell could give a number
+  where it has to throw a `MethodError`. It happened in an arm below a condition on a live
+  value, such as `x > 0 ? part(x, k / 2) : -x` with `part(s::Float64, k::Int)` and `k` from
+  bound data. Preparation computed `k / 2` once, and the call of `part` then checked none of
+  its arguments. It checks all of them again, in a cell that takes the arm.
+
+## 0.2.536
+
+- **Fixed:** on Julia 1.10, a method that another package defines for its own type discarded compiled code
+  of ReactiveKernels again, which Julia then compiled again. Since 0.2.505, a method for `nameof` discarded
+  91 functions after a first `jax_source`, and a method for `similar` like the one in CategoricalArrays
+  discarded up to 82 functions of the package image. Since 0.2.518, a method for `isequal` like those in
+  NLopt discarded up to 24, and since 0.2.522 one for `zip` like the one in DataStructures discarded 67.
+  None is discarded now. Values and generated code are unchanged.
 
 ## 0.2.535
 
