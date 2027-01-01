@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.533
+
+- **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
+  does. Beside a function that can keep state, a processor and a graphics card
+  can need different storage. Without `to` the number is that of a processor,
+  so pass the same `to` to all three for a card.
+- **Fixed:** a procedure on a processor no longer repeats a step that keeps
+  state when a later kernel collects parts of different vectors.
+  A step that assigns to a global, or draws a random number, now counts as
+  such a step too, so it runs once per item.
+- **Fixed:** an array that a procedure passes twice to a kernel that needs
+  Julia's own arrays stays one array where the steps prove that it is one.
+- **Fixed:** a bound kernel that asks for the type of an array sees the array
+  that Julia would pass. Where the method would have to copy that input, it
+  refuses before its first step.
+- **Changed:** `storage_bound` refuses a method where two arguments of a
+  function are one array on one path only and what the function returns or
+  needs depends on it, and names the step.
+
 ## 0.2.532
 
 - **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its
