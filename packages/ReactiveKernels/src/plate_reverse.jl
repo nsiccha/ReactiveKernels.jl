@@ -473,17 +473,36 @@ function _pr_partials(f, y::Symbol, args::Vector{Any})
         Expr(:let, Expr(:block), _pr_resolve_heads(r)) for (k, r) in enumerate(rules)]
 end
 
+# LogExpFunctions' `logistic(x)` with its slope, from the one exponential `e` that
+# the value takes. DiffRules writes a slope as an expression of `x` alone, which
+# needs a second one. `1 / (1 + e)` is `1 - z` without cancellation, so the slope is
+# right where `z` rounds to 1. The value has `logistic`'s bits, with its bounds.
+_logistic_bounds(::Type{Float64}) = (-744.4400719213812, 36.7368005696771)
+_logistic_bounds(::Type{Float32}) = (-103.27893f0, 16.635532f0)
+@inline function _logistic_with_slope(x::T) where {T<:Union{Float32,Float64}}
+    is_zero, is_one = _logistic_bounds(T)
+    e = _native_scalar_exp(x)
+    below = inv(one(T) + e)
+    z = ifelse(x < is_zero, zero(T), ifelse(x > is_one, one(T), e / (one(T) + e)))
+    z, z * below
+end
+@inline _logistic_with_slope(x::Real) =
+    (z = LogExpFunctions.logistic(x); (z, z * LogExpFunctions.logistic(-x)))
+
 # Owned scalar rules already provide one graph for their value and partials.
 # Record a joint cut only when the reverse sweep reaches the call; an active
 # value used solely by a predicate must still execute just its primal. The
 # forward sweep later emits this cut at the original (possibly lazy) call site.
 function _pr_call_partials(s::_PRCall, active, cuts; cellvars = nothing)
-    if !(s.f isa ScalarDerivativeRule)
+    joint = s.f === LogExpFunctions.logistic && length(s.args) == 1
+    if !(joint || s.f isa ScalarDerivativeRule)
         p = _pr_partials(s.f, s.lhs, s.args)
         p === nothing || return p
     end
     flags = Tuple(a isa Symbol && a in active for a in s.args)
-    call = if s.f isa ScalarDerivativeRule
+    call = if joint
+        Expr(:call, GlobalRef(@__MODULE__, :_logistic_with_slope), s.args...)
+    elseif s.f isa ScalarDerivativeRule
         Expr(:call, GlobalRef(@__MODULE__, :_derivative_cut_call),
              s.fref, QuoteNode(Val(_activity_mask(flags, 1))), s.args...)
     else
@@ -2053,7 +2072,11 @@ function _pr_vector_cuts(cuts::Dict{Symbol,Tuple{Symbol,Expr}})
     out = empty(cuts)
     for (lhs, (cut, call)) in cuts
         name = nothing
-        if Meta.isexpr(call, :call) && _pr_is_ref(call.args[1], @__MODULE__, :_derivative_cut_call)
+        if Meta.isexpr(call, :call) && _pr_is_ref(call.args[1], @__MODULE__, :_logistic_with_slope)
+            # Without a branch, and with the native `exp`, it is vector code as it stands.
+            out[lhs] = (cut, Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), LineNumberNode(0), call))
+            continue
+        elseif Meta.isexpr(call, :call) && _pr_is_ref(call.args[1], @__MODULE__, :_derivative_cut_call)
             ref = call.args[2]
             ref isa GlobalRef && isdefined(ref.mod, ref.name) &&
                 (name = _pr_vector_rule(getglobal(ref.mod, ref.name)))

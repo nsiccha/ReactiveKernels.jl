@@ -45,6 +45,13 @@ are recorded in the git history only.
   their digits for a small fractional `m` from a shape of 11 on, before from
   256 on. At `a = 200` and `m = 2^-24` the value was 5.8e-7 off. Below 11, a
   fractional `m` close to zero still loses digits.
+- With the optional reverse of summed plates (`with_plate_reverse`), a plate that calls
+  LogExpFunctions' `logistic` computes the value and the slope from one exponential. With
+  DiffRules 1.18 such a plate went to Enzyme. For `(y - logistic(q))^2` with one `q` per row
+  the gradient takes about 59 instructions per row in place of 86, and 10 under the `:vector`
+  setting. With DiffRules 1.15 to 1.17 the slope was 0 where the value rounds to 1. It is right
+  there now. The same holds where the package takes this reverse by itself, for a plate that
+  Enzyme refuses. Every other gradient is as before.
 
 ## 0.2.538
 
