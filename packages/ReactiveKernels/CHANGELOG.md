@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.530
+
+- The log rising factorial and its shape derivative use the differenced
+  Stirling series from 8 instead of 256 in `Float32`. Both arguments must
+  reach 8, and a negative count must leave at least half the shape.
+  The product for short whole counts and the `Float64` cutoff are unchanged.
+  ReactiveKernelsWGSL uses this in single precision, which lifts the known
+  limit of 0.2.503 where both arguments reach 8.
+
 ## 0.2.529
 
 - **Fixed:** on Julia 1.14, `jax_source` and `cpp_source` read a plain function with an
