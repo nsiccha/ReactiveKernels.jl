@@ -18,9 +18,11 @@ _native_ode_controller(::FBDF) = nothing
 # success. A step whose Newton matrix `J - 1 / h` is singular then counts as solved:
 # for one state the correction is zero, the state stays where it was, and so the
 # estimated error is zero too. Without the fallback the step fails and is repeated
-# with a smaller `h`. All other steps are the same.
+# with a smaller `h`. All other steps are the same. For dual numbers LinearSolve chooses
+# by the solve of their values, so the choice here is that for `Float64` as well.
 _native_ode_algorithm(::FBDF, u0) = FBDF(linsolve = DefaultLinearSolver(
-    defaultalg(nothing, u0, OperatorAssumptions(true)).alg; safetyfallback = false))
+    defaultalg(nothing, similar(u0, Float64), OperatorAssumptions(true)).alg;
+    safetyfallback = false))
 
 # The shared adapter (ReactiveKernelsSciMLODEExt) loads with this extension's
 # SciMLBase and SciMLSensitivity triggers. Typed `f` and vararg parameters keep

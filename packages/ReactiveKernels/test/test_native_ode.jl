@@ -98,6 +98,10 @@ _ode_ray(t, u, k, c) = [k * u[1] / t]
 # The solution from y = t stays there. Its slope is 1 at the start and beyond, so the
 # first step can go straight to an output.
 _ode_centre(t, u, k, c) = [t == 0 ? 1.0 : 1 + k * (1 - u[1] / t)]
+# No value before t = 0 and after t = 2.
+_ode_within(t, u, k, c) = [k * (sqrt(t) + sqrt(2 - t)) - 1.3 * u[1]]
+# One decay per state, with the factors `c`.
+_ode_decays(t, u, k, c) = -k .* c .* u
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -414,6 +418,49 @@ end
             @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
         end
     end
+    # Here a step ends at the output, so the solver's polynomial has the wrong slope too.
+    @testset "the value at one output that the solver reads" begin
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        rhs!(du, u, p, s) = (du[1] = s == 0.5 ? 5.0 : 0.25; nothing)
+        prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [1e5], (0.0, 1.0), Float64[])
+        times, dt = alg isa DP5 ? ([0.5, 1.0], 0.5) : (collect(0.01:0.01:1), 0.01)
+        sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, times, 10000, 0.0, 1.0);
+            saveat = times, save_everystep = false, reltol = 1e-6, abstol = 1e-6, dt)
+        @test 0.5 in times
+        @test all(rate -> isapprox(rate[1], 0.25; atol = 2e-5), sol.interp.du)
+    end
+    @testset "a right value in a narrow pulse stays" begin
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        rhs!(du, u, p, s) = (du[1] = exp(-((s - 0.5) / 1e-6)^2); nothing)
+        prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [0.0], (0.0, 1.0), Float64[])
+        times = [0.5, 1.0]
+        sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, times, 10000, 0.0, 1.0);
+            saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
+        @test sol.interp.du[1][1] == 1
+    end
+    # Only the state without a value takes its slope from beside the output.
+    @testset "a stiff state beside one without a value" begin
+        ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        c, stiff = 0.37, alg isa DP5 ? 1e2 : 1e7
+        rhs!(du, u, p, s) = (du[1] = (s^2 - c^2) / (s - c); du[2] = -stiff * (u[2] - cos(s)); nothing)
+        prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs!, [0.0, 1.0], (0.0, 1.0), Float64[])
+        times = [0.31, c, 1.0]
+        sol = SciMLBase.solve(prob, ext.OutputBudget{true}(alg, times, times, 10000, 0.0, 1.0);
+            saveat = times, save_everystep = false, reltol = 1e-9, abstol = 1e-9)
+        @test first.(sol.interp.du) ≈ times .+ c rtol=1e-6
+        @test last.(sol.interp.du) == -stiff .* (last.(sol.interp.u) .- cos.(times))
+    end
+    @testset "no value outside the solve" begin
+        u, p, ts, a = [0.9], [0.0, 0.7], [1e-9, 0.5, 2 - 1e-9, 2.0], 1.3
+        got = _ode_saved_gradient(solve, _ode_within, u, p, ts, nothing)
+        states = solve(_ode_within, u, p[1], ts, 1e-9, 1e-9, 100000, p[2], nothing)
+        rate(t, y) = _ode_within(t, [y], p[2], nothing)[1]
+        @test got.value == sum(states)
+        @test got.dp[1] ≈ -sum(exp.(-a .* ts)) * rate(0.0, u[1]) rtol=3e-6
+        for i in eachindex(ts)
+            @test got.dt[i] ≈ rate(ts[i], states[i, 1]) rtol=3e-6 atol=2e-8
+        end
+    end
     @testset "no slope at the start" begin
         u, p, ts = [0.9], [0.1, 0.7], [0.31, 1.37, 1.9]
         @test isfinite(_ode_saved_loss(solve, _ode_infinite, u, p, ts, true))
@@ -540,6 +587,18 @@ end
             ts
         end
         @test out ≈ ts atol=1e-5
+    end
+    # LinearSolve chooses another factorization for more than 32 states.
+    @testset "the gradient for 40 states" begin
+        u, p, ts = collect(range(0.5, 1.5; length = 40)), [0.1, 0.7], [0.8, 2.0]
+        c = collect(range(0.2, 3.0; length = 40))
+        got = _ode_saved_gradient(solve, _ode_decays, u, p, ts, c)
+        left = [exp(-p[2] * r * (t - p[1])) for r in c, t in ts]
+        @test got.value == _ode_saved_loss(solve, _ode_decays, u, p, ts, c)
+        @test got.value ≈ sum(u .* left) rtol=1e-6
+        @test got.du ≈ vec(sum(left; dims = 2)) rtol=1e-6
+        @test got.dp ≈ [p[2] * sum(c .* u .* left), -sum(c .* u .* left .* (ts .- p[1])')] rtol=1e-5
+        @test got.dt ≈ -p[2] .* vec(sum(c .* u .* left; dims = 1)) rtol=1e-5
     end
     @testset "an output that falls on the start" begin
         # On the solver's own scale the first time is zero.

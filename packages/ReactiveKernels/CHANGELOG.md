@@ -26,9 +26,9 @@ are recorded in the git history only.
 
 - `rk_ode_bdf_tol` returns no wrong states any more where an implicit step has a
   singular Newton matrix. That step left the state where it was and counted as solved.
-  It is now repeated with a smaller length. This needs a solution that starts as a
-  straight line, as `y = t` for `y' = 3 - 2y / t`, and a growth rate that is exactly
-  one divided by the length of a step. All other solves are the same.
+  It is now repeated with a smaller length. This needs a growth rate that is exactly
+  one divided by the length of a step, or a fixed multiple of that at a higher order,
+  as in `y' = 3 - 2y / t` from `y(-1) = -1`. All other solves are the same.
   Loading the solver needs LinearSolve 3.75 or later, which OrdinaryDiffEqBDF loads.
 - Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slope in an
   output time between the start and the last output where the right-hand side has

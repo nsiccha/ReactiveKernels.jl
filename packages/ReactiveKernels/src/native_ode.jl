@@ -81,12 +81,15 @@ consumer AD rule or activity setting is required.
 Initial and output times participate in differentiation. The slope in an output
 time is the right-hand side at that output, and the slope in the start time
 follows from the right-hand side at the start. The right-hand side is not
-differentiated in time, so it may jump. At the start and at the last output its
-limit from inside the solve counts, not a different value that it has at that one
-time only. If a few values next to the time do not confirm such a limit, the
-gradient throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the
-start. An output time without a slope, or without one that the values beside it
-confirm, has the slope `NaN`. The value and all other slopes are as usual.
+differentiated in time, so it may jump. A different value that it has at one such
+time only, as a wrong number filled in for `0/0`, does not count: at the start and at
+the last output its limit from inside the solve does, and at an output between them
+the limit that it has from both sides. Where it jumps at such an output, its value
+there counts. If a few values next to the time do not confirm a limit, the gradient
+throws `ODESolveFailure` with the return code `:UnconfirmedSlope` at the start, and
+the last output time has the slope `NaN`. So has an output time in between if the
+right-hand side is not finite there. A finite value there stays. The value and all
+other slopes are as usual.
 
 On Julia 1.10, a gradient whose RHS reads a
 constant that is not plain bits, such as an integer array, a `Symbol`, or a
