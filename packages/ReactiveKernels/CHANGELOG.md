@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- With the optional reverse of summed plates (`with_plate_reverse`), a plate that calls
+  LogExpFunctions' `logistic` computes the value and the slope from one exponential. With
+  DiffRules 1.18 such a plate went to Enzyme. For `(y - logistic(q))^2` with one `q` per row
+  the gradient takes about 59 instructions per row in place of 86, and 10 under the `:vector`
+  setting. With DiffRules 1.15 to 1.17 the slope was 0 where the value rounds to 1. It is right
+  there now. Gradients without the optional reverse are as before.
+
 ## 0.2.531
 
 - **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or

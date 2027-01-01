@@ -779,4 +779,52 @@ end
     @test destination ≈ expected_gradient
 end
 
+@kernel chance_of_each(q::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(q, y) do qi, yi
+        (yi - RK.LogExpFunctions.logistic(qi))^2
+    end
+    total::Float64 = sum(cells)
+end
+@testset "the reverse of a plate with logistic, $setting" for setting in (true, :vector)
+    q, y = [3 * sin(i) for i in 1:37], [Float64(isodd(i)) for i in 1:37]
+    q[5], y[5], q[6] = 40.0, 0.0, -40.0
+    f = prepare_nonallocating(prepare(chance_of_each), q, y)
+    value, slopes = with_plate_reverse(setting) do
+        @test last(only(plate_reverse_report(f, 1))) == "rule"
+        ad_value_and_gradient(prepare_ad(f, AutoEnzyme(; mode = Enzyme.Reverse), q, y; active = :q), q, y)
+    end
+    exact(x, t) = (z = 1 / (1 + exp(-big(x))); Float64(-2 * (t - z) * z * (1 - z)))
+    @test value ≈ f(q, y) rtol = 1e-14
+    @test slopes ≈ exact.(q, y) rtol = 1e-13
+    @test slopes[5] ≈ exact(q[5], y[5]) rtol = 1e-6
+end
+@testset "the value and the slope of logistic come from one exponential" begin
+    f = RK.LogExpFunctions.logistic
+    slope(x) = 1 / ((1 + exp(x)) * (1 + exp(-x)))
+    at = [-800:0.37:800; 36.5:0.001:37; -746:0.01:-743; -0.0; -Inf; Inf]
+    @test all(x -> first(RK._logistic_with_slope(x)) === f(x), at)
+    @test all(isnan, RK._logistic_with_slope(NaN))
+    # Above 709 `exp(x)` is infinite and the slope 0, where the exact one is below 1e-308.
+    @test all(-740:0.37:709) do x
+        exact = Float64(slope(big(x)))
+        abs(last(RK._logistic_with_slope(x)) - exact) <= 4 * eps(exact)
+    end
+    for x in Float32[-100, -20, 0, 2, 20, 80]
+        value, rate = RK._logistic_with_slope(x)
+        @test value === f(x) && rate isa Float32
+        @test rate ≈ Float32(slope(big(x))) rtol = 4 * eps(Float32)
+    end
+    # The generated sweep itself, so that a fallback to ordinary AD cannot pass.
+    ast = direct_program(; density = GlobalRef(RK.LogExpFunctions, :logistic))
+    expr, scalar, batched = RK._pr_program_reverse(ast, [:x], RK, Dict{Symbol,Any}())
+    @test isempty(scalar) && batched == [:x]
+    @test occursin("_logistic_with_slope", string(expr))
+    sweep = RK.compile(expr)
+    for x in (-40.0, -20.0, 0.0, 2.0, 20.0, 36.0, 40.0)
+        dx = zeros(1)
+        @test only(sweep([x], 1.0, Val(true), dx)) === f(x)
+        @test only(dx) ≈ Float64(slope(big(x))) rtol = 4 * eps()
+    end
+end
+
 end
