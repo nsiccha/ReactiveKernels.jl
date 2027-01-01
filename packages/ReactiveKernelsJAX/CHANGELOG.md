@@ -1,11 +1,20 @@
 # Changelog
 
-## 0.1.69
+## 0.1.70
 
 - **Fixed:** on Julia 1.10, loading a package such as CategoricalArrays or DataStructures after an export
   discarded up to 74 compiled functions of `jax_source`, since 0.1.66. Julia compiled them again when they
-  were next needed. It is none now. ReactiveKernels 0.2.525 repairs the same fault in the core. The
+  were next needed. It is none now. ReactiveKernels 0.2.532 repairs the same fault in the core. The
   generated modules are unchanged.
+
+## 0.1.69
+
+- On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  so does the module. Before, it filled the slice. On earlier versions nothing changes.
+- On Julia 1.14, a part that runs in Python on the host reads the splat of a field in `f.(p.a...; k = v)`
+  before it computes `v`, as Julia does from 1.14 on.
 
 ## 0.1.68
 
