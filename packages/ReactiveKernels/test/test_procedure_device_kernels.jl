@@ -236,6 +236,7 @@ const OWN_RESULT, OWN_COPY, OWN_INSIDE = own_part(:own), own_part(:copied), own_
 end
 new_part(want) = prepare(plate_and_range; want, bound = (; y0 = [0.5, 1.5]))
 const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
+@kernel stored_at(q::V, y0::V, rows::Vector{Int}) = begin; picked = y0[rows]; doubled = 2.0 .* y0[rows]; end
 @kernel gives_split(q::V) = begin; r = SPLIT_PART(q); return r; end
 @kernel gives_ranged(q::V) = begin; r = RANGED_PART(q); return r; end
 @testset "a kernel with bound data inside another kernel" begin
@@ -252,7 +253,9 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         body = [Call(:a, first, :q), Call(:b, second, :q), Call(:s, FunctionCallee(:ask, f), (:a, :b)), Call(:same, FunctionCallee(:ask, f), (:a, :a)),
                 Call(:t, FunctionCallee(:both, (s, same) -> s + 10 * same), (:s, :same))])
     bound = KernelCallee(stored_and_live; have = (:q,), want = :w, bound = (; y0 = [0.5, 1.5]))
-    for (first, second) in ((KernelCallee(gives_stored), KernelCallee(gives_stored)), (bound, bound), (KernelCallee(gives_stored), bound))
+    # Also where the binding reads the array at positions.
+    picked, doubled = (KernelCallee(stored_at; have = (:q,), want, bound = (; y0 = [0.5, 1.5], rows = [2, 1])) for want in (:picked, :doubled))
+    for (first, second) in ((KernelCallee(gives_stored), KernelCallee(gives_stored)), (bound, bound), (KernelCallee(gives_stored), bound), (picked, picked), (doubled, doubled))
         m = check(asked(alike, first, second), 2, (q,))
         results, inputs = (zeros(2),), (q,)
         launch!(m, fill(-1, 2), results, inputs)

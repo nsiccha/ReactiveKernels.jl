@@ -44,7 +44,7 @@ end
         query = Core.eval(@__MODULE__, :(() -> ReactiveKernels._plate_array_type(
             Float64, Val((1,)), $(types...))))
         @test Base.invokelatest(query) === Matrix{Float64}
-        @test only(Base.code_typed(query, Tuple{})).second === Type{Matrix{Float64}}
+        @test RK._type_value(only(Base.code_typed(query, Tuple{})).second) === Matrix{Float64}
     end
 end
 
