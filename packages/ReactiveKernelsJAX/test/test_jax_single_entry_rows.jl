@@ -91,6 +91,21 @@ end
     f = reduce(vcat, h)
     total = sum(f .* (1:length(f)))
 end
+# Code after a nested plate reads its rows beside the first row it runs over, or beside another.
+@kernel beside_first(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t
+        u = plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end
+        sum(u .* o) + sum(u .* o .- o) * t
+    end
+    total = sum(w .* (1:length(w)))
+end
+@kernel beside_other(p::V, a::Rows, y::Rows) = begin
+    w = plate(y, a, p) do o, l, t
+        u = plate(o, l, Ref(t)) do e, m, s; e * exp(-m^2) * s + m; end
+        sum(u .* l)
+    end
+    total = sum(w .* (1:length(w)))
+end
 
 const P3 = [0.7, -0.4, 1.3]
 const PAIRS, WIDE, GAP = [[1.0, 2.0], [0.4, 0.9], [-0.2, 0.3]], [[0.5], [0.6, 0.7], [0.2, 0.1, -0.3, 0.4]], [[0.5], Float64[], [0.2, 0.1, -0.3, 0.4]]
@@ -147,6 +162,50 @@ end
             @test haskey(g, :value) && isapprox(g.value, native(r.c.args...); rtol = 1e-12)
             @test haskey(g, :grad) && isapprox(collect(g.grad),
                 rk_fd_gradient(v -> native(v, Base.tail(r.c.args)...), r.c.args[1]); rtol = 1e-6, atol = 1e-8)
+        end
+    end
+end
+
+# A module exported without `data = ...` knows no row length before a call. A row of one entry
+# repeats there too. No call compares the lengths of the plate's or the scan's rows, which would
+# slow every call with rows that fit, so such a module also runs on a JAX release in every mode.
+# Rows that do not fit read as NaN.
+const UNBOUND = (direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
+const SCANS = (scanned_rows, scanned_computed)
+const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtime_checks = :checkify))
+@testset "jax_source: a row of one entry without bound data" begin
+    unbound(kernel; kwargs...) = jax_source(kernel; have = (:p, :a, :y), want = :total, kwargs...)
+    for kernel in (UNBOUND..., SCANS...), mode in MODES
+        src = unbound(kernel; mode...)
+        @test !occursin("_rk_check(", string(src))
+        @test !any(contains("git+"), jax_requirements(src))
+    end
+    # One table alone tells `prepare_data` nothing of the other one's rows.
+    for kernel in (UNBOUND..., SCANS...), layout in (:padded, :groups)
+        @test !occursin("_rk_check(", string(unbound(kernel; plate_layout = layout, data = (:y,))))
+    end
+    # Beside another row than the first, the dotted call compares the lengths, as it always did.
+    @test occursin("_rk_check(", string(unbound(beside_other)))
+    if !rk_jax_available()
+        @test_skip false
+    else
+        cases(kernels, layouts, tables) = [(; kernel, layout, args = (P3, a, y), src = unbound(kernel; plate_layout = layout))
+                                           for kernel in kernels for layout in layouts for (a, y) in tables]
+        runs = [cases((UNBOUND..., beside_other), (:padded, :chains, :rounds),
+                      ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
+                cases(SCANS, (:padded, :chains, :rounds), ((PAIRS, PAIRS),))]
+        misfits = cases((direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, beside_first, SCANS...),
+                        (:padded,), ((PAIRS, MISFIT),))
+        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in [runs; misfits]])
+        @testset "$(r.kernel), $(Base.tail(r.args)), $(r.layout)" for (r, g) in zip(runs, got)
+            native = prepare(r.kernel; have = (:p, :a, :y), want = :total)
+            @test haskey(g, :value) && isapprox(g.value, native(r.args...); rtol = 1e-12)
+            @test haskey(g, :grad) && isapprox(collect(g.grad),
+                rk_fd_gradient(v -> native(v, Base.tail(r.args)...), r.args[1]); rtol = 1e-6, atol = 1e-8)
+        end
+        @testset "$(r.kernel), rows that do not fit" for (r, g) in zip(misfits, got[length(runs)+1:end])
+            @test_throws DimensionMismatch prepare(r.kernel; have = (:p, :a, :y), want = :total)(r.args...)
+            @test isnan(get(g, :value, 0.0))
         end
     end
 end
