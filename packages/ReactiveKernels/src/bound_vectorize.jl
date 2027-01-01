@@ -71,7 +71,7 @@ end
 # A kernel's constants: their values and readable recipes, in plan order.
 # They come from its plan, not its lowered tables. A vectorized product is
 # lowered from that plan, so it can still read a constant the scalar kernel's
-# lowering dropped (`_read_bound_constants`), and a kept product must take
+# lowering dropped (`_bound_tables`), and a kept product must take
 # each constant from the binding it serves. The plan's recipes are a vector:
 # reading them boxes no tuple table of an unspecialized kernel (snag
 # per-binding-resi-990b18ab: 1.8 MB per binding when each tuple was copied).

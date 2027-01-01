@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.20
+## 0.1.21
 
 - `gradient_kernel` keeps the order of `sum(D)` and `sum(identity, D)` for an active
   triangle or diagonal matrix. Summing a plain matrix with the same entries could
@@ -9,6 +9,20 @@
   Julia's own sum stays for a triangle over a view, other numbers than `Float32` and
   `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the zeros too, so
   there the gradient of a large matrix can take longer than before.
+
+## 0.1.20
+
+- `gradient_kernel` no longer stops with `MethodError: no method matching parentmodule(...)`
+  when a loaded package has a method for a union of types, as CategoricalArrays does for
+  `Type{Union{Missing,CategoricalValue{T}}}`. The kernel did not have to use that package.
+
+## 0.1.19
+
+- `gradient_kernel` takes a vector read at a matrix of positions, `effect[group]` with
+  `group::Matrix{Int}`, outside a plate. It stopped with "a read of Vector{Float64} at
+  Matrix{Int64}". A position that occurs several times gets the sum of its slopes.
+- With `prepare_nonallocating`, a gradient that reads data at a matrix of positions,
+  `y[group]`, now reuses the storage of the result. It made a new matrix in every call.
 
 ## 0.1.18
 
