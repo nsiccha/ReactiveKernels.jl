@@ -91,6 +91,9 @@ end
 @kernel upper_of_rows(K::Matrix{Float64}) = begin; lp::Float64 = sum(UpperTriangular(view(K, size(K, 1):-1:1, :))); end
 @kernel lower_of_a_slice(K::Array{Float64,3}) = begin; lp::Float64 = sum(LowerTriangular(view(K, :, :, 1))); end
 @kernel diagonal_of_a_part(v::Vector{Float64}) = begin; lp::Float64 = sum(identity, Diagonal(view(v, 1:length(v)))); end
+@kernel lower_of_symmetric(K::Matrix{Float64}) = begin; lp::Float64 = sum(LowerTriangular(Symmetric(K))); end
+@kernel mapped_of_symmetric(K::Matrix{Float64}) = begin; lp::Float64 = sum(identity, UpperTriangular(Symmetric(K, :L))); end
+@kernel upper_of_hermitian(K::Matrix{Float64}) = begin; lp::Float64 = sum(UpperTriangular(Hermitian(K))); end
 @kernel lower_half(K::Matrix{Float16}) = begin; lp::Float16 = sum(LowerTriangular(K)); end
 @kernel upper_half_of_a_view(K::Matrix{Float16}) = begin; lp::Float16 = sum(UpperTriangular(view(K, :, :))); end
 @kernel lower_big(K::Matrix{BigFloat}) = begin; lp::BigFloat = sum(LowerTriangular(K)); end
@@ -125,6 +128,9 @@ const COMPARED = v"1.10" <= VERSION < v"1.15-"
         ("sum(U) of rows from the last", upper_of_rows, Float64, identity, K -> UpperTriangular(K[end:-1:1, :]), sum),
         ("sum(L) of a slice", lower_of_a_slice, Float64, K -> reshape(K, size(K)..., 1), K -> LowerTriangular(K[:, :, 1]), sum),
         ("sum(identity, D) of a part", diagonal_of_a_part, Float64, diag, Diagonal, D -> sum(identity, D)),
+        ("sum(L) of a symmetric matrix", lower_of_symmetric, Float64, identity, K -> LowerTriangular(Symmetric(K)), sum),
+        ("sum(identity, U) of a symmetric matrix", mapped_of_symmetric, Float64, identity, K -> UpperTriangular(Symmetric(K, :L)), D -> sum(identity, D)),
+        ("sum(U) of a Hermitian matrix", upper_of_hermitian, Float64, identity, K -> UpperTriangular(Hermitian(K)), sum),
         ("sum(L) of Float16", lower_half, Float16, identity, LowerTriangular, sum),
         ("sum(U) of a view of Float16", upper_half_of_a_view, Float16, identity, UpperTriangular, sum))
     g = gradient_kernel(kernel; active = structure === Diagonal ? :v : :K, want = :lp)
