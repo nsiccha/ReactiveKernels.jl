@@ -6711,9 +6711,8 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
     function value_type(x)
         call = x isa Symbol ? get(definitions, x, nothing) : x
         j = call isa Expr ? _nonalloc_step_index(call, length(prog.ops)) : nothing
-        j !== nothing && prog.caches[j] isa Base.RefValue ||
-            return _nonalloc_static_type(x, types, definitions, constants, prog.ops)
-        T = _nonalloc_slot_value(eltype(prog.caches[j]))
+        T = j !== nothing && prog.caches[j] isa Base.RefValue ? _nonalloc_slot_value(eltype(prog.caches[j])) :
+            _nonalloc_static_type(x, types, definitions, constants, prog.ops)
         x isa Symbol ? _nonalloc_local_type(prog, x, T) : T
     end
     statements = Any[]

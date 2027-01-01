@@ -523,6 +523,12 @@ push!(_float_conversions, (_float_two, (x, w) -> (_Singles(x - w), _Singles(2 .*
     r = (q .+ w, p)
 end
 push!(_float_conversions, (_float_back, (x, w) -> (_Doubles(_Singles(x)) .+ w, _Singles(x))))
+@kernel _float_half(x::_Doubles, w::_Doubles) = begin
+    p::Vector{Float16} = x .* w
+    q::_Doubles = p
+    r = (q .+ w, p)
+end
+push!(_float_conversions, (_float_half, (x, w) -> (p = Vector{Float16}(x .* w); (_Doubles(p) .+ w, p))))
 @kernel _float_matrix(x::_Doubles, w::_Doubles) = begin
     A = x .* w'
     B = x .+ w'
@@ -547,6 +553,15 @@ push!(_float_conversions, (_float_cells, (x, w) -> sum(_Singles(x .* w .+ 1) .* 
     r = (sum(terms), p)
 end
 push!(_float_conversions, (_float_log_cells, (x, w) -> (p = _Singles(log.(x) .+ 1); (sum(p .* w), p))))
+# Cells read the converted entries and those before the conversion.
+@kernel _float_both_cells(x::_Doubles, w::_Doubles) = begin
+    u = x .* w .+ 1
+    p::_Singles = u
+    terms = plate(p, u) do a, b
+        a - b
+    end
+    r = (sum(terms), p)
+end
 # These stay Julia's: whole numbers can throw, and a name with two values has two arrays.
 @kernel _whole_step(x::_Doubles, w::_Doubles) = begin
     p::Vector{Int} = x + w
@@ -585,6 +600,14 @@ _same_floats(a, b) = a === b
         spec in (_float_matrix, _float_cells, _float_log_cells) ||
             @test count("_joined_run!", string(code_expr(k))) == 1
     end
+    k = prepare_nonallocating(_float_both_cells, points(4)...; want = :r)
+    for (x, w) in (points(4), points(300), points(1), points(0))
+        u = x .* w .+ 1
+        rounded = _Singles(u)
+        total, p = k(x, w)
+        @test isapprox(total, sum(rounded .- u); atol = 1e-12) && _same_floats(p, rounded)
+    end
+    @test_throws DimensionMismatch k(ones(3), ones(2))
     k = prepare_nonallocating(_whole_step, [1.0], [2.0]; want = :r)
     @test _same_floats(k([1.0, 2.0], [3.0, 4.0]), (10, [4, 6]))
     @test_throws InexactError k([1.0, 2.0], [3.0, 4.5])
