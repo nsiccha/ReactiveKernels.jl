@@ -1433,7 +1433,8 @@ end
 # `rk_ode_*_tol(f, y0, t0, ts, reltol, abstol, maxsteps, args...)`: the
 # right-hand side `f(t, y, args...)` becomes a nested Python function of
 # `(t, y, args)`, diffrax's vector-field signature, translated like any
-# helper; `args` carries the extra arguments that are runtime values, and the
+# helper; `args` carries the extra arguments that are runtime values and the
+# globals that are inputs (jax_globals.jl), for the solver's sensitivities. The
 # others (functions, static values) are read where `f` was called.
 function _jax_ode_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     name = nameof(f)
@@ -1460,8 +1461,8 @@ function _jax_ode_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     helper = _jax_helper!(ctx, "_rk_ode_solve", _jax_ode_solve_source())
     ts = _jax_bind!(ctx, :ts, ts)
     n = isempty(ts.extent) ? ts.code * ".shape[0]" : ts.extent
-    fun = _jax_ode_rhs!(ctx, _jax_function_of(rhs), extra)
-    passed = [a for a in extra if !_jax_ode_closed(a)]
+    fun, globals = _jax_ode_rhs!(ctx, _jax_function_of(rhs), extra)
+    passed = [[a for a in extra if !_jax_ode_closed(a)]; globals]
     solution = _jax_fresh(ctx, :solution)
     status = _jax_fresh(ctx, :status)
     call_args = ["_RK" * _jax_ode_solver(f) * "()", fun, y0.code, t0.code, ts.code, n,
@@ -1510,8 +1511,6 @@ function _jax_ode_rhs!(ctx::_JaxContext, f, extra::Vector{_PyVal})
     saved = copy(ctx.locals)
     ctx.scope = inner
     dy = try
-        isempty(params) || _jax_emit!(ctx, join(params, ", ") * (length(params) == 1 ? "," : "") *
-                                           " = " * a)
         _jax_call(ctx, f, vcat(_PyVal[_PyVal(t, Float64), _PyVal(y, Vector{Float64})], inputs))
     finally
         ctx.scope = outer
@@ -1520,9 +1519,15 @@ function _jax_ode_rhs!(ctx::_JaxContext, f, extra::Vector{_PyVal})
     _jax_rank(dy.T) == 1 && isempty(dy.extent) ||
         _jax_error("the right-hand side `", nameof_or(f), "` returns a `", dy.T,
                    "`, not a state vector", _jax_where(ctx))
+    globals = _PyVal[_PyVal(_jax_global_code(g.key), g.T)
+               for g in _jax_globals_read(ctx.mod, join(inner.lines, "\n") * "\n" * dy.code)
+               if !(g.T <: Integer && (g.key in ctx.mod.static_scalars))]
+    append!(params, (g.code for g in globals))
     push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * t * ", " * y * ", " * a * "):")
+    isempty(params) || push!(outer.lines, "    "^inner.indent * join(params, ", ") *
+                                          (length(params) == 1 ? "," : "") * " = " * a)
     append!(outer.lines, inner.lines)
     push!(outer.lines, "    "^inner.indent * "return " * dy.code)
     union!(outer.used, inner.used)
-    fname
+    fname, globals
 end
