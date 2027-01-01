@@ -95,7 +95,7 @@ element read at a run-time position can be passed to helpers that declare
 `::Symbol` and interpolated into an error message, which the exception
 runtime prints as Julia does. Comparisons such as `t.mode === :plain` and
 `t.mode == :plain` compare the names. As in Julia, a `Symbol` never equals a
-string, even with the same text. Before ReactiveKernelsCpp 0.1.34, `===`
+string, even with the same text. Before ReactiveKernelsCpp 0.1.35, `===`
 with a literal `Symbol` could give `false` where Julia gives `true`, and `==`
 with a string could give `true`.
 
