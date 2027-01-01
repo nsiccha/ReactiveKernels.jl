@@ -1571,8 +1571,10 @@ struct _ActiveHelpers
     # How many calls of a helper within its outermost one counted up in their
     # types (`_traceable_outgrown!`).
     climbs::IdDict{Method,Int}
+    # An earlier operand still has to run inside the enclosing expression.
+    pending_operand::Bool
 end
-_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}())
+_ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}(), false)
 
 struct _FusedDecomposition
     mod::Module
@@ -1850,11 +1852,25 @@ _nonalloc_field_bundle(T, name) = T isa DataType && isconcretetype(T) && isstruc
     !ismutabletype(T) && hasfield(T, name) && isconcretetype(fieldtype(T, name)) &&
     (T <: NamedTuple || _update_plain_properties(T))
 
-function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing)
+# In `first(x) + helper(x)`, expanding a default of `helper` into a statement
+# would run it before `first(x)` if that call is still inline. Keep the helper
+# call inline too. The restriction follows nested operands, and ends with the
+# argument list. A value already computed into a temporary needs no such care.
+function _after_operand(ctx::_FusedDecomposition, value)
+    active = ctx.active
+    (value isa Expr && active !== nothing && !active.pending_operand) || return ctx
+    _FusedDecomposition(ctx.mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops, ctx.caches,
+                        ctx.offset, ctx.cache_apply, ctx.guards,
+                        _ActiveHelpers(active.signatures, active.climbs, true))
+end
+
+function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing, fuse_scale = nothing)
     args = Any[]
     types = Any[]
     for (i, raw) in enumerate(rawargs)
-        d = _decompose(ctx, raw, i === dotted)
+        i === 1 || (ctx = _after_operand(ctx, last(args)))
+        d = fuse_scale === nothing ? _decompose(ctx, raw, i === dotted) :
+            _decompose_broadcast_operand(ctx, raw, fuse_scale)
         d === nothing && return nothing
         push!(args, d[1])
         push!(types, d[2])
@@ -2244,11 +2260,20 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     signatures = ctx.active.signatures
     any(S -> S === signature, signatures) && return nothing
     push!(signatures, signature)
-    try
-        return _decompose_traceable_source(ctx, f, args, types)
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = try
+        _decompose_traceable_source(ctx, f, args, types)
     finally
         pop!(signatures)
     end
+    d === nothing && return nothing
+    if _converts_result(f, types, d[2])
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+        return nothing
+    end
+    d
 end
 
 # Whether the call decomposed last in `active`, one of `method`, belongs to a
@@ -2294,20 +2319,147 @@ function _outgrown(method::Method, @nospecialize(signature), inside::Vector{Any}
     n
 end
 
-function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
-    source = _traceable_source(typeof(f), types...)
-    source === nothing && return nothing
-    names, body, mod, traced = source
-    # The source is the `@traceable` method's. A more specific plain method
-    # (a `Float64` specialization, say) is the one these arguments call, so
-    # the source stands for the call only when its method is the one called.
-    called = try
-        which(f, Tuple{types...})
-    catch
-        return nothing
+# Whether a call of `f(x)::T` can convert the result of its body, of type `R`, which the
+# recorded body does not say: the call then runs as written.
+_converts_result(@nospecialize(f), types, @nospecialize(R)) =
+    _recorded_source(_traceable_result, f, types) !== nothing &&
+    !(R isa Type && isconcretetype(R) && R === _static_type(f, types...))
+
+# What `registry` holds for the arguments' types: `nothing` without a record, `missing`
+# where two records fit and neither is more specific. The method called may be one that
+# has no record.
+_recorded_source(registry, @nospecialize(f), types) = try
+    registry(typeof(f), types...)
+catch err
+    err isa MethodError && err.f === registry ? missing : rethrow()
+end
+
+# The method that arguments of `types` call and its recorded source, or `nothing`.
+# The source is the `@traceable` method's, and stands for the call only when that method is
+# the one called:
+# - A more specific plain method (a `Float64` specialization, say) can be.
+# - So can another method for the values of an argument whose type is not known.
+# - An author can define a method anew, also the shorter one that Julia makes for a default
+#   argument: a record that is older than the method belongs to one that this has replaced.
+function _called_traceable_source(@nospecialize(f), types, pending_operand)
+    for registry in (_traceable_source, _traceable_default_source)
+        pending_operand && registry === _traceable_default_source && continue
+        source = _recorded_source(registry, f, types)
+        # A record written by hand can hold less, as that of a FourierTools plan does.
+        source isa Tuple && length(source) >= 4 || continue
+        world = _task_world()
+        signature = Tuple{typeof(f),types...}
+        Base.isdispatchtuple(signature) || _one_method(signature, world) || return nothing
+        called = Base._which(signature; world, raise = false)
+        called === nothing && return nothing
+        called.method.sig == source[4] || continue
+        record = Base._which(Tuple{typeof(registry),Type{typeof(f)},(Type{T} for T in types)...}; world, raise = false)
+        record !== nothing && record.method.primary_world >= called.method.primary_world || continue
+        return called.method, source
     end
-    called.sig == traced || return nothing
+    nothing
+end
+
+# Whether every call of `signature`, whose types are not all known, reaches one method:
+# no other one takes some of its values, and for none are two ambiguous.
+function _one_method(@nospecialize(signature), world)
+    ambiguous = Ref{Int32}(0)
+    found = Base._methods_by_ftype(signature, nothing, -1, world, false,
+                                   Ref(typemin(UInt)), Ref(typemax(UInt)), ambiguous)
+    found !== nothing && length(found) == 1 && iszero(ambiguous[])
+end
+
+# How many defaults the method Julia made for a shorter call computes before it calls `f`
+# again: all that are left, or the next one only when a default reads another argument that
+# is left out. That call then takes another method. `0` where the method is not of this form.
+function _defaults_passed(method::Method, given::Int)
+    isdefined(method, :source) && method.source !== nothing || return 0
+    code = Base.uncompressed_ast(method).code
+    k = findlast(st -> Meta.isexpr(st, :call) && first(st.args) === Core.SlotNumber(1), code)
+    k === nothing ? 0 : length(code[k].args) - 1 - given
+end
+
+# A shorter call of a helper with default arguments: the defaults are computed from the
+# arguments given and passed on to `f`, as the method Julia made does. The call runs as
+# written where a default
+# - is an array or anything else that can be written into, since the helper may return it,
+#   or its type is not known;
+# - assigns a name: Julia computes the defaults in one scope, where the next one reads it;
+# - passes a quoted symbol on, which has another type here (`_decompose`);
+# - reads a `where` parameter that has no value, or whose value the types known here do not
+#   say.
+function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
+    names, _, mod, _, statics, _, omitted = source
+    defaults = _items(omitted)
+    count = _defaults_passed(method, length(names))
+    1 <= count <= length(defaults) || return nothing
+    # Julia computes these together, where the names of the others are globals.
+    count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
+        return nothing
+    _any_of(k -> _assigns_name(last(defaults[k])) || _passes_symbol(last(defaults[k])), 1:count) && return nothing
+    known = Base.isdispatchtuple(Tuple{typeof(f),types...})
+    parameters = Dict{Symbol,Any}()
+    # Without `where` parameters the record holds `()`.
+    wheres = statics isa NamedTuple ? _named_values(keys(statics), values(statics)) : Dict{Symbol,Any}()
+    for (name, value) in wheres
+        _any_of(k -> _kernel_mentions(last(defaults[k]), name), 1:count) || continue
+        known && (value isa Type || isbits(value) && value !== nothing) || return nothing
+        parameters[name] = value
+    end
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    given, passed_types = Any[], copy(_items(types))
+    for (arg, T) in _zip(args, types)
+        push!(given, first(_traced_value!(ctx, (arg, T))))
+    end
+    passed = copy(given)
+    # Also a literal gets a name: `x^p` is not `x^-1` for `p = -1`.
+    named(value) = (name = gensym(:default); push!(ctx.stmts, Expr(:(=), name, value)); name)
+    d = nothing
+    for k in 1:count+1
+        if k > count
+            d = _decompose_traceable(ctx, f, passed, passed_types)
+            break
+        end
+        inner = _FusedDecomposition(mod, _named_values(names, given), _named_values(names, types),
+                                    ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
+                                    ctx.cache_apply, ctx.guards, ctx.active)
+        default = last(defaults[k])
+        for (name, value) in parameters
+            _kernel_mentions(default, name) || continue
+            inner.argmap[name] = value isa Type ? value : named(value)
+            inner.argtypes[name] = Core.Typeof(value)
+        end
+        default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
+        default !== nothing && _default_type(default[2]) || break
+        push!(passed, named(default[1]))
+        push!(passed_types, default[2])
+    end
+    if d === nothing
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+    end
+    d
+end
+# Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
+_assigns_name(ex) = ex isa Expr &&
+    (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
+# Whether `ex` holds a quoted symbol or expression that is neither all of it nor the name of
+# a field. A broadcast `f.(x)` has the head of `x.name`.
+_passes_symbol(ex) = ex isa Expr && (ex.head in (:quote, :inert) ||
+    _any_of(a -> a isa QuoteNode || _passes_symbol(a),
+            Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ? ex.args[1:1] : ex.args))
+# The types a default may have: known, and nothing of it can be written into.
+_default_type(@nospecialize(T)) = T isa DataType &&
+    (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
+
+function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
+    found = _called_traceable_source(f, types, ctx.active.pending_operand)
+    found === nothing && return nothing
+    called, source = found
+    names, body, mod = source
     _traceable_outgrown!(ctx.active, called) && return nothing
+    length(source) >= 7 && return _decompose_default_call(ctx, f, called, source, args, types)
     formal_types = _traceable_arguments(source, types, rest -> Tuple{rest...})
     formal_types === nothing && return nothing
     lines = _nonalloc_straight_line(body)
@@ -3538,8 +3690,6 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fref = GlobalRef(Base, :literal_pow)
         ftype = _nonalloc_constant_type(f)
     end
-    args = Any[]
-    types = Any[]
     # In `other .+ a * f.(row)` the product must evaluate over row's own
     # axes, even when other expands the result or makes it empty. Only let
     # a scale join this dotted tree if no sibling can change its axes.
@@ -3547,12 +3697,9 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
         fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
                            rawargs) <= 1
     end
-    for raw in rawargs
-        d = _decompose_broadcast_operand(ctx, raw, fuse_scale)
-        d === nothing && return nothing
-        push!(args, d[1])
-        push!(types, d[2])
-    end
+    decomposed = _decompose_arguments(ctx, rawargs; fuse_scale)
+    decomposed === nothing && return nothing
+    args, types = decomposed
     # The source supplies an Int literal here. Inferring Val from Int alone
     # forgets that literal, widening the broadcast's result and its cache slot.
     # Keep the emitted Val call, but retain its exact type for preparation.

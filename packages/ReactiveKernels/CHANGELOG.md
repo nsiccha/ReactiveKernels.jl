@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.523
+## 0.2.525
 
 - **Fixed** sums of squared differences along one axis,
   `sum(abs2, X .- m; dims)`, that had become slower with 0.2.510. An `m` of
@@ -35,6 +35,40 @@ are recorded in the git history only.
   `m` has more. Some gradients through Enzyme take longer, for column sums
   and for row sums. The cause is in Enzyme: the same gradients written by
   hand are not slower.
+
+## 0.2.524
+
+- **Fixed, false warning:** preparing a program that calls
+  `rk_try_largest_eigenvalue` warned three times that KrylovKit's solver is
+  not type stable, and `type_stability = :error` refused it. The values were
+  right. The untyped storage belongs to Julia's own `deepcopy` and `@sync`. The
+  check leaves Julia's functions out, but counted their storage as the caller's
+  wherever Julia had inlined them. It no longer does, in any package's code. An
+  untyped value that the caller or another call reads is still reported, and so
+  is every call dispatched at run time.
+
+## 0.2.523
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper with
+  default arguments, such as `f(x, s, n = length(x))`, as it does for one without. Such a helper
+  made its array anew in every call, 112 bytes at 6 entries. A default is computed once per call,
+  and a method that you write yourself for fewer arguments still runs as written. A helper that
+  also declares the type of its result, or has keywords, still allocates. So does one that reads
+  a variable of the `let` or function it is defined in, and a call that leaves out a default that
+  is itself an array, assigns a name or passes on a quoted symbol. In `g(x) + f(x)`, if `g(x)`
+  still has to run, a helper `f` with defaults also keeps its ordinary call so that `g` runs
+  first. Copy a reused array before you keep it.
+- **Fixed:** the result of a `@traceable` helper with a declared result type, such as
+  `f(x)::Vector{Float32}` or `f(x)::Int`, is converted to it in a kernel of
+  `prepare_nonallocating` too. The kernel left the conversion out, so it returned the body's own
+  type and digits, and no error where the conversion throws one. A helper whose result needs the
+  conversion now allocates.
+- **Fixed:** a kernel of `prepare_nonallocating` runs the method of a `@traceable` helper that
+  Julia calls. It ran the recorded source of another one where a plain method had replaced the
+  recorded one, and where the type of an argument is not known before the call and its value
+  chooses the method, or fits two methods equally well, which Julia refuses. Such a call now
+  runs as written. Where two recorded methods fit equally well and a third one is called,
+  `prepare_nonallocating` threw a `MethodError`.
 
 ## 0.2.522
 
