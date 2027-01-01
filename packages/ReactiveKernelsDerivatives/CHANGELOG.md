@@ -6,7 +6,7 @@
   as in `sum(sin, sum(abs2, X .- m; dims = 1))`.
   - The `cos` in its slope ran again for every entry of `X`; now it runs once for each column. With
     `prepare` the gradient makes one more small array for that, with one entry for each column
-    or row. If a column has only one entry, the gradient makes no such array.
+    or row. If a column has only one entry, this saves nothing and takes a little longer.
   - Where you wrote `sum(abs2, X .- m; dims)` or `sum(abs2, X; dims)`, the gradient no longer
     makes an array of the squares, which was as large as `X`. For such a gradient, `js_source`
     needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.36.
