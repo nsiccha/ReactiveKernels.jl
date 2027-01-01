@@ -6,13 +6,15 @@
 """
 What `definitions` says of the position of a loop over all entries of `arrays`, whose
 passes may run in any order. `in_pairs` are arrays that the loop fills and whose `sum` Julia
-adds up in pairs: it stays that `sum`, and is no running total in the loop.
+adds up in pairs: it stays that `sum`, and is no running total in the loop. `computes` says
+that a pass computes an entry that it would read from an array otherwise (`made_in_a_pass`).
 """
 struct AnyOrder
     arrays::Vector{Symbol}
     in_pairs::Vector{Symbol}
+    computes::Bool
 end
-AnyOrder(arrays) = AnyOrder(arrays, Symbol[])
+AnyOrder(arrays, in_pairs = Symbol[]; computes = false) = AnyOrder(arrays, in_pairs, computes)
 """
 What `definitions` says of an array of zeros that the gradient makes itself: it has an entry
 for each one of the array `other`, or for each of `other` passes.
@@ -39,7 +41,9 @@ arranged(b::Builder, l::Loop, loop::Expr) = any_order(b, l) ? sides_apart(asked_
 `loop`, which writes into arrays, with one check in front that all of its arrays have an entry
 for each pass, and none in the passes, so that Julia runs several at a time. This takes all of
 the following, and `loop` stays as it is where one does not show in its text, or where it only
-reads, as Julia does so then without this:
+reads, as Julia does so then without this. A loop that computes its means is asked in front
+although it only reads: with bound data the number of passes is a constant from elsewhere, which
+Julia cannot compare with the arrays, so that it would check every read and run one pass at a time.
 
   - Each array is a plain vector that is read and written at the loop's own position alone. At a
     position that is looked up, two passes may write one entry.
@@ -73,7 +77,7 @@ function asked_in_front(b::Builder, l::Loop, loop::Expr)
         helper(:entry_at, array, k)
     end
     body, (counter, range) = unasked(body), loop.args[1].args
-    shown && writes || return loop
+    shown && (writes || b.definitions[k].computes) || return loop
     passes = foldl((n, x) -> helper(:passes_of, n, x), asked; init = last(range.args))
     Expr(:for, Expr(:(=), counter, Expr(:call, range.args[1:end-1]..., passes)), body)
 end

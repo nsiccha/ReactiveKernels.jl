@@ -337,7 +337,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif recipe_kind(r) === :plate
             outside, b.in_cells = b.in_cells, true
             try
-                Any[made_as_a_whole!(b, r, inputs, plate!(b, r, inputs))]
+                Any[made_as_a_whole!(b, r, inputs, plate!(b, r, inputs, made_in_a_pass(b, p, values, r, inputs)))]
             finally
                 b.in_cells = outside
             end

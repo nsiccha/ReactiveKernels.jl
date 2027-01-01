@@ -31,6 +31,11 @@ end
 @kernel one_array(q::V, y::V) = begin
     lp::Float64 = sum(plate(q) do qi; qi > 0 ? log(qi) : qi^2; end) * y[1]
 end
+# The loop computes the mean of each row itself, and writes nothing.
+@kernel mean_of_a_row(q::V, y::V) = begin
+    mean = q[1] .+ q[2] .* y
+    lp::Float64 = sum(plate(y, mean) do yi, m; yi > 0 ? log(yi) * m : m^2 * yi; end) * q[3]
+end
 @kernel one_size(q::V, y::V) = begin
     lp = -sum(abs2, y .- q) / 2
 end
@@ -1373,7 +1378,8 @@ end
     q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
     for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
         (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"),
-        (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"))
+        (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"),
+        (Shorter.mean_of_a_row, ([0.1, -0.2, 0.4], y), "for "))
         g = gradient_kernel(kernel; active = :q)
         @test occursin(called, source_of(g))
         cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
@@ -1409,9 +1415,9 @@ end
 end
 
 # JAX changes an array in a loop only where it sees which one a call changes.
-@testset "a plate as one loop in JAX: $name" for (name, q) in ((:own_entries, [0.1, 0.2, 0.4]), (:one_array, [0.1, -0.2, 0.4]))
+@testset "a plate as one loop in JAX: $name" for (name, q) in ((:own_entries, [0.1, 0.2, 0.4]), (:one_array, [0.1, -0.2, 0.4]), (:mean_of_a_row, [0.1, -0.2, 0.4]))
     g, y = gradient_kernel(getglobal(Shorter, name); active = :q), [0.7, -0.2, 0.5]
-    @test occursin("add_entry!", source_of(g))
+    @test occursin("add_entry!", source_of(g)) == (name !== :mean_of_a_row)
     jax, python = string(ReactiveKernels.jax_source(g; name = :slope)), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
     python === nothing || mktempdir() do folder
         file = joinpath(folder, "plate.py")
