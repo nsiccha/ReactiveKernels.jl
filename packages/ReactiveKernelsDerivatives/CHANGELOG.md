@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.23
+## 0.1.22
 
 - `gradient_kernel` takes a plate over a tuple of numbers of one type, such as
   `plate((a, b), location, scale)`, as ReactiveKernelsPPL writes the priors of several
