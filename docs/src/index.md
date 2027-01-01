@@ -78,6 +78,11 @@ If the write is safe only because `copy` or `similar` makes a new array, a
 surrounding function must bind that name to Julia's function and keep it
 fixed. The kernel checks the binding when it is defined.
 
+A kernel written inside a function can use the function's local variables, and
+an equation reads them each time it runs. An equation that is only a call, such
+as `y = g(x)`, is the exception: it keeps the function that the local `g` held
+when the kernel was built. So build the kernel after the last assignment of `g`.
+
 A draw from one of Julia's random generators, such as `randn()`, is refused for
 the same reason: all cells of a plate, or all calls with bound data, could get
 the same number. Use a key and a counter instead ([random draws](random.md)). The

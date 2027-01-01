@@ -200,6 +200,34 @@ end
 """
 Core.eval(@__MODULE__, Meta.parseall(INVENTORY_SOURCE))
 
+# Julia keeps a local that it finds assigned more than once in a shared cell, and an
+# equation that computes with it reads it on every evaluation.
+function inventory_reassigned(c)
+    kernel = @kernel inventory_reassigned_kernel(f, x::Float64) = begin
+        y = f(2c * x, c > 0 ? x : -x, c, sum([c * i for i in 1:2]); scale = c + x)
+        z = (2c * x, c > 0 ? x : -x, c, sum([c * i for i in 1:2]), c + x)
+    end
+    kernel, value -> (c = value)
+end
+function inventory_unassigned()
+    local c
+    kernel = @kernel inventory_unassigned_kernel(f, x::Float64) = begin
+        y = f(2c, x > 0 ? x : c)
+    end
+    kernel, value -> (c = value)
+end
+function inventory_reassigned_function(g)
+    kernel = @kernel inventory_reassigned_function_kernel(f, x::Float64) = begin
+        y = f(g(x), 2g(x))
+    end
+    kernel, value -> (g = value)
+end
+function inventory_kept(c)
+    @kernel inventory_kept_kernel(f, x::Float64) = begin
+        y = f(2c * x)
+    end
+end
+
 _structure(program) = [(entry.kind, entry.depth) for entry in recipe_inventory(program)
                        if entry.kind !== :ordinary]
 _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entry.recipe)
@@ -239,6 +267,48 @@ _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entr
         @test [entry.recipe for entry in recipe_inventory(g)] == g.recipes
         @test [entry.recipe for entry in recipe_inventory(p)] == p.recipes
         @test [v.name for v in inputs(inventory_calls)] == [:f, :x]
+    end
+
+    @testset "an argument reads a local that is assigned again" begin
+        arguments(spec) = call_arguments(only(filter(calls_input, kernel_graph(spec).recipes)))
+        value(a::Pair) = value(last(a))
+        value(a) = prepare(a)
+        run(p, x) = isempty(inputs(p)) ? p() : p(x)
+        program, set = inventory_reassigned(2.0)
+        whole = prepare(program; have = (:x,), want = :z)
+        given = map(value, arguments(program))
+        @test Tuple(run(p, 3.0) for p in given) == whole(3.0) == (12.0, 3.0, 2.0, 6.0, 5.0)
+        set(-1.0)
+        @test Tuple(run(p, 3.0) for p in given) == whole(3.0) == (-6.0, -3.0, -1.0, -3.0, 2.0)
+        # One that is asked for now reads the same local.
+        later = map(value, arguments(program))
+        set(0.5)
+        @test Tuple(run(p, 3.0) for p in later) == whole(3.0) == (3.0, 3.0, 0.5, 1.5, 3.5)
+
+        # A branch whose arms do not read the local keeps its type.
+        @test Base.promote_op(given[2], Float64) === Float64
+
+        program, set = inventory_unassigned()
+        given = map(value, arguments(program))
+        @test_throws UndefVarError given[1]()
+        @test given[2](1.0) == 1.0
+        @test_throws UndefVarError given[2](-1.0)
+        set(4)
+        @test given[1]() == 8 && given[2](-1.0) == 4
+
+        program, set = inventory_reassigned_function(sin)
+        given = map(value, arguments(program))
+        @test [p(0.5) for p in given] == [sin(0.5), 2sin(0.5)]
+        set(cos)
+        @test [p(0.5) for p in given] == [cos(0.5), 2cos(0.5)]
+
+        source(spec) = recipe_source(only(kernel_graph(spec).recipes))
+        argument = first(arguments(first(inventory_reassigned(2.0))))
+        @test source(argument).body == :(2c * x) && source(argument).captures == (; c = 2.0)
+        @test source(argument).reassigned == [:c] && source(argument).names == [:x]
+        kept = only(arguments(inventory_kept(2.0)))
+        @test source(kept).captures == (; c = 2.0) && isempty(source(kept).reassigned)
+        @test prepare(kept)(3.0) === 12.0
     end
 
     @testset "entries are depth-first, with depth and parent" begin

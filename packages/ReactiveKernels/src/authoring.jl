@@ -6263,6 +6263,13 @@ function _kernel_constant_callable(mod, callee)
         _kernel_global_binding(value, name.value; constant = true) isa Function
 end
 
+# Whether the definition reads `name` from a shared cell (`_shared_variable_source`). Its value can
+# change, so a call of it is no call of the function that it holds now.
+function _kernel_shared_binding(mod, name::Symbol)
+    bindings = mod isa Module ? _kernel_expansion_bindings(mod) : nothing
+    bindings !== nothing && haskey(bindings, name) && getfield(bindings, name) isa Core.Box
+end
+
 function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
                            pure::Bool = true,
                            mod::Union{Module,Nothing} = nothing,
@@ -6302,7 +6309,8 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
         # that kernel, as its name alone would be. As the source of a call they hid its program
         # and its stored arrays from the caller.
-        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
+        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
+            !_kernel_shared_binding(mod, callee)
         if (named || callee isa PreparedKernel || resolved isa PreparedKernel) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&

@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.533
+
+- **Wrong result:** an argument that `call_arguments` returns now reads a local variable
+  around the kernel when it runs, as the equation itself does. Before, it kept the value
+  that the variable had when `call_arguments` was called, so after `c = -1.0` an argument
+  `2c` of `y = f(2c)` still gave the old number while `z = 2c` gave the new one. If the
+  variable had no value yet, `call_arguments` stopped with `UndefRefError`. Now the
+  argument raises `UndefVarError` if it reads the variable before it has a value.
+  Only variables that are assigned more than once are affected. An argument that reads
+  one is no longer a constant for the code generators: `jax_source` refuses it, as it
+  refuses such an equation. Give the variable another name, or bind it with
+  `let c = c` around the kernel, to fix its value.
+- `recipe_source` has a new field `reassigned`. It lists the captured names whose value
+  can still change.
+
 ## 0.2.532
 
 - **Wrong result:** With `on_error = :ignore`, a `@traceable` helper now converts its

@@ -386,7 +386,8 @@ end
 Base.@nospecializeinfer _source_record(@nospecialize(f)) = nothing
 Base.@nospecializeinfer _source_record(@nospecialize(f::_KernelSource)) = f
 Base.@nospecializeinfer _source_captures(@nospecialize(f::_KernelSource)) = getfield(f, :captures)
-# The native closure of a source Julia owns, else `nothing`.
+# The native closure of a source Julia owns, else `nothing`. A source built without Julia's
+# lowering that reads shared cells has another record here (`_shared_variable_source`).
 Base.@nospecializeinfer _source_native(@nospecialize(f::_KernelSource)) = getfield(f, :native)
 # The source's parameter names when it takes `n`, else `nothing`: the
 # companion's argument names after its captures environment (its type; a
@@ -395,6 +396,7 @@ Base.@nospecializeinfer _source_native(@nospecialize(f::_KernelSource)) = getfie
 # spelling of the recipe's source.
 Base.@nospecializeinfer function _source_params(@nospecialize(f::_KernelSource), n)
     native = getfield(f, :native)
+    native isa _KernelSource && return _source_params(native, n)
     native === nothing || return _closure_parameter_names(native, n)
     companion = _native_generated_function(getfield(f, :companion))
     names = (typeof(companion)::DataType).parameters[1]
