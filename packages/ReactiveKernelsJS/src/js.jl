@@ -266,7 +266,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
                       ", " * _js_number(last(x)) * ")", typeof(x); ref = false)
     elseif x isa Exception
         return _js_rt(_js_exception(mod, x), typeof(x); pure = true)
-    elseif _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement)
+    elseif _js_isconstant_array(x)
         # An array known while translating (a `const` global the code reads):
         # a module-level array holding its value at emission, which the module
         # reads and writes as the kernel does the global.
@@ -950,14 +950,17 @@ function _js_enter!(mod::_JsModule, f, argtypes)
     # A missing native FFT provider can make a Julia call look like a
     # throw even inside a helper or just one arm of a branch. Re-infer the
     # caller before reconstructing control flow. Genuine throws stay bottom.
+    interp = Core.Compiler.NativeInterpreter
     if any(i -> ci.code[i] isa Expr && _js_noreturn(ci, i), eachindex(ci.code))
         ext = Base.get_extension(@__MODULE__, :ReactiveKernelsJSAbstractFFTsExt)
         if ext !== nothing
-            ci, rt = only(Base.code_typed_by_type(tt; optimize = false, interp = ext._JsFFTInference()))
+            interp = ext._JsFFTInference
+            ci, rt = only(Base.code_typed_by_type(tt; optimize = false, interp = interp()))
         end
     end
     match = Base._which(tt)
     m = match.method
+    ci = _js_typed_slots(ci, match, interp)
     for st in ci.code
         st isa Expr && st.head === :foreigncall || continue
         name = st.args[1]
@@ -1035,8 +1038,61 @@ mutable struct _JsIR
     unset::Dict{Int,Vector{Int}}   # statement => the slots it reads that may be unassigned there
 end
 
-# Julia 1.10's typed code reads a slot of narrowed type as a `TypedSlot`.
-_js_typedslot(x) = isdefined(Core.Compiler, :TypedSlot) && x isa getfield(Core.Compiler, :TypedSlot)
+# A read of a slot where inference knows a narrower type than the slot has. Julia 1.10's
+# typed code has a `TypedSlot` there, and the versions up to 1.13 a statement of its own
+# (`%4 = k::Int64`). From 1.14 on a call names the slot itself (`getindex(v, k)`), and
+# `_js_typed_slots` writes the type back.
+struct _JsTypedSlot
+    id::Int
+    typ::Any
+end
+_js_typedslot(x) = x isa _JsTypedSlot ||
+    isdefined(Core.Compiler, :TypedSlot) && x isa getfield(Core.Compiler, :TypedSlot)
+
+# `ci` with the types of its slots where it reads them. Inference keeps them for the start
+# of each block. Within one only an assignment and a type assertion change them. Without that
+# state `ci` stays as it is, and a read has the type that the slot has everywhere.
+function _js_typed_slots(ci, match, interp)
+    VERSION >= v"1.14-" || return ci
+    frame = Core.Compiler.typeinf_frame(interp(), match.method, match.spec_types, match.sparams, false)
+    frame === nothing && return ci
+    blocks = frame.cfg.blocks
+    last(last(blocks).stmts) == length(ci.code) || return ci
+    ci = copy(ci)
+    types = ci.ssavaluetypes
+    for (block, state) in zip(blocks, frame.bb_states)
+        state === nothing && continue
+        known = Any[v.typ for v in state.vartable]
+        for i in block.stmts
+            st = ci.code[i]
+            ci.code[i] = _js_type_slots(st, known, ci.slottypes)
+            assigned = Meta.isexpr(st, :(=), 2) && st.args[1] isa Core.SlotNumber
+            value = assigned ? st.args[2] : st
+            if Meta.isexpr(value, :call, 3) && value.args[2] isa Core.SlotNumber &&
+               value.args[1] in (GlobalRef(Core, :typeassert), Core.typeassert)
+                known[value.args[2].id] = types[i]
+            end
+            assigned && (known[st.args[1].id] = types[i])
+        end
+    end
+    ci
+end
+function _js_type_slots(x, known, types)
+    read(a) = _js_type_slots(a, known, types)
+    if x isa Core.SlotNumber
+        T = known[x.id]
+        return T === Union{} || T === types[x.id] ? x : _JsTypedSlot(x.id, T)
+    elseif Meta.isexpr(x, :(=), 2)
+        return Expr(:(=), x.args[1], read(x.args[2]))
+    elseif x isa Expr && !(x.head in (:isdefined, :meta, :quote, :inert))
+        return Expr(x.head, Any[read(a) for a in x.args]...)
+    elseif x isa Core.GotoIfNot
+        return Core.GotoIfNot(read(x.cond), x.dest)
+    elseif x isa Core.ReturnNode && isdefined(x, :val)
+        return Core.ReturnNode(read(x.val))
+    end
+    x
+end
 
 _js_ssatype(ir::_JsIR, i) = ir.ci.ssavaluetypes isa Vector ? ir.ci.ssavaluetypes[i] : Any
 
@@ -3374,9 +3430,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === Core.kwcall && length(args) >= 3 && args[2] isa _JsVal && args[2].static &&
            args[2].value === Base.broadcasted_kwsyntax && isconcretetype(_js_type(args[1]))
         return _js_broadcasted_with_keywords(ir, args, T)
-    elseif f === Base.broadcast_preserving_zero_d && length(args) >= 2
+    elseif (f === Base.broadcast_preserving_zero_d ||
+            VERSION >= v"1.14-" && f === Base._broadcast_preserving_zero_d) && length(args) >= 2
         # Julia's method for a number and an array, `π * v`, `A * π` or `v / ℯ`,
         # is this broadcast; JavaScript has no zero-dimensional arrays to preserve.
+        # From 1.14 on `_broadcast_preserving_zero_d` maps over the entries of an `Array`.
         return _js_call!(ir, Base.Broadcast.materialize, Any[_js_broadcasted(ir, f, args, Nothing)], T)
     elseif (f === Base.Broadcast.materialize || f === _native_broadcast_materialize) &&
            length(args) == 1 && args[1] isa _JsBroadcast
@@ -3513,6 +3571,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_call!(ir, exp, Any[args[1]], T)
     elseif f === _native_mul && all(a -> _js_isnumber(a), args)
         return _js_call!(ir, *, Any[args...], T)
+    elseif haskey(_JS_WRAPPING, f) && all(_js_isint, args)
+        return _js_call!(ir, _JS_WRAPPING[f], Any[args...], T)
     elseif f === _runtime_check && length(args) == 2 && _js_isbool(args[1])
         e = _js_runtime(mod, args[2]).code
         c = _js_code(mod, args[1], _JS_UNARY + 1)
@@ -3522,6 +3582,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     end
     nothing
 end
+
+# Julia 1.14 names integer arithmetic that wraps around `+%`, `-%` and `*%`, and its
+# `+` and `-` of `Bool`s call them. `+`, `-` and `*` of integers do the same.
+const _JS_WRAPPING = IdDict{Any,Any}(getfield(Base, name) => op
+    for (name, op) in ((Symbol("+%"), +), (Symbol("-%"), -), (Symbol("*%"), *)) if isdefined(Base, name))
 
 # Core builtins and intrinsics
 const _JS_INTRINSIC_INFIX = Dict{Any,Tuple{String,Int}}(
@@ -4076,12 +4141,15 @@ end
 # Module prefixes (`_rk_...`) are distinct from generated locals (`_local_...`).
 _js_module_name!(mod::_JsModule, prefix, hint) = _js_unique!(mod.taken, hint, prefix)
 
+# Whether an array known while translating can be such a constant.
+_js_isconstant_array(x) = _js_isvector_type(typeof(x)) || x isa Union{Vector{ComplexF64},BitMatrix} ||
+    (x isa Matrix && eltype(x) <: _JsMatrixElement)
 # An array known while translating as a module-level constant `prefix * hint`,
 # emitted once per array: a vector is an array, a matrix an array of row
 # arrays (one without rows keeps its column count as `cols`), as values cross
 # the module's boundary. Its numbers are exact (`Float64` literals round-trip,
 # an `Int64` beyond 2^53 is refused). `frozen` freezes it and its rows.
-function _js_constant(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, prefix, hint;
+function _js_constant(mod::_JsModule, x::Union{Vector,Matrix,BitVector,BitMatrix}, prefix, hint;
                       frozen::Bool)
     key = (Symbol(prefix), objectid(x))
     name, _ = get(mod.helpers, key, ("", nothing))
@@ -4127,9 +4195,8 @@ function _js_bound(mod::_JsModule, x::ComplexF64, hint)
     push!(mod.defs, "const " * name * " = Object.freeze(" * _js_complex_literal(x) * ");")
     _js_rt(name, ComplexF64; ref = true)
 end
-_js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
-    _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
-    _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
+_js_bound(mod::_JsModule, x::Union{Vector,Matrix,BitVector,BitMatrix}, hint) =
+    _js_isconstant_array(x) ? _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
 # A transposed vector is the vector, and a transposed matrix an array of its own rows.
 function _js_bound(mod::_JsModule, x::LinearAlgebra.AdjOrTrans{<:_JsMatrixElement,<:Union{Vector,Matrix}}, hint)
     entries = parent(x) isa Vector ? parent(x) : Matrix(x)

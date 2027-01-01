@@ -127,8 +127,8 @@ function own_data_in(T, found = Any[])
 end
 # Julia's own `convert(Union{Nothing,Mine}, x)` goes on to the author's `convert(Mine, x)`. So do `Union{Nothing,Mine}[x]` and a variable declared so.
 # So does `convert(T, x)` where `T` is one of two types. The type of such a `T` is `Union{Type{Mine},Type{Other}}`.
-names_an_own_union(T) = T isa Union ? any(P -> P <: Type && any(N -> !isempty(own_data_in(N)), Base.unwrap_unionall(P).parameters), Base.uniontypes(T)) :
-    T isa DataType && T <: Type && length(T.parameters) == 1 && Base.unwrap_unionall(only(T.parameters)) isa Union && is_read(T)
+names_an_own_union(T) = T isa Union ? any(P -> P <: Type && any(N -> !isempty(own_data_in(N)), parameters_of(Base.unwrap_unionall(P))), Base.uniontypes(T)) :
+    Base.isType(T) && Base.unwrap_unionall(named_type(T)) isa Union && is_read(T)
 # Nothing can be written into such an array or through it, and Julia's code hands it alone to
 # the methods that read it.
 is_without_memory(T) = T <: AbstractArray && !can_be_written(T)
@@ -248,10 +248,10 @@ end
 # One for each place in `T` where `F` stands.
 function entries_for!(found, F, T)
     T === F && return push!(found, Any)
-    T isa DataType || return T isa Type && F in named_in(T) ? push!(found, Any) : found
+    has_parameters(T) || return T isa Type && F in named_in(T) ? push!(found, Any) : found
     over, own = T <: Base.Generator && length(T.parameters) == 2 ? T.parameters : T <: Base.Iterators.Filter && length(T.parameters) == 2 ? reverse(collect(T.parameters)) : (nothing, nothing)
     own === F && over isa Type && return entries_for!(push!(found, entry_type(over)), F, over)
-    foreach(X -> entries_for!(found, F, X), T.parameters)
+    foreach(X -> entries_for!(found, F, X), parameters_of(T))
     found
 end
 # These call a function that they find among their operands, or in a list that is one.
@@ -283,7 +283,7 @@ is_statistics(root) = Base.PkgId(root).uuid === Base.UUID("10745b16-79ce-11e8-11
 # Julia has no module for a union, and a loaded package can have a method for `Type{Union{Missing,Theirs{T}}}`, as CategoricalArrays has.
 # These are the modules of all its parts, in the order that Julia chooses.
 homes_of(F) = F isa TypeVar ? homes_of(F.ub) : F isa UnionAll ? homes_of(Base.unwrap_unionall(F)) :
-    F isa Union ? [homes_of(F.a); homes_of(F.b)] : F <: Type && length(F.parameters) == 1 ? homes_of(only(F.parameters)) : Module[parentmodule(F)]
+    F isa Union ? [homes_of(F.a); homes_of(F.b)] : Base.isType(F) ? homes_of(named_type(F)) : Module[parentmodule(F)]
 "The module of `F`. For a union that of its first part that is not Julia's or its standard library's, and else of its last."
 home_of(F) = (homes = homes_of(F); homes[something(findfirst(!by_convention, homes), end)])
 # What can be written into through a value of type `T`, or what it holds.
@@ -965,9 +965,9 @@ function call_writes(f, types, given, veiled, T, asked)
         F = types[3]
         return call_writes(isdefined(F, :instance) ? F.instance : nothing, Any[F; rest], [given[3]; held], [veiled[3]; behind], T, asked)
     end
-    if f === Core.invoke && length(types) > 2 && types[3] isa DataType && types[3] <: Type{<:Tuple} && only(types[3].parameters) isa DataType
+    if f === Core.invoke && length(types) > 2 && Base.isType(types[3]) && types[3] <: Type{<:Tuple} && named_type(types[3]) isa DataType
         # `invoke(f, T, xs...)` is `f(xs...)` with the method that `T` picks.
-        F, picked = types[2], Tuple{types[2],only(types[3].parameters).parameters...}
+        F, picked = types[2], Tuple{types[2],named_type(types[3]).parameters...}
         method = Base._which(picked; raise = false)
         kept = [2; 4:length(types)]
         method === nothing || return by_convention(method.method.module) ?
@@ -1032,7 +1032,7 @@ function julias_writes(f, types, given, veiled, T, asked)
     end
     # The address of an array can be written to after it was made a whole number.
     T !== Union{} && T <: Ptr && return not_known(asked, " takes the address of an array it is given, with `", name_of(f, types), "`")
-    f === nothing && types[1] isa DataType && types[1] <: Type && length(types[1].parameters) == 1 && (f = only(types[1].parameters))
+    f === nothing && Base.isType(types[1]) && (f = named_type(types[1]))
     if f === Base.broadcasted && length(types) > 2 && (styled = with_a_style(types[2], types[3:end])) !== nothing && has_own_method(styled)
         method = Base._which(styled; raise = false)
         method === nothing && return true, shares, true, true
@@ -1085,7 +1085,7 @@ function julias_writes(f, types, given, veiled, T, asked)
         writable = Any[X for j in eachindex(types) if given[j] for X in named_in(types[j]) if can_be_written(X) && !(X <: Function)]
         for N in named_in(types[k])
             (N === types[1] || !(beside(k) || N !== types[k] && given[k])) && continue
-            G = N isa DataType && isdefined(N, :instance) ? N.instance : N isa DataType && N <: Type && length(N.parameters) == 1 ? only(N.parameters) : nothing
+            G = N isa DataType && isdefined(N, :instance) ? N.instance : Base.isType(N) ? named_type(N) : nothing
             G isa Union{Function,Type} && !of_the_author(N) && !(G isa Type ? G <: MADE_WITHOUT_WRITING : is_listed(G) || G isa HOLDS_WHAT_IT_CALLS) &&
                 takes_one(G, writable) && return not_known(asked, " hands an array it is given to `", G, "`, and it is not known that this only reads it")
         end

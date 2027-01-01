@@ -112,6 +112,10 @@ const _Real32 = Union{Float32,Float64}
 # range than 32 bits, and a pair has not.
 @on_gpu Base.floatmin(::Type{Float64}) = Float64(floatmin(Float32))
 @on_gpu Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+# Pairs have the same range as singles but more digits. Only singles
+# use the Float32 cutoff for the differenced Stirling expansion.
+@in_singles @inline ReactiveKernels._logrising_stirling_limit(a::Float64, high::Float64) =
+    ReactiveKernels._logrising_stirling_limit(Float32(a), Float32(high))
 # Julia's `inv` of a complex number without its short way, which squares the larger
 # part from `sqrt(floatmin / 2)` on: such a square can be below the smallest normal
 # number, and a device takes it for 0. The rest is Julia's text (`complex.jl`), so the

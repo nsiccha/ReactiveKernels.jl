@@ -128,19 +128,24 @@ end
     if node
         bad = [(collect(1.0:8.0), 2, 7, 2, 4), (collect(1.0:8.0), 2, 7, -1, 2),
             (collect(1.0:8.0), 2, 9, 2, 4)]
-        errors = [DimensionMismatch, DimensionMismatch, BoundsError]
+        errors = [DimensionMismatch, VERSION < v"1.14-" ? DimensionMismatch : ArgumentError, BoundsError]
         for (args, error) in zip(bad, errors)
             @test_throws error native(args...)
         end
         for vectors in (:array, :float64array)
             @test [r.error for r in ReactiveKernels.js_run(source, :reshaped, bad; vectors)] == string.(nameof.(errors))
         end
-        # Julia's view reshape permits negative axes, unlike an Array. The JS
-        # row-array representation cannot hold them; report that boundary.
-        @test size(reshape(view(collect(1.0:8.0), 2:7), -2, -3)) == (-2, -3)
         refused = only(ReactiveKernels.js_run(source, :reshaped, [(collect(1.0:8.0), 2, 7, -2, -3)]))
         @test refused.error == "ArgumentError"
-        @test occursin("nonnegative matrix dimensions", refused.message)
+        if VERSION < v"1.14-"
+            # Here Julia's view reshape permits negative axes, unlike an Array. The JS
+            # row-array representation cannot hold them; report that boundary.
+            @test size(reshape(view(collect(1.0:8.0), 2:7), -2, -3)) == (-2, -3)
+            @test occursin("nonnegative matrix dimensions", refused.message)
+        else
+            @test_throws ArgumentError native(collect(1.0:8.0), 2, 7, -2, -3)
+            @test occursin("invalid Array dimensions", refused.message)
+        end
     end
     sources = [ReactiveKernels.js_source(prepare(reshape_window; have, want, bound = (; xs));
         types = (; lo = Int64, hi = Int64, rows = Int64, cols = Int64), name = :reshaped)

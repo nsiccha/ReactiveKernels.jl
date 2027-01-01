@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.36
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` of two `Symbol`s was right. Two such
+  `Symbol`s can now be compared by `===` too. Print the C++ again with `cpp_source` to get the
+  repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
+
+## 0.1.35
+
+- On Julia 1.14, `cpp_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  the C++ returns status 1 or throws. Before, it filled the slice. On earlier versions nothing changes.
+
+## 0.1.34
+
+- `cpp_data_split` stores each distinct row once when row-wise steps follow a
+  data table, such as `table .- a` or `mask .* table`, as `data_split` of
+  ReactiveKernels 0.2.522 does. The prepared fields of such a matrix `basis`
+  are `basis_compact` and `basis_index` in place of `basis`, so the C records
+  change: regenerate both entries and their bindings together, or pass
+  `compact_rows = false`.
+
 ## 0.1.33
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another
