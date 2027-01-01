@@ -142,13 +142,32 @@ end
     push!(y, 3.0)
     @test outcome(k, first(points)...) == (:error, DimensionMismatch, nothing)
 end
+# Bindings of one kernel share its program, and each has to read the terms of its own data:
+# after data that a term refuses, and with another number of rows.
+const ROWS = ([0.5, 1.5, 2.5, 4.0], [0.5, 1.5, -2.5, 4.0], [3.5, 0.7, 1.2, 0.9], [2.5, 0.6, 1.1])
+alike(a, b) = a[1] === b[1] === :number ? isapprox(a[3], b[3]; rtol = 1e-13) : isequal(a, b)
+@testset "$name: other data, bound after the first" for (name, kernel, data, points) in CASES
+    unbound = prepare(kernel; want = :lp)
+    bindings = map(ROWS) do y
+        f = prepare(kernel; want = :lp, bound = (; y, data...))
+        f, prepare_nonallocating(f, first(points)...)
+    end
+    # All are bound before the first is called.
+    for (y, (f, k)) in zip(ROWS, bindings), x in points
+        right = outcome(unbound, y, data..., x...)
+        @test alike(outcome(f, x...), right)
+        @test alike(outcome(k, x...), right)
+    end
+end
 @testset "slopes" begin
     backend = AutoEnzyme(mode = Enzyme.Reverse)
-    y = [0.5, 1.5, 2.5, 4.0]
-    k = prepare_nonallocating(prepare(by_group; want = :lp, bound = (; y, g = G)), [0.3, -0.2])
-    ad = prepare_ad(k, backend, [0.3, -0.2]; active = :b, type_stability = :error)
+    # Two bindings, and both are made before the first is called.
+    made = map((ROWS[1], ROWS[4])) do y
+        k = prepare_nonallocating(prepare(by_group; want = :lp, bound = (; y, g = G)), [0.3, -0.2])
+        y, k, prepare_ad(k, backend, [0.3, -0.2]; active = :b, type_stability = :error)
+    end
     slopes = zeros(2)
-    for b in ([0.3, -0.2], [1.0, 0.5])
+    for (y, k, ad) in made, b in ([0.3, -0.2], [1.0, 0.5])
         value, _ = ad_value_and_gradient!(ad, slopes, b)
         @test value === k(b)
         @test slopes ≈ [2 * sum(log(y[i]) - 2b[j] for i in eachindex(y) if G[i] == j) for j in 1:2] rtol = 1e-13
