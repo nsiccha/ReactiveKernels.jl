@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.531
+## 0.2.533
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
@@ -58,7 +58,7 @@ are recorded in the git history only.
   for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
   `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
 
-## 0.2.530
+## 0.2.532
 
 - **Added:** `storage_needed` and `storage_bound` take `to`, as `prepare_device`
   does. Beside a function that can keep state, a processor and a graphics card
@@ -76,6 +76,27 @@ are recorded in the git history only.
 - **Changed:** `storage_bound` refuses a method where two arguments of a
   function are one array on one path only and what the function returns or
   needs depends on it, and names the step.
+
+## 0.2.531
+
+- **Fixed, wrong value:** in a device method (`prepare_nonallocating` of a `Procedure`, or
+  `prepare_device`), a tuple or named tuple that holds one array twice, as `(n, n)`, keeps it one
+  array when it is copied for a helper that writes into it. Before, the copy held two arrays, so
+  what the helper wrote through the first entry did not show at the second, and the method gave
+  another value than Julia without an error. An ordinary kernel was right for an array, and wrong
+  in the same way for one view held twice, as `(v, v)` for `v = view(n, 1:2)`. That is fixed too.
+  Still copied apart, in both: an array held again inside another tuple or a struct, as
+  `((n, 1.0), n)`, an array beside a view of it or its reshape to another size, and two different
+  views with entries in common.
+
+## 0.2.530
+
+- The log rising factorial and its shape derivative use the differenced
+  Stirling series from 8 instead of 256 in `Float32`. Both arguments must
+  reach 8, and a negative count must leave at least half the shape.
+  The product for short whole counts and the `Float64` cutoff are unchanged.
+  ReactiveKernelsWGSL uses this in single precision, which lifts the known
+  limit of 0.2.503 where both arguments reach 8.
 
 ## 0.2.529
 

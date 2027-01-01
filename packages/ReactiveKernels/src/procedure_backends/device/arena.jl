@@ -81,11 +81,19 @@ function status end
 # gradient at each call: Julia infers that walk only for types that it finds in the type of
 # the argument, and looks up the others while it runs, which allocates.
 # `Kept` are those of a density whose gradient is taken (`_keeping`).
-struct OwnCounters{Watched,P<:Ptr{Int},Kept}
+# `failed` is where a failure is also written, for a function that catches an error after
+# the counters are gone (`_run_apart!`), or `nothing`.
+struct OwnCounters{Watched,P<:Ptr{Int},Kept,F<:Union{Nothing,Ptr{Int}}}
     at::P
     n::Int
+    failed::F
 end
-OwnCounters{Watched}(at::P, n::Int) where {Watched,P<:Ptr{Int}} = OwnCounters{Watched,P,false}(at, n)
+OwnCounters{Watched}(at::P, n::Int, failed::F = nothing) where {Watched,P<:Ptr{Int},F} = OwnCounters{Watched,P,false,F}(at, n, failed)
+# The same for a derivative, which needs one type for both: a failure there stays there.
+@inline _beside(c::OwnCounters{W,P,K,Nothing}, at) where {W,P,K} = OwnCounters{W,P,K,Nothing}(at, c.n, nothing)
+@inline _beside(c::OwnCounters{W,P,K,F}, at) where {W,P,K,F<:Ptr{Int}} = OwnCounters{W,P,K,F}(at, c.n, at)
+@inline _tell!(counters, code::Int) = nothing
+@inline _tell!(c::OwnCounters{<:Any,<:Any,<:Any,<:Ptr{Int}}, code::Int) = _number!(c.failed, 1, code)
 _own_numbers(n::Int) = 4n
 # With the alignment said: `unsafe_load` promises none, and a GPU then reads a
 # number byte by byte.
@@ -125,7 +133,7 @@ end
 end
 
 @inline function fail!(a::Arena, code::Int)
-    status(a) == 0 && _count!(a, 1, code)
+    status(a) == 0 && (_count!(a, 1, code); _tell!(a.counters, code))
     nothing
 end
 
@@ -737,16 +745,28 @@ end
         block = ArenaArray{T}(a.arena, a.before + (position - 1) * length(value), size(value))
         _store_each!(block, value)
         return nothing
+    elseif D == 1
+        return _along_first!((_, new) -> new, a, position, value)
     end
     i = 0
     for index in CartesianIndices(_without(a.dims, Val(D)))
         a[_with(Tuple(index), position, Val(D))...] = value[i += 1]
     end
 end
+# A slice along the first axis: one entry in each step of the first extent, at every rank.
+@inline function _along_first!(op::F, a::ArenaArray, position::Int, value) where {F}
+    n = _entries(Base.tail(a.dims))
+    1 <= position <= first(a.dims) && n <= length(value) || return fail!(a.arena, OUT_OF_RANGE)
+    for i in 1:n
+        at = position + (i - 1) * first(a.dims)
+        _write!(a, op(_read(a, at), _read(value, i)), at)
+    end
+end
 @inline add_slice!(a, position::OtherInteger, value, dimension::Val) = add_slice!(a, position % Int, value, dimension)
 @inline add_slice!(a::ArenaArray{T,1}, position::Int, value, ::Val{1}) where {T} = (a[position] += value; nothing)
 @inline function add_slice!(a::ArenaArray{T,N}, position::Int, value, ::Val{D}) where {T,N,D}
     1 <= position <= a.dims[D] || return fail!(a.arena, OUT_OF_RANGE)
+    D == 1 && return _along_first!(+, a, position, value)
     i = 0
     for index in CartesianIndices(_without(a.dims, Val(D)))
         a[_with(Tuple(index), position, Val(D))...] += value[i += 1]
@@ -760,11 +780,14 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
-# A value of type `T` with each array (`_arrays`) at its new place.
-function _placed(@nospecialize(T), code, place)
-    T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
+# A value of type `T` with each array (`_arrays`) at its new place. An array names the arena
+# of type `A` that it moved in, `arena`, and not its own copy of it: the compiler does not see
+# that these are equal, and would carry one for each array from pass to pass of a loop.
+function _placed(@nospecialize(T), code, place, @nospecialize(A))
+    T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($(fieldtype(T, :arena) === A ? :arena : :($code.arena)), $(place[code]), $code.dims))
+    T === A && return :arena
     isempty(_arrays(T, code)) && return code
-    parts = (_placed(F, :(getfield($code, $k)), place) for (k, F) in enumerate(fieldtypes(T)))
+    parts = (_placed(F, :(getfield($code, $k)), place, A) for (k, F) in enumerate(fieldtypes(T)))
     T <: Tuple ? Expr(:tuple, parts...) : Expr(:new, T, parts...)
 end
 
@@ -779,9 +802,24 @@ Give back every array made since `mark` that is not in `values`, a tuple. The
 arrays of `values` made since then move down to the mark, in their order, and
 the returned tuple names them where they are now; two names of one array stay
 two names of one array.
+
+To move what stays takes time. A method for one item keeps its storage and gets more
+when it is short, so there nothing is given back while there is plenty (`_waits`).
 """
 # A position stored in a record can still name an array that _placed cannot see.
-@inline compact(arena::Arena, marks::Tuple, values) = can_move(values) ? _compact(arena, marks, values, _move_down!) : values
+@inline function compact(arena::Arena, marks::Tuple, values)
+    can_move(values) || return values
+    _waits(arena, marks) ? _in_arena(arena, values) : _compact(arena, marks, values, _move_down!)
+end
+# Whether a loop goes on without giving back: half of each buffer is free, so there is room
+# for another pass like the last one, and the loop took no more than `WAITS_FOR` entries of
+# it, which stay in the processor's nearest cache.
+const WAITS_FOR = 1024
+@inline _waits(::Arena, marks::Tuple) = false
+@generated _waits(arena::Arena{B,<:Any,OneSlot}, marks::Tuple) where {B<:Tuple} = Expr(:block, Expr(:meta, :inline),
+    foldr((x, y) -> :($x && $y), (:(n = used(arena, $(eltype(T))); n <= length(arena.buffers[$b]) >> 1 && n - marks[$b] <= WAITS_FOR) for (b, T) in enumerate(fieldtypes(B))); init = true))
+@generated _in_arena(arena::Arena, values) = Expr(:block, Expr(:meta, :inline),
+    _placed(values, :values, Dict{Any,Any}(code => :($code.before) for (_, code) in _arrays(values, :values)), arena))
 @generated function _compact(arena::Arena{B}, marks::Tuple, values, move!) where {B}
     # The new positions are worked out as plain numbers, and only entries move.
     # Array values that move through a loop would go through the stack.
@@ -820,7 +858,7 @@ two names of one array.
         end
         push!(body, :(_use!(arena, $T, top)))
     end
-    push!(body, _placed(values, :values, place))
+    push!(body, _placed(values, :values, place, arena))
     Expr(:block, body...)
 end
 @inline _move_down!(arena::SingleArena, ::Type{T}, at::Int, to::Int, n::Int) where {T} =
@@ -910,12 +948,12 @@ end
 # As many numbers for few arrays as for none.
 @generated function compact_places(arena::Arena, marks::Tuple, kept::Vararg{Tuple,N}) where {N}
     new = Any[:(kept[$i][$j].before) for i in 1:N for j in 1:fieldcount(kept[i])]
-    Expr(:block, Expr(:meta, :inline), :(kept = compact(arena, marks, kept)), Expr(:tuple, new..., (0 for _ in length(new)+1:nextpow(2, max(length(new), 4)))...))
+    Expr(:block, Expr(:meta, :inline), :(can_move(kept) && (kept = _compact(arena, marks, kept, _move_down!))), Expr(:tuple, new..., (0 for _ in length(new)+1:nextpow(2, max(length(new), 4)))...))
 end
 # The value of a name with its arrays at the places that stand in `new` after the first `k`.
 @generated function at_places(arena::Arena{B}, x, new::Tuple, k::Int) where {B}
     place = Dict{Any,Any}(a => :(@inbounds new[k + $j]) for (j, (A, a)) in enumerate(_to_place(x, B)) if A <: ArenaArray)
-    Expr(:block, Expr(:meta, :inline), _placed(x, :x, place))
+    Expr(:block, Expr(:meta, :inline), _placed(x, :x, place, arena))
 end
 @inline places_after(k::Int, kept::Tuple) = k + length(kept)
 # Whether a pass gives back now, `kept` being the places. To move what stays takes time, and
@@ -944,8 +982,8 @@ end
 @inline gives_back(::Arena) = true
 @inline gives_back(::Arena{<:Tuple,<:OwnCounters{<:Any,<:Any,true}}) = false
 @inline _keeping(a::Arena) = a
-@inline _keeping(a::Arena{<:Tuple,OwnCounters{W,P,false}}) where {W,P} =
-    Arena(a.buffers, OwnCounters{W,P,true}(a.counters.at, a.counters.n), a.slot, a.slots, a.shadows)
+@inline _keeping(a::Arena{<:Tuple,OwnCounters{W,P,false,F}}) where {W,P,F} =
+    Arena(a.buffers, OwnCounters{W,P,true,F}(a.counters.at, a.counters.n, a.counters.failed), a.slot, a.slots, a.shadows)
 
 # Whether a value of type `T` can be given an array of the arena to hold: a `Ref`, an array
 # of arrays on Julia's heap, or a value with one of them in it.
