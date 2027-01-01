@@ -229,14 +229,15 @@ end
 The function for which the author has a method that Julia may run where it computes `f(g, xs...)`, or `nothing`.
 `types` are those of `xs`, and `g` is the type of the function: `Function` for one that is not known, and `identity`
 for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports,
-and `alone` those of the functions that add up which are neither `f` nor `mapreduce`.
+and `alone` those of the functions that add up which are neither `f` nor `mapreduce`. Only `scalar_sum` asks about
+the sum of one ordinary vector, without a function or an axis, in an active step or its reverse.
 
 Beside a line whose module is not known, every package that is loaded counts as the author's. One of its methods does not run
 that needs an object which nothing in the call can be or give, as `similar(::Type{<:StructArray}, dims)` does (`packages_in_reach`).
 """
-function own_way(b::Builder, f, g, types; inner = false, alone = false)
+function own_way(b::Builder, f, g, types; inner = false, alone = false, scalar_sum = false)
     Union{} in types && return nothing
-    known, call = answers(b), (f, g, Any[types...], inner, alone)
+    known, call = answers(b), (f, g, Any[types...], inner, alone, scalar_sum)
     isempty(known.ways) && return nothing
     way = get!(() -> way_among(known.ways, call...), known.of_a_call, call)
     way === nothing && return nothing
@@ -244,7 +245,7 @@ function own_way(b::Builder, f, g, types; inner = false, alone = false)
     in_reach === nothing && return way
     get!(() -> way_among(filter(way -> !lacks_an_object(way.method, of_lines, in_reach), known.ways), call...), known.of_a_call, (call..., of_lines, in_reach))
 end
-function way_among(ways, f, g, types, inner, alone)
+function way_among(ways, f, g, types, inner, alone, scalar_sum)
     for way in ways
         alone && way.f in ADDING_UP && !(way.f in (f, mapreduce)) && continue
         # What runs the dots is of no concern elsewhere.
@@ -258,9 +259,30 @@ function way_among(ways, f, g, types, inner, alone)
             inner && continue
             way.f in RUNNING_OVER || (f === nothing ? way.f in ADDING_UP || way.f in COLLECTING : way.f in ways_of(f)) || continue
         end
-        may_run(way, g, types) && is_in_use(way.method) && return way
+        may_run(way, g, types) && is_in_use(way.method) || continue
+        scalar_sum && way.f === similar && similar_for_other_axes(way.method, only(types)) && continue
+        return way
     end
     nothing
+end
+"""
+Whether `m` accepts both the size and the axes of a vector of type `V` but Julia's own `similar` wins for both.
+Julia's scalar `sum` of this vector runs `mapreduce` over its entries, making no array with other axes. A method
+that changes the reduction itself still counts. So does one that needs another object that the kernel holds.
+"""
+function similar_for_other_axes(m::Method, V)
+    function julias(sig)
+        sig <: m.sig || return false
+        found = Base._which(sig; raise = false)
+        found !== nothing && found.method.module === Base
+    end
+    shapes = (Tuple{Int}, Tuple{Base.OneTo{Int}})
+    if m.sig <: Tuple{typeof(similar),Type,Tuple}
+        return all(S -> julias(Tuple{typeof(similar),Type{V},S}), shapes)
+    elseif m.sig <: Tuple{typeof(similar),AbstractArray,Type,Tuple}
+        return all(S -> julias(Tuple{typeof(similar),V,Type{eltype(V)},S}), shapes)
+    end
+    false
 end
 """
 The type `N` out of a signature, with what it leaves open bound as there: the `T` of `SubArray{T,1,<:TheirArray} where {T<:Real}`. None of
@@ -401,8 +423,8 @@ function packages_in_reach(b::Builder, f, g, types)
 end
 name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
-function refuse_an_own_way(b::Builder, f, g, types)
-    way = own_way(b, f, g, types)
+function refuse_an_own_way(b::Builder, f, g, types; scalar_sum = false)
+    way = own_way(b, f, g, types; scalar_sum)
     way === nothing && return
     way.f in ways_of(f) && refuse("`", nameof(f), "` runs a method of yours here, which the gradient does not take")
     refuse("`", nameof(f), "` may come to a method of yours for `", name_of(way), "` here, which the gradient does not take")
@@ -411,8 +433,18 @@ end
 Refuse the call `f(x)` for a `sum`, a `maximum` and the like, where Julia may run a method of the author's inside of it. Of
 data in a line of the kernel Julia's own call stays, which runs what the author wrote.
 """
-refuse_own_ways_inside(b::Builder, f, args) = f in ADDING_UP && length(args) == 1 && !(b.forward && !is_active(b, only(args))) &&
-    refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))])
+function refuse_own_ways_inside(b::Builder, f, args)
+    f in ADDING_UP && length(args) == 1 || return
+    b.forward && !is_active(b, only(args)) && return
+    V = atom_type(b, only(args))
+    refuse_an_own_way(b, f, typeof(identity), Any[V]; scalar_sum = is_scalar_sum(f, V))
+end
+is_scalar_sum(f, V) = f === sum && (V === Vector{Float64} || V === Vector{Float32})
+# The same question for `sum(x)`, before a loop that fills `x` adds it up instead (`sum_in_the_loop!`).
+function may_sum_in_an_own_way(b::Builder, x)
+    V = atom_type(b, x)
+    own_way(b, sum, typeof(identity), Any[V]; scalar_sum = is_active(b, x) && is_scalar_sum(sum, V)) !== nothing
+end
 has_an_own_way(b::Builder, f, g, types) = own_way(b, f, g, types) !== nothing
 """
 The type `T` of an object that Julia makes to run over something, such as a `Zip` or a `Filter`, for the function `G`. A

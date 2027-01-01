@@ -16,6 +16,10 @@
   Julia's own sum stays for a triangle over a view, other numbers than `Float32` and
   `Float64`, and on other versions of Julia than 1.10 and 1.12. It walks the zeros too, so
   there the gradient of a large matrix can take longer than before.
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at `sum(q)` of a
+  `Vector{Float64}` or `Vector{Float32}`, for example at the sum of a plate. In a kernel with
+  a plate, a `scan` or a called kernel, `sum(f, q)` such as `sum(abs2, q)` and the sum of a row
+  of a matrix are still refused while such a package is loaded.
 
 ## 0.1.22
 
