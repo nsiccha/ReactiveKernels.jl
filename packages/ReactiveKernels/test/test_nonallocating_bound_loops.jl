@@ -179,4 +179,49 @@ end
         @test bytes(ad_value_and_gradient!, ad, slopes, b) == 0
     end
 end
+# One array given twice: bound to both ports, and bound as `y` while the call gives it as `x`.
+@kernel two_ports(x::V, y::V, m::Float64) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            t += m * log(y[i]) * x[i] + log(x[i])
+        end
+        t
+    end
+end
+@testset "one array given twice: the numbers and slopes of two separate copies" begin
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    a = [0.5, 1.5, 2.5, 4.0]
+    before = copy(a)
+    right = sum(0.7 * log(v) * v + log(v) for v in a)
+    slope_m = sum(log(v) * v for v in a)
+    # `y` is data here, so the slope in `x` leaves out `0.7 * x / y`.
+    slopes_x = [0.7 * log(v) + 1 / v for v in a]
+
+    same = prepare(two_ports; want = :lp, bound = (; x = a, y = a))
+    apart = prepare(two_ports; want = :lp, bound = (; x = copy(a), y = copy(a)))
+    @test log.(a) in kept(same, a)
+    for (f, g) in ((same, apart), (prepare_nonallocating(same, 0.7), prepare_nonallocating(apart, 0.7)))
+        @test f(0.7) === g(0.7)
+        @test f(0.7) ≈ right rtol = 1e-14
+        @test ad_gradient(prepare_ad(f, backend, 0.7; active = :m), 0.7) ≈ slope_m rtol = 1e-14
+    end
+    @test bytes(prepare_nonallocating(same, 0.7), 0.7) == 0
+
+    fixed = prepare(two_ports; want = :lp, bound = (; y = a))
+    @test log.(a) in kept(fixed, a)
+    for f in (fixed, prepare_nonallocating(fixed, a, 0.7))
+        @test f(a, 0.7) === f(copy(a), 0.7)
+        @test f(a, 0.7) ≈ right rtol = 1e-14
+        ad = prepare_ad(f, backend, a, 0.7; active = :x)
+        slopes = zeros(length(a))
+        for x in (a, copy(a))
+            value, _ = ad_value_and_gradient!(ad, slopes, x, 0.7)
+            @test value ≈ right rtol = 1e-14
+            @test slopes ≈ slopes_x rtol = 1e-14
+        end
+    end
+    @test bytes(prepare_nonallocating(fixed, a, 0.7), a, 0.7) == 0
+    @test a == before
+end
 end
