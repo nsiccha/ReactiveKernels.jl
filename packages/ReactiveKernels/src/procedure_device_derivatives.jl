@@ -56,7 +56,8 @@ function _slot_derivative(g::ADValueAndGradientKernel)
     _compares(kernel.prepared) === nothing || return _JuliaDerivative(g)
     density = _device_binding(kernel, _for_a_derivative())
     density isa _DeviceKernel && !_calls_derivative(density) || return _JuliaDerivative(g)
-    _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
+    _rule_of_arrays(_rules_in(kernel.prepared), kernel.prepared, Any[map(valtype, collect(Any, inputs(kernel.prepared)))]) === nothing || return _JuliaDerivative(g)
+    _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(_naming_a_rule(density, _rules_in(kernel.prepared))))
 end
 # Enzyme's reverse mode as `DeviceGradient` runs it, without settings.
 _plain_reverse(backend) = false

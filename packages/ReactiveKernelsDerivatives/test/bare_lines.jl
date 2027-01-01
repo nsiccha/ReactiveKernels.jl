@@ -366,6 +366,10 @@ of_an_entry(x) = 1.0
 of_an_entry(x::Float64) = P.Num(x)
 @kernel maps_twice(q::V) = begin; a = map(twice, q); lp = sum(q); end
 @kernel maps_in_place(q::V) = begin; a = map(v -> twice(v), q); lp = sum(q); end
+const Numbers, Lengths = Union{Int,Float64}, Union{Float64,P.Num}
+@kernel dots_of_a_union(q::V) = begin; lp = sum(Numbers.(q)); end
+@kernel dots_of_an_own_union(q::V) = begin; lp = sum(Lengths.(q)); end
+@kernel calls_a_union(q::V) = begin; lp = 2 * Numbers(q[1]); end
 end
 "What `ask()` gives while `package` has the `methods`, each for one of Julia's functions."
 function beside(ask, package, methods...)
@@ -408,6 +412,19 @@ why_not(name) = try Base.invokelatest(gradient_kernel, getglobal(BesideAPackage,
         @test all(contains("may come to a method of yours for `similar`"), with)
     end
 end
+# CategoricalArrays has such a method. Julia has no module for a union, and asking for it stopped the gradient of nearly every kernel with a `MethodError`.
+const FOR_THEIR_UNION = similar => :(Base.similar(x::Vector, ::Type{Union{$(P.Theirs){T},Missing}}, n::Dims) where {T} = Vector{Union{$(P.Theirs){T},Missing}}(undef, n))
+@testset "a method for the type of a union" begin
+    asked() = map(why_not, (:sum_alone, :plate_with_do, :holds_one)), gradient(BesideAPackage.sum_alone, [0.3, 0.8])
+    @test beside(asked, EXTENDS_IT, FOR_THEIR_UNION) == (("taken", "taken", "taken"), (1.1, [1.0, 1.0]))
+    # A union as the callee: taken or refused, and no other error, which `why_not` would throw.
+    @test all(name -> why_not(name) isa String, (:dots_of_a_union, :dots_of_an_own_union, :calls_a_union))
+    # Julia chooses which part of a union comes first. One of the standard library must not hide one of a package.
+    is_read, of_a_library = ReactiveKernelsDerivatives.is_read, Test.FallbackTestSet
+    @test Union{of_a_library,P.Num}.a === Union{of_a_library,P.Theirs{Int}}.a === of_a_library
+    @test all(U -> is_read(Type{U}), (Union{Missing,P.Num}, Union{of_a_library,P.Num}, Union{of_a_library,P.Theirs{Int}}, Union{Missing,Type{P.Num}}))
+    @test !any(U -> is_read(Type{U}), (Union{Int,Float64}, Union{Missing,of_a_library}, VecOrMat))
+end
 # `map(twice, x)` runs `similar(x, Num, dims)`. The kernel is not whole yet where this is asked, and nothing in it shows the `Num`.
 @testset "and where the function of the call gives one, or something that is not known" begin
     D, own, V = ReactiveKernelsDerivatives, BesideAPackage, Vector{Float64}
@@ -444,6 +461,45 @@ end
     @test gradient(BesideAPackage.dots_in32, [0.5, 0.0], Float32[1, 2]) == (1.5, [3.0, 0.0])
     @test beside(() -> why_not(:dots_in32), EXTENDS_IT, made) == "taken"
     @test beside(() -> why_not(:dots_in32), EXTENDS_IT, style, made) != "taken"
+end
+# Julia's own `convert` to a union goes on to the one for `Kept`, which writes into the data that the gradient reads again on the way back.
+# Such a `convert` breaks the rule for authors (docs/src/inputs.md): without `@traceable` or a `!` in its name a function must not write into its arguments.
+# The gradient refuses it where it sees it.
+module ConvertsToAUnion
+using ReactiveKernels
+const V = Vector{Float64}
+struct Kept
+    v::V
+end
+Base.convert(::Type{Kept}, y::V) = (y[1] = 7.0; Kept(y))
+struct Other
+    v::V
+end
+struct Holds
+    k::Kept
+end
+second_of(y) = (k::Union{Nothing,Kept} = y; k.v[2])
+# From Julia 1.12 on the constructor hands `convert` a variable that is a `Kept` or a vector.
+in_its_field(y) = Holds(y).k.v[2]
+one_of_two(y) = (T = y[1] > 0 ? Kept : Other; convert(T, y).v[2])
+@kernel in_a_helper(q::V, y::V) = begin; s = sum(q .* y); c = second_of(y); lp::Float64 = s * c; end
+@kernel in_the_line(q::V, y::V) = begin; s = sum(q .* y); k = convert(Union{Nothing,Kept}, y); lp::Float64 = s * k.v[2]; end
+@kernel in_a_field(q::V, y::V) = begin; s = sum(q .* y); c = in_its_field(y); lp::Float64 = s * c; end
+@kernel to_one_of_two(q::V, y::V) = begin; s = sum(q .* y); c = one_of_two(y); lp::Float64 = s * c; end
+end
+@testset "a conversion to a union that writes into the data gives no wrong slope: $name" for name in (:in_a_helper, :in_the_line, :in_a_field, :to_one_of_two)
+    kernel, q = getglobal(ConvertsToAUnion, name), [0.3, 0.8]
+    slopes = try gradient(kernel, q, [1.0, 2.0])[2] catch e; e isa GradientError ? :refused : rethrow() end
+    @test slopes in (:refused, [2.0, 4.0])
+end
+@testset "a conversion to a union with an own type may write: $f" for f in (convert, getindex)
+    (; Kept, Other, V) = ConvertsToAUnion
+    why(T) = ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(f),T,V})
+    @test why(Type{Union{Nothing,Kept}}) !== nothing
+    @test why(Type{Union{Nothing,Float64}}) === nothing
+    # One of two types.
+    @test why(Union{Type{Kept},Type{Other}}) !== nothing
+    @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
 
 # The callable has the same name as LinearAlgebra.norm, and compares equal to sum.

@@ -14,7 +14,9 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._canonical_locals, .._displaces, .._native_cat_block!, .._native_cat_height_sum, .._native_cat_heights, .._native_cat_heights_equal,
+    .._native_cat_width_sum, .._native_cat_widths, .._native_cat_widths_equal, .._native_hcat_copy!, .._native_hvcat_copy!, .._native_vcat_copy!, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._any_storage_shared, .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -25,6 +27,7 @@ RuntimeGeneratedFunctions.init(@__MODULE__)
 
 include("arena.jl")
 include("products.jl")
+include("joins.jl")
 include("order.jl")
 
 _own(name::Symbol) = GlobalRef(@__MODULE__, name)
@@ -181,7 +184,7 @@ function _device_function(p::Procedure, sliced)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     observed, copied = _observed_inputs(p, own, updated)
-    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
+    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     for (k, c) in enumerate(callees(p))
         reads = _form_reads(c)
@@ -439,8 +442,6 @@ end
 _can_retry(p) = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
-device_callee(c, externals, calls, retry) = device_callee(c, externals)
-
 # Only a processor with a deferred Julia call can restart the item. Keep the
 # individual calls until binding: joining two vector types can hide the type
 # of a mapped function argument. The outer by_value still gets the original
@@ -461,6 +462,9 @@ struct _ProcessorCalls
     occurrences::Vector{_ProcessorCall}
     indices::IdDict{Callee,Vector{Int}}
 end
+# The types of the arguments in each call, for what needs no more of it.
+_types_of(calls) = calls
+_types_of(calls::Vector{_ProcessorCall}) = [call.types for call in calls]
 _calls_of(calls::_ProcessorCalls, c::Callee) = calls.occurrences[calls.indices[c]]
 function _processor_calls(p)
     calls = _ProcessorCalls(_ProcessorCall[], IdDict{Callee,Vector{Int}}())
@@ -547,7 +551,12 @@ function _add_sources!(names, s)
 end
 _with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
-device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
+# `calls` are the types that it is called with (`argument_types`), and `retry` tells whether the item
+# may start again.
+device_callee(c::Callee, externals, calls) = device_callee(c, externals)
+device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, _types_of(calls))
+device_callee(c::Mapped, externals, calls, retry) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls), retry), c.mapped)
+_calls_of_a_slice(c::Mapped, calls) = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
 
 # What a callee calls in turn, as far as this module knows it.
 within(x) = ()
@@ -749,18 +758,30 @@ function _observed_from(seen_by, p, own, updated)
     functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
     positions = IdDict{Procedures.Callee,Any}(c => seen_by(c) for c in callees(p))
     isempty(functions) && all(x -> x !== nothing && isempty(x), values(positions)) && return observed, Set{Symbol}()
+    sources = _sources(p) do s
+        at = positions[s.callee]
+        if at === nothing || any(in(functions), s.inputs)
+            union!(observed, s.inputs)
+        else
+            for i in at
+                push!(observed, s.inputs[i])
+            end
+        end
+    end
+    _follow_sources!(p, observed, sources)
+    # Assigning a shared array to an owned name also copies it (assign!).
+    # A call can return that same array only if the two names have its type.
+    copied = intersect(observed, union(own, updated))
+    _follow_sources!(p, copied, sources; same_type = true)
+    observed, copied
+end
+# The names whose array each name can refer to. `at_call` sees every call.
+function _sources(at_call, p)
     sources = Dict{Symbol,Vector{Symbol}}()
     function visit(steps)
         for s in steps
             if s isa Call
-                at = positions[s.callee]
-                if at === nothing || any(in(functions), s.inputs)
-                    union!(observed, s.inputs)
-                else
-                    for i in at
-                        push!(observed, s.inputs[i])
-                    end
-                end
+                at_call(s)
                 for n in s.outputs
                     append!(get!(Vector{Symbol}, sources, n), s.inputs)
                 end
@@ -773,12 +794,7 @@ function _observed_from(seen_by, p, own, updated)
         end
     end
     visit(p.body)
-    _follow_sources!(p, observed, sources)
-    # Assigning a shared array to an owned name also copies it (assign!).
-    # A call can return that same array only if the two names have its type.
-    copied = intersect(observed, union(own, updated))
-    _follow_sources!(p, copied, sources; same_type = true)
-    observed, copied
+    sources
 end
 function _follow_sources!(p, names, sources; same_type = false)
     pending = collect(names)
@@ -867,6 +883,7 @@ include("bound.jl")
 include("needs.jl")
 include("cut.jl")
 include("julias.jl")
+include("rule_inputs.jl")
 include("single.jl")
 
 end

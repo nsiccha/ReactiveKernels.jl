@@ -48,7 +48,7 @@ On a graphics card, an exception ends only that item with -9. CUDA also prints t
 
 ## Arrays inside a kernel
 
-Kernels use item storage for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
+Kernels use item storage for comprehensions, broadcasts, `vcat`, `hcat`, `[a b; c d]`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
 
 Array failure codes include -2 for an out-of-range index or probability, -3 for incompatible shapes, -4 for a median or quantile of empty data and -8 for a quantile with a NaN entry.
 
