@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.67
+## 0.1.68
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's
   compiler merges such a product with the sum that reads it and rounds once, which gave `NaN`
@@ -12,8 +12,35 @@
   can still differ in the last digit. Other sums are compiled as before. Export a module again
   to have this.
 - **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
-  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 gives
-  the same numbers with the slower solver and a warning. Export it again.
+  check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 or
+  0.1.67 gives the same numbers with the slower solver and a warning. Export it again.
+
+## 0.1.67
+
+- **Fixed:** a write `rows[k] = v` to rows that the kernel computes, such as
+  `rows = map(v -> v .* y, x)`, raises `BoundsError` for an index outside them. Before, the
+  module wrote another row or none. This also holds for `rows[ks] = vs`, `rows[k] .= v`,
+  `rows[k] += v` and `rows[k:k+1] = vs`. Regenerate affected modules.
+- **Fixed:** a write to a range whose length is data, as in `rows[1:k] = vs`, `x[1:k] .= 0` or
+  `add!(view(x, 1:k), c)`, works under `jax.jit`, where it stopped for every `k`, and raises
+  `BoundsError` for an end outside the array. Without `jit`, such an end could write other entries.
+  Columns of a matrix, as in `a[:, 1:k] .= 0`, still have both faults.
+- **Fixed:** fewer rows than places, as in `rows[1:2] = [v]`, raise `DimensionMismatch`. Before, the
+  module repeated the row. A row of another length than the others in such a list stops with a message.
+- **Fixed:** a slice `rows[a:b]` of such rows whose ends are data, as in `rows[1:k]`, works
+  under `jax.jit`, where it stopped for every `k`, and raises `BoundsError` for an end outside
+  the rows. Without `jit`, a negative end read other rows and an end too large was cut off.
+  The module reads as many rows as are stored, also for a small `k`, and in a loop once per step.
+  Slices of rows that a `plate` computes still have both faults.
+- A helper can receive a slice `rows[a:b]` or a gather `rows[ks]` of such rows.
+  Before, the export was refused.
+- **Fixed:** a write to rows that a mask selects, as those of `x[x .> 0]`, failed while JAX
+  traced it, and so did `rows[ks[ks .> 0]]`.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with such a write or slice
+  now has a check, so it needs our JAX fork and refuses other JAX on import. It needs neither
+  if it only writes `rows[1]`, `rows[end]` or each row in a loop over `eachindex(rows)`, or only
+  has slices with fixed ends, as in `rows[2:end]`. `rows[1]` and `rows[end]` need the fork
+  only for a table without rows.
 
 ## 0.1.66
 
