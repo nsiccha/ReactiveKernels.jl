@@ -248,6 +248,8 @@ const ticks = Ref(0)
 const captured_ticks, tick_closure = let n = Ref(0)
     n, x -> (n[] += 1; x)
 end
+global_ticks::Int = 0
+@noinline tick_global(x) = (global global_ticks += 1; x)
 @kernel counted(q::V) = begin
     global_count::Float64 = begin
         z = tick_once(2.0) .* q
@@ -257,9 +259,20 @@ end
         z = tick_closure(2.0) .* q
         children[3][](z)
     end
+    assigned_count::Float64 = begin
+        z = tick_global(2.0) .* q
+        isvec(z) ? sum(z) : -1.0
+    end
 end
 
 @testset "A step that keeps state runs once per item in either order" begin
+    # A global that the function assigns to.
+    p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
+        body = [Call(:out, KernelCallee(counted; want = :assigned_count), (:q,))])
+    one, before = prepare_nonallocating(p), global_ticks
+    for i in 1:2
+        @test one(Q[:, 1]) == 10.0 && global_ticks == before + i
+    end
     for (want, count) in ((:global_count, ticks), (:closure_count, captured_ticks))
         p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
             body = [Call(:out, KernelCallee(counted; want), (:q,))])
@@ -389,6 +402,37 @@ end
     ticks[] += 1
     y
 end
+# These write to nothing but what they make, in Julia's lowered code also a `Core.Box` for `s`.
+function chosen_entries(x, k)
+    if k == 1
+        s = 2.0
+    else
+        throw(ArgumentError("no such case"))
+    end
+    y = zeros(2)
+    for j in 1:2
+        y[j] = sum([v * s * j for v in x])
+    end
+    y
+end
+function stacked_entries(x::Vector{T}, n) where {T}
+    w = [T(2) * v for v in x]
+    @inbounds for k in 1:n
+        w[k] += k
+    end
+    y = stack([v, v * n] for v in w)
+    y[1, 1] = sum([begin z = zeros(T, 2); z[1] = v; sum(z) end for v in w])
+    y .*= 2
+    y
+end
+# And these to something else: in the function of a comprehension, to the argument or a row of
+# it, to what a function gives back, and to a global. The last one draws.
+counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
+counted_deeper(x) = (y = [sum([tick_once(v) for _ in 1:2]) for v in x]; y[1] += 1; y)
+in_argument(x) = (y = zeros(Float64, 2); x .+= 1; y[1] = 1.0; y)
+first_row(rows, n) = (y = zeros(Float64, n); rows[1][1] = 2.0; y[1] = 1.0; y)
+same_array(x) = (y = identity(x); y[1] = Float64(2); y)
+draws(n) = (y = zeros(Float64, n); y[1] = rand(); y)
 const type_query = Core.Typeof
 real_query(x) = type_query(x) === V
 only_vector(x::V) = real_query(x)
@@ -405,6 +449,10 @@ end
     @test writes(supplied_constructor)
     @test writes(separate_declaration)
     @test writes(counted_entries)
+    @test !writes(chosen_entries) && !writes(stacked_entries)
+    for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand())
+        @test writes(f)
+    end
     @test R._lowered_asks(real_query, IdDict{Any,Any}())
     @test R._lowered_asks(only_vector, IdDict{Any,Any}())
     for (want, expected) in ((:made, 1.0), (:original, -1.0), (:counted, 1.0))
