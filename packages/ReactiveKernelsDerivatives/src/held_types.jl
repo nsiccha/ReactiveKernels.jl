@@ -203,7 +203,7 @@ Two equal types are the same thing, but for one that says `Matrix` or `LowerTria
 """
 function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     # These give a type, as `typeof` does. What reads that is asked on its own.
-    fieldcount(A) > 0 && (signature_function(A) === Core.Compiler.return_type || fieldtype(A, 1) in (Type{UnionAll}, Type{TypeVar})) && return false
+    fieldcount(A) > 0 && (signature_function(A) === Core.Compiler.return_type || Base.isType(fieldtype(A, 1)) && named_type(fieldtype(A, 1)) in (UnionAll, TypeVar)) && return false
     known = all(is_known, fieldtypes(A)) && all(is_known, fieldtypes(B))
     same = A == B && !any(is_one_of_several, fieldtypes(A))
     same && known && !(halves && any(T -> has_a_half(T), fieldtypes(A))) && return false
