@@ -620,6 +620,47 @@ function _given_values(p::Plan, values, recipes)
     given
 end
 
+# The entry of a called kernel, `identity` of its result (`_partial_call_marks!`), where the
+# arguments are bound data too: it checks them first. The plan around a scan has no check of
+# a call in the step. One that throws goes back into the step, as any part does, and the step
+# checks there: a scan without a step does not throw.
+struct _CheckedEntry{F}
+    check::F
+end
+@inline (op::_CheckedEntry)(result, arguments::Vararg{Any,N}) where {N} =
+    (_input_check(op.check, arguments...); result)
+_calls_others(op::_CheckedEntry, source) = false
+# The calls of `p` that are checked, by their entry. The declared types can prove a call,
+# which then has no check.
+function _checked_calls(p::Plan)
+    g = p.graph
+    _dict_from(Dict{ValueId,InputCheck}, (canon_id(g, c.input) => c for c in p.checks
+        if c.f isa _AuthoredCallCheck && !_call_check_proven(g, InputCheck[c], 1, Dict(), (true,))))
+end
+# The recipes that are the entry of such a call ahead of one of its arguments.
+function _early_entries(p::Plan, calls)
+    isempty(calls) && return Int[]
+    id(v) = canon_id(p.graph, v.id)
+    last = _dict_from(Dict{ValueId,Int}, (id(v) => k for (k, q) in enumerate(p.recipes) for v in q.outputs))
+    Int[q.id for (k, q) in enumerate(p.recipes) if q.op === identity && haskey(calls, id(only(q.outputs))) &&
+        _any_of(a -> a isa Value && get(last, id(a), 0) > k, calls[id(only(q.outputs))].args)]
+end
+# The recipes `prefix` of the plan `p`, which read `data` alone, with such entries of `calls`.
+function _checked_entries(p::Plan, prefix::Vector{Recipe}, data::Set{ValueId}, calls)
+    isempty(calls) && return prefix
+    g = p.graph
+    known = copy(data)
+    map(prefix) do q
+        id = canon_id(g, only(q.outputs).id)
+        c = q.op === identity ? get(calls, id, nothing) : nothing
+        checked = c !== nothing && _check_given(g, c, known)
+        push!(known, id)
+        checked || return q
+        Recipe(q.id, (q.inputs..., c.args...), q.outputs, _CheckedEntry(_program_check(c.f)),
+               q.cost, nothing, false, _NoKernelSource())
+    end
+end
+
 # The step of the scan `r` without its work on bound data: the recipes to run before it
 # (`selected`) with their refusal keys, the values it reads of them (`frontier`) and the
 # scan over what is left (`op`). `nothing` where a step has no such work, and for a step
@@ -646,9 +687,16 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
         if key isa Tuple && length(key) == 3 && key[1] === :scan_node && key[2] === r.id))::Set
     inner, speculative = _partial_speculate_recipes(inner, data, excluded, readable, nodes; blocks = true)
     union!(excluded, (q.id for q in inner.recipes if kept(q)))
-    prefix, residual, owned = _partial_split(inner, data, excluded)
-    frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
-                      _partial_constants(inner, owned, residual))
+    calls = _checked_calls(inner)
+    union!(excluded, _early_entries(inner, calls))
+    function divided()
+        prefix, residual, owned = _partial_split(inner, data, excluded)
+        # A call with an argument of the step's own is checked there.
+        _partial_call_marks!(inner, prefix, residual, owned)
+        prefix, residual, filter(v -> !(canon_id(inner.graph, v.id) in data),
+                                 _partial_constants(inner, owned, residual))
+    end
+    prefix, residual, frontier = divided()
     # A value whose storage the step's output may hold stays in the step.
     while !isempty(frontier)
         given = _given_values(inner, frontier, residual)
@@ -656,12 +704,10 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
         for q in prefix
             canon_id(inner.graph, only(q.outputs).id) in given && push!(excluded, q.id)
         end
-        prefix, residual, owned = _partial_split(inner, data, excluded)
-        frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
-                          _partial_constants(inner, owned, residual))
+        prefix, residual, frontier = divided()
     end
     isempty(frontier) && return nothing
-    selected = _partial_frontier_prefix(inner, prefix, frontier)
+    selected = _partial_frontier_prefix(inner, _checked_entries(inner, prefix, data, calls), frontier)
     n, history = length(step.have), _scan_has_history(op)
     have = vcat(inner.have[1:n-history], frontier, inner.have[n-history+1:end])
     kernel = _as_inner_program(_position_cell_kernel, _partial_subplan(inner, have, inner.want, residual), readable)
