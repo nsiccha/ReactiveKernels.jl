@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.534
+## 0.2.536
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
   without an error, where a number holds an array that the number's type does not name,
@@ -57,6 +57,30 @@ are recorded in the git history only.
 - **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
   for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
   `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.535
+
+- **Fixed:** a kernel that makes a list of vectors and calls a helper which fills
+  a new array no longer needs Julia's own arrays because of that helper, so
+  `wgsl_source` gives its shader. Before, it stopped with `a kernel can keep the
+  same vector under several names` if the helper also named a type, as in
+  `floor(Int, x)`. The array can come from `zeros`, `ones`, `fill`, `similar`,
+  `copy`, a dotted expression or `Vector{T}(undef, n)`, also for an `Array` of
+  another rank.
+
+## 0.2.534
+
+- **Fixed** sums of squared differences along one axis,
+  `sum(abs2, X .- m; dims)`, that had become slower with 0.2.510. An `m` of
+  the size of `X`, or with one column, went through the loop for operands
+  that expand. On Julia 1.12 column sums of two 40×40 matrices took 1.7
+  times as long as before 0.2.510. They now read both arrays directly, as
+  with a vector `m`. Results keep Julia's digits.
+  Two things are still slower than before 0.2.510. On Julia 1.12 the sum
+  itself can take about twice as long when `X` has one row or one column and
+  `m` has more. Some gradients through Enzyme take longer, for column sums
+  and for row sums. The cause is in Enzyme: the same gradients written by
+  hand are not slower.
 
 ## 0.2.533
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.70
+
+- **Fixed, wrong values:** a slice with fixed ends of rows that a `plate` computes, as in
+  `z[1:4]` of three rows, raises `BoundsError` for an end outside the rows. Before, the module
+  computed with the rows that there are, also under `jax.jit`. In a plate's cell, `rows[1:4]` of
+  a group with three rows counted the group's padding as a fourth. Regenerate affected modules.
+- **Fixed, wrong values:** a slice whose ends are data, as in `a[1:k]` of prepared rows, `z[1:k]`
+  of a plate's rows, or `A[:, 1:k]` of a matrix, raises `BoundsError` for an end outside the
+  array, and is empty for a stop before its start. Before, a negative stop selected other
+  entries and one too large was cut off. As before, JAX needs such ends as constants, or the
+  module without `jax.jit`. Slices of a vector and of rows from `map` have no such limit.
+- **Changed:** with `runtime_checks = :nan` or `:checkify`, a module with a slice whose ends are
+  data, or with a slice of a group's rows, has a check and so needs our JAX fork. Fixed
+  ends of other rows are checked while JAX traces, which needs no fork.
+- **Fixed:** such a slice with a start or an end that is computed, as in `a[j:k]` or `a[1:k-1]`,
+  works under `jax.jit` where `j` and `k` are constants. Before, JAX stopped.
+
 ## 0.1.69
 
 - On Julia 1.14, `jax_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
