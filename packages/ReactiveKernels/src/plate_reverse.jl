@@ -1743,9 +1743,8 @@ function _pr_quotient_contribution!(out, fc, adj, mutable, a::Symbol, terms, p, 
     state = get!(q.sums, a) do
         temp = _pr_fresh!(fc, :quotient_sum)
         push!(fc.pre, :($temp = (0.0, 0)))
-        push!(fc.post, :(if !iszero(first($temp))
-            $(_pr_bar(a)) += $(GlobalRef(@__MODULE__, :_pr_parts_value))($temp)
-        end))
+        # Also a sum of zero is added: it can carry a tangent (`_pr_scaled`).
+        push!(fc.post, :($(_pr_bar(a)) += $(GlobalRef(@__MODULE__, :_pr_parts_value))($temp)))
         temp
     end
     push!(fc.st.touched, a)
