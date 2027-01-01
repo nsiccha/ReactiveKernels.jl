@@ -142,6 +142,10 @@ most 3.2e-154 (2.3e-19). A parameter that `sigma` is computed from loses that ti
 slope of `sigma` in it. A number of 32 bits that a loop hands from pass to pass, or reads
 from an array, has its slope in 32 bits too, also beside data of 64.
 
+Where a sum `s` that a loop has added up is multiplied by an infinite number or by `NaN`, as in
+`c * s`, an entry of `q` that no pass reads has the slope `NaN` instead of 0. If `c` is known before
+the loop, multiply inside it, `s += c * q[i]`: then `c` reaches only what the passes read.
+
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is when `gradient_kernel` is called. If you
 define the function again, call `gradient_kernel` again too: the old gradient goes on to

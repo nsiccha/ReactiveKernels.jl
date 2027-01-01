@@ -2036,6 +2036,35 @@ end
     end
 end
 
+# The number of passes `n` of the second statement comes out of the first, which adds up `q` too.
+module HandedOn
+using ReactiveKernels
+const V = Vector{Float64}
+for (name, made) in ((:from_entry, :(n = round(Int, q[1]))), (:by_branch, :(n = q[1] > 0 ? 3 : 5)),
+        (:by_passes, :(n = 0; for i in eachindex(q); n += q[i] > 0 ? 1 : 0; end)),
+        (:by_stored_entry, :(ns = zeros(Int, 2); for i in 1:2; ns[i] = round(Int, q[i]); end; n = ns[1])),
+        (:by_data, :(n = 0; for i in eachindex(y); n += y[i] > 0 ? 1 : 0; end)))
+    @eval @kernel $name(q::V, y::V) = begin
+        (n, s) = begin; t = 0.0; for i in eachindex(q); t += q[i]; end; $made; (n, t); end
+        lp::Float64 = begin; u = s; for i in 1:n; u += q[2]; end; u; end
+    end
+end
+@kernel by_stored_array(q::V, y::V) = begin
+    (ns, s) = begin; t = 0.0; a = zeros(Int, 2); for i in 1:2; t += q[i]; a[i] = round(Int, q[i]); end; (a, t); end
+    lp::Float64 = begin; u = s; for i in 1:ns[1]; u += q[2]; end; u; end
+end
+end
+# A multiplier written inside the loop reaches only what the passes read. The documentation of `gradient_kernel` says so.
+@kernel multiplied_inside(q::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}, c::Float64) = begin
+    lp::Float64 = begin; s = 0.0; for i in eachindex(y); s += c * q[g[i]] * y[i]; end; s; end
+end
+@testset "loops: a multiplier inside the loop leaves the entries alone that no pass reads" begin
+    slope = prepare(gradient_kernel(multiplied_inside; active = :q, want = :lp); want = :q_bar)
+    for (c, expected) in ((2.0, [2.0, 0.0, 4.0]), (Inf, [Inf, 0.0, Inf]), (NaN, [NaN, 0.0, NaN]))
+        @test isequal(slope([1.0, 2.0, 3.0], [1.0, 2.0], [1, 3], c), expected)
+    end
+end
+
 @testset "loops: what is refused, and why" begin
     message(kernel, active = :q) = try
         gradient_kernel(kernel; active)
@@ -2051,6 +2080,11 @@ end
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
     @test occursin("number of passes depends", message(LK.size_under_a_dot))
+    # A count that one statement hands to another is followed to what it was made from, and a sum beside it is not.
+    for name in (:from_entry, :by_branch, :by_passes, :by_stored_entry, :by_stored_array)
+        @test occursin("number of passes depends", message(getglobal(HandedOn, name)))
+    end
+    @test message(HandedOn.by_data) == "nothing"
     for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position, LK.similar_by_input)
         @test occursin("number of passes depends", message(kernel))
     end

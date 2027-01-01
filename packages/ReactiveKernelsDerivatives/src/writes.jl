@@ -939,6 +939,8 @@ function call_writes(f, types, given, veiled, T, asked)
     asked.meets === nothing || any(X -> any(P -> can_come_from(X, P), asked.meets.open), types) && met!(asked)
     veiled = Bool[v && leaves_open(X, asked) for (v, X) in zip(veiled, types)]
     any(given) || return false, false, false, leaves_open(T, asked) && makes_veiled(types, given, veiled, asked)
+    # In a kernel's own code the core computes the dots, and asks for the same array.
+    f === native_materialize && return call_writes(Base.materialize, Any[typeof(Base.materialize); types[2:end]], given, veiled, T, asked)
     types[1] <: Core.OpaqueClosure && return not_known(asked, " hands an array it is given to a function that is not known")
     # With the real types Julia picks the methods that run, such as one that a package has for its own array.
     k = isempty(asked.standing) ? nothing : findfirst(k -> k > 1 && (given[k] || !veiled[k]) && stand_in(types[k], asked) != [], eachindex(types))
