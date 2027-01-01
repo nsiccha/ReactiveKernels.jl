@@ -41,12 +41,13 @@ const NEVER = (0, 0, 0)
 @arm_case ba_rows_range (1, 0, 0) NEVER (q::V) n > 0 ? along(q, span(n)) : -q[1]
 @arm_case ba_rows_steps (1, 0, 0) NEVER (q::V) n > 0 ? along(q, steps(n)) : -q[1]
 @arm_case ba_tuple (1, 0, 0) NEVER (q::Float64) n > 0 ? on_line(q, two_numbers(n)) : -q
-# The statement is a branch, and its arms are several statements. Below a live condition they stay.
+# The statement is a branch, and its arms are several statements. Binding does their work below a
+# live condition too, also for a call that does not reach it.
 @arm_case ba_statements (1, 0, 1) NEVER (q::Float64) if n >= 0; r = q * 2; r - costly(n); else; -Inf; end
 @arm_case ba_statements_else (0, 1, 0) NEVER (q::Float64) n >= 0 ? -q : (r = q * 2; r - costly(n))
 @arm_case ba_statements_nested (1, 1, 0) NEVER (q::Float64) if n > 0; r = q * 2; s = q > 100 ? -r : r * costly(n); s + 1; elseif n < 0; r = q - costly(n); r * 2; else; q; end
 @arm_case ba_statements_rows (1, 0, 0) NEVER (q::V) if n > 0; r = q .* costly_rows(n); r .+ 1.0; else; q .+ 1.0; end
-@arm_case ba_statements_live NEVER (1, 1, 1) (q::Float64) if q > 0; r = q * 2; r - costly(n); else; -q; end
+@arm_case ba_statements_live (1, 1, 1) NEVER (q::Float64) if q > 0; r = q * 2; r - costly(n); else; -q; end
 # It stands in a block.
 @arm_case bl_arm (1, 0, 0) NEVER (q::Float64) let r = q; if n > 0; r = r * costly(n); end; r end
 @arm_case bl_else (0, 1, 1) NEVER (q::Float64) let r = q; if n > 0; r = -r; else; r = r * costly(n); end; r end
@@ -72,8 +73,8 @@ const NEVER = (0, 0, 0)
 @arm_case bl_and (1, 0, 0) NEVER (q::Float64) let r = q; if n > 0 && n != 4; r = r * costly(n); end; r end
 @arm_case bl_or (1, 1, 0) NEVER (q::Float64) let r = q; if n < 0 || n > 2; r = r * costly(n); end; r end
 @arm_case bl_not (0, 1, 1) NEVER (q::Float64) let r = q; if !(n > 0); r = r * costly(n); end; r end
-# A condition with a part of its own, which the arm reads too.
-@arm_case bl_part_above (1, 1, 1) NEVER (q::Float64) let r = q; if costly(n) > 1; r = r * costly(n); end; r end
+# The condition is one part as a whole, so the arm that reads the same call has it computed again.
+@arm_case bl_part_above (2, 1, 1) NEVER (q::Float64) let r = q; if costly(n) > 1; r = r * costly(n); end; r end
 # These stay in their arm: a live value in the condition, a name with a value that is no data, a
 # call for its effect alone.
 @arm_case bl_mixed NEVER (1, 0, 0) (q::Float64) let r = q; if n > 0 && q > 0; r = r * costly(n); end; r end
@@ -375,8 +376,9 @@ function capturing()
     @kernel in_kernel(q::Float64, n::Int) = begin y = n >= 0 ? counted_part(q * offset.a[1], n) : -q end
     @kernel generator(q::Float64, n::Int) = begin y = n >= 0 ? sum(q * k * offset.a[1] for k in 1:3) - costly(n) : -q end
     @kernel bound_generator(q::Float64, n::Int) = begin y = n >= 0 ? q - sum(costly(n) * k for k in 1:3) : -q end
-    @kernel writes(q::V, n::Int) = begin y = n >= 0 ? sum(raise!(q)) - costly(n) : sum(q) end
-    (; in_arm, in_condition, in_nested, in_sequence, in_block, in_kernel, generator, bound_generator, writes)
+    @kernel writes(q::V, n::Int) = begin y = n >= 0 ? sum(raise!(Base.copy(q))) - costly(n) : sum(q) end
+    @kernel writes_bound(q::V, n::Int) = begin y = n >= 0 ? q[1] * sum(raise!(costly_rows(n))) : sum(q) end
+    (; in_arm, in_condition, in_nested, in_sequence, in_block, in_kernel, generator, bound_generator, writes, writes_bound)
 end
 @testset "the source of a branch, $(prepared)" for prepared in (prepare, prepare_nonallocating)
     kernels, c = capturing(), log(4.0)
@@ -395,6 +397,10 @@ end
     q = [1.0, 2.0, 3.0]
     @test prepared(kernels.writes; bound = (; n = 3))(q) ≈ 7.5 - c rtol = 1e-14
     @test q == [1.0, 2.0, 3.0]
+    # The captured function writes into an array from bound data: each call starts from the same one.
+    taken = prepared(kernels.writes_bound; bound = (; n = 3))
+    @test taken(q) == 19.5
+    @test taken(q) == 19.5
 end
 @testset "the captured locals of a branch" begin
     kernels = capturing()
@@ -429,11 +435,12 @@ end
         @test_throws MethodError call(1.3)
         @test prepared(ba_calls_results; want, bound = (; n = -1))(1.3) == (-1.3, -1.0)
     end
-    # The arm that calls a kernel keeps its plan, so the other one keeps its work.
+    # Each arm is divided by itself: the one that calls a kernel keeps its plan, and binding does the
+    # work of the other one.
     for (n, value) in ((3, 2.6 - costly(4)), (-1, 2.6 - costly(-1)))
         COUNTED[] = 0
         call = prepared(ba_calls_beside; bound = (; n))
-        @test COUNTED[] == 0
+        @test COUNTED[] == (n < 0)
         @test any(r -> r.op isa ReactiveKernels._KernelSourceOp && ReactiveKernels._plate_branch_has_graph(r.op.f), call.plan.recipes)
         @test call(1.3, 4) == value
         @test COUNTED[] == 1
