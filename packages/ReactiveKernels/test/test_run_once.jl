@@ -100,6 +100,25 @@ end
     v = flag ? sqrt.(x) : abs.(x)
     total::Float64 = sum(v)
 end
+@kernel first_pair(x) = begin
+    value::Int = begin
+        s = 0
+        for t in x
+            s = t[1] + t[2]
+            break
+        end
+        s
+    end
+    return value
+end
+
+# HasLength promises a length, but reading it can have an effect.
+struct OnePair
+    queries::Base.RefValue{Int}
+end
+Base.length(it::OnePair) = (it.queries[] += 1; 1)
+Base.iterate(::OnePair) = ((1, 1), nothing)
+Base.iterate(::OnePair, ::Nothing) = nothing
 
 X = collect(range(0.1, 2.0; length = 17))
 Y = cos.(X)
@@ -255,6 +274,42 @@ end
     @test RK._loop_operations(:(function (x) for i in x, j in x; f(i, j); end end)) === nothing
     @test RK._loop_operations(:(function (x) for i in x; for j in x; f(i, j); end; end end)) === nothing
     @test RK._loop_operations(:(function (x) y = g(x); for i in y; f(i); end end)) === nothing
+end
+
+@testset "a loop can stop before its iterator's length matters" begin
+    small = Iterators.product(1:3, 1:2)
+    huge = Iterators.product(1:typemax(Int), 1:2)
+    @test typeof(small) === typeof(huge)
+    k = prepare(first_pair)
+    @test interpreted(k)
+    pair = OnePair(Ref(0))
+    for (it, expected) in ((small, 2), (huge, 2), (pair, 2), (Iterators.product(1:0, 1:2), 0))
+        @test once(k, it) === k(it) === expected
+    end
+    @test pair.queries[] == 0
+
+    plate = RK._once_plate(RK._PlateProgram(:(function (x, f)
+        for t in x
+            f(t)
+            break
+        end
+        nothing
+    end)))
+    @test Base.invokelatest(plate, small, identity) === nothing
+    @test !compiled(plate.compiled)
+    @test Base.invokelatest(plate, huge, identity) === nothing
+    @test compiled(plate.compiled)
+    # Even a representable length can overflow when weighted by the body cost.
+    @test RK._run_once(plate.operations, 1:typemax(Int), identity) > RK._ONCE_OPERATIONS
+
+    # An overflow in the body itself must reach the caller without a retry.
+    calls = Ref(0)
+    fail = t -> (calls[] += 1; throw(OverflowError("body")))
+    for it in (small, huge)
+        calls[] = 0
+        @test_throws OverflowError("body") Base.invokelatest(plate, it, fail)
+        @test calls[] == 1
+    end
 end
 
 @testset "the errors of an ordinary call" begin
