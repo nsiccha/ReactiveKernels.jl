@@ -278,6 +278,14 @@ end
 end
 ReactiveKernels.input_check!(js_bound_window, :x, js_check_size, :x, :n)
 
+# One bound count selects an arm. In the other one a placeholder stands for what preparation
+# would compute, for rows an empty array.
+@kernel js_bound_arm(x::Vector{Float64}, n::Int) = begin
+    rows = n > 0 ? x .* exp.([0.1 * n, 0.2 * n, 0.3 * n]) : x .+ 1.0
+    scale = n >= 0 ? x[1] * log(n + 2.0) : -x[1]
+    return (rows, scale)
+end
+
 # Vector literals and concatenation (RKPPL's affine coefficients are `vcat([e])`).
 @kernel js_literals(x, a, b) = begin
     v = vcat([a, b], x, a)
@@ -486,6 +494,15 @@ end
             check_against(native, source, :calls, [(c[1], 0.5) for c in CASES])
         else
             @test_skip "no node on the PATH"
+        end
+    end
+
+    @testset "a bound count that selects an arm" begin
+        for n in (3, -1)
+            native = prepare(js_bound_arm; bound = (; n))
+            source = ReactiveKernels.js_source(native; name = :arms)
+            NODE ? check_against(native, source, :arms, [([1.0, 2.0, 3.0],), ([-0.5, 0.0, 2.0],)]) :
+                @test_skip "no node on the PATH"
         end
     end
 

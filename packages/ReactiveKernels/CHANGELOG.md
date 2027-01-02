@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.549
+## 0.2.550
 
 - For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
   now raise Julia's error for negating a tuple. Use `.-` to negate each
@@ -51,6 +51,101 @@ are recorded in the git history only.
   at −800. A pointwise plate taking `log` of each such probability keeps
   that tail in both preparations. With `simplify=false`, both expressions
   still take the log of the rounded zero and return `-Inf`.
+
+## 0.2.549
+
+- A callable of yours with its own `==` or `hash` no longer changes what a
+  kernel computes. ReactiveKernels now recognizes functions by identity
+  (`===`). Before, a callable that claims to be equal to another function could
+  be taken for it, and the kernel returned a wrong number without an error:
+  - in a kernel called inside another kernel, two calls on the same input
+    became one call if their callables claim to be equal;
+  - with bound data and a spread for each row, a callable equal to `*` was
+    computed as `*`;
+  - in a kernel made by `plate_cell`, a helper that calls a callable equal to
+    `zeros` or `axes` read the wrong row;
+  - in `data_split`, rows that repeat in a data table were stored once behind a
+    callable equal to `transpose`, `adjoint` or `hcat`, also where that callable
+    does not treat each row by itself.
+- `prepare_nonallocating` no longer stops with “TypeError: in Type, in
+  parameter” for a callable that holds state and claims to be equal to a
+  function such as `abs`.
+- Two separate objects with equal content now count as two callables if their
+  type defines `==` itself: a called kernel calls both, where it used to call
+  one. Use the same object in both places to keep one call.
+- **Breaking:** `merge` now refuses two kernels that define one name by
+  callables that are equal only by such an `==`. It used to keep one
+  definition and ignore the other, so the result could be wrong without an
+  error. Use the same object in both, or choose one with
+  `replace = (:name,)`.
+
+- **A logarithm in a dotted term no longer costs extra passes.** With
+  MutatingFunctions loaded, `prepare_nonallocating` runs elementwise steps and
+  their sums in one loop, but a `log` or `log1p` inside a term, as in
+  `sum(-0.5 .* z .^ 2 .- log.(s))`, kept the whole term out of it. Now that call
+  alone fills an array in a loop of its own, and the rest of the term joins, if
+  there is another step or a sum to join. A term with an `exp` stays whole, as
+  before. An empty term still takes no logarithm. If several steps of one loop
+  are wrong, the first one written still throws. A statement that stands between
+  two such steps can now throw before both, as it already could beside steps
+  without a logarithm. The total of such a term now adds in the order of the loop,
+  so its last digit can change.
+
+- **A typed local of another float type makes no new array at each call.** With
+  MutatingFunctions loaded, `p::Vector{Float32} = x + w` of `Float64` entries, or
+  `p::Vector{Float32} = x .* w .+ 1`, now fills an array that
+  `prepare_nonallocating` uses again, in one loop with the steps and sums beside it.
+  This holds between `Float16`, `Float32` and `Float64`. The values are the same; a
+  sum beside it can differ in its last digit. If the kernel returns `p`, the next
+  call writes over it, as over its other arrays: `copy` it to keep it. Other
+  conversions, such as to `Vector{Int}` or to an author's array type, stay as they
+  were.
+
+- With bound data in which rows repeat, a kernel that returns its fitted
+  values, such as `mu = exp.(a .+ b .* x)`, and also sums over them now
+  computes them once. The sum reads one row of `mu` for each distinct row of
+  the data. It used to compute those rows a second time.
+  Values that take only sums and products, such as `mu = a .+ b .* x`, are
+  computed again as before: for the value, that takes less time than the read.
+
+- In a native `for i in eachindex(y)` loop, `prepare(...; bound=(; y))`
+  can compute terms such as `log(y[i])` once and keep them in an array.
+  This also applies to loops in generated gradients. A term such as
+  `sum(y)` needs only one number. A term that throws at binding, or that a
+  parameter guards inside the loop, stays in the loop. The last digits of
+  a sum can change with the order of addition.
+  Bind again after changing an observation. A prepared loop can still
+  read the old numbers and throws `DimensionMismatch` if its range no
+  longer matches the stored array. The change does not extend to
+  `data_split` or exported JAX, C++ and JavaScript programs.
+- Outside a plate and the step of a scan, `prepare(...; bound)` also computes
+  once what an arm of a branch reads from bound data alone when the branch's
+  outermost condition reads bound data alone. With one bound count, a Poisson
+  density and its generated slope no longer compute the log factorial in every
+  call. The values are unchanged. Preparation runs nothing from an arm that a
+  condition on bound data excludes. Below a further condition that reads a live
+  value or throws, it can run work that no call reaches. An error there is
+  discarded, and a call that gets to it throws as before. If an arm calls a
+  kernel with a computed argument, such as `part(exp(q), n)`, preparation takes
+  out only whole statements of that kernel that read bound data alone.
+- Where preparation takes a value out of an arm of such a branch, whose
+  outermost condition reads bound data alone, it also asks the conditions on
+  bound data above that value once, or again if something in an arm throws, and
+  a call reads the answers instead of asking. An author sees this if a
+  condition has an effect, such as a counter or a print, or reads something
+  that changes after binding, such as a global `Ref`: a call keeps to the arm
+  chosen at binding until the data is bound again. A condition in a block that
+  calls a function already worked this way.
+- **Fixed** errors that `on_error = :ignore` should have left out. With bound
+  data, a call still threw those of a statement such as `y = n * checked(x)`,
+  with a `@traceable` function `checked`, and those of a block.
+- A range or a tuple that stands for a computation no call reads is now zero.
+  It was uninitialized memory, which an exported program could hold as a
+  constant.
+- **Fixed, wrong result:** a kernel called in the step of a `scan` with bound
+  data, or in a batched call (`vectorize`), did not check its arguments if its
+  result was computed ahead. A wrong argument gave a number. It throws a
+  `MethodError` again.
 
 ## 0.2.548
 

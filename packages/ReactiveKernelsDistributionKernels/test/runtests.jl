@@ -66,6 +66,7 @@ const FILES = [
     "test_flatppl_law.jl",
     "test_law_docs.jl",
     "test_shared_log_scale.jl",
+    "test_bound_counts.jl",
     "test_bound_with_both_coordinates.jl",
     "test_beta_binomial_logrising.jl",
     "test_gamma_increments.jl",

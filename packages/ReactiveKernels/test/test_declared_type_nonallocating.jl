@@ -1,5 +1,6 @@
 module DeclaredTypeNonallocatingTests
 using ReactiveKernels, MutatingFunctions, Test
+include(joinpath(@__DIR__, "fixtures", "kept_bytes.jl"))
 
 @kernel scalar_local(x) = begin
     y::Float64 = x
@@ -497,6 +498,149 @@ _converted_bytes(k::K, args::Vararg{Any,N}) where {K,N} = (k(args...); k(args...
     @test result !== u && (result[1] = 9.0; u[2] === 2.0)
 end
 
+# A declaration that changes one float type into another fills an array that is used
+# again, in the loop of the steps and sums beside it.
+const _Singles, _Doubles = Vector{Float32}, Vector{Float64}
+_float_conversions = Any[]
+@kernel _float_step(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x + w
+    r = (sum(x .* w), p)
+end
+push!(_float_conversions, (_float_step, (x, w) -> (sum(x .* w), _Singles(x + w))))
+@kernel _float_dotted(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x .* w .+ 1
+    r = (sum(p), p)
+end
+push!(_float_conversions, (_float_dotted, (x, w) -> (p = _Singles(x .* w .+ 1); (sum(p), p))))
+@kernel _float_two(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x - w
+    q::_Singles = 2 .* x .+ w
+    r = (p, q)
+end
+push!(_float_conversions, (_float_two, (x, w) -> (_Singles(x - w), _Singles(2 .* x .+ w))))
+@kernel _float_back(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x
+    q::_Doubles = p
+    r = (q .+ w, p)
+end
+push!(_float_conversions, (_float_back, (x, w) -> (_Doubles(_Singles(x)) .+ w, _Singles(x))))
+@kernel _float_half(x::_Doubles, w::_Doubles) = begin
+    p::Vector{Float16} = x .* w
+    q::_Doubles = p
+    r = (q .+ w, p)
+end
+push!(_float_conversions, (_float_half, (x, w) -> (p = Vector{Float16}(x .* w); (_Doubles(p) .+ w, p))))
+@kernel _float_matrix(x::_Doubles, w::_Doubles) = begin
+    A = x .* w'
+    B = x .+ w'
+    P::Matrix{Float32} = A + B
+    r = (sum(P), P)
+end
+push!(_float_conversions, (_float_matrix, (x, w) -> (P = Matrix{Float32}(x .* w' + (x .+ w')); (sum(P), P))))
+# The cells of a plate read the converted entries, of arithmetic and of a logarithm.
+@kernel _float_cells(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = x .* w .+ 1
+    terms = plate(p, w) do a, b
+        a * b
+    end
+    r::Float64 = sum(terms)
+end
+push!(_float_conversions, (_float_cells, (x, w) -> sum(_Singles(x .* w .+ 1) .* w)))
+@kernel _float_log_cells(x::_Doubles, w::_Doubles) = begin
+    p::_Singles = log.(x) .+ 1
+    terms = plate(p, w) do a, b
+        a * b
+    end
+    r = (sum(terms), p)
+end
+push!(_float_conversions, (_float_log_cells, (x, w) -> (p = _Singles(log.(x) .+ 1); (sum(p .* w), p))))
+# Cells read the converted entries and those before the conversion.
+@kernel _float_both_cells(x::_Doubles, w::_Doubles) = begin
+    u = x .* w .+ 1
+    p::_Singles = u
+    terms = plate(p, u) do a, b
+        a - b
+    end
+    r = (sum(terms), p)
+end
+# These stay Julia's: whole numbers can throw, and a name with two values has two arrays.
+@kernel _whole_step(x::_Doubles, w::_Doubles) = begin
+    p::Vector{Int} = x + w
+    r = (sum(p), p)
+end
+@kernel _float_twice(x::_Doubles, w::_Doubles, again::Bool) = begin
+    r = begin
+        local p::_Singles = x .* w .+ 1
+        first_value = p
+        again && (p = x - w)
+        (first_value, p)
+    end
+end
+# The kernel's last result comes back as an argument, which a later step reads too.
+@kernel _float_given(x::_Doubles, w::_Singles) = begin
+    p::_Singles = x .+ w
+    q = p .* w
+    r = (p, q, sum(q))
+end
+_same_floats(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(_same_floats, a, b))
+_same_floats(a::AbstractArray, b::AbstractArray) = typeof(a) === typeof(b) && a == b
+_same_floats(a::T, b::T) where {T<:AbstractFloat} = isapprox(a, b; rtol = 1e3eps(T))
+_same_floats(a, b) = a === b
+@testset "nonallocating: a typed local of another float type is filled again" begin
+    points(n) = (Float64[sin(3.0i) + 2 for i in 1:n], Float64[cos(7.0i) for i in 1:n])
+    for (spec, plain) in _float_conversions
+        k = prepare_nonallocating(spec, points(4)...; want = :r)
+        for n in (4, 300, 4, 1, 0)
+            x, w = points(n)
+            @test _same_floats(k(x, w), plain(x, w))
+            @test _same_floats(k(2 .* x, w), plain(2 .* x, w))
+        end
+        @test kept_bytes(k, points(300)...) == 0
+        # There a column and a row make a matrix of any two lengths.
+        spec === _float_matrix || @test_throws DimensionMismatch k(ones(3), ones(2))
+        spec in (_float_matrix, _float_cells, _float_log_cells) ||
+            @test count("_joined_run!", string(code_expr(k))) == 1
+    end
+    k = prepare_nonallocating(_float_both_cells, points(4)...; want = :r)
+    for (x, w) in (points(4), points(300), points(1), points(0))
+        u = x .* w .+ 1
+        rounded = _Singles(u)
+        total, p = k(x, w)
+        @test isapprox(total, sum(rounded .- u); atol = 1e-12) && _same_floats(p, rounded)
+    end
+    @test_throws DimensionMismatch k(ones(3), ones(2))
+    k = prepare_nonallocating(_whole_step, [1.0], [2.0]; want = :r)
+    @test _same_floats(k([1.0, 2.0], [3.0, 4.0]), (10, [4, 6]))
+    @test_throws InexactError k([1.0, 2.0], [3.0, 4.5])
+    k = prepare_nonallocating(_float_twice, points(4)..., true; want = :r)
+    x, w = points(4)
+    @test _same_floats(k(x, w, true), (_Singles(x .* w .+ 1), _Singles(x - w)))
+    @test _same_floats(k(x, w, false), (_Singles(x .* w .+ 1), _Singles(x .* w .+ 1)))
+    k = prepare_nonallocating(_float_given, x, _Singles(w); want = :r)
+    p = first(k(x, _Singles(w)))
+    given = copy(p)
+    expected = _Singles(x .+ given)
+    @test _same_floats(k(x, p), (expected, expected .* given, sum(expected .* given)))
+end
+
+# Joining two steps in a writer needs the MutatingFunctions extension.
+@kernel rounded_then_shifted(x) = begin
+    a = Float32.(x .* x)
+    y = a .+ 1
+end
+@testset "a step that converts between float types" begin
+    a = [0.1, -2.3, 4.7]
+    write! = prepare_into(rounded_then_shifted, a; want = :y)
+    @test writes_directly(write!)
+    for x in (a, a .+ 1, a), dst in (zeros(Float32, 3), zeros(3))
+        @test write!(dst, x) === dst
+        @test dst == Float32.(x .* x) .+ 1
+    end
+    dst = zeros(Float32, 1000)
+    x = collect(1.0:1000.0)
+    @test kept_bytes(write!, dst, x) == 0
+end
+
 # An author's array types. Each converts with methods of its own, which halve
 # the entries, so a value that skips the conversion is wrong by a factor. Only
 # one of them has a method for arrays other than the `Vector` Julia passes, and
@@ -609,6 +753,18 @@ end
 @_author_case _integer_sum(x::Vector{Float64}, A::Matrix{Float64}) = begin
     p::Vector{Int} = round.(x .* 4)
     y = sum(p .+ 1)
+end
+# A logarithm in the assigned expression runs ahead of the loop that the rest of it
+# joins, here with `z`. The array of that loop is then converted.
+@_author_case _author_joined_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = x .* x
+    p::_Halved = 2 .* x .- log.(x .+ 3)
+    y = sum(p) + sum(z)
+end
+@_author_case _single_joined_log(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    z = x .* x
+    p::Vector{Float32} = 2 .* x .- log.(x .+ 3)
+    y = sum(p) + sum(z)
 end
 # A call of plain names, such as `x + z` or `cumsum(z)`, is written under the declared
 # name itself (`p = step`), anything composed under a name of its own first. A sum that
@@ -725,6 +881,10 @@ end
                 @test y ≈ expected rtol = 8eps(float(eltype(expected)))
             end
         end
+    end
+    for kernel in (_author_joined_log, _single_joined_log)
+        k = prepare_nonallocating(kernel, first(inputs), A)
+        @test count("_joined_run!", string(code_expr(k))) == 2
     end
     # Sums and elementwise steps over an ordinary array join after its conversion.
     for kernel in (_same_plus, _wide_plus, _single_scan)

@@ -93,7 +93,13 @@ Base.hash(::_PCUncomparable, ::UInt) = error("hashed")
     @test !_PC._identical_in(_PCUncomparable([1]), Any[_PCUncomparable([1])])
     held = _PCUncomparable([2])
     @test _PC._identical_in(held, Any[sin, held])
-    @test _pc_versions(_PC._identical_in) == 1
+    @test _pc_versions(which(_PC._identical_in, (Any, Vector{Any}))) == 1
+    # Tuple length and element types vary between call sites. They share one
+    # compiled method, separate from the one for the vectors above.
+    @test _PC._identical_in(held, (sin, held))
+    @test !_PC._identical_in(_PCUncomparable([2]), (held,))
+    @test _PC._identical_in(Float64, (length, Float64, size))
+    @test _pc_versions(which(_PC._identical_in, (Any, Tuple))) == 1
 end
 
 @testset "a shape key is hashed and compared by one walk" begin

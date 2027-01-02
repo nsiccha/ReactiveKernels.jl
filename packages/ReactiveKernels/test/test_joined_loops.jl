@@ -6,6 +6,7 @@ using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot, I
 using ReactiveKernels.LogExpFunctions: logistic, loglogistic
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
+include(joinpath(@__DIR__, "fixtures", "kept_bytes.jl"))
 
 @kernel joined_density(q::Vector{Float64}, y::Vector{Float64}) = begin
     z = (y .- q[1]) .* q[2]
@@ -199,11 +200,89 @@ end
     z = a + h * I
     lp::Float64 = sum(abs2, z) + sum(z .* 2)
 end
+# A logarithm in a step: of data, of a step of the loop before, and of matrices.
+@kernel joined_logs(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
+    z = (y .- q[1]) ./ s
+    lp::Float64 = sum(-0.5 .* z .^ 2 .- log.(s)) + q[2] * sum(z)
+end
+@kernel joined_log_of_step(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = (y .- q[1]) .* q[2]
+    lp::Float64 = sum(z .* y .- log1p.(z .^ 2)) + sum(abs2, z)
+end
+@kernel joined_logs_stored(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
+    rows = (y .- q[1]) .^ 2 .- log.(s .+ q[2])
+    lp::Float64 = 2 * sum(rows) + rows[1]
+end
+@kernel joined_matrix_logs(q::Vector{Float64}, X::Matrix{Float64}, S::Matrix{Float64}) = begin
+    Z = (X .- q[1]) ./ S
+    lp::Float64 = sum(-0.5 .* Z .^ 2 .- log.(S)) + q[2] * sum(Z)
+end
+# Steps that stay whole: an `exp`, a function of the author, and one that no other step or sum joins.
+@kernel joined_exp_of_step(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = y .* q[1] .+ q[2]
+    lp::Float64 = sum(z .* y .- exp.(z)) + sum(abs2, z)
+end
+own_log(x) = log(x)
+@kernel joined_own_log(y::Vector{Float64}, s::Vector{Float64}) = begin
+    lp::Float64 = sum(y .- own_log.(s)) + sum(abs2, y)
+end
+@kernel joined_log_alone(y::Vector{Float64}, s::Vector{Float64}) = begin
+    rows::Vector{Float64} = y .- log.(s)
+end
+@kernel joined_log_beside(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    rows::Vector{Float64} = y .- log.(s)
+    lp::Float64 = sum(abs2, w) + sum(w)
+    out = (rows, lp)
+end
+# A value without fields whose author gave it a broadcast of its own, which reverses.
+struct TurningStyle <: Base.Broadcast.AbstractArrayStyle{1} end
+TurningStyle(::Val{1}) = TurningStyle()
+struct Turning end
+const TURNING = Turning()
+Base.:*(x::Float64, ::Turning) = 2x
+Base.:-(::Turning, x::Float64) = 2 - x
+Base.broadcastable(t::Turning) = t
+Base.axes(::Turning) = ()
+Base.ndims(::Type{Turning}) = 0
+Base.getindex(t::Turning, I...) = t
+Base.Broadcast.BroadcastStyle(::Type{Turning}) = TurningStyle()
+Base.similar(bc::Base.Broadcast.Broadcasted{TurningStyle}, ::Type{T}) where {T} = Vector{T}(undef, length(bc))
+Base.copy(bc::Base.Broadcast.Broadcasted{TurningStyle}) = [bc[i] for i in reverse(eachindex(bc))]
+Base.copyto!(d::Vector{Float64}, bc::Base.Broadcast.Broadcasted{TurningStyle}) = copyto!(d, copy(bc))
+@kernel joined_log_turned(y::Vector{Float64}, s::Vector{Float64}) = begin
+    a = y .* TURNING .- log.(s)
+    lp::Float64 = sum(a .* y) + sum(a)
+end
+@kernel joined_turned_log(y::Vector{Float64}, s::Vector{Float64}) = begin
+    a = TURNING .- log.(s)
+    lp::Float64 = sum(a .* y) + sum(a)
+end
+@kernel joined_log_irrational(y::Vector{Float64}, s::Vector{Float64}) = begin
+    lp::Float64 = sum(π .* y .- log.(s ./ ℯ)) + sum(y)
+end
+# Two steps that may each throw, an undotted sum, and a division by an exponential.
+@kernel joined_two_errors(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    a = 2 .* y .- log.(s)
+    b = a .+ y .* w
+    lp::Float64 = sum(a) + sum(b)
+end
+@kernel joined_two_errors_turned(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    b = y .* w
+    a = b .- log.(s)
+    lp::Float64 = sum(a) + sum(b)
+end
+@kernel joined_log_undotted(y::Vector{Float64}, s::Vector{Float64}, w::Vector{Float64}) = begin
+    lp::Float64 = sum(y + w .* log.(s)) + sum(w)
+end
+@kernel joined_log_divided(y::Vector{Float64}, s::Vector{Float64}, t::Float64) = begin
+    lp::Float64 = sum(y .- log.(s ./ exp(t))) + sum(abs2, y)
+end
 
 joined_loops(k) = count("_joined_run", string(code_expr(k)))
 close_to(a::Number, b::Number) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
 close_to(a::AbstractVector, b::AbstractVector) = length(a) == length(b) && all(map(close_to, a, b))
 close_to(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(close_to, a, b))
+wavy_matrix(rows, columns) = Float64[sin(3i + 0.7j) for i in 1:rows, j in 1:columns]
 function warm_bytes(f::F, args::Vararg{Any,N}) where {F,N}
     run() = (f(args...); nothing)
     run(); run()
@@ -410,6 +489,96 @@ end
     @test close_to(g, [2.0, 2.0, 2.0])
 end
 
+# A declaration that changes the float type is a step of the loop. The slopes go back
+# through it: with `p = 2q + y` and `t = q .* y + 1`, both rounded to `Float32`.
+@kernel joined_rounded(q::Vector{Float64}, y::Vector{Float64}) = begin
+    u = 2 .* q
+    p::Vector{Float32} = u + y
+    t::Vector{Float32} = q .* y .+ 1
+    lp::Float64 = sum(abs2, p) + sum(t) + sum(q)
+end
+@testset "joined loops: gradients where a declaration changes the float type" begin
+    near(a, b) = isapprox(a, b; rtol = 32eps(Float32))
+    for (q, y) in (([0.1, 1.7, -0.6], [0.25, 1.5, 0.7]), ([0.3], [1.25]))
+        k = prepare_nonallocating(joined_rounded, q, y; want = :lp)
+        @test count("_joined_run!", string(code_expr(k))) == 1
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q, y; active = :q)
+        g = similar(q)
+        for scale in (1.0, -2.0)
+            value, _ = ad_value_and_gradient!(p, g, scale .* q, y)
+            sums = 2scale .* q .+ y
+            @test near(value, sum(abs2, sums) + sum(scale .* q .* y .+ 1) + scale * sum(q))
+            @test near(g, 4 .* sums .+ y .+ 1)
+        end
+    end
+end
+
+# The same where the conversion joins no loop: cells read it, or it follows a running product.
+@kernel rounded_cells(q::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float32} = q .* y .+ 1
+    terms = plate(p, y) do a, b
+        a * b
+    end
+    lp::Float64 = sum(terms)
+end
+@kernel rounded_log_cells(q::Vector{Float64}, y::Vector{Float64}) = begin
+    p::Vector{Float32} = log.(q) .+ 1
+    terms = plate(p, y) do a, b
+        a * b
+    end
+    lp::Float64 = sum(terms)
+end
+@kernel swept_rounded(h::Matrix{Float64}, s::Matrix{Float64}) = begin
+    U = cumprod(1 .- h; dims = 2)
+    P::Matrix{Float32} = U .* s
+    lp::Float64 = sum(abs2, P)
+end
+@kernel swept_converted(h::Matrix{Float64}, s::Matrix{Float64}) = begin
+    U = cumprod(1 .- h; dims = 2)
+    P = Float32.(U .* s)
+    lp::Float64 = sum(abs2, P)
+end
+@testset "joined loops: a conversion between float types after a running product" begin
+    plain(h, s) = Float32.(cumprod(1 .- h; dims = 2) .* s)
+    for kernel in (swept_rounded, swept_converted)
+        h, s = abs.(wavy_matrix(5, 4)) ./ 3, wavy_matrix(5, 4)
+        k = prepare_nonallocating(kernel, h, s; want = :P)
+        for (h, s) in ((h, s), (h[1:2, :], s[1:2, :]), (h[:, 1:1], s[:, 1:1]), (h[1:0, :], s[1:0, :]))
+            P = k(h, s)
+            @test P isa Matrix{Float32} && P == plain(h, s)
+        end
+        @test_throws DimensionMismatch k(h, s[:, 1:3])
+        @test kept_bytes(k, h, s) == 0
+    end
+end
+@testset "joined loops: gradients where a conversion joins no loop" begin
+    near(a, b) = isapprox(a, b; rtol = 64eps(Float32))
+    q, y = [0.4, 1.7, 0.6], [0.25, -1.5, 0.7]
+    h, s = abs.(wavy_matrix(3, 4)) ./ 3, wavy_matrix(3, 4)
+    # With `U` the running products and `P = U .* s`, for the sum of `P .^ 2`.
+    function swept(h, s)
+        U = cumprod(1 .- h; dims = 2)
+        later = reverse(cumsum(reverse(2 .* (U .* s) .^ 2; dims = 2); dims = 2); dims = 2)
+        sum(abs2, U .* s), .-later ./ (1 .- h)
+    end
+    for (kernel, args, expected) in (
+            (rounded_cells, (q, y), (q, y) -> (sum((q .* y .+ 1) .* y), y .^ 2)),
+            (rounded_log_cells, (q, y), (q, y) -> (sum((log.(q) .+ 1) .* y), y ./ q)),
+            (swept_rounded, (h, s), swept), (swept_converted, (h, s), swept))
+        k = prepare_nonallocating(kernel, args...; want = :lp)
+        active = kernel in (rounded_cells, rounded_log_cells) ? :q : :h
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active)
+        g = similar(first(args))
+        for scale in (1.0, 0.5)
+            at = scale .* first(args)
+            value, _ = ad_value_and_gradient!(p, g, at, last(args))
+            lp, slopes = expected(at, last(args))
+            @test near(value, lp) && near(g, slopes)
+        end
+        @test kept_bytes(ad_value_and_gradient!, p, g, args...) == 0
+    end
+end
+
 @testset "joined loops: gradients where a vector of length 1 repeats" begin
     x, m = [1.0, 2.0, 3.0, 4.0], [0.5]
     reference = prepare(joined_repeats; want = :lp)
@@ -583,7 +752,6 @@ end
     y = joined_last_pass(x, n)
     lp::Float64 = sum(y .* y)
 end
-wavy_matrix(rows, columns) = Float64[sin(3i + 0.7j) for i in 1:rows, j in 1:columns]
 close_to(a::AbstractMatrix, b::AbstractMatrix) = size(a) == size(b) && close_to(vec(a), vec(b))
 
 @testset "joined loops: matrices" begin
@@ -692,5 +860,182 @@ end
     # A vector read as a matrix of the other one's size.
     for (active, at) in ((:v, 1), (:X, 2))
         check(joined_matrix_of_a_vector, (cos.(1.0:12.0), wavy_matrix(3, 4)); active, at)
+    end
+end
+
+# What a call gives, or the type of what it throws.
+outcome(f, args...) = try f(args...) catch e; typeof(e) end
+same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
+
+@testset "joined loops: a logarithm in a step runs ahead" begin
+    q, y = [0.3, 0.8], [sin(3i) for i in 1:1500]
+    s = 1.5 .+ cos.(1:1500)
+    for (kernel, loops, args) in ((joined_logs, 2, (q, y, s)), (joined_log_of_step, 3, (q, y)), (joined_logs_stored, 2, (q, y, s)))
+        k, reference = prepare_nonallocating(kernel, args...), prepare(kernel)
+        @test joined_loops(k) == loops
+        # The buffers follow the length, and a length seen before allocates nothing.
+        for n in (1500, 1025, 7, 1, 1500)
+            some = (q, map(v -> v[1:n], Base.tail(args))...)
+            @test close_to(k(some...), reference(some...))
+            @test kept_bytes(k, some...) == 0
+        end
+    end
+    # Sizes are checked before a logarithm is taken, and none is taken for no rows.
+    k, reference = prepare_nonallocating(joined_logs, q, y, s), prepare(joined_logs)
+    a = [1.0, 2.0, 4.0]
+    for (v, t) in ((a, [3.0]), ([1.0], a), ([1.0], [2.0]), (Float64[], Float64[]), (Float64[], [2.0]), (Float64[], [-1.0]),
+                   ([1.0], Float64[]), (a, [1.0, -1.0, 2.0]), (a, [-1.0]), ([1.0], [2.0, -1.0]), ([1.0, 2.0], [-1.0, 1.0, 1.0]),
+                   (a, [0.0, 1.0, 2.0]), (a, [Inf, NaN, 1.0]), (a, a))
+        @test same_outcome(outcome(k, q, v, t), outcome(reference, q, v, t))
+    end
+    @test k(q, Float64[], [-1.0]) === 0.0
+    @test_throws DimensionMismatch k(q, [1.0, 2.0], [-1.0, 1.0, 1.0])
+    @test_throws DomainError k(q, a, [1.0, -1.0, 2.0])
+    X, S = wavy_matrix(50, 40), 2 .+ wavy_matrix(50, 40)
+    k, reference = prepare_nonallocating(joined_matrix_logs, q, X, S), prepare(joined_matrix_logs)
+    @test joined_loops(k) == 2
+    @test close_to(k(q, X, S), reference(q, X, S))
+    @test kept_bytes(k, q, X, S) == 0
+    A, B = X[1:3, 1:4], S[1:3, 1:4]
+    for (V, T) in ((A, B), (A, B[1:1, :]), (A, B[:, 1:1]), (A, fill(2.0, 1, 1)), (A[1:1, :], B), (zeros(0, 4), -B[1:1, :]),
+                   (zeros(3, 0), -B[:, 1:1]), (A, -B), (A, -S[1:4, 1:3]), (A, S[1:2, 1:6]))
+        @test same_outcome(outcome(k, q, V, T), outcome(reference, q, V, T))
+    end
+    # The first of two errors in the order written, with every length of the three.
+    for kernel in (joined_two_errors, joined_two_errors_turned, joined_log_undotted)
+        k, reference = prepare_nonallocating(kernel, a, a, a), prepare(kernel)
+        some = (Float64[], [1.0], [-1.0], [1.0, 2.0], [2.0, -1.0])
+        @test all(args -> same_outcome(outcome(k, args...), outcome(reference, args...)), Iterators.product(some, some, some))
+    end
+    k, reference = prepare_nonallocating(joined_log_divided, y, s, 0.5), prepare(joined_log_divided)
+    for (v, t, x) in ((y, s, 0.5), (y, s, 750.0), (Float64[], [-1.0], 0.5), (Float64[], [-1.0], 750.0), (a, [-1.0], 750.0))
+        @test same_outcome(outcome(k, v, t, x), outcome(reference, v, t, x))
+    end
+    k = prepare_nonallocating(joined_exp_of_step, q, y)
+    @test joined_loops(k) == 1
+    @test close_to(k(q, y), prepare(joined_exp_of_step)(q, y))
+    for kernel in (joined_own_log, joined_log_alone)
+        k = prepare_nonallocating(kernel, y, s)
+        @test joined_loops(k) == 0
+        @test close_to(k(y, s), prepare(kernel)(y, s))
+    end
+    # An author's broadcast runs as in plain Julia. Julia's own constants do join.
+    for (kernel, plain) in ((joined_log_turned, () -> y .* TURNING .- log.(s)), (joined_turned_log, () -> TURNING .- log.(s)))
+        turned = plain()
+        @test turned != reverse(turned)
+        @test prepare_nonallocating(kernel, y, s)(y, s) ≈ sum(turned .* y) + sum(turned)
+    end
+    k = prepare_nonallocating(joined_log_irrational, y, s)
+    @test joined_loops(k) == 2
+    @test close_to(k(y, s), prepare(joined_log_irrational)(y, s))
+    k = prepare_nonallocating(joined_log_beside, y, s, a)
+    @test joined_loops(k) == 1
+    @test close_to(k(y, s, a), prepare(joined_log_beside)(y, s, a))
+end
+
+@testset "joined loops: gradients with a logarithm that runs ahead" begin
+    function check(kernel, args, active, at; registered_bytes = 0)
+        reference = prepare(kernel; want = :lp)
+        k = prepare_nonallocating(kernel, args...; want = :lp)
+        p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active)
+        g = similar(args[at])
+        value, _ = ad_value_and_gradient!(p, g, args...)
+        @test close_to(value, reference(args...))
+        moved(i, h) = (v = copy(args[at]); v[i] += h; reference(args[1:at-1]..., v, args[at+1:end]...))
+        @test all(i -> isapprox(g[i], (moved(i, 1e-5) - moved(i, -1e-5)) / 2e-5; rtol = 1e-5, atol = 1e-6), first(eachindex(g), 12))
+        bytes = kept_bytes(ad_value_and_gradient!, p, g, args...)
+        # Registered Enzyme on Julia 1.12 allocates only for the stored rows
+        # below. Keep the two observed counts visible and fail on any other cost.
+        if bytes != 0 && bytes == registered_bytes && !isdefined(Enzyme, :dogfood_libenzyme) &&
+           v"1.12" <= VERSION < v"1.13-"
+            @test_broken bytes == 0
+        else
+            @test bytes == 0
+        end
+    end
+    q = [0.3, 0.8]
+    for (n, registered_bytes) in ((3, 16), (1100, 32))
+        y, s = [sin(3i) for i in 1:n], 1.5 .+ cos.(1:n)
+        foreach(((active, at),) -> check(joined_logs, (q, y, s), active, at), ((:q, 1), (:y, 2), (:s, 3)))
+        foreach(((active, at),) -> check(joined_log_of_step, (q, y), active, at), ((:q, 1), (:y, 2)))
+        check(joined_logs_stored, (q, y, s), :q, 1; registered_bytes)
+    end
+    # One scale for all rows.
+    foreach(((active, at),) -> check(joined_logs, (q, [1.0, 2.0, 4.0], [1.5]), active, at), ((:q, 1), (:s, 3)))
+    foreach(((active, at),) -> check(joined_matrix_logs, (q, wavy_matrix(5, 4), 2 .+ wavy_matrix(5, 4)), active, at), ((:q, 1), (:S, 3)))
+end
+
+# Which calls join is asked by identity: no `==` and no `hash` of an author's callable
+# runs, and one that equals `abs` or `abs2` keeps a loop of its own.
+module EqualToJulias
+const ASKED = Ref(0)
+struct Twice <: Function end
+(::Twice)(x) = 2x
+struct Unhashed <: Function end
+(::Unhashed)(x) = 3x
+for (T, f) in ((Twice, abs), (Unhashed, abs2))
+    @eval Base.:(==)(::$T, ::typeof($f)) = (ASKED[] += 1; true)
+    @eval Base.:(==)(::typeof($f), ::$T) = (ASKED[] += 1; true)
+end
+Base.hash(::Twice, h::UInt) = (ASKED[] += 1; hash(abs, h))
+Base.hash(::Unhashed, ::UInt) = error("the author's `hash` runs")
+const twice, unhashed = Twice(), Unhashed()
+end
+using .EqualToJulias: twice, unhashed
+@kernel joined_equal_to_abs(x::Vector{Float64}) = begin
+    z = twice.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w)
+end
+@kernel joined_equal_to_abs2(x::Vector{Float64}) = begin
+    z = unhashed.(x) .+ 1
+    w = z .* x
+    y::Float64 = sum(z) + sum(w) + sum(unhashed, w)
+end
+@testset "an author's callable that equals one of Julia's" begin
+    x = [0.3, -1.2, 2.5, -0.7, 1.1]
+    EqualToJulias.ASKED[] = 0
+    z = 2 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs, x)(x) ≈ sum(z) + sum(z .* x)
+    z = 3 .* x .+ 1
+    @test prepare_nonallocating(joined_equal_to_abs2, x)(x) ≈ sum(z) + 4 * sum(z .* x)
+    @test EqualToJulias.ASKED[] == 0
+end
+
+# Bound rows that repeat, a logarithm of a parameter inside a dotted term, and a
+# declaration that converts, whose array the kernel returns: all in one kernel.
+@kernel joined_fitted_logs(a::Float64, b::Float64, c::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
+    mu::Vector{Float32} = a .- b .* log.(x .+ c)
+    terms = plate(mu, y) do m, yi
+        (yi - m)^2
+    end
+    lp::Float64 = sum(terms) + sum(mu)
+    return lp, mu
+end
+@testset "joined loops: a converted logarithm of repeated rows that is returned" begin
+    for (distinct, copies) in ((40, 30), (5, 2), (7, 1))
+        x = repeat([2 + sin(3.0i) for i in 1:distinct], copies)
+        y = repeat([cos(7.0i) for i in 1:distinct], copies)
+        args = (0.4, 0.7, 1.5)
+        kernels = (prepare(joined_fitted_logs; bound = (; x, y)),
+                   prepare_nonallocating(joined_fitted_logs, args...; bound = (; x, y)))
+        for k in kernels
+            p = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...; active = (:a, :b, :c), retain = (:mu,))
+            slopes = (Ref(NaN), Ref(NaN), Ref(NaN))
+            # The second call meets what the first one left in its arrays.
+            for (a, b, c) in (args, (-0.3, 1.1, 2.5))
+                fitted = Float32.(a .- b .* log.(x .+ c))
+                weights = 2 .* (fitted .- y) .+ 1
+                lp = sum((y .- fitted) .^ 2) + sum(Float64, fitted)
+                wanted = (sum(weights), -sum(weights .* log.(x .+ c)), -b * sum(weights ./ (x .+ c)))
+                value, mu = k(a, b, c)
+                @test value ≈ lp rtol = 1e-5
+                @test mu == fitted && eltype(mu) === Float32
+                value, _, kept = ad_value_gradient_and_retained!(p, slopes, a, b, c)
+                @test value ≈ lp rtol = 1e-5
+                @test kept.mu == fitted
+                @test all(isapprox.(getindex.(slopes), wanted; rtol = 1e-5))
+            end
+        end
     end
 end

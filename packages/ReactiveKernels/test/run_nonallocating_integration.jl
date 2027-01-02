@@ -84,6 +84,7 @@ const FILES = [
     "test_reactive_nonallocating.jl",
     "../../ReactiveKernelsBatchingExamples/test/test_batched_nonallocating.jl",
     "test_joined_loops.jl",
+    "test_nonallocating_bound_loops.jl",
     "test_plate_direct_reads_nonallocating.jl",
     "test_stable_rewrites_nonallocating.jl",
 ]

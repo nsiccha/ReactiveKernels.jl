@@ -105,9 +105,9 @@ end
             @test got.value ≈ cnative(x, n)
             @test got.grad ≈ [2 * x[k] * (k <= n) + 2.0 * (k > length(x) - n) for k in eachindex(x)]
         end
-        # A negative count raises Julia's error while JAX traces.
+        # A negative count raises Julia's error while JAX traces (1.12 writes "non-negative").
         csrc = jax_source(counted; have = (:x, :n), want = :total, data = (; n = -1))
-        @test_throws "Number of elements must be nonnegative" rk_jax_evaluate(
+        @test_throws r"Number of elements must be non-?negative" rk_jax_evaluate(
             csrc, :kernel, (x, -1); prepare = :arguments)
         # Ragged rows count their own lengths, not their padding.
         rows = [[1.0, 2.0, 3.0], [4.0], [5.0, 6.0], Float64[]]

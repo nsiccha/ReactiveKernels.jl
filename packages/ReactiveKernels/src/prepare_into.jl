@@ -69,7 +69,7 @@ const _INTO_NUMERIC_CALLS = (+, -, *, /, min, max, abs, abs2, sqrt, exp, log, ze
 # A joined loop's arithmetic is numerical too, and so are `exp` as a lowered
 # program spells it and what a dotted division by one number's exponential
 # computes before its loop (`_rw_shared`).
-_into_numeric_call(f) = any(g -> g === f, _INTO_NUMERIC_CALLS) || any(g -> g === f, _JOINED_ARITHMETIC) ||
+_into_numeric_call(f) = any(g -> g === f, _INTO_NUMERIC_CALLS) || _identical_in(f, _JOINED_ARITHMETIC) ||
     any(g -> g === f, (_native_exp, _native_scalar_exp, _rw_shared, _RwFn, _rk_half_scale, _rk_unit_half_scale))
 
 function _into_operand(ctx, ex, k)

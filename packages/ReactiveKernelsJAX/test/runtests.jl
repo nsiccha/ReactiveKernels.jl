@@ -26,6 +26,7 @@ const FILES = [
     "test_jax_padded_hcat.jl",
     "test_jax_padded_vcat.jl",
     "test_jax_repeated_rows.jl",
+    "test_jax_single_entry_rows.jl",
     "test_jax_mixed_cell_data.jl",
     "test_jax_static_guards.jl",
     "test_jax_static_fields.jl",

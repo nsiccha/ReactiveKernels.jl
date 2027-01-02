@@ -790,7 +790,7 @@ function _rw_pure_read(x, ctx::_RwContext, env)
     parts = _rw_read_parts(x)
     parts === nothing && return false
     call = parts[2]
-    _rw_resolve(call.args[1], @__MODULE__) in (Base.Broadcast._broadcast_getindex, _plate_read) &&
+    _identical_in(_rw_resolve(call.args[1], @__MODULE__), (Base.Broadcast._broadcast_getindex, _plate_read)) &&
         _all_of(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
 end
 # An operand of such a read: a literal, a name the site can read, or the

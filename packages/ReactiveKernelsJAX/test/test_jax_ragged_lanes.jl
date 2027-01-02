@@ -421,10 +421,10 @@ compiled = jax.jit(vg)
 traces = []
 for t, base, subject, which, y, value, gradient in cases:
     args = located.prepare_data(t=t, base=base, subject=subject, which=which, y=y)
-    # Proven lengths run the grouped sum with no check and no layout branch.
-    # The one check is that of the subject plate's own broadcast of two rows.
+    # Preparation proves both the grouped sum's lengths and the subject
+    # plate's own broadcast. Neither needs to check lengths on the device.
     assert args[proofs[0]] == 1, (which, args[proofs[0]])
-    assert checks_and_branches(vg, args)[0] == 1, checks_and_branches(vg, args)
+    assert checks_and_branches(vg, args)[0] == 0, checks_and_branches(vg, args)
     np.testing.assert_allclose(compiled(0.4, **args), (value, gradient), rtol=2e-12, atol=2e-12)
     traces.append(inventory(jax.make_jaxpr(vg)(0.4, **args)))
 # Seven times the data rows repeat no body or control-flow region.
@@ -441,7 +441,7 @@ def unproven(**changed):
 # which fails when the function runs, and the layout branch.
 bad = unproven(y=[[1., 2.]])
 callbacks, branches = checks_and_branches(vg, bad)
-assert callbacks > 1 and branches > checks_and_branches(vg, good)[1], (callbacks, branches)
+assert callbacks > 0 and branches > checks_and_branches(vg, good)[1], (callbacks, branches)
 try:
     jax.block_until_ready(compiled(0.4, **bad))
 except Exception as err:
@@ -454,7 +454,14 @@ unproven(y=[[1.]])
 unproven(which=[1, 1, 1], y=[[1., 2., 3.], [1., 2., 3.]])
 # Rows the subject plate cannot broadcast have no layout, and a row index
 # outside the subjects selects none.
-assert unproven(t=[[1., 2.]] + t[1:])[layouts[0]] is None
+incompatible = unproven(t=[[1., 2.]] + t[1:])
+assert incompatible[layouts[0]] is None
+try:
+    jax.block_until_ready(compiled(0.4, **incompatible))
+except Exception as err:
+    assert "DimensionMismatch" in str(err), str(err)
+else:
+    raise AssertionError("accepted incompatible subject rows")
 unproven(which=[6])
 unproven(which=[0])
 
@@ -484,7 +491,7 @@ args = whole.prepare_data(**dict(zip(("t", "base", "subject", "y"), data)))
 proofs = [k for k in whole.PREPARED if k.startswith("_rk_ragged_counts")]
 assert len(proofs) == 1 and args[proofs[0]] == 1, (list(whole.PREPARED), args.get(proofs[0]))
 vg = jax.value_and_grad(whole.score)
-assert checks_and_branches(vg, args)[0] == 1, checks_and_branches(vg, args)
+assert checks_and_branches(vg, args)[0] == 0, checks_and_branches(vg, args)
 np.testing.assert_allclose(jax.jit(vg)(0.4, **args), (value, gradient), rtol=2e-12, atol=2e-12)
 """)
             @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`, stderr=stderr))
