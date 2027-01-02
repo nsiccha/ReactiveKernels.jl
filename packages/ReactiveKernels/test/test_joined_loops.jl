@@ -110,8 +110,7 @@ bump_sum!(z) = (z[1] += 1; sum(z))
     w = x .* bump_sum!(copy(z))
     lp::Float64 = sum(w) + sum(abs2, w) + sum(z)
 end
-# Only a logarithm reads `s` or `p`: the check of its sizes stands between the step and
-# the sum (`_nonalloc_known_checks!`).
+# Only a logarithm reads `s` or `p`, so nothing of them stands between the step and the sum.
 @kernel joined_log_scale(q::Vector{Float64}) = begin
     w = 0.5 .+ 0.3 .* q
     s = exp.(w)
@@ -138,12 +137,6 @@ end
         s = exp.(v)
         sum(log.(s)) + sum(u)
     end
-end
-# The types do not say that no entry throws.
-@kernel joined_log_of_any(q::Vector{Float64}, b::Vector{Real}) = begin
-    w = 0.5 .+ 0.3 .* q
-    s = exp.(b)
-    lp::Float64 = sum(log.(s)) - 0.5 * sum(w .^ 2)
 end
 # A total that the next loop reads: two loops.
 @kernel joined_levels(q::Vector{Float64}, y::Vector{Float64}) = begin
@@ -399,20 +392,18 @@ end
     end
 end
 
-@testset "joined loops: a check of sizes between a step and its sum" begin
-    questions(k) = count("_rw_only_sizes", string(code_expr(k)))
-    checks(k) = count("_checked_sizes", string(code_expr(k)))
+@testset "joined loops: an unread exponential between a step and its sum" begin
     # The exponential overflows and the probability rounds to 0.
     q = [1.0, -2.0, 3000.0, -3000.0]
     w, eta, b = 0.5 .+ 0.3 .* q, 0.5 .+ 2 .* q, [0.25, 0.5, 1.0, -1.0]
     m = [Float64(i == j) for i in 1:4, j in 1:4]
-    for (kernel, args, value, left) in (
-            (joined_log_scale, (q,), sum(w) - 0.5 * sum(abs2, w), 0),
-            (joined_log_probability, (q,), sum(loglogistic, eta) - 0.5 * sum(abs2, eta), 0),
-            (joined_log_in_block, (q, m), 4 * sum(q), 0),
-            (joined_log_of_two, (q, b), sum(w .+ b) - 0.5 * sum(abs2, w), 1))
+    for (kernel, args, value) in (
+            (joined_log_scale, (q,), sum(w) - 0.5 * sum(abs2, w)),
+            (joined_log_probability, (q,), sum(loglogistic, eta) - 0.5 * sum(abs2, eta)),
+            (joined_log_in_block, (q, m), 4 * sum(q)),
+            (joined_log_of_two, (q, b), sum(w .+ b) - 0.5 * sum(abs2, w)))
         k = prepare_nonallocating(kernel, args...)
-        @test joined_loops(k) == 1 && questions(k) == 0 && checks(k) == left
+        @test joined_loops(k) == 1
         @test k(args...) ≈ value && prepare(kernel)(args...) ≈ value
         @test warm_bytes(k, args...) == 0
     end
@@ -421,10 +412,6 @@ end
         @test_throws DimensionMismatch prepared(q, b[1:3])
     end
     @test k(q, b) ≈ sum(w .+ b) - 0.5 * sum(abs2, w)
-    b = Real[1, 0.5]
-    k = prepare_nonallocating(joined_log_of_any, q[1:2], b)
-    @test questions(k) == 1
-    @test k(q[1:2], b) ≈ 1.5 - 0.5 * sum(abs2, w[1:2])
 end
 
 @testset "joined loops: stored arrays keep their buffers" begin

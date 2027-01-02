@@ -561,88 +561,10 @@ function _joined_sum(ctx::_JoinedContext, ex)
     _JoinedNode(name, value, ex, nothing, T, unique!(vectors), Set{Symbol}())
 end
 
-# --- checks that the types answer ---------------------------------------------
-
-# An unread `e = exp.(w)` or `p = logistic.(x)` leaves a question in its place
-# (`_rw_unread_broadcast`): can no entry throw, and do the
-# sizes meet? As a branch it keeps its place, between two loops that would join.
-# The types of this program answer the first part. What is left is a call that
-# reads sizes, whose order is free, and nothing where one array gives them all.
-function _nonalloc_known_checks!(prog::_StepProgram, types::Dict{Symbol,Any}, constants, body::Expr)
-    any(statement -> _size_question(statement) !== nothing, body.args) || return body
-    definitions = _nonalloc_all_definitions(body)
-    typed = _nonalloc_step_types(prog, types, definitions)
-    args = Any[]
-    for statement in body.args
-        question = _size_question(statement)
-        if question !== nothing
-            name, operands = question
-            given = Any[_nonalloc_static_type(x, typed, definitions, constants, prog.ops) for x in operands]
-            if !(nothing in given) && Base.promote_op(_sizes_decide, given...) === Val{true}
-                b = last(operands)
-                checked = _names_alone(b, definitions) && _arrays_in(last(given)) <= 1 ? nothing :
-                    Expr(:call, GlobalRef(@__MODULE__, :_checked_sizes), b)
-                name === nothing && checked === nothing && continue
-                statement = Expr(:(=), something(name, gensym(:sizes)), checked)
-            end
-        end
-        push!(args, statement)
-    end
-    before = _nonalloc_cache_reads!(Set{Int}(), body)
-    body = Expr(:block, args...)
-    # The array that the other answer would have filled.
-    for j in setdiff(before, _nonalloc_cache_reads!(Set{Int}(), body))
-        prog.caches[j] = nothing
-    end
-    body
-end
-_sizes_decide(operands...) = Val(_rw_sizes_decide(operands...))
-@inline _checked_sizes(b) = (_rw_sizes_meet(b); nothing)
-
-# `if question(operands...) nothing else <materialize> end`, perhaps the value of a
-# name: that name or `nothing`, and the operands. Each may name its value on the way
-# (`_rw_twice`), also for a later one.
-function _size_question(statement)
-    name, ex = Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol ?
-        (statement.args[1], statement.args[2]) : (nothing, statement)
-    Meta.isexpr(ex, :if, 3) && ex.args[2] === nothing && Meta.isexpr(ex.args[1], :call) || return nothing
-    asked = ex.args[1].args
-    asked[1] == GlobalRef(@__MODULE__, :_rw_only_sizes) || return nothing
-    values, operands = Dict{Symbol,Any}(), Any[]
-    for operand in asked[2:end]
-        if Meta.isexpr(operand, :block, 2) && Meta.isexpr(operand.args[1], :local, 1) &&
-                Meta.isexpr(operand.args[1].args[1], :(=), 2)
-            own, value = operand.args[1].args[1].args
-            own isa Symbol && operand.args[2] === own || return nothing
-            operand = values[own] = _joined_replace(value, values)
-        else
-            operand = _joined_replace(operand, values)
-        end
-        push!(operands, operand)
-    end
-    name, operands
-end
-# Whether `b` is a broadcast of named arrays and numbers alone: then nothing but
-# its sizes can throw, or write. A name with several values may have none.
-_names_alone(b, definitions) = b isa Number ||
-    b isa Symbol && !(get(definitions, b, nothing) isa _AssignedValues) ||
-    Meta.isexpr(b, :call) && _rw_is_broadcasted(_rw_resolve(b.args[1], @__MODULE__)) &&
-        _all_of(a -> _names_alone(a, definitions), b.args[3:end])
-# How many arrays give the sizes of a broadcast of this type.
-_arrays_in(::Type{<:Broadcast.Broadcasted{<:Any,<:Any,<:Any,A}}) where {A} = sum(_arrays_in, fieldtypes(A); init = 0)
-_arrays_in(::Type{<:Number}) = 0
-_arrays_in(::Type) = 1
-
 # --- the statements in their new order ----------------------------------------
 
 function _joined_context(prog, types, recipes, constants, body, definitions; whole = nothing)
-    typed = copy(types)
-    for (name, value) in definitions
-        j = _nonalloc_step_index(value, length(prog.ops))
-        j !== nothing && prog.caches[j] isa Base.RefValue || continue
-        T = _nonalloc_slot_value(eltype(prog.caches[j]))
-        T isa Type && isconcretetype(T) && (typed[name] = _nonalloc_local_type(prog, name, T))
-    end
+    typed = _nonalloc_step_types(prog, types, definitions)
     assigned = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && ex.args[1] isa Symbol && push!(assigned, ex.args[1])

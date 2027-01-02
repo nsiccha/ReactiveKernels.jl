@@ -1110,41 +1110,7 @@ end
     out = sum(log.(p))
     return out
 end
-# What it throws stays: for arrays whose lengths do not match, or for entries that are matrices.
-@kernel stable_dotted_sigmoid_flag(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
-    out::Float64 = begin
-        p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ y)))
-        flag ? sum(log.(p)) : 7.0
-    end
-    return out
-end
-@kernel stable_dotted_sigmoid_unread_block(z, x::Vector{Float64}) = begin
-    out::Float64 = begin
-        p = 1 ./ (1 .+ exp.(z))
-        sum(log.(exp.(x)))
-    end
-    return out
-end
-@kernel stable_dotted_sigmoid_unread_product(z, x::Vector{Float64}) = begin
-    out::Float64 = begin
-        p = 1 ./ (1 .+ exp.(2 .* z))
-        sum(log.(exp.(x)))
-    end
-    return out
-end
-@kernel stable_dotted_sigmoid_two_arrays(x::Vector{Float64}, y::Vector{Float64}) = begin
-    out::Float64 = begin
-        t = 0.0
-        for i in 1:2
-            p = 1 ./ (1 .+ exp.(x .+ y))
-            i > 2 && (t += sum(log.(p)))
-            t += sum(log.(exp.(x)))
-        end
-        t
-    end
-    return out
-end
-# Beside both logarithms the array in the exponent is made once, and the quotient not at all.
+# Beside both logarithms neither the array `-x` nor the quotient is made.
 @kernel stable_dotted_sigmoid_both(x::Vector{Float64}) = begin
     p = 1 ./ (1 .+ exp.(-x))
     out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
@@ -1177,8 +1143,8 @@ end
         value = k(x)
         k(x)
         @test _close(value, exact(x))
-        # The array `-x` and the array of the sum, or none.
-        @test @allocated(k(x)) < 2.5 * sizeof(x)
+        # The array of the sum, or none.
+        @test @allocated(k(x)) < 1.5 * sizeof(x)
         k = p === prepare ? p(stable_dotted_sigmoid_counted) : p(stable_dotted_sigmoid_counted, x)
         _SIGMOID_CALLS[] = 0
         value = k(x)
@@ -1201,12 +1167,6 @@ end
         end
     end
 end
-# An index vector that can refuse to be read.
-struct GatedIndex <: AbstractVector{Int}
-    open::Base.RefValue{Bool}
-end
-Base.size(::GatedIndex) = (2,)
-Base.getindex(v::GatedIndex, i::Int) = v.open[] ? i : throw(ArgumentError("not open"))
 @testset "the written logistic with dots, of which only the logarithm is read" begin
     x = collect(range(-3.0, 3.0; length = 1000))
     for p in _STABLE_REWRITE_PREPARERS
@@ -1216,42 +1176,6 @@ Base.getindex(v::GatedIndex, i::Int) = v.open[] ? i : throw(ArgumentError("not o
         @test _close(value, sum(_log_sigmoid, 2big.(x) .+ 1))
         # One array, of the logarithms, or none.
         @test @allocated(k(x)) < 1.5 * sizeof(x)
-    end
-    k = prepare(stable_dotted_sigmoid_two_arrays)
-    @test k([0.5, 1.0], [1.0, 2.0]) == 3.0
-    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0])
-    k = prepare(stable_dotted_sigmoid_flag)
-    @test k([0.5, 1.0], [1.0, 2.0], false) == 7.0
-    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0], false)
-    k = prepare(stable_dotted_sigmoid_unread_block)
-    @test k([0.5, 1.0], [0.5, 1.0]) == 1.5
-    A = [0.1 0.2; 0.3 0.4]
-    @test_throws MethodError k([A, A], [0.5, 1.0])
-    @test_throws MethodError k(Ref(A), [0.5, 1.0])
-    # Numbers whose arithmetic can throw.
-    k = prepare(stable_dotted_sigmoid_unread_product)
-    @test k([1//1], [0.5, 1.0]) == 1.5
-    @test_throws OverflowError k([typemax(Int)//1], [0.5, 1.0])
-    @test_throws UndefRefError k(Vector{Real}(undef, 1), [0.5, 1.0])
-    # A broadcast that is not computed yet, of a function that can throw.
-    k = prepare(stable_dotted_sigmoid_unread_block)
-    @test k(Base.broadcasted(sqrt, [4.0]), [0.5, 1.0]) == 1.5
-    @test_throws DomainError k(Base.broadcasted(sqrt, [-1.0]), [0.5, 1.0])
-    @test_throws MethodError k(Base.broadcasted(-, [1.0], [1.0], [1.0]), [0.5, 1.0])
-    # Places without a number, and a view whose index is read from an array of a package's own.
-    @test_throws UndefRefError k(Ref{Union{}}(), [0.5, 1.0])
-    @test_throws UndefRefError k(Vector{Union{}}(undef, 1), [0.5, 1.0])
-    @test_throws UndefRefError k(view(Vector{Union{}}(undef, 1), 1:1), [0.5, 1.0])
-    @test k(Union{}[], [0.5, 1.0]) == 1.5
-    gate = GatedIndex(Ref(true))
-    z = view([1.0, 2.0], gate)
-    @test k(z, [0.5, 1.0]) == 1.5
-    gate.open[] = false
-    @test_throws ArgumentError k(z, [0.5, 1.0])
-    # A view with an index of Julia's own is as plain as the array.
-    for z in (view([1.0, 2.0], 1:2), view([1.0, 2.0], :), view([1.0, 2.0], [2, 1]), view([1.0 2.0; 3.0 4.0], 2, :), view([1.0, 2.0], 2:-1:1))
-        @test k(z, [0.5, 1.0]) == 1.5
-        @test RK._rw_plain_entries(z)
     end
 end
 
@@ -1393,8 +1317,6 @@ end
     end
 end
 
-# A reactive state knows the types of a recipe's operands. Where they do not tell, as for
-# `q` without a type, it asks when it runs.
 @kernel sigmoid_minus_of_vector(q::Vector{Float64}) = begin
     out = log1p.(-(1 ./ (1 .+ exp.(q))))
 end
@@ -1419,129 +1341,16 @@ end
     out = log.(p) .- log1p.(-p)
     return out
 end
-@kernel unread_logistic(m::Vector{Matrix{Float64}}, x::Vector{Float64}) = begin
-    out::Float64 = begin
-        p = logistic.(m)
-        sum(log.(exp.(x)))
-    end
-end
-@kernel unread_exponential(m::Vector{Matrix{Float64}}, x::Vector{Float64}, take::Bool) = begin
-    out::Float64 = begin
-        if take
-            e = exp.(m)
-        end
-        sum(log.(exp.(x)))
-    end
-end
-
-# The abstract element type forces materialization of the unread broadcast.
-mutable struct CountedLogistic
-    calls::Int
-end
-function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
-    x.calls += 1
-    Base.Broadcast.broadcasted(logistic, Real[0.0])
-end
-
-@testset "errors in dotted logarithms" begin
-    method_error(f, args...) = try
-        f(args...)
-        nothing
-    catch e
-        e isa MethodError || rethrow()
-        e
-    end
+@testset "dotted logarithms of a complement" begin
     t = (1.0, 40.0)
     x = collect(t)
     expected = LogExpFunctions.log1mlogistic.(t)
-    # Rewriting the sum must preserve errors in earlier, unread statements.
-    m = [zeros(2, 3)]
-    @test_throws MethodError logistic.(m)
-    @test_throws DimensionMismatch exp.(m)
     for p in _STABLE_REWRITE_PREPARERS
         @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
         @test p(logistic_minus)(x) ≈ collect(expected)
         @test p(logistic_odds_minus)(x) ≈ x
-        unread = p(unread_logistic)
-        @test method_error(unread, m, x).f === logistic
-        @test unread(Matrix{Float64}[], x) ≈ sum(x)
-        k = p(unread_exponential)
-        @test k(m, x, false) ≈ sum(x)
-        @test_throws DimensionMismatch k(m, x, true)
     end
-    state = prepare_reactive(logistic_minus)
-    @test _reactive_value(state, logistic_minus.out, x) ≈ collect(expected)
-    # A source backend may not know the type of the operand.
-    bc = GlobalRef(Base.Broadcast, :broadcasted)
-    mat = GlobalRef(Base.Broadcast, :materialize)
-    lg = GlobalRef(LogExpFunctions, :logistic)
-    ast = :((x,) -> begin
-        $mat($bc(log1p, -($mat($bc($lg, x)))))
-    end)
-    unknown = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => Any))
-    @test Base.invokelatest(eval(unknown), x) ≈ collect(expected)
-
-    counted = :((x,) -> begin
-        p = $mat($bc($lg, x))
-        log(exp(1.0))
-    end)
-    counter = CountedLogistic(0)
-    @test Base.invokelatest(eval(RK._stable_rewrites(counted, ())), counter) ≈ 1.0
-    @test counter.calls == 1
-end
-
-# Both a user-defined scale and a local conversion can produce an array
-# whose entries have a throwing matrix exponential.
-struct MatrixEntries <: AbstractVector{Matrix{Float64}}
-    data::Vector{Float64}
-end
-Base.size(x::MatrixEntries) = size(x.data)
-Base.getindex(x::MatrixEntries, i::Int) = fill(x.data[i], 2, 3)
-Base.convert(::Type{MatrixEntries}, x::Vector{Float64}) = MatrixEntries(x)
-struct MatrixScale <: Number end
-Base.Broadcast.broadcasted(::typeof(*), ::MatrixScale, x::Vector{Float64}) = MatrixEntries(x)
-
-@testset "when an unread exponential needs no broadcast" begin
-    bc = GlobalRef(RK, :_native_broadcasted)
-    mat = GlobalRef(RK, :_native_broadcast_materialize)
-    times = GlobalRef(Base, :*)
-    exponential = GlobalRef(Base, :exp)
-    # Use the same expression object at different sites.
-    ex = :($mat($bc($exponential, x)))
-    scale(c) = :($mat($bc($times, $c, q)))
-    program(T, statements...) = RK._stable_rewrites(:((q::$T, m) -> begin
-        $(statements...)
-        e = $ex
-        log(exp(1.0))
-    end), ())
-    q = [1.0]
-    m = MatrixScale() .* q
-    @test_throws DimensionMismatch exp.(m)
-    for T in (Vector{Float32}, Vector{Float64})
-        dense = program(T, :(x = $(scale(2))), :(y = x), :(y[1] = 3.0))
-        @test _calls_to(RK._native_broadcasted, dense) == 1
-        @test Base.invokelatest(eval(dense), T(q), m) ≈ 1.0
-    end
-    for guarded in (program(typeof(q), :(x = $(scale(QuoteNode(MatrixScale()))))),
-                    program(typeof(q), :(local x::$MatrixEntries), :(x = $(scale(2)))),
-                    program(typeof(q), :(x = $(scale(2))), :(x = m)),
-                    program(typeof(q), :(x = $(scale(2))), :(let; x = m; end)))
-        @test_throws DimensionMismatch Base.invokelatest(eval(guarded), q, m)
-    end
-    separate = :((q::$(typeof(q)), m) -> begin
-        a = let x = q
-            first_exp = $ex
-            1.0
-        end
-        b = let x = m
-            second_exp = $ex
-            2.0
-        end
-        log(exp(a + b))
-    end)
-    both = RK._stable_rewrites(separate, ())
-    @test _calls_to(RK._native_broadcasted, both) == 1
-    @test_throws DimensionMismatch Base.invokelatest(eval(both), q, m)
+    @test _reactive_value(prepare_reactive(logistic_minus), logistic_minus.out, x) ≈ collect(expected)
 end
 
 struct CountedConversion
@@ -1704,64 +1513,22 @@ end
     end
 end
 
-@testset "unread broadcasts of checked float vectors" begin
+@testset "unread broadcasts" begin
     for spec in (named_dense_probability, unread_dense_broadcasts)
-        k = prepare(spec; want = :z)
-        @test k([40.0, 800.0]) ≈ 840.0
-        @test _calls_to(RK._rw_only_sizes, code_expr(k)) == 0
+        @test prepare(spec; want = :z)([40.0, 800.0]) ≈ 840.0
     end
-
-    # A source backend sees a block inside its program block. Its formals
-    # have bare names, with their translated types passed separately.
+    # A source backend sees a block inside its program block.
     view = RK._stable_view(only(plan(unread_dense_broadcasts).recipes))
-    function source_counts(T)
-        types = Dict{Symbol,Any}(only(view.names) => T)
-        body = RK._stable_body(view, view.names, Dict{Symbol,Any}(), types)
-        @test body !== nothing
-        RK._rw_count!(Dict{Symbol,Int}(), body)
-    end
-    for T in (Vector{Float32}, Vector{Float64})
-        counts = source_counts(T)
-        @test !haskey(counts, :p) && !haskey(counts, :e)
-    end
-    for T in (Any, MatrixEntries, Tuple{Float64})
-        counts = source_counts(T)
-        @test haskey(counts, :p) && haskey(counts, :e)
-    end
-    # Neither a shadowed parameter nor a live second use qualifies.
-    types = Dict{Symbol,Any}(:x => Vector{Float64}, :m => MatrixEntries)
-    shadow = :(let x = m
-        e = exp.(x)
-        log(exp(1.0))
-    end)
+    body = RK._stable_body(view, view.names, Dict{Symbol,Any}(), Dict{Symbol,Any}(only(view.names) => Vector{Float64}))
+    counts = RK._rw_count!(Dict{Symbol,Int}(), body)
+    @test !haskey(counts, :p) && !haskey(counts, :e)
     live = :(begin
         e = exp.(x)
         sum(log.(e)) + sum(e)
     end)
-    for expr in (shadow, live)
-        src = RK._stable_view(expr, [:x, :m], @__MODULE__)
-        body = RK._stable_body(src, src.names, Dict{Symbol,Any}(), types)
-        @test haskey(RK._rw_count!(Dict{Symbol,Int}(), body), :e)
-    end
-    # A reactive getter's type dictionary is inferred metadata.
-    getter = Expr(:->, Expr(:tuple, view.names...), Expr(:block, RK._stable_lazy(view)))
-    inferred = Dict{Symbol,Any}(only(view.names) => Vector{Float64})
-    guarded = RK._stable_rewrites(getter, (); asks = inferred)
-    @test _calls_to(RK._rw_only_sizes, guarded) == 2
-
-    # The source plan can also have a separate producer of p. Inferred
-    # metadata and converting declarations do not establish this proof.
-    r = only(plan(named_dense_probability; want = :p).recipes)
-    @test RK._stable_droppable(r)
-    x, p = only(r.inputs), only(r.outputs)
-    declared(v, role) = RK.Value{Vector{Float64}}(v.id, v.name,
-        RK._AuthoredDeclaration(Vector{Float64}, role))
-    droppable(a, b) = RK._stable_droppable(RK.Recipe(r.id, (a,), (b,), r.op,
-        r.cost, r.cse_key, r.effectful, r.source))
-    @test !droppable(RK.Value{Vector{Float64}}(x.id, x.name), p)
-    @test !droppable(declared(x, :local), p)
-    @test !droppable(declared(x, :assigned), p)
-    @test !droppable(x, declared(p, :local))
+    src = RK._stable_view(live, [:x], @__MODULE__)
+    body = RK._stable_body(src, src.names, Dict{Symbol,Any}(), Dict{Symbol,Any}(:x => Vector{Float64}))
+    @test haskey(RK._rw_count!(Dict{Symbol,Int}(), body), :e)
 end
 
 # The spellings of a location the samplers' programs give it (snag

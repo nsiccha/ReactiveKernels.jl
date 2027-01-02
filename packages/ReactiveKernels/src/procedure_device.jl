@@ -18,19 +18,6 @@ _stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stand
     D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
 @generated _takes_device(::Type{T}, ::Type{D}) where {T,D} = _stands_for(D) <: T
 
-# Reading its entries cannot throw, so an `exp.(x)` or `logistic.(x)` that nothing reads takes
-# no storage there. What is computed where it is read (`Applied`) may call any function.
-@inline _rw_plain_entries(::ProceduresDevice.DeviceArray{T}) where {T} = _rw_plain_type(T)
-@inline _rw_plain_entries(::ProceduresDevice.Unstored{T,N,S}) where {T,N,S} = S <: ProceduresDevice.DeviceArray && _rw_plain_type(T)
-@inline _rw_plain_entries(x::ProceduresDevice.Wrapped) = _rw_plain_entries(parent(x))
-@inline _rw_plain_entries(x::ProceduresDevice.Within) = _rw_plain_entries(x.array)
-@inline _rw_plain_entries(x::SubArray{<:Any,<:Any,<:ProceduresDevice.DeviceArray,I}) where {I} =
-    I <: Tuple{Vararg{Union{_RwPlainIndex,ProceduresDevice.DeviceArray{<:Base.BitInteger}}}} && _rw_plain_entries(parent(x))
-# Lengths that do not meet fail the item. Base's `axes` puts them into a message, which a
-# graphics card cannot compile.
-@inline _rw_sizes_meet(b::ProceduresDevice.ArenaBroadcast) =
-    (ProceduresDevice._shape(ProceduresDevice._arena_of(b), b); true)
-
 # A prepared kernel as plain data: its generated code, and its bound data, which
 # all slots read.
 struct _DeviceKernel{F,C<:Tuple,O<:Tuple}

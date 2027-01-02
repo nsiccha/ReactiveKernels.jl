@@ -7205,7 +7205,6 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     _nonalloc_store_shared_cells!(prog, types, body)
     _nonalloc_spread_operands!(prog, types, constants, body)
     _nonalloc_convert_declared!(prog, types, constants, body)
-    body = _nonalloc_known_checks!(prog, types, constants, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.
     mentioned = _nonalloc_mentions!(Set{Symbol}(), body)

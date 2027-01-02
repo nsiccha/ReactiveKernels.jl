@@ -1259,7 +1259,7 @@ version = "0.2.562"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
-version = "0.1.46"
+version = "0.1.47"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsCpp.extensions]

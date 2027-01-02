@@ -88,19 +88,17 @@ function _stable_lazy(view)
     lazy == view.expr || _stable_local_callee(lazy, bound) ? view.expr :
         _stable_lazy_callees(lazy, view.mod)
 end
-_stable_lazy_node(ex) = ex isa Expr && ex.head === :call && length(ex.args) >= 2 &&
-    ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
 # Whether a lazy node of `ex` broadcasts a name of `bound`.
 function _stable_local_callee(ex, bound::Set{Symbol})
     ex isa Expr && !(ex.head in _STABLE_OPAQUE) || return false
-    _stable_lazy_node(ex) && _symbol_in(ex.args[2], bound) && return true
+    _lane_broadcasted_call(ex) && _symbol_in(ex.args[2], bound) && return true
     _any_of(a -> _stable_local_callee(a, bound), ex.args)
 end
 function _stable_lazy_callees(ex, mod::Module)
     ex isa Expr || return ex
     ex.head in _STABLE_OPAQUE && return ex
     args = Any[_stable_lazy_callees(a, mod) for a in ex.args]
-    _stable_lazy_node(ex) && args[2] isa Symbol && isdefined(mod, args[2]) &&
+    _lane_broadcasted_call(ex) && args[2] isa Symbol && isdefined(mod, args[2]) &&
         (args[2] = GlobalRef(mod, args[2]))
     Expr(ex.head, args...)
 end
@@ -116,7 +114,7 @@ function _stable_dotted(ex)
     if ex.head === :call && length(ex.args) == 2 &&
        ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
         return _stable_dotted(ex.args[2])
-    elseif _stable_lazy_node(ex)
+    elseif _lane_broadcasted_call(ex)
         callee = ex.args[2]
         name = callee isa GlobalRef ? callee.name : callee
         args = Any[_stable_dotted(_rw_unwrap_fn(a)) for a in ex.args[3:end]]
@@ -200,69 +198,18 @@ end
 _stable_renames(r::Recipe) = r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
     length(r.inputs) == 1 && Any[r.source] == Any[_recipe_source_names(r)...]
 
-# The C++ read pass runs before translation. An inferred type cannot prove
-# that a parameter is a dense vector. Require the actual checked input.
-function _stable_checked_vector(proof, x::Value)
-    d = x.declaration
-    d !== nothing && d.role === :input && _rw_dense_float_vector(d.type) || return nothing
-    proof === nothing && return d.type
-    get(proof.have, x.id, nothing) === x && x.id in proof.checked &&
-        !haskey(proof.plan.producer, x.id) || return nothing
-    d.type
-end
-
-# Follow one scale of a checked vector through the selected producer.
-# A HAVE can replace that producer. Keep the scale itself in the program.
-function _stable_scaled_vector(proof, a::Value)
-    plan = proof.plan
-    canon_id(plan.graph, a.id) == a.id || return false
-    haskey(proof.have, a.id) && return false
-    r = get(plan.producer, a.id, nothing)
-    r isa Recipe && length(r.inputs) == length(r.outputs) == 1 &&
-        only(r.outputs) === a && _stable_checked_vector(proof, only(r.inputs)) === Vector{Float64} || return false
-    d = a.declaration
-    d === nothing || (d.role === :local && d.type === Vector{Float64}) || return false
-    view = _stable_view(r)
-    view === nothing && return false
-    rhs = _stable_lazy(view)
-    Meta.isexpr(rhs, :call, 2) && rhs.args[1] isa GlobalRef &&
-        rhs.args[1] == _rw_helper(:_native_broadcast_materialize) || return false
-    bc = rhs.args[2]
-    _stable_lazy_node(bc) && length(bc.args) == 4 && bc.args[2] isa GlobalRef &&
-        _rw_resolve(bc.args[2], view.mod) === (*) || return false
-    x, left, right = only(view.names), bc.args[3], bc.args[4]
-    (left === x && right isa Float64) || (left isa Float64 && right === x)
-end
-
 # Whether recipe `r` can go once nothing reads its value, as a statement of the
 # native program does (`_rw_drop_dead!`): a call of a pure, total inner function
 # of the rules (`exp.(a)`), or a new name for a value. Kept, its reverse could
 # still form `0 * Inf`. A typed local that can round or refuse the value stays.
-function _stable_droppable(r::Recipe, proof = nothing)
+# ReactiveKernelsCpp up to 0.1.46 gives a second argument, which nothing reads.
+function _stable_droppable(r::Recipe, _ = nothing)
     length(r.outputs) == 1 && !_rounding_local(_assigned_type(r, only(r.outputs))) || return false
     _stable_renames(r) && return true
     view = _stable_view(r)
     view === nothing && return false
-    rhs = _stable_lazy(view)
-    bc = _rw_dense_broadcast(rhs)
-    if length(r.inputs) == 1 && _rw_dense_unary(bc) === only(view.names)
-        a, b = only(r.inputs), only(r.outputs)
-        if proof !== nothing
-            plan = proof.plan
-            canon_id(plan.graph, b.id) == b.id && get(plan.producer, b.id, nothing) === r || return false
-        end
-        T = _assigned_type(r, b)
-        input = _stable_checked_vector(proof, a)
-        T === Any && input !== nothing && return true
-        proof === nothing && return false
-        # exp.(::Vector{Float64}) already has the exact destination type.
-        # No such exemption for a typed probability or any rounding cast.
-        T === Any || (T === Vector{Float64} && b.declaration.role === :local &&
-                      _rw_resolve(bc.args[2], view.mod) === exp) || return false
-        return input === Vector{Float64} || _stable_scaled_vector(proof, a)
-    end
     ctx = _RwContext((), Dict{Symbol,Int}(), Set{Symbol}(), Ref(0), false, _RwLoop[], false, false, Any[], nothing)
-    _rw_pure(rhs, ctx)
+    _rw_pure(_stable_lazy(view), ctx)
 end
 # Whether the typed local that recipe `r` assigns can hold another value than
 # `r` computes from `values` (`_rounding_local`), so that it defines nothing.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.47
+
+- `cpp_source` leaves out a broadcast of `exp` or `logistic` that nothing reads, whatever its
+  operand is. Before, it asked first how the operand was computed. A conversion to
+  `Vector{Float32}` or another use still keeps it. Needs ReactiveKernels 0.2.562.
+
 ## 0.1.46
 
 - When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,

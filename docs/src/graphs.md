@@ -349,3 +349,5 @@ from a graph that also prepares its data.
 
 For `p = logistic.(x)`, compute `log.(p)` before array writes. Both `log(p[i])`
 and plates over `p` can give `-Inf` below −745. Use `loglogistic.(x)`.
+
+Unused broadcasts can disappear along with their errors.

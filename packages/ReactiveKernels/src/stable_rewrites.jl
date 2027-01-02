@@ -2873,7 +2873,6 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
     env = scope.defs
     out = Expr(:block)
     reads = _rw_read_parts(ex) !== nothing
-    dense = ex === _rw_origins(ctx).body ? ctx.program.dense : nothing
     for st in ex.args
         # Before the statement: any part of it may run after its own
         # assignment of such a name (a branch's condition, a loop's later pass).
@@ -2887,7 +2886,6 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
                 foreach(st -> _rw_set!(scope, st.args[1], _RwOuter()), kept.copies)
             end
             push!(out.args, part)
-            dense === nothing || _rw_note_dense!(dense.inputs, part, dense)
             a = _rw_assignment(part)
             a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 || continue
             # No rule reads through a name whose declared type can change the value.
@@ -3568,16 +3566,6 @@ function _rw_dotted_leaves!(leaves::Vector{Any}, x)
     end
     leaves
 end
-# `w` of a dotted `1 ./ (1 .+ exp.(w))`, the logistic function of `-w` written out, or `nothing`.
-function _rw_written_exponent(ex)
-    quotient = _rw_dotted_call(ex)
-    quotient !== nothing && quotient[1] === (/) && length(quotient[2]) == 2 && _rw_one(quotient[2][1]) || return nothing
-    sum = _rw_dotted_call(quotient[2][2])
-    sum !== nothing && sum[1] === (+) && length(sum[2]) == 2 || return nothing
-    one, e = _rw_one(sum[2][1]) ? sum[2] : reverse(sum[2])
-    called = _rw_one(one) ? _rw_dotted_call(e) : nothing
-    called !== nothing && _rw_is_exp(called[1]) && length(called[2]) == 1 ? only(called[2]) : nothing
-end
 
 # The call an inlined source `let <param> = <arg>, … ; <call> end` makes, its
 # parameters replaced by what they are bound to: a literal, a name the site can
@@ -3748,9 +3736,8 @@ function _rw_reads!(reads::Dict{Symbol,Int}, ex)
 end
 
 # The names `ex` declares with `local` and no value, in order, each with its
-# declaration (`x` or `x::T`). For broadcast elimination, also exclude names
-# that can convert on assignment, including `x::T = value`.
-function _rw_declared!(declared::Vector{Pair{Symbol,Any}}, ex, dense = nothing)
+# declaration (`x` or `x::T`).
+function _rw_declared!(declared::Vector{Pair{Symbol,Any}}, ex)
     ex isa Expr || return declared
     ex.head in (:quote, :inert, :meta) && return declared
     if ex.head === :local
@@ -3759,117 +3746,19 @@ function _rw_declared!(declared::Vector{Pair{Symbol,Any}}, ex, dense = nothing)
             name isa Symbol && push!(declared, name => a)
         end
     end
-    if dense !== nothing && Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol
-        push!(dense.typed, ex.args[1])
-    end
-    foreach(a -> _rw_declared!(declared, a, dense), ex.args)
+    foreach(a -> _rw_declared!(declared, a), ex.args)
     declared
 end
 
-# Standard Base broadcasting of exp or LogExpFunctions.logistic on one
-# dense float vector has no size mismatch or throwing entry. Require the
-# actual builtin operation, not a function with the same stable identity.
-_rw_dense_float_vector(T) = T === Vector{Float32} || T === Vector{Float64}
-function _rw_dense_broadcast(rhs)
-    Meta.isexpr(rhs, :call, 2) && rhs.args[1] isa GlobalRef &&
-        rhs.args[1] == _rw_helper(:_native_broadcast_materialize) || return nothing
-    bc = rhs.args[2]
-    Meta.isexpr(bc, :call) && length(bc.args) in (3, 4) &&
-        bc.args[1] isa GlobalRef && bc.args[1] == _rw_helper(:_native_broadcasted) &&
-        bc.args[2] isa GlobalRef && last(bc.args) isa Symbol ? bc : nothing
-end
-function _rw_dense_unary(bc)
-    bc !== nothing && length(bc.args) == 3 || return nothing
-    f = _rw_resolve(bc.args[2], @__MODULE__)
-    f === exp || f === LogExpFunctions.logistic ? bc.args[3] : nothing
-end
-
-# Native formals carry their types in the signature. A source backend
-# supplies translated types for its bare formals. In particular do not
-# rely on a reactive recipe's inferred metadata as an input declaration.
-function _rw_dense_inputs(types, params)
-    inputs = Set{Symbol}()
-    for (name, T) in types
-        _rw_dense_float_vector(T) && name in params && push!(inputs, name)
-    end
-    isempty(inputs) ? nothing : (; inputs, typed = Set{Symbol}(), pure = IdDict{Expr,Nothing}())
-end
-function _rw_note_dense_block!(dense, body, proof)
-    for st in body.args
-        _rw_note_dense!(dense, st, proof)
-        isempty(dense) && break
-    end
-end
-function _rw_note_dense!(dense::Set{Symbol}, st, proof)
-    isempty(dense) && return
-    st isa LineNumberNode && return
-    # _stable_body wraps the recipe's own block in the program block.
-    if Meta.isexpr(st, :block)
-        _rw_note_dense_block!(dense, st, proof)
-        return empty!(dense)
-    end
-    if Meta.isexpr(st, :local) && all(a -> a isa Symbol ||
-            (Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol && a.args[2] isa Type), st.args)
-        return
-    end
-    if Meta.isexpr(st, :call, 3) && st.args[1] isa GlobalRef && st.args[1] == _rw_helper(:_input_check) &&
-            st.args[2] isa QuoteNode && st.args[3] isa Symbol
-        return
-    end
-    if Meta.isexpr(st, :(=), 2)
-        name, rhs = st.args
-    elseif Meta.isexpr(st, :let, 2)
-        name, rhs = nothing, st
-    else
-        return empty!(dense)
-    end
-    # Writing an entry, also through another name, cannot rebind the vector.
-    Meta.isexpr(name, :ref) && !isempty(name.args) && name.args[1] isa Symbol &&
-        all(i -> i isa Int, @view name.args[2:end]) && rhs isa Union{Int,Float32,Float64} && return
-    name === nothing || name isa Symbol && !(name in dense) || return empty!(dense)
-    if Meta.isexpr(rhs, :let, 2)
-        binding, body = rhs.args
-        Meta.isexpr(binding, :block, 1) && (binding = only(binding.args))
-        if Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol &&
-                !_symbol_in(binding.args[1], dense) && !_symbol_in(binding.args[1], proof.typed) &&
-                _symbol_in(binding.args[2], dense)
-            # A separate recipe can be just `p = let u = x; logistic.(u) end`.
-            value = _kernel_branch_unwrap(body)
-            if name isa Symbol && !(name in proof.typed) &&
-                    _rw_dense_unary(_rw_dense_broadcast(value)) === binding.args[1]
-                proof.pure[rhs] = nothing
-            elseif Meta.isexpr(body, :block)
-                _rw_note_dense_block!(Set{Symbol}((binding.args[1],)), body, proof)
-            end
-        end
-        return empty!(dense)
-    end
-    _symbol_in(name, proof.typed) && return empty!(dense)
-    rhs isa Symbol && rhs in dense && return
-    bc = _rw_dense_broadcast(rhs)
-    bc !== nothing && _symbol_in(last(bc.args), dense) || return empty!(dense)
-    if length(bc.args) == 4 && _rw_resolve(bc.args[2], @__MODULE__) === (*) &&
-            bc.args[3] isa Union{Int,Float32,Float64}
-        push!(dense, name)
-    elseif _rw_dense_unary(bc) !== nothing
-        # _rw_call_expr builds a fresh call at each occurrence. Restoring a
-        # named operand can replace that call, in which case the proof lapses.
-        proof.pure[rhs] = nothing
-    else
-        empty!(dense)
-    end
-end
-
 # Whether `rhs` is a call of a pure, total inner function of the rules over
-# names and literals, whose statement can go once nothing reads its name.
+# names and literals, whose statement can go once nothing reads its name. With
+# dots its operands can also be arithmetic and dotted exponentials of such, and so is the
+# logistic written out (`1 ./ (1 .+ exp.(x))`). An error of a value that nothing
+# reads, as of lengths that do not match, goes with it.
 function _rw_pure(rhs, ctx::_RwContext)
     rhs isa Symbol && return true
     rhs isa Expr || return false
-    dense = ctx.program === nothing ? nothing : ctx.program.dense
-    dense !== nothing && haskey(dense.pure, rhs) && return true
-    # Constructing a broadcast does not call its function. Materializing it
-    # does, even when the program never reads the resulting array.
-    _rw_materialize_step(rhs, ctx) && return false
+    _rw_materialize_step(rhs, ctx) && return _rw_pure(last(rhs.args), ctx)
     _rw_copied(rhs, ctx) === nothing || return _all_of(a -> a isa Symbol, @view rhs.args[rhs.args[1] === _CACHE_APPLY_ARG ? (4:4) : (2:end)])
     if rhs.head === :let
         length(rhs.args) == 2 || return false
@@ -3895,73 +3784,25 @@ function _rw_pure(rhs, ctx::_RwContext)
                all(simple, rhs.args[2:end])
     end
     f = _rw_resolve(rhs.args[1], @__MODULE__)
-    if _rw_is_broadcasted(f)
+    if _rw_materializes(f)
+        return length(rhs.args) == 2 && _rw_pure(rhs.args[2], ctx)
+    elseif _rw_is_broadcasted(f)
         length(rhs.args) >= 2 || return false
         g = _rw_resolve(rhs.args[2], @__MODULE__)
-        return _rw_exp_or_logistic(g) &&
-               all(simple, rhs.args[3:end])
+        return (_rw_exp_or_logistic(g) || g === (/) && length(rhs.args) == 4 && _rw_one(rhs.args[3])) &&
+               all(_rw_dotted_arithmetic, rhs.args[3:end])
     end
     _rw_exp_or_logistic(f) && all(simple, rhs.args[2:end])
-end
-# An unread `exp.(w)`, `logistic.(w)` or `1 ./ (1 .+ exp.(w))` needs only a
-# size check where the types say no entry can throw. Otherwise keep the
-# original materialization, for instance for `logistic` of a matrix.
-function _rw_unread_broadcast(rhs, ctx::_RwContext)
-    ctx.parts && rhs isa Expr || return nothing
-    if rhs.head === :let && length(rhs.args) == 2
-        inner = Meta.isexpr(rhs.args[2], :block) ? Any[s for s in rhs.args[2].args if !(s isa LineNumberNode)] : Any[rhs.args[2]]
-        length(inner) == 1 || return nothing
-        unread = _rw_unread_broadcast(only(inner), ctx)
-        return unread === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, unread))
-    end
-    rhs.head === :call || return nothing
-    if !_rw_materialize_step(rhs, ctx)
-        f = _rw_resolve(rhs.args[1], @__MODULE__)
-        (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) && length(rhs.args) == 2 || return nothing
-    end
-    bc = last(rhs.args)
-    called = _rw_dotted_call(bc)
-    called === nothing && return nothing
-    exponent = length(called[2]) == 1 && _rw_exp_or_logistic(called[1]) ?
-        only(called[2]) : _rw_written_exponent(bc)
-    exponent !== nothing && _rw_dotted_arithmetic(exponent) || return nothing
-    # A custom broadcast constructor must run just once, including when
-    # its result still needs materializing.
-    value, again = _rw_twice(ctx, bc)
-    materialize = Expr(:call, rhs.args[1:end-1]..., again)
-    Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), value), nothing, materialize)
 end
 function _rw_dotted_arithmetic(ex)
     (ex isa Symbol || ex isa Number || _rw_read_parts(ex) !== nothing) && return true
     dotted = _rw_dotted_call(ex)
     dotted === nothing && !Meta.isexpr(ex, :call) && return false
-    # An array `x` also has `-x`, `k * x` and `x + y`.
+    # An array `x` also has `-x`, `k * x` and `x + y`. Its `exp(x)` is another function.
     f, operands = dotted === nothing ? (_rw_resolve(ex.args[1], @__MODULE__), ex.args[2:end]) : dotted
-    (f === (+) || f === (-) || f === (*) || f === _native_mul) && _all_of(_rw_dotted_arithmetic, operands)
+    (f === (+) || f === (-) || f === (*) || f === _native_mul || dotted !== nothing && _rw_is_exp(f)) &&
+        _all_of(_rw_dotted_arithmetic, operands)
 end
-# Whether the types say that no entry of the broadcast `b` can throw. Its lengths may not
-# match, for which this throws as the broadcast does.
-@inline _rw_only_sizes(b) = _rw_sizes_decide(b) && _rw_sizes_meet(b)
-@inline _rw_sizes_meet(b) = (axes(b); true)
-# The part of the question that the types answer (`_nonalloc_known_checks!`).
-@inline _rw_sizes_decide(b) = _rw_plain_entries(b)
-# A name of the program can hold a broadcast of any function. One operand at a time, for
-# the compiler.
-@inline _rw_plain_entries(b::Broadcast.Broadcasted) = _rw_never_throws(b.f, b.args...) && _rw_all_plain(b.args...)
-@inline _rw_never_throws(::Union{typeof(+),typeof(-),typeof(*),typeof(/),typeof(_native_mul)}, a, b) = true
-@inline _rw_never_throws(::Union{typeof(-),_RwExp,typeof(LogExpFunctions.logistic)}, a) = true
-@inline _rw_never_throws(f, args...) = false
-const _RwPlainIndex = Union{Base.BitInteger,Base.OneTo{Int},Base.Slice{Base.OneTo{Int}},UnitRange{<:Base.BitInteger},
-                            StepRange{<:Base.BitInteger,<:Base.BitInteger},Vector{Int}}
-@inline _rw_plain_entries(::Union{_RwPlainNumber,Bool,Tuple{Vararg{Union{_RwPlainNumber,Bool}}}}) = true
-@inline _rw_plain_entries(::Union{Array{T},SubArray{T,<:Any,<:Array,<:Tuple{Vararg{_RwPlainIndex}}},Base.RefValue{T}}) where {T} =
-    _rw_plain_type(T)
-@inline _rw_plain_entries(_) = false
-# Every place of an array of these holds a number. `Union{}` is a subtype of each of them too,
-# and a place of that type throws when it is read. So may an index vector of a package's own.
-@inline _rw_plain_type(::Type{T}) where {T} = isbitstype(T) && T <: Union{_RwPlainNumber,Bool}
-@inline _rw_all_plain() = true
-@inline _rw_all_plain(a, others...) = _rw_plain_entries(a) && _rw_all_plain(others...)
 # The function and the operands of a dotted call that is part of a broadcast, or `nothing`.
 _rw_dotted_call(ex) = _rw_fused(ex) ? (_rw_resolve(ex.args[2], @__MODULE__), ex.args[3:end]) : nothing
 
@@ -4018,10 +3859,6 @@ function _rw_kept_args(ex::Expr, ctx::_RwContext, reads::Dict{Symbol,Int}, used:
                     kept_last = length(keep)
                 end
                 continue
-            end
-            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0
-                unread = _rw_unread_broadcast(a[2], ctx)
-                unread === nothing || (changed = true; st = unread)
             end
             push!(keep, st)
             i == last && (kept_last = length(keep))
@@ -4100,23 +3937,21 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         assignments == 1 && _rw_rebinds(scope.writes.found, name, ast.args[2]) && push!(reassigned, name)
     end
     origins = _RwOrigins(ast.args[1], ast.args[2])
-    dense = parts && asks === true ? _rw_dense_inputs(origins.types, params) :
-        !parts && asks isa Dict{Symbol,Any} ? _rw_dense_inputs(asks, params) : nothing
-    declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2], dense)
+    declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2])
     # A parameter without a type is unknown, also where the body assigns it.
     inputs = copy(asks isa Dict{Symbol,Any} ? asks : origins.types)
     for arg in ast.args[1].args, name in _kernel_assignment_names!(Set{Symbol}(), arg)
         get!(inputs, name, nothing)
     end
     types = _RwTypes(ast.args[2], inputs)
-    # A reactive getter's types are no declarations, as for `dense`.
+    # A reactive getter's types are no declarations.
     parts && asks isa Dict{Symbol,Any} && (plain = Ref{Any}(Set{Symbol}()))
     asks isa Dict{Symbol,Any} && (asks = types)
     typed = Set{Symbol}(name for (name, declaration) in declared if declaration isa Expr)
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, typed, plain, rounding = _rw_rounding_names(declared),
                written = _rw_written_in_place!(Dict{Symbol,Int}(), scope.writes.found, ast.args[2]), asks, types,
-               reassigned, origins, dense, halves = Ref(0), own = Set{Symbol}())
+               reassigned, origins, halves = Ref(0), own = Set{Symbol}())
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions
@@ -4132,8 +3967,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
     end
     while true
         reads = _rw_reads!(Dict{Symbol,Int}(), body)
-        # A declaration on a separate line still converts at assignment.
-        # Neither dropping the RHS nor checking only its axes performs it.
+        # A declaration that can change or refuse the value does so at the assignment.
         for name in typed
             get(reads, name, 0) == 0 && _rw_converts(ctx, name) && (reads[name] = 1)
         end

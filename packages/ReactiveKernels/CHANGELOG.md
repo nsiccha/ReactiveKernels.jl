@@ -47,6 +47,10 @@ are recorded in the git history only.
 - `log1p.(-logistic.(t))` of a tuple `t` gives the result of `.-`. Julia throws there.
 - Methods of `Base.broadcasted` for `logistic` or `log` of a package's own types are no
   longer asked in `log.(logistic.(x))`.
+- An `exp.(x)`, a `logistic.(x)` or a `1 ./ (1 .+ exp.(x))` that nothing reads is not
+  computed, so an error that it would raise does not occur: of lengths that do not match,
+  or of entries that are matrices. Since 0.2.558 such a broadcast was checked in the
+  running program.
 - `1 ./ (1 .+ exp.(-x))` of an array makes no array for `-x` in a stable logarithm.
 - **Breaking:** the least-squares statistics that a bound Gaussian plate keeps
   (`bound_statistics`) no longer treat four rare cases by themselves. A kernel

@@ -400,11 +400,9 @@ end
     @test numbers(log_in_two) == numbers(log_in_one)
     @test numbers(scaled_in_two) == numbers(scaled_in_one)
     foreach(k -> check(of(k), 2, (x, w)), (log_in_one, log_in_two, scaled_in_one, scaled_in_two, unread_share))
-    # Lengths that do not meet still fail the item, also where nothing reads the result.
-    for k in (log_in_two, unread_share)
-        m = prepare_device(of(k), 2; storage = [Float64 => 24, Int => 0, Bool => 0])
-        @test all(!iszero, launch!(m, fill(-1, 2), (zeros(2),), (x, ones(3, 2))))
-    end
+    # Lengths that do not meet still fail the item.
+    m = prepare_device(of(log_in_two), 2; storage = [Float64 => 24, Int => 0, Bool => 0])
+    @test all(!iszero, launch!(m, fill(-1, 2), (zeros(2),), (x, ones(3, 2))))
 end
 
 @testset "locals declared as arrays" begin
