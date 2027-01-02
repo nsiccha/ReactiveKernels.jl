@@ -169,17 +169,16 @@ function check_float(k, w, expected)
     @test (@allocated k(w)) == 0
 end
 
-@testset "Grouping preserves homogeneous cells and streams inferred values" begin
+@testset "Grouping keeps the sum of each cell type and streams inferred values" begin
     for reuse in (false, true)
         for x in (fill(true, 8), fill(0xff, 8), fill(Int8(127), 8), fill(2.0, 8),
-                  repeat([[1], [2], [3]], 8))
+                  repeat([[1], [2], [3]], 8), Any[0x01, -2, fill(0, 6)...])
             w = Float64[]
             k = prepare_sum(selected, (; x, s = trues(length(x))), (w,), reuse)
             empty!(visits)
             value = k(w)
-            @test typeof(value) === typeof(sum(x))
             @test value == sum(x)
-            @test length(visits) == (eltype(x) <: Vector ? 3 : 1)
+            @test length(visits) == length(unique(x))
         end
         w = [3.0]
         x = repeat([1.0, 2.0, 3.0], 1000)

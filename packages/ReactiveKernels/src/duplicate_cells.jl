@@ -19,9 +19,8 @@
 # gather shares its read across each stretch of consecutive representatives
 # with one key. Rows are never moved to create runs (measurements at
 # `_cell_gather_schedule`).
-# For floating-point cells of one type the total is the original one up to
-# summation roundoff. The products of a cell that mixes integer types can
-# widen the total, or wrap where small unsigned and negative integers meet.
+# The total is the original one up to summation roundoff. Small integers are
+# added as `Int`, whatever type Julia's `sum` gives.
 # Pointwise readers elsewhere retain their original binding.
 #
 # Row counts, representative rows and run boundaries are bound constants.
@@ -251,11 +250,9 @@ end
 _cell_representatives(data, lanes) =
     _runtime_call(collect, eltype(data), (data[i] for i in lanes))::Vector
 
-# The weighted cell's last step: the row count times the cell's value.
+# The weighted cell's last step: the row count times the cell's value. The
+# count is an `Int`, so small integers of either sign add up without wrapping.
 @inline _cell_multiplicity_weighted(count, value) = count * value
-# sum widens unsigned entries narrower than a machine word to UInt.
-# UInt32 is already UInt on a 32-bit host; the same product covers both.
-@inline _cell_multiplicity_weighted(count, value::Union{UInt8,UInt16,UInt32}) = UInt(count) * value
 function _cell_multiplicity_type(T)
     isconcretetype(T) ? Base.promote_op(_cell_multiplicity_weighted, Int, T) : T
 end

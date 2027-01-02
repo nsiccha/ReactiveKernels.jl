@@ -221,7 +221,7 @@ end
     for (spec, x, a) in ((bool_sum, fill(true, 9), true),
             (unsigned_sum, fill(UInt8(200), 9), UInt8(1)), (narrow_sum, fill(Int8(100), 9), Int8(1)))
         folded = prepare(spec; bound = (; x), exemplars = (a,))
-        @test folded(a) === sum(x .* a)
+        @test folded(a) == sum(x .* a)
     end
     x, y = reshape([1.0, 2.0], :, 1), reshape([10.0, 20.0, 40.0], 1, :)
     @test prepare(mean2; type_stability = :error)(x, y) ≈ mean(x .+ y)
