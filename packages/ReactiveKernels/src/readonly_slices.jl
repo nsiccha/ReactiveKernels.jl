@@ -497,7 +497,7 @@ function _readonly_slice_form(r::Recipe)
     closure = _lane_source_closure(r)
     closure === nothing && return nothing
     _, params, mod = closure
-    source = _lane_strip_lines(r.source)
+    source = without_line_numbers(r.source)
     _lane_slice_node(source) || return nothing
     position(name) = name isa Symbol ? findfirst(==(name), params) : nothing
     array = position(source.args[1])
@@ -605,7 +605,7 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
             refusal = _readonly_reader(memo, reader, input_types(reader), slice, cell_graph,
                                        viewed, copied)
             refusal === nothing || (_readonly_keeps_copy(q, refusal.why;
-                reader = _lane_strip_lines(reader.source), viewed,
+                reader = without_line_numbers(reader.source), viewed,
                 refused = _readonly_refusals_text(refusal.frames)); break)
         end
         refusal === nothing || continue
@@ -711,7 +711,7 @@ end
 # their values only when the level is enabled, so this costs nothing otherwise.
 _readonly_keeps_copy(q::Recipe, why::String; detail...) =
     @debug "ReactiveKernels: a plate cell keeps its copy of a slice: $why" slice =
-        _lane_strip_lines(q.source) detail... _group = :readonly_slices
+        without_line_numbers(q.source) detail... _group = :readonly_slices
 
 # Each frame that refused the proof, innermost first: its signature, the argument
 # the walk followed, and the statement of its optimized code it refused at.
@@ -736,7 +736,7 @@ function _readonly_reader(memo::_ReadOnlyMemo, reader::Recipe, input_types, slic
         closure = _lane_source_closure(reader)
         closure === nothing && return refuse("its reader's source has captures")
         _, params, mod = closure
-        source = _lane_strip_lines(reader.source)
+        source = without_line_numbers(reader.source)
         _all_of(k -> _source_reads_through_interface(source, params[k], mod, viewed, copied, seen),
             positions) || return refuse("its reader could tell a view from a copy " *
                 "(it uses the slice other than through the array interface)")

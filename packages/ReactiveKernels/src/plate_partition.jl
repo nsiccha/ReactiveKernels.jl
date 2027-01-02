@@ -2332,11 +2332,6 @@ function _lhs_names!(names::Set{Symbol}, lhs)
     end
     names
 end
-function _symbol_refs!(refs::Set{Symbol}, ex)
-    ex isa Symbol && (push!(refs, ex); return refs)
-    ex isa Expr && foreach(a -> _symbol_refs!(refs, a), ex.args)
-    refs
-end
 
 # References that may supply the storage returned by an expression. Fresh
 # owned allocations cannot alias their markers or dimensions. A plate's finish
@@ -2422,7 +2417,7 @@ _plan_update_head(head) = endswith(String(head), "=") &&
 # in the body conservatively; preserving ownership takes priority here.
 function _written_plan_symbols(main, names::Set{Symbol}, ops; reassign = true)
     written = Set{Symbol}()
-    record(ex) = union!(written, intersect(_symbol_refs!(Set{Symbol}(), ex), names))
+    record(ex) = union!(written, intersect(all_symbols!(Set{Symbol}(), ex), names))
     target(ex) = if ex isa Expr && ex.head in (:ref, :.)
         target(ex.args[1])  # indices and property names are read, not written
     else
@@ -2531,7 +2526,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
     last_read = Dict{Symbol,Int}()
     if allow_guards
         for (i, st) in enumerate(body.args)
-            foreach(s -> last_read[s] = i, _symbol_refs!(Set{Symbol}(), st))
+            foreach(s -> last_read[s] = i, all_symbols!(Set{Symbol}(), st))
         end
     end
     kinds = Symbol[]
@@ -2578,13 +2573,13 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
                   if kinds[k] === :shape)
     refs = Set{Symbol}()
     for (k, st) in enumerate(body.args)
-        kinds[k] === :plan && _symbol_refs!(refs, st)
+        kinds[k] === :plan && all_symbols!(refs, st)
     end
     needed_shapes = Set{Symbol}(ref for ref in refs if haskey(shapes, _untyped(ref)))
     pending_shapes = collect(needed_shapes)
     while !isempty(pending_shapes)
         name = pop!(pending_shapes)
-        for ref in _symbol_refs!(Set{Symbol}(), shapes[name])
+        for ref in all_symbols!(Set{Symbol}(), shapes[name])
             haskey(shapes, _untyped(ref)) && !(ref in needed_shapes) || continue
             push!(needed_shapes, ref)
             push!(pending_shapes, ref)
@@ -2599,7 +2594,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
     # the exemplar), in the body's order.
     wanted = Set{Symbol}()
     for (k, st) in enumerate(body.args)
-        kinds[k] === :main || _symbol_refs!(wanted, st)
+        kinds[k] === :main || all_symbols!(wanted, st)
     end
     keep = falses(length(body.args))
     for k in reverse(eachindex(body.args))
@@ -2609,7 +2604,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
         elseif any(n -> n in wanted, union!(_assigned_names!(Set{Symbol}(), st),
                     _written_plan_symbols((st,), wanted, ops)))
             keep[k] = true
-            _symbol_refs!(wanted, st)
+            all_symbols!(wanted, st)
         end
     end
     plan = Any[kinds[k] === :plan ? _plan_row_storage(st) : st
@@ -2630,7 +2625,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
         end
     end
     refs = Set{Symbol}()
-    foreach(st -> _symbol_refs!(refs, st), main)
+    foreach(st -> all_symbols!(refs, st), main)
     needed = Symbol[name for name in assigned if name in refs || read_later(name)]
     isempty(needed) && return nothing
     fields = Symbol[Symbol(:plan_, k) for k in eachindex(needed)]
@@ -2686,7 +2681,7 @@ function _footprint_live_statements(body::Expr, ops;
             if Meta.isexpr(st, :if)
                 arms = _runtime_map(st.args[2:end]) do arm
                     Meta.isexpr(arm, :block) || return arm
-                    refs = _symbol_refs!(Set{Symbol}(), arm)
+                    refs = all_symbols!(Set{Symbol}(), arm)
                     isempty(_written_plan_symbols(arm.args, refs, ops; reassign = false)) ||
                         return arm
                     _footprint_live_statements(arm, ops; wanted = copy(wanted), outer)
@@ -2694,7 +2689,7 @@ function _footprint_live_statements(body::Expr, ops;
                 st = statements[k] = Expr(:if, st.args[1], arms...)
             end
             keep[k] = true
-            _symbol_refs!(wanted, st)
+            all_symbols!(wanted, st)
         end
     end
     Expr(body.head, (st for (k, st) in enumerate(statements)

@@ -120,7 +120,7 @@ end
 function _data_alone(x::_BlockParts, ex, data)
     _tied_to_block(ex) && return false
     reads = false
-    for n in _kernel_collect_symbols!(Set{Symbol}(), ex)
+    for n in all_symbols!(Set{Symbol}(), ex)
         n in x.ports || n in x.assigned || continue
         haskey(data, n) || return false
         reads = true
@@ -133,7 +133,7 @@ end
 # it at its next call, one may give a generator.
 function _calls_others(x::_BlockParts, ex)
     _calls_others(x.mod, x.captures, ex) && return true
-    read = _kernel_collect_symbols!(Set{Symbol}(), ex)
+    read = all_symbols!(Set{Symbol}(), ex)
     _any_of(k -> x.names[k] in read && _brings_function(x.recipe.inputs[k]), eachindex(x.recipe.inputs))
 end
 # The names of unknown type that `ex` hands to a function of Julia (`_asked_inputs`).
@@ -227,7 +227,7 @@ function _found_or_new_part!(x::_BlockParts, source)
     end
     key = _part_key(x, source)
     _untyped(key) in x.refused && return nothing
-    read = _kernel_collect_symbols!(Set{Symbol}(), source)
+    read = all_symbols!(Set{Symbol}(), source)
     inputs = Int[i for i in eachindex(x.names) if x.names[i] in read]
     captures = NamedTuple{_tuple(n for n in keys(x.captures) if (n::Symbol) in read)}(x.captures)
     asked = _asked_names(x, source)
@@ -513,7 +513,7 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_ar
                 continue
             end
         end
-        read = _kernel_collect_symbols!(Set{Symbol}(), source)
+        read = all_symbols!(Set{Symbol}(), source)
         positions = Int[i for i in eachindex(x.names) if x.names[i] in read]
         op = _partial_source_op(kernel_sourceop_token(r.op), :_blocked, x.names[positions], source, mod;
             form = kernel_sourceop_form(r.op), captures)

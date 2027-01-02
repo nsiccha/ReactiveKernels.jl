@@ -588,7 +588,7 @@ function _host_named_arguments(source, names, callee, memo)
     # A name that `source` gives a value is not the function of the module with that name.
     callee = head -> head isa Symbol && haskey(assigned, head) && !(head in renamed) ? nothing : outer(head)
     writers = _jax_local_writers(source, callee, memo)
-    symbols = _jax_all_symbols!(Set{Symbol}(names), source)
+    symbols = Emission.all_symbols!(Set{Symbol}(names), source)
     written_names(body, among) = _jax_written_names(body, among, callee, memo, writers)
     bare(head) = head isa Symbol && _jax_dotted_operator(head) ? Symbol(String(head)[2:end]) : head
     # The positions of the arguments that the function `head` writes into.
@@ -620,7 +620,7 @@ function _host_named_arguments(source, names, callee, memo)
     changing = IdDict{Any,Bool}()
     function reaches_out(params, body)
         own = union(_jax_binder_names!(Set{Symbol}(), params), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body)))
-        around = setdiff(_jax_all_symbols!(Set{Symbol}(), body), own)
+        around = setdiff(Emission.all_symbols!(Set{Symbol}(), body), own)
         !isdisjoint(around, outer_writers) || !isempty(around) && !isempty(written_names(body, around)) ||
             calls_unseen(body) || _host_changes(body, callee, changing)
     end
@@ -825,7 +825,7 @@ function _host_named_arguments(source, names, callee, memo)
         value(a) = Meta.isexpr(a, :...) ? a.args[1] : Meta.isexpr(a, :kw, 2) ? a.args[2] : a
         written = Any[value(a) for (k, a) in enumerate(positional) if k < several ? k in places(f) : any(>=(several), places(f))]
         append!(written, Any[value(a) for a in keywords(ex) if keyword_written(f, a)])
-        read = _jax_all_symbols!(Set{Symbol}(), Expr(:block, written...))
+        read = Emission.all_symbols!(Set{Symbol}(), Expr(:block, written...))
         given(a) = made(a) && (any(w -> w === a, written) || any(n -> _jax_reads_name(a, n), read))
         some = false
         isempty(written) || _host_operands(a -> (some |= given(a); a), ex)
@@ -835,7 +835,7 @@ function _host_named_arguments(source, names, callee, memo)
         generator = length(positional) == 1 && Meta.isexpr(only(positional), :generator) &&
             haskey(_JAX_GENERATOR_REDUCTIONS, callee(f))
         needed(a) = generator && a !== only(positional) && effects(a) ||
-            some && (any(w -> w === a, written) || !isempty(_jax_all_symbols!(Set{Symbol}(), a)))
+            some && (any(w -> w === a, written) || !isempty(Emission.all_symbols!(Set{Symbol}(), a)))
         # `push!(v, h(x))` changes `v` after the call.
         longer = !isempty(positional) && any(g -> g === callee(f), _HOST_LENGTH_CHANGES) ? positional[1:1] : ()
         ordered(ex, needed; kept = Tuple(a for a in (written..., longer...) if a isa Symbol))
@@ -963,7 +963,7 @@ function _host_named_arguments(source, names, callee, memo)
                 _any_of(((params, body),) -> inside(params, body, _jax_parameters(params)), functions) && return true
             elseif f isa Union{_JaxLambda,_HostLocalFunction}
                 # Its body has the names of another place.
-                around = setdiff(_jax_all_symbols!(Set{Symbol}(), f.body), f.params)
+                around = setdiff(Emission.all_symbols!(Set{Symbol}(), f.body), f.params)
                 outside && !isempty(written_names(f.body, around)) && return true
                 d, l = named(f.params, is_list), named(f.params, may)
                 any_list && (d === nothing || l === nothing || replaced_in(f, f isa _JaxLambda ? (f.params, f.body, f.source_module, nothing, f.source_captures) : (f.params, f.body, f.mod, nothing, nothing), d, l, path, seen)) && return true
@@ -2769,7 +2769,7 @@ end
 # written. `wanted` are more of them, those that an earlier translation of the body copied.
 function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
     h, read = ctx.host, Set{Symbol}()
-    _each(spec -> spec isa Expr && length(spec.args) == 2 && _jax_all_symbols!(read, spec.args[2]), specs)
+    _each(spec -> spec isa Expr && length(spec.args) == 2 && Emission.all_symbols!(read, spec.args[2]), specs)
     filter!(s -> haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && _jax_is_array(ctx.locals[s].T), read)
     # A list made of `s` holds its arrays, so those are copied after it.
     for s in sort!(collect(read))
@@ -4480,7 +4480,7 @@ end
 function _host_given_functions(ctx::_JaxContext, names::Vector{Symbol}, args::Vector{_PyVal}, body)
     any(a -> a.T isa _JaxCallable && a.T.f isa _HostLocalFunction && !isempty(a.T.f.captures), args) || return names, args
     names, args, k = copy(names), copy(args), 0
-    symbols, bound = _jax_all_symbols!(Set{Symbol}(), body), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body))
+    symbols, bound = Emission.all_symbols!(Set{Symbol}(), body), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body))
     # Whether `s` is that local in the function, too.
     given(s) = haskey(ctx.locals, s) && (s in names ? !(s in bound) &&
         args[findfirst(==(s), names)].code in (ctx.locals[s].code, _host_read(ctx, ctx.locals[s]).code) : !(s in symbols))
@@ -5808,7 +5808,7 @@ function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded
     end
     any(data) || return nothing
     token, mod = kernel_sourceop_token(r.op), _kernel_endpoint_source_module(r.op)
-    spelled = _kernel_collect_symbols!(Set{Symbol}(), r.source)
+    spelled = Emission.all_symbols!(Set{Symbol}(), r.source)
     union!(spelled, (v.name for v in values(g.values)))
     name = first(r.outputs).name
     label !== nothing && (name === _KERNEL_PLATE_VALUE_PORT || occursin('#', String(name))) || (label = name)

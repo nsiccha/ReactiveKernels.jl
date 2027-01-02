@@ -184,13 +184,13 @@ function _loop_split(r::Recipe, reads::Vector{Bool}, refused)
     written = _loop_written(r.source, assigned)
     written === nothing && return nothing
     data = Set{Symbol}(n for (n, bound) in zip(names, reads) if bound && !haskey(assigned, n))
-    _kernel_collect_symbols!(spelled, r.source)
+    all_symbols!(spelled, r.source)
     step = _LoopStep(r, mod, names, data, outer, assigned, written::Set{Symbol}, spelled, refused,
                      Any[], Any[], Pair{Expr,Symbol}[])
     source = _loop_outside(step, _LoopItem[], r.source, Int[])
     isempty(step.terms) && return nothing
     source = _loop_asked(_loop_without(source, _loop_dropped(step, source)))
-    remaining = _kernel_collect_symbols!(Set{Symbol}(), source)
+    remaining = all_symbols!(Set{Symbol}(), source)
     read = Symbol[term.name for term in step.terms if _symbol_in(term.name, remaining)]
     op = _partial_source_op(kernel_sourceop_token(r.op), :_loops, Symbol[names; read], source, mod;
                             form = kernel_sourceop_form(r.op))
@@ -235,7 +235,7 @@ function _loop_assigned!(counts, ex, inputs; loops::Bool = true)
         return counts
     elseif _symbol_in(head, _LOOP_OWN_SCOPES) ||
            head === :(=) && _kernel_is_method_signature(ex.args[1])
-        for name in _kernel_collect_symbols!(Set{Symbol}(), ex)
+        for name in all_symbols!(Set{Symbol}(), ex)
             _symbol_in(name, inputs) || add!(name, 2)
         end
     elseif _kernel_assignment_head(head)
@@ -620,7 +620,7 @@ end
 # computes it. Any other one stays, since it can throw as it is written.
 function _loop_dropped(step::_LoopStep, source)
     rest = _loop_without(source, Any[first(note) for note in step.unread])
-    needed = _kernel_collect_symbols!(Set{Symbol}(), rest)
+    needed = all_symbols!(Set{Symbol}(), rest)
     dropped = Any[]
     for term in Iterators.reverse(step.terms)
         for (statement, name) in step.unread

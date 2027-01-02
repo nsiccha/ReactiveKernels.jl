@@ -96,12 +96,12 @@ function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
         called = _symbol_in(callee, own)
         called && push!(names, callee)
         !called && _symbol_in(callee, Meta.isexpr(ex, :call) ? _CALL_NOTHING_ALONE : _CALL_NOTHING) ||
-            foreach(a -> _kernel_collect_symbols!(names, a), ex.head === :call ? view(ex.args, 2:length(ex.args)) :
+            foreach(a -> all_symbols!(names, a), ex.head === :call ? view(ex.args, 2:length(ex.args)) :
                                                              (ex.args[2]::Expr).args)
     elseif Meta.isexpr(ex, (:generator, :for))
-        foreach(a -> _kernel_collect_symbols!(names, a), ex.head === :for ? view(ex.args, 1:1) : view(ex.args, 2:length(ex.args)))
+        foreach(a -> all_symbols!(names, a), ex.head === :for ? view(ex.args, 1:1) : view(ex.args, 2:length(ex.args)))
     elseif Meta.isexpr(ex, :...) || Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], (:tuple, :parameters))
-        _kernel_collect_symbols!(names, last(ex.args))
+        all_symbols!(names, last(ex.args))
     end
     foreach(a -> _handed_on!(names, a, own), ex.args)
     names

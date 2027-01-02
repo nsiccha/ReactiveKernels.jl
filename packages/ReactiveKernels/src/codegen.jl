@@ -1006,7 +1006,7 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
             false : _symbol_get(kept, assigned, false)
         if keep isa Vector{Any}
             # An operand that the statement no longer spells is not asked: it gets the copy.
-            read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
+            read = all_symbols!(Set{Symbol}(), statement.args[2])
             keep = _all_of(a -> _symbol_in(a, read), keep) ?
                 Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
         end
@@ -1313,7 +1313,7 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         (operand || _symbol_in(name, candidates)) && _symbol_get(bindings, name, 0) == 1 || continue
         # What an operand asks besides is answered there (`_scan_moved_operands`).
         rhs = operand && _asks_beside(s.args[2]) ? s.args[2].args[2] : s.args[2]
-        reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
+        reads = setdiff(all_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
         _any_of(r -> r in dynamic && !(r in allowed) && !haskey(operands, r), reads) && continue
         own = Set{Symbol}()
@@ -2124,7 +2124,7 @@ function _authored_scan_terminal_minima(p::Plan, scan_recipe::Recipe)
         closure = _lane_source_closure(reader)
         closure === nothing && return nothing
         _, _, mod = closure
-        source = _lane_expand_dot(_lane_strip_lines(reader.source), mod)
+        source = _lane_expand_dot(without_line_numbers(reader.source), mod)
         declared = valtype(only(reader.outputs))
         declared === Any || _scan_terminal_eltype(declared) !== nothing || return nothing
         transform_id = canon_id(g, only(reader.outputs).id)
@@ -2201,9 +2201,9 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
         native === nothing && return nothing
     else
         _, params, mod = closure
-        source = _lane_expand_dot(_lane_strip_lines(reader.source), mod)
+        source = _lane_expand_dot(without_line_numbers(reader.source), mod)
         source isa Expr && !_lane_has_macro(source) || return nothing
-        native = _lane_strip_lines(_kernel_native_body(source, mod, Set{Symbol}(params)))
+        native = without_line_numbers(_kernel_native_body(source, mod, Set{Symbol}(params)))
     end
     native isa Expr || return nothing
     trajectory = params[position]
@@ -8085,7 +8085,7 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     # Every name in a target, such as `(; k)`, `(m, k...)` or `h(k)`: one too many
     # only keeps a check. `x[i] = v` and `x.f = v` assign no name.
     unknown(target) = Meta.isexpr(target, (:ref, :.)) ||
-        foreach(n -> definitions[n] = nothing, _kernel_collect_symbols!(Set{Symbol}(), target))
+        foreach(n -> definitions[n] = nothing, all_symbols!(Set{Symbol}(), target))
     target = isempty(ex.args) ? nothing : first(ex.args)
     if ex.head === :(=) && target isa Symbol
         definitions[target] = haskey(definitions, target) ? nothing : ex.args[2]

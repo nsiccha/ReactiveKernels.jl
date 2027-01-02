@@ -1209,7 +1209,7 @@ function _cell_source(r::Recipe; kwargs...)
     closure = _lane_source_closure(r; kwargs...)
     closure === nothing && return nothing
     _, params, mod = closure
-    source = _lane_expand_dot(_lane_strip_lines(r.source), mod)
+    source = _lane_expand_dot(without_line_numbers(r.source), mod)
     source isa Expr && !_lane_has_macro(source) || return nothing
     (source, params, mod)
 end
@@ -1218,7 +1218,7 @@ function _cell_native(r::Recipe; outlined::Bool = false, branches::Bool = false)
     analyzed = _cell_source(r; outlined, branches)
     analyzed === nothing && return nothing
     source, params, mod = analyzed
-    native = _lane_strip_lines(_kernel_native_body(source, mod, Set{Symbol}(params)))
+    native = without_line_numbers(_kernel_native_body(source, mod, Set{Symbol}(params)))
     (native, params, mod)
 end
 
@@ -2192,7 +2192,7 @@ function _cell_capture_native(r::Recipe; branches::Bool = false)
         source = source.args[3]
     end
     names = union!(Set{Symbol}(params), _source_capture_names(r.op.f))
-    native = _lane_strip_lines(_kernel_native_body(source, mod, names))
+    native = without_line_numbers(_kernel_native_body(source, mod, names))
     (native, params, mod)
 end
 
@@ -3141,7 +3141,7 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return nothing
     r.source isa Expr || return nothing
-    body = _lane_strip_lines(r.source)
+    body = without_line_numbers(r.source)
     body isa Expr || return nothing
     reads = Pair{Any,Any}[]
     function visit(ex)
@@ -3155,14 +3155,14 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     end
     visit(body)
     isempty(reads) && return nothing
-    spelled = _kernel_collect_symbols!(Set{Symbol}(params), body)
+    spelled = all_symbols!(Set{Symbol}(params), body)
     # One argument per distinct read: `a[p]` read twice is one element.
     distinct = _runtime_call(unique, _runtime_broadcast(first, reads))::Vector
     names = Symbol[Symbol("__rk_read_", k) for k in eachindex(distinct)]
     _any_of(n -> _symbol_in(n, spelled), names) && return nothing
     mapping = IdDict{Any,Any}(ex => names[findfirst(isequal(ex), distinct)] for (ex, _) in reads)
     source = _kernel_split_replace(body, mapping)
-    used = _kernel_collect_symbols!(Set{Symbol}(), source)
+    used = all_symbols!(Set{Symbol}(), source)
     kept = Int[j for j in eachindex(params) if params[j] in used]
     operation = _partial_source_op(kernel_sourceop_token(op), :_reads,
         vcat(params[kept], names), source, mod; form = kernel_sourceop_form(op))
@@ -4023,7 +4023,7 @@ function _cell_guard_group(statements::Vector{Any}, t::_CellRegions,
     end
     for (k, st) in enumerate(statements)
         read = Dict{Int,Vector{Symbol}}()
-        for name in _symbol_refs!(Set{Symbol}(), st)
+        for name in all_symbols!(Set{Symbol}(), st)
             o = get(owned, name, _CELL_UNGUARDED)
             o == _CELL_UNGUARDED || push!(get!(() -> Symbol[], read, o), name)
         end
@@ -4077,7 +4077,7 @@ end
 # (an indexed or property write, an updating or broadcast assignment, a mutating
 # call's arguments; `_written_plan_symbols`).
 _cell_written_names(st, ops) = union!(_assigned_names!(Set{Symbol}(), st),
-    _written_plan_symbols(Any[st], _symbol_refs!(Set{Symbol}(), st), ops; reassign = false))
+    _written_plan_symbols(Any[st], all_symbols!(Set{Symbol}(), st), ops; reassign = false))
 
 # The read expression of a footprint entry under its guards, and those guards.
 function _footprint_entry_parts(kind, expr)
@@ -4097,7 +4097,7 @@ function _footprint_guard_reads!(recording, snapshot, owned::Dict{Symbol,Int}, g
         for k in get(snapshot, cid, 0) + 1:length(entries)
             kind, expr = entries[k]
             _, inner, present = _footprint_entry_parts(kind, expr)
-            for name in _symbol_refs!(Set{Symbol}(), inner)
+            for name in all_symbols!(Set{Symbol}(), inner)
                 m = get(owned, name, _CELL_UNGUARDED)
                 m == _CELL_UNGUARDED && continue
                 guard = guards[m]

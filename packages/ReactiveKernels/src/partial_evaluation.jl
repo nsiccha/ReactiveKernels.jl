@@ -621,7 +621,7 @@ Base.@nospecializeinfer function _partial_fuse_live(@nospecialize(part), @nospec
     changed[] || return part, op
     reads = _symbol_set(_kernel_free_ports(body, _symbol_set(ports)))
     direct = Int[i for i in eachindex(ports) if _symbol_in(ports[i], reads)]
-    spelled = _kernel_collect_symbols!(Set{Symbol}(), body)
+    spelled = all_symbols!(Set{Symbol}(), body)
     kids = Int[k for k in eachindex(nodes) if _kernel_split_placeholder(k) in spelled]
     params = vcat(ports[direct], Symbol[_kernel_split_placeholder(k) for k in kids])
     fused = _partial_source_op(kernel_sourceop_token(op), nested ? :_step : :_broadcast, params, body,
@@ -1192,7 +1192,7 @@ function _partial_selected_literals(r::Recipe, reads, refused)
     length(names) == count || return nothing
     # A global read in the original source is as vulnerable to capture as a
     # formal argument when we introduce a local for a prepared value.
-    taken = _kernel_collect_symbols!(Set(names), r.source)
+    taken = all_symbols!(Set(names), r.source)
     nodes = Any[]
     mapping = IdDict{Any,Any}()
 
