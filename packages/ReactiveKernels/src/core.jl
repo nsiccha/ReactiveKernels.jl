@@ -386,7 +386,8 @@ end
 Base.@nospecializeinfer _source_record(@nospecialize(f)) = nothing
 Base.@nospecializeinfer _source_record(@nospecialize(f::_KernelSource)) = f
 Base.@nospecializeinfer _source_captures(@nospecialize(f::_KernelSource)) = getfield(f, :captures)
-# The native closure of a source Julia owns, else `nothing`.
+# The native closure of a source Julia owns, else `nothing`. A source built without Julia's
+# lowering that reads shared cells has another record here (`_shared_variable_source`).
 Base.@nospecializeinfer _source_native(@nospecialize(f::_KernelSource)) = getfield(f, :native)
 # The source's parameter names when it takes `n`, else `nothing`: the
 # companion's argument names after its captures environment (its type; a
@@ -395,6 +396,7 @@ Base.@nospecializeinfer _source_native(@nospecialize(f::_KernelSource)) = getfie
 # spelling of the recipe's source.
 Base.@nospecializeinfer function _source_params(@nospecialize(f::_KernelSource), n)
     native = getfield(f, :native)
+    native isa _KernelSource && return _source_params(native, n)
     native === nothing || return _closure_parameter_names(native, n)
     companion = _native_generated_function(getfield(f, :companion))
     names = (typeof(companion)::DataType).parameters[1]
@@ -1211,16 +1213,19 @@ end
 # operands built only from `Array`s (and `SubArray`, `ReshapedArray`,
 # `Adjoint` and `Transpose` wrappers of them, or another type that opts in
 # through `_native_mul_operand`), one of them not strided, with one-based axes
-# and isbits `Real` element types, it returns Base's result: a fresh `Matrix`
-# (or `Vector` for a vector right factor) of Base's element type, summed in the
-# generic method's order over the shared dimension (each product added in turn
-# to a zero start).  A strided real matrix times a strided vector, or a row
+# and isbits `Real` element types, it returns a fresh `Matrix` (or `Vector` for
+# a vector right factor) of Base's element type, summed in the generic method's
+# order over the shared dimension (each product added in turn to a zero start).
+# That is Base's result on Julia 1.10.  From 1.11 on Base's matrix-matrix loop
+# uses `muladd`, so the last digits can differ.  It also skips each zero of the
+# right factor.  The loop here does not: with the skip, Reverse gives that zero
+# a derivative of 0.  A strided real matrix times a strided vector, or a row
 # vector times a strided matrix, makes Base's own BLAS call
-# (`_native_mul_unlooped` below), and on Julia 1.10 two dense matrices BLAS
-# has no element type for get Base's sums from `_native_matmat!`.  Every other
-# operand list, including other pairs of strided operands (which Base may send
-# to BLAS), structured and static matrices, and more than two factors, calls
-# Base itself.
+# (`_native_mul_unlooped` below), and two dense matrices get Base's sums from
+# `_native_matmat!` or its BLAS call from `_native_gemm!` where Base's own
+# method would dispatch at run time or lose a derivative.  Every other operand
+# list, including structured and static matrices and more than two factors,
+# calls Base itself.
 @inline _native_mul_operand(::Array) = true
 @inline _native_mul_operand(
     A::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
@@ -1341,10 +1346,15 @@ end
 # compiled that as `runtime_generic_augfwd` and `runtime_generic_rev` with both
 # codes boxed, and `type_stability = :error` refused the gradient (snag
 # `reverse-gradient-eb4c27d8`).  Later versions propagate the codes as constants,
-# so Base's call stays.  It also stays for any number type a package defines,
-# whose own `*` or `mul!` it may reach.
+# but their loop leaves out each entry of the right factor that is exactly zero.
+# The entry's derivative is then lost: Reverse gave 0 for it, without an error.
+# So RK makes the product there too if the right factor can carry a derivative
+# and the left one is not transposed, which takes another loop.  Base's call
+# stays for any number type a package defines, whose own `*` or `mul!` it may
+# reach.
 #
-# `_native_matmat!` gives Base's result bit for bit. For a transposed or a
+# On Julia 1.10 `_native_matmat!` gives Base's result bit for bit, and later for
+# finite entries (`_native_matmat_unskipped!`). For a transposed or a
 # `BitMatrix` left factor, whose columns are not in memory to add, it makes
 # Base's inner call itself, with concrete arguments. Any other left factor is
 # summed by columns here, which vectorizes and needs none of Base's 10 KB tile
@@ -1359,13 +1369,16 @@ end
 
 const _NativeMatmatNumber = Union{Bool,Base.BitInteger64,Float16,Float32,Float64}
 @inline _native_mul_matmat(A, B) = false
-@static if VERSION < v"1.11-"
-    @inline function _native_mul_matmat(A::AbstractMatrix{TA},
-            B::AbstractMatrix{TB}) where {TA<:_NativeMatmatNumber,TB<:_NativeMatmatNumber}
+@inline function _native_mul_matmat(A::AbstractMatrix{TA},
+        B::AbstractMatrix{TB}) where {TA<:_NativeMatmatNumber,TB<:_NativeMatmatNumber}
+    isconcretetype(TA) && isconcretetype(TB) || return false
+    @static if VERSION < v"1.11-"
         TA <: LinearAlgebra.BlasReal && TB <: LinearAlgebra.BlasReal && return false
-        isconcretetype(TA) && isconcretetype(TB) || return false
-        _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
+    else
+        TA === TB && TA <: LinearAlgebra.BlasReal && return false
+        TB <: AbstractFloat && !(A isa LinearAlgebra.AdjOrTrans) || return false
     end
+    _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
 end
 
 # The side of the square tiles Julia 1.10 sums a product in.
@@ -1376,9 +1389,31 @@ end
 # aliases neither factor, for operands `_native_mul_matmat` accepts.
 @inline function _native_matmat!(C::StridedMatrix{T}, A, B) where {T}
     size(A, 2) == size(B, 1) || _native_mul_dimension_error(A, B)
-    unrolled = size(A) == size(B) && (size(A, 1) == 2 || size(A, 1) == 3)
-    A isa StridedMatrix ? _native_matmat_columns!(C, A, B, unrolled ? -zero(T) : zero(T)) :
-        _native_matmat_base!(C, A, B, unrolled)
+    @static if VERSION < v"1.11-"
+        unrolled = _native_matmat_unrolled(A, B)
+        A isa StridedMatrix ? _native_matmat_columns!(C, A, B, unrolled ? -zero(T) : zero(T)) :
+            _native_matmat_base!(C, A, B, unrolled)
+    else
+        _native_matmat_unskipped!(C, A, B)
+    end
+end
+@inline _native_matmat_unrolled(A, B) =
+    size(A) == size(B) && (size(A, 1) == 2 || size(A, 1) == 3)
+
+# The generic loop of Julia 1.11 and later, without its skip of zeros in `B`.
+# For finite entries the sum is the same: adding a zero changes no entry of `C`,
+# which starts at 0.0.  Beside an `Inf` or `NaN` in `A`, a zero of `B` gives
+# `NaN`, as it does in BLAS, in a matrix-vector product and on Julia 1.10.  A
+# function of its own for the reason given at `_native_matmat_columns!`.
+@noinline function _native_matmat_unskipped!(C::StridedMatrix{T}, A, B) where {T}
+    fill!(C, zero(T))
+    @inbounds for j in 1:size(B, 2), k in 1:size(B, 1)
+        b = B[k, j]
+        @simd for i in 1:size(A, 1)
+            C[i, j] = muladd(A[i, k], b, C[i, j])
+        end
+    end
+    C
 end
 
 @inline _native_matmat_code(A) = ('N', A)
@@ -1414,9 +1449,122 @@ end
     C
 end
 
+# Dense matrix-matrix products of one BLAS element type, from Julia 1.11 on.
+# Base's `*` reaches BLAS through `gemm_wrapper!`, which also takes the transpose
+# codes and keeps `_generic_matmatmul!(C, wrap(A, tA), wrap(B, tB), ...)` for
+# strides BLAS cannot take.  Compiled for codes known only at run time, that
+# call is dispatched at run time.  The compiler removes it where the types alone
+# show that the strides fit: for a `Matrix`, for a reshaped view, as which a
+# sampled matrix lies in the sampler's vector, and from Julia 1.12 on for a view
+# without gaps in its columns.  It stays for a view with a step in its rows or
+# columns, or with one index for its first dimension: the derivative check
+# reported `runtime_generic_augfwd` and `runtime_generic_rev`, and
+# `type_stability = :error` refused the gradient (snag
+# `gradient-of-a-ti-07f13314`).  Where BLAS cannot take the strides, that call
+# also lost the derivative of zeros in the right factor, as above.
+#
+# `_native_gemm!` makes Base's BLAS call, with its arguments, where BLAS takes
+# the strides: `syrk!` for a matrix times its own transpose, else `gemm!`.
+# Otherwise it sums as Base does, with concrete types: a product of two
+# transposed matrices by rows, each a matrix-vector product, one of a transposed
+# and another matrix by Base's own loop, and any other without the skip.
+@inline _native_gemm_plain(::Union{Array,Base.ReshapedArray}) = true
+@inline _native_gemm_plain(A::LinearAlgebra.AdjOrTrans) = _native_gemm_plain(parent(A))
+@inline _native_gemm_plain(::SubArray{<:Any,<:Any,<:Any,
+    <:Tuple{AbstractUnitRange,Vararg{Union{AbstractUnitRange,Integer}}}}) = VERSION >= v"1.12-"
+@inline _native_gemm_plain(_) = false
+
+@inline _native_mul_gemm(A, B) = false
+@static if VERSION >= v"1.11-"
+    @inline function _native_mul_gemm(
+            A::Union{StridedMatrix{T},LinearAlgebra.AdjOrTrans{T,<:StridedMatrix{T}}},
+            B::Union{StridedMatrix{T},LinearAlgebra.AdjOrTrans{T,<:StridedMatrix{T}}},
+            ) where {T<:LinearAlgebra.BlasReal}
+        _native_gemm_plain(A) && _native_gemm_plain(B) && return false
+        _native_mul_operand(A) && _native_mul_operand(B) && !Base.has_offset_axes(A, B)
+    end
+end
+
+@inline _native_gemm_strides(A) = stride(A, 1) == 1 && stride(A, 2) >= size(A, 1)
+
+# Base's error for a mismatched shared dimension: `gemm_wrapper!`'s own message
+# on Julia 1.11.
+@noinline function _native_gemm_dimension_error(A, B)
+    @static if isdefined(LinearAlgebra, :matmul_size_check_error)
+        LinearAlgebra.matmul_size_check_error(size(A), size(B))
+    else
+        (m, n), (k, p) = size(A), size(B)
+        throw(DimensionMismatch(lazy"A has dimensions ($m,$n) but B has dimensions ($k,$p)"))
+    end
+end
+
+# Writes `A * B` into `C`, a strided matrix of its size and element type that
+# aliases neither factor, for operands `_native_mul_gemm` accepts.
+@inline function _native_gemm!(C::StridedMatrix{T}, A, B) where {T}
+    size(A, 2) == size(B, 1) || _native_gemm_dimension_error(A, B)
+    (isempty(A) || isempty(B)) && return fill!(C, zero(T))
+    (tA, P), (tB, Q) = _native_gemv_operand(A), _native_gemv_operand(B)
+    blas = _native_gemm_strides(P) && _native_gemm_strides(Q) && _native_gemm_strides(C)
+    unrolled = _native_matmat_unrolled(A, B)
+    # Julia 1.13 asks for the matrix's own transpose before the small sizes.
+    blas && P === Q && tA != tB && (VERSION >= v"1.13-" || !unrolled) &&
+        return LinearAlgebra.copytri!(
+            LinearAlgebra.BLAS.syrk!('U', tA, one(T), P, zero(T), C), 'U')
+    unrolled && return _native_mul_accumulate!(fill!(C, -zero(T)), A, B)
+    blas && return LinearAlgebra.BLAS.gemm!(tA, tB, one(T), P, Q, zero(T), C)
+    _native_gemm_generic!(C, A, B)
+end
+@inline _native_gemm_generic!(C, A::StridedMatrix, B) = _native_matmat_unskipped!(C, A, B)
+@inline _native_gemm_generic!(C, A::LinearAlgebra.AdjOrTrans, B::StridedMatrix) =
+    _native_gemm_base!(C, transpose(parent(A)), B)
+@static if VERSION >= v"1.12-"
+    @inline _native_gemm_base!(C, A, B) = LinearAlgebra._generic_matmatmul!(C, A, B, true, false)
+else
+    @inline _native_gemm_base!(C, A, B) =
+        LinearAlgebra._generic_matmatmul!(C, A, B, LinearAlgebra.MulAddMul())
+end
+@noinline function _native_gemm_generic!(C::StridedMatrix{T}, A::LinearAlgebra.AdjOrTrans,
+        B::LinearAlgebra.AdjOrTrans) where {T}
+    row = Vector{T}(undef, size(C, 2))
+    for i in 1:size(C, 1)
+        _native_gemv!(row, parent(B), view(parent(A), :, i))
+        # A sum that starts at 0.0 is never -0.0.
+        @inbounds for j in 1:size(C, 2)
+            C[i, j] = zero(T) + row[j]
+        end
+    end
+    C
+end
+
+# Whether `*` converts both matrices to their common type first, as Base's `*`
+# does for a `Float32` and a `Float64` matrix.  The product then mostly goes to
+# BLAS, several times as fast as a loop over both types, and a view with gaps
+# gets `_native_gemm!`.  The non-allocating step has no array to convert into: it
+# sums with `_native_matmat!`, where Base's `mul!` would run its own loop.
+@inline _native_mul_converts(A, B) = false
+@static if VERSION >= v"1.11-"
+    @inline function _native_mul_converts(
+            A::Union{StridedMatrix{TA},LinearAlgebra.AdjOrTrans{TA,<:StridedMatrix{TA}}},
+            B::Union{StridedMatrix{TB},LinearAlgebra.AdjOrTrans{TB,<:StridedMatrix{TB}}},
+            ) where {TA<:LinearAlgebra.BlasReal,TB<:LinearAlgebra.BlasReal}
+        TA !== TB && isconcretetype(TA) && isconcretetype(TB) || return false
+        _native_mul_operand(A) && _native_mul_operand(B) && !Base.has_offset_axes(A, B)
+    end
+end
+@inline _native_converted(::Type{T}, A) where {T} = convert(AbstractArray{T}, A)
+@inline _native_converted(::Type{T}, A::LinearAlgebra.Adjoint) where {T} =
+    adjoint(_native_converted(T, parent(A)))
+@inline _native_converted(::Type{T}, A::LinearAlgebra.Transpose) where {T} =
+    transpose(_native_converted(T, parent(A)))
+
 # The product of two operands `_native_mul` does not sum itself.
 @inline function _native_mul_unlooped(A, B)
     _native_mul_gemv(A, B) && return _native_gemv!(similar(B, size(A, 1)), A, B)
+    _native_mul_gemm(A, B) && return _native_gemm!(similar(B, (size(A, 1), size(B, 2))), A, B)
+    if _native_mul_converts(A, B)
+        S = promote_type(eltype(A), eltype(B))
+        return _native_mul_unlooped(_native_converted(S, A), _native_converted(S, B))
+    end
     _native_mul_matmat(A, B) || return A * B
     T = Base.promote_op(LinearAlgebra.matprod, eltype(A), eltype(B))
     _native_matmat!(similar(B, T, (size(A, 1), size(B, 2))), A, B)

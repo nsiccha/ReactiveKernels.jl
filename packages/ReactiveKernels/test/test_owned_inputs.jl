@@ -571,6 +571,89 @@ end
 @kernel by_recursion(x::V) = begin
     s::Float64 = cleared(x, (), 2)
 end
+# Functions that a definition holds from the `let` around it. What the module calls
+# `in_scope` only reads, and it has no `only_here`.
+in_scope(x, v) = sum(x) + v
+let only_reads = in_scope, in_scope = bump, only_here = bump, pair = (bump, 1.0)
+    global held_by_name, held_here, held_in_pair, held_in_default, held_as_default, held_apart, held_reader
+    @traceable held_by_name(x, v = 1.0) = in_scope(x, v)
+    @traceable held_here(x, v = 1.0) = only_here(x, v)
+    @traceable held_in_pair(x, v = pair[2]) = pair[1](x, v)
+    @traceable held_in_default(x, s = only_here(x, 1.0)) = s
+    @traceable held_as_default(x, in_scope = in_scope) = in_scope(x, 1.0)
+    @traceable held_apart((x, v)) = in_scope(x, v)
+    @traceable held_reader(x, v = 1.0) = only_reads(x, v)
+end
+# One whose name alone says that it writes, one that a type parameter hides, one named like
+# an operator, and one that only the code of a macro names.
+unrecorded_bump(x, v) = (x[1] = x[1] + v; sum(x))
+macro calls_only_here()
+    esc(:(only_here(x, v)))
+end
+macro calls_it_in_a_default()
+    esc(:(only_here(x, 1.0)))
+end
+@traceable reads_by_name!(x, v) = sum(x) + v
+let act! = unrecorded_bump, g = sum, .. = bump, only_here = bump, reads_by_name! = (x, v) -> unrecorded_bump(x, v)
+    global held_by_bang, held_by_parameter, held_by_dots, held_by_macro, held_by_same_name, held_by_default_macro
+    @traceable held_by_same_name(x, v = 1.0) = reads_by_name!(x, v)
+    @traceable held_by_default_macro(x, v = @calls_it_in_a_default()) = v
+    @traceable held_by_bang(x, v = 1.0) = act!(x, v)
+    @traceable held_by_parameter(x, ::Val{g} = Val(bump), v = 1.0) where {g} = g(x, v)
+    @traceable held_by_dots(x, v = 1.0) = x .. v
+    @traceable held_by_macro(x, v = 1.0) = @calls_only_here()
+end
+@traceable in_scope_recorded(x, v) = sum(x) + v
+let reads! = in_scope_recorded, set! = copyto!
+    global held_recorded_bang, held_copyto
+    @traceable held_recorded_bang(x, v = 1.0) = reads!(x, v)
+    @traceable held_copyto(x, v = 1.0) = (y = similar(x); set!(y, x); sum(y) + v)
+end
+@kernel by_held_name(x::V) = begin
+    s::Float64 = held_by_name(x)
+end
+@kernel by_held_here(x::V) = begin
+    s::Float64 = held_here(x)
+end
+@kernel by_held_pair(x::V) = begin
+    s::Float64 = held_in_pair(x)
+end
+@kernel by_held_default(x::V) = begin
+    s::Float64 = held_in_default(x)
+end
+@kernel by_held_as_default(x::V) = begin
+    s::Float64 = held_as_default(x)
+end
+@kernel by_held_apart(x::V) = begin
+    s::Float64 = held_apart((x, 1.0))
+end
+@kernel by_held_reader(x::V) = begin
+    s::Float64 = held_reader(x)
+end
+@kernel by_held_bang(x::V) = begin
+    s::Float64 = held_by_bang(x)
+end
+@kernel by_held_parameter(x::V) = begin
+    s::Float64 = held_by_parameter(x)
+end
+@kernel by_held_dots(x::V) = begin
+    s::Float64 = held_by_dots(x)
+end
+@kernel by_held_macro(x::V) = begin
+    s::Float64 = held_by_macro(x)
+end
+@kernel by_held_recorded_bang(x::V) = begin
+    s::Float64 = held_recorded_bang(x)
+end
+@kernel by_held_copyto(x::V) = begin
+    s::Float64 = held_copyto(x)
+end
+@kernel by_held_same_name(x::V) = begin
+    s::Float64 = held_by_same_name(x)
+end
+@kernel by_held_default_macro(x::V) = begin
+    s::Float64 = held_by_default_macro(x)
+end
 const REACHED = (
     "a constant's field" => (by_constant_field, 7.0), "a constant's entry" => (by_constant_entry, 7.0),
     "a fixed argument" => (by_fixed, 7.0), "a composition" => (by_composition, [1.0, 2.0, 3.0]),
@@ -598,7 +681,14 @@ const REACHED = (
     "the second argument" => (by_second, [2.0]), "a kernel in a branch" => (child_in_branch, 112.0),
     "a kernel of one step" => (one_step_in_branch, 112.0),
     "a kernel in a generator" => (child_in_generator, 342.0), "and one deeper" => (child_twice_deep, 684.0),
-    "a kernel on an array made there" => (child_on_local, 136.0))
+    "a kernel on an array made there" => (child_on_local, 136.0),
+    "a variable of a `let`" => (by_held_name, 7.0), "one that the module does not have" => (by_held_here, 7.0),
+    "one that is a tuple" => (by_held_pair, 7.0), "one that a default calls" => (by_held_default, 7.0),
+    "one that is a default" => (by_held_as_default, 7.0), "one on an argument taken apart" => (by_held_apart, 7.0),
+    "one that its name says writes" => (by_held_bang, 7.0), "one that a type parameter hides" => (by_held_parameter, 7.0),
+    "one that is an operator" => (by_held_dots, 7.0), "one that a macro names" => (by_held_macro, 7.0),
+    "one named like a reader of the module" => (by_held_same_name, 7.0),
+    "one that a macro in a default names" => (by_held_default_macro, 7.0))
 @traceable bump_twice(x, v) = (x[1] = x[1] + v; (sum(x), x[1]))
 @kernel two_results(x::V) = begin
     a, b = bump_twice(x, 1.0)
@@ -2090,6 +2180,11 @@ end
     p = plan(plain_loop)
     @test ReactiveKernels._owned_inputs(p) === p
     @test keeps(prepare(plain_loop), fills_own(x), x)
+    for reader in (by_held_reader, by_held_recorded_bang, by_held_copyto)
+        p = plan(reader)
+        @test ReactiveKernels._owned_inputs(p) === p
+        @test keeps(prepare(reader), 7.0, x)
+    end
     # Nor does a procedure copy for it.
     called = Procedure(:p; inputs = [:x => V], outputs = :s, body = [Call(:s, FunctionCallee(:fills_own, fills_own), :x)])
     @test only(callables(called)) === fills_own

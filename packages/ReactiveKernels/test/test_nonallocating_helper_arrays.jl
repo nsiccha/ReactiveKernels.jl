@@ -3,6 +3,7 @@ using MutatingFunctions
 using DifferentiationInterface
 using Enzyme
 using Test
+import LinearAlgebra
 
 # `prepare_nonallocating` keeps the arrays a `@traceable` helper makes, however
 # many it makes and wherever: returned in a tuple, made by a helper it calls, or
@@ -984,6 +985,16 @@ ha_method_pick(x) = 2.0
 ha_method_quoted(x, n::Int) = -x
 @traceable ha_method_quoted_each(x, n = ha_method_pick.(:three)) = n .* x
 ha_method_quoted_each(x, n::Int) = -x
+# The same in a helper's body, by a name for the symbol and in the kernel itself.
+@traceable ha_method_whole(x, n) = n .* x
+ha_method_whole(x, n::Int) = -x
+@traceable ha_method_quoted_body(x) = ha_method_whole(x, ha_method_pick(:three))
+@traceable ha_method_quoted_name(x) = (s = :three; ha_method_whole(x, ha_method_pick(s)))
+# A more specific method that calls the general one: with a longer type, and twice.
+@traceable ha_method_longer(x, t::Tuple{Int}) = ha_method_longer(x, (t, 1))
+@traceable ha_method_longer(x, t) = 2 .* x
+@traceable ha_method_twice(x, t::Tuple{Int}) = ha_method_twice(x, (t, 1)) .+ ha_method_twice(x, (t, 2))
+@traceable ha_method_twice(x, t) = last(t) .* x
 # For a type given as an argument `T` is `DataType`.
 @traceable ha_method_kind(v::T, x, S = T) where {T} = S === DataType ? x[1] : 2 * x[1]
 
@@ -993,7 +1004,9 @@ const HA_METHOD_CALLS = (
     :(ha_method_unnamed(1, 1.0, x)), :(ha_method_result(x, 2)), :(ha_method_source(x, 2)),
     :(ha_method_anew(x)), :(ha_method_declared(x)), :(ha_method_scope(x)),
     :(ha_method_given(x, 5.0)), :(ha_method_captured(x)), :(ha_method_captured_default(x)),
-    :(ha_method_quoted(x)), :(ha_method_quoted_each(x)), :(ha_method_kind(Float64, x)))
+    :(ha_method_quoted(x)), :(ha_method_quoted_each(x)), :(ha_method_kind(Float64, x)),
+    :(ha_method_quoted_body(x)), :(ha_method_quoted_name(x)), :(ha_method_whole(x, ha_method_pick(:three))),
+    :(ha_method_longer(x, (1,))), :(ha_method_twice(x, (1,))))
 for (k, call) in pairs(HA_METHOD_CALLS)
     @eval @kernel $(Symbol(:ha_method_kernel_, k))(x::Vector{Float64}) = begin
         y = $call
@@ -1162,6 +1175,330 @@ end
     @test_throws ArgumentError prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_axis_kernel_, wrong)))(x)
     kept = prepare_nonallocating(ha_axis_given_kernel, x, 1)
     @test all(d -> kept(x, d) == ha_axis_sum(x, d), (1, 2, 1))
+end
+
+# A name that a branch sets belongs to the whole function, and hides the module's constant.
+const ha_branch_m = 10
+@traceable ha_branch_condition(x) = (ha_branch_m = x[1]; ha_branch_m > 0) ? ha_branch_m : 0.0
+@traceable ha_branch_array(x) = (ha_branch_m = sum(x); ha_branch_m > 0) ? ha_branch_m .* x : x ./ 2
+@traceable ha_branch_argument(x, s) = (s = x[1]; s > 0) ? s : 2s
+@traceable ha_branch_chain(x) = if (ha_branch_m = x[1]; ha_branch_m > 1)
+    1.0
+elseif (k = ha_branch_m + 1; k > 1)
+    ha_branch_m + k
+else
+    ha_branch_m - k
+end
+@traceable ha_branch_operand(x) = ((ha_branch_m = x[1]; ha_branch_m > 0) ? 1.0 : 2.0) + ha_branch_m
+@traceable function ha_branch_later(x)
+    y = x[1] > 0 ? (ha_branch_m = 2.0; 1.0) : (ha_branch_m = 3.0; 2.0)
+    ha_branch_m * y
+end
+@traceable function ha_branch_again(x)
+    k = 5.0
+    y = x[1] > 0 ? (k = 2.0; 1.0) : 2.0
+    k * y
+end
+@traceable ha_branch_function(x) = (ha_branch_double = x[1]; ha_branch_double > 0) ? ha_branch_double(x[1]) : 0.0
+ha_branch_double(v) = 2v
+@traceable function ha_branch_unset(x, v)
+    if v === Val(:other)
+        ha_branch_m = x[1]
+    end
+    ha_branch_m * x[1]
+end
+@traceable function ha_branch_before(x)
+    y = x[1] * ha_branch_m
+    ha_branch_m = 2.0
+    y * ha_branch_m
+end
+# In a body with a loop: a name that is read after the expression or in a later pass, an
+# argument, and a name of one expression alone, which keeps the arrays.
+@traceable function ha_branch_loop(x)
+    out = zeros(length(x))
+    k = 5.0
+    for i in eachindex(x)
+        out[i] = 2x[i]
+    end
+    y = sum(x[1] > 0 ? (k = 2.0; out .* k) : out .* 3)
+    (k * y) .* out
+end
+@traceable function ha_branch_pass(x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        t = x .+ i
+        out[i] = sum((ha_branch_m = x[i]; ha_branch_m > 0) ? ha_branch_m .* t : t .* 2.0)
+    end
+    out
+end
+@traceable function ha_branch_passes(x, s)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = sum(x[i] > 2 ? (s = 2.0; x .* s) : x .* s)
+    end
+    out
+end
+@traceable function ha_branch_own(x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = 2x[i]
+    end
+    sum(x[1] > 0 ? (k = 2 .* out; k .+ 1) : out .* 3) .* out
+end
+@traceable ha_branch_each(x) = x[1] > 0 ? (k = 2 .* x; k .+ 1) : (k = 3 .* x; k .- 1)
+
+const HA_BRANCH_CALLS = (
+    :(ha_branch_condition(x)), :(ha_branch_array(x)), :(ha_branch_argument(x, 7.0)), :(ha_branch_chain(x)),
+    :(ha_branch_operand(x)), :(ha_branch_later(x)), :(ha_branch_again(x)), :(ha_branch_function(x)),
+    :(ha_branch_unset(x, Val(:one))), :(ha_branch_before(x)), :(ha_branch_loop(x)), :(ha_branch_pass(x)),
+    :(ha_branch_passes(x, 3.0)), :(ha_branch_own(x)), :(ha_branch_each(x)),
+    :((ha_branch_m = x[1]; ha_branch_m > 0) ? ha_branch_m .* x : x))
+for (k, call) in pairs(HA_BRANCH_CALLS)
+    @eval @kernel $(Symbol(:ha_branch_kernel_, k))(x::Vector{Float64}) = begin
+        y = $call
+    end
+    @eval $(Symbol(:ha_branch_plain_, k))(x) = $call
+end
+
+@testset "a name that a branch sets" begin
+    result(f, x) = try copy(f(x)) catch err; typeof(err) end
+    inputs = ([0.5, 1.0], [-0.5, 3.0, 1.0], [2.5], [0.5, 1.0])
+    @testset "$call" for (k, call) in pairs(HA_BRANCH_CALLS)
+        f = getfield(@__MODULE__, Symbol(:ha_branch_plain_, k))
+        kept = prepare_nonallocating(getfield(@__MODULE__, Symbol(:ha_branch_kernel_, k)), first(inputs))
+        for x in inputs
+            @test isequal(result(kept, x), result(f, x))
+            @test typeof(result(kept, x)) === typeof(result(f, x))
+        end
+    end
+    # Julia has no value for these, which is what the calls above compare.
+    @test result(ha_branch_function, [0.5]) === MethodError
+    @test result(x -> ha_branch_unset(x, Val(:one)), [0.5]) === result(ha_branch_before, [0.5]) === UndefVarError
+    # Where no other part of the function reads the name, the arrays are reused.
+    for spec in (ha_branch_kernel_14, ha_branch_kernel_15), x in ([0.5, 1.0], [-0.5, 1.0])
+        @test ha_allocations(prepare_nonallocating(spec, x), (x,)) == 0
+    end
+end
+
+# A name that a comprehension, the header of a loop or of a `let`, or another arm has too.
+const ha_shared_length = 2
+const HA_SHARED_NAMES = (
+    # The variable of a comprehension is its own. In Julia, so is that of one inside of it.
+    :(ha_shared_variable(x) = (y = x[1] > 0 ? (i = 2 .* x; i .+ 1) : x ./ 2; s = stack([i .* x for i in 1:3]); s[:, 1] .* y)) => true,
+    :(ha_shared_nested(x) = (y = x[1] > 0 ? (w = 2 .* x; w .+ 1) : x; z = [sum([w * v for w in x]) for v in y]; z .* y)) => true,
+    :(ha_shared_later(x) = (s = stack([i .* x for i in 1:3]); i = length(x); i .* s[:, 1])) => true,
+    :(function ha_shared_loop(x)
+        s = stack([i .* x for i in 1:3])
+        out = zeros(length(x))
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        i = length(x)
+        i .* out .+ s[:, 1]
+    end) => true,
+    # An entry sets a name that has no value yet, one that has, and one that the next entry reads.
+    :(ha_shared_entry(x) = (y = [begin d = v - 1.0; d * d end for v in x]; d = sum(y); d .* y)) => true,
+    :(ha_shared_entry_set(x) = (t = x; s = stack([v > 0 ? (t = v .* x; t .+ 1) : x .+ v for v in x]); t .+ s[:, 1])) => false,
+    :(ha_shared_entry_read(x) = (d = 0.0; y = [begin e = d; d = v; e + v end for v in x]; y .* d)) => false,
+    # What a loop or a comprehension runs over, and the condition of a `while`, set names of the function.
+    :(ha_shared_list(x) = (k = x; y = [2v for v in (x[1] > 0 ? (k = 3 .* x; k) : x)]; y .* k)) => false,
+    :(function ha_shared_range(x)
+        out = zeros(length(x))
+        for k in (x[1] > 0 ? (ha_branch_m = 1; 1:ha_branch_m) : 1:min(ha_branch_m, 1))
+            out[k] = 2 * x[k]
+        end
+        out .+ x
+    end) => false,
+    :(function ha_shared_while(x)
+        out = zeros(5)
+        k = 0
+        while k < 2 ? (ha_branch_m = 2.0; true) : (k < 4 ? ha_branch_m > 5 : false)
+            k += 1
+            out[k] = 2 * k
+        end
+        out .+ sum(x)
+    end) => false,
+    # The first value in the header of a `let` belongs to the function, a later one to the `let`.
+    :(function ha_shared_let(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        y = let a = (ha_branch_m = 2.0; ha_branch_m * x[1])
+            (a + ha_branch_m) .* out
+        end
+        y .* ha_branch_m
+    end) => true,
+    :(function ha_shared_let_second(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        y = let a = 2.0, b = (ha_branch_m = 3.0; ha_branch_m * a)
+            (b + ha_branch_m) .* out
+        end
+        y .* ha_branch_m
+    end) => true,
+    # An earlier value of the header reads what the module calls by that name.
+    :(ha_shared_let_reads(x) = (y = let a = ha_branch_m * x[1], b = (ha_branch_m = 3.0; ha_branch_m * a)
+        b .* x
+    end; y .* 2)) => true,
+    :(function ha_shared_let_reads_loop(x)
+        out = zeros(length(x))
+        let a = 2.0, c = ha_branch_m * a, b = (ha_branch_m = 3.0; ha_branch_m * c)
+            for k in eachindex(x)
+                out[k] = b * x[k]
+            end
+        end
+        out .* ha_branch_m
+    end) => true,
+    # What a loop's body sets is gone after the loop, and apart from that of another loop.
+    :(function ha_shared_after_loop(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            ha_branch_m = x[k]
+            out[k] = 2 * ha_branch_m
+        end
+        out[1] = ha_branch_m
+        out
+    end) => true,
+    :(function ha_shared_two_loops(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            t = x[k]
+            out[k] = 2t
+        end
+        for k in eachindex(x)
+            t = 3 * x[k]
+            out[k] += t
+        end
+        out
+    end) => true,
+    # Only one of two `let`s sets the name before it reads it.
+    :(function ha_shared_two_lets(x)
+        out = zeros(length(x))
+        let b = 1.0
+            ha_branch_m = 3.0
+            out[1] = ha_branch_m * b
+        end
+        let a = ha_branch_m * x[2]
+            ha_branch_m = 4.0
+            out[2] = ha_branch_m * a
+        end
+        out
+    end) => false,
+    :(function ha_shared_let_in_loop(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            let ha_branch_m = ha_branch_m * x[k]
+                out[k] = 2 * ha_branch_m
+            end
+        end
+        out
+    end) => false,
+    # The size of the array, the condition of a filter and the value of an entry read the
+    # module's constant, which a loop has as a name of its own.
+    :(function ha_shared_size(x)
+        out = zeros(ha_shared_length)
+        for k in eachindex(x)
+            ha_shared_length = x[k]
+            out[k] = 2 * ha_shared_length
+        end
+        out
+    end) => false,
+    :(function ha_shared_filter(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            ha_branch_m = x[k]
+            out[k] = 2 * ha_branch_m
+        end
+        out[1] = sum(x[j] * j for j in 1:2 if j < ha_branch_m)
+        out
+    end) => false,
+    :(ha_shared_entry_value(x) = [begin
+        r = 0.0
+        for j in 1:2
+            ha_branch_m = x[j]
+            r += ha_branch_m
+        end
+        r * ha_branch_m
+    end for k in 1:3]) => false,
+    # A `let` in an entry has a variable with the name of one of the helper.
+    :(ha_shared_entry_let_later(x) = (s = stack([let d = v; d .* x end for v in x]); d = 2.0; s[:, 1] .* d)) => true,
+    :(ha_shared_entry_let(x) = (d = 2.0; s = stack([let d = v; d .* x end for v in x]); s[:, 1] .* d)) => true,
+    # Two arms that each set two names at once.
+    :(function ha_shared_arm_pairs(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        a = sum(x[1] > 0 ? ((t, u) = (2.0, 3.0); (t * u) .* out) : out)
+        b = sum(x[end] > 0 ? ((t, u) = (4.0, 5.0); (t * u) .* out) : out)
+        out .* (a + b)
+    end) => true,
+    # Two arms that each set the name for themselves, and one inside an arm that reads it after.
+    :(function ha_shared_arms(x)
+        out = zeros(length(x))
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        a = sum(x[1] > 0 ? (t = 2 .* out; t .+ 1) : out)
+        b = sum(x[end] > 0 ? (t = 3 .* out; t .+ 1) : out)
+        out .* (a + b)
+    end) => true,
+    :(function ha_shared_inner_arm(x)
+        out, z = zeros(length(x)), 0.0
+        for k in eachindex(x)
+            out[k] = 2 * x[k]
+        end
+        if x[end] > 0
+            t = 2 .* out
+            a = sum(x[1] > 0 ? (t = 3 .* out; t .+ 1) : out)
+            z = a + sum(t)
+        end
+        out .* z
+    end) => false)
+for (definition, _) in HA_SHARED_NAMES
+    name = definition.args[1].args[1]
+    @eval @traceable $definition
+    @eval @kernel $(Symbol(name, :_kernel))(x::Vector{Float64}) = begin
+        y = $name(x)
+    end
+end
+
+@testset "a name that other code of a helper has too" begin
+    result(f, x) = try copy(f(x)) catch err; typeof(err) end
+    inputs = ([0.5, 1.0], [-0.5, 3.0], [2.5, 0.5], [0.5, 1.0])
+    @testset "$(definition.args[1].args[1])" for (definition, kept) in HA_SHARED_NAMES
+        name = definition.args[1].args[1]
+        f, k = getfield(@__MODULE__, name), getfield(@__MODULE__, Symbol(name, :_kernel))
+        program = prepare_nonallocating(k, first(inputs))
+        for x in inputs
+            @test isequal(result(program, x), result(f, x))
+        end
+        kept && @test all(x -> ha_allocations(prepare_nonallocating(k, x), (x,)) == 0, inputs)
+    end
+end
+
+# A product that is no plain array: its second call has the first result to fill.
+@traceable ha_symmetric_scaled(A, x) = (2.0 * LinearAlgebra.Symmetric(A, :L)) * x
+@traceable ha_symmetric_right(A, x) = (LinearAlgebra.Symmetric(A) * 2.0) * x
+@traceable ha_hermitian_scaled(A, x) = (2.0 * LinearAlgebra.Hermitian(A, :U)) * x
+for name in (:ha_symmetric_scaled, :ha_symmetric_right, :ha_hermitian_scaled)
+    @eval @kernel $(Symbol(name, :_kernel))(A::Matrix{Float64}, x::Vector{Float64}) = begin
+        y = $name(A, x)
+    end
+end
+@testset "a symmetric matrix times a number" begin
+    for (f, k) in ((ha_symmetric_scaled, ha_symmetric_scaled_kernel), (ha_symmetric_right, ha_symmetric_right_kernel),
+                   (ha_hermitian_scaled, ha_hermitian_scaled_kernel))
+        A, x = [4.0 9.0; 0.5 3.0], [1.0, 2.0]
+        program = prepare_nonallocating(k, A, x)
+        for _ in 1:3
+            @test program(A, x) == f(A, x)
+            A, x = A .+ 1, x ./ 2
+        end
+    end
 end
 
 # Defaults that read a `where` parameter: a symbol, an exponent, a type that is known only

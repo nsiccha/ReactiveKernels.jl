@@ -1,6 +1,6 @@
 # Cut methods and batches
 
-[Methods as structured forms](procedures.md) introduces the transforms. This page shows two uses: a method that waits for functions of the host program, and a batch in which one call serves all items.
+[Methods as structured forms](procedures.md) introduces the transforms. This page shows two uses: a method that waits for functions of the host program, and a batch in which one call serves all items. The last section prints a method without a kernel.
 
 ## A host function in a loop
 
@@ -84,3 +84,19 @@ A printed JAX function has no bound data. For JAX, make the data inputs of the m
 A result, or a value that an item keeps from before such a call to after it, needs an array for all items. Where no call returns that array, it is one more input `x_all`, which the caller provides and the method writes into. Each item takes its value out of the array and puts it back whole between two calls. That is cheap for a position or a gradient. A table of all draws would be copied at every step, so leave it out of a method that is batched this way.
 
 The loops and branches around such a call have to be the same for all items, so what they count or test is named in `whole`. Where the items differ, as in a sampler whose trajectories end at different steps, `batched` refuses. Cut the method at the call instead: `launch!` then makes one call for each host function, with a mask of the items that wait for it. [Many runs at once](procedures.md#Many-runs-at-once,-without-allocation) describes `launch!`.
+
+## Printing a method directly
+
+Three printers read a form without going through a kernel. The callees are parameters of what they print.
+
+- `julia_function(procedure)` is an ordinary Julia function.
+- `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
+- After `using ReactiveKernelsJAX`, `ReactiveKernelsJAX.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
+
+```@example drivers
+print(Base.remove_linenums!(julia_function(descent)))
+```
+
+`jax_source(procedure)` goes one step further for JAX. It writes the function, the kernels it calls and what they need as one Python module. An open call is filled from `externals = (; name = kernel)`, or stays a Python callable that the caller passes. `static` names the integer inputs that set the size of an array.
+
+`error_sites(procedure)` numbers every failure a method can report, in the order of its text. A target that returns a status uses these numbers.

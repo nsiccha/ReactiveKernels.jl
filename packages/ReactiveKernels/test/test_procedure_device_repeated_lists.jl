@@ -109,6 +109,12 @@ end
 @kernel written_out(xs::Vector{Float64}, i::Int) = begin
     ys = [2x for x in xs]
     scale = ys[1] + ys[end] + i
+    drawn = sum([sum(random_normals(i, 10 * j, length(xs))) for j in 1:3])
+end
+@kernel rows_written_out(rows::Vector{Vector{Float64}}, i::Int) = begin
+    of_rows = sum([sum([v * i for v in r]) for r in rows])
+    same_rows = sum([r for r in rows][1]) + i
+    rows_inside = sum([(ys = [r for r in rows]; ys[1][1] + j) for j in 1:i])
 end
 @kernel holding(a::Vector{Vector{Float64}}, i::Int) = begin
     pair = paired(a, i)
@@ -261,6 +267,28 @@ end
     @test (integers(on_card), integers(on_processor)) == (6, 2)
 end
 
+# Helpers that fill a new array, each in a kernel that makes a list of vectors.
+@traceable own_squares(x) = (r::Vector{Float64} = x .^ 2; r[1] = 0.0; r)
+@traceable own_positive(x) = (r::Vector{Float64} = max.(x, 0.0); r[1] = 1.0; r)
+@kernel filled(q::Vector{Float64}) = begin
+    square_rows::VV = [s .* own_squares(q) for s in 1:3]
+    squares::Float64 = sum(sum, square_rows)
+    positive_rows::VV = [s .* own_positive(q) for s in 1:3]
+    positive::Float64 = sum(sum, positive_rows)
+end
+
+@testset "a helper that fills a new array of powers or maxima allocates nothing" begin
+    q = [0.5, -1.0, 2.0]
+    for (want, value) in ((:squares, 30.0), (:positive, 18.0))
+        p = Procedure(:evaluate; inputs = [:q => Vector{Float64}], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(filled; want), (:q,))])
+        m = prepare_nonallocating(p)
+        @test m(q) == interpret(p, q) == value
+        bytes(m, (q,))
+        @test (want => bytes(m, (q,))) == (want => 0)
+    end
+end
+
 @testset "a loop counts the same for any number of passes, for either device" begin
     p = Procedure(:passes; inputs = [given_lists; :count => Int], outputs = (:answer,), body = [Call(:p, KernelCallee(lists; want = :list), (:a, :b, :shared, :item)),
         Repeat(:count, [Call(:i, FunctionCallee(:front, counted), :k), Call(:c, KernelCallee(grown; want = :longer), (:a, :i)),
@@ -315,10 +343,20 @@ end
         @test on_julias(m) && why(m) == [PARTS]
         @test m(x, 7) == interpret(p, x, 7) == value
     end
-    # In the kernel's own code any comprehension beside such a step takes Julia's own arrays.
-    p, m = prepared(written_out, :scale, xs)
-    @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
-    @test m(xs, 7) == interpret(p, xs, 7) == 15.0
+    # The same holds for a comprehension in the kernel's own code.
+    rows = [[1.0, 2.0], [3.0, 4.0, 5.0]]
+    for (k, want, x) in ((written_out, :scale, xs), (written_out, :drawn, xs), (rows_written_out, :of_rows, rows))
+        p, m = prepared(k, want, x)
+        @test !on_julias(m) && isempty(why(m))
+        @test m(x, 7) == interpret(p, x, 7)
+        bytes(m, (x, 7))
+        @test (want => bytes(m, (x, 7))) == (want => 0)
+    end
+    for want in (:same_rows, :rows_inside)
+        p, m = prepared(rows_written_out, want, rows)
+        @test on_julias(m) && why(m) == ["a kernel can keep the same vector under several names"]
+        @test m(rows, 7) == interpret(p, rows, 7)
+    end
 end
 
 end
