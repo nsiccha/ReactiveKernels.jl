@@ -470,10 +470,42 @@ struct Opened
     value::Any
 end
 result_of(value) = value isa Opened ? value.value : value
+"""
+`x[i]` for `readonly_gather(x, i)` with one place `i`, or `nothing`. With several it stays a call. For a `Vector`, or for entries
+of one that stand in a row, at an `Array` of whole numbers the core makes the view itself. Everything else goes through `view`,
+for which the author can have a method.
+"""
+function gathered!(b::Builder, args)
+    types = Type[atom_type(b, a) for a in args]
+    length(types) == 2 && types[1] <: AbstractVector || return nothing
+    types[2] <: Integer && return apply!(b, getindex, GlobalRef(Base, :getindex), args, false)
+    is_active(b, args[1]) && hasmethod(readonly_gather, Tuple{types...}) && runs_an_own_method(b, view, types) &&
+        which(readonly_gather, Tuple{types...}) === which(readonly_gather, Tuple{AbstractVector,AbstractVector{<:Integer}}) &&
+        refuse("`view` runs a method of yours for ", join(types, ", "), " here, which the gradient does not take apart")
+    nothing
+end
+"""
+Whether `f` is LogExpFunctions' `logistic` by another name: in a gradient's own program, of which the gradient is taken again,
+or in a package that writes its own and says so to the core, as ReactiveKernelsPPL does for the `logistic` of its models. Taken
+apart, that one branches in a loop, and the core no longer finds `1 - logistic(x)`. Data keeps the call that the author wrote.
+"""
+function stands_for_logistic(b::Builder, f, args, dotted::Bool)
+    f === flat_logistic && return true
+    f !== logistic && length(args) == 1 && RK._runtime_call(RK._metadata_function, f) === logistic && is_active(b, only(args)) || return false
+    T = atom_type(b, only(args))
+    E = dotted ? entries_under_a_dot(T) : T
+    # That package's function does not run a method of the author's for LogExpFunctions' one.
+    E <: Union{Float32,Float64} && !runs_an_own_method(b, logistic, Any[E])
+end
 "Write the call `f(args...)` of the kernel, or `f.(args...)`, and return its value."
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
-    written = written!(b, f, ref, args, dotted; in_the_text)
+    if f === readonly_gather && !dotted
+        entry = gathered!(b, args)
+        entry === nothing || return entry
+    end
+    stands_for_logistic(b, f, args, dotted) && return apply!(b, logistic, GlobalRef(RK.LogExpFunctions, :logistic), args, dotted)
+    written = Base.inferencebarrier(written!)(b, f, ref, args, dotted, in_the_text)
     keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
     result_of(written)
 end
@@ -481,7 +513,7 @@ end
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
-function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
+function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool, in_the_text::Bool)
     # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there.
     if !in_the_text && is_literal(f, args)
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
@@ -573,7 +605,7 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
         ordered === nothing || return ordered
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
-            return apply!(b, f, ref, Any[args[1:end-2]; last_ones], dotted)
+            return apply!(b, f, ref, Any[args[1:end-2]..., last_ones], dotted)
         end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)

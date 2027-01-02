@@ -2126,6 +2126,20 @@ end
 # the factored residuals (summed_plate_factors.jl) runs.
 _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
+# A plate that did not qualify for a fit can still have a fused
+# reduction. In p, q, sum(p), sum(q), a region from q to sum(q)
+# would take sum(p) inside and force p to materialize outside.
+function _ls_plate_folds(p::Plan, at)
+    folds = Tuple{Int,Int}[]
+    for (i, r) in enumerate(p.recipes)
+        r.op isa _AuthoredPlateOp || continue
+        total = _authored_plate_total_recipe(p, r)
+        total === nothing || push!(folds, (i, at[total.id]))
+    end
+    folds
+end
+_ls_splits_fold(span, folds) = any((i in span) != (j in span) for (i, j) in folds)
+
 # A batched argument as the vector a usable binding passes: a bound response
 # narrowed to its class, or the location the statistics compute, an
 # `_LSLocation` (`_ls_location_eltype`). Its rows are the element type a
@@ -2249,6 +2263,44 @@ function _ls_outline_products(p, candidates, bound)
     q, last(_partial_split(q, bound))
 end
 
+# Native lowering streams a plate's unique reduction at the plate, even
+# when its cells are wanted. A marker can hide the reduction at either
+# edge of a region. Make the lowering's order explicit before the split.
+# The reduction reads just the plate.
+function _ls_before_regions(p::Plan, starts)
+    recipes = p.recipes
+    isempty(starts) && return recipes
+    count(r -> r.op isa _AuthoredPlateOp, recipes) > 1 || return recipes
+    at = Dict(r.id => i for (i, r) in enumerate(recipes))
+    folds = _ls_plate_folds(p, at)
+    after = Dict{Int,Int}()
+    for (id, prefix) in starts
+        marker = last(prefix)
+        start = at[id]
+        stop = findnext(r -> _ls_pending_closes(p.graph, marker, r), recipes, start)
+        stop === nothing && continue
+        for fold in folds
+            i, j = fold
+            # Only a plain sum moves. A `logsumexp`, alone or beside a sum of
+            # the same plate, is faster over stored cells: streamed beside a
+            # region, its gradient took 1.2 to 1.5 times as long (1,000 rows).
+            recipes[j].op === sum || continue
+            # The opening plate already has its own reduction in the region.
+            i != start && _ls_splits_fold(start:stop, (fold,)) || continue
+            after[i] = j
+        end
+    end
+    isempty(after) && return recipes
+    moved = Set(values(after))
+    ordered = Recipe[]
+    for (i, r) in enumerate(recipes)
+        i in moved && continue
+        push!(ordered, r)
+        haskey(after, i) && push!(ordered, recipes[after[i]])
+    end
+    ordered
+end
+
 function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     isempty(bound_values) && return p
     _ls_enabled() || return p
@@ -2330,7 +2382,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         end
         fresh -= 4
     end
-    for r in p.recipes
+    for r in _ls_before_regions(p, starts)
         append!(recipes, get(starts, r.id, ()))
         rewrite = get(rewrites, r.id, nothing)
         if rewrite === nothing

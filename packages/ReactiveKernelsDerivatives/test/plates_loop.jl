@@ -569,6 +569,135 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The mean of each row is an array that one plate alone reads, and the law in its cells has a branch.
+@kernel mean_of_three(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    both = plate(a, b) do x, z
+        x * z
+    end
+    mean = plate(a, b, both, q[1], q[2], q[3], q[4]) do x, z, xz, b1, b2, b3, b4
+        b1 + b2 * x + b3 * z + b4 * xz
+    end
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_in_front(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* a .- q[3] .* b ./ q[4]
+    cells = plate(mean, y, s) do m, yi, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_in_parts(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    first_part = q[2] .* a
+    second_part = -(q[3] .* b)
+    mean = q[1] .+ first_part .+ second_part
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells) + q[4]
+end
+# Whole numbers, 32 bits, and a column that Julia stretches: `one` has a single entry.
+@kernel mean_of_other_data(q::V, y::V, k::Vector{Int}, w::Vector{Float32}, a::V, one::V) = begin
+    s::Float64 = exp(q[5])
+    column = a .* one
+    mean = q[1] .+ q[2] .* k .+ q[3] .* w .+ q[4] .* column
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+# As many columns as one pass takes, and one more.
+@kernel mean_of_four(q::V, y::V, x1::V, x2::V, x3::V, x4::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* x1 .+ q[3] .* x2 .- q[4] .* x3 .+ q[2] .* x4
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+# A scale of each row is made in the loop as a mean is.
+@kernel mean_and_scale(q::V, y::V, x::V, z::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* x
+    scale = s .* z
+    cells = plate(y, mean, scale) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells) + q[3] * q[4]
+end
+# In each of these the mean stays an array.
+@kernel mean_of_five(q::V, y::V, x1::V, x2::V, x3::V, x4::V, x5::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* x1 .+ q[3] .* x2 .- q[4] .* x3 .+ q[2] .* x4 .- q[3] .* x5
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+# A row calls a function, here and for its `log` in `mean_and_scale`: the mean stays an array.
+@kernel mean_beside_a_call(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* a .- q[3] .* b
+    cells = plate(y, mean, s) do yi, m, sd
+        yi > 0 ? -log1p(((yi - m) / sd)^2) : -((yi - m) / sd)^2 / 2
+    end
+    lp::Float64 = sum(cells) + q[4]
+end
+# Beside a tuple, which becomes an array in front of the loop: with a law of arithmetic alone, and with one that calls a function.
+@kernel mean_beside_a_tuple(q::V, y::V, a::V, w::NTuple{7,Float64}) = begin
+    s::Float64 = exp(q[3])
+    mean = q[1] .+ q[2] .* a
+    cells = plate(y, mean, w, s) do yi, m, wi, sd
+        wi * normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_beside_a_tuple_and_a_call(q::V, y::V, a::V, w::NTuple{7,Float64}) = begin
+    s::Float64 = exp(q[3])
+    mean = q[1] .+ q[2] .* a
+    cells = plate(y, mean, w, s) do yi, m, wi, sd
+        yi > 0 ? -wi * log1p(((yi - m) / sd)^2) : -((yi - m) / sd)^2 / 2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_read_twice(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ q[2] .* a .+ q[3] .* b
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells) + sum(abs2, mean) * q[4]
+end
+@kernel part_read_twice(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    part = q[2] .* a
+    mean = q[1] .+ part .+ q[3] .* b
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells) + sum(abs2, part) * q[4]
+end
+@kernel mean_by_group(q::V, y::V, g::Vector{Int}, a::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[g] .+ q[4] .* a
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mean_with_exp(q::V, y::V, a::V, b::V) = begin
+    s::Float64 = exp(q[5])
+    mean = q[1] .+ exp.(q[2] .* a) .+ q[3] .* b .* q[4]
+    cells = plate(y, mean, s) do yi, m, sd
+        normal(m, sd).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
 module Single
 using ReactiveKernels
 @kernel sides(q::Vector{Float32}, y::Vector{Float32}) = begin
@@ -594,6 +723,14 @@ end
             exp(-(yi - m)^2 / 2)
         end
         log(sum(parts))
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel mean_of_two(q::Vector{Float32}, y::Vector{Float32}, a::Vector{Float32}, b::Vector{Float32}) = begin
+    s::Float32 = exp(q[5])
+    mean = q[1] .+ q[2] .* a .+ q[3] .* b .* q[4]
+    cells = plate(y, mean, s) do yi, m, sd
+        sd > 1 ? -((yi - m) / sd)^2 / 2 - log(sd) : -(yi - m)^2 * sd
     end
     lp::Float32 = sum(cells)
 end
@@ -755,6 +892,81 @@ end # module
     source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
     @test count("zeros(", source) == 1
 end
+# A loop that computes its entry of the mean writes no slope for each row: the gradient flows into numbers alone.
+const MEAN_IN_THE_LOOP = (mean_of_three = n -> (toy(n, 0.4), toy(n, 0.1)), mean_in_front = n -> (toy(n, 0.4), toy(n, 0.1)), mean_in_parts = n -> (toy(n, 0.4), toy(n, 0.1)),
+    mean_of_other_data = n -> ([i % 7 for i in 1:n], Float32.(toy(n, 0.1)), toy(n, 0.4), [2.0]), mean_of_four = n -> ntuple(j -> toy(n, 0.1j), 4))
+const MEAN_AS_AN_ARRAY = (mean_beside_a_call = MEAN_IN_THE_LOOP.mean_of_three, mean_read_twice = MEAN_IN_THE_LOOP.mean_of_three,
+    part_read_twice = MEAN_IN_THE_LOOP.mean_of_three, mean_and_scale = n -> (toy(n, 0.4), 0.5 .+ toy(n, 0.1) .^ 2),
+    mean_by_group = n -> ([mod1(i, 3) for i in 1:n], toy(n, 0.4)), mean_with_exp = MEAN_IN_THE_LOOP.mean_of_three, mean_of_five = n -> ntuple(j -> toy(n, 0.1j), 5))
+@testset "the mean of each row: $name" for (name, data_of) in pairs(merge(MEAN_IN_THE_LOOP, MEAN_AS_AN_ARRAY))
+    kernel, q = getglobal(LoopedPlates, name), [0.7, -0.4, 0.9, 1.3, 0.2]
+    text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test occursin("add_entry!(", text) == !haskey(MEAN_IN_THE_LOOP, name)
+    # It only reads, and asks for all lengths in front all the same: Julia needs that where the data is bound.
+    haskey(MEAN_IN_THE_LOOP, name) && @test all(occursin(text), ("passes_of(", "entry_at(", "simdloop"))
+    for n in (1, 7, 1000)
+        check(kernel, q, toy(n, 0.7), data_of(n)...; name = "$name, $n rows", tolerance = 1e-9, js = NODE && name !== :mean_of_other_data)
+    end
+    g = prepare(gradient(kernel))
+    @test g(q, toy(0, 0.7), data_of(0)...) == prepare(gradient(kernel); want = (:lp, :q_bar))(q, Float64[], data_of(0)...)
+    @test first(g(q, toy(0, 0.7), data_of(0)...)) == prepare(kernel; want = :lp)(q, toy(0, 0.7), data_of(0)...)
+    # An array too short or too long is an error, beside no rows as well.
+    for n in (7, 0), k in 1:1+length(data_of(7)), other in (0, 1, 6, 8)
+        # The last array of that kernel is the one that Julia stretches.
+        (other == n || name === :mean_of_other_data && k == 5) && continue
+        args = Base.setindex((toy(n, 0.7), data_of(n)...), (toy(other, 0.7), data_of(other)...)[k], k)
+        @test_throws DimensionMismatch g(q, args...)
+    end
+end
+# The array made of the tuple stands in front of what a refused loop takes back, so both ways read it.
+@testset "the mean of each row, beside a tuple: $name" for (name, in_the_loop) in (:mean_beside_a_tuple => true, :mean_beside_a_tuple_and_a_call => false)
+    kernel, q, y, a, w = getglobal(LoopedPlates, name), [0.7, -0.4, 0.2], toy(7, 0.7), toy(7, 0.4), ntuple(i -> 0.5 + 0.1i, 7)
+    text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test occursin("add_entry!(", text) == !in_the_loop
+    check(kernel, q, y, a, w; name, tolerance = 1e-9, js = false)
+    @test_throws DimensionMismatch prepare(gradient(kernel))(q, y[1:6], a[1:6], w)
+end
+# With all the data bound, the loop reads bound arrays and numbers alone, and what it takes from the arrays only,
+# their common length, is computed once at preparation. The core refused that before 0.2.498 where a program keeps
+# its arrays between the calls.
+@testset "the mean of each row, with bound data: $name" for (name, data_of) in pairs(MEAN_IN_THE_LOOP)
+    g, q = gradient(getglobal(LoopedPlates, name)), [0.7, -0.4, 0.9, 1.3, 0.2]
+    free, names = prepare(g), Tuple(v.name for v in inputs(g))[2:end]
+    for n in (0, 7, 1000)
+        data = (toy(n, 0.7), data_of(n)...)
+        for given in (1:length(data), 1:1, 2:length(data))     # all of it, the response, the columns
+            bound, rest = NamedTuple{names[given]}(data[given]), data[setdiff(1:length(data), given)]
+            for f in (prepare(g; bound), prepare_nonallocating(g, q, rest...; bound)), at in (q, 1.1q, q)
+                (value, slopes), (wanted, by) = f(at, rest...), free(at, data...)
+                @test isapprox(value, wanted; rtol = 1e-13) && isapprox(slopes, by; rtol = 1e-11)
+            end
+        end
+    end
+end
+@testset "the mean of each row, a scale of 0" begin
+    a, b, q = [1.0, 2.0, 4.0], [2.0, 0.0, 8.0], [0.5, 0.25, 0.5, 1.0, -Inf]
+    for (name, mean) in ((:mean_of_three, q[1] .+ q[2] .* a .+ q[3] .* b .+ q[4] .* (a .* b)), (:mean_in_front, q[1] .+ q[2] .* a .- q[3] .* b ./ q[4]))
+        kernel = getglobal(LoopedPlates, name)
+        # Each row at its mean, and each one beside it.
+        for (y, density) in ((mean, Inf), (mean .+ 1, -Inf))
+            value, slopes = prepare(gradient(kernel))(q, y, a, b)
+            @test value === prepare(kernel; want = :lp)(q, y, a, b) === density
+            @test density == Inf ? slopes == [0, 0, 0, 0, -3] : slopes[1:2] == [Inf, Inf]
+        end
+    end
+end
+# At the least squares solution the slopes of the rows add up to nearly nothing. The loop adds them one after
+# the other, or a few at a time, so that what is left may be off by some rounding errors of the terms.
+@testset "the mean of each row, slopes that nearly cancel, $n rows" for n in (434, 4340)
+    a, b, y = 1e3 .+ toy(n, 0.4), toy(n, 0.1), toy(n, 0.7)
+    X = [ones(n) a -b]
+    c = X \ y
+    slopes = last(prepare(gradient(LoopedPlates.mean_in_parts))([c; 0.0; -1.0], y, a, b))
+    terms = big.(X) .* (big.(y) .- big.(X) * big.(c)) ./ exp(big(-1.0))^2
+    for j in 1:3
+        @test abs(slopes[j] - sum(terms[:, j])) <= 50 * eps() * sum(abs, terms[:, j])
+    end
+end
 # A loop of which every array has an entry for each row asks for that once, in front, and runs
 # several rows at a time. Any other loop keeps the check in its rows, and runs them one by one.
 const AT_ONCE = (own_entries = n -> (toy(n, 0.4), toy(n, 0.7)), three_arrays = n -> (toy(n, 0.4), toy(n, 0.7), 0.5 .+ toy(n, 0.1) .^ 2))
@@ -881,4 +1093,5 @@ check_webgpu("`exp` of a number", LoopedPlates.Single.exponentials, Float32.(toy
 check_webgpu("a branch that each cell decides", LoopedPlates.Single.lazy, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share", LoopedPlates.Single.sides, [0.3f0, 0.2f0], Float32.(toy(7, 0.7)))
 check_webgpu("a branch that all cells share, the other side", LoopedPlates.Single.sides, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("the mean of each row", LoopedPlates.Single.mean_of_two, Float32[0.7, -0.4, 0.9, 1.3, 0.2], Float32.(toy(7, 0.7)), Float32.(toy(7, 0.4)), Float32.(toy(7, 0.1)))
 check_webgpu("a plate in a plate", LoopedPlates.Single.mixture, Float32.(toy(3, 0.4)), Float32.(toy(7, 0.7)))

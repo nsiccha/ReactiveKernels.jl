@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.1.29
+
+- **Faster first gradient:** the package now stores the code that it needs to build and prepare a
+  gradient. Later gradients of a process gain less than the first. For `sum(x .* x)` the first takes
+  - on Julia 1.10: 1.0 s instead of 51 s, and 2.6 s in a process that has loaded Enzyme too;
+  - on Julia 1.12: 1.7 s instead of 84 s. With Enzyme it takes 26 to 32 s instead of 96 s,
+    because Enzyme's methods make Julia drop stored code of ReactiveKernels there.
+- This costs time and space once for each version and environment: compiling the package takes 1.6
+  minutes on Julia 1.10 and 2.6 minutes on Julia 1.12, instead of 6 and 10 s. Its stored file has
+  62 MiB (1.10) or 74 MiB (1.12) instead of 8 or 9. Loading it takes up to half a second longer.
+  - If you change the package's own source often, leave this out with
+    `precompile_workload = false` under `[ReactiveKernelsDerivatives]` in `LocalPreferences.toml`.
+- `gradient_kernel` refuses a kernel in which Julia's own code calls a `convert` of yours that
+  writes into the data, also where the type stands inside another: `Mine[y]`, `collect(Mine, [y])`,
+  `convert(Vector{Mine}, [y])`, `Some{Mine}(y)`, `Pair{Int,Mine}(1, y)` and tuples of it. Before,
+  the slopes were wrong there, without an error. Such a `convert` breaks the rule that a function
+  must not write into what it is given. One that only reads or wraps the array is taken there. It
+  may still be refused in `convert.(Mine, [y])` and `map(Base.Fix1(convert, Mine), [y])`, and where
+  Julia's `convert` calls your constructor.
+- A conversion to a union with a type of yours, such as `convert(Union{Nothing,Mine}, y)`, is
+  taken if your `convert` only reads. Before, every such conversion was refused.
+
+## 0.1.28
+
+- With `mean = a .+ b .* x` read by one plate whose cells have a branch, as in the
+  log density of a normal law, the gradient now computes the mean of each row in the
+  loop that uses it, and adds up the slopes of `a` and `b` there. It used to keep the
+  means and their slopes in two arrays and to go over the rows once more for each sum.
+  This is done for 64-bit means made of sums, differences, products and quotients, of
+  at most four columns of data, that nothing else reads, and only if the cells are
+  arithmetic alone. The arrays stay where a cell calls a function, such as `loggamma` in
+  a Poisson law, `log` for a scale of its own, or `exp`. Where slopes nearly
+  cancel, their last digits can differ from before. Needs ReactiveKernels 0.2.498, which
+  prepares such a loop with bound data for reusable storage.
+- `gradient_kernel` now takes the read by which the models of ReactiveKernelsPPL and
+  BayesianRegressionModels get the effect of a group in every row,
+  `ReactiveKernels._readonly_gather(effect, group)`. It was refused with "no reverse is written
+  for `SubArray`", or with "a loop whose number of passes depends on an input" where a plate
+  with an `if` read the result. `view(effect, group)` and `effect[group]` worked already.
+- It also takes a column, a row or a block of a part of the input that is seen as a matrix, as in
+  `view(reshape(view(q, 2:5), 2, 2), :, 1)`, and a plate with an `if` over such a column.
+- The gradient of a kernel that sums over the rows or the columns of a matrix takes less time,
+  as in `sum(sin, sum(abs2, X .- m; dims = 1))`.
+  - The `cos` in its slope ran again for every entry of `X`; now it runs once for each column. With
+    `prepare` the gradient makes one more small array for that, with one entry for each column
+    or row. If a column has only one entry, this saves nothing and takes a little longer.
+  - Where you wrote `sum(abs2, X .- m; dims)` or `sum(abs2, X; dims)`, the gradient no longer
+    makes an array of the squares, which was as large as `X`. For such a gradient, `js_source`
+    needs ReactiveKernelsJS 0.1.22 and `cpp_source` needs ReactiveKernelsCpp 0.1.42.
+  - Your own lines stay as you wrote them, and arithmetic stays in the loop over the matrix. So does
+    the slope of a function that you call inside such a loop, as the `cos` for `sum(sin.(u) .* B)`.
+- A gradient through `logistic` or `tanh` of an array takes fewer instructions. For
+  `sum((y .- logistic.(a .+ b .* x)) .^ 2)` with 10,000 rows it is 17.5 per row in place of
+  83.4, and for `tanh.(q)` in place of `logistic` 103 in place of 177. LogExpFunctions'
+  `logistic` and Julia's `cosh` branch, so their loops ran one entry at a time. The gradient
+  now calls a `logistic` without a branch, which gives the same bits, and computes the slope
+  of `tanh` from one `exp`, which can change its last digit. A method of yours for
+  `logistic` still runs. Beside a method of yours for the dots of `exp`, `tanh.(q)` is now
+  refused, as `logistic.(q)` was. C++ now takes a gradient with `tanh`, which was refused
+  for the `cosh` in its slope. `log1pexp`, `loglogistic` and a Bernoulli likelihood with
+  a logit are as before.
+- The `logistic` of a model in ReactiveKernelsPPL gains too, which is a function of that
+  package. For a growth curve with 10,000 rows, `Normal.(top .* logistic.(rate .* (t .- middle)), sigma)`,
+  the gradient takes 31 instructions per row in place of 111. The value that comes with the
+  gradient can differ there from the kernel's own in the last digit, as the two functions round
+  differently. Any function for which a package defines `ReactiveKernels._metadata_function`
+  to be LogExpFunctions' `logistic` is taken in this way.
+- Loading a package such as OffsetArrays no longer stops `gradient_kernel` at these sums in a kernel
+  with a plate, a `scan` or a called kernel: `sum(f, q)` such as `sum(abs2, q)`, and the `sum` of a
+  matrix, of one of its rows or columns, or of `q'`, each of `Float64` or `Float32`. Since 0.1.24 this
+  held for the `sum` of a plain vector alone. It also holds for the sums that the gradient itself adds, as for
+  `q[1] .* X`. Still refused beside such a package are a sum over an axis as in
+  `logsumexp(A; dims = 2)`, the sum of an `UpperTriangular`, and some `for` loops of your own, such as
+  `for k in 1:length(rows)` with `rows = eachrow(A)`. A method of yours that Julia would run
+  inside the sum is still refused, and the error now names the same method each time.
+
 ## 0.1.27
 
 - A statement that depends on data alone may make an array with dots and then write into it,

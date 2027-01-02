@@ -194,7 +194,10 @@ end
 Write one call and return the name of its result. `by_entry`: a dotted call stands for the
 calls of single entries, and not for a dot of the author's. On the way back each does.
 """
-function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false, by_entry::Bool = !b.forward)
+call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false, by_entry::Bool = !b.forward) =
+    Base.inferencebarrier(write_call!)(b, f, ref, args, dotted, base, as_written, by_entry)
+# Called without a link, as `written!` is (`precompile.jl` says why).
+function write_call!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool, base, as_written::Bool, by_entry::Bool)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
@@ -255,7 +258,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # On Julia 1.10 promote_op can give Any for sum(D) even when Julia infers a concrete
     # result for that very call. Ask for its code, keeping the sum on the diagonal.
     if T === Any && moves && !dotted && f === sum && length(types) == 1 && only(types) <: Diagonal
-        bodies = Base.code_typed_by_type(Tuple{typeof(sum),only(types)}; optimize = false)
+        bodies = typed_code(Tuple{typeof(sum),only(types)}, false)
         if length(bodies) == 1
             code, result = only(bodies)
             code isa Core.CodeInfo && isconcretetype(result) && (T = result)
@@ -412,10 +415,18 @@ function spelled(b::Builder, s::Statement, args)
     end
     # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
     is_one_of(s.f, (sum, dot)) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
-    s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP : spelled(b, s.ref), args...)
+    if is_one_of(s.f, (totals_of_rows, totals_of_columns))
+        squares = sum_of_squares(b, s, args)
+        squares === nothing || return squares
+    end
+    s.dotted || return Expr(:call, is_number(b.types[s.name]) ? in_a_loop(b, s) : spelled(b, s.ref), args...)
     s.f === raised && return called(spelled(b, GlobalRef(Base, :+)), Any[Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3]], true)
-    called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
+    called(in_a_loop(b, s), args, true)
 end
+"The name by which the program calls the function of `s` where a loop may run several entries at a time."
+in_a_loop(b::Builder, s::Statement) = s.f === exp ? NATIVE_EXP :
+    s.f === logistic && eltype(b.types[s.name]) <: Union{Float32,Float64} && !runs_an_own_method(b, logistic, Any[eltype(atom_type(b, only(s.args)))]) ?
+    FLAT_LOGISTIC : spelled(b, s.ref)
 function called(head, args, dotted::Bool)
     dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
@@ -433,9 +444,12 @@ is_cheap(f) = is_one_of(f, (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, 
 
 # Of these the compiler makes a loop that runs several entries at a time. Any other
 # function is called entry by entry.
-is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp))
+is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp, logistic))
 calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
 reads_an_array(f) = f === exp
+# What takes longer in each entry of a matrix than an array for its rows or columns. `sqrt`
+# and `exp`, also the one in `logistic`, run one entry at a time in a loop that does more; a division does not.
+is_slow(s::Statement) = s.dotted && s.f !== of_kind && (calls_out(s) || is_one_of(s.f, (sqrt, exp, logistic)))
 # Whether it makes floating-point numbers of the whole numbers in an array.
 whole(T::Type) = T <: AbstractArray{<:Integer} && !(eltype(T) <: Bool)
 converts(b::Builder, s::Statement) = s.dotted && eltype(b.types[s.name]) <: AbstractFloat &&
@@ -449,6 +463,16 @@ so that elementwise steps become one loop, as an author would write them. Cheap
 arithmetic goes there each time it is read, if only elementwise steps read it: that
 takes less time than an array of its own. So does a comparison of entries for every
 reader, as an array of `Bool` packs its bits.
+
+A step of the reverse with one entry for each row or column goes to an array before a step
+over the whole matrix reads it, if it calls a function (`is_slow`). With `s = sum(A; dims =
+1)` the slope of `sum(sin, s)` has a `cos` for each column, which would run for each entry of
+`A`. Arithmetic, a division too, stays in the loop over the matrix: with an array for it, 3
+by 40 entries took up to twice as long. The author's own steps stay where they are: `log.(x)
+.* A` takes no `log` of a negative `x` if `A` has no columns. So does the slope of a function
+that the author calls inside such a loop (`called_in_a_matrix`). With a single entry in each
+column nothing is saved, and the array takes some time. A branch on the size would avoid that,
+but it makes the program longer, and the first call of every such gradient slower.
 
 The operand of `exp` goes to an array first if it takes several steps. The loop that
 Julia fills an array with picks each entry's index anew, and with both in it, it runs
@@ -490,17 +514,24 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     several_steps(a) = waits(a) && any(waits, b.definitions[a].args)
     # The steps that wait for their reader, and have a call or a conversion inside.
     calling, converting = Set{Symbol}(), Set{Symbol}()
+    # Those with one entry for each row or column that are not to run in each entry of a matrix,
+    # and those that must run there and nowhere else.
+    costly, bound = Set{Symbol}(), Set{Symbol}()
+    is_thin(a) = axes_of(b, a) in (:row, :column)
+    has_its_own_array(a) = any(x -> Meta.isexpr(x, :(=)) && x.args[1] === a, assignments)
+    must_stay(s) = reads_one_of(b, s, called_in_a_matrix(has_its_own_array, b))
     function keep!(names, args)
         for a in args
             a isa Symbol && a in names && haskey(moved, a) || continue
             push!(assignments, Expr(:(=), a, pop!(moved, a)))
-            foreach(set -> delete!(set, a), (calling, converting, cheap))
+            foreach(set -> delete!(set, a), (calling, converting, cheap, costly, bound))
         end
     end
     for s in steps
         if s isa Statement
             inside(names) = any(a -> a isa Symbol && a in names, s.args)
             if s.dotted
+                axes_of(b, s.name) === :full && keep!(costly, s.args)
                 reads_an_array(s.f) && keep!(Set{Symbol}(a for a in s.args if several_steps(a)), s.args)
                 calls_out(s) && keep!(converting, s.args)
                 (converts(b, s) || inside(converting)) && keep!(calling, s.args)
@@ -517,6 +548,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
                 again(s) && push!(cheap, s.name)
                 s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
                 s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
+                if s.dotted && is_thin(s.name) && !(s.name in b.own)
+                    inside(bound) || is_slow(s) && must_stay(s) ? push!(bound, s.name) :
+                        (inside(costly) || is_slow(s)) && push!(costly, s.name)
+                end
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))
@@ -536,6 +571,33 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         end
     end
     assignments, Any[spelled(b, a) for a in block.results]
+end
+# What the author passes to a function inside a loop over a matrix, as `u` in `sin.(u) .* A`.
+# If `A` has no columns, that `sin` never runs, and `cos.(u)` must not run either: `u` can be
+# infinite. A `sin.(u)` with an array of its own always runs, and so may the `cos`.
+function called_in_a_matrix(has_its_own_array, b::Builder)
+    found, seen = Set{Any}(), Set{Symbol}()
+    # Of any name: a check of the sizes takes over the name of the author's step.
+    steps = Any[s for s in values(b.definitions) if s isa Statement && s.dotted && axes_of(b, s.name) === :full]
+    while !isempty(steps)
+        for a in pop!(steps).args
+            a isa Symbol && a in b.own && !(a in seen) && axes_of(b, a) in (:row, :column) &&
+                !has_its_own_array(a) || continue
+            push!(seen, a); s = get(b.definitions, a, nothing)
+            s isa Statement && s.dotted || continue
+            push!(steps, s); is_slow(s) && union!(found, Symbol[x for x in s.args if x isa Symbol])
+        end
+    end
+    found
+end
+# Whether the slope's step `s` reads one of `names`, itself or through other steps of the
+# slope: that of `asin.(u)` takes the `sqrt` of `(1 .- u) .* (1 .+ u)`.
+reads_one_of(b::Builder, s::Statement, names, seen = Set{Symbol}()) = any(s.args) do a
+    a isa Symbol && !(a in seen) || return false
+    a in names && return true
+    push!(seen, a)
+    made = a in b.own ? nothing : get(b.definitions, a, nothing)
+    made isa Statement && made.dotted && reads_one_of(b, made, names, seen)
 end
 # Whether the number `a` waits for its reader and has a `dot` inside.
 function has_dot(b::Builder, a, moved)

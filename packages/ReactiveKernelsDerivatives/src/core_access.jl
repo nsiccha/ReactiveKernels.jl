@@ -17,6 +17,11 @@ const native_exp = RK._native_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_exp)
 # What the core writes for `*` in the operations of a graph that it has built.
 const native_mul = RK._native_mul
+# The view of a vector at several places, by which the models of RKPPL and BRM read the effect of its
+# group in every row. Nothing writes into it. For a part of a vector, `view(q, 3:5)`, Julia's `view` would
+# work out all the places in `q` in every call, in a new array, and this looks into the part instead.
+const readonly_gather = RK._readonly_gather
+is_a_view(f) = f === view || f === readonly_gather
 # What computes a dot of a kernel's own. It gives what `Base.materialize` gives.
 const native_materialize = RK._native_broadcast_materialize
 
@@ -142,11 +147,11 @@ next carried value and the output.
 """
 function scan_parts(r::Recipe)
     op = r.op::RK._AuthoredScanOp
-    plan, whole = op.kernel.plan, typeof(op).parameters[2]
+    plan, whole = op.kernel.plan::Plan, typeof(op).parameters[2]
     history = RK._scan_has_history(op)
     others = 2:length(r.inputs)-history
-    (; plan, have = [canon_id(plan.graph, v.id) for v in plan.have], want = [canon_id(plan.graph, v.id) for v in plan.want],
-       each = [i for i in others if !(i in whole)], shared = [i for i in others if i in whole],
+    (; plan, have = RK.ValueId[canon_id(plan.graph, v.id) for v in plan.have], want = RK.ValueId[canon_id(plan.graph, v.id) for v in plan.want],
+       each = Int[i for i in others if !(i in whole)], shared = Int[i for i in others if i in whole],
        includes_init = RK._scan_includes_init(op), history)
 end
 
@@ -237,7 +242,8 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
     # Nor has its `sech`. With `q = exp(-abs(x))` the first is `logistic(x) * logistic(-x)`.
     f === logistic && (q = :(exp(-abs($(only(args))))); return Any[:($q / abs2(1 + $q))])
-    f === tanh && return Any[:(1 / cosh($(only(args)))^2)]
+    # The slope of `tanh` is `1 / cosh(x)^2`. With `q = exp(-2abs(x))` a loop runs several entries of it at a time.
+    f === tanh && (q = :(exp(-2 * abs($(only(args))))); return Any[:(4 * $q / abs2(1 + $q))])
     # As for `1 / x`. The square of a small `inv(x)` is 0.
     f === inv && return Any[:(-$result / $(only(args)))]
     try

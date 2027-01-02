@@ -34,7 +34,7 @@ made_as_a_whole!(b::Builder, r::Recipe, inputs, value) = (keep_maker!(b, value, 
 goes_by_types(b::Builder, f, args, dotted::Bool) = f === eachindex ? !(length(args) == 1 && atom_type(b, only(args)) <: AbstractVector) :
     any(g -> g === f, SEES_A_TYPE) || any(g -> g === f, TAKES_THE_REST) ||
     !(is_law(f) || kernel_plan(f) !== nothing || f isa OwnedRule) &&
-    any(names_what_asks, Any[Core.Typeof(f); Any[atom_type(b, a) for a in args if !(a isa LawMethod)]]) && !has_a_rule(b, f, args, dotted)
+    any(names_what_asks, Any[Core.Typeof(f), (atom_type(b, a) for a in args if !(a isa LawMethod))...]) && !has_a_rule(b, f, args, dotted)
 "Whether there is a rule for this call of a function that is not Julia's, such as `logsumexp`. It gives the same numbers for an array of any type."
 has_a_rule(b::Builder, f, args, dotted::Bool) = f isa Function && !any(a -> a isa LawMethod, args) &&
     !any(names_what_asks, Any[atom_type(b, a) for a in args]) && has_reverse(b, f, args, Any[atom_type(b, a) for a in args], dotted)
@@ -231,7 +231,7 @@ function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     end
     a.method === b.method || return true
     codes = map((A, B)) do sig
-        found = Base.code_typed_by_type(sig; optimize = false)
+        found = typed_code(sig, false)
         length(found) == 1 ? first(only(found)) : nothing
     end
     all(c -> c isa Core.CodeInfo && c.ssavaluetypes isa Vector, codes) && length(codes[1].code) == length(codes[2].code) || return true
@@ -275,14 +275,14 @@ function calls_in(code::Core.CodeInfo, authors::Bool)
     map(eachindex(code.code), code.code) do k, s
         k in throws && return Tuple{}
         Meta.isexpr(s, :(=)) && (s = s.args[2])
-        Meta.isexpr(s, (:foreigncall, :cfunction)) && return call(Any[Nothing; map(type_of, s.args[6:end])])
+        Meta.isexpr(s, (:foreigncall, :cfunction)) && return call(Any[Nothing, map(type_of, s.args[6:end])...])
         Meta.isexpr(s, :call) || return Tuple{}
         types = Any[is_mark(a) ? Bool : type_of(a) for a in s.args]
         written = authors && !(s.args[1] isa GlobalRef && s.args[1].mod === Base)
-        written && any(g -> g === value_of(s.args[1]), HANDS_OUT_A_STATE) && return call(Any[typeof(a_state_by_hand); types])
+        written && any(g -> g === value_of(s.args[1]), HANDS_OUT_A_STATE) && return call(Any[typeof(a_state_by_hand), types...])
         value_of(s.args[1]) === Core._apply_iterate || return call(types)
         # `f(xs...)`, where it is known what stands in `xs`.
-        all(T -> T <: Tuple && isconcretetype(T), types[4:end]) ? call(Any[types[3]; Any[T for each in types[4:end] for T in fieldtypes(each)]]) : nothing
+        all(T -> T <: Tuple && isconcretetype(T), types[4:end]) ? call(Any[types[3], (T for each in types[4:end] for T in fieldtypes(each))...]) : nothing
     end
 end
 """

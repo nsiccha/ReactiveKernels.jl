@@ -74,7 +74,7 @@ end
 "Where the statement that is written stands: in the kernel, and in the functions it is in."
 function code_around(b::Builder)
     lines = kernel_around(b)
-    CodeAround(unique!(Module[b.mod; lines.modules; [home_of(Core.Typeof(first(key))) for key in get(task_local_storage(), OPEN_CALLS, ())]]), lines.kernel)
+    CodeAround(unique!(Module[b.mod, lines.modules..., (home_of(Core.Typeof(first(key))) for key in get(task_local_storage(), OPEN_CALLS, ()))...]), lines.kernel)
 end
 roots(modules) = map(Base.moduleroot, modules)
 "The top modules whose methods count as the author's."

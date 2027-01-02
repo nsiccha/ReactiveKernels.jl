@@ -10,7 +10,7 @@ function sum_in_the_loop!(b::Builder, x::Symbol)
     region = get(b.definitions, x, nothing)
     region isa Region || return total_of!(b, b.steps, x, is_active(b, x))
     any(s -> s === region, b.steps) || return nothing
-    final = total_of!(b, region.steps, region.results[findfirst(==(x), region.names)], is_active(b, x))
+    final = total_of!(b, region.steps, region.results[findfirst(n -> n === x, (region::Region).names)], is_active(b, x))
     final === nothing && return nothing
     total = fresh!(b, :total)
     b.types[total] = b.types[final]

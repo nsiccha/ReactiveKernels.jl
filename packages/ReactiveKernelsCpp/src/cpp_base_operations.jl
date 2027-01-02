@@ -301,6 +301,31 @@ end
     end
     return out
 end
+# The same loops for `sum(abs2, A; dims = d)`, which square each entry they read.
+@_record_source function _cpp_square_columns(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = zeros(R, 1, cols)
+    for j in 1:cols
+        s = zero(R)
+        for i in 1:rows
+            s += abs2(A[i, j])
+        end
+        out[1, j] = s
+    end
+    return out
+end
+@_record_source function _cpp_square_rows(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = zeros(R, rows, 1)
+    for j in 1:cols
+        for i in 1:rows
+            out[i, 1] = out[i, 1] + abs2(A[i, j])
+        end
+    end
+    return out
+end
 @_record_source function _cpp_prod_columns(A, R)
     rows = size(A, 1)
     cols = size(A, 2)
@@ -1441,12 +1466,14 @@ function _cpp_tuple_reduction(ctx, f, args, kw)
     acc
 end
 
-# `sum(A; dims = d)`, `prod(A; dims = d)` and LogExpFunctions'
-# `logsumexp(A; dims = d)` of a matrix, for a dimension `d` written as an
-# integer: the translation, or `nothing` for any other keyword call.
+# `sum(A; dims = d)`, `sum(abs2, A; dims = d)`, `prod(A; dims = d)` and
+# LogExpFunctions' `logsumexp(A; dims = d)` of a matrix, for a dimension `d` written
+# as an integer: the translation, or `nothing` for any other keyword call.
 function _cpp_dims_reduction(ctx, f, args, kw)
-    f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 && first.(kw) == [:dims] || return nothing
-    A = _cpp_dims_operand(ctx, only(args))
+    squares = f === sum && length(args) == 2 && first(args) === abs2
+    squares || f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 || return nothing
+    first.(kw) == [:dims] || return nothing
+    A = _cpp_dims_operand(ctx, last(args))
     A === nothing && return nothing
     d = _cpp_written_dimension(ctx, f, last(only(kw)))
     E = eltype(A.T)
@@ -1455,7 +1482,8 @@ function _cpp_dims_reduction(ctx, f, args, kw)
         Any[A, _cpp_literal(ctx, float(E)(-Inf))])
     R = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
     R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(A; dims)` of a ", A.T, " is not translated yet")
-    helper = f === sum ? (d == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
+    helper = squares ? (d == 1 ? _cpp_square_columns : _cpp_square_rows) :
+             f === sum ? (d == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
                          (d == 1 ? _cpp_prod_columns : _cpp_prod_rows)
     _cpp_call(ctx, helper, Any[A, R])
 end

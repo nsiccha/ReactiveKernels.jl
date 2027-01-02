@@ -302,7 +302,10 @@ end
 "The recipes of `p`, each with the types of its inputs, where the inputs of `p` have the types `types`, and the type of each value."
 function recipes_inside(p::Plan, types)
     id(v) = canon_id(p.graph, v.id)
-    known = Dict{Any,Any}(id(v) => T for (v, T) in zip(p.have, types))
+    known = Dict{Any,Any}()
+    for (v, T) in zip(p.have, types)
+        known[id(v)] = T
+    end
     recipes = map(p.recipes) do q
         inputs = Type[get(known, id(v), valtype(v)) for v in q.inputs]
         for v in q.outputs

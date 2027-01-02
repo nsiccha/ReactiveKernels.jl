@@ -23,7 +23,7 @@ function scan!(b::Builder, r::Recipe, inputs)
     scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
     gives_vectors = Ref(false)
     outputs = region_of!(b, Any[only_name(r)]) do inner
-        parts = [each_entry!(inner, x) for x in each]
+        parts = Any[each_entry!(inner, x) for x in each]
         passes = first(first(parts))
         # The rows of a matrix are counted by the matrix: JavaScript has no `eachrow`.
         for (x, (n, _)) in zip(each[2:end], parts[2:end])
@@ -31,7 +31,7 @@ function scan!(b::Builder, r::Recipe, inputs)
         end
         out, first_type = Ref{Any}(nothing), Ref{Any}(nothing)
         loop!(inner, passes, leaf_names(:carry, seed), leaves(seed)) do body, k, inside
-            values = Dict{Any,Any}(zip(scan.have, Any[with_leaves(seed, inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
+            values = Dict{Any,Any}(zip(scan.have, Any[with_leaves(seed, inside), (entry(body, k, :x) for (_, entry) in parts)..., shared...]))
             foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
             next, output = values[scan.want[1]], values[scan.want[2]]
             T = atom_type(b, output)
@@ -44,7 +44,7 @@ function scan!(b::Builder, r::Recipe, inputs)
                 # The columns hold the entries of a range or a sparse vector, which computes in another way.
                 copies_plainly(b, T) || refuse("a scan whose output is a ", T, "; `collect` makes a vector of it")
                 gives_vectors[] = true
-                n = length_of!(inner, body, output, Any[leaves(seed); shared])
+                n = length_of!(inner, body, output, Any[leaves(seed)..., shared...])
                 array = out[] = write!(inner, columns, type_name(eltype(T)), n, passes; base = only_name(r))
                 put_where_made!(body, array, output, k) || put_column!(body, array, output, k)
                 same_parts(next, seed) || refuse("a scan that carries a ", atom_type(b, seed), " and then a ", atom_type(b, next))

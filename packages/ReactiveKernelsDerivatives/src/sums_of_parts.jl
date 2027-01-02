@@ -36,7 +36,7 @@ function names_in_a_step(b::Builder, s::Scope, x)
     f = in_step(s, x)
     f === nothing && return fresh!(b, :entry)
     inside = Any[names_in_a_step(b, s, a) for a in x.args[2:end]]
-    Expr(:tuple, (f === enumerate ? Any[fresh!(b, :k); inside] : inside)...)
+    Expr(:tuple, (f === enumerate ? Any[fresh!(b, :k), inside...] : inside)...)
 end
 
 # Julia's `sum` has no value for a `zip` without a step.

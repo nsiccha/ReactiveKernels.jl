@@ -187,6 +187,17 @@ does not declare, such as `types = (; x = Vector{Float64})`. The kernel it retur
 takes exactly these types: a call with others throws. An input declared for several,
 such as `AbstractVector{Float64}` or `Real`, is taken as `Vector{Float64}` or
 `Float64` unless `types` says otherwise.
+
+Compiling this package takes two to three minutes, because it also stores the code that the
+first gradient of every process needs. To leave that out, write this into the
+`LocalPreferences.toml` of your environment:
+
+```toml
+[ReactiveKernelsDerivatives]
+precompile_workload = false
+```
+
+The first gradient of each process then takes about half a minute on Julia 1.10 and a minute or more on Julia 1.12.
 """
 function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} = nothing,
                          types::NamedTuple = NamedTuple())
@@ -337,7 +348,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif recipe_kind(r) === :plate
             outside, b.in_cells = b.in_cells, true
             try
-                Any[made_as_a_whole!(b, r, inputs, plate!(b, r, inputs))]
+                Any[made_as_a_whole!(b, r, inputs, plate!(b, r, inputs, made_in_a_pass(b, p, values, r, inputs)))]
             finally
                 b.in_cells = outside
             end

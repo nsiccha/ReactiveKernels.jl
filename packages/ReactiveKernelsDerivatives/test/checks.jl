@@ -548,6 +548,42 @@ if VERSION < v"1.11-"
     end
 end
 
+# The stored code has to stay when Enzyme is loaded, or the first gradient compiles nearly all of it again:
+# `src/precompile.jl` says what drops it. Counted are the compiled functions of this package. The control is a
+# method for `any`, which most functions here call. Measured: 121 on Julia 1.10 and 282 on Julia 1.12, the control
+# 1,183 and 1,263. Before the repair it was more than 3,000 on both.
+# This part needs the stored code: with `precompile_workload = false` the control fails.
+const MOST_DROPPED = 400
+const WITH_ENZYME = raw"""
+using ReactiveKernels, ReactiveKernelsDerivatives
+const RKD = ReactiveKernelsDerivatives
+method(x::Core.MethodInstance) = x.def
+method(x) = (d = x.def; d isa Core.MethodInstance ? d.def : d isa Method ? d : d.def.def)
+is_code(x) = x isa Core.MethodInstance || x isa Core.CodeInstance
+ours(x) = is_code(x) && (m = method(x); m isa Method && Base.moduleroot(m.module) === RKD)
+function dropped(ex)
+    log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+    from = length(log)
+    try
+        Core.eval(Main, ex)
+    finally
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+    end
+    length(unique(x for x in log[from+1:end] if ours(x)))
+end
+struct NoList end
+print(dropped(:(using Enzyme)), " ", dropped(:(RKD.any(f, ::NoList) = false)))
+"""
+@testset "7. loading Enzyme leaves most of the stored code in place" begin
+    loading, control = parse.(Int, split(readchomp(
+        `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $WITH_ENZYME`)))
+    println("  compiled functions dropped by loading Enzyme: ", loading, ", by the control: ", control)
+    @test loading <= MOST_DROPPED
+    @test control > MOST_DROPPED
+end
+# In this package `any` is a loop of its own, which no kernel calls. A table with it in place of Julia's would miss Julia's.
+@test_throws "Write `Base.any`" ReactiveKernelsDerivatives.identity_table(Any[sum, ReactiveKernelsDerivatives.any])
+
 # Two derivatives made wrong on purpose: those of `exp` and of `log(1 + exp(x))` get
 # one part in a thousand too large. The first check has to see it.
 import LogExpFunctions
@@ -559,6 +595,6 @@ const WRONG = [(d, prepare(gradient_of(d))) for d in D64]
 for f in (exp, LogExpFunctions.log1pexp)
     Base.delete_method(which(ReactiveKernelsDerivatives.scalar_partials, (typeof(f), Symbol, Vector{Any})))
 end
-@testset "7. the first check sees a wrong derivative" begin
+@testset "8. the first check sees a wrong derivative" begin
     @test !any(((d, prepared),) -> agrees_with_enzyme(d, prepared), WRONG)
 end

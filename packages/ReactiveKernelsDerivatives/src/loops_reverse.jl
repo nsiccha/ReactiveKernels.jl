@@ -42,6 +42,8 @@ struct Inside
     loop::Union{Loop,Nothing}
     rewritten::Set{Symbol}
     before::Set{Symbol}
+    Inside(shadows::Shadows, own::Set{Symbol}, forward::Vector{Any}, depth::Int, loop::Union{Loop,Nothing}, rewritten::Set{Symbol}, before::Set{Symbol}) =
+        new(shadows, own, forward, depth, loop, rewritten, before)
 end
 "The same for the arm of the branch `s` that has these `steps`."
 inside_arm(w, s::Choice, steps) = w.inside === nothing ? nothing :
@@ -66,7 +68,7 @@ function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     x in shadows.passing && refuse("a write into `", x, "`, or a read of its entries, where a loop makes the array anew in every pass")
     # A triangle or a symmetric matrix has a plain matrix for its cotangent, and any part of
     # an array a plain array, also one picked by a list of indices.
-    T <: Union{StridedArray,SubArray{<:Number,<:Any,<:Array}} || is_structured(T) || refuse("a loop that reads entries of a ", T)
+    T <: StridedArray || T <: SubArray{<:Number} && is_plain(T) || is_structured(T) || refuse("a loop that reads entries of a ", T)
     counted_from_1(T) || refuse("a loop that reads entries of a ", T, ", whose first entry does not have the number 1")
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
@@ -121,12 +123,12 @@ function replaced!(w::Sweep, r::Region)
     made_by!(w.b, new)
     new
 end
-function hand_back!(w::Sweep, r::Region)
+function hand_back!(w::Sweep, whole::Region)
     b = w.b
-    given = Any[n in b.active ? total!(w, n) : nothing for n in r.names]
+    given = Any[n in b.active ? total!(w, n) : nothing for n in whole.names]
     reached = findall(!isnothing, given)
     isempty(reached) && return
-    w.inside === nothing || (r = replaced!(w, r))
+    r = w.inside === nothing ? whole : replaced!(w, whole)
     passing = Set{Symbol}()
     for s in r.steps
         s isa Loop || continue
@@ -278,7 +280,8 @@ function adds_up(b::Builder, l::Loop, j::Int)
 end
 
 function hand_back!(w::Sweep, l::Loop)
-    b, shadows = w.b, w.inside.shadows
+    b, inside = w.b, w.inside::Inside
+    shadows = inside.shadows
     given = Any[f in b.active ? total!(w, f) : nothing for f in l.finals]
     reached = Bool[c !== nothing for c in given]
     any(reached) || any(x -> haskey(shadows.names, x), stored_arrays(l.body.steps)) || return
@@ -290,13 +293,13 @@ function hand_back!(w::Sweep, l::Loop)
     # The derivatives of a single sum can be added up while the sum is, before its own
     # cotangent is known, and multiplied by that afterwards.
     unit = count(reached) == 1 && all(j -> !reached[j] || sums[j] && !(given[j] isa Number), eachindex(sums))
-    local arm, own, slopes, there
+    local arm::Sweep, own::Set{Symbol}, slopes::Dict{Int,Symbol}, there::Set{Symbol}
     while true
-        own = union!(names_made(l.body.steps), l.carried, (l.position,))
+        own = union!(names_made(l.body.steps), l.carried, (l.position,))::Set{Symbol}
         saved, had = snapshot(b), (copy(shadows.names), copy(shadows.early))
-        there = Set{Symbol}(keys(b.types))
-        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), w.inside.depth + 1, l, written_after(w.inside, l),
-            union!(made_before(w.inside, l), l.carried, (l.position,))))
+        there = Set{Symbol}(keys(b.types))::Set{Symbol}
+        arm = Sweep(nested(b), Inside(shadows, own, copy(l.body.steps), inside.depth + 1, l, written_after(inside, l),
+            union!(made_before(inside, l), l.carried, (l.position,))))
         slopes = Dict{Int,Symbol}()
         for j in findall(reached)
             c = unit ? 1 : given[j]
@@ -311,7 +314,7 @@ function hand_back!(w::Sweep, l::Loop)
         late = Symbol[x for x in keys(shadows.names) if x in stored && !haskey(had[1], x)]
         # A loop inside may have joined what it adds to its own passes on the way forward.
         arrays = unit && (!isempty(stored_arrays(arm.b.steps)) ||
-            !isdisjoint(stored_arrays(arm.inside.forward), values(shadows.names)) ||
+            !isdisjoint(stored_arrays((arm.inside::Inside).forward), values(shadows.names)) ||
             any(x -> !(x in own) && !is_number(b.types[x]), keys(arm.whole)))
         any(more) || !isempty(late) || arrays || break
         # What is added to an array, or handed to a factorization, would need another pass.
@@ -356,7 +359,7 @@ function hand_back!(w::Sweep, l::Loop)
         reached[j] && give!(w, seed, sums[j] ? given[j] : pass.ends[slopes[j]])
     end
     for (x, c, factors) in after
-        unit && (factors = Any[(*, given[findfirst(reached)]); factors])
+        unit && (factors = Any[(*, given[findfirst(reached)]), factors...])
         T = with_bits_of(b, b.types[x], c, last.(factors)...)
         for (f, a) in Iterators.reverse(factors)
             c = f === (*) ? times!(b, T, c, a) : f === (/) ? over!(b, T, c, a) : negative!(b, T, c)
@@ -569,7 +572,7 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
     # It is the same in every pass, up to how many there are.
     same = outside_loop!(pass, c)
     same === nothing ||
-        return push!(after, (x, times!(b, T, same isa Number ? with_bits_of(b, T, same)(same) : same, pass.loop.passes), Any[factors; (*, 1)]))
+        return push!(after, (x, times!(b, T, same isa Number ? with_bits_of(b, T, same)(same) : same, pass.loop.passes), Any[factors..., (*, 1)]))
     s = made_by(b, c)
     fixed(a) = outside_loop!(pass, a)
     if s !== nothing && s.f === (*) && length(s.args) == 2
@@ -581,21 +584,21 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
             of = made_by(b, quotient)
             of !== nothing && of.f === (/) && of.args[1] === z && fixed(of.args[2]) !== nothing &&
                 b.types[z] === T && only_squared(pass.loop, z) && !stays_in(pass, quotient) && is_a_square(b, z) || continue
-            behind(times) = Any[factors; (*, times); (/, fixed(of.args[2]))]
+            behind(times) = Any[factors..., (*, times), (/, fixed(of.args[2]))]
             own = sum_of_halves(pass, z, T)
             own === nothing || return push!(after, (x, own[1], behind(own[2])))
             return add_up!(after, pass, x, write!(pass.arm.b, /, times!(pass.arm.b, T, z, z), 2), behind(2))
         end
         k = findfirst(a -> fixed(a) !== nothing, s.args)
-        k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors; (*, fixed(s.args[k]))]; joined)
+        k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors..., (*, fixed(s.args[k]))]; joined)
     elseif s !== nothing && s.f === (/)
-        fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors; (/, fixed(s.args[2]))]; joined)
+        fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors..., (/, fixed(s.args[2]))]; joined)
     elseif s !== nothing && s.f === (-) && length(s.args) == 1
-        return running_sums!(after, pass, x, only(s.args), Any[factors; (-, nothing)]; joined)
+        return running_sums!(after, pass, x, only(s.args), Any[factors..., (-, nothing)]; joined)
     elseif s !== nothing && is_one_of(s.f, (+, -)) && length(s.args) == 2 &&
             (!joined && any(a -> fixed(a) !== nothing, s.args) || allequal(varying_part(pass, a) for a in s.args))
         running_sums!(after, pass, x, s.args[1], factors; joined)
-        return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors; joined)
+        return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors..., (-, nothing)] : factors; joined)
     end
     add_up!(after, pass, x, c, factors)
 end
@@ -622,7 +625,7 @@ first follows, and the loop keeps what that one cannot read or compute again.
 """
 function finish!(pass::LoopReverse, given)
     w, arm, l = pass.w, pass.arm, pass.loop
-    b, inside = w.b, w.inside
+    b, inside = w.b, w.inside::Inside
     # The steps of an arm are a copy, so a loop put into them would be lost.
     inside.loop === nothing && inside.depth > 0 && refuse("a loop inside a branch")
     split = in_factors!(pass)
@@ -682,7 +685,8 @@ end
 # what was added so far. The cotangents it starts from have to be known before the
 # loop. The steps that compute those move there.
 function moved_forward!(w::Sweep, arm::Sweep, at::Int, given)
-    inside, shadows = w.inside, w.inside.shadows
+    inside = w.inside::Inside
+    shadows = inside.shadows
     changes = written_after(inside, inside.forward[at])
     early = Set{Symbol}(shadows.names[x] for x in shadows.early if !(x in changes))
     fits = shadows.one_region || isempty(stored_arrays(arm.b.steps)) && !any(c -> c isa Symbol, given)
@@ -728,15 +732,15 @@ read again, and so is an entry of an array that nobody has written since; a valu
 that takes few operations is computed again.
 """
 function brought_back!(w::Sweep, read::Set{Symbol})
-    b, l, forward = w.b, w.inside.loop, w.inside.forward
-    written = w.inside.shadows.written
+    b, inside = w.b, w.inside::Inside
+    l, forward, written = inside.loop::Loop, inside.forward, inside.shadows.written
     made = Dict{Symbol,Any}(n => s for s in forward for n in results_of(s))
     known = Set{Symbol}((l.position,))
     steps, kept, rooms = Any[], Tuple{Symbol,Symbol}[], Any[]
     function runs_again(s::Statement)
         # What the pass has written into since is no longer what this step gave.
         s.name in written && return false
-        (s.f === getindex || s.f === view) && return stays_readable(w, s)
+        (s.f === getindex || is_a_view(s.f)) && return stays_readable(w, s)
         any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)
@@ -790,7 +794,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
         # are not known.
         push!(known, a)
     end
-    order = Symbol[l.carried; [n for s in forward for n in results_of(s)]]
+    order = Symbol[l.carried..., (n for s in forward for n in results_of(s))...]
     for a in order
         a in read || continue
         s = get(made, a, nothing)

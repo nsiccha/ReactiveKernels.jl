@@ -13,6 +13,23 @@ takes `Float64` only, for any floating-point number.
     ifelse(x >= 0, one(q), q) / (1 + q)
 end
 
+"""
+`logistic(x)` bit for bit, without the branch that keeps a loop over it from running several
+entries at a time. LogExpFunctions gives 0 and 1 outside of the same two bounds.
+"""
+@inline function flat_logistic(x::Union{Float32,Float64})
+    q = native_exp(x)
+    ifelse(x < first_above_0(x), zero(x), ifelse(x > last_below_1(x), one(x), q / (1 + q)))
+end
+flat_logistic(x) = logistic(x)
+# The core finds `1 - logistic(x)` and others, which cancel as they are written, by the function that is called.
+RK._metadata_function(::typeof(flat_logistic)) = logistic
+first_above_0(::Float64) = -744.4400719213812
+first_above_0(::Float32) = -103.27893f0
+last_below_1(::Float64) = 36.7368005696771
+last_below_1(::Float32) = 16.635532f0
+const FLAT_LOGISTIC = GlobalRef(@__MODULE__, :flat_logistic)
+
 # One number has no loop to gain, so its value and its slope share the exponential `q`
 # of `-abs(x)`, which is never infinite. The core would compute it again if it saw the
 # `log1p` of it.

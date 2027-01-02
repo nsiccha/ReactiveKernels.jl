@@ -6,7 +6,7 @@
 
 # The functions that Julia or its `Iterators` export are known by name: those that these calls go through, and those for
 # what is run over. `zip`, `enumerate` and `Iterators.map` are asked about where they stand.
-const ADDING_UP = identity_table(Any[sum, prod, maximum, minimum, extrema, count, any, all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
+const ADDING_UP = identity_table(Any[sum, prod, maximum, minimum, extrema, count, Base.any, Base.all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
 const COLLECTING = Set{Any}(Any[map, collect])
 const RUNNING_OVER = Set{Any}(Any[iterate, length, size, axes, ndims, eltype, isempty, eachindex, firstindex, lastindex, keys,
     IndexStyle, LinearIndices, CartesianIndices, Iterators.rest, getindex, view, first, last, similar, setindex!, copyto!, push!])
@@ -192,7 +192,7 @@ function may_run(way::OwnWay, g, types)
     inside = Any[Base.unwrap_unionall(T) for T in named]
     # The author's function can be held in the called one, as in `cos ∘ twice` and `Fix2(times, 2.0)`.
     g === Function || append!(inside, Any[Base.unwrap_unionall(T) for T in names(g)])
-    functions = g === Function || Function in inside ? nothing : Any[g; filter(T -> T <: Function, inside)]
+    functions = g === Function || Function in inside ? nothing : Any[g, filter(T -> T <: Function, inside)...]
     # A method for an object of Julia's, such as `sin ∘ f`, runs where that object is called. Then `f` is in the call too.
     called = Base.unwrap_unionall(m.sig).parameters[1]
     functions === nothing || called <: Type || fits(called, inside, inside, true) || return false
@@ -260,14 +260,14 @@ function way_among(ways, f, g, types, inner, alone, scalar_sum)
             way.f in RUNNING_OVER || (f === nothing ? way.f in ADDING_UP || way.f in COLLECTING : way.f in ways_of(f)) || continue
         end
         may_run(way, g, types) && is_in_use(way.method) || continue
-        scalar_sum && way.f === similar && similar_for_other_axes(way.method, only(types)) && continue
+        scalar_sum && way.f === similar && similar_for_other_axes(way.method, lies_in(only(types))) && continue
         return way
     end
     nothing
 end
 """
-Whether `m` accepts both the size and the axes of a vector of type `V` but Julia's own `similar` wins for both.
-Julia's scalar `sum` of this vector runs `mapreduce` over its entries, making no array with other axes. A method
+Whether `m` accepts both the size and the axes of an array of type `V` but Julia's own `similar` wins for both.
+Julia's scalar `sum` of this array runs `mapreduce` over its entries, making no array with other axes. A method
 that changes the reduction itself still counts. So does one that needs another object that the kernel holds.
 """
 function similar_for_other_axes(m::Method, V)
@@ -276,7 +276,7 @@ function similar_for_other_axes(m::Method, V)
         found = Base._which(sig; raise = false)
         found !== nothing && found.method.module === Base
     end
-    shapes = (Tuple{Int}, Tuple{Base.OneTo{Int}})
+    shapes = (NTuple{ndims(V),Int}, NTuple{ndims(V),Base.OneTo{Int}})
     if m.sig <: Tuple{typeof(similar),Type,Tuple}
         return all(S -> julias(Tuple{typeof(similar),Type{V},S}), shapes)
     elseif m.sig <: Tuple{typeof(similar),AbstractArray,Type,Tuple}
@@ -425,7 +425,9 @@ name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_union
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
 function refuse_an_own_way(b::Builder, f, g, types; scalar_sum = false)
     way = own_way(b, f, g, types; scalar_sum)
-    way === nothing && return
+    way === nothing || refuse_a_way(f, way)
+end
+function refuse_a_way(f, way::OwnWay)
     way.f in ways_of(f) && refuse("`", nameof(f), "` runs a method of yours here, which the gradient does not take")
     refuse("`", nameof(f), "` may come to a method of yours for `", name_of(way), "` here, which the gradient does not take")
 end
@@ -436,15 +438,24 @@ data in a line of the kernel Julia's own call stays, which runs what the author 
 function refuse_own_ways_inside(b::Builder, f, args)
     f in ADDING_UP && length(args) == 1 || return
     b.forward && !is_active(b, only(args)) && return
-    V = atom_type(b, only(args))
-    refuse_an_own_way(b, f, typeof(identity), Any[V]; scalar_sum = is_scalar_sum(f, V))
+    x = only(args)
+    refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, x)]; scalar_sum = is_scalar_sum(b, f, x))
 end
-is_scalar_sum(f, V) = f === sum && (V === Vector{Float64} || V === Vector{Float32})
+"""
+Whether `f(x)` is the sum of one ordinary vector, of that vector lying down, of a matrix or of one of its rows or columns,
+which a slope goes through or which the way back adds up. Of data on the way there it is not: Julia's own call stays for what
+the author wrote.
+"""
+is_scalar_sum(b::Builder, f, x) = f === sum && (!b.forward || is_active(b, x)) &&
+    any(T -> lies_in(atom_type(b, x)) in (Vector{T}, Matrix{T}, RowOf{T}, ColumnOf{T}), (Float64, Float32))
+"A row of a matrix, as `eachrow` and `view(A, i, :)` give it."
+const RowOf{T} = SubArray{T,1,Matrix{T},Tuple{Int,Base.Slice{Base.OneTo{Int}}},true}
+"A column of one, as `eachcol` and `view(A, :, j)` give it."
+const ColumnOf{T} = SubArray{T,1,Matrix{T},Tuple{Base.Slice{Base.OneTo{Int}},Int},true}
+"The vector that `v'` and `transpose(v)` hold. Julia's `sum` of them runs over that one."
+lies_in(V) = V <: RowVector && V !== Union{} ? fieldtype(V, :parent) : V
 # The same question for `sum(x)`, before a loop that fills `x` adds it up instead (`sum_in_the_loop!`).
-function may_sum_in_an_own_way(b::Builder, x)
-    V = atom_type(b, x)
-    own_way(b, sum, typeof(identity), Any[V]; scalar_sum = is_active(b, x) && is_scalar_sum(sum, V)) !== nothing
-end
+may_sum_in_an_own_way(b::Builder, x) = own_way(b, sum, typeof(identity), Any[atom_type(b, x)]; scalar_sum = is_scalar_sum(b, sum, x)) !== nothing
 has_an_own_way(b::Builder, f, g, types) = own_way(b, f, g, types) !== nothing
 """
 The type `T` of an object that Julia makes to run over something, such as a `Zip` or a `Filter`, for the function `G`. A

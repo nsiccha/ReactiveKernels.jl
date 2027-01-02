@@ -75,6 +75,10 @@ end
     flat(T[[false, true], :])
 end
 @form BOTH transposed_row_sums vec(sum((reshape(x, n, 2)')[k, :]; dims = 2))
+@form BOTH column_squares vec(sum(abs2, reshape(x, n, 2); dims = 1))
+@form BOTH row_squares vec(sum(abs2, reshape(x, n, 2); dims = 2))
+@form BOTH transposed_row_squares vec(sum(abs2, (reshape(x, n, 2)')[k, :]; dims = 2))
+@form BOTH integer_squares 1.0 .* vec(sum(abs2, reshape(1:2n, n, 2)[k, :]; dims = 1))
 @form BOTH transposed_product_sums vec(sum((reshape(x, n, 2)')[:, k] .* (reshape(x, n, 2)')[:, k]; dims = 2))
 @form BOTH transposed_stacked flat(vcat((reshape(x, n, 2)')[:, k], (reshape(x, n, 2)')[:, k]))
 @form BOTH transposed_clamped flat(clamp.(reshape(x, n, 2)', -0.5, 1.0))

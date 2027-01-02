@@ -148,7 +148,7 @@ function on_fresh_array!(b::Builder, s::Scope, f, text, args)
         V === Vector{Float64} && atom_type(b, seed) === Int || return nothing
         if f === mul!
             types[2] === Matrix{Float64} && types[3] === V || return nothing
-            refuse_an_own_method(b, mul!, Any[types; Bool; Bool])
+            refuse_an_own_method(b, mul!, Any[types..., Bool, Bool])
             value = filled!(b, f, args, product_into_zeros, seed, args[2], args[3])
         elseif f === copyto!
             types[2] === V || return nothing
