@@ -82,7 +82,7 @@ wgsl_source(by_plate, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]], [0.1, 0.2];
 
 A list that a kernel makes must have a vector of numbers in each cell. Only inputs can nest lists.
 
-Both examples make a new vector for each entry. A branch can instead keep a vector made before the loop. If packing the list would break that sharing, the shader reports -9 in `failures` for that item. Other items can still succeed. A comprehension that keeps a vector from a `shared` input is [refused at export](webgpu.md#What-is-refused).
+Both examples make a new vector for each entry. An entry can also be a vector from before, as in `[rate > 0 ? exp(-rate) .* x : x for rate in rates]`: the list gets a copy. So in Julia a write to `x` after that also changes the list, and in the shader it does not. Code that writes through a list of views, as `blocks[1] .= 0` after `blocks = [view(x, r) for r in rows]`, is refused. That check knows a list of views only by an entry that ends in `view(…)` or `@view …`: with `blocks = @views [x[r] for r in rows]` the write is lost without an error.
 
 ## Plates, scans and records
 
