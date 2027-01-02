@@ -45,7 +45,7 @@ _step_name(s::Step) = string("the ", nameof(typeof(s)), " of `", join(Procedures
 # The arrays of the slot in a value, in order.
 _arrays_in(x) = _arrays_in!(Any[], x)
 _arrays_in!(found, x::ArenaArray) = push!(found, x)
-_arrays_in!(found, ::Union{Arena,SharedArray,Array,Number,Symbol,Function,Type}) = found
+_arrays_in!(found, ::Union{Arena,SharedArray,Array,_PlainNumber,Symbol,Function,Type}) = found
 _arrays_in!(found, x) = (isstructtype(typeof(x)) && foreach(k -> _arrays_in!(found, getfield(x, k)), 1:fieldcount(typeof(x))); found)
 
 # --- running one step -----------------------------------------------------------------
