@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.42
+
+- On single-threaded wasm32 WASI builds without atomics, the C shim from
+  `cpp_wasm_bindings` reserves up to a quarter of the current memory in extra
+  pages. This reduces repeated copying in browsers that move memory when it
+  grows. If the reservation fails, it halves the extra space on each retry
+  until the request fits or even the required pages are unavailable.
+  Regenerate the shim and relink the module to use this change.
+
 ## 0.1.41
 
 - With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or

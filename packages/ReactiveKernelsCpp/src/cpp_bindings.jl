@@ -986,6 +986,42 @@ function _cpp_wasm_shim(list)
           return malloc(bytes ? bytes : 1);
         }
         __attribute__((weak, export_name("rk_wasm_free"))) void rk_wasm_free(void *p) { free(p); }
+
+        #if defined(__wasm32__) && defined(__wasi__) && !defined(__wasm_atomics__)
+        #include <errno.h>
+        /* wasi-libc's malloc asks sbrk for whole pages. Some engines copy the
+           entire memory on every growth. Reserve extra pages for later calls,
+           keeping the break and the physical end in pages so even 4 GiB fits.
+           A shared memory needs the thread-safe sbrk from its own libc. */
+        __attribute__((weak)) void *sbrk(intptr_t bytes) {
+          static size_t next, end;
+          /* wasi-libc knows the linker's page size even in strict C11 mode. */
+          extern int getpagesize(void);
+          const size_t page = getpagesize();
+          if (bytes < 0 || bytes % page) abort();
+          size_t pages = __builtin_wasm_memory_size(0);
+          /* First call, or the host grew memory for its own use. */
+          if (pages != end) next = end = pages;
+          size_t count = bytes / page;
+          if (count > end - next) {
+            size_t need = count - (end - next);
+            size_t step = need > end / 4 ? need : end / 4;
+            while (__builtin_wasm_memory_grow(0, step) == SIZE_MAX) {
+              if (step == need) {
+                errno = ENOMEM;
+                return (void *)-1;
+              }
+              /* Halve the extra space down to zero. Going straight to the
+                 minimum would copy on every request near a memory limit. */
+              step = need + (step - need) / 2;
+            }
+            end += step;
+          }
+          void *base = (void *)(next * page);
+          next += count;
+          return base;
+        }
+        #endif
         #endif
         """]
     any(e -> e.record !== nothing, list) && push!(parts, "#include <stddef.h>\n",
@@ -1615,7 +1651,10 @@ values, one or a collection; the second form translates one cut with
 `c` is a C export shim: compile it for wasm32 and link it into the module with
 the entries' wasm32 object. It exports each entry under its C name (and
 `name_gradient` for a gradient entry) and the allocator `rk_wasm_alloc` /
-`rk_wasm_free`; the module exports its `memory` as usual.
+`rk_wasm_free`; the module exports its `memory` as usual. On single-threaded
+wasm32 WASI builds without atomics, the shim supplies a weak `sbrk` for
+wasi-libc. It grows memory in larger steps to avoid repeated copies. If the
+extra space does not fit, it retries with less, down to just the pages needed.
 
 `js` is an ES module. `bind(instance.exports)` returns an object with one
 function per entry, `name(inputs)`, and `name_gradient(inputs)` for a gradient
