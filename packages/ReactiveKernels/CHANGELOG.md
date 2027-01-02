@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.544
+## 0.2.547
 
 - A callable of yours with its own `==` or `hash` no longer changes what a
   kernel computes. ReactiveKernels now recognizes functions by identity
@@ -116,6 +116,65 @@ are recorded in the git history only.
   data, or in a batched call (`vectorize`), did not check its arguments if its
   result was computed ahead. A wrong argument gave a number. It throws a
   `MethodError` again.
+
+## 0.2.546
+
+- **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
+  without an error, where a number holds an array that the number's type does not name,
+  as in `struct Open <: Real; c::Any; end`. There were three causes:
+  - A question about that array's type was answered for the array of the slot, not for
+    the `Vector` that Julia has. The method now runs such a kernel on Julia's own arrays,
+    which allocates.
+  - The slot handed on the storage of an array that such a number still held, and the
+    next array overwrote it. This needed no question about a type.
+  - A result of a launch or a `Vector` of such numbers from `prepare_nonallocating`, also one
+    with `missing` or with lists in it, still held the slot's array, so several items got the values of the
+    last one. The array of such a number that the slots keep could be overwritten by the next
+    launch while that launch read it. Such a method now runs on Julia's own arrays, from the
+    start where a step can keep state.
+
+  The numbers of Base, `Complex`, `Rational`, and dual numbers with typed fields run as
+  before, without a look at their values.
+- **Fixed:** the same wrong value, without an error, where a function asks for an array's type
+  inside a closure, a comprehension or a callable struct that it makes, as in
+  `sum(map(v -> a isa Vector ? v * a[1] : -1.0, x))`. On Julia 1.10 this held for a callable
+  struct and for a closure that gets the array as its argument, on 1.12 for every closure. Such
+  a kernel now runs on Julia's own arrays, which allocates. A question in a type parameter of the
+  author's struct, as in `(f::S{A})(v) where {A}`, or in a method of the author's on a function of
+  Julia, as `Base.sum(s::S)`, is still not seen.
+- **Fixed:** on Julia 1.11 and later `wgsl_source` refused kernels with `quantile`, `median` or
+  `mean`, which it can print, where `Statistics` comes from the registry. `Statistics` and
+  `DelimitedFiles` now count as Julia's own libraries everywhere, also in the check of type
+  stability.
+- **Fixed:** the gradient of a density on a processor stopped with "changes an array that it is
+  given" where the density only reads data with such numbers in a list, as
+  `[Open([1.0, 2.0])]`.
+- **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
+  for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
+  `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.545
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper that is
+  called with `Val` of a literal, as in `f(x, s, Val(2))`, `f(x, s, Val{2}())` or
+  `f(x, s, Val(:add))`, also through a name `v = Val(2)` or a default argument `v = Val(2)`. Such a
+  helper made its array anew in every call, 112 bytes at 6 entries. Still run as written, and
+  allocate: `Val(n)` of a number that only the call knows, `Val(N)` of a helper's own parameter
+  `::Val{N}`, and a helper that reads the symbol `K` of `::Val{K}`.
+- **Fixed:** a dotted call with `Base.Val(2)`, as in `f.(D, Base.Val(2))`, gives a `Diagonal` for a
+  `Diagonal` and calls an author's own method of `Base.broadcasted`, as `f.(D, Val(2))` does.
+
+## 0.2.544
+
+- **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows
+  shares a loop with `hcat` or dotted calls, as in ordered vectors with one in each row,
+  `cumsum(hcat(U[:, 1:1], exp.(U[:, 2:end])); dims = 2) .- y`. The loop went through the table row
+  by row and looked for the joined column at every entry. It now takes up to 128 rows at a time,
+  goes down their columns, and looks once per column. For that example with 3 to 5 columns the loop
+  takes about a quarter of the time or less at 50 rows, and a sixth or less at 1024. The whole
+  kernel, which mostly computes `exp`, takes 64 to 72 % of the time from 50 rows on. Every entry
+  keeps its bits. A table of a few rows and many columns can take longer: 385 ns instead of 303 for
+  a kernel with two running products over 8 rows and 28 columns. Gradients do not use this loop.
 
 ## 0.2.543
 

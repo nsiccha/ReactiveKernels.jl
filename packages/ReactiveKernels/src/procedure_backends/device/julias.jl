@@ -186,6 +186,11 @@ callees_on_julias(p::Procedure, externals) = Tuple(on_julias(Procedures.by_value
 on_julias(f) = OnJulias(f, "")
 on_julias(c::OnJulias) = c
 on_julias(c::MappedFunction) = MappedFunction(on_julias(c.f), c.mapped)
+# The same from the first step on, for callees that could start in the slot's storage.
+_first_on_julias(c) = c
+_first_on_julias(c::MappedFunction) = MappedFunction(_first_on_julias(c.f), c.mapped)
+_first_on_julias(c::OnJulias) = isempty(c.why) ?
+    OnJulias(c.f, "a number that a step gives can hold an array, beside a step that can keep state", true, c.rule_arrays) : c
 
 only_in_julia(c::OnJulias) = string("a kernel of this method needs Julia's own arrays, which only a processor has: ", c.why)
 @noinline _no_heap(c::OnJulias) = throw(ProcedureError(only_in_julia(c)))
@@ -487,7 +492,8 @@ _is_as_given(own::_Memory, given::_Memory, copies) = size(own) == size(given) &&
 _is_as_given(own::AbstractDict, given::AbstractDict, copies) = length(own) == length(given) &&
     all(((key, value),) -> (k = haskey(own, key) ? key : get(copies, key, key); haskey(own, k) && _is_same(own[k], value, copies)), pairs(given))
 # A number of many digits, and what else is reached by an address, has a new address in the copy.
-_is_as_given(own::Number, given::Number, copies) = isequal(own, given)
+# Another number can hold an array, so its fields are compared, as those of any value.
+_is_as_given(own::_PlainNumber, given::_PlainNumber, copies) = isequal(own, given)
 _is_same(own::Ptr, given::Ptr, copies) = true
 _is_same(own, given, copies) = own === given || !isbits(given) && (haskey(copies, given) ? copies[given] === own :
     !ismutable(given) && typeof(own) === typeof(given) && _is_as_given(own, given, copies))

@@ -472,9 +472,10 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_clamped, Any[x, lo, hi, promote_type(x.T, lo.T, hi.T)])
     elseif f === reduce && length(args) == 2 && args[1] in (vcat, _native_vcat) && _cpp_indexed(args[2])
         rows = _cpp_value(ctx, args[2])
-        rows.T <: AbstractVector && eltype(rows.T) <: AbstractVector && eltype(eltype(rows.T)) in _CPP_SCALAR_TYPES ||
-            _cpp_error(ctx, "`reduce(vcat, x)` of a ", rows.T, " is not translated yet; of a vector of numerical ",
-                       "vectors it is")
+        rows.T <: AbstractVector && eltype(rows.T) <: AbstractVector && _cpp_passed_element(eltype(eltype(rows.T))) ||
+            _cpp_error(ctx, "`reduce(vcat, x)` of a ", rows.T, " is not translated yet; of a vector of vectors of ",
+                       _CPP_PASSED_ELEMENTS, " it is")
+        eltype(eltype(rows.T)) in _CPP_SCALAR_TYPES || return _cpp_joined(ctx, rows)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))

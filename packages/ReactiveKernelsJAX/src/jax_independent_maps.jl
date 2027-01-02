@@ -1066,14 +1066,16 @@ function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; r
     _PyVal("None", Nothing, true)
 end
 
-# A loop whose steps only add to one entry each, `A[index[k]] += x[k]`: all terms are added in one
-# operation. No step reads `A` anywhere else, so none depends on another one.
+# A loop whose steps only write one entry each through an index, which no step reads otherwise:
+# all steps are one operation. `A[index[k]] += x[k]` adds terms. `A[index[k]] = x[k]` replaces
+# entries, and `A[index[k], :] = X[k, :]` rows, where the last of several steps for a place counts.
 const _JAX_ADD_ENTRIES = """
 def _rk_add_entries(out, index, values):
     # Adds `values` to the entries of `out` at `index` (from 0), where an entry may occur more
     # than once. A GPU starts every step of a loop on its own, so there one scatter adds them all.
     # On a CPU the loop is the faster one, above all under `jax.vmap`.
-    if out.size == 0 or index.size == 0:
+    # Sizes that do not fit are an error that a check reports, or in a branch that does not run.
+    if out.size == 0 or index.size == 0 or jnp.ndim(values) and values.size != index.size:
         return out
 
     def in_turn(out, index, values):
@@ -1084,25 +1086,73 @@ def _rk_add_entries(out, index, values):
     values = jnp.broadcast_to(jnp.asarray(values, out.dtype), index.shape)
     return jax.lax.platform_dependent(out, index, values, cpu=in_turn, default=at_once)
 """
-function _jax_added_entries(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
+const _JAX_REPLACE_ENTRIES = """
+def _rk_replace_entries(out, at, axis, values):
+    # Stores `values` in `out[at]`, where `at[axis]` has the place of each step of a loop on that
+    # axis (from 0). Of several steps for one place the last one counts, as in the loop: JAX does
+    # not say which of them `.set` keeps. A GPU starts every step of a loop on its own, so there
+    # one scatter stores them all. On a CPU the loop is the faster one.
+    index, size = at[axis], out.shape[axis]
+    if jnp.ndim(values) == 0:
+        values = jnp.broadcast_to(jnp.asarray(values, out.dtype), index.shape)
+    along = min(axis, values.ndim - 1)
+    # Sizes that do not fit are an error that a check reports, or in a branch that does not run.
+    if out.size == 0 or index.size == 0 or values.shape[along] != index.size:
+        return out
+
+    def store(out, index, value, **options):
+        return out.at[(*at[:axis], index, *at[axis + 1:])].set(value, **options)
+
+    def in_turn(out, index, values):
+        def step(k, out):
+            return store(out, index[k], jax.lax.dynamic_index_in_dim(values, k, along, keepdims=False))
+        return jax.lax.fori_loop(0, index.size, step, out)
+
+    def at_once(out, index, values):
+        steps = jnp.arange(index.size, dtype=jnp.int32 if size + index.size < 2**31 else jnp.int64)
+        index = index.astype(steps.dtype)
+        last = jnp.zeros(size, steps.dtype).at[index].max(steps)
+        # An earlier step for the same place stores behind the end instead, which is dropped.
+        index = jnp.where(last[index] == steps, index, size + steps)
+        return store(out, index, values, mode="drop", unique_indices=True)
+    return jax.lax.platform_dependent(out, index, values, cpu=in_turn, default=at_once)
+"""
+function _jax_loop_stores(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
     var isa Symbol && ctx.host === nothing && ctx.mod.layout !== :chains && lo.static && hi.static || return nothing
-    added = _jax_added_entry(ctx, var, body)
-    added === nothing && return nothing
+    # A variable of a narrower type, in `0x01:n`, wraps around in products such as `k * k`.
+    lo.origin isa NamedTuple && get(lo.origin, :range_eltype, Int) !== Int && return nothing
+    stored, nonempty = _jax_stored_entry(ctx, var, body), _jax_nonempty(lo.code, hi.code)
+    (stored === nothing || nonempty === false) && return nothing
+    store() = _jax_store_entries!(ctx, var, stored, lo, hi, nonempty)
+    # A loop without steps checks no index, also none that all its steps share.
+    nonempty isa String && _jax_shared_index(Expr(:tuple, Expr(:ref, stored[1], stored[2]...), stored[3]), var) ?
+        _jax_with_lane(store, ctx.scope, nonempty) : store()
+end
+# Whether `ex` has an index that is the same in every step, `j` in `A[k, j]`.
+_jax_shared_index(ex, var) = ex isa Expr && _any_of(a -> _jax_shared_index(a, var) ||
+    ex.head === :ref && a !== ex.args[1] && !_kernel_mentions(a, var) && !_jax_written_colon(a), ex.args)
+function _jax_store_entries!(ctx::_JaxContext, var::Symbol, stored, lo::_PyVal, hi::_PyVal, nonempty)
     # Looked up with an unknown type, a name is compared by `isequal`, which other packages extend.
-    name, indices, value = added[1]::Symbol, added[2], added[3]
+    name, indices, value, adds = stored[1]::Symbol, stored[2], stored[3], stored[4]::Bool
     target, k = ctx.locals[name], findfirst(i -> _kernel_mentions(i, var), indices)::Int
     range, entries = gensym(:range), gensym(:entries)
     saved, emitted, mark = copy(ctx.locals), length(ctx.scope.lines), _jax_effects_mark()
     try
+        # The code below reads the array more than once.
+        target = _jax_bind!(ctx, name, target)
         ctx.locals[range] = _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")", UnitRange{Int}, true)
         steps(ex) = _jax_all_steps(ex, var, range, Expr(:call, :(:), lo, hi))
         at = indices[k] === var ? steps(var)[2] : begin
-            ctx.locals[entries] = _jax_bind!(ctx, :entries, _jax_expr(ctx, first(steps(indices[k]))))
+            places = ctx.locals[entries] = _jax_bind!(ctx, :entries, _jax_expr(ctx, first(steps(indices[k]))))
+            I = _jax_eltype(places.T)
+            I isa Type && I <: Integer && I !== Bool || _jax_error("an index of type `", I, "`", _jax_where(ctx))
             entries
         end
         lhs = Expr(:ref, name, (i == k ? at : index for (i, index) in enumerate(indices))...)
-        position = _jax_store_position(ctx, target, lhs, _jax_index(ctx, target, lhs.args[2:end]; target = true))
+        indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
+        position = _jax_store_position(ctx, target, lhs, indexed)
         terms = _jax_expr(ctx, first(steps(value)))
+        adds || return _jax_replace_entries!(ctx, name, target, lhs, k, indexed, position, value, terms, var, saved, nonempty)
         E, V = eltype(target.T), _jax_eltype(terms.T)
         E <: Union{Float32,Float64} && V isa Type && isconcretetype(V) && V <: _JaxBranchReal && promote_type(E, V) === E &&
             isempty(terms.extent) && (_jax_is_scalar(terms.T) || _jax_rank(terms.T) == 1) ||
@@ -1124,9 +1174,34 @@ function _jax_added_entries(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
         return nothing
     end
 end
-# The array, the indices and the term of a step that only adds to one entry, with the step's own
-# locals written out, or `nothing`. One index has to move with the step.
-function _jax_added_entry(ctx, var, body)
+# The same for steps that replace: `terms` has a value for each step, or a row or column of `A`.
+function _jax_replace_entries!(ctx, name::Symbol, target, lhs, k::Int, indexed, position, value, terms, var, saved, nonempty)
+    E, V, slices = eltype(target.T), _jax_eltype(terms.T), _any_of(_jax_written_colon, lhs.args)
+    isconcretetype(E) && V isa Type && isconcretetype(V) && V <: _JaxBranchReal &&
+        (V === E || E <: AbstractFloat && promote_type(E, V) === E) && isempty(terms.extent) &&
+        (slices ? _jax_rank(indexed.T) == _jax_rank(terms.T) == 2 : _jax_rank(terms.T) == Int(_kernel_mentions(value, var))) ||
+        _jax_error("storing a `", terms.T, "` in entries of a `", target.T, "`", _jax_where(ctx))
+    replacement = _jax_stored(ctx, E, terms)
+    if slices
+        # The steps of `A[index[k], :] = X[:, k]` are rows of `A` and columns of `X`.
+        _kernel_mentions(value.args[k+1], var) ||
+            (replacement = _PyVal(_py_atom(replacement.code) * ".T", replacement.T))
+        position, replacement = _jax_assigned(ctx, target, position, lhs, indexed, replacement)
+    end
+    at = ndims(target.T) == 1 ? "(" * position[2:end-1] * ",)" : "jnp.s_" * position
+    update = _jax_helper!(ctx, "_rk_replace_entries", _JAX_REPLACE_ENTRIES) * "(" *
+        join((target.code, at, string(k - 1), replacement.code), ", ") * ")"
+    update = _jax_empty_axis_write(ctx, target, indexed, update)
+    result = _jax_fresh(ctx, name)
+    _jax_emit_unless_empty!(ctx, result, occursin(" if ", update) ? "(" * update * ")" : update, target.code, nonempty)
+    empty!(ctx.locals); merge!(ctx.locals, saved)
+    ctx.locals[name] = _PyVal(result, target.T, false, "", "", 0, _jax_kept_array(target))
+    _PyVal("None", Nothing, true)
+end
+# The array, the indices and the value of a step that only writes one entry, or one row or column,
+# with the step's own locals written out, and whether it adds the value to the entry. `nothing` for
+# any other step. One index has to move with the step.
+function _jax_stored_entry(ctx, var, body)
     own = Dict{Symbol,Any}()
     written_out(ex) = ex isa Symbol ? get(own, ex, ex) : ex isa Expr && !(ex.head in (:quote, :inert)) ?
         Expr(ex.head, Any[written_out(a) for a in ex.args]...) : ex
@@ -1148,17 +1223,46 @@ function _jax_added_entry(ctx, var, body)
     store = last(statements)
     store isa Expr && length(store.args) == 2 && Meta.isexpr(store.args[1], :ref) && store.args[1].args[1] isa Symbol || return nothing
     entry, value = written_out(store.args[1]), written_out(store.args[2])
-    if store.head === :(=)
-        Meta.isexpr(value, :call, 3) && value.args[2] == entry && _jax_call_callee(ctx, value.args[1]) === (+) || return nothing
-        value = value.args[3]
-    elseif store.head !== :+=
-        return nothing
+    adds = store.head === :+=
+    if store.head === :(=) && Meta.isexpr(value, :call, 3) && value.args[2] == entry && _jax_call_callee(ctx, value.args[1]) === (+)
+        value, adds = value.args[3], true
     end
+    adds || store.head === :(=) || return nothing
     name, indices = entry.args[1], entry.args[2:end]
     target = _symbol_get(ctx.locals, name, nothing)
     _jax_plain_copy_array(ctx, target) && ndims(target.T) == length(indices) || return nothing
-    count(i -> _kernel_mentions(i, var), indices) == 1 &&
-        _all_of(ex -> _jax_steps_alone(ctx, ex, var, name), Any[indices; value]) ? (name, indices, value) : nothing
+    count(i -> _kernel_mentions(i, var), indices) == 1 || return nothing
+    read = Any[indices; value]
+    if !adds
+        # A loop that replaces `A[k]` itself has no index to go through.
+        _any_of(i -> i === var, indices) && return nothing
+        if _any_of(_jax_written_colon, indices)
+            # A row or a column of a matrix `A` takes one of another matrix.
+            length(indices) == 2 && Meta.isexpr(value, :ref, 3) && value.args[1] isa Symbol && count(_jax_written_colon, value.args) == 1 &&
+                count(i -> _kernel_mentions(i, var), value.args[2:3]) == 1 &&
+                _jax_plain_copy_array(ctx, _symbol_get(ctx.locals, value.args[1], nothing)) || return nothing
+            _jax_steps_alone(ctx, value.args[1], var, name) || return nothing
+            read = filter!(!_jax_written_colon, Any[indices; value.args[2:3]])
+        end
+    end
+    _all_of(ex -> _jax_steps_alone(ctx, ex, var, name) && _jax_step_number(ctx, ex, var), read) ?
+        (name, indices, value, adds) : nothing
+end
+# Whether such an `ex` is one number in each step. With a vector `J`, `A[J, i[k]] = X[J, k]` stores
+# several entries in one step, and `x[k] * J` is no number.
+function _jax_step_number(ctx, ex, var)
+    number(a) = _jax_step_number(ctx, a, var)
+    (ex === var || ex isa Number) && return true
+    ex isa Symbol && return _jax_is_scalar(ctx.locals[ex].T)
+    if ex.head === :ref
+        T = ctx.locals[ex.args[1]].T
+        return T isa Type && T <: AbstractArray && eltype(T) <: Number && _all_of(number, ex.args[2:end])
+    elseif ex.head === :if
+        # `c isa Number ? c : c[k]`: one of the two, for all steps.
+        truth = _jax_expr(ctx, ex.args[1])
+        return _jax_known_truth(truth) && number(ex.args[truth.code == "True" ? 2 : 3])
+    end
+    _all_of(number, ex.args[2:end])
 end
 # Whether `ex` reads locals other than `array`, entries that move with the step, and sums, differences
 # and products of them: all that a step can fail with is an index out of bounds.
