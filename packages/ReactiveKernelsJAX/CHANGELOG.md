@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.84
+
+- **Fixed:** since 0.1.83 `jax_source` refused nested plain functions that fill a new array, as in
+  `add_if!(add_at!(add_at!(zero.(q), a, 1), b, 2), runs, c, 3)`, with "writes its argument `out` in place".
+  Gradients of `gradient_kernel` for a branch over single entries, such as
+  `q[1] > 0 ? q[1] + q[2] : q[2]^2`, have this form and are exported again.
+
 ## 0.1.83
 
 - **Fixed, wrong values:** a plain function, one without `@traceable`, that writes into an array or
