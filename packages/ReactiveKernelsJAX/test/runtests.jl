@@ -18,6 +18,8 @@ const FILES = [
     "test_jax_added_entries.jl",
     "test_jax_replaced_entries.jl",
     "test_jax_given_arrays.jl",
+    "test_jax_plain_second_names.jl",
+    "test_jax_library_second_names.jl",
     "test_jax_tuple_broadcasts.jl",
     "test_jax_source.jl",
     "test_jax_packed_matrices.jl",

@@ -38,6 +38,11 @@ are recorded in the git history only.
   source still get a copy, since nothing says whether it writes into them.
   [Inputs stay as they are](../../docs/src/inputs.md) lists what is not found.
 
+## 0.2.559
+
+- ReactiveKernelsJAX 0.1.83 needs this version: a package can read a given method of a function
+  from its lowered code, with its trailing arguments as one tuple. Nothing else changes.
+
 ## 0.2.558
 
 - For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`

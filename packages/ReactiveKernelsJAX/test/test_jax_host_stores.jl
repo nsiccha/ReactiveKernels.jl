@@ -1194,13 +1194,13 @@ end
 @traceable written_through_a_pipe(x) = begin rows = [2 .* x, 3 .* x]; rows .|> first_as_eight!; rows[1][1] end
 @traceable written_by_an_argument(x) = begin rows = [2 .* x, 3 .* x]; called_with.(first_as_eight!, rows); rows[1][1] end
 @traceable written_by_a_given_lambda(x) = begin rows = [2 .* x, 3 .* x]; each_row_by(q -> (q[1] = 9.0; q[2]), rows); rows[1][1] end
-@testset "$f is refused" for f in (named_in_an_earlier_pass, named_in_one_pass, written_through_a_pipe, written_by_an_argument, written_by_a_given_lambda, row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, rows_of_a_matrix, replaced_by_name, replaced_by_view,
+@testset "$f is refused" for f in (written_through_a_pipe, written_by_an_argument, written_by_a_given_lambda, row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, rows_of_a_matrix, replaced_by_name, replaced_by_view,
                                   replaced_by_parts, rows_exchanged_beside, captured_and_given, grown_in_a_let,
                                   written_in_a_dotted_call, written_after_a_dotted_call, views_of_a_dotted_call, exchanged_by_a_local_function, list_of_another_array,
                                   row_replaced_by_a_method, row_replaced_in_parts, row_of_a_parameter,
                                   grown_through_a_function, written_by_a_given_function, grown_beside_a_product,
         flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_captured,
-        list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
+        tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_in_a_loop, row_put_twice, row_pushed,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
         joined_rows_written,
@@ -1333,7 +1333,20 @@ end
         range_collected_by_a_helper, range_collected_twice, range_piped_to_collect,
         new_array_of_a_helper, new_array_of_two, new_array_of_a_field, new_array_of_a_row, written_by_its_default,
         row_of_a_written_list, row_that_is_not_followed, one_array_in_a_list_and_beside, one_array_read_beside,
-        array_with_a_third_name, third_name_of_a_branch, collected_and_written, grown_and_written, grown_collected_and_written)])
+        array_with_a_third_name, collected_and_written, grown_and_written, grown_collected_and_written)])
+end
+
+# NumPy allocates a new array for 2 .* x. A loop or list can keep another name for it.
+@testset "shared arrays from arithmetic in prepare_data" begin
+    cases = NamedTuple[]
+    for f in (named_in_an_earlier_pass, named_in_one_pass, list_beside, third_name_of_a_branch)
+        c = host_case(f)
+        src = jax_source(c.kernel; c.have, c.want, c.data)
+        @test !occursin("no host translation", src.text)
+        # With -X the branch chooses z, so the store to v must leave w unchanged.
+        push!(cases, c, merge(c, (; name = "$(c.name) with negated input", args = (2.0, -X))))
+    end
+    rk_jax_test_cases(cases)
 end
 
 # `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions

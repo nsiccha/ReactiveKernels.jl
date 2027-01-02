@@ -22,41 +22,50 @@ or the bits of a result. `A .= x` and `A .op= x` of a local array of static
 shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
 functionally, as `A[i] = v` does, with entries converted to its element type
 and a vector stored into a matrix as a column. From 0.2.261 the same forms
-write indexed entries, such as `A[:, j] .+= x`, and a dotted store in a loop, a
-branch or a helper reaches the array after it: before, `jax_source` lost it. A store into an expression that may share the memory
-of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. From
-0.2.262 a store through a second name, `v = view(A, :, j); v .= x` or
-`b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
-share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
-list that holds one array twice, `rows = [A, A]`), a later read of the other name is
-refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+write indexed entries such as `A[:, j] .+= x`. Dotted stores in loops, branches and
+helpers now reach the array. Replace `view(A, :, j) .= x`, which is refused, with
+`A[:, j] .= x`.
+
+From 0.2.262 a store through a second name (`v = view(A, :, j); v .= x` or
+`b = A; b .+= 1`) reaches `A`, and one into `A` reaches `v`. A later read of the other
+name can fail to export for uncertain sharing (`b = flag ? A : C`), duplicate entries
+(`rows = [A, A]`) or writes by a local function (`f = w -> …`).
 From ReactiveKernelsJAX 0.1.4 `v = fill!(out, x)` names `out` too.
-`rows[1] = y` puts another array into a list: a name that was read before, by
-`a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
-store (from 0.2.350). From 0.2.316 the same holds for one array given to a `@traceable` function for two of its
-arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
-array that a local function returns (`b = f(A); b .+= 1`), and for loops over
-`zip(A, B)` and `pairs(A)` whose bodies write into `A`. A local function that is
-given one array under two names and writes into it is refused: define it with
-`@traceable`. A function counts as local however the call names it: `g = f`,
-`o.f` of a record, `g = make(2.0)` where `make` returns a function, or one that
-another function is given. What it does decides, so one that only reads its
-arguments translates. So does one that writes into an array which nothing reads
-afterwards: a buffer that the function calling it made, or the column `k` of `A`
-in each pass of `for k in 1:n`, or of a `while` loop that only ever steps `k` up, or only
-down (`k += 1`). A helper that gives such a function the entries of a
-list in turn needs a list whose entries are arrays of their own, such as
-`[copy(a), 2 .* a]` and not `[a, vec(a)]`. A `@traceable` function that a call names in
-such a way hands back what it wrote. As in Julia, a function is given the array itself,
-which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
-vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
-places of a position that `ix` names twice are one entry, and the translated view has two.
-From 0.2.326 the module checks an index that is an input, or that the kernel computes,
-when it runs, and raises where a position comes twice. Before, it gave other values than
-Julia, without an error. A view that is only read is not checked. From 0.2.326 a
-wrapper such as `Diagonal(A)` is a second name of `A` too, which no statement can give a
-store: read it before the store into `A`, or wrap `copy(A)`. A function that calls itself is
-refused, as its translation has no end; write a loop.
+
+From ReactiveKernelsJAX 0.1.83 the exporter follows arrays through plain Julia functions.
+After `b = same(a); raise!(a, c)`, where `same(a) = a` and `raise!` writes into `a`,
+`b` sees the new entries or export fails. **Regenerate affected modules.** Older exports
+could silently give wrong values and gradients. If the exporter cannot read a method
+(as can happen with `@generated`), it assumes the method may write into or return any
+argument. This can prevent export even when the method makes a copy.
+Two cases can still give stale values. One is a helper returning a callback's
+result through a local name (`g(f, a) = begin y = f(a); y end`). The other is
+`b = apply(copy, [a, x])[1]` with `@traceable apply(f, l) = f(l)`. Julia copies
+the list, so `b` still shares the entries of `a`. The export can miss later writes to `a`.
+
+After `rows[1] = y`, earlier bindings (`a = rows[1]` or `(a, b) = rows`) keep the old
+array even if a helper replaced it (0.2.350). From 0.2.316 stores also reach both names
+when a `@traceable` function receives one array twice (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`
+or `f!(A)` for `f!(A; B = A)`), a local function returns it (`b = f(A); b .+= 1`),
+or a loop over `zip(A, B)` or `pairs(A)` writes into `A`.
+
+If a local function receives one array twice and writes into it, define it with
+`@traceable`. This includes aliases (`g = f`), fields (`o.f`), returned functions
+(`g = make(2.0)`) and callbacks. Read-only calls translate, as do writes without
+later reads, for example to a caller's temporary buffer or column `k` in
+`for k in 1:n` or a `while` loop with strictly increasing or decreasing `k`.
+When a helper passes successive list entries to such a function for writing,
+the exporter needs independent arrays such as
+`[copy(a), 2 .* a]`. In `[a, vec(a)]` the entries share memory.
+A `@traceable` function called indirectly still hands back its writes.
+In `f(A, g!(A))`, `f` sees the changes to `A` made by `g!`.
+
+For `v = view(A, ix); v .+= 1`, repeated indices would share one entry in Julia
+and occupy separate entries in JAX. From 0.2.326 the module checks input and computed
+indices at runtime and raises on repeats when writing through the view. Earlier
+versions silently gave wrong values. From 0.2.326 wrappers like `Diagonal(A)`
+also share `A`. Read the wrapper before writing to `A`, or wrap `copy(A)`.
+Recursive calls cannot be translated. Write a loop.
 `===` decides while tracing, on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
