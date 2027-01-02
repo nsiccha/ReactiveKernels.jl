@@ -297,40 +297,9 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
         push!(targets, x)
         _each(o -> push!(reach, canon_id(cg, o.id)), x.outputs)
     end
-    isempty(targets) && return nothing
-    target_ids = Set{Int}(x.id for x in targets)
-    # The targets and the literals they read.
-    selected = copy(target_ids)
-    needed = Set{ValueId}(canon_id(cg, v.id) for x in targets for v in x.inputs)
-    for x in Iterators.reverse(pre)
-        x.id in selected && continue
-        _any_of(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
-        push!(selected, x.id)
-        _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
-    end
-    computed = Recipe[x for x in pre if x.id in selected]
-    # The rest of the sub-kernel, without the recipes only the targets read.
-    need = Set{ValueId}(canon_id(cg, v.id) for v in body.want)
-    rest = Recipe[]
-    for x in Iterators.reverse(body.recipes)
-        x.id in target_ids && continue
-        _any_of(o -> canon_id(cg, o.id) in need, x.outputs) || continue
-        push!(rest, x)
-        _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
-    end
-    reverse!(rest)
-    # The targets' values the rest reads, in order of first use.
-    produced = Set{ValueId}(canon_id(cg, o.id) for x in targets for o in x.outputs)
-    frontier = Value[]
-    seen = Set{ValueId}()
-    for v in Iterators.flatten(((v for x in rest for v in x.inputs), body.want))
-        cid = canon_id(cg, v.id)
-        cid in produced && !(cid in seen) || continue
-        push!(seen, cid)
-        push!(frontier, get(cg.values, cid, v))
-    end
-    isempty(frontier) && return nothing
-    read = Set{ValueId}(canon_id(cg, v.id) for x in computed for v in x.inputs)
+    split = _jax_split_body(body, bound, pre, targets)
+    split === nothing && return nothing
+    (; body, computed, read, rest, needed_inputs, frontier) = split
     inputs = Int[i for i in eachindex(data) if data[i] && canon_id(cg, body.have[i].id) in read]
     values = Value[Value(v.name, Any) for v in frontier]
     prefix = Recipe(_jax_ad_prefix_id(r.id), _tuple(r.inputs[i] for i in inputs), Tuple(values),
@@ -340,7 +309,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     # The rest takes the active input and the other inputs it still reads, so
     # a data record whose every read `prepare_data` computed stays there.
     kept = Int[i for i in eachindex(body.have) if body.have[i].name in active ||
-               canon_id(cg, body.have[i].id) in need]
+               canon_id(cg, body.have[i].id) in needed_inputs]
     call = Recipe(r.id, (_tuple(r.inputs[i] for i in kept)..., values..., trailing...), r.outputs,
                   _JaxADCall(op, _partial_subplan(body, Value[body.have[kept]; frontier], body.want, rest)),
                   r.cost, r.cse_key, r.effectful, r.source)
