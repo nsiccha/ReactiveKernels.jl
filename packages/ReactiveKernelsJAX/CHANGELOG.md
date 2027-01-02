@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.79
+
+- **Fixed:** on Julia 1.10, loading a package that defines `isequal` for its own type and a
+  `Symbol`, as NLopt does, could discard compiled code of `jax_source` after an export in 0.1.75.
+  Julia now keeps that code. The generated JAX modules are unchanged.
+
 ## 0.1.78
 
 - With `plate_layout = :chains` or `:rounds`, `reduce(vcat, rows[ks])` now joins the
