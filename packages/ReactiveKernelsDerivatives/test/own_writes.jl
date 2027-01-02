@@ -294,6 +294,30 @@ end
     is_right_at(of_a_line(OwnDots, line)..., [0.5, -0.8, 1.5])
 end
 
+# A statement of data alone is called whole, and there the core works the dots out. They make a new array,
+# unless a method of the author's gives back what it is handed.
+module DotsOfData
+using ReactiveKernels
+const V = Vector{Float64}
+same(x) = x
+Base.broadcasted(::typeof(same), x::V) = x
+for (name, made) in ((:one_dot, :(2 .* y)), (:dots_in_dots, :(ifelse.(y .> 0, 3 .* y .+ 1, 0.0))), (:given_back, :(same.(y))))
+    @eval @kernel $name(q::V, y::V) = begin
+        s::V = begin; x = $made; for i in 1:2; x[i] += y[3]; end; x; end
+        lp::Float64 = sum(abs2, q .- s)
+    end
+end
+end
+@testset "a write into what dots of data have made is taken: $name" for (name, made) in (:one_dot => [1.4, -0.8, 3.8], :dots_in_dots => [3.1, 0.0, 6.7])
+    q, y = [0.5, -0.8, 1.5], [0.7, -0.4, 1.9]
+    slope = last(prepare(gradient_kernel(getglobal(DotsOfData, name); active = :q, want = :lp))(q, y))
+    @test slope ≈ 2 .* (q .- made .- [1.9, 1.9, 0.0])
+    @test y == [0.7, -0.4, 1.9]
+end
+@testset "a write into what a method of the author's gives back for a dot is refused" begin
+    @test_throws "writes into an array it is given" gradient_kernel(DotsOfData.given_back; active = :q, want = :lp)
+end
+
 # What only the gradient calls: the slope of `x^6` has `x^5` in it, and that of `sinh` has `cosh`.
 module OwnForJulias
 using ReactiveKernels, LinearAlgebra

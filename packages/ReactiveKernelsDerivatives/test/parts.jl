@@ -7,6 +7,7 @@ using DifferentiationInterface: AutoEnzyme
 using MutatingFunctions
 import Enzyme, ReactiveKernelsJS
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Kernels
 using ReactiveKernels
@@ -442,11 +443,7 @@ central(f, x::Vector) = map(eachindex(x)) do i
     down[i] -= h
     (f(up) - f(down)) / (up[i] - down[i])
 end
-# Each call stays a call, and its result is kept. The core compiles a kernel into its caller,
-# and Julia can leave out work there whose result nobody reads.
-@noinline once(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
-kept(f::F, args::Vararg{Any,N}) where {F,N} = (Base.donotdelete(once(f, args...)); nothing)
-bytes(f::F, args::Vararg{Any,N}) where {F,N} = (kept(f, args...); @allocated kept(f, args...))
+bytes(f, args...) = kept_bytes(f, args...)
 near(a, b, tol) = all(isapprox.(a, b; rtol = tol, atol = tol))
 series(n) = [sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
 const Q = [0.4, 0.7]
