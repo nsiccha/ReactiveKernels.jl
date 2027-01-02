@@ -6,6 +6,27 @@ using ReactiveKernels
 const arm_calls = Ref(0)
 counted_log(x) = (arm_calls[] += 1; log(x))
 
+@kernel arithmetic(x::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(x, y) do xi, yi
+        yi > 0 ? xi * yi : 2.0 * xi + 1.0
+    end
+    total = sum(cells)
+end
+
+@kernel fixed_arm(x::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(x, y) do xi, yi
+        yi > 0 ? xi * counted_log(yi) : 2.0 * xi + 1.0
+    end
+    return cells
+end
+
+@kernel flagged(x::Vector{Float64}, flag::Vector{Bool}) = begin
+    cells = plate(x, flag) do xi, fi
+        fi ? xi * xi : -xi
+    end
+    return cells
+end
+
 # The `log` arm is invalid (DomainError) on the lanes it does not take.
 @kernel guarded(x::Vector{Float64}, y::Vector{Float64}) = begin
     pointwise = plate(x, y) do xi, yi
