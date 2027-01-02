@@ -1,19 +1,44 @@
-# What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
-commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
-compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
-alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
-at_once = 2             # how many files run at a time in one job
-minutes = 160           # the time limit of each file
-packages = []           # packages of this repository that a file loads without naming them
+# Test consumers separately because each pins its own Enzyme and native library.
+commit = "edd538c69ed910f6250ef83eb2b192fff8cb12a7"
+julia = ["1.10.12"]
+packages = ["ReactiveKernelsJAX"]
 
-# Steps of your own, each in a job of its own on the first Julia version. The folders are $CHANGE and $MAIN, the environments
-# $ENV_CHANGE and $ENV_MAIN.
-# [[extra]]
-# name = "Loading time"
-# run = '''
-# julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
-# '''
+[[extra]]
+name = "ReactiveKernelsPPL 8 files"
+run = '''
+export JULIA_PKG_USE_CLI_GIT=true JAX_PLATFORMS=cpu
+git clone -q --no-checkout --filter=blob:none https://github.com/nsiccha/ReactiveKernelsPPL.jl.git ppl
+cd ppl
+git checkout -q --detach 978746038a451c5ec04c4f5c1702926267bbac99
+git rev-parse HEAD
+sed -i "s/1e8fddda95a21e40c655ac456099fcd2b5198c3a/edd538c69ed910f6250ef83eb2b192fff8cb12a7/g; s/7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da/5f87cfd65561ce9bfdd771f8b9dd75f82fd31457/g" Project.toml test/Project.toml
+grep -F 'edd538c69ed910f6250ef83eb2b192fff8cb12a7' test/Project.toml
+julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/env-ppl"
+export RKPPL_TEST_FILES=test_custom_bound_arrays.jl,test_bound_data_aliases.jl,test_bound_statistics_runtime.jl,test_ppl_nonallocating_sampler.jl,test_ppl_design_product_nonallocating_ad.jl,test_readonly_cell_slices.jl,test_rebinding_preparation.jl,test_covariance_cholesky.jl
+julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/env-ppl" test/runtests.jl
+'''
+
+[[extra]]
+name = "ReactiveKernelMethods 8 files"
+run = '''
+export JULIA_PKG_USE_CLI_GIT=true JAX_PLATFORMS=cpu
+git clone -q --no-checkout --filter=blob:none https://github.com/nsiccha/ReactiveKernelMethods.jl.git rkm
+cd rkm
+git checkout -q --detach 7e46f3da96e4d08fa6fc7bdaf964d7ead7a57070
+git rev-parse HEAD
+sed -i "s/8429d13a7abfa21de5f75a1acf63220d4b92d449/edd538c69ed910f6250ef83eb2b192fff8cb12a7/g" Project.toml test/Project.toml
+grep -F 'edd538c69ed910f6250ef83eb2b192fff8cb12a7' test/Project.toml
+export JULIA_CONDAPKG_BACKEND=Null OPENBLAS_CORETYPE=Haswell
+python -m venv "$RUNNER_TEMP/python"
+"$RUNNER_TEMP/python/bin/python" -m pip install -q -r test/requirements-jax.txt
+export RK_JAX_PYTHON="$RUNNER_TEMP/python/bin/python" JULIA_PYTHONCALL_EXE="$RUNNER_TEMP/python/bin/python"
+python3 - <<'PYTHON'
+from pathlib import Path
+p = Path("test/groups.toml")
+head, rest = p.read_text().split("\n[groups]\n", 1)
+tail = rest[rest.index("\n[skipped]\n"):]
+p.write_text(head + '\n[groups]\nremoval = ["julia.jl", "julia_data.jl", "mapped_kernel.jl", "loop_gradients.jl", "resolve_method.jl", "update_syntax.jl", "prepared_storage.jl", "claims_samplers.jl"]\n' + tail)
+PYTHON
+julia --startup-file=no test/environment.jl "$RUNNER_TEMP/env-rkm"
+julia --startup-file=no --project="$RUNNER_TEMP/env-rkm" test/groups.jl removal
+'''
