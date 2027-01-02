@@ -10,11 +10,11 @@ const V = Vector{Float64}
     x[1] = x[1] + v
     sum(x)
 end
-@kernel default_writes(x::V, s::Float64 = bump(x, 100.0), u::Float64 = sum(x)) = begin
+@kernel default_writes(x::V, s::Float64 = bump(copy(x), 100.0), u::Float64 = sum(x)) = begin
     t::Float64 = s + sum(x)
     return s, t, u
 end
-@kernel keyword_default_writes(x::V; s::Float64 = bump(x, 100.0), u::Float64 = sum(x)) = begin
+@kernel keyword_default_writes(x::V; s::Float64 = bump(copy(x), 100.0), u::Float64 = sum(x)) = begin
     t::Float64 = s + sum(x)
     return s, t, u
 end

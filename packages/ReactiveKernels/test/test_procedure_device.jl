@@ -122,13 +122,13 @@ end
     @test run.number == 0 && run.results == (e.x, e.total) && run.bytes == 0
 end
 
-# A callee that writes into its argument writes into a copy: later steps, slices
-# and cells read the value as it was.
+# A function that a procedure calls writes into a copy of its argument: later steps
+# and slices read the value as it was. A kernel passes the copy itself.
 @traceable raised(x, by) = (x[1] = x[1] + by; sum(x))
 @traceable raised_by_first(v, w) = raised(w, v[1])
 @kernel raised_cells(x::Vector{Float64}) = begin
     y::Vector{Float64} = plate(x, Ref(x)) do xi, xs
-        raised(xs, xi)
+        raised(copy(xs), xi)
     end
     s::Float64 = sum(y)
 end
@@ -154,7 +154,7 @@ end
 raised_vector!(x::Vector{Float64}, by) = (x[1] += by; sum(x))
 @traceable raised_first_row(rows, by) = (rows[1][1] = rows[1][1] + by; sum(rows[1]))
 @kernel raised_in_kernel(x::Vector{Float64}, by::Float64) = begin
-    a::Float64 = raised_and_doubled(x, by)
+    a::Float64 = raised_and_doubled(copy(x), by)
     b::Float64 = sum(x)
     s::Float64 = a + b
 end

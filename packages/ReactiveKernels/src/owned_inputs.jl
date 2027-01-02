@@ -2026,7 +2026,7 @@ function _stored_positions(@nospecialize(f), types::Vector{Any}, memo)
 end
 # A default of a kernel's argument, `s = bump(x)`: the function `f` of the arguments
 # before it, whose text is `source`. A call fills it before the prepared program runs,
-# or a recipe of the caller does, so it copies what it writes into by itself.
+# or a recipe of the caller does, so it copies what it may write into by itself.
 function _kernel_default(@nospecialize(f), source::Expr, mod::Module)
     memo, names, value = _StoreMemo(), _push_each!(Symbol[], source.args[1].args), source.args[2]
     record = _source_record(f)
@@ -2038,8 +2038,8 @@ function _kernel_default(@nospecialize(f), source::Expr, mod::Module)
 end
 
 # A plate in a branch, loop or function becomes a dotted call, with no cell
-# plan of its own. Copy inside its lambda so that each evaluation reads the
-# original array, whether captured or supplied as a Ref. A let binding keeps
+# plan of its own. What it may write into is copied inside its lambda, so that each
+# evaluation reads the original array, whether captured or supplied as a Ref. A let binding keeps
 # a reassigned name local to the cell, even when it names a captured variable.
 function _owned_deferred_cell(cell, mod, locals)
     signature, body = cell.args

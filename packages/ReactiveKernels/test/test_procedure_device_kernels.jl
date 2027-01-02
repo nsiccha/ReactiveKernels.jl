@@ -1469,31 +1469,32 @@ end
 end
 const D = ReactiveKernels.ProceduresDevice
 struct PlainBuffer <: AbstractVector{Float64} end
-@traceable adds_first(x, y) = (x[1] += y[1]; x[1])
+# Without a recorded source, it may write into its later arguments, so the step gets copies.
+adds_first!(_, x, y) = (x[1] += y[1]; x[1])
 @traceable joined_vectors(vectors) = reduce(vcat, vectors)
 @kernel joins_on_copies(q::Vector{Float64}) = begin
     cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
     joined::Vector{Float64} = begin
-        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        adds_first!(0, q, q) + sum([k * q[1] for k in 1:2])
         reduce(vcat, cells)
     end
 end
 @kernel joins_on_copies_in_let(q::Vector{Float64}) = begin
     cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
-    joined::Vector{Float64} = let s = adds_first(q, q) + sum([k * q[1] for k in 1:2])
+    joined::Vector{Float64} = let s = adds_first!(0, q, q) + sum([k * q[1] for k in 1:2])
         reduce(vcat, cells)
     end
 end
 @kernel joins_by_function(q::Vector{Float64}) = begin
     cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
     joined::Vector{Float64} = begin
-        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        adds_first!(0, q, q) + sum([k * q[1] for k in 1:2])
         joined_vectors(cells)
     end
 end
 @kernel joined_by_child(cells::Vector{Vector{Float64}}, q::Vector{Float64}) = begin
     joined::Vector{Float64} = begin
-        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        adds_first!(0, q, q) + sum([k * q[1] for k in 1:2])
         reduce(vcat, cells)
     end
 end

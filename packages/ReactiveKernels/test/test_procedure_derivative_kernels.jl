@@ -1358,14 +1358,15 @@ end
     end
 end
 
-# A step that writes into an input calls its code on a copy. What that code asks, the
-# derivatives it takes and the arrays it makes are those of the step.
-@traceable adds_one(x) = (x[1] += 1; x)
-@kernel writes_and_asks(q::V, data::V) = begin; out = begin; adds_one(q); s = sum([k * q[1] for k in 1:2]); q isa Vector ? s : -1.0; end; end
-@kernel writes_and_calls(q::V, data::V) = begin; out = begin; adds_one(q); sum([asks_one_vector(k .* q) for k in 1:2]); end; end
-@kernel writes_and_derives(q::V, data::V) = begin; out = begin; adds_one(q); sum([slope(k .* q, data)[2][1] for k in 1:2]); end; end
-@kernel writes_a_list(q::V, data::V) = begin; out = begin; adds_one(q); xs = [k .* q for k in 1:2]; xs[1][1] = 100.0; xs[1][1] + xs[2][1] + q[1]; end; end
-@testset "a step that writes into an input" begin
+# A step that may write into an input, here by a function `f!` without a recorded source,
+# calls its code on a copy. What that code asks, the derivatives it takes and the arrays it
+# makes are those of the step.
+adds_one!(_, x) = (x[1] += 1; x)
+@kernel writes_and_asks(q::V, data::V) = begin; out = begin; adds_one!(0, q); s = sum([k * q[1] for k in 1:2]); q isa Vector ? s : -1.0; end; end
+@kernel writes_and_calls(q::V, data::V) = begin; out = begin; adds_one!(0, q); sum([asks_one_vector(k .* q) for k in 1:2]); end; end
+@kernel writes_and_derives(q::V, data::V) = begin; out = begin; adds_one!(0, q); sum([slope(k .* q, data)[2][1] for k in 1:2]); end; end
+@kernel writes_a_list(q::V, data::V) = begin; out = begin; adds_one!(0, q); xs = [k .* q for k in 1:2]; xs[1][1] = 100.0; xs[1][1] + xs[2][1] + q[1]; end; end
+@testset "a step that may write into an input" begin
     @testset "$name" for (name, allocates) in ((:writes_and_asks, true), (:writes_and_calls, true), (:writes_and_derives, false), (:writes_a_list, false))
         given = copy(Q)
         same_as_julia(method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64)), (given, Shared(DATA)), (zeros(3),); named = false, allocates)

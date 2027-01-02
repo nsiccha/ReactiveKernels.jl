@@ -138,10 +138,10 @@ end
     end
     # A retry must start with the original input, even after this first write.
     retry::Float64 = begin
-        increment(q)
-        l = [q for i in 1:2]
+        x = increment(copy(q))
+        l = [x for i in 1:2]
         l[1][1] += 1.0
-        q[1] + l[2][1]
+        x[1] + l[2][1]
     end
 end
 

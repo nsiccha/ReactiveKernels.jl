@@ -5079,7 +5079,7 @@ function _cpp_callee_fields(ctx, mod, captures)
     end
 end
 # The plan of a kernel that a source calls. The arrays it is given are the
-# caller's, so a call in it that writes into one gets a copy, as in Julia.
+# caller's, so a call in it that writes into one is refused, as in Julia.
 _cpp_called_plan(ctx, f::KernelSpec) =
     get!(() -> _owned_inputs(plan(f)), ctx.helpers.cache, (:kernel_plan, _CppSame(f)))
 function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
