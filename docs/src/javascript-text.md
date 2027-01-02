@@ -24,7 +24,8 @@ prepare(typed; want = (:numbers, :shown))("1, 2.675,, 4")
 `split`, `strip`, `lstrip`, `rstrip`, `occursin`, `contains`, `startswith`,
 `endswith`, `isempty`, `length`, `==` and `repr` of a text translate. So do
 `parse` and `tryparse` of a `Float64` or an `Int64`: the module accepts what
-Julia accepts and raises Julia's `ArgumentError` otherwise. A position in a text
+Julia accepts and raises Julia's `ArgumentError` otherwise. An integer beyond
+2^53, which JavaScript does not hold exactly, raises an `InexactError`. A position in a text
 (`text[1]`), a `Regex` and `a < b` of texts raise `JSEmissionError`, because
 JavaScript counts and orders other units than Julia.
 
