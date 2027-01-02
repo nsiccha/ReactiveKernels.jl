@@ -167,6 +167,39 @@ end
     # chosen at the end, from the total, it makes Enzyme's reverse four times slower.
     start(empty) = (:($(total(k)) = ifelse($(empty(k)), $(zero(fieldtype(Totals, k))), $(none(k)))) for k in eachindex(sums))
     totals = Expr(:tuple, map(total, eachindex(sums))...)
+    # Without `ivdep`, which doubles the time of Enzyme's reverse.
+    pass(range, add) = quote
+        @simd for i in $range
+            $((:($(entry(k)) = $(each(fast_steps[k]))) for k in 1:S)...)
+            $((:(@inbounds $(x(k))[i] = $(entry(k))) for k in stored)...)
+            $((:($(add(k)) += $(each(fast_sums[k]))) for k in eachindex(sums))...)
+        end
+    end
+    # Blocking controls roundoff in long sums. A loop that just fills an
+    # array (e.g. the logarithms) needs no blocks. For a step read only by
+    # its sum, add straight to the total when the rows fit in one block.
+    fast = if isempty(sums)
+        pass(:(1:n), total)
+    else
+        blocks = quote
+            for block in 0:((n + $(_JOINED_BLOCK - 1)) >> $(trailing_zeros(_JOINED_BLOCK)))-1
+                from = block * $_JOINED_BLOCK + 1
+                to = min(n, from + $(_JOINED_BLOCK - 1))
+                $((:($(part(k)) = $(none(k))) for k in eachindex(sums))...)
+                $(pass(:(from:to), part))
+                $((:($(total(k)) += $(part(k))) for k in eachindex(sums))...)
+            end
+        end
+        if S == 1 && isempty(stored) && sums === (_JoinedEntry{1},)
+            :(if n <= $_JOINED_BLOCK
+                  $(pass(:(1:n), total))
+              else
+                  $blocks
+              end)
+        else
+            blocks
+        end
+    end
     quote
         $((:($(x(k)) = getfield(xs, $k)) for k in 1:N)...)
         $((:($(factor(k)) = _joined_factor($(map(number, parts)...))) for (k, parts) in enumerate(factors))...)
@@ -183,18 +216,7 @@ end
             return $totals
         end
         $(start(k -> :(n == 0))...)
-        for block in 0:((n + $(_JOINED_BLOCK - 1)) >> $(trailing_zeros(_JOINED_BLOCK)))-1
-            from = block * $_JOINED_BLOCK + 1
-            to = min(n, from + $(_JOINED_BLOCK - 1))
-            $((:($(part(k)) = $(none(k))) for k in eachindex(sums))...)
-            # Without `ivdep`, which doubles the time of Enzyme's reverse.
-            @simd for i in from:to
-                $((:($(entry(k)) = $(each(fast_steps[k]))) for k in 1:S)...)
-                $((:(@inbounds $(x(k))[i] = $(entry(k))) for k in stored)...)
-                $((:($(part(k)) += $(each(fast_sums[k]))) for k in eachindex(sums))...)
-            end
-            $((:($(total(k)) += $(part(k))) for k in eachindex(sums))...)
-        end
+        $fast
         $totals
     end
 end
