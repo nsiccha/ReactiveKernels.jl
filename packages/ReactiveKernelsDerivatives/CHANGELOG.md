@@ -2,6 +2,13 @@
 
 ## 0.1.29
 
+- **Faster first gradient:** the package now stores the code that it needs to build and prepare a
+  gradient. On Julia 1.10 the first gradient of a process, for `sum(x .* x)`, takes 0.6 s instead
+  of 48 s. Later gradients of the process gain less.
+  - Compiling the package takes about three minutes instead of seconds, once for each version and
+    environment. Its stored file has 93 MiB instead of 7, and loading it takes about 1 s longer.
+  - If you change the package's own source often, leave this out with
+    `precompile_workload = false` under `[ReactiveKernelsDerivatives]` in `LocalPreferences.toml`.
 - `gradient_kernel` refuses a kernel in which Julia's own code calls a `convert` of yours that
   writes into the data, also where the type stands inside another: `Mine[y]`, `collect(Mine, [y])`,
   `convert(Vector{Mine}, [y])`, `Some{Mine}(y)`, `Pair{Int,Mine}(1, y)` and tuples of it. Before,
