@@ -21,9 +21,9 @@ end
 
 # Most write into the first argument that is no function. These into the last one,
 const _WRITE_LAST = (:axpy!, :axpby!, :lmul!, :unique!, :read!, :reflectorApply!, :randn!, :randexp!,
-                     :shuffle!, :randperm!, :randcycle!)
+                     :shuffle!, :randperm!, :randcycle!, :fkeep!)
 # into the one before it, as `sum!(r, A)` and `sum!(f, r, A)`,
-const _WRITE_BEFORE_LAST = (:sum!, :prod!, :any!, :all!, :count!, :maximum!, :minimum!, :extrema!, :mapreducedim!)
+const _WRITE_BEFORE_LAST = (:sum!, :prod!, :any!, :all!, :count!, :maximum!, :minimum!, :extrema!, :mapreducedim!, :reducedim!)
 # into the second one,
 const _WRITE_SECOND = (:map!, :broadcast!, :accumulate!, :filter!, :asyncmap!, :mergewith!, :readbytes!)
 # and into both a result and what it is computed from, or a matrix pair.
@@ -34,7 +34,9 @@ const _WRITE_BOTH = (:rotate!, :reflect!, :eigen!, :eigvals!, :svd!, :svdvals!, 
 function _written_positions(@nospecialize(f), types::Vector{Any})
     n, name = length(types), _nameof(f)
     n == 0 && return Int[], true
-    at(positions...) = (unique!(Int[clamp(k, 1, n) for k in positions]), true)
+    k = findfirst(T -> !(T isa Type && T <: Function), types)
+    k === nothing && return Int[], true
+    at(positions...) = (unique!(Int[clamp(p, 1, n) for p in positions]), true)
     among(names) = _symbol_in(name, names)
     within = nameof(_parentmodule(f))
     # With more arguments than this they take lengths and strides too.
@@ -44,7 +46,7 @@ function _written_positions(@nospecialize(f), types::Vector{Any})
     elseif within === :BLAS || among(_WRITE_LAST) || name === :ldiv! && n == 2
         return at(n)
     elseif among(_WRITE_BEFORE_LAST)
-        return at(n - 1)
+        return at(max(n - 1, k))    # both may be in one splat after the function
     elseif among(_WRITE_SECOND)
         return at(2)
     elseif among(_WRITE_BOTH) || name === :quantile! && n == 3    # `quantile!(q, v, p)` sorts `v`
@@ -57,13 +59,12 @@ function _written_positions(@nospecialize(f), types::Vector{Any})
         return at(n - 1)
     elseif name === :rand!    # `(rng, a)` or `(a, values)`
         types[1] isa Type && types[1] <: AbstractArray && return at(1)
-        may = Int[k for k in 1:2 if !(types[k] isa Type) || typeintersect(types[k], AbstractArray) !== Union{}]
+        may = Int[p for p in 1:2 if !(types[p] isa Type) || typeintersect(types[p], AbstractArray) !== Union{}]
         return may, length(may) == 1
     elseif types[1] === Any && (name === :get! || name === :replace! && n == 2 && !(types[2] isa Type && types[2] <: Pair))
         return Int[1:min(n, 2);], n == 1    # `get!(f, d, k)` or `get!(d, k, v)`
     end
-    k = findfirst(T -> !(T isa Type && T <: Function), types)
-    k === nothing ? (Int[], true) : at(k)
+    at(k)
 end
 
 # --- what a result has of the arguments -----------------------------------------
@@ -87,9 +88,9 @@ for (kind, functions) in (
         :same => (identity, parent),
         # the argument or the same in another type,
         :converts => (convert, oftype, float, real, conj, complex, values),
-        # an array over the memory of the argument,
-        :view => (view, reshape, vec, transpose, adjoint, selectdim, eachcol, eachrow, eachslice, PermutedDimsArray,
-            reinterpret, dropdims, LinearAlgebra.Transpose, LinearAlgebra.Adjoint, LinearAlgebra.Symmetric,
+        # an array over the memory of the argument, whose entries are parts of it for the first three,
+        :parts => (eachcol, eachrow, eachslice),
+        :view => (view, reshape, vec, transpose, adjoint, selectdim, PermutedDimsArray, reinterpret, dropdims, LinearAlgebra.Transpose, LinearAlgebra.Adjoint, LinearAlgebra.Symmetric,
             LinearAlgebra.Hermitian, LinearAlgebra.Diagonal, LinearAlgebra.LowerTriangular, LinearAlgebra.UpperTriangular,
             LinearAlgebra.UnitLowerTriangular, LinearAlgebra.UnitUpperTriangular),
         # or any of this, also where the argument is an array of numbers and the result another.

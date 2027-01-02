@@ -15,7 +15,7 @@ function changed(f, arguments)
 end
 @testset "$f with $(length(arguments)) arguments" for (f, arguments...) in (
         (sum!, z, M), (sum!, abs2, z, M), (Base.extrema!, fill((0.0, 0.0), 2), M), (findmax!, zeros(1, 2), fill(CartesianIndex(1, 1), 1, 2), M),
-        (Base.mapreducedim!, identity, +, zeros(1, 2), M), (map!, abs2, z, u), (asyncmap!, abs2, z, u), (accumulate!, +, z, u),
+        (Base.mapreducedim!, identity, +, zeros(1, 2), M), (Base.reducedim!, +, zeros(1, 2), M), (map!, abs2, z, u), (asyncmap!, abs2, z, u), (accumulate!, +, z, u),
         (filter!, >(1.5), u), (unique!, w), (unique!, abs, [1.0, -1.0]), (replace!, u, 1.0 => 9.0), (replace!, x -> 2x, u),
         (cumsum!, z, u), (copyto!, z, u), (push!, u, 1.0), (permutedims!, N, M, (2, 1)), (sort!, v), (permute!, v, [2, 3, 1]),
         (read!, IOBuffer(zeros(UInt8, 8)), [1.0]), (readbytes!, IOBuffer([0x1]), [0x0]), (get!, Dict(1 => 2.0), 2, 3.0),
@@ -34,6 +34,9 @@ end
         @test known ? written == positions : written ⊆ positions
     end
 end
+
+# Two arguments in one splat, after the function.
+@test RK._written_positions(sum!, Any[typeof(abs2), Tuple{Vector{Float64},Matrix{Float64}}]) == ([2], true)
 
 # The further arguments of a function that needs them, for an array `x`.
 further(f, x) = f in (repeat, circshift) ? ((), (1,)) : f === permutedims ? ((), ((2, 1),)) : f in (+, *) ? ((), (x,), (2.0,), (I,)) : ((), (x,))

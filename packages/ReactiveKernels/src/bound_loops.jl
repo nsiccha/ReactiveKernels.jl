@@ -181,7 +181,7 @@ function _loop_split(r::Recipe, reads::Vector{Bool}, refused)
     spelled = Set{Symbol}(names)
     _loop_assigned!(outer, r.source, spelled; loops = false)
     _loop_assigned!(assigned, r.source, spelled)
-    written = _loop_written(r.source, assigned)
+    written = _loop_written(r.source, assigned, mod)
     written === nothing && return nothing
     data = Set{Symbol}(n for (n, bound) in zip(names, reads) if bound && !haskey(assigned, n))
     all_symbols!(spelled, r.source)
@@ -252,23 +252,23 @@ const _LOOP_OWN_SCOPES = (:->, :function, :do, :let, :generator, :comprehension,
 # one. Every write must have a form listed here and go into an array that the step makes
 # for itself under one name. Then no write reaches bound data, and what a written array
 # holds is never taken for data (`_loop_followed`), under its own name or another.
-function _loop_written(ex, assigned)
+function _loop_written(ex, assigned, mod)
     made, written = Set{Symbol}(), Set{Symbol}()
-    _loop_made!(made, ex, assigned)
-    _loop_writes!(written, ex, made) ? written : nothing
+    _loop_made!(made, ex, assigned, mod)
+    _loop_writes!(written, ex, made, mod) ? written : nothing
 end
-function _loop_made!(made, ex, assigned)
+function _loop_made!(made, ex, assigned, mod)
     ex isa Expr || return
     if ex.head === :(=)
         name, value = ex.args
         if name isa Symbol && get(assigned, name, 0) == 1 && Meta.isexpr(value, :call) &&
-           _gives_new(_loop_callee(value.args[1]), Any[Any for _ in 2:length(value.args)])
+           _gives_new(_written_callee(mod, value.args[1]), Any[Any for _ in 2:length(value.args)])
             push!(made, name)
         end
     end
-    foreach(arg -> _loop_made!(made, arg, assigned), ex.args)
+    foreach(arg -> _loop_made!(made, arg, assigned, mod), ex.args)
 end
-function _loop_writes!(written, ex, made)::Bool
+function _loop_writes!(written, ex, made, mod)::Bool
     ex isa Expr || return true
     ex.head in (:quote, :inert) && return true
     into(name) = _symbol_in(name, made) && (push!(written, name); true)
@@ -283,21 +283,20 @@ function _loop_writes!(written, ex, made)::Bool
             _kernel_is_method_signature(target) || Meta.isexpr(target, (:tuple, :(::))) &&
                 all(arg -> !Meta.isexpr(arg, (:ref, :., :tuple, :parameters)), target.args) || return false
         end
-    elseif ex.head === :call && _loop_writing_callee(ex.args[1])
-        # Another function than Julia's may write into each argument.
-        f, rest = _loop_callee(ex.args[1]), ex.args[2:end]
-        f === nothing || (rest = rest[first(_written_positions(f, Any[Any for _ in rest]))])
-        !isempty(rest) && all(arg -> arg isa Number || into(arg), rest) || return false
+    elseif ex.head === :call
+        # A function `f!` that is passed on may write into what the other arguments hold.
+        f, rest = _written_callee(mod, ex.args[1]), ex.args[2:end]
+        _any_of(_is_writing_name, rest) && return false
+        if _loop_writing_callee(ex.args[1])
+            # Another function than Julia's may write into each argument.
+            _any_of(arg -> Meta.isexpr(arg, (:kw, :parameters)), rest) && return false
+            f isa Function && (rest = rest[first(_written_positions(f, Any[Any for _ in rest]))])
+            !isempty(rest) && all(arg -> arg isa Number || into(arg), rest) || return false
+        end
     end
-    all(arg -> _loop_writes!(written, arg, made), ex.args)
+    all(arg -> _loop_writes!(written, arg, made, mod), ex.args)
 end
 _loop_callee_name(callee) = _called_name(Meta.isexpr(callee, :curly) ? callee.args[1] : callee)
-# The function that Base exports under the name of `callee`, or `nothing`.
-function _loop_callee(callee)
-    name = _loop_callee_name(callee)
-    f = name isa Symbol && Base.isexported(Base, name) ? getglobal(Base, name) : nothing
-    f isa Function ? f : nothing
-end
 # Whether a call may write into an argument: by its name, and always without one.
 _loop_writing_callee(callee) = !(callee isa Type) && _kernel_mutating_callee(_loop_callee_name(callee))
 

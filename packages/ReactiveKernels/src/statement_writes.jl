@@ -796,7 +796,7 @@ function _follow_call!(found, call, block, mod, values, scope)
         return Symbol[_alias_mark!(scope.marks, alias)]
     end
     # The array follows a type in `reinterpret(T, a)`.
-    _symbol_in(_result_kind(f, Any[Any for _ in arrays]), (:same, :view)) ? arrays[passed === nothing ? 1 : end] : Symbol[]
+    _symbol_in(_result_kind(f, Any[Any for _ in arrays]), (:same, :view, :parts)) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end
 # What `callee` names outside the statement and its values, or `nothing`.
 _called_function(callee, mod, values::Set{Symbol}, scope) =

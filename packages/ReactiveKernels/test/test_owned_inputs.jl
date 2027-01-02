@@ -395,6 +395,12 @@ macro clear_first(x)
     esc(:($x[1] = 0.0))
 end
 @traceable by_macro(x) = (@clear_first(x); sum(x))
+@traceable function by_columns(x)
+    for c in eachcol(reshape(x, 1, :))
+        c[1] = 0.0
+    end
+    sum(x)
+end
 @traceable function in_try(x)
     y = copy(x)
     try
@@ -495,6 +501,9 @@ end
 @kernel by_dotted_entry(rows::Vector{V}, i::Int) = begin
     y::V = getindex.(Ref(rows), i)
     s::Float64 = bump(y, 100.0)
+end
+@kernel by_each_column(x::V) = begin
+    s::Float64 = by_columns(x)
 end
 @kernel by_macro_call(x::V) = begin
     s::Float64 = by_macro(x)
@@ -659,6 +668,7 @@ const REACHED = (
     "a fixed argument" => (by_fixed, 7.0), "a composition" => (by_composition, [1.0, 2.0, 3.0]),
     "one of two local functions" => (by_picked_local, 3.0), "typed local functions" => (by_typed_locals, 15.0),
     "an array literal" => (by_literal, 3.0), "a loop's variable" => (by_loop, 3.0),
+    "the columns of a matrix" => (by_each_column, 0.0),
     "a vector as a row" => (by_row, 112.0), "a function first" => (by_function_first, [0.0, 1.0, 2.0]),
     "a type parameter" => (by_stored, 4.0), "a macro" => (by_macro_call, 3.0), "a `try`" => (by_try, 3.0),
     "a pointer" => (by_memory, 3.0), "a later pointer" => (by_shifted_memory, 5.0),

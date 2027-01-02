@@ -198,7 +198,7 @@ _rw_makes(f, n::Int) = _rw_own_output(f) ? _RW_OUTPUT :
     _rw_arithmetic(f) || !_gives_new(f, Any[Any for _ in 1:n]) ? _RW_GIVEN :
     _any_of(g -> g === f, (zeros, ones, fill, trues, falses)) ? _RW_NEW_ARRAY : _RW_NEW
 # The functions that give an array of the entries of the one they are given.
-_rw_gives_array(f) = _rw_result(f, 1) === :view
+_rw_gives_array(f) = _symbol_in(_rw_result(f, 1), (:view, :parts))
 # How much of an array the result of `f` holds, where the result itself is held.
 function _rw_holds(f, n::Int)
     kind = _rw_result(f, n)

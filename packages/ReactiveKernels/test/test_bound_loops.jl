@@ -863,6 +863,20 @@ end
         t
     end
 end
+# `map!` writes into `out`, and the function passed to it into `v`.
+filled!(v) = (fill!(v, 1.0); 2.0)
+@kernel written_by_passed(y::V, m::Float64) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            v = copy(y)
+            out = zeros(1)
+            map!(filled!, out, fill(v, 1))
+            t += m * exp(v[1]) + out[1]
+        end
+        t
+    end
+end
 @testset "an array that the loop writes into is no data" begin
     y = [0.0]; m = 1.0
     for kernel in (written_in_loop, written_other_name, written_inside, written_inside_by_call)
@@ -873,6 +887,7 @@ end
         @test y == [0.0]
     end
     y = [0.5, 1.5]
+    @test prepare(written_by_passed; want = :lp, bound = (; y))(0.7) ≈ 2 * (0.7 * exp(1.0) + 2.0) rtol = 1e-15
     f = prepare(written_by_call; want = :lp, bound = (; y))
     @test isequal(f(0.7), prepare(written_by_call; want = :lp)(y, 0.7))
     @test kept(f, y) == [exp.(y)]                  # the term beside the writes still moves

@@ -3644,7 +3644,7 @@ end
 function _kernel_mutating_callee(callee)
     name = _called_name(callee)
     # The last two make an array for one evaluation of a call that writes into it.
-    !(name isa Symbol) || _is_writing_name(name) || name === :_owned_copy || name === :_owned_here
+    callee isa Function || !(name isa Symbol) || _is_writing_name(name) || name === :_owned_copy || name === :_owned_here
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
