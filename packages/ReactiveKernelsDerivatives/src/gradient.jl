@@ -187,6 +187,17 @@ does not declare, such as `types = (; x = Vector{Float64})`. The kernel it retur
 takes exactly these types: a call with others throws. An input declared for several,
 such as `AbstractVector{Float64}` or `Real`, is taken as `Vector{Float64}` or
 `Float64` unless `types` says otherwise.
+
+Compiling this package takes about three minutes, because it also stores the code that the
+first gradient of every process needs. To leave that out, write this into the
+`LocalPreferences.toml` of your environment:
+
+```toml
+[ReactiveKernelsDerivatives]
+precompile_workload = false
+```
+
+The first gradient of each process then takes about a minute.
 """
 function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} = nothing,
                          types::NamedTuple = NamedTuple())
