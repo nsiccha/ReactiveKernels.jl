@@ -463,24 +463,9 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
-    retry = _can_retry(p)
-    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
-    _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
+    _device_callees((c, calls) -> device_callee(c, externals, calls), p)
 end
-# A retry starts the item again. A Julia function or an open call may
-# keep state, and a write to kept storage may already be visible.
-_can_retry(p) = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
-# That a number which one step gives holds an array of the slot, a run finds only after that
-# step. Where it cannot start again, the callees get Julia's own arrays from the start.
-_on_julias_first(p, retry) = !retry && any(v -> !(v.name in p.inputs) && _may_hold_in_number(v.type), p.variables)
-_may_hold_in_number(@nospecialize(T)) = T <: Number ? _of_a_slot(T, :x) !== false :
-    T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _of_a_slot(eltype(T), :x) !== false
-_may_keep_state(c) = c isa Union{External,FunctionCallee}
-_may_keep_state(c::Mapped) = _may_keep_state(c.callee)
-# Only a processor with a deferred Julia call can restart the item. Keep the
-# individual calls until binding: joining two vector types can hide the type
-# of a mapped function argument. The outer by_value still gets the original
-# argument_types, which it projects for its own copy decisions.
+# A call where it stands in the procedure, and which of its arguments are one array (positions.jl).
 struct _ProcessorCall
     step::Call
     types::Vector{Any}
@@ -489,34 +474,6 @@ struct _ProcessorCall
     # Pairs of positions that come from one value but may be two arrays. A
     # pair in neither field has no proof, which does not make it independent.
     uncertain::Vector{Tuple{Int,Int}}
-end
-# Every call in the order of the blocks, a step that occurs twice as two, and
-# which of them call each callee. This does not depend on whether a run may
-# start again.
-struct _ProcessorCalls
-    occurrences::Vector{_ProcessorCall}
-    indices::IdDict{Callee,Vector{Int}}
-end
-# The types of the arguments in each call, for what needs no more of it.
-_types_of(calls) = calls
-_types_of(calls::Vector{_ProcessorCall}) = [call.types for call in calls]
-_calls_of(calls::_ProcessorCalls, c::Callee) = calls.occurrences[calls.indices[c]]
-function _processor_calls(p)
-    calls = _ProcessorCalls(_ProcessorCall[], IdDict{Callee,Vector{Int}}())
-    # With what the moves of the procedure prove of its names (positions.jl).
-    _direct_occurrences(p) do _, x
-        push!(calls.occurrences, x)
-        push!(get!(() -> Int[], calls.indices, x.step.callee), length(calls.occurrences))
-    end
-    calls
-end
-function _processor_callees(p, externals, calls = _processor_calls(p))
-    retry = _can_retry(p)
-    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
-    _device_callees(p) do c, outer
-        given = retry && !(c isa Mapped) ? outer : _calls_of(calls, c)
-        device_callee(c, externals, given, retry)
-    end
 end
 
 # What the callee of a `Mapped` gets in one pass.
@@ -548,10 +505,6 @@ function _slices_relate(S, s::Bool, T, t::Bool)
     s && t && return :same
     whole, vector = s ? (T, S) : (S, T)
     typeintersect(whole, eltype(vector)) === Union{} ? :separate : :uncertain
-end
-function device_callee(c::Mapped, externals, calls::Vector{_ProcessorCall}, retry)
-    inner = _ProcessorCall[_project_call(call, c.mapped) for call in calls]
-    MappedFunction(device_callee(c.callee, externals, inner, retry), c.mapped)
 end
 
 function _device_callees(bind, p::Procedure)
@@ -587,11 +540,9 @@ function _add_sources!(names, s)
 end
 _with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
-# `calls` are the types that it is called with (`argument_types`), and `retry` tells whether the item
-# may start again.
+# `calls` are the types that it is called with (`argument_types`).
 device_callee(c::Callee, externals, calls) = device_callee(c, externals)
-device_callee(c::Callee, externals, calls, retry) = device_callee(c, externals, _types_of(calls))
-device_callee(c::Mapped, externals, calls, retry) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls), retry), c.mapped)
+device_callee(c::Mapped, externals, calls) = MappedFunction(device_callee(c.callee, externals, _calls_of_a_slice(c, calls)), c.mapped)
 _calls_of_a_slice(c::Mapped, calls) = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
 
 # What a callee calls in turn, as far as this module knows it.
@@ -650,7 +601,7 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
     processor = _on_processor(to)
-    callees = processor ? _processor_callees(p, externals) : device_callees(p; externals)
+    callees = device_callees(p; externals)
     processor || check_compiles(callees)
     buffers, called = vectors(), map(c -> moved(to, c), callees)
     DeviceMethod(compiled(_device_function(p, ())), called, buffers,
@@ -684,7 +635,7 @@ processor gives some kernels Julia's own arrays, and a graphics card runs them i
 slot's storage. The two take different storage, and without `to` it is that of a processor.
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple(), to = identity) =
-    _storage_needed(p, inputs, _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals), externals, keep)
+    _storage_needed(p, inputs, device_callees(p; externals), externals, keep)
 function _storage_needed(p, inputs, bound, externals, keep = ())
     storage_used(p, compiled(_device_function(p, ())), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
 end

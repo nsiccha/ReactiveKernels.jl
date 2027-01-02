@@ -15,16 +15,10 @@ const V = Vector{Float64}
 @kernel asks_itself(q::AbstractVector{Float64}, r::AbstractVector{Float64}) = begin
     out::Float64 = (q isa Vector ? 2 * sum(q) : 0.0) + (q === r ? 100.0 : 0.0)
 end
-@kernel keeps_vectors(q::V, r::V) = begin
-    rows = [x for x in (q, r)]
-    out::Float64 = 2 * sum(rows[1]) + (q === r ? 100.0 : 0.0)
-end
 only_arrays(x::V, y::V) = 2 * sum(x) + (x === y ? 100.0 : 0.0)
 
 const asking = KernelCallee(asks_itself; have = (:q, :r), want = :out, results = (Float64,))
-const keeping = KernelCallee(keeps_vectors; have = (:q, :r), want = :out, results = (Float64,))
 
-# The first step can keep state, so what needs Julia's arrays gets them before it runs.
 stepped(steps; types...) = Procedure(:repeated; inputs = [:q => V, :r => V, :on => Bool, :n => Int], outputs = (:a, :b),
     types = (; a = Float64, b = Float64, flag = Bool, types...), body = [Call(:flag, FunctionCallee(:front, identity), :on), steps...])
 @noinline bytes(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
@@ -43,7 +37,7 @@ end
 inputs(on = true) = ([3.0, 3.0], [3.0, 3.0], on, 3)
 
 @testset "whatever made the callee need Julia's own arrays" begin
-    for c in (asking, keeping, FunctionCallee(:only_arrays, only_arrays))
+    for c in (asking, FunctionCallee(:only_arrays, only_arrays))
         p = stepped([Assign(:u, :q), Call(:a, c, (:q, :u)), Call(:b, c, (:q, :r))]; u = V)
         m = in_a_slot(p, inputs(), (112.0, 12.0))
         @test !isempty(PD._whys(m.callees, m.later))

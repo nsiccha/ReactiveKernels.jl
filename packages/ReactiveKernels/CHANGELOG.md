@@ -45,6 +45,19 @@ are recorded in the git history only.
   - Inputs that share memory are no longer refused. Each ordinary input is copied on its own.
   - A rule that does not declare its inputs counts as one that can take an array, so a density that gives it only
     numbers now allocates. Declare them as numbers.
+- **Breaking:** in these methods a list of vectors that a comprehension or a `plate` makes has copies of the
+  vectors that were there before. `[s > 1 ? s .* x : x for s in scales]` and `[x[1:3] for x in (a, b)]` now work
+  for every item on a graphics card and in WebGPU, where some items failed before, and need no Julia arrays on
+  a processor.
+  - In Julia a write to `x` after `rows = [x for k in 1:3]` also changes `rows[1]`. Here it does not, and
+    `rows[1] === x` is `false`.
+  - Code that writes through a list of views, as `blocks[1] .= 0`, runs with Julia's own arrays on a processor. A
+    graphics card and WebGPU refuse it with an error that shows the code.
+  - A list of parts of a vector takes storage for their entries. Measure it again with `storage_needed`.
+- These methods no longer work out whether a function keeps state. Where a run finds that a kernel needs Julia's
+  own arrays, it starts again from its inputs, so a function that counts or prints does so twice in that run. If
+  the method may have changed arrays that the slots of `prepare_device` keep, `launch!` throws `KeptChanged`
+  instead: set those again and launch once more.
 
 ## 0.2.561
 

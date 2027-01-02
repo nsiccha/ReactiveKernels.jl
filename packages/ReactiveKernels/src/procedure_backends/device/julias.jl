@@ -167,11 +167,6 @@ callees_on_julias(p::Procedure, externals) = Tuple(on_julias(Procedures.by_value
 on_julias(f) = OnJulias(f, "")
 on_julias(c::OnJulias) = c
 on_julias(c::MappedFunction) = MappedFunction(on_julias(c.f), c.mapped)
-# The same from the first step on, for callees that could start in the slot's storage.
-_first_on_julias(c) = c
-_first_on_julias(c::MappedFunction) = MappedFunction(_first_on_julias(c.f), c.mapped)
-_first_on_julias(c::OnJulias) = isempty(c.why) ?
-    OnJulias(c.f, "a number that a step gives can hold an array, beside a step that can keep state") : c
 
 only_in_julia(c::OnJulias) = string("a kernel of this method needs Julia's own arrays, which only a processor has: ", c.why)
 @noinline _no_heap(c::OnJulias) = throw(ProcedureError(only_in_julia(c)))

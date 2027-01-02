@@ -418,7 +418,7 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
     length(inputs) == length(p.inputs) || throw(ArgumentError("procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(inputs))"))
     keep, updated = _kept_names(p, keep), _updated_inputs(p)
     # Before the leading copies go: they say which inputs a run can change.
-    bound = _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals)
+    bound = device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
     types = storage_types(p)
     n = length(types) + 1

@@ -127,159 +127,32 @@ function _defined_in!(names, ex)
     names
 end
 _names_julias(a, value) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(b -> _names_julias(b, value), a.args))
-# Whether code does in a slot what it does not in Julia: it compares a type with that of an `Array`,
-# has a function for one, or has a `catch`, which gets no error of an item's array.
-_tells_arrays(ex, value) = _compares_types(ex, value) || _is_for_julias(ex, value) || Meta.isexpr(ex, :try) && ex.args[3] !== false
-_compares(@nospecialize(x)) = _found_at(_tells_arrays, x)
-
-# --- the functions that keep state ------------------------------------------------------
-
-# The names in one method, and `setglobal!` where it writes to one.
-function _lowered_names(m::Method)
-    named = Any[]
-    (Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing) && return named
-    code = Base.uncompressed_ir(m).code
-    function look(x)
-        # What another statement gives is looked at there.
-        x isa Core.SSAValue && return
-        # Later versions of Julia call `setglobal!` here.
-        Meta.isexpr(x, :(=), 2) && x.args[1] isa GlobalRef && push!(named, setglobal!)
-        # A name can also be qualified, as in `Other.counter`.
-        value = x isa Union{GlobalRef,Expr} ? _lowered_value(x, code) : _value_named(x, nothing)
-        value === nothing || push!(named, value)
-        x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) : x isa Core.ReturnNode && isdefined(x, :val) && look(x.val)
-        nothing
-    end
-    foreach(look, code)
-    named
+# A list in a slot has copies (`_own_vector`). Whether code writes through a list of views, as
+# `blocks[1] .= 0` after `blocks = [view(out, r) for r in ranges]`, which has to reach `out`.
+function _lists_views(ex)
+    Meta.isexpr(ex, (:comprehension, :typed_comprehension)) && Meta.isexpr(ex.args[end], :generator) || return false
+    entry = last(_statements(ex.args[end].args[1]))
+    Meta.isexpr(entry, :macrocall) ? _macro_called(entry) === Symbol("@view") : Meta.isexpr(entry, :call) && _last_name(entry.args[1]) === :view
 end
-# A function outside Julia and this package.
-_user_function(@nospecialize(f)) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f))
-# A write to a global or a captured value is visible even if the slot
-# abandons its own arrays. In particular a counter can be a Ref in a closure.
-# A second start would also draw other random numbers.
-_writes_state(named, T) = any(_always_state, named) || any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
-    (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
-_always_state(@nospecialize(x)) = x === setglobal! || _any_of(draw -> draw === x, _DRAWS)
-_fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
-# DataType itself is mutable. A result declaration or the type of a
-# comprehension's closure can therefore look like state. Check every
-# write against Julia's lowered code before allowing retry.
-function _only_local_writes(named, method)
-    any(x -> _always_state(x) || _user_function(x) ||
-        !(x isa Type) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
-    code, remaining = Base.uncompressed_ir(method).code, count(_writes_first, named)
-    for st in code
-        Meta.isexpr(st, :call) && length(st.args) >= 2 || continue
-        f = _value_named(st.args[1] isa Core.SSAValue ? code[st.args[1].id] : st.args[1], nothing)
-        _writes_first(f) || continue
-        _made_here(st.args[2], code, method.nargs) || return false
-        _writes_first_only(f, length(st.args) - 1) ||
-            all(a -> a isa Number || _made_here(a, code, method.nargs), @view st.args[3:end]) || return false
-        remaining -= 1
-    end
-    remaining == 0
-end
-# By Julia's convention a function that writes into its first argument has a name that ends in `!`.
-_writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
-# Whether a call of such a function with `n` arguments writes to no other one. What Base and Core
-# export keeps to that. Of LinearAlgebra, `lmul!(A, b)`, `ldiv!(A, b)` and `rotate!(x, y, c, s)`
-# write to `b` and `y`.
-_writes_first_only(@nospecialize(f), n) = Base.moduleroot(parentmodule(f)) in (Base, Core) ||
-    _any_of(g -> f === g, _LINEAR_FIRST) || f === LinearAlgebra.ldiv! && n > 2
-const _LINEAR_FIRST = (LinearAlgebra.mul!, LinearAlgebra.kron!, LinearAlgebra.rmul!, LinearAlgebra.rdiv!,
-    LinearAlgebra.transpose!, LinearAlgebra.adjoint!, LinearAlgebra.triu!, LinearAlgebra.tril!)
-# Each call of these gives a new array. Writing into it changes none of the arguments.
-const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
-# The two calls of a dotted expression, as Julia lowers it and as `@traceable` writes it. Without
-# the inner one, `materialize` can give back an array as it is.
-const _MATERIALIZE = (Base.materialize, _native_broadcast_materialize)
-const _BROADCASTED = (Base.broadcasted, _native_broadcasted)
-# Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
-# a dotted expression (`_dots_make`), `Vector{T}(undef, n)`, a comprehension or `stack` of one, also
-# where a declaration as a `Vector{T}` converts it or where `reshape` or `vec` gives its entries
-# another shape. The conversion to another declared type could return a borrowed array. A variable
-# that a closure takes can be in a `Core.Box`.
-function _made_here(x, code, nargs, seen = Int[])
-    x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
-    if x isa Core.SlotNumber
-        x.id > nargs || return false
-        x.id in seen && return true
-        push!(seen, x.id)
-        given = [st.args[2] for st in code if Meta.isexpr(st, :(=), 2) && st.args[1] == x]
-        return !isempty(given) && all(v -> _made_here(v, code, nargs, seen), given)
-    end
-    called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
-    f = called(x)
-    among(g, fs) = _any_of(h -> h === g, fs)
-    among(f, _MAKE_ARRAYS) || among(f, _MATERIALIZE) && length(x.args) == 2 && _dots_make(x.args[2], code) ||
-        f === Core.Box && length(x.args) == 1 ||
-        Meta.isexpr(x, :call) && length(x.args) > 2 && _fixed(x.args[2], code) === undef && _is_array_type(x.args[1], code) ||
-        (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
-        (f === reshape || f === vec) && length(x.args) > 1 && _made_here(x.args[2], code, nargs, seen) ||
-        f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
-        f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
-end
-# Whether the dotted expression `x` gives a new array for any arguments. Where they all are a `Ref`
-# or a number, its value is that of the function: `getindex.(Ref(rows), 1)`, `identity.(Ref(a))`,
-# `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. These functions never do.
-const _DOTTED_PAIRS = (+, -, *, /, \, ^, Base.literal_pow, muladd, fma, div, rem, mod, hypot, atan, log, <, <=, >, >=, ==, !=)
-# These do not either where the code gives them a number, which Julia cannot compare with an array.
-# `clamp` has to get it as the upper bound: since Julia 1.12 it looks at the lower one only later.
-const _DOTTED_BESIDE_A_NUMBER = (max, min)
-const _DOTTED_ALONE = (-, !, inv, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p, sin, cos, tan, asin,
-    acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, abs, abs2, sign, round, floor, ceil, trunc, isnan, isfinite)
-function _dots_make(x, code)
-    x isa Core.SSAValue && (x = code[x.id])
-    Meta.isexpr(x, :call) && length(x.args) > 2 || return false
-    among(g, fs) = _any_of(h -> h === g, fs)
-    f = _fixed(x.args[2], code)
-    among(_fixed(x.args[1], code), _BROADCASTED) || return false
-    f === clamp && return last(x.args) isa Number
-    among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS) ||
-        among(f, _DOTTED_BESIDE_A_NUMBER) && any(a -> a isa Number, x.args)
-end
-# Julia 1.12 reads a global in a statement of its own.
-_fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)
-function _is_array_type(x, code)
-    x isa Core.SSAValue && (x = code[x.id])
-    Meta.isexpr(x, :call) && _fixed(x.args[1], code) === Core.apply_type && (x = x.args[2])
-    T = _fixed(x, code)
-    T isa Type && T <: Array
-end
-# The type of a closure, as a comprehension makes one for its entries.
-function _closure_type(@nospecialize(T))
-    U = T isa Type ? Base.unwrap_unionall(T) : nothing
-    U isa DataType && U <: Function && !_ours_or_julias(parentmodule(U))
-end
-# Whether a function of the type `F` writes to state, or one that it calls.
-function _may_write(@nospecialize(F), known)
-    answers = get!(() -> IdDict{Any,Bool}(), known, _may_write)
-    get!(answers, F) do
-        # `inside` has the closures of a function that writes only to its own arrays, and theirs.
-        seen, open, inside = Base.IdSet{Any}(), Any[F], Base.IdSet{Any}()
-        while !isempty(open)
-            T = pop!(open)
-            T in seen && continue
-            push!(seen, T)
-            get(answers, T, false) && return true
-            haskey(answers, T) && continue
-            # A procedure input can name a closure's type without an instance.
-            for match in something(Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()), ())
-                named = _lowered_names(match.method)
-                found = _writes_state(named, T)
-                found && !_only_local_writes(named, match.method) && return true
-                for x in named
-                    _user_function(x) && push!(open, typeof(x))
-                    # A closure can still write to something outside.
-                    (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
-                end
-            end
-        end
-        foreach(T -> answers[T] = false, seen)
+function _writes_views(ex)
+    _found_in(_lists_views, ex) || return false
+    whole(x) = Meta.isexpr(x, (:ref, :(::))) ? whole(x.args[1]) : x
+    # The names of such lists and of their vectors, also those of `for (b, r) in zip(blocks, ranges)`.
+    names = Set{Symbol}()
+    _found_in(ex) do e
+        e.head === :call && length(e.args) > 1 && endswith(string(_last_name(e.args[1])), "!") && whole(e.args[2]) in names && return true
+        writes = endswith(String(e.head), "=") && length(e.args) == 2 && !_defines(e)
+        writes && (startswith(String(e.head), ".") || Meta.isexpr(e.args[1], :ref)) && return whole(e.args[1]) in names
+        writes && (whole(e.args[2]) in names || _lists_views(whole(e.args[2])) ||
+            Meta.isexpr(e.args[1], :tuple) && !isdisjoint(_names_in(e.args[2]).mentioned, names)) && union!(names, _targets(e.args[1]))
         false
     end
 end
+# Whether code does in a slot what it does not in Julia: it compares a type with that of an `Array`,
+# has a function for one, writes through a list of views, or has a `catch`, which gets no error of
+# an item's array.
+_tells_arrays(ex, value) = _compares_types(ex, value) || _is_for_julias(ex, value) || Meta.isexpr(ex, :try) && ex.args[3] !== false || _writes_views(ex)
+_compares(@nospecialize(x)) = _found_at(_tells_arrays, x)
 
 # --- a kernel that tells them ------------------------------------------------------------
 

@@ -175,26 +175,6 @@ end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
-# Where an earlier write rules out starting again, decide before the first
-# step. A dotted operation makes a fresh vector. A comprehension that names
-# an existing one, a plate of vectors or a replacement in a list may need
-# Julia's arrays to keep sharing. The plate can already be a loop in k.ast.
-# `collects_plain()` proves that no entry of a comprehension holds an array.
-function _may_keep_vectors(@nospecialize(k::PreparedKernel), collects_plain = Returns(false))
-    _found_at(_collects_vectors, k) !== nothing && !collects_plain() && return true
-    _found_at((ex, _) -> Meta.isexpr(ex, :vect), k) !== nothing &&
-        _found_at(_replaces_vector, k) !== nothing && return true
-    any(r -> r.op isa _AuthoredPlateOp && any(_may_be_list, r.outputs), k.plan.recipes)
-end
-_may_be_list(v::Value) = typeintersect(valtype(v), AbstractVector{<:AbstractVector}) !== Union{}
-function _collects_vectors(ex, value)
-    Meta.isexpr(ex, :comprehension) || Meta.isexpr(ex, :call, 2) && value(ex.args[1]) === collect || return false
-    g = last(ex.args)
-    Meta.isexpr(g, :generator) && !_rw_is_dotted(first(g.args))
-end
-_replaces_vector(ex, value) = Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :ref) ||
-    Meta.isexpr(ex, :call) && value(ex.args[1]) === setindex!
-
 # The package's functions that make a vector from an index. In a slot they take the
 # arena's storage, as a callee of a method and inside a kernel (`_with_arena_locals`).
 const _Fill = Union{typeof(random_uniforms),typeof(random_normals),typeof(random_gammas)}
@@ -303,14 +283,14 @@ function _in_arena(f, source, names, mod, captured, known, held)
         code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod, f -> any(in(named), _source_symbols!(Set{Symbol}(), f)))
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
         if loops > 0 && _lifts(names, code, keys(captures))
-            return _InArena(_marked_form(context, _slot_record(names, code, mod, captures)), derivatives)
+            return _InArena(_slot_record(names, code, mod, captures), derivatives)
         end
     end
     makes = makes || !isempty(derivatives) || _makes_arrays(source, _type_names(source, mod, types, (names..., keys(captured)...))) || _calls_fill(source, mod) || _calls_one_of(source)
     code, captures, context = rewritten(_plain_macros(source))
     makes || !isempty(context.called) || return _without_plans(f)
     _lifts(names, code, keys(captures)) || return nothing
-    _InArena(_marked_form(context, _slot_record(names, code, mod, captures)), derivatives)
+    _InArena(_slot_record(names, code, mod, captures), derivatives)
 end
 # A cell calls the condition and the arms of a branch each for itself.
 function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known, held) where {CI,TI,EI}
@@ -620,7 +600,7 @@ function _arena_code(@nospecialize(k::PreparedKernel), constants, callables, kno
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
     native = compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2])))
-    _marked_form(around, native), callables
+    native, callables
 end
 # `reduce(vcat, list)` as the last thing an expression of the kernel does: its value
 # is one of the kernel's, which no expression writes to, so the list's own entries can
@@ -661,7 +641,6 @@ function _with_arena_locals(ex, types, around)
     ex.head === :do && (_call_at(ex.args[1]) || _runs_at_once(ex.args[1], around) || _traced_call(ex.args[1], around) !== nothing) &&
         return go(Emission.desugar_do(ex.args...))
     if _sized_comprehension(ex) || _sized_stack(ex)
-        _sized_comprehension(ex) && _note_collection!(around, ex)
         parts = map(go, _plain_clauses(ex).args)
         return Expr(:call, GlobalRef(ProceduresDevice, _sized_stack(ex) ? :stacked : :collected), _ARENA, parts[1:end-1]..., _lifted(parts[end], around))
     end
@@ -837,53 +816,14 @@ function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _kernel_binding(k, k, known, !_may_write_state(k))
+    _in_arena_or_julia(k, () -> _DeviceKernel(k, known), k)
 end
-function _device_binding(c::KernelCallee, known = IdDict{Any,Any}(), retry = !_may_write_state(c.prepared))
-    _kernel_binding(_device_prepared(c), c.prepared, known, retry)
-end
-# A retry would repeat a write, even one in a helper of this kernel.
-# Decide before running the first step, using the original kernel for Julia.
-function _kernel_binding(@nospecialize(k), @nospecialize(original), known, retry)
-    if !retry
-        collects_plain() = _collects_plain_data(k, get(known, _collects_plain_data, ()), known)
-        _may_keep_vectors(k, collects_plain) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
-    end
-    form = _in_arena_or_julia(k, () -> _DeviceKernel(k, known), original)
-    # A translated helper may collect rows even with no captured vector
-    # and only an integer between iterations. Decide before any step runs.
-    parts = get(known, _keeps_parts, nothing)
-    if form isa _DeviceKernel && parts !== nothing && !isempty(parts) && _keeps_parts(form, parts) &&
-            !_collects_plain_data(k, get(known, _collects_plain_data, ()), known)
-        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state")
-    end
-    form
+function _device_binding(c::KernelCallee, known = IdDict{Any,Any}())
+    k = _device_prepared(c)
+    _in_arena_or_julia(k, () -> _DeviceKernel(k, known), c.prepared)
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
-ProceduresDevice._may_keep_state(c::KernelCallee) = _may_write_state(c.prepared)
-function _may_write_state(k)
-    known = IdDict{Any,Any}()
-    function writes(ex, value)
-        f = ex isa Function ? ex : value(ex)
-        _user_function(f) && _may_write(typeof(f), known)
-    end
-    _found_at(writes, k) !== nothing
-end
-# A function given to the procedure itself is not a named call in the kernel.
-# Its declared type may identify it, as for a named function or a closed lambda.
-function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry)
-    known = IdDict{Any,Any}()
-    processor = calls isa Vector{ProceduresDevice._ProcessorCall}
-    if processor && !retry
-        known[_keeps_parts] = Base.IdSet{Any}()
-        known[_collects_plain_data] = ProceduresDevice._types_of(calls)
-    end
-    # A mapped argument with unknown element type can hide a function.
-    processor && !retry && any(types -> Any in types, ProceduresDevice._types_of(calls)) &&
-        return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state")
-    _device_binding(c, known, retry)
-end
 # A kernel whose joined lists, or parts of stored arrays, are copied, for a step that writes to its results.
 struct _OwnResults{K}
     kernel::K

@@ -11,9 +11,6 @@ end
 const slope = ad_value_and_gradient_kernel(density, AutoEnzyme(); active = :q, want = :lp)
 
 # The other arm matters to the choice of code for a child.
-@kernel gives(q::V, data::V) = begin
-    out = q isa AbstractVector ? q : slope(q, data)[2]
-end
 @kernel gives_vec(m::M, data::V) = begin
     out = m isa AbstractMatrix ? vec(m) : slope(data, data)[2]
 end
@@ -36,14 +33,7 @@ end
     out = q isa AbstractArray ? q : [slope(data, data)[1]]
 end
 
-@traceable increment(x) = (x[1] += 1.0; x)
 @kernel aliases(q::V, data::V) = begin
-    baseline_alias = begin
-        z = 2 .* q
-        l = [z for i in 1:3]
-        l[1][1] = 50.0
-        z[1] + l[2][1]
-    end
     as_vec = begin
         m = [q[1] q[2]; 1.0 2.0]
         r = gives_vec(m, data)
@@ -61,20 +51,6 @@ end
         r[1][1] = 100.0
         r[2][1]
     end
-    # Julia 1.10 can infer Any for sum(sum, l).
-    comp_same::Float64 = begin
-        x = 2 .* q
-        l = [gives(x, data) for i in 1:3]
-        l[1][1] = 50.0
-        x[1] + l[2][1] + sum(sum, l)
-    end
-    saved::Float64 = begin
-        x = 2 .* q
-        l = [x for i in eachindex(q)]
-        old = l[2]
-        x[1] += 10.0
-        old === x ? old[1] : -1.0
-    end
     overlap::Float64 = begin
         x = 2 .* q
         l = [view(x, k:2) for k in 1:2]
@@ -82,11 +58,20 @@ end
         l[2][1] = 100.0
         x[2] + old[2]
     end
-    nested::Float64 = begin
-        rows = [k .* q for k in 1:2]
-        l = [rows[1] for i in 1:2]
-        l[1][1] = 50.0
-        rows[1][1] + l[2][1]
+    # A write through a list of views reaches the array that they are views of.
+    dotted::Float64 = begin
+        x = 2 .* q
+        blocks = [view(x, k:k) for k in 1:2]
+        blocks[1] .= 7.0
+        x[1] + x[2]
+    end
+    in_a_loop::Float64 = begin
+        x = 2 .* q
+        blocks = [@view x[k:k] for k in 1:2]
+        for (block, k) in zip(blocks, 1:2)
+            block .= k
+        end
+        x[1] + 10 * x[2]
     end
     row::Float64 = begin
         rows = [k .* q for k in 1:2]
@@ -136,33 +121,37 @@ end
         l[1][1] += 10.0
         id + x[1] + l[2][1]
     end
-    # A retry must start with the original input, even after this first write.
-    retry::Float64 = begin
-        increment(q)
-        l = [q for i in 1:2]
-        l[1][1] += 1.0
-        q[1] + l[2][1]
-    end
 end
 
-@kernel by_cell(q::V) = begin
-    rows::Vector{Vector{Float64}} = plate(1:3) do i
+# A list has copies of the vectors that were there before.
+@kernel listed(q::V) = begin
+    rows::Vector{V} = [k .* q for k in 1:2]
+    same::Float64 = sum(sum, [q for k in 1:3])
+    chosen::Float64 = sum(sum, [k > 1 ? k .* q : q for k in 1:3])
+    of_rows::Float64 = (l = [rows[k] for k in (2, 1, 2)]; l[1][1] + 10 * l[2][1] + 100 * l[3][2])
+    of_both::Float64 = (l = [k == 1 ? view(q, 1:1) : rows[k] for k in 1:2]; sum(sum, l) + length(l[1]))
+    of_none::Float64 = sum(sum, [q for k in 1:0]; init = 1.0)
+    cells::Vector{V} = plate(1:3) do i
         q
     end
-    identical::Float64 = rows[1] === rows[2] && rows[2] === q ? 1.0 : -1.0
-    kept::Float64 = begin
-        xs = [q for k in 1:3]
-        xs[1] === xs[2] && xs[2] === q ? 1.0 : -1.0
+    by_cell::Float64 = sum(sum, cells)
+    cells_of_rows::Vector{V} = plate(1:3) do i
+        rows[i == 2 ? 1 : 2]
     end
-    source::Vector{Vector{Float64}} = [i .* q for i in 1:2]
-    repeated::Vector{Vector{Float64}} = plate(1:3) do i
-        source[1]
-    end
-    repeated_row::Float64 = repeated[1] === repeated[2] && repeated[2] === source[1] ? 1.0 : -1.0
-    passed::Vector{Vector{Float64}} = plate(source) do r
+    by_row::Float64 = cells_of_rows[1][1] + 10 * cells_of_rows[2][1] + 100 * cells_of_rows[3][2]
+    through::Vector{V} = plate(rows) do r
         r
     end
-    same_row::Float64 = passed[1] === source[1] ? 1.0 : -1.0
+    handed_on::Float64 = through[1][1] + 10 * through[2][2]
+end
+# Where a vector is written to after it went into a list, the list has the numbers from before.
+@kernel written_later(q::V) = begin
+    out::Float64 = begin
+        x = 2 .* q
+        l = [x for i in 1:3]
+        x[1] = 50.0
+        l[2][1]
+    end
 end
 
 method(k, names, want) = Procedure(:evaluate; inputs = [n => V for n in names], outputs = (want,),
@@ -191,55 +180,37 @@ method(k, names, want) = Procedure(:evaluate; inputs = [n => V for n in names], 
     end
 end
 
-@testset "keeping a vector in a plate or comprehension" for want in (:identical, :kept, :repeated_row, :same_row)
-    p = method(by_cell, (:q,), want)
+bytes(m, q) = (m(q); m(q); @allocated m(q))
+@testset "vectors that were there before, in a list: $want" for want in (:same, :chosen, :of_rows, :of_both, :of_none, :by_cell, :by_row, :handed_on)
+    p = method(listed, (:q,), want)
     q = [1.0 2.0; 3.0 4.0]
-    @test prepare_nonallocating(p)(q[:, 1]) == interpret(p, q[:, 1]) == 1.0
-    m = prepare_device(p, 2; storage = storage_needed(p, q[:, 1]))
-    numbers, out = fill(-1, 2), zeros(2)
-    launch!(m, numbers, (out,), (q,))
-    @test all(iszero, numbers) && out == [1.0, 1.0]
-    shared = prepare_device(p, 2; storage = storage_needed(p, q[:, 1]))
-    launch!(shared, fill!(numbers, -1), (fill!(out, NaN),), (Shared(q[:, 1]),))
-    @test all(iszero, numbers) && out == [1.0, 1.0]
-end
-
-# A counter stands in for a visible effect, to detect a second execution
-# even when the number returned by the kernel would be the same.
-const ticks = Ref(0)
-@noinline tick(x) = (ticks[] += 1; x)
-@kernel counted(q::V, factor::Float64) = begin
-    inside::Float64 = begin
-        x = tick(factor) .* q
-        rows = [x for i in 1:3]
-        rows[1][1] = 50.0
-        x[1] + rows[2][1]
-    end
-    earlier::Float64 = begin
-        x = factor .* q
-        rows = [x for i in 1:3]
-        rows[1][1] = 50.0
-        x[1] + rows[2][1]
-    end
-end
-@testset "a write before a list is made runs once" for want in (:inside, :earlier)
-    first_call = Call(:factor, FunctionCallee(:tick, tick), (:a,))
-    kernel = Call(want, KernelCallee(counted; want), (:q, :factor))
-    inputs = [:q => V, (want === :inside ? :factor : :a) => Float64]
-    p = Procedure(:evaluate; inputs, outputs = (want,), types = NamedTuple{(want,)}((Float64,)),
-        body = want === :inside ? [kernel] : [first_call, kernel])
-    q = [1.0 2.0 3.0; 4.0 5.0 6.0]
-    many = prepare_device(p, 3; storage = storage_needed(p, q[:, 1], 2.0))
+    expected = [interpret(p, x) for x in eachcol(q)]
     one = prepare_nonallocating(p)
-    numbers, out = fill(-1, 3), zeros(3)
-    for pass in 1:2
-        ticks[] = 0
-        launch!(many, fill!(numbers, -1), (fill!(out, NaN),), (q, 2.0))
-        @test all(iszero, numbers) && out == fill(100.0, 3)
-        @test ticks[] == 3
-        ticks[] = 0
-        @test one(q[:, 1], 2.0) == 100.0
-        @test ticks[] == 1
+    @test [one(collect(x)) for x in eachcol(q)] == expected
+    @test bytes(one, q[:, 1]) == 0
+    m = prepare_device(p, 2; storage = storage_needed(p, q[:, 1]))
+    for (given, want) in ((q, expected), (Shared(q[:, 1]), fill(expected[1], 2)))
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(m, numbers, (out,), (given,))
+        @test all(iszero, numbers) && out == want
+    end
+end
+@testset "a write to a vector after it went into a list" begin
+    p = method(written_later, (:q,), :out)
+    @test interpret(p, [1.0, 2.0]) == 50.0
+    @test prepare_nonallocating(p)([1.0, 2.0]) == 2.0
+end
+@testset "which code writes through a list of views" begin
+    writes = ReactiveKernels._writes_views
+    made = :(blocks = [view(out, r) for r in ranges])
+    for ex in (:(blocks[1] .= 0), :(blocks[1][2] = 3.0), :(blocks[1] .+= x), :(for b in blocks; b .= 0; end), :(b = blocks[2]; b[1] = 0.0),
+            :(for (b, r) in zip(blocks, ranges); b .= r; end), :(mul!(blocks[1], A, x)), :(fill!(blocks[1], 0.0)))
+        @test writes(Expr(:block, made, ex))
+        @test !writes(Expr(:block, :(blocks = [out[r] for r in ranges]), ex))
+    end
+    for ex in (:(out[1] = sum(blocks[1])), :(out .+= blocks[1]), :(s = sum(blocks[1]); out[1] = s), :(mul!(y, A, blocks[1])), :(sum(sum, blocks)), :(blocks[1] == x),
+            :(sums = map(sum, [view(x, r) for r in ranges]); sums[1] = 0.0))
+        @test !writes(Expr(:block, made, ex))
     end
 end
 
@@ -254,28 +225,13 @@ plain(x) = x[1]
     comprehension::Float64 = sum(map(plain, [1 .* q for k in 1:2]))
     views::Float64 = sum(sum, [view(q, 1:k) for k in 1:2])
 end
-bytes(m, q) = (m(q); m(q); @allocated m(q))
 @testset "lists of vectors in reused storage" begin
-    @test bytes(prepare_nonallocating(method(by_cell, (:q,), :same_row)), [3.0, 6.0]) == 0
     @testset "$want" for want in lists.want_names
         p = method(lists, (:q,), want)
         m = prepare_nonallocating(p)
         for q in ([3.0, 6.0], [4.0, 8.0, 2.0])
             @test m(q) == interpret(p, q)
             @test bytes(m, q) == 0
-        end
-    end
-end
-
-@testset "detect possible sharing before a step that cannot be repeated" begin
-    for (k, want) in ((aliases, :baseline_alias), (aliases, :replaced), (aliases, :comp_same), (by_cell, :identical))
-        @test ReactiveKernels._may_keep_vectors(KernelCallee(k; want).prepared)
-    end
-    for (k, want) in ((density, :lp), (lists, :comprehension), (lists, :sum_plain))
-        c = KernelCallee(k; want)
-        @test !ReactiveKernels._may_keep_vectors(c.prepared)
-        for f in (c, c.prepared)
-            @test ReactiveKernels._device_binding(f, ReactiveKernels._for_a_derivative()) isa ReactiveKernels._DeviceKernel
         end
     end
 end

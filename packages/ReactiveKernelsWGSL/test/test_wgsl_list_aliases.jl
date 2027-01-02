@@ -2,7 +2,7 @@ using ReactiveKernels, ReactiveKernelsWGSL, Test
 
 include("wgsl_chrome.jl")
 
-# One shader can make a new vector for each entry or keep one made before the loop.
+# One shader can make a new vector for each entry, or copy one made before the loop into the list.
 @kernel wgsl_list_choice(x::Vector{Float64}, n::Int, borrow::Bool, at::Int) = begin
     v::Vector{Float64} = x .* x[at]
     gathered::Vector{Vector{Float64}} = [borrow ? v : copy(v) for i in 1:n]
@@ -18,18 +18,17 @@ end
     source = wgsl_source(wgsl_list_choice, x, 3, false, 1; want, pairs)
     @test source.shader == wgsl_source(wgsl_list_choice, [1.0], 1, false, 1; want, pairs).shader
     items = [(x, 3, false, 1), (x, 2, true, 1), (x, 0, true, 1), (x, 1, false, 2)]
-    report = wgsl_precision(wgsl_list_choice, items; want, pairs)
-    @test [(f.item, f.number) for f in report.failures] == [(2, -9)]
+    @test isempty(wgsl_precision(wgsl_list_choice, items; want, pairs).failures)
     if rk_wgsl_available(source)
         given = (; x = repeat(x, 4), n = [3, 2, 0, 1], borrow = [false, true, true, false], at = [1, 1, 1, 2])
         got = rk_wgsl_evaluate(source, given, 4)
-        @test got["failures"] == [0, -9, 0, 0]
-        @test got[string(want)][[1, 3, 4]] == [prepare(wgsl_list_choice; want)(items[k]...) for k in (1, 3, 4)]
+        @test got["failures"] == [0, 0, 0, 0]
+        @test got[string(want)] == [prepare(wgsl_list_choice; want)(item...) for item in items]
         # A bad index fails the kernel call (site 1) before either branch.
-        # The list needs n or 2n + 2 integers before it can store a vector.
+        # The list needs n or 2n integers before it can store a vector.
         bad = (; x = repeat(x, 4), n = [2, 2, 2, 100], borrow = [true, false, true, true], at = [1, 3, 3, 1])
         got = rk_wgsl_evaluate(source, bad, 4; sizes = "{}, storage: { Int64: 8 }")
-        @test got["failures"] == [-9, 1, 1, -1]
+        @test got["failures"] == [0, 1, 1, -1]
     end
 end
 
@@ -47,13 +46,12 @@ end
 @testset "WebGPU rows of one list, rows of two lists and a repeated row" for want in (:by_loop, :by_plate)
     x = [2.0, 3.0]
     source = wgsl_source(wgsl_list_rows, x, 0; want)
-    modes = want === :by_loop ? [0, 1] : [0, 1, 2]
-    report = wgsl_precision(wgsl_list_rows, [(x, mode) for mode in modes]; want)
-    @test [(f.item, f.number) for f in report.failures] == [(k, -9) for k in 2:length(modes)]
+    modes = [0, 1, 2]
+    @test isempty(wgsl_precision(wgsl_list_rows, [(x, mode) for mode in modes]; want).failures)
     if rk_wgsl_available(source)
         got = rk_wgsl_evaluate(source, (; x = repeat(x, length(modes)), mode = modes), length(modes))
-        @test got["failures"] == [0; fill(-9, length(modes) - 1)]
-        @test first(got[string(want)]) == prepare(wgsl_list_rows; want)(x, 0)
+        @test got["failures"] == [0, 0, 0]
+        @test got[string(want)] == [prepare(wgsl_list_rows; want)(x, mode) for mode in modes]
     end
 end
 
@@ -61,8 +59,25 @@ end
     rows::Vector{Vector{Float64}} = [x for i in 1:n]
     total::Float64 = sum(sum, rows)
 end
-@testset "WebGPU refuses a comprehension that needs a shared vector" begin
-    @test_throws "a comprehension keeps a shared vector" wgsl_source(wgsl_shared_list, [1.0], 2; want = :total, shared = (:x,))
+@testset "WebGPU lists of a vector that all items read" begin
+    source = wgsl_source(wgsl_shared_list, [1.0, 2.0], 2; want = :total, shared = (:x,))
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x = [1.0, 2.0], n = [2, 0, 3]), 3)
+        @test got["failures"] == [0, 0, 0]
+        @test got["total"] == [6.0, 0.0, 9.0]
+    end
+end
+# A write into a view has to reach the array that it is a view of, and the list has copies.
+@kernel wgsl_through_views(x::Vector{Float64}) = begin
+    total::Float64 = begin
+        out = 2 .* x
+        blocks = [view(out, k:k) for k in 1:2]
+        blocks[1] .= 7.0
+        sum(out)
+    end
+end
+@testset "WebGPU refuses a write through a list of views" begin
+    @test_throws "blocks[1] .= 7.0" wgsl_source(wgsl_through_views, [1.0, 2.0]; want = :total)
 end
 
 # Helpers that fill a new array and name a type. They keep nothing, so the list beside them has a shader.

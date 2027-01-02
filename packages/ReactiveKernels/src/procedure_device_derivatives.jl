@@ -102,7 +102,7 @@ _slot_form(k::PreparedKernel, known) = _kernel_form(k, false, known)
 # whether it stands in the density of a gradient.
 function _known_within(around)
     known = IdDict{Any,Any}()
-    for key in (_traceable_source, _rule_kernel, _rules_by_type, _MathRule, _keeps_parts)
+    for key in (_traceable_source, _rule_kernel, _rules_by_type, _MathRule)
         haskey(around, key) && (known[key] = around[key])
     end
     known
