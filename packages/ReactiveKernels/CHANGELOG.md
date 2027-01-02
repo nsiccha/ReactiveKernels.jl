@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.560
+
+- **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a
+  `plate` reads entry by entry, as `m = off[g] .+ s .* b[g]` in
+  `plate(m, y[g]) do mi, yi`, is computed in the cells again. Each cell of the
+  outer plate stored the whole array, so memory grew with its length, for the
+  value and for the gradient. The results were right.
+- **Fixed:** on Julia 1.14, `DeviceGradient` of a density that calls a `derivative_rule` with numbers only,
+  as `sum(v -> rule(v), q)`, can be launched on a device again. It was refused with "a kernel of this
+  method needs Julia's own arrays", and ran with Julia's own arrays on the processor.
+
 ## 0.2.559
 
 - ReactiveKernelsJAX 0.1.83 needs this version: a package can read a given method of a function
