@@ -2129,12 +2129,15 @@ _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 # A plate that did not qualify for a fit can still have a fused
 # reduction. In p, q, sum(p), sum(q), a region from q to sum(q)
 # would take sum(p) inside and force p to materialize outside.
+# Only a plain sum counts. A `logsumexp`, alone or beside a sum of the
+# same plate, is faster over stored cells: streamed beside a region, its
+# gradient took 1.2 to 1.5 times as long (1,000 rows).
 function _ls_plate_folds(p::Plan, at)
     folds = Tuple{Int,Int}[]
     for (i, r) in enumerate(p.recipes)
         r.op isa _AuthoredPlateOp || continue
         total = _authored_plate_total_recipe(p, r)
-        total === nothing || push!(folds, (i, at[total.id]))
+        total === nothing || total.op !== sum || push!(folds, (i, at[total.id]))
     end
     folds
 end
@@ -2266,8 +2269,7 @@ end
 # Native lowering streams a plate's unique reduction at the plate, even
 # when its cells are wanted. A marker can hide the reduction at either
 # edge of a region. Make the lowering's order explicit before the split.
-# The reduction reads just the plate. Several sums of one plate arrive
-# here as one reduction (`_share_plate_totals`).
+# The reduction reads just the plate.
 function _ls_before_regions(p::Plan, starts)
     recipes = p.recipes
     isempty(starts) && return recipes
