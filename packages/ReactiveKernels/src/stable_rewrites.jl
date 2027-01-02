@@ -989,8 +989,9 @@ end
 _rw_wrapper(f) = f === _native_broadcast_materialize || f === Base.Broadcast.materialize ||
     f === _cell_array_broadcast || f === _cell_array_materialize || f === _cell_array_as
 
-# The call `ex` makes, or `nothing`.
-function _rw_view(ex, ctx::_RwContext, env, checks = nothing, name = nothing)
+# The call `ex` makes, or `nothing`. Keep the type of _RwScope.defs through
+# the recursion with _rw_named_view, so lookups compare only Symbols.
+function _rw_view(ex, ctx::_RwContext, env::Dict{Symbol,Any}, checks = nothing, name = nothing)
     ex isa Expr || return nothing
     if ex.head === :block
         parts = _rw_read_parts(ex)
@@ -1457,14 +1458,17 @@ function _rw_name_types(body, inputs::Dict{Symbol,Any}, declared::Dict{Symbol,An
     foreach(((name, _),) -> others[name] = get(others, name, 0) - 1, writes)
     foreach(((name, n),) -> n == 0 || (types[name] = nothing), others)
     merge!(types, declared)
-    reads = [collect(Symbol, keys(_rw_reads!(Dict{Symbol,Int}(), value isa _RwEntry ? value.range : value)))
-             for (_, value) in writes]
     readers = Dict{Symbol,Vector{Int}}()
-    for (k, names) in enumerate(reads), name in names
-        haskey(others, name) && push!(get!(() -> Int[], readers, name), k)
+    waits = zeros(Int, length(writes))
+    for (k, (_, value)) in enumerate(writes)
+        reads = _rw_reads!(Dict{Symbol,Int}(), value isa _RwEntry ? value.range : value)
+        for name in keys(reads)
+            haskey(others, name) || continue
+            push!(get!(() -> Int[], readers, name), k)
+            haskey(types, name) || (waits[k] += 1)
+        end
     end
-    waits = [count(read -> haskey(others, read) && !haskey(types, read), names) for names in reads]
-    pending = [k for k in length(writes):-1:1 if waits[k] == 0]
+    pending = Int[k for k in length(writes):-1:1 if waits[k] == 0]
     while !isempty(pending)
         name, value = writes[pop!(pending)]
         (haskey(declared, name) || get(types, name, Any) === nothing) && continue
@@ -2998,7 +3002,7 @@ end
 # typed local left its value as it was (`_RwRounding`), or `nothing` where that
 # cannot be asked.
 function _rw_number_tests(name::Symbol, ctx, env)
-    d = env[name]
+    d = env[name]::Union{_RwBeforeWrite,_RwRounding}
     of(x, T) = Expr(:call, GlobalRef(Core, :(<:)), Expr(:call, GlobalRef(Core, :typeof), x), T)
     names = Symbol[name]
     d isa _RwRounding && return Any[of(d.raw, d.type)]
@@ -3133,7 +3137,7 @@ function _rw_pointwise_log(block, before, after, ctx, env)
     alloc, finish = _rw_assignment(before), _rw_assignment(after)
     alloc !== nothing && finish !== nothing || return block
     z, call = alloc
-    z === finish[1] && !(z in ctx.params) && loop.axes isa Symbol || return block
+    z === finish[1] && !_symbol_in(z, ctx.params) && loop.axes isa Symbol || return block
     reuse = _index_run_call(call, _rw_helper(:_lane_acquire), 7)
     if reuse
         call.args[2] isa Symbol && call.args[3] === call.args[7] &&
@@ -3169,7 +3173,7 @@ function _rw_pointwise_log(block, before, after, ctx, env)
         name in (arg, marker, z, value, index) && slot isa Expr && return block
     end
     shape = Expr(:call, _rw_helper(:_plate_require_axes), _plate_combined_axes_expr((arg,)))
-    get(env, loop.axes, nothing) == shape || return block
+    _symbol_get(env, loop.axes, nothing) == shape || return block
     x = _rw_plate_probability(p, ctx, env)
     x === nothing && return block
     source = reuse ? Symbol("#stable_plate_input#", ctx.reads[] += 1) : x
@@ -3717,7 +3721,8 @@ _rw_as_blocks(ex) = !(ex isa Expr) || ex.head in _RW_OPAQUE ? ex :
     Expr(ex.head === :let ? :block : ex.head, _runtime_map(_rw_as_blocks, ex.args)...)
 # `ex` with its local `name` declared without a type.
 function _rw_bare_local(ex, name::Symbol)
-    ex isa Expr && !(ex.head in _RW_OPAQUE) || return ex
+    ex isa Expr || return ex
+    ex.head in _RW_OPAQUE && return ex
     args = ex.head === :local ?
         Any[Meta.isexpr(a, :(::), 2) && a.args[1] === name ? name : a for a in ex.args] :
         Any[_rw_bare_local(a, name) for a in ex.args]
@@ -3731,9 +3736,10 @@ end
 # over their names. A local that can round its value is assigned from a name of
 # its own, so that a rewrite can ask whether it did (`_rw_unrounded`).
 function _rw_name_operands(st, ctx::_RwContext, env)
-    st isa Expr && st.head === :(=) && st.args[1] isa Symbol &&
-        _symbol_get(ctx.counts, st.args[1], 0) == 1 || return (st,)
+    st isa Expr && st.head === :(=) || return (st,)
     name = st.args[1]
+    name isa Symbol || return (st,)
+    get(ctx.counts, name, 0) == 1 || return (st,)
     _rw_rounding_type(ctx, name) === nothing || return _rw_name_rounded(st, ctx, env)
     # Keep a typed probability's original value for _rw_checked_log.
     # A bare alias already names the value on its right.
@@ -4132,9 +4138,9 @@ function _rw_reads!(reads::Dict{Symbol,Int}, ex, stored = nothing)
             end
         else
             if stored !== nothing && Meta.isexpr(ex, :call, 3) &&
-               ex.args[1] isa GlobalRef && ex.args[1] == _rw_helper(:_RwStoredLogistic) && ex.args[3] isa Symbol
+               ex.args[1] isa GlobalRef && ex.args[1] == _rw_helper(:_RwStoredLogistic)
                 p = ex.args[3]
-                stored[p] = get(stored, p, 0) + 1
+                p isa Symbol && (stored[p] = get(stored, p, 0) + 1)
             end
             foreach(a -> _rw_reads!(reads, a, stored), ex.args)
         end
@@ -4226,8 +4232,8 @@ function _rw_note_dense!(dense::Set{Symbol}, st, proof)
         binding, body = rhs.args
         Meta.isexpr(binding, :block, 1) && (binding = only(binding.args))
         if Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol &&
-                !(binding.args[1] in dense) && !(binding.args[1] in proof.typed) &&
-                binding.args[2] isa Symbol && binding.args[2] in dense
+                !_symbol_in(binding.args[1], dense) && !_symbol_in(binding.args[1], proof.typed) &&
+                _symbol_in(binding.args[2], dense)
             # A separate recipe can be just `p = let u = x; logistic.(u) end`.
             value = _kernel_branch_unwrap(body)
             if name isa Symbol && !(name in proof.typed) &&
@@ -4239,10 +4245,10 @@ function _rw_note_dense!(dense::Set{Symbol}, st, proof)
         end
         return empty!(dense)
     end
-    name in proof.typed && return empty!(dense)
+    _symbol_in(name, proof.typed) && return empty!(dense)
     rhs isa Symbol && rhs in dense && return
     bc = _rw_dense_broadcast(rhs)
-    bc !== nothing && last(bc.args) in dense || return empty!(dense)
+    bc !== nothing && _symbol_in(last(bc.args), dense) || return empty!(dense)
     if length(bc.args) == 4 && _rw_resolve(bc.args[2], @__MODULE__) === (*) &&
             bc.args[3] isa Union{Int,Float32,Float64}
         push!(dense, name)

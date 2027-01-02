@@ -705,7 +705,8 @@ function _rw_array_operand(n::_RwNotes, origin::_RwMade)
         a isa Symbol && name === nothing || return nothing
         name = a
     end
-    (name === nothing || name in n.bare) && return nothing
+    name isa Symbol || return nothing
+    name in n.bare && return nothing
     made = get(n.made, name, _RwMade[])
     name in n.params && return isempty(made) ? name : nothing
     length(made) == 1 && only(made).at < origin.at && _all_of(id -> id in origin.path, only(made).path) ? name : nothing
