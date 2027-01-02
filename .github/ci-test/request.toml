@@ -1,11 +1,11 @@
 # What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
 commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
+compare_with = "6ea58eece70fc9f2a224b014335e3bf9e28a3a1c"       # the commit to compare with, "main" for example; empty for none
 compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
+julia = ["1.12", "1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
+files = ["ReactiveKernels/test_procedure_device_array_types", "ReactiveKernels/test_procedure_device_kernels", "ReactiveKernels/test_procedure_device_order", "ReactiveKernels/test_procedure_device_rules", "ReactiveKernels/test_procedure_device_catches", "ReactiveKernelsWGSL/test_wgsl", "ReactiveKernelsWGSL/test_wgsl_providers", "ReactiveKernelsWGSL/test_wgsl_specialfunctions"]              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
 alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
+jobs = 4                # over how many jobs of each Julia version the files are spread
 at_once = 2             # how many files run at a time in one job
 minutes = 160           # the time limit of each file
 packages = []           # packages of this repository that a file loads without naming them
