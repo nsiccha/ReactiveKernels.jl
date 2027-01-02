@@ -6,7 +6,7 @@ module OwnedInputs
 using Test
 using ReactiveKernels
 using ReactiveKernels.Procedures
-using LinearAlgebra: mul!
+using LinearAlgebra: LinearAlgebra, mul!
 using Random: MersenneTwister, randn!
 import MutatingFunctions
 
@@ -105,6 +105,64 @@ const REFUSED = (
         @test occursin("writes into `x`", refusal(() -> form(k; have = (:x,), want = (:s,))))
     end
 end
+# Correct code whose write goes into an array of its own, or where nothing proves that it goes
+# into what the kernel was given.
+@traceable as_decimals(x) = (b = float(x); b[1] = 0.5; sum(b))
+@traceable distinct(x) = (all = Set(x); union!(all, [1.5]); length(all))
+@traceable by_blas(A, x) = (y = zeros(2); LinearAlgebra.BLAS.gemv!('N', 1.0, A, x, 0.0, y); sum(y))
+@traceable joined_rows(rows) = first(sort!(reduce(vcat, rows)))
+@traceable added_rows(rows) = sum(reduce((a, b) -> (a .+= b; a), rows; init = zeros(2)))
+@traceable padded(x) = (y = [x; 0.0]; y[1:2] .= 1.0; sum(y))
+@traceable in_workspace(x) = (ws = (; buf = similar(x), x); ws.buf .= 2 .* ws.x; sum(ws.buf))
+@traceable in_list(x) = (work = [similar(x) for _ in 1:2]; copyto!(work[1], x); work[1][1] = 5.0; sum(work[1]))
+@traceable by_keyword(x) = sort!(collect(1:2); by = Base.Fix1(getindex, x))[1]
+@traceable picked_view(x, k) = (w = view(zeros(2), k); w[1] = 3.0; sum(w) + k[1])
+struct Work; buf::V; end
+@traceable spread(x::V) = sum(x)
+@traceable spread(w::Work) = (w.buf[1] = 0.0; sum(w.buf))
+in_buffer(f, x) = f(similar(x))
+@traceable filled_buffer(x) = in_buffer(b -> (b .= 1.0; sum(b)), x)
+@traceable counted(c, x) = (c[] += 1; sum(x))
+@traceable kept_value(d, v) = (d[:a] = v; d[:a])
+struct Slope end
+(::Slope)(x) = (1.0, 2 .* x)
+const slope = Slope()
+@traceable of_slope(x) = (g = slope(x)[2]; g[1] = 9.0; sum(g))
+const CORRECT = (
+    2.5 => ([3, 2],) => @kernel(c_decimals(x::Vector{Int}) = s = as_decimals(x)),
+    3 => ([3.0, 2.0],) => @kernel(c_distinct(x::V) = s = distinct(x)),
+    18.0 => ([1.0 2.0; 3.0 4.0], [3.0, 1.0]) => @kernel(c_blas(A::Matrix{Float64}, x::V) = s = by_blas(A, x)),
+    1.0 => ([[3.0, 1.0], [2.0, 4.0]],) => @kernel(c_joined(rows::Vector{V}) = s = joined_rows(rows)),
+    10.0 => ([[3.0, 1.0], [2.0, 4.0]],) => @kernel(c_added(rows::Vector{V}) = s = added_rows(rows)),
+    2.0 => ([3.0, 2.0],) => @kernel(c_padded(x::V) = s = padded(x)),
+    10.0 => ([3.0, 2.0],) => @kernel(c_workspace(x::V) = s = in_workspace(x)),
+    7.0 => ([3.0, 2.0],) => @kernel(c_list(x::V) = s = in_list(x)),
+    2 => ([3.0, 2.0],) => @kernel(c_keyword(x::V) = s = by_keyword(x)),
+    5.0 => ([3.0, 2.0], [2, 1]) => @kernel(c_picked(x::V, k::Vector{Int}) = s = picked_view(x, k)),
+    5.0 => ([3.0, 2.0],) => @kernel(c_method(x::V) = s = spread(x)),
+    2.0 => ([3.0, 2.0],) => @kernel(c_buffer(x::V) = s = filled_buffer(x)),
+    13.0 => ([3.0, 2.0],) => @kernel(c_object(x::V) = s = of_slope(x)),
+    2.0 => ([3.0, 2.0],) => @kernel(c_untyped(x) = s = padded(x)),
+    13.0 => ([3.0, 2.0], [1.0, 2.0]) => @kernel(c_row(x::V, v::V) = s = sum(plate(v, Ref(x)) do vi, xs; bump(view(copy(xs), 1:2), vi) end)))
+@testset "correct code is not refused: $value" for (value, (args, k)) in CORRECT
+    given = deepcopy(args)
+    for f in (prepare(k), prepare_nonallocating(k, args...)), _ in 1:2
+        @test f(args...) == value
+        @test args == given
+    end
+end
+@testset "a count that an input holds" begin
+    k = @kernel count_up(c::Base.RefValue{Int}, x::V) = s = counted(c, x)
+    l = @kernel count_up_untyped(c, x::V) = s = counted(c, x)
+    for kernel in (k, l)
+        c = Ref(0); f = prepare(kernel)
+        @test f(c, [3.0, 2.0]) == f(c, [3.0, 2.0]) == 5.0 && c[] == 2
+    end
+    # A dictionary with a declared type is no array.
+    d = Dict(:a => 1.0)
+    @test prepare(@kernel keep_value(d::Dict{Symbol,Float64}, v::Float64) = s = kept_value(d, v))(d, 2.0) == 2.0 && d[:a] == 2.0
+end
+
 @testset "a default, a scan or a deferred plate is refused where it is defined" begin
     @test occursin("`bump(copy(xs), vi)`", refusal(() -> @eval @kernel d0(x::V, v::V) = s = scan(v, Ref(x); init = 0.0) do carry, vi, xs
         next = carry + bump(xs, vi)

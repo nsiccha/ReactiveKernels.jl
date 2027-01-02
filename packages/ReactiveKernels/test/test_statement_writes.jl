@@ -474,7 +474,7 @@ end
     @test x == [8.0, 1.0, 2.0]
 end
 
-# Inside a helper the same write must get a private copy (docs/src/inputs.md).
+# Inside a helper the same write is refused when the kernel is prepared (docs/src/inputs.md).
 @traceable sort_and_sum(x) = (a = x; sum)(sort!(a))
 @traceable sort_and_broadcast(x) = (a = x; identity).(sort!(a))
 @testset "a helper names its input while computing the function" begin
@@ -486,11 +486,10 @@ end
         y = sort_and_broadcast(x)
         return y
     end
-    for (kernel, expected) in ((sorted_sum, 11.0), (sorted_entries, [1.0, 2.0, 8.0]))
+    for (kernel, advice) in ((sorted_sum, r"`sort_and_sum\(copy\(x\)\)`"), (sorted_entries, r"`sort_and_broadcast\(copy\(x\)\)`"))
         x = [8.0, 1.0, 2.0]
-        @test prepare(kernel)(x) == expected
-        @test x == [8.0, 1.0, 2.0]
-        @test prepare(kernel; bound = (; x))() == expected
+        @test_throws advice prepare(kernel)
+        @test_throws advice prepare(kernel; bound = (; x))
         @test x == [8.0, 1.0, 2.0]
     end
 end

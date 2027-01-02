@@ -169,7 +169,7 @@ ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
     a[1] += ha_keep(a)
     (a, b)
 end
-# A store into an input stays in the call: the caller's array keeps its values.
+# A helper that stores into its argument, here a copy: the caller's array keeps its values.
 @traceable function ha_store_input(x)
     a, b = zeros(length(x)), zeros(length(x))
     for i in 1:length(x)
@@ -217,7 +217,7 @@ const HA_KEEPING = @kernel ha_kept_kernel(x::Vector{Float64}) = begin
     y = ha_kept(x)
 end
 const HA_STORING = @kernel ha_storing_kernel(x::Vector{Float64}) = begin
-    y = ha_store_input(x)
+    y = ha_store_input(copy(x))
 end
 # The same body written in the kernel.
 const HA_BLOCK = @kernel ha_block_kernel(x::Vector{Float64}) = begin

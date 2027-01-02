@@ -326,6 +326,11 @@ function _entry(s::_Storage)
 end
 _holding(places::_Places, @nospecialize(T)) = _storage(_NO_PLACES, places, T)
 _anything(places::_Places, @nospecialize(T)) = _storage(places, places, T)
+# A container that the source makes: of one that is read strictly it is not said which
+# entry is whose.
+_made_of(memo, places::_Places, @nospecialize(T)) = memo.shown ? _unnamed(T) : _holding(places, T)
+# What an entry or a field of `s` may be.
+_part_places(memo, s::_Storage) = memo.shown ? s.held : _everything(s)
 
 # What the readings of one plan share. Functions are looked up by identity. The
 # tables hold values of any type, asserted where they are read: storing into one
@@ -359,9 +364,9 @@ mutable struct _StoreMemo
     guessed::Bool
     # A row rewrite must also see @traceable methods added to Julia's functions.
     include_extensions::Bool
-    # Whether to note only the writes that the code shows (`_shown_writes`). Of a function
-    # `f!` that cannot be read, that is the one into its first argument, as its name says.
-    # What a function that is not known might do is then left out.
+    # Whether to note only what the code proves, to refuse a kernel by it (`_refuse_writes`).
+    # A value then shares storage with a parameter only as that itself, a view of it
+    # (`_VIEWING`) or an entry of it. All that a call might do or return is left out.
     shown::Bool
 end
 _StoreMemo(; include_extensions = false, shown = false) =
@@ -559,9 +564,8 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
             owner = _named_callee(w.mod, args[1])
             owner isa Module && return _read_global!(w, owner, field)
         end
-        # The field of an array can be its own memory. That of another value is held by it.
-        places = w.memo.shown && !(T isa Type && T !== Union{} && T <: AbstractArray) ? whole.held : _everything(whole)
-        value = _anything(places, field isa Symbol && T isa DataType && isconcretetype(T) &&
+        # The field of an array can be its own memory.
+        value = _anything(_is_array(T) ? _everything(whole) : _part_places(w.memo, whole), field isa Symbol && T isa DataType && isconcretetype(T) &&
             T !== Module && hasfield(T, field) ? fieldtype(T, field) : Any)
         return field isa Symbol ? _by_name!(w, field, value) : value
     elseif head === :ref
@@ -569,7 +573,7 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
         if Meta.isexpr(base, :curly) || base !== nothing &&
                 !(base isa Symbol && haskey(w.env, base)) && _named_callee(w.mod, base) isa Type
             # `T[a, b]`.
-            return _holding(_everything(_Storage[_used_anywhere!(w, _read_stores!(w, a)) for a in args[2:end]]), Any)
+            return _made_of(w.memo, _everything(_Storage[_used_anywhere!(w, _read_stores!(w, a)) for a in args[2:end]]), Any)
         end
         whole = _read_stores!(w, args[1])
         indices = Any[_read_stores!(w, a).type for a in args[2:end]]
@@ -579,9 +583,9 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
         slice = whole.type isa Type && whole.type !== Union{} && whole.type <: Union{AbstractArray,Tuple,NamedTuple} &&
             _any_of(T -> T isa Type && T !== Union{} && T <: AbstractArray, indices)
         (slice || _any_of(a -> a === :(:) || a isa QuoteNode && a.value === :(:), args[2:end])) &&
-            return _holding(whole.held, Any)
+            return _made_of(w.memo, whole.held, Any)
         return _all_of(T -> T isa Type && T <: Union{Integer,CartesianIndex,Symbol}, indices) ? _entry(whole) :
-            _anything(whole.held, Any)
+            w.memo.shown ? _unnamed(Any) : _anything(whole.held, Any)
     elseif head === :if || head === :elseif || head === :&& || head === :||
         return _read_arms!(w, args, head === :if || head === :elseif)
     elseif head === :for || head === :while
@@ -592,7 +596,7 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
         # of them does in the last pass.
         most = 12 + length(w.env)
         for pass in 1:most
-            if pass == most
+            if pass == most && !w.memo.shown
                 every = _everything(w.env)
                 for (name, s) in copy(w.env)
                     _set!(w, name, _Storage(every, every, _lasting_type(s.type)))
@@ -659,15 +663,15 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
         if _any_of(a -> Meta.isexpr(a, (:parameters, :(=), :kw, :...)), args)
             fields = head === :tuple && length(args) == 1 ? _fields_of(args[1]) : args
             parts = _read_parts!(w, Any[Meta.isexpr(a, (:(=), :kw), 2) ? a.args[2] : a for a in fields])
-            return _holding(_everything(parts), head === :tuple ? _record_type(fields, parts) : Any)
+            return _made_of(w.memo, _everything(parts), head === :tuple ? _record_type(fields, parts) : Any)
         end
         parts = _read_parts!(w, args)
         T = !_all_of(p -> p.type isa Type, parts) ? Any :
             head === :tuple ? Tuple{Any[p.type for p in parts]...} :
             _call_type(Base.vect, Any[p.type for p in parts])
-        return _holding(_everything(parts), T)
+        return _made_of(w.memo, _everything(parts), T)
     elseif _symbol_in(head, (:vcat, :hcat, :ncat, :typed_vcat, :typed_hcat, :typed_ncat, :row, :nrow))
-        return _holding(_everything(_read_all!(w, args)), Any)
+        return _made_of(w.memo, _everything(_read_all!(w, args)), Any)
     elseif head === :-> || head === :function && length(args) == 2
         # A function defined where its value is used, or named (`function f(x)`).
         signature = args[1]
@@ -684,7 +688,7 @@ function _read_expression!(w::_StoreReader, ex)::_Storage
         value = _used_anywhere!(w, _read_stores!(w, args[1]))
         _join_env!(w, outer)
         _leave_scope!(w, hidden)
-        return _holding(_everything(value), Any)
+        return _made_of(w.memo, _everything(value), Any)
     elseif head === :macrocall
         return _read_stores!(w, _macro_code(w.mod, ex, w.memo))
     elseif head === :(::) && !isempty(args)
@@ -710,7 +714,10 @@ function _record_type(fields::Vector{Any}, parts::Vector{_Storage})
         _all_of(p -> p.type isa Type && isconcretetype(p.type), parts) || return Any
     NamedTuple{_tuple(names),Tuple{Any[p.type for p in parts]...}}
 end
-_read_all!(w::_StoreReader, args) = _anything(_everything(_read_parts!(w, args)), Any)
+function _read_all!(w::_StoreReader, args)
+    parts = _read_parts!(w, args)
+    w.memo.shown ? _unnamed(Any) : _anything(_everything(parts), Any)
+end
 function _read_parts!(w::_StoreReader, args)
     values, holds, changing = _Storage[], w.holds, 0
     for a in args
@@ -761,7 +768,7 @@ end
 # A function the source defines, used as a value: it may be called anywhere, on
 # anything.
 function _used_anywhere!(w::_StoreReader, s::_Storage)
-    s.type isa _OneOf || return s
+    s.type isa _OneOf && !w.memo.shown || return s
     places = _everything(s)
     for part in s.type.parts
         part isa Tuple || continue
@@ -841,7 +848,7 @@ function _read_try!(w::_StoreReader, args)
     if part(3) !== nothing
         after, w.env = w.env, copy(w.tried)
         # What was thrown may hold anything.
-        args[2] isa Symbol && _set!(w, args[2], _anything(_everything(w.env), Any))
+        args[2] isa Symbol && _set!(w, args[2], w.memo.shown ? _unnamed(Any) : _anything(_everything(w.env), Any))
         value = _storage_join(value, _read_stores!(w, part(3)))
         _join_env!(w, after)
     end
@@ -887,7 +894,7 @@ function _bind_target!(w::_StoreReader, target, value::_Storage)
         for (k, part) in enumerate(target.args)
             positional = target.head === :tuple && !Meta.isexpr(part, (:parameters, :...))
             _bind_target!(w, part, positional && T isa DataType && T <: Tuple && isconcretetype(T) &&
-                k <= fieldcount(T) ? _anything(value.held, fieldtype(T, k)) : _anything(_everything(value), Any))
+                k <= fieldcount(T) ? _anything(value.held, fieldtype(T, k)) : _anything(_part_places(w.memo, value), Any))
         end
     elseif Meta.isexpr(target, (:(::), :..., :kw, :outer)) && !isempty(target.args)
         _bind_target!(w, target.args[1], value)
@@ -909,7 +916,7 @@ function _read_assignment!(w::_StoreReader, target, value)
         for (t, part) in _zip(target.args, parts)
             _bind_target!(w, t, part)
         end
-        return _holding(_everything(parts), Any)
+        return _made_of(w.memo, _everything(parts), Any)
     end
     s = _read_stores!(w, value)
     _bind_target!(w, target, s)
@@ -924,8 +931,9 @@ function _store!(w::_StoreReader, target, value::_Storage, dotted::Bool)
         _each(a -> _read_stores!(w, a), target.args[2:end])
         base = target.args[1]
         whole = _read_stores!(w, base)
-        # `xs[i] .= v` writes into the entry, or by a slice into `xs`.
-        union!(w.written, dotted ? _everything(whole) : whole.own)
+        # `xs[i] .= v` writes into the entry, or by a slice into `xs`. `c[] = v` sets a `Ref`.
+        w.memo.shown && length(target.args) == 1 && !_is_array(whole.type) ||
+            union!(w.written, dotted ? _everything(whole) : whole.own)
     elseif dotted
         whole = _read_stores!(w, base)
         union!(w.written, whole.own)
@@ -937,7 +945,7 @@ end
 # What `ex`, whose value is `container`, stands for may hold `places` from here
 # on, under each name through which it is reached.
 function _hold!(w::_StoreReader, ex, container::_Storage, places::_Places)
-    (isempty(places) || _numeric_array(container.type)) && return
+    (w.memo.shown || isempty(places) || _numeric_array(container.type)) && return
     stored = _stored_name(ex)
     for (name, now) in copy(w.env)
         name === stored || !_numeric_array(now.type) &&
@@ -1042,7 +1050,7 @@ function _bind_parameters!(w::_StoreReader, parameters, a::_Arguments)
         k += 1
         rest = _traceable_vararg(p, k)
         if rest !== nothing
-            _bind_target!(w, rest[1], _holding(_everything(a.values[(a.splat > 0 ? min(k, a.splat) : k):n]), Any))
+            _bind_target!(w, rest[1], _made_of(w.memo, _everything(a.values[(a.splat > 0 ? min(k, a.splat) : k):n]), Any))
             continue
         end
         target, default = Meta.isexpr(p, (:kw, :(=)), 2) ? (p.args[1], p.args[2]) : (p, nothing)
@@ -1052,7 +1060,7 @@ function _bind_parameters!(w::_StoreReader, parameters, a::_Arguments)
     end
     for p in parameters, q in (Meta.isexpr(p, :parameters) ? p.args : ())
         if Meta.isexpr(q, :...)
-            _bind_target!(w, q.args[1], _holding(_everything(a.values[n+1:end]), Any))
+            _bind_target!(w, q.args[1], _made_of(w.memo, _everything(a.values[n+1:end]), Any))
             continue
         end
         target, default = Meta.isexpr(q, (:kw, :(=)), 2) ? (q.args[1], q.args[2]) : (q, nothing)
@@ -1174,6 +1182,7 @@ function _read_body!(w::_StoreReader, r::_LocalReading, a::_Arguments)
     w.set, w.leaves, w.hidden, w.rebound, w.env = set, leaves, hidden, rebound, outer
 end
 function _unread!(w::_StoreReader, a::_Arguments)
+    w.memo.shown && return _unnamed(Any)
     every = _join_places(_join_places(_everything(w.env), _everything(w.hidden)), _everything(a.values))
     union!(w.written, every)
     for (name, s) in w.hidden
@@ -1243,7 +1252,7 @@ function _read_callees!(w::_StoreReader, head)
     s = head isa Symbol ? w.env[head] : _read_stores!(w, head)
     T = s.type
     known = T isa Type && isconcretetype(T) && !_may_hide_function(T)
-    Any[f === nothing && known ? _read_anything : f for f in _callables(T, w.memo)], _everything(s)
+    Any[f === nothing && known ? _read_anything : f for f in _callables(T, w.memo)], w.memo.shown ? _NO_PLACES : _everything(s)
 end
 
 function _read_call!(w::_StoreReader, head, arguments)
@@ -1268,13 +1277,14 @@ function _read_known_call!(w::_StoreReader, @nospecialize(f), a::_Arguments, nam
     for k in written
         _hold!(w, a.written_as[k], a.values[k], _everything(a.values))
     end
-    if _may_hide_function(s.type, 1) && _any_of(((_, g),) -> g isa Tuple ?
+    if !w.memo.shown && _may_hide_function(s.type, 1) && _any_of(((_, g),) -> g isa Tuple ?
             last(_on_anything!(w, g, _NO_PLACES)) : _callable_may_store(g, w.memo), a.functions)
         # `Options(a -> (a[1] = 0.0; a))` holds one that writes.
         _loosen!(w)
         s = _Storage(s.own, s.held, _unnamed_function(s.type))
     end
     isempty(given) && return s
+    w.memo.shown && !(f isa Function && _symbol_in(_nameof(f), _APPLYING)) && return s
     # What a function passed to `map` gives, the result holds; another call may
     # return it as it is, and so may `map` over what may be a number.
     types = Any[s.type for s in @view a.values[1:_positional(a)]]
@@ -1323,7 +1333,8 @@ function _read_passed!(w::_StoreReader, f, a::_Arguments)
     others = [k for k in eachindex(a.values) if !_any_of(q -> first(q) == k, a.functions)]
     each = _Storage[k <= n && applying ? a.values[k] : k <= n && _symbol_in(name, _ITERATING) ? _entry(a.values[k]) :
                     _anything(_everything(a.values[k]), Any) for k in others]
-    any_one = _Arguments(_Storage[_anything(_everything(each), length(each) == 1 ? only(each).type : Any)], 1)
+    any_one = w.memo.shown ? _Arguments(_Storage[_unnamed(Any), _unnamed(Any)], 1) :
+        _Arguments(_Storage[_anything(_everything(each), length(each) == 1 ? only(each).type : Any)], 1)
     in_order = (applying || _symbol_in(name, (:map, :foreach, :broadcast))) && _all_of(<=(n), others) && a.splat == 0 ?
         _Arguments(each) : any_one
     places = _NO_PLACES
@@ -1360,7 +1371,8 @@ function _read_dotted_call!(w::_StoreReader, head, arguments)
         end
         r = _storage_join(r, s)
     end
-    arrays ? _holding(_everything(r), Any) : single ? r : _storage_join(r, _holding(_everything(r), Any))
+    made = _made_of(w.memo, _everything(r), Any)
+    arrays ? made : single ? r : _storage_join(r, made)
 end
 
 # Whether only the name a function goes by can say that it writes: a closure or a
@@ -1385,13 +1397,17 @@ function _apply_call!(w::_StoreReader, f, a::_Arguments, name = nothing)
     if f === nothing || named && _told_by_name(f, w.memo)
         # What it does is unknown, save by a name that says it writes.
         everything = _everything(a.values)
+        if w.memo.shown
+            stored = named ? _named_array(f, types[1:n], splat) : Int[]
+            union!(w.written, _everything(a.values[stored]))
+            return _unnamed(T), stored
+        end
         if !w.loose && !named
             union!(w.maybe, everything)
-            return w.memo.shown ? _unnamed(T) : _anything(everything, T), Int[]
+            return _anything(everything, T), Int[]
         end
-        stored = w.memo.shown ? _named_array(f, types[1:n]) : collect(eachindex(a.values))
-        union!(w.written, w.memo.shown ? _everything(a.values[stored]) : everything)
-        return w.memo.shown ? _unnamed(T) : _anything(everything, T), stored
+        union!(w.written, everything)
+        return _anything(everything, T), collect(eachindex(a.values))
     end
     effect = _call_effect(f, types, splat, _tuple(a.names), w.memo)
     positions(k) = splat > 0 && splat <= k <= n ? (splat:n) : k <= length(a.values) ? (k:k) : (1:0)
@@ -1460,6 +1476,7 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
     n = length(types) - length(names)
     everything = _shared(1:length(types))
     f === _owned_here && return _CallEffect(_Shared(), _shared(1:1, 0:0), _shared(1:1, 1:1))
+    memo.shown && f isa Union{Type,_ParametricArray} && return _CallEffect(_Shared(), _Shared(), _Shared())
     A = f isa _ParametricArray ? f.type : f
     if A isa Type && A <: AbstractArray
         empty = !isempty(types) && types[1] === UndefInitializer
@@ -1467,7 +1484,7 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
         # `Vector(x)`, without parameters, with an `x` of no known type is taken for Julia's.
         open = (f === Vector || f === Matrix || f === Array) && splat == 0 && length(types) == 1 &&
             only(types) === Any && isempty(names)
-        !memo.shown && (empty || A <: Array && !open) && _made_by_another(A, types, splat, names, memo.guessed) &&
+        (empty || A <: Array && !open) && _made_by_another(A, types, splat, names, memo.guessed) &&
             return _CallEffect(_Shared(), everything, everything)
         # `Vector{T}(undef, n)` has nothing in it yet, and `n` is only its size.
         empty && return _CallEffect(_Shared(), _Shared(), _Shared())
@@ -1476,21 +1493,35 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
     records = f isa _KernelSourceOp ? _operation_records(f, n) :
         f isa Function ? filter(r -> splat > 0 || _takes(r[1], n), _known_sources(f, memo)) : ()
     isempty(records) || return _recorded_effect(f, records, types, splat, names, memo)
-    f isa Union{Type,_KernelSourceOp} || _plain_function(typeof(f)) || memo.shown || !_type_may_store(typeof(f), memo) ||
+    memo.shown && return _shown_effect(f, types[1:n], splat)
+    f isa Union{Type,_KernelSourceOp} || _plain_function(typeof(f)) || !_type_may_store(typeof(f), memo) ||
         return _CallEffect(everything, everything, everything)
     f isa Function || return _CallEffect(_Shared(), everything, everything)
     writes = f !== (!) && _writing_name(_nameof(f))
     if !_julia_function(f)
-        memo.shown && return _CallEffect(writes ? _shared(_named_array(f, types[1:n])) : _Shared(), _Shared(), _Shared())
         return _CallEffect(writes ? everything : _Shared(), everything, everything)
     elseif writes
-        written = _shared(_mutated_positions(f, types[1:n], memo.shown), 0:0)
+        written = _shared(_mutated_positions(f, types[1:n]), 0:0)
         # An array passed by keyword is one to work in.
         return _CallEffect(_Shared([written; _shared(n+1:length(types), 0:0)]), written, everything)
     end
-    own, held = _result_shares(f, types, n, splat, names, memo.shown)
+    own, held = _result_shares(f, types, n, splat, names)
     scratch = findfirst(name -> name === :scratch, names)
     _CallEffect(scratch === nothing ? _Shared() : _shared((n + scratch,), 0:0), own, held)
+end
+# What the name of a function without a recorded source proves of a call with the positional
+# arguments `types`: which array a function `f!` writes into, and that a view is one.
+function _shown_effect(@nospecialize(f), types::Vector{Any}, splat::Int)
+    none = _Shared()
+    f isa Function && splat == 0 && !isempty(types) || return _CallEffect(none, none, none)
+    julia = _julia_function(f)
+    if f !== (!) && _writing_name(_nameof(f))
+        written = julia ? _shared(filter(k -> _is_array(types[k]), _mutated_positions(f, types, true)), 0:0) :
+            _shared(_named_array(f, types, splat), 0:0)
+        return _CallEffect(written, julia ? written : none, none)
+    end
+    julia && _symbol_in(_nameof(f), _VIEWING) ? _CallEffect(none, _shared(1:1, 0:0), _shared(1:1, 1:1)) :
+        _CallEffect(none, none, none)
 end
 # Whether a call with `n` positional arguments may be one of a definition with
 # these parameters.
@@ -1522,6 +1553,7 @@ function _read_effect!(@nospecialize(f), records, types::Vector{Any}, splat::Int
     # A tuple that grows with every call of itself has a new type each time.
     within = get(memo.open, f, 0)::Int
     if within >= 3
+        memo.shown && return _CallEffect(_Shared(), _Shared(), _Shared())
         # One of the functions that this forgets may write.
         everything = _shared(1:length(types))
         _any_of(T -> _type_may_store(T, memo), types) && return _CallEffect(everything, everything, everything)
@@ -1555,7 +1587,7 @@ function _read_records(records, types::Vector{Any}, splat::Int, names::Tuple, me
     written, own, held, maybe = ntuple(_ -> Set{Tuple{Int,Int}}(), 4)
     given = !memo.shown && _any_of(T -> _type_may_store(T, memo), types)
     seen = given
-    for (parameters, body, mod, captures) in records
+    for (number, (parameters, body, mod, captures)) in enumerate(records)
         w, value = _read_loosely(given, memo) do loose
             reader = _store_reader(mod, captures, Dict{Symbol,_Storage}(), memo)
             reader.loose = loose
@@ -1564,6 +1596,10 @@ function _read_records(records, types::Vector{Any}, splat::Int, names::Tuple, me
             reader, _used_anywhere!(reader, _storage_join(_read_stores!(reader, body), reader.returned))
         end::Tuple{_StoreReader,_Storage}
         seen |= w.loose || w.makes
+        # Which of several definitions a call runs is not asked: proven is what each of them does.
+        memo.shown && number > 1 && _each(((list, places),) -> filter!(((k, level),) -> (Symbol("#", k), level) in places, list),
+            ((written, w.written), (own, value.own), (held, value.held)))
+        memo.shown && number > 1 && continue
         for (list, places) in ((written, w.written), (own, value.own), (held, value.held), (maybe, w.maybe)),
                 (name, level) in places
             haskey(argument, name) && push!(list, (argument[name], level))
@@ -1605,17 +1641,19 @@ function _named_position(types::Vector{Any})
     k = findfirst(T -> !(T isa Type && T <: Function), types)
     k === nothing ? Int[] : Int[k]
 end
+_is_array(@nospecialize(T)) = T isa Type && T !== Union{} && T <: AbstractArray
 # Where the name is all that is known, only an array by its type counts as written into: an
 # `f!(rng)` advances a generator.
-_named_array(@nospecialize(f), types::Vector{Any}) = f === _write_anything! || f === _unexpanded! ? Int[] :
-    filter(k -> types[k] isa Type && types[k] !== Union{} && types[k] <: AbstractArray, _named_position(types))
-# The positions that one of Julia's functions writes into. Which it is can depend on types
-# that are not known: then all it may be, and none if only what is certain is asked for.
-function _mutated_positions(@nospecialize(f), types::Vector{Any}, shown::Bool = false)
+_named_array(@nospecialize(f), types::Vector{Any}, splat::Int) = f === _write_anything! || f === _unexpanded! ? Int[] :
+    filter(k -> _is_array(types[k]) && (splat == 0 || k < splat), _named_position(types))
+# The positions that one of Julia's functions writes into. Which it is can depend on types that
+# are not known, or the function has a convention of its own (BLAS): then all it may be, and
+# none if only what is `certain` is asked for.
+function _mutated_positions(@nospecialize(f), types::Vector{Any}, certain::Bool = false)
     types = Any[_may_be_unknown(T) ? Any : T for T in types]
     n, name = length(types), _nameof(f)
     (_symbol_in(nameof(_parentmodule(f)), (:BLAS, :LAPACK, :CHOLMOD, :UMFPACK)) || name === :sparse!) &&
-        return collect(1:n)
+        return certain ? Int[] : collect(1:n)
     haskey(_MUTATED, name) && return filter(<=(n), _MUTATED[name])
     name === :ldiv! && return Int[min(n, n == 2 ? 2 : 1)]
     # `quantile!(q, v, p)` sorts `v`, and the sparse `permute!(X, A, p, q, C)`
@@ -1625,14 +1663,13 @@ function _mutated_positions(@nospecialize(f), types::Vector{Any}, shown::Bool = 
     if _symbol_in(name, (:rand!, :randn!, :randexp!, :shuffle!, :randperm!, :randcycle!, :randsubseq!))
         # The first array, after a generator that may be left out.
         k = something(findfirst(T -> T isa Type && T <: AbstractArray, types), n)
-        shown && return types[k] isa Type && types[k] !== Union{} && types[k] <: AbstractArray ? Int[k] : Int[]
         return Int[j for j in 1:k if !(types[j] isa Type) || typeintersect(types[j], AbstractArray) !== Union{}]
     end
     _symbol_in(name, (:map!, :broadcast!, :accumulate!, :filter!, :asyncmap!, :mergewith!)) &&
         return Int[min(n, 2)]
     # `replace!(f, x)` and `sum!(f, r, A)`, also with an `f` of unknown type.
     n > 1 && types[1] === Any && _symbol_in(name, (:replace!, :unique!, :sum!, :prod!, :any!, :all!, :count!,
-        :maximum!, :minimum!, :extrema!, :mapreducedim!, :get!)) && return shown ? Int[] : [1, 2]
+        :maximum!, :minimum!, :extrema!, :mapreducedim!, :get!)) && return certain ? Int[] : [1, 2]
     _named_position(types)
 end
 
@@ -1646,6 +1683,10 @@ const _COPYING = (:copy, :collect, :sort, :reverse, :permutedims, :filter, :uniq
 const _GATHERING = (:map, :fill, :vcat, :hcat, :cat, :stack, :tuple, :vect)
 const _SAME = (:identity, :vec, :reshape, :view, :parent, :convert, :oftype, :adjoint, :transpose, :float,
                :real, :conj, :complex, :dropdims, :selectdim, :reinterpret)
+# A result that is its first argument, or a view of it, for certain. The conversions in `_SAME`
+# can make a new array: `float(x)` of whole numbers.
+const _VIEWING = (:identity, :vec, :reshape, :view, :maybeview, :parent, :adjoint, :transpose, :dropdims,
+                  :selectdim, :reinterpret)
 # Those that may give one of their arguments, also where that is an array of
 # numbers and the result another.
 const _CHOOSING = (:ifelse, :something, :coalesce, :get, :max, :min, :merge, :reduce, :foldl, :foldr,
@@ -1671,9 +1712,8 @@ function _repeat_counted(types, n, splat, names)
     end
     false
 end
-# `n` of the arguments are positional. Where nothing is known of the result, it may be any of
-# them, and none of them if only what the code shows is asked for (`_StoreMemo`).
-function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, names, shown::Bool = false)
+# `n` of the arguments are positional.
+function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, names)
     name, each = _nameof(f), 1:length(types)
     same, all = (_shared(each, 0:0), _shared(each, 1:1)), _shared(each)
     # `pointer(x) + 8`.
@@ -1684,8 +1724,7 @@ function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, nam
     _symbol_in(name, _NEW) && return _Shared(), _Shared()
     # `permutedims` of a vector is a view of it in the shape of a row.
     name === :permutedims && length(types) == 1 && !(types[1] isa Type && types[1] <: Matrix) && return all, all
-    f === repeat && !_repeat_counted(types, n, splat, names) &&
-        return shown && (n > 1 || splat > 0 || !isempty(names)) ? (_Shared(), _Shared()) : same
+    f === repeat && !_repeat_counted(types, n, splat, names) && return same
     (f === repeat || _symbol_in(name, _COPYING)) && return _Shared(), _shared(each, 1:1)
     _gathers(name, types[1:n]) && return _Shared(), all
     # A plain array of numbers, computed from numbers and plain arrays of numbers.
@@ -1695,7 +1734,7 @@ function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, nam
         T = _call_type(f, types)
         T isa Type && T <: Union{Array,BitArray} && _numeric_array(T) && return _Shared(), _Shared()
     end
-    shown && !_symbol_in(name, _CHOOSING) ? (_Shared(), _Shared()) : (all, all)
+    all, all
 end
 
 # --- recorded sources -------------------------------------------------------
@@ -2118,8 +2157,9 @@ end
 _copies(@nospecialize(T)) = !_holds_no_array(T) &&
     !(T isa DataType && ismutabletype(T) && !(T <: AbstractArray))
 
-_writes_into(w::_StoreReader, name::Symbol, @nospecialize(T)) = _copies(T) &&
-    ((name, 0) in w.written || (name, 1) in w.written && !(w.memo.shown && _may_hold_state(T)))
+_writes_into(w::_StoreReader, name::Symbol, @nospecialize(T)) = _copies(T) && (w.memo.shown ?
+    (T === Any || _is_array(T)) && (name, 0) in w.written || !_may_hold_state(T) && (name, 1) in w.written :
+    (name, 0) in w.written || (name, 1) in w.written)
 # Whether a value of type `T` may hold a mutable object that is no array, such as a random
 # number generator, whose state a call is meant to change.
 function _may_hold_state(@nospecialize(T), depth::Int = 0)
@@ -2212,36 +2252,32 @@ _written_names(w::_StoreReader, names, types::Vector{Any}) =
 
 # A kernel is a formula, so a call in it must not write into what the kernel was given or
 # another statement computed (CONTRIBUTING.md, "Pure kernels and generated writes"). Refused
-# is a write that the code shows: in the recorded source of a `@traceable` function, by one of
-# Julia's own, or into an array that is the first argument of a function `f!`. What a call is
-# only assumed to write into, such as the later arguments of an `f!` without a recorded source,
-# gets a copy, and so does a value that may hold a generator (`_may_hold_state`).
+# is a write that the code proves: `x[i] = v` or `x .= v` in the source of a `@traceable`
+# function, or an array by its type that is handed to a function `f!`. What a call may write
+# into otherwise gets a copy, and so does a value that may hold a generator (`_may_hold_state`).
 function _refuse_writes(p::Plan, r::Recipe, types::Vector{Any}, inputs::Bool)
     memo = _StoreMemo(; shown = true)
     written, _ = _written_inputs(r, types, memo)
     for k in written
-        id = canon_id(p.graph, r.inputs[k].id)
+        value = _from_row(p, r.inputs[k], memo)
+        # One made in the same statement, or by a part that `p` does not hold.
+        (value === nothing || startswith(String(value.name), _LIFTED)) && continue
+        id = canon_id(p.graph, value.id)
         given = _any_of(v -> canon_id(p.graph, v.id) == id, p.have)
         given && !inputs && continue
+        # An array that is made for this call alone is its own.
+        made = given ? nothing : get(p.producer, id, nothing)
+        value === r.inputs[k] && made isa Recipe && length(made.outputs) == 1 && _read_by_one(p, id) &&
+            isempty(_inputs_kept(made, memo)) && continue
         f = _direct_function(r)
         names = f === nothing ? _recipe_source_names(r) : Symbol[v.name for v in r.inputs]
-        ex = f === nothing ? r.source : Expr(:call, something(_name_of_call(r), _nameof(f)), names...)
-        reads(part) = f === nothing &&
-            names[k] in _written_names(_read_operation(part, names, types, r.op, memo), names, types)
-        call, name = f === nothing ? something(_writing_call(ex, reads), ex) : ex, names[k]
-        producer = given ? nothing : get(p.producer, id, nothing)
-        if producer isa Recipe && length(producer.outputs) == 1
-            # An array made for this call is its own. What a row takes out of its loop,
-            # `copy(x)` of `f(copy(x), yi)`, was written in the call itself.
-            kept = _inputs_kept(producer, memo)
-            lifted = startswith(String(r.inputs[k].name), "##cell_invariant#")
-            isempty(kept) && (lifted || _read_by_one(p, r, id)) && continue
-            if lifted && producer.source isa Expr
-                call, name = _with_name(call, name, producer.source), first(kept)
-                given = true
-            end
+        ex = f === nothing ? r.source : Expr(:call, something(_name_of_call(r), _nameof(f isa Union{Function,Type} ? f : typeof(f))), names...)
+        call = f === nothing ? something(_writing_call(ex,
+            part -> names[k] in _written_names(_read_operation(part, names, types, r.op, memo), names, types)), ex) : ex
+        for (name, v) in _zip(names, r.inputs)
+            call = _with_name(call, name, _as_written(p, v))
         end
-        throw(ArgumentError(_write_refusal(call, name, given ? "the kernel was given" : "another statement computes", types[k])))
+        throw(ArgumentError(_write_refusal(call, value.name, given ? "the kernel was given" : "another statement computes", valtype(value))))
     end
 end
 # The same for a default or a deferred cell, which are read where the kernel is defined.
@@ -2254,13 +2290,39 @@ function _refuse_written_names(ex, names, mod, captures)
         throw(ArgumentError(_write_refusal(call, name, "the kernel was given", Any)))
     end
 end
-# The inputs, by their names, that the result of `r` is or is a view of, as its code shows.
+const _LIFTED = "##cell_invariant#"
+# The recipe of a part of a row's source that authoring has moved out of the row, or `nothing`.
+function _lifted_from(p::Plan, v)
+    startswith(String(v.name), _LIFTED) || return nothing
+    r = get(p.producer, canon_id(p.graph, v.id), nothing)
+    r isa Recipe && length(r.outputs) == 1 ? r : nothing
+end
+# The value that `v` is or is a view of. What a row takes out of its loop, `copy(x)` of
+# `f(copy(x), yi)`, was written in the call: `nothing` where that makes a new array.
+function _from_row(p::Plan, v, memo)
+    r = _lifted_from(p, v)
+    r === nothing && return v
+    kept = _inputs_kept(r, memo)
+    isempty(kept) ? nothing : _from_row(p, first(kept), memo)
+end
+# `v` as the source of the row has it.
+function _as_written(p::Plan, v)
+    r = _lifted_from(p, v)
+    r !== nothing && r.source isa Union{Expr,Symbol} || return v.name
+    names, ex = _recipe_source_names(r), r.source
+    length(names) == length(r.inputs) || return v.name
+    for (name, part) in _zip(names, r.inputs)
+        ex = _with_name(ex, name, _as_written(p, part))
+    end
+    ex
+end
+# The inputs that the result of `r` is or is a view of, as its code proves.
 function _inputs_kept(r::Recipe, memo)
     names, s = _result_storage(r, memo)
-    names === nothing ? Symbol[] : Symbol[n for n in names if (n, 0) in s.own]
+    names === nothing ? eltype(r.inputs)[] : [v for (n, v) in _zip(names, r.inputs) if (n, 0) in s.own]
 end
-# Whether nothing but one input of `r` reads the value `id`.
-_read_by_one(p::Plan, r::Recipe, id) = _sum_of(q -> _sum_of(v -> canon_id(p.graph, v.id) == id, q.inputs), p.recipes) == 1 &&
+# Whether nothing but one input of one recipe reads the value `id`.
+_read_by_one(p::Plan, id) = _sum_of(q -> _sum_of(v -> canon_id(p.graph, v.id) == id, q.inputs), p.recipes) == 1 &&
     !_any_of(v -> canon_id(p.graph, v.id) == id, p.want)
 # The innermost call in `ex` of which `writes(call)` holds, or `nothing`.
 function _writing_call(ex, writes)
@@ -2275,7 +2337,7 @@ function _write_refusal(ex, name::Symbol, whose::String, @nospecialize(T))
     shown(part) = replace(string(_display_expr(part)), r"var\"#*([^#\"]+)[^\"]*\"" => s"\1", r"^#+([^#]+)#.*" => s"\1")
     called = Meta.isexpr(ex, (:call, :.)) ? _symbol_name(ex.args[1]) : nothing
     # A copy of a list still holds its arrays.
-    made = Expr(:call, T isa Type && T <: AbstractArray && !_holds_no_array(eltype(T)) ||
+    made = Expr(:call, _is_array(T) && !_holds_no_array(eltype(T)) ||
                        T isa Type && !(T <: AbstractArray) && T !== Any ? :deepcopy : :copy, name)
     string("@kernel: `", shown(ex), "` writes into `", shown(name), "`, which ", whose,
            ". The statements of a kernel are pure: a call must not change a value that others read. ",
@@ -2284,9 +2346,10 @@ function _write_refusal(ex, name::Symbol, whose::String, @nospecialize(T))
                string("Write into a copy made in the same statement, `", shown(made), "`"),
            called === nothing ? "." : string(", or have `", called, "` return a new array."))
 end
-# `ex` with `value` for the name `name`.
+# `ex` with `value` for the name `name`. `f(; name)` becomes `f(; name = value)`.
 _with_name(ex, name::Symbol, value) = ex === name ? value : !(ex isa Expr) || _symbol_in(ex.head, (:quote, :inert)) ? ex :
-    Expr(ex.head, (_with_name(a, name, value) for a in ex.args)...)
+    Expr(ex.head, (ex.head === :parameters && a === name && value !== name ? Expr(:kw, name, value) :
+                   ex.head === :kw && k == 1 ? a : _with_name(a, name, value) for (k, a) in enumerate(ex.args))...)
 
 # Of `sites`, calls that make an array for another call to write into, those that
 # a later pass may split off to run once for all calls or cells: operands
