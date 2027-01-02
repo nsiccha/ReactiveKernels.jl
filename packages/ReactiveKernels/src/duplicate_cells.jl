@@ -241,10 +241,6 @@ function _cell_groups(values::Tuple, indices::Tuple, contents::Tuple, n = 0)
                    map(_ -> _bound_array_contents, contents)...)
     _bound_row_groups(columns, projections)
 end
-function _cell_group_lanes(values::Tuple, indices::Tuple = (), contents::Tuple = ())
-    groups = _cell_groups(values, indices, contents)
-    groups.lanes, groups.counts
-end
 
 # A grouped column has a Vector port even when indexing its source would
 # preserve a different container (for example a BitVector of branch flags).

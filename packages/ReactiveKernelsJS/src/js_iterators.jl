@@ -44,7 +44,6 @@ _js_isiterstatic(v) = v isa _JsVal && v.static && v.value isa Union{Base.Generat
 # A vector known while translating, such as a module's constant, is looped over as one
 # passed at run time is: the module stores its entries, and its length adds no code.
 _js_isloopsource(v) = v isa _JsVal && (_js_isanyvector(v) || _js_isrange(v))
-_js_isiterable(v) = _js_isiterstruct(v) || _js_isiterstatic(v) || _js_isloopsource(v)
 _js_stagefn(f) = f isa _JsVal && f.static ? f.value : f
 
 # The source of an iterator and its stages, innermost first: `(:map, f)` for a

@@ -285,7 +285,6 @@ _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractStr
     _PyVal(String(code), T, static, String(extent), "", 0)
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractString,
        limit::AbstractString) = _PyVal(String(code), T, static, String(extent), String(limit), 0)
-_jax_static(v::_PyVal) = _PyVal(v.code, v.T, true, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 _jax_ragged(@nospecialize(T)) = _stored_array(T) && eltype(T) isa Type &&
     _stored_array(eltype(T))
 _jax_nested_rows(@nospecialize(T)) = T isa Type &&
@@ -9645,11 +9644,6 @@ function _jax_fma_helper!(ctx::_JaxContext, ::Type{T}, static::Bool) where {T}
                                     "STOP(" => "jax.lax.stop_gradient("))
 end
 
-function _jax_use_prelude!(ctx::_JaxContext, name::AbstractString)
-    haskey(_JAX_PRELUDE, name) || return
-    _jax_helper!(ctx, name, _JAX_PRELUDE[name])
-end
-
 # Define the module-level helper `name` (Python source `text`) once.
 function _jax_helper!(ctx::_JaxContext, name::AbstractString, text::AbstractString)
     ctx.host === nothing || return _host_helper!(ctx, name, text)
@@ -17517,11 +17511,6 @@ end
 
 Base.@nospecializeinfer _jax_source_module(@nospecialize(op::_KernelSourceOp)) =
     _kernel_endpoint_source_module(op)::Module
-function _jax_closure_module(f)
-    f isa Function || return Main
-    ms = methods(f)
-    isempty(ms) ? parentmodule(typeof(f)) : first(ms).module
-end
 Base.@nospecializeinfer _jax_source_captures(@nospecialize(op::_KernelSourceOp)) =
     _jax_captures(getfield(op, :f))
 const _jax_captures = Emission.captured_values
@@ -18667,7 +18656,6 @@ end
 _jax_numeric_tuple(@nospecialize(T)) = T isa Type && T <: Tuple && isconcretetype(T) && fieldcount(T) > 0 &&
     isconcretetype(eltype(T)) && eltype(T) <: Number
 _jax_unref(@nospecialize(T)) = T isa Type && T <: Base.RefValue ? eltype(T) : T
-_jax_unref_val(v::_PyVal) = v
 
 function _jax_scan_plate_read(ctx, x, i)
     cell = get(ctx.scope.scan_reads, x.code::String, nothing)

@@ -302,7 +302,7 @@ _det_embedded_ops(ast) = _det_embedded_ops!(Any[], ast)
     # The body keeps each operation's record, form, call identity and twin, and
     # drops only the token and module.
     for op in ops1
-        copy = RK._embedded_execution_copy(op)
+        copy = RK._execution_copy(RK._ExecutionCopier(), op)
         @test typeof(copy) === typeof(op)
         @test getfield(copy, :f) === getfield(op, :f)
         @test getfield(copy, :form) === getfield(op, :form)
@@ -311,7 +311,7 @@ _det_embedded_ops(ast) = _det_embedded_ops!(Any[], ast)
         @test getfield(copy, :mod) === nothing
     end
     twin = RK._kernel_with_ignored_throws(first(ops1), first(ops2))
-    copied = RK._embedded_execution_copy(twin)
+    copied = RK._execution_copy(RK._ExecutionCopier(), twin)
     @test getfield(getfield(copied, :ignored_throws), :token) === RK._EMBEDDED_SOURCE_TOKEN
     @test getfield(getfield(copied, :ignored_throws), :mod) === nothing
     @test getfield(getfield(copied, :ignored_throws), :f) === getfield(first(ops2), :f)
@@ -379,7 +379,7 @@ end
     @test k1(ys, 0.2, 1.0) ≈ 2 * sum(-abs2(y - 1.0) / 2 for y in ys)
     @test k1(ys, 2.0, 1.0) == 0.0
     # The body's copy calls the same compiled child.
-    copy = RK._embedded_execution_copy(only(c1))
+    copy = RK._execution_copy(RK._ExecutionCopier(), only(c1))
     @test typeof(copy) === typeof(only(c1))
     @test copy.kernel.f === only(c1).kernel.f
     @test copy(ys, 1.0) == only(c1)(ys, 1.0)

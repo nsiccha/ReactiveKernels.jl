@@ -67,22 +67,6 @@ Base.isless(a::ValueId, b::ValueId) = a.namespace === b.namespace ?
 Base.show(io::IO, id::ValueId) =
     print(io, "ValueId(", id.number, "@", string(id.namespace.key; base = 16), ")")
 
-# An identity as one `Int`, for the stateful kernel factory: its plan keys are
-# type parameters, which a `ValueId` (it refers to its mutable namespace) cannot
-# be. The number is the same in every process. It is not an identity by
-# itself, so a graph whose identities would share one is refused
-# (`_check_canon_ints`) rather than having two values merged.
-function _canon_int(id::ValueId)
-    n = reinterpret(Int, hash(id.number, id.namespace.key))
-    n == 0 ? 1 : n
-end
-function _check_canon_ints(g)
-    length(Set(_canon_int(id) for id in keys(g.values))) == length(g.values) ||
-        throw(ArgumentError("two values of one graph share a kernel-factory " *
-                            "identity number; rebuild the graph"))
-    g
-end
-
 # The namespace of this package's own image. A process that loads it replaces
 # it with one of its own (`__init__`).
 const _VALUE_NAMESPACE = Ref(ValueNamespace(rand(RandomDevice(), UInt)))
@@ -1688,12 +1672,6 @@ end
     out
 end
 
-# The per-step output type of a scan step applied to these argument types. An
-# empty sequence runs no step, so its (empty) result is typed the way Base's
-# `accumulate` types one: by inference, `Any` when inference cannot tell.
-_scan_step_output_type(step, argument_types...) =
-    _scan_step_types(step, argument_types...)[2]
-
 # The carry and per-step output types of one step applied to these argument
 # types, each `Any` when inference cannot tell.
 function _scan_step_types(step, argument_types...)
@@ -3162,7 +3140,6 @@ _moved_check(c::InputCheck, input::ValueId, f, args::Tuple) = InputCheck(input, 
 
 # Authored argument contracts are distinct from the shape-only public
 # InputCheck API. The planner retains these even for unused selected formals.
-@inline _authored_argument(::Type{T}, value::T) where {T} = nothing
 struct _AuthoredInputCheck{T,Name} end
 # Two checks are equal when they are the same check, which is Base's answer for
 # any type without fields. One method for every check type: comparing two
@@ -3422,9 +3399,6 @@ function _producers(g::Graph, recipes)
     end
     producer
 end
-
-# The canonical identity of `v` in `g` as one `Int` (`_canon_int(::ValueId)`).
-_canon_int(g::Graph, v::Value) = _canon_int(canon_id(g, v.id))
 
 """
     value!(g, name, T) -> Value{T}

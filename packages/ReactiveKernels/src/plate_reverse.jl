@@ -147,9 +147,6 @@ function _pr_known_field(object, field)
     nothing
 end
 
-_pr_atom(x) = x isa Symbol || x isa Number || x isa QuoteNode || x isa GlobalRef ||
-    x isa AbstractString || x isa Irrational
-
 # Flatten `ex` into `stmts`; returns the atom (symbol or literal) holding its value.
 function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
     ex isa LineNumberNode && return nothing

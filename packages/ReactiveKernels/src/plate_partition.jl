@@ -2174,13 +2174,6 @@ _plan_eligible_op(op) = op isa Union{_PartitionTable,_PartitionCells,_PartitionL
                                      _PartitionLanes,_PartitionLane,_BoundConstant,_KernelSourceOp,
                                      _TypeOperation} ||
                         op isa Function
-# Whether a bound value is index bookkeeping (as against data); informational.
-_plan_bookkeeping(::Integer) = true
-_plan_bookkeeping(v::AbstractArray) = _plan_bookkeeping_type(eltype(v))
-_plan_bookkeeping(v::AbstractDict) = _plan_bookkeeping_type(Base.valtype(v))
-_plan_bookkeeping(v::Tuple) = all(_plan_bookkeeping, v)
-_plan_bookkeeping(@nospecialize(_)) = false
-
 # A planned row operand is fixed for the label. Store just those rows of a
 # dense input, retaining the view's concrete type and axes. Keeping a view of
 # the whole panel here makes every local call carry the whole parent across
@@ -2205,15 +2198,6 @@ function _plan_row_storage(st)
     Expr(:(=), st.args[1], Expr(:call, GlobalRef(@__MODULE__, :_cell_plan_rows),
                               rhs.args[2:end]...))
 end
-# An element type of index bookkeeping: integers, or arrays, ranges and
-# tuples of them, nested (a ragged row structure is a vector of row vectors).
-function _plan_bookkeeping_type(@nospecialize(T))
-    T <: Integer && return true
-    T <: AbstractArray && return _plan_bookkeeping_type(eltype(T))
-    T <: Tuple && T isa DataType && return all(_plan_bookkeeping_type, T.parameters)
-    false
-end
-
 # Source recipes bind their arguments lexically before evaluating the call.
 # A let can join the plan when its bindings and body read only plan inputs.
 function _plan_let_eligible(ex, data, ops)

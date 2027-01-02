@@ -249,10 +249,6 @@ end
 _type_variables!(found, T) = T isa TypeVar ? (T.ub <: Number ? found : push!(found, T)) :
     Base.isvarargtype(T) ? _type_variables!(found, Base.unwrapva(T)) :
     (D = Base.unwrap_unionall(T)) isa DataType && D <: Union{Tuple,NamedTuple,Pair,Ref} ? foldl(_type_variables!, D.parameters; init = found) : found
-# Whether this names a type that has no array in it, so that a test against it is none of
-# arrays.
-_names_no_array(T, mod) = Meta.isexpr(T, :curly) ? _last_name(T.args[1]) === :Union && all(a -> _names_no_array(a, mod), T.args[2:end]) :
-    (value = _value_named(T, mod); value isa Type && value <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing})
 # The functions in a constant that can hold some.
 _functions_held(x) = ()
 _functions_held(x::Union{Tuple,NamedTuple}) = filter(v -> v isa Function, collect(Any, values(x)))

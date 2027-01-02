@@ -10698,7 +10698,6 @@ rewritten (`transform`) before compilation (gist §9). Pair it with its tables
 via [`lower_with_ops`](@ref).
 """
 lower(p::Plan) = first(_lower_with_ops(p; inline_embedded = false))
-_lower_unembedded(p::Plan) = lower(p)
 
 """
     lower_with_ops(p::Plan; inline_embedded=false) -> (ast, constants, callables, recipes)
@@ -12537,9 +12536,6 @@ mutable struct _ExecutionCopier
 end
 _ExecutionCopier() = _ExecutionCopier(Dict{ValueId,Int}(), Dict{Symbol,Symbol}(),
                                       IdDict{Any,Any}(), false)
-
-# The execution copy of `x` alone.
-_embedded_execution_copy(@nospecialize(x)) = _execution_copy(_ExecutionCopier(), x)
 
 Base.@nospecializeinfer function _execution_copy(c::_ExecutionCopier, @nospecialize(x))
     # Julia declares these mutable, but nothing writes them.
@@ -15220,13 +15216,6 @@ function _table_slot(node, table::Symbol)
     node isa Expr && node.head === :ref && length(node.args) == 2 &&
         node.args[1] === table && node.args[2] isa Int || return nothing
     node.args[2]
-end
-# A statement that calls an operation (`(__callables__[k])(args...)`) or reads
-# a constant (`__constants__[k]`): the recipe position it names, or `nothing`.
-function _statement_slot(rhs)
-    rhs isa Expr || return nothing
-    rhs.head === :call && return _callable_slot(rhs.args[1])
-    _constant_slot(rhs)
 end
 # The statement of recipe `r` at position `k` over `args`: a bound constant's
 # value read from the constants table, else the operation's call.

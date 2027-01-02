@@ -2746,7 +2746,6 @@ end
 const _JAX_WHOLE = _JaxPart((), false, 0)
 const _JAX_ANY_PART = _JaxPart((), true, 0)
 const _JAX_HELD = _JaxPart((), false, 2)
-_jax_copied(p::_JaxPart) = _JaxPart(p.steps, p.deeper, max(p.kind, 1))
 # What a list has in it, where `p` is asked of the list, and the other way.
 _jax_item_part(p::_JaxPart) = isempty(p.steps) ? _JaxPart((), p.deeper, p.deeper && p.kind == 0 ? 0 : 2) :
     _JaxPart(Base.tail(p.steps), p.deeper, p.kind)

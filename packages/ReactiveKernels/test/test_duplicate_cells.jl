@@ -484,9 +484,10 @@ end
     k = prepare(logit_latent; bound = (; x, y))
     @test !grouped(k)
     @test k(z) ≈ sum(-log1pexp((y[i] ? -1 : 1) * (z[i] + x[i])) for i in eachindex(x))
+    lanes_and_counts(values, indices = ()) = (g = RK._cell_groups(values, indices, ()); (g.lanes, g.counts))
     # Repeated NaNs with identical bits share a row.
-    @test RK._cell_group_lanes(([0.0, -0.0, 0.0, -0.0], trues(4))) == ([1, 2], [2, 2])
-    @test RK._cell_group_lanes(([NaN, 1.0, NaN],)) == ([1, 2], [2, 1])
+    @test lanes_and_counts(([0.0, -0.0, 0.0, -0.0], trues(4))) == ([1, 2], [2, 2])
+    @test lanes_and_counts(([NaN, 1.0, NaN],)) == ([1, 2], [2, 1])
 end
 
 @testset "identity-sensitive floating-point row labels" begin

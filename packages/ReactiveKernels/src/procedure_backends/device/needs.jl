@@ -29,8 +29,6 @@ function _follow(x::_Needs, steps, states::_States)
     end
     states
 end
-_follow_all(x::_Needs, s, states::_States, step!) =
-    (out = _States(); foreach((k, w) -> step!(out, k, w), keys(states), values(states)); out)
 _reads!(x::_Needs, names, written) = for n in names
     n in written || push!(x.found, n)
 end

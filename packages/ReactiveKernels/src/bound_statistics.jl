@@ -829,9 +829,7 @@ _ls_missing_fit(S) = :(_ls_unusable_fit($(_ls_fit_type(S)), n))
 _ls_unusable_fit(::Type{_LSStatistics}, n) = _ls_unusable(0, 0, Int[], n)
 _ls_unusable_fit(::Type{_LSMixedStatistics}, n) = _ls_mixed_unusable(n)
 _ls_grouped(S) = !isempty(first(S))
-_ls_index(S) = S[2]
 _ls_terms(S) = S[3]
-_ls_offsets(S) = S[4]
 _ls_integer_checks(S) = length(S) >= 5 ? S[5] : ()
 _ls_inside_slots(S) = length(S) == 6 ? S[6] : ()
 _ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}

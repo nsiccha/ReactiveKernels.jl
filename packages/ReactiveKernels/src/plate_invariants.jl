@@ -33,8 +33,6 @@ struct _HoistedPlateOp{P<:_AuthoredPlateOp}
 end
 
 _is_authored_plate_op(op) = op isa Union{_AuthoredPlateOp,_HoistedPlateOp}
-_unwrap_plate_op(op::_AuthoredPlateOp) = op
-_unwrap_plate_op(op::_HoistedPlateOp) = op.plate
 
 # Proven pure and nonthrowing for the given concrete argument types: safe to
 # reorder across earlier or later per-row computations without altering

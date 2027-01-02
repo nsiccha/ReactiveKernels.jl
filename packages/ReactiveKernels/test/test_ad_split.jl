@@ -6,7 +6,7 @@ const backend = AutoEnzyme(; mode = Enzyme.Reverse)
 # The differentiated body of a large program runs in separately compiled
 # pieces (`ad_split.jl`, snag `rkbrmi-start-up-c31e3789`). A program large
 # enough to split by itself takes minutes to compile, so these tests split
-# small ones by lowering the two sizes (`_with_ad_split`).
+# small ones by lowering the two sizes (`_AD_SPLIT_SIZES_SCOPE`).
 
 # Each predictor has its own design matrix, built from the parameters.
 @kernel predictors(b::Vector{Float64}, x::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
@@ -57,7 +57,7 @@ is_piece(s) = s isa Expr && (s.head === :call ? first(s.args) isa RK._PlateCall 
 pieces(prepared) = count(is_piece, statements(prepared))
 
 prepared_gradient(k, b, sizes; kw...) =
-    RK._with_ad_split(() -> prepare_ad(k, backend, b; active = :b, kw...), sizes...)
+    task_local_storage(() -> prepare_ad(k, backend, b; active = :b, kw...), RK._AD_SPLIT_SIZES_SCOPE, sizes)
 evaluate(prepared, b) = (g = similar(b); (ad_value_and_gradient!(prepared, g, b)[1], g))
 const WHOLE = (typemax(Int), 1)
 const EXT = Base.get_extension(RK, :ReactiveKernelsEnzymeExt)

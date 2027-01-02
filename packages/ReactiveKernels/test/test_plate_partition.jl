@@ -1323,12 +1323,6 @@ _pp_plan_contents(x::Base.Broadcast.Extruded) =
     @test only(ad_hvp(hvp, (direction,), d.u, 3, plans[3])) ≈ only(ad_hvp(plain_hvp, (direction,), d.u, 3))
     @test_throws ArgumentError plate_partition(_pp_subjects, :dens; by = :subject, index = :label,
                                                plan = :label)
-    # Index bookkeeping as against data, nested (a ragged row structure).
-    @test ReactiveKernels._plan_bookkeeping([[1, 2], [3]])
-    @test ReactiveKernels._plan_bookkeeping(Dict(1 => 2:3))
-    @test ReactiveKernels._plan_bookkeeping((1, [2, 3]))
-    @test !ReactiveKernels._plan_bookkeeping([1.0, 2.0])
-    @test !ReactiveKernels._plan_bookkeeping([[1.0]])
     # This plan's row bookkeeping depends only on bound data and the packed
     # layout. Final loop axes no longer pull active values into preparation,
     # so the plan port can also be typed without exemplar values.

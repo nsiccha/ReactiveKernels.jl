@@ -282,7 +282,6 @@ function _kernel_reconstruct(snap::_ChildSnapshot)
                snap.call_signature)
 end
 
-_kernel_snapshot_recipe_count(snap::_ChildSnapshot) = length(snap.recipes)
 _kernel_snapshot_port_names(snap::_ChildSnapshot) = snap.port_order
 
 # --- pure endpoint templates -------------------------------------------------
@@ -1711,20 +1710,6 @@ _kernel_dot_root(x) = (x isa Expr && x.head === :(.)) ? _kernel_dot_root(x.args[
 # Is `place` a property access rooted at `subject` (`subject.f`, `subject.a.b`)?
 _kernel_is_subject_place(place, subject::Symbol) =
     place isa Expr && place.head === :(.) && _kernel_dot_root(place) === subject
-
-# The field DIRECTLY under `subject` in a `subject.a.b` chain (the top owned field
-# = the write/read ROOT): `subject.mom` → `:mom`, `subject.a.b` → `:a`.
-function _kernel_top_field(place, subject::Symbol)
-    node = place
-    while node isa Expr && node.head === :(.)
-        if node.args[1] === subject
-            f = length(node.args) >= 2 ? node.args[2] : nothing
-            return f isa QuoteNode ? f.value : (f isa Symbol ? f : nothing)
-        end
-        node = node.args[1]
-    end
-    nothing
-end
 
 # Does the body mutate a field of `subject` anywhere (through `@.` too)? — the
 # Mode-2 discriminator. Disjoint from stateless recipes (bare-Symbol LHS) and from

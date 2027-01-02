@@ -4370,18 +4370,6 @@ function _cpp_op_call(ctx, op, args)
     _cpp_call(ctx, op, args)
 end
 
-function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal}, args) where {Name,N,Inputs,Primal}
-    names, steps, returned = Primal
-    locals = Dict{Symbol,Any}(_zip(names, args))
-    order = ctx.ownership.views.count
-    child = _cpp_subcontext(ctx; locals)
-    _cpp_cut_steps!(child, steps, rule.primal_ops)
-    value = returned isa Symbol ? child.locals[returned] :
-        _cpp_expr(child, Expr(:tuple, returned...))
-    _cpp_line!(child, "return $(value.code);")
-    _CppValue(_cpp_wrap_array(ctx, child.lines, value.T, value.owned, [value.code], order), value.T, value.owned)
-end
-
 # SpecialFunctions' and LogExpFunctions' scalar functions take any real
 # operand and compute in `float(x)`: `loggamma(3)` is `loggamma(3.0)`. Their
 # translations convert an integer or `Bool` operand as the `float` translation
