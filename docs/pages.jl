@@ -70,7 +70,6 @@ const SITE_PAGES = [
         "Base operations in helpers" => "base-operations.md",
         "Positions and truth values along a dimension" => "reductions-along-a-dimension.md",
         "Base operations in JAX helpers" => "jax-base-operations.md",
-        "Text and rounded numbers in JavaScript" => "javascript-text.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
         "JAX runtime checks without host callbacks" => "jax-runtime-checks.md",
         "JAX plate layouts" => "jax-plate-layouts.md",
