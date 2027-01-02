@@ -5,8 +5,10 @@
 # alone, as `cholesky(Symmetric(S))`, is the same in every pass of the loop and at every
 # call. Each such expression becomes a recipe of its own, which preparation runs once, and
 # the block reads its value. Only what `_partial_split_recipes` would take out of a plain
-# expression is taken out: a call that does more than cheap arithmetic, and no arm of a
-# branch.
+# expression is taken out: a call that does more than cheap arithmetic. An `if` keeps the
+# work of its arms, unless its condition reads bound data alone (`_take_if_parts!`). A statement
+# `y = if n > 0; a = f(q); a * g(n); else … end` is a branch, whose parts are metadata, and an arm
+# of several statements has none there. So it is read as a block too (`_bound_block_branch`).
 #
 # Four things are different from a plain expression:
 # - A loop may have no pass, and a statement ahead may throw. The parts are speculative
@@ -24,6 +26,38 @@
 _is_block(ex) = Meta.isexpr(ex, (:let, :block)) || _has_loop(ex)
 _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head in (:for, :while) || _any_of(_has_loop, ex.args))
+
+# Whether recipe `r` is a branch on bound data alone with an arm of several statements, as
+# `gradient_kernel` writes a value and its slopes. It is asked only where the branch could not
+# be divided, so beside an arm that was, one of several statements keeps its work. A branch
+# with an arm whose plan a block would lose stays a branch (`_branch_plan_stays`). With
+# `on_error = :ignore` the operation is not its source, and the branch stays as written
+# (`_partial_recorded_branch`).
+function _bound_block_branch(r::Recipe, reads::Vector{Bool})
+    branch = getfield(r.op, :f)
+    branch isa _KernelBranch && _is_source(r.op) || return false
+    CI = typeof(branch).parameters[1]
+    !isempty(CI) && _all_of(i -> reads[i], CI) && _has_block_arm(r.source) && !_branch_plan_stays(branch)
+end
+# Whether the plan of an arm of `branch`, at any depth, checks the arguments of a called kernel
+# or holds a plate, a scan or an embedded kernel. Nearly every arm that is one expression has a
+# plan, as `-q`, so that alone does not count.
+Base.@nospecializeinfer function _branch_plan_stays(@nospecialize(branch))
+    branch isa _KernelBranch || return false
+    for field in (:then_spec, :else_spec)
+        spec = getfield(branch, field)
+        spec === nothing && continue
+        p = _plate_arm_plan(spec)
+        isempty(p.checks) && !_branch_spec_has_region(p) || return true
+        _any_of(q -> _plate_branch_operation(q.op) && _branch_plan_stays(getfield(q.op, :f)), p.recipes) && return true
+    end
+    _branch_plan_stays(getfield(branch, :then_arm)) || _branch_plan_stays(getfield(branch, :else_arm))
+end
+function _has_block_arm(ex)
+    ex = _kernel_branch_unwrap(ex)
+    Meta.isexpr(ex, (:if, :elseif), 3) && _any_of(arm -> (arm = _kernel_branch_unwrap(arm);
+        _is_block(arm) || _has_block_arm(arm)), ex.args[2:3])
+end
 
 # The names that `ex` assigns, in any scope of it. `fixed` are those with a declared type,
 # which converts the value.
@@ -45,6 +79,10 @@ _assigned_names(ex) = _assigned_in_block!(Set{Symbol}(), Set{Symbol}(), ex)
 # What leaves an expression, or changes a name, where it is evaluated.
 _tied_to_block(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :local, :global) || _any_of(_tied_to_block, ex.args))
 
+# The conditions on data alone above a place in the block, outermost first: the input or part
+# that holds the answer of each, and whether the place is in the arm where it holds.
+const _DataConditions = Vector{Pair{Symbol,Bool}}
+
 # The parts of recipe `r`. `data` maps a name that stands for data alone to the input or part
 # that holds its value, or to an expression of those that is no part by itself, as `S * 2.0`:
 # it becomes one when a part reads it.
@@ -61,7 +99,13 @@ struct _BlockParts
     # The names of the inputs and then of the nodes; the node of each part's expression.
     names::Vector{Symbol}
     nodes::Vector{Any}
-    found::Dict{_ExactSource,Symbol}
+    found::Dict{_ExactSource,Vector{Symbol}}
+    # Whether an `if` on data alone gives the parts of its arms, the conditions above the
+    # place that is read, those above each part, and the conditions above any part that is read.
+    arms::Bool
+    above::_DataConditions
+    conditions::Dict{Symbol,_DataConditions}
+    needed::Set{Symbol}
     # By a name of its own, the value of each assignment that a name stands for and that is
     # no part, and the names that took a value. The check for writes reads the block with these
     # names in place of the values.
@@ -71,7 +115,9 @@ end
 
 # Whether `ex` computes a value from data alone, which one evaluation can give for all.
 function _reads_data(x::_BlockParts, ex, data)
-    Meta.isexpr(ex, (:call, :ref, :., Symbol("'"))) || return false
+    Meta.isexpr(ex, (:call, :ref, :., Symbol("'"))) && _data_alone(x, ex, data)
+end
+function _data_alone(x::_BlockParts, ex, data)
     _tied_to_block(ex) && return false
     reads = false
     for n in _kernel_collect_symbols!(Set{Symbol}(), ex)
@@ -164,10 +210,21 @@ function _with_data(x::_BlockParts, ex, data)
     Expr(ex.head, args...)
 end
 # The name of the part that computes `source`, an expression of inputs and parts, or `nothing`
-# if it is refused.
-function _new_part!(x::_BlockParts, source)
+# if it is refused. Where a condition excludes a part, binding keeps a placeholder for it. So
+# a place reads a part that is there only if the conditions above that part are above the
+# place too; another place, as the other arm, gets a part of its own. `read`: whether the block
+# reads the part for certain (`_take_if_parts!`).
+function _new_part!(x::_BlockParts, source, read::Bool = true)
+    name = _found_or_new_part!(x, source)
+    read && name !== nothing && union!(x.needed, first.(x.conditions[name]))
+    name
+end
+function _found_or_new_part!(x::_BlockParts, source)
     exact = _ExactSource(source)
-    haskey(x.found, exact) && return x.found[exact]
+    for name in get(x.found, exact, ())
+        above = x.conditions[name]
+        length(above) <= length(x.above) && above == x.above[1:length(above)] && return name
+    end
     key = _part_key(x, source)
     _untyped(key) in x.refused && return nothing
     read = _kernel_collect_symbols!(Set{Symbol}(), source)
@@ -178,9 +235,19 @@ function _new_part!(x::_BlockParts, source)
         isempty(asked) ? source : Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), source, asked...)
     op = _partial_source_op(kernel_sourceop_token(x.recipe.op), Symbol(:_block, length(x.nodes) + 1),
         x.names[inputs], body, x.mod; captures)::_KernelSourceOp
-    push!(x.nodes, (; inputs, native = getfield(op, :f), source = body, key, guards = ()))
-    push!(x.names, _fresh_name(x, _kernel_split_placeholder, length(x.names) + 1))
-    x.found[exact] = last(x.names)
+    push!(x.nodes, (; inputs, native = getfield(op, :f), source = body, key,
+        guards = Any[(; inputs = [findfirst(==(n), x.names)::Int], condition = identity, taken) for (n, taken) in x.above]))
+    name = _fresh_name(x, _kernel_split_placeholder, length(x.names) + 1)
+    push!(x.names, name)
+    x.conditions[name] = copy(x.above)
+    push!(get!(Vector{Symbol}, x.found, exact), name)
+    name
+end
+# Undo the last part, of `source`, that nothing reads.
+function _drop_last_part!(x::_BlockParts, source)
+    pop!(x.nodes)
+    pop!(x.found[_ExactSource(source)])
+    delete!(x.conditions, pop!(x.names))
 end
 function _fresh_name(x::_BlockParts, spelled, k)
     while spelled(k) in x.names || spelled(k) in x.assigned
@@ -188,8 +255,15 @@ function _fresh_name(x::_BlockParts, spelled, k)
     end
     spelled(k)
 end
-# The same for the same expression of the inputs, however the parts are numbered.
-_part_key(x::_BlockParts, source) = (x.recipe.id, :block, _exact_hash(_numbered(x, source), zero(UInt)))
+# The same for the same expression of the inputs below the same conditions, however the parts
+# are numbered.
+function _part_key(x::_BlockParts, source)
+    h = zero(UInt)
+    for (name, taken) in x.above
+        h = hash(taken, _exact_hash(_numbered(x, name), h))
+    end
+    (x.recipe.id, :block, _exact_hash(_numbered(x, source), h))
+end
 function _numbered(x::_BlockParts, ex)
     ex isa Expr && return Expr(ex.head, Any[_numbered(x, a) for a in ex.args]...)
     k = ex isa Symbol ? something(findfirst(==(ex), x.names), 0) - length(x.recipe.inputs) : 0
@@ -207,7 +281,7 @@ _is_lazy(ex) = Meta.isexpr(ex, Symbol("'")) || Meta.isexpr(ex, :., 2) && ex.args
 
 # The name of the part that computes `ex`, or `nothing` where it is none.
 function _part_name!(x::_BlockParts, ex, data)
-    _reads_data(x, ex, data) && !_is_lazy(ex) || return nothing
+    _reads_data(x, ex, data) && !_is_lazy(ex) && !_loop_row_count(ex) || return nothing
     _kernel_split_worthwhile(ex) || _kernel_split_matrix_work(ex) || return nothing
     source = _with_data(x, ex, data)
     source === nothing ? nothing : _new_part!(x, source)
@@ -253,10 +327,7 @@ function _take_block_parts!(x::_BlockParts, ex, data)
         ranges = head === :while ? _take_inner_parts!(x, args[1], data) : _take_iterated_parts!(x, args[1], data)
         return Expr(head, ranges, _take_inner_parts!(x, args[2], data))
     elseif head in (:if, :elseif) && !isempty(args)
-        # An arm keeps its own work.
-        condition = _take_inner_parts!(x, args[1], data)
-        _forget!(data, ex)
-        return Expr(head, condition, args[2:end]...)
+        return _take_if_parts!(x, ex, data, true)
     elseif head === :local
         foreach(a -> a isa Symbol && delete!(data, a), args)
         return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? _take_block_parts!(x, a, data) : a for a in args]...)
@@ -274,9 +345,60 @@ end
 _take_value_parts!(x::_BlockParts, ex, data) = (_forget!(data, ex); _take_parts!(x, ex, data))
 # A call whose value nobody takes, such as a check, stays: its part would never be read.
 function _take_statement_parts!(x::_BlockParts, ex, data, last::Bool)
+    !last && Meta.isexpr(ex, :if) && return _take_if_parts!(x, ex, data, false)
     (last || _is_statement(ex)) && return _take_block_parts!(x, ex, data)
     _forget!(data, ex)
     ex
+end
+# An `if`. An arm keeps its own work where the outermost condition reads a live value: the call
+# alone knows whether it gets there. Where that condition reads data alone, it is a part itself,
+# and binding computes the parts of an arm only if it admits the arm. The block reads the same
+# answer, so it only takes an arm that binding admitted, and serves other data too. A condition
+# further in that reads data alone joins it, and a live one changes nothing. One that threw at
+# binding counts as live. If no part needs the answer, the `if` asks itself, as before. `used`:
+# whether anything takes the value.
+function _take_if_parts!(x::_BlockParts, ex, data, used::Bool)
+    test, before = ex.args[1], copy(data)
+    condition = _take_inner_parts!(x, test, data)
+    source, count = x.arms ? _data_condition(x, test, condition, before) : nothing, length(x.nodes)
+    known = source isa Expr ? _new_part!(x, source, false) : source
+    if known === nothing && isempty(x.above)
+        _forget!(data, ex)
+        return Expr(ex.head, condition, ex.args[2:end]...)
+    end
+    arms = Any[]
+    for (k, arm) in enumerate(@view ex.args[2:end])
+        known === nothing || push!(x.above, known => (k == 1))
+        push!(arms, _take_arm_parts!(x, arm, copy(data), used))
+        known === nothing || pop!(x.above)
+    end
+    if source isa Expr && known isa Symbol && known in x.needed
+        condition = known
+        union!(x.needed, first.(x.conditions[known]))
+    elseif known !== nothing && source isa Expr && length(x.nodes) > count
+        # Not where the condition threw at binding: it has no part then.
+        _drop_last_part!(x, source)
+    end
+    _forget!(data, ex)
+    Expr(ex.head, condition, arms...)
+end
+function _take_arm_parts!(x::_BlockParts, arm, data, used::Bool)
+    Meta.isexpr(arm, :elseif) && return _take_if_parts!(x, arm, data, used)
+    Meta.isexpr(arm, :block) || return _take_statement_parts!(x, arm, data, used)
+    Expr(:block, Any[_take_statement_parts!(x, a, data, used && k == length(arm.args))
+        for (k, a) in enumerate(arm.args)]...)
+end
+# The condition `test` in terms of inputs and parts if it reads data alone, or `nothing`.
+# `condition` is `test` with its parts taken out. What a name of the block stands for there
+# takes its place, as `n - 1` for `m` in `m = n - 1; if m > 0`. One that cannot be written so
+# counts as live.
+function _data_condition(x::_BlockParts, test, condition, data)
+    test = _kernel_branch_unwrap(test)
+    alone = test isa Symbol ? haskey(data, test) :
+        Meta.isexpr(test, (:call, :ref, :., Symbol("'"), :comparison, :&&, :||)) && _data_alone(x, test, data)
+    alone || return nothing
+    source = _expression_of(_kernel_branch_unwrap(condition), data)
+    source isa Expr || _symbol_in(source, x.names) ? source : nothing
 end
 _is_statement(ex) = Meta.isexpr(ex, (:block, :(=), :let, :for, :while, :if, :local)) ||
     ex isa Expr && (_write_updating(ex.head) || _write_dotted(ex.head))
@@ -288,7 +410,11 @@ function _take_inner_parts!(x::_BlockParts, ex, data)
 end
 function _take_iterated_parts!(x::_BlockParts, ex, data)
     Meta.isexpr(ex, :block) && return Expr(:block, Any[_take_iterated_parts!(x, a, data) for a in ex.args]...)
-    Meta.isexpr(ex, :(=), 2) ? Expr(:(=), ex.args[1], _take_parts!(x, ex.args[2], data)) : ex
+    Meta.isexpr(ex, :(=), 2) || return ex
+    index, range = ex.args
+    # A loop with a table checks the current range against the one it had at binding.
+    Meta.isexpr(range, :call) && range.args[1] === GlobalRef(@__MODULE__, :_loop_rows) && return ex
+    Expr(:(=), index, _take_parts!(x, range, data))
 end
 # Note what `lhs` stands for after `lhs = rhs`, whose parts are taken out in `value`.
 function _assign_data!(x::_BlockParts, data, lhs, rhs, value)
@@ -329,9 +455,16 @@ _expression_size(ex) = ex isa Expr ? 1 + sum(_expression_size, ex.args; init = 0
 
 # Recipe `r`, a block, with its parts that read bound data alone as nodes of their own,
 # as `_partial_speculate_recipe` gives those of a branch, or `nothing`.
-function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
-    r.op isa _KernelSourceOp && _is_block(r.source) && any(reads) || return nothing
+# With `bound_arms`, also the parts in the arms of an `if` on bound data, whose conditions
+# run first.
+function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_arms::Bool = false)
+    r.op isa _KernelSourceOp && any(reads) || return nothing
     record = getfield(r.op, :f)
+    if bound_arms && _bound_block_branch(r, reads)
+        record = _source_record(record)
+    elseif !_is_block(r.source)
+        return nothing
+    end
     record isa _KernelSource && _source_native(record) === nothing || return nothing
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) && allunique(names) || return nothing
@@ -342,10 +475,13 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
     memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), _items(r.inputs))
     fixed = Set{Symbol}()
     assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
-    count, refused = length(names), Set{Any}(refused)
+    # A scan can supply a Set with unknown element type. Copy it at run time so
+    # additions to iterate(::KeySet) cannot invalidate the whole binding pass.
+    count, refused = length(names), _runtime_call(Set{Any}, refused)::Set{Any}
     while true
         x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
-            Dict{_ExactSource,Symbol}(), Dict{Symbol,Any}(), Dict{Symbol,Set{Symbol}}())
+            Dict{_ExactSource,Vector{Symbol}}(), bound_arms, _DataConditions(), Dict{Symbol,_DataConditions}(), Set{Symbol}(),
+            Dict{Symbol,Any}(), Dict{Symbol,Set{Symbol}}())
         data = Dict{Symbol,Any}(n => n for (n, bound) in zip(names, reads) if bound && !(n in fixed))
         source = _take_block_parts!(x, whole, data)
         isempty(x.nodes) && return nothing
@@ -363,6 +499,12 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
         given = Int[findfirst(==(n), x.names)::Int - count
                     for n in _shared_names(source, x.names, _part_types(r, x), mod, captures, memo)]
         filter!(>(0), given)
+        # One from an arm stays there: a copy of the block's value would cost the other arm too.
+        inside = filter(k -> !isempty(x.nodes[k].guards), given)
+        if !isempty(inside)
+            foreach(k -> push!(refused, _untyped(x.nodes[k].key)), inside)
+            continue
+        end
         if !isempty(given)
             if _numeric_array(_promote_op(r.op, map(valtype, r.inputs)...))
                 source = _with_own_value(source)
@@ -375,7 +517,12 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
         positions = Int[i for i in eachindex(x.names) if x.names[i] in read]
         op = _partial_source_op(kernel_sourceop_token(r.op), :_blocked, x.names[positions], source, mod;
             form = kernel_sourceop_form(r.op), captures)
-        return op === nothing ? nothing : (; x.nodes, op, source, positions)
+        op === nothing && return nothing
+        # With `on_error = :ignore`, `r.op` is a twin without the throws that its source still
+        # has, and has no twin itself. So the new operation is the one without them.
+        getfield(r.op, :ignored_throws) === nothing && get(task_local_storage(), _INLINE_SOURCES_OFF, false) &&
+            (op = getfield(op, :ignored_throws))
+        return (; x.nodes, op, source, positions, guards_first = bound_arms)
     end
 end
 # `source` with a copy of its value.
@@ -475,6 +622,47 @@ function _given_values(p::Plan, values, recipes)
     given
 end
 
+# The entry of a called kernel, `identity` of its result (`_partial_call_marks!`), where the
+# arguments are bound data too: it checks them first. The plan around a scan has no check of
+# a call in the step. One that throws goes back into the step, as any part does, and the step
+# checks there: a scan without a step does not throw.
+struct _CheckedEntry{F}
+    check::F
+end
+@inline (op::_CheckedEntry)(result, arguments::Vararg{Any,N}) where {N} =
+    (_input_check(op.check, arguments...); result)
+_calls_others(op::_CheckedEntry, source) = false
+# The calls of `p` that are checked, by their entry. The declared types can prove a call,
+# which then has no check.
+function _checked_calls(p::Plan)
+    g = p.graph
+    _dict_from(Dict{ValueId,InputCheck}, (canon_id(g, c.input) => c for c in p.checks
+        if c.f isa _AuthoredCallCheck && !_call_check_proven(g, InputCheck[c], 1, Dict(), (true,))))
+end
+# The recipes that are the entry of such a call ahead of one of its arguments.
+function _early_entries(p::Plan, calls)
+    isempty(calls) && return Int[]
+    id(v) = canon_id(p.graph, v.id)
+    last = _dict_from(Dict{ValueId,Int}, (id(v) => k for (k, q) in enumerate(p.recipes) for v in q.outputs))
+    Int[q.id for (k, q) in enumerate(p.recipes) if q.op === identity && haskey(calls, id(only(q.outputs))) &&
+        _any_of(a -> a isa Value && get(last, id(a), 0) > k, calls[id(only(q.outputs))].args)]
+end
+# The recipes `prefix` of the plan `p`, which read `data` alone, with such entries of `calls`.
+function _checked_entries(p::Plan, prefix::Vector{Recipe}, data::Set{ValueId}, calls)
+    isempty(calls) && return prefix
+    g = p.graph
+    known = copy(data)
+    map(prefix) do q
+        id = canon_id(g, only(q.outputs).id)
+        c = q.op === identity ? get(calls, id, nothing) : nothing
+        checked = c !== nothing && _check_given(g, c, known)
+        push!(known, id)
+        checked || return q
+        Recipe(q.id, (q.inputs..., c.args...), q.outputs, _CheckedEntry(_program_check(c.f)),
+               q.cost, nothing, false, _NoKernelSource())
+    end
+end
+
 # The step of the scan `r` without its work on bound data: the recipes to run before it
 # (`selected`) with their refusal keys, the values it reads of them (`frontier`) and the
 # scan over what is left (`op`). `nothing` where a step has no such work, and for a step
@@ -501,9 +689,16 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
         if key isa Tuple && length(key) == 3 && key[1] === :scan_node && key[2] === r.id))::Set
     inner, speculative = _partial_speculate_recipes(inner, data, excluded, readable, nodes; blocks = true)
     union!(excluded, (q.id for q in inner.recipes if kept(q)))
-    prefix, residual, owned = _partial_split(inner, data, excluded)
-    frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
-                      _partial_constants(inner, owned, residual))
+    calls = _checked_calls(inner)
+    union!(excluded, _early_entries(inner, calls))
+    function divided()
+        prefix, residual, owned = _partial_split(inner, data, excluded)
+        # A call with an argument of the step's own is checked there.
+        _partial_call_marks!(inner, prefix, residual, owned)
+        prefix, residual, filter(v -> !(canon_id(inner.graph, v.id) in data),
+                                 _partial_constants(inner, owned, residual))
+    end
+    prefix, residual, frontier = divided()
     # A value whose storage the step's output may hold stays in the step.
     while !isempty(frontier)
         given = _given_values(inner, frontier, residual)
@@ -511,12 +706,10 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
         for q in prefix
             canon_id(inner.graph, only(q.outputs).id) in given && push!(excluded, q.id)
         end
-        prefix, residual, owned = _partial_split(inner, data, excluded)
-        frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
-                          _partial_constants(inner, owned, residual))
+        prefix, residual, frontier = divided()
     end
     isempty(frontier) && return nothing
-    selected = _partial_frontier_prefix(inner, prefix, frontier)
+    selected = _partial_frontier_prefix(inner, _checked_entries(inner, prefix, data, calls), frontier)
     n, history = length(step.have), _scan_has_history(op)
     have = vcat(inner.have[1:n-history], frontier, inner.have[n-history+1:end])
     kernel = _as_inner_program(_position_cell_kernel, _partial_subplan(inner, have, inner.want, residual), readable)

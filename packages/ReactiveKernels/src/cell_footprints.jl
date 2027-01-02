@@ -32,7 +32,7 @@ function _footprint_access(r::Recipe; typed::Bool = true, checked::Bool = false)
     length(r.outputs) == 1 && !r.effectful || return nothing
     analyzed = _cell_native(r)
     if analyzed === nothing
-        r.op in (Base.view, Base.getindex) || return nothing
+        _identical_in(r.op, (Base.view, Base.getindex)) || return nothing
         params = [gensym(:index_arg) for _ in r.inputs]
         native = Expr(:call, QuoteNode(r.op), params...)
         f = r.op

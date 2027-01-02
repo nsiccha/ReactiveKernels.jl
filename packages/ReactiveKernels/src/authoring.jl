@@ -650,6 +650,14 @@ function _kernel_operation_identity(recipe::Recipe)
     call_identity === nothing ? op : getfield(call_identity, 1)
 end
 
+# The callable of an exact call or a raw operation in a key that graph assembly
+# makes. Julia compares this struct by `===` and hashes it by `objectid`. The
+# callable itself would be asked by its author's `==` and `hash`, and two that
+# call themselves equal can still compute different values.
+struct _ByIdentity
+    value::Any
+end
+
 # Provenance CSE key assigned when a child recipe is cloned into a parent
 # graph (nested-spec splice and merge/compose). An explicit `cse_key` always
 # wins and effectful recipes keep `nothing` (`add!` never CSE-merges those).
@@ -658,10 +666,10 @@ end
 # (`_KernelProvenanceKey`), except exact calls retained through lowering.
 # Those calls, like raw operations, key on callable identity, cost and output
 # types, and on the lowering mode (whether the recipe is pure).
-# Every other operation keys on
-# `(op, cost, output types)` so that repeated splices of the same pure call
-# merge instead of manufacturing one alternative producer per call site (the
-# planner's exact search is exponential in the number of such producers).
+# Every other operation keys on `(op, cost, output types)`, the operation by
+# identity (`_ByIdentity`), so that repeated splices of the same pure call merge
+# instead of manufacturing one alternative producer per call site (the planner's
+# exact search is exponential in the number of such producers).
 # Cost rides along so a cheaper spelling still wins the plan instead of being
 # absorbed by an earlier expensive one; output types ride along so a
 # narrower/wider redeclaration never aliases (which `add!` would reject).
@@ -674,10 +682,10 @@ function _kernel_provenance_key(recipe::Recipe)
         call_identity === nothing &&
             return _KernelProvenanceKey(_kernel_source_token(op),
                                         _kernel_provenance_captures(op))
-        return (:kernel_lowered_call, call_identity, recipe.cost,
+        return (:kernel_lowered_call, _ByIdentity(call_identity), recipe.cost,
                 map(valtype, recipe.outputs))
     end
-    (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
+    (:kernel_plain_op, _ByIdentity(op), recipe.cost, map(valtype, recipe.outputs))
 end
 
 # The key of one of the two identity recipes around a guarded call's private
@@ -2293,8 +2301,10 @@ Base.@nospecializeinfer function _kernel_endpoint_source_module(@nospecialize(op
 end
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranch)) =
     _kernel_endpoint_source_module(getfield(op, :call))
-# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored parts
-# (the condition, like each arm, a closure of the source) name the module.
+# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored condition,
+# a closure of the source, names the module. Not so where the branch reads the
+# condition's answer from binding (`_partial_hold_conditions!`): the condition is
+# `identity` then, and only the operation around the branch knows the module.
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranchCall)) =
     _kernel_endpoint_source_module(getfield(op, :condition))
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =
@@ -3112,7 +3122,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # cell and lift their recipes outside the region that supplies the inputs.
     if ex.head === :do && length(ex.args) == 2
         call = ex.args[1]
-        if _kernel_call_binding(mod, call, locals) in (plate, scan)
+        if _identical_in(_kernel_call_binding(mod, call, locals), (plate, scan))
             return ex, nothing
         end
         # A child with a `do` block is applied, prepared once, on a straight line
@@ -8854,7 +8864,9 @@ each named HAVE port is fixed to the supplied value, the data-only subgraph
 reachable from only those ports executes once here, and the returned kernel is
 positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
-unbound default-boundary preparations.
+unbound default-boundary preparations. Do not change a bound array afterwards:
+the kernel may keep what it computed from the old values. Bind the new values
+with another `prepare`.
 
 Names that alias one graph value may all be bound when their supplied values
 have the same type and are `isequal`; the value is bound once. Conflicting

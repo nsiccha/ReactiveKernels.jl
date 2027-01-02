@@ -354,7 +354,7 @@ function _cell_elementwise_arithmetic(f, args)
         Number in kinds && _native_mul_forwards(types) || return nothing
         f = Base.:*
     end
-    if f in (Base.:-, Base.:+) && kinds == (AbstractArray,)
+    if _identical_in(f, (Base.:-, Base.:+)) && kinds == (AbstractArray,)
         standards = f === Base.:- ? (_method_of(-, Tuple{AbstractArray}),) :
             (_method_of(+, Tuple{AbstractArray{<:Number}}), _method_of(+, Tuple{Array}))
         _unique_method(f, types) in standards || return nothing

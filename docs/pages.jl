@@ -7,6 +7,7 @@ const SITE_PAGES = [
         "Merged kernels" => "merging.md",
         "Undefined names" => "undefined-names.md",
         "Bound data" => "bound-data.md",
+        "Loops and branches over bound data" => "bound-loops-and-branches.md",
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",

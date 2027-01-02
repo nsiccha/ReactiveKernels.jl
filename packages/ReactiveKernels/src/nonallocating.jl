@@ -209,7 +209,7 @@ function _nonalloc_broadcast_constants(ex)
     args = Any[_nonalloc_broadcast_constants(a) for a in ex.args]
     if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
        isdefined(args[1].mod, args[1].name) &&
-       getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+       _identical_in(getglobal(args[1].mod, args[1].name), (Base.Broadcast.broadcasted, _native_broadcasted))
         power = length(args) > 1 &&
             args[2] in (GlobalRef(Base, :literal_pow), GlobalRef(@__MODULE__, :_rk_pow_of))
         for i in 3:length(args)
@@ -2892,7 +2892,7 @@ function _traced_update_expr(ex, mod, bindings, target,
         any(isnothing, args) && return nothing
         # logcosh is scalar math too: retaining its stable library call must
         # not prevent a traced update from reusing its owned destination.
-        if !(f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh)
+        if !(_identical_in(f, _TRACED_UPDATE_CALLS) || f === LogExpFunctions.logcosh)
             call = Expr(:call, ref, args...)
             push!(calls, call)
             return call
@@ -5918,7 +5918,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     if node.head === :call && length(node.args) >= 2
         fn = _cell_array_function(node.args[1])
         if length(node.args) == 2 && named(node.args[2]) &&
-                (fn in (size, axes, length, ndims, eltype, firstindex, lastindex, typeof) ||
+                (_identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)) ||
                  fn === _authored_plate_is_axis || fn === _plate_unconditional_root)
             return 0
         end
@@ -6929,12 +6929,23 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
 const _LazyArray = Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose,AbstractRange}
 
 # A typed local of the program's own block that holds an `Array` and is assigned
-# a lazy array: Julia's assignment makes a new `Array` at every call. The copy
-# goes into the buffer of a step instead. Other conversions stay as they are:
-# those of the entries, and those that a package's array defines itself.
+# another one: Julia's assignment makes a new `Array` at every call. The copy goes
+# into the buffer of a step instead, for
+# - a lazy array with the same entries;
+# - an `Array` of another float type, `p::Vector{Float32} = x + w`. The step that
+#   computes `x + w` then has a name of its own, and the conversion of its entries
+#   is a broadcast, which joins a loop as any other does (`_nonalloc_joined_loops!`).
+#   A dotted `x .* w .+ 1` that no step has stored is converted in the same broadcast.
+# Other conversions stay as they are: of other entries, which may throw, and those
+# that a package's array defines itself.
 function _nonalloc_convert_declared!(prog, types, constants, body)
     declared = _nonalloc_typed_locals(body)
-    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) || return body
+    # The declaration of a broadcast is spelled out where it is assigned, and its local has
+    # no type any more (`_lower_cell_arrays_native`, `_nonalloc_declared_broadcast!`).
+    as = GlobalRef(@__MODULE__, :_cell_array_as)
+    spelled(value) = Meta.isexpr(value, :call, 3) && first(value.args) == as
+    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) ||
+        any(st -> Meta.isexpr(st, :(=), 2) && spelled(st.args[2]), body.args) || return body
     definitions = _nonalloc_table_definitions(body)
     assigned = Dict{Symbol,Int}()
     _index_run_visit(body) do ex
@@ -6945,18 +6956,60 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
             name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
         end
     end
-    for (i, st) in pairs(body.args)
-        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol && Meta.isexpr(st.args[2], :call) || continue
-        name = st.args[1]::Symbol
-        _symbol_haskey(declared, name) && get(assigned, name, 0) == 1 || continue
-        D = last(declared[name])
-        D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) || continue
-        T = _nonalloc_static_type(st.args[2], types, definitions, constants, prog.ops)
-        T isa DataType && isconcretetype(T) && T <: _LazyArray &&
-            eltype(T) === eltype(D) && ndims(T) == ndims(D) || continue
-        body.args[i] = Expr(:(=), name,
-            _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), st.args[2]))
+    # A step's value has the type of its buffer, also where the step has a name of its own.
+    function value_type(x)
+        call = x isa Symbol ? get(definitions, x, nothing) : x
+        j = call isa Expr ? _nonalloc_step_index(call, length(prog.ops)) : nothing
+        T = j !== nothing && prog.caches[j] isa Base.RefValue ? _nonalloc_slot_value(eltype(prog.caches[j])) :
+            _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+        x isa Symbol ? _nonalloc_local_type(prog, x, T) : T
     end
+    statements = Any[]
+    assign!(name, value) = push!(statements, Expr(:(=), name, value))
+    counts = _program_symbol_counts(body; declarations = false)
+    # The broadcast `bc` of the statement before, `value = _cell_array_broadcast(bc)`, which
+    # goes if nothing but the declaration reads `value`.
+    function lazy!(value)
+        before = isempty(statements) ? nothing : last(statements)
+        value isa Symbol && Meta.isexpr(before, :(=), 2) && first(before.args) === value &&
+            counts[value] == 2 && Meta.isexpr(before.args[2], :call, 2) &&
+            first(before.args[2].args) == GlobalRef(@__MODULE__, :_cell_array_broadcast) || return nothing
+        last(pop!(statements).args[2].args)
+    end
+    for st in body.args
+        target, value = Meta.isexpr(st, :(=), 2) ? st.args : (nothing, nothing)
+        D = nothing
+        named = spelled(value)
+        if target isa Symbol && get(assigned, target, 0) == 1
+            D = named ? value.args[2] : _symbol_haskey(declared, target) ? last(declared[target]) : nothing
+        end
+        named && (value = last(value.args))
+        T = D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) &&
+            (value isa Symbol || Meta.isexpr(value, :call)) ? value_type(value) : nothing
+        if !(T isa DataType && isconcretetype(T) && T <: AbstractArray && ndims(T) == ndims(D))
+            push!(statements, st)
+        elseif T <: _LazyArray && eltype(T) === eltype(D) && value isa Expr && !named
+            assign!(target, _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), value))
+        elseif T <: Union{Array{<:Base.IEEEFloat},_CellBroadcast{<:Base.IEEEFloat}} &&
+                D <: Array{<:Base.IEEEFloat} && eltype(T) !== eltype(D) && ndims(D) > 0
+            if T <: _CellBroadcast
+                # The broadcast was not stored: its entries are converted where they are computed.
+                bc = named && !_nonalloc_wide_type(T.parameters[3]) ? lazy!(value) : nothing
+                bc === nothing && (push!(statements, st); continue)
+                value = bc
+            elseif value isa Expr
+                computed = gensym(:declared_value)
+                types[computed] = T
+                assign!(computed, value)
+                value = computed
+            end
+            entries = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), GlobalRef(Core, nameof(eltype(D))), value)
+            assign!(target, _step_call(_step!(prog, _MaterializeStep(), _nonalloc_slot(D)), entries))
+        else
+            push!(statements, st)
+        end
+    end
+    copy!(body.args, statements)
     body
 end
 
