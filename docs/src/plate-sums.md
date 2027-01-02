@@ -13,3 +13,13 @@ in every row, the total loses digits that a loop over the rows keeps. For
 65,536 rows of `y = 2 + 2.0^-46` with `m = 1` and `b = 1.3 * 2.0^30`, the sum of
 `abs(y - m) * b - b` is 1.3. The loop over the rows gives 1.297 and the
 prepared kernel 0.078. `prepare(spec; simplify = false)` keeps the loop.
+
+Factoring keeps integer data in the rows when moving a factor would introduce
+an integer square or sum. Fixed-point numbers and large integer literals
+can still wrap in a different place. The kernel checks the finished shared
+factor. At extreme scales an intermediate product or power can overflow or
+lose precision, changing the total or its gradient.
+Use `prepare(spec; simplify = false)` to keep the arithmetic in the rows.
+
+Check inputs before calling the kernel. A factored cell can skip a line
+such as `t = sqrt(y)` when it does not use `t`, even when `y` is negative.

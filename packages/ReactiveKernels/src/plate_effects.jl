@@ -288,39 +288,21 @@ end
     _plate_hoist_guard(condition, cell, args...)
     true
 end
-# Whether a summed plate may take what its cells share out of the sum
-# (`summed_plate_factors.jl`) for the types its operands have: whether no value
-# of the tuples that `operations` and `leaving` return can be a whole number, or
-# one that is a whole number inside, as fixed-point and rational numbers are.
-# Their sums and products wrap around or throw, so taking a part out of one gives
-# another number, or an error of its own. The programs are read by inference and
-# never run.
-#
-# A number type of a package is asked itself: whether its largest value is finite,
-# as that of a fixed-point number is and that of a dual number is not. A type that
-# has no `typemax` leaves the cell. That is wrong for one that is whole inside,
-# such as a quaternion of `Int8`.
-_stops_somewhere(::Type{T}) where {T} = Val(isfinite(typemax(T)))
-function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
+# Inference sees both the operations the cell wrote and those factoring
+# would create. Keep integer arithmetic in the row, including the integers
+# inside built-in arrays, complex numbers and rationals.
+function _may_be_whole(@nospecialize(T))
     T === Union{} && return false
-    T isa Union && return _may_be_whole(T.a, world, findings) || _may_be_whole(T.b, world, findings)
+    T isa Union && return _may_be_whole(T.a) || _may_be_whole(T.b)
     typeintersect(T, Integer) === Union{} || return true
     T <: AbstractFloat && return false
     isconcretetype(T) || return true
-    T <: Union{Complex,Rational} && return _may_be_whole(T.parameters[1], world, findings)
-    T <: AbstractArray && return _may_be_whole(eltype(T), world, findings)
+    T <: Union{Complex,Rational} && return _may_be_whole(T.parameters[1])
+    T <: AbstractArray && return _may_be_whole(eltype(T))
     # The `^` and `Val(2)` of a `literal_pow` do not move.
     T <: Union{Function,Val} && return false
     # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
-    T <: Number || return true
-    # `Core.Typeof(T)` and not `Type{T}`, which from Julia 1.14 on is no single type that a
-    # call dispatches on: the question stayed without an answer.
-    ask(f) = _plate_condition_effects(Tuple{typeof(f),Core.Typeof(T)}, world; findings, allow_type = true)
-    largest = ask(typemax)
-    (largest === nothing || largest.return_type === Union{}) && return false
-    answer = ask(_stops_somewhere)
-    answer === nothing && return true
-    answer.return_type !== Val{false}
+    !(T <: Number)
 end
 function _plate_moves_no_whole_generator(world::UInt, source, self, operations, leaving, args)
     @nospecialize
@@ -330,7 +312,7 @@ function _plate_moves_no_whole_generator(world::UInt, source, self, operations, 
     none_whole = _all_of(programs) do found
         T = found === nothing ? Any : found.return_type
         T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
-            !_any_of(P -> _may_be_whole(P, world, findings), T.parameters)
+            !_any_of(_may_be_whole, T.parameters)
     end
     _plate_effects_answer(source, (:operations, :leaving, :args), findings, none_whole)
 end

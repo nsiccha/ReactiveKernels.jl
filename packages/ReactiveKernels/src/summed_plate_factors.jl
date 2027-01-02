@@ -71,17 +71,15 @@
 # The runtime checks cover these cases:
 # - a shared factor that reads a value (`-0.5 * inv(scale)^2`) is computed once
 #   and used only while it is a normal number, so a scale below about 1e-154
-#   or above about 1e154 runs the plate's own loop. So must be each value multiplied
-#   into it and each product and power on the way: `c * (inv(b) * inv(b))` can be a
-#   normal number where `inv(b) * inv(b)` has lost its digits;
+#   or above about 1e154 runs the plate's own loop. The check is on the
+#   finished factor. Intermediate products and powers can lose precision.
 # - such a factor multiplies a part the cell did not compute
 #   (`(x - location)^2` where the cell squared `z`), which can overflow where
 #   the cell does not (a residual above about 1e154), so the partial sum and
 #   then the factored total are kept only when finite, and the plate's own
-#   loop runs otherwise. A discarded factored loop is still differentiated,
-#   with a zero adjoint: each check comes before anything multiplies the value
-#   it checks, so that zero never meets an infinite operand and the shared
-#   values' derivatives stay those of the plate's own loop;
+#   loop runs otherwise. Check the partial before multiplying by the factor
+#   so the derivative of a discarded product never multiplies zero by an
+#   infinite partial.
 # - an extracted square must also retain its precision. Its term, factor and
 #   sum use the same floating type, and its mean unscaled square must be
 #   normal; otherwise the plate's own quotient is squared instead. The mean
@@ -107,13 +105,12 @@
 # density is -Inf in both and the scale's derivative NaN here, -n/scale (of
 # the wrong sign) in the plate's own loop.
 #
-# Shared values are evaluated only where every cell would evaluate them (the
-# plate is not empty, and they are not inside a branch a cell decides), so no
-# exception moves; a cell's read of its own argument at its index is pure and
-# in bounds, and is read once at the start of the cell. The pass runs with the
-# stable rewrites (`simplify`, on by default; `simplify = false` keeps the
-# literal loop), and not under the opt-in generated plate reverse
-# (`plate_reverse.jl`), which differentiates the plate's own loop.
+# Shared values are evaluated only for nonempty plates and outside branches
+# decided by individual cells. A cell reads each argument once at its index.
+# An unread assignment can disappear even if it would throw. Explicit
+# `ifelse` calls still evaluate both arms. `simplify = false` keeps the loop.
+# With the opt-in plate reverse, the primal keeps its factored sum and the
+# generated reverse differentiates the original loop (`_pr_factored_source`).
 #
 # How. This is a pass over the lowered body, before the index runs
 # (`index_runs.jl`), which then group the factored loop's cells as they would
@@ -181,9 +178,6 @@ mutable struct _SPFCtx
     parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
     factors::Vector{Pair{Any,Symbol}}  # a factor an addition folds into the cell => its local
     held::Vector{Any}              # a cell's own condition under which it selects a shared value
-    # Each read of a name through its term: the name, the term, and `guarded` there.
-    seen::Vector{Tuple{Symbol,_SPFTerm,Int}}
-    lines::Int                     # lines kept in front of a value under a condition, to name them
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -260,11 +254,7 @@ end
 # The term of expression `e`, its names read through `env`.
 function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
     if e isa Symbol
-        if haskey(env, e)
-            term = env[e]
-            push!(ctx.seen, (e, term, ctx.guarded))
-            return term
-        end
+        haskey(env, e) && return env[e]
         e === ctx.index && return _spf_cell(e)
         e in ctx.percell && throw(_SPFAbort())
         return _spf_shared(e)
@@ -285,16 +275,13 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         # it reads the new value in the cells that ran the block, and `env`
         # would still hold the old one. Such a cell keeps its own loop.
         inner = length(statements) == 1 ? env : copy(env)
-        lines = Tuple{Symbol,_SPFTerm,Int}[]
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
             name = s.args[1]::Symbol
             haskey(env, name) && throw(_SPFAbort())
-            term = _spf_term(s.args[2], inner, ctx)
-            inner[name] = term
-            push!(lines, (name, term, length(ctx.seen)))
+            inner[name] = _spf_term(s.args[2], inner, ctx)
         end
-        return _spf_with_lines(_spf_term(statements[end], inner, ctx), lines, ctx)
+        return _spf_term(statements[end], inner, ctx)
     elseif head === :let
         return _spf_let(e, env, ctx)
     elseif head === :&& || head === :||
@@ -423,9 +410,9 @@ end
 # What reading a term adds to the context, to be undone when the reading is
 # not taken.
 _spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
-    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen))
+    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held))
 function _spf_restore!(ctx::_SPFCtx, state)
-    atoms, reads, effects, guarded, parts, factors, held, seen = state
+    atoms, reads, effects, guarded, parts, factors, held = state
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -433,7 +420,6 @@ function _spf_restore!(ctx::_SPFCtx, state)
     resize!(ctx.parts, parts)
     resize!(ctx.factors, factors)
     resize!(ctx.held, held)
-    resize!(ctx.seen, seen)
     ctx
 end
 
@@ -548,56 +534,11 @@ function _spf_let(e::Expr, env, ctx)
     list = Meta.isexpr(bindings, :block) ? Any[b for b in bindings.args if !(b isa LineNumberNode)] :
         Any[bindings]
     inner = copy(env)
-    lines = Tuple{Symbol,_SPFTerm,Int}[]
     for b in list
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || throw(_SPFAbort())
-        term = _spf_term(b.args[2], inner, ctx)
-        # A name in a context that is not algebra reads its value as written.
-        inner[b.args[1]] = term
-        push!(lines, (b.args[1], term, length(ctx.seen)))
+        inner[b.args[1]] = _spf_term(b.args[2], inner, ctx)
     end
-    _spf_with_lines(_spf_term(e.args[2], inner, ctx), lines, ctx)
-end
-
-# Whether code read `name` while it stood for `term`: code under `depth`
-# conditions and behind the first `from` reads, or any code.
-_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm, depth::Int, from::Int = 0) =
-    _any_of(s -> s[1] === name && s[2] === term && s[3] == depth, @view ctx.seen[from+1:end])
-_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm) =
-    _any_of(s -> s[1] === name && s[2] === term, ctx.seen)
-
-# The value of a block or `let` with the lines `lines`, each a name, its term
-# and the number of reads in front of it. Julia computes every line, and a line may throw: `t = sqrt(y)` in a
-# cell with a negative `y`. A name stands for its term where code reads it. So
-# a line that nothing reads was lost from the factored loop, and a line read
-# only under a condition (`y > 0 ? t : 0.0`) was computed only there: the
-# kernel returned a number where its own loop throws. A line stays where the
-# block's own code reads it, which runs whenever the block does. Every other
-# line is computed as well. Where every cell runs the block, every cell
-# computes the line, as it computes an operand that a decided `ifelse` does
-# not use (`ctx.effects`), and Julia removes it where it cannot throw. Where a
-# cell runs the block only under a condition, the line stays in front of the
-# value, and the block is read as written.
-# Only reads behind a line count for it: in `t = sqrt(y); let t = t; … end`
-# both lines have one name and one term, and the second line's own right side
-# is no read of it. A line that only gives a statement of the cell another name
-# (`t = x`) is kept like any other, since it is what reads the statement; a
-# shared name or number computes nothing.
-function _spf_with_lines(value::_SPFTerm, lines::Vector{Tuple{Symbol,_SPFTerm,Int}}, ctx::_SPFCtx)
-    lost = _SPFTerm[term for (name, term, from) in lines
-                    if (term.orig isa Expr || !_spf_isshared(term)) && !_spf_seen(ctx, name, term, ctx.guarded, from)]
-    isempty(lost) && return value
-    if ctx.guarded == 0
-        foreach(term -> push!(ctx.effects, term.orig), lost)
-        return value
-    end
-    statements = Any[]
-    for term in lost
-        ctx.lines += 1
-        push!(statements, Expr(:(=), Symbol(ctx.prefix, "_line_", ctx.lines), term.orig))
-    end
-    orig = Expr(:block, statements..., value.orig)
-    _spf_isshared(value) && all(_spf_isshared, lost) ? _spf_shared(orig) : _spf_cell(orig)
+    _spf_term(e.args[2], inner, ctx)
 end
 
 # A plate cell's read of an argument at its index: one local per distinct read,
@@ -748,19 +689,10 @@ end
 # `entry` of a value that is one of `terms` as it stands, or its size, or that in another type.
 _spf_handed_on(terms...) = maximum(x -> x.a === nothing ? _spf_entry(x) : 0, terms)
 
-# Whole numbers. Taking a part out of a sum or product is the same number for
-# real arithmetic, and up to rounding for floating-point numbers. For whole
-# numbers it is not: `0xff + 0x03` is `0x02`, and so a cell's `i + s` over
-# `UInt8` data is not `i` with `s` added after the sum. The types of a cell are
-# not known here. So each call that something is moved through is noted with
-# - the call as written, step by step (`0x02 * i * a` is `0x02 * i` first), and what the
-#   pass forms in its place (`1.5i + 1.5j` as `1.5(i + j)`, `(i / s)^2` as
-#   `inv(s)^2 * i^2`): none of them may be a whole number;
-# - its shared operands, which leave the cell: a whole number would be
-#   multiplied by the number of cells, or by another one. A whole literal is
-#   left out, as `_spf_plate` judges it by its value.
-# `_plate_moves_no_whole` asks for the types where the plate is compiled, and the plate's
-# own loop runs if one can be a whole number.
+# Pulling a scale through a square or a sum can introduce integer arithmetic:
+# `(i / s)^2` becomes `inv(s)^2 * i^2` and `a*i + a*j` becomes `a*(i+j)`.
+# Both the original and the newly formed calls must be safe to move.
+# Ask about their types once, before the loop (`_plate_moves_no_whole`).
 _spf_moved(x::_SPFTerm, ctx::_SPFCtx) = !_spf_isshared(x) &&
     (x.a !== nothing || x.c !== nothing || haskey(ctx.moved, x.orig))
 function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
@@ -773,7 +705,7 @@ function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
         append!(operations, Any[Expr(:call, term.orig.args[1:k]...) for k in 3:length(terms)])
     _spf_formed!(operations, term.t, terms)
     ctx.moved[term.orig] = (; operations,
-        leaving = Any[x.orig for x in terms if _spf_isshared(x) && _spf_whole_literal(x.orig, big) === nothing],
+        leaving = Any[x.orig for x in terms if _spf_isshared(x) && !(x.orig isa Int)],
         through = Any[x.orig for x in terms if _spf_moved(x, ctx)])
     nothing
 end
@@ -834,24 +766,6 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
         body
     end
 end
-
-# The whole number that literals alone give, `nothing` for anything else.
-function _spf_whole_literal(ex, of = identity)
-    ex isa Integer && return of(ex)
-    Meta.isexpr(ex, :call) || return nothing
-    f, args = _rw_resolve(ex.args[1], @__MODULE__), ex.args[2:end]
-    if f === Base.literal_pow && length(args) == 3
-        f, args = Base.:^, Any[args[2], _spf_val_int(args[3])]
-    end
-    _any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul, Base.:^, Base.abs, Base.abs2)) || return nothing
-    values = Any[_spf_whole_literal(a, of) for a in args]
-    _any_of(isnothing, values) || f === Base.:^ && last(values) < 0 ? nothing : f(values...)
-end
-# Whether an operation on literals wraps around in `ex`, as `0x80 * 0x02` does.
-_spf_literal_wraps(ex) = ex isa Expr && (_any_of(_spf_literal_wraps, ex.args) ||
-    _spf_whole_literal(ex) != _spf_whole_literal(ex, big))
-# Whether a literal is too large to be multiplied by a number of cells.
-_spf_large_literal(ex) = (n = _spf_whole_literal(ex, big); n !== nothing && abs(n) > typemax(Int32))
 
 _spf_val_int(::Val{N}) where {N} = N isa Int ? N : nothing
 _spf_val_int(ex) = Meta.isexpr(ex, :call, 2) &&
@@ -966,14 +880,11 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
                   Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[],
-                  Pair{Any,Symbol}[], Any[], Tuple{Symbol,_SPFTerm,Int}[], 0)
+                  Pair{Any,Symbol}[], Any[])
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
     unused = Set{Symbol}()
-    # The statements whose value the cells share: a local for the value as
-    # written, the statement's name and its term.
-    shared = Tuple{Symbol,Symbol,_SPFTerm}[]
     try
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || return nothing
@@ -988,11 +899,6 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
             empty!(ctx.effects)
             if _spf_isshared(term)
                 env[name] = term
-                if term.orig isa Expr
-                    local_name = Symbol(ctx.prefix, "_shared_", length(shared) + 1)
-                    push!(shared, (local_name, name, term))
-                    push!(kept, local_name => term.orig)
-                end
             else
                 push!(kept, name => term.orig)
                 # Structure worth taking out is read as algebra; otherwise
@@ -1015,18 +921,6 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     held = _exact_unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
     foreach(condition -> _spf_names!(needed, condition), held)
-    # Julia runs every statement of a cell, and a statement may throw. One that
-    # nothing reads stays in the cell. So does a shared one that is read only
-    # under a condition: its value is written out where it is read, so it
-    # would be computed only there. A shared one that code of every cell reads
-    # is computed there, or once for all cells as part of `a` or `c`.
-    for (name, _) in kept
-        name !== value && _symbol_haskey(env, name) && !_spf_seen(ctx, name, env[name]) &&
-            push!(needed, name)
-    end
-    for (local_name, name, term) in shared
-        _spf_seen(ctx, name, term, 0) || push!(needed, local_name)
-    end
     keep = Pair{Symbol,Any}[]
     for (name, rhs) in reverse(kept)
         name in needed || continue
@@ -1120,95 +1014,12 @@ function _spf_power_base(ex)
     nothing
 end
 
-# The factor `c` step by step. `c * (inv(b) * inv(b))` can be a normal number where
-# `inv(b) * inv(b)` has lost digits, so each value multiplied into the factor and each product
-# and power on the way gets a name, which is checked as well (`_plate_step_usable`), also
-# where the author wrote only numbers. A sign and a size lose nothing. `made` holds
-# `step => its name` and `statements` what each name is, in order and each once; what is
-# returned computes `c` from the names.
-function _spf_factor_steps!(statements::Vector{Pair{Symbol,Any}}, made::Vector{Pair{Any,Symbol}}, c, prefix)
-    c isa Symbol || c isa Expr || return c
-    k = findfirst(m -> _exact_equal(first(m), c), made)
-    k === nothing || return last(made[k])
-    if c isa Symbol
-        push!(made, c => c)
-        push!(statements, c => c)
-        return c
-    end
-    value = c
-    if c.head === :call
-        operands = _spf_step_operands(c)
-        value = Expr(:call, Any[k in operands ? _spf_factor_steps!(statements, made, a, prefix) : a
-                                for (k, a) in enumerate(c.args)]...)
-        f = _rw_resolve(c.args[1], @__MODULE__)
-        (f === Base.:- || f === Base.abs) && length(c.args) == 2 && return value
-    end
-    name = Symbol(prefix, "_step_", length(statements) + 1)
-    push!(statements, name => value)
-    push!(made, c => name)
-    name
+# Compute each shared factor once, after its guard has passed.
+function _spf_factor_admitted(fast::Symbol, name::Symbol, value)
+    usable = Expr(:call, GlobalRef(@__MODULE__, :_plate_factor_usable), name)
+    Expr(:if, fast, Expr(:block, Expr(:(=), name, value), Expr(:(=), fast, usable)))
 end
-# The arguments of the call `c` that are steps of their own: none of a call of the author's.
-function _spf_step_operands(c::Expr)
-    f = _rw_resolve(c.args[1], @__MODULE__)
-    f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
-        f === Base.:^ || f === Base.abs2 || f === Base.inv ||
-        (f === Base.:- || f === Base.abs) && length(c.args) == 2 ? (2:2) : (1:0)
-end
-# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. What is
-# computed and then discarded is still differentiated, with a zero adjoint, and zero times an
-# infinite slope is NaN: the slope of `r^2` is `2r`, that of `inv(b)` is `inv(b)^2`. So the sizes of the values
-# decide (`_plate_step`), before any step is computed, and the steps are computed from values that are 1 where the
-# factor cannot be used (`_plate_safe_operand`). A call of the author's is evaluated once.
-function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
-    statements = Pair{Symbol,Any}[]
-    value = _spf_factor_steps!(statements, Pair{Any,Symbol}[], c, prefix)
-    # The last step is the factor.
-    !isempty(statements) && first(statements[end]) === value && (value = last(pop!(statements)))
-    known(x) = Meta.isexpr(x, :call) && !isempty(_spf_step_operands(x::Expr))
-    through(f, x::Expr) = (operands = _spf_step_operands(x);
-        Expr(:call, Any[k in operands ? f(a) : a for (k, a) in enumerate(x.args)]...))
-    # The operand of an `inv` stays as it is where it can, so that `inv(s)` with `s = exp(u)` is still `exp(-u)`.
-    whole(a) = a isa Symbol && !(a in own) || a isa Expr && !known(a) ? a : using_(a)
-    function keeping(x::Expr)
-        _rw_resolve(x.args[1], @__MODULE__) === Base.inv || return through(using_, x)
-        a = whole(x.args[2])
-        Expr(:if, fast, Expr(:call, x.args[1], a), Expr(:call, GlobalRef(@__MODULE__, :_plate_unused), a))
-    end
-    usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
-    safe(x) = Expr(:call, GlobalRef(@__MODULE__, :_plate_safe_operand), fast, x)
-    calls, kept = Any[], Any[]
-    own = Set{Symbol}(step for (step, computed) in statements if known(computed))
-    tried, used = Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}()
-    for (step, computed) in statements
-        known(computed) ? (tried[step] = Symbol(step, "_tried")) :
-            step === computed || push!(calls, Expr(:(=), step, computed))
-        # A shared value has the name of this factor too: another plate can be divided by the same one.
-        # It can be called `step_2` itself.
-        used[step] = step === computed ? Symbol(prefix, "_shared_", step, "_used") : Symbol(step, "_used")
-    end
-    # `-` and `abs` have no name of their own, stand around the name of a step, and change no size.
-    signed(x) = length(x.args) == 2 && _identical_in(_rw_resolve(x.args[1], @__MODULE__), (Base.:-, Base.abs))
-    sized(a) = known(a) && signed(a) ? sized(a.args[2]) :
-        Expr(:call, GlobalRef(@__MODULE__, :_plate_size), a isa Symbol ? get(tried, a, a) : a)
-    try_call(x) = signed(x) ? sized(x) : Expr(:call, GlobalRef(@__MODULE__, :_plate_step), through(sized, x).args...)
-    using_(a) = a isa Symbol ? used[a] : known(a) ? keeping(a) : safe(a)
-    decided = if known(value)
-        usable(:_plate_factor_usable, try_call(value))
-    else
-        push!(calls, Expr(:(=), name, value))
-        usable(:_plate_factor_usable, name)
-    end
-    for (step, computed) in reverse(statements)
-        decided = Expr(:block, (known(computed) ? (Expr(:(=), tried[step], try_call(computed)),) : ())...,
-                       usable(:_plate_step_usable, get(tried, step, step)), Expr(:if, fast, decided))
-    end
-    for (step, computed) in statements
-        push!(kept, Expr(:(=), used[step], known(computed) ? keeping(computed) : safe(step)))
-    end
-    known(value) && push!(kept, Expr(:(=), name, keeping(value)))
-    Expr(:if, fast, Expr(:block, calls..., decided, kept...))
-end
+
 # Whether the pass formed `c`, or it reads a value. A literal and its negative stay in the cell as they are.
 _spf_formed_factor(c) = _spf_reads_value(c) || c isa Expr && !(_spf_negated(c) && !(c.args[2] isa Expr))
 
@@ -1332,7 +1143,6 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
     (; accumulator, a, c, t, atoms, held, prefix, parts, factors, question) = factored
-    (_spf_literal_wraps(a) || _spf_literal_wraps(c) || _spf_large_literal(a)) && return nothing
     fast, partial, count, term, total, factor, precise, selected = (Symbol(prefix, s) for s in
         ("", "_partial", "_count", "_term", "_total", "_factor", "_precise", "_held"))
     runtime = _spf_reads_value(c)
@@ -1380,7 +1190,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     # infinite partial poisoning the shared values' derivatives with NaN.
     combined = _spf_scale(runtime ? factor : c, partial)
     a === nothing || (combined = _spf_call(:+, _spf_call(:*, count, a), combined))
-    usable = runtime ? _spf_factor_admitted(fast, factor, c, factor) : nothing
+    usable = runtime ? _spf_factor_admitted(fast, factor, c) : nothing
     add = :($accumulator = $(GlobalRef(@__MODULE__, :_plate_total_add))($accumulator, $total))
     # The partial sum is checked before the factor multiplies it, and the
     # total before it is kept: every product on a path whose result is
@@ -1426,7 +1236,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     shared = isempty(parts) ? () : (Expr(:if, fast, Expr(:block, parts...)),)
     # A factor folded into the cell is admitted before the loop as the one
     # factor is: each is computed only while every earlier check held.
-    folded = Any[_spf_factor_admitted(fast, name, value, name) for (name, value) in factors]
+    folded = Any[_spf_factor_admitted(fast, name, value) for (name, value) in factors]
     Expr(:block,
          (runtime && square ? (Expr(:local, term),) : ())...,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
@@ -1443,68 +1253,11 @@ end
 # A factor whose type was unknown while the loop was generated can be an array
 # (`w' * x` with one row `w'` for all cells), which no sum of numbers takes out.
 @inline _plate_factor_usable(c) = c isa Number && isfinite(c)
-# A step on the way to a factor. An array is one only in a product that the cell has as written.
-@inline _plate_step_usable(c::AbstractFloat) = _plate_factor_usable(c)
-@inline _plate_step_usable(c) = !(c isa Number) || isfinite(c)
-# The sizes decide whether each step is a normal number: the powers of two at or below and above a value, and what
-# a step gives for those. They are the same for all values nearby, so they have no slope, and no step is computed
-# for a factor that is not used. Next to the smallest and the largest numbers a factor is refused that could be used.
-struct _PlateSize{T<:Real}
-    low::T
-    high::T
-end
-# What is no number, as `w'` in `w' * x`, and what a step of it and a size gives, which can have any.
-struct _PlateWhole{T}
-    value::T
-end
-struct _PlateUnsized end
-@inline _plate_size(x::Base.IEEEFloat) = (low = _plate_power_below(x); _PlateSize(low, low + low))
-@inline _plate_size(x::Union{AbstractFloat,Integer,Rational,Complex}) = (size = abs(x); _PlateSize(size, size))
-# A number type of a package need not have `abs`: its value stands for its size, with its sign.
-@inline _plate_size(x::Real) = _PlateSize(x, x)
-@inline _plate_size(x::Union{_PlateSize,_PlateUnsized}) = x
-@inline _plate_size(x) = _PlateWhole(x)
-# 0 for a number below the normal ones, and `Inf` for one that is not finite. A shader keeps a `Float64` in 32 bits and
-# has a method of its own.
+
+# The core no longer calls this helper. ReactiveKernelsWGSL still needs the
+# binding when it loads its shader method for Float64.
 @inline _plate_power_below(x::T) where {T<:Base.IEEEFloat} =
     reinterpret(T, reinterpret(Base.uinttype(T), x) & Base.exponent_mask(T))
-# The size of `f(args...)`, a product, a power or an inverse of sizes, which grows with all of them, or falls with the only
-# one of an inverse or a negative power; and its value where no argument has a size.
-@inline function _plate_step(f::F, args::Vararg{Any,N}) where {F,N}
-    _plate_has_size(args...) || return f(map(_plate_whole, args)...)
-    _plate_has_whole(args...) && return _PlateUnsized()
-    low, high = f(map(_plate_low, args)...), f(map(_plate_high, args)...)
-    _plate_falls(f, args...) ? _plate_between(high, low) : _plate_between(low, high)
-end
-@inline _plate_falls(f, args::Vararg{Any,N}) where {N} = false
-@inline _plate_falls(::typeof(inv), x) = true
-@inline _plate_falls(::typeof(^), x, power::Real) = power < 0
-@inline _plate_falls(::typeof(Base.literal_pow), ::typeof(^), x, ::Val{P}) where {P} = P isa Real && P < 0
-@inline _plate_has_size() = false
-@inline _plate_has_size(x, rest::Vararg{Any,N}) where {N} = _plate_has_size(rest...)
-@inline _plate_has_size(::Union{_PlateSize,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
-@inline _plate_has_whole() = false
-@inline _plate_has_whole(x, rest::Vararg{Any,N}) where {N} = _plate_has_whole(rest...)
-@inline _plate_has_whole(::Union{_PlateWhole,_PlateUnsized}, rest::Vararg{Any,N}) where {N} = true
-@inline _plate_between(low::Real, high::Real) = _PlateSize(low, high)
-@inline _plate_between(low, high) = _PlateUnsized()
-@inline _plate_low(x) = x
-@inline _plate_low(x::_PlateSize) = x.low
-@inline _plate_high(x) = x
-@inline _plate_high(x::_PlateSize) = x.high
-@inline _plate_whole(x) = x
-@inline _plate_whole(x::_PlateWhole) = x.value
-@inline _plate_factor_usable(size::_PlateSize{<:AbstractFloat}) = size.low >= floatmin(size.low) && isfinite(size.high)
-@inline _plate_factor_usable(size::_PlateSize) = isfinite(size.high)
-@inline _plate_factor_usable(::_PlateUnsized) = false
-@inline _plate_step_usable(size::Union{_PlateSize,_PlateUnsized}) = _plate_factor_usable(size)
-# A value that a factor is computed from: 1 where the factor is not used.
-@inline _plate_safe_operand(usable::Bool, x::AbstractFloat) = ifelse(usable, x, one(x))
-@inline _plate_safe_operand(usable::Bool, x) = x
-# What stands for `inv(x)` where it is not used. That is a branch and no choice of an operand: LLVM turns the
-# `inv` of a choice into a choice of `inv(x)`, whose slope is infinite where `x` is 0.
-@inline _plate_unused(x::Number) = inv(one(x))
-@inline _plate_unused(x) = x
 
 # A block this pass produced: one of its statements binds the count. The name
 # carries a further suffix where the plate stands in a cell that was embedded in

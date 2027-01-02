@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Breaking:** Factoring a plate sum checks the finished shared factor.
+  At extreme scales, intermediate results can lose precision or overflow
+  and change the value or gradient. A fixed-point type or large integer
+  literal can wrap in a different place. Use `prepare(spec; simplify = false)`
+  to keep the arithmetic in the cells.
+- Factoring can skip a line whose result the cell does not use, even if the
+  line would throw. Validate inputs before calling the kernel.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a
