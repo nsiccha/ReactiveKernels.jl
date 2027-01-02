@@ -1,7 +1,7 @@
 name = "ReactiveKernelsJAX"
 uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.84"
+version = "0.1.85"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -31,7 +31,7 @@ Enzyme = "0.13"
 FourierTools = "0.5.2"
 julia = "1.10"
 LogExpFunctions = "0.3.6, 1.0.2"
-ReactiveKernels = "0.2.559"
+ReactiveKernels = "0.2.562"
 ReactiveKernelsDistributionKernels = "0.1"
 ReactiveKernelsPPL = "0.2.152"
 SpecialFunctions = "2"

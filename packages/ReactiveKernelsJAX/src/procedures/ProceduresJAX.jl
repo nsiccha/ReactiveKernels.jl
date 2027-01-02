@@ -775,16 +775,17 @@ function jax_static(p::Procedure)
     filter(n -> _unknown(p, setdiff(counts, (n,))) > least, counts)
 end
 
-function _static_inputs(w::Printer, static)
+function _static_inputs(w::Printer, static, @nospecialize(results))
     p = w.procedure
     names = static === nothing ? jax_static(p) : static isa Symbol ? Symbol[static] : collect(Symbol, static)
     for n in names
         n in p.inputs || _refuse(w, "`static` names `", n, "`, which is not an input; the inputs are ", p.inputs)
         _is_integer(type_of(p, n)) || _refuse(w, "`static` names `", n, "`, which is ", type_of(p, n), ", not an integer")
     end
-    for (step, n) in unknown_sizes(p, names)
+    for (step, n) in unknown_sizes(p, names; results)
         _refuse(w, "`", step, "` takes a size from `", n, "`, which JAX does not know while it traces; ",
-            "a size is an integer input named in `static`, an integer literal, or a copy of one")
+            "a size is an integer input named in `static`, an integer literal, a copy of one, or in `jax_source` ",
+            "an integer that a kernel computes from these and from the sizes of arrays")
     end
     Symbol[n for n in p.inputs if n in names]
 end
@@ -859,7 +860,7 @@ map. Outside of one, JAX compiles the function only through `checkify`.
 jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
 
 """
-    printed_function(procedure; name, static, bound = nothing, doc = "", total = [], reducing = [], keywords = []) -> (source, inputs, returns_error)
+    printed_function(procedure; name, static, bound = nothing, doc = "", total = [], reducing = [], keywords = [], results) -> (source, inputs, returns_error)
 
 What [`jax_function`](@ref) prints, the Python names of the inputs, and whether
 the function returns an error value before its results. `bound`
@@ -869,13 +870,17 @@ find them in its module; it takes `callees` only if one of them reads it.
 and `reducing` those of them whose code checks a reduction of an array without
 entries; the module then has `SELECTED_HELPER`, and their `bound` a `_by_arms`.
 `keywords` are names that `bound` reads and that the function takes as keywords.
+`results` says which results of a callee are integers that JAX knows while it
+traces, as for [`static_names`](@ref ReactiveKernels.Procedures.static_names),
+so that a size can be read from them.
 """
-function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[], reducing = Callee[], keywords = String[])
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "", total = Callee[], reducing = Callee[], keywords = String[],
+                          @nospecialize(results = (callee, known) -> ()))
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
     w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), union!(push!(copy(RESERVED), text), keywords), 0, 0, 0, false, "", collect(Callee, total), collect(Callee, reducing))
-    static = _static_inputs(w, static)
+    static = _static_inputs(w, static, results)
     for v in p.variables
         spelled = _spelling(v.name)
         w.names[v.name] = _fresh!(w, spelled in RESERVED ? spelled * "_" : spelled)
@@ -901,6 +906,8 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     for n in static
         _emit(out, TAB, _id(w, n), " = _static(", _id(w, n), ", ", _quoted(String(n)), ")")
     end
+    # `results` are for sizes only. A loop over a count that a kernel returns stays a loop in order: a
+    # map takes fewer bodies, and its failures are checks that JAX compiles only through `checkify`.
     known = static_names(p, static)
     w.returns_error = _returns_error(p, known)
     _print!(w, out, TAB, scope, p.body, liveness(p), known)

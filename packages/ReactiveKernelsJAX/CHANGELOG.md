@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.85
+
+- `jax_source(procedure)` takes an array whose length another kernel of the method reads from an array.
+  After `Call(:n, count, :x)` with `n = length(x)` in the kernel `count`, a later kernel can make
+  `fill(false, n)`, and `Reserve(:y; size = [:n])` is accepted. Both were refused before. It holds for
+  every integer that a kernel computes from the sizes of arrays, from integer literals and from inputs
+  named in `static`. A number that depends on the entries of an array, such as `count(x .> 0)`, is
+  refused as before.
+  Loops do not change: one with `independent = true` is still a single `jax.vmap` only if `static` or
+  a literal gives the number of its passes.
+
 ## 0.1.84
 
 - **Fixed:** since 0.1.83 `jax_source` refused some gradients of `gradient_kernel` that it exported

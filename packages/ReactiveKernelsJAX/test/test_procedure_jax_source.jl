@@ -166,6 +166,118 @@ end
     @test occursin("jax.lax.cond(first", jax_source(open).text)
 end
 
+# A length that one kernel reads from an array and a later step takes a size from.
+@kernel count_of(x::Vector{Float64}) = begin
+    n = length(x)
+end
+@kernel none_yet(n::Int) = begin
+    mask = fill(false, n)
+end
+@kernel halved(n::Int) = begin
+    half = div(n, 2)
+end
+@kernel shape_of(x::Matrix{Float64}, extra::Int) = begin
+    rows = size(x, 1)
+    cells = rows * size(x, 2) + extra
+    total = sum(x)
+end
+@kernel positive(x::Vector{Float64}) = begin
+    n = count(x .> 0)
+end
+@kernel scaled(x::Vector{Float64}, n::Int) = begin
+    y = x ./ n
+end
+const COUNT_OF, NONE_YET, HALVED = KernelCallee(count_of), KernelCallee(none_yet), KernelCallee(halved)
+const SHAPE_OF = KernelCallee(shape_of; want = (:rows, :cells, :total))
+sized(name, body; inputs = [:x => V], outputs = [:mask], types...) = Procedure(name; inputs, outputs, body, types = (; types...))
+const LENGTHS = (
+    call = sized(:call, [Call(:n, COUNT_OF, :x), Call(:mask, NONE_YET, :n)]; outputs = [:mask, :n]),
+    reserve = sized(:reserve, [Call(:n, COUNT_OF, :x), Reserve(:y; size = [:n]), Call(:z, KernelCallee(scaled), (:x, :n))]; outputs = [:y, :z], y = V),
+    # One kernel called with its own result, and several results of which two are known.
+    chain = sized(:chain, [Call(:n, COUNT_OF, :x), Call(:n, HALVED, :n), Call(:n, HALVED, :n), Call(:mask, NONE_YET, :n)]),
+    several = sized(:several, [Call((:rows, :cells, :total), SHAPE_OF, (:x, :extra)), Call(:mask, NONE_YET, :cells), Reserve(:y; size = [:rows])];
+        inputs = [:x => M, :extra => Int], outputs = [:mask, :y, :total], y = V),
+    # Inside a branch and a loop, where JAX traces every value.
+    inside = sized(:inside, [Literal(:hits, 0), Repeat(:steps, [Call(:n, COUNT_OF, :x), Reserve(:y; size = [:n]), Call(:hits, KernelCallee(shape_of; want = :rows), (:whole, :hits))])];
+        inputs = [:x => V, :whole => M, :steps => Int], outputs = [:hits], y = V))
+
+@testset "a length read from an array is known while JAX traces" begin
+    x = [1.0, 2.0, 3.0, -4.0, 5.0]
+    @test interpret(LENGTHS.call, x) == (mask = falses(5), n = 5)
+    @test interpret(LENGTHS.chain, x) == [false]
+    # A number of entries that depends on their values, also when it is computed from a length, and a
+    # size computed from a number that `static` does not name.
+    @test_throws "length depends on data" jax_source(sized(:hits, [Call(:n, KernelCallee(positive), :x), Call(:mask, NONE_YET, :n)]))
+    @test_throws "takes a size from `n`, which JAX does not know" jax_source(
+        sized(:hits, [Call(:n, KernelCallee(positive), :x), Reserve(:y; size = [:n])]; outputs = [:y], y = V))
+    @test_throws "length depends on data" jax_source(LENGTHS.several)
+    # A kernel is one module, so it takes an argument as known only where every call does.
+    @test_throws "length depends on data" jax_source(sized(:mixed, [Call(:n, COUNT_OF, :x), Call(:k, KernelCallee(positive), :x),
+        Call(:k, HALVED, :k), Call(:n, HALVED, :n), Call(:mask, NONE_YET, :n)]))
+    # After a branch or a loop that assigns it, a length is a value of the run.
+    @test_throws "length depends on data" jax_source(sized(:joined, [Call(:n, COUNT_OF, :x), If(:go, [Call(:n, HALVED, :n)]), Call(:mask, NONE_YET, :n)];
+        inputs = [:x => V, :go => Bool]))
+    # The function that takes its callees from the caller knows nothing of them.
+    @test_throws "takes a size from `n`, which JAX does not know" ReactiveKernelsJAX.ProceduresJAX.jax_function(LENGTHS.reserve)
+    supplied = sized(:supplied, [Call(:n, External(:lengths; inputs = (V,), outputs = (Int,)), :x), Call(:mask, NONE_YET, :n)])
+    @test_throws "length depends on data" jax_source(supplied)
+    # Such a length does not make a loop a map: its checks would need `checkify` around the function.
+    picks = sized(:picks, [Call(:n, COUNT_OF, :x), Copy(:y, :x), Repeat(:n, [ReadSlice(:i, :at, :k; dimension = 1),
+        ReadSlice(:v, :x, :i; dimension = 1), ReplaceSlice(:y, :y, :k, :v; dimension = 1)]; index = :k, independent = true)];
+        inputs = [:x => V, :at => Vector{Int}], outputs = [:y])
+    @test occursin("fori_loop", jax_source(picks).text) && !occursin("jax.vmap(", jax_source(picks).text)
+    sources = map(p -> jax_source(p), Base.structdiff(LENGTHS, (; several = 0)))
+    sources = (; sources..., several = jax_source(LENGTHS.several; static = :extra),
+        supplied = jax_source(supplied; externals = (; lengths = count_of)), picks = jax_source(picks))
+    if rk_jax_available()
+        mktempdir() do dir
+            for (name, source) in pairs(sources)
+                write(joinpath(dir, "length_$name.py"), source)
+            end
+            write(joinpath(dir, "check.py"), """
+import jax, jax.numpy as jnp
+from length_call import call
+from length_reserve import reserve
+from length_chain import chain
+from length_several import several
+from length_inside import inside
+from length_supplied import supplied
+from length_picks import picks
+
+traces = []
+def traced(x):
+    traces.append(x.shape)
+    return call(x)
+run = jax.jit(traced)
+for n in (3, 3, 5, 0):
+    mask, length = run(jnp.arange(n, dtype=float))
+    assert mask.tolist() == [False] * n and int(length) == n and length.dtype == jnp.int64
+assert traces == [(3,), (5,), (0,)], traces
+mask, length = call(jnp.ones(4))
+assert mask.shape == (4,) and length == 4
+# A batch has one length for all its rows.
+mask, length = jax.jit(jax.vmap(call))(jnp.ones((7, 2)))
+assert mask.shape == (7, 2) and length.tolist() == [2] * 7
+y, z = jax.jit(reserve)(jnp.array([2.0, 4.0]))
+assert y.tolist() == [0.0, 0.0] and z.tolist() == [1.0, 2.0]
+assert jax.jit(chain)(jnp.ones(13)).shape == (3,)
+mask, y, total = jax.jit(several, static_argnames=("extra",))(jnp.ones((2, 3)), 4)
+assert mask.shape == (10,) and y.shape == (2,) and float(total) == 6.0
+assert int(jax.jit(inside)(jnp.ones(3), jnp.ones((6, 2)), 2)) == 6
+assert int(jax.jit(inside)(jnp.ones(3), jnp.ones((6, 2)), 0)) == 0
+assert jax.jit(supplied)(jnp.ones(3)).tolist() == [False] * 3
+x, at = jnp.array([1.0, 2.0, 3.0]), jnp.array([3, 1, 3])
+assert jax.jit(picks)(x, at).tolist() == [3.0, 1.0, 3.0]
+assert jax.grad(lambda x: reserve(x)[1].sum())(x).tolist() == [1 / 3] * 3
+assert jax.grad(lambda x: picks(x, at) @ jnp.array([1.0, 10.0, 100.0]))(x).tolist() == [10.0, 0.0, 101.0]
+""")
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
+        end
+    else
+        @test_skip "RK_JAX_PYTHON is not set"
+    end
+end
+
 @testset "a method and its kernels in one module" begin
     closed = jax_source(CLOSED; static = :room, doc = "Steps along a gradient.")
     @test first(closed.functions).name == "climb" && occursin("Steps along a gradient.", closed.text)

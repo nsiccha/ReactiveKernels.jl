@@ -317,10 +317,20 @@ const _JAX_WITHOUT_FORK_STATUS_CHAINS = """
 def _rk_status_chains(density, positions):
     return jax.vmap(jax.value_and_grad(density))(positions)
 """
-# A method has checks of its own beside its kernels', so it keeps the refusal.
+# A kernel of a method is emitted with this set to a list. A method has checks of its own beside its
+# kernels', so it keeps the refusal. And its next kernel may size an array by an integer that this one
+# reads from the shape of an array: such a result stays the number it is while JAX traces, of its
+# Julia type, and the list says for each result whether it is one.
 const _JAX_METHOD_KERNEL_KEY = :reactivekernels_jax_method_kernel
+_jax_method_kernel() = get(task_local_storage(), _JAX_METHOD_KERNEL_KEY, nothing)::Union{Nothing,Vector{Bool}}
+_jax_known_result(v::_PyVal) = v.static && v.T isa Type && v.T <: Integer && v.T !== Bool && _jax_method_kernel() !== nothing
+function _jax_note_known_results!(values::Vector{_PyVal})
+    known = _jax_method_kernel()
+    known === nothing || append!(empty!(known), (_jax_known_result(v) for v in values))
+    nothing
+end
 function _jax_without_fork!(mod, bodies)
-    _jax_checks_ends(mod) && !get(task_local_storage(), _JAX_METHOD_KERNEL_KEY, false) || return nothing
+    _jax_checks_ends(mod) && _jax_method_kernel() === nothing || return nothing
     # No other text may call a check, wherever it came from.
     calls = r"(?<!def )\b_rk_(?:check|reject)\(|\bcheckify\.(?:debug_)?check\("
     own = rstrip.((_JAX_CHECK_CHECKIFIED, _JAX_EMPTY_ACCESS, _JAX_EMPTY_REDUCTION))

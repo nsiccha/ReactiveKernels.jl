@@ -11,7 +11,7 @@ _unmapped(c::Procedures.Callee, use::_CalleeUse) = (c, use)
 _unmapped(c::Procedures.Mapped, use::_CalleeUse) = _unmapped(c.callee, _CalleeUse(
     Tuple(m ? Procedures._slice_type(T) : T for (T, m) in zip(use.types, c.mapped)), use.known))
 
-function _callee_uses(p::Procedures.Procedure, static)
+function _callee_uses(p::Procedures.Procedure, static, @nospecialize(results))
     found = IdDict{Procedures.Callee,_CalleeUse}()
     walk(block, known) = for (s, k) in zip(block, known)
         if s isa Procedures.Call
@@ -24,8 +24,72 @@ function _callee_uses(p::Procedures.Procedure, static)
         end
         foreach(walk, Procedures.blocks(s), k.inner)
     end
-    walk(p.body, Procedures.static_names(p, static))
+    walk(p.body, Procedures.static_names(p, static; results))
     found
+end
+
+# A kernel of a method as a module: its text, the globals it takes, and which
+# of its results are integers that JAX knows while it traces.
+struct _KernelModule
+    text::String
+    globals::Vector{_JaxGlobal}
+    known::Vector{Bool}
+end
+
+# The kernels of a method that are translated already, each with the arguments
+# that were integers JAX knows.
+struct _MethodKernels
+    externals::NamedTuple
+    runtime_checks::Any
+    made::IdDict{Procedures.Callee,Dict{Tuple{Vararg{Bool}},_KernelModule}}
+end
+_MethodKernels(externals, runtime_checks) = _MethodKernels(externals, runtime_checks, IdDict{Procedures.Callee,Dict{Tuple{Vararg{Bool}},_KernelModule}}())
+_kernel_module!(kernels::_MethodKernels, c::Procedures.Callee, spec::KernelSpec, use::_CalleeUse) =
+    get!(() -> _in_module_function(spec, use, kernels.runtime_checks),
+         get!(Dict{Tuple{Vararg{Bool}},_KernelModule}, kernels.made, c), use.known)
+
+# How every callee is called, and the `results` of `static_names` that say so:
+# a kernel may read a length from an array, and JAX knows it. Each kernel is one
+# module for all its calls, so an argument is known in it where every call knows
+# it. That depends on what other kernels return. The search starts where
+# every integer a kernel returns is known, and takes back what the modules do
+# not confirm. A value is known only if those it is computed from are, so what
+# is left when nothing changes holds from the first step of the method on.
+function _known_uses(p::Procedures.Procedure, static, kernels::_MethodKernels)
+    answers = IdDict{Procedures.Callee,Vector{Bool}}()
+    note(block) = for s in block
+        foreach(note, Procedures.blocks(s))
+        s isa Procedures.Call && _callee_spec(s.callee, kernels.externals) !== nothing || continue
+        integer = Bool[Procedures._is_count(Procedures.type_of(p, n)) for n in s.outputs]
+        any(integer) && (answers[s.callee] = integer)
+    end
+    note(p.body)
+    results(callee, known) = get(answers, callee, ())
+    uses = _callee_uses(p, static, results)
+    while !isempty(answers)
+        for c in collect(keys(answers))
+            answers[c] = _known_results!(kernels, c, uses[c])
+        end
+        again = _callee_uses(p, static, results)
+        changed = false
+        for (c, use) in uses
+            known = map(&, use.known, again[c].known)
+            changed |= known != use.known
+            again[c] = _CalleeUse(use.types, known)
+        end
+        uses = again
+        changed || break
+    end
+    uses, results
+end
+# A kernel that has no translation is refused where its module is printed.
+function _known_results!(kernels::_MethodKernels, c::Procedures.Callee, use::_CalleeUse)
+    try
+        _kernel_module!(kernels, c, _callee_spec(c, kernels.externals), use).known
+    catch e
+        e isa JAXEmissionError || rethrow()
+        Bool[]
+    end
 end
 
 # The kernel a callee stands for, or `nothing` for a call that stays open.
@@ -71,8 +135,12 @@ in the order of their first calls.
 
 `static` names the integer inputs that are Python integers while JAX traces,
 as for `jax_function`. A kernel that is only ever called with such an integer
-takes it as fixed too, so it can size an array with it. `runtime_checks` is that
-of the kernels. By default their checks are as the method's own: an ordinary
+takes it as fixed too, so it can size an array with it. An integer that a
+kernel computes from these and from the sizes of arrays, as `n = length(x)`
+does, is a Python integer as well: a later kernel or a `Reserve` can take a size
+from it. One that depends on the entries of an array is not. A loop with
+independent passes is one map only if `static` or a literal gives their number.
+`runtime_checks` is that of the kernels. By default their checks are as the method's own: an ordinary
 run is compiled without them, and `jax.experimental.checkify.checkify` of the
 function returns the first failure beside the results. Where the map of a
 batch is the only step that can fail, the function returns `(error, results)`
@@ -85,7 +153,8 @@ jax_source(p::Procedures.Procedure)
 function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Procedure; name = p.name, externals::NamedTuple = NamedTuple(),
                     static = ProceduresJAX.jax_static(p), runtime_checks = :debug_check, doc = nothing)
     static = static isa Symbol ? [static] : collect(Symbol, static)
-    uses = _callee_uses(p, static)
+    translated = _MethodKernels(externals, runtime_checks)
+    uses, results = _known_uses(p, static, translated)
     out = IOBuffer()
     println(out, _jax_docstring(_jax_module_docstring(doc, nothing), ""))
     kernels = Tuple{Int,Procedures.Callee,String,Bool}[]
@@ -104,7 +173,8 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
             push!(open_calls, String(Procedures.callee_name(c)))
             continue
         end
-        source, taken = _in_module_function(spec, use, runtime_checks)
+        made = _kernel_module!(translated, c, spec, use)
+        source, taken = made.text, made.globals
         loops = occursin(r"\bjax\.lax\.(while_loop|fori_loop|scan|map)\(", source)
         reduces = !loops && _checks_only_reductions(source)
         reduces && push!(reducing, callee)
@@ -120,7 +190,7 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     doc = "Compute " * join(("`$n`" for n in p.output_names), ", ") * "." *
         (isempty(open_calls) ? "" : " `callees` holds " * join(("`$n`" for n in open_calls), ", ") * ".") *
         replace(_jax_globals_doc([_JaxGlobal(g.mod, g.name, n, g.T, g.static) for (g, n) in globals]), "\n\n" => " ")
-    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total, reducing, keywords = last.(globals))
+    text, names, returns_error = ProceduresJAX.printed_function(p; name, static, bound = passed, doc, total, reducing, keywords = last.(globals), results)
     helpers(code) = ProceduresJAX.selected_names(code, name)
     selected = occursin(helpers(" = _selected("), text)
     selected && print(out, "from contextvars import ContextVar as _ContextVar\n")
@@ -149,9 +219,10 @@ function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)
     length(have) == length(use.types) || throw(Procedures.ProcedureError("a kernel with the inputs ", have, " is called with ", length(use.types), " values"))
     fixed = Tuple(n for (n, k) in zip(have, use.known) if k)
     want = Tuple(spec.want_names)
-    source, globals = task_local_storage(_JAX_METHOD_KERNEL_KEY, true) do
+    known = Bool[]
+    source, globals = task_local_storage(_JAX_METHOD_KERNEL_KEY, known) do
         _jax_with_globals(spec; types = use.types, want = length(want) == 1 ? only(want) : want, runtime_checks, static = fixed)
     end
     # A `from __future__` line is legal only at the start of a file.
-    replace(source.text, r"^from __future__ import .*\n"m => ""), globals
+    _KernelModule(replace(source.text, r"^from __future__ import .*\n"m => ""), globals, known)
 end

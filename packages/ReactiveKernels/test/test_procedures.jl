@@ -989,6 +989,16 @@ end
     @test last.(unknown_sizes(p, ())) == [:n, :k]
     @test_throws ProcedureError static_names(p, :x)
     @test_throws ProcedureError static_names(p, :missing)
+    # A target says which results of a call it knows, here those of `twice` for a known argument.
+    # A result that is no integer is never one.
+    twice, drawn = External(:twice; inputs = (Int,), outputs = (Int, Float64)), External(:drawn; inputs = (Int,), outputs = (Int,))
+    p = Procedure(:doubled; inputs = [:n => Int], outputs = (:a, :x), types = (; a = Vector{Float64}),
+        body = [Call((:m, :x), twice, :n), Reserve(:a; size = (:m,)), Call(:m, drawn, :m), Call((:m, :x), twice, :m), Reserve(:a; size = (:m,))])
+    results(callee, known) = callee === twice ? [only(known), only(known)] : ()
+    @test last.(unknown_sizes(p, :n)) == [:m, :m]
+    @test last.(unknown_sizes(p, :n; results)) == [:m] && last.(unknown_sizes(p, (); results)) == [:m, :m]
+    @test [k.before for k in static_names(p, :n; results)] == [Set([:n]), Set([:n, :m]), Set([:n, :m]), Set([:n]), Set([:n])]
+    @test_throws "answers for 3 results of `twice`" static_names(p, :n; results = (callee, known) -> trues(3))
     # A size that an open call takes.
     @test last.(unknown_sizes(case(:filled), ())) == [:n]
     @test isempty(unknown_sizes(case(:filled), :n))

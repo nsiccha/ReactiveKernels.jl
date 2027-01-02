@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- `Procedures.static_names` and `Procedures.unknown_sizes` take `results`. With it a target says which
+  integer results of a call it knows before the procedure runs, such as a length that a kernel reads from an
+  array. ReactiveKernelsJAX 0.1.85 does so.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a

@@ -20927,6 +20927,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
             _jax_plan!(ctx, p)
             values = _vector(v -> _jax_returned(ctx, _jax_lookup(ctx, p.graph, v); arrays = reserve && !host),
                              _PyVal, p.want)
+            reserve && !host && _jax_note_known_results!(values)
             _jax_result_code(ctx, w, values, p; public_arrays = reserve && !host), values
         else
             emit(ctx)
@@ -21033,6 +21034,7 @@ Base.@nospecializeinfer function _jax_return_annotation(@nospecialize(w), wants)
     w isa NamedTuple && return "dict"
     w isa Symbol || return "tuple"
     _jax_packed_storage(only(wants)) && return "tuple"
+    _jax_known_result(only(wants)) && return "np.integer"
     T = only(wants).T
     T isa Type && T <: NamedTuple ? "dict" : T isa Type && T <: Tuple ? "tuple" :
         _record_struct(T) ? "tuple" :
@@ -21118,6 +21120,8 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
         "consume its rows inside the program", _jax_where(ctx))
     _jax_translation_only(v) && _jax_error("returning a callable or reference as a module output ",
                                           "has no JAX translation", _jax_where(ctx))
+    arrays && _jax_known_result(v) &&
+        return _PyVal("np." * chopprefix(_jax_dtype(v.T), "jnp.") * "(" * v.code * ")", v.T, true)
     if arrays && v.T isa Type &&
             (v.T <: Number || _stored_array(v.T) && eltype(v.T) <: Number)
         code = v.T <: Union{Bool,Integer,AbstractFloat} ? _jax_cast_code(ctx, v, v.T) :
