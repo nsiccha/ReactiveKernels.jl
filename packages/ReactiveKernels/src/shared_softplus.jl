@@ -127,9 +127,9 @@ end
 # `2^(k + 64)`. The last factor takes the 64 back and rounds once, also where the
 # result is a subnormal number. Below -746 the result is 0, and `NaN` stays `NaN`.
 # The coefficients interpolate `(exp(r) - 1 - r) / r^2` at ten Chebyshev points of
-# `abs(r) <= log(2) / 2`, with a relative error of 1.6e-17 in `exp(r)`. In a survey
-# of 320,000 numbers the value was at most 1.0 units in the last place from the
-# exact one where the result is a normal number, and Base's 0.52.
+# `abs(r) <= log(2) / 2`, with a relative error of 1.6e-17 in `exp(r)`. In surveys
+# the value was at most about 1.1 units in the last place from the exact one where
+# the result is a normal number, and Base's 0.52.
 @_record_source @inline function _vector_exp_nonpositive(x::Float64)
     c = ifelse(x < -746.0, -746.0, x)
     shifted = muladd(c, 1.4426950408889634, 6.755399441056831e15)
