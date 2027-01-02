@@ -508,7 +508,13 @@ _arrays_in(::Type) = 1
 # --- the statements in their new order ----------------------------------------
 
 function _joined_context(prog, types, recipes, constants, body, definitions)
-    typed = _nonalloc_step_types(prog, types, definitions)
+    typed = copy(types)
+    for (name, value) in definitions
+        j = _nonalloc_step_index(value, length(prog.ops))
+        j !== nothing && prog.caches[j] isa Base.RefValue || continue
+        T = _nonalloc_slot_value(eltype(prog.caches[j]))
+        T isa Type && isconcretetype(T) && (typed[name] = _nonalloc_local_type(prog, name, T))
+    end
     assigned = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && ex.args[1] isa Symbol && push!(assigned, ex.args[1])
