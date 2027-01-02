@@ -50,6 +50,24 @@ end
     end
 end
 
+@testset "reverse through a dotted square allocates nothing" begin
+    spec = @kernel squared_sum(x::Vector{Float64}) = begin
+        y = x .^ 2
+        total::Float64 = sum(y)
+    end
+    x = [1.0, 2.0, -3.0]
+    kernel = prepare_nonallocating(spec, x; want = :total)
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, x; active = :x)
+    bytes(p::P, g, v) where {P} = @allocated ad_value_and_gradient!(p, g, v)
+    gradient = similar(x)
+    for v in (x, 2 .* x)
+        value, _ = ad_value_and_gradient!(reverse, gradient, v)
+        @test value == sum(v .^ 2)
+        @test gradient == 2 .* v
+        @test bytes(reverse, gradient, v) == 0
+    end
+end
+
 # The array that a typed local or recipe makes of a view is a buffer of the
 # kernel (`_ConvertStep`), and its derivative reaches the view's parent.
 @kernel _ad_converted_local(u::Vector{Float64}, x::Vector{Float64}) = begin
@@ -3218,9 +3236,7 @@ const SCAN = @kernel naad_literal_power_scan(w::Vector{Float64}, xs::Vector{Floa
 end
 end
 
-@testset "reverse through dotted literal powers held without a Ref" begin
-    # The non-allocating program holds `x .^ 2`'s `^` and `Val(2)` in an
-    # immutable zero-dimensional array instead of Base's `Ref`s.
+@testset "reverse through dotted literal powers held in immutable Refs" begin
     x = [0.1, 0.2, 0.3]
     w = [1.0, 2.0, 3.0]
     args = (x, w)

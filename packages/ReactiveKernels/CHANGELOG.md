@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.556
+
+- **Fixed:** `D .^ 2` in `prepare_nonallocating` now returns Julia's result
+  type for structured matrices such as `Diagonal` and `UpperTriangular`.
+  It could return a dense matrix or throw a `MethodError`.
+
 ## 0.2.555
 
 - **Fixed:** a process that loads a package finds every program that the package

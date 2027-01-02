@@ -279,6 +279,18 @@ end
 # steps (the carry contracts, so every length stays finite).
 module LiteralPowerFixture
 using ReactiveKernels
+using LinearAlgebra
+const SQUARE = @kernel literal_power_square(x) = begin
+    y = x .^ 2
+end
+function structured_matrices()
+    d = [2.0, -4.0, 3.0]
+    m = [1.0 2.0 3.0; -2.0 -3.0 2.0; 7.0 -8.0 4.0]
+    (Diagonal(d), UpperTriangular(m), LowerTriangular(m),
+     UnitUpperTriangular(m), UnitLowerTriangular(m),
+     Bidiagonal(d, d[1:2], :U), Bidiagonal(d, d[2:3], :L),
+     Tridiagonal(d[1:2], d, d[2:3]), SymTridiagonal(d, d[1:2]))
+end
 const TOP = @kernel literal_power_top(x::Vector{Float64}, w::Vector{Float64}) = begin
     e = w .* x .- 0.5 .* x .^ 2 .+ x .^ -1
     total::Float64 = sum(e)
@@ -1324,6 +1336,19 @@ end
         end
     end
 
+    @testset "a dotted literal power preserves matrix structure" begin
+        F = LiteralPowerFixture
+        for x in F.structured_matrices()
+            square = prepare_nonallocating(F.SQUARE, x)
+            for a in (x, x .^ 2, x)
+                expected = a .^ 2
+                result = square(a)
+                @test typeof(result) === typeof(expected)
+                @test isequal(result, expected)
+            end
+        end
+    end
+
     @testset "a dotted literal power allocates nothing" begin
         # `x .^ 2` broadcasts `literal_pow` over `^` and `Val(2)`, which Base
         # holds in two mutable `Ref`s: 16 B on every evaluation, and inside a
@@ -1331,6 +1356,9 @@ end
         # ReactiveKernelsPPLExamples).
         F = LiteralPowerFixture
         x = [0.1, 0.2, 0.3]
+        square = prepare_nonallocating(F.SQUARE, x)
+        @test square(x) == x .^ 2
+        @test kernel_allocations(square, x) == 0
         w = [1.0, 2.0, 3.0]
         k = prepare_nonallocating(F.TOP; have = (:x, :w), want = :total)
         @test k(x, w) == prepare(F.TOP; have = (:x, :w), want = :total)(x, w)
@@ -2584,8 +2612,8 @@ end
         shapes = Any[
             sp(b),
             BC.broadcasted(+, 0.3, sp(BC.broadcasted(*, Ref(1.7), b))),
-            BC.broadcasted(*, sp(b), RK._BroadcastConstant(2.0)),
-            BC.broadcasted(Base.literal_pow, RK._BroadcastConstant(^), sp(b), RK._BroadcastConstant(Val(2))),
+            BC.broadcasted(*, sp(b), fill(2.0)),
+            BC.broadcasted(Base.literal_pow, RK._CellSingletonRef(^), sp(b), RK._CellSingletonRef(Val(2))),
             BC.broadcasted(convert, BC.broadcastable(Float64), BC.broadcasted(*, sp(b), 2)),
             BC.broadcasted(-, b, BC.broadcasted(RK._vector_loglogistic, b)),
         ]
