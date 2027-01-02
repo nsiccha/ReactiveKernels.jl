@@ -54,6 +54,12 @@ This happens where a `view(v, idx)`
 
 - is chosen by a conditional, returned by a helper, or kept in a tuple or a
   port, and is read after the write;
+- is an element of a list, such as `[view(v, idx), x]` or
+  `[view(v, idx) for idx in rows]`, also of a list inside a list or a tuple, a
+  gather, join or copy of a list, and a list that a helper returns, and any
+  element of that list is read after the write (ReactiveKernelsCpp 0.1.42 and
+  later; before, the read gave the old entry without an error). `length(list)`
+  and `eachindex(list)` still translate there;
 - may be in a local that an arm or a loop assigned another view, and is read
   after the write; a loop that takes the view again after each write, before
   the next read, translates;

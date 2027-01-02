@@ -26,6 +26,13 @@
 # not looking it up when the local is read, keeps it right where a name in that
 # code is assigned another value later. What is recorded may name an array that
 # the value does not share, never leave out one that it does.
+#
+# A new list (`[view(w, I), x]`, a comprehension, a gather of one) has storage of
+# its own, but its elements are the arrays and views it was made of, and a copied
+# view among them misses a write as a local's does. The list records what its
+# elements hold as it is made (`_cpp_note_elements!`), and a read of it after such
+# a write is refused: its elements are not taken again one by one. Its length and
+# axes stay what they were, so reading those is not.
 
 # A view the emitted code took: whether it holds a copy of its entries, the
 # arrays it reads, the parent and index to take it again from, or `nothing`,
@@ -103,6 +110,9 @@ mutable struct _CppViews
     made::Dict{String,Int}
     # What the value of an expression holds, where its text does not say it.
     known::Dict{String,_CppHeld}
+    # What the elements of a new list of arrays hold, or the fields of a new
+    # tuple, by its code.
+    elements::Dict{String,_CppHeld}
     # The exception runtime's codes whose C++ type is `rk_cpp::view`.
     pointers::Set{String}
     # The storage a C++ function of its own receives, by its name in a
@@ -119,27 +129,33 @@ mutable struct _CppViews
     again::Dict{String,Tuple{Any,_CppValue}}
     # In order: the views read, with the names each read went through; those that
     # a write passed; those that can be taken again no longer, with what they
-    # were taken from; and the locals that a block other than their own assigned,
-    # with what they and their last such block held before.
+    # were taken from; the locals that a block other than their own assigned,
+    # with what they and their last such block held before; and the arrays written.
     reads::Vector{Tuple{_CppTakenView,Set{String}}}
     lost::Vector{_CppTakenView}
     cut::Vector{Tuple{_CppTakenView,Any}}
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
+    writes::Vector{String}
     # The copies of an expression's operands (`_cpp_keep!`), which are no views.
     kept::Vector{_CppTakenView}
     # What each C++ reference of the exception runtime refers to (`cpp_aliases.jl`).
     objects::Dict{String,Union{Nothing,String}}
 end
 _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrigin}(),
-    Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
+    Dict{String,Int}(), Dict{String,_CppHeld}(), Dict{String,_CppHeld}(), Set{String}(),
     Dict{String,_CppParameter}(), Set{String}(), Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
     Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
-    Tuple{_CppBinding,_CppHeld,Any}[], _CppTakenView[], Dict{String,Union{Nothing,String}}())
+    Tuple{_CppBinding,_CppHeld,Any}[], String[], _CppTakenView[], Dict{String,Union{Nothing,String}}())
 
 _cpp_holds_array(T) = _cpp_has_array(T) && !_cpp_lazy_range(T)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
+# Whether a value of type `T` is a record or an array that holds arrays, and whether
+# `v` is such an array of the call's own.
+_cpp_nests_arrays(T) = T isa Type && _cpp_holds_array(T) && !(T <: AbstractArray && !_cpp_has_array(eltype(T)))
+_cpp_lists_arrays(v::_CppValue) = v.owned === true && v.T isa Type && v.T <: AbstractArray && _cpp_nests_arrays(v.T)
+_cpp_may_hold_views(v) = v isa _CppValue && (_cpp_borrows(v) || _cpp_lists_arrays(v))
 _cpp_is_new_array(ctx, code) = code in ctx.ownership.fresh || code in ctx.ownership.built
 _cpp_array_origin(ctx, code) = get(ctx.ownership.views.origins, code, nothing)
 function _cpp_note_origin!(ctx, name, code)
@@ -173,10 +189,16 @@ function _cpp_note_binding!(ctx, name, reference, codes; block = ctx.lines)
     end
     nothing
 end
+# Whether `code` allocates an array, `rk_cpp::filled<double>(rk_cpp::length(x), 0)`:
+# it shares no storage with the arrays that its extents are read from.
+_cpp_allocates(code) = startswith(code, "rk_cpp::filled") || startswith(code, "rk_cpp::uninitialized<")
 # What the local `name` holds once it is initialized with, or assigned, `code`.
 # `own` names an array of its own there.
 function _cpp_local_held(ctx, name, own, reference, code)
-    _cpp_is_new_array(ctx, code) && return _CppHeld(storage = Set([own]), names = Set([name]))
+    if _cpp_is_new_array(ctx, code) || _cpp_allocates(code)
+        held = _cpp_element_held(ctx, code)
+        return _CppHeld(; storage = union(Set([own]), held.storage), held.taken, names = Set([name]))
+    end
     held = _cpp_trace(ctx, code)
     storage = if _cpp_is_portable(ctx)
         isempty(held.storage) ? Set([own]) : held.storage
@@ -293,7 +315,7 @@ function _cpp_trace(ctx, code)
     views = ctx.ownership.views
     binding = get(views.bindings, code, nothing)
     binding === nothing || return _cpp_held_here(ctx, binding)
-    _cpp_is_new_array(ctx, code) && return _CppHeld()
+    _cpp_is_new_array(ctx, code) && return _cpp_element_held(ctx, code)
     known = get(views.known, code, nothing)
     known === nothing ? _cpp_mentioned(ctx, code) : known
 end
@@ -311,6 +333,25 @@ function _cpp_mentioned(ctx, code)
     isempty(helds) && return _CppHeld()
     held = _cpp_either_held(helds)
     _cpp_named(held, held.names; view = nothing)
+end
+# What the elements of the new array `code` hold: nothing where they are numbers.
+_cpp_element_held(ctx, code) = get(_CppHeld, ctx.ownership.views.elements, code)
+# Records that the elements of the new `list`, or the fields of a new tuple, hold
+# what one of `helds` does. An array of numbers holds nothing. The exception runtime
+# has no list of arrays, and its tuple holds copies.
+function _cpp_note_elements!(ctx, list::_CppValue, helds)
+    _cpp_is_portable(ctx) && _cpp_nests_arrays(list.T) && !isempty(helds) || return list
+    held = _cpp_either_held(helds)
+    isempty(held.storage) && isempty(held.taken) ||
+        (ctx.ownership.views.elements[list.code] = _cpp_named(held, held.names; view = nothing))
+    list
+end
+# What `value` holds as an element of a new list, converted to `T` where the list
+# is typed: Julia's conversion of a view to an `Array` copies its entries, as the
+# translation of `view(v, I)` did.
+function _cpp_as_element(ctx, value, T)
+    held = _cpp_trace(ctx, value.code)
+    T !== nothing && T <: Array && held.view !== nothing && held.view.copied ? _CppHeld() : held
 end
 # The arrays whose writes a view of `codes` sees: those they share storage with,
 # and those that the views they are read.
@@ -371,8 +412,10 @@ end
 # call holds.
 function _cpp_wrote!(ctx, code)
     views = ctx.ownership.views
+    storage = _cpp_trace(ctx, code).storage
+    append!(views.writes, storage)
     isempty(views.roots) && isempty(views.parameters) && return nothing
-    storage = copy(_cpp_trace(ctx, code).storage)
+    storage = copy(storage)
     for name in collect(storage)
         written = get(views.parameters, name, nothing)
         written === nothing && continue
@@ -409,7 +452,7 @@ _cpp_current(ctx, value, name = nothing) = value
 function _cpp_current(ctx, value::_CppValue, name = nothing)
     views = ctx.ownership.views
     isempty(views.roots) && return value
-    _cpp_borrows(value) || return value
+    _cpp_may_hold_views(value) || return value
     _cpp_read_current!(ctx, value.code) && return value
     block, held = get(views.again, value.code, (nothing, value))
     block === ctx.lines && _cpp_read_current!(ctx, held.code) && return held
@@ -427,6 +470,14 @@ function _cpp_current(ctx, value::_CppValue, name = nothing)
     held = _CppValue(local_name, value.T, value.owned)
     views.again[value.code] = (ctx.lines, held)
     held
+end
+# Whether `f` reads only an array's extents, which no write into an array changes,
+# and whether `f(x)` so reads a local list of arrays.
+_cpp_measures(f) = any(g -> g === f, (length, size, axes, eachindex, firstindex, lastindex, isempty, ndims))
+function _cpp_measured_list(ctx, f, x)
+    x isa Symbol && _cpp_measures(f) || return false
+    value = get(ctx.locals, x, nothing)
+    value isa _CppValue && _cpp_lists_arrays(value)
 end
 # Whether `code` reads no view that a write has passed; then it is read.
 function _cpp_read_current!(ctx, code)
@@ -517,7 +568,7 @@ _cpp_covers(old::_CppLoopHeld, new::_CppLoopHeld) = _cpp_covers(old.storage, new
 
 _cpp_views_mark(ctx) = (views = ctx.ownership.views;
     (reads = length(views.reads), lost = length(views.lost), cut = length(views.cut),
-     assigned = length(views.assigned), order = views.count))
+     assigned = length(views.assigned), writes = length(views.writes), order = views.count))
 # Lowers a loop's body once, starting from what its earlier lowerings `found`,
 # and adds what this one finds. Returns the lowered body and whether anything was
 # new. `block` gives the body's lines, `leaves` tells whether a run can end in
@@ -605,7 +656,7 @@ function _cpp_restore_views!(ctx, entry)
     for (binding, held, latest) in Iterators.reverse(@view views.assigned[entry.assigned+1:end])
         binding.held, binding.latest = held, latest
     end
-    for log in (:reads, :lost, :cut, :assigned)
+    for log in (:reads, :lost, :cut, :assigned, :writes)
         _runtime_call(resize!, getfield(views, log), getfield(entry, log))
     end
     # Those of a discarded lowering name locals that no line declares.
@@ -703,7 +754,19 @@ function _cpp_repeated_once(lower, ctx, sequences = ())
     lost = @view ctx.ownership.views.lost[mark.lost+1:end]
     new === false || _cpp_repeated_error(ctx, isempty(lost) ? ctx.ownership.views.reads : lost)
     _each(sequence -> _cpp_check_iterated(ctx, sequence, mark), sequences)
+    _cpp_check_run_views(ctx, lowered isa Tuple ? last(lowered) : lowered, mark)
     lowered
+end
+# A run's `value` may be kept past it, in a list or as a scan's carry. A view in
+# it of an array from outside the body misses what the next run writes there.
+function _cpp_check_run_views(ctx, value, mark)
+    views = ctx.ownership.views
+    length(views.writes) > mark.writes && value isa _CppValue && value.T isa Type && _cpp_holds_array(value.T) ||
+        return nothing
+    written = Set{String}(name for name in @view(views.writes[mark.writes+1:end]) if get(views.made, name, 0) <= mark.order)
+    missed = filter(view -> view.copied && !isdisjoint(view.roots, written), _cpp_trace(ctx, value.code).taken)
+    isempty(missed) || _cpp_repeated_error(ctx, missed)
+    nothing
 end
 # The body of a generator sum or a comprehension, which `lower` lowers into
 # subcontexts of `head`. As in a loop (`_cpp_loop!`), a local of the function
@@ -732,7 +795,7 @@ _cpp_repeated_error(ctx, views) = _cpp_is_portable(ctx) || any(view -> view isa 
 # A loop over a view reads its entries as it goes.
 function _cpp_check_iterated(ctx, iterable, mark)
     length(ctx.ownership.views.lost) == mark.lost && return nothing
-    iterable isa _CppValue && _cpp_borrows(iterable) || return nothing
+    _cpp_may_hold_views(iterable) || return nothing
     lost = filter(view -> !view.current, _cpp_trace(ctx, iterable.code).taken)
     isempty(lost) || _cpp_repeated_error(ctx, lost)
     nothing
@@ -909,21 +972,26 @@ function _cpp_keep_parent!(ctx, code, text)
 end
 
 # What a call of a C++ function of its own does to its arguments' views: the
-# positions of the arrays it writes, and of those whose views its result copies.
+# positions of the arrays it writes, of those whose views its result copies, and
+# of those that its result may share storage with.
 function _cpp_function_views(ctx, params, values)
     views = ctx.ownership.views
     names = String[last(split(p, ' ')) for p in @view params[2:end]]
-    roots = Set{String}()
+    roots, shared = Set{String}(), Set{String}()
     for value in values
-        value isa _CppValue && _cpp_borrows(value) || continue
-        _each(view -> view.copied && union!(roots, view.roots), _cpp_trace(ctx, value.code).taken)
+        _cpp_may_hold_views(value) || continue
+        held = _cpp_trace(ctx, value.code)
+        _each(view -> view.copied && union!(roots, view.roots), held.taken)
+        union!(shared, held.storage)
     end
-    copied = Set{String}(p.name for (storage, p) in views.parameters if storage in roots)
+    named(arrays) = Set{String}(p.name for (storage, p) in views.parameters if storage in arrays)
+    copied, shared = named(roots), named(shared)
     # A helper can return an input unchanged, including via a local alias.
     result = length(values) == 1 ? only(values) : nothing
     origin = result isa _CppValue && result.T <: Array ? _cpp_array_origin(ctx, result.code) : nothing
     forwarded = origin === nothing || origin.fresh ? nothing : findfirst(==(origin.name), names)
-    (; writes = findall(in(views.written), names), copies = findall(in(copied), names), forwarded)
+    (; writes = findall(in(views.written), names), copies = findall(in(copied), names),
+       shares = findall(in(shared), names), forwarded)
 end
 # An argument that is a view's copy misses what the function writes.
 function _cpp_check_written_arguments(ctx, called, parameters)
@@ -931,7 +999,7 @@ function _cpp_check_written_arguments(ctx, called, parameters)
     for i in called.writes
         storage = _cpp_trace(ctx, parameters[i].code).storage
         for (j, p) in enumerate(parameters)
-            i != j && _cpp_borrows(p) && any(view -> view.copied && !isdisjoint(view.roots, storage),
+            i != j && _cpp_may_hold_views(p) && any(view -> view.copied && !isdisjoint(view.roots, storage),
                 _cpp_trace(ctx, p.code).taken) && _cpp_error(ctx, "a function that writes an array is also passed a ",
                 "view of it at integer positions, whose entries this translation copies, so the function would ",
                 "miss its own write; pass the array and the positions, or `copy(view(…))` to keep the old entries")
@@ -942,10 +1010,19 @@ end
 function _cpp_note_called!(ctx, called, parameters, code)
     # A helper that always throws has no result to borrow storage, but it can write before failing.
     if called.T !== Union{} && _cpp_holds_array(called.T)
-        held = _cpp_either_held(_CppHeld[_cpp_trace(ctx, p.code) for p in parameters if p.T isa Type && _cpp_holds_array(p.T)])
-        ctx.ownership.views.known[code] = _cpp_named(held, held.names; view = nothing)
-        isempty(called.copies) || _cpp_took_view!(ctx, (code,),
-            _cpp_view_roots(ctx, (parameters[i].code for i in called.copies)...); copied = true, among = held)
+        result = _CppValue(code, called.T, called.owned)
+        # A new list or tuple holds only what its elements or fields share.
+        new = _cpp_lists_arrays(result) || called.fresh || called.built
+        held = _cpp_either_held(_CppHeld[_cpp_trace(ctx, p.code) for p in (new ? parameters[called.shares] : parameters)
+                                         if p.T isa Type && _cpp_holds_array(p.T)])
+        views = ctx.ownership.views
+        views.known[code] = _cpp_named(held, held.names; view = nothing)
+        roots = _cpp_view_roots(ctx, (parameters[i].code for i in called.copies)...)
+        # The view that the function took saw the writes before it, and no later one.
+        _each(i -> _cpp_wrote!(ctx, parameters[i].code), called.writes)
+        isempty(called.copies) || _cpp_took_view!(ctx, (code,), roots; copied = true, among = held)
+        new && _cpp_note_elements!(ctx, result, [views.known[code]])
+        return nothing
     end
     _each(i -> _cpp_wrote!(ctx, parameters[i].code), called.writes)
     nothing

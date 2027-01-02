@@ -569,6 +569,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
+    isempty(child.returns) && value isa _CppValue && _cpp_is_new_array(ctx, value.code) &&
+        _cpp_note_elements!(ctx, _CppValue(code, T, owned), [_cpp_trace(child, value.code)])
     if T <: Array && isempty(child.returns)
         origin = _cpp_array_origin(child, value.code)
         origin === nothing || (ctx.ownership.views.origins[code] = origin)
@@ -762,7 +764,7 @@ end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
 function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false, returned = ())
-    (; writes, copies, forwarded) = _cpp_function_views(ctx, params, returned)
+    (; writes, copies, shares, forwarded) = _cpp_function_views(ctx, params, returned)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots([_cpp_error_check(returned); lines]), "\n")
@@ -771,7 +773,7 @@ function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, buil
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
-    (; name, T, owned, fresh, built, writes, copies, forwarded)
+    (; name, T, owned, fresh, built, writes, copies, shares, forwarded)
 end
 # A call reads each argument once: a local holding storage alone stops
 # expiring there (`_cpp_pass_storage!`), and the function the signature chose
@@ -2712,14 +2714,14 @@ function _cpp_expr(ctx, ex; final = false)
                 continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
-            value = _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place)
+            value = _cpp_keep!(ctx, _cpp_measured_list(ctx, f, x) ? ctx.locals[x] : _cpp_expr(ctx, x), order, place)
             value = _cpp_argument!(ctx, value, takes || provisional, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
         # A later argument may write what an earlier one views.
         _cpp_check_kept(ctx, order)
-        map!(a -> _cpp_current(ctx, a), args, args)
+        map!(a -> _cpp_measures(f) && a isa _CppValue && _cpp_lists_arrays(a) ? a : _cpp_current(ctx, a), args, args)
         length(args) == 2 && first(args) isa _CppTriangleOperand &&
             return _cpp_triangle_product(ctx, first(args), last(args))
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
@@ -2929,7 +2931,10 @@ function _cpp_expr(ctx, ex; final = false)
         _cpp_is_portable(ctx) || (ctx.locals[_CPP_HIDDEN_KEY] = hidden)
         _cpp_check_kept(ctx, order)
         tuple = _cpp_held_tuple!(ctx, values, i -> ends[i])
-        alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
+        if alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T)
+            push!(ctx.ownership.fresh, tuple.code)
+            _cpp_note_elements!(ctx, tuple, [_cpp_trace(ctx, v.code) for v in values if _cpp_nests_arrays(v.T)])
+        end
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
         return _cpp_vector_literal(ctx, ex.args, nothing)
@@ -3018,23 +3023,25 @@ function _cpp_vector_literal(ctx, args, T, evaluate = x -> _cpp_expr(ctx, x))
         _cpp_line!(ctx, "auto $name = $(value.code);")
         push!(values, _CppValue(name, value.T, value.owned))
     end
-    if T === nothing
+    typed = T !== nothing
+    if !typed
         isempty(values) && _cpp_error(ctx, "an untyped empty vector has no C++ element type")
         T = promote_type((x.T for x in values)...)
     end
-    return _cpp_vector_of(ctx, values, T)
+    return _cpp_vector_of(ctx, values, T; typed)
 end
 
 # A fresh `Vector{T}` of `values`, each converted to `T` by its `T(x)`
 # translation.
-function _cpp_vector_of(ctx, values, T)
+function _cpp_vector_of(ctx, values, T; typed = false)
     values = Any[x.T === T ? x : _cpp_value(ctx, _cpp_call(ctx, T, Any[x])) for x in values]
+    helds = _CppHeld[_cpp_as_element(ctx, x, typed ? T : nothing) for x in values if _cpp_holds_array(T)]
     type = _cpp_array_element(ctx, T)
     elements = join((x.code for x in values), ", ")
     code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$type>(rk_context, {" * elements * "})" :
         "std::vector<" * _cpp_type(T) * ">{" * elements * "}"
     push!(ctx.ownership.built, code)
-    return _CppValue(code, Vector{T}, true)
+    return _cpp_note_elements!(ctx, _CppValue(code, Vector{T}, true), helds)
 end
 
 # A type test of types known while translating (`typeof(x) <: Number`,
@@ -3685,7 +3692,8 @@ function _cpp_call(ctx, f, args)
         operation = _cpp_filled!(ctx, length(dims))
         code = "rk_cpp::$operation<" * _cpp_array_element(ctx, T) * ">(" * n * ", " * value.code * ")"
         push!(ctx.ownership.fresh, code)
-        return _CppValue(code, Array{T,length(dims)}, true)
+        filled = _CppValue(code, Array{T,length(dims)}, true)
+        return _cpp_has_array(T) ? _cpp_note_elements!(ctx, filled, [_cpp_trace(ctx, value.code)]) : filled
     elseif f === copy
         a = _cpp_value(ctx, only(args))
         _cpp_lazy_range(a.T) && return a
@@ -3696,7 +3704,7 @@ function _cpp_call(ctx, f, args)
         a.owned === true && a.code in ctx.ownership.expiring && return _CppValue(a.code, T, true)
         code = "rk_cpp::copy(" * a.code * ")"
         push!(ctx.ownership.fresh, code)
-        return _CppValue(code, T, true)
+        return _cpp_note_elements!(ctx, _CppValue(code, T, true), [_cpp_trace(ctx, a.code)])
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
         a.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_fold(ctx, f, a)
