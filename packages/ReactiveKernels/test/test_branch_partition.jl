@@ -65,8 +65,57 @@ isdefined(@__MODULE__, :BranchPartition) ||
     end
 end
 
-# A plate cell whose lazy branch reads bound data only is split at preparation
-# into one branch-free plate per taken arm (CONTRIBUTING.md).
+@testset "pointwise arithmetic reads bound choices in lane order" begin
+    C = BranchPartition
+    RK = ReactiveKernels
+    cache = PreparationCache()
+    ys = ([2.0, -3.0, 0.0, 4.0], [-2.0, 1.5, 3.0, -4.0],
+          repeat([2.0, -0.5], 512), [1.5], [-2.0, -4.0], Float64[])
+    for mode in (:taken, :all)
+        kernels = RK._with_branch_arms(mode) do
+            [prepare!(cache, C.arithmetic; want = :cells, bound = (; y)) for y in ys]
+        end
+        mode === :all && @test allequal(typeof.(kernels))
+        @test kernels[1].ast === kernels[2].ast
+        for (k, y) in zip(kernels, ys)
+            x = collect(1.0:(length(y) == 1 ? 3 : length(y)))
+            original = copy(x)
+            expected = broadcast((a, b) -> b > 0 ? a * b : 2a + 1, x, y)
+            @test k(x) == expected
+            @test count(r -> r.op isa RK._AuthoredPlateOp, k.plan.recipes) == 1
+            @test !any(r -> r.op isa Union{RK._LaneAssemble,RK._LaneGather}, k.plan.recipes)
+            @test x == original
+        end
+        for (k, y) in zip(kernels[1:2], ys[1:2])
+            plate = only(r for r in k.plan.recipes if r.op isa RK._AuthoredPlateOp)
+            branch = only(plate_body(plate).recipes).op.f
+            @test branch.condition === identity
+            @test_throws DimensionMismatch k(ones(3))
+            x, seed = [0.2, -0.4, 0.7, 0.5], [1.0, -2.0, 0.0, 0.5]
+            ad = prepare_ad_pullback(k, AutoEnzyme(; mode = Enzyme.Reverse), seed, x; active = :x)
+            value, dx = RK.ad_value_and_pullback!(ad, similar(x), seed, x)
+            @test value == k(x)
+            @test dx == seed .* [yi > 0 ? yi : 2.0 for yi in y]
+        end
+    end
+
+    y = first(ys)
+    x = [0.5, 2.0, -3.0, 1.5]
+    flags = prepare(C.flagged; bound = (; flag = Vector{Bool}(y .> 0)))
+    @test flags(x) == [0.25, -2.0, 3.0, 2.25]
+    @test !any(r -> r.op isa RK._LaneAssemble, flags.plan.recipes)
+    summed = prepare(C.arithmetic; want = :total, bound = (; y))
+    @test count(r -> r.op isa RK._AuthoredPlateOp, summed.plan.recipes) == 2
+    @test summed(x) == sum(b > 0 ? a * b : 2a + 1 for (a, b) in zip(x, y))
+    C.arm_calls[] = 0
+    fixed = prepare(C.fixed_arm; bound = (; y))
+    @test any(r -> r.op isa RK._LaneAssemble, fixed.plan.recipes)
+    @test C.arm_calls[] == 2
+    @test fixed(x) == [b > 0 ? a * log(b) : 2a + 1 for (a, b) in zip(x, y)]
+    @test C.arm_calls[] == 2
+end
+
+# These sums and costly arms keep a branch-free plate per taken arm.
 @testset "data-bound branch partitioning of authored plates" begin
     C = BranchPartition
     RK = ReactiveKernels

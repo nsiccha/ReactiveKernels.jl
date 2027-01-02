@@ -1281,7 +1281,7 @@ end
 # which of its inputs read bound data only (`reads`), or `nothing`.
 function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
                                    bound_guards::Bool = false, bound_arms::Bool = false,
-                                   hold::Bool = false)
+                                   hold::Bool = false, condition_only::Bool = false)
     r.op isa _KernelSourceOp || return nothing
     native = getfield(r.op, :f)
     native isa _KernelBranch || return nothing
@@ -1362,7 +1362,10 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
             (; plan = Tuple(plan(k) for k in split.root.kids), slots) :
             (; native = residual, positions, spec = nothing)
     end
-    length(nodes) == length(held) && return nothing
+    # A pointwise plate already has its choices and can reuse them even
+    # when neither arm has work to prepare.
+    isempty(nodes) && return nothing
+    !condition_only && length(nodes) == length(held) && return nothing
     native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names), held)
     source = _kernel_split_replace(r.source, mapping)
     if hold
@@ -2673,13 +2676,10 @@ end
 # A plate cell recipe whose right-hand side is a top-level lazy branch keeps
 # its parts (`_KernelBranch`). When every port of the condition is bound data
 # (a bound plate argument, or a bound-only cell value the cache pass above
-# turned into one), the condition is evaluated per lane here, the lanes are
-# split by outcome, and the plate becomes one plate per arm over its own lanes,
-# which are none for an arm no lane takes — so no backend ever receives that
-# branch, no lane evaluates an arm it does not take, and every gather inside an
-# arm is in bounds by construction (CONTRIBUTING.md). The number of arm
-# plates is fixed by the cell's branch structure, never by the data; lane-subset
-# sizes only change shapes.
+# turned into one), the condition is evaluated per lane here. A pointwise
+# result with two simple arithmetic arms can read the choices in lane order
+# in one loop. Otherwise each arm gets its own plate over just its lanes.
+# Both forms evaluate only the chosen arm (CONTRIBUTING.md).
 
 """
     _LaneGather()
@@ -2924,6 +2924,54 @@ function _partition_written_branch(inner::Plan, bound)
     nothing
 end
 
+# For a returned vector, gathering the inputs, making both arm vectors and
+# restoring lane order can cost more than the cell. Keep a single lazy branch
+# over the choices already made at binding. Limit this to one arithmetic
+# branch over dense numeric columns with one concrete result type. Other
+# arms can expose shared work, change the result type on concatenation or
+# benefit from running an expensive call in a branch-free loop.
+function _partition_pointwise_mask(g, recipe, inner, r, bound)
+    length(inner.recipes) == 1 && isempty(inner.checks) || return nothing
+    isempty(typeof(recipe.op).parameters[2]) || return nothing
+    types = Dict{ValueId,Any}()
+    for (input, outer) in zip(inner.have, recipe.inputs)
+        id = canon_id(inner.graph, input.id)
+        T = haskey(bound, id) ? typeof(bound[id]) : valtype(outer)
+        T <: Vector && isconcretetype(T) && _plate_guard_primitive(eltype(T)) || return nothing
+        types[id] = eltype(T)
+    end
+    parts = _kernel_branch_parts(r.source)
+    parts === nothing && return nothing
+    names = _recipe_source_names(r)
+    for arm in Base.tail(parts)
+        _kernel_split_worthwhile(arm) && return nothing
+        _partition_native_test(_kernel_branch_unwrap(arm), r.op.mod, names) || return nothing
+    end
+    ids = _operand_ids(inner.graph, r.inputs)
+    reads = Bool[haskey(bound, id) for id in ids]
+    for positions in typeof(r.op.f).parameters[2:3]
+        all(i -> reads[i], positions) && return nothing
+    end
+    _plate_guard_primitive(_partial_prefix_type(r.op, Any[types[id] for id in ids])) ||
+        return nothing
+    # The usual held-condition rewrite keeps the arms and their source
+    # together. If it also finds work in an arm, let partitioning cache it.
+    if first(parts) isa Symbol
+        _partition_branch_has_bound_work(r, inner, bound) && return nothing
+        return (; plate = recipe.op, mask = nothing)
+    end
+    split = _partial_speculate_recipe(r, reads, Set{Any}(); hold = true, condition_only = true)
+    split === nothing && return nothing
+    length(split.nodes) == 1 && only(split.nodes).key == (r.id, (), :condition) || return nothing
+    graph = _graph_copy(inner.graph)
+    flag = value!(graph, :plate_choice, Bool)
+    cell = Recipe(r.id, (r.inputs..., flag), r.outputs, split.op, r.cost, nothing, false, split.source)
+    plan = _partial_subplan(graph, Value[inner.have; flag], inner.want, Recipe[cell])
+    kernel = _prepare(plan, _lower_with_ops(plan; inline_embedded = false)...)
+    plate = _authored_plate_op(kernel, (), recipe.op.axis_checks)
+    (; plate, mask = value!(g, :plate_choices, Vector{Bool}))
+end
+
 _partition_plate_recipe(g, recipe, known, op, pending, want, fresh, lane_lengths, rewrites) = nothing
 # Branch partitioning likewise consumes the operation metadata dynamically;
 # its residual operation still retains the precise generated kernel type.
@@ -3055,6 +3103,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     all_arms && lane_condition &&
         count(t -> any(cid -> bound[cid] isa AbstractArray, last(t)), targets) > 1 &&
         return nothing
+    pred = nothing
     arms = if written !== nothing
         # The single arm keeps the plate's arguments; it needs no lane indices.
         [(last(written), Base.OneTo(0))]
@@ -3123,6 +3172,9 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         sole, sole !== nothing && length(consumers) == 1 &&
             !_any_of(w -> canon_id(g, w.id) == pid, want)
     end
+    # A consumer can gain from keeping the arms separate (in particular
+    # sums, whose order we preserve). Only consider an output on its own.
+    direct = !single && lane_condition && isempty(consumers)
     # A single-arm partition embeds no gathered data, lane indices or length.
     # A multi-arm partition embeds them only as bound constants (each arm's
     # lanes, the bound arguments gathered onto them, the lane order and the
@@ -3145,9 +3197,28 @@ Base.@nospecializeinfer function _partition_plate_recipe(
             (:partition_arms, recipe.id, _SameObject{Any}(op), recipe.inputs,
              branch_recipe.id, sides, classes,
              Tuple(Any[_partition_bound_type(known, g, v) for v in recipe.inputs]),
-             summed ? total.id : nothing, all_arms)
+             summed ? total.id : nothing, all_arms, direct)
     end
     memo = key === nothing ? nothing : _plate_rewrite(rewrites, key)
+    if direct
+        if memo === nothing
+            masked = _partition_pointwise_mask(g, recipe, inner, branch_recipe, bound)
+            if masked !== nothing
+                memo = key === nothing ? masked : _plate_rewrite!(rewrites, key, masked)
+            end
+        end
+        if memo isa NamedTuple
+            mask = memo.mask
+            mask === nothing && return nothing
+            haskey(g.values, mask.id) || (_register!(g, mask); g.version += 1)
+            choices = n == 0 ? Bool[] : Vector{Bool}(pred)
+            known[canon_id(g, mask.id)] = choices
+            constant = Recipe(fresh(), (), (mask,), _BoundConstant(choices), 0.0, nothing, false)
+            plate = Recipe(recipe.id, (recipe.inputs..., mask), recipe.outputs, memo.plate,
+                           recipe.cost, nothing, false, recipe.source)
+            return (; pointwise = (constant, plate), key)
+        end
+    end
     if memo === nothing
         plates = _partition_arm_plates(inner, op, atomic_inputs, recipe, branch_recipe,
                                        bound, lane_values, sides)
@@ -3545,6 +3616,11 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             continue
         end
         changed = true
+        if :pointwise in propertynames(partitioned)
+            append!(recipes, partitioned.pointwise)
+            partitioned.key === nothing ? (keyed = false) : push!(signature, partitioned.key)
+            continue
+        end
         next_rewrites = partitioned.arm_rewrites
         if next_rewrites !== nothing
             push!(signature, next_rewrites)

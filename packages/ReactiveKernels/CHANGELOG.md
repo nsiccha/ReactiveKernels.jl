@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.554
+
+- A plate that returns a vector such as `y > 0 ? x * y : 2x + 1` per row
+  can now use one loop when `y` is bound. Binding saves the choices in row
+  order. Each call writes the selected values straight into the result.
+  Sums and arms with expensive work on bound data keep their separate loops.
+
 ## 0.2.553
 
 - **Added:** `ReactiveKernels.Emission.written_operation(refuse, op, source)`, for packages that

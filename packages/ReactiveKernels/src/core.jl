@@ -2519,10 +2519,11 @@ recipe would carry — so every lowering that treats the enclosing
 `_KernelSourceOp` as opaque is unchanged. The parts are closures over their
 OWN free ports, selected from the recipe's ordered arguments by the position
 tuples `CI`/`TI`/`EI`; a nested branch arm is itself a `_KernelBranch` over
-every argument. Plate partial evaluation reads them: a condition whose ports
-are all bound data is evaluated per lane at preparation, and the plate splits
-into one plate per taken arm, or with `branch_arms = :all` into one plate per
-arm, over no lanes for an arm no lane takes (`_partition_plate_recipe`). Under
+every argument. Plate partial evaluation reads them. A condition whose ports
+are all bound data is evaluated per lane at preparation. A returned vector of
+simple arithmetic can read those choices in one loop. Otherwise the plate
+splits into one plate per taken arm, or with `branch_arms = :all` into one plate
+per arm, over no lanes for an arm no lane takes (`_partition_plate_recipe`). Under
 `:all`, a cell with two or more such branches side by side stays one plate
 whose loop decides each per lane, so its program grows with the branches, not
 with the combinations of their arms.
