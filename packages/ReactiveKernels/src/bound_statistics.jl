@@ -2266,8 +2266,7 @@ end
 # Native lowering streams a plate's unique reduction at the plate, even
 # when its cells are wanted. A marker can hide the reduction at either
 # edge of a region. Make the lowering's order explicit before the split.
-# The reduction reads just the plate. Several sums of one plate arrive
-# here as one reduction (`_share_plate_totals`).
+# The reduction reads just the plate.
 function _ls_before_regions(p::Plan, starts)
     recipes = p.recipes
     isempty(starts) && return recipes
@@ -2282,6 +2281,10 @@ function _ls_before_regions(p::Plan, starts)
         stop === nothing && continue
         for fold in folds
             i, j = fold
+            # Only a plain sum moves. A `logsumexp`, alone or beside a sum of
+            # the same plate, is faster over stored cells: streamed beside a
+            # region, its gradient took 1.2 to 1.5 times as long (1,000 rows).
+            recipes[j].op === sum || continue
             # The opening plate already has its own reduction in the region.
             i != start && _ls_splits_fold(start:stop, (fold,)) || continue
             after[i] = j

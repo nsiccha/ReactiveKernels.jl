@@ -1,9 +1,18 @@
 # Changelog
 
-## 0.1.41
+## 0.1.42
 
 - `cpp_source` translates `sum(abs2, A; dims = 1)` and `sum(abs2, A; dims = 2)` of a matrix.
   ReactiveKernelsDerivatives 0.1.28 writes this sum in gradients.
+
+## 0.1.41
+
+- With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or
+  `view(v, idx)` of a vector whose elements are vectors, matrices, tuples or named tuples of
+  numbers or of each other, at any depth, such as a `Vector{Vector{Vector{Float64}}}`. Before, it
+  took only numbers, vectors of numbers, and tuples of numbers as elements. `reduce(vcat, rows)`
+  joins vectors of such elements too. The result holds the same inner arrays, as in Julia, so a
+  write into one of them stops the export with a `CppEmissionError`.
 
 ## 0.1.40
 

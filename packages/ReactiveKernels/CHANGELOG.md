@@ -22,11 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.544
+## 0.2.546
 
-- Keep a plate and its `sum` or `logsumexp`, or both, in one loop when a
+- Keep a plate and its `sum` in one loop when a
   neighbouring plate uses a stored fit. With the totals written at the end,
   preparing the fit could otherwise force the other plate into a temporary array.
+
+## 0.2.545
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper that is
+  called with `Val` of a literal, as in `f(x, s, Val(2))`, `f(x, s, Val{2}())` or
+  `f(x, s, Val(:add))`, also through a name `v = Val(2)` or a default argument `v = Val(2)`. Such a
+  helper made its array anew in every call, 112 bytes at 6 entries. Still run as written, and
+  allocate: `Val(n)` of a number that only the call knows, `Val(N)` of a helper's own parameter
+  `::Val{N}`, and a helper that reads the symbol `K` of `::Val{K}`.
+- **Fixed:** a dotted call with `Base.Val(2)`, as in `f.(D, Base.Val(2))`, gives a `Diagonal` for a
+  `Diagonal` and calls an author's own method of `Base.broadcasted`, as `f.(D, Val(2))` does.
+
+## 0.2.544
+
+- **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows
+  shares a loop with `hcat` or dotted calls, as in ordered vectors with one in each row,
+  `cumsum(hcat(U[:, 1:1], exp.(U[:, 2:end])); dims = 2) .- y`. The loop went through the table row
+  by row and looked for the joined column at every entry. It now takes up to 128 rows at a time,
+  goes down their columns, and looks once per column. For that example with 3 to 5 columns the loop
+  takes about a quarter of the time or less at 50 rows, and a sixth or less at 1024. The whole
+  kernel, which mostly computes `exp`, takes 64 to 72 % of the time from 50 rows on. Every entry
+  keeps its bits. A table of a few rows and many columns can take longer: 385 ns instead of 303 for
+  a kernel with two running products over 8 rows and 28 columns. Gradients do not use this loop.
 
 ## 0.2.543
 

@@ -1864,6 +1864,52 @@ end
         @test MutatingFunctions.apply!!(zeros(2, 2), step, s) == expected
     end
 
+    @testset "a row sweep gives Base's entries for any number of rows" begin
+        # The loop takes the rows in blocks and keeps one running value per row
+        # of a block, so check no rows, one, and both sides of whole blocks.
+        # Compare bits: a row adds its entries in order, and -0.0, Inf and NaN
+        # come out as Base computes them.
+        RK, bc = ReactiveKernels, Base.Broadcast.broadcasted
+        same(a, b) = typeof(a) === typeof(b) && size(a) == size(b) && all(map(===, a, b))
+        add(x) = RK._SweepScan(Base.add_sum, x)
+        multiply(x) = RK._SweepScan(Base.mul_prod, x)
+        B = RK._SWEEP_BLOCK
+        for m in (0, 1, 2, B - 1, B, B + 1, 2B, 2B + 3)
+            x, y = [sin(3.0i) for i in 1:m], [cos(5.0i) for i in 1:m]
+            A = [sin(i + 7.0j) for i in 1:m, j in 1:3]
+            if m > 4
+                x[1:5] = [-0.0, Inf, NaN, -Inf, 1e300]
+                y[1:5] = [-0.0, -Inf, 1.0, Inf, 1e300]
+            end
+            single, whole, none = Float32.(y), [mod(i, 5) for i in 1:m], zeros(m, 0)
+            # Arrays alone, a broadcast, a scan, an `hcat`, no columns, and
+            # pieces that convert.
+            @test same(copy(add(RK._SweepHcat(x, A, y))), cumsum(hcat(x, A, y); dims = 2))
+            @test same(copy(multiply(RK._SweepHcat(none, x, none, A, none))),
+                       cumprod(hcat(none, x, none, A, none); dims = 2))
+            inner = hcat(y, cumprod(1 .- A; dims = 2), A .* x)
+            lazy = RK._SweepHcat(y, multiply(bc(-, 1, A)), bc(*, A, x))
+            @test same(copy(lazy), inner)
+            @test same(copy(add(RK._SweepHcat(lazy, x, lazy))), cumsum(hcat(inner, x, inner); dims = 2))
+            @test same(copy(add(RK._SweepHcat(single, whole, A))), cumsum(hcat(single, whole, A); dims = 2))
+            @test same(copy(multiply(RK._SweepHcat(single, single))), cumprod(hcat(single, single); dims = 2))
+            # Two of them in one dotted call, each with its own columns.
+            left, right = hcat(x, A), hcat(A, y)
+            twice = bc(+, add(RK._SweepHcat(x, A)), bc(*, 2, multiply(RK._SweepHcat(A, y))))
+            @test same(RK._SweepStep()(twice), cumsum(left; dims = 2) .+ 2 .* cumprod(right; dims = 2))
+            m == 0 && continue
+            # Repeated along either axis, the entries are not the block's own.
+            for (r, c) in ((1:1, 1:4), (1:m, 1:1), (1:1, 1:1))
+                few = left[r, c]
+                part = c == 1:4 ? RK._SweepHcat(few[:, 1], few[:, 2:4]) : RK._SweepHcat(few[:, 1])
+                nested = RK._SweepHcat(part, few[:, 1:0])
+                @test same(RK._SweepStep()(bc(-, right, add(nested))), right .- cumsum(few; dims = 2))
+            end
+            full = add(RK._SweepHcat(x, A))
+            @test full[m, 3] === cumsum(left; dims = 2)[m, 3] && full[1, 1] === left[1, 1]
+        end
+    end
+
     @testset "a running sum's own call has Base's values and type" begin
         for f in (cumsum, cumprod), d in (1, 2, 3),
                 A in (randn(5, 4), randn(Float32, 3, 7), zeros(0, 3), zeros(2, 0), ones(1, 1))

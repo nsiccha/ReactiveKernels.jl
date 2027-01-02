@@ -2,6 +2,7 @@ using ReactiveKernels
 using MutatingFunctions
 using DifferentiationInterface
 using Enzyme
+using LinearAlgebra: Diagonal
 using Test
 import LinearAlgebra
 
@@ -1498,6 +1499,158 @@ end
             @test program(A, x) == f(A, x)
             A, x = A .+ 1, x ./ 2
         end
+    end
+end
+
+# --- an argument `Val(2)` -----------------------------------------------------
+
+@traceable function ha_val_two(x, s, ::Val{2})
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] * s
+    end
+    out
+end
+@traceable function ha_val_number(x, s, ::Val{N}) where {N}
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] * s + N
+    end
+    out
+end
+@traceable function ha_val_default(x, s, v::Val{2} = Val(2))
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] * s
+    end
+    out
+end
+# Another method for each value.
+@traceable function ha_val_method(x, s, ::Val{:add})
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] + s
+    end
+    out
+end
+@traceable function ha_val_method(x, s, ::Val{:subtract})
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i] - s
+    end
+    out
+end
+@traceable ha_val_call(x, s) = ha_val_two(x, s, Val(2))
+@traceable ha_val_typed(x, s) = ha_val_two(x, s, Val{2}())
+@traceable ha_val_qualified(x, s) = ha_val_two(x, s, Base.Val(2))
+@traceable function ha_val_local(x, s)
+    v = Val(2)
+    ha_val_two(x, s, v)
+end
+@traceable ha_val_literals(x, s) =
+    ha_val_number(x, s, Val(-3)) .+ ha_val_number(x, s, Val(true)) .+ ha_val_number(x, s, Val{4}())
+@traceable ha_val_methods(x, s) =
+    ha_val_method(x, s, Val(:add)) .* ha_val_method(x, s, Val{:subtract}())
+@traceable ha_val_symbol(x, s, v = Val(:subtract)) = ha_val_method(x, s, v)
+@traceable function ha_val_loop(x, s)
+    out = zeros(length(x))
+    for _ in 1:3
+        out .+= ha_val_two(x, s, Val(2))
+    end
+    out
+end
+for helper in (:default, :call, :typed, :qualified, :local, :literals, :methods, :symbol, :loop)
+    @eval @kernel $(Symbol(:ha_val_, helper, :_kernel))(x::Vector{Float64}, s::Float64) = begin
+        y = $(Symbol(:ha_val_, helper))(x, s)
+    end
+end
+@kernel ha_val_kernel(x::Vector{Float64}, s::Float64) = begin
+    y = ha_val_two(x, s, Val(2))
+    score = sum(abs2, y)
+end
+@kernel ha_val_typed_line_kernel(x::Vector{Float64}, s::Float64) = begin
+    y = ha_val_two(x, s, Val{2}())
+end
+@kernel ha_val_line_kernel(x::Vector{Float64}, s::Float64) = begin
+    v = Val(2)
+    y = ha_val_two(x, s, v)
+end
+# A number that only the call knows, and a `Val` that is not Julia's.
+@traceable ha_val_runtime(x, s, n) = ha_val_number(x, s, Val(n))
+@kernel ha_val_runtime_kernel(x::Vector{Float64}, s::Float64, n::Int) = begin
+    y = ha_val_runtime(x, s, n)
+end
+@traceable ha_val_hidden(x, s, Val) = ha_val_number(x, s, Val(2))
+ha_val_five(_) = Base.Val(5)
+@kernel ha_val_hidden_kernel(x::Vector{Float64}, s::Float64) = begin
+    y = ha_val_hidden(x, s, ha_val_five)
+end
+# `x^N` is not the literal power `x^-1`.
+@traceable function ha_val_power(x, ::Val{N}) where {N}
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = x[i]^N
+    end
+    out
+end
+@traceable ha_val_inverse(x) = ha_val_power(x, Val(-1))
+@kernel ha_val_inverse_kernel(x::Vector{Int}) = begin
+    y = ha_val_inverse(x)
+end
+@traceable ha_val_scaled(x, ::Val{N}) where {N} = x[1]^N .* x
+@kernel ha_val_scaled_kernel(x::Vector{Int}) = begin
+    y = ha_val_scaled(x, Val(-1))
+end
+# A `Val` that the source passes to a dotted call is read by a `Diagonal`, and by a method
+# of `broadcasted`.
+ha_val_times(x, ::Val{N}) where {N} = N * x
+@kernel ha_val_diagonal_kernel(D::Diagonal{Float64,Vector{Float64}}) = begin
+    y = ha_val_times.(D, Val(2))
+end
+ha_val_dotted(x, ::Val) = x
+Base.Broadcast.broadcasted(::typeof(ha_val_dotted), x::Vector{Float64}, ::Val{N}) where {N} = x .+ 100N
+@kernel ha_val_dotted_kernel(x::Vector{Float64}) = begin
+    y = ha_val_dotted.(x, Val(2))
+end
+
+@testset "a helper called with `Val` of a literal" begin
+    x = [1.0, -2.0, 4.0]
+    by_call = ((ha_val_kernel, ha_val_call), (ha_val_typed_line_kernel, ha_val_call),
+               (ha_val_line_kernel, ha_val_call), (ha_val_default_kernel, ha_val_default),
+               (ha_val_call_kernel, ha_val_call), (ha_val_typed_kernel, ha_val_typed),
+               (ha_val_qualified_kernel, ha_val_qualified), (ha_val_local_kernel, ha_val_local),
+               (ha_val_literals_kernel, ha_val_literals), (ha_val_methods_kernel, ha_val_methods),
+               (ha_val_symbol_kernel, ha_val_symbol), (ha_val_loop_kernel, ha_val_loop))
+    @testset "$(nameof(f)) $k" for (k, (spec, f)) in pairs(by_call)
+        kept = prepare_nonallocating(prepare(spec; want = :y), x, 0.5)
+        for v in (x, collect(0.1:0.1:0.9), Float64[], x)
+            @test isequal(kept(v, 0.5), f(v, 0.5))
+            @test ha_allocations(kept, (v, 0.5)) == 0
+        end
+        @test ha_buffers(kept) > 0
+    end
+    kept = @test_logs (:warn, r"not type stable") match_mode = :any prepare_nonallocating(ha_val_runtime_kernel, x, 0.5, 3)
+    @test (kept(x, 0.5, 3), kept(x, 0.5, 7)) == (ha_val_runtime(x, 0.5, 3), ha_val_runtime(x, 0.5, 7))
+    kept = prepare_nonallocating(ha_val_hidden_kernel, x, 0.5)
+    @test kept(x, 0.5) == 0.5 .* x .+ 5
+    @test_throws DomainError ha_val_inverse([2, 3])
+    @test_throws DomainError prepare_nonallocating(ha_val_inverse_kernel, [2, 3])([2, 3])
+    @test_throws DomainError ha_val_scaled([2, 4], Val(-1))
+    @test_throws DomainError prepare_nonallocating(ha_val_scaled_kernel, [2, 4])([2, 4])
+    D = Diagonal(x)
+    @test prepare_nonallocating(ha_val_diagonal_kernel, D)(D) isa Diagonal
+    @test prepare_nonallocating(ha_val_diagonal_kernel, D)(D) == Diagonal(2x)
+    @test prepare_nonallocating(ha_val_dotted_kernel, x)(x) == x .+ 200
+
+    plain = prepare(ha_val_kernel; want = :score)
+    expected = prepare_ad(plain, HA_BACKEND, x, 0.5; active = :x)
+    actual = prepare_ad(prepare_nonallocating(plain, x, 0.5), HA_BACKEND, x, 0.5; active = :x)
+    for v in (x, collect(0.1:0.1:0.9), x)
+        grad, reference = similar(v), similar(v)
+        value, _ = ad_value_and_gradient!(actual, grad, v, 0.5)
+        oracle, _ = ad_value_and_gradient!(expected, reference, v, 0.5)
+        @test value == oracle
+        @test grad ≈ reference ≈ 0.5 .* v
     end
 end
 
