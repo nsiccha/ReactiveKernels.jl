@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.541
+
+- **Fixed: a wrong gradient without an error on Julia 1.11 and later.** Where a
+  product `A * B` of two dense matrices does not go to BLAS, Julia's own loop
+  leaves out each entry of `B` that is exactly zero, and the gradient with
+  respect to that entry was 0. This affects numbers of one type times numbers of
+  another, such as an integer or Boolean matrix times a `Matrix{Float64}`, and
+  views with gaps, such as `view(F, 1:2:n, :) * B`. RK now adds these entries
+  too. Values are the same for finite numbers. Beside an `Inf` or `NaN` in `A`, a
+  zero in `B` now gives `NaN`, as on Julia 1.10. Where most of `B` is zero, the
+  product takes longer: 6 to 12 times, by Julia version, for a tile of 256 cells
+  and a 200 × 200 matrix with one 1 in each row. An integer `B` keeps Julia's
+  loop. So do `Symmetric` and `Hermitian` matrices, whose gradient can still be
+  wrong there, as for a `Symmetric{Int}` matrix times a `Matrix{Float64}`.
+- On Julia 1.11 and later the gradient of a kernel that multiplies a view with a
+  step in its rows or columns, or with one index for its first dimension, by a
+  matrix is type stable, also in a `plate` whose cells multiply such a view by a
+  vector: `type_stability = :error` accepts it. Julia's product kept a call there
+  that is chosen at run time. On Julia 1.11 this includes every `view`.
+
 ## 0.2.540
 
 - **Wrong result:** an argument that `call_arguments` returns now reads a local variable
