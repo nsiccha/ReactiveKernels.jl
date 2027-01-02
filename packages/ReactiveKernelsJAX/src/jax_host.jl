@@ -4892,11 +4892,21 @@ def _rk_prepare_row_layout(*operands):
     # Where the entries of rows with such a layout are, among rows padded to `width`,
     # which is 0 for rows that are missing or do not fit together.
     :row_positions => ("_rk_row_positions", """
-def _rk_row_positions(layout):
+def _rk_row_positions(layout, selector=None):
     if layout is None:
         return np.zeros(0, dtype=np.int64), StaticInt(0)
-    counts, _, width, _ = layout
-    return np.flatnonzero(np.arange(max(width, 1)) < counts[:, None]), StaticInt(max(width, 1))
+    if selector is not None:
+        layout = _rk_prepare_row_layout(layout, selector)
+        if layout is None:
+            # The gather reports BoundsError if taken. A static shape error here
+            # would preempt that check while tracing, even in an unused branch.
+            return np.zeros(0, dtype=np.int64), StaticInt(1)
+    counts, offsets, width, total = layout
+    width = max(width, 1)
+    # Shift each entry from the joined array to its padded row, without a
+    # rows-by-longest-row mask.
+    shift = np.arange(len(counts), dtype=np.int64) * width - offsets[:-1]
+    return np.arange(total, dtype=np.int64) + np.repeat(shift, counts), StaticInt(width)
 """),
     :map_rows => _JAX_MAP_SCHEDULE,
     :padded_map_rows => _JAX_MAP_SCHEDULE,
