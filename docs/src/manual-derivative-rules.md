@@ -1,10 +1,10 @@
 # Derivative graphs
 
-Use a derivative graph to define an owned primitive's value and derivatives together. ReactiveKernels selects the relevant graph outputs and generates backend adapters from that mathematical authority.
+Use a derivative graph to define an owned primitive's value and derivatives together. ReactiveKernels selects the relevant graph outputs and generates backend adapters from them.
 
 ## Scalar partials
 
-This graph offers a value-only recipe and a joint value-and-partial recipe. A value query can use `sin`; a query that needs both results can use `sincos`. The joint recipe is a second producer of `y`, so it is declared with `@recipe`: a plain second assignment would read as Julia's rebinding and is refused.
+A value query of this graph can use `sin`; one that needs the partial too can use the joint recipe with `sincos`. That is a second producer of `y`, so it is declared with `@recipe`: a plain second assignment would read as Julia's rebinding and is refused.
 
 ```@example rules
 using ReactiveKernels
@@ -20,9 +20,9 @@ x = 0.4
 (; value=sine(x), reference=sin(x))
 ```
 
-The rule owns a callable. It does not attach a method to somebody else's primitive or replace a foreign backend rule. An active-input selection determines which partials the adapter needs.
+The rule owns a callable. It does not attach a method to somebody else's primitive or replace a foreign backend rule. `gradient_kernel` does not read the function in a rule. That function may hold a `while` loop, a `try` or a call of C, unless it may write into an array it is given or hands one to C. The active inputs determine which partials the adapter needs.
 
-A rule's graph may call a prepared kernel, for instance as its primal: `y = child(x)`. That kernel may hold bound values natively. `jax_source` and `cpp_source` translate the call when the kernel has none, and refuse bound values as they do in any kernel.
+A rule's graph may call a prepared kernel, for instance as its primal: `y = child(x)`. That kernel may hold bound values natively. `jax_source` and `cpp_source` translate the call, but refuse bound values as in any kernel.
 
 For a value alone, `wgsl_source` and `prepare_device` translate the rule's primal like any other kernel.
 
@@ -71,9 +71,9 @@ reverse = reverse_cut(scaled, Val(1), 2.0, geometry, 1.0)
 
 The reverse mask uses original input positions. A bit for a data-only input is invalid. Data remains available to the primal and any derivative that reads it, but has no authored derivative port. A C++ gradient entry returns status 1 where Enzyme does not see that the array passed as data is constant, which can happen for one the program computes itself (`ones(length(q))`); pass it to the program as an input. A rule with a scalar result computes every cotangent it has, so the entry also returns the error of one that the gradient does not need.
 
-Under Enzyme reverse mode, the adapter keeps what the reverse branch reads between the two passes. It reads an input in place when Enzyme proves that nothing writes it before the reverse pass and the result cannot expose it: the result is a plain-bits value such as a number, or an array of numbers whose memory does not overlap the input's. Otherwise it copies the input once per call. Enzyme proves this for an array passed directly, unless the caller writes, after the call, to memory Enzyme cannot show is apart from it, such as an output array it also received. For arrays held inside a value such as a struct, tuple or view, Enzyme dogfood with the `overwritten_reachable_data` repair is required (`Enzyme.has_dogfood_repair(:overwritten_reachable_data)`). Without that repair, such arrays are copied on every reverse call, so the cost grows with their length.
+Under Enzyme reverse mode, the adapter keeps what the reverse branch reads between the two passes. It reads an input in place when Enzyme proves that nothing writes it before the reverse pass and the result cannot expose it: the result is a plain-bits value such as a number, or an array of numbers whose memory does not overlap the input's. Otherwise it copies the input once per call. Enzyme proves this for an array passed directly, unless the caller writes, after the call, to memory Enzyme cannot show is apart from it, such as an output array it also received. Arrays held inside a value such as a struct, tuple or view need Enzyme dogfood with the `overwritten_reachable_data` repair (`Enzyme.has_dogfood_repair(:overwritten_reachable_data)`). Without it, every reverse call copies them, so the cost grows with their length.
 
-A prepared program writes after the rule's call: a plate stores each result in its cells, and a prepared pullback keeps the port's value. Two further dogfood repairs let Enzyme show that those writes miss the input. With `unexposed_storage_barriers`, a plate reads the input in place on Julia 1.10. With `later_store_targets`, a prepared pullback reads it in place on Julia 1.10, 1.12 and 1.13, also when the input holds a `Dict`. A plate on Julia 1.12 and 1.13 still copies the input on each call. `benchmark/repro_prepared_rule_overwritten.jl` prints the bytes per call for each case.
+A prepared program writes after the rule's call: a plate stores each result in its cells, and a prepared pullback keeps the port's value. Two further dogfood repairs let Enzyme show that those writes miss the input. With `unexposed_storage_barriers`, a plate reads the input in place on Julia 1.10. With `later_store_targets`, a prepared pullback reads it in place on Julia 1.10, 1.12 and 1.13, also when the input holds a `Dict`. A plate on Julia 1.12 and 1.13 still copies it on each call. `benchmark/repro_prepared_rule_overwritten.jl` prints the bytes per call for each case.
 
 `jax_source` generates `custom_jvp` adapters for scalar rules from these same
 activity-selected graph cuts. Joint value/partials recipes are shared across
@@ -84,7 +84,7 @@ the primal cut. See
 
 `cpp_source` emits the primal and registers generated augmented-forward and
 reverse functions with static Enzyme. Scalar rules retain their joint cut's
-partials; general rules retain the residuals of their staged reverse cut.
+partials, general rules the residuals of their staged reverse cut.
 The augmented forward returns them to Enzyme as its tape. A rule whose
 reverse reads no residual has no tape. One that reads only `Float64` or
 `Float32` scalars returns them by value: a single scalar as itself, several
@@ -119,15 +119,15 @@ allocated). The emit's reverse moves the result's cotangent into the stage's
 tape, and the stage's reverse adds the cotangents to the inputs. Vector-result
 stages release their own temporary arrays after copying the result and retained
 residuals. The caller owns the published result; reverse owns the retained tape.
-These rules select their staged graph cut from the active input shadows, so inactive
-inputs require no cotangent computation or residuals used only by it. Scalar-result
+The active input shadows select the staged graph cut, so inactive
+inputs need no cotangent computation or residuals used only by it. Scalar-result
 rules still run their full differentiable cut. All
 operations in the selected cuts must have a C++ translation. Rules without a
-reverse branch are refused. Forward AD uses ordinary differentiation of the
-primal; it has no generated registration yet.
+reverse branch are refused. Forward AD differentiates the primal; it has no
+generated registration yet.
 
 With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme,preserve-nvvm-end`
 to consume the registrations and keep the registered functions internal. Without Enzyme, the emitted function runs its primal.
 See [C++ source](cpp.md) for compilation dependencies and the portable ABI.
 
-For adapter and stage APIs, see the [core reference](api.md). The [bound-regression example](bound-regression.md) illustrates the same graph-selection principle for primal outputs.
+For adapter and stage APIs, see the [core reference](api.md). The [bound-regression example](bound-regression.md) selects primal outputs in the same way.

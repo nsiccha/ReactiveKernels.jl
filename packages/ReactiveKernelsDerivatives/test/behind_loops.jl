@@ -4,6 +4,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 import Enzyme, MutatingFunctions, SpecialFunctions, LogExpFunctions, ReactiveKernelsDistributionKernels
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module BehindLoops
 using ReactiveKernels
@@ -68,7 +69,7 @@ function behind(line)
     # From Julia 1.12 on a function that was made in the same statement cannot be called there otherwise.
     Core.eval(BehindLoops, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), (q, y) -> Base.invokelatest(plain, q, y)
 end
-bytes_behind(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
+bytes_behind(f, q, y) = kept_bytes(f, q, y)
 function check_behind((kernel, plain), inputs)
     g = gradient_kernel(kernel; active = :q, want = :lp)
     ours, enzyme = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
