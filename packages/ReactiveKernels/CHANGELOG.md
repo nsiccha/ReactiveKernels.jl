@@ -9389,7 +9389,6 @@ are checked at the `:values` level of `type_stability_level`; the `:rk` and
 exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
 in the portable runtime and `std::string` with exceptions. Before, emission
 raised `CppEmissionError: no C++ representation of String yet`.
-
 ## 0.1.609
 
 `cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional
@@ -9704,7 +9703,6 @@ anonymous function itself (`ReactiveKernels._jax_lambda_call`), for example
 by translating the function's body in line on its translated arguments
 (`ReactiveKernels._jax_inline_lambda`). Without such a translation, an
 anonymous function in model code remains an emission error.
-
 ## 0.1.592
 
 On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
@@ -13914,7 +13912,6 @@ The JAX exporter can trace indexed event values through pointwise operations, re
     3.3–3.5 s cold and 1.0 s for a second program, as on 0.1.316; the first
     move that names elements prepares the one-cell kernel (about 4 s cold,
     1 s warm).
-
 ## 0.1.319
 
 - A derivative rule that retains arrays for its reverse pass (a
@@ -18390,7 +18387,6 @@ The JAX exporter can trace indexed event values through pointwise operations, re
   plan)`) and the drop of its unread operands rebuilt the cell without that
   field (`_AuthoredPlateCellDraft` with four arguments), a `MethodError` at
   `prepare` (`test_plate_cell.jl`, RKPPL `test_cell_query.jl`).
-
 ## 0.1.28
 
 - `plate_partition(…; plan = port)` / `plan = port => T`: a plan port holding

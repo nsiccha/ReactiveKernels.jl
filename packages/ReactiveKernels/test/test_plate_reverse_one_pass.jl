@@ -530,15 +530,24 @@ end
             (cancelling_counts, (counts, x), 1, regression, :vector, !checked),
             (cancelling_quotients, (counts, powers), 1, quotients, true, true))
         start, v = fill(0.3, size), [0.2 + 0.1j for j in 1:size]
-        ad = RK.with_bound_statistics(false) do
-            with_plate_reverse(setting) do
-                prepare_ad_hvp(prepare_nonallocating(prepare(kernel), start, data...),
-                               second, (v,), start, data...; active = :theta)
+        logs, ad = Test.collect_test_logs() do
+            RK.with_bound_statistics(false) do
+                with_plate_reverse(setting) do
+                    prepare_ad_hvp(prepare_nonallocating(prepare(kernel), start, data...),
+                                   second, (v,), start, data...; active = :theta)
+                end
             end
         end
         slots = [c for caches in RK._ad_owned_storage(ad) if caches isa Tuple
                  for c in caches if c isa RK._PlateTapeSlot]
-        @test !isempty(slots) == sweep
+        # On Julia 1.10, Enzyme without the constant-store repair can refuse
+        # the outer derivative. Require evidence of that refusal before
+        # accepting an inline retry, and check its curvature below as well.
+        refused = VERSION < v"1.11-" &&
+            !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:constant_argument_stores)) &&
+            any(log -> startswith(string(log.message), "The derivative threw while verifying plate rules") &&
+                get(log.kwargs, :exception, nothing) isa Enzyme.Compiler.EnzymeRuntimeActivityError, logs)
+        @test !isempty(slots) == (sweep && !refused)
         for t in (0.3, 0.0)
             gradient, (product,) = ad_gradient_and_hvp(ad, (v,), fill(t, size), data...)
             expected, curvature = reference(t)
