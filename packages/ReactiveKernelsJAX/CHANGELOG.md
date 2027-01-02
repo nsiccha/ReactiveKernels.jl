@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.77
+
+- **Fixed, wrong gradients.** Export the module again for zero slopes of
+  `hypot` at the origin and of `acosh` and `asech` at 1, as in `gradient_kernel`.
+  Previously `hypot(x, 2x)` at zero gave `NaN`, and the two inverse hyperbolic
+  functions gave infinite slopes. A single such entry could spoil the whole gradient.
+  Calls to `hypot` with three or more floating-point arguments of the same type
+  now translate as successive two-argument calls.
+
 ## 0.1.76
 
 - **Fixed, wrong values:** in a plate inside a plate's cell, a row of one entry beside a longer
