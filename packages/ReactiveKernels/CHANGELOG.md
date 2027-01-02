@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.548
+## 0.2.549
 
 - For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
   now raise Julia's error for negating a tuple. Use `.-` to negate each
@@ -51,6 +51,37 @@ are recorded in the git history only.
   at −800. A pointwise plate taking `log` of each such probability keeps
   that tail in both preparations. With `simplify=false`, both expressions
   still take the log of the rounded zero and return `-Inf`.
+
+## 0.2.548
+
+- **Fixed, wrong Hessian product:** with the generated plate reverse (`with_plate_reverse`, `true` or
+  `:vector`; off by default), `prepare_ad_hvp` gave 0 for a parameter whose slope was exactly 0 at the
+  point, without an error. For groups `-0.5 * abs2((y - theta[g]) / s)` with balanced data this is
+  `theta = 0`. Gradients were right.
+- **Faster:** the generated gradient of a law that divides behind a guard on its scale, as
+  `student_t` does, no longer computes the exponential of a log scale `u` in every row, where
+  `u` is one number for all rows. It is computed once before the loop, as it already was for a
+  division outside a branch. Values and slopes keep every digit, and everything else in the
+  branch stays there, so what the guard protects still does not run where the guard is false.
+  A loop whose branch is never taken now computes that one exponential. The gradient of a cell
+  that reads an effect at a position from the data (`effects[group]` inside the plate) still
+  computes it in every row, and a loop written in a kernel's body is unchanged.
+- **Faster:** the log rising factorial behind `loggamma(a + m) - loggamma(a)`,
+  the negative binomial and the beta-binomial takes the differenced Stirling
+  series in `Float64` from a shape of 11 on, for whole counts above 32 and for
+  fractional counts. It took two gamma functions below a shape of 256 and a
+  product for counts up to 64 above. The last digits can differ.
+- **Fixed:** in `Float64` the same difference and its derivative in `a` keep
+  their digits for a small fractional `m` from a shape of 11 on, before from
+  256 on. At `a = 200` and `m = 2^-24` the value was 5.8e-7 off. Below 11, a
+  fractional `m` close to zero still loses digits.
+- With the optional reverse of summed plates (`with_plate_reverse`), a plate that calls
+  LogExpFunctions' `logistic` computes the value and the slope from one exponential. With
+  DiffRules 1.18 such a plate went to Enzyme. For `(y - logistic(q))^2` with one `q` per row
+  the gradient takes about 59 instructions per row in place of 86, and 10 under the `:vector`
+  setting. With DiffRules 1.15 to 1.17 the slope was 0 where the value rounds to 1. It is right
+  there now. The same holds where the package takes this reverse by itself, for a plate that
+  Enzyme refuses. Every other gradient is as before.
 
 ## 0.2.547
 

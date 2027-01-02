@@ -1,6 +1,6 @@
 module PlateReverseOnePassTests
 using ReactiveKernels, ReactiveKernelsPPL, MutatingFunctions, Test
-using DifferentiationInterface: AutoEnzyme
+using DifferentiationInterface: AutoEnzyme, SecondOrder
 import Enzyme
 const RK = ReactiveKernels
 
@@ -466,6 +466,96 @@ end
     @test dsd ≈ sum(y[k] * z[g[k]] * exp(0.7 * z[g[k]]) for k in read) rtol = 1e-13
     @test dsd ≈ (kernel(0.7 + 1e-5, z, y, g) - kernel(0.7 - 1e-5, z, y, g)) / 2e-5 rtol = 1e-8
     @test dz[3] == 0
+end
+
+# Where the slopes of a group's rows cancel exactly, the sum that the sweep scales
+# by `1 / s^2` is zero, but its tangent is not: the curvature is that of every row.
+@kernel cancelling_groups(theta::Vector{Float64}, s::Float64, y::Vector{Float64}, g::Vector{Int}) = begin
+    cells = plate(y, theta[g]) do yi, t
+        -0.5 * abs2((yi - t) / s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel cancelling_rows(theta::Vector{Float64}, s::Float64, y::Vector{Float64}, x::Vector{Float64}) = begin
+    slope::Float64 = theta[1]
+    cells = plate(y, x) do yi, xi
+        -0.5 * abs2((yi - exp(slope * xi)) / s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Counts with a log rate: this loop is vector code at `:vector`, one that divides by `s` is not.
+@kernel cancelling_counts(theta::Vector{Float64}, y::Vector{Float64}, x::Vector{Float64}) = begin
+    slope::Float64 = theta[1]
+    cells = plate(y, x) do yi, xi
+        t = slope * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# A divisor that differs from row to row: the slope of the shared numerator is a
+# sum of quotients with its own accumulator.
+@kernel cancelling_quotients(theta::Vector{Float64}, y::Vector{Float64}, x::Vector{Float64}) = begin
+    slope::Float64 = theta[1]
+    cells = plate(y, x) do yi, xi
+        t = slope / xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "a Hessian product keeps the curvature where a slope is exactly zero" begin
+    second = SecondOrder(AutoEnzyme(; mode = Enzyme.Forward), AutoEnzyme(; mode = Enzyme.Reverse))
+    n, s = 400, 1.5
+    signs = [isodd(i) ? 1.0 : -1.0 for i in 1:n]
+    g = [div(i - 1, 100) + 1 for i in 1:n]
+    # Two rows with the same `x` and counts 0 and 2 cancel at a slope of zero,
+    # exactly: every `x` is a multiple of 1/64.
+    x, counts = [cld(i, 2) / 64 for i in 1:n], 1.0 .+ signs
+    groups(t) = (fill(-100t / s^2, 4), fill(-100 / s^2, 4))
+    rows(t) = (e = exp.(t .* x);
+        ([sum((counts .- e) .* e .* x) / s^2], [sum((counts .- 2 .* e) .* e .* x .^ 2) / s^2]))
+    regression(t) = (e = exp.(t .* x); ([sum((counts .- e) .* x)], [-sum(e .* x .^ 2)]))
+    # Divisors that are powers of two, equal within a pair, cancel exactly too.
+    powers = [2.0^(mod(cld(i, 2), 5) - 2) for i in 1:n]
+    quotients(t) = (e = exp.(t ./ powers); ([sum((counts .- e) ./ powers)], [-sum(e ./ powers .^ 2)]))
+    # Forced bounds checks keep the loop with `exp` scalar, and `:vector` then
+    # leaves it to the ordinary reverse.
+    checked = Base.JLOptions().check_bounds == 1
+    for (kernel, data, size, reference, setting, sweep) in (
+            (cancelling_groups, (s, signs, g), 4, groups, true, true),
+            (cancelling_rows, (s, counts, x), 1, rows, true, true),
+            (cancelling_counts, (counts, x), 1, regression, :vector, !checked),
+            (cancelling_quotients, (counts, powers), 1, quotients, true, true))
+        start, v = fill(0.3, size), [0.2 + 0.1j for j in 1:size]
+        logs, ad = Test.collect_test_logs() do
+            RK.with_bound_statistics(false) do
+                with_plate_reverse(setting) do
+                    prepare_ad_hvp(prepare_nonallocating(prepare(kernel), start, data...),
+                                   second, (v,), start, data...; active = :theta)
+                end
+            end
+        end
+        slots = [c for caches in RK._ad_owned_storage(ad) if caches isa Tuple
+                 for c in caches if c isa RK._PlateTapeSlot]
+        # On Julia 1.10, Enzyme without the constant-store repair can refuse
+        # the outer derivative. Require evidence of that refusal before
+        # accepting an inline retry, and check its curvature below as well.
+        refused = VERSION < v"1.11-" &&
+            !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:constant_argument_stores)) &&
+            any(log -> startswith(string(log.message), "The derivative threw while verifying plate rules") &&
+                get(log.kwargs, :exception, nothing) isa Enzyme.Compiler.EnzymeRuntimeActivityError, logs)
+        @test !isempty(slots) == (sweep && !refused)
+        for t in (0.3, 0.0)
+            gradient, (product,) = ad_gradient_and_hvp(ad, (v,), fill(t, size), data...)
+            expected, curvature = reference(t)
+            t == 0 && @test all(iszero, expected)
+            @test gradient ≈ expected rtol = 1e-10 atol = 1e-10
+            @test product ≈ curvature .* v rtol = 1e-10
+        end
+    end
 end
 
 @testset "shared work at the first cell of a gathered plate" begin
