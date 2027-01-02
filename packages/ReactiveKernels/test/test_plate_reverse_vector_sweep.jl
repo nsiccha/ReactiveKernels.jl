@@ -314,6 +314,63 @@ end
     total::Float64 = sum(cells)
     return total
 end
+# Group effects in the columns of a matrix, as a varying intercept and slope
+# keep them, read by group; and columns with one entry per row.
+@kernel poisson_gather_columns(y::Vector{Float64}, x::Vector{Float64}, g::Vector{Int}, b::Matrix{Float64}) = begin
+    u = view(b, :, 1)
+    v = view(b, :, 2)
+    cells = plate(y, x, view(u, g), view(v, g)) do yi, xi, ui, vi
+        t = ui + vi * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# The same as RKPPL gathers a column for `(1 + x | g)`, and as indexing writes it.
+@kernel poisson_kept_columns(y::Vector{Float64}, x::Vector{Float64}, g::Vector{Int}, b::Matrix{Float64}) = begin
+    cells = plate(y, x, RK._readonly_gather(view(b, :, 1), g), b[g, 2]) do yi, xi, ui, vi
+        t = ui + vi * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# A lazy sum with a term from a column.
+@kernel poisson_sum_column(y::Vector{Float64}, x::Vector{Float64}, g::Vector{Int}, b::Matrix{Float64}) = begin
+    t = x .+ b[g, 1]
+    cells = plate(y, t) do yi, ti
+        yi * ti - exp(ti)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Each arm of a branch on the data reads its own rows of a column.
+@kernel poisson_column_lanes(y::Vector{Float64}, g::Vector{Int}, b::Matrix{Float64}) = begin
+    cells = plate(y, b[g, 1]) do yi, t
+        yi == 0 ? -exp(t) : yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# One column read through two index vectors, and a covariate without a slope
+# that is a column of a matrix given at the call.
+@kernel poisson_column_twice(y::Vector{Float64}, g::Vector{Int}, h::Vector{Int}, b::Matrix{Float64},
+                             X::Matrix{Float64}) = begin
+    cells = plate(y, b[g, 1], b[h, 1], view(X, :, 2)) do yi, ui, vi, xi
+        t = ui + vi * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel poisson_columns(y::Vector{Float64}, x::Vector{Float64}, b::Matrix{Float64}) = begin
+    cells = plate(y, x, view(b, :, 1), view(b, :, 2)) do yi, xi, ui, vi
+        t = ui + vi * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
 # A branch on the data gives each arm the rows that take it, read through the
 # arm's own index vector.
 @kernel poisson_lanes(y::Vector{Float64}, eta::Vector{Float64}) = begin
@@ -501,6 +558,92 @@ function value_gradient(op, a, b)
     g = (Ref(99.0), Ref(99.0))
     v, _ = ad_value_and_gradient!(op, g, a, b)
     (v, g[1][], g[2][])
+end
+
+@testset "columns of a matrix are rows that lie side by side" begin
+    checked = Base.JLOptions().check_bounds == 1
+    b = zeros(4, 3)
+    for dense in (view(b, :, 2), view(b, 2:3, 1), view(b, 2:7), view(vec(b), 2:5), view(zeros(2, 3, 2), :, 3, 1))
+        gather = Base.SubArray(dense, ([1, 2, 1],))
+        @test RK._pr_dense_row_operand(typeof(dense)) && RK._pr_row_operand(typeof(gather))
+    end
+    gather = view(reshape(collect(1.0:12.0), 4, 3), [4, 1, 4], 2)
+    @test gather isa RK._PRMatrixGather && RK._pr_row_operand(typeof(RK._pr_column_gather(gather)))
+    @test RK._pr_column_gather(gather) == gather == [8.0, 5.0, 8.0]
+    # A row of a matrix, a stepped range and a column of a reshaped range have gaps or another parent.
+    for other in (view(b, 2, :), view(b, 1:2:4, 1), view(reshape(view(vec(b), 1:6), 3, 2), :, 1), view(zeros(Float32, 4, 3), :, 1))
+        @test !RK._pr_dense_row_operand(typeof(other))
+    end
+    lanes = Base.SubArray(Base.SubArray(gather, ([3, 2],)), ([2, 1],))
+    @test RK._pr_matrix_gather(typeof(lanes)) && RK._pr_row_operand(typeof(RK._pr_column_gather(lanes)))
+    @test RK._pr_column_gather(lanes) == lanes == [5.0, 8.0]
+    @test !RK._pr_matrix_gather(typeof(Base.SubArray(view([1.0, 2.0], [2, 1]), ([2],))))
+    gathered = (poisson_gather_columns, poisson_kept_columns, poisson_sum_column)
+    for m in (1, 2, 40, 513), kernel in (gathered..., poisson_columns), groups in (3, 1)
+        kernel === poisson_columns && groups == 1 && continue
+        by_group = kernel !== poisson_columns
+        y = [Float64(i % 5) for i in 1:m]; x = [0.5 * sin(3i) for i in 1:m]
+        by_group || (groups = m)
+        g = by_group ? [1 + (7i) % groups for i in 1:m] : collect(1:m)
+        # The third column is read by no row: its slope is zero.
+        start = [0.3 * cos(k + 2j) for k in 1:groups, j in 1:3]
+        bound = by_group ? (; y, x, g) : (; y, x)
+        off, on, op = map((false, true, :vector)) do setting
+            last(prepare_bound(kernel, bound, (start,), :b, setting))
+        end
+        @test isempty(tape_slots(off))
+        slots = tape_slots(op)
+        @test length(slots) == !checked
+        # Under the setting `true` whole columns keep the backend's reverse.
+        by_group || @test isempty(tape_slots(on))
+        for point in (start, 2 .* start .- 0.1, start)
+            t = kernel === poisson_sum_column ? x .+ point[g, 1] : point[g, 1] .+ point[g, 2] .* x
+            slope = y .- exp.(t)
+            by(w) = [sum(w[g .== k]; init = 0.0) for k in 1:groups]
+            right = hcat(by(slope), kernel === poisson_sum_column ? zeros(groups) : by(slope .* x), zeros(groups))
+            before = copy(point)
+            for prepared in (off, on, op)
+                gradient = fill(99.0, groups, 3)
+                value, _ = ad_value_and_gradient!(prepared, gradient, point)
+                @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+                @test gradient ≈ right rtol = 1e-12 atol = 1e-12 * m
+            end
+            @test point == before
+            @test all(slot -> !slot.declined && !isempty(slot.tape), slots)
+        end
+    end
+end
+
+@testset "columns of a matrix in an arm, and one read twice" begin
+    checked = Base.JLOptions().check_bounds == 1
+    for m in (1, 9, 40, 513), groups in (3, 1)
+        y = [Float64(i % 4) for i in 1:m]; X = [0.5 * sin(3i + j) for i in 1:m, j in 1:2]
+        g = [1 + (7i) % groups for i in 1:m]; h = [1 + (i ÷ 2) % groups for i in 1:m]
+        start = [0.3 * cos(k + 2j) for k in 1:groups, j in 1:2]
+        by(w, index) = [sum(w[index .== k]; init = 0.0) for k in 1:groups]
+        for kernel in (poisson_column_lanes, poisson_column_twice)
+            twice = kernel === poisson_column_twice
+            bound = twice ? (; y, g, h) : (; y, g); rest = twice ? (X,) : ()
+            off, on, op = map((false, true, :vector)) do setting
+                last(prepare_bound(kernel, bound, (start, rest...), :b, setting))
+            end
+            slots = tape_slots(op)
+            @test length(slots) == (checked ? 0 : twice ? 1 : length(unique(y .== 0)))
+            for point in (start, 2 .* start .- 0.1, start)
+                u = point[:, 1]; t = twice ? u[g] .+ u[h] .* X[:, 2] : u[g]
+                slope = y .- exp.(t); before = (copy(point), copy(X))
+                right = hcat(twice ? by(slope, g) .+ by(slope .* X[:, 2], h) : by(slope, g), zeros(groups))
+                for prepared in (off, on, op)
+                    gradient = fill(99.0, groups, 2)
+                    value, _ = ad_value_and_gradient!(prepared, gradient, point, rest...)
+                    @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+                    @test gradient ≈ right rtol = 1e-12 atol = 1e-12 * m
+                end
+                @test (point, X) == before
+                @test all(slot -> !slot.declined && !isempty(slot.tape), slots)
+            end
+        end
+    end
 end
 
 @testset "a branch on a cell's own values runs both arms in the vector sweep" begin

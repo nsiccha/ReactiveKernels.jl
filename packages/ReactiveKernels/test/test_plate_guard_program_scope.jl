@@ -203,6 +203,7 @@ end
     calls = plate_program_calls!(Expr[], ast)
     const_arm_calls = [c for c in calls if has_inf_literal(first(c.args).ast) &&
                        !occursin("_plate_read", string(first(c.args).ast)) &&
+                       !occursin("_plate_row_read", string(first(c.args).ast)) &&
                        !occursin("_broadcast_getindex", string(first(c.args).ast))]
     @test !isempty(const_arm_calls)
     for call in const_arm_calls

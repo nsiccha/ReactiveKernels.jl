@@ -1202,7 +1202,7 @@ end
 # batched reverse) stops the preparation's trial evaluation at that site.
 # Preparation retries with the site inline (`_pr_checking_sites`). Outside
 # a trial, a refused call uses the general reverse below.
-using ReactiveKernels: _PlateSumRuleOnePass, _pr_gather_value,
+using ReactiveKernels: _PlateSumRuleOnePass, _PRDenseEntries, _pr_gather_value,
     _pr_scalar_positions, _pr_batched_positions, _pr_tape_layout, _CellArray, _PlateTapeSlot,
     _pr_take_tape!, _pr_return_tape!, _pr_projections, _pr_ragged_buffer, _PRRaggedBuffer,
     _pr_group_view, _pr_gather_root, _pr_regather, _pr_mark_declined!, _PlateRuleSite,
@@ -1348,7 +1348,7 @@ end
                 continue
             end
         end
-        V <: SubArray{Float64,1,<:AbstractVector} || return :(false)
+        V <: Union{SubArray{Float64,1,<:AbstractVector},_PRDenseEntries} || return :(false)
     end
     all(s -> args.parameters[s] <: Union{Const,Active{Float64}}, S) ? :(true) : :(false)
 end
@@ -1363,7 +1363,7 @@ end
         T = args.parameters[b]
         T <: Const && continue
         T <: Union{Duplicated,DuplicatedNoNeed} || return :(false)
-        T.parameters[1] <: Union{Vector{Float64},SubArray{Float64,1,<:AbstractVector}} || return :(false)
+        T.parameters[1] <: Union{Vector{Float64},SubArray{Float64,1,<:AbstractVector},_PRDenseEntries} || return :(false)
     end
     all(s -> args.parameters[s] <: Union{Const,Active{Float64}}, S) ? :(true) : :(false)
 end

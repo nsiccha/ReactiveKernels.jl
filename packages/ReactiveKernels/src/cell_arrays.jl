@@ -49,7 +49,10 @@ Base.getindex(a::_CellArray) = getindex(_cell_array_materialize(a))
     end
     selected
 end
-@inline Base.getindex(a::_CellArray, I::CartesianIndex) = getindex(a, Tuple(I)...)
+# A plate's loop reads a composed value here. It keeps the caller's `@inbounds`:
+# a loop that can throw is no vector code.
+Base.@propagate_inbounds Base.getindex(a::_CellArray, I::CartesianIndex) =
+    getindex(a, Tuple(I)...)
 @inline _cell_array_materialize(a) = a
 # Base's `map` over a tuple of 32 or more operands goes through a heap vector
 # and loses the tuple's concrete type; the structural map keeps it.
@@ -156,10 +159,36 @@ end
 end
 # Base's entry read splats the operand tuple, which Julia stops specializing
 # past 32 operands; a wide broadcast reads through the structural expansion.
-# `index` is in bounds of the operands' combined axes (checked above, as
-# Base's own read checks it), so the operand reads are too.
+# `index` is in bounds of the operands' combined axes: checked above, or vouched
+# for with `@inbounds` by the caller. Base's read would check it again at every
+# row, and a loop that can throw is no vector code.
 @inline _cell_broadcast_entry(bc, index) = _native_broadcast_wide(bc) ?
-    (@inbounds _native_broadcast_getindex(bc, index)) : bc[index]
+    (@inbounds _native_broadcast_getindex(bc, index)) : (@inbounds bc[index])
+# That read also asks, at each row and of each array, whether the array has one
+# entry for all rows. Enzyme's reverse loop keeps the question in the address of
+# every shadow, which is then no vector code (`_plate_direct_read_loop`). So a
+# plate asks it once, ahead of its loop, of every array the column is computed
+# from, and the loop reads those arrays at the row (`_plate_row_read`).
+@inline _plate_spans_axis(rows, a::_CellBroadcast{T,1}) where {T} =
+    axes(a) == rows && _cell_spans_rows(rows, a.broadcast)
+@inline _cell_spans_rows(rows, x) = true
+@inline _cell_spans_rows(rows, x::AbstractArray) = _plate_spans_axis(rows, x)
+@inline _cell_spans_rows(rows, x::AbstractArray{<:Any,0}) = true
+@inline @generated _cell_spans_rows(rows, bc::Base.Broadcast.Broadcasted{S,A,F,Args}) where {S,A,F,Args} =
+    foldr((i, rest) -> :(_cell_spans_rows(rows, getfield(bc.args, $i)) && $rest),
+          1:fieldcount(Args); init = true)
+Base.@propagate_inbounds _plate_row_read(a::_CellBroadcast{T,1}, index) where {T} =
+    convert(T, _cell_row_entry(a.broadcast, index))
+# A number, a `Ref`, a tuple or an array without dimensions.
+Base.@propagate_inbounds _cell_row_entry(x, index) = Base.Broadcast._broadcast_getindex(x, index)
+Base.@propagate_inbounds _cell_row_entry(x::AbstractArray, index) = _plate_row_read(x, index)
+Base.@propagate_inbounds _cell_row_entry(x::AbstractArray{<:Any,0}, index) =
+    Base.Broadcast._broadcast_getindex(x, index)
+# As in Base, inbounds applies to operand reads, not to the user's f.
+Base.@propagate_inbounds @generated _cell_row_entry(
+        bc::Base.Broadcast.Broadcasted{S,A,F,Args}, index) where {S,A,F,Args} =
+    Expr(:call, :_native_positional_call, :(bc.f),
+         Expr(:tuple, (:(_cell_row_entry(getfield(bc.args, $i), index)) for i in 1:fieldcount(Args))...))
 # The fused broadcast a composed value computes its entries from: what a
 # non-allocating program materializes into the buffer of a shared value or
 # a deep broadcast operand (`_nonalloc_store_shared_cells!`).
@@ -947,7 +976,7 @@ function _cell_array_lane_reads(fn, x, names)
         # The plate's finished value or total: the axis marker only selects
         # the method (a plate over scalars alone has none).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
-    elseif fn === Base.Broadcast._broadcast_getindex || fn === _plate_read ||
+    elseif fn === Base.Broadcast._broadcast_getindex || _is_plate_read(fn) ||
             fn === _plate_first_cell_read || fn === _cell_array_gather
         # A gather of a composed value is its indexing (`_cell_array_select`).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
@@ -1277,6 +1306,28 @@ function _cell_array_guard_program(program, call, changed, recipes)
                   program.always_inline)
 end
 
+# `body` with each plate read of a value in `names` named `_plate_row_read` in an
+# arm that runs only where `_plate_spans_axis` holds for that value. A read
+# elsewhere, as in the one loop of a plate over one argument, stays as it is.
+function _cell_array_row_reads(body, names)
+    asked!(found, x) = Meta.isexpr(x, :&&) ? foreach(a -> asked!(found, a), x.args) :
+        _index_run_call(x, GlobalRef(@__MODULE__, :_plate_spans_axis), 2) && x.args[3] isa Symbol &&
+            _symbol_in(x.args[3], names) && push!(found, x.args[3])
+    _index_run_replace(body) do ex
+        ex.head === :if && length(ex.args) == 3 || return ex
+        found = Set{Symbol}()
+        asked!(found, ex.args[1])
+        isempty(found) && return ex
+        arm = _index_run_replace(ex.args[2]) do read
+            _index_run_call(read, GlobalRef(@__MODULE__, :_plate_read), 2) && read.args[2] isa Symbol &&
+                _symbol_in(read.args[2], found) ?
+                Expr(:call, GlobalRef(@__MODULE__, :_plate_row_read), read.args[2], read.args[3]) : read
+        end
+        # A nested plate asks for its own arguments.
+        Expr(:if, ex.args[1], _cell_array_row_reads(arm, names), _cell_array_row_reads(ex.args[3], names))
+    end
+end
+
 # Analyze flattened native def/use, including calls whose source belongs to a
 # different embedded kernel. Keep names and executable tables unchanged. A
 # returned value or unknown reader makes the candidate ineligible.
@@ -1334,6 +1385,9 @@ function _lower_cell_arrays_native(body::Expr, recipes)
     end
     replacements = Dict{Symbol,Any}()
     changed = Set{Symbol}()
+    # The names of composed broadcasts, whose plate reads can take the rows'
+    # entries from the arrays inside (`_cell_array_row_reads`).
+    composed = Set{Symbol}()
     # A composed gather's name => (the name bound to its source's type, the
     # source); and each of its names => that type's name (`_CellGathered`).
     gather_types = Dict{Symbol,Tuple{Symbol,Symbol}}()
@@ -1368,6 +1422,8 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             replacements[name] = producer
             sources[name] = producer
             union!(changed, aliases)
+            _cell_array_function(first(producer.args)) === _cell_array_broadcast &&
+                union!(composed, aliases)
             if gather && authored_checks && !isdisjoint(aliases, checked)
                 source_type = gensym(:gather_source_type)
                 gather_types[name] = (source_type, source)
@@ -1410,7 +1466,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         end
         ex
     end
-    _index_run_replace(lowered) do ex
+    lowered = _index_run_replace(lowered) do ex
         if ex.head === :call && length(ex.args) >= 3 &&
                 _identical_in(_cell_array_function(first(ex.args)), (_input_check, _cell_array_input_check)) &&
                 _cell_array_authored_check(ex.args[2]) &&
@@ -1434,4 +1490,6 @@ function _lower_cell_arrays_native(body::Expr, recipes)
         end
         ex
     end
+    # Last: the statements above are written from `sources`, the body as it came.
+    _cell_array_row_reads(lowered, composed)
 end

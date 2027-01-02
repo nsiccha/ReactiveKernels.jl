@@ -4458,8 +4458,9 @@ struct _BoundEntry
     prefix::Any          # prepared prefix kernel, or `nothing` without constants
     plates::Bool         # residual authored plates: the inner-plate pass runs per binding
     index_run_slots::Vector{Int} # finite flat/grouped policy constants
-    # Per plate-class tuple, the residual recipe tail after value-independent
-    # plate-chain fusion. No binding's constant recipes or values are retained.
+    # Per (plate classes, constants' types), the residual recipe tail after
+    # value-independent plate-chain fusion. No binding's constant recipes or
+    # values are retained.
     fused::Dict{_ShapeKey,Vector{Recipe}}
     # Per (plate classes, constants' types, index-run schedule classes, plate-rewrite
     # signature): a `_BoundTemplate`; the kernel itself when it has no
@@ -4519,19 +4520,32 @@ _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =
     entry.prefix === nothing ? () :
     _partial_prefix_values(entry.boundary.constants, entry.prefix(data...))
 
-# Fuse the value-independent residual once per plate class. Treat the hoisted
-# constants as HAVE while fusing: they are inputs to the residual, and the
-# cached recipe tail must never contain a binding's `_BoundConstant` values.
+# Fuse the value-independent residual once per plate class and types of the
+# hoisted constants. Treat the constants as HAVE while fusing: they are inputs
+# to the residual, and the cached recipe tail must never contain a binding's
+# `_BoundConstant` values. Their types are evidence, though: a plate composes
+# into its reader only if it is known to have an axis
+# (`_compose_authored_plates`), and a location whose only vector is an untyped
+# bound column has no other proof. It stayed a plate of its own, and a law that
+# branches on the counts was split by row around the stored location, which both
+# arms read back through lists of rows.
 function _bound_fused_residual(entry::_BoundEntry, cache,
-                               @nospecialize(classes::Tuple))
-    lock(cache.lock) do
-        get!(entry.fused, _ShapeKey(classes)) do
-            b = entry.boundary
-            narrowed = _partial_narrow_plate_inputs(entry.plan, b, classes)
-            skeleton = _partial_subplan(entry.plan, vcat(b.remaining, b.constants),
-                                        entry.plan.want, narrowed)
-            _fuse_authored_plate_chains(skeleton).recipes
-        end
+                               @nospecialize(classes::Tuple), @nospecialize(hoisted::Tuple))
+    b = entry.boundary
+    # A loop before a locked block: a closure over `hoisted` would compile once
+    # per program.
+    have_types = Dict{ValueId,Any}()
+    for (i, v) in enumerate(b.constants)
+        have_types[canon_id(entry.plan.graph, v.id)] = typeof(getfield(hoisted, i))
+    end
+    key = _ShapeKey((classes, typeof(hoisted)))
+    @lock cache.lock begin
+        found = get(entry.fused, key, nothing)
+        found === nothing || return found
+        narrowed = _partial_narrow_plate_inputs(entry.plan, b, classes)
+        skeleton = _partial_subplan(entry.plan, vcat(b.remaining, b.constants),
+                                    entry.plan.want, narrowed)
+        entry.fused[key] = _fuse_authored_plate_chains(skeleton; have_types).recipes
     end
 end
 
@@ -4542,7 +4556,7 @@ function _bound_residual(entry::_BoundEntry, cache,
     entry.plates || return nothing, nothing, ()
     b = entry.boundary
     residual = _partial_residual_plan(entry.plan, b, hoisted,
-                                      _bound_fused_residual(entry, cache, classes))
+                                      _bound_fused_residual(entry, cache, classes, hoisted))
     # Made outside the lock: a closure over `hoisted` would compile once per width.
     rewrite_key = _ShapeKey((classes, typeof(hoisted)))
     rewrites = @lock cache.lock get!(_PlateRewrites, entry.rewrites, rewrite_key)

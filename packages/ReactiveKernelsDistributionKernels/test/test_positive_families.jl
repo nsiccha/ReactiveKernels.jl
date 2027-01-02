@@ -126,7 +126,7 @@ function ordinary_arms(program)
     set, filter(pair -> ordinary(first(pair)), arms)
 end
 only_arithmetic(arm) = reads(arm, "log_x") && reads(arm, "log1m_x") &&
-    all(x -> x.args[1] isa GlobalRef && x.args[1].name in (:+, :-, :*, :_plate_read, :_broadcast_getindex, :_native_mul),
+    all(x -> x.args[1] isa GlobalRef && x.args[1].name in (:+, :-, :*, :_plate_read, :_plate_row_read, :_broadcast_getindex, :_native_mul),
         filter(x -> Meta.isexpr(x, :call), expressions(arm)))
 uses_normalization(arm, names) = any(in(names), filter(x -> x isa Symbol, expressions(arm)))
 # With forced bounds checks, a read of the bound BitVector cannot be omitted.

@@ -353,7 +353,7 @@ end
 # read of the outer cell's own value whose shape is asked for.
 const _INDEXED_SHAPE_CALLS = (axes, eachindex, length, size, tuple, CartesianIndices,
     Base.OneTo, Base.broadcastable, Base.Broadcast.preprocess,
-    Base.Broadcast._broadcast_getindex, _plate_read, _plate_require_axes,
+    Base.Broadcast._broadcast_getindex, _plate_read, _plate_row_read, _plate_require_axes,
     _plate_broadcast_shape, _plate_cells, _plate_simd_cells)
 
 # A shape with as many cells as the largest of `shapes`, for a plate that combines

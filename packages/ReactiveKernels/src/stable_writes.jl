@@ -208,7 +208,7 @@ function _rw_holds(f)
         LinearAlgebra.dot, LinearAlgebra.norm, CartesianIndices, zeros, ones, trues, falses, similar, deepcopy,
         _plate_similar_output, _plate_similar, _scan_similar_output, _lane_acquire)) && return _RW_NOT_HELD
     _any_of(g -> g === f, (sum, prod, maximum, minimum, first, last, getindex, copy,
-        Base.Broadcast._broadcast_getindex, _plate_read)) && return _RW_ENTRY_HELD
+        Base.Broadcast._broadcast_getindex, _plate_read, _plate_row_read)) && return _RW_ENTRY_HELD
     _RW_HELD
 end
 # A function of numbers. Its result is never the array that it was given.

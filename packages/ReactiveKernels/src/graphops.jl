@@ -652,7 +652,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_bound_hoisted, (_BoundEntry, Tuple)),
                    (_partial_speculative_failures, (Plan, _PartialBoundary, Tuple, Dict{Int,Any})),
                    (_bound_residual, (_BoundEntry, PreparationCache, Any, Tuple)),
-                   (_bound_fused_residual, (_BoundEntry, PreparationCache, Tuple)),
+                   (_bound_fused_residual, (_BoundEntry, PreparationCache, Tuple, Tuple)),
                    (_bound_build, (_BoundEntry, Any, Any, Any, Any, _BoundVectorizations, Any)),
                    (_partial_residual, (Plan, _PartialBoundary, Any)),
                    (_partial_plate_classes, (_PartialBoundary, Any)),

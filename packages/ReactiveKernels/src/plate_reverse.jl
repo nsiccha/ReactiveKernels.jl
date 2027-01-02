@@ -1259,7 +1259,7 @@ function _pr_read_counts(body, prepared, mod, values)
         if Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
                 _symbol_haskey(prepared, ex.args[2])
             f = _pr_call_function(ex.args[1], mod, values)
-            if f === Base.Broadcast._broadcast_getindex || f === _plate_read
+            if f === Base.Broadcast._broadcast_getindex || _is_plate_read(f)
                 p = prepared[ex.args[2]::Symbol]
                 counts[p] = get(counts, p, 0) + 1
             end
@@ -1312,7 +1312,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         if Meta.isexpr(ex, :call, 3) && ex.args[2] isa Symbol && _symbol_in(ex.args[3], indices)
             operand = ex.args[2]::Symbol
             f = _pr_call_function(ex.args[1], mod, values)
-            if f === _plate_read && haskey(operands, operand)
+            if _is_plate_read(f) && haskey(operands, operand)
                 prepared[operand] = operands[operand]
                 reads[ex] = nothing
             elseif f === Base.Broadcast._broadcast_getindex && haskey(prepared, operand)
@@ -1359,7 +1359,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
         node isa Expr && node.head !== :quote || return
         if Meta.isexpr(node, :call, 3) && !haskey(reads, node)
             f = _pr_call_function(node.args[1], mod, values)
-            if f === _plate_read && _symbol_in(_symbol_get(operands, node.args[2], nothing), active_params)
+            if _is_plate_read(f) && _symbol_in(_symbol_get(operands, node.args[2], nothing), active_params)
                 _pr_fail("a direct plate read does not use its cell index")
             elseif f === Base.Broadcast._broadcast_getindex &&
                     _symbol_in(_symbol_get(prepared, node.args[2], nothing), active_params)
@@ -1373,7 +1373,7 @@ function _pr_direct_operands!(prepared, body, params, active_params, broadcastab
 end
 
 _pr_is_read(s, st) = s isa _PRCall &&
-    _identical_in(s.f, (Base.Broadcast._broadcast_getindex, _plate_read)) &&
+    _identical_in(s.f, (Base.Broadcast._broadcast_getindex, _plate_read, _plate_row_read)) &&
     _symbol_haskey(st.prepared, s.args[1])
 
 # Reads of active batched operands are active.
@@ -3285,7 +3285,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         # The native spans-axis arm reads raw operands. Preserve its SIMD
         # reduction when the reverse writes independently by cell. Run-scheduled
         # loops keep their form for the index-run transformation below.
-        raw = any(s -> _pr_is_read(s, st) && s.f === _plate_read, inloop)
+        raw = any(s -> _pr_is_read(s, st) && _is_plate_read(s.f), inloop)
         # A cell that computes shared work at its first cell carries that work,
         # and the flag, to the cells after it: its loops keep their order.
         scalar_inputs = st.scalar === false && !indexed && raw && isempty(cuts) && isempty(late_now) ?
@@ -4003,6 +4003,21 @@ end
     _pr_check_leaves(Base.tail(shadows), Base.tail(leaves))
 end
 
+# A gather from a column of a matrix, `b[g, k]`, holds the indices of both
+# dimensions, and so does `view(view(b, :, k), g)`, which Julia composes. The
+# same entries as a gather of that column: its storage is the column alone.
+const _PRMatrixGather = SubArray{Float64,1,Matrix{Float64},<:Tuple{Array{<:Base.BitInteger,1},Base.BitInteger}}
+@inline function _pr_column_gather(x::_PRMatrixGather)
+    rows, column = parentindices(x)
+    Base.SubArray(view(parent(x), :, column), (rows,))
+end
+# The rows that one arm of a branch takes from such a gather (`_lane_view`).
+const _PRGatherRows = SubArray{Float64,1,<:SubArray{Float64,1},<:Tuple{Array{<:Base.BitInteger,1}}}
+@inline _pr_column_gather(x::_PRGatherRows) =
+    Base.SubArray(_pr_column_gather(parent(x)), parentindices(x))
+_pr_matrix_gather(@nospecialize(T)) = T <: _PRMatrixGather ||
+    T isa DataType && T <: _PRGatherRows && _pr_matrix_gather(T.parameters[3])
+
 # The terms of a lazy sum of type `T` the expression `ex` gives, each with the
 # check that it has the sum's own axes (no term broadcasts), or `nothing` for
 # any other value. Only a first operand nests, as `u .+ v .+ w` nests it.
@@ -4017,6 +4032,8 @@ function _pr_sum_leaves(@nospecialize(T), ex)
             term = :(getfield(getfield($ex, :args), $k))
             if _pr_row_operand(P)
                 push!(leaves, (term, :(axes($term) == axes($ex))))
+            elseif _pr_matrix_gather(P)
+                push!(leaves, (:(_pr_column_gather($term)), :(axes($term) == axes($ex))))
             else
                 inner = k == 1 ? _pr_sum_leaves(P, term) : nothing
                 inner === nothing && return nothing
@@ -4574,18 +4591,27 @@ _pr_release_tapes!(context::DifferentiationInterface.Cache) =
     _pr_release_tapes!(DifferentiationInterface.unwrap(context))
 _pr_release_tapes!(other) = nothing
 
+# Entries that lie side by side in an array: a range of a vector
+# (`view(u, 3:10)`), a column of a matrix (`view(b, :, k)`) or a range of one.
+const _PRDenseEntries = SubArray{Float64,1,<:Array{Float64},
+                                 <:Tuple{AbstractUnitRange{<:Integer},Vararg{Integer}},true}
 # The operand classes a one-pass tape holds a buffer for, on types alone:
 # `Float64` vectors, views of them, tuples of `Float64`, and the rows of a
-# ragged group (whose projections `_pr_group_projections_cover` checks).
+# ragged group (whose projections `_pr_group_projections_cover` checks). A
+# column of a matrix is one only under the `"vector"` setting
+# (`_pr_dense_row_operand`): a sweep that is no vector code costs more there
+# than the backend's two (1,000 rows with an `exp` each: 62,395 instructions,
+# not 16,948).
 _pr_buffer_operand(::Type) = false
 _pr_buffer_operand(::Type{Vector{Float64}}) = true
 _pr_buffer_operand(::Type{<:SubArray{Float64,1,<:AbstractVector}}) = true
 _pr_buffer_operand(::Type{<:Tuple{Vararg{Float64}}}) = true
 _pr_buffer_operand(::Type{Vector{Vector{Float64}}}) = true
-# The operands whose rows lie side by side in memory: a vector, or a range of one.
+# The operands whose rows lie side by side in memory: a vector, a range of one,
+# or a column of a matrix.
 _pr_dense_row_operand(::Type) = false
 _pr_dense_row_operand(::Type{Vector{Float64}}) = true
-_pr_dense_row_operand(::Type{<:SubArray{Float64,1,Vector{Float64},<:Tuple{AbstractUnitRange{<:Integer}},true}}) = true
+_pr_dense_row_operand(::Type{<:_PRDenseEntries}) = true
 # The operands whose rows a sweep in vector code can read and write: dense ones,
 # or a gather from one.
 _pr_row_operand(@nospecialize(T)) = _pr_dense_row_operand(T) ||
@@ -4621,7 +4647,8 @@ function _pr_target_expr(S, B, types, joint, make, one_pass = make)
     inline = make(:(getfield(rule, :program)))
     any(b -> types[b] <: _CellArray, B) && return inline
     all(s -> types[s] <: Union{Float64,Integer}, S) &&
-        all(b -> _pr_buffer_operand(types[b]), B) || return inline
+        all(b -> _pr_buffer_operand(types[b]) || joint === :vector && _pr_dense_row_operand(types[b]), B) ||
+        return inline
     slotted = !isempty(types) && types[end] === _PlateTapeSlot
     tuples = any(b -> types[b] <: Tuple, B)
     gathered = [b for b in B if _pr_gather_value(types[b])]
@@ -4688,6 +4715,15 @@ function _pr_rule_expr(S, B, types, joint, dispatch, projections)
         inline = dispatch === :_pr_rule_applies ? false :
                  dispatch === :_pr_rule_target ? :(getfield(rule, :program)) :
                  Expr(:call, :(getfield(rule, :program)), operands...)
+        # Again with every gather from a matrix's column as one of the column.
+        if any(b -> _pr_matrix_gather(types[b]), B)
+            for b in B
+                _pr_matrix_gather(types[b]) && (operands[b] = :(_pr_column_gather($(operands[b]))))
+            end
+            sited && push!(operands, :(getfield(args, $(count + 1))))
+            extra = dispatch === :_pr_rule_applies ? (:check,) : ()
+            return :($dispatch(rule, ($(operands...),), $(extra...)))
+        end
         expanded = _pr_leaf_expr(B, types, dispatch, inline)
         expanded === nothing || return expanded
     end
@@ -4845,7 +4881,8 @@ schedule. In that copy every call must leave the loop vector code, as
 `_vector_safe_cell` decides for a plate's primal loop, an owned rule's cut
 only through its vector form, and no cell may evaluate one arm of a branch
 lazily. A row of an operand is an entry of a `Float64` vector (a design
-product, a vector of effects) or one read through an index vector (`z[g]`, the
+product, a vector of effects) or of a column of a `Float64` matrix
+(`view(b, :, k)`), or one read through an index vector (`z[g]`, `b[g, k]`, the
 rows of one arm of a branch on the data), whose values the sweep copies and
 whose cotangents it adds back in order, or the sum of such rows over a lazy
 `u .+ v`. A plate over any other lazy cell array (`u .* v`) stays with the

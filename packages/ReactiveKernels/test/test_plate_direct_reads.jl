@@ -397,4 +397,160 @@ end
     end
 end
 
+# A location computed where the plate reads it (`_CellBroadcast`): the check
+# covers the arrays it is computed from, and the direct loop reads those at the
+# row itself (`_plate_row_read`).
+@kernel composed_total(q::Vector{Float64}, s::Float64, y::Vector{Float64}, g::Vector{Int},
+                       x::Vector{Float64}, c::Vector{Float64}) = begin
+    mu = q[g] .+ 0.5 .* x .+ c
+    total::Float64 = sum(plate(y, mu, s) do yi, m, si
+        -0.5 * ((yi - m) / si)^2 - log(si)
+    end)
+end
+@kernel composed_one_total(q::Vector{Float64}, s::Float64, g::Vector{Int}, x::Vector{Float64},
+                           c::Vector{Float64}) = begin
+    mu = q[g] .+ 0.5 .* x .+ c
+    total::Float64 = sum(plate(mu, s) do m, si
+        -0.5 * (m / si)^2 - log(si)
+    end)
+end
+
+@kernel gathered_total(q::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    mu = q[g]
+    total::Float64 = sum(plate(y, mu) do yi, m
+        -0.5 * (yi - m)^2
+    end)
+end
+
+@testset "a plate reads the arrays of a composed column at the row" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    rows, groups, s = 37, 5, 0.7
+    g = mod1.(1:rows, groups)
+    q = [0.3, -0.2, 0.9, 1.4, -0.6]
+    y, x, c = sin.(1:rows), cos.(0.3 .* (1:rows)), 0.01 .* collect(1:rows)
+    # Every array spans the rows; one or two have one entry for all of them.
+    cases = ((x, c), (x, [0.25]), ([0.4], c), ([0.4], [0.25]))
+    for kernel in native_forms(composed_total, q, s, y, g, x, c)
+        program = string(code_expr(kernel))
+        @test occursin("ReactiveKernels._plate_spans_axis", program)
+        prepared = prepare_ad(kernel, backend, q, s, y, g, x, c; active = (:q, :s, :c))
+        for (xs, cs) in cases, n in (rows, 1)
+            ys, gs = y[1:n], g[1:n]
+            args = (q, s, ys, gs, length(xs) == 1 ? xs : xs[1:n], length(cs) == 1 ? cs : cs[1:n])
+            mu = q[gs] .+ 0.5 .* args[5] .+ args[6]
+            @test kernel(args...) ≈ sum(normal_cells(mu, s, ys))
+            dmu, ds = normal_gradients(mu, s, ys)
+            value, (dq, dscale, dc) = ad_value_and_gradient(prepared, args...)
+            @test value ≈ sum(normal_cells(mu, s, ys))
+            @test dq ≈ [sum(dmu[gs .== k]) for k in 1:groups]
+            @test dscale ≈ ds
+            @test dc ≈ (length(args[6]) == n ? dmu : [sum(dmu)])
+        end
+        @test_throws DimensionMismatch kernel(q, s, y[1:5], g, x, c)
+    end
+    @test occursin("ReactiveKernels._plate_row_read", string(code_expr(prepare(composed_total))))
+    # A plain gather has no arrays inside: its reads keep their name, which the
+    # generated reverse looks for (`_pr_span_loop`).
+    gather = string(code_expr(prepare(gathered_total)))
+    @test occursin("ReactiveKernels._plate_read", gather) && !occursin("_plate_row_read", gather)
+    # The one loop of a plate over one argument asks nothing about the arrays
+    # inside, so it keeps the read that stretches them.
+    for kernel in native_forms(composed_one_total, q, s, g, x, c)
+        program = string(code_expr(kernel))
+        @test !occursin("ReactiveKernels._plate_spans_axis", program)
+        @test !occursin("ReactiveKernels._plate_row_read", program)
+        for (xs, cs) in cases
+            mu = q[g] .+ 0.5 .* xs .+ cs
+            @test kernel(q, s, g, xs, cs) ≈ sum(@. -0.5 * (mu / s)^2 - log(s))
+        end
+    end
+end
+
+# A sum without a division, which the generated reverse's vector form takes too.
+@kernel composed_product(q::Vector{Float64}, p::Float64, y::Vector{Float64}, g::Vector{Int},
+                         x::Vector{Float64}, c::Vector{Float64}) = begin
+    mu = q[g] .+ 0.5 .* x .+ c
+    total::Float64 = sum(plate(y, mu, p) do yi, m, pi
+        pi * (yi - m)^2
+    end)
+end
+
+@testset "the generated reverse of a composed column with a one-entry array" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    rows, groups, p = 37, 5, 1.3
+    g = mod1.(1:rows, groups)
+    q = [0.3, -0.2, 0.9, 1.4, -0.6]
+    y, x, c = sin.(1:rows), cos.(0.3 .* (1:rows)), 0.01 .* collect(1:rows)
+    for setting in (true, :vector), kernel in with_plate_reverse(() -> native_forms(composed_product, q, p, y, g, x, c), setting)
+        @test with_plate_reverse(() -> plate_reverse_report(kernel, (1, 2, 6)), setting) == [:total => "rule"]
+        prepared = with_plate_reverse(setting) do
+            prepare_ad(kernel, backend, q, p, y, g, x, c; active = (:q, :p, :c))
+        end
+        for (xs, cs) in ((x, c), (x, [0.25]), ([0.4], c), ([0.4], [0.25]))
+            d = y .- (q[g] .+ 0.5 .* xs .+ cs)
+            value, (dq, dp, dc) = ad_value_and_gradient(prepared, q, p, y, g, xs, cs)
+            @test value ≈ p * sum(abs2, d)
+            @test dq ≈ [-2p * sum(d[g .== k]) for k in 1:groups]
+            @test dp ≈ sum(abs2, d)
+            @test dc ≈ (length(cs) == rows ? -2p .* d : [-2p * sum(d)])
+        end
+    end
+end
+
+@testset "the check and the row's read of a composed column" begin
+    RK = ReactiveKernels
+    lazy, column = Base.broadcasted, RK._cell_array_broadcast
+    x, axis = [0.2, 0.8, 1.5], (Base.OneTo(3),)
+    wide = lazy(+, (lazy(*, x, k) for k in 1:40)...)
+    spanning = (lazy(+, x, 1.0), lazy(+, [3, 1, 2], lazy(*, 0.5, x)), lazy(+, x, fill(10.0)), lazy(+, x, Ref(2)),
+                lazy(+, x, column(lazy(*, 2, x))), lazy(muladd, x, (1, 2, 3), view([0.0, 1.0, 2.0, 3.0], 2:4)), wide)
+    for bc in spanning
+        a = column(bc)
+        @test RK._plate_spans_axis(axis, a)
+        @test !RK._plate_spans_axis((Base.OneTo(4),), a)
+        @test [RK._plate_row_read(a, CartesianIndex(i)) for i in 1:3] == [a[i] for i in 1:3] ≈ copy(Base.Broadcast.instantiate(bc))
+        @test @inferred(RK._plate_row_read(a, CartesianIndex(1))) isa eltype(a)
+    end
+    # One entry for all rows, also where it is the only array of a nested part.
+    for bc in (lazy(+, x, [10.0]), lazy(+, x, lazy(*, 2.0, [10.0])), lazy(+, x, column(lazy(*, 2.0, [10.0]))))
+        @test !RK._plate_spans_axis(axis, column(bc))
+    end
+end
+
+# A position from the data is checked, whether the column stays composed (a gather
+# in a non-allocating program) or is stored (`prepare`, and a cell that indexes
+# it). `--check-bounds=yes` would hide a lost check.
+@kernel far_gather(a::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    mu = a .+ 0.5 .* x
+    nu = mu[g]
+    total::Float64 = sum(plate(y, nu) do yi, m
+        (yi - m)^2
+    end)
+end
+@kernel far_row(a::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    mu = a .+ 0.5 .* x
+    total::Float64 = sum(plate(y, g) do yi, gi
+        (yi - mu[gi])^2
+    end)
+end
+
+@testset "a position from the data outside a composed column throws" begin
+    a, x, y = [0.1, 0.2, 0.3], [1.0, 2.0, 3.0], [0.5, -0.5]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    forms = native_forms(far_gather, a, x, y, [1, 3])
+    composed = count(k -> occursin("_cell_array_broadcast", string(code_expr(k))), forms)
+    @test composed == length(forms) - 1
+    for kernel in (forms..., native_forms(far_row, a, x, y, [1, 3])...)
+        prepared = prepare_ad(kernel, backend, a, x, y, [1, 3]; active = :a)
+        mu = a .+ 0.5 .* x
+        value, da = ad_value_and_gradient(prepared, a, x, y, [1, 3])
+        @test kernel(a, x, y, [1, 3]) ≈ value ≈ sum(abs2, y .- mu[[1, 3]])
+        @test da ≈ [-2 * (y[1] - mu[1]), 0.0, -2 * (y[2] - mu[3])]
+        for g in ([1, 4], [0, 1])
+            @test_throws BoundsError kernel(a, x, y, g)
+            @test_throws BoundsError ad_value_and_gradient(prepared, a, x, y, g)
+        end
+    end
+end
+
 end

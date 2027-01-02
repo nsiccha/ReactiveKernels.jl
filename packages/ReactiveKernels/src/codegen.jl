@@ -594,6 +594,11 @@ Base.@propagate_inbounds _plate_read(arg::AbstractArray, index) = arg[index]
 # Never reached: `_plate_spans_axis` is `false` for anything else.
 Base.@propagate_inbounds _plate_read(arg, index) =
     Base.Broadcast._broadcast_getindex(arg, index)
+# The same read where `_plate_spans_axis` has been asked about `arg`, of a value
+# computed where it is read (`_cell_array_row_reads`). Only there may a composed
+# column read the arrays it is computed from at the row itself.
+Base.@propagate_inbounds _plate_row_read(arg, index) = _plate_read(arg, index)
+_is_plate_read(f) = f === _plate_read || f === _plate_row_read
 
 # Whether every cell's own entry of `rows`, an argument with the plate's axes,
 # is an index of the vector `x` that all cells share, asked once ahead of the

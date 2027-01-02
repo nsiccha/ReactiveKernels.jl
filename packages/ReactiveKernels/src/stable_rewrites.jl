@@ -793,7 +793,7 @@ function _rw_pure_read(x, ctx::_RwContext, env)
     parts = _rw_read_parts(x)
     parts === nothing && return false
     call = parts[2]
-    _identical_in(_rw_resolve(call.args[1], @__MODULE__), (Base.Broadcast._broadcast_getindex, _plate_read)) &&
+    _identical_in(_rw_resolve(call.args[1], @__MODULE__), (Base.Broadcast._broadcast_getindex, _plate_read, _plate_row_read)) &&
         _all_of(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
 end
 # An operand of such a read: a literal, a name the site can read, or the
@@ -965,7 +965,7 @@ function _rw_read_view(call::Expr, ctx::_RwContext, env)
             pre.args[2] === nothing && pre.args[3] isa Symbol || return nothing
         arg = pre.args[3]
     else
-        reader === _plate_read || return nothing
+        _is_plate_read(reader) || return nothing
     end
     prepared = get(env, arg, nothing)
     prepared isa Expr && prepared.head === :call && length(prepared.args) == 2 &&
@@ -982,7 +982,7 @@ function _rw_read_view(call::Expr, ctx::_RwContext, env)
     entry = extruded ?
         Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
              Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, operand), index) :
-        Expr(:call, GlobalRef(@__MODULE__, :_plate_read), operand, index)
+        Expr(:call, GlobalRef(@__MODULE__, nameof(reader)), operand, index)
     read = Expr(:block, Expr(:inbounds, true), Expr(:local, Expr(:(=), name, entry)),
         Expr(:inbounds, :pop), name)
     _RwView(inner.f, Any[read], false)

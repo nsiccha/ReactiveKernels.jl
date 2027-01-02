@@ -1,5 +1,6 @@
 module CellArrayTests
 using Test, ReactiveKernels, DifferentiationInterface, Enzyme
+import InteractiveUtils
 
 include("prepared_structure.jl")
 
@@ -1760,6 +1761,34 @@ end
     lp = plate(y, q) do yi, qi; yi * qi; end
     total::Float64 = sum(lp)
     return total
+end
+
+# A plate's loop over a composed column reads each row's entry with a marked
+# index, an `Int` or a `CartesianIndex`. The read checked the bounds once more
+# inside the column, so on Julia 1.12 the loop was no vector code and a log
+# density alone took more instructions than with its gradient.
+@testset "a marked read of a composed column cannot throw" begin
+    RK = ReactiveKernels
+    x = [0.2, 0.8, 1.5]
+    wide = Base.broadcasted(+, (Base.broadcasted(*, x, k) for k in 1:40)...)
+    marked(a, i) = @inbounds a[i]
+    for bc in (Base.broadcasted(+, x, [10.0]), Base.broadcasted(+, [3, 1, 2], Base.broadcasted(*, 0.5, x)), wide)
+        a = RK._cell_array_broadcast(bc)
+        @test a isa RK._CellBroadcast{Float64,1}
+        expected = [sum(Base.Broadcast._broadcast_getindex(b, CartesianIndex(i)) for b in bc.args) for i in 1:3]
+        @test [a[i] for i in 1:3] ≈ expected
+        @test [a[CartesianIndex(i)] for i in 1:3] == [a[i] for i in 1:3] == [marked(a, i) for i in 1:3]
+        for i in (0, 4)
+            @test_throws BoundsError a[i]
+            @test_throws BoundsError a[CartesianIndex(i)]
+        end
+        # `--check-bounds=yes` checks marked reads too.
+        Base.JLOptions().check_bounds == 1 && continue
+        for I in (Int, CartesianIndex{1})
+            code = sprint((io, t) -> InteractiveUtils.code_llvm(io, marked, t; debuginfo = :none), (typeof(a), I))
+            @test !occursin("boundserror", code) && !occursin("bounds_error", code)
+        end
+    end
 end
 
 @testset "effect-proven total broadcasts and integer/Bool operands compose into cells" begin

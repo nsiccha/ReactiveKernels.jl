@@ -321,6 +321,31 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
         _exact_signature(kernel), kernel.rebinding, kernel.simplify)
 end
 
+# The operation table a gradient call carries: `callables`, each lazy branch
+# without its arm graphs (`then_spec`, `else_spec`). Only lowering reads those,
+# from the kernel's own table, which keeps them. A reverse backend may look at
+# all memory its constant operands reach before each call: Enzyme compares it
+# with the memory the call writes. One branch outside the plates, such as the
+# support check of a scale's prior, then made every gradient visit the recipes,
+# values and tables of both graphs: 72,000 of the 246,000 instructions of a
+# Poisson model with 4,480 rows. The graphs are untyped fields, so the table
+# keeps its type.
+Base.@nospecializeinfer function _without_arm_graphs(@nospecialize(branch::_KernelBranch))
+    then_arm = _without_arm_graphs(getfield(branch, :then_arm))
+    else_arm = _without_arm_graphs(getfield(branch, :else_arm))
+    _kernel_new_instance(typeof(branch), (getfield(branch, :call), getfield(branch, :condition),
+                                          then_arm, else_arm, nothing, nothing))
+end
+Base.@nospecializeinfer _without_arm_graphs(@nospecialize(op)) = op
+Base.@nospecializeinfer function _ad_call_table(@nospecialize(callables::Tuple))
+    _any_of(op -> op isa _KernelBranch, callables) || return callables
+    entries = Vector{Any}(undef, nfields(callables))
+    for i in eachindex(entries)
+        entries[i] = _without_arm_graphs(getfield(callables, i))
+    end
+    Tuple(entries)
+end
+
 # Building the adapter is preparation work. Inferring it for a program's
 # complete constant/callable tables compiles another large native method
 # before the backend ever sees the differentiated call.
@@ -329,7 +354,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
         ::Val{I}, splitting = nothing) where {I}
     kernel = _ad_inline_plate_programs(kernel, I)
     if kernel.f isa _ArrayFunction
-        callables = _ad_native_callables(kernel)
+        callables = _ad_call_table(_ad_native_callables(kernel))
         constants = kernel.constants
         # Bound views cross this Enzyme boundary as owning copies: a
         # `SubArray`-typed `Constant` operand defeats static activity
@@ -346,14 +371,16 @@ Base.@nospecializeinfer function _ad_kernel_call(
             externalized, values, kernel.lowered_recipes, constants)
         return _kernel_new_instance(_ADKernelCall{I,typeof(packed)}, (packed,)), pack
     end
-    externalized, values = _externalize_bound_arrays(
-        kernel; materialize_view_copies = true, externalize_scalars = true)
-    if externalized === kernel
+    callables = _ad_call_table(kernel.callables)
+    externalized, values = _externalize_bound_array_call(
+        kernel.f, kernel.constants, callables; materialize_view_copies = true,
+        externalize_scalars = true)
+    if externalized === nothing
         # As for plated bodies above, differentiation needs only the executable
         # and its operands. Repacking the whole PreparedKernel also stores its
         # mutable graph/Expr metadata beside active arguments, which defeats
         # ordinary Enzyme activity analysis through a nested prepared callback.
-        return _ad_native_kernel_call(Val(I), kernel.f, kernel.constants, kernel.callables), values
+        return _ad_native_kernel_call(Val(I), kernel.f, kernel.constants, callables), values
     end
     isempty(values) &&
         return _kernel_new_instance(_ADKernelCall{I,typeof(externalized)}, (externalized,)), values
@@ -2392,6 +2419,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
         ::Val{I}, @nospecialize(splitting = nothing)) where {I}
     f, ad_caches, ad_constants, ad_callables, stmts, program =
         _ad_na_program(kernel, I, args)
+    ad_callables = _ad_call_table(ad_callables)
     driver = _ad_na_cache_driver(kernel.cache_apply)
     # A cacheless step program still carries the positional cache-table ABI,
     # but asking the backend to shadow `Tuple{Nothing,...}` marks a ghost-only

@@ -146,9 +146,10 @@ _index_run_call(x,f,n=nothing)=x isa Expr && x.head===:call &&
     x.args[1]==f && (n===nothing || length(x.args)==n+1)
 # A plate cell's read of a batched argument at its coordinate: through Base's
 # broadcast projection, or directly where the argument spans the plate
-# (`_plate_read`, `_plate_direct_read_loop`).
+# (`_plate_read` and `_plate_row_read`, `_plate_direct_read_loop`).
 _index_run_read(x)=_index_run_call(x,GlobalRef(Base.Broadcast,:_broadcast_getindex),2) ||
-    _index_run_call(x,GlobalRef(@__MODULE__,:_plate_read),2)
+    _index_run_call(x,GlobalRef(@__MODULE__,:_plate_read),2) ||
+    _index_run_call(x,GlobalRef(@__MODULE__,:_plate_row_read),2)
 function _index_run_visit(f,x)
     x isa Expr || return
     x.head in (:quote,:inert) && return

@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- With `with_plate_reverse(f, :vector)`, a plate can compute the value and
+  gradient in one pass when it reads group effects from columns of a
+  `Float64` matrix. This includes `view(b, :, k)` and `b[g, k]`, even when a
+  branch on the data selects the rows.
+- A bound Poisson model that branches on counts can compute its location
+  in each row when only the bound data shows that a column is a vector.
+  A gradient call also leaves out the graphs used to prepare the arms of
+  a branch. The kernel keeps both graphs for lowering.
+- A plate over a computed column such as `q[g] .+ 0.5 .* x` checks once
+  whether each array spans the rows. If so, it reads their entries directly.
+  A one-entry array inside the column still broadcasts. In earlier measurements
+  that case took more instructions for the value and gradient together.
+  A scalar such as `c[1]` in place of a one-entry vector `c` avoids this cost.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a
