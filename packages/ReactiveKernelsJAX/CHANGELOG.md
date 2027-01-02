@@ -2,10 +2,11 @@
 
 ## 0.1.84
 
-- **Fixed:** since 0.1.83 `jax_source` refused nested plain functions that fill a new array, as in
-  `add_if!(add_at!(add_at!(zero.(q), a, 1), b, 2), runs, c, 3)`, with "writes its argument `out` in place".
-  Gradients of `gradient_kernel` for a branch over single entries, such as
-  `q[1] > 0 ? q[1] + q[2] : q[2]^2`, have this form and are exported again.
+- **Fixed:** since 0.1.83 `jax_source` refused some gradients of `gradient_kernel` that it exported
+  before. For a branch over single entries, such as `q[1] > 0 ? q[1] + q[2] : q[2]^2`, it said that
+  `add_if!` "writes its argument `out` in place", though the argument is a new array. For a row and single
+  entries of a matrix, such as `A[2, 2] * A[1, 2] - sum(abs2, A[1, :])`, it said that `add_at!` gets
+  "one array under two names", though each entry has its own place.
 
 ## 0.1.83
 

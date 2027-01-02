@@ -1986,6 +1986,7 @@ function _jax_may_store(w, ex)
 end
 # No name that a source can have.
 const _JAX_ARGUMENT_VALUE = "value for argument"
+const _JAX_WRITTEN_VALUE = "written value"
 _jax_same_arguments(args::Vector{Any}, ex::Expr) = length(args) == length(ex.args) && _all_of(k -> args[k] === ex.args[k], eachindex(args))
 # `source` with the arguments of the calls `w.unordered` evaluated before the call.
 # A name stays in place: it names the array that the later ones wrote.
@@ -3373,7 +3374,8 @@ function _jax_own_entries(s, ex)
         empty!(s.open)
         return s.own[ex]
     end
-    ex isa Expr || return ex isa Union{Number,QuoteNode,Nothing} ? 3 : 0
+    # `:` of `a[1, :]` is the function `Base.:(:)`, which holds no array.
+    ex isa Expr || return ex isa Union{Number,QuoteNode,Nothing} || _jax_is_function(s, ex) ? 3 : 0
     head, args = ex.head, ex.args
     if head === :(::) || _jax_dotted_store(ex)
         return own(args[1])
@@ -6595,7 +6597,7 @@ function _jax_with_stores(ex, result, stores, used, symbols)
     get(used, ex, false) || return Expr(:block, result, stores...)
     (ex.head === :(=) || _jax_dotted_store(ex)) && ex.args[1] isa Symbol &&
         return Expr(:block, result, stores..., ex.args[1])
-    value = _jax_unused_name(symbols, "written_value")
+    value = _jax_unused_name(symbols, _JAX_WRITTEN_VALUE)
     Expr(:block, Expr(:(=), value, result), stores..., value)
 end
 # A `let` binding is no statement of its own.
@@ -6907,6 +6909,19 @@ _jax_as_written(ex) = !(ex isa Expr) ? ex :
         # The block that an added store came with is no part of it.
         ex.head === :block && length(args) == 1 && length(ex.args) > 1 ? only(args) : Expr(ex.head, args...)
     end
+# `f(g(x))` for what this pass made of that call: `begin value = g(x); f(value) end`, with added stores or
+# what its arguments share. Any other block stays: a later statement may read a name of the source.
+function _jax_as_one_call(ex)
+    Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_SHARED_CALL && return _jax_as_one_call(ex.args[end])
+    Meta.isexpr(ex, :block) && !isempty(ex.args) || return ex
+    value = ex.args[end]
+    for s in reverse(ex.args[1:end-1])
+        Meta.isexpr(s, :macrocall) && s.args[1] === _JAX_ADDED_STORE && continue
+        Meta.isexpr(s, :(=), 2) && _any_of(own -> startswith(string(s.args[1]), own), (_JAX_ARGUMENT_VALUE, _JAX_WRITTEN_VALUE)) || return ex
+        value = _jax_respelled(value, s.args[2], s.args[1])
+    end
+    _jax_as_one_call(value)
+end
 # `ex` without the added stores that `keep` refuses.
 _jax_kept_stores(keep, ex) = !(ex isa Expr) ? ex :
     Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_ADDED_STORE ?

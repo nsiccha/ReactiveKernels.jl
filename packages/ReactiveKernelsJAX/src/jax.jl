@@ -1809,9 +1809,8 @@ _jax_dotted_entry_error(ctx, ex) = _jax_error("`", ex, "` writes into a number, 
 # of a vector of arrays and a view may share the memory of a named array, and
 # so may what a function returns that is given one.
 function _jax_fresh_array(ctx::_JaxContext, ex)
+    ex = _jax_as_one_call(ex)
     ex isa Expr || return false
-    # A call that says what its arguments share (`_jax_shared_call`) has the value of that call.
-    Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_SHARED_CALL && return _jax_fresh_array(ctx, ex.args[end])
     ex.head in (:comprehension, :typed_comprehension, :vect, :vcat, :hcat, :typed_vcat,
                 :typed_hcat) && return true
     ex.head === :. && return Meta.isexpr(ex.args[2], :tuple)
