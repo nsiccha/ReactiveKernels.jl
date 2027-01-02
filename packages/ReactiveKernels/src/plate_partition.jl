@@ -2262,7 +2262,7 @@ function _plan_eligible(ex, data::Set{Symbol}, ops)
 end
 
 const _PLAN_TYPE_CALLS = Set{Symbol}([:typeof, :eltype, :promote_type, :_promote_op,
-                                      :_plate_result_eltype])
+                                      :_plate_element_type, :_plate_result_eltype])
 # The locals the lowering binds to types (`_bind_native_type_exprs!`, a
 # plate's element type): never planned, for the reason above.
 _plan_type_local(name::Symbol) = (text = String(name);

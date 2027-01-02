@@ -350,15 +350,20 @@ function _type_in(code, x)
         P = code.parent.sparam_vals[x.args[1]]
         return P isa TypeVar ? Any : Core.Typeof(P)
     end
-    Core.Compiler.widenconst(isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot ? x.typ : _pr_ir_value(code, x))
+    T = Core.Compiler.widenconst(isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot ? x.typ : _pr_ir_value(code, x))
+    # Inference gives `Type{V}` for a type `V`. From Julia 1.14 on that is not the type of `V`, by which Julia dispatches.
+    V = _type_value(T)
+    V === nothing ? T : Core.Typeof(V)
 end
 function _call_gets_numbers(types, seen)
     # An argument without a value: Julia never comes to this call.
     any(T -> T === Union{}, types) && return true
     F = first(types)
     F isa DataType && F <: _MathRule && return all(T -> T <: Number, types[2:end])
-    F isa DataType && Base.isdispatchtuple(Tuple{F}) || return false
-    any(_holds_a_function, types) || !_ours_or_julias(parentmodule(F)) || return true
+    # A call of a type makes a value of it. The type of a type is no `DataType` from Julia 1.14 on.
+    makes = _type_value(F) !== nothing
+    (makes || F isa DataType) && Base.isdispatchtuple(Tuple{F}) || return false
+    any(_holds_a_function, types) || !(makes || _ours_or_julias(parentmodule(F))) || return true
     if F === typeof(Core._apply_iterate) && all(T -> T isa DataType && T <: Tuple && !Base.isvatuple(T), types[4:end])
         return _call_gets_numbers(reduce(vcat, map(T -> collect(Any, fieldtypes(T)), types[4:end]); init = Any[types[3]]), seen)
     end
@@ -372,6 +377,8 @@ const _CALLING_BUILTINS = _tuple(getglobal(Core, name) for name in (:_apply_iter
 function _holds_a_function(@nospecialize(T), seen = Base.IdSet{Any}())
     T isa Union && return any(P -> _holds_a_function(P, seen), Base.uniontypes(T))
     T isa UnionAll && return _holds_a_function(Base.unwrap_unionall(T), seen)
+    V = _type_value(T)
+    V === nothing || return _holds_a_function(V, seen)
     T isa DataType && !(T in seen) || return false
     push!(seen, T)
     others = !_ours_or_julias(parentmodule(T))
