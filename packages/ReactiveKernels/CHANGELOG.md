@@ -30,6 +30,10 @@ are recorded in the git history only.
   order instead. Its total can now have a wider type, and it is wrong where the
   cells mix small unsigned integers with negative ones. Return one number type
   from such a cell.
+- **Changed:** grouping repeated bound rows no longer looks for an author's own
+  `Base.Broadcast.broadcasted` method. One that returns a lazy broadcast with its
+  rows in another order gives a wrong total. One that returns an array is still
+  left alone.
 
 ## 0.2.562
 

@@ -371,54 +371,18 @@ function _cell_group_types(g::Graph, have::Vector{Value}, recipes::Vector{Recipe
     _plate_inferred_input_types(p; exemplar_types = exemplars)
 end
 
-# A dotted call may dispatch to an overload that acts on an entire array.
-# Base's ordinary lazy constructor (including its style dispatch) keeps
-# each row dependent only on the corresponding input rows.
+# The type of a dotted call that stays lazy, whose rows read the corresponding
+# input rows. An overload that returns a finished array gives `Any`.
 function _cell_lazy_broadcast(f, types)
     BC = Base.Broadcast
     all(T -> isconcretetype(T) && T <: Union{_PartialPlateScalar,Vector,BC.Broadcasted}, types) ||
         return Any
-    fn = BC.broadcasted
-    refs = _runtime_map(_ -> Vector{Float64}, types)
-    hasmethod(fn, Tuple{typeof(f), types...}) || return Any
-    which(fn, (typeof(f), types...)) === which(fn, (typeof(identity), refs...)) || return Any
-    T = Base.promote_op(fn, typeof(f), types...)
-    isconcretetype(T) && T <: BC.Broadcasted{<:BC.DefaultArrayStyle} || return Any
-    style = T.parameters[1]
-    hasmethod(fn, Tuple{style, typeof(f), types...}) || return Any
-    which(fn, (style, typeof(f), types...)) ===
-        which(fn, (style, typeof(identity), refs...)) ? T : Any
+    T = Base.promote_op(BC.broadcasted, typeof(f), types...)
+    isconcretetype(T) && T <: BC.Broadcasted{<:BC.DefaultArrayStyle} ? T : Any
 end
 
-# Some ordinary array calls are themselves broadcasts (for example, Base's
-# negation of an array). Recognize the selected method's single broadcast,
-# using the actual dense operand type. A specialized whole-array overload
-# with different semantics keeps its original rows.
-#
-# Julia 1.10 writes the globals into the call
-# (`Base.broadcast_preserving_zero_d(Base.:-, _2)`); 1.12 and later load each
-# into a statement of its own (`%1 = Base.broadcast_preserving_zero_d`,
-# `%2 = Base.:-`, `(%1)(%2, _2)`). Such a load is resolved into its use, so
-# both lowerings must still consist of the one call and its return.
-function _cell_broadcast_wrapper(f, T)
-    f isa Function && !(f isa Core.Builtin) && T <: Vector && hasmethod(f, Tuple{T}) || return false
-    method = which(f, (T,))
-    !isdefined(method, :generator) && isdefined(method, :source) && method.source !== nothing || return false
-    code = Base.uncompressed_ast(method).code
-    resolve(x) = x isa Core.SSAValue && code[x.id] isa GlobalRef ? code[x.id] : x
-    body = filter(i -> !(code[i] isa GlobalRef), eachindex(code))
-    length(body) == 2 || return false
-    call, ret = code[body[1]], code[body[2]]
-    Meta.isexpr(call, :call, 3) || return false
-    callee, op, operand = _runtime_map(resolve, call.args)
-    callee === GlobalRef(Base, :broadcast_preserving_zero_d) &&
-        op isa GlobalRef && operand === Core.SlotNumber(2) &&
-        ret isa Core.ReturnNode && ret.val === Core.SSAValue(body[1]) || return false
-    isconst(op.mod, op.name) && _cell_lazy_broadcast(getglobal(op.mod, op.name), (T,)) !== Any
-end
-
-# A typed broadcast tree can contain such an array call inside a dotted
-# operand. Only the row inputs are replaced; execution keeps the original
+# A typed broadcast tree can contain the minus of a whole vector, itself a
+# broadcast, inside a dotted operand. Only the row inputs are replaced; execution keeps the original
 # recipe, with the same method dispatch. A constant scalar expression (such
 # as sqrt(2)) contributes no row coordinate.
 function _cell_group_broadcast_inputs(r, ctx)
@@ -450,7 +414,7 @@ function _cell_group_broadcast_inputs(r, ctx)
         Meta.isexpr(ex, :call, 2) && !_native_callee_shadowed(ex.args[1], params) || return Any
         f = _cell_binding(ex.args[1], mod)
         T = infer(ex.args[2])
-        isconcretetype(T) && _cell_broadcast_wrapper(f, T) ? Base.promote_op(f, T) : Any
+        f === Base.:- && T <: Vector{<:_NativeBroadcastReal} ? Base.promote_op(f, T) : Any
     end
     T = infer(native)
     isconcretetype(T) && T <: Vector && !isempty(leaves) ? unique!(leaves) : nothing
@@ -535,7 +499,7 @@ function _cell_group_arithmetic(r::Recipe)
         end
         # A name, or a number that all rows share, such as `sqrt(2)`.
         ex isa Expr && _cell_constant_number(ex, params, mod) === nothing || return true
-        # `-(a .+ b .* x)`, the minus of a whole array (`_cell_broadcast_wrapper`).
+        # `-(a .+ b .* x)`, the minus of a whole array.
         Meta.isexpr(ex, :call, 2) && _cell_binding(ex.args[1], mod) === Base.:- && cheap(ex.args[2])
     end
     cheap(native)

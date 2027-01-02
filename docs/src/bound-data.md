@@ -30,6 +30,9 @@ or data values.
 
 A `sum` over a `plate` may compute equal bound rows once and multiply the result
 by their number, so such a cell should return one number type for all its rows.
+Binding does not notice a `Base.Broadcast.broadcasted` method of your own that
+returns a lazy broadcast with its rows in another order; write that step as a
+function of the whole array.
 
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
