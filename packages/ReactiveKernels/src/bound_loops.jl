@@ -177,19 +177,21 @@ function _loop_split(r::Recipe, reads::Vector{Bool}, refused)
     # A step whose visible throws were taken out is no longer what its source says.
     getfield(r.op, :ignored_throws) === nothing &&
         _kernel_ignore_throw_source(r.source, mod, Set(names)) != r.source && return nothing
-    outer = _loop_assigned!(Dict{Symbol,Int}(), r.source, Set(names); loops = false)
-    assigned = _loop_assigned!(Dict{Symbol,Int}(), r.source, Set(names))
+    outer, assigned = Dict{Symbol,Int}(), Dict{Symbol,Int}()
+    spelled = Set{Symbol}(names)
+    _loop_assigned!(outer, r.source, spelled; loops = false)
+    _loop_assigned!(assigned, r.source, spelled)
     written = _loop_written(r.source, assigned)
     written === nothing && return nothing
     data = Set{Symbol}(n for (n, bound) in zip(names, reads) if bound && !haskey(assigned, n))
-    step = _LoopStep(r, mod, names, data, outer, assigned, written,
-                     _kernel_collect_symbols!(Set(names), r.source), refused, Any[], Any[],
-                     Pair{Expr,Symbol}[])
+    _kernel_collect_symbols!(spelled, r.source)
+    step = _LoopStep(r, mod, names, data, outer, assigned, written::Set{Symbol}, spelled, refused,
+                     Any[], Any[], Pair{Expr,Symbol}[])
     source = _loop_outside(step, _LoopItem[], r.source, Int[])
     isempty(step.terms) && return nothing
     source = _loop_asked(_loop_without(source, _loop_dropped(step, source)))
-    spelled = _kernel_collect_symbols!(Set{Symbol}(), source)
-    read = Symbol[term.name for term in step.terms if term.name in spelled]
+    remaining = _kernel_collect_symbols!(Set{Symbol}(), source)
+    read = Symbol[term.name for term in step.terms if _symbol_in(term.name, remaining)]
     op = _partial_source_op(kernel_sourceop_token(r.op), :_loops, Symbol[names; read], source, mod;
                             form = kernel_sourceop_form(r.op))
     op === nothing ? nothing : (; names, step.terms, read, op, source)
@@ -209,7 +211,7 @@ function _loop_asked(ex)
 end
 function _loop_tables!(tables, ex)
     ex isa Expr || return tables
-    _loop_is_entry(ex) && !(ex.args[2] in tables) && push!(tables, ex.args[2])
+    _loop_is_entry(ex) && !_symbol_in(ex.args[2], tables) && push!(tables, ex.args[2])
     foreach(arg -> _loop_tables!(tables, arg), ex.args)
     tables
 end
@@ -219,9 +221,10 @@ end
 # With `loops = false` the bodies of loops, whose names are their own, are left out.
 function _loop_assigned!(counts, ex, inputs; loops::Bool = true)
     ex isa Expr || return counts
-    ex.head in (:quote, :inert) && return counts
-    add!(name, n) = (counts[name] = get(counts, name, 0) + n)
-    if ex.head === :for
+    head = ex.head
+    head in (:quote, :inert) && return counts
+    add!(name::Symbol, n) = (counts[name] = get(counts, name, 0) + n)
+    if head === :for
         # A range can assign a name read by another loop. Its index is local to this one.
         spec = ex.args[1]
         for binding in (Meta.isexpr(spec, :block) ? spec.args : (spec,))
@@ -230,12 +233,12 @@ function _loop_assigned!(counts, ex, inputs; loops::Bool = true)
         end
         loops && _loop_assigned!(counts, ex.args[2], inputs)
         return counts
-    elseif _symbol_in(ex.head, _LOOP_OWN_SCOPES) ||
-           ex.head === :(=) && _kernel_is_method_signature(ex.args[1])
+    elseif _symbol_in(head, _LOOP_OWN_SCOPES) ||
+           head === :(=) && _kernel_is_method_signature(ex.args[1])
         for name in _kernel_collect_symbols!(Set{Symbol}(), ex)
-            name in inputs || add!(name, 2)
+            _symbol_in(name, inputs) || add!(name, 2)
         end
-    elseif _kernel_assignment_head(ex.head)
+    elseif _kernel_assignment_head(head)
         foreach(name -> add!(name, 1), _lhs_symbols!(Set{Symbol}(), ex.args[1]))
     end
     foreach(arg -> _loop_assigned!(counts, arg, inputs; loops), ex.args)
@@ -256,10 +259,12 @@ function _loop_written(ex, assigned)
 end
 function _loop_made!(made, ex, assigned)
     ex isa Expr || return
-    if ex.head === :(=) && ex.args[1] isa Symbol && get(assigned, ex.args[1], 0) == 1 &&
-       Meta.isexpr(ex.args[2], :call) &&
-       _symbol_in(_loop_callee_name(ex.args[2].args[1]), (:zeros, :ones, :fill, :similar, :copy))
-        push!(made, ex.args[1])
+    if ex.head === :(=)
+        name, value = ex.args
+        if name isa Symbol && get(assigned, name, 0) == 1 && Meta.isexpr(value, :call) &&
+           _symbol_in(_loop_callee_name(value.args[1]), (:zeros, :ones, :fill, :similar, :copy))
+            push!(made, name)
+        end
     end
     foreach(arg -> _loop_made!(made, arg, assigned), ex.args)
 end
@@ -286,7 +291,7 @@ function _loop_writes!(written, ex, made)::Bool
     end
     all(arg -> _loop_writes!(written, arg, made), ex.args)
 end
-_loop_callee_name(callee) = callee isa Function ? nameof(callee) :
+_loop_callee_name(callee) = callee isa Function ? _nameof(callee) :
     Meta.isexpr(callee, :curly) ? _loop_callee_name(callee.args[1]) : _kernel_split_callee_name(callee)
 # Whether a call may write into an argument: by its name, and always without one.
 function _loop_writing_callee(callee)
@@ -338,8 +343,10 @@ _loop_front(step::_LoopStep) = _LoopPlace(nothing, nothing, step.outer, step.out
 function _loop_plain!(counts::Dict{Symbol,Int}, ex)
     ex isa Expr && ex.head in (:block, :if, :elseif, :(=)) || return counts
     for arg in ex.args
-        ex.head === :block && Meta.isexpr(arg, :(=), 2) && arg.args[1] isa Symbol &&
-            (counts[arg.args[1]] = get(counts, arg.args[1], 0) + 1)
+        if ex.head === :block && Meta.isexpr(arg, :(=), 2)
+            name = arg.args[1]
+            name isa Symbol && (counts[name] = get(counts, name, 0) + 1)
+        end
         _loop_plain!(counts, arg)
     end
     counts
@@ -454,6 +461,8 @@ end
 # The walk. Each function returns its expression with the terms replaced. `path` is the
 # place in the step's source, so a term's key does not depend on what was refused before.
 
+# Use Int[path; i] throughout: SparseArrays extends vcat for a vector and a number.
+
 function _loop_outside(step::_LoopStep, items::Vector{_LoopItem}, @nospecialize(ex), path::Vector{Int})
     ex isa Expr || return ex
     at = _loop_front(step)
@@ -461,7 +470,7 @@ function _loop_outside(step::_LoopStep, items::Vector{_LoopItem}, @nospecialize(
     if ex.head === :block
         items = copy(items)
         return each() do i, arg
-            new = _loop_outside(step, items, arg, [path; i])
+            new = _loop_outside(step, items, arg, Int[path; i])
             # `n = length(y)` in front of the loop. What does work of its own stays apart.
             if Meta.isexpr(arg, :(=), 2) && arg.args[1] isa Symbol &&
                _loop_followed(step, at, arg.args[1]) &&
@@ -477,16 +486,16 @@ function _loop_outside(step::_LoopStep, items::Vector{_LoopItem}, @nospecialize(
         # ranges of all the tables and the branch that reads them. An assignment
         # in the condition must still reach the statements that follow it.
         if data && _loop_in(ex) && _loop_has_work(condition) && !_tied_to_block(condition)
-            guard = _loop_term!(step, at, items, condition, [path; 1])
+            guard = _loop_term!(step, at, items, condition, Int[path; 1])
             guard === nothing || (condition = guard)
         end
         return each() do i, arg
             i == 1 && return condition
             above = data ? _LoopItem[items; _loop_guard(condition, i == 2)] : items
-            _loop_outside(step, above, arg, [path; i])
+            _loop_outside(step, above, arg, Int[path; i])
         end
     elseif ex.head === :(=)
-        return Expr(:(=), ex.args[1], _loop_outside(step, items, ex.args[2], [path; 2]))
+        return Expr(:(=), ex.args[1], _loop_outside(step, items, ex.args[2], Int[path; 2]))
     elseif ex.head === :for
         return _loop_inside(step, items, ex, path)
     end
@@ -502,8 +511,9 @@ _loop_stays(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 
 function _loop_inside(step::_LoopStep, items::Vector{_LoopItem}, ex::Expr, path::Vector{Int})
     spec, body = ex.args
-    Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol && !_loop_stays(body) || return ex
+    Meta.isexpr(spec, :(=), 2) || return ex
     index, range = spec.args
+    index isa Symbol && !_loop_stays(body) || return ex
     assigned = _loop_assigned!(Dict{Symbol,Int}(), body, step.names)
     (haskey(assigned, index) || index in step.names) && return ex
     _loop_reads_data(step, items, _loop_front(step), range) || return ex
@@ -513,7 +523,7 @@ function _loop_inside(step::_LoopStep, items::Vector{_LoopItem}, ex::Expr, path:
     # name of the index stands for itself.
     names = filter(item -> item.kind !== :condition, items)
     walked = _loop_walk(step, at, _LoopItem[_loop_lose(step, names, body); _loop_named(index, index)],
-                        body, [path; 2])
+                        body, Int[path; 2])
     _loop_unread!(step, at, walked, walked, true)
     Expr(:for, spec, walked)
 end
@@ -538,7 +548,7 @@ function _loop_walk(step::_LoopStep, at::_LoopPlace, items::Vector{_LoopItem}, @
     if head === :block
         args = Any[]
         for (i, arg) in enumerate(ex.args)
-            push!(args, _loop_walk(step, at, items, arg, [path; i], once))
+            push!(args, _loop_walk(step, at, items, arg, Int[path; i], once))
             before, items = items, _loop_lose(step, items, arg)
             if Meta.isexpr(arg, :(=), 2) && arg.args[1] isa Symbol &&
                _loop_followed(step, at, arg.args[1]) && _loop_reads_data(step, before, at, arg.args[2])
@@ -551,13 +561,13 @@ function _loop_walk(step::_LoopStep, at::_LoopPlace, items::Vector{_LoopItem}, @
     # What an operand assigns may reach another operand, and what a condition assigns its arms.
     above = head in (:if, :elseif) ? _loop_lose(step, items, ex.args[1]) :
         head === :(=) ? items : _loop_lose(step, items, ex)
-    walk(i::Int) = _loop_walk(step, at, above, ex.args[i], [path; i], once)
+    walk(i::Int) = _loop_walk(step, at, above, ex.args[i], Int[path; i], once)
     arm(i::Int, condition, taken::Bool) = _loop_walk(step, at,
-        _LoopItem[above; _loop_guard(condition, taken)], ex.args[i], [path; i], once)
+        _LoopItem[above; _loop_guard(condition, taken)], ex.args[i], Int[path; i], once)
     each(f) = Expr(head, Any[f(i) for i in eachindex(ex.args)]...)
     if head in (:if, :elseif)
         # The arms of a live condition stay as they are.
-        condition = _loop_walk(step, at, items, ex.args[1], [path; 1], once)
+        condition = _loop_walk(step, at, items, ex.args[1], Int[path; 1], once)
         return Expr(head, condition, (_loop_reads_data(step, items, at, ex.args[1]) ?
             Any[arm(i, condition, i == 2) for i in 2:length(ex.args)] : ex.args[2:end])...)
     elseif head in (:&&, :||)
@@ -598,11 +608,10 @@ function _loop_unread!(step::_LoopStep, at::_LoopPlace, body, @nospecialize(ex),
     ex isa Expr && ex.head in (:block, :if, :elseif, :(=)) || return
     for (i, arg) in enumerate(ex.args)
         _loop_unread!(step, at, body, arg)
-        ex.head === :block && (top || i < length(ex.args)) &&
-            Meta.isexpr(arg, :(=), 2) && arg.args[1] isa Symbol &&
-            _loop_followed(step, at, arg.args[1]) && _loop_is_read(step, arg.args[2]) &&
-            _loop_count(arg.args[1], body) == at.plain[arg.args[1]] || continue
-        read = arg.args[2]
+        ex.head === :block && (top || i < length(ex.args)) && Meta.isexpr(arg, :(=), 2) || continue
+        name, read = arg.args
+        name isa Symbol && _loop_followed(step, at, name) && _loop_is_read(step, read) &&
+            _loop_count(name, body) == at.plain[name] || continue
         push!(step.unread, arg => (read isa Symbol ? read : read.args[2]))
     end
 end
@@ -615,9 +624,9 @@ function _loop_dropped(step::_LoopStep, source)
     for term in Iterators.reverse(step.terms)
         for (statement, name) in step.unread
             name === term.name || continue
-            term.name in needed ? push!(dropped, statement) : push!(needed, name)
+            name in needed ? push!(dropped, statement) : push!(needed, name)
         end
-        term.name in needed && union!(needed, term.inputs)
+        _symbol_in(term.name, needed) && union!(needed, term.inputs)
     end
     dropped
 end
@@ -735,8 +744,11 @@ function _loop_canonical(step, index, body)
     index === nothing || (names[index] = _kernel_fresh_local!(taken, :loop_index))
     function collect!(ex)
         ex isa Expr || return
-        ex.head === :(=) && ex.args[1] isa Symbol && get!(names, ex.args[1]) do
-            _kernel_fresh_local!(taken, Symbol(:loop_name, length(names)))
+        if ex.head === :(=)
+            name = ex.args[1]
+            name isa Symbol && get!(names, name) do
+                _kernel_fresh_local!(taken, Symbol(:loop_name, length(names)))
+            end
         end
         foreach(collect!, ex.args)
     end
