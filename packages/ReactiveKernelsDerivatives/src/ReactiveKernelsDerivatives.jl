@@ -85,4 +85,6 @@ include("plates_loop.jl")
 
 __init__() = ReactiveKernels.register_source_provider!(printed_as)
 
+include("precompile.jl")
+
 end
