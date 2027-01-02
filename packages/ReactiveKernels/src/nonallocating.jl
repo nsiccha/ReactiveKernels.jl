@@ -1578,6 +1578,8 @@ _ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}(), false)
 
 struct _FusedDecomposition
     mod::Module
+    # What each name of the source stands for. `nothing`, with the type `Any`, for a name of
+    # its own that has no value the program can read there (`_unset_names!`).
     argmap::Dict{Symbol,Any}
     argtypes::Dict{Symbol,Any}
     stmts::Vector{Any}
@@ -1629,8 +1631,10 @@ _nonalloc_constant_type(value) = Core.Typeof(value)
 function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
                     fuse_scale::Bool = true)
     if node isa Symbol
-        haskey(ctx.argmap, node) &&
+        if haskey(ctx.argmap, node)
+            _name_unset(ctx, node) && return nothing
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
+        end
         resolved = _nonalloc_resolve_const(ctx.mod, node)
         resolved === nothing && return nothing
         return (GlobalRef(ctx.mod, node), _nonalloc_constant_type(something(resolved)))
@@ -1642,7 +1646,8 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         resolved === nothing && return nothing
         return (node, _nonalloc_constant_type(something(resolved)))
     end
-    node isa Expr || return (node, _nonalloc_constant_type(node))
+    # A quoted symbol is the symbol, which may choose the method of a call.
+    node isa Expr || return (node, _nonalloc_constant_type(node isa QuoteNode ? node.value : node))
     # The exponent of a literal power that is lowered already, `Val(2)`. Inferred
     # from an `Int`, its type would lose the number (`_decompose_broadcast`).
     _nonalloc_constant_operand(node) && return (node, Val{node.args[2]})
@@ -1765,7 +1770,10 @@ end
 
 # `if c; a; else; b; end`, as an authored branch (`_KernelBranch`) spells it:
 # the condition, then each arm decomposed into statements of its own, which
-# run only when the arm is taken. A missing `else` arm is `nothing`.
+# run only when the arm is taken. A missing `else` arm is `nothing`. A name that
+# the condition or an arm sets belongs to the whole source, as in Julia, but its
+# value stays in that part (`_decompose_arm`): the arms cannot read one that the
+# condition sets, nor what follows the branch one that any part sets.
 function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
     marks = (length(ctx.ops), length(ctx.caches))
     parts = Any[]
@@ -1781,10 +1789,24 @@ function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
         # An arm that throws (an argument check's `else throw(...)`) returns
         # no value, so the branch has the other arms' type.
         i == 1 || d[2] === Any && _nonalloc_throws(ctx, part) || push!(types, d[2])
+        i == 1 && _unset_names!(ctx, _body_assigned!(Symbol[], part))
     end
+    _unset_names!(ctx, _body_assigned!(Symbol[], node))
     length(node.args) == 2 && push!(types, Nothing)
     (Expr(node.head, parts...), isempty(types) ? Any : Union{types...})
 end
+
+# From here on `names` hide what the module calls so, and have no value that the program
+# can read: an expression that reads one is outside the grammar.
+function _unset_names!(ctx::_FusedDecomposition, names)
+    for name in names
+        ctx.argmap[name], ctx.argtypes[name] = nothing, Any
+    end
+end
+_name_unset(ctx::_FusedDecomposition, name) = ctx.argmap[name] === nothing && get(ctx.argtypes, name, Any) !== Nothing
+# The names that `source` assigns, before it runs. Those that are arguments have a value.
+_unset_locals!(ctx::_FusedDecomposition, source) =
+    _unset_names!(ctx, filter(name -> !haskey(ctx.argmap, name), _body_assigned!(Symbol[], source)))
 
 # Whether an arm's value is a call that never returns, whatever its arguments are:
 # `throw`, `error`, or a helper that ends with one of them.
@@ -2324,7 +2346,8 @@ function _traceable_outgrown!(active::_ActiveHelpers, method::Method)
     length(inside) >= _CODE_FINDINGS_MAX_GROWTH &&
         _outgrown(method, signature, inside, false) >= _CODE_FINDINGS_MAX_GROWTH && return true
     _outgrown(method, signature, inside, true) > 0 || return false
-    (active.climbs[method] += 1) > _TRACEABLE_MAX_CLIMBS
+    # The calls it is inside of may all be of a more specific method, which has its own count.
+    (active.climbs[method] = get(active.climbs, method, 0) + 1) > _TRACEABLE_MAX_CLIMBS
 end
 const _TRACEABLE_MAX_CLIMBS = 32
 
@@ -2405,7 +2428,6 @@ end
 # - is an array or anything else that can be written into, since the helper may return it,
 #   or its type is not known;
 # - assigns a name: Julia computes the defaults in one scope, where the next one reads it;
-# - passes a quoted symbol on, which has another type here (`_decompose`);
 # - reads a `where` parameter that has no value, or whose value the types known here do not
 #   say.
 function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
@@ -2416,7 +2438,7 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
     # Julia computes these together, where the names of the others are globals.
     count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
         return nothing
-    _any_of(k -> _assigns_name(last(defaults[k])) || _passes_symbol(last(defaults[k])), 1:count) && return nothing
+    _any_of(k -> _assigns_name(last(defaults[k])), 1:count) && return nothing
     known = Base.isdispatchtuple(Tuple{typeof(f),types...})
     parameters = Dict{Symbol,Any}()
     # Without `where` parameters the record holds `()`.
@@ -2448,7 +2470,7 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
             inner.argmap[name] = value isa Type ? value : named(value)
             inner.argtypes[name] = Core.Typeof(value)
         end
-        default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
+        default = _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
         # An integer stays visible, as one given in the call does: it can be an axis.
         push!(passed, default[1] isa Int ? default[1] : named(default[1]))
@@ -2464,11 +2486,6 @@ end
 # Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
 _assigns_name(ex) = ex isa Expr &&
     (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
-# Whether `ex` holds a quoted symbol or expression that is neither all of it nor the name of
-# a field. A broadcast `f.(x)` has the head of `x.name`.
-_passes_symbol(ex) = ex isa Expr && (ex.head in (:quote, :inert) ||
-    _any_of(a -> a isa QuoteNode || _passes_symbol(a),
-            Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ? ex.args[1:1] : ex.args))
 # The types a default may have: known, and nothing of it can be written into.
 _default_type(@nospecialize(T)) = T isa DataType &&
     (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
@@ -2521,6 +2538,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     # of nested helpers.
     straight = !any(st -> Meta.isexpr(st, (:for, :while, :(+=), :(-=), :(*=), :(/=))) ||
                           Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[1], :ref), statements)
+    hidden || !straight || _unset_locals!(inner, Expr(:block, statements..., body))
     d = !hidden && straight && all(st -> _decompose_traced_statement!(inner, st), statements) ?
         _decompose(inner, body, false) : nothing
     d === nothing || return d
@@ -2563,8 +2581,10 @@ const _TRACED_UPDATE_CALLS = (eachindex, axes, firstindex, lastindex, length,
 # are, only renamed, so each local has the helper's scope (the whole update,
 # or one loop body) and its value at every use; a read before the first
 # assignment fails, as in the helper. `nothing` when a name would shadow a
-# formal, a static parameter or the destination.
-function _traced_update_locals(statements, bindings, target)
+# formal, a static parameter or the destination, or when code outside of the loop or
+# `let` that sets a name has it too, where it stands for something else. `beside` is such
+# code next to the statements.
+function _traced_update_locals(statements, bindings, target, beside)
     names = Symbol[]
     function scan(ex)
         ex isa Expr || return true
@@ -2586,7 +2606,34 @@ function _traced_update_locals(statements, bindings, target)
         end
         all(scan, ex.args)
     end
-    all(scan, statements) ? names : nothing
+    all(scan, statements) || return nothing
+    isempty(names) && return names
+    # Whether each of `names` in `ex` is one of the scope it stands in, or of a scope around
+    # that, whose names are `known`.
+    function settled(ex, known)
+        ex isa Symbol && return !_symbol_in(ex, names) || _symbol_in(ex, known)
+        ex isa Expr || return true
+        within(part) = settled(part, _body_assigned!(copy(known), part))
+        if ex.head === :let
+            # A value of the header sees the names before it, and those it sets itself.
+            inner = known
+            for (k, binding) in enumerate(_body_let_bindings(ex))
+                set = Meta.isexpr(binding, :(=), 2)
+                k == 1 || (inner = _body_assigned!(copy(inner), set ? binding.args[2] : nothing))
+                set && !settled(binding.args[2], inner) && return false
+                inner = union(inner, _lhs_names!(Set{Symbol}(), set ? binding.args[1] : binding))
+            end
+            return settled(ex.args[2], _body_assigned!(copy(inner), ex.args[2]))
+        elseif _symbol_in(ex.head, (:for, :while, :generator))
+            filters = ex.head === :generator ?
+                Any[spec.args[1] for spec in ex.args[2:end] if Meta.isexpr(spec, :filter)] : Any[]
+            return all(a -> settled(a, known), _body_outer_parts(ex)) && all(within, filters) &&
+                within(ex.args[ex.head === :generator ? 1 : 2])
+        end
+        all(a -> settled(a, known), ex.args)
+    end
+    known = _body_assigned!(Symbol[], Expr(:block, statements...))
+    settled(beside, known) && all(st -> settled(st, known), statements) ? names : nothing
 end
 
 # Whether an update may read an operand of type `T` with all the storage it
@@ -3100,7 +3147,7 @@ Base.@nospecializeinfer function _decompose_copy_update!(
     for name in shadowed
         bindings[name::Symbol] = nothing
     end
-    locals = _traced_update_locals(Any[before..., updates...], bindings, result)
+    locals = _traced_update_locals(Any[before..., updates...], bindings, result, call)
     locals === nothing && return nothing
     assignable = Set{Symbol}()
     for name in locals
@@ -3247,7 +3294,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
         bindings[name] = gensym(name)
     end
     statements, value = lines
-    locals = _traced_update_locals(statements, bindings, entry)
+    locals = _traced_update_locals(statements, bindings, entry, value)
     locals === nothing && return nothing
     assignable = Set{Symbol}()
     for name in locals
@@ -4115,6 +4162,7 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
     elseif Meta.isexpr(r.source, (:block, :let))
         _decompose_fused_update!(ctx, r.source, op, input_types, params)
     else
+        _unset_locals!(ctx, r.source)
         _decompose(ctx, r.source, false)
     end
     d === nothing && return nothing

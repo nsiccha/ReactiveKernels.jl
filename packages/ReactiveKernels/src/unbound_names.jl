@@ -170,6 +170,7 @@ Base.@nospecializeinfer function _read_operation_names!(reads::_NameReads, @nosp
     record = _operation_record(op)
     record === nothing && return nothing
     native = _source_native(record)
+    native isa _KernelSource && return _read_operation_names!(reads, native)
     native === nothing || return _read_closure_names!(reads, native)
     _read_names!(reads, _stored_expression(getfield(record, :companion)), nothing)
 end
@@ -243,7 +244,7 @@ Base.@nospecializeinfer function _unbound_captured_names!(found::Vector{_Unbound
     record = _operation_record(op)
     record === nothing && return found
     native = _source_native(record)
-    captures = native === nothing ? _source_captures(record) : native
+    captures = native isa Union{Nothing,_KernelSource} ? _source_captures(record) : native
     for i in 1:nfields(captures)
         isdefined(captures, i) && _unbound_child_names!(found, getfield(captures, i), path)
     end

@@ -5,10 +5,10 @@
 # tuple, matrix or nested array ports, several WANTs).
 #
 # An array result is written into a buffer the binding allocates, so its size
-# must be known before the call. Each bound function remembers the sizes of its
-# last successful call and allocates them; only its first call, or a call whose
-# results have grown (status 6, nothing published), asks the entry for the
-# sizes first, which evaluates it once more.
+# must be known first. An entry with array results is therefore called in two
+# steps (`cpp_entry.jl`): `name_hold` evaluates it, writes the sizes and keeps
+# the result in the entry's workspace, and `name_take` copies the result into
+# buffers of these sizes. Every call evaluates the entry once.
 
 const _CPP_STATUS_MEANINGS = ("success", "input shape", "length", "bounds", "domain",
     "allocation", "output capacity", "inexact conversion", "integer overflow",
@@ -24,10 +24,15 @@ function _cpp_binding_entries(entries)
     for e in list
         push!(symbols, string(e.name))
         isempty(e.gradient) || push!(symbols, string(e.name, "_gradient"))
+        _cpp_entry_arrays(e) && push!(symbols, string(e.name, "_hold"), string(e.name, "_take"))
     end
-    allunique(symbols) || throw(ArgumentError("entry names and generated gradient names must be distinct"))
+    allunique(symbols) || throw(ArgumentError("entry names and the names generated from them " *
+        "(`name_gradient`, `name_hold`, `name_take`) must be distinct"))
     list
 end
+# Whether the entry has array results, so `name_hold` and `name_take`.
+_cpp_entry_arrays(e::CppEntry) = e.record === nothing ? e.result <: AbstractVector :
+    !isempty(_cpp_record_arrays!(Any[], e.record.outputs))
 
 # Record-ABI layouts. A record (the inputs, the outputs, a tuple or a named
 # tuple) is keyed by its Julia field names: HAVE and WANT ports at the top
@@ -68,7 +73,8 @@ _cpp_c_literal(x) = _cpp_string_literal(string(x))
 # A binding keeps one workspace per entry for the process's lifetime
 # (`cpp_entry.jl`), made at its first call and shared by the entry's value
 # and gradient bindings, so a repeated call reuses the blocks the previous one
-# freed. Where it cannot be made, the entry allocates with `malloc`.
+# freed. Where it cannot be made, the entry allocates with `malloc`, and
+# `name_hold`, which needs it, returns status 5.
 # `prefix` is the binding family's (`rk_r`, `rk_wasm`).
 _cpp_binding_workspace(prefix, name) = String[
     "static rk_cpp_workspace *$(prefix)_$(name)_workspace(void) {",
@@ -565,41 +571,16 @@ function _cpp_r_entry_bindings(e::CppEntry)
     if T <: AbstractVector
         element = eltype(T)
         ct = _cpp_type(element)
-        # The result is sized by the length of the last successful call (-1
-        # before the first): one evaluation while it fits. Otherwise, the
-        # entry's length query, then the call.
-        capacity = "rk_r_$(name)_capacity"
-        pushfirst!(lines, "static int64_t $capacity = -1;")
-        double = element === Float64
-        push!(lines, "    int64_t n = 0, filled = 0;", "    int status = 6;",
-            double ? "    SEXP result = R_NilValue;" : "    $ct *buffer = NULL;",
-            "    if ($capacity >= 0) {",
-            "        int64_t c = $capacity > 0 ? $capacity : 1;",
-            "        R_xlen_t length = rk_r_result_length(c, sizeof($ct), $entry);")
-        if double
-            push!(lines, "        result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;",
-                "        status = $(call(name, ["REAL(result)", "c", "&filled"]));")
+        workspace = "rk_r_$(name)_workspace()"
+        push!(lines, "    int64_t n = 0;",
+            "    rk_r_status($(name)_hold(" * join([workspace; args; "&n"], ", ") * "), $entry);",
+            "    R_xlen_t length = rk_r_result_length(n, sizeof($ct), $entry);")
+        take(buffer) = "    rk_r_status($(name)_take($workspace, $buffer, n, &n), $entry);"
+        if element === Float64
+            push!(lines, "    SEXP result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;", take("REAL(result)"))
         else
-            push!(lines, "        (void)length;", "        buffer = ($ct *)rk_r_buffer(c, sizeof($ct));",
-                "        status = $(call(name, ["buffer", "c", "&filled"]));")
-        end
-        push!(lines, "        if (status != 6) rk_r_status(status, $entry);", "        n = filled;", "    }",
-            "    if (status == 6) {",
-            "        rk_r_status($(call(name, ["NULL", "0", "&n"])), $entry);",
-            "        R_xlen_t length = rk_r_result_length(n, sizeof($ct), $entry);")
-        if double
-            push!(lines, "        result = PROTECT(Rf_allocVector(REALSXP, length)); ++protections;",
-                "        if (length) { rk_r_status($(call(name, ["REAL(result)", "n", "&filled"])), $entry); n = filled; }")
-        else
-            push!(lines, "        buffer = ($ct *)rk_r_buffer(n, sizeof($ct));",
-                "        if (length) { rk_r_status($(call(name, ["buffer", "n", "&filled"])), $entry); n = filled; }")
-        end
-        push!(lines, "    }", "    $capacity = n;")
-        if double
-            push!(lines, "    if (XLENGTH(result) != (R_xlen_t)n) {",
-                "        result = PROTECT(Rf_xlengthgets(result, (R_xlen_t)n)); ++protections;", "    }")
-        else
-            _cpp_r_fill!(lines, "result", element, "buffer", "(R_xlen_t)n", entry)
+            push!(lines, "    $ct *buffer = ($ct *)rk_r_buffer(length, sizeof($ct));", take("buffer"))
+            _cpp_r_fill!(lines, "result", element, "buffer", "length", entry)
         end
     else
         ct = _cpp_type(T)
@@ -681,7 +662,7 @@ end
 
 # Build the R value of `source`, a field of the output record, and return the
 # C variable holding it (protected). The `j`-th array leaf is in `rk_keep[j]`
-# (a `Float64` R vector of its capacity) or in its record buffer.
+# (a `Float64` R vector of its length) or in its record buffer.
 # Inside a descriptor the data is a slice of a shared buffer. It must be
 # copied even for Float64. Only top-level buffers use an rk_keep index.
 function _cpp_r_record_value!(lines, layout::_CppABI, source, leaf, entry)
@@ -709,9 +690,7 @@ function _cpp_r_record_value!(lines, layout::_CppABI, source, leaf, entry)
             push!(lines, "        SET_VECTOR_ELT($v, $i, $child);",
                 "        UNPROTECT(protections - $(v)_base);", "        protections = $(v)_base;", "    }")
         elseif eltype(T) === Float64 && j !== nothing
-            # Written in place: kept unless the result is shorter than its buffer.
-            push!(lines, "    SEXP $v = rk_keep[$j];",
-                "    if (XLENGTH($v) != $n) { $v = PROTECT(Rf_xlengthgets($v, $n)); ++protections; }")
+            push!(lines, "    SEXP $v = rk_keep[$j];") # written in place
         else
             _cpp_r_fill!(lines, v, eltype(T), "$source.data", n, entry)
         end
@@ -741,9 +720,9 @@ function _cpp_r_list!(lines, v, labels, values)
 end
 
 # The R binding of a record-ABI entry: `rk_r_name(inputs)` fills the input
-# record from the list `inputs`, sizes each array result by the last call, and
-# returns the WANT (a list for a tuple or named tuple, an R matrix for a
-# matrix), or a list named by WANT for several WANTs.
+# record from the list `inputs`, evaluates the entry, and returns the WANT (a
+# list for a tuple or named tuple, an R matrix for a matrix), or a list named by
+# WANT for several WANTs.
 function _cpp_r_record_bindings(e::CppEntry)
     name = string(e.name)
     entry = _cpp_c_literal(name)
@@ -763,46 +742,29 @@ function _cpp_r_record_bindings(e::CppEntry)
     arrays = _cpp_record_arrays!(Any[], outputs)
     k = length(arrays)
     out = "$(outputs.cname)"
-    push!(lines, "static int64_t rk_r_$(name)_sizes[$(max(k, 1))];", "static int rk_r_$(name)_sized = $(k == 0 ? 1 : 0);",
-        "static void rk_r_$(name)_buffers($out *o, const int64_t *sizes, SEXP *keep, int *protections) {",
-        "    memset(o, 0, sizeof *o);")
-    k == 0 && push!(lines, "    (void)sizes; (void)keep; (void)protections;")
+    k == 0 || push!(lines, "static void rk_r_$(name)_buffers($out *o, SEXP *keep, int *protections) {")
     for (j, (layout, path, pooled)) in enumerate(arrays)
         ct = _cpp_abi_element(layout)
-        push!(lines, "    {", "        int64_t c = sizes[$(j - 1)] > 0 ? sizes[$(j - 1)] : 1;",
-            "        R_xlen_t length = rk_r_result_length(c, sizeof($ct), $entry);")
+        size = !pooled && layout.T <: Matrix ? "o->$path.rows * o->$path.cols" : "o->$path.length"
+        push!(lines, "    {", "        R_xlen_t length = rk_r_result_length($size, sizeof($ct), $entry);")
         if !pooled && eltype(layout.T) === Float64
             push!(lines, "        keep[$(j - 1)] = PROTECT(Rf_allocVector(REALSXP, length)); ++*protections;",
                 "        o->$path.data = REAL(keep[$(j - 1)]);")
         else
             push!(lines, "        keep[$(j - 1)] = R_NilValue;", "        o->$path.data = ($ct *)rk_r_buffer(length, sizeof($ct));")
         end
-        push!(lines, "        o->$path.capacity = c;", "    }")
+        push!(lines, "        o->$path.capacity = length;", "    }")
     end
-    push!(lines, "}", "static void rk_r_$(name)_measure(const $out *o, int64_t *sizes) {")
-    k == 0 && push!(lines, "    (void)o; (void)sizes;")
-    for (j, (layout, path, pooled)) in enumerate(arrays)
-        push!(lines, "    sizes[$(j - 1)] = " * (!pooled && layout.T <: Matrix ? "o->$path.rows * o->$path.cols;" : "o->$path.length;"))
-    end
-    push!(lines, "}")
-    # The call: one evaluation while the remembered sizes fit; otherwise the
-    # entry's size query (null buffers, zero capacity), then the call.
+    k == 0 || push!(lines, "}")
+    # `name_hold` writes the sizes into the record, whose buffers are null.
     push!(lines, "SEXP rk_r_$name(SEXP inputs) {", "    int protections = 0;",
         "    $(inputs.cname) rk_r_record_in;", "    memset(&rk_r_record_in, 0, sizeof rk_r_record_in);",
         "    rk_r_$(name)_read(inputs, &rk_r_record_in, &protections);",
-        "    $out rk_r_record_out;", "    SEXP rk_keep[$(max(k, 1))];", "    int status = 6;",
-        "    if (rk_r_$(name)_sized) {",
-        "        rk_r_$(name)_buffers(&rk_r_record_out, rk_r_$(name)_sizes, rk_keep, &protections);",
-        "        status = $(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out);", "    }",
-        "    if (status == 6) {", "        int64_t sizes[$(max(k, 1))];",
-        "        memset(&rk_r_record_out, 0, sizeof rk_r_record_out);",
-        "        rk_r_status($(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out), $entry);",
-        "        rk_r_$(name)_measure(&rk_r_record_out, sizes);",
-        "        rk_r_$(name)_buffers(&rk_r_record_out, sizes, rk_keep, &protections);",
-        "        status = $(name)_ws(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out);", "    }",
-        "    rk_r_status(status, $entry);",
-        "    rk_r_$(name)_measure(&rk_r_record_out, rk_r_$(name)_sizes);", "    rk_r_$(name)_sized = 1;")
-    k == 0 && push!(lines, "    (void)rk_keep;")
+        "    $out rk_r_record_out;", "    memset(&rk_r_record_out, 0, sizeof rk_r_record_out);",
+        "    rk_r_status($(name)_$(k == 0 ? "ws" : "hold")(rk_r_$(name)_workspace(), &rk_r_record_in, &rk_r_record_out), $entry);")
+    k == 0 || push!(lines, "    SEXP rk_keep[$k];",
+        "    rk_r_$(name)_buffers(&rk_r_record_out, rk_keep, &protections);",
+        "    rk_r_status($(name)_take(rk_r_$(name)_workspace(), &rk_r_record_out), $entry);")
     # The result.
     leaf = Ref(0)
     values = [_cpp_r_record_value!(lines, f, "rk_r_record_out.$field", leaf, entry) for (field, f) in outputs.fields]
@@ -920,13 +882,11 @@ a named list, a tuple an unnamed list and a matrix an R matrix. A nested
 array uses a list of its elements on input and output, recursively.
 A matrix of such elements is a list with matrix dimensions.
 
-A vector or matrix result is written into a buffer of the size the same
-binding's last successful call returned, so a repeated call evaluates the
-entry once. The first call, and a call whose result outgrows that size,
-query the entry for the sizes first (an evaluation of its own). The sizes
-for a nested result count each buffer across all rows. A flat `Float64`
-result is written directly into the R vector the binding returns while its
-size is unchanged.
+Every call evaluates the entry once. An entry with vector, matrix or nested
+results first keeps them in its workspace and reports their sizes
+(`name_hold`), and then copies them into buffers of these sizes (`name_take`).
+A flat `Float64` result is written directly into the R vector the binding
+returns.
 
 The source embeds each entry's C header, so it compiles alone as C against
 R's headers and links with the entry's exported C (`kernel.c` of
@@ -1049,6 +1009,11 @@ function _cpp_wasm_shim(list)
             push!(parts, join(checks, "\n") * "\n",
                 "__attribute__((export_name(\"$name\"))) int rk_wasm_$name(const $(inputs.cname) *inputs, " *
                 "$(outputs.cname) *outputs) {\n  return $(name)_ws(rk_wasm_$(name)_workspace(), inputs, outputs);\n}\n")
+            _cpp_entry_arrays(e) && push!(parts,
+                "__attribute__((export_name(\"$(name)_hold\"))) int rk_wasm_$(name)_hold(const $(inputs.cname) *inputs, " *
+                "$(outputs.cname) *outputs) {\n  return $(name)_hold(rk_wasm_$(name)_workspace(), inputs, outputs);\n}\n" *
+                "__attribute__((export_name(\"$(name)_take\"))) int rk_wasm_$(name)_take($(outputs.cname) *outputs) " *
+                "{\n  return $(name)_take(rk_wasm_$(name)_workspace(), outputs);\n}\n")
             if !isempty(e.gradient)
                 types = Dict(_zip(e.record.have, getfield.(last.(inputs.fields), :T)))
                 params = ["const $(inputs.cname) *inputs"; "$(_cpp_type(e.result))* value";
@@ -1063,6 +1028,13 @@ function _cpp_wasm_shim(list)
         args = [_cpp_entry_arg_names(e.inputs); _cpp_entry_result_arg_names(e)]
         push!(parts, "__attribute__((export_name(\"$name\"))) $primal {\n  return $(name)_ws(" *
             join(["rk_wasm_$(name)_workspace()"; args], ", ") * ");\n}\n")
+        if _cpp_entry_arrays(e)
+            outs = last(_cpp_entry_signature(e.inputs, e.result, e.result_names), 3)
+            for (step, params) in ("hold" => [_cpp_entry_params(e.inputs); last(outs)], "take" => outs)
+                push!(parts, "__attribute__((export_name(\"$(name)_$step\"))) int rk_wasm_$(name)_$step(" * join(params, ", ") *
+                    ") {\n  return $(name)_$step(" * join(["rk_wasm_$(name)_workspace()"; _cpp_param_names(params)], ", ") * ");\n}\n")
+            end
+        end
         if !isempty(e.gradient)
             value = _cpp_entry_value_name(e)
             gradient = _cpp_entry_gradient_prototype("rk_wasm_$name", e.inputs, e.result, value, e.gradient)
@@ -1402,10 +1374,6 @@ function emit(ex, memory, node, base, descriptor = false) {
   return node.dims === 1 ? data : { data, rows, cols };
 }
 
-// A record-ABI call. Its array results are written into buffers of the sizes
-// the bound function's last successful call returned (`state.sizes`): one
-// evaluation while they fit. The first call, and one whose results outgrew
-// them (status 6), query the sizes first (null buffers of capacity zero).
 // The input record of a record-ABI call, filled from `inputs` in fresh memory.
 function fill(ex, alloc, name, entry, inputs) {
   const { inputs: shape, sizes: [inputSize] } = entry.record;
@@ -1420,6 +1388,13 @@ function fill(ex, alloc, name, entry, inputs) {
   return input;
 }
 
+// A record-ABI call. `name_hold` evaluates an entry with array results, writes
+// their sizes and keeps them in the module, and `name_take` copies them into
+// buffers of these sizes. A module of an earlier version of this package has
+// neither (`state.holds`): there the buffers have the largest sizes the bound
+// function has returned (`state.sizes`), and the first call, and one whose
+// results outgrow them (status 6), query the sizes first (null buffers of
+// capacity zero), which evaluates the entry as well.
 function record(ex, name, entry, inputs, state) {
   const owned = [];
   const alloc = allocator(ex, name, owned);
@@ -1445,19 +1420,26 @@ function record(ex, name, entry, inputs, state) {
         return Number(n);
       });
     };
-    let status = 6;
-    if (state.sizes) {
-      prepare(state.sizes);
-      status = ex[name](input, output);
-    }
-    if (status === 6) {
+    if (state.holds) {
       prepare(null);
-      check(name, ex[name](input, output));
+      check(name, ex[`${name}_hold`](input, output));
       prepare(measure());
-      status = ex[name](input, output);
+      check(name, ex[`${name}_take`](output));
+    } else {
+      let status = 6;
+      if (state.sizes) {
+        prepare(state.sizes);
+        status = ex[name](input, output);
+      }
+      if (status === 6) {
+        prepare(null);
+        check(name, ex[name](input, output));
+        prepare(measure());
+        status = ex[name](input, output);
+      }
+      check(name, status);
+      state.sizes = measure().map((n, j) => Math.max(n, state.sizes?.[j] ?? 0));
     }
-    check(name, status);
-    state.sizes = measure();
     const value = emit(ex, new DataView(ex.memory.buffer), outputs, output);
     return outputs.fields.length === 1 ? value[outputs.fields[0][0]] : value;
   } finally {
@@ -1504,9 +1486,8 @@ function recordGradient(ex, name, entry, inputs) {
   }
 }
 
-// A scalar/vector-ABI call. A vector result is written into a buffer of the
-// length the bound function's last successful call returned (`state.length`),
-// as `record` sizes its arrays.
+// A scalar/vector-ABI call. A vector result is held and taken, or sized by the
+// largest length so far (`state.length`), as `record` does with its arrays.
 function call(ex, name, entry, inputs, gradient, state) {
   const owned = [];
   const alloc = allocator(ex, name, owned);
@@ -1541,6 +1522,13 @@ function call(ex, name, entry, inputs, gradient, state) {
       if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError(`${name}: result length ${n}`);
       return Number(n);
     };
+    if (state.holds) {
+      check(name, ex[`${name}_hold`](...args, slot));
+      const n = length();
+      const out = n ? alloc(n * SIZE[entry.result]) : 0;
+      check(name, ex[`${name}_take`](out, BigInt(n), slot));
+      return result(entry.result, view(ex, entry.result, out, n));
+    }
     let out = 0, status = 6;
     if (state.length !== undefined) {
       const capacity = Math.max(1, state.length);
@@ -1555,7 +1543,7 @@ function call(ex, name, entry, inputs, gradient, state) {
     }
     check(name, status);
     const n = length();
-    state.length = n;
+    state.length = Math.max(n, state.length ?? 0);
     return result(entry.result, view(ex, entry.result, out, n));
   } finally {
     for (const ptr of owned) ex.rk_wasm_free(ptr);
@@ -1566,7 +1554,6 @@ function call(ex, name, entry, inputs, gradient, state) {
  * Bind the entries of `table` to a WebAssembly instance's exports (wasm32): for each
  * entry `name`, `name(inputs)` and, with a gradient entry, `name_gradient(inputs)`.
  * `inputs` is an object keyed by HAVE port, or an array in the entry's order.
- * Each bound function remembers the sizes of its array results.
  */
 export function bind(exports, tableRK_JS_DEFAULT_TABLE) {
   for (const f of ['memory', 'rk_wasm_alloc', 'rk_wasm_free'])
@@ -1576,14 +1563,15 @@ export function bind(exports, tableRK_JS_DEFAULT_TABLE) {
     const names = entry.gradient.length ? [name, `${name}_gradient`] : [name];
     for (const f of names)
       if (typeof exports[f] !== 'function') throw new TypeError(`the module does not export ${f}`);
+    const holds = [`${name}_hold`, `${name}_take`].every((f) => typeof exports[f] === 'function');
     if (entry.record) {
       const list = arrays(entry.record.outputs);
-      const state = { sizes: list.length ? null : [], arrays: list };
+      const state = { holds, sizes: list.length ? null : [], arrays: list };
       bound[name] = (inputs) => record(exports, name, entry, inputs, state);
       if (entry.gradient.length) bound[`${name}_gradient`] = (inputs) => recordGradient(exports, name, entry, inputs);
       continue;
     }
-    const state = { length: undefined };
+    const state = { holds, length: undefined };
     bound[name] = (inputs) => call(exports, name, entry, inputs, false, state);
     if (entry.gradient.length) bound[`${name}_gradient`] = (inputs) => call(exports, name, entry, inputs, true, null);
   }
@@ -1605,7 +1593,8 @@ takes that layout as data: the `entries` such a module exports, which
 `JSON.stringify` writes and `JSON.parse` reads.
 
 A page can thus run a kernel compiled elsewhere with its own copy of this code
-and load only the wasm32 module and the layout.
+and load only the wasm32 module and the layout. The module may come from an
+earlier version of this package.
 
     write("runtime.mjs", cpp_wasm_runtime())
 """
@@ -1657,11 +1646,14 @@ can be passed back as an input. A nested array uses an array of elements
 represented recursively this way on input and output. A matrix's `data` contains its elements
 in column-major order.
 
-A vector or matrix result is written into a buffer of the size the same bound
-function's last successful call returned, so a repeated call evaluates the
-entry once. The first call, and a call whose result outgrows that size, query
-the entry for the sizes first (an evaluation of its own). The shim checks the
-record layouts the JavaScript addresses with static assertions.
+Every call evaluates the entry once. For an entry with vector, matrix or nested
+results the shim also exports `name_hold`, which keeps them in the module and
+reports their sizes, and `name_take`, which copies them into buffers of these
+sizes. With a module of an earlier version of this package, which has neither,
+the JavaScript allocates the largest sizes so far: there the first call
+evaluates the entry twice, and a call with a larger result up to three times.
+The shim checks the record layouts the JavaScript addresses with static
+assertions.
 """
 cpp_wasm_bindings
 

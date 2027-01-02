@@ -42,6 +42,7 @@ const SITE_PAGES = [
         "C++ data entries" => "cpp-data-split.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",
+        "C++ results of unknown size" => "cpp-result-sizes.md",
         "Aggregate C records" => "cpp-aggregate.md",
         "C++ categorical columns" => "cpp-categorical.md",
         "C++ ODE solves" => "cpp-ode.md",
