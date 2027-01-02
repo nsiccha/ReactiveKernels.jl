@@ -1325,7 +1325,7 @@ end
 
 # A list literal holds the arrays themselves, so a store reaches the other names of each.
 @testset "stores that reach the arrays of a list" begin
-    rk_jax_test_cases([host_case(f) for f in (
+    cases = [host_case(f) for f in (
         replaced_by_another_name, row_twice_beside, row_filled_twice, row_put_later, row_put_in_an_arm, rows_in_two_lists,
         row_appended, rows_joined, rows_collected, record_put, filled_by_name, sorted_in_rows, sorted_in_rows_by_a_helper,
         written_by_a_local_function, written_by_an_earlier_local_function, written_after_a_scope,
@@ -1333,7 +1333,11 @@ end
         range_collected_by_a_helper, range_collected_twice, range_piped_to_collect,
         new_array_of_a_helper, new_array_of_two, new_array_of_a_field, new_array_of_a_row, written_by_its_default,
         row_of_a_written_list, row_that_is_not_followed, one_array_in_a_list_and_beside, one_array_read_beside,
-        array_with_a_third_name, third_name_of_a_branch, collected_and_written, grown_and_written, grown_collected_and_written)])
+        array_with_a_third_name, collected_and_written, grown_and_written, grown_collected_and_written)]
+    # Only the branch that chose v sees the store through second_of_two(v).
+    chosen = host_case(third_name_of_a_branch)
+    push!(cases, chosen, merge(chosen, (; name = "the other array", args = (2.0, -X))))
+    rk_jax_test_cases(cases)
 end
 
 # `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions

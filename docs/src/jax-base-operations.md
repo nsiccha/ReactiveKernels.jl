@@ -38,8 +38,10 @@ After `b = same(a); raise!(a, c)`, where `same(a) = a` and `raise!` writes into 
 could silently give wrong values and gradients. If the exporter cannot read a method
 (as can happen with `@generated`), it assumes the method may write into or return any
 argument. This can prevent export even when the method makes a copy.
-A helper returning a callback's result through a local name
-(`g(f, a) = begin y = f(a); y end`) can still miss a write.
+Two cases can still give stale values. One is a helper returning a callback's
+result through a local name (`g(f, a) = begin y = f(a); y end`). The other is
+`b = apply(copy, [a, x])[1]` with `@traceable apply(f, l) = f(l)`. Julia copies
+the list, so `b` still shares the entries of `a`. The export can miss later writes to `a`.
 
 After `rows[1] = y`, earlier bindings (`a = rows[1]` or `(a, b) = rows`) keep the old
 array even if a helper replaced it (0.2.350). From 0.2.316 stores also reach both names

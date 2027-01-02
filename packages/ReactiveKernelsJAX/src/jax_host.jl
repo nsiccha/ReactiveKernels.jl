@@ -55,8 +55,8 @@ mutable struct _HostState
     enclosing::Set{String} # arrays that a frame around this one, or the caller
                          # of this one, allocated and may write in place
     views::Bool          # inside `@view` or `@views`: a slice shares its array
-    view::String         # the last view made of an array this frame allocated:
-                         # a store through its name reaches that array
+    view::String         # a writable expression awaiting a name, such as a view
+                         # of an array this frame allocated
     apart::Set{Tuple{String,String}} # a vector of arrays and the name of one that
                          # Julia keeps in it, and of which NumPy put a copy there;
                          # `(name, "")`: a vector that may be one NumPy array
@@ -429,7 +429,7 @@ function _host_slice(ctx::_JaxContext, x::_PyVal, v::_PyVal)
 end
 # And of `v = f.(x)`, where NumPy hands back `x` itself: `Float64.(x)` and
 # `float.(x)` of numbers that are `Float64` already, `real.(x)`, `identity.(x)`.
-function _host_dotted(ctx::_JaxContext, args, v::_PyVal)
+Base.@nospecializeinfer function _host_dotted(ctx::_JaxContext, @nospecialize(f), args, v::_PyVal)
     ctx.host !== nothing && _host_is_numeric_array(v.T) || return v
     code = replace(v.code, r"^(?:jnp\.(?:asarray|real)\()+" => "")
     for a in args
@@ -437,6 +437,11 @@ function _host_dotted(ctx::_JaxContext, args, v::_PyVal)
         rest = code[nextind(code, 0, length(a.code) + 1):end]
         isempty(rest) || rest[1] in ",)" || continue
         return _host_detached(ctx, a, v)
+    end
+    # Binary arithmetic makes a new array in NumPy. Keep it writable when
+    # another name can reach it through either arm of a conditional.
+    if length(args) == 2 && (f === (+) || f === (-) || f === (*) || f === (/))
+        ctx.host.view = v.code
     end
     v
 end
@@ -2262,7 +2267,12 @@ function _host_arm!(ctx::_JaxContext, build, result::AbstractString)
         !isempty(result) && _jax_translation_only(v) &&
             _jax_error("returning a callable or type from a conditional has no host translation",
                        _jax_where(ctx))
-        isempty(result) || v.T === Union{} || _jax_emit!(ctx, result * " = " * v.code)
+        if !isempty(result) && v.T !== Union{}
+            _jax_emit!(ctx, result * " = " * v.code)
+            # `w = c ? v : z` keeps the chosen array. The join intersects the
+            # two sets, so w is writable only if both arms own their arrays.
+            v.code in ctx.host.safe && _host_is_numeric_array(v.T) && push!(ctx.host.safe, result)
+        end
         v
     finally
         length(ctx.scope.lines) == n && _jax_emit!(ctx, "pass")

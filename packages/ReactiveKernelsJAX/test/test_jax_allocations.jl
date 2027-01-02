@@ -461,7 +461,9 @@ function jax_write_after_view(s, a)
     w .= s .+ a
     sum(v)
 end
-@kernel jax_borrowed_buffer(s::Vector{Float64}, a::Float64) = jax_write_after_view(s, a)
+@kernel jax_borrowed_buffer(s::Vector{Float64}, a::Float64) = begin
+    total = jax_write_after_view(s, a)
+end
 
 @testset "JAX promoted temporaries in plain Julia helpers" begin
     spec = jax_local_buffers
@@ -493,7 +495,7 @@ end
     # drop the observable write at the call boundary.
     @test_throws JAXEmissionError jax_source(jax_unowned_buffer; have)
     # The helper owns w. A view made before the store must see its new entries.
-    borrowed = jax_source(jax_borrowed_buffer; have, name = :kernel)
+    borrowed = jax_source(jax_borrowed_buffer; have, want = :total)
 
     if rk_jax_available()
         mktempdir() do dir

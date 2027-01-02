@@ -23,6 +23,8 @@
   given, `f(l) = copy(l)` or `f(t) = reverse(t)`, or an entry of one, `f(l) = copy(l)[1]`. In
   `b = f([a, x]); a .= 0.0; sum(b[1])` the sum had the old entries. The export is now refused. A helper
   that copies the numbers, `f(l) = copy(l[1])`, exports as before.
+- **Known limitation:** a helper that returns a callback's result through a local variable, or calls
+  the callback to make a shallow copy of a list, can still give stale values after a write.
 - A plain function with a dotted store into its argument, `out .= c` or `out[1:2] .+= c`, now exports,
   and so does one that stores a single entry, `out[1] = c`.
 - A function whose code cannot be read, such as a `@generated` one, counts as one that may write into

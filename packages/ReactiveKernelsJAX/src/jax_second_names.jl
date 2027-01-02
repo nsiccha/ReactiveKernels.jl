@@ -6937,7 +6937,13 @@ function _jax_read_type(type, ex)
         any(I -> I isa Type && I <: AbstractVector, indices) ? Vector{_jax_eltype(T)} : nothing
 end
 function _jax_link_apart(type, l::_JaxLink, through)
-    (l.kind === :captured || l.args == _JAX_FUNCTION_READS) && return false
+    l.kind === :captured && return false
+    # A callback may hand back an array it captures. A scalar result such as
+    # `step(v) = v[2]` cannot share those entries with a later call of step.
+    if l.args == _JAX_FUNCTION_READS
+        T = type(l.part)
+        return T isa Type && T <: Union{Number,Nothing}
+    end
     number(T) = T isa Type && T <: Union{Number,Nothing,Function}
     entries(T) = T isa Type && _jax_is_array(T) ? _jax_eltype(T) : nothing
     concrete(T) = T isa Type && isconcretetype(T)
