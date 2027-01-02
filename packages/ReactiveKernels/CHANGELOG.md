@@ -26,7 +26,8 @@ are recorded in the git history only.
 
 - **Simpler:** the protection of arrays that an ordinary kernel keeps from its
   bound inputs no longer covers three rare cases. Two entries of a list such as
-  `Any[A, A]` can come back as two arrays instead of one. A list that contains
+  `Any[A, A]`, or one `Ref` cell returned twice, can come back as two objects
+  instead of one. The values are right. A list that contains
   itself ends in a `StackOverflowError`. And where a package's own method for a
   call such as `A * x` returns `A` itself, writing to the result changes later
   calls, so copy it first.

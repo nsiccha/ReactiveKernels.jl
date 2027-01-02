@@ -65,7 +65,8 @@ change the other.
 
 The same protection applies to arrays in lists, tuples, immutable records
 and `Ref` cells. In a list with an abstract element type, such as `Any[A, A]`,
-each entry can come back as an array of its own. Other mutable objects, such as
+each entry can come back as an array of its own, and a `Ref` cell returned twice
+as two cells. Other mutable objects, such as
 a user-defined mutable struct, pass through as they are and can still expose
 their fields.
 
