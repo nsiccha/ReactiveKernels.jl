@@ -258,6 +258,31 @@ _has_vector_doubles(code) = occursin(r"<\d+ x double>", code)
 _loop_width(code) = maximum((parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code)); init = 1)
 _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
 
+@testset "the vector softplus's log1p of a number between 0 and 1" begin
+    f = ReactiveKernels._vector_log1p_unit
+    edge = sqrt(2.0) - 1
+    grid = (0.0, nextfloat(0.0), floatmin(), 1e-300, eps() / 4, eps() / 2, eps(), prevfloat(1.0), 1.0,
+            [nextfloat(edge, k) for k in -40:40]..., exp10.(range(-20, 0; length = 4_001))...,
+            range(0.0, 1.0; length = 20_001)...)
+    setprecision(BigFloat, 256) do
+        @test maximum(q -> q == 0 ? 0.0 : Float64(abs(f(q) - log1p(big(q))) / eps(Float64(log1p(big(q))))), grid) < 1
+    end
+    @test f(0.0) === 0.0 && f(nextfloat(0.0)) === nextfloat(0.0) && f(1.0) === log(2.0) && isnan(f(NaN))
+end
+
+@testset "the vector softplus's exponential of a number that is not positive" begin
+    f = ReactiveKernels._vector_exp_nonpositive
+    setprecision(BigFloat, 256) do
+        error(x) = Float64(abs(f(x) - exp(big(x))) / eps(Float64(exp(big(x)))))
+        @test maximum(error, range(-745.0, 0.0; length = 20_001)) < 1.1
+        @test maximum(error, range(-1.0, 0.0; length = 20_001)) < 1.1
+    end
+    @test f(0.0) === f(-0.0) === 1.0 && f(-700.0) === exp(-700.0)
+    # The smallest positive number, and 0 below it.
+    @test f(-745.13) === nextfloat(0.0) && f(-746.0) === f(-1000.0) === f(-Inf) === 0.0
+    @test isnan(f(NaN))
+end
+
 @testset "a vector loop computes softplus with the vector rule" begin
     vs = ReactiveKernels._vector_softplus
     @test vs isa ScalarDerivativeRule
@@ -647,8 +672,9 @@ end
         @test f(x) === rk_log1pexp(x)
         @test derivative_cut(f, (true,), x) === derivative_cut(rk_log1pexp, (true,), x)
         @test derivative_cut(vf, (true,), x) === derivative_cut(rk_log1pexp, (true,), x)
-        # The vector twin's value is the vector softplus's, without its `max`.
-        @test vf(x) === ReactiveKernels._vector_softplus(x)
+        # The vector twin takes the general `exp` and `log1p`, because a positive
+        # argument is allowed, and the vector softplus those for its range.
+        @test _ulps(vf(x), ReactiveKernels._vector_softplus(x)) <= 2
     end
     @test isnan(f(NaN)) && all(isnan, derivative_cut(f, (true,), NaN))
     # A positive argument is outside its contract: it is `log1p(exp(x))`, also

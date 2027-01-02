@@ -3,7 +3,7 @@
 # A summed plate whose cells call the vector softplus (shared_softplus.jl) runs
 # as a vector loop of `_vector_doubles()` cells a step. The compiler runs the
 # cells past the last whole step one at a time, in a scalar copy of the loop,
-# where SLEEFPirates' `log1p` takes about twice as long as Base's: a leftover
+# where `VectorLogarithms.log1p` takes about twice as long as Base's: a leftover
 # cell cost about 30 ns where a cell in a vector step cost 3 to 4 ns (an
 # eight-double CPU, a Binomial-logit and a Bernoulli-logit plate). A plate of
 # 47 cells then took 386 ns and one of 48 cells 203 ns.

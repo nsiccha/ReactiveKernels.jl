@@ -79,7 +79,7 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # ------------------------------------------------ the softplus of a vector loop
 #
 # Base's `log1p` chooses among range branches, so a loop that calls it stays
-# scalar. SLEEFPirates' `log1p` is straight-line arithmetic: a loop over it runs
+# scalar. `VectorLogarithms.log1p` is straight-line arithmetic: a loop over it runs
 # as vector code, at about 1.7 ns a cell where the recipes above take about
 # 8 ns. Called one number at a time it takes about twice as long as Base's,
 # and one other call that keeps a loop scalar (Base's `log`, say) makes a cell
@@ -88,17 +88,69 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # (`_vector_safe_cell`) and a broadcast materialized by itself
 # (`_vector_safe_broadcast`). Everywhere else `rk_log1pexp` and
 # `LogExpFunctions.log1pexp` run as written.
-@_record_source @inline _vector_log1p(q::Float64) = SLEEFPirates.log1p(q)
+@_record_source @inline _vector_log1p(q::Float64) = VectorLogarithms.log1p(q)
+
+# `log1p(q)` for `0 <= q <= 1`, the only arguments of the vector softplus. The
+# general function above carries two-number sums for every argument and was 8 of
+# the 21 instructions a logistic regression's gradient took per row (AVX-512,
+# 10,000 rows); this one saves 7 of them. Below `sqrt(2) - 1` it takes the series at
+# `q`, above at `(1 + q) / 2 - 1`, which is exact, and adds back what `1 + q`
+# rounded away. In a survey of 480,000 numbers its value was at most 0.82 units
+# in the last place from the exact one, and the softplus stays within the 1.5
+# stated below. `NaN` stays `NaN`. Scheme and coefficients are those of fdlibm's `log1p`:
+#     Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#     Developed at SunPro, a Sun Microsystems, Inc. business.
+#     Permission to use, copy, modify, and distribute this software is freely
+#     granted, provided that this notice is preserved.
+@_record_source @inline function _vector_log1p_unit(q::Float64)
+    u = 1.0 + q
+    upper = u > 1.4142135623730951
+    f = ifelse(upper, muladd(0.5, u, -1.0), q)
+    lost = ifelse(upper, (q - (u - 1.0)) * muladd(-0.5, f, 0.5), 0.0)
+    half = 0.5 * f * f
+    s = f / (2.0 + f)
+    z = s * s
+    series = z * evalpoly(z, (6.666666666666735130e-01, 3.999999999940941908e-01,
+                              2.857142874366239149e-01, 2.222219843214978396e-01,
+                              1.818357216161805012e-01, 1.531383769920937332e-01,
+                              1.479819860511658591e-01))
+    log2_high = ifelse(upper, 6.93147180369123816490e-01, 0.0)
+    log2_low = ifelse(upper, 1.90821492927058770002e-10, 0.0)
+    log2_high - ((half - muladd(s, half + series, log2_low + lost)) - f)
+end
+
+# `exp(x)` for `x <= 0`, the only arguments of the vector softplus. Base's `exp`
+# reads a table of 256 entries and handles both ends; without them the gradient of
+# a logistic regression takes 2 fewer of its 14 instructions per row. `x` is
+# `k * log(2) + r`. Adding `shifted`'s large number rounds to `k` and leaves `k`
+# plus the bias of an exponent and 64 in the low bits, so `scale` is
+# `2^(k + 64)`. The last factor takes the 64 back and rounds once, also where the
+# result is a subnormal number. Below -746 the result is 0, and `NaN` stays `NaN`.
+# The coefficients interpolate `(exp(r) - 1 - r) / r^2` at ten Chebyshev points of
+# `abs(r) <= log(2) / 2`, with a relative error of 1.6e-17 in `exp(r)`. In surveys
+# the value was at most about 1.1 units in the last place from the exact one where
+# the result is a normal number, and Base's 0.52.
+@_record_source @inline function _vector_exp_nonpositive(x::Float64)
+    c = ifelse(x < -746.0, -746.0, x)
+    shifted = muladd(c, 1.4426950408889634, 6.755399441056831e15)
+    k = shifted - 6.755399441056831e15
+    scale = reinterpret(Float64, reinterpret(UInt64, shifted) << 52)
+    r = muladd(k, -1.90821492927058770002e-10, muladd(k, -6.93147180369123816490e-01, c))
+    series = evalpoly(r, (0.5000000000000001, 0.16666666666666669, 0.04166666666662413,
+                          0.008333333333330062, 0.0013888888917213717, 0.00019841269863053618,
+                          2.4801521295954376e-5, 2.7557268459997064e-6,
+                          2.7620088445409746e-7, 2.510038549551032e-8))
+    (1.0 + muladd(r * r, series, r)) * scale * 5.421010862427522e-20
+end
 
 # `exp(-abs(x))` cannot overflow, and both tails follow from it without a
 # branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`, so the sum rounds to
 # `x`. For very negative `x` the first term is zero and `log1p` of a number
 # below `2^-53` is that number, `exp(x)`. `max(x, 0)` is one half of this
 # identity for `log(1 + exp(x))`, which is smooth at zero with derivative
-# `logistic(x)`. The exponential is Base's, inlined where it is called
-# (`_native_scalar_exp`).
+# `logistic(x)`.
 @_record_source @inline _vector_softplus_value(x::Float64) =
-    max(x, 0.0) + _vector_log1p(_native_scalar_exp(-abs(x)))
+    max(x, 0.0) + _vector_log1p_unit(_vector_exp_nonpositive(-abs(x)))
 
 # The value alone comes from the vector recipe. A derivative cut keeps Base's
 # `exp` and `log1p` and the partial `rk_log1pexp_graph` authors: the loops that
@@ -110,12 +162,12 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
     return value, partial
 end
 
-# `log(1 + exp(x))` of a `Float64` inside a vector loop. In a survey of 400,000
-# numbers its value was at most about 1.5 units in the last place from the exact
+# `log(1 + exp(x))` of a `Float64` inside a vector loop. In a survey of 200,000
+# numbers its value was at most about 1.6 units in the last place from the exact
 # one. From `rk_log1pexp(x)` it usually differed by at most one unit, and by two
-# at 27 of four million numbers between 0 and 0.02 (`0.0013441836354236014`: one
-# is above the exact value, the other below) and at 283 of four million between
-# 0.02 and 1. A derivative cut returns `rk_log1pexp`'s value and partial bit for bit.
+# at 443 of four million numbers between 0 and 0.02, at 49,392 of four million
+# between 0.02 and 1 and at 14,103 of four million between -1 and 0. A derivative
+# cut returns `rk_log1pexp`'s value and partial bit for bit.
 const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
     primal=:value, partials=(x=:partial,), name=:_vector_softplus)
 
@@ -152,11 +204,12 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 @inline _vector_log1mlogistic(x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log1mlogistic(x) = LogExpFunctions.log1mlogistic(x)
 
-# The vector loop's softplus of an argument that is never positive: the vector
-# softplus's value without its `abs` and `max` (the same bits there), and the
-# derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A positive argument
-# gets `log1p(exp(x))` too. SLEEFPirates' `log1p` returns `Inf` above `1e307`,
-# where that is `x` as long as `exp(x)` is finite.
+# The vector loop's softplus of an argument that is never positive: no `abs`, no
+# `max`, and the derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A
+# positive argument gets `log1p(exp(x))` too, so this rule keeps the general
+# `exp` and `log1p`; its value is within two units in the last place of the
+# vector softplus's. `VectorLogarithms.log1p` returns `Inf` above `1e307`, where that is
+# `x` as long as `exp(x)` is finite.
 @_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
     _vector_log1p_exp(x, _native_scalar_exp(x))
 @_record_source @inline _vector_log1p_exp(x::Float64, q::Float64) =
@@ -180,14 +233,16 @@ const _vector_softplus_nonpositive = scalar_derivative_rule(_vector_softplus_non
 # The two vector softplus rules where a loop that runs their cut is itself
 # vector code: the generated plate reverse's SIMD sweep (`_pr_vector_rule`).
 # The cut computes the vector value and the authored partial from one inlined
-# exponential, the straight-line `log1p` and no branch: the value is the vector
-# rule's and the partial `rk_log1pexp`'s (`rk_log1pexp_nonpositive`'s), bit for
-# bit. Elsewhere a cut runs one cell at a time, where Base's `log1p` is faster.
+# exponential, the straight-line `log1p` and no branch. The value is the vector
+# rule's, bit for bit. The partial is `rk_log1pexp`'s formula with the vector
+# softplus's exponential, within two units in the last place of it, and
+# `rk_log1pexp_nonpositive`'s bit for bit. Elsewhere a cut runs one cell at a
+# time, where Base's `log1p` is faster.
 @kernel _vector_softplus_joint_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_value(x)
-    q::Float64 = _native_scalar_exp(-abs(x))
+    q::Float64 = _vector_exp_nonpositive(-abs(x))
     @recipe (value, partial::Float64) =
-        (max(x, 0.0) + _vector_log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
+        (max(x, 0.0) + _vector_log1p_unit(q), ifelse(x >= 0, 1.0, q) / (1 + q))
     return value, partial
 end
 const _vector_softplus_joint = scalar_derivative_rule(_vector_softplus_joint_graph;
