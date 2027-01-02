@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.552
+
+- **Fixed:** a nonallocating method or a launch could silently give the wrong
+  value when a struct held an array. This affected comparisons with a type
+  parameter, dispatch on the type of a callable struct, and methods such as
+  `Base.length` or `*` defined for the struct. When the answer depends on the
+  array's type, the kernel now uses Julia's own arrays, which can allocate.
+- On Julia 1.10, a closure used in a sum or comprehension can read a captured
+  array without leaving the slot's storage. This also lets `wgsl_source` print
+  the shader for a registered helper that uses such a comprehension.
+
 ## 0.2.551
 
 - **Fixed:** in a `plate` of 16 or more cells that also multiplies a shared matrix

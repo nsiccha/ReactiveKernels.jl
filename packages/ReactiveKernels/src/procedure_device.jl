@@ -274,7 +274,8 @@ function _arena_callable(f, recipe, known)
     get(known, :asks, false) && _is_unread(f) && return _Unread(f)
     if !(_source_record(f) isa _KernelSource)
         # The code of a step without a callable stands in the kernel's own.
-        _leave!(known, f === nothing ? _found_in_step((ex, value) -> _is_for_julias(ex, value) || _takes_by_type(ex, value), f, recipe) : _found_at(_left_in(known), f))
+        _leave!(known, f === nothing ? _found_in_step((ex, value) -> _is_for_julias(ex, value) || _takes_by_type(ex, value) ||
+            _record_asks(ex, value, known), f, recipe) : _found_at(_left_in(known), f))
         f === nothing || _leave!(known, _found_at(_names_asking(known), f))
         return _without_plans(f)
     end

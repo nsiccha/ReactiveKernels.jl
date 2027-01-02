@@ -226,10 +226,13 @@ Base.sum(k::OfJulia) = k.held isa Vector ? sum(k.held) : -1.0
 Base.getindex(k::OfJulia, i) = k.held isa Vector ? k.held[i] : -1.0
 Base.iterate(k::OfJulia, state = 1) = state > 1 ? nothing : (first_held(k), 2)
 Base.length(k::OfJulia) = 1
+Base.length(k::OfJulia{V}) = 7
 parameter_of(k::OfJulia{A}, v) where {A} = A === V ? v * k.held[1] : -1.0
+module Other
 struct AddsHeld{A} <: Number; c::A; end
 Base.:+(x::Float64, n::AddsHeld) = n.c isa Vector ? x + n.c[1] : -1.0
 Base.:+(n::AddsHeld, x::Float64) = x + n
+end
 by_parameter(x, a) = sum(v -> ByParameter(a)(v), x)
 by_method(x, a) = sum(v -> ByMethod(a)(v), x)
 by_operator(x, a) = sum(v -> v * OfJulia(a), x)
@@ -237,7 +240,8 @@ by_sum(x, a) = sum(v -> v * sum(OfJulia(a)), x)
 by_index(x, a) = sum(v -> v * OfJulia(a)[1], x)
 by_iteration(x, a) = sum(v -> v * first(OfJulia(a)), x)
 by_given_parameter(x, a) = sum(v -> parameter_of(OfJulia(a), v), x)
-by_number(x, a) = sum(v -> v + AddsHeld(a), x)
+by_number(x, a) = sum(v -> v + Other.AddsHeld(a), x)
+by_forwarding(x, a) = sum(v -> Other.AddsHeld(a) + v, x)
 by_captured(x, a) = (k = OfJulia(a); sum(v -> v * k, x))
 by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
 @kernel holds_in_closures(q) = begin
@@ -250,12 +254,19 @@ by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
     iterated::Float64 = by_iteration(q, twice)
     given_parameter::Float64 = by_given_parameter(q, twice)
     number::Float64 = by_number(q, twice)
+    forwarded::Float64 = by_forwarding(q, twice)
     captured::Float64 = by_captured(q, twice)
     captured_parameter::Float64 = by_captured_parameter(q, twice)
 end
-# To make a closure, Julia 1.10 asks for the type of each value that it captures. Any such kernel runs on
-# Julia's own arrays there, which also gives the questions above, that no search finds yet, their answer.
-const captures_ask = VERSION < v"1.11"
+escaping(x, a) = v -> v * a[1]
+explicit_type(x, a) = sum(v -> v * a[1], x) + (Core.typeof(a) === V ? 0.0 : -1.0)
+captures_twice(x, a) = (f = v -> v * a[1]; (sum(f, x), f))
+captures_count(x, a) = sum(v -> (a[] += 1; v), x)
+recursive_read(x, a, n) = n == 0 ? x[1] : sum(v -> v * recursive_read(x, a, n - 1), a)
+struct Counted{A}; held::A; end
+const counted_reads = Ref(0)
+Base.:*(v::Float64, h::Counted) = (counted_reads[] += 1; v * h.held[1])
+counts_held(x, a) = sum(v -> v * Counted(a), x)
 @testset "A question in a closure or a callable struct that a function makes" begin
     asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
     for f in (type_in_map, isa_in_map, in_comprehension, in_generator, in_closure_of_closure, in_helper_of_closure, in_struct, of_argument, of_struct_argument)
@@ -264,12 +275,11 @@ const captures_ask = VERSION < v"1.11"
     for want in asks_in_closures.want_names
         want === :twice || @test all(>(0), check(asks_in_closures, want; on_julias = true))
     end
-    @test !asks(entry_in_struct) && asks(entry_in_closure) == asks(two_entries_in_closure) == captures_ask
+    @test !any(asks, (entry_in_struct, entry_in_closure, two_entries_in_closure, recursive_read))
+    @test asks(explicit_type)
+    VERSION < v"1.11" && @test all(asks, (escaping, captures_twice, captures_count, counts_held))
     for want in reads_in_closures.want_names
-        want === :twice || check(reads_in_closures, want; in_storage = want === :struck || !captures_ask)
-    end
-    for want in (captures_ask ? holds_in_closures.want_names : ())
-        want === :twice || @test all(>(0), check(holds_in_closures, want; on_julias = true))
+        want === :twice || check(reads_in_closures, want; in_storage = true)
     end
 end
 @testset "Statistics is Julia's own library, also from the registry" begin
@@ -827,6 +837,95 @@ function with_state(run, steps, outputs, types)
     run(Procedure(:alone; inputs = [:q => V], outputs, types, body = steps), (), () -> nothing)
     run(Procedure(:beside; inputs = [:q => V, :x => Float64], outputs, types = (; n = Float64, types...), body = [tick, steps...]), (0.0,),
         (times = nothing) -> (times === nothing || @test count[] == times; count[] = 0))
+end
+struct ByBound{A<:AbstractVector}; held::A; end
+(f::ByBound{V})(v) = v * f.held[1]
+(f::ByBound)(v) = -1.0
+struct ByRange{A} <: Function; held::A; end
+(f::ByRange{<:Vector})(r::UnitRange) = first(r) * f.held[1]
+(f::ByRange)(r::UnitRange) = -1.0
+method_of(k::OfJulia{<:Vector}, v) = v * k.held[1]
+method_of(k::OfJulia, v) = -1.0
+direct_parameter(x, a) = ByParameter(a)(x[1])
+direct_method(x, a) = ByMethod(a)(x[1])
+direct_bound(x, a) = ByBound(a)(x[1])
+direct_operator(x, a) = x[1] * OfJulia(a)
+typed_operator(x::V, a::V) = x[1] * OfJulia(a)
+direct_length(x, a) = 1.0 * length(OfJulia(a))
+direct_given(x, a) = parameter_of(OfJulia(a), x[1])
+direct_dispatch(x, a) = method_of(OfJulia(a), x[1])
+@kernel holds_directly(q) = begin
+    twice = 2 .* q
+    parameter::Float64 = direct_parameter(q, twice)
+    method::Float64 = direct_method(q, twice)
+    bound::Float64 = direct_bound(q, twice)
+    operator::Float64 = direct_operator(q, twice)
+    typed::Float64 = typed_operator(q, twice)
+    measured::Float64 = direct_length(q, twice)
+    given::Float64 = direct_given(q, twice)
+    dispatched::Float64 = direct_dispatch(q, twice)
+    recipe_method::Float64 = ByMethod(twice)(q[1])
+    recipe_range::Float64 = ByRange(twice)(1:2)
+    recipe_sum::Float64 = sum(ByMethod(twice), q)
+    recipe_operator::Float64 = q[1] * OfJulia(twice)
+end
+struct HoldsParameter{T}; c::T; end
+const PV = Poly{V}
+static_number(x::T) where {T<:Number} = T === Poly{V} ? sum(x.c) : -1.0
+named_number(x::Number) = x isa PV ? sum(x.c) : -1.0
+number_parameter(x::Poly{T}) where {T} = T === V ? sum(x.c) : -1.0
+held_parameter(x::HoldsParameter{T}) where {T} = T === V ? sum(x.c) : -1.0
+held_subtype(x::HoldsParameter{T}) where {T} = T <: Vector ? sum(x.c) : -1.0
+held_alias(x::HoldsParameter{T}) where {T} = (target = V; T === target ? sum(x.c) : -1.0)
+held_same(x::HoldsParameter{T}, y::HoldsParameter{U}) where {T,U} = T === U ? sum(x.c) : -1.0
+@kernel holds_parameter(q) = begin
+    twice = 2 .* q
+    static::Float64 = static_number(Poly(twice))
+    named::Float64 = named_number(Poly(twice))
+    number::Float64 = number_parameter(Poly(twice))
+    held::Float64 = held_parameter(HoldsParameter(twice))
+    subtype::Float64 = held_subtype(HoldsParameter(twice))
+    alias::Float64 = held_alias(HoldsParameter(twice))
+    same::Float64 = held_same(HoldsParameter(twice), HoldsParameter(q))
+end
+struct Times{T}; n::T; end
+(f::Times{T})(x) where {T} = T === Float64 && x isa Real ? T(2) * x + zero(T) : -1.0
+times_entry(x, a) = Times(x[1])(a[1])
+numeric_pair(x::A, y::B) where {A<:Union{Float32,Float64},B<:Union{Float32,Float64}} = A === B ? x : -x
+read_held(x, a) = x[1] * OfJulia(a).held[1]
+@kernel keeps_storage(q) = begin
+    twice = 2 .* q
+    numeric::Float64 = times_entry(q, twice)
+    pair::Float64 = numeric_pair(q[1], twice[1])
+    read::Float64 = read_held(q, twice)
+end
+@testset "An array inside a struct" for k in (holds_directly, holds_in_closures, holds_parameter, keeps_storage)
+    for want in k.want_names
+        want === :twice && continue
+        callee = KernelCallee(k; want)
+        @test callee.prepared.asks == (k !== keeps_storage)
+        with_state([Call(:out, callee, (:q,))], (:out,), (; out = Float64)) do p, rest, ran
+            expected = [interpret(p, q, rest...) for (q,) in columns]
+            @test all(>(0), expected)
+            one = prepare_nonallocating(p)
+            many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1], rest...))
+            ran()
+            @test [one(q, rest...) for (q,) in columns] == expected
+            isempty(rest) || ran(3)
+            numbers, results = fill(-1, 3), (fill(NaN, 3),)
+            launch!(many, numbers, results, (Q, rest...))
+            isempty(rest) || ran(3)
+            @test all(iszero, numbers)
+            @test only(results) == expected
+            if k === keeps_storage
+                args = (Q[:, 1], rest...)
+                bytes(one, args)
+                @test bytes(one, args) == 0
+                launch_bytes(many, numbers, results, (Q, rest...))
+                @test launch_bytes(many, numbers, results, (Q, rest...)) == 0
+            end
+        end
+    end
 end
 @testset "A result with a number that holds an array: $T" for (k, T, value) in (
         (gives_number, Untyped, q -> 2 .* q), (gives_plain_number, Untyped, first), (gives_big, BigFloat, q -> big(q[1])),

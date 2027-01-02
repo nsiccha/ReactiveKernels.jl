@@ -470,7 +470,7 @@ function _plain_array_method(@nospecialize(f), method, known)
     any(T -> T <: Array, types) && all(T -> T <: Union{Number,Array{<:Number}}, types) || return guard
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return guard
-    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return guard
+    any(x -> (_made_callable(x) || x isa Method) && _in_methods(_type_question, x, known), named) && return guard
     source = _lowered_source(f, types; loops = true)
     source isa Tuple && last(source) === nothing || return guard
     names, body, mod, _ = source
@@ -671,7 +671,7 @@ function _plain_view!(known, f, method, types)
     all(m -> m === method || typeintersect(S, m.sig) === Union{} || Base.morespecific(S, m.sig), methods(f)) || return
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return
-    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return
+    any(x -> (_made_callable(x) || x isa Method) && _in_methods(_type_question, x, known), named) && return
     push!(get!(() -> Base.IdSet{Any}(), known, :plain_views), method)
 end
 # A union can name a Vector in one arm and take the item's array in the
@@ -892,8 +892,9 @@ function _takes_both(@nospecialize(f), has = _has_julias)
     f isa Function && !_ours_or_julias(_module_of(f)) || return false
     _different_methods(Any[m.sig for m in methods(f)], has)
 end
-function _different_methods(signatures, has)
-    any(S -> _only_julias(S, has) && any(O -> !_only_julias(O, has) && typeintersect(S, O) !== Union{}, signatures), signatures)
+function _different_methods(signatures, has; callable = false)
+    differs(specific) = any(S -> specific(S) && any(O -> !specific(O) && typeintersect(S, O) !== Union{}, signatures), signatures)
+    differs(S -> _only_julias(S, has)) || callable && differs(S -> has(first(Base.unwrap_unionall(S).parameters)))
 end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
 _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_julias(_module_of(g))]
