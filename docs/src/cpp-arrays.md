@@ -55,7 +55,7 @@ number as one entry, and column counts that differ are an error (status 1).
 entries into one fresh vector in the portable runtime, which holds
 [nested arrays](#Nested-results-and-stacking). No rows is an error
 (status 10), as in Julia. Entries that are vectors, matrices, tuples or named
-tuples need ReactiveKernelsCpp 0.1.40.
+tuples need ReactiveKernelsCpp 0.1.41.
 
 `hcat(a, b, …)` and `[a b]` (0.1.697+) join their columns into a fresh matrix.
 A matrix contributes its width, a vector or scalar one column.

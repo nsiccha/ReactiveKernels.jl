@@ -7,7 +7,7 @@ nested result. If it does not know their sizes, a
 entry, and the call that fills the buffers evaluates it again.
 
 Each portable entry `name` with such a result therefore has two more functions
-(ReactiveKernelsCpp 0.1.41):
+(ReactiveKernelsCpp 0.1.40):
 
 - `name_hold(workspace, ...)` evaluates the entry, writes the sizes and keeps the
   result in the workspace. It takes the inputs of `name`, then `int64_t* length`

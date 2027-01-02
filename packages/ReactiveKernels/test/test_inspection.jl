@@ -31,14 +31,17 @@ end
     @test getglobal(product.mod, :adjust) === Child.adjust
     @test product.names == [:y]
     @test product.captures.weights === Child.weights
+    @test isempty(product.reassigned)
     result() = only(filter(s -> s.body == :(product + x + bias), equations()))
     @test result().names == [:product, :x]
     @test result().mod === Child
     @test result().unassigned == [:bias]
+    @test result().reassigned == [:bias]
     @test !haskey(result().captures, :bias)
     Child.set_bias(nothing)
     @test result().captures.bias === nothing
     @test isempty(result().unassigned)
+    @test result().reassigned == [:bias]
     Child.set_bias(7)
     @test result().captures.bias == 7
     graph = Graph()

@@ -172,7 +172,7 @@ another entry directly.
 ## Result sizes
 
 Each call evaluates the entry once, whatever the sizes of its results
-(ReactiveKernelsCpp 0.1.41). Both bindings let the entry
+(ReactiveKernelsCpp 0.1.40). Both bindings let the entry
 [keep its result](cpp-result-sizes.md) until they have
 allocated buffers of the right sizes. R writes flat `Float64` results directly
 into the returned vector. Each entry keeps one [workspace](cpp-workspace.md#Bindings) (0.1.579).

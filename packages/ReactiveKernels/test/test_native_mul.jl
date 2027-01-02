@@ -176,7 +176,8 @@ end
     @test RK._native_mul_matmat(A, isodd.(B)') == (VERSION < v"1.11-")
     # BLAS's own element types, vectors, wrappers other than these and number
     # types that can have a `*` of their own keep Base's call.
-    @test !RK._native_mul_matmat(A, A') && !RK._native_mul_matmat(A, Float32[1 2; 3 4; 5 6])
+    @test !RK._native_mul_matmat(A, A')
+    @test RK._native_mul_matmat(A, Float32[1 2; 3 4; 5 6]) == (VERSION >= v"1.11-")
     @test !RK._native_mul_matmat(B, A[1, :]) && !RK._native_mul_matmat(B, A[:, 1]')
     @test !RK._native_mul_matmat(LowerTriangular(B), B) && !RK._native_mul_matmat(big.(B), B)
     @test !RK._native_mul_matmat(A, B .// 1) && !RK._native_mul_matmat(A, Union{Bool,Int}[true 2 3]')
@@ -186,6 +187,74 @@ end
     out = RK._native_mul(A, B)
     out .= 0
     @test A == entries(Float64, 5, 3) && B == entries(Int, 3, 3)
+end
+
+# Two strided matrices of one BLAS element type: Base's product bit for bit on
+# every version. From Julia 1.11 on RK makes Base's BLAS call itself where Base
+# would keep a call dispatched at run time beside it, and sums the entries where
+# BLAS cannot take the strides (snag `gradient-of-a-ti-07f13314`).
+@testset "dense matrix products of a BLAS type follow Base" begin
+    entries(T, m, n) = T[iszero((i + 2j) % 5) ? -0.0 : iszero((i + j) % 4) ? 0.0 : sin(i + 7j) for i in 1:m, j in 1:n]
+    gapped(T, m, n) = view(entries(T, 2m, n), 1:2:2m, :)
+    reshaped(T, m, n) = reshape(view([T(7); vec(entries(T, m, n)); T(5)], 2:(m * n + 1)), m, n)
+    storages(T, m, n) = (entries(T, m, n), gapped(T, m, n), reshaped(T, m, n), transpose(entries(T, n, m)),
+                         transpose(gapped(T, n, m)), reshaped(T, n, m)', view(entries(T, m + 1, n), 2:(m + 1), :))
+    sizes = ((2, 2, 2), (3, 3, 3), (3, 3, 1), (5, 3, 4), (40, 36, 3), (5, 37, 2), (0, 3, 2), (3, 0, 2), (3, 2, 0))
+    pairs = [(Float64, a, b) for a in 1:7 for b in 1:7 if a in (2, 3, 5, 6) && b in (1, 2, 3, 4, 5) || b == 2 && a in (1, 4, 7)]
+    for (T, a, b) in [pairs; [(Float32, a, b) for (a, b) in ((2, 1), (1, 5), (3, 4), (5, 5))]]
+        @test all(sizes) do (m, n, p)
+            left, right = storages(T, m, n)[a], storages(T, n, p)[b]
+            # Julia 1.14 rounds the product of two transposed matrices in another order.
+            VERSION >= v"1.14-" && a in 4:6 && b in 4:6 && return RK._native_mul(left, right) ≈ left * right
+            _same_as_base(left, right)
+        end
+        @test _same_as_base(storages(T, 4, 3)[a], storages(T, 4, 3)[b])
+    end
+    # Of a `Float32` and a `Float64` matrix Base converts one first and then calls
+    # BLAS, so RK must not sum them in a loop of its own.
+    for (TA, TB) in ((Float32, Float64), (Float64, Float32)), a in (1, 2, 5), b in (1, 2, 4)
+        @test all(sizes) do (m, n, p)
+            left, right = storages(TA, m, n)[a], storages(TB, n, p)[b]
+            VERSION >= v"1.14-" && a == 5 && b == 4 && return RK._native_mul(left, right) ≈ left * right
+            _same_as_base(left, right)
+        end
+        @test _same_as_base(storages(TA, 4, 3)[a], storages(TB, 4, 3)[b])
+        @test RK._native_mul_converts(storages(TA, 4, 3)[a], storages(TB, 3, 2)[b]) == (VERSION >= v"1.11-")
+    end
+    # A matrix times its own transpose is symmetric to the last bit, as Base's.
+    for M in (gapped(Float64, 6, 4), reshaped(Float64, 6, 4), reshaped(Float64, 3, 3), gapped(Float64, 2, 2))
+        for (left, right) in ((M, transpose(M)), (M, M'), (transpose(M), M), (M', M))
+            @test _same_as_base(left, right)
+            @test issymmetric(RK._native_mul(left, right))
+        end
+    end
+    G, R, A = gapped(Float64, 5, 3), reshaped(Float64, 5, 3), entries(Float64, 5, 3)
+    later = VERSION >= v"1.11-"
+    T3 = reshape(sin.(1.0:60), 5, 4, 3)
+    # Base keeps no such call where the types show that BLAS can take the strides.
+    for M in (G, view(A, :, 1:2:3), view(T3, 2, :, :))
+        @test RK._native_mul_gemm(M, transpose(M)) == RK._native_mul_gemm(ones(2, size(M, 1)), M) == later
+    end
+    for M in (view(A, 2:4, :), view(T3, :, 2, :), view(T3, 1:3, 1:2, 3))
+        @test RK._native_mul_gemm(M, transpose(M)) == (v"1.11-" <= VERSION < v"1.12-")
+        @test _same_as_base(M, transpose(M)) && _same_as_base(transpose(M), M)
+    end
+    for (left, right) in ((view(T3, 2, :, :), A[1:3, :]), (A[1:3, :]', view(T3, 1, 1:3, :)),
+                          (view(A, :, 1:2:3), ones(2, 2)), (view(A, :, 3:-1:1), A'), (A, view(A, 5:-1:1, :)'))
+        @test _same_as_base(left, right)
+    end
+    @test !RK._native_mul_gemm(A, A') && !RK._native_mul_gemm(transpose(R), A)
+    @test !RK._native_mul_gemm(G, Float32[1 2; 3 4; 5 6]) && !RK._native_mul_gemm(G, A[1, :])
+    @test !RK._native_mul_gemm(G, A[:, 1]') && !RK._native_mul_gemm(Symmetric(A' * A), transpose(G))
+    # A zero of the right factor takes part in the product, as it does in BLAS.
+    for M in (view([Inf 1.0; 7.0 7.0; 1.0 1.0], 1:2:3, :), Float32[Inf 1; 1 1])
+        @test isequal(RK._native_mul(M, [0.0 1.0 2.0; 1.0 0.0 1.0]), [NaN Inf Inf; 1.0 1.0 3.0])
+    end
+    # A fresh result: writing it never reaches an operand.
+    before = copy(G)
+    out = RK._native_mul(G, transpose(R))
+    out .= 0
+    @test G == before && R == A
 end
 
 # The native body calls the companion for Base's `*`, by any resolved
