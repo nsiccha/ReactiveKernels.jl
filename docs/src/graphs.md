@@ -345,14 +345,7 @@ standalone function that can be pasted into another session. The
 Use [bound regression](bound-regression.md) to select predictions and residuals
 from a graph that also prepares its data.
 
-## The log of a probability
+## Log probabilities
 
-Preparation computes the log of `logistic(x)` from `x`, also through a name:
-after `p = logistic.(x)`, `log.(p)` and `log1p.(.-p)` keep their digits. Compute
-such a log before the kernel writes into an array; after a write it can be
-computed as written.
-
-The log of one entry, `log(p[i])`, and the log in a `plate` over the stored `p`
-read the stored number. Where `x` is below about -745, that number is 0 and its
-log is `-Inf`, as in Julia. Take the log from `x` there: `loglogistic.(x)` of
-LogExpFunctions, or `BernoulliLogit(x)` in a ReactiveKernelsPPL model.
+For `p = logistic.(x)`, compute `log.(p)` before array writes. Both `log(p[i])`
+and plates over `p` can give `-Inf` below −745. Use `loglogistic.(x)`.
