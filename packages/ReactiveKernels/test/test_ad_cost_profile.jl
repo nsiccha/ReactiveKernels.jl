@@ -299,6 +299,17 @@ end
                            frame("cache_fill!", joinpath(dirname(RK._RK_SOURCE), "ext",
                                                          "ReactiveKernelsMutatingFunctionsExt.jl")),
                            marker("step")]) == ("step", false, "model_helper (model.jl)")
+    # The package and an extension can come from images that other folders compiled.
+    for own in ("/other/ReactiveKernels/packages/ReactiveKernels/ext/ReactiveKernelsEnzymeExt.jl",
+                "/depot/packages/ReactiveKernels/X9gRg/ext/ReactiveKernelsEnzymeExt.jl",
+                joinpath(pkgdir(RK), "src", "ad.jl"))
+        @test RK._sample_info([frame("model_helper", "/pkg/Model/src/model.jl"), frame("inner", own),
+                               marker("step")]) == ("step", false, "model_helper (model.jl)")
+        @test RK._sample_info([frame("inner", own), marker("step")]) == ("step", false, nothing)
+    end
+    # An extension of another package is not RK's, whatever the repository's folder is called.
+    @test RK._sample_info([frame("inner", "/w/ReactiveKernels/packages/ReactiveKernelsJAX/ext/ReactiveKernelsJAXFooExt.jl"),
+                           marker("step")]) == ("step", false, "inner (ReactiveKernelsJAXFooExt.jl)")
     # An unassigned child call can cross two program frames on Julia 1.14.
     # Only the generated entry of RuntimeGeneratedFunctions is transparent.
     @test RK._sample_info([frame("model_helper", "/pkg/Model/src/model.jl"),

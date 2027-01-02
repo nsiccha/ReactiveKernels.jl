@@ -16,6 +16,11 @@ See the design brief this package implements for the full rationale.
 """
 module ReactiveKernels
 
+# The next line lets a folder with the same source use an image that another folder compiled.
+# It holds as long as no path of this package's own folder that is fixed at compile time changes
+# what the package does: read a file at run time through `pkgdir`, never through `@__DIR__`.
+# kb-image-reuse: folder-independent
+
 using RuntimeGeneratedFunctions
 import OutputSignatures
 using InverseFunctions: inverse, NoInverse
