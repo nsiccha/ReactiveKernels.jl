@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.560
+
+- **Much faster first Enzyme gradient on Julia 1.12.** ReactiveKernels no
+  longer loads SLEEFPirates. The packages behind it add methods that made
+  Julia 1.12 discard the compiled code of packages loaded later, so Enzyme
+  compiled itself again in every process: 128 s before the first gradient,
+  now 9 s. The two functions it used are part of ReactiveKernels now and give
+  the same bits.
+- **Faster:** a logistic regression's value and gradient in a vector loop. One
+  with a slope and 10,000 rows takes about half the cycles per row (13.0
+  before, 6.7 now, Julia 1.10.12). The last digits change: a softplus in such a
+  loop is at most 1.6 units in the last place from the exact value, where it
+  was 1.5, and its slope can differ from `rk_log1pexp`'s by two units.
+- **Faster on Julia 1.12 beside Enzyme and SparseArrays.** Loading either
+  package, before or after this one, made Julia discard the compiled lowering
+  of the package image. The first kernel of each session compiled it again.
+- The first binding of a model with terms on fixed data alone is faster in a
+  fresh process, because the package's precompile step now covers it: 1.7 s
+  instead of 5.4 s for a lognormal with slopes, measured once on a busy
+  machine. Compiling the package takes about 3 % longer, and its compiled
+  files grow by 3.4 MB.
+- Where a least-squares statistic of grouped rows or the type-stability audit
+  meets two vectors with different indices, the `DimensionMismatch` now says
+  "two vectors must have the same indices, got … and …". It was Julia's own
+  text for `eachindex(a, b)`.
+
 ## 0.2.559
 
 - ReactiveKernelsJAX 0.1.83 needs this version: a package can read a given method of a function
