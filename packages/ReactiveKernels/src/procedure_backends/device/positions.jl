@@ -5,8 +5,8 @@
 
 # For two names, `true` if moves give both the same value on every path to here.
 # `false` if they do on some path, or if a launch may copy one of them on the way.
-# Without an entry no move relates them. That is no proof that they differ: a
-# caller can give one array for two inputs, and a call can return its argument.
+# Two inputs for which the caller can give one array start with `false`. Without an
+# entry nothing relates them, which is no proof: a call can return its argument.
 const _Moves = Dict{Tuple{Symbol,Symbol},Bool}
 _pair(x::Symbol, y::Symbol) = isless(x, y) ? (x, y) : (y, x)
 _relation(moves, x, y) = x === y ? true : get(moves, _pair(x, y), nothing)
@@ -93,11 +93,11 @@ end
 # Every call in the order of the steps. `found(facts, occurrence)` also gets the
 # facts of its step, which stand for the place of the call: one `Call` can be in
 # several places, with other arguments the same in each.
-function _direct_occurrences(found, p::Procedure, facts = Procedures.liveness(p))
-    _follow_moves(p, _own_names(p), p.body, facts, _Moves(), (f, s, moves) -> found(f, _occurrence(p, moves, s)))
+function _direct_occurrences(found, p::Procedure, facts = Procedures.liveness(p), given = _Moves())
+    _follow_moves(p, _own_names(p), p.body, facts, given, (f, s, moves) -> found(f, _occurrence(p, moves, s)))
     nothing
 end
-_direct_occurrences(p::Procedure) = (all = _ProcessorCall[]; _direct_occurrences((_, x) -> push!(all, x), p); all)
+_direct_occurrences(p::Procedure, given = _Moves()) = (all = _ProcessorCall[]; _direct_occurrences((_, x) -> push!(all, x), p, Procedures.liveness(p), given); all)
 
 # Whether several arguments of a call are one array. Only a callee on Julia's own
 # arrays then gets anything else (`_with_repetitions`).
@@ -125,10 +125,9 @@ end
 _unproven_pairs(call) = [(j, i) for (j, i) in call.uncertain if call.first_use[j] == j && call.first_use[i] == i && _holds_array(call.types[i])]
 
 # A callee on Julia's own arrays whose argument `i` is its argument `I[i]`. The place
-# of the call decides, whatever made the callee need them and whenever that was. With
-# `by_place`, the arguments of a pair in `P` are one array if they have one place in
-# the slot, which only a run sees.
+# of the call decides, whatever made the callee need them and whenever that was. The
+# arguments of a pair in `P` are one array if they have one place in the slot, which
+# only a run sees.
 struct _RepeatedOperands{I,P,F}
     f::F
-    by_place::Bool
 end

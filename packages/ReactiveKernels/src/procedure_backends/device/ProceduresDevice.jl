@@ -172,24 +172,33 @@ functions of arrays: their array operations take storage from the arena of
 their arguments.
 """
 device_function(p::Procedure) = _device_function(p, ())
-function _device_function(p::Procedure, sliced)
+# With `as_one`, one array given for two inputs is loaded once: what a callee writes into one is
+# then in the other, as in Julia. Not for an input that the method updates, which starts as a copy.
+function _device_function(p::Procedure, sliced, as_one = false)
     updated = _updated_inputs(p)
     p = isempty(updated) ? p : Procedures.with_body(p, p.body[_first_step(p):end])
+    read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
+    shares(n) = as_one && n in read && !(n in updated) && !(n in sliced) && type_of(p, n) <: AbstractArray
+    twins = [(m, n) for (k, n) in enumerate(p.inputs) for m in p.inputs[1:k-1]
+        if shares(m) && shares(n) && typeintersect(type_of(p, m), type_of(p, n)) !== Union{}]
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
-    calls = _can_repeat(p) ? _direct_occurrences(p) : _ProcessorCall[]
+    calls = _can_repeat(p) ? _direct_occurrences(p, _Moves(_pair(m, n) => false for (m, n) in twins)) : _ProcessorCall[]
     all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
     w = statements(t, p)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
-    read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
-    for (k, n) in enumerate(p.inputs)
-        entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
+    input(n) = Expr(:call, GlobalRef(Core, :getfield), :inputs, findfirst(==(n), p.inputs))
+    for n in p.inputs
+        entry = input(n)
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
             Expr(:call, _own(n in own ? :load_own : :load_input), :arena, entry)
+        for (m, other) in twins
+            other === n && (given = Expr(:if, Expr(:call, _own(:_is_one_input), input(m), entry), w.names[m], given))
+        end
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -734,6 +743,9 @@ struct Seen
 end
 @inline _whole(x) = x
 @inline _whole(x::AbstractArray) = Whole(x)
+# A `Shared` array is none of these: an item reads it where it is.
+@inline _is_one_input(x, y) = false
+@inline _is_one_input(x::W, y::W) where {W<:Whole} = x === y
 # Like a SlotLists input, a nested list is read directly from its packed buffers.
 @inline _whole(x::NestedLists) = Shared(x)
 @inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)

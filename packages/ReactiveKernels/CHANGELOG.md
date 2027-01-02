@@ -33,10 +33,11 @@ are recorded in the git history only.
   - Other functions are not read. One without `@traceable` that has a method for `Vector` and another for
     `AbstractVector` now runs the second. Keep only that one, or mark both.
   - A `catch` in such a function no longer gets an index that is out of range in an item's array: the item fails.
-- **Breaking:** these methods no longer work out whether two arrays are one. An item has a copy of each ordinary
-  input, so `a === b` and `Base.mightalias(a, b)` are `false` for two inputs, also where one array is given for
-  both, and a write into one does not reach the other. Within a method, a kernel or function that runs with
-  Julia's own arrays still gets one array where the steps of the method give it one.
+- **Breaking:** these methods no longer look for code that asks whether two arrays are one. In a kernel or
+  function, `a === b` and `Base.mightalias(a, b)` can now be `false` where Julia says `true`, without an error.
+- **Fixed:** one array given for two inputs of a method from `prepare_nonallocating` is one array in it. A
+  function that writes into one input now changes the other too, as in Julia. Before, that was so only where its
+  code also compared the two. `launch!` gives each item a copy of each input, as before.
 
 ## 0.2.561
 

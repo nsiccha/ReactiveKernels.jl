@@ -69,9 +69,9 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
-    sliced = _slice_sources(p)
-    f = compiled(_device_function(p, sliced))
-    on_status = _status_callees(p, called)
+    sliced, on_status = _slice_sources(p), _status_callees(p, called)
+    # The callees with a form for the status write into no argument.
+    f = compiled(_device_function(p, sliced, on_status === nothing))
     inputs = on_status === nothing ? Union{} : Tuple{map(n -> type_of(p, n), p.inputs)...}
     direct = if on_status !== nothing
         calls = _reuse_operands(p, on_status)
@@ -391,7 +391,7 @@ end
 @inline _with_repetitions(c::OnArrays, ::Val{I}, ::Val{P} = Val(())) where {I,P} = _RepeatedArrays{I,P,typeof(c)}(c)
 @inline @generated function called(arena::Arena, c::_RepeatedArrays{I,P}, arguments...) where {I,P}
     names = [Symbol("_given", i) for i in eachindex(I)]
-    given = (:($(names[i]) = $(_converted(names, P, i, :(_as_array(c.copies.kept[$i], arguments[$i])), true))) for i in eachindex(I) if I[i] == i)
+    given = (:($(names[i]) = $(_converted(names, P, i, :(_as_array(c.copies.kept[$i], arguments[$i]))))) for i in eachindex(I) if I[i] == i)
     :($(given...); _stored_in(arena, c.copies.f($((names[i] for i in I)...))))
 end
 @inline _as_array(::Nothing, x) = x

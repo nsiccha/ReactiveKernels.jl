@@ -163,7 +163,7 @@ one_path(c, T, out) = Procedure(:one_path; inputs = [:a => T, :b => T, :shared =
 @testset "two names that are one list on one path only" begin
     p = one_path(KernelCallee(lists; want = :observed), VV, Int)
     m = prepare_nonallocating(p)
-    @test on_julias(m) && why(m) == [PARTS] && form(m).by_place
+    @test on_julias(m) && why(m) == [PARTS]
     for n in (3, 2), shared in (true, false)
         inputs = (two_lists(n)..., shared, 7)
         @test interpret(p, inputs...) == 2n + 7 + (shared ? 100 : 0)

@@ -161,9 +161,9 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 
 `prepare_nonallocating(procedure; externals)` gives a method that reuses its storage until a size changes. One preparation takes arrays of every size.
 
-**An array in the method's storage is an `AbstractVector` and no `Vector`.** So ask about `AbstractVector`, `AbstractMatrix` or `eltype(x)`, which have the same answer there as in Julia. A kernel whose code compares a type with `Vector`, `Matrix` or `BitVector`, or `typeof(x)` with `typeof(y)`, or that has a `catch`, runs with Julia arrays instead and allocates them. So does one that stores a vector in a field declared as a `Vector`. The same check reads the `@traceable` functions that the kernel calls.
+**An array in the method's storage is an `AbstractVector` and no `Vector`.** So ask about `AbstractVector`, `AbstractMatrix` or `eltype(x)`, which have the same answer there as in Julia. A kernel whose code compares a type with `Vector`, `Matrix` or `BitVector`, or `typeof(x)` with `typeof(y)`, or that has a `catch`, runs with Julia arrays instead and allocates them. So does one that stores a vector in a field declared as a `Vector`. The same check reads the `@traceable` functions without keyword arguments that the kernel calls by name.
 
-It does not read any other function. With `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, both without a mark, a kernel gets `kind(2 .* x) == 2` from the method and 1 in Julia. Write one method for `AbstractVector`, or mark both with `@traceable`.
+It does not read a function that is handed to another one, a kernel in the bound data, or any other function. With `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, both without a mark, a kernel gets `kind(2 .* x) == 2` from the method and 1 in Julia. Write one method for `AbstractVector`, or mark both with `@traceable`.
 
 For a vector of numbers in the method's storage, `list = [q, q]` keeps two names for the same vector. A write to `list[1][1]` also reaches `q[1]` and `list[2][1]`. The list, `sum(map(sum, [q, q]))` and `[k .* q for k in 1:n]` use that storage.
 

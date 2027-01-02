@@ -855,7 +855,7 @@ function _kernel_binding(@nospecialize(k), @nospecialize(original), known, retry
     parts = get(known, _keeps_parts, nothing)
     if form isa _DeviceKernel && parts !== nothing && !isempty(parts) && _keeps_parts(form, parts) &&
             !_collects_plain_data(k, get(known, _collects_plain_data, ()), known)
-        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state", true)
+        return ProceduresDevice.OnJulias(original, "a comprehension can keep parts of different vectors beside a step that can keep state")
     end
     form
 end
@@ -881,7 +881,7 @@ function ProceduresDevice.device_callee(c::KernelCallee, externals, calls, retry
     end
     # A mapped argument with unknown element type can hide a function.
     processor && !retry && any(types -> Any in types, ProceduresDevice._types_of(calls)) &&
-        return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state", true)
+        return ProceduresDevice.OnJulias(c.prepared, "an unknown argument can hold a function beside a step that can keep state")
     _device_binding(c, known, retry)
 end
 # A kernel whose joined lists, or parts of stored arrays, are copied, for a step that writes to its results.
