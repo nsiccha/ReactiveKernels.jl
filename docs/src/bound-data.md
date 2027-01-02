@@ -28,9 +28,9 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
-A `sum` over a `plate` computes equal bound rows once and multiplies by their
-number. Cells that mix small unsigned and negative integers can then give a
-wrong total, and so can a `broadcasted` method of your own that reorders rows.
+Return one number type from a `plate` cell whose results are summed, and keep
+the row order in broadcast methods of your own. Equal bound rows are computed
+once and counted, which can otherwise give a wrong sum without an error.
 
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches

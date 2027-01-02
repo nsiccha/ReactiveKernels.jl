@@ -373,8 +373,9 @@ function _cell_group_types(g::Graph, have::Vector{Value}, recipes::Vector{Recipe
     _plate_inferred_input_types(p; exemplar_types = exemplars)
 end
 
-# The type of a dotted call that stays lazy, whose rows read the corresponding
-# input rows. An overload that returns a finished array gives `Any`.
+# The type of a dotted call that stays lazy. Grouping assumes that its rows read
+# the corresponding input rows. An overload that returns a finished array gives
+# `Any`; one that returns a lazy broadcast in another row order is not noticed.
 function _cell_lazy_broadcast(f, types)
     BC = Base.Broadcast
     all(T -> isconcretetype(T) && T <: Union{_PartialPlateScalar,Vector,BC.Broadcasted}, types) ||
