@@ -30,6 +30,9 @@ are recorded in the git history only.
   negative number. Take the log from `x` there: `loglogistic.(x)`. Such a plate takes
   about half the time it took since 0.2.558. `log.(logistic.(x))` and `log.(p)` still
   read `x`.
+- After `p = logistic.(g.(y))`, `log.(p)` computes `g.(y)` again and so keeps its
+  digits. Where `p` is read too, `g` runs twice. With `x = g.(y)` and
+  `p = logistic.(x)` it runs once.
 - A number read from a new array no longer keeps the definitions made before a write
   into that array. After `x = 2 .* r; t = sum(x); e = exp.(r); x[1] = 3.0`, `log.(e)` is
   computed as written: `Inf` where `r` is above about 709 and `-Inf` below about -745.
