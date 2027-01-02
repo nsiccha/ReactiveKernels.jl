@@ -372,7 +372,7 @@ function _take_if_parts!(x::_BlockParts, ex, data, used::Bool)
         push!(arms, _take_arm_parts!(x, arm, copy(data), used))
         known === nothing || pop!(x.above)
     end
-    if source isa Expr && known in x.needed
+    if source isa Expr && known isa Symbol && known in x.needed
         condition = known
         union!(x.needed, first.(x.conditions[known]))
     elseif known !== nothing && source isa Expr && length(x.nodes) > count
@@ -398,7 +398,7 @@ function _data_condition(x::_BlockParts, test, condition, data)
         Meta.isexpr(test, (:call, :ref, :., Symbol("'"), :comparison, :&&, :||)) && _data_alone(x, test, data)
     alone || return nothing
     source = _expression_of(_kernel_branch_unwrap(condition), data)
-    source isa Expr || source in x.names ? source : nothing
+    source isa Expr || _symbol_in(source, x.names) ? source : nothing
 end
 _is_statement(ex) = Meta.isexpr(ex, (:block, :(=), :let, :for, :while, :if, :local)) ||
     ex isa Expr && (_write_updating(ex.head) || _write_dotted(ex.head))
@@ -475,7 +475,9 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused; bound_ar
     memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), _items(r.inputs))
     fixed = Set{Symbol}()
     assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
-    count, refused = length(names), Set{Any}(refused)
+    # A scan can supply a Set with unknown element type. Copy it at run time so
+    # additions to iterate(::KeySet) cannot invalidate the whole binding pass.
+    count, refused = length(names), _runtime_call(Set{Any}, refused)::Set{Any}
     while true
         x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
             Dict{_ExactSource,Vector{Symbol}}(), bound_arms, _DataConditions(), Dict{Symbol,_DataConditions}(), Set{Symbol}(),
