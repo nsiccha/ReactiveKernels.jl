@@ -1,16 +1,12 @@
 # Inputs stay as they are
 
-With the [author's responsibilities](#Responsibilities-of-the-author) met, a
-prepared native kernel leaves its input arrays unchanged, including bound data.
-`@kernel` refuses a statement that
-[spells out such a write](index.md#A-statement-writes-only-into-its-own-arrays).
-It does not see a write inside a function that the statement calls: in a
-`@traceable` helper, also through the helpers and kernels this calls, or into a
-later argument of a function whose name ends in `!`. When the kernel is prepared,
-such a call gets a copy of that argument. So does one in the default of a kernel's
-argument, `k(x, s = raise_first(x, 1.0))`, and one in a `Recipe` built by hand.
-The caller's array and every other statement keep the value, so the order of
-the statements does not change a result.
+A kernel is a formula. A call of it leaves its input arrays unchanged, including
+bound data, and no statement changes what another one reads. `@kernel` refuses a
+statement that
+[spells out a write](index.md#A-statement-writes-only-into-its-own-arrays) into
+such an array. Preparation then looks into the functions that the statement calls,
+and refuses a call that writes into what the kernel was given or into what another
+statement computes:
 
 ```@example inputs
 using ReactiveKernels
@@ -20,30 +16,48 @@ using ReactiveKernels
 end
 @kernel raised(x::Vector{Float64}) = begin
     after::Float64 = raise_first(x, 100.0)
+    return after
+end
+try
+    prepare(raised)
+catch err
+    print(err.msg)
+end
+```
+
+A call may write into an array that is made in the same statement. Pass a copy, or
+a new array to fill:
+
+```@example inputs
+@kernel raised_copy(x::Vector{Float64}) = begin
+    after::Float64 = raise_first(copy(x), 100.0)
     before::Float64 = sum(x)
     return before, after
 end
 values = [3.0, 1.0, 2.0]
-totals = prepare(raised)(values)
+totals = prepare(raised_copy)(values)
 @assert totals == (6.0, 106.0) && values == [3.0, 1.0, 2.0]
 (; totals, values)
 ```
 
+`mul!(zeros(n), A, q)` and `sort!(copy(x))` are calls of this kind too. In a `plate`
+or `scan`, `raise_first(copy(xs), v)` gives every cell a copy of its own.
+
+Preparation finds a write
+
+- in a `@traceable` function, also through the functions and kernels it calls,
+- of one of Julia's own functions, such as `sort!`, and
+- into the first argument of any other function whose name ends in `!`.
+
+If such a function has no `@traceable` source, it may write into a later argument as
+well. ReactiveKernels cannot tell, so the call gets a copy of that argument. Mark the
+function `@traceable` to avoid the copy.
+
 This holds for `prepare`, `prepare_nonallocating`, `prepare_batched`, reactive
-state, derivative rules, an endpoint called on an object's value
-(`law.cdf(x)`), procedures (also on a device) and the modules of `js_source`.
-`cpp_source` copies an array that another statement computes, and any array in a
-plate. It refuses such a call on an input elsewhere. `jax_source` refuses a call
-where it cannot give this result.
-
-Only a kernel with such a call pays for the copy, and `prepare_nonallocating`
-keeps its storage between calls. It cannot keep that of an array of arrays, or of
-one whose length the call changes. An array that a statement makes for this one
-call is not copied again. In a plate or scan, each cell gets the array as it was.
-
-This includes a `plate` in a branch, loop or local function. For example, when
-three cells call `raise_first(values, v)` for `v` in `[1, 10, 100]`, the sums are
-`[7, 16, 106]`. Each cell starts with the same three values.
+state, derivative rules, `js_source` and `cpp_source`. In the step of a `scan` and in
+the default of an argument, `k(x, s = raise_first(x, 1.0))`, the call is refused where
+the kernel is defined.
+`jax_source` refuses a call that it cannot translate.
 
 ## Arrays returned to the caller
 
@@ -78,6 +92,16 @@ Copy an array before writing to it or passing it back as an input.
   its arguments: ReactiveKernels does not look into it. The same goes for a C
   function, and for a function that arrives in an input whose type does not name
   it, such as an entry of a `Vector{Function}`.
+- Preparation does not look into a constructor, or into a method that you add to one
+  of Julia's functions, even if it is marked `@traceable`. Neither may write into an
+  array that the kernel was given.
+- It does not check writes into an array given by `KernelSpec(...; bindings)`, or writes
+  by a function that is an input of the kernel and is called in a branch inside a
+  `plate`. Leave these out too.
+- It also does not find a `@traceable` function that writes if it is passed with `...`,
+  made inside a keyword argument, wrapped in more than four functions, or held in an
+  object whose type says only `Function`. Such a function must not write into its
+  arguments.
 - If ReactiveKernels cannot inspect a helper, you are also responsible for
   writes through its result. A helper can **return** an input or a view of
   it without writing anything. For `g(x) = x`, the check can miss that
@@ -96,8 +120,8 @@ Copy an array before writing to it or passing it back as an input.
   behaviour of other Julia code.
 - A mutable object that is no array, such as a random number generator, is
   passed as it is, and a call can change its state.
-- A kernel reads its helpers when it is prepared. If you redefine one so that it
-  writes into its argument, prepare the kernel again. For the default of an
-  argument, it reads them when it is defined.
+- A kernel reads its helpers when it is prepared, and those in the default of an
+  argument when it is defined. If you redefine one so that it writes into its
+  argument, a kernel prepared before does not notice.
 
 To fill an array of your own, use [`prepare_into`](@ref).

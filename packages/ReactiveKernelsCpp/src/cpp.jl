@@ -5673,7 +5673,7 @@ function _cpp_translated(p::Plan, types, name, runtime, gradient; entry)
     input_types = types === nothing ? Any[_export_type(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, _export_type(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
-    # A call that writes into an array of another statement gets a copy, as in
+    # Refuses a call that writes into an array of another statement, as in
     # Julia. A write into an input is refused where it is translated.
     p = _owned_inputs(p; have_types = input_types, inputs = false)
     p = _hoist_plan_plates(p, input_types;

@@ -4696,7 +4696,7 @@ Emission.emission(::JSTarget, ::typeof(js_source), p::Plan; types = nothing, nam
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
-    # A called function that writes its argument gets a copy, as in Julia.
+    # Refuses a called function that writes into its argument, as in Julia.
     p = _owned_inputs(p; have_types = argtypes)
     p = _hoist_plan_plates(p, argtypes)
     mod = _JsModule()

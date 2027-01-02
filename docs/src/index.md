@@ -61,12 +61,12 @@ A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
 or a call `f!(a, …)`, on any path through the statement. The check reads the
 statement and does not run it. It misses some writes: above all those of a
 function whose name does not end in `!`, those of a function `f!` of yours into
-a later argument, and those through a wrapper or container it does not know. A
-prepared native kernel [gives such a call a copy](inputs.md) where the function is
-`@traceable` or named with a `!`. Any other function that writes into its argument
-can still give a wrong number. The check also refuses some correct statements,
-above all a call `f!(x, a)` that only reads `x`. Put that call into a function
-whose name has no `!`.
+a later argument, and those through a wrapper or container it does not know.
+Preparation looks further and [refuses a call](inputs.md) in which it finds a write.
+A function without `@traceable` that writes into its argument and has no `!` in its
+name can still give a wrong number. The check also refuses some correct statements,
+above all a call `f!(x, a)` that only reads `x`. Mark `f!` `@traceable` and call it in
+a function whose name has no `!`.
 
 The check follows tuple assignments, arguments passed with `...` and names
 reassigned by a local function. For some calls the result depends on the

@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.560
+
+- **Breaking:** a kernel is refused when it is prepared if a function that it calls writes into an
+  array that the kernel was given, or that another statement computes. Since 0.2.362 such a call
+  worked on a copy. The error names the call and the array, and shows the call with a copy:
+  `bump(x, 1.0)` becomes `bump(copy(x), 1.0)`. In the step of a `scan`, in the default of an argument
+  and in a `plate` inside a branch, the kernel is refused where it is defined.
+  This holds for native kernels, `js_source` and `cpp_source`. Procedures keep their copies.
+- Still allowed: a call that writes into an array made for it, such as `mul!(zeros(n), A, q)`,
+  `sort!(copy(x))`, or `bump(copy(xs), v)` in the row of a `plate`. So is a call that changes the
+  state of an object that is no array, such as a random number generator.
+- Found is a write in a `@traceable` function, by one of Julia's own functions, and into an array
+  that is the first argument of a function `f!`. The later arguments of an `f!` without a recorded
+  source still get a copy, since nothing says whether it writes into them.
+  [Inputs stay as they are](../../docs/src/inputs.md) lists what is not found.
+
 ## 0.2.558
 
 - For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
