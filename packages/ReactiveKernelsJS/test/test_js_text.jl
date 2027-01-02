@@ -22,10 +22,23 @@ using Test
 end
 @traceable js_text_kind(text) = startswith(text, "every ") ? "repeated" : occursin(" to ", text) ? "range" :
     endswith(text, '%') || text == "all" ? "share" : "other"
+# The same test, with a value that may still be `nothing` where it is used.
+@traceable function js_text_total(text)
+    total = 0.0
+    for item in split(text, [',', ';'])
+        x = tryparse(Float64, item)
+        item != "-" && (x === nothing || x > 0) || continue
+        total += x
+    end
+    total
+end
 @traceable js_text_count(words, word) = count(==(word), words)
 
 @kernel js_text_list(text::String) = begin
     numbers = js_text_numbers(text)
+end
+@kernel js_text_sum(text::String) = begin
+    total = js_text_total(text)
 end
 @kernel js_text_parts(text::String, n::Int) = begin
     parts = split(text, ", "; limit = n)
@@ -80,7 +93,8 @@ function js_text_check(kernel, want, calls)
             e
         end
         if expected isa Exception
-            @test (call, result.error, result.message) == (call, string(nameof(typeof(expected))), expected.msg)
+            @test (call, result.error) == (call, string(nameof(typeof(expected))))
+            expected isa MethodError || @test (call, result.message) == (call, expected.msg)
         else
             @test result.error === nothing
             @test isequal((call, result.value), (call, expected))
@@ -92,6 +106,7 @@ end
     @testset "a list of numbers" begin
         js_text_check(js_text_list, :numbers, [(t,) for t in
             ("1, 2.5,, 4", "", " 3e1 ,.5", "1,x", "1,-2", "inf", "1e400", "4\ua0")])
+        js_text_check(js_text_sum, :total, [(t,) for t in ("1,2;-", "-3,4", "1,x")])
     end
     @testset "parts of a text" begin
         js_text_check(js_text_parts, (:parts, :words, :filled, :lengths, :kind, :trimmed), [(t, n) for t in
@@ -110,7 +125,7 @@ end
         js_text_check(js_text_constant, :text, [(1.0,), (-1.0,)])
     end
     @testset "a bound text" begin
-        native = prepare(js_text_parts; have = (:n,), want = :parts, bound = (; text = "a, b, c"))
+        native = prepare(js_text_parts; have = (:text, :n), want = :parts, bound = (; text = "a, b, c"))
         source = js_source(native; name = :f)
         @test occursin("const _rk_bound_text = \"a, b, c\";", source)
         if ReactiveKernelsJS.default_node() !== nothing

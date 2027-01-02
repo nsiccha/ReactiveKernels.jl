@@ -31,5 +31,4 @@ JavaScript counts and orders other units than Julia.
 ## Rounding to digits
 
 `round`, `floor`, `ceil` and `trunc` take `digits` or `sigdigits` and compute
-Julia's steps, ties included. With `sigdigits`, a number within a few rounding
-errors of a power of ten can keep one digit more or fewer than in Julia.
+Julia's steps, ties included.

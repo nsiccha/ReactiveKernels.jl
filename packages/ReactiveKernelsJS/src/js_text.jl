@@ -20,12 +20,13 @@ function _js_text_or_character(v)
 end
 
 # The test of one character that a delimiter or the characters to strip stand for: `isspace`, a
-# character or a tuple of them. The runtime reads a text by UTF-16 unit, which a character above
+# character or several in a tuple or a vector. The runtime reads a text by UTF-16 unit, which a character above
 # U+FFFF does not fit.
 function _js_character_test(ir::_JsIR, v)
     mod = ir.fn.mod
     v isa _JsVal && v.static && v.value === isspace && return _js_rt(_js_use!(mod, :_rk_isspace), Function; ref = true)
-    characters = v isa _JsTuple ? v.items : v isa _JsVal && v.static ? map(_js_static, v.value isa Tuple ? v.value : (v.value,)) : ()
+    characters = v isa _JsTuple ? v.items : v isa _JsVal && v.static ?
+        map(_js_static, v.value isa Union{Tuple,Vector{Char}} ? v.value : (v.value,)) : ()
     !isempty(characters) && all(c -> c isa _JsVal && c.static && c.value isa Char && isvalid(c.value) &&
                                      c.value <= '\uffff', characters) || return nothing
     _js_fcall(ir, _js_use!(mod, :_rk_any_of), Any[_js_static(join(c.value for c in characters))], Function)
@@ -94,10 +95,14 @@ _js_text_call(ir::_JsIR, ::typeof(startswith), args, T) =
 _js_text_call(ir::_JsIR, ::typeof(endswith), args, T) =
     length(args) == 2 ? _js_text_method(ir, args[1], "endsWith", args[2], T) : nothing
 
-function _js_text_call(ir::_JsIR, f::Union{typeof(==),typeof(!=),typeof(isequal)}, args, T)
-    length(args) == 2 && all(_js_istext, args) || return nothing
-    _js_infix(ir, f === (!=) ? "!==" : "===", _JS_EQ, args[1], args[2], Bool)
+# (`===` of a `SubString` also compares where it lies in its text, which a module does not know)
+function _js_text_call(ir::_JsIR, f::Union{typeof(==),typeof(!=),typeof(isequal),typeof(===),typeof(!==)}, args, T)
+    length(args) == 2 && all(f in (===, !==) ? a -> _js_type(a) === String : _js_istext, args) || return nothing
+    _js_infix(ir, f in (!=, !==) ? "!==" : "===", _JS_EQ, args[1], args[2], Bool)
 end
+# `[',', ';']`, the characters to split at or to strip
+_js_text_call(ir::_JsIR, ::typeof(Base.vect), args, T) =
+    !isempty(args) && all(a -> a isa _JsVal && a.static && a.value isa Char, args) ? _js_static(Char[a.value for a in args]) : nothing
 _js_text_call(ir::_JsIR, ::typeof(isempty), args, T) =
     length(args) == 1 && _js_istext(args[1]) ? _js_infix(ir, "===", _JS_EQ, args[1], _js_static(""), Bool) : nothing
 _js_text_call(ir::_JsIR, ::typeof(length), args, T) =
@@ -278,16 +283,17 @@ function _rk_round_digits(x, digits, rounding) {
 }""", Symbol[]),
     # Julia counts the digits before the point with `floor(log10(abs(x)))`. Just below a power of ten
     # the logarithm rounds to that power's, so one digit more is counted. `Math.log10` rounds
-    # elsewhere, so the distance to the power decides. An `Int64` is counted exactly.
+    # elsewhere, so the distance to the power, from 21 exact digits, decides. An `Int64` is counted
+    # exactly.
     :_rk_round_sigdigits => (raw"""
 function _rk_round_sigdigits(x, sigdigits, rounding, integer) {
   if (!Number.isFinite(x)) return x;
   let digits = 0;
   if (x !== 0) {
-    const size = Math.abs(x);
-    digits = Number(size.toExponential(20).split("e")[1]) + 1;
-    const power = Number("1e" + digits);
-    if (!integer && digits > -310 && digits - (power - size) / power / Math.LN10 === digits) digits++;
+    const [leading, exponent] = Math.abs(x).toExponential(20).split("e");
+    digits = Number(exponent) + 1;
+    const below = Number(10n ** 21n - BigInt(leading.replace(".", ""))) / 1e21;
+    if (!integer && digits - below / Math.LN10 === digits) digits++;
   }
   return _rk_round_digits(x, sigdigits - digits, rounding);
 }""", [:_rk_round_digits])))

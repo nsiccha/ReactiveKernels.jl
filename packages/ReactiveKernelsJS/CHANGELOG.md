@@ -9,8 +9,10 @@
   `"1, 2.5, 4"` is written once. Positions in a text, a `Regex` and the order of two texts do not
   translate.
 - `round`, `floor`, `ceil` and `trunc` translate with `digits` or `sigdigits`. They compute Julia's
-  steps, so ties and results such as `round(2.675; digits = 2)` agree. With `sigdigits`, a number
-  within a few rounding errors of a power of ten can keep one digit more or fewer than in Julia.
+  steps, so ties and results such as `round(2.675; digits = 2)` agree.
+- After a test such as `x !== nothing && x > 0 || throw(…)`, a module can use `x`, which Julia still
+  types as `Union{Nothing, Float64}` there. A call that has no method for `nothing` checks it and
+  raises the `MethodError`. Before, `js_source` refused the call.
 - **Fixed:** a text in a module with a control character, such as an escape or a bell, was another
   text in JavaScript or stopped the module from loading.
 

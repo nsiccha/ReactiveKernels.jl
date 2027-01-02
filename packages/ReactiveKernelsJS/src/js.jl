@@ -2481,6 +2481,8 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     end
     !(f isa Core.Builtin) && any(_js_isirrational, args) && return _js_irrational_call!(ir, f, args)
     !(f isa Core.Builtin) && _js_bool_operands(args) && return _js_bool_call!(ir, f, args)
+    v = _js_checked_operands!(ir, f, args, T)
+    v === nothing || return v
     if f === Core.kwcall && length(args) >= 2 && args[2] isa _JsVal && args[2].static
         types = join((_js_type(a) isa Type ? _js_type(a) : typeof(_js_type(a)) for a in args[3:end]), ", ")
         _js_error(mod, "`", args[2].value, "` with argument types (", types, ") and keywords `",
@@ -2488,6 +2490,26 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     end
     types = join((_js_type(a) isa Type ? _js_type(a) : typeof(_js_type(a)) for a in args), ", ")
     _js_error(mod, "`", f, "` with argument types (", types, ") has no JavaScript translation")
+end
+
+# After `x !== nothing && x > 0 || throw(…)`, Julia's types still say that `x` may be `nothing`. A
+# call that raises for `nothing` in its place reads `x` as the other type, once it is checked.
+function _js_checked_operands!(ir::_JsIR, f, args::Vector{Any}, T)
+    optional(a) = a isa _JsVal && !a.static && a.T isa Union && Nothing <: a.T && _js_runtime_type(Base.nonnothingtype(a.T))
+    raises(k) = Core.Compiler.return_type(f, Tuple{(j == k ? Nothing : _js_argtype(a) for (j, a) in enumerate(args))...}) === Union{}
+    which = findall(optional, args)
+    !isempty(which) && all(raises, which) || return nothing
+    _js_flush!(ir)
+    args = copy(args)
+    for k in which
+        x = _js_simple!(ir, args[k], "x")
+        _js_use!(ir.fn.mod, :JuliaError)
+        called = f === Core.kwcall && args[2] isa _JsVal ? args[2].value : f
+        _js_line!(ir.fn, "if (" * x.code * " === null) throw new JuliaError(\"MethodError\", " *
+                         _js_string_literal(string("no method of `", called, "` takes `nothing`")) * ");")
+        args[k] = _JsVal(x.code, Base.nonnothingtype(x.T), false, nothing, true, x.prec, x.ref, x.bigint, x.param)
+    end
+    _js_call!(ir, f, args, T)
 end
 
 # An irrational constant (`π`, `ℯ`, `IrrationalConstants.log2π`) is a value
@@ -2846,7 +2868,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)
-        (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isanyvector(l) || _js_isrange(l) ||
+        (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_istext_type(t) || _js_isanyvector(l) || _js_isrange(l) ||
                           t <: Ref)) ||
             _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation (scalars, vectors and ranges are supported)")
     end
