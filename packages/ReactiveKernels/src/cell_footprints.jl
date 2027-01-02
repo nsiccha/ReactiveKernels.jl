@@ -100,7 +100,7 @@ const _FOOTPRINT_SHAPE_CALLS = (Base.length, Base.size, Base.axes, Base.firstind
 # calls, so evaluating them with the source's index map gives the same indices.
 function _footprint_indices_free(access)
     source = Set{Symbol}((access.params[access.slot],))
-    all(ex -> _footprint_index_free(ex, source, access.params, access.mod),
+    _all_of(ex -> _footprint_index_free(ex, source, access.params, access.mod),
         access.native.args[3:end])
 end
 function _footprint_index_free(ex, source, params, mod)
@@ -108,11 +108,11 @@ function _footprint_index_free(ex, source, params, mod)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
     if ex.head === :call && !_native_callee_shadowed(ex.args[1], params) &&
-            any(f -> f === _cell_binding(ex.args[1], mod), _FOOTPRINT_SHAPE_CALLS)
-        return all(a -> a isa Symbol || _footprint_index_free(a, source, params, mod),
+            _any_of(f -> f === _cell_binding(ex.args[1], mod), _FOOTPRINT_SHAPE_CALLS)
+        return _all_of(a -> a isa Symbol || _footprint_index_free(a, source, params, mod),
                    ex.args[2:end])
     end
-    all(a -> _footprint_index_free(a, source, params, mod), ex.args)
+    _all_of(a -> _footprint_index_free(a, source, params, mod), ex.args)
 end
 
 # `ex` with each `end` and `begin` in the brackets of a named array spelled as
@@ -123,7 +123,8 @@ end
 function _footprint_spell_ends(ex, first = :begin, last = :end)
     ex === :begin && return first
     ex === :end && return last
-    ex isa Expr && ex.head !== :quote || return ex
+    ex isa Expr || return ex
+    ex.head === :quote && return ex
     ex.head === :ref && !isempty(ex.args) ||
         return Expr(ex.head, Any[_footprint_spell_ends(a, first, last) for a in ex.args]...)
     source, indices = ex.args[1], _slice(ex.args, 2:length(ex.args))
@@ -647,7 +648,7 @@ function _footprint_inner_gathers(r::Recipe, mapped_slots, dependent_slots;
     walk(native) && !isempty(found) ? found : nothing
 end
 _footprint_mentions(ex::Symbol, q) = ex === q
-_footprint_mentions(ex::Expr, q) = any(a -> _footprint_mentions(a, q), ex.args)
+_footprint_mentions(ex::Expr, q) = _any_of(a -> _footprint_mentions(a, q), ex.args)
 _footprint_mentions(ex, q) = false
 
 # Transfer reads of a view to its parent without materializing the parent.

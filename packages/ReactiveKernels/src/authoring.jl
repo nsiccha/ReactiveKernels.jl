@@ -1185,7 +1185,7 @@ function _kernel_port_decl(ex; typed::Bool = false)
         name isa Symbol && return name, ex.args[2]
     end
     throw(ArgumentError(
-        "kernel ports must be names or typed names such as x::Float64; got $(repr(ex))"))
+        "kernel ports must be names or typed names such as x::Float64; got $(_repr_of(ex))"))
 end
 
 function _kernel_bound_names!(names::Set{Symbol}, ex)
@@ -2030,9 +2030,10 @@ end
 # statement such as `result` as an input declaration, so make the do-block's
 # implicit result explicit before handing it to `_kernel_expand`.
 function _kernel_implicit_plate_result_body(body)
-    body isa Expr && body.head === :block || return body
-    result_index = findlast(
-        index -> !_kernel_is_line(body.args[index]), eachindex(body.args))
+    body isa Expr || return body
+    body.head === :block || return body
+    lines = body.args
+    result_index = findlast(index -> !_kernel_is_line(lines[index]), eachindex(lines))
     result_index === nothing && throw(ArgumentError(
         "plate do-block must produce a scalar result"))
     result = body.args[result_index]
@@ -2666,7 +2667,7 @@ end
 
 # A call as its author reads it, for a message: `f(a = b)`, `f(x; a = b)`.
 function _kernel_call_text(call::Expr)
-    call.head === :call || return string(Base.remove_linenums!(copy(call)))
+    call.head === :call || return _text_of(Base.remove_linenums!(copy(call)))
     callee = call.args[1]
     callee isa Union{GlobalRef,KernelSpec} && (callee = _kernel_inline_callee_name(callee))
     positional, keywords = Any[], Any[]
@@ -2677,7 +2678,7 @@ function _kernel_call_text(call::Expr)
     call = isempty(positional) && _all_of(k -> Meta.isexpr(k, :kw), keywords) || isempty(keywords) ?
         Expr(:call, callee, positional..., keywords...) :
         Expr(:call, callee, Expr(:parameters, keywords...), positional...)
-    string(Base.remove_linenums!(copy(call)))
+    _text_of(Base.remove_linenums!(copy(call)))
 end
 
 # The call that gives by position what `authored` gives by the names of
@@ -3014,7 +3015,7 @@ _kernel_inline_callee_name(callee::Symbol) = callee
 _kernel_inline_callee_name(callee::GlobalRef) = callee.name
 # A spliced kernel (`$child(x)`) has no name in the body.
 _kernel_inline_callee_name(callee::KernelSpec) = :kernel
-_kernel_inline_callee_name(callee) = Symbol(string(callee))
+_kernel_inline_callee_name(callee) = Symbol(_text_of(callee))
 
 # A composed graph called as a strict subexpression is lifted into its own
 # caller port. The port is named for the call under the assignment it occurs
@@ -3220,7 +3221,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                     for name in owner_formals
                         haskey(full, name) || throw(ArgumentError(
                             "unknown kernel object binding :$name for endpoint :$endpoint_name; " *
-                            "available graph ports: $(join(string.(available), ", "))"))
+                            "available graph ports: $(_join_text(available, ", "))"))
                     end
                     endpoint = _kernel_cached_object_extract!(endpoint_cache, object;
                         have = Tuple((owner_formals..., explicit...)),
@@ -3653,7 +3654,7 @@ function _kernel_mutating_callee(callee)
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
-    ex isa Expr && any(_kernel_reads_index_bound, ex.args)
+    ex isa Expr && _any_of(_kernel_reads_index_bound, ex.args)
 
 function _kernel_collect_symbols!(names::Set{Symbol}, ex)
     if ex isa Symbol
@@ -3747,8 +3748,8 @@ function _kernel_property_call(ex, mod, ports, unread)
     results === nothing && return Any[_kernel_property_statement(ex)]
     names = Any[name(t) for t in targets]
     missing_names = _unique(Any[n for n in names if !_symbol_in(n, results)])
-    isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
-        "`, but the kernel's results are `", join(results, "`, `"), "`")))
+    isempty(missing_names) || throw(ArgumentError(_text_of("@kernel: `", ex, "` reads `", _join_text(missing_names, "`, `"),
+        "`, but the kernel's results are `", _join_text(results, "`, `"), "`")))
     positions = Int[findfirst(result -> result === n, results)::Int for n in names]
     bound = Any[_kernel_gensym(n) for n in results[1:maximum(positions)]]
     for (k, t) in enumerate(targets)
@@ -4036,10 +4037,10 @@ function _kernel_plate_arm_value(ex, mod)
             arguments = ex.args[2:end]
             return _kernel_inline_signature_supported(child.call_signature) &&
                 length(arguments) == length(inputs(child)) &&
-                length(outputs(child)) == 1 && all(arg -> arg isa Symbol, arguments)
+                length(outputs(child)) == 1 && _all_of(arg -> arg isa Symbol, arguments)
         end
     end
-    all(arg -> _kernel_plate_arm_value(arg, mod), ex.args)
+    _all_of(arg -> _kernel_plate_arm_value(arg, mod), ex.args)
 end
 
 # A top-level arm with each computed argument of a call of a region-holding
@@ -4830,12 +4831,12 @@ function _kernel_fold_term_escapes(ex)
     if ex.head === :kw && length(ex.args) == 2
         return _kernel_fold_term_escapes(ex.args[2])
     elseif ex.head === :generator || ex.head === :filter
-        return any(ex.args) do arg
+        return _any_of(ex.args) do arg
             arg isa Expr && arg.head === :(=) && length(arg.args) == 2 ?
                 _kernel_fold_term_escapes(arg.args[2]) : _kernel_fold_term_escapes(arg)
         end
     end
-    any(_kernel_fold_term_escapes, ex.args)
+    _any_of(_kernel_fold_term_escapes, ex.args)
 end
 
 # A `let` whose header only binds names to plain values and whose body is a
@@ -4847,7 +4848,7 @@ function _kernel_fold_plain_let(ex::Expr)
     length(ex.args) == 2 || return false
     bindings = ex.args[1]
     list = Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings]
-    all(binding -> Meta.isexpr(binding, :(=)) && length(binding.args) == 2 &&
+    _all_of(binding -> Meta.isexpr(binding, :(=)) && length(binding.args) == 2 &&
                    binding.args[1] isa Symbol &&
                    !_kernel_fold_term_escapes(binding.args[2]), list) &&
         !_kernel_fold_term_escapes(ex.args[2])
@@ -4956,7 +4957,7 @@ function _traceable_definition(def, mod::Module)
     usage = "`@traceable f(args...) = body` or `@traceable function f(args...) ... end`"
     def = _traceable_hinted_definition(def)
     def isa Expr && def.head in (:(=), :function) && length(def.args) == 2 ||
-        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
+        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(_text_of(def))`."))
     signature, body = def.args
     wheres = Any[]
     while signature isa Expr && signature.head === :where
@@ -4967,10 +4968,10 @@ function _traceable_definition(def, mod::Module)
     signature isa Expr && signature.head === :(::) && length(signature.args) == 2 &&
         ((signature, result) = signature.args)
     signature isa Expr && signature.head === :call && !isempty(signature.args) ||
-        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
+        throw(ArgumentError("@traceable expects a method definition, $usage; got `$(_text_of(def))`."))
     callee = signature.args[1]
     callee isa Symbol || (callee isa Expr && callee.head === :.) || throw(ArgumentError(
-        "@traceable defines a method of a named function; got the callee `$(callee)`."))
+        "@traceable defines a method of a named function; got the callee `$(_text_of(callee))`."))
     if callee isa Symbol && isdefined(mod, callee) && getglobal(mod, callee) isa Function
         owner = parentmodule(getglobal(mod, callee))
         _module_root(owner) in (Base, Core, @__MODULE__) && throw(ArgumentError(
@@ -5001,7 +5002,7 @@ function _traceable_definition(def, mod::Module)
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, result, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
-    result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
+    result === nothing || _any_of(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
     # The records do not say that a call converts its result to a declared type.
     result === nothing && append!(source, _traceable_default_methods(callee, formals, wheres, sourcebody, mod))
@@ -5114,7 +5115,7 @@ _traceable_default_source(@nospecialize(args...)) = nothing
 # record that a package writes itself, for `Val{:writes}`, can leave them out.
 function _traceable_form end
 function _traceable_form_method(callee, formals, wheres, body, mod, source)
-    isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
+    isempty(source) || _any_of(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
     signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
         Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
         Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))
@@ -5126,7 +5127,7 @@ end
 # `where` parameter hides the variable of its name.
 function _traceable_captures(formals, wheres, body, mod)
     names = _nonalloc_mentions!(Set{Symbol}(), body)
-    foreach(formal -> _nonalloc_mentions!(names, formal), formals)
+    _each(formal -> _nonalloc_mentions!(names, formal), formals)
     # The code of a macro may have names that its call does not show. A macro that fails
     # does so in the definition itself, where Julia reports it.
     for part in (body, formals...)
@@ -5402,7 +5403,7 @@ end
 function _traceable_has_return(ex)
     ex isa Expr || return false
     ex.head in (:->, :function, :quote, :inert) && return false
-    ex.head === :return || any(_traceable_has_return, ex.args)
+    ex.head === :return || _any_of(_traceable_has_return, ex.args)
 end
 
 function _traceable_return_continuation(ex, tail, signature, owner)
@@ -5431,9 +5432,9 @@ function _traceable_no_return(ex, signature, owner = "@traceable")
     ex isa Expr || return ex
     ex.head in (:->, :function, :quote, :inert) && return ex
     ex.head === :return && throw(ArgumentError(
-        "$owner cannot normalize this nested `return` in `$(signature)`; " *
+        "$owner cannot normalize this nested `return` in `$(_text_of(signature))`; " *
         "body-level early returns are supported, but returns crossing loops or other expression scopes are not."))
-    foreach(arg -> _traceable_no_return(arg, signature, owner), ex.args)
+    _each(arg -> _traceable_no_return(arg, signature, owner), ex.args)
     ex
 end
 
@@ -5769,7 +5770,7 @@ _exact_equal(x, y) = _exact_equal(===, x, y)
 # The same with `leaf` for what stands in the tree.
 _exact_equal(leaf::F, x::Expr, y::Expr) where {F} = x.head === y.head &&
     length(x.args) == length(y.args) &&
-    all(i -> _exact_equal(leaf, x.args[i], y.args[i]), eachindex(x.args))
+    _all_of(i -> _exact_equal(leaf, x.args[i], y.args[i]), eachindex(x.args))
 _exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf, x.value, y.value)
 _exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
 
@@ -5800,7 +5801,7 @@ function _exact_unique(same::F, sources::Vector{T}) where {F,T}
     kept
 end
 
-_has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
+_has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || _any_of(_has_macrocall, ex.args))
 
 # `(; a, b) = x` binds `a = x.a` and `b = x.b`, evaluating `x` once, and its
 # value is `x`. A target may declare a type: `(; a::T) = x`. Julia's macro
@@ -5826,7 +5827,7 @@ _property_reads(lhs, slot) = Any[Expr(:(=), t, Expr(:., slot, QuoteNode(t isa Sy
                                  for t in _property_targets(lhs)]
 _property_names(lhs) = Set{Symbol}(t isa Symbol ? t : t.args[1] for t in _property_targets(lhs))
 _destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (_property_binding(ex) || any(_destructures_properties, ex.args))
+    (_property_binding(ex) || _any_of(_destructures_properties, ex.args))
 
 # The statements of `(; a, b) = x`, the last one its value.
 function _property_statements(ex)
@@ -5908,7 +5909,7 @@ end
 _slurps(lhs) = Meta.isexpr(lhs, :tuple) && _any_of(t -> Meta.isexpr(t, :..., 1) || _slurps(t), lhs.args)
 _slurping_binding(ex) = Meta.isexpr(ex, :(=), 2) && _slurps(ex.args[1])
 _has_slurping(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (_slurping_binding(ex) || any(_has_slurping, ex.args))
+    (_slurping_binding(ex) || _any_of(_has_slurping, ex.args))
 
 # The statements of `lhs = value` for a slurping `lhs` and the name `value`. From
 # the first target that slurps, each takes its value from a local, in order: a
@@ -5928,7 +5929,11 @@ function _slurping_statements(lhs, value::Symbol)
         _slurps(target) ? append!(later, _slurping_statements(target, slot)) :
             push!(later, Expr(:(=), target, slot))
     end
-    Any[locals; Expr(:(=), Expr(:tuple, targets...), value); later]
+    # Pushed: `Any[a; b; c]` of an `Expr` and lists reaches Base's `cat`, which
+    # asks for `axes`, and SparseArrays adds a method for them. Julia 1.12 then
+    # drops the stored code of every caller, the whole lowering with it.
+    push!(locals, Expr(:(=), Expr(:tuple, targets...), value))
+    return _push_each!(locals, later)
 end
 # The names that a loop, a `let` or `local` declares for `lhs`: Julia declares
 # no slurped name. Such a name is the enclosing scope's where that has one. A
@@ -6290,7 +6295,7 @@ function _kernel_source_native_scope(ex)
         end
         signature isa Expr && signature.head === :call && return true
     end
-    any(_kernel_source_native_scope, ex.args)
+    _any_of(_kernel_source_native_scope, ex.args)
 end
 
 # Only a stable callable binding establishes the same lowered call across
@@ -6460,7 +6465,7 @@ end
 
 # A tree of calls and qualified names has no local bindings or control flow.
 _kernel_call_tree(x) = !(x isa Expr) ||
-    (x.head in (:call, :.) && all(_kernel_call_tree, x.args))
+    (x.head in (:call, :.) && _all_of(_kernel_call_tree, x.args))
 
 # One part of a branch recipe as a construction expression, plus the recipe
 # arguments it consumes: a leaf is a closure over its own free ports (in
@@ -6747,7 +6752,7 @@ function _kernel_split_unique!(seen::Base.IdSet{Any}, ex)
     ex isa Expr || return true
     ex in seen && return false
     push!(seen, ex)
-    all(arg -> _kernel_split_unique!(seen, arg), ex.args)
+    _all_of(arg -> _kernel_split_unique!(seen, arg), ex.args)
 end
 
 _cell_sum_source(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
@@ -7002,7 +7007,7 @@ function _kernel_fold_arithmetic(ex::Expr, mod::Module, known::Set{Symbol})
     end
     operands = ex.head === :ref ? ex.args :
                ex.head === :call ? ex.args[2:end] : return false
-    any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...), operands) &&
+    _any_of(arg -> arg isa Expr && arg.head in (:parameters, :kw, :...), operands) &&
         return false
     if ex.head === :call
         callee = ex.args[1]
@@ -7012,10 +7017,10 @@ function _kernel_fold_arithmetic(ex::Expr, mod::Module, known::Set{Symbol})
             length(operands) == 2 && operands[2] isa Int && -2 <= operands[2] <= 3 ||
                 return false
         else
-            any(g -> f === g, _KERNEL_FOLD_ARITHMETIC) || return false
+            _any_of(g -> f === g, _KERNEL_FOLD_ARITHMETIC) || return false
         end
     end
-    all(arg -> _kernel_fold_arithmetic(arg, mod, known), operands)
+    _all_of(arg -> _kernel_fold_arithmetic(arg, mod, known), operands)
 end
 
 # The first `get(A, K, D)` call of Base's `get` in `term` that every evaluation
@@ -7045,7 +7050,7 @@ _kernel_is_base_get(callee, mod::Module) =
 
 _kernel_mentions(ex, name::Symbol) = ex === name ||
     (ex isa Expr && !(ex.head in (:quote, :inert)) &&
-     any(arg -> _kernel_mentions(arg, name), ex.args))
+     _any_of(arg -> _kernel_mentions(arg, name), ex.args))
 
 function _kernel_replace_at(ex, path::Tuple, replacement)
     isempty(path) && return replacement
@@ -7068,7 +7073,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     args = rhs.args[2:end]
     length(args) == length(explicit) || throw(ArgumentError(
         "endpoint application expects $(length(explicit)) explicit argument(s) " *
-        "($(join(string.(explicit), ", "))), got $(length(args))"))
+        "($(_join_text(explicit, ", "))), got $(length(args))"))
     _all_of(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
         "endpoint application arguments must be named caller ports"))
     for name in implicit
@@ -7094,7 +7099,7 @@ _kernel_is_node_macro(m) =
 _kernel_has_node_marker(x) =
     x isa Expr && (
         (x.head === :macrocall && !isempty(x.args) && _kernel_is_node_macro(x.args[1])) ||
-        any(_kernel_has_node_marker, x.args))
+        _any_of(_kernel_has_node_marker, x.args))
 
 # Resolve a callee/macro-head AST (`name`, `Mod.name`, `Mod.Sub.name`, or a `GlobalRef`) to its
 # BINDING VALUE in `mod`, or `nothing`. A qualified name resolves its owner first, at any depth.
@@ -8198,7 +8203,7 @@ function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::
     parsed_alike = VERSION >= v"1.14-"
     markers = length(body.args) - 1
     markers == 1 || (parsed_alike && markers == 2) || return body
-    all(_kernel_is_line, @view body.args[1:markers]) || return body
+    _all_of(_kernel_is_line, body.args[1:markers]) || return body
     result = last(body.args)
     # No value starts with `@recipe`, so a lone one stands in a `begin` block and is
     # a statement of the graph. A block can be the value: a definition built as an
@@ -9419,7 +9424,7 @@ and compute the new one from it.
 function Base.merge(base::KernelSpec, fragment::KernelSpec; boundary::Symbol = :base,
                     replace = ())
     boundary in (:base, :fragment) || throw(ArgumentError(
-        "kernel merge boundary must be :base or :fragment, got $(repr(boundary))"))
+        "kernel merge boundary must be :base or :fragment, got $(_repr_of(boundary))"))
     _kernel_merge((base, fragment), boundary === :base ? base : fragment, replace)
 end
 

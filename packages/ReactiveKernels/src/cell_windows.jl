@@ -1247,7 +1247,7 @@ function _cell_free_of(ex, params)
     ex isa Symbol && return !(ex in params)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
-    all(arg -> _cell_free_of(arg, params), ex.args)
+    _all_of(arg -> _cell_free_of(arg, params), ex.args)
 end
 
 # Every parameter read in `ex` (a plain expression), into `uses` as `role`.
@@ -1258,7 +1258,7 @@ function _cell_whole_uses!(uses, ex, position, role)
     end
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
-    all(arg -> _cell_whole_uses!(uses, arg, position, role), ex.args)
+    _all_of(arg -> _cell_whole_uses!(uses, arg, position, role), ex.args)
 end
 
 function _cell_form(r::Recipe; outlined::Bool = false)
@@ -2205,7 +2205,7 @@ end
 function _cell_capture_reader(inner::Plan, roots, atomic, cid;
         branch_read = nothing, guarded = false)
     ig = inner.graph
-    any(v -> canon_id(ig, v.id) == cid, inner.want) && return nothing
+    _any_of(v -> canon_id(ig, v.id) == cid, inner.want) && return nothing
     found = Tuple{Int,Int}[]
     root(params, recipe, name) = let j = findfirst(p -> p === name, params)
         j === nothing ? nothing : findfirst(==(canon_id(ig, recipe.inputs[j].id)), roots)
@@ -2225,7 +2225,7 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
         nested = _cell_capture_body(recipe.op, length(recipe.inputs))
         if nested !== nothing
             child, pairs, conditional = nested
-            all(s -> any(p -> last(p) == s, pairs), slots) || return nothing
+            _all_of(s -> _any_of(p -> last(p) == s, pairs), slots) || return nothing
             child_roots = Union{Nothing,ValueId}[nothing for _ in roots]
             for (j, s) in pairs
                 k = _cell_capture_root(inner, roots, recipe.inputs[s])
@@ -2290,9 +2290,9 @@ function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing,
     if read !== nothing && read[1] isa Symbol && _symbol_in(read[1], captured)
         index = read[2]
         name(x) = x isa Symbol && !_symbol_in(x, captured)
-        name(index) || Meta.isexpr(index, :ref, 2) && all(name, index.args) ||
+        name(index) || Meta.isexpr(index, :ref, 2) && _all_of(name, index.args) ||
             return false
-        all(arg -> _cell_colon(arg, mod) || arg isa Int, read[3:end]) || return false
+        _all_of(arg -> _cell_colon(arg, mod) || arg isa Int, read[3:end]) || return false
         guarded && tails === nothing && return false
         push!(reads, index)
         tails === nothing || push!(tails, guarded ?
@@ -2300,7 +2300,7 @@ function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing,
         return true
     end
     lazy = ex.head in (:if, :&&, :||)
-    all(i -> _cell_capture_reads!(reads, ex.args[i], captured, mod; tails,
+    _all_of(i -> _cell_capture_reads!(reads, ex.args[i], captured, mod; tails,
         guarded = guarded || ex.head === :comparison || (lazy && i > 1)), eachindex(ex.args))
 end
 
@@ -3330,12 +3330,12 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
         length(r.outputs) == 1 && cid(only(r.outputs)) in lifted && return true
         slots = findall(v -> cid(v) == id, r.inputs)
         if r.op isa _AuthoredPlateCellOp && r.op.rows
-            return all(>(1), slots)
+            return _all_of(>(1), slots)
         end
         length(r.outputs) == 1 && cid(only(r.outputs)) in cells.pushed || return false
         f = get(cells.forms, r.id, nothing)
         f !== nothing && _symbol_in(f.kind, (:pointwise, :rows)) &&
-            all(j -> f.roles[j] === :leaf, slots)
+            _all_of(j -> f.roles[j] === :leaf, slots)
     end
     for r in reverse(p.recipes)
         length(r.outputs) == 1 && !r.effectful || continue
@@ -3352,7 +3352,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 get(types, cid(first(r.inputs)), Any) <: Integer || continue
         end
         rs = get(readers, id, Recipe[])
-        !isempty(rs) && all(q -> accepts(q, id), rs) && push!(lifted, id)
+        !isempty(rs) && _all_of(q -> accepts(q, id), rs) && push!(lifted, id)
     end
     isempty(lifted) && return p
     g = _graph_copy(p.graph)

@@ -420,7 +420,7 @@ end
 
 function _diagnostic_join(f, items, label, summarized; limit = nothing, delim = "\n")
     if summarized === nothing
-        return join((f(item) for item in items), delim)
+        return _join_text(_vector(f, String, items), delim)
     end
     if limit === nothing
         lines, bytes = String[], 0
@@ -430,15 +430,16 @@ function _diagnostic_join(f, items, label, summarized; limit = nothing, delim = 
             bytes > _TYPE_STABILITY_WARNING_BYTES && break
             push!(lines, line)
         end
-        length(lines) == length(items) && return join(lines, delim)
+        length(lines) == length(items) && return _join_text(lines, delim)
         limit = 4
     end
-    length(items) <= limit && return join((f(item) for item in items), delim)
+    length(items) <= limit && return _join_text(_vector(f, String, items), delim)
     summarized[] = true
     head = limit ÷ 2
-    join(Any[_runtime_map(f, items[1:head])...,
-             "  … $(length(items) - limit) $label summarized …",
-             _runtime_map(f, items[end-(limit-head)+1:end])...], delim)
+    shown = _vector(f, String, items[1:head])
+    push!(shown, "  … $(length(items) - limit) $label summarized …")
+    append!(shown, _vector(f, String, items[end-(limit-head)+1:end]))
+    _join_text(shown, delim)
 end
 
 function _type_stability_warning(message, summarized)
@@ -552,8 +553,8 @@ _type_stability_choices(::Val{:unbound_names}) = (:warn, :error)
 function _type_stability_choice(setting::Val{S}, value) where {S}
     choices = _type_stability_choices(setting)
     value isa Symbol && value in choices && return value
-    throw(ArgumentError("`$S` must be one of $(join(repr.(choices), ", ")); " *
-                        "got $(repr(value))"))
+    throw(ArgumentError("`$S` must be one of $(_join_text(_vector(_repr_of, String, choices), ", ")); " *
+                        "got $(_repr_of(value))"))
 end
 
 # The project's preferences (`[ReactiveKernels] type_stability = "error"` in its
@@ -580,7 +581,7 @@ function _type_stability_preference(setting::Val{S}) where {S}
         value = _load_preference(string(S), first(choices))
         value in choices || throw(ArgumentError(
             "the ReactiveKernels preference `$S` must be one of " *
-            "$(join(repr.(choices), ", ")); got $(repr(value))"))
+            "$(_join_text(_vector(_repr_of, String, choices), ", ")); got $(repr(value))"))
         Symbol(value)
     end
 end
@@ -780,14 +781,14 @@ function _code_calls_text(calls; summarized = nothing, detail_limit = 512,
     isempty(calls) && return ""
     text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     lines = _diagnostic_join(calls, "calls", summarized; limit = item_limit) do call
-        join(["  - in $(text(lowercasefirst(_code_method_description(call.method)))): " *
-              "`$(text(call.statement))`";
-              _code_call_values(call; summarized, detail_limit, item_limit);
-              isempty(call.arguments) ? String[] :
-                  ["      called with `$(text(call.arguments))`"];
-              isempty(call.location) ? String[] :
-                  [_diagnostic_join(frame -> "      at $(text(frame))", call.location,
-                                    "source frames", summarized; limit = item_limit)]], "\n")
+        shown = String["  - in $(text(lowercasefirst(_code_method_description(call.method)))): " *
+                       "`$(text(call.statement))`"]
+        _push_each!(shown, _code_call_values(call; summarized, detail_limit, item_limit))
+        isempty(call.arguments) || push!(shown, "      called with `$(text(call.arguments))`")
+        isempty(call.location) ||
+            push!(shown, _diagnostic_join(frame -> "      at $(text(frame))", call.location,
+                                          "source frames", summarized; limit = item_limit))
+        join(shown, "\n")
     end
     "\nThe prepared program reaches it through these calls, outermost first:\n" *
     lines
@@ -801,10 +802,10 @@ function _code_finding_message(method::String, found; summarized = nothing,
     lines = _diagnostic_join(shown, "findings", summarized; limit = item_limit) do f
         what = f.kind === :dynamic ? "is a call dispatched at run time" :
             "infers `$(text(f.type))`"
-        join(["  - %$(f.index) $what: `$(text(f.statement))`";
-              isempty(f.location) ? String[] :
-                  [_diagnostic_join(frame -> "      at $(text(frame))", f.location,
-                                    "source frames", summarized; limit = item_limit)]], "\n")
+        line = "  - %$(f.index) $what: `$(text(f.statement))`"
+        isempty(f.location) ? line :
+            line * "\n" * _diagnostic_join(frame -> "      at $(text(frame))", f.location,
+                                          "source frames", summarized; limit = item_limit)
     end
     following = length(found) - length(shown)
     follow = following == 1 ? "1 further value follows" :

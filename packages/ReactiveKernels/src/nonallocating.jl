@@ -2723,7 +2723,7 @@ function _traced_update_locals(statements, bindings, target, beside)
         # generator's by its clause.
         Meta.isexpr(ex, :for, 2) && return scan(ex.args[2])
         ex.head in (:generator, :filter) &&
-            return all(a -> Meta.isexpr(a, :(=), 2) ? scan(a.args[2]) : scan(a), ex.args)
+            return _all_of(a -> Meta.isexpr(a, :(=), 2) ? scan(a.args[2]) : scan(a), ex.args)
         if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && length(ex.args) == 2
             lhs = first(ex.args)
             assigned = lhs isa Symbol ? (lhs,) :
@@ -2735,9 +2735,9 @@ function _traced_update_locals(statements, bindings, target, beside)
             end
             return scan(ex.args[2])
         end
-        all(scan, ex.args)
+        _all_of(scan, ex.args)
     end
-    all(scan, statements) || return nothing
+    _all_of(scan, statements) || return nothing
     isempty(names) && return names
     # Whether each of `names` in `ex` is one of the scope it stands in, or of a scope around
     # that, whose names are `known`.
@@ -2758,13 +2758,13 @@ function _traced_update_locals(statements, bindings, target, beside)
         elseif _symbol_in(ex.head, (:for, :while, :generator))
             filters = ex.head === :generator ?
                 Any[spec.args[1] for spec in ex.args[2:end] if Meta.isexpr(spec, :filter)] : Any[]
-            return all(a -> settled(a, known), _body_outer_parts(ex)) && all(within, filters) &&
+            return _all_of(a -> settled(a, known), _body_outer_parts(ex)) && _all_of(within, filters) &&
                 within(ex.args[ex.head === :generator ? 1 : 2])
         end
-        all(a -> settled(a, known), ex.args)
+        _all_of(a -> settled(a, known), ex.args)
     end
     known = _body_assigned!(Symbol[], Expr(:block, statements...))
-    settled(beside, known) && all(st -> settled(st, known), statements) ? names : nothing
+    settled(beside, known) && _all_of(st -> settled(st, known), statements) ? names : nothing
 end
 
 # Whether an update may read an operand of type `T` with all the storage it
@@ -3621,11 +3621,12 @@ function _bind_traced_fields!(ctx::_FusedDecomposition, names, value)
     T = d[2]
     T isa DataType && T <: Tuple && isconcretetype(T) &&
         fieldcount(T) == length(names) || return false
-    if d[1] isa Expr && d[1].head === :tuple && length(d[1].args) == length(names)
+    built = d[1]
+    if built isa Expr && built.head === :tuple && length(built.args) == length(names)
         # A tuple built right here (a traced helper's `return z, l, lr`): its
         # values, each evaluated once in order, with no tuple in between.
-        values = [_traced_value!(ctx, (v, fieldtype(T, i)))
-                  for (i, v) in enumerate(d[1].args)]
+        values = Any[_traced_value!(ctx, (v, fieldtype(T, i)))
+                     for (i, v) in enumerate(built.args)]
         for (name, value) in _zip(names, values)
             name === :_ && continue
             ctx.argmap[name], ctx.argtypes[name] = value
@@ -3899,8 +3900,8 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     # axes, even when other expands the result or makes it empty. Only let
     # a scale join this dotted tree if no sibling can change its axes.
     if fuse_scale && length(rawargs) > 1
-        fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
-                           rawargs) <= 1
+        fuse_scale = _count_of(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
+                               rawargs) <= 1
     end
     decomposed = _decompose_arguments(ctx, rawargs; fuse_scale)
     decomposed === nothing && return nothing
@@ -6618,7 +6619,8 @@ _nonalloc_entries_type(T) = T isa DataType &&
 # planned value, has no type of its own: it has the type of the step's buffer.
 function _nonalloc_operand_type(prog, arg, types, definitions, constants, step_types = nothing)
     T = _nonalloc_static_type(arg, types, definitions, constants, prog.ops)
-    T === nothing && arg isa Symbol || return T
+    T === nothing || return T
+    arg isa Symbol || return nothing
     if haskey(definitions, arg)
         j = _nonalloc_step_index(definitions[arg], length(prog.ops))
         if j !== nothing && prog.caches[j] isa Base.RefValue
@@ -6775,15 +6777,15 @@ end
 function _nonalloc_header_facts(prog, body, ports)
     excluded = Set{Symbol}()
     for port in ports
-        push!(excluded, Meta.isexpr(port, :(::), 2) ? first(port.args) : port)
+        push!(excluded, (Meta.isexpr(port, :(::), 2) ? first(port.args) : port)::Symbol)
     end
     held, aliases = Dict{Symbol,Vector{Any}}(), Tuple{Symbol,Symbol}[]
     note!(given, @nospecialize(x)) = _identical_in(x, given) || push!(given, x)
     _index_run_visit(body) do ex
         if ex.head === :local
             for target in ex.args
-                Meta.isexpr(target, :(::), 2) && first(target.args) isa Symbol &&
-                    push!(excluded, first(target.args))
+                name = Meta.isexpr(target, :(::), 2) ? first(target.args) : nothing
+                name isa Symbol && push!(excluded, name)
             end
         end
         ex.head in _BODY_STORES && length(ex.args) == 2 || return

@@ -515,7 +515,7 @@ function _names_package_function(ex, params, mod)
         return f isa Function && _shared_call_op(f)
     end
     ex isa Expr || return false
-    any(arg -> _names_package_function(arg, params, mod), ex.args)
+    _any_of(arg -> _names_package_function(arg, params, mod), ex.args)
 end
 
 # Whether recipe `q` calls a function of a package or of the authoring module,

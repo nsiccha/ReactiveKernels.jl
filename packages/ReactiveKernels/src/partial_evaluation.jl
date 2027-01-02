@@ -120,7 +120,7 @@ function _prefix_plan(p, have, outputs, recipes, speculative)
         Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
-    _kept_subplan(private, Value[context; have], outputs, wrapped)
+    _kept_subplan(private, _push_each!(Value[context], have), outputs, wrapped)
 end
 
 # The program of the part of `p`'s data prefix that computes `outputs` by
@@ -466,7 +466,7 @@ _partial_plate_record(::Type) = false
 function _partial_plate_record(T::DataType)
     isconcretetype(T) && fieldcount(T) > 0 &&
         (T <: Union{Tuple,NamedTuple} || _bound_record_type(T)) &&
-        all(1:fieldcount(T)) do i
+        _all_of(1:fieldcount(T)) do i
             F = fieldtype(T, i)
             _partial_plate_cacheable(F) || _partial_plate_record(F)
         end
@@ -945,7 +945,7 @@ end
 # comparisons, with no name of its own that another part could read.
 _condition_separable(ex) = !(ex isa Expr) ||
     _symbol_in(ex.head, (:call, :comparison, :&&, :||, :ref, :.)) &&
-    all(_condition_separable, ex.args) ||
+    _all_of(_condition_separable, ex.args) ||
     ex.head === :block && _kernel_branch_unwrap(ex) !== ex &&
     _condition_separable(_kernel_branch_unwrap(ex))
 
@@ -1148,7 +1148,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(values, value)
         end
         available = (r.inputs..., values...)
-        inputs = hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
+        inputs = _hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
         root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
@@ -1640,7 +1640,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
                     arm.cost, arm.candidates)
     flag_values = Value[flags[q.id] for q in residual if haskey(held, q.id)]
-    cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)..., flag_values...],
+    cut = _partial_subplan(template, Value[arm.have..., _vector(mapped, Value, frontier)..., flag_values...],
                           Value[mapped(v) for v in arm.want], recipes)
     # The graph's checks name the values of `arm`, so `cut` leaves out one that reads a value
     # from binding, with its live arguments too.
@@ -2064,7 +2064,7 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         bound_types, excluded, readable, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
-    merge!(speculative, nested_speculative, literal_nodes)
+    merge!(speculative::Dict{Int,Any}, nested_speculative, literal_nodes)
     # What the step of a scan in the cell computes from bound data.
     inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
@@ -2333,12 +2333,15 @@ function _partial_plate_checks(analysis, arguments, recipe, atomic)
     outside = InputCheck[]
     isempty(inner.checks) && return (; outside, pending = false)
     g = inner.graph
-    positions = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(inner.have))
+    positions = Dict{ValueId,Int}()
+    for i in eachindex(inner.have)
+        positions[canon_id(g, inner.have[i].id)] = i
+    end
     selected = Set(canon_id(g, only(r.outputs).id) for r in analysis.selected)
     pending = false
     for c in inner.checks
         c.f isa _AuthoredCallCheck || continue
-        any(v -> canon_id(g, v.id) in selected, c.f.body) || continue
+        _any_of(v -> canon_id(g, v.id) in selected, c.f.body) || continue
         types = _call_check_types(c)
         types === nothing && return nothing
         for (i, arg) in enumerate(c.args)
@@ -2859,7 +2862,7 @@ function _partition_native_test(ex, mod, names::Vector{Symbol})
     _kernel_constant_callable(mod, callee) || return false
     f = _runtime_call(_metadata_callable, callee, mod, names)
     f isa Function && parentmodule(typeof(f)) in (Base, Core) || return false
-    all(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
+    _all_of(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
 end
 
 # Numbers written in the cell stay in its graph, without bound input slots.
@@ -4016,7 +4019,7 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value}, due = InputChec
     for c in checks, a in c.args
         a isa Value || continue
         id = canon_id(g, a.id)
-        any(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
+        _any_of(v -> canon_id(g, v.id) == id, constants) || push!(constants, g.values[id])
     end
     _PartialBoundary(bound_values, remaining, prefix, residual, constants,
                      _partial_plate_slots(g, residual, constants), one_object, checks)
@@ -4062,7 +4065,7 @@ function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, 
     checks = copy(plan.checks)
     for c in p.checks
         types = _call_check_types(c)
-        (types === nothing || c in plan.checks || !any(made, c.f.body)) && continue
+        (types === nothing || c in plan.checks || !_any_of(made, c.f.body)) && continue
         given = Int[k for (k, a) in enumerate(c.args) if a isa Value &&
             (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
         isempty(given) && continue

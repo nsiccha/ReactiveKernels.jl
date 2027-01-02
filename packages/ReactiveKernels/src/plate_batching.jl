@@ -77,7 +77,7 @@ const _PLATE_BATCH_TILE = 256
 # keeps an ordinary program that batches under `nonallocating = :auto`.
 _runs_batched_plates(k) = _reads_batch_tile(code_expr(k))
 _reads_batch_tile(x) = x isa GlobalRef && x.mod === (@__MODULE__) && x.name === :_PLATE_BATCH_TILE
-_reads_batch_tile(ex::Expr) = any(_reads_batch_tile, ex.args)
+_reads_batch_tile(ex::Expr) = _any_of(_reads_batch_tile, ex.args)
 # An extracted plate's body (`_extract_plate_programs`) holds its tile loop.
 _reads_batch_tile(program::_PlateProgram) = _reads_batch_tile(program.ast)
 
@@ -152,7 +152,7 @@ _plate_batch_candidate(op::_AuthoredPlateOp) = _plate_batching_enabled() &&
     _any_of(_batch_has_product, getfield(op.kernel, :plan).recipes)
 _batch_has_product(q::Recipe) = q.op === Base.:* || _batch_source_has_product(q.source)
 _batch_source_has_product(ex) = ex isa Expr && ((ex.head === :call && length(ex.args) >= 3 &&
-    _batch_star(ex.args[1])) || any(_batch_source_has_product, ex.args))
+    _batch_star(ex.args[1])) || _any_of(_batch_source_has_product, ex.args))
 _batch_star(f) = f === :* || (f isa GlobalRef && f.name === :*) ||
     (Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:*))
 
@@ -765,7 +765,7 @@ function _lower_plate_batched_native(plan::_PlateBatchPlan, inner::Plan, locals,
     graph = inner.graph
     have = Dict(canon_id(graph, v.id) => position for (position, v) in enumerate(inner.have))
     varying = [k for k in eachindex(plan.inputs) if plan.inputs[k] !== :shared]
-    any(k -> raw_arguments[k] === nothing, varying) && return cell_loop
+    _any_of(k -> raw_arguments[k] === nothing, varying) && return cell_loop
     # The types the plan was made for: a shared argument's own, and the
     # elements of an argument the cells read one by one, whatever vector
     # holds them (a partition's view of the plate's).

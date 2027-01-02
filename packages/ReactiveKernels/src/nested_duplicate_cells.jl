@@ -155,7 +155,7 @@ function _nested_rows_constant_expr(p::Plan, x, names::Dict{Symbol,Value}, mod, 
                                           depth + 1)
     parts = _bound_shape_hcat_args(x, mod)
     parts === nothing ||
-        return all(a -> _nested_rows_constant_expr(p, a, names, mod, argument, lane, ctx,
+        return _all_of(a -> _nested_rows_constant_expr(p, a, names, mod, argument, lane, ctx,
                                                    depth + 1), parts)
     x.head === :call || return false
     f = _bound_shape_callee(first(x.args), mod)

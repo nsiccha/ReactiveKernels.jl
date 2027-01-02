@@ -4884,7 +4884,7 @@ with_plate_reverse(f, enabled::Bool = true; default::Bool = false) =
     default && _plate_reverse_chosen() ? f() : task_local_storage(f, _PLATE_REVERSE_SCOPE, enabled)
 function with_plate_reverse(f, setting::Symbol; default::Bool = false)
     setting === :vector || throw(ArgumentError(
-        "with_plate_reverse takes `true`, `false` or `:vector`; got $(repr(setting))"))
+        "with_plate_reverse takes `true`, `false` or `:vector`; got $(_repr_of(setting))"))
     default && _plate_reverse_chosen() ? f() : task_local_storage(f, _PLATE_REVERSE_SCOPE, setting)
 end
 # Whether an enclosing `with_plate_reverse` scope or the preference chose the setting.

@@ -201,7 +201,7 @@ _spf_scale(c, t) = c === nothing ? t : (c == -1 ? _spf_call(:-, t) : _spf_call(:
 # Whether a shared expression reads a value (a name), rather than being a
 # literal arithmetic of constants such as `-0.5 * log(2pi)`.
 _spf_reads_value(x) = x isa Symbol ||
-    (x isa Expr && x.head !== :quote && any(a -> _spf_reads_value(a), x.head === :call ? x.args[2:end] : x.args))
+    (x isa Expr && x.head !== :quote && _any_of(a -> _spf_reads_value(a), x.head === :call ? x.args[2:end] : x.args))
 
 # --- terms --------------------------------------------------------------------
 
@@ -781,7 +781,7 @@ end
 function _spf_formed!(out::Vector{Any}, t, terms::Vector{_SPFTerm})
     Meta.isexpr(t, :call) && !_any_of(x -> _exact_equal(x.t, t), terms) || return out
     push!(out, t)
-    foreach(a -> _spf_formed!(out, a, terms), @view t.args[2:end])
+    _each(a -> _spf_formed!(out, a, terms), @view t.args[2:end])
     out
 end
 
@@ -824,7 +824,7 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
     append!(before, kept)
     map((_exact_unique(operations), _exact_unique(leaving))) do asked
         needed = Set{Symbol}()
-        foreach(x -> _spf_names!(needed, x), asked)
+        _each(x -> _spf_names!(needed, x), asked)
         body = Any[Expr(:tuple, asked...)]
         for (name, rhs) in reverse(before)
             name in needed || continue
@@ -1014,7 +1014,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     # their order.
     held = _exact_unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
-    foreach(condition -> _spf_names!(needed, condition), held)
+    _each(condition -> _spf_names!(needed, condition), held)
     # Julia runs every statement of a cell, and a statement may throw. One that
     # nothing reads stays in the cell. So does a shared one that is read only
     # under a condition: its value is written out where it is read, so it
@@ -1036,10 +1036,10 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     # The folded factors the per-cell part still reads.
     factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed]
     leaving = Any[a, c]
-    foreach(factor -> _spf_reads_value(last(factor)) && push!(leaving, last(factor)), factors)
+    _each(factor -> _spf_reads_value(last(factor)) && push!(leaving, last(factor)), factors)
     read = copy(needed)
-    foreach(ex -> _spf_names!(read, ex), leaving)
-    foreach(part -> last(part) in read && push!(leaving, first(part)), ctx.parts)
+    _each(ex -> _spf_names!(read, ex), leaving)
+    _each(part -> last(part) in read && push!(leaving, first(part)), ctx.parts)
     _spf_left(result, leaving) && return nothing
     question = _spf_question(ctx, value, result, kept)
     question === missing && return nothing
@@ -1219,7 +1219,7 @@ function _spf_power_checks!(checks, ex, factor)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return checks
     base = _spf_power_base(ex)
     base === nothing || push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_plate_power_range_key), ex, base, factor))
-    foreach(a -> _spf_power_checks!(checks, a, factor), ex.args)
+    _each(a -> _spf_power_checks!(checks, a, factor), ex.args)
     checks
 end
 

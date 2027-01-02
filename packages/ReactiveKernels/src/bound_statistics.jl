@@ -1360,7 +1360,7 @@ end
 @generated function _ls_response_exact(::Val{offsets}, response, data, b) where {offsets}
     isempty(offsets) && _ls_float64_holds(eltype(response)) && return true
     parts = Any[_ls_fraction_expr(c) for c in offsets]
-    any(isnothing, parts) && return false
+    _any_of(isnothing, parts) && return false
     value = foldl((a, x) -> :(_ls_fraction(-, $a, $x)), parts; init = :(_ls_fraction(response[i])))
     quote
         for i in eachindex(b)
@@ -1919,7 +1919,9 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
             end
             if n > 1
                 prefix = _LSCoefficient((:+, (operands[i].tree for i in 1:n)...))
-                splice!(operands, 1:n, Any[prefix])
+                # Not `splice!`: it copies what it removes, through `similar`.
+                operands[1] = prefix
+                deleteat!(operands, 2:n)
             end
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
@@ -2974,7 +2976,7 @@ function _ls_reads_rows(ex, locations, root; functions::Bool = true)
     ex.head in (:quote, :inert) && return false
     !functions && ex.head in (:function, :->) && return false
     _index_run_read(ex) && ex.args[2] isa Symbol && _symbol_in(root(ex.args[2]), locations) && return true
-    any(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
+    _any_of(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
 end
 _ls_row_loop(ex::Expr) = ex.head === :for ?
     Meta.isexpr(ex.args[1], :(=), 2) &&

@@ -14,9 +14,9 @@ _has_julias(@nospecialize(T)) = _has_an_array(U -> U <: Union{DenseArray,BitArra
 _has_kind(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && U.name !== Base.typename(AbstractArray) &&
     !(U <: Union{DenseArray,BitArray,AbstractRange,SubArray,Base.ReshapedArray,PermutedDimsArray}), T)
 _has_an_array(is, @nospecialize(T)) = T isa TypeVar ? _has_an_array(is, T.ub) : Base.isvarargtype(T) ? _has_an_array(is, Base.unwrapva(T)) :
-    T isa Type && T !== Union{} && any(Base.uniontypes(Base.unwrap_unionall(T))) do U
+    T isa Type && T !== Union{} && _any_of(Base.uniontypes(Base.unwrap_unionall(T))) do U
         U = Base.unwrap_unionall(U)
-        U isa DataType && (is(U) || any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_an_array(is, P), U.parameters))
+        U isa DataType && (is(U) || _any_of(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_an_array(is, P), U.parameters))
     end
 
 # What a name in a kernel's code stands for, as its module `mod` has it, or `nothing`.
@@ -189,9 +189,9 @@ function _found_in_step(asks, f, r)
     op === nothing || return _found_at(asks, op)
     found = _found_at(asks, f)
     found === nothing && f === nothing && r.op isa Function && (found = _found_at(asks, r.op))
-    found === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module || return found
+    found === nothing && _hasproperty(r.op, :mod) && r.op.mod isa Module || return found
     # A branch has no callable of its own: its operation holds what it reads.
-    captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
+    captures = merge(_captured(f), _hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
     found = _found_in_code(asks, r.source, r.op.mod, Set{Symbol}(_recipe_source_names(r)), captures)
     found === nothing ? _found_at(asks, captures) : found
 end
@@ -206,7 +206,8 @@ function _found_in_code(asks, ex, mod, own, captures = (;))
         return held isa Union{Symbol,Function,Nothing} ? nothing : _found_at(asks, held)
     end
     ex.head in (:quote, :inert) && return nothing
-    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
+    own = _symbol_set(own)
+    _push_each!(own, _bound_by(ex)); _push_each!(own, _locals(ex, true)); _push_each!(own, _own_functions(ex))
     asks(ex, value) && return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode && !(first(ex.args).value isa Function)
     for (k, a) in pairs(ex.args)
@@ -235,9 +236,9 @@ function _compares_types(ex, value, has = _has_julias)
 end
 # A function within the code that is for an `Array`: Julia calls it by the type of its argument.
 _is_for_julias(ex, value, has = _has_julias) = (Meta.isexpr(ex, :->, 2) || _defines(ex)) && _declares_julias(ex.args[1], value, has)
-_declares_julias(a, value, has) = a isa Expr && (a.head === :where ? _declares_julias(a.args[1], value, has) || any(T -> Meta.isexpr(T, :<:, 2) && _names_julias(T.args[2], value, has), a.args[2:end]) :
+_declares_julias(a, value, has) = a isa Expr && (a.head === :where ? _declares_julias(a.args[1], value, has) || _any_of(T -> Meta.isexpr(T, :<:, 2) && _names_julias(T.args[2], value, has), a.args[2:end]) :
     a.head === :(::) ? _names_julias(a.args[end], value, has) || _declares_julias(a.args[1], value, has) : a.head in (:kw, :...) ? _declares_julias(a.args[1], value, has) :
-    a.head in (:call, :tuple, :parameters) && any(b -> _declares_julias(b, value, has), a.args))
+    a.head in (:call, :tuple, :parameters) && _any_of(b -> _declares_julias(b, value, has), a.args))
 # Whether this tells another kind of array, as a `Symmetric`, from an `Array` (`_has_kind`).
 _tells_kind(ex, value) = _compares_types(ex, value, _has_kind) || _is_for_julias(ex, value, _has_kind)
 # Whether `ex` defines a function by its name, as `f(x) = …` and `f(x)::T = …`, and `y::T = …` does not.
@@ -253,12 +254,12 @@ function _defined_in!(names, ex)
     end
     names
 end
-_names_julias(a, value, has = _has_julias) = (T = value(a); T isa Type ? has(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(b -> _names_julias(b, value, has), a.args))
+_names_julias(a, value, has = _has_julias) = (T = value(a); T isa Type ? has(T) : a isa Expr && a.head in (:curly, :where, :<:) && _any_of(b -> _names_julias(b, value, has), a.args))
 # Whether this is a function that tells a type, by its name or as a value, or takes an error.
 _tells_a_type(ex, value) = _catches(ex) || !Meta.isexpr(ex, (:call, :block)) && _answer_to(ex isa Function ? ex : value(ex)) !== nothing || _names_a_type(ex) || _gives_a_type(ex, value)
 # An unread function that gets the type of an array can compare that of another argument with it.
-_gives_a_type(ex, value) = Meta.isexpr(ex, :call) && any(a -> _names_julias(Meta.isexpr(a, :kw, 2) ? a.args[2] : a, value) ||
-    Meta.isexpr(a, :parameters) && any(b -> _names_julias(Meta.isexpr(b, :kw, 2) ? b.args[2] : b, value), a.args), ex.args[2:end]) && _is_unread(value(ex.args[1]))
+_gives_a_type(ex, value) = Meta.isexpr(ex, :call) && _any_of(a -> _names_julias(Meta.isexpr(a, :kw, 2) ? a.args[2] : a, value) ||
+    Meta.isexpr(a, :parameters) && _any_of(b -> _names_julias(Meta.isexpr(b, :kw, 2) ? b.args[2] : b, value), a.args), ex.args[2:end]) && _is_unread(value(ex.args[1]))
 # A local function reads the type of an argument by a name that `where` binds, or with one name
 # for two of them takes only those of one type.
 function _names_a_type(ex)

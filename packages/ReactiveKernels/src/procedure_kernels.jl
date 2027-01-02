@@ -67,7 +67,7 @@ Procedures.callable(c::KernelCallee, externals) = c.prepared
 Procedures.by_value(f::Function, calls) = _owned_function(f, calls)
 function Procedures.output_types(c::KernelCallee, inputs::Tuple)
     length(inputs) == length(c.inputs) || throw(Procedures.ProcedureError("the kernel `", c.name,
-        "` takes ", length(c.inputs), " values (", join(c.inputs, ", "), "), not ", length(inputs)))
+        "` takes ", length(c.inputs), " values (", _join_text(c.inputs, ", "), "), not ", length(inputs)))
     c.results === nothing || return c.results
     Procedures._split_outputs(c.name, Base.promote_op(c.prepared, inputs...), length(c.spec.want_names), inputs)
 end
@@ -199,7 +199,7 @@ function _replaced_inputs(p::Procedures.Procedure)
     found = Symbol[]
     walk(block) = for s in block
         s isa Procedures.ReplaceSlice && s.destination in p.inputs && !(s.destination in found) && push!(found, s.destination)
-        foreach(walk, Procedures.blocks(s))
+        _each(walk, Procedures.blocks(s))
     end
     walk(p.body)
     found
@@ -228,7 +228,7 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     start = something(findfirst(s -> !(s isa Procedures.Copy && s.source === s.destination && s.source in written), p.body),
         length(p.body) + 1)
     procedure = Procedures.with_body(p, p.body[start:end])
-    target = Procedures.JuliaTarget(k -> names[k], [names; :result; written])
+    target = Procedures.JuliaTarget(k -> names[k], _push_each!(push!(copy(names), :result), written))
     arguments, body, result = Procedures.julia_parts(target, procedure)
     for (k, n) in enumerate(procedure.inputs)
         own, T = arguments[k].args
