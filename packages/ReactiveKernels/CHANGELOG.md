@@ -22,6 +22,71 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.547
+
+- `rk_ode_bdf_tol` no longer loses what happens in the solver's first step. Where the
+  right-hand side is not zero at the start, but is at the end of that step for the
+  start state, a step of any length counted as exact, with the state where it was.
+  So an infusion from the start time could be lost that ended before the first output,
+  as in `y' = t < 1 ? 1 : 0` from `y(0) = 5`: the value at `t = 2` was 5 and is now 6.
+  Such a solve now starts again with a short step. All other solves are the same. An
+  infusion that starts later, while no state changes, can still be stepped over: put
+  an output into it.
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slope in an
+  output time between the start and the last output where the right-hand side has
+  another value at that one time than beside it, as a wrong number filled in for
+  `0/0`. The slope was that number, without an error. At a jump the value that the
+  right-hand side has there stays.
+- Where it has no value at such an output, but bends there like `sqrt(abs(t - c))`,
+  the slope is now the limit from both sides instead of `NaN`.
+
+## 0.2.546
+
+- **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
+  without an error, where a number holds an array that the number's type does not name,
+  as in `struct Open <: Real; c::Any; end`. There were three causes:
+  - A question about that array's type was answered for the array of the slot, not for
+    the `Vector` that Julia has. The method now runs such a kernel on Julia's own arrays,
+    which allocates.
+  - The slot handed on the storage of an array that such a number still held, and the
+    next array overwrote it. This needed no question about a type.
+  - A result of a launch or a `Vector` of such numbers from `prepare_nonallocating`, also one
+    with `missing` or with lists in it, still held the slot's array, so several items got the values of the
+    last one. The array of such a number that the slots keep could be overwritten by the next
+    launch while that launch read it. Such a method now runs on Julia's own arrays, from the
+    start where a step can keep state.
+
+  The numbers of Base, `Complex`, `Rational`, and dual numbers with typed fields run as
+  before, without a look at their values.
+- **Fixed:** the same wrong value, without an error, where a function asks for an array's type
+  inside a closure, a comprehension or a callable struct that it makes, as in
+  `sum(map(v -> a isa Vector ? v * a[1] : -1.0, x))`. On Julia 1.10 this held for a callable
+  struct and for a closure that gets the array as its argument, on 1.12 for every closure. Such
+  a kernel now runs on Julia's own arrays, which allocates. A question in a type parameter of the
+  author's struct, as in `(f::S{A})(v) where {A}`, or in a method of the author's on a function of
+  Julia, as `Base.sum(s::S)`, is still not seen.
+- **Fixed:** on Julia 1.11 and later `wgsl_source` refused kernels with `quantile`, `median` or
+  `mean`, which it can print, where `Statistics` comes from the registry. `Statistics` and
+  `DelimitedFiles` now count as Julia's own libraries everywhere, also in the check of type
+  stability.
+- **Fixed:** the gradient of a density on a processor stopped with "changes an array that it is
+  given" where the density only reads data with such numbers in a list, as
+  `[Open([1.0, 2.0])]`.
+- **Fixed:** on Julia 1.13 and later, a launch stopped with "a reduction of no entries has no value"
+  for `all(f, a; dims)` or `any(f, a; dims)` of a view without entries along that axis, as in
+  `all(>(0), view(a, 1:0, :); dims = 1)`. It gives `true` or `false` for each column again, as in Julia.
+
+## 0.2.545
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper that is
+  called with `Val` of a literal, as in `f(x, s, Val(2))`, `f(x, s, Val{2}())` or
+  `f(x, s, Val(:add))`, also through a name `v = Val(2)` or a default argument `v = Val(2)`. Such a
+  helper made its array anew in every call, 112 bytes at 6 entries. Still run as written, and
+  allocate: `Val(n)` of a number that only the call knows, `Val(N)` of a helper's own parameter
+  `::Val{N}`, and a helper that reads the symbol `K` of `::Val{K}`.
+- **Fixed:** a dotted call with `Base.Val(2)`, as in `f.(D, Base.Val(2))`, gives a `Diagonal` for a
+  `Diagonal` and calls an author's own method of `Base.broadcasted`, as `f.(D, Val(2))` does.
+
 ## 0.2.544
 
 - **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows

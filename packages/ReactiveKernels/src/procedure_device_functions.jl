@@ -470,6 +470,7 @@ function _plain_array_method(@nospecialize(f), method, known)
     any(T -> T <: Array, types) && all(T -> T <: Union{Number,Array{<:Number}}, types) || return guard
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return guard
+    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return guard
     source = _lowered_source(f, types; loops = true)
     source isa Tuple && last(source) === nothing || return guard
     names, body, mod, _ = source
@@ -670,6 +671,7 @@ function _plain_view!(known, f, method, types)
     all(m -> m === method || typeintersect(S, m.sig) === Union{} || Base.morespecific(S, m.sig), methods(f)) || return
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return
+    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return
     push!(get!(() -> Base.IdSet{Any}(), known, :plain_views), method)
 end
 # A union can name a Vector in one arm and take the item's array in the

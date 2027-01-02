@@ -364,7 +364,26 @@ function _lowered_names(m::Method)
     foreach(x -> constant(x) || look(x), code)
     named
 end
-_named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
+# A closure, or a callable struct of the author's, is named by its type where a method makes one.
+# What it does when it is called is part of what that method does.
+function _made_callable(@nospecialize(x))
+    D = x isa Type ? Base.unwrap_unionall(x) : nothing
+    D isa DataType && !isabstracttype(D) && !(D <: Type) && !_ours_or_julias(parentmodule(D))
+end
+function _call_methods(@nospecialize(T))
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+    matches isa Vector ? Method[match.method for match in matches] : nothing
+end
+function _named_in_default(@nospecialize(f))
+    named, seen = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[]), Base.IdSet{Any}()
+    # The names of a closure are added to those that are still to be looked at.
+    for x in named
+        _made_callable(x) && !(x in seen) || continue
+        push!(seen, x)
+        foreach(m -> append!(named, _lowered_names(m)), something(_call_methods(x), ()))
+    end
+    named
+end
 
 # Follow calls outside Julia and this package, including positional defaults and the
 # bodies of keyword functions. Only finished searches are cached: a recursive call
@@ -482,17 +501,18 @@ function _in_methods(test, @nospecialize(F), known)
             get(answers, T, false) && return true
             haskey(answers, T) && continue
             # A procedure input can name a closure's type without an instance.
-            matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
-            matches isa Vector || continue
-            if test === _type_question && length(matches) > 1
-                _different_methods(Any[m.method.sig for m in matches], _specific_array) && return true
+            methods = _call_methods(T)
+            methods === nothing && continue
+            if test === _type_question && length(methods) > 1
+                _different_methods(Any[m.sig for m in methods], _specific_array) && return true
             end
-            for match in matches
-                named = _lowered_names(match.method)
+            for method in methods
+                named = _lowered_names(method)
                 found = test(named, T)
-                found && !(test === _writes_state && _only_local_writes(named, match.method)) && return true
+                found && !(test === _writes_state && _only_local_writes(named, method)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
+                    test === _type_question && _made_callable(x) && push!(open, x)
                     # A closure can still write to something outside.
                     (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
                 end
@@ -505,7 +525,7 @@ end
 # A function can be bound under a field name. Follow records and captures, including
 # fields declared as Any, without reading entries of the data or calling getproperty.
 function _held_question(@nospecialize(x), known, seen = nothing)
-    x isa Union{ProceduresDevice._HoldsNone,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
+    x isa Union{ProceduresDevice._HoldsNone,Number,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
     T = typeof(x)
     _user_function(x) && _in_methods(_type_question, T, known) && return x
     isstructtype(T) && fieldcount(T) > 0 || return nothing
@@ -604,7 +624,7 @@ end
 # and it has no derivative.
 @noinline function _holds_ours(arguments)::Bool
     seen, open, k = Set{Ptr{Cvoid}}(), Any[arguments], 0
-    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
+    later(@nospecialize(x)) = (x isa ProceduresDevice._PlainNumber || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
     while k < length(open)
         x = open[k += 1]
         _in_storage(typeof(x)) && return true
