@@ -29,10 +29,11 @@ are recorded in the git history only.
   `u::Vector{Bool}` leaves out the entries of `x` under a `false`, as Julia does.
   It gave `NaN` where such an entry was `NaN` or `Inf`, for example a missing
   value stored as `NaN` beside a mask of the observed ones.
-- **Documented:** such a plate multiplies whole blocks of cells at once. With an
-  integer or triangular matrix, the other entries of a cell whose vector holds
-  `NaN` or `Inf` can then differ from Julia's. See "Products in a plate" in the
-  manual for how to get Julia's result there.
+- **Documented:** such a plate multiplies whole blocks of cells at once. If a
+  cell's vector holds `NaN` or `Inf`, its other entries can then differ from
+  Julia's, unless the matrix is a `Matrix` of `Float64` or `Float32`, its
+  transpose, or a view of one. See "Products in a plate" in the manual for how to
+  get Julia's result there.
 
 ## 0.2.543
 

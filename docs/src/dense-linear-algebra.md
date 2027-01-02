@@ -182,9 +182,10 @@ multiplies a shared matrix by a vector of each cell, as in `A * x`, computes up
 to 256 cells with one matrix product. The results agree with Julia's to rounding
 while the cells' vectors are finite.
 
-If a vector holds `NaN` or `Inf` and `A` holds integers or is triangular, other
-entries of that cell can differ from Julia's: an integer zero can drop the `NaN`,
-and a triangular matrix can return `NaN` in rows that do not read it. Where that
+If a vector holds `NaN` or `Inf`, other entries of that cell can differ from
+Julia's, unless `A` is a `Matrix` of `Float64` or `Float32`, its transpose, or a
+view of one. With integers, for example, a zero in `A` can drop the `NaN`, and a
+triangular matrix can return `NaN` in rows that do not read it. Where that
 matters, put the product in a function of your own. RK calls it once per cell,
 which is slower:
 
