@@ -16,7 +16,7 @@ using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
 import .._canonical_locals, .._displaces, .._native_cat_block!, .._native_cat_height_sum, .._native_cat_heights, .._native_cat_heights_equal,
     .._native_cat_width_sum, .._native_cat_widths, .._native_cat_widths_equal, .._native_hcat_copy!, .._native_hvcat_copy!, .._native_vcat_copy!, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
-import .._any_storage_shared, .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
+import .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types, .._shares_storage, .._tuple
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -188,7 +188,7 @@ function _device_function(p::Procedure, sliced, as_one = false)
     all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
     w = statements(t, p)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
-    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
+    body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name))]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
     input(n) = Expr(:call, GlobalRef(Core, :getfield), :inputs, findfirst(==(n), p.inputs))
     for n in p.inputs
@@ -754,36 +754,6 @@ end
 @inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
 @inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
     eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
-# The names whose array each name can refer to. `at_call` sees every call.
-function _sources(at_call, p)
-    sources = Dict{Symbol,Vector{Symbol}}()
-    function visit(steps)
-        for s in steps
-            if s isa Call
-                at_call(s)
-                for n in s.outputs
-                    append!(get!(Vector{Symbol}, sources, n), s.inputs)
-                end
-            elseif s isa Assign
-                for (n, src) in zip(s.destinations, s.sources)
-                    push!(get!(Vector{Symbol}, sources, n), src)
-                end
-            end
-            foreach(visit, Procedures.blocks(s))
-        end
-    end
-    visit(p.body)
-    sources
-end
-function _follow_sources!(p, names, sources)
-    pending = collect(names)
-    while !isempty(pending)
-        dest = pop!(pending)
-        for n in get(sources, dest, ())
-            n in names || (push!(names, n); push!(pending, n))
-        end
-    end
-end
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x
@@ -842,7 +812,6 @@ include("bound.jl")
 include("needs.jl")
 include("cut.jl")
 include("julias.jl")
-include("rule_inputs.jl")
 include("single.jl")
 
 end

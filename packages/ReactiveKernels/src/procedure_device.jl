@@ -898,7 +898,7 @@ ProceduresDevice._with_own_results(k::_DeviceKernel, written::Bool) = written &&
 ProceduresDevice.moved(to, k::_OwnResults) = _OwnResults(ProceduresDevice.moved(to, k.kernel))
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals) = _device_binding(Procedures.callable(c, externals))
 ProceduresDevice.device_callee(c::Union{Procedures.External,Procedures.FunctionCallee}, externals, calls) =
-    _device_binding(_with_rules_of_arrays(Procedures.callable(c, externals), calls))
+    _device_binding(_with_rules_of_arrays(Procedures.callable(c, externals)))
 
 ProceduresDevice.DeviceGradient(spec::KernelSpec, data...) = ProceduresDevice.DeviceGradient(KernelCallee(spec), data...)
 ProceduresDevice.DeviceGradient(kernel::Union{KernelCallee,PreparedKernel}, data...) =
@@ -931,12 +931,11 @@ _in_arena_density(f) = _device_binding(f)
 # A function as the density: a rule that its code calls gives the derivative, as in a kernel.
 _in_arena_density(f::Function) = _device_binding(f, _for_a_derivative())
 _device_binding(c::ProceduresDevice.DeviceGradient) =
-    ProceduresDevice.DeviceGradient(_on_own_arrays(_naming_a_rule(_in_arena_density(c.density), _rules_of(c)), c.data), c.data)
+    ProceduresDevice.DeviceGradient(_naming_a_rule(_in_arena_density(c.density), _rules_of(c)), c.data)
 # One that `_with_rules_of_arrays` has decided on.
 _device_binding(c::ProceduresDevice.DeviceGradient{<:ProceduresDevice.OnJulias}) = c
 ProceduresDevice.on_julias(d::_Density) = ProceduresDevice.on_julias(d.given)
-ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(_density_on_julias(ProceduresDevice.on_julias(c.density), _rules_of(c), c.data), c.data)
-_density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
+ProceduresDevice.on_julias(c::ProceduresDevice.DeviceGradient) = ProceduresDevice.DeviceGradient(ProceduresDevice.on_julias(c.density), c.data)
 
 """
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))

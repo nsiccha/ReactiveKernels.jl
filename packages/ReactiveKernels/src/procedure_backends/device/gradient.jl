@@ -14,7 +14,7 @@ run it.
 A density with more arguments is called with them, `slope(q, step, control)`. `q`
 is the first. The others are numbers, arrays, and tuples or named tuples of them,
 one per slot or [`Shared`](@ref), and the derivative takes them as constants. They
-stand before `data`, and the density cannot write them. A value that holds no array
+stand before `data`, and the density must not write them. A value that holds no array
 of the slot, such as a kernel, can be one of them too.
 
 `data` are arrays that all slots share, constants as well. Give every array the
@@ -26,19 +26,14 @@ The method needs storage for derivatives, the `shadows` of a
 [`DeviceMethod`](@ref), which [`prepare_device`](@ref) sets aside. Without it the
 call is a failure of its slot.
 
-A density that passes an array to a derivative rule runs on the CPU with ordinary
-Julia arrays and allocates at every call. If the density could write to its inputs,
-it gets copies. In that case, if a function also holds memory that reaches the
-density through a captured variable or a global, the call fails before the
-density runs. `launch!` refuses to compile a gradient for a device if the density
-uses any derivative rule, including one that takes only numbers.
+A density that passes an array to a derivative rule, or names one that does not declare
+its inputs as numbers, runs on the CPU with ordinary Julia arrays and allocates at every
+call. It gets `data` and `Shared` inputs themselves and must not write into them: nothing
+reports it. `launch!` refuses to compile a gradient for a device if the density uses any
+derivative rule, including one that takes only numbers.
 
-The method copies each ordinary `Array` input separately. If the density uses such a
-rule, a call is refused before its first step where two inputs that can reach the
-gradient share memory, or one of them and an array that the density holds or names.
-Pass constants that share memory as `Shared`, or a separate `copy`. The array that the
-derivative is taken in always needs its own memory. Without a rule, the same array given
-as two inputs is two distinct arrays for the density.
+A density that asks whether two of its inputs are one array gets the answer for the
+arrays as the device holds them.
 
 In every other density the arguments and what elementwise expressions make of them
 are computed where they are read, not stored, and the gradient allocates nothing.

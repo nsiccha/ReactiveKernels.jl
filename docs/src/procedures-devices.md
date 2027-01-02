@@ -127,7 +127,7 @@ climbed
 
 An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient that a function calls, one with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
 
-`DeviceGradient(density, data...)` supplies the value and gradient of a function or kernel to an open call. All items share the arrays in `data`. In `slope(q, step, control)`, Enzyme differentiates only `q`. Other arguments (numbers, arrays and plain or named tuples) can vary by item or be shared, as with `Shared(array)`. A density that writes to them is refused.
+`DeviceGradient(density, data...)` supplies the value and gradient of a function or kernel to an open call. All items share the arrays in `data`. In `slope(q, step, control)`, Enzyme differentiates only `q`. Other arguments (numbers, arrays and plain or named tuples) can vary by item or be shared, as with `Shared(array)`. A density must not write to them. That is an error, except where the density [passes an array to a derivative rule](manual-derivative-rules.md): there nothing reports it.
 
 Elementwise expressions are computed where they are read. Saving intermediate arrays for the reverse pass can be expensive. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
 

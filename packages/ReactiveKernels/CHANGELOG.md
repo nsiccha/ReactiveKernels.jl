@@ -38,6 +38,13 @@ are recorded in the git history only.
 - **Fixed:** one array given for two inputs of a method from `prepare_nonallocating` is one array in it. A
   function that writes into one input now changes the other too, as in Julia. Before, that was so only where its
   code also compared the two. `launch!` gives each item a copy of each input, as before.
+- **Breaking:** a `DeviceGradient` whose density gives an array to a derivative rule still runs with Julia's own
+  arrays, but no longer guards the density.
+  - The density gets bound data and `Shared` inputs themselves, not copies. A write into them raises no error, and
+    later calls read the changed values.
+  - Inputs that share memory are no longer refused. Each ordinary input is copied on its own.
+  - A rule that does not declare its inputs counts as one that can take an array, so a density that gives it only
+    numbers now allocates. Declare them as numbers.
 
 ## 0.2.561
 
