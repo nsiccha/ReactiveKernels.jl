@@ -165,7 +165,11 @@ function _found_at(asks, child::_KernelSignatureCallable, n = nothing)
     default = _first_found(f -> asks(QuoteNode(f), identity) ? f : nothing, child.signature.defaults)
     default === nothing ? _found_at(asks, child.target, _parameter_count(child.signature)) : default
 end
-_found_at(asks, @nospecialize(k::PreparedKernel), n = nothing) = _first_found(((f, r),) -> _found_in_step(asks, f, r), zip(k.callables, k.lowered_recipes))
+# Each kernel has a type of its own, and compiling this for every one takes far longer than it runs.
+function _found_at(asks, @nospecialize(k::PreparedKernel), n = nothing)
+    callables, recipes = getfield(k, :callables), getfield(k, :lowered_recipes)
+    _first_found(i -> _found_in_step(asks, getfield(callables, i), getfield(recipes, i)), 1:nfields(callables))
+end
 function _first_found(f, values)
     for x in values
         found = f(x)
@@ -184,7 +188,7 @@ function _found_at(asks, op::_KernelSourceOp, n = nothing)
     end
     _found_at(asks, captures)
 end
-function _found_in_step(asks, f, r)
+function _found_in_step(asks, @nospecialize(f), @nospecialize(r))
     op = _called_on_copies(r)
     op === nothing || return _found_at(asks, op)
     found = _found_at(asks, f)
@@ -197,8 +201,8 @@ function _found_in_step(asks, f, r)
 end
 # The values that a kernel's code reads from where the kernel was defined, by their names.
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
-function _found_in_code(asks, ex, mod, own, captures = (;))
-    value(a) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
+function _found_in_code(asks, @nospecialize(ex), mod, own, captures = (;))
+    value(@nospecialize(a)) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
         haskey(captures, a) ? (c = captures[a]; c isa Union{Function,Type} ? c : nothing) : _value_named(a, mod)
     if !(ex isa Expr)
         asks(ex, value) && return ex
@@ -206,7 +210,10 @@ function _found_in_code(asks, ex, mod, own, captures = (;))
         return held isa Union{Symbol,Function,Nothing} ? nothing : _found_at(asks, held)
     end
     ex.head in (:quote, :inert) && return nothing
-    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
+    if !(ex.head === :call && !any(a -> a isa Expr, ex.args))
+        mine = append!(append!(_bound_by(ex), _locals(ex, true)), _own_functions(ex))
+        isempty(mine) || (own = union(own, mine))
+    end
     asks(ex, value) && return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode && !(first(ex.args).value isa Function)
     for (k, a) in pairs(ex.args)

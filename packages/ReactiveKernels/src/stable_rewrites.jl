@@ -693,7 +693,10 @@ _rw_unassigned(assigned, ctx, scope) =
 # The loop around a branch arm entered from `loops`: the innermost loop if it is a
 # plate or a marked plain `for`, or the one around the arm it is.
 _rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist || l.steady !== nothing ? l : l.plate)
-_rw_is_steady(loop, name) = loop !== nothing && loop.steady !== nothing && name in loop.steady
+# Keep the Symbol check next to each lookup, here and in `_rw_arm_operand`.
+# Otherwise a new `isequal(::T, ::Symbol)` can invalidate both on Julia 1.10.
+_rw_is_steady(loop, name) =
+    loop !== nothing && loop.steady !== nothing && _symbol_in(name, loop.steady)
 
 # A name defined outside the loop being rewritten, under `hoisted`: readable
 # there, but its definition is not, so no rewrite moves the work that computed
@@ -2431,7 +2434,7 @@ function _rw_arm_operand(a, env, loop::_RwLoop, depth::Int = 0)
     a isa GlobalRef && return _rw_resolve(a, @__MODULE__) === nothing ? nothing : a
     a isa Symbol && depth < 16 || return nothing
     _rw_is_steady(loop, a) && return a
-    d = get(env, a, nothing)
+    d = _symbol_get(env, a, nothing)
     d isa Union{Symbol,Number} ? _rw_arm_operand(d, env, loop, depth + 1) : nothing
 end
 

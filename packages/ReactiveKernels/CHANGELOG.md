@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.560
+## 0.2.561
 
 - **Breaking:** a kernel is refused when it is prepared if a function that it calls writes into an
   array that the kernel was given, or that another statement computes. Since 0.2.366 such a call
@@ -32,11 +32,39 @@ are recorded in the git history only.
   This holds for native kernels, `js_source` and `cpp_source`. Procedures keep their copies.
 - Still allowed: a call that writes into an array made for it, such as `mul!(zeros(n), A, q)`,
   `sort!(copy(x))`, or `bump(copy(xs), v)` in the row of a `plate`. So is a call that changes the
-  state of an object that is no array, such as a random number generator.
+  state of an object that is no array, such as a random number generator or a dictionary.
 - Refused is a write that the code proves. Where a call only may write, it gets a copy as before.
   [Inputs stay as they are](../../docs/src/inputs.md) says which is which.
-- An input without a declared type that a call changes by `d[key] = v` is refused also if it is a
-  dictionary. Declare its type: `d::Dict{Symbol,Float64}`.
+
+## 0.2.560
+
+- **Fixed:** a kernel, function or `DeviceGradient` in a procedure that asks
+  whether two of its arrays are one array, or share memory, gets Julia's
+  answer. One array given for two ordinary inputs counted as two, and a list
+  lost that it held one array twice, so the result could be wrong without an
+  error. Such an array now stays one.
+- **Changed:** where a method cannot keep that answer, the call fails before
+  its first step: for an ordinary input that the code also captures, names or
+  has in its data, for one array given once as `Shared` and once as an ordinary
+  input, for a list with one array twice, for an array in a list that is also an
+  input of its own, for the array that a `DeviceGradient` differentiates, and,
+  if the code asks about memory, for two arrays that share it. A `Shared` input
+  that a function also captures or names works on a processor and allocates
+  there; a graphics card refuses it. Code
+  that compares no arrays is not affected. Of code that does, the method does
+  not know which ones it compares, so a call can fail although the code only
+  compares two others. Pass a separate `copy`, or both
+  constants as `Shared` if neither is a list. In a device method of a `cut_at`, a slot fails that
+  keeps one array under two names between its calls, if such code gets both.
+- **Changed:** `Shared(lists)` and `SlotLists(lists)` keep a reference to `lists`,
+  so the original vectors stay in memory beside the packed copy as long as it
+  is used. Such a comparison needs them.
+- **Fixed:** `prepare_device` of a `cut_at` method could measure too little
+  storage for a slot, and each launch then failed with an error number. It left
+  out the results of the calls at the first entry.
+- **Fixed:** `DeviceGradient` finds a derivative rule that a function names with
+  its module, as `Rules.f(x)` on Julia 1.12 or `Rules.Inner.f(x)` on any. Such a
+  density could fail with a misleading error.
 
 ## 0.2.559
 
