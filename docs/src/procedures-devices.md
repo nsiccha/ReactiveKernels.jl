@@ -55,7 +55,7 @@ Array failure codes include -2 for an out-of-range index or probability, -3 for 
 
 On the CPU without a backend, `rows::Vector{@NamedTuple{a::Float64, b::Vector{Float64}}}` can use item storage. Records can share a vector. Remeasure with `storage_needed` on the largest input. Besides the arrays themselves, each array field per record takes one `Int` for its position and one per dimension. Empty arrays and Boolean masks in records may allocate Julia arrays to preserve identity and conversions.
 
-On the CPU without a backend, a kernel's `catch` can handle an out-of-range index in the item's storage. Even when a helper makes the access, the handler gets a `BoundsError` with the array and the indices. Execution continues from the handler. Throwing can allocate.
+Code that compares a type with `Vector` or has a `catch` needs Julia arrays. A processor allocates them, and a graphics card refuses the method with the piece of code that needs them. Use `x isa AbstractVector` instead ([One run in reused storage](procedures.md#One-run-in-reused-storage)).
 
 ## How much storage
 

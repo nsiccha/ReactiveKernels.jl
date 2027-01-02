@@ -178,26 +178,18 @@ function _device_function(p::Procedure, sliced)
     t, own = DeviceTarget(), _own_names(p)
     names = Procedures._identifiers(t, p)
     union!(t.own, (names[n] for n in own))
-    calls = _can_repeat(p) ? _direct_occurrences(p) : _Occurrence[]
+    calls = _can_repeat(p) ? _direct_occurrences(p) : _ProcessorCall[]
     all(x -> isempty(_same_operands(x)), calls) || append!(t.calls, calls)
     w = statements(t, p)
     isempty(t.calls) || error("the device form of `$(p.name)` leaves out $(length(t.calls)) of its calls")
     read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
-    observed, copied = _observed_inputs(p, own, updated)
     body = Any[Expr(:call, _own(:_takes), :inputs, Val(length(p.inputs)), QuoteNode(p.name)); _sharing_checks(p, updated)]
     isempty(p.variables) || push!(body, Expr(:local, (w.names[v.name] for v in p.variables)...))
-    for (k, c) in enumerate(callees(p))
-        reads = _form_reads(c)
-        reads === nothing || push!(body, Expr(:call, _own(:_check_form), Expr(:ref, :callees, k), reads))
-    end
     for (k, n) in enumerate(p.inputs)
         entry = Expr(:call, GlobalRef(Core, :getfield), :inputs, k)
-        if haskey(copied, n)
-            entry = Expr(:call, _own(:_check_copy), :arena, entry, QuoteNode(n), copied[n]...)
-        end
         given = n in updated ? Expr(:call, _own(:load_updated), :arena, entry, :results) :
             n in sliced ? Expr(:call, _own(:load_sliced), :arena, entry) :
-            Expr(:call, _own(n in own ? :load_own : n in observed ? :load_as_given : :load_input), :arena, entry)
+            Expr(:call, _own(n in own ? :load_own : :load_input), :arena, entry)
         T = type_of(p, n)
         push!(body, Expr(:(=), w.names[n], n in read || !_can_reserve(T) ? given : _placeholder(T)))
     end
@@ -504,7 +496,7 @@ function _processor_calls(p)
     calls = _ProcessorCalls(_ProcessorCall[], IdDict{Callee,Vector{Int}}())
     # With what the moves of the procedure prove of its names (positions.jl).
     _direct_occurrences(p) do _, x
-        push!(calls.occurrences, _ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
+        push!(calls.occurrences, x)
         push!(get!(() -> Int[], calls.indices, x.step.callee), length(calls.occurrences))
     end
     calls
@@ -750,69 +742,6 @@ end
 @inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
 @inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
     eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
-# A copy into the arena stands for an Array. When a kernel can tell the
-# difference, keep a read-only input such as a view in its original form,
-# just as for one array shared by several slots.
-_asks_input(c) = false
-_asks_input(c::Mapped) = _asks_input(c.callee)
-# Positions in the call, or nothing when any input can be observed.
-_observed_positions(c) = _asks_input(c) ? nothing : ()
-_observed_positions(c::Mapped) = _observed_positions(c.callee)
-# The same as long as each literal read of bound data selects what it did at
-# preparation. Those that this relies on are added to `reads`.
-_positions_as_prepared(c, reads) = _observed_positions(c)
-_positions_as_prepared(c::Mapped, reads) = _positions_as_prepared(c.callee, reads)
-
-# A read `x.a` or `x[1]` of bound data of type `T`. Julia infers what it gives when it
-# compiles the method, and again once a later definition changes that. So the check is
-# a constant in a run, and it runs no getter.
-struct _LiteralRead{T,K} end
-@inline _read_literally(::_LiteralRead{T,K}, x) where {T,K} = K isa Symbol ? getproperty(x, K) : getindex(x, K)
-@inline _as_prepared(read::_LiteralRead{T,K}) where {T,K} =
-    Core.Compiler.return_type(_read_literally, Tuple{typeof(read),T}) === fieldtype(T, K)
-@inline _as_prepared(::Tuple{}) = true
-@inline _as_prepared(reads::Tuple) = _as_prepared(first(reads)) && _as_prepared(Base.tail(reads))
-
-# The literal reads that a callee's code for the arena relies on, or `nothing`. Before the first
-# step, a method whose reads have changed since starts again with Julia's own arrays.
-_form_reads(c) = nothing
-_form_reads(c::Mapped) = _form_reads(c.callee)
-@inline _check_form(f, reads) = _as_prepared(reads) ? nothing : _needs_julias("a kernel that is bound to one that asks for the type of an array can call it since a later definition")
-@inline _check_form(f::MappedFunction, reads) = _check_form(f.f, reads)
-
-# The inputs that a kernel can see, and those of them that the method copies. For a
-# copied one that is seen only if a literal read has changed, those reads are given.
-function _observed_inputs(p, own, updated)
-    observed, copied = _observed_from(_observed_positions, p, own, updated)
-    reads = Any[]
-    always = isempty(copied) ? copied : last(_observed_from(c -> _positions_as_prepared(c, reads), p, own, updated))
-    observed, Dict{Symbol,Tuple}(n => n in always ? () : (Tuple(unique(reads)),) for n in copied)
-end
-# A question in a separate call does not constrain a joined input. Follow
-# names that can refer to the same array, including parallel assignments and
-# loop-carried names. A call may return any one of its arguments.
-function _observed_from(seen_by, p, own, updated)
-    observed = Set{Symbol}()
-    functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    positions = IdDict{Procedures.Callee,Any}(c => seen_by(c) for c in callees(p))
-    isempty(functions) && all(x -> x !== nothing && isempty(x), values(positions)) && return observed, Set{Symbol}()
-    sources = _sources(p) do s
-        at = positions[s.callee]
-        if at === nothing || any(in(functions), s.inputs)
-            union!(observed, s.inputs)
-        else
-            for i in at
-                push!(observed, s.inputs[i])
-            end
-        end
-    end
-    _follow_sources!(p, observed, sources)
-    # Assigning a shared array to an owned name also copies it (assign!).
-    # A call can return that same array only if the two names have its type.
-    copied = intersect(observed, union(own, updated))
-    _follow_sources!(p, copied, sources; same_type = true)
-    observed, copied
-end
 # The names whose array each name can refer to. `at_call` sees every call.
 function _sources(at_call, p)
     sources = Dict{Symbol,Vector{Symbol}}()
@@ -834,34 +763,14 @@ function _sources(at_call, p)
     visit(p.body)
     sources
 end
-function _follow_sources!(p, names, sources; same_type = false)
+function _follow_sources!(p, names, sources)
     pending = collect(names)
     while !isempty(pending)
         dest = pop!(pending)
         for n in get(sources, dest, ())
-            same_type && type_of(p, dest) !== type_of(p, n) && continue
             n in names || (push!(names, n); push!(pending, n))
         end
     end
-end
-# A loop or branch that joins this name requires a single owned representation.
-# Refuse a copy that would change the answer before the first step runs.
-@inline _check_copy(arena, x, name, reads) = _as_prepared(reads) ? x : _check_copy(arena, x, name)
-@inline _check_copy(arena, x, name) = x
-@inline _check_copy(arena, x::Several, name) = (_entries((a, y) -> _check_copy(a, y, name), arena, x); x)
-@inline _check_copy(arena::_ProcessorArena, w::Shared, name) =
-    w.array isa FlatLists ? w : (_check_copy(arena, Whole(w.array), name); w)
-@inline _check_copy(arena, w::Whole, name) = w.array isa Array ? w : throw(ProcedureError(
-    "the method needs its own copy of input `", name, "`, which would change the array type a kernel can see"))
-@inline _as_given(x) = x
-@inline _as_given(x::Several) = map(_as_given, x)
-@inline _as_given(w::Whole) = w.array isa Array ? w : Shared{typeof(w.array)}(w.array)
-@inline load_as_given(arena, x) = load_input(arena, x)
-@inline load_as_given(arena, x::Several) = _entries(load_as_given, arena, x)
-@inline function load_as_given(arena, w::Whole)
-    # A launch with stacked inputs will need space for its copy of each item.
-    !(w.array isa Array) && arena.counters isa OwnCounters{true} && allocate(arena, eltype(w.array), size(w.array))
-    load(arena, _as_given(w))
 end
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)

@@ -254,17 +254,6 @@ _arena_rows(m::_MadeAtRow{F,A,L}) where {F,A,L} = _MadeAtRow(_arena_row_callable
 _arena_rows(b::_BlockOf) = _BlockOf(_arena_rows(b.array), b.first, b.last)
 _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
-# What the code of its cells asks and has no answer for.
-_note_rows!(known, n) = nothing
-_note_rows!(known, b::_BlockOf) = _note_rows!(known, b.array)
-function _note_rows!(known, m::_MadeAtRow)
-    if m.f isa PreparedKernel
-        own = IdDict{Any,Any}(:asked => get(known, :asked, false))
-        _DeviceKernel(m.f, own)
-        _leave!(known, _found_at(_calls_unread, m.f) === nothing ? _left(own) : something(_compares(m.f), Some(_left(own))))
-    end
-    foreach(operand -> _note_rows!(known, operand), m.operands)
-end
 _found_at(asks, f::_PartitionLoop, n = nothing) = _found_in_rows(asks, f.rows)
 _found_in_rows(asks, n) = nothing
 _found_in_rows(asks, b::_BlockOf) = _found_in_rows(asks, b.array)
@@ -278,10 +267,7 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-function _arena_callable(f::_PartitionLoop{T}, recipe, known) where {T}
-    _note_rows!(known, f.rows)
-    _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
-end
+_arena_callable(f::_PartitionLoop{T}, recipe, known) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
 struct _LabelInArena end
 _arena_callable(::_PartitionKnownLabel, recipe, known) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)

@@ -103,7 +103,7 @@ Loops, branches, comprehensions, plates, scans, broadcasts, reductions (nested, 
 
 For a named positional call such as [`twice(x)`](webgpu-populations.md#Functions-of-your-own) with a vector and concrete argument types, `wgsl_source` can translate the method Julia selects. If dispatch still needs Julia's own array, the refusal names the function and argument types even when the example takes the other branch.
 
-The kernel can test `x isa Vector` with Julia's answer. Storing the item's array in `Vector{Float64}[x]` is refused because it would copy the array.
+The kernel can test `x isa AbstractVector`. Testing `x isa Vector` is refused, because an item's array is none. So is storing it in `Vector{Float64}[x]`, which would copy it.
 
 `vcat`, `hcat` and `[a b; c d]` join matrices and vectors, also one that all items share with one that an item calculates. A number beside a matrix, as in `hcat(1.0, m)`, is refused: write `fill(1.0, 1, 1)`.
 

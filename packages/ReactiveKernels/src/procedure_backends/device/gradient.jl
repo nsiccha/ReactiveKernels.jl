@@ -150,7 +150,7 @@ _look_at_entries!(open, x) = (foreach(k -> isassigned(x, k) && _look_later!(open
     Expr(:block, Expr(:meta, :inline), held === false ? :x : held === true ? :(_held_in_another(x)) : :(_holds_one_of_a_slot(x) ? _held_in_another(x) : x))
 end
 # With arrays of Julia's own, which a processor then runs the method with, it does.
-@noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative, or of a kernel that asks for the type of an array, is a `", nameof(typeof(x)),
+@noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative is a `", nameof(typeof(x)),
     "` that holds an array of the method, and not that array itself, or a tuple or named tuple of it"))
 # A number can hold an array that its type does not name, as one of `struct Open <: Real; c::Any; end`
 # does. In a result it would stay in the slot's storage, which the next item overwrites. The types of

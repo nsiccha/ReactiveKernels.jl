@@ -1741,7 +1741,7 @@ device_twice(v::Vector{Float64}) = 2 .* v
     declared_copy::Float64 = let r = 2 .* x
         y::Vector{Float64} = view(r, 1:1)
         r[1] = 0.0
-        y[1] + (y isa Vector ? 10.0 : 20.0)
+        y[1]
     end
     converted::Float64 = let r = 2 .* x, y = convert(Vector{Float64}, r)
         r[1] = 0.0
@@ -1826,37 +1826,6 @@ end
         v > 0.15 && v < 9 ? (v > 0.25 ? device_twice(v) : device_total(v)) : 0.0
     end)
 end
-# Questions about how an array is made. Julia's own arrays answer all but the first two.
-@kernel asks_how_made(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
-    size_given = Float64(sizeof(x))
-    size_made = Float64(sizeof(2 .* view(x, 2:3)) + sizeof(x[1]) + sizeof(Float32))
-    size_tests = Float64(sizeof(x .> 0.2))
-    told = Float64(length(summary(x)))
-    told_to = Float64(length(sprint(summary, 2 .* x)))
-    shown = Float64(length(repr(MIME"text/plain"(), x)))
-    shown_to = Float64(length(sprint((io, y) -> show(io, MIME"text/plain"(), y), x)))
-    written = Float64(length(repr(x)))
-    fields = Float64(nfields(2 .* x) + length(propertynames(x)))
-end
-# Local functions that ask for the type of an argument by a name that `where` binds.
-@kernel asks_by_where(x::Vector{Float64}) = begin
-    plain = begin
-        kind(v::T) where {T} = T === Vector{Float64} ? 1.0 : 2.0
-        kind(2 .* x)
-    end
-    above = begin
-        kind(v::T) where {T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
-        kind(2 .* x)
-    end
-    below = begin
-        kind(v::T) where {T>:Vector{Float64}} = T === Vector{Float64} ? 1.0 : 2.0
-        kind(2 .* x)
-    end
-    between = begin
-        kind(v::T) where {Union{}<:T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
-        kind(2 .* x)
-    end
-end
 # Functions that are only for Julia's own arrays.
 device_vector_only(v::Vector{Float64}) = sum(v)
 device_scaled_only(v::Vector{Float64}; by = 1.0) = sum(v) * by
@@ -1916,24 +1885,9 @@ end
     # A method says that it allocates for this, and why; one that needs none does not.
     shown(k, want) = (alone = prepare_nonallocating(plated_method(k, (want,), (x, rows))); alone(x, rows); string(alone))
     @test occursin("something for a `Vector{Float64}`", shown(calls_for_arrays, :in_list))
-    # A question for a type has Julia's answer without them, except where Julia has two.
-    @test shown(needs_arrays, :asked) == shown(needs_arrays, :compared) == "SingleMethod(plated)"
-    @test occursin("another one in Julia", shown(needs_arrays, :asked_bits))
+    @test occursin("`r isa Vector{Float64}`", shown(needs_arrays, :asked)) && occursin("catch", shown(asks_in_a_try, :asked))
     @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
-    for want in asks_by_where.want_names
-        alone = prepare_nonallocating(plated_method(asks_by_where, (want,), (x,)))
-        @test alone(x) == alone(x) == prepare(asks_by_where; want)(x) == 1.0
-    end
-    for want in asks_how_made.want_names
-        p = plated_method(asks_how_made, (want,), (x, rows))
-        alone, value = prepare_nonallocating(p), prepare(asks_how_made; want)(x, rows)
-        @test alone(x, rows) == value && alone(x, rows) == value
-        @test (string(alone) == "SingleMethod(plated)") == (want in (:size_given, :size_made))
-        numbers, out = fill(-1, 2), zeros(2)
-        launch!(prepare_device(p, 2; storage = storage_needed(p, x, rows)), numbers, (out,), ([x x], Shared(rows)))
-        @test numbers == [0, 0] && out == [value, value]
-    end
     # An input of another type is an error, after which the method goes on as before.
     alone = prepare_nonallocating(plated_method(needs_none, (:total,), (x, rows)))
     @test_throws MethodError alone([1, 2, 3], rows)
@@ -1985,11 +1939,10 @@ end
     # rest is refused, when the method is prepared or at its launch.
     on_a_card(k, want) = prepare_device(plated_method(k, (want,), (x, rows)), 2; storage = [Float64 => 60, Int => 60, Bool => 60], to = DeviceCard)
     launched(m) = (numbers = fill(-1, 2); out = zeros(2); launch!(m, numbers, (out,), ([x 2x], Shared(rows))); (numbers, out))
-    for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any),
-                      (needs_arrays, :declared))
-        @test launched(on_a_card(k, want)) == ([0, 0], [prepare(k; want)(y, rows) for y in (x, 2x)])
+    @test launched(on_a_card(needs_arrays, :declared)) == ([0, 0], [prepare(needs_arrays; want = :declared)(y, rows) for y in (x, 2x)])
+    for (k, want, why) in ((needs_arrays, :asked, "`r isa Vector{Float64}`"), (needs_arrays, :compared, "typeof(r) == typeof(x)"), (asks_in_a_try, :asked, "catch"))
+        @test_throws why on_a_card(k, want)
     end
-    @test_throws "another one in Julia" launched(on_a_card(needs_arrays, :asked_bits))
     @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :stored))
 end
 
@@ -2081,165 +2034,36 @@ end
         @test prepare(k; want = :y)(x, true) === value
         alone = prepare_nonallocating(p)
         @test alone(x, true) === value && alone(x, true) === value
-        # The code gets Julia's answer from the arrays of the slot.
-        @test string(alone) == "SingleMethod(evaluate)" && (bytes_of(alone, (x, true)); bytes_of(alone, (x, true))) == 0
+        question = k === asks_by_alias || k === alias_in_function ? "`x isa Held`" : "`x isa Vector`"
+        @test occursin(question, string(alone)) == (k !== asks_nowhere)
         numbers, y = fill(-1, 2), zeros(2)
         launch!(prepare_device(p, 2; storage = storage_needed(p, x, true)), numbers, (y,), ([x 2x], [true, false]))
         @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
-        # So a graphics card can run it.
-        fill!(numbers, -1); fill!(y, 0)
-        launch!(prepare_device(p, 2; storage = storage_needed(p, x, true), to = DeviceCard), numbers, (y,), ([x 2x], [true, false]))
-        @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
+        # A graphics card has no such arrays.
+        k === asks_nowhere || @test_throws question prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = DeviceCard)
     end
 end
 
-# What Julia has is often no `Array`: a view, a `reshape` of one, what a kernel is bound to, and
-# what it makes from that. Each result is one question.
-@kernel asks_of_parts(q::Vector{Float64}, A::Matrix{Float64}) = begin
-    reshaped = reshape(q, 1, length(q)) isa Matrix ? 1.0 : 2.0
-    in_one = vec(A) isa Vector ? 1.0 : 2.0
-    in_one_type = typeof(vec(A)) == typeof(q) ? 1.0 : 2.0
-    behind = parent(view(q, 1:2)') isa Vector ? 1.0 : 2.0
-    behind_shape = parent(reshape(view(q, 1:4), 2, 2)) isa Vector ? 1.0 : 2.0
-    shape = reshape(view(q, 1:4), 2, 2) isa Matrix ? 1.0 : 2.0
-    shape_of_gaps = typeof(reshape(view(A, 1:2, 1:2), 4)) <: Base.ReshapedArray{Float64,1,<:SubArray,<:Tuple{Any}} ? 1.0 : 2.0
-    shape_of_flipped = typeof(vec(A')) <: Base.ReshapedArray{Float64,1,<:Any,<:Tuple{Any}} ? 1.0 : 2.0
-    bits = reshape(q .> 0.2, 2, 2) isa BitMatrix ? 1.0 : 2.0
-    of_shape = parent(view(reshape(q, 2, 2), :, 1)) isa Matrix ? 1.0 : 2.0
-    in_order = view(A, 1:3) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
-    twice = view(view(q, 1:3), 1:2) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
-    own_bytes = Float64(sizeof(q') + sizeof(A') + sizeof(view(q, 1:2)))
-    can_change = (ismutable(vec(A)) ? 1.0 : 2.0) + (ismutable(view(q, 1:2)) ? 10.0 : 20.0) + (isimmutable(q) ? 100.0 : 200.0)
-    how_made = Float64(Core.sizeof(q) + Base.summarysize(q) + 10 * hasproperty(q, :arena) + 100 * isdefined(q, 1))
-    text = Float64(length(string(2 .* A[1:0, :])) + length("$(A[1:0, :])") + length(string(A)))
-    text_of_row = Float64(length(string(q')) + length(string(transpose(2 .* q))))
-    text_of_ref = Float64(length(string(Ref(2 .* q))))
-    text_of_list = Float64(length(string([view(q, 1:k) for k in 1:2])))
-    by_types = invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
-    by_types_caught = try
-        invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
-    catch
-        -5.0
-    end
+# A `@traceable` function says it when it runs, also one that calls itself. What an array of a
+# slot answers as Julia's does is no question.
+@traceable marked_asks(x) = x isa Vector ? sum(x) : -1.0
+@traceable marked_catches(x, k) = try; x[k]; catch; -2.0; end
+@traceable marked_again(x, k) = k == 0 ? marked_asks(x) : marked_again(x, k - 1)
+@traceable marked_abstract(x) = x isa AbstractVector ? sum(2 .* x) : eltype(x) === Int ? 1.0 : 2.0
+@kernel calls_marked(x::Vector{Float64}) = begin
+    asks = marked_asks(2 .* x)
+    catches = marked_catches(2 .* x, 9)
+    again = marked_again(2 .* x, 2)
+    abstract_type = marked_abstract(2 .* x)
+    of_numbers = marked_asks(x[1])
 end
-@kernel asks_of_data(q::Vector{Float64}, data) = begin
-    kind = (data isa Vector ? 1.0 : 2.0) + (data isa Matrix ? 10.0 : 20.0) + (data isa SubArray ? 100.0 : 200.0) + (typeof(data) == typeof(q) ? 1e3 : 2e3)
-    twice = 2 .* data isa Array ? sum(q) : -sum(q)
-    turned = typeof(data') <: LinearAlgebra.Adjoint{Float64,<:Array} ? sum(q) : -sum(q)
-end
-# The cells of a plate, the default of an argument, a marked function that has a value only with
-# Julia's arrays or that calls one for a `Vector`, and functions that never return in a slot.
-@kernel default_asks(x; T = typeof(x), bytes = sizeof(x)) = begin; out = (T == Vector{Float64} ? 1.0 : 2.0) + bytes; end
-@traceable only_with_julias(x) = Float64(length(summary(x)))
-kind_of(x) = 2.0
-kind_of(x::Vector) = 1.0
-@traceable kind_after(x, k) = k == 0 ? kind_of(x) : kind_after(x, k - 1)
-@traceable kind_through(x) = kind_of(x)
-# Defaults that ask by the entries of a list, by a marked function and by a comparison.
-@traceable kind_said(x) = x isa Vector ? 1.0 : 2.0
-@kernel entry_default(xs; T = eltype(xs)) = begin; out = T == Vector{Float64} ? 1.0 : 2.0; end
-@kernel marked_default(x; kind = kind_said(x)) = begin; out = kind + sum(x); end
-@kernel compared_default(xs, kind = eltype(xs) == Vector{Float64} ? 1.0 : 2.0) = begin; out = 1.0 * kind; end
-@kernel asks_elsewhere(q::Vector{Float64}, A::Matrix{Float64}) = begin
-    of_entries = size(A, 1) > 1 ? entry_default([k .* q for k in 1:2]) : 0.0
-    of_marked = size(A, 1) > 1 ? marked_default(2 .* q) : 0.0
-    of_compared = size(A, 1) > 1 ? compared_default([k .* q for k in 1:2]) : 0.0
-    # Along an axis, with a function that has a value only with Julia's arrays.
-    along = sum(sum(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = 1))
-    along_two = sum(prod(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = (1, 2)))
-    along_from = sum(maximum(x -> (q .> 1.5) isa BitVector ? x : -x, A; dims = 2, init = -1.0))
-    # `sizeof` as a value, where the code of a function stays as it is.
-    either = Float64(sum(k -> (k == 1 ? sizeof : length)(q), 1:2))
-    # The names of a tuple, and a method for types that arrays of a slot have too.
-    named = begin
-        p = (; a = 2 .* q, b = 1.0)
-        (hasproperty(p, :c) ? 1.0 : 2.0) + (isdefined(p, :a) ? 10.0 : 20.0) + 100 * nfields(p) + length(propertynames(p))
-    end
-    by_abstract = Float64(invoke(length, Tuple{AbstractVector{Float64}}, 2 .* q))
-    views = sum(c -> c isa Vector ? 1.0 : 2.0, plate(q) do v; view(q, 1:2); end)
-    defaults = length(q) > 1 ? default_asks(q) : 0.0
-    only_julias = only_with_julias(q)
-    after = kind_after(q, 2)
-    through = kind_through(q)
-    summed = sum(x -> (q .> 1.5) isa BitVector ? x : -x, q)
-    multiplied = prod(x -> (q .> 1.5) isa BitVector ? x : -x, q)
-    mapped = sum(map(x -> (q .> 1.5) isa BitVector ? x : -x, q))
-    listed = sum([(q .> 1.5) isa BitVector ? x : -x for x in q])
-    dotted = sum((x -> x * length(summary(q))).(q))
-    # Functions of the kernel itself, with the name of a question.
-    own_size = begin
-        sizeof(x) = 3.0
-        sizeof(q)
-    end
-    own_type = begin
-        function typeof(x)
-            x isa Vector ? 5.0 : 6.0
-        end
-        typeof(q)
-    end
-    given_size = begin
-        f(sizeof, x) = sizeof(x)
-        f(sum, q)
-    end
-    # The name of a field or of a keyword is none, and all have the same `sizeof` of a type.
-    names = (; summary = sum(q), sizeof = 2.0).summary + Float64(sizeof(Float64))
-end
-@testset "questions about arrays that are no `Array` in Julia" begin
-    q, A = [0.1, 0.2, 0.3, 0.4], [1.0 2.0; 3.0 4.0; 5.0 6.0]
-    # In a slot of its own twice, and in two slots.
-    function values_of(k, inputs, want; bound = (;))
-        names = [Symbol(:x, i) for i in eachindex(inputs)]
-        p = Procedure(:evaluate; inputs = [n => typeof(x) for (n, x) in zip(names, inputs)], outputs = (:out,), types = (; out = Float64),
-            body = [Call(:out, KernelCallee(k; want, bound), Tuple(names))])
-        alone = prepare_nonallocating(p)
-        numbers, out = fill(-1, 2), zeros(2)
-        launch!(prepare_device(p, 2; storage = storage_needed(p, inputs...)), numbers, (out,), map(Shared, inputs))
-        (alone(inputs...), alone(inputs...), (numbers == [0, 0] ? out : numbers)...), string(alone), (bytes_of(alone, inputs); bytes_of(alone, inputs))
-    end
-    for k in (asks_of_parts, asks_elsewhere), want in k.want_names
-        value = prepare(k; want)(q, A)
-        got, shown, bytes = values_of(k, (q, A), want)
-        @test (want => got) == (want => (value, value, value, value))
-        # Of no entries as well, where Julia has no value for the sum of a function's.
-        if want in (:views, :summed, :multiplied)
-            empty_q = Float64[]
-            base_error = try
-                if want === :views
-                    sum(c -> c isa Vector ? 1.0 : 2.0, [view(empty_q, 1:2) for _ in empty_q])
-                else
-                    reduce_with = want === :summed ? sum : prod
-                    reduce_with(x -> (empty_q .> 1.5) isa BitVector ? x : -x, empty_q)
-                end
-            catch err
-                err
-            end
-            @test base_error isa Union{MethodError,ArgumentError}
-            # Match the message too on Julia 1.11+. The MethodError on 1.10 contains the mapper itself.
-            expected = base_error isa ArgumentError ? base_error : typeof(base_error)
-            @test_throws expected prepare(k; want)(empty_q, A)
-            @test_throws expected values_of(k, (empty_q, A), want)
-        elseif k === asks_elsewhere
-            @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
-        end
-        # What has one answer in every slot takes no heap.
-        want in (:reshaped, :in_one, :behind, :shape, :in_order, :own_size, :own_type, :given_size, :names, :of_entries, :named, :by_abstract) &&
-            @test (want, shown, bytes) == (want, "SingleMethod(evaluate)", 0)
-    end
-    datas = (; view = view([1.0, 2.0, 3.0], 1:2), bits = BitVector([1, 0, 1]), symmetric = LinearAlgebra.Symmetric([1.0 2.0; 2.0 3.0]),
-        shaped = reshape(view([1.0, 2.0, 3.0, 4.0], 1:4), 2, 2), range = 1.0:3.0, vector = [1.0, 2.0])
-    for (kind, data) in pairs(datas), want in asks_of_data.want_names
-        value = prepare(asks_of_data; want)(q, data)
-        got, shown, _ = values_of(asks_of_data, (q,), want; bound = (; data))
-        @test (kind, want, got) == (kind, want, (value, value, value, value))
-        # Only what Julia makes around a view can be another type.
-        (kind === :vector || kind in (:view, :shaped) && want !== :turned) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
-        # What every slot reads is no copy either.
-        kind in (:view, :symmetric) || continue
-        p = Procedure(:evaluate; inputs = [:q => Vector{Float64}, :data => typeof(data)], outputs = (:out,), types = (; out = Float64),
-            body = [Call(:out, KernelCallee(asks_of_data; want), (:q, :data))])
-        numbers, out = fill(-1, 2), zeros(2)
-        launch!(prepare_device(p, 2; storage = storage_needed(p, q, data)), numbers, (out,), (Shared(q), Shared(data)))
-        @test (kind, want, numbers, out) == (kind, want, [0, 0], [value, value])
+@testset "a marked function that compares a type with that of an `Array`" begin
+    x = [1.0, 2.0]
+    for want in calls_marked.want_names
+        p = plated_method(calls_marked, (want,), (x,))
+        alone, value = prepare_nonallocating(p), prepare(calls_marked; want)(x)
+        @test alone(x) === value && alone(x) === value
+        @test occursin("its code compares a type", string(alone)) == (want in (:asks, :catches, :again))
     end
 end
 

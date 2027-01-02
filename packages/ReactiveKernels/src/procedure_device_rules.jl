@@ -84,17 +84,19 @@ function _looked_at(rule::_MathRule, known::IdDict{Any,Any})
     haskey(known, _MathRule) && return (; julias = false, marked = Any[], taken = nothing)
     get!(known, rule) do
         kernel = _rule_kernel(rule, known)
-        form = _with_julias!(known, _in_arena_or_julia(kernel, found -> _DeviceKernel(kernel, found), rule, _known_within(known)))
-        n, code = length(kernel.inputs), _RuleInArena(form)
+        n = length(kernel.inputs)
         signature = Tuple{typeof(rule),ntuple(_ -> Any, n)...}
-        taken = form isa _DeviceKernel && !_asks_for_types(kernel) && !_takes_storage(kernel, form) ? nothing :
-            _TracedFunction(rule, (_TracedMethod{signature,n}(code),), Any[signature])
+        code = if _compares(kernel) === nothing
+            form = _DeviceKernel(kernel, _known_within(known))
+            _takes_storage(kernel, form) ? _RuleInArena(form) : nothing
+        else
+            _TellsArrays()
+        end
+        taken = code === nothing ? nothing : _TracedFunction(rule, (_TracedMethod{signature,n}(code),), Any[signature])
         (; julias = false, marked = Any[], taken)
     end
 end
-# A rule whose value asks for a type does so as a `@traceable` function does (`_names_asking`),
-# also in the density of a gradient, where it runs on what the slot has.
-_asks_by_name(rule::_MathRule, known, level) = _asks_for_types(_rule_kernel(rule, known))
+
 # --- a rule in a kernel that is compiled for a device ------------------------------------
 
 # Enzyme takes a rule of numbers there by the code of its value, and says nothing
@@ -409,7 +411,7 @@ end
 # The function itself is called where only Julia's own arrays would do, which no device has.
 struct _LeftOnProcessor{F} end
 (::_LeftOnProcessor)(arguments...) = throw(ArgumentError("a function that holds arrays of ordinary Julia is called on a device"))
-_with_moved(move, m::_TracedMethod{S,N,F,C,Asks}) where {S,N,F,C,Asks} = _TracedMethod{S,N}(_with_moved(move, m.code), C, Asks)
+_with_moved(move, m::_TracedMethod{S,N,F,C}) where {S,N,F,C} = _TracedMethod{S,N}(_with_moved(move, m.code), C)
 _with_moved(move, f::_KernelSource) = _KernelSource(_with_moved(move, _source_captures(f)), getfield(f, :companion), getfield(f, :native))
 ProceduresDevice.moved(to, f::Union{_TracedFunction,_MathRule}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 # One rule in another, or in a function that a rule calls, is no recursion: as in

@@ -215,24 +215,10 @@ end
     y = asking(x)
     inside = sum(asking(x))
 end
-# The same question in a rule that a gradient can go back through.
-const asking_back = derivative_rule(@kernel(asking_back_graph(x::AbstractVector{Float64}, ybar::AbstractVector{Float64}) = begin
-    y = x isa Vector ? 2 .* x : 3 .* x
-    xbar = 2 .* ybar
-    return y, xbar
-end); primal = :y, covector = :ybar, cotangents = (x = :xbar,), name = :asking_back)
-@kernel of_asking(q::Vector{Float64}) = begin
-    lp::Float64 = sum(2 .* asking_back(q))
-end
-@testset "a rule that asks for the type of an array gets Julia's answer" begin
-    check(of_kernel(asks, (V,), (:y, :inside)), (X,), x -> (2 .* x, 2 * sum(x)))
-    # In a density too, which takes the rule's own derivative.
-    slope = External(:slope; inputs = (V,), outputs = (Float64, V))
-    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), slope, :q)])
-    value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(of_asking))))(X[:, 1])
-    native = zeros(3)
-    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(prepare(of_asking)), Enzyme.Active, Enzyme.Duplicated(X[:, 1], native))
-    @test value ≈ 4 * sum(X[:, 1]) && g ≈ native
+@testset "a rule that asks for the type of an array runs with Julia's own" begin
+    m, x = prepare_nonallocating(of_kernel(asks, (V,), (:y, :inside))), X[:, 1]
+    @test all(_ -> Tuple(m(x)) == (2 .* x, 2 * sum(x)), 1:2)
+    @test occursin("its code compares a type", string(m))
 end
 
 @kernel of_scaled(q::Vector{Float64}) = begin

@@ -77,10 +77,6 @@ end
 @kernel grown(a::Vector{Vector{Float64}}, k::Int) = begin
     longer = [k .* x for x in a]
 end
-@traceable reads_type(x) = x[1:end] isa eltype(x) ? 0.0 : 2 * sum(x)
-@kernel asks_itself(a::AbstractVector{Float64}, b::AbstractVector{Float64}, shared::Bool, i::Int) = begin
-    told::Float64 = reads_type(a) + (a === b ? 100.0 : 0.0)
-end
 @traceable longer_as_one(a, b) = fill(1.0, a === b ? 2 * length(a) : length(a))
 @traceable longer_if_unequal(a, b) = fill(1.0, a == b ? length(a) : 2 * length(a))
 @traceable function refuses_one(a, b)
@@ -175,19 +171,6 @@ one_path(c, T, out) = Procedure(:one_path; inputs = [:a => T, :b => T, :shared =
         @test m(inputs...) == 2n + 7 + (shared ? 100 : 0)
         @test visits[] == 1
     end
-end
-
-# Two empty arrays can have one place in the slot, and so can an array and a reshaped one.
-@testset "different arrays in one place stay two where the kernel asks for a type" begin
-    c = KernelCallee(asks_itself; want = :told)
-    m = prepare_nonallocating(one_path(c, Vector{Float64}, Float64))
-    @test on_julias(m) && !form(m).by_place
-    @test m(Float64[], Float64[], false, 7) == 0.0
-    p = Procedure(:reshaped; inputs = [:a => Vector{Float64}, :b => Vector{Float64}, :shared => Bool, :item => Int], outputs = (:answer,),
-        types = (; answer = Float64), body = [Call(:i, FunctionCallee(:front, counted), :item),
-            If(:shared, [Assign(:b, :a)], [Call(:b, FunctionCallee(:flat, x -> vec(reshape(x, :, 1))), :a)]), Call(:answer, c, (:a, :b, :shared, :i))])
-    inputs = ([1.0, 2.0], [1.0, 2.0], false, 7)
-    @test interpret(p, inputs...) == prepare_nonallocating(p)(inputs...) == 6.0
 end
 
 @testset "storage_bound tries both ways where that sets a size" begin

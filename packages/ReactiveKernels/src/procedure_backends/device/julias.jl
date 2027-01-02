@@ -21,7 +21,6 @@ struct OnJulias{F}
     rule_arrays::Union{Nothing,Vector{Any}}
 end
 OnJulias(f, why, by_place = false) = OnJulias(f, why, by_place, nothing)
-@inline _check_form(f::OnJulias, reads) = nothing
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
 # The conversion of argument `i`, unless it is one that is converted already.
 function _converted(names, pairs, i, code = :(_given_to_julia(arguments[$i])), by_place = :(c.by_place))
@@ -104,14 +103,6 @@ end
 Base.unsafe_convert(::Type{Ptr{T}}, x::DeviceArray{T}) where {T} = _needs_julias("the code asks for the address of an array")
 
 _name_of(f) = f isa Union{Function,DataType,UnionAll} ? nameof(f) : typeof(f)
-# First in each `catch` of the code for a slot: an error that only an array of the arena gives
-# is none of the code's own, and goes on to the run.
-@noinline function not_caught(e)
-    why = _why_julias(e)
-    why === nothing || throw(NeedsJulias(why))
-    nothing
-end
-
 # Every callee of a method like that, made when a run finds that one needs it. That run
 # starts again from its inputs, as one does that gets more storage.
 mutable struct OnJuliasLater
@@ -154,9 +145,7 @@ end
 # `invokelatest` keeps the second run out of what Julia compiles for the first. Seen from
 # there it could be a call of `_run_caught!` for `OrOnJulias` again, and then every run allocates.
 @noinline function _run_on_julias!(f::F, later::OnJuliasLater, room, results, inputs, taken) where {F}
-    # A child reached through a value may be the first to ask, after the slot
-    # has taken a copy. Start again with the caller's own kinds of array.
-    Base.invokelatest(_run_caught!, f, (@atomic later.callees), room, results, _as_given(inputs), taken)::Tuple{Int,Int}
+    Base.invokelatest(_run_caught!, f, (@atomic later.callees), room, results, inputs, taken)::Tuple{Int,Int}
 end
 @noinline _made!(later::OnJuliasLater, why::String) = @lock later.making if (@atomic later.callees) === nothing
     later.why = why
@@ -195,16 +184,6 @@ only_in_julia(c::OnJulias) = string("a kernel of this method needs Julia's own a
 @noinline _no_heap(c::OnJulias) = throw(ProcedureError(only_in_julia(c)))
 _on_processor(to) = to === identity || to(zeros(Int32, 1)) isa Array
 moved(to, c::OnJulias) = _on_processor(to) ? c : _no_heap(c)
-# How the data of a kernel that asks for the type of an array move: elsewhere each one is told
-# as an `Array`, so it has to be one.
-struct OnlyArrays{F}
-    to::F
-end
-only_arrays(to) = OnlyArrays(to)
-only_arrays(to::Union{OnlyArrays,typeof(identity)}) = to
-(m::OnlyArrays)(x::Array) = m.to(x)
-(m::OnlyArrays)(x) = _on_processor(m.to) ? x : throw(ProcedureError(string("a kernel of this method asks for the type of an array and is bound to a `",
-    nameof(typeof(x)), "`, which is another array on a graphics card; bind `Array(x)`")))
 
 # What stands for an `Array`. Julia itself copies a view, and an array of other entries. The
 # tests of a broadcast, `x .> 0`, are a `BitArray` there, and `reshape` of an `Array` is one.
@@ -231,7 +210,7 @@ function _in_julia(@nospecialize(T), bits::Bool)
     T isa DataType || return nothing
     T <: Within && return _in_julia(T.parameters[3], bits)
     if T <: SharedArray
-        # On a processor the data are what Julia has. Elsewhere they are an `Array` that has moved (`OnlyArrays`).
+        # On a processor the data are what Julia has. Elsewhere they are an `Array` that has moved.
         D = T.parameters[3]
         (D <: Array || !_names_ours(D) && _on_processor_only(T.parameters[4])) && return D
     end
@@ -280,91 +259,6 @@ function _is_same_view(@nospecialize(T), @nospecialize(J))
     P, fast = T.parameters[3], T.parameters[5]
     IndexStyle(P) === IndexStyle(J) || !fast && IndexStyle(P) === IndexLinear()
 end
-_one_in_julia(@nospecialize(T)) = (J = _in_julia(T, false); J === T || J === _in_julia(T, true) ? J : nothing)
-@noinline _ask_type(x) = x isa Array && !any(k -> isassigned(x, k) && _names_ours(typeof(x[k])), eachindex(x)) ? typeof(x) :
-    _needs_julias("the code asks for the type of a value that can have another one in Julia")
-
-"""
-    julias_type(x)
-
-What `typeof(x)` is in Julia, for code that runs in a slot: `Vector{Float64}` for an array of
-the arena, and a view of one is a view of that. Where that is not certain, as whether an array
-of `Bool` is a `BitArray`, the callees of the method get Julia's own arrays ([`NeedsJulias`](@ref)).
-"""
-@inline @generated function julias_type(x)
-    x <: Type && return :(typeof(x))
-    J = _one_in_julia(x)
-    J === nothing ? :(_ask_type(x)) : J === x ? :(typeof(x)) : J
-end
-@inline @generated function julias_isa(x, T)
-    x <: Type && return :(isa(x, T))
-    is, bits = _in_julia(x, false), _in_julia(x, true)
-    is === x ? :(isa(x, T)) : is === nothing || bits === nothing ? :(_ask_type(x) <: T) : is === bits ? :($is <: T) :
-        :(($is <: T) === ($bits <: T) ? $is <: T : _ask_type(x))
-end
-@inline julias_Typeof(x) = x isa Type ? Core.Typeof(x) : julias_type(x)
-# A function of a type, asked of a value. The type of the entries is certain where that of the array is not.
-@inline @generated _of_julias(f, x) = x <: Type || !_names_ours(x) && !_is_mixed(x) ? :(f(x)) :
-    x <: DeviceArray && !_names_ours(eltype(x)) ? :(f(x)) : :(f(julias_type(x)))
-@inline julias_eltype(x) = _of_julias(eltype, x)
-@inline julias_valtype(x) = _of_julias(valtype, x)
-@inline julias_keytype(x) = _of_julias(keytype, x)
-@inline julias_promote_typeof(xs...) = promote_type(map(julias_type, xs)...)
-# `hasmethod` itself is not answered at compile time for two arguments, from Julia 1.12 on.
-@inline julias_applicable(f, xs::Vararg{Any,N}) where {N} = _gives_array(xs) ? Core._hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
-# With types that an array of the arena has too, as `AbstractVector{Float64}`, the method is the same.
-@inline julias_invoke(f, T, xs...; keywords...) = _gives_array(xs) && !(xs isa T) ? _needs_julias("the code calls a method for the types that arrays have in Julia") : invoke(f, T, xs...; keywords...)
-@inline @generated function julias_ismutable(x)
-    _names_ours(x) || return :(ismutable(x))
-    J = _in_julia(x, false)
-    J isa DataType ? ismutabletype(J) : :(_needs_julias("the code asks whether a value can change that can have another type in Julia"))
-end
-@inline julias_isimmutable(x) = !julias_ismutable(x)
-@inline julias_isbits(x) = !(x isa DeviceArray || x isa ArrayList) && isbitstype(julias_type(x))
-@inline @generated function julias_sizeof(x)
-    (x <: Type || !_names_ours(x)) && return :(sizeof(x))
-    J = _one_in_julia(x)
-    J !== nothing && J <: Union{Array,SubArray} ? :(length(x) * Base.elsize($J)) : :(_needs_julias("the code asks for the size in memory of a value that can have another one in Julia"))
-end
-# The text of an array is that of its entries, and where a matrix has none, that of its type.
-# That of a list, or of a `Ref`, has the type too.
-Base.show(io::IO, x::Union{DeviceArray,Wrapped}) = ndims(x) > 1 && isempty(x) ? _text_with_type() : invoke(show, Tuple{IO,AbstractArray}, io, x)
-# Julia 1.12 and later write `adjoint([1.0, 2.0])` for `x'` of a vector, by methods of their own.
-for (F, E) in ((:Adjoint, :Real), (:Transpose, :Number))
-    parentmodule(which(show, Tuple{IO,getglobal(LinearAlgebra, F){Float64,Vector{Float64}}})) === LinearAlgebra && @eval Base.show(io::IO, x::LinearAlgebra.$F{<:$E,<:DeviceArray{<:Any,1}}) =
-        invoke(show, Tuple{IO,LinearAlgebra.$F{<:$E,<:AbstractVector}}, io, x)
-end
-Base.show(::IO, ::ArrayList) = _text_with_type()
-Base.show(::IO, ::Base.RefValue{<:Union{DeviceArray,Wrapped,ArrayList}}) = _text_with_type()
-_text_with_type() = _needs_julias("the code writes a text with the type of an array")
-# A function that tells how an array is made, as in a text with its type: only Julia's own array can answer.
-struct OfJulias{F} <: Function
-    f::F
-end
-@inline (a::OfJulias)(xs::Vararg{Any,N}; keywords...) where {N} =
-    _gives_array(xs) ? _needs_julias("the code asks how an array is made, or for a text that can tell it") : a.f(xs...; keywords...)
-# A tuple has the same names and as many parts here, whatever they are.
-@inline (a::OfJulias{<:Union{typeof(nfields),typeof(propertynames),typeof(hasproperty),typeof(isdefined)}})(x::Union{Tuple,NamedTuple}, names::Vararg{Any,N}) where {N} = a.f(x, names...)
-const julias_summary, julias_repr, julias_show = OfJulias(summary), OfJulias(repr), OfJulias(show)
-const julias_nfields, julias_propertynames, julias_hasproperty = OfJulias(nfields), OfJulias(propertynames), OfJulias(hasproperty)
-const julias_isdefined, julias_own_size, julias_whole_size = OfJulias(isdefined), OfJulias(Core.sizeof), OfJulias(Base.summarysize)
-
-"""
-    unread(f, arguments...)
-
-A call of a function that no code here has read, in a kernel that asks for types. A type that
-it gives is the one that Julia has. With both an array and the type of one, `f` could compare
-them, and gets Julia's own.
-"""
-@inline function unread(f::F, arguments::Vararg{Any,N}; keywords...) where {F,N}
-    _gives_array(arguments) && (any(_is_array_type, arguments) || any(_is_array_type, values(values(keywords)))) && _needs_julias("a function that a kernel calls gets an array and the type of one")
-    _julias_value(f(arguments...; keywords...))
-end
-@generated _gives_array(::A) where {A<:Tuple} = _names_ours(A)
-@inline _is_array_type(x) = false
-@inline _is_array_type(::Type{T}) where {T} = T !== Union{} && T <: AbstractArray
-@inline _julias_value(x) = x
-@inline @generated _julias_value(::Type{T}) where {T} = !_names_ours(T) ? T : (J = _one_in_julia(T); J === nothing ? :(_needs_julias("a function gives a type that can be another one in Julia")) : J)
 
 # --- a density with Julia's own arrays --------------------------------------------------
 

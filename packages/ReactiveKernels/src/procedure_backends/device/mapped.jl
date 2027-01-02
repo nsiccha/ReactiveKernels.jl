@@ -64,15 +64,6 @@ end
 # What one entry takes goes back unless the record keeps arrays. Others are Julia's own: those
 # whose number only a run tells, and those of entries that the arena has no room for.
 @inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, _entries_type(g.iter)), g)
-# The same where the code asks for types. A view would become an array of the arena, as if it
-# were an `Array` in Julia.
-@inline function collected_as_told(arena::Arena, g::Base.Generator)
-    T = Base.promote_op(g.f, _entries_type(g.iter))
-    _has_views(T) ? _needs_julias("the code asks for a type and makes a list of views") : collected(arena, T, g)
-end
-@inline collected_as_told(arena::Arena, ::Type{T}, g::Base.Generator) where {T} = collected(arena, T, g)
-function made_as_told end
-@generated _has_views(::Type{T}) where {T} = T !== Union{} && any(V -> V <: _Viewed, Base.uniontypes(T))
 @inline collected(arena::Arena, ::Type{Union{}}, g::Base.Generator) = _of_no_value()
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)

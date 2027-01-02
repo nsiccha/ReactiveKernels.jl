@@ -180,13 +180,6 @@ end
 @kernel wrong_below(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = vcat(exp.(z), z[:, 1:1]); end
 @kernel wrong_beside(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = hcat(exp.(z), z[1:1, :]); end
 @kernel wrong_blocks(x::Vector{Float64}, z::Matrix{Float64}) = begin; out = [z z; exp.(z) z[:, 1:1]]; end
-@kernel caught_sizes(x::Vector{Float64}, z::Matrix{Float64}) = begin
-    out = try
-        sum(vcat(exp.(z), z[:, 1:1]))
-    catch e
-        e isa DimensionMismatch ? x[1] : 0.0
-    end
-end
 @testset "more joined matrices than Julia splats, and sizes that do not fit" begin
     x, z = [0.5, -1.0], [1.0 2.0; 4.0 5.0]
     held = prepare_nonallocating(matrix_method(many_matrices))
@@ -197,6 +190,5 @@ end
         @test_throws DimensionMismatch prepare(kernel; want = :out)(x, z)
         @test_throws DimensionMismatch prepare_nonallocating(matrix_method(kernel))(x, z)
     end
-    @test prepare_nonallocating(matrix_method(caught_sizes))(x, z) == prepare(caught_sizes; want = :out)(x, z) == 0.5
 end
 end

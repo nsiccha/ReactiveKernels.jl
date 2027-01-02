@@ -31,7 +31,7 @@ mutable struct _Walk{A<:Arena}
     # The names whose arrays are always the slot's own.
     const own::Set{Symbol}
     # What is known of each call, by the facts of its step (positions.jl).
-    const calls::IdDict{Any,_Occurrence}
+    const calls::IdDict{Any,_ProcessorCall}
     # Steps taken, and the most entries in use so far.
     steps::Int
     most::Vector{Int}
@@ -143,28 +143,13 @@ end
 _other(x::ArrayList, l::_Look) = ArrayList(_other(x.entries, l), x.ends, x.before, length(x))
 _other(x::SharedArray, l::_Look) = _changes(l, eltype(x)) ? SharedArray(x.arena, map(y -> _other(y, l), Array(x.array))) : x
 _other(x::Several, l::_Look) = map(y -> _other(y, l), x)
-# The same for an argument whose type the callee can see: an array of that type, or
-# `nothing` where none could be made.
-_other_given(x, l::_Look) = _other_argument(x, l)
-_other_given(x::Several, l::_Look) = (parts = map(y -> _other_given(y, l), x); any(isnothing, Tuple(parts)) ? nothing : parts)
-function _other_given(x::SharedArray, l::_Look)
-    (x.array isa Union{Array,Constant} || !_changes(l, eltype(x))) && return _other(x, l)
-    out = _another(x.array)
-    out === nothing && return nothing
-    foreach(i -> out[i] = _other(x.array[i], l), eachindex(out))
-    SharedArray(x.arena, out)
-end
-_another(x) = nothing
-_another(x::SubArray{<:Any,<:Any,<:Array}) = (y = view(copy(parent(x)), parentindices(x)...); typeof(y) === typeof(x) ? y : nothing)
 # Other arguments for a call. Those that are one array stay one, as `first_use` says.
-function _other_arguments(w::_Walk, s::Call, call::_Occurrence, first_use, given, look)
+function _other_arguments(w::_Walk, s::Call, call::_ProcessorCall, first_use, given, look)
     others = Any[]
     for (i, g) in enumerate(given)
         k = first_use[i]
         # The callee can see the type of an array at any place that it has in the call.
-        seen = any(l -> first_use[l] == i && _sees_type(call, l), eachindex(given))
-        x = k < i ? others[k] : g.fixed ? g.value : seen ? _other_given(g.value, look) : _other_argument(g.value, look)
-        x === nothing && _no_bound(w, _step_name(s), " can see the type of `", s.inputs[i], "`, and there are no other values of that type to try")
+        x = k < i ? others[k] : g.fixed ? g.value : _other_argument(g.value, look)
         push!(others, x)
     end
     Tuple(others)
@@ -440,17 +425,16 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
     numbers = zeros(Int, _own_numbers(n))
     GC.@preserve numbers begin
         arena = Arena(map(T -> zeros(T, 1024), types), OwnCounters{true}(pointer(numbers), n), 1, 1, map(T -> zeros(T, 1024), types))
-        facts, calls, own = Procedures.liveness(p), IdDict{Any,_Occurrence}(), _own_names(p)
+        facts, calls, own = Procedures.liveness(p), IdDict{Any,_ProcessorCall}(), _own_names(p)
         _direct_occurrences((f, call) -> calls[f] = call, p, facts)
         w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), bound)), arena, numbers, own, calls, 0, zeros(Int, n - 1))
-        observed, copied = _observed_inputs(p, own, updated)
         at = _Point(Dict{Symbol,_Held}(), zeros(Int, n - 1))
         read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
         for (i, (name, x)) in enumerate(zip(p.inputs, inputs))
             T, start = type_of(p, name), _in_use(w)
             # As the device function loads it. What a slot keeps is an array of the slot.
-            given = haskey(copied, name) && !(name in keep) ? _check_copy(arena, _whole(x), name, copied[name]...) : _whole(x)
-            loaded = name in own || name in updated ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
+            given = _whole(x)
+            loaded = name in own || name in updated ? load_own : load_input
             value, left, most = _measured(w) do
                 name in read || !_can_reserve(T) ? loaded(arena, given) : _nothing_of(arena, T)
             end

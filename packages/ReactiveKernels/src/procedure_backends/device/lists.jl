@@ -6,12 +6,12 @@ Base.size(r::Row) = r.dims
 Base.IndexStyle(::Type{<:Row}) = IndexLinear()
 @inline _read(r::Row, i::Int) = _read(r.whole, r.before + i)
 Base.@propagate_inbounds function Base.getindex(r::Row{T}, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return zero(T))
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r); return zero(T))
     _read(r, i)
 end
 # As in Julia, what is written to a vector of a list is in the list.
 Base.@propagate_inbounds function Base.setindex!(r::Row{T,1,<:ArenaArray}, value, i::Int) where {T}
-    @boundscheck 1 <= i <= length(r) || (_bad_index(r, (i,)); return r)
+    @boundscheck 1 <= i <= length(r) || (_bad_index(r); return r)
     _write!(r.whole, value, r.before + i)
     r
 end
@@ -57,7 +57,7 @@ Base.IndexStyle(::Type{<:ArrayList}) = IndexLinear()
 @inline _end_of(l::ArrayList, k::Int) = (g = l.before + k; g == 0 ? 0 : _read(l.ends, g))
 @inline _read(l::ArrayList, k::Int) = (from = _end_of(l, k - 1); _row(l.entries, from, _end_of(l, k) - from))
 Base.@propagate_inbounds function Base.getindex(l::ArrayList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _row(l.entries, 0, 0))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l); return _row(l.entries, 0, 0))
     _read(l, k)
 end
 # The entries of all its vectors, as one vector.
@@ -72,7 +72,7 @@ const LiteralList = ArrayList{<:AbstractVector,<:Tuple}
 end
 @inline _read(l::LiteralList, k::Int) = @inbounds l.entries[l.before + k]
 Base.@propagate_inbounds function Base.getindex(l::LiteralList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return first(l.entries))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l); return first(l.entries))
     _read(l, k)
 end
 @inline _all_entries(l::LiteralList) = _joined(l.arena, _entry_type(l), l.entries)
@@ -93,7 +93,7 @@ end
     _part(l.entries.source, l.entries.kind, _read(l.ends, at - 1), _read(l.ends, at))
 end
 Base.@propagate_inbounds function Base.getindex(l::PartsList, k::Int)
-    @boundscheck 1 <= k <= length(l) || (_bad_index(l, (k,)); return _part(l.entries.source, l.entries.kind, 0, 0))
+    @boundscheck 1 <= k <= length(l) || (_bad_index(l); return _part(l.entries.source, l.entries.kind, 0, 0))
     _read(l, k)
 end
 @inline _all_entries(l::PartsList) = _stored_list(l.arena, _entry_type(l), l).entries
@@ -175,7 +175,6 @@ end
 # Lists in ordinary memory.
 const HeapLists{T} = AbstractVector{<:AbstractVector{T}}
 const NestedLists = Vector{<:Vector{<:Vector}}
-
 
 """
     FlatLists(lists)

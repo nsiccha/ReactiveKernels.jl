@@ -13174,9 +13174,6 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # Exporters that read the plan must use the scalar rewrite setting of
     # this preparation, including an explicit opt-out.
     simplify::Bool
-    # Whether the kernel's code asks for a type. Read where a call gives it an array of a
-    # method's storage (`_given_ours`).
-    asks::Bool
 end
 
 # Assemble new prepared types without compiling a constructor for each one;
@@ -13196,12 +13193,11 @@ Base.@nospecializeinfer function _executed_prepared_kernel(
         @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple), exact_signature::Type,
-        @nospecialize(rebinding), simplify::Bool,
-        asks::Bool = _steps_ask(callables, lowered_recipes))
+        @nospecialize(rebinding), simplify::Bool)
     T = PreparedKernel{typeof(f),typeof(constants),typeof(callables),typeof(inputs),
                        typeof(outputs),typeof(lowered_recipes),exact_signature}
     _kernel_new_instance(T, (f, constants, callables, inputs, outputs, plan, ast,
-                             lowered_recipes, rebinding, simplify, asks))::PreparedKernel
+                             lowered_recipes, rebinding, simplify))::PreparedKernel
 end
 
 # The `exact_signature` a prepared kernel was built with.
@@ -13220,7 +13216,7 @@ Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
         _execution_copy(c, getfield(k, :f)), _execution_copy(c, getfield(k, :constants)),
         _execution_copy(c, getfield(k, :callables)), _execution_copy(c, getfield(k, :inputs)),
         _execution_copy(c, getfield(k, :outputs)), _EXECUTION_PLAN, _EXECUTION_AST,
-        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify, k.asks)
+        ntuple(_ -> _EXECUTION_RECIPE, length(recipes)), _exact_signature(k), nothing, k.simplify)
 end
 
 # One operation per lowered recipe of a prepared kernel (`_table_ops`).
@@ -14261,8 +14257,6 @@ end
         args::Vararg{Any,N}) where {F,C,O,IN,OUT,RR,S,N}
     N == fieldcount(IN) || throw(MethodError(k, args))
     S === Nothing || args isa S || _prepared_argument_types_error(k, S, args)
-    # The field first: where a type is known only at run time, all else is a call of its own.
-    k.asks && _given_ours(args) && _asks_in_storage()
     _prepared_call(k, args, Val(N))
 end
 

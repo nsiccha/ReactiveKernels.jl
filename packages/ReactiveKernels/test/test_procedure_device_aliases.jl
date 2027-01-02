@@ -10,30 +10,30 @@ const V, M = Vector{Float64}, Matrix{Float64}
 end
 const slope = ad_value_and_gradient_kernel(density, AutoEnzyme(); active = :q, want = :lp)
 
-# The type question and the other arm matter to the choice of code for a child.
+# The other arm matters to the choice of code for a child.
 @kernel gives(q::V, data::V) = begin
-    out = q isa Vector ? q : slope(q, data)[2]
+    out = q isa AbstractVector ? q : slope(q, data)[2]
 end
 @kernel gives_vec(m::M, data::V) = begin
-    out = m isa Matrix ? vec(m) : slope(data, data)[2]
+    out = m isa AbstractMatrix ? vec(m) : slope(data, data)[2]
 end
 @kernel gives_list(q::V, data::V) = begin
-    out = q isa Vector ? [q, q] : [slope(q, data)[2], q]
+    out = q isa AbstractVector ? [q, q] : [slope(q, data)[2], q]
 end
 @kernel gives_new_twice(q::V, data::V) = begin
-    out = q isa Vector ? (z = 2 .* q; (z, z)) : (slope(q, data)[2], q)
+    out = q isa AbstractVector ? (z = 2 .* q; (z, z)) : (slope(q, data)[2], q)
 end
 @kernel gives_shape(q::V, data::V) = begin
-    out = q isa Vector ? reshape(q, 1, 2) : slope(q, data)[2]
+    out = q isa AbstractVector ? reshape(q, 1, 2) : slope(q, data)[2]
 end
 @kernel gives_view(q::V, data::V) = begin
-    out = q isa Vector ? view(q, 1:1) : view(slope(q, data)[2], 1:1)
+    out = q isa AbstractVector ? view(q, 1:1) : view(slope(q, data)[2], 1:1)
 end
 @kernel same(q::V, w::V, data::V) = begin
-    out = q isa Vector ? (q === w ? 1.0 : -1.0) : slope(q, data)[1]
+    out = q isa AbstractVector ? (q === w ? 1.0 : -1.0) : slope(q, data)[1]
 end
 @kernel gives_any(q, data::V) = begin
-    out = q isa Array ? q : [slope(data, data)[1]]
+    out = q isa AbstractArray ? q : [slope(data, data)[1]]
 end
 
 @traceable increment(x) = (x[1] += 1.0; x)
@@ -204,76 +204,6 @@ end
     @test all(iszero, numbers) && out == [1.0, 1.0]
 end
 
-@kernel list_bounds(q::V) = begin
-    literal::Float64 = try
-        rows = [q, q]
-        rows[Int(q[1])][1]
-    catch e
-        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
-    end
-    parts::Float64 = try
-        rows = [view(q, 1:k) for k in 1:2]
-        rows[Int(q[1])][1]
-    catch e
-        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
-    end
-    in_literal::Float64 = try
-        rows = [q, q]
-        rows[2][Int(q[1])]
-    catch e
-        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
-    end
-    in_parts::Float64 = try
-        rows = [view(q, 1:k) for k in 1:2]
-        rows[2][Int(q[1])]
-    catch e
-        e isa BoundsError && e.i === (Int(q[1]),) ? -1.0 : rethrow()
-    end
-end
-@testset "caught list indices" for want in (:literal, :parts, :in_literal, :in_parts)
-    p = method(list_bounds, (:q,), want)
-    q = [3.0 2.0 0.0; 4.0 5.0 6.0]
-    m = prepare_device(p, 3; storage = storage_needed(p, q[:, 2]))
-    numbers, out = fill(-1, 3), zeros(3)
-    launch!(m, numbers, (out,), (q,))
-    middle = want in (:literal, :parts) ? 2.0 : 5.0
-    @test all(iszero, numbers) && out == [-1.0, middle, -1.0]
-    one = prepare_nonallocating(p)
-    for i in 1:3
-        @test one(q[:, i]) == interpret(p, q[:, i])
-    end
-end
-
-# These children use Julia arrays even when the kernel around them runs
-# in the arena. Many kernels with type questions now stay in the arena.
-const D = ProceduresDevice
-@testset "sharing across a child on Julia arrays" begin
-    numbers = zeros(Int, 12)
-    GC.@preserve numbers begin
-        arena = Arena((zeros(200), zeros(Int, 100)), D.OwnCounters{false}(pointer(numbers), 3), 1, OneSlot())
-        bound(f) = ReactiveKernels._BoundToArena(D.OnJulias(f, "child"), arena)
-        q = D._stored_in(arena, [3.0, 6.0])
-        @test bound(===)(q, q)
-        @test !bound(===)(q, copy(q))
-        @test bound((x, t) -> x === t.a)(q, (; a = q))
-        @test bound(identity)(q) === q
-        pair = bound(x -> (copy(x), copy(x)))(q)
-        pair[1][1] += 1.0
-        @test pair[2][1] == q[1] == 3.0
-        row = D._row(q, 0, 2)
-        @test_throws D.NeedsJulias bound(identity)(row)
-        @test_throws D.NeedsJulias bound(x -> view(x, 1:1))(q)
-        @test_throws D.NeedsJulias bound(x -> reshape(x, 1, 2))(q)
-        @test_throws D.NeedsJulias bound(x -> [x, x])(q)
-        @test_throws D.NeedsJulias bound(x -> (z = copy(x); (z, z)))(q)
-        @test_throws D.NeedsJulias bound(x -> (z = copy(x); [z, z]))(q)
-        @test_throws D.NeedsJulias bound(x -> (x[1] += 1.0; sum(x)))(row)
-        shared = [3.0, 6.0]
-        @test_throws D.NeedsJulias bound(x -> (x[1] += 1.0; sum(x)))(D.SharedArray(arena, shared))
-        @test shared[1] == q[1] == 3.0
-    end
-end
-
 # A counter stands in for a visible effect, to detect a second execution
 # even when the number returned by the kernel would be the same.
 const ticks = Ref(0)
@@ -314,7 +244,6 @@ end
 end
 
 plain(x) = x[1]
-@traceable kind(x) = x isa Vector ? 1.0 : -1.0
 @kernel lists(q::V) = begin
     map_plain::Float64 = sum(map(plain, [q, q]))
     map_sum::Float64 = sum(map(sum, [q, q]))
@@ -324,9 +253,6 @@ plain(x) = x[1]
     index::Float64 = [q, q][1][1]
     comprehension::Float64 = sum(map(plain, [1 .* q for k in 1:2]))
     views::Float64 = sum(sum, [view(q, 1:k) for k in 1:2])
-    mapped_type::Float64 = sum(map(kind, [q, q]))
-    dotted_type::Float64 = sum(kind.([q, q]))
-    summed_type::Float64 = sum(kind, [q, q])
 end
 bytes(m, q) = (m(q); m(q); @allocated m(q))
 @testset "lists of vectors in reused storage" begin

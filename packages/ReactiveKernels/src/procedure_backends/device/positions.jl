@@ -33,23 +33,10 @@ function _moved(p, own, before, s::Assign, live)
     after
 end
 
-"""
-    _Occurrence
-
-One call where it stands in a procedure, with the `types` of its arguments.
-`first_use[i]` is the first position whose argument is certainly the same array as
-argument `i`, or `i` itself. The pairs of positions in `uncertain` are the same on
-some paths only. `observed` are the positions whose type the callee can see, or
-`nothing` for any.
-"""
-struct _Occurrence
-    step::Call
-    types::Vector{Any}
-    first_use::Tuple
-    uncertain::Vector{Tuple{Int,Int}}
-    observed::Any
-end
-function _occurrence(p, moves, s::Call, observed)
+# One call where it stands in a procedure. `first_use[i]` is the first position whose
+# argument is certainly the same array as argument `i`, or `i` itself. The pairs of
+# positions in `uncertain` are the same on some paths only.
+function _occurrence(p, moves, s::Call)
     types = Any[type_of(p, n) for n in s.inputs]
     first_use, uncertain = collect(eachindex(s.inputs)), Tuple{Int,Int}[]
     for i in eachindex(s.inputs), j in 1:i-1
@@ -57,7 +44,7 @@ function _occurrence(p, moves, s::Call, observed)
         same === true && (first_use[i] = min(first_use[i], first_use[j]))
         same === false && _holds_array(types[i]) && push!(uncertain, (j, i))
     end
-    _Occurrence(s, types, Tuple(first_use), uncertain, observed)
+    _ProcessorCall(s, types, Tuple(first_use), uncertain)
 end
 
 # The moves after `steps`, given those before them. `found(facts, s, moves)` gets
@@ -107,29 +94,23 @@ end
 # facts of its step, which stand for the place of the call: one `Call` can be in
 # several places, with other arguments the same in each.
 function _direct_occurrences(found, p::Procedure, facts = Procedures.liveness(p))
-    functions = Set(n for n in p.inputs if type_of(p, n) <: Function)
-    known = IdDict{Callee,Any}(c => _observed_positions(c) for c in callees(p))
-    _follow_moves(p, _own_names(p), p.body, facts, _Moves(), function (f, s, moves)
-        found(f, _occurrence(p, moves, s, any(in(functions), s.inputs) ? nothing : known[s.callee]))
-    end)
+    _follow_moves(p, _own_names(p), p.body, facts, _Moves(), (f, s, moves) -> found(f, _occurrence(p, moves, s)))
     nothing
 end
-_direct_occurrences(p::Procedure) = (all = _Occurrence[]; _direct_occurrences((_, x) -> push!(all, x), p); all)
+_direct_occurrences(p::Procedure) = (all = _ProcessorCall[]; _direct_occurrences((_, x) -> push!(all, x), p); all)
 
 # Whether several arguments of a call are one array. Only a callee on Julia's own
 # arrays then gets anything else (`_with_repetitions`).
-_repeats(x::_Occurrence) = any(i -> x.first_use[i] != i && _holds_array(x.types[i]), eachindex(x.types))
+_repeats(x::_ProcessorCall) = any(i -> x.first_use[i] != i && _holds_array(x.types[i]), eachindex(x.types))
 # Without a call that has two arguments with arrays there is nothing to find.
 _can_repeat(p::Procedure, steps = p.body) = any(steps) do s
     s isa Call && count(n -> _holds_array(type_of(p, n)), s.inputs) > 1 || any(b -> _can_repeat(p, b), Procedures.blocks(s))
 end
-_sees_type(x::_Occurrence, i) = x.observed === nothing || i in x.observed
 
 # What `_with_repetitions` gets for a call: the first positions of the arguments that
 # are one array, and the pairs of those that are one on some paths only, where there
 # are any. Nothing if the callee gets neither. The callee is the one within every
 # layer of a `Mapped`. A run and `storage_bound` both ask here.
-_same_operands(x::_Occurrence) = _same_operands(_ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
 function _same_operands(call::_ProcessorCall)
     c = call.step.callee
     while c isa Mapped

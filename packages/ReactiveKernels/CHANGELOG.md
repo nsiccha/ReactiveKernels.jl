@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Breaking:** the methods of `prepare_nonallocating(procedure)`, `prepare_device`, `DeviceGradient` and
+  `wgsl_source` no longer work out how Julia would answer a question about an array's type.
+  - A kernel or `@traceable` function whose own code has `x isa Vector`, `typeof(x) == typeof(y)`, a function
+    for a `Vector` or a `catch` runs with Julia's own arrays on a processor, which allocates them. A graphics
+    card and WebGPU refuse it with an error that shows the code. Ask about `AbstractVector`, `AbstractMatrix`
+    or `eltype(x)` instead: those are allowed everywhere.
+  - Other functions are not read. One without `@traceable` that has a method for `Vector` and another for
+    `AbstractVector` now runs the second. Keep only that one, or mark both.
+  - A `catch` in such a function no longer gets an index that is out of range in an item's array: the item fails.
+- **Breaking:** these methods no longer work out whether two arrays are one. An item has a copy of each ordinary
+  input, so `a === b` and `Base.mightalias(a, b)` are `false` for two inputs, also where one array is given for
+  both, and a write into one does not reach the other. Within a method, a kernel or function that runs with
+  Julia's own arrays still gets one array where the steps of the method give it one.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a

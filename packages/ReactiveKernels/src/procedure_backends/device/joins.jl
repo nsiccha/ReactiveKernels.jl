@@ -77,12 +77,8 @@ end
 end
 # A matrix of these sides. It has no entries where they do not fit or the storage ran out.
 @inline function _for_blocks(arena::Arena, ::Type{T}, height::Int, width::Int, fits::Bool) where {T}
-    fits || _other_sides(arena)
+    fits || fail!(arena, WRONG_SHAPE)
     allocate(arena, T, fits ? (height, width) : (0, 0))
-end
-@inline function _other_sides(arena::Arena)
-    _catching(arena) && throw(DimensionMismatch("arrays that stand below or beside each other have different sides"))
-    fail!(arena, WRONG_SHAPE)
 end
 
 # Every call of Base's ends in these, also one in a function that a kernel calls and one

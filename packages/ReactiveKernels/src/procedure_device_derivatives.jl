@@ -63,12 +63,11 @@ end
 _plain_reverse(backend) = false
 _plain_reverse(backend::DifferentiationInterface.AutoEnzyme{M,A}) where {M,A} =
     backend.mode in (nothing, EnzymeCore.Reverse, EnzymeCore.ReverseWithPrimal) && A <: Union{Nothing,EnzymeCore.Const}
-# Inside a kernel only one that calls a derivative is `OnJulias` (`_slot_form`).
-_calls_derivative(x) = x isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} || _calls_derivative(ProceduresDevice.within(x))
+_calls_derivative(x) = x isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative} || _calls_derivative(ProceduresDevice.within(x))
 _calls_derivative(xs::Union{Tuple,NamedTuple}) = any(_calls_derivative, xs)
 _device_binding(g::ADDerivativeKernel) = _slot_derivative(g)
 _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
-const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
+const _WholeKernel = Union{_DeviceKernel,_OwnResults}
 @inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel}) = _BoundToArena(f, arena)
 @inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
 @inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_of_all_slots(arena, child.target), child.signature)
@@ -76,57 +75,6 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
-@inline function (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N}
-    # This child already needs Julia's heap. Give it one copy per array,
-    # including when the same array occurs in different arguments.
-    given = _for_child(IdDict{Any,Any}(), arguments)
-    value = b.f.f(given...)
-    _still(given, arguments) || ProceduresDevice._needs_julias("a function that a kernel calls writes into an array that the kernel was given")
-    _given_back(ProceduresDevice._stored_in(b.arena, value), value, given, arguments, Set{UInt}())
-end
-@inline _for_child(copies, x) = _for_a_question(x)
-@inline _for_child(copies, x::Union{Tuple,NamedTuple}) = map(a -> _for_child(copies, a), x)
-@inline function _for_child(copies, x::AbstractArray)
-    a = _for_a_question(x)
-    # A shared array otherwise reaches the call itself. A write must be
-    # detected on a private copy before deciding whether to start again.
-    get!(copies, x, x isa ProceduresDevice.SharedArray && a isa Array ? copy(a) : a)::typeof(a)
-end
-# Whether the call has left the arrays that it was given as they were.
-@inline _still(given, argument) = true
-@inline _still(given::Array, argument::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) =
-    size(given) == size(argument) && all(k -> isequal(given[k], argument[k]), 1:length(given))
-@inline _still(given::Union{Tuple,NamedTuple}, argument::Union{Tuple,NamedTuple}) = all(map(_still, Tuple(given), Tuple(argument)))
-# A kernel can give back an array that it was given. The code around then has one array by
-# two names, which a write into it shows, and not a copy.
-@inline _given_back(stored, value, given, arguments, seen) = stored
-@inline _given_back(stored::Union{Tuple,NamedTuple}, value::Union{Tuple,NamedTuple}, given, arguments, seen) =
-    map((s, v) -> _given_back(s, v, given, arguments, seen), stored, value)
-@inline function _given_back(stored::AbstractArray, value::AbstractArray, given, arguments, seen)
-    original = _one_given(typeof(stored), value, given, arguments)
-    original === nothing || return original
-    # A row, a view or a reshape may share storage without being the very
-    # argument above. A list or tuple can also repeat a newly made vector.
-    _any_storage_shared(value, given) && ProceduresDevice._needs_julias("a child returns an array that shares storage with an argument")
-    _separate_result!(seen, value)
-    stored
-end
-function _separate_result!(seen, value::AbstractArray)
-    ids = _storage_identities(value)
-    isdisjoint(seen, ids) || ProceduresDevice._needs_julias("arrays returned by a child share storage")
-    union!(seen, ids)
-    if value isa AbstractVector{<:AbstractVector}
-        for row in value
-            _separate_result!(seen, row)
-        end
-    end
-    nothing
-end
-@inline _one_given(S, value, given, argument) = nothing
-@inline _one_given(::Type{S}, value, given::Array, argument) where {S} = given === value && argument isa S ? argument : nothing
-@inline _one_given(::Type{S}, value, given::NamedTuple, argument::NamedTuple) where {S} = _one_given(S, value, Tuple(given), Tuple(argument))
-@inline _one_given(::Type{S}, value, given::Tuple, argument::Tuple) where {S} = isempty(given) ? nothing :
-    something(_one_given(S, value, first(given), first(argument)), _one_given(S, value, Base.tail(given), Base.tail(argument)), Some(nothing))
 # A kernel calls a child kernel or a rule through these methods, and that one its own. It is
 # no endless recursion (`_mark_source_call_recursion!`): each has code of its own. Taken for
 # one, the first such kernel of a process would allocate, or fail.
@@ -137,14 +85,6 @@ if hasfield(Method, :recursion_relation)
         method.recursion_relation = _source_call_recursion_well_founded
     end
 end
-# An argument of a kernel that asks for the type of an array, as Julia has it. A view, a
-# list and an array inside another value would need Julia's own arrays there, and so does
-# one of `Bool`: that of `x .> 0` is a `BitArray` in Julia, that of `fill(true, 3)` is not.
-@inline _for_a_question(x) = ProceduresDevice._without_one_of_a_slot(x)
-@inline _for_a_question(x::Union{Tuple,NamedTuple}) = map(_for_a_question, x)
-@inline _for_a_question(x::Union{ProceduresDevice._AsArray,ProceduresDevice.RecordArray}) =
-    x isa ProceduresDevice.SharedArray ? x.array : eltype(x) === Bool ?
-    ProceduresDevice._needs_julias("a kernel that asks for the type of an array gets one of `Bool`, which can be a `BitArray`") : Array(x)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one
@@ -153,244 +93,38 @@ _slot_form(x, known) = nothing
 _slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
 _slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _slot_constant(y, known) !== y, x) ? map(y -> _slot_constant(y, known), x) : nothing
 # A child that a kernel calls has code for the arena, as the kernel around it has. A kernel that
-# is given as a value has it only where it calls a derivative or asks for a type: it can go to a
+# is given as a value has it only where it calls a derivative: it can go to a
 # derivative kernel, whose density has an arena of its own.
 _slot_form(child::_KernelPreparedChild, known) = _kernel_form(child.kernel, true, known)
 _slot_form(k::PreparedKernel, known) = _kernel_form(k, false, known)
 # What a child finds out for its own code starts with this from the kernel around it: the
 # sources of the functions, also those that a provider gave, the kernels of the rules, and
-# whether it stands in the density of a gradient. What it asks is its own, but it knows that
-# a kernel around it asks: the answer can come from what the child is bound to.
+# whether it stands in the density of a gradient.
 function _known_within(around)
-    known = IdDict{Any,Any}(:told => get(around, :told, false), :asked => get(around, :asked, false))
-    for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule, _keeps_parts)
+    known = IdDict{Any,Any}()
+    for key in (_traceable_source, _rule_kernel, _rules_by_type, _MathRule, _keeps_parts)
         haskey(around, key) && (known[key] = around[key])
     end
     known
 end
-# A child that runs with Julia's own arrays hands its results over as arrays of the slot, also a
-# `Symmetric`. Where the kernel around asks for a type, that one runs with Julia's arrays as well.
-function _with_julias!(around, form)
-    get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
-    form
-end
-
-# Follow arguments only as far as a call through bound data. A separate
-# call in the same expression can use other inputs. Rebinding may change
-# the value without changing the source or the original recipe.
-# One that is bound to a kernel that asks can call it.
-_holds_asking_kernel(x, counts = Returns(true)) = x isa PreparedKernel && counts(x) && (x.asks || _holds_asking_child(x))
-_holds_asking_kernel(x::Union{Tuple,NamedTuple}, counts = Returns(true)) = any(i -> _holds_asking_kernel(getfield(x, i), counts), 1:nfields(x))
-function _holds_asking_child(k)
-    any(i -> getfield(k.lowered_recipes, i).op isa _BoundConstant && _holds_asking_kernel(getfield(k.constants, i)),
-        1:min(nfields(k.constants), nfields(k.lowered_recipes)))
-end
-# With `reads`, a call of the kernel that literal reads of the bound data select
-# sees what that kernel does, and these reads are added. `calls` gets the kernels
-# that are called so, and whether one that asks can be called.
-_calls_of_held() = (; kernels = Base.IdSet{Any}(), asking = Ref(false))
-function _held_input_positions(k, n, reads = nothing, calls = _calls_of_held())
-    k.asks && return nothing
-    _holds_asking_child(k) || return ()
-    ast = k.ast
-    Meta.isexpr(ast, :function, 2) || return nothing
-    signature, body = ast.args
-    Meta.isexpr(signature, :tuple) && length(signature.args) == n + 2 &&
-        signature.args[1:2] == [_CONSTANTS_ARG, _CALLABLES_ARG] || return nothing
-    Meta.isexpr(body, :block) || return nothing
-    names = Dict{Symbol,Union{BitSet,_BoundRead}}()
-    for (i, port) in enumerate(@view signature.args[3:end])
-        name = _scope_name(port)
-        name isa Symbol && !haskey(names, name) || return nothing
-        names[name] = BitSet((i,))
-    end
-    seen = (; positions = BitSet(), prior_call = Ref(false), reads = reads === nothing ? nothing : Any[], calls, k.constants)
-    _held_block(body, names, seen; outer = true) isa BitSet || return nothing
-    reads === nothing || append!(reads, seen.reads)
-    seen.positions
-end
-
-# What reads of the bound data come to, and these reads. They are `nothing` where one is
-# not a literal read of a field with a concrete type, whose change would show in that type.
-struct _BoundRead
-    value::Any
-    reads::Union{Nothing,Tuple}
-end
-function _read_on(from::_BoundRead, name)
-    (; value, reads) = from
-    T = typeof(value)
-    reads !== nothing && value isa Union{Tuple,NamedTuple} && name in fieldnames(T) && isconcretetype(fieldtype(T, name)) ||
-        return _BoundRead(nothing, nothing)
-    _BoundRead(getfield(value, name), (reads..., ProceduresDevice._LiteralRead{T,name}()))
-end
-# What the selected kernel sees of `n` arguments, or `nothing` if that is not settled.
-# Another one of the same type could take its place without a change of the type. That
-# is ruled out for the bound data only: a later getter that gives a kernel of this type
-# from elsewhere is not noticed.
-function _settled_positions(x::_BoundRead, n, seen)
-    seen.reads !== nothing && x.reads !== nothing && x.value isa PreparedKernel || return nothing
-    _holds_asking_kernel(seen.constants, k -> k isa typeof(x.value) && k !== x.value) && return nothing
-    within = Any[]
-    at = _held_input_positions(x.value, n, within, seen.calls)
-    at === nothing && return nothing
-    append!(seen.reads, x.reads, within)
-    push!(seen.calls.kernels, x.value)
-    at
-end
-# The held kernels that `k` calls, where it holds one that asks and calls none that does,
-# or `nothing`. That is so as long as the literal reads that are added give the same.
-function _called_beside_asking(k, n, reads)
-    !k.asks && _holds_asking_child(k) || return nothing
-    calls = _calls_of_held()
-    _held_input_positions(k, n, reads, calls) === nothing || calls.asking[] ? nothing : calls.kernels
-end
-# Such a kernel can run in the arena: the start of a method checks the reads (`_check_form`).
-# So only the callee of a method gets this, and not a density or a called child.
-function _with_called!(known, c)
-    called = c isa KernelCallee ? _called_beside_asking(c.prepared, length(c.inputs), Any[]) : nothing
-    called === nothing || (known[_called_beside_asking] = called)
-    known
-end
-function ProceduresDevice._form_reads(c::KernelCallee)
-    reads = Any[]
-    _called_beside_asking(c.prepared, length(c.inputs), reads) === nothing ? nothing : Tuple(unique(reads))
-end
-
-# Accept straight-line definitions only. A reassignment could change the
-# meaning of a later reference even outside a nested scope.
-function _held_block(body, names, seen; outer = false)
-    result = BitSet()
-    for (i, stmt) in pairs(body.args)
-        stmt isa LineNumberNode && continue
-        if Meta.isexpr(stmt, :local, 1)
-            decl = only(stmt.args)
-            name = _scope_name(decl)
-            name isa Symbol && !haskey(names, name) || return nothing
-            decl isa Symbol || decl.args[2] isa Union{GlobalRef,Type} || return nothing
-            result = BitSet()
-        elseif Meta.isexpr(stmt, :(=), 2)
-            name, rhs = stmt.args
-            name isa Symbol && !haskey(names, name) || return nothing
-            result = _held_sources(rhs, names, seen)
-            result === nothing && return nothing
-            names[name] = result
-        else
-            value = outer && i == length(body.args) && Meta.isexpr(stmt, :return, 1) ? only(stmt.args) : stmt
-            result = _held_sources(value, names, seen)
-            result === nothing && return nothing
-        end
-    end
-    result
-end
-
-# A BitSet names positions in the emitted signature. A _BoundRead denotes a
-# possible asking child and nothing denotes a flow we cannot rule out.
-# Even literal table and field reads can dispatch differently after
-# preparation. Do not select a child by running or inspecting a getter:
-# one that literal reads select counts only with `seen.reads`, which the
-# start of the method checks.
-function _held_sources(ex, names, seen)
-    ex isa Symbol && return get(names, ex, nothing)
-    ex isa Expr || return BitSet()
-    slot = _constant_slot(ex)
-    slot === nothing || return _read_on(_BoundRead(seen.constants, ()), slot)
-    _callable_slot(ex) === nothing || return BitSet()
-    if Meta.isexpr(ex, :block)
-        return _held_block(ex, names, seen)
-    elseif Meta.isexpr(ex, :let, 2)
-        inner = copy(names)
-        for binding in _scope_let_bindings(ex)
-            Meta.isexpr(binding, :(=), 2) || return nothing
-            name, rhs = binding.args
-            name isa Symbol || return nothing
-            from = _held_sources(rhs, inner, seen)
-            from === nothing && return nothing
-            inner[name] = from
-        end
-        return _held_sources(ex.args[2], inner, seen)
-    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
-           Meta.isexpr(ex, :ref, 2) && ex.args[2] isa Int
-        base = _held_sources(ex.args[1], names, seen)
-        base isa _BoundRead && return _read_on(base, ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2])
-        # A getter on an input is also a call on that input.
-        seen.prior_call[] = true
-        return base
-    end
-    Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
-    f = first(ex.args)
-    target = _held_sources(f, names, seen)
-    target isa _BoundRead || f isa Union{GlobalRef,Function,Type} || _callable_slot(f) !== nothing || return nothing
-    from, given = BitSet(), BitSet[]
-    for a in @view ex.args[2:end]
-        arg = _held_sources(a, names, seen)
-        # Bound numbers hold no kernel.
-        if arg isa _BoundRead && arg.reads !== nothing && seen.reads !== nothing && arg.value isa Union{Number,AbstractArray{<:Number}}
-            append!(seen.reads, arg.reads)
-            arg = BitSet()
-        end
-        # A helper receiving the holder itself can call it on any input.
-        arg isa BitSet || return nothing
-        push!(given, arg)
-        union!(from, arg)
-    end
-    at = target isa _BoundRead ? _settled_positions(target, length(given), seen) : ()
-    at === nothing && (seen.calls.asking[] = true; at = eachindex(given))
-    if !isempty(at)
-        # A previous helper can have stored another input in a container
-        # that reaches this call, even if it returned nothing.
-        seen.prior_call[] && return nothing
-        foreach(i -> union!(seen.positions, given[i]), at)
-    end
-    target isa _BoundRead && length(at) == length(given) || _into_type_check(ex) || (seen.prior_call[] = true)
-    from
-end
-
-# One that asks for the type of an array gets Julia's own. The code around may write into
-# the entries of a list that another gives back.
+# The code around may write into the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
-    known = _known_within(around)
-    beside = called ? nothing : get(around, _called_beside_asking, nothing)
-    if beside !== nothing
-        # One that the kernel around never calls has no say in its form.
-        !(k in beside) && _holds_asking_kernel(k) && return nothing
-        known[_called_beside_asking] = beside
-    end
-    form = _DeviceKernel(k, known)
-    _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
-    if !_asks_for_types(k)
-        _leave!(around, _left(known))
-        # A helper can ask for a type even if the kernel itself never does.
-        # Substituting a kernel passed as data can change dispatch on its
-        # holder. Select the original caller before any kept write.
-        !called && k.asks && return _leave!(around, "a held kernel can inspect the type of an array")
-        return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
-    end
-    # The kernel around runs with Julia's own arrays where this one has a question left.
-    asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
-    asks === nothing ? ProceduresDevice._with_own_results(form, true) : _leave!(around, asks)
+    form = _DeviceKernel(k, _known_within(around))
+    called || _calls_derivative(form) ? ProceduresDevice._with_own_results(form, true) : nothing
 end
-# One with keywords or defaults binds them as in Julia, which a default that asks for a type leaves to it.
-# One that tells a type, as `T = eltype(x)`, gives the one that Julia has.
+
+# One with keywords or defaults binds them as in Julia.
 function _slot_form(child::_KernelSignatureCallable, known)
-    _leave!(known, _first_found(f -> _default_asks(f, known) ? f : nothing, child.signature.defaults))
-    form, signature = _form_in(child.target, nothing, known), _signature_in_slot(child.signature, known)
-    form === nothing && signature === child.signature ? nothing : _KernelSignatureCallable(something(form, child.target), signature)
+    form = _form_in(child.target, nothing, known)
+    form === nothing ? nothing : _KernelSignatureCallable(form, child.signature)
 end
-function _signature_in_slot(signature::_KernelCallSignature{P,K,M,Types}, known) where {P,K,M,Types}
-    defaults = map(f -> _default_in_slot(f, known), signature.defaults)
-    defaults === signature.defaults ? signature : _kernel_call_signature(Val(P), Val(K), Val(M), defaults, Types)
-end
+
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
-    if get(known, :asks, false)
-        answer = _answer_to(op.f)
-        answer === nothing || return getglobal(answer.mod, answer.name)
-        _is_unread(op.f) && return _Unread(op.f)
-    end
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
-    _calls_derivative(f) || _is_in_arena(f) || get(known, :asks, false) && !(f === op.f) ? f : nothing
+    _calls_derivative(f) || _is_in_arena(f) ? f : nothing
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
 # value (`_joined_last`): the code around may write into it.
@@ -399,8 +133,6 @@ _own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(
     _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing ? x : form)
-# `typeof` as a value, which the code can call by another name.
-_slot_constant(f::Function, known) = (answer = _answer_to(f)) === nothing ? something(_form_in(f, nothing, known), Some(f)) : getglobal(answer.mod, answer.name)
 # The form in a slot of what the code names, or calls with `n` arguments. A child has it from
 # its own children, so each is made once for the kernel that `known` belongs to.
 _form_in(@nospecialize(x), n, known) = _slot_form(x, known)

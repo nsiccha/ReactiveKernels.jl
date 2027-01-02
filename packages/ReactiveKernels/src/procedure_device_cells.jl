@@ -240,7 +240,7 @@ end
 # that it took from around it is one, any name may stand for that.
 _takes_storage(ex, callables, may_be_one) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables, may_be_one) || any(a -> _takes_storage(a, callables, may_be_one), ex.args))
-_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :made_as_told, :collected, :collected_as_told, :stacked, :called, :called_at) ||
+_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
     f == GlobalRef(@__MODULE__, :_call_traced)
 # Also a part of a branch, `getfield(callables[k], :then_arm)`.
 _calls_storage(f, callables, may_be_one) = may_be_one(f) || (Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables, may_be_one) :
@@ -284,7 +284,10 @@ _continue_at(label, ex) = !(ex isa Expr) || ex.head in (:quote, :inert) || ex.he
 function _expanded(ex, mod, names)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     name = ex.head === :macrocall ? _macro_called(ex) : nothing
-    name in names || return _answers_within(ex, a -> _expanded(a, mod, names), eachindex(ex.args))
+    if !(name in names)
+        args = Any[_expanded(a, mod, names) for a in ex.args]
+        return all(k -> args[k] === ex.args[k], eachindex(args)) ? ex : Expr(ex.head, args...)
+    end
     _value_named(ex.args[1], mod) === getglobal(Base, name) || return ex
     _expanded(macroexpand(mod, ex; recursive = false), mod, names)
 end

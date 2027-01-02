@@ -68,57 +68,8 @@ end
 wgsl_arm_first(x) = x[1] > 1 ? wgsl_first_or_zero(x) : sum(x)
 Base.@noinline wgsl_get_first(x) = wgsl_first_or_zero(x)
 wgsl_arm_indirect(x) = x[1] > 1 ? sum(x) : wgsl_get_first(x)
-# Both methods are unmarked. A call with the item's array would silently
-# select the sentinel if the Vector method could not be translated.
-wgsl_pick(x::AbstractVector) = -41.0
-function wgsl_pick(x::Vector{Float64})
-    try
-        first(x)
-    catch e
-        e isa BoundsError || rethrow()
-        0.0
-    end
-end
-wgsl_pick_above(x) = x[1] > 1 ? wgsl_pick(x) : sum(x)
-wgsl_pick_below(x) = x[1] > 1 ? sum(x) : wgsl_pick(x)
-function wgsl_pick_inside(x)
-    try
-        x[1] > 1 ? wgsl_pick(x) : sum(x)
-    catch e
-        e isa BoundsError || rethrow()
-        0.0
-    end
-end
-wgsl_pick_default(x::AbstractVector) = -42.0
-wgsl_pick_default(x::Vector{Float64}; scale = 2.0) = scale * first(x)
-wgsl_pick_union(x::Union{AbstractVector{Float64},Vector{Int64}}) = -41.0
-function wgsl_pick_union(x::Vector{Float64})
-    try
-        first(x)
-    catch e
-        e isa BoundsError || rethrow()
-        0.0
-    end
-end
-wgsl_union_above(x) = x[1] > 1 ? wgsl_pick_union(x) : sum(x)
-wgsl_union_below(x) = x[1] > 1 ? sum(x) : wgsl_pick_union(x)
-wgsl_pick_view(x::Union{AbstractVector{Float64},Vector{Int64}}, rest...) = -41.0
-function wgsl_pick_view(x::SubArray{Float64,1,Vector{Float64}}, rest...)
-    try
-        first(x)
-    catch e
-        e isa BoundsError || rethrow()
-        0.0
-    end
-end
 wgsl_view_sum(x::AbstractVector) = -41.0
 wgsl_view_sum(x::SubArray{Float64,1}) = sum(x)
-wgsl_view_special(x::SubArray{Float64,1}) = sum(x)
-wgsl_view_special(x::SubArray{Float64,1,<:ReactiveKernels.ProceduresDevice.DeviceArray}) = -41.0
-wgsl_view_parent(x::AbstractVector) = -41.0
-wgsl_view_parent(x::SubArray{Float64,1}) = parent(x) isa Vector ? sum(x) : -41.0
-wgsl_view_closure(x::AbstractVector) = -41.0
-wgsl_view_closure(x::SubArray{Float64,1}) = sum(map(v -> parent(x) isa Vector ? v : -41.0, x))
 # Each of these returns where the first entry is at most 1.
 wgsl_no_method_above_1(x) = x[1] > 1 ? wgsl_matrices_only(x) : 2 .* x
 wgsl_refuses(x::AbstractVector) = x[1] > 1 ? throw(MethodError(wgsl_refuses, (x,))) : 2 .* x
@@ -141,19 +92,7 @@ end
     other_arm::Float64 = sum(wgsl_other_arm(2 .* x))
     first_in_arm::Float64 = wgsl_arm_first(2 .* x)
     indirect::Float64 = wgsl_arm_indirect(2 .* x)
-    pick::Float64 = wgsl_pick(2 .* x)
-    pick_above::Float64 = wgsl_pick_above(2 .* x)
-    pick_below::Float64 = wgsl_pick_below(2 .* x)
-    pick_inside::Float64 = wgsl_pick_inside(2 .* x)
-    pick_default::Float64 = wgsl_pick_default(2 .* x)
-    union_above::Float64 = wgsl_union_above(2 .* x)
-    union_below::Float64 = wgsl_union_below(2 .* x)
-    only_view::Float64 = x[1] > 1 ? wgsl_pick_view(view(2 .* x, 1:2)) : sum(x)
-    with_view::Float64 = x[1] > 1 ? sum(x) : wgsl_pick_view(view(2 .* x, 1:2), x)
     same_view::Float64 = wgsl_view_sum(view(2 .* x, 1:2))
-    special_view::Float64 = wgsl_view_special(view(2 .* x, 1:2))
-    ask_parent::Float64 = wgsl_view_parent(view(2 .* x, 1:2))
-    ask_in_closure::Float64 = wgsl_view_closure(view(2 .* x, 1:2))
     first_vector::Float64 = wgsl_first_or_zero(2 .* x)
     first_matrix::Float64 = wgsl_first_or_zero(x .* x')
     with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
@@ -247,63 +186,9 @@ end
     @test refused.step == "first_vector"
     @test occursin(words, refused.message)
 end
-@testset "WebGPU: an unmarked fallback must not replace the selected Vector method" begin
-    k = wgsl_not_in_shaders
+@testset "WebGPU: a method for a view takes the view of an item" begin
     below, above = [0.25, 0.5], [1.5, 0.5]
-    @test wgsl_pick(view(above, :)) == -41
-    storage = [Float64 => 60, Int => 40, Bool => 0]
-    for (want, expected) in (:pick => [0.5, 3.0], :pick_above => [1.5, 3.0],
-                             :pick_below => [0.5, 4.0], :pick_inside => [1.5, 3.0])
-        native = prepare(k; want)
-        @test [native(below), native(above)] == expected
-        for (x, space) in ((below, nothing), (above, nothing), (above, storage))
-            @test_throws "`wgsl_pick` with Vector{Float64}" wgsl_source(k, x; want, storage = space)
-        end
-        @test_throws WGSLEmissionError wgsl_precision(k, [(below,), (above,)]; want)
-        @test !isempty(wgsl_refusals(k, below; want))
-    end
-    # A provider may supply keyword defaults even for a positional call.
-    # Declining its source must not silently select the AbstractVector method.
-    asked = Any[]
-    register_source_provider!() do f, types
-        f === wgsl_pick_default || return nothing
-        push!(asked, types)
-        TraceableSource((:x,), :(scale * first(x)), @__MODULE__; keywords = (:(scale = 2.0),))
-    end
-    @test prepare(k; want = :pick_default)(above) == 6
-    @test_throws "`wgsl_pick_default` with Vector{Float64}" wgsl_source(k, above; want = :pick_default, storage)
-    @test asked == [Tuple{Vector{Float64}}]
-end
-@testset "WebGPU: a union can take the array of an item" begin
-    k = wgsl_not_in_shaders
-    below, above = [0.25, 0.5], [1.5, 0.5]
-    @test wgsl_pick_union(view(above, :)) == -41
-    storage = [Float64 => 60, Int => 40, Bool => 0]
-    for (want, expected) in (:union_above => [1.5, 3.0], :union_below => [0.5, 4.0])
-        native = prepare(k; want)
-        @test [native(below), native(above)] == expected
-        for (x, space) in ((below, nothing), (above, nothing), (above, storage))
-            @test_throws "`wgsl_pick_union` with Vector{Float64}" wgsl_source(k, x; want, storage = space)
-        end
-        @test_throws WGSLEmissionError wgsl_precision(k, [(below,), (above,)]; want)
-        @test only(wgsl_refusals(k, below; want)).step == string(want)
-    end
-    for (want, expected) in (:only_view => [0.75, 3.0], :with_view => [0.5, 2.0])
-        native = prepare(k; want)
-        @test [native(below), native(above)] == expected
-        for (x, space) in ((below, nothing), (above, nothing), (below, storage), (above, storage))
-            @test_throws "`wgsl_pick_view` with SubArray" wgsl_source(k, x; want, storage = space)
-        end
-    end
-    # A more specific method for the device's parent or a test of the
-    # parent inside the method, or in a closure that it makes, can change the result.
-    for want in (:special_view, :ask_parent, :ask_in_closure)
-        @test prepare(k; want)(above) == 4.0
-        @test_throws WGSLEmissionError wgsl_source(k, above; want, storage)
-        @test_throws WGSLEmissionError wgsl_source(k, below; want)
-    end
-    # This method accepts both parents and must still run.
-    source = wgsl_source(k, above; want = :same_view)
+    source = wgsl_source(wgsl_not_in_shaders, above; want = :same_view)
     if rk_wgsl_available(source)
         got = rk_wgsl_evaluate(source, (; x = [below; above]), 2)
         @test all(iszero, got["failures"])

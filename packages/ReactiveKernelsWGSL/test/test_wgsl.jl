@@ -1810,25 +1810,6 @@ end
         @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
     end
 end
-wgsl_only_vectors(x::Vector) = 1.0
-@kernel wgsl_applicable(x::Vector{Float64}) = begin
-    in_sum::Float64 = sum(v -> applicable(sin, v) ? v : 2v, x)
-    number::Float64 = applicable(sin, x[1]) ? x[1] : 0.0
-    no_method::Float64 = applicable(sin, "a") ? x[1] : 0.0
-    array::Float64 = applicable(sum, x) ? sum(x) : 0.0
-    made::Float64 = applicable(wgsl_only_vectors, 2 .* x) ? 1.0 : 2.0
-    two::Float64 = applicable(+, x, x[1]) ? 1.0 : 2.0
-end
-@testset "wgsl_source: a question for a method: $want" for want in (:in_sum, :number, :no_method, :array, :made, :two)
-    # The answer is certain when the code is compiled, for numbers as for arrays.
-    x = [0.3, 0.1, 0.25]
-    source = wgsl_source(wgsl_applicable, x; want)
-    @test source isa WGSLSource
-    if rk_wgsl_available(source)
-        xs = [x 2 .* x]
-        @test rk_wgsl_evaluate(source, (; x = vec(xs)), 2)[string(want)] ≈ map(v -> prepare(wgsl_applicable; want)(collect(v)), eachcol(xs)) rtol = 1e-6
-    end
-end
 wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
 @kernel wgsl_needs_arrays(x::Vector{Float64}) = begin
     r = 2 .* x
@@ -1837,10 +1818,8 @@ wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[
     hidden = wgsl_hides(r)
 end
 @testset "wgsl_source: what it refuses" begin
-    # A question for the type of an array has Julia's answer. The others need such an array.
-    source = wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :asked)
-    @test source isa WGSLSource && prepare(wgsl_needs_arrays; want = :asked)([0.3, 0.1])
-    rk_wgsl_available(source) && @test rk_wgsl_evaluate(source, (; x = [0.3, 0.1, 0.2, 0.4]), 2)["asked"] == [true, true]
+    # Each of these needs one of Julia's own arrays.
+    @test_throws "`r isa Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :asked)
     @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :kept)
     @test_throws "something for a `Vector{Float64}`" wgsl_source(wgsl_needs_arrays, [0.3, 0.1]; want = :hidden)
     @test_throws "a new array of `Float64` that Julia allocates" wgsl_source(wgsl_allocates, 1.0)
