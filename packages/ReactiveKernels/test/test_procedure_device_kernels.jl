@@ -1856,13 +1856,7 @@ end
     for want in nested_reductions.want_names
         alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x, rows)))
         @test alone(x, rows) ≈ prepare(nested_reductions; want)(x, rows)
-        if want === :same_helper && VERSION < v"1.11"
-            # Julia 1.10 asks for the type of what a closure captures, here in a function without
-            # a mark, which then gets Julia's own arrays.
-            @test occursin("a plain function asks for a type of an array", string(alone))
-        else
-            @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
-        end
+        @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
     end
 end
 
@@ -2792,7 +2786,8 @@ end
     alone = prepare_nonallocating(p; externals = (; squares = device_squares))
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     # A method that can only take a `Vector` gets one, and the shown method says which it is.
-    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"), (calls_act, VERSION < v"1.11" ? "`device_spreads` asks for a type" : "as `AbstractVector`"), (calls_each, "calls of itself"))
+    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"),
+            (calls_act, "as `AbstractVector`"), (calls_each, "calls of itself"))
         alone = prepare_nonallocating(plated_method(k, (:out,), (x,)))
         @test alone(x) == prepare(k; want = :out)(x) && alone(x) == prepare(k; want = :out)(x)
         @test occursin(why, string(alone))
