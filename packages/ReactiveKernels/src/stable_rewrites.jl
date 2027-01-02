@@ -873,7 +873,7 @@ function _rw_table_view(ctx::_RwContext, k::Int, args::Vector{Any})
     length(args) == length(r.inputs) == length(source.args) - 1 || return nothing
     names = _recipe_source_names(r)
     length(names) == length(args) || return nothing
-    all(i -> source.args[i+1] === names[i], eachindex(names)) || return nothing
+    _all_of(i -> source.args[i+1] === names[i], eachindex(names)) || return nothing
     g = _rw_resolve(source.args[1], mod)
     g === nothing ? nothing : _RwView(g, args, false)
 end
