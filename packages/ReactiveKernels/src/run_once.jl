@@ -302,9 +302,30 @@ function _reads_indices_call(@nospecialize(f))
     end
     _identical_in(f, _INDEX_FUNCTIONS) || f isa Function && _parentmodule(f) === @__MODULE__
 end
-# An iterator that does not know its length counts as a long one.
-_loop_length(domain) = Base.IteratorSize(domain) isa Union{Base.HasLength,Base.HasShape} ?
-    length(domain) : _ONCE_OPERATIONS
+# A `for` only asks for `iterate`. Even with HasLength or HasShape, asking for
+# `length` can run user code or throw before the loop gets to its first element.
+# Compile unless we can count cheaply, stopping above the interpreter's budget.
+_loop_length(domain) = _ONCE_OPERATIONS + 1
+_loop_length(domain::Union{Array,BitArray,Tuple,NamedTuple}) =
+    min(length(domain), _ONCE_OPERATIONS + 1)
+const _OnceInteger = Union{Base.BitInteger,BigInt}
+function _loop_length(domain::Union{Base.OneTo{<:_OnceInteger},UnitRange{<:_OnceInteger}})
+    isempty(domain) && return 0
+    n = length(domain)  # Can wrap to zero or a negative number on a nonempty range.
+    0 < n <= _ONCE_OPERATIONS ? Int(n) : _ONCE_OPERATIONS + 1
+end
+_loop_length(domain::Iterators.ProductIterator) = _loop_product_length(domain.iterators)
+_loop_length(domain::Union{CartesianIndices,LinearIndices}) = _loop_product_length(domain.indices)
+function _loop_product_length(factors)
+    n = 1
+    for factor in factors
+        # Both factors are bounded before multiplying, even for a lazy product
+        # whose full length would overflow.
+        n *= _loop_length(factor)
+        n > _ONCE_OPERATIONS && return _ONCE_OPERATIONS + 1
+    end
+    n
+end
 _calls(node) = node isa Expr && node.head !== :quote ?
     (node.head in (:call, :ref)) + sum(_calls, node.args; init = 0) : 0
 # Collect the loops among the statements of `node`; `false` where it repeats
