@@ -2592,7 +2592,7 @@ function _traced_update_locals(statements, bindings, target, beside)
         # generator's by its clause.
         Meta.isexpr(ex, :for, 2) && return scan(ex.args[2])
         ex.head in (:generator, :filter) &&
-            return all(a -> Meta.isexpr(a, :(=), 2) ? scan(a.args[2]) : scan(a), ex.args)
+            return _all_of(a -> Meta.isexpr(a, :(=), 2) ? scan(a.args[2]) : scan(a), ex.args)
         if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && length(ex.args) == 2
             lhs = first(ex.args)
             assigned = lhs isa Symbol ? (lhs,) :
