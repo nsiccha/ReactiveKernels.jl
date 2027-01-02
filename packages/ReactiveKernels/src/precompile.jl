@@ -9,21 +9,40 @@
 
 # A regression with group effects over bound data, for the preparations that
 # start from data. The MutatingFunctions extension prepares it further.
+# `log(y)` in the plate, `log(observed[i])` in the loop and the branch on
+# `trials` read bound data alone. Each kind is computed at binding by code of its
+# own, which the first model with such a term would otherwise compile in every
+# process: about 1 to 4 s on Julia 1.10.
 const _PRECOMPILE_REGRESSION = :(_precompile_regression(
         coefficients::Vector{Float64}, effects::Vector{Float64}, scale::Float64,
-        design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64}) = begin
+        design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64},
+        trials::Int) = begin
     location = design * coefficients .+ effects[group]
     pointwise = plate(location, observed, scale) do mu, y, sigma
         z = (y - mu) / sigma
-        term::Float64 = -0.5 * z * z - log(sigma)
+        term::Float64 = -0.5 * z * z - log(sigma) - log(y)
         term
     end
     prior::Float64 = -0.5 * sum(abs2, effects) - scale
-    total::Float64 = sum(pointwise) + prior
+    jacobian::Float64 = begin
+        sums = 0.0
+        for i in eachindex(observed)
+            sums -= scale * log(observed[i])
+        end
+        sums
+    end
+    constant::Float64 = begin
+        weight = scale
+        if trials > 0
+            weight = weight * log(trials + 1.0)
+        end
+        weight
+    end
+    total::Float64 = sum(pointwise) + prior + jacobian + constant
     return total
 end)
 _precompile_regression_data() =
-    (; design = [1.0 0.5; 1.0 -0.5; 1.0 1.5], group = [1, 2, 1], observed = [0.2, -0.3, 0.9])
+    (; design = [1.0 0.5; 1.0 -0.5; 1.0 1.5], group = [1, 2, 1], observed = [0.2, 0.3, 0.9], trials = 2)
 
 function _precompile_procedure(kernel)
     P = Procedures
