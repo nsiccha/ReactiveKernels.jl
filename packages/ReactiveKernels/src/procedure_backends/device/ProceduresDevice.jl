@@ -666,6 +666,8 @@ more. A slot that takes another branch or has larger arrays can need more. One
 that finds no storage reports it as a failure and leaves the other slots alone,
 on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
+A step can run [more than once](@ref "One run in reused storage"): for more than 1024
+entries of a type, for a result in `keep`, and where a kernel needs Julia's own arrays.
 `keep` names the inputs and results that the slot keeps, as names or as given to
 [`prepare_device`](@ref); what they take is not counted.
 

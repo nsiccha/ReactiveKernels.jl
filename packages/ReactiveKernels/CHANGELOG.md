@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.542
+
+- **Fixed:** a helper that writes into the result of a dotted expression counts
+  as one that can keep state where that result can be an array it was given, as
+  in `r::Vector{Float64} = getindex.(Ref(rows), 1); r[1] = 0.0`. Since 0.2.535 it
+  counted as one that keeps none. Dotted arithmetic, powers, comparisons and
+  functions of numbers still give a new array, as `x .^ 2` and `max.(x, 0.0)`.
+- **Fixed:** the same for a helper that calls a function of LinearAlgebra which
+  writes to its second argument, as `rotate!(y, x, c, s)`, if it did not make
+  that one itself.
+- **Fixed:** beside a step that can keep state, a kernel no longer allocates
+  Julia's own arrays only because a helper writes into a `reshape` or `vec` of an
+  array that it made, or because of a comprehension whose entries are proven to
+  hold no array, as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
+- **Documented:** a call of a prepared method, and `storage_needed`, can run a
+  step more than once. The results are right, but a function that counts or
+  prints does so twice. The entry of 0.2.533 promises one run per item, which
+  does not hold for a call that needs more storage. See "One run in reused
+  storage" in the manual.
+
 ## 0.2.541
 
 - **Fixed: a wrong gradient without an error on Julia 1.11 and later.** Where a
