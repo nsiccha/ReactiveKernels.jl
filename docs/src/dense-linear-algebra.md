@@ -179,7 +179,8 @@ error, as for `rk_try_qr`.
 
 In a kernel prepared with `exemplars`, a `plate` of 16 or more cells that
 multiplies a shared matrix by a vector of each cell, as in `A * x`, computes up
-to 256 cells with one matrix product. The results agree with Julia's to rounding while the cells' vectors are finite.
+to 256 cells with one matrix product. The results agree with Julia's to rounding
+while the cells' vectors are finite.
 
 If a vector holds `NaN` or `Inf` and `A` holds integers or is triangular, other
 entries of that cell can differ from Julia's: an integer zero can drop the `NaN`,
