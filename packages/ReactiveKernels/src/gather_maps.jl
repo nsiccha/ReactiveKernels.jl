@@ -159,7 +159,7 @@ function _partial_gather_maps!(recipes::Vector{Recipe}, readable, g::Graph, part
     sites = _gather_map_sites!(Pair{Any,Any}[], body, cached)
     isempty(sites) && return part
     indices = unique!(Symbol[site.k for (_, site) in sites])
-    spelled = _kernel_collect_symbols!(Set{Symbol}(params), body)
+    spelled = all_symbols!(Set{Symbol}(params), body)
     covers = Dict{Symbol,Symbol}(k => Symbol("__rk_cover_", k) for k in indices)
     any(c -> c in spelled, values(covers)) && return part
     token = kernel_sourceop_token(op)

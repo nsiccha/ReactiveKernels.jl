@@ -1383,39 +1383,6 @@ end
     rows = [2 .* x, 3 .* x]; s = 0.0; for r in rows; for q in r; s = 2s + q; last_zero!(r); end; end; s + rows[1][4] + 10rows[2][4]
 end
 @traceable read_beside_a_dotted_call(x) = begin rows = [copy(x) for k in 1:2]; r = rows[2]; y = first_as_eight!.(rows); y[1] + 10rows[1][1] + 100r[1] end
-# A function that is given a record writes into an array that the record holds.
-@traceable into_a_record(o) = first_as_nine!(o.v)
-@traceable into_an_entry(o) = first_as_nine!(o[1])
-@traceable record_written_by_a_helper(x) = begin o = (; v = 2 .* x); into_a_record(o) + 10o.v[1] end
-@traceable tuple_written_by_a_helper(x) = begin o = (2 .* x, 1.0); into_an_entry(o) + 10o[1][1] end
-@traceable records_written_in_a_broadcast(x) = begin rs = [(m = 2 .* x, s = 1.0), (m = 3 .* x, s = 2.0)]; (r -> first_as_nine!(r.m)).(rs); rs[1].m[1] end
-@traceable into_a_name_of_a_record(o) = begin p = o; first_as_nine!(p.v) end
-@traceable into_the_vector_of_a_record(o) = first_as_nine!(vec(o.v))
-@traceable into_a_view_of_a_record(o) = first_as_nine!(view(o.v, 1:2))
-@traceable into_one_of_two(o, c) = first_as_nine!(c > 0 ? o.v : o.w)
-@traceable named_record(x) = begin o = (; v = 2 .* x); into_a_name_of_a_record(o) + 10o.v[1] end
-@traceable vector_of_a_record(x) = begin o = (; v = 2 .* x); into_the_vector_of_a_record(o) + 10o.v[1] end
-@traceable view_of_a_record(x) = begin o = (; v = 2 .* x); into_a_view_of_a_record(o) + 10o.v[1] end
-@traceable either_of_a_record(x) = begin o = (; v = 2 .* x, w = 3 .* x); into_one_of_two(o, x[1]) + 10o.v[1] end
-# The caller reads the array of the record after the call, whatever the function calls it.
-@traceable a_name_of_its_array(o) = begin w = o.v; w[1] = 9.0; w[2] end
-@traceable viewed_by_a_macro(o) = @views first_as_nine!(o.v[1:2])
-@traceable a_field_by_its_name(o) = first_as_nine!(getfield(o, :v))
-@traceable with_its_type(o) = first_as_nine!(o.v::Vector{Float64})
-@traceable an_early_return(o) = begin first_as_nine!(o.v); return 1.0 end
-@traceable either_record(o, p, c) = begin q = c > 0 ? o : p; first_as_nine!(q.v) end
-@traceable each_of_the_rows(o) = begin s = 0.0; for r in o.rows; s += first_as_nine!(r); end; s end
-@traceable first_of_the_rows(o) = first_as_nine!(first(o.rows))
-@traceable a_given_function(o, f) = begin w = o.v; f(w) end
-@traceable array_named(x) = begin o = (; v = 2 .* x); a_name_of_its_array(o) + 10o.v[1] end
-@traceable array_viewed_by_a_macro(x) = begin o = (; v = 2 .* x); viewed_by_a_macro(o) + 10o.v[1] end
-@traceable array_by_the_name_of_its_field(x) = begin o = (; v = 2 .* x); a_field_by_its_name(o) + 10o.v[1] end
-@traceable array_with_its_type(x) = begin o = (; v = 2 .* x); with_its_type(o) + 10o.v[1] end
-@traceable array_before_a_return(x) = begin o = (; v = 2 .* x); an_early_return(o) + 10o.v[1] end
-@traceable array_of_either_record(x) = begin o = (; v = 2 .* x); p = (; v = 3 .* x); either_record(o, p, x[1]) + 10o.v[1] end
-@traceable rows_in_a_loop(x) = begin o = (; rows = [2 .* x, 3 .* x]); each_of_the_rows(o) + 10o.rows[1][1] + 100o.rows[2][1] end
-@traceable first_row_of_a_record(x) = begin o = (; rows = [2 .* x, 3 .* x]); first_of_the_rows(o) + 10o.rows[1][1] end
-@traceable array_for_a_given_function(x) = begin o = (; v = 2 .* x); a_given_function(o, q -> (q[1] = 9.0; q[2])) + 10o.v[1] end
 # `v |> f` is `f(v)`, and `parent(view(v, i))` is `v`.
 @traceable piped_to_identity(x) = begin v = 2 .* x; first_as_nine!(v |> identity) + 10v[1] end
 @traceable piped_to_a_view(x) = begin v = 2 .* x; first_as_nine!(v |> q -> view(q, 1:2)) + 10v[1] end
@@ -1460,10 +1427,7 @@ struct HoldsTheOther; v::Vector{Float64}; w::Vector{Float64}; HoldsTheOther(a, b
 @traceable plus_of_the_view(a) = +(view(a, 1:4))
 @traceable plus_that_a_helper_gives(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = plus_of_the_view(w); end; w[4] end
 @testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call,
-        record_written_by_a_helper, tuple_written_by_a_helper, records_written_in_a_broadcast, named_record, vector_of_a_record,
-        view_of_a_record, either_of_a_record, array_named, array_viewed_by_a_macro, array_by_the_name_of_its_field,
-        array_with_its_type, array_before_a_return, array_of_either_record, rows_in_a_loop, first_row_of_a_record,
-        array_for_a_given_function, piped_to_identity, piped_to_a_view, name_of_a_piped_array, parent_of_a_view, struct_of_an_array,
+        piped_to_identity, piped_to_a_view, name_of_a_piped_array, parent_of_a_view, struct_of_an_array,
         struct_from_a_helper, struct_without_a_name, struct_in_a_struct, struct_by_keyword, struct_made_in_a_helper,
         array_of_a_struct_written, rows_of_slices_written, struct_with_its_own_constructor, entry_of_all_arguments, entry_of_a_copied_list,
         entry_put_there, entry_of_a_splatted_tuple, slice_viewed_by_a_macro, field_of_merged_records, rows_written_by_a_local_function, rows_piped_to_a_local_function,

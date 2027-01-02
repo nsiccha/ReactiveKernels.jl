@@ -274,7 +274,7 @@ function _kernel_plate_loop_statements(statement::Expr, mod, line)
     statements = body isa Expr && body.head === :block ? body.args : Any[body]
 
     taken = Set{Symbol}()
-    _kernel_loop_symbols!(taken, loop)
+    all_symbols!(taken, loop)
 
     # Outputs. An output is written once, at the loop index.
     outputs = Tuple{Symbol,Any,Symbol}[]          # (name, element type, cell local)
@@ -319,7 +319,7 @@ function _kernel_plate_loop_slice(statements, index, name, mod)
     writes = Any[_kernel_loop_statement_writes(st, index, mod) for st in statements]
     keep = Bool[w === nothing for w in writes]
     needed = Set{Symbol}((name,))
-    foreach(j -> _kernel_loop_symbols!(needed, statements[j]), findall(keep))
+    foreach(j -> all_symbols!(needed, statements[j]), findall(keep))
     changed = true
     while changed
         changed = false
@@ -328,7 +328,7 @@ function _kernel_plate_loop_slice(statements, index, name, mod)
             # Statements with no named writes were kept from the start.
             _runtime_call(isdisjoint, writes[j]::Set{Symbol}, needed)::Bool && continue
             keep[j] = true
-            _kernel_loop_symbols!(needed, statements[j])
+            all_symbols!(needed, statements[j])
             changed = true
         end
     end
@@ -534,12 +534,6 @@ function _kernel_loop_whole_reads!(names, ex, index)
     names
 end
 
-function _kernel_loop_symbols!(names, ex)
-    ex isa Symbol && push!(names, ex)
-    ex isa Expr && foreach(arg -> _kernel_loop_symbols!(names, arg), ex.args)
-    names
-end
-
 _kernel_is_eachindex_of(domain, array) =
     domain isa Expr && domain.head === :call && length(domain.args) == 2 &&
     domain.args[1] === :eachindex && domain.args[2] === array
@@ -650,7 +644,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
     end
 
     taken = Set{Symbol}()
-    _kernel_loop_symbols!(taken, statement)
+    all_symbols!(taken, statement)
     fresh(base) = begin
         name = base
         while _symbol_in(name, taken)

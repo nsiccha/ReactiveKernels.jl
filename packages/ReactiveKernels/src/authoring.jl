@@ -3550,7 +3550,7 @@ function _kernel_hoist_cell_invariants(body, varying::Set{Symbol},
         if plain(statement)
             _kernel_assignment_names!(locals, statement.args[1])
         elseif !(statement isa Expr && statement.head === :return)
-            _kernel_collect_symbols!(opaque, statement)
+            all_symbols!(opaque, statement)
         end
     end
     # Cell locals start per-coordinate; one computed only from shared values
@@ -3655,13 +3655,24 @@ end
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
     ex isa Expr && any(_kernel_reads_index_bound, ex.args)
 
-function _kernel_collect_symbols!(names::Set{Symbol}, ex)
-    if ex isa Symbol
-        push!(names, ex)
-    elseif ex isa Expr
-        foreach(arg -> _kernel_collect_symbols!(names, arg), ex.args)
-    end
-    names
+all_symbols!(names, ex) = ex isa Symbol ? push!(names, ex) :
+    (ex isa Expr && _each(a -> all_symbols!(names, a), ex.args); names)
+
+# JAX 0.1.83 imports this name from the core.
+const _kernel_collect_symbols! = all_symbols!
+
+"""
+    without_line_numbers(ex)
+
+A copy of `ex` without its `LineNumberNode`s, so that structurally identical
+function literals on different lines (or a `do` block and an arrow) compare
+equal.
+"""
+function without_line_numbers(ex)
+    ex isa Expr || return ex
+    args = Any[without_line_numbers(arg) for arg in ex.args if !(arg isa LineNumberNode)]
+    ex.head === :block && length(args) == 1 && return only(args)
+    Expr(ex.head, args...)
 end
 
 # Every name an `@kernel` block binds, with each of its type annotations
@@ -5032,7 +5043,7 @@ function _traceable_graph_calls(body, mod, names)
         body, mod, Set{Symbol}(), Dict{Symbol,Any}(), nothing;
         context = "inside @traceable", straight = false,
         scoped = _local_symbols!(Set{Symbol}(names), body),
-        cell_locals = _kernel_collect_symbols!(Set{Symbol}(), body))
+        cell_locals = all_symbols!(Set{Symbol}(), body))
     rewritten
 end
 
@@ -6673,7 +6684,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
     _all_of(x -> x isa Real && isbits(x), @view(rhs.args[2:end])) || return false
     head = rhs.args[1]
     if !(head isa QuoteNode && head.value isa _KernelSourceOp)
-        return isdisjoint(scoped, _kernel_collect_symbols!(Set{Symbol}(), head)) &&
+        return isdisjoint(scoped, all_symbols!(Set{Symbol}(), head)) &&
             _kernel_literal_scalar_call(rhs, mod)
     end
     op = head.value
@@ -6682,7 +6693,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
         isempty(_source_captures(rec)) && rec.companion !== nothing || return false
     ast = _program_expression(_native_generated_function(rec.companion))
     Meta.isexpr(ast, :->, 2) || return false
-    body = _lane_strip_lines(ast.args[2])
+    body = without_line_numbers(ast.args[2])
     if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 0)
         body = body.args[2]
     end
@@ -6690,7 +6701,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
     Meta.isexpr(body, :call) || return false
     params = _source_params(rec, length(rhs.args)-1)
     params === nothing && return false
-    isdisjoint(params, _kernel_collect_symbols!(Set{Symbol}(), body.args[1])) || return false
+    isdisjoint(params, all_symbols!(Set{Symbol}(), body.args[1])) || return false
     actuals = Dict(zip(params, rhs.args[2:end]))
     call = Expr(:call, body.args[1], (get(actuals, arg, arg) for arg in body.args[2:end])...)
     _kernel_literal_scalar_call(call, _kernel_endpoint_source_module(op))
@@ -6728,7 +6739,7 @@ function _kernel_split_let_literals!(found, root, portset, mod)
                 continue
             end
         end
-        _kernel_collect_symbols!(scoped, stmt)
+        all_symbols!(scoped, stmt)
     end
     kids
 end
@@ -6840,7 +6851,7 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, m
     root_kids === nothing && return nothing
     (failed[] || isempty(found)) && return nothing
     placeholders = Set{Symbol}(_kernel_split_placeholder(i) for i in eachindex(found))
-    isempty(intersect(placeholders, _kernel_collect_symbols!(Set{Symbol}(), root))) ||
+    isempty(intersect(placeholders, all_symbols!(Set{Symbol}(), root))) ||
         return nothing
     positions(reads) = [i for (i, port) in enumerate(ports) if port in reads]
     function part(e, kids)

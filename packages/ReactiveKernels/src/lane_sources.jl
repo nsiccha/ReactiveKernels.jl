@@ -266,13 +266,6 @@ Base.@nospecializeinfer _lane_source_callable(@nospecialize(f)) = f
 Base.@nospecializeinfer _lane_source_callable(@nospecialize(branch::_KernelBranch)) =
     getfield(branch, :call)
 
-function _lane_strip_lines(ex)
-    ex isa Expr || return ex
-    args = Any[_lane_strip_lines(arg) for arg in ex.args if !(arg isa LineNumberNode)]
-    ex.head === :block && length(args) == 1 && return only(args)
-    Expr(ex.head, args...)
-end
-
 # `@.`/`@__dot__` is Base's pure syntactic rewrite; expand it exactly as the
 # closure's definition did. Any other macro keeps the ordinary call.
 function _lane_expand_dot(ex, mod::Module)
@@ -511,10 +504,10 @@ function _lane_source_expr(r::Recipe, callargs, recycled;
     closure = _lane_source_closure(r; branches = true)
     closure === nothing && return nothing
     _, params, mod = closure
-    source = _lane_expand_dot(_lane_strip_lines(r.source), mod)
+    source = _lane_expand_dot(without_line_numbers(r.source), mod)
     source isa Expr && !_lane_has_macro(source) || return nothing
     arguments = _lane_source_arguments(params, callargs)
-    native = _lane_strip_lines(_kernel_native_body(source, mod, Set{Symbol}(keys(arguments))))
+    native = without_line_numbers(_kernel_native_body(source, mod, Set{Symbol}(keys(arguments))))
     slots = nested === nothing ? nothing : Symbol[]
     ctx = _LaneSourceContext(mod, arguments, slots, true)
     form = _lane_destination(ctx, native, recycled, nothing)

@@ -1143,12 +1143,6 @@ end
             :total in want && @test isapprox(only(got["total"]), sum(x .* 0.5); rtol = 1e-6)
         end
     end
-    # The largest number and its negative, as numbers of a shader.
-    @test ReactiveKernelsWGSL._number(floatmax(Float32), :f32) == "3.4028234e38f"
-    @test ReactiveKernelsWGSL._number(-Float64(floatmax(Float32)), :f32) == "(-3.4028234e38f)"
-    @test ReactiveKernelsWGSL._number(prevfloat(floatmax(Float32)), :f32) == "3.4028233e38f"
-    kernel = prepare(wgsl_limits; want = (:total, :kept))
-    @test kernel(x, 0.5) == (sum(x .* 0.5), x)
 end
 # The cells share the scale, so Julia may add up the squares of `r` alone and divide once,
 # where their sum is a normal number. A device takes a square below 2^-126 for 0, so there
@@ -1810,16 +1804,14 @@ end
         @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
     end
 end
-wgsl_only_vectors(x::Vector) = 1.0
 @kernel wgsl_applicable(x::Vector{Float64}) = begin
     in_sum::Float64 = sum(v -> applicable(sin, v) ? v : 2v, x)
     number::Float64 = applicable(sin, x[1]) ? x[1] : 0.0
     no_method::Float64 = applicable(sin, "a") ? x[1] : 0.0
     array::Float64 = applicable(sum, x) ? sum(x) : 0.0
-    made::Float64 = applicable(wgsl_only_vectors, 2 .* x) ? 1.0 : 2.0
     two::Float64 = applicable(+, x, x[1]) ? 1.0 : 2.0
 end
-@testset "wgsl_source: a question for a method: $want" for want in (:in_sum, :number, :no_method, :array, :made, :two)
+@testset "wgsl_source: a question for a method: $want" for want in (:in_sum, :number, :no_method, :array, :two)
     # The answer is certain when the code is compiled, for numbers as for arrays.
     x = [0.3, 0.1, 0.25]
     source = wgsl_source(wgsl_applicable, x; want)

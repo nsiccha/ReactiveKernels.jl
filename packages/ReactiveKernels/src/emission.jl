@@ -35,6 +35,7 @@ module Emission
 
 import RuntimeGeneratedFunctions
 import ..ReactiveKernels
+import ..ReactiveKernels: all_symbols!, without_line_numbers
 import ..ReactiveKernels: _KernelSource, _KernelSourceOp, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
@@ -365,9 +366,6 @@ end
 
 calls_generator(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :meta)) &&
     (ex.head === :call && ex.args[1] == GlobalRef(Base, :Generator) || any(calls_generator, ex.args))
-
-all_symbols!(names, ex) = ex isa Symbol ? push!(names, ex) :
-    (ex isa Expr && foreach(a -> all_symbols!(names, a), ex.args); names)
 
 is_call(ex, mod::Module, name::Symbol, n::Int) = Meta.isexpr(ex, :call, n + 1) && ex.args[1] == GlobalRef(mod, name)
 is_written_generator(ex) = Meta.isexpr(ex, (:generator, :flatten))
@@ -802,22 +800,6 @@ function _written_chain_from_the_left(operands, operators, taken)
         end
     end
     _joined_chain(statements, parts)
-end
-
-"""
-    without_line_numbers(ex)
-
-A copy of `ex` without its `LineNumberNode`s, so that structurally identical
-function literals on different lines (or a `do` block and an arrow) compare
-equal.
-"""
-function without_line_numbers(ex)
-    ex isa Expr || return ex
-    if ex.head === :block
-        args = Any[without_line_numbers(a) for a in ex.args if !(a isa LineNumberNode)]
-        return length(args) == 1 ? only(args) : Expr(:block, args...)
-    end
-    Expr(ex.head, Any[without_line_numbers(a) for a in ex.args if !(a isa LineNumberNode)]...)
 end
 
 """

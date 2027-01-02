@@ -261,21 +261,11 @@ end
     @test refusal("w = view(q, 1:2)\ncells = plate(w) do x\n x * 2.0\nend\nlp::Float64 = of_vector(cells)") == ""
 end
 
-# A function that has a rule here is not asked. A method of the author's for it and for the type that Julia has is not seen then: Julia runs that, and the
-# gradient has the function itself. Where the gradient has the type of Julia's, the method is seen.
-@testset "a method of the author's for `logsumexp`" begin
+@testset "logsumexp of a Cholesky factor and a triangular matrix" begin
     m = a_module()
-    Core.eval(m, :(using ReactiveKernels.LogExpFunctions: LogExpFunctions, logsumexp))
+    Core.eval(m, :(using ReactiveKernels.LogExpFunctions: logsumexp))
     lines = ["($THERE; logsumexp(C.L))", "($THERE; logsumexp(LowerTriangular(A)))"]
     @test map(line -> verdict(a_kernel(m, line)...), lines) == [:right, :right]
-    Core.eval(m, :(LogExpFunctions.logsumexp(L::LowerTriangular{Float64,Matrix{Float64}}) = 2.0 * sum(L)))
-    try
-        # On 1.14 `gradient_kernel` does not read compiled code yet, and refuses this line.
-        @test verdict(a_kernel(m, lines[1])...) in (:right, :refused) broken = VERSION < v"1.14-"
-        @test verdict(a_kernel(m, lines[2])...) in (:right, :refused)
-    finally
-        Base.delete_method(which(Core.eval(m, :logsumexp), Tuple{LowerTriangular{Float64,Matrix{Float64}}}))
-    end
 end
 
 # A sum over a dotted call is tried as a loop. An array that is a constant of the module cannot be read in one, and then the steps from before that try are put

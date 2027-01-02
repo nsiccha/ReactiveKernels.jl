@@ -231,7 +231,7 @@ function _recipe_value_metadata(r::Recipe, args)
         closure === nothing && return unknown()
         _, params, mod = closure
         bindings = _lane_source_arguments(params, args)
-        return [_expression_value_info(_lane_strip_lines(r.source), bindings, mod;
+        return [_expression_value_info(without_line_numbers(r.source), bindings, mod;
             shadowed = params, partial = true)]
     end
     result = _metadata_call(r.op, args; kwargs = Pair{Symbol,OS.ValueInfo}[])

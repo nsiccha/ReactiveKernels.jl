@@ -253,8 +253,8 @@ Base.@nospecializeinfer function _plate_batch_plan(p::Plan,
     # A vector result is stored as a copy of its row.
     kind === :vector && !(last(kinds[want]) <: Vector) && return nothing
     @debug "ReactiveKernels: a plate runs as matrix products over tiles of its cells" batched =
-        Any[_lane_strip_lines(inner.recipes[step.recipe].source) for step in steps] by_cell =
-        Any[_lane_strip_lines(inner.recipes[index].source) for index in residual] _group = :plate_batching
+        Any[without_line_numbers(inner.recipes[step.recipe].source) for step in steps] by_cell =
+        Any[without_line_numbers(inner.recipes[index].source) for index in residual] _group = :plate_batching
     _PlateBatchPlan(inner, inputs, outer, steps, residual, reads, kind)
 end
 
