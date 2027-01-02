@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.43
+
+- **Fixed, wrong value without an error:** with `runtime = :portable`, a list that holds `view(v, idx)` no
+  longer gives the old entries after a write to `v` or `idx`. With `rows = [view(w, idx), view(w, idx)]`,
+  `w[1] = 9.0` and `rows[1][1]`, Julia reads 9.0 and the C++ read the entry from before the write. Such a
+  read now stops the export with a `CppEmissionError`, as it already did for a tuple. This covers vector
+  literals, comprehensions, `map`, dotted calls, `fill`, lists in lists and tuples, gathers, joins and
+  copies of a list, and lists that a helper returns. Read the list before the write, build it again after
+  the write, or hold `copy(view(v, idx))` to keep the old entries.
+- A list is checked as a whole: after a write to `v`, reading an element that does not view `v` is refused
+  too if another element does. `length(list)`, `size(list)` and `eachindex(list)` still translate.
+- **Fixed, wrong value without an error:** `q = view(rows[1], idx)` with `rows = [w, w]` is taken again
+  where it is read after a write to `w`.
+
 ## 0.1.42
 
 - Exported C++ rounds a product before it is added or subtracted, as Julia does, also when it is

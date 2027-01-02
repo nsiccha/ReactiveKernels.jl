@@ -39,7 +39,10 @@ function _cpp_record_value(ctx, T, values)
         push!(fields, _CppValue(name, value.T, value.owned))
     end
     record = _cpp_tuple(fields)
-    alone && _cpp_is_portable(ctx) && _cpp_has_array(T) && push!(ctx.ownership.fresh, record.code)
+    if alone && _cpp_is_portable(ctx) && _cpp_has_array(T)
+        push!(ctx.ownership.fresh, record.code)
+        _cpp_note_elements!(ctx, record, [_cpp_trace(ctx, v.code) for v in fields if _cpp_nests_arrays(v.T)])
+    end
     _CppValue(record.code, T, record.owned)
 end
 

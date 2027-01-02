@@ -432,7 +432,7 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Vector{E}
-    owned && return _cpp_built(ctx, child.lines, R)
+    owned && return _cpp_note_elements!(ctx, _cpp_built(ctx, child.lines, R), [_cpp_trace(ctx, array.code)])
     code = _cpp_wrap(ctx, child.lines, R; owned)
     _cpp_took_view!(ctx, (code, out), _cpp_view_roots(ctx, parent, positions); copied = true,
                     source = (_CppValue(parent, array.T, array.owned), _CppValue(positions, indices.T, indices.owned)))
@@ -474,7 +474,7 @@ function _cpp_joined(ctx, rows)
     _cpp_line!(child, "}")
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _cpp_built(ctx, child.lines, Vector{E})
+    _cpp_note_elements!(ctx, _cpp_built(ctx, child.lines, Vector{E}), [_cpp_trace(ctx, rows.code)])
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
