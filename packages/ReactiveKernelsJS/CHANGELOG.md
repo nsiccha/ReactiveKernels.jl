@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.23
+
+- `js_source` no longer refuses the minus of a tuple in `log1p.(-logistic.(t))`. It gives
+  the result of `.-`, as `prepare` does since ReactiveKernels 0.2.562, which this version needs.
+
 ## 0.1.22
 
 - With ReactiveKernels 0.2.558, `js_source` checks the operand of the

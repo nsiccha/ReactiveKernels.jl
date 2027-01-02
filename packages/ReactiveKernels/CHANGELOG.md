@@ -24,6 +24,27 @@ are recorded in the git history only.
 
 ## 0.2.562
 
+- The log of a stored probability `p = logistic.(x)` in a `plate` over `p`, and of
+  one entry, `log(p[i])` or `log.(p[I])`, is computed as written again. Where `x` is
+  below about -745 it is `-Inf`, as in Julia. Above about 37 it is 0 instead of a tiny
+  negative number. Take the log from `x` there: `loglogistic.(x)`. Such a plate takes
+  about half the time it took since 0.2.558. `log.(logistic.(x))` and `log.(p)` still
+  read `x`.
+- A number read from a new array no longer keeps the definitions made before a write
+  into that array. After `x = 2 .* r; t = sum(x); e = exp.(r); x[1] = 3.0`, `log.(e)` is
+  computed as written: `Inf` where `r` is above about 709 and `-Inf` below about -745.
+  For a saved `p = logistic.(r)`, `log.(1 .- p)` is then `-Inf` from about 37 on, and it
+  loses digits before that: the error is about 1e-7 at 20 and 0.001 at 30. Compute the log
+  before the write. Arrays from `zeros`, `ones`, `fill` or a comprehension are
+  not affected.
+- `log.(p)` after `p::Vector{Float64} = logistic.(x)` reads `x` only where the types say
+  that the declaration keeps the value. For `Float32` data, for an `x` without a type, and
+  in a cell for an `x` computed from arrays outside it, it is the log of what `p` holds. A local that can round its value, such as
+  `s::Float32 = exp(a)`, is read through only where the types say that it does not.
+- `log1p.(-logistic.(t))` of a tuple `t` gives the result of `.-`. Julia throws there.
+- Methods of `Base.broadcasted` for `logistic` or `log` of a package's own types are no
+  longer asked in `log.(logistic.(x))`.
+- `1 ./ (1 .+ exp.(-x))` of an array makes no array for `-x` in a stable logarithm.
 - **Breaking:** the least-squares statistics that a bound Gaussian plate keeps
   (`bound_statistics`) no longer treat four rare cases by themselves. A kernel
   that meets one still prepares; pass `bound_statistics = false` to read the rows.

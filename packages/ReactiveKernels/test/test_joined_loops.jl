@@ -400,7 +400,7 @@ end
 end
 
 @testset "joined loops: a check of sizes between a step and its sum" begin
-    questions(k) = count(r"_rw_only_sizes|_rw_skip_logistic", string(code_expr(k)))
+    questions(k) = count("_rw_only_sizes", string(code_expr(k)))
     checks(k) = count("_checked_sizes", string(code_expr(k)))
     # The exponential overflows and the probability rounds to 0.
     q = [1.0, -2.0, 3000.0, -3000.0]

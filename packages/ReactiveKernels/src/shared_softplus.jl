@@ -299,7 +299,7 @@ _vector_safe_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === abs || f === abs2 || f === max || f === min || f === ifelse || f === muladd ||
     f === float || f === identity || f === Float64 ||
     f === (<) || f === (<=) || f === (>) || f === (>=) || f === (==) || f === (!=) ||
-    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite || f === _rw_minus ||
+    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite ||
     f === Base.CartesianIndex || f === Base.Broadcast._broadcast_getindex ||
     f === _plate_read || f === _plate_total_add || f === _cell_multiplicity_weighted ||
     f === rk_log1pexp || f === LogExpFunctions.log1pexp || f === rk_log1pexp_nonpositive ||

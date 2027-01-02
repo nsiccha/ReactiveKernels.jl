@@ -998,48 +998,11 @@ end
         bi * log(p)
     end
 end
-@kernel stable_log_entry(w::Vector{Float64}, x::Vector{Float64}) = begin
-    y = plate(1:2) do k
-        p = logistic.(w)
-        log(p[k]) * x[k]
-    end
-end
-@kernel stable_log_positions(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
-    y = plate(x) do xi
-        p = logistic.(w)
-        xi * sum(log.(p[ix]))
-    end
-end
 @kernel stable_log_selected(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
     y = plate(x) do xi
         p = logistic.(w[ix])
         xi * sum(log.(p))
     end
-end
-
-@kernel stable_log_signed(w::Vector{Float32}, ix::Vector{Int}) = begin
-    p = logistic.(w)
-    y = log.(p[ix])
-end
-@kernel stable_log_first_error(w::Vector{Float32}, ix::Vector{Int}) = begin
-    y = plate(ix) do i
-        p = logistic.(w)
-        l = log(p[i])
-        z = log(w[1])
-        l + z
-    end
-end
-
-# Replacing p[ix] by w[ix] would call a different method here.
-struct _LogInput <: AbstractVector{Float64}
-    data::Vector{Float64}
-end
-Base.size(w::_LogInput) = size(w.data)
-Base.getindex(w::_LogInput, i::Int) = w.data[i]
-Base.getindex(::_LogInput, ::Vector{Int}) = error("only the broadcast result is gathered")
-@kernel stable_log_custom(w::_LogInput, ix::Vector{Int}) = begin
-    p = logistic.(w)
-    y = sum(log.(p[ix]))
 end
 
 # The operand is a line that the cell names, entries of it, or a reshaped matrix.
@@ -1067,26 +1030,15 @@ end
 # The second call overwrites the first call's storage.
 const _log_storage = zeros(2)
 _log_buffered(x) = copyto!(_log_storage, x)
-@kernel stable_log_saved(w::Vector{Float64}, x::Vector{Float64}, ix::Vector{Int}) = begin
+@kernel stable_log_saved(w::Vector{Float64}, x::Vector{Float64}) = begin
     u = _log_buffered(w)
     a = logistic.(u)
     v = _log_buffered(x)
     b = logistic.(v)
-    y = sum(log.(a[ix])) + sum(log.(b[ix]))
+    y = sum(log.(a)) + sum(log.(b))
 end
 
-@testset "which operands of a stored logistic are read in its place" begin
-    X = [1.0 2.0; 3.0 4.0]
-    for x in (X, vec(X'), vec(view(X, :, 1:2)), PermutedDimsArray(X, (2, 1)), view(X', :, 1), view(X, :, [2, 1]))
-        @test RK._rw_log_input(x)
-    end
-    own = _LogInput([1.0, 2.0])
-    for x in (own, view(own, 1:2), reshape(own, 2, 1))
-        @test !RK._rw_log_input(x)
-    end
-end
-
-@testset "log of logistic through plates, calls and indices" begin
+@testset "log of logistic through plates and calls" begin
     w, x, ix = [-800.0, -1.0], [1.0, 2.0], [1, 2, 1]
     logs = _log_sigmoid.(w)
     for prep in _STABLE_REWRITE_PREPARERS
@@ -1099,30 +1051,17 @@ end
         cells = prep(stable_log_cells)
         @test all(_close.(cells(w, x), x .* logs))
         @test isempty(cells(Float64[], Float64[]))
-        @test all(_close.(prep(stable_log_entry)(w, x), x .* logs))
-        for kernel in (stable_log_positions, stable_log_selected)
-            k = prep(kernel)
-            @test all(_close.(k(w, x, ix), x .* sum(logs[ix])))
-            @test all(iszero, k(w, x, Int[]))
-            @test isempty(k(w, Float64[], [0]))
-            @test_throws BoundsError k(w, x, [0])
-        end
+        k = prep(stable_log_selected)
+        @test all(_close.(k(w, x, ix), x .* sum(logs[ix])))
+        @test all(iszero, k(w, x, Int[]))
+        @test isempty(k(w, Float64[], [0]))
+        @test_throws BoundsError k(w, x, [0])
         a, s = 0.5, [1.0, 2.0]
         lines = [_log_sigmoid.(a .+ si .* w) for si in s]
         @test all(_close.(prep(stable_log_named_line)(a, w, s), sum.(lines)))
         @test all(_close.(prep(stable_log_gathered_line)(a, w, s, ix), [sum(l[ix]) for l in lines]))
         @test _close(prep(stable_log_wrapped)(permutedims(w)), sum(logs))
-        @test _close(prep(stable_log_custom)(_LogInput(x), ix), sum(_log_sigmoid, x[ix]))
-        @test _close(prep(stable_log_saved)(w, x, ix), sum(logs[ix]) + sum(_log_sigmoid, x[ix]))
-        signed = Float32[-800, -1, -0.0, 0.0, 3, 110]
-        indices = [2, 5, 4, 3, 6, 1, 1]
-        logs32 = prep(stable_log_signed)(signed, indices)
-        @test logs32 ≈ -log1pexp.(-signed[indices])
-        @test isequal(logs32[5], -0.0f0)
-        first_error = prep(stable_log_first_error)
-        @test isempty(first_error(signed, Int[]))
-        @test_throws BoundsError first_error(signed, [0])
-        @test_throws DomainError first_error(signed, [1, 0])
+        @test _close(prep(stable_log_saved)(w, x), sum(logs) + sum(_log_sigmoid, x))
         @test prep(stable_log_plate; simplify = false)(w) == -Inf
     end
 end
@@ -1167,7 +1106,7 @@ end
 
 # The quotient under a name is not computed where only its logarithm is read.
 @kernel stable_dotted_sigmoid_unread(x::Vector{Float64}) = begin
-    p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ 1.0)))
+    p = 1 ./ (1 .+ exp.(-(2.0 .* x .+ 1.0)))
     out = sum(log.(p))
     return out
 end
@@ -1223,17 +1162,6 @@ end
     out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
     return out
 end
-# Julia has no `-x` of a tuple, and has `.-x`.
-@kernel stable_dotted_sigmoid_minus(x) = begin
-    p = 1 ./ (1 .+ exp.(-x))
-    out = sum(log.(p))
-    return out
-end
-@kernel stable_dotted_sigmoid_dotted_minus(x) = begin
-    p = 1 ./ (1 .+ exp.(.-x))
-    out = sum(log.(p))
-    return out
-end
 # One named probability stands in the exponent of the next.
 @kernel stable_logistic_nested(x::Vector{Float64}) = begin
     p = logistic.(_counted_double(x))
@@ -1272,9 +1200,6 @@ end
             @test _close(value, nested(input))
         end
     end
-    @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
-    @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
-    @test prepare(stable_dotted_sigmoid_minus)([0.5, 40.0]) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
 end
 # An index vector that can refuse to be read.
 struct GatedIndex <: AbstractVector{Int}
@@ -1442,59 +1367,13 @@ end
     out = log1p.(.-(1 ./ (1 .+ exp.(.-q))))
     return out
 end
-# `-(1//2)` of unsigned numbers throws, where the program writes it.
-@kernel sigmoid_of_rational(q::Vector{Rational{UInt8}}) = begin
-    out = log.(1f0 ./ (1f0 .+ exp.(q)))
-    return out
-end
-@kernel sigmoid_complement_of_rational(q::Vector{Rational{UInt8}}) = begin
-    out = log1p.(.-(1 ./ (1 .+ exp.(q))))
-    return out
-end
-@kernel sigmoid_of_minus_rational(q::Vector{Rational{UInt8}}) = begin
-    out = log.(1 ./ (1 .+ exp.(.-q)))
-    return out
-end
-@testset "the written logistic of a rational number" begin
-    q = Rational{UInt8}[1//2]
-    for p in _STABLE_REWRITE_PREPARERS
-        out = p(sigmoid_of_rational)(q)
-        @test out isa Vector{Float64} && _close(only(out), _log_written(0.5))
-        @test _close(only(p(sigmoid_complement_of_rational)(q)), _log1p_written(0.5))
-        @test_throws OverflowError p(sigmoid_of_minus_rational)(q)
-    end
-end
-# A tuple has no minus of its own.
-@kernel sigmoid_minus_of_tuple(q::Tuple{Float64,Float64}) = begin
-    out = log1p.(-(1 ./ (1 .+ exp.(q))))
-    return out
-end
-@kernel sigmoid_minus_of_named_tuple(q::Tuple{Float64,Float64}) = begin
-    s = 1 ./ (1 .+ exp.(2.0 .* q))
-    out = log1p.(-s)
-    return out
-end
-@kernel sigmoid_of_ref(q::Base.RefValue{Float64}) = begin
-    out = log.(1 ./ (1 .+ exp.(q)))
-    return out
-end
 @kernel sigmoid_of_entries(A::Matrix{Float64}) = begin
     out = log.(1 ./ (1 .+ exp.(-A)))
     return out
 end
-# Of a matrix, `exp` is the matrix exponential, also of the one matrix in a `Ref`.
+# Of a matrix, `exp` is the matrix exponential.
 @kernel sigmoid_of_matrix(A::Matrix{Float64}) = begin
     out = log.(1 ./ (1 .+ exp(-A)))
-    return out
-end
-@kernel sigmoid_of_matrix_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
-    e = exp.(q)
-    out = log.(1 ./ (1 .+ e))
-    return out
-end
-@kernel sigmoid_of_minus_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
-    v = .-q
-    out = log.(1 ./ (1 .+ exp.(v)))
     return out
 end
 # Julia adds no matrix to a number.
@@ -1503,18 +1382,13 @@ end
     return out
 end
 
-@testset "the written logistic of a tuple, a Ref and a matrix" begin
+@testset "the written logistic of a tuple and a matrix" begin
     A = [0.1 0.2; 0.3 0.4]
     for p in _STABLE_REWRITE_PREPARERS
         @test all(_close.(p(sigmoid_of_tuple)((1.0, 40.0)), (_log_written(1), _log_written(40))))
         @test all(_close.(p(sigmoid_complement_of_tuple)((1.0, 40.0)), (_log1p_written(-1), _log1p_written(-40))))
-        @test_throws MethodError p(sigmoid_minus_of_tuple)((1.0, 2.0))
-        @test_throws MethodError p(sigmoid_minus_of_named_tuple)((1.0, 2.0))
-        @test _close(p(sigmoid_of_ref)(Ref(40.0)), _log_written(40))
         @test p(sigmoid_of_entries)(A) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
         @test p(sigmoid_of_matrix)(A) ≈ log.(1 ./ (1 .+ exp(-A))) rtol = 1e-14
-        @test p(sigmoid_of_matrix_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp(A))) rtol = 1e-14
-        @test p(sigmoid_of_minus_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
         @test_throws MethodError p(sigmoid_of_matrix_sum)(A)
     end
 end
@@ -1532,18 +1406,10 @@ end
     state(k, q) = _reactive_value(prepare_reactive(k), k.out, q)
     @test all(_close.(state(sigmoid_minus_of_vector, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
     @test all(_close.(state(sigmoid_minus_of_any, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
-    @test_throws MethodError state(sigmoid_minus_of_tuple, (1.0, 2.0))
-    @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
 end
 
 @kernel logistic_minus(x) = begin
     out = log1p.(-logistic.(x))
-end
-@kernel exponential_minus(x::Tuple{Float64,Float64}) = begin
-    out = log1p.(-exp.(-2 .* x))
-end
-@kernel exponential_matrix_minus(x::Tuple{Matrix{Float64}}) = begin
-    out = log1p.(-exp.(x))
 end
 @kernel logistic_dotted_minus(x::Tuple{Float64,Float64}) = begin
     out = log1p.(.-logistic.(x))
@@ -1576,14 +1442,6 @@ function Base.Broadcast.broadcasted(::typeof(logistic), x::CountedLogistic)
     x.calls += 1
     Base.Broadcast.broadcasted(logistic, Real[0.0])
 end
-function Base.Broadcast.broadcasted(::typeof(logistic), t::Tuple{CountedLogistic})
-    x = only(t)
-    x.calls += 1
-    [x.calls == 1 ? 0.25 : 0.75]
-end
-# A tuple operand whose broadcast produces a vector with a unary minus.
-struct VectorResult <: Function end
-Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
 
 @testset "errors in dotted logarithms" begin
     method_error(f, args...) = try
@@ -1593,31 +1451,17 @@ Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
         e isa MethodError || rethrow()
         e
     end
-    # Julia negates an array as a whole, but a tuple only entry by entry.
     t = (1.0, 40.0)
     x = collect(t)
-    @test_throws MethodError -logistic.(t)
-    @test_throws MethodError -exp.(-2 .* t)
     expected = LogExpFunctions.log1mlogistic.(t)
     # Rewriting the sum must preserve errors in earlier, unread statements.
     m = [zeros(2, 3)]
     @test_throws MethodError logistic.(m)
     @test_throws DimensionMismatch exp.(m)
     for p in _STABLE_REWRITE_PREPARERS
-        for (kernel, operand) in ((logistic_minus, logistic.(t)), (exponential_minus, exp.(-2 .* t)),
-                                  (logistic_odds_minus, logistic.(t)))
-            err = method_error(p(kernel), t)
-            @test err isa MethodError && err.f === (-) && err.args == (operand,)
-        end
-        @test method_error(p(logistic_minus), (only(m),)).f === logistic
-        @test_throws DimensionMismatch p(exponential_matrix_minus)((only(m),))
         @test all(isapprox.(p(logistic_dotted_minus)(t), expected))
         @test p(logistic_minus)(x) ≈ collect(expected)
-        odds = p(logistic_odds_minus)
-        @test odds(x) ≈ x
-        counted_entry = CountedLogistic(0)
-        @test only(odds((counted_entry,))) ≈ log(0.25) - log1p(-0.25)
-        @test counted_entry.calls == 1
+        @test p(logistic_odds_minus)(x) ≈ x
         unread = p(unread_logistic)
         @test method_error(unread, m, x).f === logistic
         @test unread(Matrix{Float64}[], x) ≈ sum(x)
@@ -1627,18 +1471,15 @@ Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
     end
     state = prepare_reactive(logistic_minus)
     @test _reactive_value(state, logistic_minus.out, x) ≈ collect(expected)
-    @test_throws MethodError _reactive_value(state, logistic_minus.out, t)
-    # A source backend can see a tuple, or know too little about the
-    # operand to rule one out. Keep the stable form in the latter case.
+    # A source backend may not know the type of the operand.
     bc = GlobalRef(Base.Broadcast, :broadcasted)
     mat = GlobalRef(Base.Broadcast, :materialize)
     lg = GlobalRef(LogExpFunctions, :logistic)
     ast = :((x,) -> begin
         $mat($bc(log1p, -($mat($bc($lg, x)))))
     end)
-    rewritten(T) = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => T))
-    @test_throws MethodError Base.invokelatest(eval(rewritten(typeof(t))), t)
-    @test Base.invokelatest(eval(rewritten(Any)), x) ≈ collect(expected)
+    unknown = RK._stable_rewrites(ast, (); parts = false, asks = Dict{Symbol,Any}(:x => Any))
+    @test Base.invokelatest(eval(unknown), x) ≈ collect(expected)
 
     counted = :((x,) -> begin
         p = $mat($bc($lg, x))
@@ -1647,13 +1488,6 @@ Base.Broadcast.broadcasted(::VectorResult, t::Tuple) = collect(t)
     counter = CountedLogistic(0)
     @test Base.invokelatest(eval(RK._stable_rewrites(counted, ())), counter) ≈ 1.0
     @test counter.calls == 1
-
-    probabilities = (0.25, 0.75)
-    arg = RK._rw_negatable(probabilities, VectorResult())
-    literal(h) = Base.materialize(RK._native_broadcasted(h, RK._RwFn(VectorResult()), arg))
-    v = collect(probabilities)
-    @test literal(RK._rk_log1p_neg_of) == log1p.(-v)
-    @test literal(RK._rk_log_odds_of) == log.(v) .- log1p.(-v)
 end
 
 # Both a user-defined scale and a local conversion can produce an array

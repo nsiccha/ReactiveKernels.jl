@@ -239,48 +239,6 @@ end
     @test _exp_calls(code_expr(prepare(second_name_block))) > 0
 end
 
-# The write changes x, but a number read from x does not give it a second name.
-# The other array r still gives the stable form of log.(e), including in a cell.
-const NUMBER_READS = (
-    (:total, :(sum(x))), (:largest, :(maximum(x))), (:entry, :(x[2])),
-    (:squares, :(sum(abs2, x))), (:products, :(sum(x .* r))),
-)
-for (name, read) in NUMBER_READS
-    body = quote
-        x = 2 .* r
-        t = $read
-        e = exp.(r)
-        x[1] = 3.0
-        t + x[1] + sum(abs, log.(e))
-    end
-    @eval begin
-        @kernel $(Symbol(:read_, name))(r::Vector{Float64}) = begin
-            y = $(deepcopy(body))
-        end
-        @kernel $(Symbol(:cells_read_, name))(rs::Vector{Vector{Float64}}) = begin
-            y = plate(rs) do r
-                $(deepcopy(body))
-            end
-        end
-        $(Symbol(:value_, name))(r) = (x = 2 .* r; $read) + 3.0 + sum(abs, r)
-    end
-end
-
-@testset "a number read before a write into a new array" begin
-    for (name, _) in NUMBER_READS
-        @testset "$name" begin
-            value = getfield(@__MODULE__, Symbol(:value_, name))
-            k = prepare(getfield(@__MODULE__, Symbol(:read_, name)))
-            cells = prepare(getfield(@__MODULE__, Symbol(:cells_read_, name)))
-            rs = [[800.0, -900.0], [1.0, -2.0, 0.5]]
-            old = deepcopy(rs)
-            @test k.(rs) ≈ value.(rs)
-            @test cells(rs) ≈ value.(rs)
-            @test rs == old
-        end
-    end
-end
-
 # The pass names the computed argument of a stored logistic. The name holds a
 # broadcast that is not computed yet: what counts is the array or number it reads.
 @kernel read_computed_argument(r::Vector{Float64}, s::Float64) = begin
@@ -320,9 +278,6 @@ end
         @test prepared(read_computed_number)(copy(r), s) ≈ 2sum(r) + 3 + stable(2s)
         @test prepared(read_written_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 4Q)
     end
-    # What shares memory with an array that `prepare_nonallocating` fills again is not
-    # known (`_rw_step_holds`), so after a write there only a form of numbers stays.
-    @test prepare(read_computed_argument)([-400.0, 1.0], -400.0) ≈ -795 + sum(stable, [-800.0, 2.0])
 end
 
 # Only `x` names the array here, so the write ends just the definitions that read `x`.
@@ -494,7 +449,9 @@ end
         @test prepared(written_masked)([1.0, -0.5]) ≈ lp(-1.0) rtol = 1e-14
         @test prepared(written_after_sum)(copy(Q)) ≈ sum(lp, sum(2Q) .* Q) rtol = 1e-14
     end
-    # Of arrays, so only here (see the computed argument above).
+    # Of arrays, so only here. What shares memory with an array that `prepare_nonallocating`
+    # fills again is not known (`_rw_step_holds`), so after a write there only a form of
+    # numbers stays.
     r = [-400.0, 1.0]
     @test prepare(written_to_the_end)([1.0, -400.0]) == -800.0
     @test prepare(written_masked)([1.0, -400.0]) == -800.0
@@ -559,9 +516,9 @@ _block(statements...) = Base.remove_linenums!(Expr(:block,
     Iterators.flatten(s isa Vector ? s : Any[s] for s in statements)...))
 
 # Build the program as `_stable_body` does.
-function _program(body, arg)
+function _program(body, arg, T = nothing)
     lazy = RK._stable_lazy(RK._stable_view(body, [arg], @__MODULE__))
-    Expr(:->, Expr(:tuple, arg), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
+    Expr(:->, Expr(:tuple, T === nothing ? arg : :($arg::$T)), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
 end
 function _rewrite_checked(ast)
     before = copy(ast)
@@ -621,86 +578,12 @@ const FIN = :(sum(log.(e)))
 struct FirstView end
 Base.getindex(x::Vector{Float64}, ::FirstView) = view(x, 1:1)
 
-# Arithmetic on a wrapper, even one in a vector, can give its storage back.
-struct WrappedData
-    data::Vector{Float64}
-end
-Base.broadcasted(::typeof(*), ::Int, q::WrappedData) = q.data
-Base.broadcasted(::typeof(*), ::Int, q::Vector{WrappedData}) = only(q).data
-struct WrapIndex end
-Base.getindex(x::Vector{Float64}, ::WrapIndex) = WrappedData(x)
-
-# A method added after preparation can change a number into a view.
-struct LateIndex end
-const LATE_READS = Ref(0)
-Base.getindex(x::Vector, ::LateIndex) = (LATE_READS[] += 1; x[1])
-@kernel late_read(q::Vector{Float64}) = begin
-    v = begin
-        x = 2 .* q
-        t = x[LateIndex()]
-        y = t
-        e = exp.(y)
-        x[1] = 3.0
-        sum(log.(e))
-    end
-end
-
-@testset "a read that gives an array another name" begin
-    for body in (
-        _block(:(x = 2 .* q), :(t = sum(x)), :(y = x), :(e = exp.(y)), :(x[1] = t), FIN),
-        # t is a number, but the second broadcast gives x back under y.
-        _block(:(x = 2 .* q), :(t = sum(x)), :(y = 2 .* x[WrapIndex()]), :(e = exp.(y)),
-               :(x[1] = 3.0), :(t + sum(log.(e)))),
-        _block(:(x = 2 .* q), :(t = sum(x)), :(y = 2 .* x[WrapIndex()]), :(e = let z = y; exp.(z) end),
-               :(x[1] = 3.0), :(t + sum(log.(e)))),
-        _block(:(x = 2 .* q), :(y = x[FirstView()]), :(e = exp.(y)), :(x[1] = 3.0), FIN),
-        _block(:(x = 2 .* q), :(t = x[FirstView()]), :(y = t), :(t = 0.0), :(e = exp.(y)), :(x[1] = 3.0), FIN),
-        _block(:(x = 2 .* q), :(t = sum(x)), :(e = exp.(x)), :(x[1] = t), FIN),
-        _block(:(u = q), :(x = 2 .* q), :(t = sum(x)), :(e = exp.(u)), :(x[1] = t), :(q[1] = 3.0), FIN),
-        _block(:(x = 2 .* q), :(if false; t = sum(x); end), :(e = exp.(q)), :(x[1] = 3.0), :(false ? t : sum(log.(e)))),
-        _block(:(x = 2 .* q), :(y = q), :(a = 0.0), :(for i in 1:2
-            e = exp.(y)
-            x[1] = 2.0 + i
-            a += sum(log.(e))
-            y = x[FirstView()]
-        end), :a),
-        _block(:(xs = 2 .* [q, q]), :(y = xs[1]), :(e = exp.(y)), :(xs[1][1] = 3.0), FIN),
-    )
-        lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:q], @__MODULE__))
-        ast = Expr(:->, Expr(:tuple, Expr(:(::), :q, Vector{Float64})), lazy)
-        @test _value(RK._stable_rewrites(ast, ())) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
-    end
-
-    for rebind in (false, true)
-        body = _block(:(x = 2 .* q), :(t = sum(x)), :(e = exp.(r)), rebind ? :(q = r) : nothing,
-                      :(x[1] = 3.0), :(t + sum(log.(e))))
-        lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:q, :r], @__MODULE__))
-        ast = Expr(:->, Expr(:tuple, :q, :r), lazy)
-        f = Core.eval(@__MODULE__, RK._stable_rewrites(ast, ()))
-        for wrap in (WrappedData, r -> [WrappedData(r)])
-            r = copy(Q)
-            @test Base.invokelatest(f, wrap(r), r) ≈ 2 * sum(Q)
-            @test r == [3.0, -1.0]
-        end
-    end
-
-    function check_read(k)
-        LATE_READS[] = 0
-        @test Base.invokelatest(k, copy(Q)) ≈ 1.0
-        @test LATE_READS[] == 1
-    end
-    warm = prepare(late_read)
-    check_read(warm)
-    @eval Base.getindex(x::Vector{Float64}, ::LateIndex) = (LATE_READS[] += 1; view(x, 1:1))
-    check_read(warm)
-    check_read(Base.invokelatest(prepare, late_read))
-end
-
 # A statement between `e = exp.(x)` and `sum(log.(e))` writes the array the
 # exponential read. Julia gives the sum over the array as it was.
 const WRITTEN_BETWEEN = [
     # Another name for the array.
     "y = x" => _block(PRE, :(y = x), :(y[1] = 3.0), FIN),
+    "y = x; e = exp.(y); x[1] = sum(x)" => _block(:(x = 2 .* q), :(t = sum(x)), :(y = x), :(e = exp.(y)), :(x[1] = t), FIN),
     "y = same(x)" => _block(PRE, :(y = same(x)), :(y[1] = 3.0), FIN),
     "y = begin x end" => _block(PRE, :(y = begin x end), :(y[1] = 3.0), FIN),
     "y = max(x, x)" => _block(PRE, :(y = max(x, x)), :(y[1] = 3.0), FIN),
@@ -1188,8 +1071,6 @@ const NUMBERS = [
         :(log(p))), [-400.0, 1.0], -800.0),
     "an entry read in the loop that writes it" => (_block(:(x = 2 .* q), :(t = 0.0),
         :(for i in 1:2; p = logistic(x[i]); x[i] = 0.0; t += log(p); end), :(t)), [-400.0, 400.0], -800.0),
-    "a typed local that rounds nothing" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0f0),
-        :(c = 1.0f0 + e), :(log(c))), Float32[100, 1], 100.0f0),
 ]
 const ONLY_JULIA = [
     "a typed local that rounds" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0),
@@ -1225,6 +1106,10 @@ const ONLY_JULIA = [
             @test isequal(run(_rewritten(deepcopy(body)), q), run(:(q -> $(deepcopy(body))), q))
         end
     end
+    # A typed local that rounds nothing, where the type of the input says so.
+    body = _block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0f0),
+        :(c = 1.0f0 + e), :(log(c)))
+    @test run(_rewrite_checked(_program(body, :q, Vector{Float32})), Float32[100, 1]) ≈ 100.0f0
 end
 
 # `prepare_nonallocating` hands a reduction the vector of a step as a view, and beside

@@ -564,7 +564,7 @@ end
 # --- checks that the types answer ---------------------------------------------
 
 # An unread `e = exp.(w)` or `p = logistic.(x)` leaves a question in its place
-# (`_rw_unread_broadcast`, `_rw_stored_logistic`): can no entry throw, and do the
+# (`_rw_unread_broadcast`): can no entry throw, and do the
 # sizes meet? As a branch it keeps its place, between two loops that would join.
 # The types of this program answer the first part. What is left is a call that
 # reads sizes, whose order is free, and nothing where one array gives them all.
@@ -607,8 +607,7 @@ function _size_question(statement)
         (statement.args[1], statement.args[2]) : (nothing, statement)
     Meta.isexpr(ex, :if, 3) && ex.args[2] === nothing && Meta.isexpr(ex.args[1], :call) || return nothing
     asked = ex.args[1].args
-    asked[1] == GlobalRef(@__MODULE__, :_rw_only_sizes) ||
-        asked[1] == GlobalRef(@__MODULE__, :_rw_skip_logistic) || return nothing
+    asked[1] == GlobalRef(@__MODULE__, :_rw_only_sizes) || return nothing
     values, operands = Dict{Symbol,Any}(), Any[]
     for operand in asked[2:end]
         if Meta.isexpr(operand, :block, 2) && Meta.isexpr(operand.args[1], :local, 1) &&

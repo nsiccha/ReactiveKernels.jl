@@ -18,10 +18,6 @@ _stands_for(@nospecialize(D)) = D <: ProceduresDevice.RecordArray ? Array{_stand
     D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
 @generated _takes_device(::Type{T}, ::Type{D}) where {T,D} = _stands_for(D) <: T
 
-# A device's array holds the numbers of the `Array` that it stands for, so the log of a
-# stored logistic reads the operand of the logistic there too.
-@inline _rw_log_input(::ProceduresDevice.DeviceArray{<:_NativeBroadcastReal}) = true
-@inline _rw_log_input(b::ProceduresDevice.ArenaBroadcast) = _rw_log_call(b)
 # Reading its entries cannot throw, so an `exp.(x)` or `logistic.(x)` that nothing reads takes
 # no storage there. What is computed where it is read (`Applied`) may call any function.
 @inline _rw_plain_entries(::ProceduresDevice.DeviceArray{T}) where {T} = _rw_plain_type(T)

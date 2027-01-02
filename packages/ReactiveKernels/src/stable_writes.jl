@@ -37,14 +37,12 @@ struct _RwShared
     at::Int
     path::Vector{Int}
     held::Int
-    result::Union{Nothing,Symbol}  # the name given to the result of reading an entry
 end
 struct _RwMade
     at::Int
     path::Vector{Int}
     kind::Int
     copied::Vector{Symbol}  # the names whose copies these are, which must be arrays (`_rw_is_array`)
-    value::Any             # the right side of a simple assignment
 end
 struct _RwWrite
     name::Union{Nothing,Symbol}  # `nothing` where the write is through an expression
@@ -56,19 +54,11 @@ struct _RwWrite
     copied::Union{Nothing,Vector{Symbol}}
 end
 
-# When both names still mean what they did at the read, their types
-# can rule out the only possible alias of the new array.
-struct _RwRead
-    operand::Symbol
-    result::Symbol
-end
-
 # A definition made before a write that another name may see. No write into an
 # array changes a number, so it still holds where its name and all that it reads
 # are numbers, which the types say once they are known (`_rw_number_arms`).
 struct _RwBeforeWrite
     value::Any
-    read::Union{Nothing,_RwRead}
 end
 
 # What a walk over a body in the order of its statements finds. `path` holds the
@@ -96,12 +86,11 @@ mutable struct _RwNotes
     body::Any
     recipes::Any                 # what the body calls through its table of callables
     occurrences::Dict{Symbol,Int}   # of each name in the body, once they are needed
-    bare::Set{Symbol}            # declarations without an assignment
     alone::Set{Symbol}           # names whose assignment is a statement that nothing reads the value of
 end
 _RwNotes(params::Vector{Symbol}, body = nothing, @nospecialize(recipes = ())) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
-    Tuple{Expr,Symbol}[], Expr[], false, params, Set{Symbol}(), body, recipes, Dict{Symbol,Int}(), Set{Symbol}(), Set{Symbol}())
+    Tuple{Expr,Symbol}[], Expr[], false, params, Set{Symbol}(), body, recipes, Dict{Symbol,Int}(), Set{Symbol}())
 
 # `x .= v` and `x .+= v`, beside the updates of `owned_inputs.jl` (`_write_updating`).
 const _RW_DOTTED_UPDATES = (:(.=), (Symbol(".", op) for op in _WRITE_UPDATING)...)
@@ -360,10 +349,10 @@ function _rw_named_type(n::_RwNotes, x)
     T isa Type ? T : nothing
 end
 
-_rw_made!(n::_RwNotes, name::Symbol, kind::Int, copied::Vector{Symbol} = Symbol[], value = nothing) = (push!(n.bound, name);
-    push!(get!(Vector{_RwMade}, n.made, name), _RwMade(n.at += 1, copy(n.path), kind, copied, value)); nothing)
-_rw_share!(n::_RwNotes, name::Symbol, held::Int, result = nothing) = held == _RW_NOT_HELD ? nothing :
-    (push!(get!(Vector{_RwShared}, n.shared, name), _RwShared(n.at += 1, copy(n.path), held, result)); nothing)
+_rw_made!(n::_RwNotes, name::Symbol, kind::Int, copied::Vector{Symbol} = Symbol[]) = (push!(n.bound, name);
+    push!(get!(Vector{_RwMade}, n.made, name), _RwMade(n.at += 1, copy(n.path), kind, copied)); nothing)
+_rw_share!(n::_RwNotes, name::Symbol, held::Int) = held == _RW_NOT_HELD ? nothing :
+    (push!(get!(Vector{_RwShared}, n.shared, name), _RwShared(n.at += 1, copy(n.path), held)); nothing)
 _rw_write!(n::_RwNotes, name, ex::Expr, copied = nothing) =
     (push!(n.writes, _RwWrite(name, ex, n.at += 1, copy(n.path), copied)); nothing)
 
@@ -397,12 +386,9 @@ end
 
 # Notes what `ex` does. `held` says how much of its value something holds: then a
 # name that gives this value has a second name from here on.
-# In t = sum(x), t = x[i] or t = sum(x .* r), follow t back only through
-# the operations that can give it an entry. An index, a nested assignment and
-# the arguments of an unknown call can hold an array separately.
-function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
+function _rw_note!(n::_RwNotes, ex, held::Int)
     ex isa Symbol && ex in n.bound || !_rw_names_writer(ex) || push!(n.unknown, (n.at += 1, copy(n.path)))
-    ex isa Symbol && _rw_share!(n, ex, held, result)
+    ex isa Symbol && _rw_share!(n, ex, held)
     ex isa Expr || return
     head = ex.head
     _rw_jumps(ex) && (n.jumps = true)
@@ -410,7 +396,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
     if head === :do
         # `map!(y, x) do a … end` is `map!(a -> …, y, x)`.
         call = ex.args[1]
-        _rw_note_call!(n, Expr(:call, call.args[1], ex.args[2], @view(call.args[2:end])...), held, nothing, call)
+        _rw_note_call!(n, Expr(:call, call.args[1], ex.args[2], @view(call.args[2:end])...), held, call)
     elseif _rw_is_function(ex)
         _rw_note_function!(n, ex)
     elseif head === :block
@@ -422,8 +408,8 @@ function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
             st isa Expr && push!(n.statements, (n.at, st))
         end
     elseif head === :(=) && length(ex.args) == 2
+        _rw_note!(n, ex.args[2], _RW_HELD)
         copied, value = Symbol[], ex.args[2]
-        _rw_note!(n, value, _RW_HELD, ex.args[1] isa Symbol ? ex.args[1] : nothing)
         kind = value isa Symbol ? _rw_handed_on(n, value, copied) : _rw_new(n, value, copied)
         _rw_note_left!(n, ex, ex.args[1], kind, copied)
         ex.args[1] isa Symbol && _rw_spare(n, ex.args[2]) && push!(n.spare, ex.args[1])
@@ -439,16 +425,12 @@ function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
         _rw_note!(n, ex.args[2], _RW_HELD)
         _rw_note_left!(n, ex, ex.args[1], _RW_GIVEN)
     elseif head === :local || head === :global
-        for a in ex.args
-            Meta.isexpr(a, :(=)) || union!(n.bare, _rw_binds!(Symbol[], a))
-        end
         # `h = (local x = zeros(2))` gives the value on as `h = (x = zeros(2))` does.
         foreach(a -> a isa Expr && _rw_note!(n, a, a.head === :(::) ? _RW_NOT_HELD : held), ex.args)
     elseif head === :let && length(ex.args) == 2
         bindings = ex.args[1]
         _rw_inside(n, false) do
             for b in (Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings])
-                Meta.isexpr(b, :(=)) || union!(n.bare, _rw_binds!(Symbol[], b))
                 b isa Expr && _rw_note!(n, b, _RW_NOT_HELD)
             end
             _rw_note!(n, ex.args[2], held)
@@ -476,13 +458,13 @@ function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
         end
     elseif head === :ref
         base = ex.args[1]
-        _rw_note!(n, base, _rw_named_type(n, base) === nothing ? min(held, _RW_ENTRY_HELD) : _RW_NOT_HELD, result)
+        _rw_note!(n, base, _rw_named_type(n, base) === nothing ? min(held, _RW_ENTRY_HELD) : _RW_NOT_HELD)
         # `A[x]` is a list that holds `x` where `A` is a type, which a name of the body can be.
         foreach(a -> _rw_note!(n, a, _RW_HELD), @view ex.args[2:end])
     elseif head === :call && !isempty(ex.args)
-        _rw_note_call!(n, ex, held, result)
+        _rw_note_call!(n, ex, held)
     elseif _rw_is_dotted(ex)
-        _rw_note_applied!(n, ex, held, result)
+        _rw_note_applied!(n, ex, held)
     elseif head === :. || head === :(::)
         # The name of a field can be computed: `r.((h = g; :f))`.
         foreach(i -> _rw_note!(n, ex.args[i], i == 1 ? held : _RW_NOT_HELD), eachindex(ex.args))
@@ -505,7 +487,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int, result = nothing)
     nothing
 end
 # A dotted call that is computed where it stands reads the entries of its operands.
-function _rw_note_applied!(n::_RwNotes, ex::Expr, held::Int, result = nothing)
+function _rw_note_applied!(n::_RwNotes, ex::Expr, held::Int)
     f, operands, name = _rw_applied(n, ex)
     if _rw_writer(name) && !(name isa Symbol && name in n.bound)
         _rw_write!(n, nothing, ex)
@@ -513,14 +495,14 @@ function _rw_note_applied!(n::_RwNotes, ex::Expr, held::Int, result = nothing)
         _rw_note!(n, name, _RW_HELD)
     end
     entries = _rw_new_value(f, operands) ? _RW_NOT_HELD : min(held, _RW_ENTRY_HELD)
-    _each(a -> _rw_dotted_node(n, a) ? _rw_note_applied!(n, a, entries, result) : _rw_note!(n, a, entries, result), operands)
+    _each(a -> _rw_dotted_node(n, a) ? _rw_note_applied!(n, a, entries) : _rw_note!(n, a, entries), operands)
 end
 const _RW_PLAIN_MACROS = (Symbol("@inbounds"), Symbol("@simd"), Symbol("@inline"), Symbol("@noinline"))
 
 # The left side of an assignment: names get a value, `x[i]` and `s.f` are written.
 function _rw_note_left!(n::_RwNotes, ex::Expr, left, kind::Int, copied::Vector{Symbol} = Symbol[])
     if left isa Symbol
-        _rw_made!(n, left, kind, copied, ex.args[2])
+        _rw_made!(n, left, kind, copied)
     elseif Meta.isexpr(left, :ref)
         # A dictionary keeps its keys.
         foreach(a -> _rw_note!(n, a, _RW_HELD), @view left.args[2:end])
@@ -544,7 +526,7 @@ function _rw_note_left!(n::_RwNotes, ex::Expr, left, kind::Int, copied::Vector{S
 end
 
 # `written` is the expression that the count of the writes finds the call by.
-function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, written::Expr = ex)
+function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
     callee, arguments = ex.args[1], @view ex.args[2:end]
     if Meta.isexpr(callee, (:->, :function)) && _rw_note_inline!(n, callee, arguments, held)
         return
@@ -578,10 +560,9 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, writ
         held == _RW_NOT_HELD || push!(n.held, ex)
         foreach(a -> _rw_note!(n, a, held == _RW_NOT_HELD ? held : _RW_HELD), arguments)
     elseif _rw_applied(n, ex) !== nothing
-        _rw_note_applied!(n, ex, held, result)
+        _rw_note_applied!(n, ex, held)
     else
         most = f === nothing ? _rw_step_holds(_rw_step(n, ex)) : _rw_holds(f)
-        most == _RW_ENTRY_HELD || (result = nothing)
         # The functions that compute a dotted call where it stands; others of the
         # package can hold it.
         computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast
@@ -589,7 +570,7 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, writ
         gives_axes = f === _reduced_broadcast_view && length(arguments) == 2
         for (i, a) in enumerate(arguments)
             if (computes || gives_axes && i == 2) && _rw_dotted_node(n, a)
-                _rw_note_applied!(n, a, min(held, _RW_ENTRY_HELD), result)
+                _rw_note_applied!(n, a, min(held, _RW_ENTRY_HELD))
             elseif f === _lane_gathered || f === _cell_array_gather
                 # A view of the array, which a dotted call around it reads at once.
                 _rw_note!(n, a, held)
@@ -597,7 +578,7 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, writ
                 # `getindex(A, x)` is `A[x]`.
                 _rw_note!(n, a, _RW_HELD)
             else
-                _rw_note!(n, a, most == _RW_HELD ? most : min(held, most), result)
+                _rw_note!(n, a, most == _RW_HELD ? most : min(held, most))
             end
         end
     end
@@ -690,50 +671,6 @@ _rw_shared(n::_RwNotes, origin::_RwMade, w::_RwWrite) = _any_of(get(n.shared, w.
     (s.held == _RW_HELD || origin.kind == _RW_NEW) && _rw_between(n, origin, w, s.at, s.path)
 end
 
-# Arithmetic broadcast over a single array and plain constants. An
-# author's broadcasted can give an array back, so the array itself must
-# also have a plain type when this runs. Only keep an operand whose name
-# still holds what it held at the broadcast.
-function _rw_array_operand(n::_RwNotes, origin::_RwMade)
-    applied = _rw_applied(n, origin.value)
-    applied === nothing && return nothing
-    f, args, _ = applied
-    length(args) == 2 && _any_of(g -> g === f, (+, -, *, /, \, ^)) || return nothing
-    name = nothing
-    for a in args
-        a isa _RwPlainNumber && continue
-        a isa Symbol && name === nothing || return nothing
-        name = a
-    end
-    name isa Symbol || return nothing
-    name in n.bare && return nothing
-    made = get(n.made, name, _RwMade[])
-    name in n.params && return isempty(made) ? name : nothing
-    length(made) == 1 && only(made).at < origin.at && _all_of(id -> id in origin.path, only(made).path) ? name : nothing
-end
-
-# When a single read is all that might have given the array a second
-# name, its actual result can settle that question. Keep only a local
-# assigned once on this path, after the array was made and before the
-# write, with no other binding that could shadow it.
-function _rw_read_result(n::_RwNotes, origin::_RwMade, w::_RwWrite)
-    origin.kind == _RW_NEW && origin.path == w.path && !(w.name in n.bare) &&
-        length(n.made[w.name]) == 1 || return nothing
-    result = nothing
-    for s in n.shared[w.name]
-        _rw_between(n, origin, w, s.at, s.path) || continue
-        result === nothing && s.held == _RW_ENTRY_HELD && s.result !== nothing &&
-            s.path == w.path || return nothing
-        result = s.result
-    end
-    result === nothing && return nothing
-    result in n.alone && !(result in n.params || result in n.bare) || return nothing
-    made = n.made[result]
-    length(made) == 1 && only(made).path == w.path && origin.at < only(made).at < w.at || return nothing
-    operand = _rw_array_operand(n, origin)
-    operand === nothing ? nothing : _RwRead(operand, result)
-end
-
 # Where the outermost loop or function around `path` starts, or `at` outside any.
 _rw_start(n::_RwNotes, at::Int, path) = minimum(id -> get(n.starts, id, at), path; init = at)
 
@@ -799,8 +736,6 @@ function _rw_find_writes!(writes, body, params::Vector{Symbol}, @nospecialize(re
         elseif origin !== nothing && !n.jumps
             since = Symbol("#every array since ", origin.at, '#')
             writes.since[since] = origin.at
-            read = _rw_read_result(n, origin, w)
-            read === nothing || (writes.reads[w.ex] = read)
             put(w.ex, since)
             continue
         end
