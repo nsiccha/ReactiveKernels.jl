@@ -5774,12 +5774,21 @@ _exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf,
 _exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
 
 # Whether two sources are written the same. `1` and `1.0` are two numbers: a call may have
-# a method for each. A value that a source holds itself is the same as a copy of it: arrays
-# and tuples by their entries, any other of one type by `isequal`.
+# a method for each. A copy of data may stand for the original. A callable must be
+# the same object even when passed to `map`. It need not be a Function.
 _same_code(x, y) = _exact_equal(_same_or_copy, x, y)
-_same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && isequal(x, y)
-_same_or_copy(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
-    x === y || keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
+_same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && !(x isa Function) &&
+    isempty(_seen_methods(x, Tuple{Vararg{Any}})) && _same_data(x, y)
+_same_data(x, y) = isequal(x, y)
+_same_data(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
+    keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
+# A dictionary may hold the callable too. A successful lookup alone does not
+# imply that the stored keys are the same callable.
+function _same_data(x::T, y::T) where {T<:Dict}
+    length(x) == length(y) && all(x) do (k, v)
+        haskey(y, k) && _same_code(k, getkey(y, k, nothing)) && _same_code(v, y[k])
+    end
+end
 
 # Each of `sources` once, compared exactly, or by `same`.
 _exact_unique(sources::Vector) = _exact_unique(_exact_equal, sources)
