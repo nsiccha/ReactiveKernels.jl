@@ -905,7 +905,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
         multiplicity = value!(g, Symbol(pointwise.name, :_multiplicity), Vector{Int})
         rows = ordered ? value!(g, Symbol(pointwise.name, :_rows), _CellRowOrder) : nothing
         runs = isempty(selected) ? nothing : value!(g, Symbol(pointwise.name, :_index_runs), _IndexRunData)
-        output = linear_axes === nothing ? pointwise : value!(g, Symbol(pointwise.name, :_linear), Any)
+        # The type declared for the plate's array is not one of these records.
+        output = ordered ? value!(g, Symbol(pointwise.name, :_records), Any) :
+            linear_axes === nothing ? pointwise : value!(g, Symbol(pointwise.name, :_linear), Any)
         rewrite = (; replacement, compact, gathered, representatives, multiplicity, rows, runs, output)
         rewrites === nothing || (rewrite = _plate_rewrite!(rewrites, key, rewrite))
     end

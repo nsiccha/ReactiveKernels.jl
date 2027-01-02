@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Fixed:** a `sum` over a `plate` with a declared `Vector{Int}` no longer stops with
+  a `MethodError` when it reads only bound data with repeated values.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a
