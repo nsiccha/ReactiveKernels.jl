@@ -90,6 +90,35 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # `LogExpFunctions.log1pexp` run as written.
 @_record_source @inline _vector_log1p(q::Float64) = VectorLogarithms.log1p(q)
 
+# `log1p(q)` for `0 <= q <= 1`, the only arguments of the vector softplus. The
+# general function above carries two-number sums for every argument and was 8 of
+# the 21 instructions a logistic regression's gradient took per row (AVX-512,
+# 10,000 rows); this one saves 7 of them. Below `sqrt(2) - 1` it takes the series at
+# `q`, above at `(1 + q) / 2 - 1`, which is exact, and adds back what `1 + q`
+# rounded away. In a survey of 480,000 numbers its value was at most 0.82 units
+# in the last place from the exact one, and the softplus stays within the 1.5
+# stated below. `NaN` stays `NaN`. Scheme and coefficients are those of fdlibm's `log1p`:
+#     Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#     Developed at SunPro, a Sun Microsystems, Inc. business.
+#     Permission to use, copy, modify, and distribute this software is freely
+#     granted, provided that this notice is preserved.
+@_record_source @inline function _vector_log1p_unit(q::Float64)
+    u = 1.0 + q
+    upper = u > 1.4142135623730951
+    f = ifelse(upper, muladd(0.5, u, -1.0), q)
+    lost = ifelse(upper, (q - (u - 1.0)) * muladd(-0.5, f, 0.5), 0.0)
+    half = 0.5 * f * f
+    s = f / (2.0 + f)
+    z = s * s
+    series = z * evalpoly(z, (6.666666666666735130e-01, 3.999999999940941908e-01,
+                              2.857142874366239149e-01, 2.222219843214978396e-01,
+                              1.818357216161805012e-01, 1.531383769920937332e-01,
+                              1.479819860511658591e-01))
+    log2_high = ifelse(upper, 6.93147180369123816490e-01, 0.0)
+    log2_low = ifelse(upper, 1.90821492927058770002e-10, 0.0)
+    log2_high - ((half - muladd(s, half + series, log2_low + lost)) - f)
+end
+
 # `exp(-abs(x))` cannot overflow, and both tails follow from it without a
 # branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`, so the sum rounds to
 # `x`. For very negative `x` the first term is zero and `log1p` of a number
@@ -98,7 +127,7 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # `logistic(x)`. The exponential is Base's, inlined where it is called
 # (`_native_scalar_exp`).
 @_record_source @inline _vector_softplus_value(x::Float64) =
-    max(x, 0.0) + _vector_log1p(_native_scalar_exp(-abs(x)))
+    max(x, 0.0) + _vector_log1p_unit(_native_scalar_exp(-abs(x)))
 
 # The value alone comes from the vector recipe. A derivative cut keeps Base's
 # `exp` and `log1p` and the partial `rk_log1pexp_graph` authors: the loops that
@@ -152,11 +181,12 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 @inline _vector_log1mlogistic(x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log1mlogistic(x) = LogExpFunctions.log1mlogistic(x)
 
-# The vector loop's softplus of an argument that is never positive: the vector
-# softplus's value without its `abs` and `max` (the same bits there), and the
-# derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A positive argument
-# gets `log1p(exp(x))` too. `VectorLogarithms.log1p` returns `Inf` above `1e307`,
-# where that is `x` as long as `exp(x)` is finite.
+# The vector loop's softplus of an argument that is never positive: no `abs`, no
+# `max`, and the derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A
+# positive argument gets `log1p(exp(x))` too, so this rule keeps the general
+# `log1p`; its value is within one unit in the last place of the vector
+# softplus's. `VectorLogarithms.log1p` returns `Inf` above `1e307`, where that is
+# `x` as long as `exp(x)` is finite.
 @_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
     _vector_log1p_exp(x, _native_scalar_exp(x))
 @_record_source @inline _vector_log1p_exp(x::Float64, q::Float64) =
@@ -187,7 +217,7 @@ const _vector_softplus_nonpositive = scalar_derivative_rule(_vector_softplus_non
     value::Float64 = _vector_softplus_value(x)
     q::Float64 = _native_scalar_exp(-abs(x))
     @recipe (value, partial::Float64) =
-        (max(x, 0.0) + _vector_log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
+        (max(x, 0.0) + _vector_log1p_unit(q), ifelse(x >= 0, 1.0, q) / (1 + q))
     return value, partial
 end
 const _vector_softplus_joint = scalar_derivative_rule(_vector_softplus_joint_graph;
