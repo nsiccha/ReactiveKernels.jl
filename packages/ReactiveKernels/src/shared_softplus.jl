@@ -139,12 +139,12 @@ end
     return value, partial
 end
 
-# `log(1 + exp(x))` of a `Float64` inside a vector loop. In a survey of 400,000
+# `log(1 + exp(x))` of a `Float64` inside a vector loop. In a survey of 200,000
 # numbers its value was at most about 1.5 units in the last place from the exact
 # one. From `rk_log1pexp(x)` it usually differed by at most one unit, and by two
-# at 27 of four million numbers between 0 and 0.02 (`0.0013441836354236014`: one
-# is above the exact value, the other below) and at 283 of four million between
-# 0.02 and 1. A derivative cut returns `rk_log1pexp`'s value and partial bit for bit.
+# at 142 of four million numbers between 0 and 0.02 and at 28,240 of four million
+# between 0.02 and 1. A derivative cut returns `rk_log1pexp`'s value and partial
+# bit for bit.
 const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
     primal=:value, partials=(x=:partial,), name=:_vector_softplus)
 
