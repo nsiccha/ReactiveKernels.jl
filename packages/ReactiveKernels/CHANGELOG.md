@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.551
+
+- **Fixed:** in a `plate` of 16 or more cells that also multiplies a shared matrix
+  by a vector of each cell, `dot(x, u)` of the cell's `x` with a shared
+  `u::Vector{Bool}` leaves out the entries of `x` under a `false`, as Julia does.
+  It gave `NaN` where such an entry was `NaN` or `Inf`, for example a missing
+  value stored as `NaN` beside a mask of the observed ones.
+- **Documented:** such a plate multiplies whole blocks of cells at once. If a
+  cell's vector holds `NaN` or `Inf`, its other entries can then differ from
+  Julia's, unless the matrix is a `Matrix` of `Float64` or `Float32`, its
+  transpose, or a view of one. See "Products in a plate" in the manual for how to
+  get Julia's result there.
+
 ## 0.2.550
 
 - **Breaking:** `merge` and `compose` now distinguish callables held directly

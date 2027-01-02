@@ -175,6 +175,32 @@ span is at most `100 * m * eps()` of its size, for `m` rows. The units of the
 columns do not matter. JAX differentiates the solution; native Enzyme raises an
 error, as for `rk_try_qr`.
 
+## Products in a plate
+
+In a kernel prepared with `exemplars`, a `plate` of 16 or more cells that
+multiplies a shared matrix by a vector of each cell, as in `A * x`, computes up
+to 256 cells with one matrix product. The results agree with Julia's to rounding
+while the cells' vectors are finite.
+
+If a vector holds `NaN` or `Inf`, other entries of that cell can differ from
+Julia's, unless `A` is a `Matrix` of `Float64` or `Float32`, its transpose, or a
+view of one. With integers, for example, a zero in `A` can drop the `NaN`, and a
+triangular matrix can return `NaN` in rows that do not read it. Where that
+matters, put the product in a function of your own. RK calls it once per cell,
+which is slower:
+
+```@example dense
+cell_product(A, x) = A * x
+@kernel products(xs, A) = begin
+    out = plate(xs) do x
+        cell_product(A, x)
+    end
+end
+xs = [[1.0, i == 5 ? NaN : 2.0] for i in 1:32]
+A = LowerTriangular([1.0 0.0; 1.0 1.0])
+prepare(products; want = :out, exemplars = (xs, A))(xs, A)[5] # [1.0, NaN]
+```
+
 ## Targets without these calls
 
 `js_source` and the C++ exception runtime do not translate the calls above.

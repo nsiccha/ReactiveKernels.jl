@@ -34,6 +34,24 @@ using ReactiveKernels, LinearAlgebra, StaticArrays
     return total
 end
 
+# The product with W makes this plate eligible for a tile. The masked term
+# is the dot product, so the product and dot use different cell inputs.
+@kernel mask_right(q, r::Vector{Vector{Float64}}, W::Matrix{Float64}, u) = begin
+    total::Float64 = sum(plate(q, r) do x, z
+        dot(x, u) + sum(W * z)
+    end)
+end
+@kernel mask_left(q, r::Vector{Vector{Float64}}, W::Matrix{Float64}, u) = begin
+    total::Float64 = sum(plate(q, r) do x, z
+        dot(u, x) + sum(W * z)
+    end)
+end
+@kernel mask_shift(θ::Vector{Float64}, q::Vector{Vector{Float64}}, u, W::Matrix{Float64}) = begin
+    total::Float64 = sum(plate(q) do x
+        dot(x .+ θ, u) + sum(W * x)
+    end)
+end
+
 # The same field, partitioned by a label of its cells.
 @kernel labelled(θ::Vector{Float64}, frequency::Matrix{Float64}, coordinates::Vector{Vector{Float64}},
                  y::Matrix{Float64}, idx::Vector{Int}, C::Int, label::Vector{Int}) = begin
@@ -50,6 +68,37 @@ end
         -0.5 * sum(abs2, raw .- y[i, :])
     end
     return dens
+end
+
+@kernel product_cells(q, A) = begin
+    out = plate(q) do x
+        A * x
+    end
+    return out
+end
+
+@kernel adjoint_entry(q, A, j::Int) = begin
+    out = plate(q) do x
+        vec(x' * A)[j]
+    end
+    return out
+end
+
+# The tile holds the cells' rows as a matrix that is already there.
+@kernel row_products(Q::Matrix{Float64}, A) = begin
+    out = plate(eachrow(Q)) do x
+        A * x
+    end
+    return out
+end
+
+# A function of the author's own around the product runs at each cell.
+own_product(A, x) = A * x
+@kernel own_products(q, A) = begin
+    out = plate(q) do x
+        own_product(A, x)
+    end
+    return out
 end
 
 # Two shared matrices in front of the cell's vector.
@@ -169,6 +218,61 @@ function _selecting(spec, exemplars; kwargs...)
     kernel isa ReactiveKernels.PreparedKernel && _batched(kernel)
 end
 
+@testset "a false entry in a shared dot product suppresses nonfinite values" begin
+    W = Matrix(1.0I, 2, 2)
+    for spec in (B.mask_right, B.mask_left), u in
+            (Bool[1, 0], view(Bool[1, 1, 0], 1:2:3), BitVector([1, 0]), Bool[0, 0])
+        q = [[1.0, 2.0] for _ in 1:32]
+        k = prepare(spec; exemplars = (q, q, W, u))
+        bound = prepare(spec; bound = (; u), exemplars = (q, q, W))
+        @test _batched(k) && _batched(bound)
+        for n in (32, 256, 257)
+            cells = [[1.0, 2.0] for _ in 1:n]
+            r = deepcopy(cells)
+            for x in (NaN, Inf, -Inf, 2.0)
+                cells[end][2] = x
+                expected = sum(dot(v, u) + 3 for v in cells)
+                @test k(cells, r, W, u) == expected
+                @test bound(cells, r, W) == expected
+            end
+        end
+    end
+
+    # Conversely a shared floating vector can contain a masked nonfinite
+    # entry. Here the Boolean vectors belong to the separate cells.
+    q = [Bool[1, 0] for _ in 1:32]
+    r = [[1.0, 2.0] for _ in 1:32]
+    for spec in (B.mask_right, B.mask_left)
+        args = (q, r, W, [1.0, NaN])
+        k = prepare(spec; exemplars = args)
+        @test _batched(k)
+        @test k(args...) == 128.0
+    end
+
+    for T in (Float32, Float64)
+        V = T[1 NaN; 2 Inf; 3 -Inf]
+        @test ReactiveKernels._plate_batch_dot_inv(V, Bool[1, 0]) == T[1, 2, 3]
+        @test all(isnan, ReactiveKernels._plate_batch_dot_inv(V, T[1, 0]))
+        @test_throws DimensionMismatch ReactiveKernels._plate_batch_dot_inv(V, Bool[1])
+    end
+
+    # Any number of selected columns, odd or even.
+    V = Float64[10i + j for i in 1:3, j in 1:5]
+    for bits in 0:31
+        u = Bool[isodd(bits >> j) for j in 0:4]
+        @test ReactiveKernels._plate_batch_dot_inv(V, u) == [dot(row, u) for row in eachrow(V)]
+    end
+
+    args = ([0.0, 0.0], r, Bool[1, 0], W)
+    k = prepare(B.mask_shift; exemplars = args)
+    @test _batched(k)
+    ad = prepare_ad(k, BACKEND, args...; active = :θ)
+    for x in (NaN, Inf, -Inf, 0.0)
+        θ = [0.0, x]
+        @test ad_value_and_gradient(ad, θ, r, args[3], W) == (128.0, [32.0, 0.0])
+    end
+end
+
 function _field_arguments(; rows = 40, C = 3, F = 8, D = 2, seed = 7)
     state = UInt64(seed)
     next() = (state = state * 6364136223846793005 + 1442695040888963407;
@@ -213,6 +317,52 @@ end
     @test values isa Vector{Vector{Float64}}
     @test length(values) == length(expected)
     @test all(_close(v, e) for (v, e) in zip(values, expected))
+end
+
+# RK makes the product of a tile with such a view itself, because Julia 1.11 and
+# later leave out the zeros of the view and with them a cell's NaN or Inf.
+@testset "a view with gaps multiplies its zeros in the tile's own product" begin
+    F = [1.0 0.0; 1.0 1.0; 0.0 2.0]
+    rows_apart(M) = view(repeat(M; inner = (2, 1)), 1:2:2size(M, 1), :)
+    columns_apart(M) = view(repeat(M; inner = (1, 2)), :, 1:2:2size(M, 2))
+    for make in (rows_apart, columns_apart, M -> transpose(rows_apart(permutedims(M))),
+                 M -> view(M, collect(reverse(axes(M, 1))), :), M -> rows_apart(Float32.(M)))
+        q = [[1.0, 2.0] for _ in 1:32]
+        A = make(F)
+        At = make(permutedims(F))
+        cells = prepare(B.product_cells; exemplars = (q, A))
+        rows = prepare(B.row_products; exemplars = (ones(32, 2), A))
+        entry = prepare(B.adjoint_entry; exemplars = (q, At, 1))
+        for f in (cells, rows, entry)
+            @test _batched(f)
+        end
+        # A nonfinite entry of one cell, and one of the matrix beside a zero.
+        for stored in (1.0, NaN, Inf), v in (2.0, NaN, Inf, -Inf), column in 1:2, n in (32, 257)
+            M = copy(F)
+            M[1, 1] = stored
+            values = [[1.0, 2.0] for _ in 1:n]
+            values[5][column] = v
+            values[7] .= 0.0
+            A, At = make(M), make(permutedims(M))
+            expected = map(x -> A * x, values)
+            @test isequal(cells(values, A), expected)
+            @test isequal(rows(permutedims(reduce(hcat, values)), A), expected)
+            @test all(j -> isequal(entry(values, At, j), map(x -> vec(x' * At)[j], values)), 1:3)
+        end
+    end
+end
+
+# The guide names this way for a cell's NaN or Inf beside a stored zero.
+@testset "a product in the author's own function keeps Julia's result for each cell" begin
+    D = [1 0; 1 1]
+    for A in (D, LowerTriangular(Float64.(D)), Tridiagonal([1.0], [1.0, 1.0], [0.0]))
+        q = [[1.0, 2.0] for _ in 1:32]
+        f = prepare(B.own_products; exemplars = (q, A))
+        for v in (NaN, Inf, 2.0), column in 1:2
+            q[5][column] = v
+            @test isequal(f(q, A), map(x -> A * x, q))
+        end
+    end
 end
 
 @testset "numbers, shared rows, columns and scalar calls around a product" begin
