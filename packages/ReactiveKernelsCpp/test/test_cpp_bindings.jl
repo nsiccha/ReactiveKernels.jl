@@ -850,11 +850,16 @@ end
             module_path = joinpath(dir, "module.wasm")
             lib = joinpath(sysroot, "lib", "wasm32-wasip1")
             # Eigen's allocation-failure path references `operator new`.
-            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o"))
-                        $(joinpath(lib, "noeh", "libc++abi.a")) $(joinpath(lib, "libc.a"))`, log)
+            link = `$wasmld --no-entry $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o"))
+                    $(joinpath(lib, "noeh", "libc++abi.a")) $(joinpath(lib, "libc.a"))`
+            run_logged(`$link -o $module_path`, log)
+            # A small memory limit makes the last few pages testable without allocating GiBs.
+            run_logged(`$link --export=sbrk --initial-memory=$(15 * 65536) --max-memory=$(21 * 65536)
+                        -o $(joinpath(dir, "limited.wasm"))`, log)
             driver = joinpath(dir, "driver.mjs")
             write(driver, raw"""
 import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { bind, entries, RKEntryError } from './bindings.mjs';
 const bytes = readFileSync(process.argv[2]);
 const module = await WebAssembly.compile(bytes);
@@ -862,6 +867,56 @@ const imports = {};
 for (const { module: m, name } of WebAssembly.Module.imports(module)) {
   imports[m] ??= {};
   imports[m][name] = () => { throw new Error(`import ${m}.${name} called`); };
+}
+// Count actual memory growths instead of timing a particular browser. Check
+// the live blocks after growth, then reuse their space for one large block.
+{
+  const instance = await WebAssembly.instantiate(module, imports);
+  const { memory, rk_wasm_alloc: alloc, rk_wasm_free: free } = instance.exports;
+  const blocks = [];
+  let grows = 0;
+  for (let i = 0; i < 128; i++) {
+    const before = memory.buffer.byteLength;
+    const p = alloc(100000);
+    assert.ok(p);
+    if (memory.buffer.byteLength !== before) grows++;
+    const bytes = new Uint8Array(memory.buffer, p, 100000);
+    bytes[0] = bytes[99999] = i + 1;
+    blocks.push(p);
+  }
+  assert.ok(grows > 0 && grows < blocks.length / 2);
+  const size = memory.buffer.byteLength;
+  blocks.forEach((p, i) => {
+    const bytes = new Uint8Array(memory.buffer, p, 100000);
+    assert.equal(bytes[0], i + 1);
+    assert.equal(bytes[99999], i + 1);
+    free(p);
+  });
+  const p = alloc(12000000);
+  assert.ok(p);
+  assert.equal(memory.buffer.byteLength, size);
+  free(p);
+}
+{
+  const limited = readFileSync(new URL('./limited.wasm', import.meta.url));
+  const { instance: { exports: { memory, sbrk } } } = await WebAssembly.instantiate(limited, imports);
+  const page = 65536;
+  assert.equal(sbrk(page), 15 * page);
+  assert.equal(memory.buffer.byteLength, 18 * page);
+  assert.equal(sbrk(3 * page), 16 * page); // four pages do not fit, two do
+  assert.equal(memory.buffer.byteLength, 20 * page);
+  assert.equal(sbrk(3 * page), -1); // only two pages remain, one already reserved
+  assert.equal(sbrk(0), 19 * page);
+  assert.equal(sbrk(2 * page), 19 * page); // only the exact page fits
+  assert.equal(memory.buffer.byteLength, 21 * page);
+  assert.equal(sbrk(page), -1);
+  assert.equal(sbrk(0), 21 * page);
+
+  const other = (await WebAssembly.instantiate(limited, imports)).instance.exports;
+  assert.equal(other.sbrk(page), 15 * page);
+  other.memory.grow(3); // the host owns these pages
+  assert.equal(other.sbrk(0), 21 * page);
+  assert.equal(other.sbrk(page), -1);
 }
 const instance = await WebAssembly.instantiate(module, imports);
 const rk = bind(instance.exports);
