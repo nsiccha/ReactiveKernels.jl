@@ -370,6 +370,9 @@ _lowered_captures(f) = ()
 _lowered_captures(::_LoweredClosure{T}) where {T} = fieldnames(T)
 _lowered_signature(f, types) = Tuple{typeof(f), types...}
 _lowered_signature(::_LoweredClosure{T}, types) where {T} = Tuple{T, types[fieldcount(T)+1:end]...}
+_lowered_method(f, signature) = which(signature)
+# Whether the last of `types` are the trailing arguments of a Vararg method, and not their tuple.
+_lowered_isva(f, m) = m.isva
 _lowered_code(f, types, m) = _runtime_call(Base.code_lowered, f, Tuple{types...})::Vector
 _lowered_code(::_LoweredClosure, types, m) =
     Base.hasgenerator(m) ? Core.CodeInfo[] : [Base.uncompressed_ast(m)]
@@ -413,7 +416,7 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
     name_of_f = _lowered_name(f)
     signature, m = try
         S = _lowered_signature(f, types)
-        S, which(S)
+        S, _lowered_method(f, S)
     catch
         return nothing
     end
@@ -429,9 +432,10 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
         return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
     captured = _lowered_captures(f)
+    isva = _lowered_isva(f, m)
     nargs = length(types) - length(captured)
-    nfixed = m.isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
-    (m.isva ? nargs >= nfixed : nargs == nfixed) || return nothing
+    nfixed = isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
+    (isva ? nargs >= nfixed : nargs == nfixed) || return nothing
     sparams = try
         ccall(:jl_type_intersection_with_env, Any, (Any, Any), signature, m.sig)[2]
     catch
@@ -482,10 +486,10 @@ function _lowered_source(f, types; loops::Bool = false, closures = false)
     names = Symbol[slots[i + 1] = fresh(slot_hint(i + 1)) for i in 1:nfixed]
     prepend!(names, captures)
     # A Vararg method's last slot holds its trailing arguments as a tuple.
-    va = m.isva ? nfixed + 2 : 0
+    va = isva ? nfixed + 2 : 0
     rest = Symbol[]
     va_read = Ref(false)
-    if m.isva
+    if isva
         hint = slot_hint(va)
         rest = Symbol[fresh(Symbol(hint, j)) for j in 1:(nargs - nfixed)]
         append!(names, rest)

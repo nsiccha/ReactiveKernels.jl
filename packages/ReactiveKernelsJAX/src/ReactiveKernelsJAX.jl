@@ -106,7 +106,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _runtime_collect, _rw_float, _rw_said, _same_source, _scan_has_history, _scan_includes_init, _simplify,
     _slice, _source_captures, _source_first_cell_values, _source_native, _source_plate_split,
     _stable_generated_name, _stable_rewrite, _stable_spliced_body, _stable_view, _stage_return,
-    _stored_array, _sum_of, _symbol_dict, _symbol_get, _symbol_haskey, _symbol_in, _symbol_set,
+    _stored_array, _sum_of, _symbol_dict, _symbol_get, _symbol_haskey, _symbol_in, _symbol_set, _task_world,
     _tie_exact_logaddexp, _topo, _traceable_arguments, _traceable_keyword_source, _traceable_source,
     _traceable_tail_body, _translation_endless, _translation_input_types, _tuple,
     _type_operation_type, _unique, _unique!, _vector, _wanted_and_checked, _with_checks, _with_simplify, _zip

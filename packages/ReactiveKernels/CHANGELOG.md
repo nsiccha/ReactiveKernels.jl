@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.559
+
+- ReactiveKernelsJAX 0.1.83 needs this version: a package can read a given method of a function
+  from its lowered code, with its trailing arguments as one tuple. Nothing else changes.
+
 ## 0.2.558
 
 - For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
