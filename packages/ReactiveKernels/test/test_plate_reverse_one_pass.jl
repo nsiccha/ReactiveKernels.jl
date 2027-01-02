@@ -485,12 +485,23 @@ end
     total::Float64 = sum(cells)
     return total
 end
+# Counts with a log rate: this loop is vector code at `:vector`, one that divides by `s` is not.
+@kernel cancelling_counts(theta::Vector{Float64}, y::Vector{Float64}, x::Vector{Float64}) = begin
+    slope::Float64 = theta[1]
+    cells = plate(y, x) do yi, xi
+        t = slope * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
 # A divisor that differs from row to row: the slope of the shared numerator is a
 # sum of quotients with its own accumulator.
 @kernel cancelling_quotients(theta::Vector{Float64}, y::Vector{Float64}, x::Vector{Float64}) = begin
     slope::Float64 = theta[1]
     cells = plate(y, x) do yi, xi
-        -0.5 * abs2(yi - slope / xi)
+        t = slope / xi
+        yi * t - exp(t)
     end
     total::Float64 = sum(cells)
     return total
@@ -506,17 +517,18 @@ end
     groups(t) = (fill(-100t / s^2, 4), fill(-100 / s^2, 4))
     rows(t) = (e = exp.(t .* x);
         ([sum((counts .- e) .* e .* x) / s^2], [sum((counts .- 2 .* e) .* e .* x .^ 2) / s^2]))
+    regression(t) = (e = exp.(t .* x); ([sum((counts .- e) .* x)], [-sum(e .* x .^ 2)]))
     # Divisors that are powers of two, equal within a pair, cancel exactly too.
     powers = [2.0^(mod(cld(i, 2), 5) - 2) for i in 1:n]
-    quotients(t) = ([sum((signs .- t ./ powers) ./ powers)], [-sum(1 ./ powers .^ 2)])
+    quotients(t) = (e = exp.(t ./ powers); ([sum((counts .- e) ./ powers)], [-sum(e ./ powers .^ 2)]))
     # Forced bounds checks keep the loop with `exp` scalar, and `:vector` then
     # leaves it to the ordinary reverse.
     checked = Base.JLOptions().check_bounds == 1
     for (kernel, data, size, reference, setting, sweep) in (
             (cancelling_groups, (s, signs, g), 4, groups, true, true),
             (cancelling_rows, (s, counts, x), 1, rows, true, true),
-            (cancelling_rows, (s, counts, x), 1, rows, :vector, !checked),
-            (cancelling_quotients, (signs, powers), 1, quotients, true, true))
+            (cancelling_counts, (counts, x), 1, regression, :vector, !checked),
+            (cancelling_quotients, (counts, powers), 1, quotients, true, true))
         start, v = fill(0.3, size), [0.2 + 0.1j for j in 1:size]
         ad = RK.with_bound_statistics(false) do
             with_plate_reverse(setting) do
