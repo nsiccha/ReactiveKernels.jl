@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Simpler:** the protection of arrays that an ordinary kernel keeps from its
+  bound inputs no longer covers three rare cases. Two entries of a list such as
+  `Any[A, A]` can come back as two arrays instead of one. A list that contains
+  itself ends in a `StackOverflowError`. And where a package's own method for a
+  call such as `A * x` returns `A` itself, writing to the result changes later
+  calls, so copy it first.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a

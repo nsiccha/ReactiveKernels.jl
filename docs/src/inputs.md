@@ -64,10 +64,15 @@ a view of it, the two come back as separate arrays. Writing to one does not
 change the other.
 
 The same protection applies to arrays in lists, tuples, immutable records
-and `Ref` cells. A list such as `Any[A, A]` still has two references to one
-array. Lists with abstract element types need a run-time search for shared
-arrays. Other mutable objects, such as a user-defined mutable struct, pass
-through as they are and can still expose their fields.
+and `Ref` cells. In a list with an abstract element type, such as `Any[A, A]`,
+each entry can come back as an array of its own. Other mutable objects, such as
+a user-defined mutable struct, pass through as they are and can still expose
+their fields.
+
+ReactiveKernels takes it that Julia's functions make new arrays where they do so
+for arrays of numbers, as in `A * q` or `2 .* A`. If a type of yours has a method
+for such a call that returns an argument itself, copy the result before you write
+to it.
 
 With [`prepare_nonallocating`](nonallocating.md), the result is borrowed.
 Copy an array before writing to it or passing it back as an input.
