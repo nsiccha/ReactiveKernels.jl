@@ -710,6 +710,18 @@ end
     @test escapes([[0.2, 0.4]], [[0.5, 0.25]], 0.5) ≈ (0.5 * 0.1 + 0.25 * 0.2) + (0.1 + 0.2)
 end
 
+# On Julia 1.14 a nested plate asks for the element type of its lanes with
+# `_plate_element_type`. A pass that takes it for a reader of the entries stores the lane.
+@testset "the element type of a lane is no read of its entries" begin
+    for query in (GlobalRef(Base, :eltype), GlobalRef(ReactiveKernels, :_plate_element_type))
+        ex = Expr(:call, query, :lane)
+        @test ReactiveKernels._cell_array_reads(ex, Set([:lane]))
+        @test ReactiveKernels._nonalloc_entry_reads(ex, Set([:lane])) == 0
+    end
+    @test !ReactiveKernels._cell_array_reads(:(opaque_sum(lane)), Set([:lane]))
+    @test ReactiveKernels._nonalloc_entry_reads(:(opaque_sum(lane)), Set([:lane])) == 1
+end
+
 # A composed broadcast of 32 or more operands, one n-ary `.+` of many terms
 # (snag plate-cell-n-ary-3391765b). Base's tuple `map`, `instantiate`, element
 # typing and entry read stop specializing there; the cell keeps a concrete,

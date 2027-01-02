@@ -1020,7 +1020,7 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
         return all(a -> !_cell_array_has(a, names), x.args[2:end])
     elseif x.head === :call
         fn = _cell_array_function(first(x.args))
-        if _identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex)) ||
+        if _identical_in(fn, (size, axes, length, ndims, eltype, _plate_element_type, firstindex, lastindex)) ||
                 (internal && fn === typeof)
             return length(x.args) >= 2 && x.args[2] isa Symbol &&
                 _symbol_in(x.args[2], names) && all(a -> !_cell_array_has(a, names), x.args[3:end])

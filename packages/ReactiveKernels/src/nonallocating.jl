@@ -5905,7 +5905,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     if node.head === :call && length(node.args) >= 2
         fn = _cell_array_function(node.args[1])
         if length(node.args) == 2 && named(node.args[2]) &&
-                (_identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)) ||
+                (_identical_in(fn, (size, axes, length, ndims, eltype, _plate_element_type, firstindex, lastindex, typeof)) ||
                  fn === _authored_plate_is_axis || fn === _plate_unconditional_root)
             return 0
         end
@@ -6000,7 +6000,7 @@ function _sweep_uses!(reads, queries, aliases, node, definitions, ops)
     start = 1
     if node.head === :call && length(node.args) >= 2 && node.args[2] isa Symbol
         f = _nonalloc_callee(node.args[1], ops)
-        if any(q -> f === q, (size, axes, length, ndims, eltype))
+        if any(q -> f === q, (size, axes, length, ndims, eltype, _plate_element_type))
             push!(queries, node.args[2]::Symbol)
             start = 3
         end
