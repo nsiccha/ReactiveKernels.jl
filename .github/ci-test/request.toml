@@ -1,19 +1,68 @@
-# What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
-commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
-compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
-alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
-at_once = 2             # how many files run at a time in one job
-minutes = 160           # the time limit of each file
-packages = []           # packages of this repository that a file loads without naming them
+# Share the compiled environment and use the selector of each package.
+commit = "c7d3d61653afc412584b423455af5d17e8615131"
+julia = ["1.10.12"]
+files = ["ReactiveKernelsJAX/test_jax_source", "ReactiveKernels/test_stable_one_number", "ReactiveKernelsCpp/test_cpp_stable_names"]
+packages = ["ReactiveKernels", "ReactiveKernelsCpp", "ReactiveKernelsDerivatives", "ReactiveKernelsDistributionKernels", "ReactiveKernelsFlatPPL", "ReactiveKernelsJAX", "ReactiveKernelsJS", "ReactiveKernelsWGSL"]
 
-# Steps of your own, each in a job of its own on the first Julia version. The folders are $CHANGE and $MAIN, the environments
-# $ENV_CHANGE and $ENV_MAIN.
-# [[extra]]
-# name = "Loading time"
-# run = '''
-# julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
-# '''
+[[extra]]
+name = "Stable logarithms"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_stable_rewrites.jl test_stable_logistic_broadcast.jl test_stable_shared_memory.jl test_stable_loop_scales.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Stable scopes and cells"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_procedure_device_kernels.jl test_stable_scopes.jl test_shared_softplus.jl test_cell_arrays.jl || status=$?
+julia --startup-file=no docs/lint.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Nonallocating integration"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/run_nonallocating_integration.jl --here test_joined_loops.jl test_stable_rewrites_nonallocating.jl test_nonallocating_ad.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Gradient and distribution rules"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsDerivatives/test/runtests.jl stable.jl softplus.jl || status=$?
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsDistributionKernels/test/runtests.jl test_shared_log_scale.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "C++ and JavaScript"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsCpp/test/runtests.jl test_cpp_stable_rewrites.jl || status=$?
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsJS/test/runtests.jl test_js_prepared.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "ReactiveKernelsPPL 3 files"
+run = '''
+export JULIA_PKG_USE_CLI_GIT=true JAX_PLATFORMS=cpu
+git clone -q --no-checkout --filter=blob:none https://github.com/nsiccha/ReactiveKernelsPPL.jl.git ppl
+cd ppl
+git checkout -q --detach 978746038a451c5ec04c4f5c1702926267bbac99
+git rev-parse HEAD
+sed -i "s/1e8fddda95a21e40c655ac456099fcd2b5198c3a/c7d3d61653afc412584b423455af5d17e8615131/g; s/7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da/5f87cfd65561ce9bfdd771f8b9dd75f82fd31457/g" Project.toml test/Project.toml
+grep -F 'c7d3d61653afc412584b423455af5d17e8615131' test/Project.toml
+julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/env-ppl"
+export RKPPL_TEST_FILES=test_density_kernel_reductions.jl,test_pointwise_arithmetic_emission.jl,test_positive_student_prior.jl
+julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/env-ppl" test/runtests.jl
+'''
