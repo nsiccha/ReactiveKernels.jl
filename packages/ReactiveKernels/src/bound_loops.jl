@@ -513,9 +513,10 @@ function _loop_inside(step::_LoopStep, items::Vector{_LoopItem}, ex::Expr, path:
     spec, body = ex.args
     Meta.isexpr(spec, :(=), 2) || return ex
     index, range = spec.args
-    index isa Symbol && !_loop_stays(body) || return ex
+    index isa Symbol || return ex
+    _loop_stays(body) && return ex
     assigned = _loop_assigned!(Dict{Symbol,Int}(), body, step.names)
-    (haskey(assigned, index) || index in step.names) && return ex
+    (_symbol_haskey(assigned, index) || _symbol_in(index, step.names)) && return ex
     _loop_reads_data(step, items, _loop_front(step), range) || return ex
     at = _LoopPlace(index, first(_loop_canonical(step, index, _loop_nest(items, range))), assigned,
                     _loop_plain!(Dict{Symbol,Int}(), body), body, items)
@@ -738,7 +739,7 @@ _loop_read_expr(name, at, indexed) = indexed ?
 # `body` with the index and the names it assigns called by their order, so that the same
 # term is one step in two loops that name them differently, and with each name held to a
 # number (`_loop_name_value`).
-function _loop_canonical(step, index, body)
+function _loop_canonical(step, index::Union{Nothing,Symbol}, body)
     taken = copy(step.spelled)
     names = Dict{Symbol,Symbol}()
     index === nothing || (names[index] = _kernel_fresh_local!(taken, :loop_index))
