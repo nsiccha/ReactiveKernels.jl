@@ -1255,7 +1255,7 @@ function _jax_step_number(ctx, ex, var)
     (ex === var || ex isa Number) && return true
     ex isa Symbol && return _jax_is_scalar(ctx.locals[ex].T)
     if ex.head === :ref
-        T = ctx.locals[ex.args[1]].T
+        T = ctx.locals[ex.args[1]::Symbol].T
         return T isa Type && T <: AbstractArray && eltype(T) <: Number && _all_of(number, ex.args[2:end])
     elseif ex.head === :if
         # `c isa Number ? c : c[k]`: one of the two, for all steps.
