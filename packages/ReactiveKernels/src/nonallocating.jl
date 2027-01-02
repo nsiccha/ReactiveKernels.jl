@@ -2604,9 +2604,9 @@ function _traced_update_locals(statements, bindings, target, beside)
             end
             return scan(ex.args[2])
         end
-        all(scan, ex.args)
+        _all_of(scan, ex.args)
     end
-    all(scan, statements) || return nothing
+    _all_of(scan, statements) || return nothing
     isempty(names) && return names
     # Whether each of `names` in `ex` is one of the scope it stands in, or of a scope around
     # that, whose names are `known`.
@@ -2627,13 +2627,13 @@ function _traced_update_locals(statements, bindings, target, beside)
         elseif _symbol_in(ex.head, (:for, :while, :generator))
             filters = ex.head === :generator ?
                 Any[spec.args[1] for spec in ex.args[2:end] if Meta.isexpr(spec, :filter)] : Any[]
-            return all(a -> settled(a, known), _body_outer_parts(ex)) && all(within, filters) &&
+            return _all_of(a -> settled(a, known), _body_outer_parts(ex)) && _all_of(within, filters) &&
                 within(ex.args[ex.head === :generator ? 1 : 2])
         end
-        all(a -> settled(a, known), ex.args)
+        _all_of(a -> settled(a, known), ex.args)
     end
     known = _body_assigned!(Symbol[], Expr(:block, statements...))
-    settled(beside, known) && all(st -> settled(st, known), statements) ? names : nothing
+    settled(beside, known) && _all_of(st -> settled(st, known), statements) ? names : nothing
 end
 
 # Whether an update may read an operand of type `T` with all the storage it
