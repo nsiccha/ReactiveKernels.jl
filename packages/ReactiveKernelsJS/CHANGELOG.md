@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.22
+
+- With ReactiveKernels 0.2.558, `js_source` checks the operand of the
+  minus in `log1p.(-logistic.(x))`. It accepts a vector and reports
+  the unsupported negation of a tuple. Use `.-` for elementwise negation.
+
 ## 0.1.21
 
 - On Julia 1.14, `js_source` exports `+` and `-` of `Bool`s again. Julia computes them there with

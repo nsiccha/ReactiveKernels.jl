@@ -83,6 +83,7 @@ const _MATRIX_CORE_TESTS = (
     "test_derivative_rule_array_primal.jl",
     "test_expm_rule.jl",
     "test_stable_rewrites.jl",
+    "test_stable_logistic_broadcast.jl",
     "test_stable_shared_memory.jl",
     "test_stable_scopes.jl",
     "test_stable_loop_scales.jl",

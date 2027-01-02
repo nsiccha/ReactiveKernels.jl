@@ -4,6 +4,7 @@ using ReactiveKernels, MutatingFunctions, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot, I
+using ReactiveKernels.LogExpFunctions: logistic, loglogistic
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 include(joinpath(@__DIR__, "fixtures", "kept_bytes.jl"))
 
@@ -108,6 +109,41 @@ bump_sum!(z) = (z[1] += 1; sum(z))
     z = 2 .* x
     w = x .* bump_sum!(copy(z))
     lp::Float64 = sum(w) + sum(abs2, w) + sum(z)
+end
+# Only a logarithm reads `s` or `p`: the check of its sizes stands between the step and
+# the sum (`_nonalloc_known_checks!`).
+@kernel joined_log_scale(q::Vector{Float64}) = begin
+    w = 0.5 .+ 0.3 .* q
+    s = exp.(w)
+    lp::Float64 = sum(log.(s)) - 0.5 * sum(w .^ 2)
+end
+@kernel joined_log_probability(q::Vector{Float64}) = begin
+    eta = 0.5 .+ 2 .* q
+    p = logistic.(eta)
+    lp::Float64 = sum(log.(p)) - 0.5 * sum(eta .^ 2)
+end
+@kernel joined_log_of_two(q::Vector{Float64}, b::Vector{Float64}) = begin
+    w = 0.5 .+ 0.3 .* q
+    s = exp.(w .+ b)
+    lp::Float64 = sum(log.(s)) - 0.5 * sum(w .^ 2)
+end
+# The steps of a block: its locals have the types of the steps alone.
+@kernel joined_log_in_block(q::Vector{Float64}, m::Matrix{Float64}) = begin
+    eta::Vector{Float64} = m * q
+    lp::Float64 = begin
+        x = 2 .* eta
+        v = begin
+            u = x
+        end
+        s = exp.(v)
+        sum(log.(s)) + sum(u)
+    end
+end
+# The types do not say that no entry throws.
+@kernel joined_log_of_any(q::Vector{Float64}, b::Vector{Real}) = begin
+    w = 0.5 .+ 0.3 .* q
+    s = exp.(b)
+    lp::Float64 = sum(log.(s)) - 0.5 * sum(w .^ 2)
 end
 # A total that the next loop reads: two loops.
 @kernel joined_levels(q::Vector{Float64}, y::Vector{Float64}) = begin
@@ -361,6 +397,34 @@ end
         k, reference = prepare_nonallocating(kernel, x), prepare(kernel)
         @test close_to(k(x), reference(x)) && close_to(k(x), reference(x))
     end
+end
+
+@testset "joined loops: a check of sizes between a step and its sum" begin
+    questions(k) = count(r"_rw_only_sizes|_rw_skip_logistic", string(code_expr(k)))
+    checks(k) = count("_checked_sizes", string(code_expr(k)))
+    # The exponential overflows and the probability rounds to 0.
+    q = [1.0, -2.0, 3000.0, -3000.0]
+    w, eta, b = 0.5 .+ 0.3 .* q, 0.5 .+ 2 .* q, [0.25, 0.5, 1.0, -1.0]
+    m = [Float64(i == j) for i in 1:4, j in 1:4]
+    for (kernel, args, value, left) in (
+            (joined_log_scale, (q,), sum(w) - 0.5 * sum(abs2, w), 0),
+            (joined_log_probability, (q,), sum(loglogistic, eta) - 0.5 * sum(abs2, eta), 0),
+            (joined_log_in_block, (q, m), 4 * sum(q), 0),
+            (joined_log_of_two, (q, b), sum(w .+ b) - 0.5 * sum(abs2, w), 1))
+        k = prepare_nonallocating(kernel, args...)
+        @test joined_loops(k) == 1 && questions(k) == 0 && checks(k) == left
+        @test k(args...) ≈ value && prepare(kernel)(args...) ≈ value
+        @test warm_bytes(k, args...) == 0
+    end
+    k = prepare_nonallocating(joined_log_of_two, q, b)
+    for prepared in (k, prepare(joined_log_of_two))
+        @test_throws DimensionMismatch prepared(q, b[1:3])
+    end
+    @test k(q, b) ≈ sum(w .+ b) - 0.5 * sum(abs2, w)
+    b = Real[1, 0.5]
+    k = prepare_nonallocating(joined_log_of_any, q[1:2], b)
+    @test questions(k) == 1
+    @test k(q[1:2], b) ≈ 1.5 - 0.5 * sum(abs2, w[1:2])
 end
 
 @testset "joined loops: stored arrays keep their buffers" begin

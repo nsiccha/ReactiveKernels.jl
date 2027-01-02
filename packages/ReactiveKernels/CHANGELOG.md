@@ -22,6 +22,36 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.558
+
+- For a tuple `t`, `log1p.(-logistic.(t))` and `log1p.(-exp.(-2 .* t))`
+  now raise Julia's error for negating a tuple. Use `.-` to negate each
+  entry. If the inner broadcast itself fails, its error comes first.
+  A broadcast of `logistic` or `exp` can still raise an error when the
+  body leaves its result unused. Removing an unused broadcast also
+  preserves conversion into a separately declared local.
+- The stable rewrites now leave the original expression intact when removing
+  an unused assignment inside an index such as `y[(p = logistic(v); 1)] = 3`.
+  The original could lose the definition of `p` while still reading it later.
+- A prepared kernel or `plate` cell could return `Inf` after reading a number
+  such as `sum(x)` from a new array `x = 2 .* r`. If the kernel saves
+  `e = exp.(r)` and then writes to `x`, `log.(e)` now recovers the finite
+  values of `r` even when the exponential overflows or underflows.
+- `prepare` and `prepare_nonallocating` now respect custom `Base.broadcasted`
+  methods for `logistic` and the outer `log` in `log.(logistic.(x))`. With
+  `p = logistic.(x)` followed by `log.(p)`, the constructor runs once and
+  the log respects the stored value and any assignment conversion. Recompute
+  affected results.
+  **Known limit:** where `x` is an array of another package, such as a static
+  array, or holds numbers that are not Julia's machine numbers, such as dual
+  numbers, `log.(p)` now takes the log of the rounded `p`. At −800 it gives
+  `-Inf`, where 0.2.494 gave −800. Use `loglogistic.(x)` there.
+- For a `Vector{Float64}` input, a reused call that sums `log.(p)` after a
+  local `p::Vector{Float64}` stores `logistic.(x)` now keeps the finite log
+  at −800. A pointwise plate taking `log` of each such probability keeps
+  that tail in both preparations. With `simplify=false`, both expressions
+  still take the log of the rounded zero and return `-Inf`.
+
 ## 0.2.557
 
 - On Julia 1.10 the gradient of a non-allocating kernel that multiplies a

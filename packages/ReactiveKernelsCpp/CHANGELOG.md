@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.46
+
+- When a stable rewrite leaves a broadcast of `exp` or `logistic` unread,
+  `cpp_source` checks how the operand was computed before omitting the broadcast.
+  For example, with `x::Vector{Float64}`, `a = x .* 1.0` and
+  `b::Vector{Float64} = exp.(a)`, a later `log.(b)` can use `a` directly.
+  If the caller supplies `a`, the multiplication no longer establishes its type.
+  A conversion to `Vector{Float32}` or another use of `b` keeps the exponential.
+
 ## 0.1.45
 
 - **Fixed:** `cpp_source` refused a kernel built from an expression, `KernelSpec(expr)`, that calls a

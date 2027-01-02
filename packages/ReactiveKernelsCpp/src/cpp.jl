@@ -4938,7 +4938,8 @@ _cpp_nested_storage(T) = _cpp_is_record(T) ? any(_cpp_nested_storage, _cpp_recor
 #   first so a returned or kept value never expires in the body.
 function _cpp_plan_reads(plan, kept = (); storage = nothing)
     id(v) = canon_id(plan.graph, v.id)
-    known = Set{ValueId}(id(v) for v in plan.have)
+    have = Dict{ValueId,Value}(id(v) => v for v in plan.have)
+    known = Set{ValueId}(keys(have))
     named = Set{ValueId}()
     reads = Vector{Value}[]
     _each(plan.recipes) do r
@@ -4958,12 +4959,23 @@ function _cpp_plan_reads(plan, kept = (); storage = nothing)
         count!(v)
         push!(needed, id(v))
     end
-    for check in plan.checks, a in check.args
-        a isa Value && push!(needed, id(a))
+    # Index the checked inputs once. An alias in the same canonical class
+    # need not have the same declaration as the value the check names.
+    checked = Set{ValueId}()
+    for check in plan.checks
+        for a in check.args
+            a isa Value && push!(needed, id(a))
+        end
+        x = get(have, check.input, nothing)
+        x === nothing && continue
+        d = x.declaration
+        d !== nothing && d.role === :input && x.id == check.input &&
+            check.f isa _AuthoredInputCheck{d.type} && check.args === (x,) && push!(checked, x.id)
     end
+    proof = (; plan, have, checked)
     for k in reverse(eachindex(plan.recipes))
         r = plan.recipes[k]
-        if all(v -> id(v) in named && !(id(v) in needed), r.outputs) && _stable_droppable(r)
+        if all(v -> id(v) in named && !(id(v) in needed), r.outputs) && _stable_droppable(r, proof)
             push!(unread, id(only(r.outputs)))
             continue
         end

@@ -221,6 +221,44 @@ vectors(T) = vcat([T[u, u / 4, -2] for u in POINTS],
     end
 end
 
+@kernel cs_scale_left(x::Vector{Float64}) = begin
+    a = 1.0 .* x
+    b = exp.(a)
+    out = sum(log.(b))
+end
+@kernel cs_scale_rounded(x::Vector{Float64}) = begin
+    a::Vector{Float32} = x .* 1.0
+    b = exp.(a)
+    out = sum(log.(b))
+end
+
+@testset "only the selected scale proves the broadcast operand" begin
+    unread(p, kept = ()) = ReactiveKernelsCpp._cpp_plan_reads(p, kept).unread
+    for spec in (cs_held, cs_held_log1p, cs_two_names, cs_scale_left)
+        p = plan(spec; want = :out)
+        dropped = unread(p)
+        @test spec.b.id in dropped
+        @test !(spec.a.id in dropped)
+        @test !(spec.b.id in unread(plan(spec; have = :a, want = :out)))
+        @test !(spec.b.id in unread(plan(spec; want = (:out, :b))))
+        @test !(spec.b.id in unread(p, (spec.b,)))
+    end
+    @test cs_two_names.p.id in unread(plan(cs_two_names; want = :out))
+    for spec in (cs_read_too, cs_rounds, cs_scale_rounded)
+        @test !(spec.b.id in unread(plan(spec; want = :out)))
+    end
+    # A check of b keeps it live. Without the check of x, its declared
+    # type alone is insufficient to elide the typed exponential.
+    p = plan(cs_direct; want = :out)
+    b = cs_direct.b
+    checked(checks) = RK.Plan(p.graph, p.have, p.want, p.recipes, p.producer,
+                              p.cost, p.candidates, checks)
+    check = RK.InputCheck(b.id, RK._AuthoredInputCheck{Vector{Float64},:b}(), (b,))
+    @test b.id in unread(p)
+    @test !(b.id in unread(checked([p.checks; check])))
+    @test !(b.id in unread(checked(RK.InputCheck[])))
+end
+
 # A loop that takes the storage of an array it reads for the last time.
 const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? rk_\w+ :"
 @testset "an array a stable form reads again keeps its storage" begin

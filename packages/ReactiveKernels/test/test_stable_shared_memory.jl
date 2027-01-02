@@ -239,6 +239,268 @@ end
     @test _exp_calls(code_expr(prepare(second_name_block))) > 0
 end
 
+# The write changes x, but a number read from x does not give it a second name.
+# The other array r still gives the stable form of log.(e), including in a cell.
+const NUMBER_READS = (
+    (:total, :(sum(x))), (:largest, :(maximum(x))), (:entry, :(x[2])),
+    (:squares, :(sum(abs2, x))), (:products, :(sum(x .* r))),
+)
+for (name, read) in NUMBER_READS
+    body = quote
+        x = 2 .* r
+        t = $read
+        e = exp.(r)
+        x[1] = 3.0
+        t + x[1] + sum(abs, log.(e))
+    end
+    @eval begin
+        @kernel $(Symbol(:read_, name))(r::Vector{Float64}) = begin
+            y = $(deepcopy(body))
+        end
+        @kernel $(Symbol(:cells_read_, name))(rs::Vector{Vector{Float64}}) = begin
+            y = plate(rs) do r
+                $(deepcopy(body))
+            end
+        end
+        $(Symbol(:value_, name))(r) = (x = 2 .* r; $read) + 3.0 + sum(abs, r)
+    end
+end
+
+@testset "a number read before a write into a new array" begin
+    for (name, _) in NUMBER_READS
+        @testset "$name" begin
+            value = getfield(@__MODULE__, Symbol(:value_, name))
+            k = prepare(getfield(@__MODULE__, Symbol(:read_, name)))
+            cells = prepare(getfield(@__MODULE__, Symbol(:cells_read_, name)))
+            rs = [[800.0, -900.0], [1.0, -2.0, 0.5]]
+            old = deepcopy(rs)
+            @test k.(rs) ≈ value.(rs)
+            @test cells(rs) ≈ value.(rs)
+            @test rs == old
+        end
+    end
+end
+
+# The pass names the computed argument of a stored logistic. The name holds a
+# broadcast that is not computed yet: what counts is the array or number it reads.
+@kernel read_computed_argument(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* r)
+        x[1] = 3.0
+        t + x[1] + sum(log.(p))
+    end
+end
+@kernel read_computed_number(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* s)
+        x[1] = 3.0
+        t + x[1] + log.(p)
+    end
+end
+# This argument reads the array that is written.
+@kernel read_written_argument(r::Vector{Float64}, s::Float64) = begin
+    y = begin
+        x = 2 .* r
+        t = sum(x)
+        p = logistic.(2 .* x)
+        x[1] = 3.0
+        t + x[1] + sum(log.(p))
+    end
+end
+
+@testset "a computed argument of a logistic before a write" begin
+    stable(x) = LogExpFunctions.loglogistic(x)
+    for prepared in PREPARERS
+        r, s = [-400.0, 1.0], -400.0
+        @test prepared(read_computed_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 2Q)
+        @test prepared(read_computed_number)(copy(r), s) ≈ 2sum(r) + 3 + stable(2s)
+        @test prepared(read_written_argument)(copy(Q), s) ≈ 2sum(Q) + 3 + sum(stable, 4Q)
+    end
+    # What shares memory with an array that `prepare_nonallocating` fills again is not
+    # known (`_rw_step_holds`), so after a write there only a form of numbers stays.
+    @test prepare(read_computed_argument)([-400.0, 1.0], -400.0) ≈ -795 + sum(stable, [-800.0, 2.0])
+end
+
+# Only `x` names the array here, so the write ends just the definitions that read `x`.
+# The pass names an operand of the stored value. That name holds a broadcast over `x`
+# which is not computed yet, or shares its storage.
+const WRITTEN_OPERANDS = (
+    (:product, :(2 .* x)), (:view, :(view(x, 1:2))), (:same, :(identity(x))), (:vec, :(vec(x))),
+)
+const WRITTEN_VALUES = (
+    (:logistic, a -> :(logistic.($a)), :(sum(log.(p)))),
+    (:complement, a -> :(logistic.($a)), :(sum(log.(1 .- p)))),
+    (:minus, a -> :(1 .- logistic.($a)), :(sum(log.(p)))),
+    (:exponential, a -> :(exp.($a)), :(sum(log.(p)))),
+    (:written_out, a -> :(1 ./ (1 .+ exp.($a))), :(sum(log.(p)))),
+    (:bound, a -> :(let u = $a; logistic.(2 .* u); end), :(sum(log.(p)))),
+)
+for (operand, a) in WRITTEN_OPERANDS, (value, make, last) in WRITTEN_VALUES
+    before = Any[:(x = 2 .* q), :(p = $(make(a)))]
+    @eval begin
+        @kernel $(Symbol(:written_, operand, :_, value))(q::Vector{Float64}) = begin
+            y = begin
+                $(deepcopy(before)...)
+                x[1] = 3.0
+                $(deepcopy(last))
+            end
+        end
+        # The statements of the body without the write, run by Julia.
+        $(Symbol(:unwritten_, operand, :_, value))(q) = ($(deepcopy(before)...); $(deepcopy(last)))
+    end
+end
+@kernel written_typed(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        local p::Vector{Float64}
+        p = logistic.(2 .* x)
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+# The write stands inside the `let` that binds the definition.
+@kernel written_minus_in_let(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(2 .* x)
+        let n = 1 .- p
+            x[1] = 3.0
+            sum(log.(n))
+        end
+    end
+end
+@kernel written_alias_in_let(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(2 .* x)
+        let z = p
+            x[1] = 3.0
+            sum(log.(z))
+        end
+    end
+end
+@kernel written_by_update(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        e = exp.(view(x, 1:2))
+        x .+= 1.0
+        sum(log.(e))
+    end
+end
+# An index of the author's gives a view of `x`, which the pass names.
+struct FirstEntry end
+Base.getindex(x::Vector{Float64}, ::FirstEntry) = view(x, 1:1)
+@kernel written_index_exp(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        e = exp.(x[FirstEntry()])
+        x[1] = 3.0
+        sum(log.(e))
+    end
+end
+@kernel written_index_logistic(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(x[FirstEntry()])
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+@kernel written_getindex(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        e = exp.(getindex(x, FirstEntry()))
+        x[1] = 3.0
+        sum(log.(e))
+    end
+end
+# The entry is a number, so `log(p)` keeps its stable form.
+@kernel written_entries(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        s = 0.0
+        for i in 1:2
+            p = logistic(x[i])
+            x[i] = 0.0
+            s += log(p)
+        end
+        s
+    end
+end
+# So are the entries of a range up to the end and of a mask.
+@kernel written_to_the_end(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(x[2:end])
+        x[2] = 0.0
+        sum(log.(p))
+    end
+end
+@kernel written_masked(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        m = q .< 0
+        p = logistic.(x[m])
+        x[2] = 0.0
+        sum(log.(p))
+    end
+end
+# An author's method of `cumsum` may give its argument back, so the write ends `p`.
+@kernel written_cumsum(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(cumsum(x))
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+# `sum(x)` is a number by the time of the write, so `log.(p)` keeps its stable form.
+@kernel written_after_sum(q::Vector{Float64}) = begin
+    y = begin
+        x = 2 .* q
+        p = logistic.(sum(x) .* q)
+        x[1] = 3.0
+        sum(log.(p))
+    end
+end
+
+@testset "a write into the array that a named operand reads" begin
+    for (operand, _) in WRITTEN_OPERANDS, (value, _, _) in WRITTEN_VALUES
+        @testset "$operand $value" begin
+            right = getfield(@__MODULE__, Symbol(:unwritten_, operand, :_, value))(Q)
+            for prepared in PREPARERS
+                k = prepared(getfield(@__MODULE__, Symbol(:written_, operand, :_, value)))
+                @test k(copy(Q)) ≈ right rtol = 1e-14
+            end
+        end
+    end
+    lp(x) = log(logistic(x))
+    for prepared in PREPARERS
+        @test prepared(written_typed)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
+        @test prepared(written_minus_in_let)(copy(Q)) ≈ sum(x -> log(1 - logistic(x)), 4Q) rtol = 1e-14
+        @test prepared(written_alias_in_let)(copy(Q)) ≈ sum(lp, 4Q) rtol = 1e-14
+        @test prepared(written_by_update)(copy(Q)) ≈ sum(2Q) rtol = 1e-14
+        @test prepared(written_cumsum)(copy(Q)) ≈ sum(lp, cumsum(2Q)) rtol = 1e-14
+        @test prepared(written_index_exp)(copy(Q)) ≈ 1.0 rtol = 1e-14
+        @test prepared(written_index_logistic)(copy(Q)) ≈ lp(1.0) rtol = 1e-14
+        @test prepared(written_getindex)(copy(Q)) ≈ 1.0 rtol = 1e-14
+        r = [-400.0, 1.0]
+        @test prepared(written_entries)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, 2r) rtol = 1e-14
+        @test prepared(written_to_the_end)([1.0, -0.5]) ≈ lp(-1.0) rtol = 1e-14
+        @test prepared(written_masked)([1.0, -0.5]) ≈ lp(-1.0) rtol = 1e-14
+        @test prepared(written_after_sum)(copy(Q)) ≈ sum(lp, sum(2Q) .* Q) rtol = 1e-14
+    end
+    # Of arrays, so only here (see the computed argument above).
+    r = [-400.0, 1.0]
+    @test prepare(written_to_the_end)([1.0, -400.0]) == -800.0
+    @test prepare(written_masked)([1.0, -400.0]) == -800.0
+    @test prepare(written_after_sum)(copy(r)) ≈ sum(LogExpFunctions.loglogistic, sum(2r) .* r)
+end
+
 # --- the pass itself: each body against the same statements run by Julia -------
 
 struct Holder
@@ -296,19 +558,143 @@ RK._traceable_form(::Type{typeof(first_given)}, ::Val{:writes}) = ((:x, :y), :x,
 _block(statements...) = Base.remove_linenums!(Expr(:block,
     Iterators.flatten(s isa Vector ? s : Any[s] for s in statements)...))
 
-# `body` over `q` as the rewrites give it back, built as `_stable_body` builds it.
-function _rewritten(body)
-    lazy = RK._stable_lazy(RK._stable_view(body, [:q], @__MODULE__))
-    ast = Expr(:->, Expr(:tuple, :q), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
-    RK._stable_rewrites(ast, ())
+# Build the program as `_stable_body` does.
+function _program(body, arg)
+    lazy = RK._stable_lazy(RK._stable_view(body, [arg], @__MODULE__))
+    Expr(:->, Expr(:tuple, arg), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
 end
+function _rewrite_checked(ast)
+    before = copy(ast)
+    rewritten = RK._stable_rewrites(ast, ())
+    @test ast == before
+    rewritten
+end
+_rewritten(body) = _rewrite_checked(_program(body, :q))
 _value(ast) = Base.invokelatest(Core.eval(@__MODULE__, ast), copy(Q))
 # Whether a rewrite of a logarithm stands in `ast`.
 _joined(ast) = occursin("_rk_log_of", string(ast))
 
+@testset "another value for a name leaves what was computed from it" begin
+    # `x` is written in place and `a` only gets another value.
+    body = quote
+        x = 2 .* q
+        a = 1600 * q[1]
+        e = exp(identity(a))
+        a = 2.0
+        x[1] = a
+        log(e) + sum(x)
+    end
+    ast = RK._stable_rewrites(_program(body, :q), ())
+    @test _joined(ast)
+    @test _value(ast) ≈ 800
+end
+
+@testset "removing an unused assignment in an index leaves the input intact" begin
+    # Dropping r makes p unread on the next sweep. The original still reads p.
+    ast = _program(quote
+        y = zeros(2)
+        y[(p = logistic(v); 1)] = 3.0
+        r = exp(p)
+        e = exp(v)
+        return sum(y) + log(e)
+    end, :v)
+    rewritten = _rewrite_checked(ast)
+    @test !haskey(RK._rw_count!(Dict{Symbol,Int}(), rewritten.args[2]), :p)
+    @test RK.compile(copy(rewritten))(0.7) ≈ 3.7
+    @test RK.compile(copy(ast))(0.7) ≈ 3.7
+    @test _rewrite_checked(ast) == rewritten
+
+    # A let stores a single binding directly and several bindings in a block.
+    for index in (:(let t = v; 1 end), :(let t = v, i = 1; i end))
+        body = _block(:(y = zeros(2)), :(y[$index] = 3.0), :(e = exp(v)), :(sum(y) + log(e)))
+        result = _rewrite_checked(_program(body, :v))
+        @test !haskey(RK._rw_count!(Dict{Symbol,Int}(), result.args[2]), :t)
+        @test RK.compile(result)(0.7) ≈ 3.7
+    end
+end
+
 const PRE = [:(x = 2 .* q), :(e = exp.(x))]
 const LISTS = [:(xs = [2 .* q, q .+ 1.0]), :(v = xs[1]), :(e = exp.(v))]
 const FIN = :(sum(log.(e)))
+
+# Even for a vector of numbers, an index of the author's can give back a view.
+struct FirstView end
+Base.getindex(x::Vector{Float64}, ::FirstView) = view(x, 1:1)
+
+# Arithmetic on a wrapper, even one in a vector, can give its storage back.
+struct WrappedData
+    data::Vector{Float64}
+end
+Base.broadcasted(::typeof(*), ::Int, q::WrappedData) = q.data
+Base.broadcasted(::typeof(*), ::Int, q::Vector{WrappedData}) = only(q).data
+struct WrapIndex end
+Base.getindex(x::Vector{Float64}, ::WrapIndex) = WrappedData(x)
+
+# A method added after preparation can change a number into a view.
+struct LateIndex end
+const LATE_READS = Ref(0)
+Base.getindex(x::Vector, ::LateIndex) = (LATE_READS[] += 1; x[1])
+@kernel late_read(q::Vector{Float64}) = begin
+    v = begin
+        x = 2 .* q
+        t = x[LateIndex()]
+        y = t
+        e = exp.(y)
+        x[1] = 3.0
+        sum(log.(e))
+    end
+end
+
+@testset "a read that gives an array another name" begin
+    for body in (
+        _block(:(x = 2 .* q), :(t = sum(x)), :(y = x), :(e = exp.(y)), :(x[1] = t), FIN),
+        # t is a number, but the second broadcast gives x back under y.
+        _block(:(x = 2 .* q), :(t = sum(x)), :(y = 2 .* x[WrapIndex()]), :(e = exp.(y)),
+               :(x[1] = 3.0), :(t + sum(log.(e)))),
+        _block(:(x = 2 .* q), :(t = sum(x)), :(y = 2 .* x[WrapIndex()]), :(e = let z = y; exp.(z) end),
+               :(x[1] = 3.0), :(t + sum(log.(e)))),
+        _block(:(x = 2 .* q), :(y = x[FirstView()]), :(e = exp.(y)), :(x[1] = 3.0), FIN),
+        _block(:(x = 2 .* q), :(t = x[FirstView()]), :(y = t), :(t = 0.0), :(e = exp.(y)), :(x[1] = 3.0), FIN),
+        _block(:(x = 2 .* q), :(t = sum(x)), :(e = exp.(x)), :(x[1] = t), FIN),
+        _block(:(u = q), :(x = 2 .* q), :(t = sum(x)), :(e = exp.(u)), :(x[1] = t), :(q[1] = 3.0), FIN),
+        _block(:(x = 2 .* q), :(if false; t = sum(x); end), :(e = exp.(q)), :(x[1] = 3.0), :(false ? t : sum(log.(e)))),
+        _block(:(x = 2 .* q), :(y = q), :(a = 0.0), :(for i in 1:2
+            e = exp.(y)
+            x[1] = 2.0 + i
+            a += sum(log.(e))
+            y = x[FirstView()]
+        end), :a),
+        _block(:(xs = 2 .* [q, q]), :(y = xs[1]), :(e = exp.(y)), :(xs[1][1] = 3.0), FIN),
+    )
+        lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:q], @__MODULE__))
+        ast = Expr(:->, Expr(:tuple, Expr(:(::), :q, Vector{Float64})), lazy)
+        @test _value(RK._stable_rewrites(ast, ())) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    end
+
+    for rebind in (false, true)
+        body = _block(:(x = 2 .* q), :(t = sum(x)), :(e = exp.(r)), rebind ? :(q = r) : nothing,
+                      :(x[1] = 3.0), :(t + sum(log.(e))))
+        lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:q, :r], @__MODULE__))
+        ast = Expr(:->, Expr(:tuple, :q, :r), lazy)
+        f = Core.eval(@__MODULE__, RK._stable_rewrites(ast, ()))
+        for wrap in (WrappedData, r -> [WrappedData(r)])
+            r = copy(Q)
+            @test Base.invokelatest(f, wrap(r), r) ≈ 2 * sum(Q)
+            @test r == [3.0, -1.0]
+        end
+    end
+
+    function check_read(k)
+        LATE_READS[] = 0
+        @test Base.invokelatest(k, copy(Q)) ≈ 1.0
+        @test LATE_READS[] == 1
+    end
+    warm = prepare(late_read)
+    check_read(warm)
+    @eval Base.getindex(x::Vector{Float64}, ::LateIndex) = (LATE_READS[] += 1; view(x, 1:1))
+    check_read(warm)
+    check_read(Base.invokelatest(prepare, late_read))
+end
 
 # A statement between `e = exp.(x)` and `sum(log.(e))` writes the array the
 # exponential read. Julia gives the sum over the array as it was.
@@ -798,6 +1184,10 @@ const NUMBERS = [
         :(log(c))), [800.0, 1.0], 800.0),
     "in a loop that writes" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(t = 0.0),
         :(for i in 1:2; y[i] = 3.0; t += log(e); end), :(t)), [-800.0, 1.0], -1600.0),
+    "an entry read by an index of any type" => (_block(:(x = 2 .* q), :(i = q[2] > 0 ? 1 : 2), :(p = logistic(x[i])), :(x[i] = 0.0),
+        :(log(p))), [-400.0, 1.0], -800.0),
+    "an entry read in the loop that writes it" => (_block(:(x = 2 .* q), :(t = 0.0),
+        :(for i in 1:2; p = logistic(x[i]); x[i] = 0.0; t += log(p); end), :(t)), [-400.0, 400.0], -800.0),
     "a typed local that rounds nothing" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0f0),
         :(c = 1.0f0 + e), :(log(c))), Float32[100, 1], 100.0f0),
 ]
@@ -810,6 +1200,7 @@ const ONLY_JULIA = [
     "an array that a function gives back" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [-0.5, 1.0]),
     "an array that it copies" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [0.5, -400.0]),
     "an entry of the array written" => (_block(:(x = 2 .* q), :(e = exp(x[1])), :(y = given(x)), :(y[1] = 3.0), :(log(e))), [0.5, 1.0]),
+    "a view by an index of the author's" => (_block(:(x = 2 .* q), :(e = exp.(x[FirstView()])), :(x[1] = 3.0), FIN), [0.5, 1.0]),
     # The name of a number that gets another value.
     "a number assigned again" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(a = 7.0), :(log(e) + a)), [0.5, 1.0]),
     "a number that a function assigns" => (_block(:(a = q[1]), :(e = exp(a)), :(g() = (a = 7.0)), :(y = given(q)), :(y[1] = 3.0),

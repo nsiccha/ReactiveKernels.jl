@@ -4,6 +4,7 @@ module ProcedureDeviceKernelTests
 # form: the same results as the interpreter and no allocation.
 
 using ReactiveKernels
+using ReactiveKernels.LogExpFunctions: logistic
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using ReactiveKernelsWGSL
@@ -107,6 +108,29 @@ end
 @kernel log_scale(x::Vector{Float64}, s::Float64) = begin
     z = (x .- 1) ./ exp(s)
     lp = -sum(abs2, z) / 2 - length(x) * s
+end
+# So is the log of a logistic, which is finite where the logistic is zero.
+@kernel log_shares(x::Vector{Float64}) = begin
+    nested = sum(log.(logistic.(x)))
+    p = logistic.(x)
+    stored = sum(log.(p))
+    q = logistic.(2 .* x)
+    scaled = sum(log.(q))
+end
+# The storage that a name for an exponential or a logistic takes, against none.
+@kernel log_in_one(x::Vector{Float64}, w::Vector{Float64}) = y = sum(log.(logistic.(x .+ w)))
+@kernel log_in_two(x::Vector{Float64}, w::Vector{Float64}) = begin
+    p = logistic.(x .+ w)
+    y = sum(log.(p))
+end
+@kernel scaled_in_one(x::Vector{Float64}, w::Vector{Float64}) = y = sum(x ./ exp.(w))
+@kernel scaled_in_two(x::Vector{Float64}, w::Vector{Float64}) = begin
+    e = exp.(w)
+    y = sum(x ./ e)
+end
+@kernel unread_share(x::Vector{Float64}, w::Vector{Float64}) = y = begin
+    p = logistic.(x .+ w)
+    w[1]
 end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
@@ -361,6 +385,26 @@ end
     p = Procedure(:scaled; inputs = [:x => V, :s => Float64], outputs = :lp,
         body = [Call(:lp, KernelCallee(log_scale; want = :lp), (:x, :s))])
     check(p, 2, ([1.0 2.0; 3.0 -1.0], [0.5, -0.2]))
+end
+
+@testset "the log of a logistic" begin
+    names = (:nested, :stored, :scaled)
+    p = Procedure(:shares; inputs = [:x => V], outputs = names, body = [Call(names, KernelCallee(log_shares; want = names), (:x,))])
+    x = [-800.0 1.0; 2.0 -1000.0]
+    @test all(isfinite, interpret(p, x[:, 1]))
+    check(p, 2, (x,))
+
+    x, w = [-800.0 1.0; 2.0 -1000.0], [0.5 -1.0; 1.0 2.0]
+    of(k) = Procedure(:total; inputs = [:x => V, :w => V], outputs = :y, body = [Call(:y, KernelCallee(k), (:x, :w))])
+    numbers(k) = Dict(storage_needed(of(k), x[:, 1], w[:, 1]))[Float64]
+    @test numbers(log_in_two) == numbers(log_in_one)
+    @test numbers(scaled_in_two) == numbers(scaled_in_one)
+    foreach(k -> check(of(k), 2, (x, w)), (log_in_one, log_in_two, scaled_in_one, scaled_in_two, unread_share))
+    # Lengths that do not meet still fail the item, also where nothing reads the result.
+    for k in (log_in_two, unread_share)
+        m = prepare_device(of(k), 2; storage = [Float64 => 24, Int => 0, Bool => 0])
+        @test all(!iszero, launch!(m, fill(-1, 2), (zeros(2),), (x, ones(3, 2))))
+    end
 end
 
 @testset "locals declared as arrays" begin
