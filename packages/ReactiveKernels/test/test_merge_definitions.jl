@@ -269,6 +269,7 @@ typed(u, ::Float64) = 2u
     for a in ([1.0, NaN], Any[1, "a"], big"1.5", (1, [2.0]), (; n = Any[1], m = [1 2; 3 4]), Any[(1, Any[:x])], Dict(:a => [1]))
         @test same(:(y = f(x, $a)), :(y = f(x, $(deepcopy(a)))))
     end
+    @test !same(Dict{Symbol,Any}(:n => 1), Dict{Symbol,Any}(:n => 1.0))
 end
 
 # A callable can occur anywhere in the expression, including as an argument

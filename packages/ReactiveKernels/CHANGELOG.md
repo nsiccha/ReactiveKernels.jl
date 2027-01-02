@@ -25,11 +25,15 @@ are recorded in the git history only.
 ## 0.2.550
 
 - **Breaking:** `merge` and `compose` now distinguish callables held directly
-  in an expression, including arguments to `map` and entries of arrays,
-  tuples and dictionaries. Two different callables that compare equal could
-  make one definition silently replace another. Use the same callable in both
-  definitions, or choose the later definition with `replace = (:y,)` for a
-  result named `y`.
+  in an expression, including arguments to `map`. Two different callables
+  that compare equal could make one definition silently replace another.
+  Use the same callable in both definitions, or choose the later definition
+  with `replace = (:y,)` for a result named `y`.
+- The comparison looks inside `Array`, `Tuple`, `NamedTuple` and now also
+  `Dict`. This distinguishes data of different types too. For example,
+  `Dict{Symbol,Any}(:n => 1)` and `Dict{Symbol,Any}(:n => 1.0)` now differ.
+  Dictionary lookup still uses the keys' `hash` and `isequal` methods.
+  Other containers keep their own `isequal` comparison.
 
 ## 0.2.549
 
