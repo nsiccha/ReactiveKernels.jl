@@ -206,7 +206,7 @@ function _kernel_check_definitions(graph::Graph, @nospecialize(specs::Tuple), pl
     end
     isempty(clashes) && return nothing
     shown(name) = name === _KERNEL_RETURN_PORT ? "the unnamed result" : string("`", name, "`")
-    lines = map(clashes) do (name, q, p)
+    lines = _vector(String, clashes) do (name, q, p)
         one, other = _kernel_definition_text(specs[q], name), _kernel_definition_text(specs[p], name)
         note = ""
         if one == other
@@ -218,15 +218,15 @@ function _kernel_check_definitions(graph::Graph, @nospecialize(specs::Tuple), pl
                 (one, other), note = recorded, _DOTTED_CALL_NOTE
             end
         end
-        string(shown(name), " is ", one, " in the ", _ordinal(q), " kernel and ", other,
+        _text_of(shown(name), " is ", one, " in the ", _ordinal(q), " kernel and ", other,
                " in the ", _ordinal(p), note)
     end
     names = unique(first.(clashes))
     throw(ArgumentError(string(
-        "cannot merge kernels that compute one value differently: ", join(lines, "; "),
+        "cannot merge kernels that compute one value differently: ", _join_text(lines, "; "),
         ". The merged kernel would use one of them and ignore the other. Give one its own name ",
         "(`ReactiveKernels.rename`), use the later one with `replace = (",
-        join((repr(name) for name in names), ", "), length(names) == 1 ? ",)`" : ")`",
+        _join_text(_vector(_repr_of, String, names), ", "), length(names) == 1 ? ",)`" : ")`",
         ", or declare one with `@recipe` as another way to compute the same value.")))
 end
 

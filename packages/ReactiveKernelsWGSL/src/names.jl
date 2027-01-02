@@ -53,7 +53,10 @@ function _function_of(origins)
 end
 # Whether a file is ReactiveKernels' own, or of the package that runs the functions it
 # generates. A file beside the sources, such as a test or an example, is its author's.
-_is_ours(file) = any(m -> any(d -> startswith(file, joinpath(pkgdir(m), d, "")), ("src", "ext")), (ReactiveKernels, @__MODULE__, ReactiveKernels.RuntimeGeneratedFunctions))
+# Compiled code names the folder that it was compiled in, which is not the package's folder now
+# where another folder with the same source uses the image again.
+const _COMPILED_IN = (ReactiveKernels._RK_OWN_DIRECTORIES..., joinpath(@__DIR__, ""))
+_is_ours(file) = any(d -> startswith(file, d), _COMPILED_IN) || any(m -> any(d -> startswith(file, joinpath(pkgdir(m), d, "")), ("src", "ext")), (ReactiveKernels, @__MODULE__, ReactiveKernels.RuntimeGeneratedFunctions))
 # Whether it is an author's: neither ours nor Julia's.
 _is_authors(file) = (isabspath(file) || startswith(file, "REPL[")) && !_is_ours(file) && !startswith(file, Sys.STDLIB)
 # Where the author wrote it: the innermost line of such a file.

@@ -100,6 +100,18 @@ function reverse_gradient(k, x)
     dx
 end
 
+@testset "the logarithms of a vector loop" begin
+    L = RK.VectorLogarithms
+    numbers = [k / 7 * 10.0^e for e in -300:25:300 for k in 1:13]
+    near_one = [1 + s * 10.0^(-e) for e in 1:16 for s in (-0.9, 0.3, 1.0)]
+    @test all(x -> abs(L.log(x) - log(x)) <= 2eps(log(x)), [numbers; near_one])
+    @test all(x -> abs(L.log1p(x) - log1p(x)) <= 2eps(log1p(x)), [numbers; near_one .- 1])
+    for x in (0.0, 1.0, Inf); @test L.log(x) == log(x) && L.log1p(x) == log1p(x); end
+    @test L.log(5.0e-324) == log(5.0e-324)
+    @test isnan(L.log(NaN)) && isnan(L.log(-1.0)) && isnan(L.log1p(NaN)) && isnan(L.log1p(-2.0))
+    @test L.log1p(-1.0) == -Inf
+end
+
 @testset "vector log in a summed native plate" begin
     x0 = [0.2, -1.0, 0.3]
     wide = RK._vector_doubles() >= 2

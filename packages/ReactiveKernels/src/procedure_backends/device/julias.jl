@@ -220,8 +220,8 @@ const _AsArray{T,N} = Union{_Stands{T,N},Base.ReshapedArray{T,N,<:_Stands}}
 
 # Whether a type names one of this module, as the type of an array of an arena does. The
 # fields of a type can come back to it, as in a linked list; its parameters cannot.
-_names_ours(@nospecialize(T)) = T isa Union ? any(_names_ours, Base.uniontypes(T)) : T isa UnionAll ? _names_ours(Base.unwrap_unionall(T)) :
-    T isa DataType && (parentmodule(T) === ProceduresDevice || any(P -> P isa Type && _names_ours(P), T.parameters))
+_names_ours(@nospecialize(T)) = T isa Union ? _any_of(_names_ours, Base.uniontypes(T)) : T isa UnionAll ? _names_ours(Base.unwrap_unionall(T)) :
+    T isa DataType && (parentmodule(T) === ProceduresDevice || _any_of(P -> P isa Type && _names_ours(P), T.parameters))
 # A list whose entries have no type in common but an abstract one. That of an array of the
 # arena and of one that all slots share is `AbstractVector{Float64}`, where Julia's two are `Vector{Float64}`.
 _is_mixed(@nospecialize(T)) = T isa DataType && (T <: AbstractArray && !(parentmodule(T) === ProceduresDevice) &&

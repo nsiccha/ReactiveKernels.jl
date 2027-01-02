@@ -277,7 +277,7 @@ function _strip_source_markers(ex::Expr)
 end
 _has_source_markers(x) = _is_named_scope_line(x)
 _has_source_markers(ex::Expr) = _is_source_scope(ex) ||
-    (ex.head !== :quote && any(_has_source_markers, ex.args))
+    (ex.head !== :quote && _any_of(_has_source_markers, ex.args))
 
 # --- profiling ---------------------------------------------------------------
 
@@ -651,11 +651,16 @@ function _sample_callee(frames, marker::Int)
     end
     nothing
 end
-# RK's own source: the package and its extensions.
+# RK's own source: the package and its extensions. A frame names the folder that its code was
+# compiled in, which these directories are for the package's own image. Another folder with
+# the same source can use that image again. Then code that is evaluated later names the
+# session's folder, and an extension, which has an image of its own, can name a third one.
 const _RK_SOURCE = dirname(@__FILE__)
 const _RK_OWN_DIRECTORIES = (joinpath(_RK_SOURCE, ""), joinpath(dirname(_RK_SOURCE), "ext", ""))
-_language_file(file) =
-    _julia_own_file(file) || any(directory -> startswith(file, directory), _RK_OWN_DIRECTORIES)
+const _RK_EXTENSION_FILE = r"[/\\]ReactiveKernels([/\\]\w+)?[/\\]ext[/\\]ReactiveKernels\w+Ext\.jl$"
+_rk_own_file(file) = any(directory -> startswith(file, directory), _RK_OWN_DIRECTORIES) ||
+    occursin(_RK_EXTENSION_FILE, file) || startswith(file, joinpath(pkgdir(@__MODULE__), "src", ""))
+_language_file(file) = _julia_own_file(file) || _rk_own_file(file)
 # Base's files are recorded relative to its source directory (`./array.jl`),
 # generated code as `none`.
 _julia_own_file(file) =

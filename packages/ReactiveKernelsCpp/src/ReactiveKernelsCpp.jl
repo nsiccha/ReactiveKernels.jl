@@ -20,6 +20,11 @@ C++ translation. Everything not listed here is private.
 """
 module ReactiveKernelsCpp
 
+# A folder with the same source can use an image that another folder compiled. No path of this
+# package's own folder changes what it does: the files that it reads from there are read
+# while it compiles and are declared as dependencies.
+# kb-image-reuse: folder-independent
+
 import ReactiveKernels
 using ReactiveKernels: cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 import LogExpFunctions, SHA

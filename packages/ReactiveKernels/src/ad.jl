@@ -270,7 +270,7 @@ function _ad_operation_slots!(used, node)
         push!(used, slot)
         return true
     end
-    all(child -> _ad_operation_slots!(used, child), node.args)
+    _all_of(child -> _ad_operation_slots!(used, child), node.args)
 end
 
 function _ad_native_callables(kernel::PreparedKernel)
@@ -456,7 +456,7 @@ function _hidden_operand_leaf_names(
     names = Symbol[]
     for (slot, name) in zip(P, slot_names)
         for path in (H ? _bound_leaf_paths(constants[slot]) : ((),))
-            push!(names, isempty(path) ? name : Symbol(join((name, path...), "_")))
+            push!(names, isempty(path) ? name : Symbol(_join_text((name, path...), "_")))
         end
     end
     # These names enter the backend context's type. Private lowering names

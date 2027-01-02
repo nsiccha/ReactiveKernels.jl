@@ -3,7 +3,7 @@
 # A summed plate whose cells call the vector softplus (shared_softplus.jl) runs
 # as a vector loop of `_vector_doubles()` cells a step. The compiler runs the
 # cells past the last whole step one at a time, in a scalar copy of the loop,
-# where SLEEFPirates' `log1p` takes about twice as long as Base's: a leftover
+# where `VectorLogarithms.log1p` takes about twice as long as Base's: a leftover
 # cell cost about 30 ns where a cell in a vector step cost 3 to 4 ns (an
 # eight-double CPU, a Binomial-logit and a Bernoulli-logit plate). A plate of
 # 47 cells then took 386 ns and one of 48 cells 203 ns.
@@ -39,7 +39,7 @@ function _vector_tail_softplus(ex::Expr)
         f isa GlobalRef && f.mod === (@__MODULE__) && f.name in _VECTOR_TAIL_CALLEES &&
             return true
     end
-    any(_vector_tail_softplus, ex.args)
+    _any_of(_vector_tail_softplus, ex.args)
 end
 
 # The position of the cell statement that adds the cell's value to the plate
@@ -66,12 +66,12 @@ function _vector_tail_repeats(statements, k::Int)
     total = statements[k].args[1]
     cell = Any[st for (i, st) in enumerate(statements) if i != k]
     _vector_tail_stores(statements) && return false
-    any(st -> _mentions_symbol(st, total), cell) && return false
+    _any_of(st -> _mentions_symbol(st, total), cell) && return false
     _mentions_symbol(statements[k].args[2].args[3], total) && return false
     assigned = Set{Symbol}()
     foreach(st -> _vector_tail_assigned!(assigned, st), cell)
     bound = Set{Symbol}()
-    all(st -> _vector_tail_reads_bound!(bound, st, assigned), statements)
+    _all_of(st -> _vector_tail_reads_bound!(bound, st, assigned), statements)
 end
 _vector_tail_stores(statements::AbstractVector) = _any_of(_vector_tail_stores, statements)
 _vector_tail_stores(node) = false
@@ -88,7 +88,7 @@ function _vector_tail_stores(node::Expr)
         name = f isa GlobalRef ? f.name : f isa Function ? _nameof(f) : f
         name isa Symbol && name !== :! && endswith(string(name), '!') && return true
     end
-    any(_vector_tail_stores, node.args)
+    _any_of(_vector_tail_stores, node.args)
 end
 _vector_tail_assigned!(assigned, node) = nothing
 function _vector_tail_assigned!(assigned, node::Expr)
@@ -105,14 +105,14 @@ _vector_tail_reads_bound!(bound, node, assigned) = true
 _vector_tail_reads_bound!(bound, node::Symbol, assigned) = !(node in assigned) || node in bound
 function _vector_tail_reads_bound!(bound, node::Expr, assigned)
     node.head in (:quote, :inert) && return true
-    node.head === :local && all(a -> !Meta.isexpr(a, :(=)), node.args) && return true
+    node.head === :local && _all_of(a -> !Meta.isexpr(a, :(=)), node.args) && return true
     if node.head === :(=)
         _vector_tail_reads_bound!(bound, node.args[2], assigned) || return false
         target = _program_parameter(node.args[1])
         target === nothing || push!(bound, target)
         return true
     end
-    all(arg -> _vector_tail_reads_bound!(bound, arg, assigned), node.args)
+    _all_of(arg -> _vector_tail_reads_bound!(bound, arg, assigned), node.args)
 end
 
 # A copy of `ex` with the expressions `new` names by identity replaced. Every

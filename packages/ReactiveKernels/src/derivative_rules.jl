@@ -193,18 +193,18 @@ function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
         "scalar_derivative_rule($(name)) needs at least one input port; the graph has none"))
     keys(partials) === inputs || throw(ArgumentError(
         "scalar_derivative_rule($(name)): partials must name every input in " *
-        "signature order $(inputs); got $(keys(partials))"))
+        "signature order $(_text_of(inputs)); got $(_text_of(keys(partials)))"))
     wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     primal in wants || throw(ArgumentError(
         "scalar_derivative_rule($(name)): primal port :$(primal) is not a WANT " *
-        "port of the graph; WANT ports are $(wants)"))
+        "port of the graph; WANT ports are $(_text_of(wants))"))
     for (input, partial) in pairs(partials)
         partial isa Symbol || throw(ArgumentError(
             "scalar_derivative_rule($(name)): the partial for :$(input) must be a " *
             "WANT port name, got $(repr(partial))"))
         partial in wants || throw(ArgumentError(
             "scalar_derivative_rule($(name)): partial port :$(partial) (for " *
-            ":$(input)) is not a WANT port of the graph; WANT ports are $(wants)"))
+            ":$(input)) is not a WANT port of the graph; WANT ports are $(_text_of(wants))"))
         partial === primal && throw(ArgumentError(
             "scalar_derivative_rule($(name)): partial port :$(partial) (for " *
             ":$(input)) is the primal port"))
@@ -242,7 +242,7 @@ function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
     p = plan(spec; have = have, want = want)
     Tuple(v.name for v in p.have) === have || throw(ArgumentError(
         "$(generator)($(name)): the planned HAVE order " *
-        "$(Tuple(v.name for v in p.have)) differs from the signature order $(have)"))
+        "$(_text_of(Tuple(v.name for v in p.have))) differs from the signature order $(_text_of(have))"))
     _derivative_plan_lowering(p, name; generator, keeps_source)
 end
 
@@ -275,7 +275,7 @@ function _owned_by_julia(op)
     record !== nothing && _source_native(record) !== nothing
 end
 _calls_prepared(ex) = ex isa QuoteNode ? _enclosed_plan(ex.value) !== nothing :
-    ex isa Expr && any(_calls_prepared, ex.args)
+    ex isa Expr && _any_of(_calls_prepared, ex.args)
 
 # Whether the lowering splices this operation's body into its caller's. A
 # literal child stays one call of the table (`_literal_body_call`).
@@ -359,7 +359,7 @@ end
 function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
     unsupported(what) = throw(ArgumentError(
         "$(generator)($(name)): the lowered cut contains $(what), " *
-        "which the rule generator does not encode: $(ast)"))
+        "which the rule generator does not encode: $(_text_of(ast))"))
     ast.head === :function || unsupported("a non-function expression")
     signature = ast.args[1]
     (signature isa Expr && signature.head === :tuple && length(signature.args) >= 2 &&
@@ -368,7 +368,7 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
     names = map(signature.args[3:end]) do arg
         arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol && return arg.args[1]
         arg isa Symbol && return arg
-        unsupported("the argument $(arg)")
+        unsupported("the argument $(_text_of(arg))")
     end
     body = Any[]
     ret = nothing
@@ -377,7 +377,7 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
         if statement isa Expr && statement.head === :local
             declaration = only(statement.args)
             declaration isa Expr && declaration.head === :(::) ||
-                unsupported("the local declaration $(statement)")
+                unsupported("the local declaration $(_text_of(statement))")
             push!(body, (declaration.args[1], :local, (Val(declaration.args[2]),)))
             continue
         end
@@ -385,7 +385,7 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
            statement.args[1] === GlobalRef(@__MODULE__, :_input_check) &&
            statement.args[2] isa QuoteNode && _authored_check(statement.args[2].value)
             arguments = Tuple(statement.args[3:end])
-            all(x -> x isa Symbol, arguments) || unsupported("the authored check $(statement)")
+            all(x -> x isa Symbol, arguments) || unsupported("the authored check $(_text_of(statement))")
             push!(body, (nothing, Val(typeof(statement.args[2].value)), arguments))
             continue
         end
@@ -397,13 +397,13 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
             elseif value isa Expr && value.head === :tuple && all(x -> x isa Symbol, value.args)
                 ret = Tuple(value.args)
             else
-                unsupported("the return value $(value)")
+                unsupported("the return value $(_text_of(value))")
             end
             continue
         end
         ret === nothing || unsupported("a statement after the return")
         (statement isa Expr && statement.head === :(=)) ||
-            unsupported("the statement $(statement)")
+            unsupported("the statement $(_text_of(statement))")
         lhs = statement.args[1]
         output = if lhs isa Symbol
             lhs
@@ -411,14 +411,14 @@ function _encode_cut_body(ast::Expr, name::Symbol, generator::Symbol)
                 !isempty(lhs.args) && all(x -> x isa Symbol, lhs.args)
             Tuple(lhs.args)
         else
-            unsupported("the assignment target $(lhs)")
+            unsupported("the assignment target $(_text_of(lhs))")
         end
         call = statement.args[2]
         (call isa Expr && call.head === :call &&
-         _callable_slot(call.args[1]) !== nothing) || unsupported("the statement $(statement)")
+         _callable_slot(call.args[1]) !== nothing) || unsupported("the statement $(_text_of(statement))")
         arguments = map(call.args[2:end]) do arg
             (arg isa Symbol || arg isa Number) && return arg
-            unsupported("the call argument $(arg)")
+            unsupported("the call argument $(_text_of(arg))")
         end
         push!(body, (output, call.args[1].args[2], Tuple(arguments)))
     end
@@ -781,7 +781,7 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     haves = Tuple(spec.have_names)::Tuple{Vararg{Symbol}}
     wants = Tuple(spec.want_names)::Tuple{Vararg{Symbol}}
     fail(msg) = throw(ArgumentError("derivative_rule($(name)): " * msg))
-    primal in wants || fail("primal port :$(primal) is not a WANT port; WANT ports are $(wants)")
+    primal in wants || fail("primal port :$(primal) is not a WANT port; WANT ports are $(_text_of(wants))")
     has_forward = directions !== nothing || tangent !== nothing
     has_reverse = covector !== nothing || cotangents !== nothing
     has_forward || has_reverse || fail(
@@ -790,39 +790,39 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     if has_forward
         (directions isa NamedTuple && tangent isa Symbol) || fail(
             "a forward branch needs both `directions::NamedTuple` and `tangent::Symbol`")
-        _symbol_in(tangent, wants) || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(wants)")
+        _symbol_in(tangent, wants) || fail("tangent port :$(tangent) is not a WANT port; WANT ports are $(_text_of(wants))")
         tangent === primal && fail("tangent port :$(tangent) is the primal port")
     end
     if has_reverse
         (covector isa Symbol && cotangents isa NamedTuple) || fail(
             "a reverse branch needs both `covector::Symbol` and `cotangents::NamedTuple`")
-        _symbol_in(covector, haves) || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(haves)")
+        _symbol_in(covector, haves) || fail("covector port :$(covector) is not a HAVE port; HAVE ports are $(_text_of(haves))")
     end
     direction_names = has_forward ? _tuple(d for d in values(directions) if d !== nothing) : ()
     inputs = _tuple(h for h in haves if !_any_of(d -> d === h, direction_names) && h !== covector)
-    isempty(inputs) && fail("no input port remains once directions and the covector are removed from $(haves)")
+    isempty(inputs) && fail("no input port remains once directions and the covector are removed from $(_text_of(haves))")
     N = length(inputs)
     if has_forward
         keys(directions) === inputs || fail(
-            "directions must name every input in signature order $(inputs); got $(keys(directions))")
+            "directions must name every input in signature order $(_text_of(inputs)); got $(_text_of(keys(directions)))")
         for (input, direction) in pairs(directions)
             direction === nothing && continue
             direction isa Symbol || fail("the direction for :$(input) must be a HAVE port name or nothing, got $(repr(direction))")
-            _symbol_in(direction, haves) || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(haves)")
+            _symbol_in(direction, haves) || fail("direction port :$(direction) (for :$(input)) is not a HAVE port; HAVE ports are $(_text_of(haves))")
         end
-        length(Set{Symbol}(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(direction_names)")
+        length(Set{Symbol}(direction_names)) == length(direction_names) || fail("direction ports must be distinct; got $(_text_of(direction_names))")
     end
     if has_reverse
         keys(cotangents) === inputs || fail(
-            "cotangents must name every input in signature order $(inputs); got $(keys(cotangents))")
+            "cotangents must name every input in signature order $(_text_of(inputs)); got $(_text_of(keys(cotangents)))")
         for (input, cotangent) in pairs(cotangents)
             cotangent === nothing && continue
             cotangent isa Symbol || fail("the cotangent for :$(input) must be a WANT port name or nothing, got $(repr(cotangent))")
-            _symbol_in(cotangent, wants) || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(wants)")
+            _symbol_in(cotangent, wants) || fail("cotangent port :$(cotangent) (for :$(input)) is not a WANT port; WANT ports are $(_text_of(wants))")
             cotangent === primal && fail("cotangent port :$(cotangent) (for :$(input)) is the primal port")
         end
         cotangent_names = _tuple(c for c in values(cotangents) if c !== nothing)
-        length(Set{Symbol}(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(cotangent_names)")
+        length(Set{Symbol}(cotangent_names)) == length(cotangent_names) || fail("cotangent ports must be distinct; got $(_text_of(cotangent_names))")
     end
     if has_forward && has_reverse
         map(isnothing, values(directions)) == map(isnothing, values(cotangents)) ||

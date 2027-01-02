@@ -1,4 +1,4 @@
-# SLEEFPirates.log vectorizes in a summed loop. Its negative-input behavior
+# VectorLogarithms.log vectorizes in a summed loop. Its negative-input behavior
 # differs from Base.log, and a custom exp can return a negative Float64.
 # Evaluate each exp, each + and each literal factor at its original position,
 # carrying whether the leaves all used Float64's exponential. That bit is
@@ -15,7 +15,7 @@
 @inline _scale_with_sign_proof(f::F, c, a) where {F} = (f(c, a[1]), a[2])
 @inline _scaled_with_sign_proof(f::F, a, c) where {F} = (f(a[1], c), a[2])
 
-@_record_source @inline _vector_log_value(x::Float64) = SLEEFPirates.log(x)
+@_record_source @inline _vector_log_value(x::Float64) = VectorLogarithms.log(x)
 @kernel _vector_log_graph(x::Float64) = begin
     value::Float64 = _vector_log_value(x)
     @recipe (value, partial::Float64) = (log(x), inv(x))

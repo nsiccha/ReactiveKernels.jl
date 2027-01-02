@@ -250,7 +250,7 @@ _cell_representatives(data, lanes) =
 # A helper can be redefined after preparation. Inference on today's method
 # cannot justify discarding the row order permanently. Besides an explicit
 # result contract, trust only scalar arithmetic on built-in numeric inputs.
-_cell_arithmetic(f) = any(op -> f === op, _KERNEL_FOLD_ARITHMETIC) ||
+_cell_arithmetic(f) = _any_of(op -> f === op, _KERNEL_FOLD_ARITHMETIC) ||
     f === (^) || f === LogExpFunctions.log1pexp || f === rk_log1pexp
 
 function _cell_arithmetic_expr(x, op, names)
@@ -258,7 +258,7 @@ function _cell_arithmetic_expr(x, op, names)
     x isa Symbol && return x in names
     Meta.isexpr(x, :call) || return false
     _cell_arithmetic(_plate_fold_binding(op, first(x.args), names)) &&
-        all(arg -> _cell_arithmetic_expr(arg, op, names), @view x.args[2:end])
+        _all_of(arg -> _cell_arithmetic_expr(arg, op, names), @view x.args[2:end])
 end
 
 function _cell_weight_proven(type_of, plate)
@@ -790,9 +790,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
     end
     index_data(q) = known[canon_id(g, q.inputs[2].id)]
     bound_data(v) = known[canon_id(g, v.id)]
-    n = max(maximum((length(last(c)) for c in columns); init = 0),
-            maximum((length(index_data(last(q))) for q in gathers); init = 0),
-            maximum((length(bound_data(v)) for v in sources.leaves); init = 0))
+    n = _runtime_call(max, maximum((length(last(c)) for c in columns); init = 0),
+                      maximum((length(index_data(last(q))) for q in gathers); init = 0),
+                      maximum((length(bound_data(v)) for v in sources.leaves); init = 0))
     n == 0 && return nothing
     # A bound singleton broadcasts to every cell: it is shared, not a column.
     filter!(c -> !(length(last(c)) == 1 && n != 1), columns)
@@ -836,7 +836,9 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # or not: its rows run only where the fit is refused.
     marker !== nothing && _ls_pending_replaces(g, have, recipes, pending, known, marker,
         recipe, total, length(lanes)) && return nothing
-    indices(q) = view(index_data(q), lanes)
+    # At run time: the column's type is unknown here, and SparseArrays adds a
+    # method to the `axes` that a `view` of it asks for.
+    indices(q) = _runtime_call(view, index_data(q), lanes)
     # A run partial adds cells before the total sees them. Neither a
     # log-sum-exp nor a sum that needs the original row order can use it.
     ordered = !log_mass && !_cell_weight_proven(recipe) do v

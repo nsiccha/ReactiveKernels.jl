@@ -8,7 +8,7 @@
 #
 # A file counts on a side only if its process came to its end by itself:
 #   its log queued, started and finished this very file of this package and no other, each once,
-#   the process ended with 0 for a green file and with 1 for a red one (124 is the time limit),
+#   the process ended with 0 for a green file and with 1 for a red one (124 is the time limit; 137 is a kill: the time limit for a process that ignores it, or memory),
 #   it printed one "SETS end" that fits the counts in its .sets file, and an environment that did not change,
 #   and one LOADED line for the file that says of Enzyme, EnzymeCore and ReactiveKernels which version from which folder, or that there is none.
 # Anything else is NOT FINISHED. Two sides are the same if they loaded the same Enzyme and EnzymeCore from the same folders and the core from two different
@@ -50,7 +50,7 @@ def read(side, name):
     sets, n = counts(f"{base}.sets"); why = [f"{len(library)} lines of the library"] if len(library) > 1 else []
     for word, found in (("queued", queued), ("started", begun), ("finished", done)):
         if found != [path]: why.append(f"{word} {', '.join(found) or 'nothing'}")
-    if status != ("1" if red else "0"): why.append(f"the process ended with {status}" + (", the time limit" if status == "124" else ""))
+    if status != ("1" if red else "0"): why.append(f"the process ended with {status}" + {"124": ", the time limit", "137": ", killed: the time limit or memory"}.get(status, ""))
     if len(ends) != 1: why.append(f"{len(ends)} ends of the test sets")
     elif ends[0][2] != "unchanged": why.append("the environment changed")
     elif (ends[0][1] != "0") != red: why.append(f"{ends[0][1]} checks failed in a file that is {'red' if red else 'green'}")

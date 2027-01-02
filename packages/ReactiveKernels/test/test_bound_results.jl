@@ -502,8 +502,8 @@ function slope_or_refusal(f, q)
         slope(f, q)
     catch err
         text = sprint(showerror, err)
-        err isa Enzyme.Compiler.IllegalTypeAnalysisException && occursin("[1] unsafe_convert", text) &&
-            occursin("[2] pointer", text) && return :address_or_number
+        # By the method that looks the result up: the frames of Julia's own below it have other names on each version.
+        err isa Enzyme.Compiler.IllegalTypeAnalysisException && occursin("_look_up_result", text) && return :address_or_number
         err isa Enzyme.Compiler.EnzymeNoDerivativeError && occursin("(ijl_reshape_array)", text) &&
             return :constant_copy_reshape
         rethrow()

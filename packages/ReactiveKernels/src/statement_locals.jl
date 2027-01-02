@@ -50,8 +50,10 @@ function _statement_locals(f::Expr, mod)
     changed ? tree : source
 end
 
+# Not `any`: of a function that calls itself this way, inference also considers
+# `any(f, A; dims)`, which calls `similar` (construction_iteration.jl).
 _statement_has_writes(x) = x isa Expr && (x.head in (:(=), :function, :for, :try, :macrocall, :...) ||
-    x.head in _SCOPE_UPDATES || any(_statement_has_writes, x.args))
+    x.head in _SCOPE_UPDATES || _any_of(_statement_has_writes, x.args))
 
 # Keep the surface shape of nested generators. Julia recognizes a flattened
 # generator by its term. Its first range is evaluated in the enclosing scope.
@@ -152,7 +154,10 @@ end
 # Both headers are a sequence of nested scopes. Each RHS is evaluated
 # *before* introducing that binding, in the scope of the previous binding.
 function _statement_header!(scopes, scope, ex)
-    bindings = filter(x -> !(x isa LineNumberNode), _scope_let_bindings(ex))
+    # Not `filter`: inference loses the type of the list, and `insert!` into it is then
+    # compiled for an index of unknown type, whose conversion CEnum extends.
+    bindings = Any[]
+    _each(x -> x isa LineNumberNode || push!(bindings, x), _scope_let_bindings(ex))
     value(b) = Meta.isexpr(b, :(=), 2) && !_kernel_is_method_signature(b.args[1])
     # A bare binding has no RHS in which to declare a preceding rest.
     if Meta.isexpr(ex, :let) && length(bindings) > 1

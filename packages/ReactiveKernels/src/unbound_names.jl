@@ -273,7 +273,7 @@ function _recipe_place(recipe::Recipe)
     _has_source(recipe) || return "recipe", _recipe_line(recipe)
     text = _display_line(recipe.source)
     first(recipe.outputs).name === _KERNEL_PLATE_VALUE_PORT && return "cell", text
-    "recipe", "$(join((v.name for v in recipe.outputs), ", ")) = $text"
+    "recipe", "$(_join_text(_vector(v -> string(v.name), String, recipe.outputs), ", ")) = $text"
 end
 
 # `summarized` as for the type-stability messages: `nothing` keeps the whole

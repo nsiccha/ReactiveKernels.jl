@@ -820,7 +820,7 @@ _cell_array_declarable(@nospecialize(T)) = T isa Type &&
 
 _cell_array_ref(name) = GlobalRef(@__MODULE__, name)
 _cell_array_has(x, names) = x isa Symbol ? x in names :
-    x isa Expr && !(x.head in (:quote, :inert)) && any(a -> _cell_array_has(a, names), x.args)
+    x isa Expr && !(x.head in (:quote, :inert)) && _any_of(a -> _cell_array_has(a, names), x.args)
 function _cell_array_function(x)
     x isa GlobalRef && isdefined(x.mod, x.name) && return getglobal(x.mod, x.name)
     if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
@@ -896,8 +896,8 @@ function _cell_array_aliases(x, names)
     _cell_array_lane(x, names) && return true
     if x.head === :if
         arms = x.args[2:end]
-        return any(a -> _cell_array_aliases(a, names), arms) &&
-            all(a -> _cell_array_aliases(a, names) || _cell_array_throws(a), arms)
+        return _any_of(a -> _cell_array_aliases(a, names), arms) &&
+            _all_of(a -> _cell_array_aliases(a, names) || _cell_array_throws(a), arms)
     end
     x.head === :block && return !isempty(x.args) && _cell_array_aliases(last(x.args), names)
     false
@@ -937,7 +937,7 @@ end
 # value, and the entry at a cell coordinate that names no candidate.
 function _cell_array_lane_reads(fn, x, names)
     named(a) = a isa Symbol && a in names
-    free(args) = all(a -> !_cell_array_has(a, names), args)
+    free(args) = _all_of(a -> !_cell_array_has(a, names), args)
     if fn === _authored_plate_is_axis || fn === _plate_unconditional_root
         return length(x.args) == 2 && named(x.args[2])
     elseif fn === _plate_dependency_changed || fn === _plate_total_seed ||
@@ -1017,21 +1017,21 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
     x isa Symbol && return alias
     x isa Expr || return true
     if x.head === :ref && first(x.args) isa Symbol && _symbol_in(first(x.args), names)
-        return all(a -> !_cell_array_has(a, names), x.args[2:end])
+        return _all_of(a -> !_cell_array_has(a, names), x.args[2:end])
     elseif x.head === :call
         fn = _cell_array_function(first(x.args))
         if _identical_in(fn, (size, axes, length, ndims, eltype, _plate_element_type, firstindex, lastindex)) ||
                 (internal && fn === typeof)
             return length(x.args) >= 2 && x.args[2] isa Symbol &&
-                _symbol_in(x.args[2], names) && all(a -> !_cell_array_has(a, names), x.args[3:end])
+                _symbol_in(x.args[2], names) && _all_of(a -> !_cell_array_has(a, names), x.args[3:end])
         elseif fn === _cell_array_hcat
-            return all(a -> a isa Symbol && a in names ||
+            return _all_of(a -> a isa Symbol && a in names ||
                 _cell_array_reads(a, names; internal, authored_checks), x.args[2:end])
         elseif fn === _cell_array_as
             return _cell_array_reads(x.args[3], names; alias, internal, authored_checks)
         elseif _identical_in(fn, (_input_check, _cell_array_input_check)) && length(x.args) >= 3 && authored_checks &&
                 _cell_array_authored_check(x.args[2])
-            return all(a -> !_cell_array_has(a, names) ||
+            return _all_of(a -> !_cell_array_has(a, names) ||
                 a isa Symbol && _symbol_in(a, names), x.args[3:end])
         elseif fn === identity && length(x.args) == 2
             return _cell_array_reads(x.args[2], names; alias, internal, authored_checks)
@@ -1042,7 +1042,7 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
             # are checked. A lane that is a candidate is a bare name: the
             # marker's result may be that array, so it is an alias.
             atomic = _cell_array_marker_atomic(x)
-            atomic === nothing || return all(enumerate(x.args[3:end])) do (i, a)
+            atomic === nothing || return _all_of(enumerate(x.args[3:end])) do (i, a)
                 i in atomic || !_cell_array_has(a, names) || a isa Symbol
             end
         elseif internal && (fn === Base.broadcastable || fn === Base.Broadcast.preprocess)
@@ -1054,16 +1054,16 @@ function _cell_array_reads(x, names; alias=false, internal=false, authored_check
             lane = _cell_array_lane_reads(fn, x, names)
             lane === nothing || return lane
         end
-        return all(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
+        return _all_of(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
     elseif x.head === :if
         return _cell_array_reads(first(x.args), names; internal, authored_checks) &&
-            all(a -> _cell_array_reads(a, names; alias, internal, authored_checks), x.args[2:end])
+            _all_of(a -> _cell_array_reads(a, names; alias, internal, authored_checks), x.args[2:end])
     elseif x.head === :block
-        return all(enumerate(x.args)) do (i, a)
+        return _all_of(enumerate(x.args)) do (i, a)
             _cell_array_reads(a, names; alias=alias && i == length(x.args), internal, authored_checks)
         end
     end
-    all(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
+    _all_of(a -> _cell_array_reads(a, names; internal, authored_checks), x.args)
 end
 
 function _cell_array_broadcast_reads(x, names)

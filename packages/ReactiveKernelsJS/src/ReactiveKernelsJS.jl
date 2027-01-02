@@ -10,6 +10,11 @@ where `T` is the Julia type of the result. `default_node()` is the Node.js
 """
 module ReactiveKernelsJS
 
+# A folder with the same source can use an image that another folder compiled. No path of this
+# package's own folder changes what it does: the files that it reads from there are read
+# while it compiles and are declared as dependencies.
+# kb-image-reuse: folder-independent
+
 import ReactiveKernels
 using ReactiveKernels: js_source, js_run, js_driver, JSEmissionError, JSRunError, JSOutcome
 using LinearAlgebra, Random

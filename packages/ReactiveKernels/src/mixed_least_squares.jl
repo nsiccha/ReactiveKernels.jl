@@ -64,7 +64,7 @@ function _ls_group_multiples(rowgroup::AbstractVector{<:Integer}, first_block::I
                              local_column, column)
     kappa = zeros(ng)
     known = falses(ng)
-    for i in eachindex(rowgroup, column)
+    for i in _shared_indices(rowgroup, column)
         g = Int(rowgroup[i]) - first_block + 1
         l, x = Float64(local_column[i]), Float64(column[i])
         if iszero(l)

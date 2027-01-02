@@ -112,7 +112,8 @@ _constructor_end_in_function(ex) = ex isa Expr && !(ex.head in (:quote, :inert))
     (ex.head in (:->, :do, :generator) ? _footprint_free_end(ex) :
      _any_of(_constructor_end_in_function, ex.head === :ref ? _slice(ex.args, 1:1) : ex.args))
 function _constructor_spell_ends(ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     ex.head === :ref && _constructor_moves_end(ex) && return _footprint_spell_ends(ex)
     Expr(ex.head, Any[_constructor_spell_ends(a) for a in ex.args]...)
 end
@@ -182,7 +183,7 @@ end
 function _constructor_type_name(ex)
     ex isa Union{Symbol,GlobalRef,Type} && return true
     Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && return _constructor_type_name(ex.args[1])
-    Meta.isexpr(ex, :curly) && all(_constructor_type_name, ex.args)
+    Meta.isexpr(ex, :curly) && _all_of(_constructor_type_name, ex.args)
 end
 
 # Restrict the lifting to simple binders. `_constructor_refusal` checks the
@@ -210,7 +211,7 @@ function _constructor_simple_binders(ex, outer = false)
         _distinct_symbol_binders(first, clauses) || return false
         Meta.isexpr(first(ex.args), :(=)) && return false
     end
-    all(_constructor_simple_binders, ex.args)
+    _all_of(_constructor_simple_binders, ex.args)
 end
 
 # Whether `binder(x)` is a Symbol for every `x` in `xs`, each a different one.
@@ -798,11 +799,11 @@ _build_operand(@nospecialize(x)) = Meta.isexpr(x, :call, 3) &&
 function _build_inline(@nospecialize(x))
     x isa Expr || return true
     _build_operand(x) && return true
-    x.head === :curly && all(a -> !(a isa Symbol) && !_build_operand(a) && _build_inline(a), x.args)
+    x.head === :curly && _all_of(a -> !(a isa Symbol) && !_build_operand(a) && _build_inline(a), x.args)
 end
 
 _build_mentions_end(@nospecialize(x)) = x === :end || x === :begin ||
-    x isa Expr && any(_build_mentions_end, x.args)
+    x isa Expr && _any_of(_build_mentions_end, x.args)
 
 # A call, tuple, array, index or field read whose parts evaluate left to right.
 function _build_node(@nospecialize(x))
@@ -810,8 +811,8 @@ function _build_node(@nospecialize(x))
     x.head === :. && return length(x.args) == 2 && x.args[2] isa QuoteNode
     x.head in (:call, :tuple, :vect, :ref, :curly) || return false
     args = x.head === :call ? x.args[2:end] : x.args
-    any(a -> Meta.isexpr(a, (:parameters, :kw, :..., :(=))), args) && return false
-    !(x.head === :ref && any(_build_mentions_end, x.args[2:end]))
+    _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :..., :(=))), args) && return false
+    !(x.head === :ref && _any_of(_build_mentions_end, x.args[2:end]))
 end
 _build_parts(x::Expr) = x.head === :. ? Any[x.args[1]] : x.args
 _build_rebuild(x::Expr, leaves) =

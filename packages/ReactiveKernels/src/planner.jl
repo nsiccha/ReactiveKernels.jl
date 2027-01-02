@@ -75,8 +75,8 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
         cid in have_ids && continue
         haskey(producer, cid) || continue
         # A recipe with that type converts its value itself (`_kernel_typed_output!`).
-        any(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
-            producer[cid].outputs) && continue
+        _any_of(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
+                producer[cid].outputs) && continue
         # Composition can produce another fragment's formal at an internal
         # boundary. It checks the produced value; it does not convert it.
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -98,15 +98,15 @@ function _call_check_proven(g::Graph, selected, at::Int, bodies, runs)
     anchor = canon_id(g, c.input)
     # A selected check that runs, of a call whose body holds this call's
     # boundary, checks its own arguments before that body does.
-    asserted(a::Value, T) = any(get(bodies, anchor, ())) do k
+    asserted(a::Value, T) = _any_of(get(bodies, anchor, ())) do k
         k != at && runs[k] || return false
         o = selected[k]
         otypes = _call_check_types(o)
-        any(zip(o.args, otypes)) do (b, U)
+        _any_of(zip(o.args, otypes)) do (b, U)
             b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
         end
     end
-    all(zip(c.args, types)) do (a, T)
+    _all_of(zip(c.args, types)) do (a, T)
         a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
     end
 end

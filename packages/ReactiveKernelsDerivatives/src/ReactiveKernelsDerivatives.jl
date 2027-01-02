@@ -14,6 +14,10 @@ stays the way to take a gradient: `ReactiveKernels.ad_value_and_gradient_kernel`
 """
 module ReactiveKernelsDerivatives
 
+# A folder with the same source can use an image that another folder compiled: no path of this
+# package's own folder is fixed at compile time (see the same line in ReactiveKernels.jl).
+# kb-image-reuse: folder-independent
+
 using LinearAlgebra: LinearAlgebra, Adjoint, BLAS, Cholesky, Diagonal, Hermitian, I, LowerTriangular, Symmetric,
     Transpose, UnitLowerTriangular, UnitUpperTriangular, UpperTriangular, cholesky, diag, dot, ldiv!, rdiv!, logdet, mul!, tr, tril, tril!, triu, triu!
 import ReactiveKernels

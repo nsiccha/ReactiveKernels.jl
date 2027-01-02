@@ -151,12 +151,16 @@ end
 end
 
 @testset "the vector cut is the vector value and the authored partial" begin
+    # The softplus's cut has an exponential of its own, so its partial is close
+    # to the authored one and not the same bits.
+    near(a, b) = abs(a - b) <= 2eps(b)
     joint, nonpositive = RK._vector_softplus_joint, RK._vector_softplus_nonpositive_joint
     grid = (range(-800.0, 800.0; length = 20_001)..., -745.2, -37.0, -eps(), -0.0, 0.0, eps(),
             33.9, 34.0, 709.0, 710.0, Inf, -Inf)
     for x in grid
-        @test derivative_cut(joint, (true,), x) ===
-              (RK._vector_softplus(x), last(derivative_cut(rk_log1pexp, (true,), x)))
+        value, partial = derivative_cut(joint, (true,), x)
+        @test value === RK._vector_softplus(x)
+        @test near(partial, last(derivative_cut(rk_log1pexp, (true,), x)))
         @test joint(x) === RK._vector_softplus(x)
         if x <= 0
             @test derivative_cut(nonpositive, (true,), x) ===

@@ -2,7 +2,7 @@
 # finished ("passed" or "failed"). Ends red if a file is red, if one was listed and not finished, or if none was listed.
 set -o pipefail
 name=$1; shift; log=$RUNNER_TEMP/$name.log; s=0
-timeout ${LIMIT:-160m} "$@" 2>&1 | tee "$log" || s=$?
+timeout -k 60 ${LIMIT:-160m} "$@" 2>&1 | tee "$log" || s=$?
 echo $s > "$log.exit"
 names() { grep -aoE "TEST_FILE ($1) [^ ]+\.jl" "$log" | sed 's/.* //; s/.*\///' | sort -u; }
 # What the runner lists stands before the first file starts; a test of the runner prints such lines of its own later.

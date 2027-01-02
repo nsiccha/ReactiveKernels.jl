@@ -9,8 +9,8 @@
 # does the same). A direct call runs it in the present world instead. There,
 # packages have added methods to functions it uses (`!=`, `>`, `convert`,
 # interpreters of their own), so Julia compiled its whole type inference again
-# for the first such call of a process: 9.6 s on Julia 1.13 beside SLEEFPirates,
-# 0.2 s this way. The world inference answers for is the interpreter's own.
+# for the first such call of a process: 9.6 s on Julia 1.13 with
+# SLEEFPirates loaded, 0.2 s this way. The world inference answers for is the interpreter's own.
 function _in_compiler_world(@nospecialize(f), @nospecialize(args...))
     call = Any[f, args...]
     ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), call, length(call))

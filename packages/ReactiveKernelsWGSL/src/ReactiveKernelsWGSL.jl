@@ -13,6 +13,11 @@ loops, and reads and writes of those buffers, and this module prints it.
 """
 module ReactiveKernelsWGSL
 
+# A folder with the same source can use an image that another folder compiled. No path of this
+# package's own folder changes what it does: its names for the lines of a shader
+# (`names.jl`) know the folder that the image was compiled in.
+# kb-image-reuse: folder-independent
+
 import ReactiveKernels
 using ReactiveKernels: wgsl_source, wgsl_precision, wgsl_refusals, WGSLEmissionError, WGSLSource, WGSLPrecision, WGSLRefusal, WGSLRefusals
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice

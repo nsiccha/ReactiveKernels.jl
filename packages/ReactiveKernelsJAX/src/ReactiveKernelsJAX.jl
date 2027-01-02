@@ -51,6 +51,11 @@ What a translation is written with:
 """
 module ReactiveKernelsJAX
 
+# A folder with the same source can use an image that another folder compiled. No path of this
+# package's own folder changes what it does: the files that it reads from there are read
+# while it compiles and are declared as dependencies.
+# kb-image-reuse: folder-independent
+
 import ReactiveKernels
 using ReactiveKernels: jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource,
     JAXFunction, JAXEmissionError, jax_driver

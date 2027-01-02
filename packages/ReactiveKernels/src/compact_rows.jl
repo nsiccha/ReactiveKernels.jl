@@ -121,7 +121,7 @@ function _row_may_write(r, memo)
     r.effectful && return true
     if r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}
         body = r.op.kernel.plan
-        return !(body isa Plan) || any(cell -> _row_may_write(cell, memo), body.recipes)
+        return !(body isa Plan) || _any_of(cell -> _row_may_write(cell, memo), body.recipes)
     end
     _operation_may_store(r, memo)
 end
@@ -300,7 +300,7 @@ function _row_step_part!(roles, ex, s)
     for part in parts
         slots = _row_step_part!(roles, part, s)::Union{Nothing,Vector{Int}}
         slots === nothing && return nothing
-        found = found === nothing ? slots : intersect(found, slots)
+        found = found === nothing ? slots : intersect(found::Vector{Int}, slots::Vector{Int})
     end
     found
 end
@@ -358,7 +358,7 @@ function _row_entry!(roles, ex, s)
     Meta.isexpr(ex, :ref) && length(ex.args) in (2, 3) || return nothing
     i = ex.args[1] isa Symbol ? get(s.slots, ex.args[1], nothing)::Union{Nothing,Int} : nothing
     i !== nothing && _row_values(s.T[i]) && _row_role!(roles, i, :whole) || return nothing
-    all(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
+    _all_of(x -> _row_position!(roles, x, s), ex.args[2:end]) ? Int[] : nothing
 end
 function _row_position!(roles, x, s)
     x isa Int && return true
@@ -370,7 +370,7 @@ end
 function _row_whole!(roles, ex, s)
     ex isa Symbol && return !haskey(s.slots, ex) || _row_role!(roles, s.slots[ex], :whole)
     ex isa Expr || return true
-    ex.head in _CELL_PLAIN_HEADS && all(x -> _row_whole!(roles, x, s), ex.args)
+    ex.head in _CELL_PLAIN_HEADS && _all_of(x -> _row_whole!(roles, x, s), ex.args)
 end
 
 _row_values(T) = _row_array(T) || T isa Type && T <: Union{BitVector,BitMatrix}
@@ -379,14 +379,17 @@ _one_row(T) = T <: Union{Transpose{<:Number,<:Vector},Adjoint{<:Number,<:Vector}
 # `x .* transpose(v)` with a data vector `x` is a table by itself, like the
 # comprehension `[a * b for a in x, b in v]`.
 function _row_product(step, types)
-    slots = findall(==(:rows), step.roles)
-    length(slots) == 1 && slots == step.tables && any(==(:whole), step.roles) || return nothing
-    x = step.r.inputs[only(slots)]
+    # Julia does not know the type of `step` here. Without these, another package's
+    # `findall` or `any` for its own arrays would drop the compiled code.
+    r, roles, tables = step.r::Recipe, step.roles::Vector{Symbol}, step.tables::Vector{Int}
+    slots = findall(==(:rows), roles)
+    length(slots) == 1 && slots == tables && any(==(:whole), roles) || return nothing
+    x = r.inputs[only(slots)]
     T = _bound_shape_type(types, x)
     _row_array(T) && T <: Vector || return nothing
-    S = _bound_shape_type(types, only(step.r.outputs))
+    S = _bound_shape_type(types, only(r.outputs))
     _row_array(S) && S <: Matrix || return nothing
-    (; op = _DistinctRows{:values}(), args = (x,), slot = only(slots), producer = step.r, stack = nothing)
+    (; op = _DistinctRows{:values}(), args = (x,), slot = only(slots), producer = r, stack = nothing)
 end
 
 # Whether a recipe could compute a table's rows, before any type is known.
@@ -511,7 +514,7 @@ function _make_row_table!(g, form, steps::_RowSteps, name)
     # The data that the steps read by row, besides the table.
     operands = Dict{ValueId,Value}()
     order = Value[]
-    for s in steps, (v, role) in zip(s.r.inputs, s.roles)
+    for s in steps, (v, role) in _zip(s.r.inputs, s.roles)
         role === :rows && cid(v) != s.table && !haskey(operands, cid(v)) || continue
         operands[cid(v)] = fresh(Symbol(:_, v.name))
         push!(order, v)
@@ -542,11 +545,13 @@ function _make_row_table!(g, form, steps::_RowSteps, name)
     end
     clones = Dict{ValueId,Value}()
     for (k, s) in enumerate(steps)
-        clones[s.table] = table
-        inputs = map(s.r.inputs, Tuple(s.roles)) do v, role
-            role !== :rows ? v : cid(v) == s.table ? table : operands[cid(v)]
+        r, replaced = s.r, s.table
+        clones[replaced] = table
+        inputs = Value[]
+        for (v, role) in _zip(r.inputs, s.roles)
+            push!(inputs, role !== :rows ? v : cid(v) == replaced ? table : operands[cid(v)])
         end
-        table = clone(s.r, inputs, k == length(steps) ? :_compact : Symbol(:_step_, k))
+        table = clone(r, (inputs...,), k == length(steps) ? :_compact : Symbol(:_step_, k))
     end
     if !isempty(order)
         index = fresh(:_index)
@@ -713,7 +718,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         if split
             g.recipes[r.id] = replacement
         else
-            replacements[r.id] = [g.recipes[before + 1:end]; replacement]
+            replacements[r.id] = push!(g.recipes[before + 1:end], replacement)
         end
     end
     g === nothing && return p
