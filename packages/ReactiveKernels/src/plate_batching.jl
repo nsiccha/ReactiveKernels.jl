@@ -479,14 +479,24 @@ function _plate_batch_dot_inv(V, u)
         "dot operands have different axes: $(axes(V, 2)) and $(axes(u, 1))"))
     # A matrix product can convert the Boolean mask to floating point before
     # multiplying. A false entry in dot suppresses even NaN and Inf. Add the
-    # selected columns in order, reading each mask entry once for the tile.
+    # selected columns in order, two in each pass over the cells: one in each
+    # pass is slower than the product where most entries are true.
     if V isa StridedMatrix{<:LinearAlgebra.BlasReal} && u isa StridedVector{Bool}
         y = zeros(eltype(V), size(V, 1))
-        for j in axes(V, 2)
+        waiting = 0
+        for j in 1:size(V, 2)
             u[j] || continue
-            @inbounds for i in axes(V, 1)
-                y[i] += V[i, j]
+            if waiting == 0
+                waiting = j
+            else
+                @inbounds @simd ivdep for i in 1:size(V, 1)
+                    y[i] = (y[i] + V[i, waiting]) + V[i, j]
+                end
+                waiting = 0
             end
+        end
+        waiting == 0 || @inbounds @simd ivdep for i in 1:size(V, 1)
+            y[i] += V[i, waiting]
         end
         return y
     end

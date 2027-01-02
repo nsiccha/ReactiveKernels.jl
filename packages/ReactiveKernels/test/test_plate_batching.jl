@@ -256,6 +256,13 @@ end
         @test_throws DimensionMismatch ReactiveKernels._plate_batch_dot_inv(V, Bool[1])
     end
 
+    # Any number of selected columns, odd or even.
+    V = Float64[10i + j for i in 1:3, j in 1:5]
+    for bits in 0:31
+        u = Bool[isodd(bits >> j) for j in 0:4]
+        @test ReactiveKernels._plate_batch_dot_inv(V, u) == [dot(row, u) for row in eachrow(V)]
+    end
+
     args = ([0.0, 0.0], r, Bool[1, 0], W)
     k = prepare(B.mask_shift; exemplars = args)
     @test _batched(k)
