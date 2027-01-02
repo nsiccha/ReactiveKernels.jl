@@ -5,6 +5,7 @@ import Enzyme
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot, I
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
+include(joinpath(@__DIR__, "fixtures", "kept_bytes.jl"))
 
 @kernel joined_density(q::Vector{Float64}, y::Vector{Float64}) = begin
     z = (y .- q[1]) .* q[2]
@@ -483,7 +484,7 @@ end
             @test P isa Matrix{Float32} && P == plain(h, s)
         end
         @test_throws DimensionMismatch k(h, s[:, 1:3])
-        @test warm_bytes(k, h, s) == 0
+        @test kept_bytes(k, h, s) == 0
     end
 end
 @testset "joined loops: gradients where a conversion joins no loop" begin
@@ -510,8 +511,7 @@ end
             lp, slopes = expected(at, last(args))
             @test near(value, lp) && near(g, slopes)
         end
-        gradient!(g, args...) = (ad_value_and_gradient!(p, g, args...); nothing)
-        @test warm_bytes(gradient!, g, args...) == 0
+        @test kept_bytes(ad_value_and_gradient!, p, g, args...) == 0
     end
 end
 
@@ -813,7 +813,7 @@ same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
         for n in (1500, 1025, 7, 1, 1500)
             some = (q, map(v -> v[1:n], Base.tail(args))...)
             @test close_to(k(some...), reference(some...))
-            @test warm_bytes(k, some...) == 0
+            @test kept_bytes(k, some...) == 0
         end
     end
     # Sizes are checked before a logarithm is taken, and none is taken for no rows.
@@ -831,7 +831,7 @@ same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
     k, reference = prepare_nonallocating(joined_matrix_logs, q, X, S), prepare(joined_matrix_logs)
     @test joined_loops(k) == 2
     @test close_to(k(q, X, S), reference(q, X, S))
-    @test warm_bytes(k, q, X, S) == 0
+    @test kept_bytes(k, q, X, S) == 0
     A, B = X[1:3, 1:4], S[1:3, 1:4]
     for (V, T) in ((A, B), (A, B[1:1, :]), (A, B[:, 1:1]), (A, fill(2.0, 1, 1)), (A[1:1, :], B), (zeros(0, 4), -B[1:1, :]),
                    (zeros(3, 0), -B[:, 1:1]), (A, -B), (A, -S[1:4, 1:3]), (A, S[1:2, 1:6]))
@@ -879,8 +879,7 @@ end
         @test close_to(value, reference(args...))
         moved(i, h) = (v = copy(args[at]); v[i] += h; reference(args[1:at-1]..., v, args[at+1:end]...))
         @test all(i -> isapprox(g[i], (moved(i, 1e-5) - moved(i, -1e-5)) / 2e-5; rtol = 1e-5, atol = 1e-6), first(eachindex(g), 12))
-        gradient!(g, args...) = (ad_value_and_gradient!(p, g, args...); nothing)
-        @test warm_bytes(gradient!, g, args...) == 0
+        @test kept_bytes(ad_value_and_gradient!, p, g, args...) == 0
     end
     q = [0.3, 0.8]
     for n in (3, 1100)

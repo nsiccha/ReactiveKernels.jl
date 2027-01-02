@@ -1,5 +1,6 @@
 module DeclaredTypeNonallocatingTests
 using ReactiveKernels, MutatingFunctions, Test
+include(joinpath(@__DIR__, "fixtures", "kept_bytes.jl"))
 
 @kernel scalar_local(x) = begin
     y::Float64 = x
@@ -594,7 +595,7 @@ _same_floats(a, b) = a === b
             @test _same_floats(k(x, w), plain(x, w))
             @test _same_floats(k(2 .* x, w), plain(2 .* x, w))
         end
-        @test _converted_bytes(k, points(300)...) == 0
+        @test kept_bytes(k, points(300)...) == 0
         # There a column and a row make a matrix of any two lengths.
         spec === _float_matrix || @test_throws DimensionMismatch k(ones(3), ones(2))
         spec in (_float_matrix, _float_cells, _float_log_cells) ||
@@ -620,6 +621,24 @@ _same_floats(a, b) = a === b
     given = copy(p)
     expected = _Singles(x .+ given)
     @test _same_floats(k(x, p), (expected, expected .* given, sum(expected .* given)))
+end
+
+# Joining two steps in a writer needs the MutatingFunctions extension.
+@kernel rounded_then_shifted(x) = begin
+    a = Float32.(x .* x)
+    y = a .+ 1
+end
+@testset "a step that converts between float types" begin
+    a = [0.1, -2.3, 4.7]
+    write! = prepare_into(rounded_then_shifted, a; want = :y)
+    @test writes_directly(write!)
+    for x in (a, a .+ 1, a), dst in (zeros(Float32, 3), zeros(3))
+        @test write!(dst, x) === dst
+        @test dst == Float32.(x .* x) .+ 1
+    end
+    dst = zeros(Float32, 1000)
+    x = collect(1.0:1000.0)
+    @test kept_bytes(write!, dst, x) == 0
 end
 
 # An author's array types. Each converts with methods of its own, which halve

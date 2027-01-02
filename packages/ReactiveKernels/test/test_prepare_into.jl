@@ -48,10 +48,6 @@ end
 @kernel rounded_square(x) = begin
     result::Vector{Float32} = x .* x
 end
-@kernel rounded_then_shifted(x) = begin
-    a = Float32.(x .* x)
-    y = a .+ 1
-end
 @kernel integer_square(x) = begin
     result::Vector{Int} = x .* x
 end
@@ -170,20 +166,6 @@ end
     input = [1., 2., 3.]
     expected = read_first.(input)
     @test prepare_into(declared_read)(observed, input) == expected
-end
-
-@testset "a step that converts between float types" begin
-    a = [0.1, -2.3, 4.7]
-    write! = prepare_into(rounded_then_shifted, a; want = :y)
-    @test writes_directly(write!)
-    for x in (a, a .+ 1, a), dst in (zeros(Float32, 3), zeros(3))
-        @test write!(dst, x) === dst
-        @test dst == Float32.(x .* x) .+ 1
-    end
-    dst = zeros(Float32, 1000)
-    x = collect(1.0:1000.0)
-    bytes(write!, dst, x) = (write!(dst, x); @allocated write!(dst, x))
-    @test bytes(write!, dst, x) == 0
 end
 
 @testset "one pass is a property of the whole prepared writer" begin
