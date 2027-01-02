@@ -1,11 +1,11 @@
 # What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
 commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
+compare_with = "a183e3602afaa7300b84f6f7c5011dbb275cf8a6"       # the commit to compare with, "main" for example; empty for none
 compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
+julia = ["1.10.12"]        # "1.10", "1.12", "1" (the newest release) or "pre"
+files = ["ReactiveKernels/test_owned_inputs", "ReactiveKernels/test_captured_names", "ReactiveKernels/test_nonallocating_helper_arrays", "ReactiveKernels/test_procedure_derivative_kernels", "ReactiveKernels/test_procedure_device", "ReactiveKernels/test_procedure_device_aliases", "ReactiveKernels/test_procedure_device_kernels", "ReactiveKernels/test_statement_writes", "ReactiveKernels/test_symbol_invalidation", "ReactiveKernels/test_nonallocating_symbol_invalidation", "ReactiveKernelsCpp/test_cpp_view_writes", "ReactiveKernelsJS/test_js_child_sum", "ReactiveKernelsJS/test_js_owned_inputs", "ReactiveKernelsJAX/test_jax_argument_writes", "ReactiveKernelsJAX/test_jax_given_arrays", "ReactiveKernelsDerivatives/calls", "ReactiveKernelsDerivatives/vectors", "ReactiveKernelsDerivatives/what_is_written", "ReactiveKernelsPPLExamples/test_sir_example", "ReactiveKernelsPPLExamples/test_soil_incubation_example", "ReactiveKernelsPPLExamples/test_lotka_volterra_example"]              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
 alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
+jobs = 4                # over how many jobs of each Julia version the files are spread
 at_once = 2             # how many files run at a time in one job
 minutes = 160           # the time limit of each file
 packages = []           # packages of this repository that a file loads without naming them
