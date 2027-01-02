@@ -197,7 +197,7 @@ first gradient of every process needs. To leave that out, write this into the
 precompile_workload = false
 ```
 
-The first gradient of each process then takes about one minute on Julia 1.10 and more than two on Julia 1.12.
+The first gradient of each process then takes about half a minute on Julia 1.10 and a minute or more on Julia 1.12.
 """
 function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} = nothing,
                          types::NamedTuple = NamedTuple())

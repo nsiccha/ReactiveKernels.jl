@@ -1,6 +1,6 @@
 # Keep what the first gradient of a process compiles, of this package and of the core, in the
 # package image. Without it every process compiles it again: for the gradient of `sum(x .* x)`
-# 48 s on Julia 1.10 and 141 s on Julia 1.12, and with it 1.0 s and 1.5 s. The kernels have a
+# 29 s on Julia 1.10 and 51 to 60 s on 1.12, and with it 1.0 s and 1.7 s. The kernels have a
 # loop with an earlier entry, a matrix product, a gather, a plate and a branch.
 #
 # Compiling this package takes two to three minutes with the workload. Who changes the package
