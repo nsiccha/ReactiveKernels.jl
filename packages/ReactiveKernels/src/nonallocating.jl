@@ -180,24 +180,11 @@ _folded_loopinfo() = Expr(:loopinfo, Symbol("julia.simdloop"),
 end
 @inline _direct_fill_folded!(dest, cell, indices) = _direct_fill!(dest, cell, indices)
 
-# A function or `Val` operand of a broadcast, held as Base's `broadcastable`
-# holds one (`Ref(^)`, `Ref(Val(2))`), but immutable. Base's `Ref` is a mutable
-# cell, and the step program passes the `Broadcasted` it builds to the step
-# that fills a buffer, so the cells escape: `x .^ 2`, lowered to
-# `broadcasted(literal_pow, ^, x, Val(2))`, allocated two 8 B cells on every
-# evaluation. A zero-dimensional array broadcasts exactly as `Ref` does (both
-# are `DefaultArrayStyle{0}`), so the result and its type are unchanged.
-struct _BroadcastConstant{T} <: AbstractArray{T,0}
-    value::T
-end
-Base.size(::_BroadcastConstant) = ()
-Base.IndexStyle(::Type{<:_BroadcastConstant}) = IndexLinear()
-@inline Base.getindex(c::_BroadcastConstant) = c.value
-@inline Base.getindex(c::_BroadcastConstant, ::Int) = c.value
-
-# Wrap each operand of a `broadcasted` call in `ex` (Base's, or
-# `_native_broadcasted`, which forwards to it) that names a function, or is the
-# `Val` of a literal power, in a `_BroadcastConstant`. The stable rewrites make
+# Base's mutable cells for `^` and `Val(2)` in `x .^ 2` escape when the step
+# that builds a broadcast passes it to the step that fills a buffer (16 B).
+# Use the same immutable Ref as a cell broadcast. LinearAlgebra recognizes
+# structure-preserving literal powers by the Ref types of both operands.
+# Wrap singleton functions and the Val of a literal power. The stable rewrites make
 # `_rk_pow_of(exp, x, Val(-2))` of such a power of `exp(x)`. Any other `Val` is the
 # author's own operand, which a `broadcasted` method of theirs may dispatch on and a
 # `Diagonal` reads to keep its type. Run once the step program is final:
@@ -214,7 +201,7 @@ function _nonalloc_broadcast_constants(ex)
             args[2] in (GlobalRef(Base, :literal_pow), GlobalRef(@__MODULE__, :_rk_pow_of))
         for i in 3:length(args)
             (power || args[i] isa GlobalRef) && _nonalloc_constant_operand(args[i]) || continue
-            args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
+            args[i] = Expr(:call, GlobalRef(@__MODULE__, :_CellSingletonRef), args[i])
         end
     end
     Expr(ex.head, args...)
@@ -6116,7 +6103,7 @@ function _sweep_scalar_type(cache, @nospecialize(S))
             S.parameters[3] <: Array && S.parameters[4] <: Array &&
                 eltype(S.parameters[4]) <: Base.BitInteger || return nothing
             eltype(S)
-        elseif S <: Union{Array,Base.RefValue,_BroadcastConstant}
+        elseif S <: Union{Array,Base.RefValue,_CellSingletonRef}
             eltype(S)
         else
             S

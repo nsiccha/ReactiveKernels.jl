@@ -216,7 +216,7 @@ fill_bytes(dest, step, bc) = (MutatingFunctions.apply!!(dest, step, bc); @alloca
         (matrix, BC.broadcasted(+, matrix, 0.25)),
         (matrix, BC.broadcasted(muladd, matrix, m, fill(0.5))),
         (matrix, BC.broadcasted(-, view(m, :, :), BC.broadcasted(abs, matrix))),
-        (matrix, BC.broadcasted(Base.literal_pow, RK._BroadcastConstant(^), matrix, RK._BroadcastConstant(Val(2)))),
+        (matrix, BC.broadcasted(Base.literal_pow, RK._CellSingletonRef(^), matrix, RK._CellSingletonRef(Val(2)))),
     ]
     empty_row = RK._matrix_reader(Float64[], 1, Colon())
     push!(one_pass, (empty_row, BC.broadcasted(+, empty_row, 1.0)))

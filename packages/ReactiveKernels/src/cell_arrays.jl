@@ -354,7 +354,6 @@ _cell_array_operand(x::Base.Broadcast.Broadcasted) = _cell_broadcast_composable(
 _cell_array_plain_operand(x) = _cell_array_operand(x)
 @inline _cell_array_plain_operand(::Base.RefValue{T}) where {T} = Base.issingletontype(T)
 _cell_array_plain_operand(::_CellSingletonRef) = true
-_cell_array_plain_operand(::_BroadcastConstant) = true
 _cell_array_plain_operand(x::Base.Broadcast.Broadcasted) = _cell_array_plain_operands(x.args)
 @inline @generated function _cell_array_plain_operands(args::Tuple)
     foldr((i, rest) -> :(_cell_array_plain_operand(getfield(args, $i)) && $rest),
