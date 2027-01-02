@@ -31,12 +31,12 @@ import Profile
 import SHA
 import Treebars
 import DiffRules
-import SLEEFPirates
 import InteractiveUtils
 using PrecompileTools: @setup_workload, @compile_workload
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
 include("shared_storage.jl")
+include("vector_logarithms.jl")
 include("core.jl")
 include("planner.jl")
 include("construction_iteration.jl")

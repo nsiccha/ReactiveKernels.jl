@@ -79,7 +79,7 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # ------------------------------------------------ the softplus of a vector loop
 #
 # Base's `log1p` chooses among range branches, so a loop that calls it stays
-# scalar. SLEEFPirates' `log1p` is straight-line arithmetic: a loop over it runs
+# scalar. `VectorLogarithms.log1p` is straight-line arithmetic: a loop over it runs
 # as vector code, at about 1.7 ns a cell where the recipes above take about
 # 8 ns. Called one number at a time it takes about twice as long as Base's,
 # and one other call that keeps a loop scalar (Base's `log`, say) makes a cell
@@ -88,7 +88,7 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
 # (`_vector_safe_cell`) and a broadcast materialized by itself
 # (`_vector_safe_broadcast`). Everywhere else `rk_log1pexp` and
 # `LogExpFunctions.log1pexp` run as written.
-@_record_source @inline _vector_log1p(q::Float64) = SLEEFPirates.log1p(q)
+@_record_source @inline _vector_log1p(q::Float64) = VectorLogarithms.log1p(q)
 
 # `exp(-abs(x))` cannot overflow, and both tails follow from it without a
 # branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`, so the sum rounds to
@@ -155,7 +155,7 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 # The vector loop's softplus of an argument that is never positive: the vector
 # softplus's value without its `abs` and `max` (the same bits there), and the
 # derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A positive argument
-# gets `log1p(exp(x))` too. SLEEFPirates' `log1p` returns `Inf` above `1e307`,
+# gets `log1p(exp(x))` too. `VectorLogarithms.log1p` returns `Inf` above `1e307`,
 # where that is `x` as long as `exp(x)` is finite.
 @_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
     _vector_log1p_exp(x, _native_scalar_exp(x))

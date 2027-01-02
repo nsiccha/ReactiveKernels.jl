@@ -20,7 +20,6 @@ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Random123 = "74087812-796a-5b5d-8853-05524746bad3"
 RuntimeGeneratedFunctions = "7e49a35a-f44a-4d26-94aa-eba1b4ca6b47"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
-SLEEFPirates = "476501e8-09a2-5ece-8869-fb82de89a1fa"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [weakdeps]
@@ -89,7 +88,6 @@ Random123 = "1.7"
 # 0.5.19 to 0.5.26 give two programs one body when their embedded values print
 # alike (`0.1f0` and `0.1`), so a kernel could return another kernel's value.
 RuntimeGeneratedFunctions = "0.5.27"
-SLEEFPirates = "0.6.46"
 # Core does not use SciMLBase; current BDF and sensitivity weakdeps require 3.x.
 SciMLBase = "2.150, 3.46"
 SciMLSensitivity = "7.119"

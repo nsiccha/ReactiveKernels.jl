@@ -351,7 +351,7 @@ function _llvm_code end
 @static if v"1.12-" <= VERSION < v"1.14-"
     # `code_llvm` of Julia 1.12 and 1.13 infers `f` by a direct call of Julia's
     # inference, which compiles that whole inference again
-    # (`_in_compiler_world`): 9.8 s for the first call of a process beside
+    # (`_in_compiler_world`): 9.8 s for the first call of a process that loaded
     # SLEEFPirates, 0.2 s this way. Julia 1.14 does it as here.
     function _llvm_code(@nospecialize(f), @nospecialize(types))
         world = Base.get_world_counter()
