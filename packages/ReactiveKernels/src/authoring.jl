@@ -3642,15 +3642,9 @@ end
 # A callee whose name ends in `!` may mutate an argument, which may be a fresh
 # buffer the cell owns; a callee that is not a plain name is not inspected.
 function _kernel_mutating_callee(callee)
-    name = callee isa Symbol ? callee :
-           callee isa GlobalRef ? callee.name :
-           callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
-               callee.args[2] isa QuoteNode && callee.args[2].value isa Symbol ?
-               callee.args[2].value : nothing
-    name === nothing && return true
-    # An array made for one evaluation of a call that writes into it.
-    (name === :_owned_copy || name === :_owned_here) && return true
-    name !== :! && endswith(String(name::Symbol), "!")
+    name = _called_name(callee)
+    # The last two make an array for one evaluation of a call that writes into it.
+    !(name isa Symbol) || _is_writing_name(name) || name === :_owned_copy || name === :_owned_here
 end
 
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||

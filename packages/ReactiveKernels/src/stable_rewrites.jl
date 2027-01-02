@@ -3490,7 +3490,7 @@ end
 _rw_is_dotted_node(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
     _rw_is_broadcasted(_rw_resolve(x.args[1], @__MODULE__))
 _rw_dots_numbers(x) = _rw_is_dotted_node(x) && _rw_numbers(_rw_resolve(x.args[2], @__MODULE__))
-_rw_numbers(f) = f === _native_mul || _any_of(g -> g === f, (+, -, *, /, \, ^)) || _rw_of_numbers(f)
+_rw_numbers(f) = f === _native_mul || _rw_arithmetic(f) || _rw_of_numbers(f)
 _rw_own_operation(f) = !(f isa Union) &&
     _module_root(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) === @__MODULE__
 # Whether `op`, a function, a type, an object that can be called or a step of a program, may run a
@@ -3509,7 +3509,7 @@ end
 _rw_calls_nothing(op) = op isa Function &&
     (_any_of(g -> g === op, (Base.broadcastable, Base.Broadcast.preprocess, Base.Broadcast._broadcast_getindex)) ||
      _symbol_in(_nameof(op), _CALL_NOTHING_ALONE))
-_rw_holds_nothing(op) = op isa Function && _rw_holds(op) === _RW_NOT_HELD || _any_of(g -> g === op,
+_rw_holds_nothing(op, n::Int) = op isa Function && _rw_holds(op, n) === _RW_NOT_HELD || _any_of(g -> g === op,
     (CartesianIndex, Base.simd_index, Base.simd_outer_range, Base.simd_inner_length))
 # The operation that the call `ex` makes and its operands: a function, a recipe or a step of the
 # program, or `nothing` for one that is not known.
@@ -3581,7 +3581,7 @@ function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, levels:
         return length(args) == length(op.inputs) && !_calls_others(op) && _all_of(i -> ask(args[i]), _asked_inputs(op)) &&
             given == _RW_NOT_SHARED ? _RW_NOT_SHARED : _RW_SHARED
     end
-    _rw_holds_nothing(op) && return _RW_NOT_SHARED
+    _rw_holds_nothing(op, length(args)) && return _RW_NOT_SHARED
     if _rw_materializes(op) && length(args) == 1
         return dotted(args[1])
     elseif _rw_is_broadcasted(op)
@@ -3590,7 +3590,7 @@ function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, levels:
     end
     _rw_of_numbers(op) && return _RW_NOT_SHARED
     # A step of a program without allocations writes into an array of its own, and so do `copy` and `fill`.
-    if _nonalloc_fresh_step(op) || _rw_makes(op) !== _RW_GIVEN
+    if _nonalloc_fresh_step(op) || _rw_makes(op, length(args)) !== _RW_GIVEN
         return most(args) == _RW_NOT_SHARED && _all_of(ask, args) ? _RW_NOT_SHARED : _RW_ENTRIES_SHARED
     end
     length(args) == 2 && _rw_numbers(op) && return _all_of(ask, args) ? _RW_NOT_SHARED : _RW_SHARED
@@ -3713,7 +3713,7 @@ function _rw_is_data(x, ctx::_RwContext, seen::Set{Symbol}, given::Union{Nothing
     op, args = _rw_operation(x, ctx)
     op isa Recipe && return !_calls_others(op) && !_holds_function(op.op) && _all_of(of, args)
     _rw_materializes(op) && length(args) == 1 && _rw_dots_numbers(args[1]) && return true
-    _rw_of_numbers(op) || _rw_holds_nothing(op) || !_rw_runs_others(op) && _all_of(of, args)
+    _rw_of_numbers(op) || _rw_holds_nothing(op, length(args)) || !_rw_runs_others(op) && _all_of(of, args)
 end
 # How many calls in the program may run a function that is not Julia's own.
 function _rw_call_count(ctx::_RwContext)
@@ -3974,7 +3974,7 @@ function _rw_reads_by_value(ex::Expr, called, ctx::_RwContext)
         applied = _rw_dotted_call(dotted)
         return applied !== nothing && _rw_new_value(applied...)
     end
-    called !== nothing && (_rw_holds(called[1]) != _RW_HELD || _rw_new_value(called...))
+    called !== nothing && (_rw_holds(called[1], length(called[2])) != _RW_HELD || _rw_new_value(called...))
 end
 # The names that `ex` writes in place somewhere, as `x` in `x[1] = 3`.
 function _rw_written_in_place!(names::Dict{Symbol,Int}, found, ex)

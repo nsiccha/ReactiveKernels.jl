@@ -157,10 +157,6 @@ function _rw_own(f)
     resolved = _rw_resolve(f, @__MODULE__)
     resolved isa Function && _parentmodule(resolved) === @__MODULE__()
 end
-# The functions that write two arrays when they are given two.
-_rw_writes_two(f) = _any_of(g -> g === f, (LinearAlgebra.rotate!, LinearAlgebra.reflect!, LinearAlgebra.eigen!,
-    LinearAlgebra.eigvals!, LinearAlgebra.schur!, LinearAlgebra.svd!, LinearAlgebra.svdvals!))
-
 # What a function that says it of all its methods (`_traceable_form` with
 # `Val{:writes}`) does with `operands`: `_call_effect` reads what it says. No other
 # function has an answer, and no call with keywords or a splat.
@@ -191,25 +187,24 @@ function _rw_given_back(n, ex)
     k == 0 ? ex : _rw_given_back(n, ex.args[k + 1])
 end
 
-# The functions that make an array each time they are called: an `Array`, one of
-# the type that they are given, or the lowering's own output. No other function
-# is one, `sort` and `vcat` neither: an author's method can give its argument back.
-function _rw_makes(f)
-    _any_of(g -> g === f, (zeros, ones, fill, trues, falses)) && return _RW_NEW_ARRAY
-    _any_of(g -> g === f, (similar, copy, deepcopy)) && return _RW_NEW
-    _any_of(g -> g === f, (_plate_similar_output, _plate_similar, _scan_similar_output, _lane_acquire)) ?
-        _RW_OUTPUT : _RW_GIVEN
-end
+# What the result of `f` has of its `n` arguments (`_result_kind`). Arithmetic on values of the
+# author's is the author's own.
+_rw_result(f, n::Int) = _rw_arithmetic(f) ? :any : _result_kind(f, Any[Any for _ in 1:n])
+_rw_arithmetic(f) = _any_of(g -> g === f, (+, -, *, /, \, ^))
+_rw_own_output(f) = _any_of(g -> g === f, (_plate_similar_output, _plate_similar, _scan_similar_output, _lane_acquire))
+# Whether `f` makes an array each time it is called: an `Array`, one of another type, or the
+# lowering's own output.
+_rw_makes(f, n::Int) = _rw_own_output(f) ? _RW_OUTPUT :
+    _rw_arithmetic(f) || !_gives_new(f, Any[Any for _ in 1:n]) ? _RW_GIVEN :
+    _any_of(g -> g === f, (zeros, ones, fill, trues, falses)) ? _RW_NEW_ARRAY : _RW_NEW
 # The functions that give an array of the entries of the one they are given.
-_rw_gives_array(f) = f !== identity && f !== parent && _any_of(g -> g === f, _VIEWING_FUNCTIONS)
+_rw_gives_array(f) = _rw_result(f, 1) === :view
 # How much of an array the result of `f` holds, where the result itself is held.
-function _rw_holds(f)
-    _any_of(g -> g === f, (length, size, axes, eachindex, isempty, any, all, count, eltype, typeof, isfinite,
-        LinearAlgebra.dot, LinearAlgebra.norm, CartesianIndices, zeros, ones, trues, falses, similar, deepcopy,
-        _plate_similar_output, _plate_similar, _scan_similar_output, _lane_acquire)) && return _RW_NOT_HELD
-    _any_of(g -> g === f, (sum, prod, maximum, minimum, first, last, getindex, copy,
-        Base.Broadcast._broadcast_getindex, _plate_read)) && return _RW_ENTRY_HELD
-    _RW_HELD
+function _rw_holds(f, n::Int)
+    kind = _rw_result(f, n)
+    kind === :new || _rw_own_output(f) ? _RW_NOT_HELD :
+        _symbol_in(kind, (:copies, :entry)) || f === Base.Broadcast._broadcast_getindex || f === _plate_read ? _RW_ENTRY_HELD :
+        _RW_HELD
 end
 # A function of numbers. Its result is never the array that it was given.
 _rw_of_numbers(f) = _rw_is_exp(f) || _rw_logistic(f) || _any_of(g -> g === f, (zero, one, exp2, exp10, expm1, log, log2, log10,
@@ -218,8 +213,7 @@ _rw_of_numbers(f) = _rw_is_exp(f) || _rw_logistic(f) || _any_of(g -> g === f, (z
 # Whether `f` of `operands` makes a value of its own. `+x` is `x`, and so may be
 # `o * x` for an operator `o` of the author's, but not `2 * x`.
 _rw_new_value(f, operands) = f !== nothing && (_rw_of_numbers(f) || f === (-) && length(operands) == 1 ||
-    _any_of(g -> g === f, (+, -, *, /, \, ^)) && length(operands) == 2 && _any_of(a -> a isa Number, operands) ||
-    _rw_gives_own(f, operands))
+    _rw_arithmetic(f) && length(operands) == 2 && _any_of(a -> a isa Number, operands) || _rw_gives_own(f, operands))
 
 _rw_is_dotted(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) || _rw_dotted_operator(ex) !== nothing
 function _rw_dotted_operator(ex)
@@ -272,9 +266,10 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
         _rw_step_holds(_rw_step(n, ex)) == _RW_HELD || return _RW_NEW_ARRAY
         f = _rw_known(n, ex.args[1])
         f === nothing && return _RW_GIVEN
-        (f === copy || f === deepcopy) && !(length(ex.args) == 2 && _rw_copies_array(n, ex.args[2], copied)) &&
-            return _RW_GIVEN
-        return _rw_makes(f)
+        count = length(ex.args) - 1
+        (f === deepcopy || _rw_result(f, count) === :copies) &&
+            !(count == 1 && _rw_copies_array(n, ex.args[2], copied)) && return _RW_GIVEN
+        return _rw_makes(f, count)
     elseif _symbol_in(ex.head, (:vect, :comprehension, :typed_comprehension))
         return _RW_NEW_ARRAY
     elseif ex.head === :ref
@@ -552,13 +547,11 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, writ
     f = _rw_known(n, callee)
     if _rw_writer(callee) && !(callee isa Symbol && callee in n.bound)
         positional = Any[a for a in arguments if !Meta.isexpr(a, (:kw, :parameters))]
-        known = f isa Function && _any_of(m -> _parentmodule(f) === m, (Base, LinearAlgebra, Random))
         after = !isempty(positional) && (_is_function_expression(first(positional)) ||
                                          _rw_known(n, first(positional)) isa Function)
-        k = known && !(length(positional) > 1 && _rw_writes_two(f)) ?
-            _written_argument(f, ex, length(positional), after) :
-            startswith(String(_called_name(callee)::Symbol), "_") && _rw_own(callee) ? 1 : _rw_gives_back(f, ex)
-        target = 1 <= k <= length(positional) ? positional[k] : nothing
+        places = f isa Function && _julia_function(f) ? _writes_at(f, positional, length(positional), after) :
+            Int[startswith(String(_called_name(callee)::Symbol), "_") && _rw_own(callee) ? 1 : _rw_gives_back(f, ex)]
+        target = length(places) == 1 && 1 <= only(places) <= length(positional) ? positional[only(places)] : nothing
         # A result is the array written, which has its second name after the write.
         base, copied = _rw_given_back(n, target), Symbol[]
         seen = false    # `f!(y, y)` holds `y` by its second argument
@@ -580,7 +573,7 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, result = nothing, writ
     elseif _rw_applied(n, ex) !== nothing
         _rw_note_applied!(n, ex, held, result)
     else
-        most = f === nothing ? _rw_step_holds(_rw_step(n, ex)) : _rw_holds(f)
+        most = f === nothing ? _rw_step_holds(_rw_step(n, ex)) : _rw_holds(f, length(arguments))
         most == _RW_ENTRY_HELD || (result = nothing)
         # The functions that compute a dotted call where it stands; others of the
         # package can hold it.
@@ -698,7 +691,7 @@ function _rw_array_operand(n::_RwNotes, origin::_RwMade)
     applied = _rw_applied(n, origin.value)
     applied === nothing && return nothing
     f, args, _ = applied
-    length(args) == 2 && _any_of(g -> g === f, (+, -, *, /, \, ^)) || return nothing
+    length(args) == 2 && _rw_arithmetic(f) || return nothing
     name = nothing
     for a in args
         a isa _RwPlainNumber && continue

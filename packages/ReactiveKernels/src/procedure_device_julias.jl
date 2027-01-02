@@ -604,35 +604,23 @@ _fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_na
 function _only_local_writes(named, method)
     any(x -> _always_state(x) || _user_function(x) ||
         !(x isa Type || Meta.isexpr(x, :static_parameter)) && (x isa Union{Ref,AbstractArray} || ismutable(x)), named) && return false
-    code, remaining = Base.uncompressed_ir(method).code, count(_writes_first, named)
+    code, remaining = Base.uncompressed_ir(method).code, count(f -> f isa Function && _is_writing_name(f), named)
     for st in code
         Meta.isexpr(st, :call) && length(st.args) >= 2 || continue
         f = _value_named(st.args[1] isa Core.SSAValue ? code[st.args[1].id] : st.args[1], nothing)
-        _writes_first(f) || continue
-        _made_here(st.args[2], code, method.nargs) || return false
-        _writes_first_only(f, length(st.args) - 1) ||
-            all(a -> a isa Number || _made_here(a, code, method.nargs), @view st.args[3:end]) || return false
+        f isa Function && _is_writing_name(f) || continue
+        written, _ = _written_positions(f, Any[Any for _ in 2:length(st.args)])
+        all(k -> (a = st.args[k+1]; a isa Number || _made_here(a, code, method.nargs)), written) || return false
         remaining -= 1
     end
     remaining == 0
 end
-# By Julia's convention a function that writes into its first argument has a name that ends in `!`.
-_writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
-# Whether a call of such a function with `n` arguments writes to no other one. What Base and Core
-# export keeps to that. Of LinearAlgebra, `lmul!(A, b)`, `ldiv!(A, b)` and `rotate!(x, y, c, s)`
-# write to `b` and `y`.
-_writes_first_only(@nospecialize(f), n) = Base.moduleroot(parentmodule(f)) in (Base, Core) ||
-    _any_of(g -> f === g, _LINEAR_FIRST) || f === LinearAlgebra.ldiv! && n > 2
-const _LINEAR_FIRST = (LinearAlgebra.mul!, LinearAlgebra.kron!, LinearAlgebra.rmul!, LinearAlgebra.rdiv!,
-    LinearAlgebra.transpose!, LinearAlgebra.adjoint!, LinearAlgebra.triu!, LinearAlgebra.tril!)
-# Each call of these gives a new array. Writing into it changes none of the arguments.
-const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
 # The two calls of a dotted expression, as Julia lowers it and as `@traceable` writes it. Without
 # the inner one, `materialize` can give back an array as it is.
 const _MATERIALIZE = (Base.materialize, _native_broadcast_materialize)
 const _BROADCASTED = (Base.broadcasted, _native_broadcasted)
-# Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
-# a dotted expression (`_dots_make`), `Vector{T}(undef, n)`, a comprehension or `stack` of one, also
+# Whether every way to `x` in lowered code is an array that the method makes itself: by a function of
+# Julia's with a new result (`_gives_new`), a dotted expression (`_dots_make`) or `Vector{T}(undef, n)`, also
 # where a declaration as a `Vector{T}` converts it or where `reshape` or `vec` gives its entries
 # another shape. The conversion to another declared type could return a borrowed array. A variable
 # that a closure takes can be in a `Core.Box`.
@@ -648,23 +636,20 @@ function _made_here(x, code, nargs, seen = Int[])
     called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
     f = called(x)
     among(g, fs) = _any_of(h -> h === g, fs)
-    among(f, _MAKE_ARRAYS) || among(f, _MATERIALIZE) && length(x.args) == 2 && _dots_make(x.args[2], code) ||
+    Meta.isexpr(x, :call) && _gives_new(f, Any[Any for _ in 2:length(x.args)]) ||
+        among(f, _MATERIALIZE) && length(x.args) == 2 && _dots_make(x.args[2], code) ||
         f === Core.Box && length(x.args) == 1 ||
         Meta.isexpr(x, :call) && length(x.args) > 2 && _fixed(x.args[2], code) === undef && _is_array_type(x.args[1], code) ||
-        (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
         (f === reshape || f === vec) && length(x.args) > 1 && _made_here(x.args[2], code, nargs, seen) ||
         f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
         f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
 end
 # Whether the dotted expression `x` gives a new array for any arguments. Where they all are a `Ref`
 # or a number, its value is that of the function: `getindex.(Ref(rows), 1)`, `identity.(Ref(a))`,
-# `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. These functions never do.
-const _DOTTED_PAIRS = (+, -, *, /, \, ^, Base.literal_pow, muladd, fma, div, rem, mod, hypot, atan, log, <, <=, >, >=, ==, !=)
-# These do not either where the code gives them a number, which Julia cannot compare with an array.
-# `clamp` has to get it as the upper bound: since Julia 1.12 it looks at the lower one only later.
-const _DOTTED_BESIDE_A_NUMBER = (max, min)
-const _DOTTED_ALONE = (-, !, inv, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p, sin, cos, tan, asin,
-    acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, abs, abs2, sign, round, floor, ceil, trunc, isnan, isfinite)
+# `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. Functions whose result has
+# nothing of the arguments never do, and `max` and `min` do not where the code gives them a number,
+# which Julia cannot compare with an array. `clamp` has to get it as the upper bound: since Julia 1.12
+# it looks at the lower one only later.
 function _dots_make(x, code)
     x isa Core.SSAValue && (x = code[x.id])
     Meta.isexpr(x, :call) && length(x.args) > 2 || return false
@@ -672,8 +657,8 @@ function _dots_make(x, code)
     f = _fixed(x.args[2], code)
     among(_fixed(x.args[1], code), _BROADCASTED) || return false
     f === clamp && return last(x.args) isa Number
-    among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS) ||
-        among(f, _DOTTED_BESIDE_A_NUMBER) && any(a -> a isa Number, x.args)
+    f === (!) || _result_kind(f, Any[Any for _ in 3:length(x.args)]) === :new ||
+        (f === max || f === min) && any(a -> a isa Number, x.args)
 end
 # Julia 1.12 reads a global in a statement of its own.
 _fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)

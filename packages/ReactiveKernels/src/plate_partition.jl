@@ -2233,7 +2233,7 @@ function _plan_eligible(ex, data::Set{Symbol}, ops)
         # port it would be a run-time `DataType`, every use of it a dynamic
         # dispatch, and native Reverse would meet the operation table's untyped
         # metadata in a run-time `return_type` call.
-        _symbol_in(_plan_call_name(ex.args[1]), _PLAN_TYPE_CALLS) && return false
+        _symbol_in(_called_name(ex.args[1]), _PLAN_TYPE_CALLS) && return false
         slot = _callable_slot(ex.args[1])
         if slot !== nothing
             _plan_eligible_op(ops[slot]) || return false
@@ -2264,9 +2264,6 @@ const _PLAN_SHAPE_HELPERS = Set{Symbol}([:_cell_leaf_shape, :_cell_product_shape
     :_cell_factor_shape, :_cell_column_shape, :_cell_hcat_shape, :_cell_vcat_shape,
     :_cell_vcat_starts, :_plate_broadcast_shape, :_plate_require_axes, :_cell_dims_shape,
     :_cell_range_shape, :axes])
-_plan_call_name(f) = f isa GlobalRef ? f.name :
-    Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value :
-    f isa Symbol ? f : nothing
 
 # Whether `ex` is a shape statement's value: a shape helper's call whose
 # arguments are shape expressions or data symbols read for their shape, or a
@@ -2287,7 +2284,7 @@ function _plan_shape_eligible(ex, data::Set{Symbol}, ops)
     ex isa Symbol && return true                 # a data value, read for its shape
     ex isa Expr || return false
     if ex.head === :call
-        name = _plan_call_name(ex.args[1])
+        name = _called_name(ex.args[1])
         _symbol_in(name, _PLAN_SHAPE_HELPERS) || return false
         return _all_of(a -> _plan_shape_eligible(a, data, ops), ex.args[2:end])
     end
@@ -2409,9 +2406,7 @@ function _partition_plan_split(body::Expr, data_names, ops)
 end
 function _plan_mutating_call(ex, ops)
     slot = _callable_slot(ex.args[1])
-    f = slot === nothing ? ex.args[1] : ops[slot]
-    name = f isa Function ? _nameof(f) : _plan_call_name(f)
-    name isa Symbol && name !== :! && endswith(String(name), "!")
+    _is_writing_name(slot === nothing ? ex.args[1] : ops[slot])
 end
 _plan_update_head(head) = endswith(String(head), "=") &&
     !(head in (:(=), :(==), :(===), :(!=), :(!==), :(<=), :(>=), :(=>)))

@@ -41,17 +41,6 @@ function _alias_mark!(marks::_AliasMarks, alias::_PossibleAlias)
     end
 end
 
-const _ARRAY_CONVERSIONS = (float, real, conj, complex, permutedims, Base.broadcastable, Base.materialize, values)
-
-function _shares_declared_array(operation, @nospecialize(T))
-    T <: Array || return false
-    operation === :permutedims && return T <: Vector
-    operation === :float && return T <: Array{<:AbstractFloat}
-    operation === :complex && return T <: Array{<:Complex}
-    operation in (:conj, :real) && return T <: Array{<:Real}
-    operation in (:broadcastable, :materialize, :values)
-end
-
 function _kernel_check_declared_write(@nospecialize(actual), operation, port::Value, msg)
     actual === getglobal(Base, operation) || return nothing
     declaration = port.declaration
@@ -787,7 +776,8 @@ function _follow_call!(found, call, block, mod, values, scope)
         passed === nothing || apply!(passed, 1)
         return Symbol[]
     end
-    _is_writing_name(callee) && return write!(_written_argument(f, call, length(arrays), passed !== nothing))
+    _is_writing_name(callee) &&
+        return union(Symbol[], (write!(k) for k in _writes_at(f, call.args[2:end], length(arrays), passed !== nothing))...)
     # A selection can hand any of its alternatives on. A conversion can
     # return its operand unchanged when it already has the requested type.
     if f === ifelse && length(arrays) == 3
@@ -796,10 +786,7 @@ function _follow_call!(found, call, block, mod, values, scope)
         return arrays[2]
     elseif f === something || f === coalesce
         return union(Symbol[], arrays...)
-    elseif length(arrays) == 1 && f === (*)
-        # Unary * of a matrix.
-        return arrays[1]
-    elseif scope.marks !== nothing && length(call.args) == 2 && _any_of(g -> g === f, _ARRAY_CONVERSIONS)
+    elseif scope.marks !== nothing && length(call.args) == 2 && _may_give_back(f)
         # An intervening call can change both rank and element type. In
         # particular permutedims(reshape(x, m, n)) gives a new matrix.
         arg = call.args[2]
@@ -809,7 +796,7 @@ function _follow_call!(found, call, block, mod, values, scope)
         return Symbol[_alias_mark!(scope.marks, alias)]
     end
     # The array follows a type in `reinterpret(T, a)`.
-    f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
+    _symbol_in(_result_kind(f, Any[Any for _ in arrays]), (:same, :view)) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end
 # What `callee` names outside the statement and its values, or `nothing`.
 _called_function(callee, mod, values::Set{Symbol}, scope) =
@@ -825,53 +812,33 @@ function _passed_function!(found, a, call, mod, values::Set{Symbol}, scope)
     (a isa Symbol ? !(a in values) : a isa Union{GlobalRef,Function,Type} || Meta.isexpr(a, :.)) || return nothing
     f = _written_callee(mod, a)
     f isa Function || f isa Type || return nothing
-    _StatementFunction(_is_writing_name(a) ? [_written_argument(f, Expr(:call, a), _positional_count(call) - 1, false)] : Int[])
+    _StatementFunction(_is_writing_name(a) ? _writes_at(f, (), _positional_count(call) - 1, false) : Int[])
 end
 # Functions that call their first argument on the entries of the others.
 const _ENTRYWISE_FUNCTIONS = (foreach, map, sum, prod, maximum, minimum, any, all, count, filter)
-# Functions whose result is their first argument, or reads and writes its entries.
-const _VIEWING_FUNCTIONS = (view, reshape, vec, transpose, adjoint, parent, identity, selectdim, eachcol, eachrow,
-    eachslice, PermutedDimsArray, reinterpret, dropdims, LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
-    LinearAlgebra.Symmetric, LinearAlgebra.Hermitian, LinearAlgebra.Diagonal, LinearAlgebra.LowerTriangular,
-    LinearAlgebra.UpperTriangular, LinearAlgebra.UnitLowerTriangular, LinearAlgebra.UnitUpperTriangular)
-# Which of `n` arguments the call of a function `f!` writes into, 0 where that is not
-# known: the first, or the one after a function, but for some of Julia's own.
-function _written_argument(f, call, n::Int, after_function::Bool)
-    is(functions...) = f !== nothing && _any_of(g -> g === f, functions)
-    name = _called_name(call.args[1])
-    if f isa Function && _parentmodule(f) === LinearAlgebra.BLAS
-        return _symbol_in(name, (:gemv!, :gemm!, :gbmv!, :symv!, :symm!, :hemv!, :hemm!, :sbmv!, :spmv!, :trmv!, :trmm!, :trsv!,
-                        :trsm!, :ger!, :syr!, :her!, :syrk!, :herk!, :syr2k!, :her2k!, :axpy!, :axpby!)) ||
-            name === :scal! && n == 2 ? n : 0
-    elseif f isa Function && _parentmodule(f) === LinearAlgebra.LAPACK
-        return n == 1 ? 1 : 0
-    elseif is(map!, broadcast!, filter!, accumulate!, mergewith!)
-        return 2
-    elseif is(sum!, prod!, maximum!, minimum!, Base.any!, Base.all!, Base.count!)
-        return max(1, n - 1)
-    elseif is(LinearAlgebra.axpy!, LinearAlgebra.axpby!, LinearAlgebra.lmul!, unique!, Random.randn!, Random.randexp!,
-              Random.shuffle!, Random.randperm!, Random.randcycle!) || is(LinearAlgebra.ldiv!) && n == 2
-        return n
-    elseif is(Random.rand!)
-        # `rand!(rng, a)` or `rand!(a, values)`.
-        written_out(a) = Meta.isexpr(a, (:tuple, :vect)) || Meta.isexpr(a, :call) && _called_name(a.args[1]) === :(:)
-        return n == 2 ? (written_out(last(call.args)) ? 1 : 0) : max(1, n - 1)
-    elseif is(replace!) && !after_function && n == 2 && !_any_of(a -> Meta.isexpr(a, :call) && _called_name(a.args[1]) === :(=>), call.args)
-        return 0    # `replace!(f, a)` or `replace!(a, pair)`
+# Which of `n` arguments the call of a function `f!` writes into, none where that is not known: of
+# another function than Julia's the first, or the one after a function. `arguments` are those of the
+# call as they are written, which a `do` block is not among.
+function _writes_at(f, arguments, n::Int, after_function::Bool)
+    f isa Function && _julia_function(f) || return Int[after_function ? 2 : 1]
+    forms = Any[_form_type(a) for a in arguments if !Meta.isexpr(a, (:kw, :parameters))]
+    types = Any[Any for _ in 1:max(n, 1)]
+    for k in 0:min(length(forms), n)-1
+        types[n-k] = forms[end-k]
     end
-    after_function ? 2 : 1
+    after_function && (types[1] = Function)
+    positions, known = _written_positions(f, types)
+    # A function that is passed to `get!` is written out there.
+    known ? positions : f === get! ? Int[1] : Int[]
 end
+# The type of an argument as far as its form says it. No name reaches an array that is written out.
+_form_type(a) = !(a isa Expr) ? Any : _symbol_in(a.head, (:tuple, :vect)) ? Tuple : a.head !== :call ? Any :
+    _called_name(a.args[1]) === :(=>) ? Pair : _called_name(a.args[1]) === :(:) ? Tuple : Any
 # Whether `ex` calls a function `f!` of which it is not known which argument it writes into.
 _writes_somewhere(ex, mod) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (Meta.isexpr(ex, :call) && _is_writing_name(ex.args[1]) &&
-     _written_argument(_written_callee(mod, ex.args[1]), ex, _positional_count(ex), false) == 0 ||
+     isempty(_writes_at(_written_callee(mod, ex.args[1]), ex.args[2:end], _positional_count(ex), false)) ||
      _any_of(a -> _writes_somewhere(a, mod), ex.args))
-_called_name(f) = f isa GlobalRef ? f.name : f isa Function ? _nameof(f) :
-    Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : f
-function _is_writing_name(callee)
-    name = _called_name(callee)
-    name isa Symbol && !(name in (:!, :.!)) && endswith(String(name), "!")
-end
 _written_callee(mod, callee) = callee isa Function || callee isa Type || callee isa KernelSpec ? callee :
     mod isa Module && (callee isa Union{Symbol,GlobalRef} || Meta.isexpr(callee, :.)) ?
     _kernel_resolve_binding(mod, callee) : nothing

@@ -143,7 +143,7 @@ end
     has_head(x, head) = x isa Expr &&
         (x.head === head || any(a -> has_head(a, head), x.args))
     has_call(x, name) = x isa Expr &&
-        ((x.head === :call && _PGP._plan_call_name(x.args[1]) === name) ||
+        ((x.head === :call && _PGP._called_name(x.args[1]) === name) ||
          any(a -> has_call(a, name), x.args))
     @test has_call(Expr(:block, split.plan...), :_native_vcat)
     @test !has_call(Expr(:block, split.main...), :_native_vcat)
@@ -254,7 +254,7 @@ end
     end, (0, 1, 2, 3))
     main = Expr(:block, split.main...)
     has_call(x, name) = x isa Expr &&
-        ((x.head === :call && _PGP._plan_call_name(x.args[1]) === name) ||
+        ((x.head === :call && _PGP._called_name(x.args[1]) === name) ||
          any(a -> has_call(a, name), x.args))
     @test has_call(main, :_cell_plan_check)
     @test !has_call(main, :collect)

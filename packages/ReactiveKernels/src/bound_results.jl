@@ -32,9 +32,7 @@ end
 # since `w = exp.(y0)` declares none.
 _makes_new(p::Plan, v::Value, seen = Dict{ValueId,Bool}()) = _makes_new(p, _producer(p, v), seen)
 _makes_new(::Plan, r, seen) = false
-# `repeat(x)`, `permutedims(x, (2, 1))` of a `Diagonal` and `+(x, none...)` can be `x`.
-_makes_new(p::Plan, r::Recipe, seen) = length(r.outputs) == 1 && !_can_return_argument(r) &&
-    !(Meta.isexpr(r.source, :call) && _any_of(a -> Meta.isexpr(a, :...), r.source.args)) &&
+_makes_new(p::Plan, r::Recipe, seen) = length(r.outputs) == 1 &&
     _fills_array(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen))
 # What the form of the step says, where `spreads` tells which inputs are arrays with a
 # dimension. A dotted call and a plate over one fill an array of their own. Without a
@@ -85,12 +83,6 @@ end
 _makes_new_numbers(p::Plan, v::Value) = _holds_no_array(valtype(v)) ||
     _holds_no_array(eltype(valtype(v))) && _makes_new(p, v)
 
-function _can_return_argument(r::Recipe)
-    f = _direct_function(r)
-    f === nothing && Meta.isexpr(r.source, :call) &&
-        (f = _named_callee(_kernel_endpoint_source_module(r.op), r.source.args[1]))
-    f === repeat || f === permutedims
-end
 function _producer(p::Plan, v::Value)
     id = canon_id(p.graph, v.id)
     for r in p.recipes, o in r.outputs

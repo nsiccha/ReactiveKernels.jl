@@ -740,7 +740,7 @@ end
 # The value `s` of `name`. Where this ends in `!` and `s` is a closure or an object,
 # such as `scale!` in `foreach(scale!, rows)`, only the name says that it writes.
 function _by_name!(w::_StoreReader, name::Symbol, s::_Storage)
-    _writing_name(name) || return s
+    _is_writing_name(name) || return s
     T = s.type
     T isa Type && T <: Union{Number,AbstractArray,AbstractString,Symbol,Tuple,NamedTuple} && return s
     _any_of(g -> g === nothing || !(g isa Tuple) && _told_by_name(g, w.memo), _callables(T, w.memo)) || return s
@@ -1267,8 +1267,7 @@ function _read_known_call!(w::_StoreReader, @nospecialize(f), a::_Arguments, nam
     # What a function passed to `map` gives, the result holds; another call may
     # return it as it is, and so may `map` over what may be a number.
     types = Any[s.type for s in @view a.values[1:_positional(a)]]
-    f isa Function && _julia_function(f) && _gathers(_nameof(f), types) &&
-            (_nameof(f) !== :map || _any_of(_spreads, types[2:end])) ?
+    _result_kind(f, types) === :gathers && _gives_new(f, types) ?
         _storage(s.own, _join_places(s.held, given), s.type) :
         _storage(_join_places(s.own, given), _join_places(s.held, given), s.type)
 end
@@ -1370,7 +1369,7 @@ function _apply_call!(w::_StoreReader, f, a::_Arguments, name = nothing)
             (T = _given_type!(w, T, _call_effect(f, types, splat, _tuple(a.names), w.memo)))
         return _unnamed(T), Int[]
     end
-    named = name isa Symbol && _writing_name(name)
+    named = _is_writing_name(name)
     if f === nothing || named && _told_by_name(f, w.memo)
         # What it does is unknown, save by a name that says it writes.
         everything = _everything(a.values)
@@ -1467,11 +1466,11 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
     f isa Union{Type,_KernelSourceOp} || _plain_function(typeof(f)) || !_type_may_store(typeof(f), memo) ||
         return _CallEffect(everything, everything, everything)
     f isa Function || return _CallEffect(_Shared(), everything, everything)
-    writes = f !== (!) && _writing_name(_nameof(f))
+    writes = _is_writing_name(f)
     if !_julia_function(f)
         return _CallEffect(writes ? everything : _Shared(), everything, everything)
     elseif writes
-        written = _shared(_mutated_positions(f, types[1:n]), 0:0)
+        written = _shared(first(_written_positions(f, Any[_may_be_unknown(T) ? Any : T for T in types[1:n]])), 0:0)
         # An array passed by keyword is one to work in.
         return _CallEffect(_Shared([written; _shared(n+1:length(types), 0:0)]), written, everything)
     end
@@ -1568,71 +1567,6 @@ function _read_loosely(read, loose::Bool, memo)
     loose || !w.loose || isempty(w.maybe) ? (w, value) : read(true)
 end
 
-# Whether `f` is Julia's own: of Base, Core or a standard library.
-function _julia_function(@nospecialize(f))
-    mod = _module_root(_parentmodule(f))
-    mod === Base || mod === Core || nameof(mod) in
-        (:LinearAlgebra, :Random, :Statistics, :SparseArrays, :SuiteSparse)
-end
-
-# Whether a function of this name says that it writes into an argument.
-_writing_name(name::Symbol) = endswith(String(name), "!") && !_symbol_in(name, (:!, :.!))
-
-# The positional arguments one of Julia's functions whose name ends in `!` writes
-# into, by their documentation: the first that is no function, but for these.
-const _MUTATED = Dict{Symbol,Vector{Int}}(
-    :axpy! => [3], :axpby! => [4], :lmul! => [2], :read! => [2], :readbytes! => [2], :reflectorApply! => [3],
-    # Both a result and what it is computed from, or a matrix pair.
-    :rotate! => [1, 2], :reflect! => [1, 2], :eigen! => [1, 2], :eigvals! => [1, 2], :svd! => [1, 2],
-    :svdvals! => [1, 2], :schur! => [1, 2], :permute!! => [1, 2], :invpermute!! => [1, 2],
-    :findmax! => [1, 2], :findmin! => [1, 2], :lowrankupdate! => [1, 2], :lowrankdowndate! => [1, 2])
-function _mutated_positions(@nospecialize(f), types::Vector{Any})
-    types = Any[_may_be_unknown(T) ? Any : T for T in types]
-    n, name = length(types), _nameof(f)
-    (_symbol_in(nameof(_parentmodule(f)), (:BLAS, :LAPACK, :CHOLMOD, :UMFPACK)) || name === :sparse!) &&
-        return collect(1:n)
-    haskey(_MUTATED, name) && return filter(<=(n), _MUTATED[name])
-    name === :ldiv! && return Int[min(n, n == 2 ? 2 : 1)]
-    # `quantile!(q, v, p)` sorts `v`, and the sparse `permute!(X, A, p, q, C)`
-    # works in `C`.
-    name === :quantile! && return n == 3 ? [1, 2] : Int[min(n, 1)]
-    name === :permute! && n > 4 && return Int[1; 5:n]
-    if _symbol_in(name, (:rand!, :randn!, :randexp!, :shuffle!, :randperm!, :randcycle!, :randsubseq!))
-        # The first array, after a generator that may be left out.
-        k = something(findfirst(T -> T isa Type && T <: AbstractArray, types), n)
-        return Int[j for j in 1:k if !(types[j] isa Type) || typeintersect(types[j], AbstractArray) !== Union{}]
-    end
-    _symbol_in(name, (:map!, :broadcast!, :accumulate!, :filter!, :asyncmap!, :mergewith!)) &&
-        return Int[min(n, 2)]
-    # `replace!(f, x)` and `sum!(f, r, A)`, also with an `f` of unknown type.
-    n > 1 && types[1] === Any && _symbol_in(name, (:replace!, :unique!, :sum!, :prod!, :any!, :all!, :count!,
-        :maximum!, :minimum!, :extrema!, :mapreducedim!, :get!)) && return [1, 2]
-    k = findfirst(T -> !(T isa Type && T <: Function), types)
-    k === nothing ? Int[] : Int[k]
-end
-
-# What the result of one of Julia's functions owns and holds of its arguments
-# (`_CallEffect`): nothing for `_NEW`, their entries for `_COPYING`, any of them
-# for `_GATHERING`. A result of `_SAME` is an argument or a view of it.
-const _NEW = (:similar, :zeros, :ones, :falses, :trues, :+, :-, :*, :/, :\, :exp, :log, :sqrt, :randn,
-              :length, :size, :axes, :eachindex, :ndims, :eltype)
-const _COPYING = (:copy, :collect, :sort, :reverse, :permutedims, :filter, :unique, :cumsum,
-                  :cumprod, :circshift, :triu, :tril)
-const _GATHERING = (:map, :fill, :vcat, :hcat, :cat, :stack, :tuple, :vect)
-const _SAME = (:identity, :vec, :reshape, :view, :parent, :convert, :oftype, :adjoint, :transpose, :float,
-               :real, :conj, :complex, :dropdims, :selectdim, :reinterpret)
-# Those that may give one of their arguments, also where that is an array of
-# numbers and the result another.
-const _CHOOSING = (:ifelse, :something, :coalesce, :get, :max, :min, :merge, :reduce, :foldl, :foldr,
-                   :mapreduce, :mapfoldl, :mapfoldr, :invoke, :invokelatest, :|>,
-                   :inferencebarrier,
-                   :compilerbarrier, :unalias, :broadcastable, :materialize, :maybeview, :unsafe_wrap,
-                   :values, :to_index)
-# Whether Julia's function of this name gives a new array or tuple of what the
-# function passed to it returns. Over numbers alone `map` gives the result itself,
-# and so does `broadcast` over numbers and `Ref`s.
-_gathers(name::Symbol, types::Vector{Any}) = name === :broadcast ? _any_of(_spreads, types) :
-    name === :map ? !_all_of(T -> T isa Type && T <: Number, types[2:end]) : _symbol_in(name, _GATHERING)
 # `repeat(x)` returns x itself. A splat may be empty, and a keyword
 # count may still be `nothing` when the caller supplies it.
 function _repeat_counted(types, n, splat, names)
@@ -1646,25 +1580,21 @@ function _repeat_counted(types, n, splat, names)
     end
     false
 end
-# `n` of the arguments are positional.
+# What the result of one of Julia's functions owns and holds of its arguments
+# (`_CallEffect`). `n` of them are positional.
 function _result_shares(@nospecialize(f), types::Vector{Any}, n::Int, splat, names)
-    name, each = _nameof(f), 1:length(types)
-    same, all = (_shared(each, 0:0), _shared(each, 1:1)), _shared(each)
+    each = 1:length(types)
+    all, entries = _shared(each), _shared(each, 1:1)
     # `pointer(x) + 8`.
     _any_of(_holds_pointer, types) && return all, all
-    # Unary `+x` and `*(x)` are `x`.
-    length(types) == 1 && (f === (+) || f === (*)) && return same
-    _symbol_in(name, _SAME) && return same
-    _symbol_in(name, _NEW) && return _Shared(), _Shared()
-    # `permutedims` of a vector is a view of it in the shape of a row.
-    name === :permutedims && length(types) == 1 && !(types[1] isa Type && types[1] <: Matrix) && return all, all
-    f === repeat && !_repeat_counted(types, n, splat, names) && return same
-    (f === repeat || _symbol_in(name, _COPYING)) && return _Shared(), _shared(each, 1:1)
-    _gathers(name, types[1:n]) && return _Shared(), all
+    kind = f === repeat && _repeat_counted(types, n, splat, names) ? :copies : _result_kind(f, types[1:n])
+    kind === :new && return _Shared(), _Shared()
+    kind === :copies && return _Shared(), entries
+    kind === :gathers && return _Shared(), all
+    _symbol_in(kind, (:same, :converts, :view)) && return _shared(each, 0:0), entries
     # A plain array of numbers, computed from numbers and plain arrays of numbers.
     # `nonzeros` of a sparse matrix is a part of it.
-    if !_symbol_in(name, _CHOOSING) &&
-            _all_of(T -> _holds_no_array(T) || _numeric_array(T) && T <: Union{Array,BitArray}, types)
+    if kind !== :any && _all_of(T -> _holds_no_array(T) || _numeric_array(T) && T <: Union{Array,BitArray}, types)
         T = _call_type(f, types)
         T isa Type && T <: Union{Array,BitArray} && _numeric_array(T) && return _Shared(), _Shared()
     end
@@ -1725,8 +1655,8 @@ end
 # it writes: it counts as a function that is not known. What Julia's own functions do is known.
 _told_captures(captures::NamedTuple) = NamedTuple{keys(captures)}(Tuple(Any[
     _told_capture(name, getfield(captures, name)) ? _read_anything : getfield(captures, name) for name in keys(captures)]))
-_told_capture(name::Symbol, @nospecialize(f)) = _writing_name(name) && f isa Function && !_julia_function(f) &&
-    !_writing_name(_nameof(f)) && isempty(_registered_records(_traceable_source, f)) &&
+_told_capture(name::Symbol, @nospecialize(f)) = _is_writing_name(name) && f isa Function && !_julia_function(f) &&
+    !_is_writing_name(f) && isempty(_registered_records(_traceable_source, f)) &&
     isempty(_seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val}))
 # `f(args...)` with every definition made so far, which the running task may not
 # see: a helper can be defined in the call that prepares its kernel. The endpoint
@@ -1772,7 +1702,7 @@ end
 # ends in `!`, or the name of one that can. The typed reading above runs only
 # where this holds, so a plan without one costs a walk over its sources.
 function _may_store(ex, mod::Module, captures, memo)
-    ex isa Expr || return ex isa Symbol && _writing_name(ex) || _value_may_store(ex, mod, captures, memo)
+    ex isa Expr || return ex isa Symbol && _is_writing_name(ex) || _value_may_store(ex, mod, captures, memo)
     head, args = ex.head, ex.args
     (head === :quote || head === :inert) && return false
     if (head === :(=) || _write_updating(head)) && !isempty(args)
@@ -1786,11 +1716,11 @@ function _may_store(ex, mod::Module, captures, memo)
     elseif head === :. && length(args) == 2 && args[2] isa QuoteNode
         # `Module.f`, or a field.
         field = args[2].value
-        (field isa Symbol && _writing_name(field) || _value_may_store(ex, mod, captures, memo)) && return true
+        (_is_writing_name(field) || _value_may_store(ex, mod, captures, memo)) && return true
         return _may_store(args[1], mod, captures, memo)
     elseif head === :call && !isempty(args) || head === :. && length(args) == 2
         name = _symbol_name(args[1])
-        name !== nothing && _writing_name(name) && return true
+        _is_writing_name(name) && return true
     end
     _any_of(a -> _may_store(a, mod, captures, memo), args)
 end
@@ -1882,7 +1812,7 @@ function _function_may_store(@nospecialize(f), memo)
         source isa Expr && _may_store(source, _kernel_endpoint_source_module(f), _operation_captures(f), memo)
     else
         # A definition without a record tells by the name alone.
-        _writing_name(_nameof(f)) ||
+        _is_writing_name(f) ||
             _any_of(r -> _may_store(r[2], r[3], r[4], memo) || _any_of(p -> _may_store(p, r[3], r[4], memo), r[1]),
                     _known_sources(f, memo))
     end
@@ -2107,7 +2037,7 @@ function _direct_function(r::Recipe)
     op = r.op
     op isa Function && return op isa _KernelSource ? nothing : op
     name = op isa _KernelSourceOp ? nothing : _name_of_call(r)
-    name !== nothing && _writing_name(name) ? op : nothing
+    _is_writing_name(name) ? op : nothing
 end
 
 # The name it goes by there.
@@ -2117,7 +2047,7 @@ function _operation_may_store(r::Recipe, memo)
     f = _direct_function(r)
     if f !== nothing
         name = _name_of_call(r)
-        return _callable_may_store(f, memo) || name !== nothing && _writing_name(name) && _told_by_name(f, memo)
+        return _callable_may_store(f, memo) || _is_writing_name(name) && _told_by_name(f, memo)
     end
     r.op isa _KernelSourceOp && r.source isa Union{Expr,Symbol} || return false
     _may_store(r.source, _kernel_endpoint_source_module(r.op), _operation_captures(r.op), memo)
@@ -2207,7 +2137,7 @@ _makes_new_array(r::Recipe) = _holds_no_array(eltype(valtype(only(r.outputs)))) 
 # The same of the array alone: what it holds can still be arrays of others. `spreads`
 # says of an input whether a dotted call goes through its elements.
 function _makes_new_container(r::Recipe, @nospecialize(spreads))
-    f = _direct_function(r)
+    f, types = _direct_function(r), Any[valtype(v) for v in r.inputs]
     if f === nothing
         r.op isa _KernelSourceOp && r.source isa Expr || return false
         source = r.source
@@ -2219,16 +2149,13 @@ function _makes_new_container(r::Recipe, @nospecialize(spreads))
             return _spreads_over(operands, arrays)
         end
         Meta.isexpr(source, :call) || return false
-        head = source.args[1]
-        f = _named_callee(_kernel_endpoint_source_module(r.op), head)
+        f = _named_callee(_kernel_endpoint_source_module(r.op), source.args[1])
         f === repeat && return _repeat_counted(r, source)
-        n = length(source.args) - 1
-    else
-        n = length(r.inputs)
-        f === repeat && return n >= 2
+        of = _symbol_dict(Any, (n, valtype(v)) for (n, v) in _zip(_recipe_source_names(r), r.inputs))
+        # A splat can be empty.
+        types = Any[_symbol_get(of, a, Any) for a in @view(source.args[2:end]) if !Meta.isexpr(a, (:kw, :parameters, :...))]
     end
-    f isa Function && _julia_function(f) && (_symbol_in(_nameof(f), _NEW) || _symbol_in(_nameof(f), _COPYING)) &&
-        (n >= 2 || !(f === (+) || f === (*) || f === permutedims))
+    f isa Function && _gives_new(f, types)
 end
 # When repeat makes an intermediate array, check the count before letting its only consumer write in place.
 function _repeat_counted(r::Recipe, source::Expr)

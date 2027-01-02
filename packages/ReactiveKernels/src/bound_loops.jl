@@ -262,7 +262,7 @@ function _loop_made!(made, ex, assigned)
     if ex.head === :(=)
         name, value = ex.args
         if name isa Symbol && get(assigned, name, 0) == 1 && Meta.isexpr(value, :call) &&
-           _symbol_in(_loop_callee_name(value.args[1]), (:zeros, :ones, :fill, :similar, :copy))
+           _gives_new(_loop_callee(value.args[1]), Any[Any for _ in 2:length(value.args)])
             push!(made, name)
         end
     end
@@ -284,21 +284,22 @@ function _loop_writes!(written, ex, made)::Bool
                 all(arg -> !Meta.isexpr(arg, (:ref, :., :tuple, :parameters)), target.args) || return false
         end
     elseif ex.head === :call && _loop_writing_callee(ex.args[1])
-        # `f!(v, w)` may write into each argument, and these four into the first only.
-        rest = _symbol_in(_loop_callee_name(ex.args[1]), (:push!, :fill!, :setindex!, :copyto!)) ?
-            ex.args[2:min(2, end)] : ex.args[2:end]
+        # Another function than Julia's may write into each argument.
+        f, rest = _loop_callee(ex.args[1]), ex.args[2:end]
+        f === nothing || (rest = rest[first(_written_positions(f, Any[Any for _ in rest]))])
         !isempty(rest) && all(arg -> arg isa Number || into(arg), rest) || return false
     end
     all(arg -> _loop_writes!(written, arg, made), ex.args)
 end
-_loop_callee_name(callee) = callee isa Function ? _nameof(callee) :
-    Meta.isexpr(callee, :curly) ? _loop_callee_name(callee.args[1]) : _kernel_split_callee_name(callee)
-# Whether a call may write into an argument: by its name, and always without one.
-function _loop_writing_callee(callee)
-    callee isa Type && return false
+_loop_callee_name(callee) = _called_name(Meta.isexpr(callee, :curly) ? callee.args[1] : callee)
+# The function that Base exports under the name of `callee`, or `nothing`.
+function _loop_callee(callee)
     name = _loop_callee_name(callee)
-    name === nothing || _kernel_mutating_callee(name)
+    f = name isa Symbol && Base.isexported(Base, name) ? getglobal(Base, name) : nothing
+    f isa Function ? f : nothing
 end
+# Whether a call may write into an argument: by its name, and always without one.
+_loop_writing_callee(callee) = !(callee isa Type) && _kernel_mutating_callee(_loop_callee_name(callee))
 
 # ---------------------------------------------------------------------------
 # What an expression reads. `items` holds what the source did before it, in order. Run

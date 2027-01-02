@@ -513,20 +513,9 @@ pick(t) = t[1]
 same(x) = x
 step_of(a, b) = a + b
 nothing_of(a) = 0.0
-# An operator that gives its operand back, and an array type with methods of its
-# own: a sorted vector is its own `sort`, `reverse`, `collect` and `vcat`.
+# An operator that gives its operand back.
 struct Same end
 Base.:*(::Same, x::Vector{Float64}) = x
-struct Sorted <: AbstractVector{Float64}
-    data::Vector{Float64}
-end
-Base.size(x::Sorted) = size(x.data)
-Base.getindex(x::Sorted, i::Int) = x.data[i]
-Base.setindex!(x::Sorted, v, i::Int) = (x.data[i] = v)
-Base.sort(x::Sorted) = x
-Base.reverse(x::Sorted) = x
-Base.collect(x::Sorted) = x.data
-Base.vcat(x::Sorted) = x
 # An array whose entries are views of its memory.
 struct Rows <: AbstractVector{SubArray{Float64,1,Matrix{Float64},Tuple{Int,Base.Slice{Base.OneTo{Int}}},true}}
     data::Matrix{Float64}
@@ -790,14 +779,11 @@ const WRITTEN_BETWEEN = [
         :(x[1] = 3.0), FIN),
     "y = map(i -> x, 1)" => _block(PRE, :(y = map(i -> x, 1)), :(y[1] = 3.0), FIN),
     "y = broadcast(identity, Ref(x))" => _block(PRE, :(y = broadcast(identity, Ref(x))), :(y[1] = 3.0), FIN),
-    # Methods that an author gave to a type of their own.
-    "y = sort(x) of a sorted vector" => _block(:(x = Sorted(2 .* q)), :(y = sort(x)), :(e = exp.(x)),
-        :(y[1] = 3.0), FIN),
-    "y = reverse(x), x written" => _block(:(x = copy(Sorted(2 .* q))), :(y = reverse(x)), :(e = exp.(y)),
-        :(x[1] = 3.0), FIN),
-    "y = collect(x)" => _block(:(x = Sorted(2 .* q)), :(y = collect(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN),
-    "y = vcat(x)" => _block(:(x = Sorted(2 .* q)), :(y = vcat(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN),
-    "y = [x;]" => _block(:(x = Sorted(2 .* q)), :(y = [x;]), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    # New arrays, and entries of theirs that are arrays.
+    "y = sort(x), y written" => _block(:(x = 2 .* q), :(y = sort(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    "y = reverse(x), x written" => _block(:(x = 2 .* q), :(y = reverse(x)), :(e = exp.(y)), :(x[1] = 3.0), FIN),
+    "y = vcat(x, x), y written" => _block(:(x = 2 .* q), :(y = vcat(x, x)), :(e = exp.(y)), :(y[1] = 3.0), FIN),
+    "x = first(reverse(xs))" => _block(LISTS, :(x = first(reverse(xs))), :(e = exp.(x)), :(x[1] = 3.0), FIN),
     # Entries that are views.
     "v = x[1] of rows; x[1] = q" => _block(:(r = rows_of(2 .* q)), :(x = similar(r)), :(x[1] = 2 .* q),
         :(v = x[1]), :(e = exp.(v)), :(x[1] = q), FIN),
