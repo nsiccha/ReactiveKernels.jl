@@ -24,10 +24,10 @@ are recorded in the git history only.
 
 ## 0.2.539
 
-- **Fixed, wrong Hessian product:** with the generated plate reverse (`with_plate_reverse(f, true)`),
-  `prepare_ad_hvp` gave 0 for a parameter whose slope was exactly 0 at the point, without an error.
-  For groups `-0.5 * abs2((y - theta[g]) / s)` with balanced data this is `theta = 0`. Gradients were
-  right.
+- **Fixed, wrong Hessian product:** with the generated plate reverse (`with_plate_reverse`, `true` or
+  `:vector`; off by default), `prepare_ad_hvp` gave 0 for a parameter whose slope was exactly 0 at the
+  point, without an error. For groups `-0.5 * abs2((y - theta[g]) / s)` with balanced data this is
+  `theta = 0`. Gradients were right.
 - **Faster:** the generated gradient of a law that divides behind a guard on its scale, as
   `student_t` does, no longer computes the exponential of a log scale `u` in every row, where
   `u` is one number for all rows. It is computed once before the loop, as it already was for a
