@@ -1281,7 +1281,7 @@ end
 # which of its inputs read bound data only (`reads`), or `nothing`.
 function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
                                    bound_guards::Bool = false, bound_arms::Bool = false,
-                                   hold::Bool = false)
+                                   hold::Bool = false, condition_only::Bool = false)
     r.op isa _KernelSourceOp || return nothing
     native = getfield(r.op, :f)
     native isa _KernelBranch || return nothing
@@ -1362,7 +1362,10 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
             (; plan = Tuple(plan(k) for k in split.root.kids), slots) :
             (; native = residual, positions, spec = nothing)
     end
-    length(nodes) == length(held) && return nothing
+    # A pointwise plate already has its choices and can reuse them even
+    # when neither arm has work to prepare.
+    isempty(nodes) && return nothing
+    !condition_only && length(nodes) == length(held) && return nothing
     native2 = _partial_rebuild_branch(native, (), plans, count, length(nodes), Tuple(names), held)
     source = _kernel_split_replace(r.source, mapping)
     if hold
@@ -2957,7 +2960,7 @@ function _partition_pointwise_mask(g, recipe, inner, r, bound)
         _partition_branch_has_bound_work(r, inner, bound) && return nothing
         return (; plate = recipe.op, mask = nothing)
     end
-    split = _partial_speculate_recipe(r, reads, Set{Any}(); hold = true)
+    split = _partial_speculate_recipe(r, reads, Set{Any}(); hold = true, condition_only = true)
     split === nothing && return nothing
     length(split.nodes) == 1 && only(split.nodes).key == (r.id, (), :condition) || return nothing
     graph = _graph_copy(inner.graph)
