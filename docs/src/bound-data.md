@@ -29,8 +29,8 @@ preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
 Return one number type from a `plate` cell whose results are summed, and keep
-the row order in broadcast methods of your own. Equal bound rows are computed
-once and counted, which can otherwise give a wrong sum without an error.
+the row order in broadcast methods of your own. Equal bound rows may be
+computed once and counted, which can otherwise give a wrong sum without an error.
 
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches

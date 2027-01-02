@@ -24,8 +24,8 @@ are recorded in the git history only.
 
 ## 0.2.563
 
-- **Changed:** a `sum` over a `plate` with repeated bound rows multiplies each
-  distinct cell by its number of rows whatever the cell's type. Since 0.2.476 a
+- **Changed:** when a `sum` over a `plate` groups repeated bound rows, it multiplies
+  each distinct cell by its number of rows whatever the cell's type. Since 0.2.476 a
   plate whose cells have different number types was added up in the original row
   order instead. Its total can now have a wider type, and a wrong value where the
   cells mix small unsigned integers with negative ones. Return one number type
