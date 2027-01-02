@@ -1919,7 +1919,9 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
             end
             if n > 1
                 prefix = _LSCoefficient((:+, (operands[i].tree for i in 1:n)...))
-                splice!(operands, 1:n, Any[prefix])
+                # Not `splice!`: it copies what it removes, through `similar`.
+                operands[1] = prefix
+                deleteat!(operands, 2:n)
             end
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
