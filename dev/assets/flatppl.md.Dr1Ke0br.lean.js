@@ -1,1 +1,0 @@
-import{at as e,it as t,n,yt as r}from"./chunks/framework._jyfCbiR.js";var i=JSON.parse(`{"title":"FlatPPL source","description":"","frontmatter":{},"headers":[],"relativePath":"flatppl.md","filePath":"flatppl.md","lastUpdated":0}`),a=n({name:`flatppl.md`},[[`render`,function(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",47)]])}]]);export{i as __pageData,a as default};
