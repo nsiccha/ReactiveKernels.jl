@@ -2,19 +2,10 @@
 
 ## 0.1.23
 
-- A kernel can take and return text in `js_source` and `js_run`: a `String` or a `Vector{String}`,
-  also as bound data. `split`, `strip`, `lstrip`, `rstrip`, `occursin`, `contains`, `startswith`,
-  `endswith`, `isempty`, `length`, `==` and `repr` of text translate, and `parse` and `tryparse` of a
-  `Float64` or an `Int64`, with Julia's refusals and messages. So a helper that reads the numbers of
-  `"1, 2.5, 4"` is written once. Positions in a text, a `Regex` and the order of two texts do not
-  translate.
-- `round`, `floor`, `ceil` and `trunc` translate with `digits` or `sigdigits`. They compute Julia's
-  steps, so ties and results such as `round(2.675; digits = 2)` agree.
-- After a test such as `x !== nothing && x > 0 || throw(…)`, a module can use `x`, which Julia still
-  types as `Union{Nothing, Float64}` there. A call that has no method for `nothing` checks it and
-  raises the `MethodError`. Before, `js_source` refused the call.
-- **Fixed:** a text in a module with a control character, such as an escape or a bell, was another
-  text in JavaScript or stopped the module from loading.
+- A kernel for `js_source` can take a `String`. `split` at a text or character written in the code,
+  `strip`, `isempty`, `occursin`, `startswith`, and `parse` and `tryparse` of a `Float64` translate, so
+  a helper that reads the numbers in `"1, 2.5, 4"` is written once.
+- `round(x; digits)` and `round(x; sigdigits)` translate.
 
 ## 0.1.22
 

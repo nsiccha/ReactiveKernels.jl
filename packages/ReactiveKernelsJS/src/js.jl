@@ -217,15 +217,7 @@ function _js_number(x::Integer)
         throw(JSEmissionError("the integer $x is not exact as a JavaScript number"))
     string(x)
 end
-# A text as a string literal of JavaScript, which is also one of JSON. Julia's `escape_string`
-# writes escapes that neither reads as Julia does, such as `\e` and `\u85`.
-function _js_string_literal(s)
-    s = String(s)
-    isvalid(s) || throw(JSEmissionError("the text " * repr(s) * " is not valid UTF-8, so JavaScript cannot hold it"))
-    unit(u) = "\\u" * string(u; base = 16, pad = 4)
-    "\"" * join(c == '"' || c == '\\' ? "\\" * c : c == '\n' ? "\\n" : c == '\t' ? "\\t" : c == '\r' ? "\\r" :
-                isprint(c) ? string(c) : join(unit(u) for u in transcode(UInt16, string(c))) for c in s) * "\""
-end
+_js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
 
 # A Number literal loses a NaN's payload, and an optimizer can merge NaN
 # and -NaN. Load the original bits from module storage at the point of use.
@@ -257,8 +249,8 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
         return _js_rt("null", _NoFoldInit; ref = true)
     elseif x isa Complex && _js_iscomplex_type(typeof(x))
         return _js_rt(_js_complex_literal(x), typeof(x); ref = false)
-    elseif x isa Union{String,SubString{String},Symbol,Char}
-        return _js_rt(_js_string_literal(string(x)), typeof(x); ref = true)
+    elseif x isa Union{String,Symbol}
+        return _js_rt(_js_string_literal(x), typeof(x); ref = true)
     elseif x isa Tuple
         # Nested tuples use the same representation as runtime tuple values;
         # each leaf still goes through its ordinary translation/checks.
@@ -788,6 +780,34 @@ function _rk_vector(name, x, element, integer = false, depth = 1) {
       throw new JuliaError("ArgumentError", "the input `" + name + "` must hold " + element + "s; entry " + (i + 1) + " is " + x[i]);
   }
 }""", [:JuliaError, :_rk_all_numbers]),
+    :_rk_text => ("""
+function _rk_text(name, x) {
+  if (typeof x !== "string") throw new JuliaError("ArgumentError", "the input `" + name + "` must be a string; got " + x);
+}""", [:JuliaError]),
+    # A decimal number or an infinity or NaN by name. `Number` alone also reads "" and "0x10".
+    :_rk_tryparse => (raw"""
+function _rk_tryparse(x) {
+  const text = x.trim().toLowerCase(), y = Number(text);
+  if (/^[+-]?(inf|infinity|nan)$/.test(text)) return text.endsWith("n") ? NaN : text[0] === "-" ? -Infinity : Infinity;
+  return /^[+-]?[.\d]/.test(text) && !/^[+-]?0[xbo]/.test(text) && Number.isFinite(y) ? y : null;
+}""", Symbol[]),
+    :_rk_parse => ("""
+function _rk_parse(x) {
+  const y = _rk_tryparse(x);
+  if (y === null) throw new JuliaError("ArgumentError", "cannot parse " + JSON.stringify(x) + " as Float64");
+  return y;
+}""", [:_rk_tryparse, :JuliaError]),
+    # As Julia rounds to digits: scale by a power of ten, round to even, scale back.
+    :_rk_round_digits => ("""
+function _rk_round_digits(x, digits) {
+  const scale = 10 ** Math.abs(digits);
+  const y = digits < 0 ? _rk_round(x / scale) * scale : _rk_round(x * scale) / scale;
+  return Number.isFinite(y) ? y : x;
+}""", [:_rk_round]),
+    :_rk_round_sigdigits => ("""
+function _rk_round_sigdigits(x, sigdigits) {
+  return x === 0 ? x : _rk_round_digits(x, sigdigits - 1 - Math.floor(Math.log10(Math.abs(x))));
+}""", [:_rk_round_digits]),
     # As Julia's `iseven`/`isodd` of a float: every integer above `maxintfloat` (2^53) is even.
     :_rk_iseven => ("""
 function _rk_iseven(x) { return Number.isInteger(x) && (Math.abs(x) > 9007199254740992 || x % 2 === 0); }""", Symbol[]),
@@ -893,8 +913,10 @@ _js_tuple_length(v::_JsVal) = v.static ? length(v.value) : fieldcount(v.T)
 # at run time: a number, a `Bool`, a vector or matrix of them, or a tuple of
 # such values (`domain = ((lo1, hi1), (lo2, hi2))`, a tuple of axis vectors).
 _js_runtime_type(T) = T isa DataType && isconcretetype(T) &&
-    (T <: Union{_JsNumber,Bool} || _js_istext_type(T) || _js_iscomplex_type(T) || _js_isvector_type(T) || _js_ismatrix_type(T) ||
+    (T <: Union{_JsNumber,Bool,String,SubString{String}} || _js_iscomplex_type(T) || _js_isvector_type(T) || _js_ismatrix_type(T) ||
      (T <: Tuple && !(T <: NamedTuple) && all(_js_runtime_type, fieldtypes(T))))
+# A text, or a part of one that `strip` or `split` gives: a JavaScript string.
+_js_istext(v) = _js_type(v) in (String, SubString{String})
 _js_uniform_tuple(S, T = eltype(S)) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
     _js_runtime_type(T) && all(==(T), fieldtypes(S))
 # A nonempty tuple whose elements all have the number type `T`.
@@ -1189,7 +1211,6 @@ function _js_raises(mod::_JsModule, code::AbstractString)
     for m in eachmatch(r"([\w$.\])]+)\(", code)
         name = m.captures[1]
         startswith(name, "Math.") || startswith(name, "Number.") || name in ("Number", "Object.is") ||
-            endswith(name, r"\.(includes|startsWith|endsWith)") ||
             name in mod.total || (startswith(name, "_rk_") && _js_total_runtime(Symbol(name))) || return true
     end
     occursin("throw ", code)
@@ -2443,8 +2464,6 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     v === nothing || return v
     v = _js_complex_call(ir, f, args, T)
     v === nothing || return v
-    v = _js_text_call(ir, f, args, T)
-    v === nothing || return v
     v = _js_function_call(ir, f, args, T)
     v === nothing || return v
     if f === Core.kwcall && length(args) >= 2 && _js_type(args[1]) <: NamedTuple &&
@@ -2481,8 +2500,6 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     end
     !(f isa Core.Builtin) && any(_js_isirrational, args) && return _js_irrational_call!(ir, f, args)
     !(f isa Core.Builtin) && _js_bool_operands(args) && return _js_bool_call!(ir, f, args)
-    v = _js_checked_operands!(ir, f, args, T)
-    v === nothing || return v
     if f === Core.kwcall && length(args) >= 2 && args[2] isa _JsVal && args[2].static
         types = join((_js_type(a) isa Type ? _js_type(a) : typeof(_js_type(a)) for a in args[3:end]), ", ")
         _js_error(mod, "`", args[2].value, "` with argument types (", types, ") and keywords `",
@@ -2490,26 +2507,6 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     end
     types = join((_js_type(a) isa Type ? _js_type(a) : typeof(_js_type(a)) for a in args), ", ")
     _js_error(mod, "`", f, "` with argument types (", types, ") has no JavaScript translation")
-end
-
-# After `x !== nothing && x > 0 || throw(…)`, Julia's types still say that `x` may be `nothing`. A
-# call that raises for `nothing` in its place reads `x` as the other type, once it is checked.
-function _js_checked_operands!(ir::_JsIR, f, args::Vector{Any}, T)
-    optional(a) = a isa _JsVal && !a.static && a.T isa Union && Nothing <: a.T && _js_runtime_type(Base.nonnothingtype(a.T))
-    raises(k) = Core.Compiler.return_type(f, Tuple{(j == k ? Nothing : _js_argtype(a) for (j, a) in enumerate(args))...}) === Union{}
-    which = findall(optional, args)
-    !isempty(which) && all(raises, which) || return nothing
-    _js_flush!(ir)
-    args = copy(args)
-    for k in which
-        x = _js_simple!(ir, args[k], "x")
-        _js_use!(ir.fn.mod, :JuliaError)
-        called = f === Core.kwcall && args[2] isa _JsVal ? args[2].value : f
-        _js_line!(ir.fn, "if (" * x.code * " === null) throw new JuliaError(\"MethodError\", " *
-                         _js_string_literal(string("no method of `", called, "` takes `nothing`")) * ");")
-        args[k] = _JsVal(x.code, Base.nonnothingtype(x.T), false, nothing, true, x.prec, x.ref, x.bigint, x.param)
-    end
-    _js_call!(ir, f, args, T)
 end
 
 # An irrational constant (`π`, `ℯ`, `IrrationalConstants.log2π`) is a value
@@ -2868,7 +2865,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
         t = _js_type(l)
-        (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_istext_type(t) || _js_isanyvector(l) || _js_isrange(l) ||
+        (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isanyvector(l) || _js_isrange(l) ||
                           t <: Ref)) ||
             _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation (scalars, vectors and ranges are supported)")
     end
@@ -3507,6 +3504,26 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         _js_flush!(ir)
         _js_line!(ir.fn, x.code * ".push(" * _js_runtime(mod, args[2]).code * ");")
         return x
+    elseif f === split && length(args) == 2 && _js_istext(args[1]) && args[2] isa _JsVal && args[2].static &&
+           args[2].value isa Union{String,Char} && args[2].value != ""
+        return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".split(" * _js_string_literal(string(args[2].value)) * ")", T; pure = false)
+    elseif f === strip && length(args) == 1 && _js_istext(args[1])
+        return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".trim()", T)
+    elseif f === isempty && length(args) == 1 && _js_istext(args[1])
+        return _js_infix(ir, "===", _JS_EQ, args[1], _js_static(""), Bool)
+    elseif f in (occursin, startswith) && length(args) == 2 && all(_js_istext, args)
+        text, part = f === occursin ? (args[2], args[1]) : args
+        return _js_rt(_js_code(mod, text, _JS_ATOM) * (f === occursin ? ".includes(" : ".startsWith(") *
+                      _js_runtime(mod, part).code * ")", Bool)
+    elseif f in (parse, tryparse) && length(args) == 2 && args[1] isa _JsVal && args[1].static &&
+           args[1].value === Float64 && _js_istext(args[2])
+        return _js_fcall(ir, _js_use!(mod, f === parse ? :_rk_parse : :_rk_tryparse), Any[args[2]], T)
+    elseif f === Core.kwcall && length(args) == 3 && args[2] isa _JsVal && args[2].static && args[2].value === round &&
+           _js_type(args[1]) <: Union{NamedTuple{(:digits,),Tuple{Int64}},NamedTuple{(:sigdigits,),Tuple{Int64}}} &&
+           _js_isnumber(args[3])
+        k = only(fieldnames(_js_type(args[1])))
+        n = _js_function_call(ir, Core.getfield, Any[args[1], _js_static(k)], Int64)
+        return _js_fcall(ir, _js_use!(mod, Symbol(:_rk_round_, k)), Any[args[3], n], T)
     elseif f === throw && length(args) == 1
         return _js_rt("throw " * _js_runtime(mod, args[1]).code, Union{}; pure = false)
     elseif f === error && all(a -> a isa _JsVal, args)
@@ -3841,8 +3858,6 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_boolean(" * _js_string_literal(name) * ", " * name * ");", :_rk_boolean
     elseif T === String
         "_rk_text(" * _js_string_literal(name) * ", " * name * ");", :_rk_text
-    elseif T === Vector{String}
-        "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"string\");", :_rk_vector
     elseif _js_iscomplex_type(T)
         "_rk_complex(" * _js_string_literal(name) * ", " * name * ");", :_rk_complex
     elseif T === Vector{ComplexF64}
@@ -3856,7 +3871,7 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"" * el * "\"" *
             (depth > 1 ? ", " * string(E === Int64) * ", " * string(depth) : E === Int64 ? ", true" : "") * ");", :_rk_vector
     else
-        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool, String, ComplexF64, nested vectors of the first three, a Vector{String} or a Vector{ComplexF64}"))
+        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool, String, ComplexF64, nested vectors of the first three or a Vector{ComplexF64}"))
     end
 end
 
@@ -4208,7 +4223,7 @@ end
 # A value bound at preparation (`prepare(...; bound)`, an RKPPL binding's
 # data): numerical values stay in module storage, like the arrays. They are
 # runtime operands of the executable body, not specialization parameters.
-function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,String,UnitRange{Int64},Base.OneTo{Int64}}, hint)
+function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,UnitRange{Int64},Base.OneTo{Int64}}, hint)
     name = _js_module_name!(mod, "_rk_bound_", hint)
     if x isa Int64 && !(-(Int64(1) << 53) <= x <= (Int64(1) << 53))
         push!(mod.defs, "const " * name * " = " * string(x) * "n;")
@@ -4682,15 +4697,10 @@ number, `==`, `!=`, integer and real powers, `inv`, `real`, `imag`, `conj`,
 `abs`, `abs2`, `cis`, `complex`/`Complex`/`ComplexF64`, `zero`/`one`, the
 constant `im`, vectors from `zeros`/`ones`/`fill`/`similar`/
 `Vector{ComplexF64}(undef, n)`, and their reads, writes and broadcasts.
-A `String` is a JavaScript string, as a value, an input or output, a
-`Vector{String}` and bound data (`src/js_text.jl`). Of a text, `split` (by a
-text, a character, several characters or spaces, with `limit` and `keepempty`),
-`strip`, `lstrip`, `rstrip`, `occursin`, `contains`, `startswith`, `endswith`,
-`isempty`, `length`, `==` and `repr` translate, and `parse` and `tryparse` of a
-`Float64` or an `Int64` with Julia's refusals and messages. A position in a text,
-a `Regex`, a `Char` known only at run time and the order of two texts do not.
-`round`, `floor`, `ceil` and `trunc` take `digits` or `sigdigits` and compute
-Julia's steps, ties included.
+A `String` is a JavaScript string. `split` at a text or character written in
+the code, `strip`, `isempty`, `occursin`, `startswith`, and `parse` and
+`tryparse` of a `Float64` translate, and so do `round(x; digits)` and
+`round(x; sigdigits)`.
 Division by a complex number and complex elementary functions (`exp`,
 `log`, `sqrt`, ...) raise `JSEmissionError`. With AbstractFFTs loaded,
 `fft`, `ifft` and `bfft` of a real or complex vector, `rfft` of a real one
