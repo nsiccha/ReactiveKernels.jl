@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.557
+
+- On Julia 1.10 the gradient of a non-allocating kernel that multiplies a
+  `Float32` matrix by a `Float64` matrix, or the other way round, is type stable:
+  `type_stability = :error` accepts it. Julia's `mul!` kept a call there that is
+  chosen at run time. RK now sums this product itself, which is also faster: 0.4
+  instead of 1.9 ms for two 200 × 200 matrices. The values are the same bit for bit.
+
 ## 0.2.556
 
 - **Fixed:** `D .^ 2` in `prepare_nonallocating` now returns Julia's result

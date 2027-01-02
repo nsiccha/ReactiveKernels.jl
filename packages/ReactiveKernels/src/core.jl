@@ -1382,6 +1382,19 @@ const _NativeMatmatNumber = Union{Bool,Base.BitInteger64,Float16,Float32,Float64
     _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
 end
 
+# Whether the non-allocating step sums the product itself, with `_native_matmat!`.
+# That includes two BLAS types that differ on Julia 1.10: `*` converts one matrix
+# there and calls BLAS, but the step has no array to convert into, and Base's
+# `mul!` would reach its loop by the dispatch at run time described above.
+@inline _native_mul_step_matmat(A, B) = _native_mul_matmat(A, B)
+@static if VERSION < v"1.11-"
+    @inline function _native_mul_step_matmat(A::AbstractMatrix{TA},
+            B::AbstractMatrix{TB}) where {TA<:LinearAlgebra.BlasReal,TB<:LinearAlgebra.BlasReal}
+        TA !== TB && isconcretetype(TA) && isconcretetype(TB) || return false
+        _native_matmat_operand(A) && _native_matmat_operand(B) && !Base.has_offset_axes(A, B)
+    end
+end
+
 # The side of the square tiles Julia 1.10 sums a product in.
 @inline _native_matmat_block(types...) =
     floor(Int, sqrt(LinearAlgebra.tilebufsize / max(map(sizeof, types)..., 1)))
