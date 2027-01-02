@@ -68,6 +68,26 @@ end
     return (total, second, neighbour)
 end
 
+# The sum of p moves to its plate. The `logsumexp` of r stays and reads stored cells.
+@kernel sum_and_log(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
+                    a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
+    m = a .+ b .* x
+    s = exp(log_s)
+    p = plate(y, m) do yi, mi
+        abs((yi - mi) / s) - log(s)
+    end
+    r = plate(x, m) do xi, mi
+        abs(xi + mi)
+    end
+    q = plate(other, m) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(p)
+    second = logsumexp(r)
+    neighbour = sum(q)
+    return (total, second, neighbour)
+end
+
 # Two different reductions of p become one loop that returns both. It reads stored cells.
 @kernel competing(x::Vector{Float64}, y::Vector{Float64}, other::Vector{Float64},
                   a::Float64, b::Float64, log_s::Float64, sigma::Float64) = begin
@@ -148,20 +168,23 @@ end
             (:both_last, (:total,:neighbour)),
             (:both_last, (:p,:total,:neighbour)),
             (:three_last, (:total,:second,:neighbour)),
+            (:sum_and_log, (:total,:second,:neighbour)),
             (:competing, (:total,:second,:neighbour)))
         spec = getfield(@__MODULE__, name)
         bound = data()
         k = prepare(spec; want, bound)
         rows = prepare(spec; want, bound, bound_statistics = false)
         expected = name === :three_last ? (1500., 500500., -5000.) :
+                   name === :sum_and_log ? (1500., logsumexp(bound.x), -5000.) :
                    name === :competing ? (1500., logsumexp(abs.(bound.y)), -5000.) :
                    (:p in want) ? (abs.(bound.y), 1500., -5000.) : (1500., -5000.)
         @test k(args...) == expected
         @test count(r -> r.op isa RK._LSRegion, k.plan.recipes) == 1
-        array = occursin("_plate_similar_output", string(code_expr(k)))
-        @test array == (:p in want || name === :competing)
+        arrays = count("_plate_similar_output", string(code_expr(k)))
+        stored = :p in want || name in (:competing, :sum_and_log)
+        @test stored ? arrays > 0 : arrays == 0
         # Only a wanted p takes memory, as without the fit.
-        name === :competing || @test call_bytes(k, args) == call_bytes(rows, args)
+        name in (:competing, :sum_and_log) || @test call_bytes(k, args) == call_bytes(rows, args)
         # The outer plan owns the streamed sum immediately after its plate.
         at(name) = findfirst(r -> any(v -> v.name === name, r.outputs), k.plan.recipes)
         name === :competing || @test at(:total) == at(:p) + 1
