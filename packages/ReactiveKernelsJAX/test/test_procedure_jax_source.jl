@@ -74,6 +74,72 @@ const BATCHES = (distinct = ([3, 1, 4], [true, true, false]) =>
     repeated = ([3, 3, 1], [true, true, true]) =>
         ([10.666666666666666 2.0 6.285714285714286 4.0; -0.6666666666666667 0.0 -0.9285714285714286 -1.0], [3, 0, 7, 1]))
 
+# A callee built from an expression has its comprehensions and functions as calls of records. Only
+# a kernel made from that callee splices them, and `jax_source` refused those records there, with
+# "a derivative region's argument count differs from its source plan" or "constructing a generator
+# over this iterator", while the callee alone had its module (snag `jax-procedure-ke-abe4de82`).
+@kernel function halves(x)
+    result = if x >= 0
+        inv(1 + exp(-x))
+    else
+        e = exp(x)
+        e / (1 + e)
+    end
+    return result
+end
+@kernel function halves_graph(x::Float64)
+    control::Float64 = halves(x)
+    slope::Float64 = control * (1 - control)
+    return control, slope
+end
+const halves_rule = scalar_derivative_rule(halves_graph; primal = :control, partials = (; x = :slope), name = :halves_rule)
+@kernel ruled(x) = begin
+    result = halves_rule(x)
+end
+const CELLS = [
+    :rule_by_index => :([ruled(xs[j]) for j in eachindex(xs)]),
+    :rule_by_element => :([ruled(x) for x in xs]),
+    :kernel_by_index => :([halves(xs[j]) for j in eachindex(xs)]),
+    :kernel_by_element => :([halves(x) for x in xs]),
+    :number_by_element => :([2 * x for x in xs]),
+    :captured => :([ruled(x) * s + length(xs) for x in xs]),
+    :nested => :([sum([ruled(x * v) for v in xs]) + x for x in xs]),
+    :mapped => :(map(x -> ruled(x) * s, xs)),
+    :in_an_arm => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs])]
+# The same of a `@kernel`, whose closures are Julia's own. In a procedure's kernel, a part of a branch
+# that holds one was translated as the whole branch. An arm that does not read `s` was refused, with
+# "`s` is not defined in module". A condition had the value of the branch: the module took a number
+# but zero as true, and gave the wrong arm of `branch_number`.
+const BRANCHES = [
+    :branch_arms => :(s > 0 ? [ruled(x) * s for x in xs] : [2 * x for x in xs]),
+    :branch_one_arm => :(s > 0 ? [ruled(x) for x in xs] : xs),
+    :branch_nested => :(s > 1 ? [x * s for x in xs] : s > 0 ? xs .+ s : [halves(x) for x in xs]),
+    :branch_mapped => :(s > 0 ? map(x -> ruled(x) * s, xs) : xs),
+    :branch_condition => :(sum(x * x for x in xs; init = 0.0) > s ? xs .* s : xs)]
+definition(name, body) = :($name(xs::Vector{Float64}, s::Float64) = begin
+    out = $body
+    total = sum(out .* out) + 0.5 * sum(out)
+    return total
+end)
+function spliced(name, callee)
+    (callee, :total), (KernelSpec(Procedure(name; inputs = [:xs => V, :s => Float64], outputs = :total,
+        body = [Call(:total, KernelCallee(callee; want = :total), (:xs, :s))])), :result)
+end
+@kernel branch_number(xs::Vector{Float64}, s::Float64) = begin
+    k = sum(x * x for x in xs; init = 0.0) > 4 * s ? s : 2 * s + 1
+    total = sum(k .* xs) + k
+    return total
+end
+const CALLEES = [[name => KernelSpec(definition(name, body); mod = @__MODULE__) for (name, body) in CELLS];
+                 [name => Core.eval(@__MODULE__, :(@kernel $(definition(name, body)))) for (name, body) in BRANCHES];
+                 [:branch_number => branch_number]]
+@testset "a callee with comprehensions: $part" for (part, data) in (("plain", ()), ("prepared", (:s,)))
+    cases = [(; name = "$name, $form, $(length(xs)) entries, s = $s", kernel, args = (xs, s), have = (:xs, :s), data, want, grad = !isempty(xs))
+             for (name, callee) in CALLEES for (form, (kernel, want)) in zip(("callee", "procedure"), spliced(name, callee))
+             for (xs, s) in (([0.3, -1.2, 2.0], 1.5), ([-0.4], -0.5), (Float64[], 1.5))]
+    rk_jax_test_cases(cases)
+end
+
 @testset "slots of a batch, some of them padding" begin
     start = ([1.0 2.0 3.0 4.0; 0.5 0.0 -0.5 -1.0], [2, 0, 5, 1])
     value = [9.0 20.0 30.0; -2.0 -2.0 -3.0]

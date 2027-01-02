@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.553
+
+- **Added:** `ReactiveKernels.Emission.written_operation(refuse, op, source)`, for packages that
+  translate kernels: the source of an operation as its author wrote it, where its generated body
+  makes a generator or a function. `jax_source` (ReactiveKernelsJAX 0.1.80) and `cpp_source`
+  (ReactiveKernelsCpp 0.1.45) use it for a kernel built from an expression that another kernel calls.
+- **Changed:** `ReactiveKernels.Emission.translates_whole_branch(branch, source)` is also true for a
+  branch with a closure that Julia owns, such as a comprehension in an arm of a `@kernel`. No part of
+  such a branch has a generated body, so a target has to read the source of the whole conditional.
+
 ## 0.2.552
 
 - **Fixed:** a nonallocating method or a launch could silently give the wrong

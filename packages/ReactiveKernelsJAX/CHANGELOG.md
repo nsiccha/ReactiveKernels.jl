@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.80
+
+- **Fixed:** `jax_source` refused the kernel of a `Procedure` that calls a kernel built from an
+  expression, `KernelSpec(expr)`, with a comprehension in it, such as `[f(x) for x in xs]`. The
+  message was "constructing a generator over this iterator", or "a derivative region's argument
+  count differs from its source plan" if `f` has a derivative rule. The called kernel alone had its
+  module. Both now do. Needs ReactiveKernels 0.2.553.
+- **Wrong value:** in a `@kernel` that a `Procedure` calls, a branch whose condition has a comprehension
+  or a generator, such as `sum(x * x for x in w; init = 0.0) > a ? b : c`, could take the wrong arm. The
+  module had the whole branch in the place of its condition. Where the branch gives a number, every number
+  but zero counted as true. Where it gives an array, the module raised "Pred must be a scalar". Print the
+  modules of such procedures again with `jax_source`. The module of the called kernel alone was right.
+- **Fixed:** `jax_source` refused the kernel of a `Procedure` that calls a `@kernel` with a comprehension in
+  an arm that does not read every argument of its branch, such as
+  `a > 0 ? [a * x for x in w] : [x for x in w]`. The message was "`a` is not defined in module `Main`".
+
 ## 0.1.79
 
 - **Fixed:** on Julia 1.10, loading a package that defines `isequal` for its own type and a

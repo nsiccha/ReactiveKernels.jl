@@ -9,7 +9,7 @@ changelog. The targets still read private structures of the core besides (the
 plan, its recipes and operations); those are not declared.
 
 - The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
-  [`written_generators`](@ref), [`translates_whole_branch`](@ref),
+  [`written_operation`](@ref), [`written_generators`](@ref), [`translates_whole_branch`](@ref),
   [`captured_values`](@ref), [`record_module`](@ref), [`has_recorded_source`](@ref).
 - Data represented by fields: [`is_record_type`](@ref).
 - Reading expressions: [`desugar_do`](@ref), [`call_order`](@ref), [`dotted_keywords`](@ref),
@@ -35,13 +35,13 @@ module Emission
 
 import RuntimeGeneratedFunctions
 import ..ReactiveKernels
-import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
+import ..ReactiveKernels: _KernelSource, _KernelSourceOp, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
     _broadcast_operator_callee, _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
     _symbol_dict, _symbol_haskey, _tuple, _vector, _zip, _only_reads_a_name
 
-export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
+export operation_body, recorded_lambda, written_operation, written_generators, translates_whole_branch, captured_values, record_module,
     is_record_type, has_recorded_source,
     desugar_do, call_order, dotted_keywords, written_comparisons, without_line_numbers,
     splice_static_parameters, binder_names!, symbols_read!,
@@ -279,14 +279,16 @@ end
 """
     translates_whole_branch(branch, source) -> Bool
 
-Whether a target reads the companion of the whole conditional instead of one
-arm at a time. A branch retains one source for the whole conditional; the
-companion of that same expression keeps each arm lazy.
+Whether a target reads the whole conditional instead of one arm at a time.
+`source` is the recipe source, which a branch retains for the whole conditional
+only; that expression keeps each arm lazy. An arm that holds a generator, or a
+closure that Julia owns (a comprehension or a local function of a `@kernel`), is
+written nowhere else: in the latter case no part has a generated body.
 """
 Base.@nospecializeinfer function translates_whole_branch(@nospecialize(b::_KernelBranch), source)
-    _has_generator(source) || return false
     call = getfield(b, :call)
-    call isa _KernelSource && getfield(call, :companion) !== nothing
+    source isa Expr && call isa _KernelSource || return false
+    getfield(call, :companion) === nothing || _has_generator(source)
 end
 
 """
@@ -308,6 +310,41 @@ function recorded_lambda(@nospecialize(refuse), args)
     lambda = Expr(:->, Expr(:tuple, params...), body)
     lambda, captures, record_module(record)
 end
+
+"""
+    written_operation(refuse, op, source) -> Union{Nothing,Tuple}
+
+The source operation `op` as its author wrote it, `(parameters, body, captures, module)`,
+where its generated body makes a function of its own. `source` is the recipe source
+that `op` was compiled from. `nothing` for any other operation, whose generated body
+([`operation_body`](@ref)) a target reads.
+
+A definition supplied as an expression (`KernelSpec(expr)`, a `Procedures.Procedure`'s
+callee among them) is built without Julia's closure lowering. In its generated body
+`[f(x) for x in xs]` is `collect(Base.Generator(record, xs))` and `x -> f(x)` a source
+record, whose own body holds execution copies of the kernels and derivative rules it
+calls. Those have no plan to translate. The recipe source has the written form and the
+objects themselves, and a target lowers it as it does the same step of a `@kernel`,
+whose closures Julia owns. `refuse` as in [`operation_body`](@ref).
+"""
+Base.@nospecializeinfer function written_operation(@nospecialize(refuse), @nospecialize(op::_KernelSourceOp), source)
+    source isa Expr || return nothing
+    f = getfield(op, :f)
+    # The source of a branch, a split or a reduction is that of the whole computation.
+    f isa Union{_KernelSplit,_KernelReduction,_KernelBranch} && (f = getfield(f, :call))
+    f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
+    params, body, _ = operation_body(refuse, f)
+    makes_function(body) || return nothing
+    spelled = Set{Symbol}()
+    _source_symbols!(spelled, source)
+    (Symbol[_spelled_parameter_name(p, spelled) for p in params], source, getfield(f, :captures),
+     _kernel_endpoint_source_module(op))
+end
+
+# Whether a generated body makes a generator or a source record (`_constructor_lift`).
+makes_function(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :meta)) &&
+    (ex.head === :call && (ex.args[1] == GlobalRef(Base, :Generator) || ex.args[1] == GlobalRef(ReactiveKernels, :_KernelSource)) ||
+     any(makes_function, ex.args))
 
 """
     written_generators(refuse, body, mod) -> body

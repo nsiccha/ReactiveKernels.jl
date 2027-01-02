@@ -164,6 +164,37 @@ end
         call = :($(GlobalRef(Base, :Generator))(g, x))
         @test written_generators(refuse, call, @__MODULE__) == call
     end
+    @testset "the written source of an operation that makes a function" begin
+        kernel(body) = KernelSpec(:(made(x::Vector{Float64}, a::Float64) = begin y = $body end); mod = @__MODULE__, bindings = (; f = abs2))
+        for body in (:([a * f(v) for v in x]), :(map(v -> f(v) + a, x)), :(a > 0 ? [f(v) for v in x] : x))
+            r = only(plan(kernel(body); have = (:x, :a), want = :y).recipes)
+            names, source, captures, mod = written_operation(refuse, r.op, r.source)
+            @test source === r.source
+            @test issetequal(names, (:x, :a)) && length(names) == length(r.inputs)
+            @test captures.f === abs2 && mod === @__MODULE__
+            # Without the recipe's source there is only the generated body.
+            @test written_operation(refuse, r.op, nothing) === nothing
+        end
+        r = only(plan(kernel(:(f(a) .* x)); have = (:x, :a), want = :y).recipes)
+        @test written_operation(refuse, r.op, r.source) === nothing
+    end
+    @testset "a branch is read as a whole where a part is a closure" begin
+        branch(body, build) = only(plan(build(:(chosen(x::Vector{Float64}, a::Float64) = begin y = $body end));
+            have = (:x, :a), want = :y).recipes)
+        authored(def) = Core.eval(@__MODULE__, :(@kernel $def))
+        built(def) = KernelSpec(def; mod = @__MODULE__)
+        whole(r, source = r.source) = translates_whole_branch(r.op.f, source)
+        for build in (authored, built)
+            @test whole(branch(:(a > 0 ? [v * a for v in x] : x), build))
+            @test !whole(branch(:(a > 0 ? x .* a : x), build))
+        end
+        # A function of a `@kernel` is Julia's own. One in an expression has its record in the arm.
+        r = branch(:(a > 0 ? map(v -> v * a, x) : x), authored)
+        @test whole(r)
+        @test !whole(r, nothing)
+        names, source, captures = operation_body(refuse, r.op.f.call, r.source)
+        @test source === r.source && issetequal(names, (:x, :a)) && isempty(captures)
+    end
     @testset "stable rewrites ask the target" begin
         p = plan(shifted; have = (:x, :a), want = :y)
         x = p.have[1]

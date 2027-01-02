@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.45
+
+- **Fixed:** `cpp_source` refused a kernel built from an expression, `KernelSpec(expr)`, that calls a
+  kernel `f` with a derivative rule in a function, such as `map(x -> f(x), xs)` or
+  `sum(x -> f(x), xs)`. The message was "a derivative region's argument count differs from its
+  source plan". Such a function is now read from the source of its step, as a comprehension is since
+  0.1.9. Needs ReactiveKernels 0.2.553.
+- **Fixed:** `cpp_source` refused the kernel of a `Procedure` that calls a `@kernel` with a comprehension
+  or a function in an arm or the condition of a branch, such as `a > 0 ? [a * x for x in w] : w`.
+  The message was "an embedded operation whose source Julia owns … has no generated body, and no
+  recipe source reached it". The called kernel alone had its C++.
+
 ## 0.1.44
 
 - On single-threaded wasm32 WASI builds without atomics, the C shim from
