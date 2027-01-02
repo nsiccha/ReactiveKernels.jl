@@ -25,14 +25,14 @@ are recorded in the git history only.
 ## 0.2.563
 
 - **Changed:** a `sum` over a `plate` with repeated bound rows multiplies each
-  distinct cell by its number of rows whatever the cell's type. Since 0.2.470 a
+  distinct cell by its number of rows whatever the cell's type. Since 0.2.476 a
   plate whose cells have different number types was added up in the original row
-  order instead. Its total can now have a wider type, and it is wrong where the
+  order instead. Its total can now have a wider type, and a wrong value where the
   cells mix small unsigned integers with negative ones. Return one number type
   from such a cell.
 - **Changed:** grouping repeated bound rows no longer looks for an author's own
   `Base.Broadcast.broadcasted` method. One that returns a lazy broadcast with its
-  rows in another order gives a wrong total. One that returns an array is still
+  rows in another order can give a wrong total. One that returns an array is still
   left alone.
 
 ## 0.2.562

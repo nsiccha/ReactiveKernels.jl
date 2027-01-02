@@ -19,7 +19,9 @@
 # gather shares its read across each stretch of consecutive representatives
 # with one key. Rows are never moved to create runs (measurements at
 # `_cell_gather_schedule`).
-# The reduction preserves the original values up to summation roundoff.
+# For floating-point cells of one type the total is the original one up to
+# summation roundoff. The products of a cell that mixes integer types can
+# widen the total, or wrap where small unsigned and negative integers meet.
 # Pointwise readers elsewhere retain their original binding.
 #
 # Row counts, representative rows and run boundaries are bound constants.
