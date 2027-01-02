@@ -576,7 +576,12 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         message = repr(_JAX_BROADCAST_MISMATCH)
         # Rows of equal lengths are read as they are stored.
         equal = several ? _jax_equal_lengths_proof(ctx, lengths) : nothing
-        equal === nothing || (stretch = ", not " * equal * ")")
+        if equal !== nothing
+            stretch = ", not " * equal * ")"
+            # A scan can reuse its own schedule for this table only when
+            # its sequence is one of these rows and none had to stretch.
+            plate && (ctx.mod.helper_names[(:plate_lengths, ctx.scope, extent)] = (lengths, equal))
+        end
         _jax_check_once!(ctx, extent, message) do
             valid = join(("(($n == $extent) | ($n == 1))" for n in lengths), " & ")
             _jax_check_lengths!(ctx, valid, _jax_broadcast_proof(ctx, lengths), message)
