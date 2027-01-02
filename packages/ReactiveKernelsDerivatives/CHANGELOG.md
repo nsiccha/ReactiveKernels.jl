@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.29
+
+- `gradient_kernel` refuses a kernel in which Julia's own code calls a `convert` of yours that
+  writes into the data, also where the type stands inside another: `Mine[y]`, `collect(Mine, [y])`,
+  `convert(Vector{Mine}, [y])`, `Some{Mine}(y)`, `Pair{Int,Mine}(1, y)` and tuples of it. Before,
+  the slopes were wrong there, without an error. Such a `convert` breaks the rule that a function
+  must not write into what it is given. One that only reads or wraps the array is taken there. It
+  may still be refused in `convert.(Mine, [y])` and `map(Base.Fix1(convert, Mine), [y])`, and where
+  Julia's `convert` calls your constructor.
+- A conversion to a union with a type of yours, such as `convert(Union{Nothing,Mine}, y)`, is
+  taken if your `convert` only reads. Before, every such conversion was refused.
+
 ## 0.1.28
 
 - With `mean = a .+ b .* x` read by one plate whose cells have a branch, as in the

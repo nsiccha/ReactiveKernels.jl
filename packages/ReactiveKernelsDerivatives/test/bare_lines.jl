@@ -652,6 +652,78 @@ end
     @test why(Union{Type{Kept},Type{Other}}) !== nothing
     @test why(Union{Type{Float64},Type{Float32}}) === nothing
 end
+# Julia's code converts what it puts into a list, a tuple or a pair of a given type. By the author's `convert`, which writes, the slopes were [14.0, 4.0].
+# One that only wraps the array is right, and is taken.
+module ConvertsWhatItHolds
+using ReactiveKernels
+const V = Vector{Float64}
+for T in (:Writes, :Reads)
+    @eval struct $T
+        v::V
+    end
+    of_a_dict = Symbol(T, :ADict)
+    @eval struct $of_a_dict <: AbstractDict{Int,V}
+        d::Dict{Int,V}
+        $of_a_dict(d::Dict{Int,V}) = $(T === :Writes ? :((d[1][1] = 7.0; new(d))) : :(new(d)))
+    end
+    @eval Base.length(x::$of_a_dict) = length(x.d)
+    @eval Base.getindex(x::$of_a_dict, k::Int) = x.d[k]
+end
+Base.convert(::Type{Writes}, y::V) = (y[1] = 7.0; Writes(y))
+Base.convert(::Type{Reads}, y::V) = Reads(y)
+struct Other
+    v::V
+end
+Base.convert(::Type{Other}, y::V) = Other(y)
+const FORMS = [:in_a_list => T -> :($T[y][1].v[2]), :collected => T -> :(collect($T, [y])[1].v[2]), :a_list_converted => T -> :(convert(Vector{$T}, [y])[1].v[2]),
+    :a_list_made => T -> :(Vector{$T}([y])[1].v[2]), :or_nothing_in_a_list => T -> :(convert(Vector{Union{Nothing,$T}}, [y])[1].v[2]),
+    :or_nothing => T -> :(convert(Union{Nothing,$T}, y).v[2]), :one_of_two => T -> :((S = y[1] > 0 ? $T : Other; S[y][1].v[2])), :in_some => T -> :(Some{$T}(y).value.v[2]),
+    :in_a_pair => T -> :(Pair{Int,$T}(1, y).second.v[2]), :in_a_tuple => T -> :(convert(Tuple{$T}, (y,))[1].v[2]), :in_a_named_tuple => T -> :(NamedTuple{(:a,),Tuple{$T}}((y,)).a.v[2]),
+    :by_a_dot => T -> :(convert.($T, [y])[1].v[2]), :by_a_held_function => T -> :(map(Base.Fix1(convert, $T), [y])[1].v[2]),
+    :by_the_constructor => T -> :(convert($(Symbol(T, :ADict)), Dict(1 => y))[1][2])]
+# What these hand to the conversion is not known to the gradient, so it refuses also the one that only wraps.
+const REFUSED = (:by_a_dot, :by_a_held_function, :by_the_constructor)
+for (form, text) in FORMS, T in (:Writes, :Reads)
+    helper = Symbol(form, :_, T)
+    @eval $helper(y) = $(text(T))
+    @eval @kernel $(Symbol(:k_, helper))(q::V, y::V) = begin; s = sum(q .* y); c = $helper(y); lp::Float64 = s * c; end
+end
+@kernel line_Writes(q::V, y::V) = begin; s = sum(q .* y); l = Writes[y]; lp::Float64 = s * l[1].v[2]; end
+@kernel line_Reads(q::V, y::V) = begin; s = sum(q .* y); l = Reads[y]; lp::Float64 = s * l[1].v[2]; end
+end
+# Julia 1.14 has other types for types than the versions before. Where they are not seen, the slopes are wrong there again.
+@testset "the types that a call may convert to, asked by the type of the type, $asked" for asked in (Core.Typeof, T -> Type{T})
+    (; Writes, Other) = ConvertsWhatItHolds
+    makes(T) = ReactiveKernelsDerivatives.types_to_make(asked(T))
+    for T in (Writes, Vector{Writes}, Union{Nothing,Writes}, Some{Writes}, Pair{Int,Writes}, Tuple{Writes}, NamedTuple{(:a,),Tuple{Writes}})
+        @test Writes in makes(T)
+    end
+    @test issubset((Writes, Other), ReactiveKernelsDerivatives.types_to_make(Union{asked(Writes),asked(Other)}))
+    @test isempty(ReactiveKernelsDerivatives.types_to_make(Vector{Float64}))
+end
+@testset "a conversion by the author's own method is refused where it writes into the data: $form" for form in [first.(ConvertsWhatItHolds.FORMS); :line]
+    kernel(T) = getglobal(ConvertsWhatItHolds, form === :line ? Symbol(:line_, T) : Symbol(:k_, form, :_, T))
+    outcome(T) = try gradient(kernel(T), [0.25, 0.75], [1.0, 2.0]) catch e; e isa GradientError ? :refused : rethrow() end
+    @test outcome(:Writes) === :refused
+    form in ConvertsWhatItHolds.REFUSED ? (@test outcome(:Reads) in (:refused, (3.5, [2.0, 4.0]))) : @test outcome(:Reads) == (3.5, [2.0, 4.0])
+end
+# An operand of an open type may be an array of any package that is loaded, and such a package may convert its own by writing. Nothing in these kernels
+# names one. They stand in a module of their own at the top: under `Main` the other types of this file would count as theirs.
+const OpenOperands = Core.eval(Base.__toplevel__, Expr(:module, true, :BareLinesWithOpenOperands, quote
+    using ReactiveKernels
+    const V = Vector{Float64}
+    of_a_vector(y) = convert(V, Base.inferencebarrier(y)::AbstractVector{Float64})[2]::Float64
+    of_anything(y) = convert(V, Base.inferencebarrier(y))[2]::Float64
+    @kernel a_vector(q::V, y::V) = begin; s = sum(q .* y); c = of_a_vector(y); lp::Float64 = s * c; end
+    @kernel anything(q::V, y::V) = begin; s = sum(q .* y); c = of_anything(y); lp::Float64 = s * c; end
+end))
+@testset "a conversion that another package has for its own arrays, and that writes: $name" for name in (:a_vector, :anything)
+    writes = convert => :(Base.convert(::Type{Vector{Float64}}, x::$(P.Theirs){Float64}) = (x.v[1] = 7.0; x.v))
+    asked() = try gradient(getglobal(OpenOperands, name), [0.25, 0.75], [1.0, 2.0]) catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end
+    alone = asked()
+    @test beside(asked, EXTENDS_IT, writes) == alone
+    @test alone == (3.5, [2.0, 4.0])
+end
 # `x in v` calls the author's `==`, which writes into `x`. With entries of the type `Union{A{T},B{T}} where T` the slopes were half of the right ones, without an error.
 # Such an `==` breaks the rule for authors, as the `convert` above does. The gradient refuses it where it sees it.
 module HoldsAUnion

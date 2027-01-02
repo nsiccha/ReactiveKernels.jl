@@ -125,10 +125,6 @@ function own_data_in(T, found = Any[])
     foreach(k -> k == called || own_data_in(named.parameters[k], found), eachindex(named.parameters))
     found
 end
-# Julia's own `convert(Union{Nothing,Mine}, x)` goes on to the author's `convert(Mine, x)`. So do `Union{Nothing,Mine}[x]` and a variable declared so.
-# So does `convert(T, x)` where `T` is one of two types. The type of such a `T` is `Union{Type{Mine},Type{Other}}`.
-names_an_own_union(T) = T isa Union ? any(P -> P <: Type && any(N -> !isempty(own_data_in(N)), parameters_of(Base.unwrap_unionall(P))), Base.uniontypes(T)) :
-    Base.isType(T) && Base.unwrap_unionall(named_type(T)) isa Union && is_read(T)
 # Nothing can be written into such an array or through it, and Julia's code hands it alone to
 # the methods that read it.
 is_without_memory(T) = T <: AbstractArray && !can_be_written(T)
@@ -1019,6 +1015,56 @@ function makes_veiled(types, given, veiled, asked)
         last(code_writes(method.method, Tuple{types...}, given, veiled, asked))
 end
 
+"""
+The types to which Julia's code may convert what it is given where an operand has the type `T`: for
+`Type{Vector{Mine}}` that one and `Mine`, for `Type{Union{Nothing,Mine}}` also each part. So
+`Mine[x]`, `collect(Mine, xs)`, `Some{Mine}(x)` and `convert(Tuple{Mine}, (x,))` come to the author's
+`convert(Mine, x)`. `Type` stands for one that is not known.
+"""
+function types_to_make(T)
+    found = Any[]
+    function add!(N)
+        N isa TypeVar && return add!(N.ub)
+        N isa Core.TypeofVararg && return isdefined(N, :T) && add!(N.T)
+        N isa Type && N !== Union{} && N !== Any && !any(X -> X == N, found) || return
+        push!(found, N)
+        named = Base.unwrap_unionall(N)
+        inside = named isa Union ? Any[named.a, named.b] : named isa DataType && !(named <: Type) ? collect(Any, named.parameters) : ()
+        foreach(P -> add!(P isa Type ? Base.rewrap_unionall(P, N) : P), inside)
+    end
+    for M in named_in(T)
+        named = Base.unwrap_unionall(M)
+        # From Julia 1.14 on `Type{Mine}` is no `DataType`. `DataType` itself names no type.
+        made = Base.isType(named) ? named_type(named) : named isa DataType && named <: Type ? Any : continue
+        made isa TypeVar && (made = made.ub)
+        made === Any ? push!(found, Type) : add!(made isa Type ? Base.rewrap_unionall(made, M) : made)
+    end
+    found
+end
+"""
+The type among the `types_to_make` of `T` to which the author's own method converts one of the
+operands `given`, or what one holds, and writes into it, or `nothing`. Julia's `convert` to an array
+or to a number calls the constructor, so one of the author's for that is asked too. A conversion
+that only wraps the array is no reason to refuse the call.
+"""
+function converts_by_writing(T, types, given, asked)
+    makes = types_to_make(T)
+    isempty(makes) && return nothing
+    handed = unique!(Any[X for (Y, g) in zip(types, given) if g for X in named_in(Y) if can_be_written(X) && !(X <: Function)])
+    found(sig) = something(Base._methods_by_ftype(sig, -1, Base.get_world_counter()), ())
+    # An operand whose type is open may be an array of any package that is loaded. Where the type to make is one of Julia's, or not known, only the
+    # methods in the author's modules count. Reading another one would also add its package to these.
+    own(m, N) = !by_convention(m.method.module) && (haskey(asked.from, Base.moduleroot(m.method.module)) || any(is_read, named_in(N)))
+    writes(m, n) = first(code_writes(m.method, m.spec_types, Bool[falses(n - 1); true], falses(n), asked))
+    for N in makes, X in handed
+        of = N === Type ? Type : Type{N}
+        ways = found(Tuple{typeof(convert),of,X})
+        any(m -> own(m, N) && writes(m, 3), ways) && return N
+        N !== Type && !(X <: N) && any(m -> by_convention(m.method.module), ways) || continue
+        any(m -> own(m, N) && writes(m, 2), found(Tuple{of,X})) && return N
+    end
+end
+
 a_type(T) = string(first(string(T)) in "AEIOU" ? "an `" : "a `", T, "`")
 name_of(f, types) = f === nothing ? types[1] : f isa Function ? nameof(f) : f
 function julias_writes(f, types, given, veiled, T, asked)
@@ -1058,7 +1104,8 @@ function julias_writes(f, types, given, veiled, T, asked)
     # and data that a helper reads from a constant often stands in such a place.
     if !calls_nothing_own(f, types, veiled .& given) && !meets_entries(f, types, given)
         for k in looked_at
-            names_an_own_union(types[k]) && return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a union with a type of yours, whose `convert` may write into it")
+            N = converts_by_writing(types[k], types, given, asked)
+            N === nothing || return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside the type `", N, "`, and your conversion to it may write into that array")
             for N in own_data_in(types[k])
                 return not_known(asked, " hands `", name_of(f, types), "` an array it is given beside a `", nameof(Base.unwrap_unionall(N)),
                     "`, whose methods may write into it")
