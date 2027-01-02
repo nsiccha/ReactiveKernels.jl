@@ -1,11 +1,15 @@
 module ReactiveKernelsBDFExt
 
 import ReactiveKernels: rk_ode_bdf_tol, _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller
+    _native_ode_controller, _native_ode_checks_start
 using OrdinaryDiffEqBDF: FBDF
 
 # The landed BDF bridge ends a step at every output, as qualified against Stan.
 _native_ode_steps_to_outputs(::FBDF) = true
+
+# FBDF predicts in its first step that the state stays, and estimates the error from the
+# distance to that.
+_native_ode_checks_start(::FBDF) = false
 
 # FBDF keeps the solver's default controller (`nothing`). That default threads
 # FBDF's own `qmax`, `qsteady_min` and `qsteady_max` fields (`qmax = 10`), which an

@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.547
+
+- `rk_ode_bdf_tol` no longer loses what happens in the solver's first step. Where the
+  right-hand side is not zero at the start, but is at the end of that step for the
+  start state, a step of any length counted as exact, with the state where it was.
+  So an infusion from the start time could be lost that ended before the first output,
+  as in `y' = t < 1 ? 1 : 0` from `y(0) = 5`: the value at `t = 2` was 5 and is now 6.
+  Such a solve now starts again with a short step. All other solves are the same. An
+  infusion that starts later, while no state changes, can still be stepped over: put
+  an output into it.
+- Gradients of `rk_ode_rk45_tol` and `rk_ode_bdf_tol` return the right slope in an
+  output time between the start and the last output where the right-hand side has
+  another value at that one time than beside it, as a wrong number filled in for
+  `0/0`. The slope was that number, without an error. At a jump the value that the
+  right-hand side has there stays.
+- Where it has no value at such an output, but bends there like `sqrt(abs(t - c))`,
+  the slope is now the limit from both sides instead of `NaN`.
+
 ## 0.2.546
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
