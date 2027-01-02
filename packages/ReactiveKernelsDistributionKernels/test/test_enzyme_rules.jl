@@ -90,9 +90,9 @@ end
 end
 
 # `logrising(a, m) = loggamma(a + m) - loggamma(a)`, the log rising factorial.
-# Whole counts through 64 take the product path (value and `d/da` from one
+# Whole counts through 32 take the product path (value and `d/da` from one
 # pass) or, at a shape beyond its range, a two-term series; longer and
-# fractional counts at shapes of at least 256 the differenced Stirling
+# fractional counts at shapes of at least 11 the differenced Stirling
 # expansion; every other input the loggamma/digamma difference. BigFloat is
 # the oracle.
 _logrising_ref(a, m) = Float64(SpecialFunctions.loggamma(big(a) + m) -

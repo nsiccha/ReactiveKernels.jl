@@ -60,6 +60,33 @@ end
     end
 end
 
+# The series starts at a shape of 11 in Float64 and 8 in Float32. The difference of the
+# two log-gammas loses the increment of a small count there: at a = 200 and m = 2^-24 it
+# is 5.8e-7 off.
+@testset "a small count keeps its increment from the first shape of the series on" begin
+    for T in (Float64, Float32), a in T[8, 8.5, prevfloat(T(11)), 11, 11.5, 33.25, 200, prevfloat(T(256)), 256, 300],
+            size in (2.0^-40, 2.0^-24, 1e-5, 1e-2, 0.24), sign in (-1, 1)
+        m = T(sign * size)
+        reaches = min(a, a + m) >= (T === Float64 ? 11 : 8)
+        @test ReactiveKernels._logrising_stirling_domain(a, m) === reaches
+        reaches || continue
+        value, slope = @inferred shape_cut(a, m)
+        expected, expected_slope = reference(a, m)
+        @test value === rising(a, m)
+        @test value ≈ expected rtol = 4eps(T)
+        @test slope ≈ expected_slope rtol = 4eps(T)
+    end
+    # The written difference in a kernel, at a shape of 64 bits.
+    step = ReactiveKernels._rk_gamma_increment
+    f = SpecialFunctions.loggamma
+    for (a, m) in ((200.0, 2.0^-24), (33.25, -1e-9)), count_first in (false, true)
+        expected = reference(a, m)[1]
+        @test step(f, a, m, count_first, false) ≈ expected rtol = 4eps()
+        @test step(f, a, m, count_first, true) ≈ -expected rtol = 4eps()
+        @test !isapprox(f(a + m) - f(a), expected; rtol = 1e-9)
+    end
+end
+
 @testset "integer observations with ordinary continuous reverse AD" begin
     for (a, m) in ((2.5, 0), (2.5, 17), (2.5, 65), (256.0, 65), (1e12, 33))
         reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(rising),
@@ -69,7 +96,8 @@ end
     end
     # Also differentiate the value recipe itself on its product and Stirling
     # paths, independently of the callable's generated derivative adapter.
-    for (a, m) in ((2.5, 0), (2.5, 17), (256.0, 65), (1e12, 33))
+    for (a, m) in ((2.5, 0), (2.5, 17), (256.0, 65), (1e12, 33),
+            (40.0, 65), (40.0, 0.125))
         reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal,
             Enzyme.Const(ReactiveKernels._logrising_value), Enzyme.Active,
             Enzyme.Active(a), Enzyme.Const(m))
@@ -152,7 +180,7 @@ end
     # The plain difference is what loses it.
     @test !isapprox(f(1e16 + 40.5) - f(1e16), reference(1e16, 40.5)[1]; rtol = 1e-2)
     # Below the expansion's first shape the plain difference stands, and it is accurate there.
-    for a in (0.7, 2.5, 240.0), m in (32.5, 40.5, 1000.75)
+    for a in (0.7, 2.5, 10.5), m in (32.5, 40.5, 1000.75)
         @test step(f, a, m, false, false) === f(a + m) - f(a)
         @test step(f, a, m, true, false) === f(m + a) - f(a)
         @test step(f, a, m, false, true) === f(a) - f(a + m)
@@ -197,9 +225,9 @@ end
         @test dm ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
     end
     @test !isapprox(f(1e16 - 40.5) - f(1e16), reference(1e16, -40.5)[1]; rtol = 1e-2)
-    # Where a + m is below 256 or below half the shape the plain difference stands,
-    # and it is accurate there.
-    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (300.0, -44.5), (2.5, -1), (240.0, -3.5))
+    # Where a + m is below half the shape the plain difference stands, and it is
+    # accurate there.
+    for (a, m) in ((600.0, -400.0), (1000.0, -600.0), (20.0, -10.5), (2.5, -1))
         @test rising(a, m) === f(a + m) - f(a)
         @test step(f, a, m, false, false) === f(a + m) - f(a)
         @test rising(a, m) ≈ reference(a, m)[1] rtol = 2e-13
@@ -211,10 +239,10 @@ end
         @test !ReactiveKernels._logrising_stirling_domain(a, m)
         @test da ≈ reference(a, m)[2] rtol = 2e-13
     end
-    # A count above zero answers as before the change of the domain.
-    for a in (0.7, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
-        before = (a >= 256) & isfinite(a) & (m >= 0) & isfinite(zero(a) + m)
-        @test ReactiveKernels._logrising_stirling_domain(a, m) === before
+    # A count from zero on: every finite one from a shape of 11 on, and none below.
+    for a in (0.7, 7.0, prevfloat(11.0), 11.0, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
+        expected = isfinite(m) & (a >= 11)
+        @test ReactiveKernels._logrising_stirling_domain(a, m) === expected
     end
     @test !ReactiveKernels._logrising_stirling_domain(1e6, -Inf)
     @test !ReactiveKernels._logrising_stirling_domain(Inf, -1.0)
