@@ -202,8 +202,9 @@ _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce &
 # step. A dotted operation makes a fresh vector. A comprehension that names
 # an existing one, a plate of vectors or a replacement in a list may need
 # Julia's arrays to keep sharing. The plate can already be a loop in k.ast.
-function _may_keep_vectors(@nospecialize(k::PreparedKernel))
-    _found_at(_collects_vectors, k) !== nothing && return true
+# `collects_plain()` proves that no entry of a comprehension holds an array.
+function _may_keep_vectors(@nospecialize(k::PreparedKernel), collects_plain = Returns(false))
+    _found_at(_collects_vectors, k) !== nothing && !collects_plain() && return true
     _found_at((ex, _) -> Meta.isexpr(ex, :vect), k) !== nothing &&
         _found_at(_replaces_vector, k) !== nothing && return true
     any(r -> r.op isa _AuthoredPlateOp && any(_may_be_list, r.outputs), k.plan.recipes)
@@ -944,7 +945,8 @@ end
 function _kernel_binding(@nospecialize(k), @nospecialize(original), known, retry)
     if !retry
         original.asks && return ProceduresDevice.OnJulias(original, "a kernel asks for an array type beside a step that can keep state")
-        _may_keep_vectors(k) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
+        collects_plain() = _collects_plain_data(k, get(known, _collects_plain_data, ()), known)
+        _may_keep_vectors(k, collects_plain) && return ProceduresDevice.OnJulias(original, "a kernel can keep the same vector under several names")
     end
     form = _in_arena_or_julia(k, found -> _DeviceKernel(k, found), original, known)
     # A translated helper may collect rows even with no captured vector
@@ -996,7 +998,7 @@ function _input_function_asks(@nospecialize(T), known, captured = false)
     elseif captured
         # A reassigned variable or an Any field can hold an asking function
         # whose identity the declaration of this input does not reveal.
-        T <: Union{ProceduresDevice._HoldsNone,AbstractArray} && return false
+        T <: Union{ProceduresDevice._HoldsNone,Number,AbstractArray} && return false
         isconcretetype(T) || return true
     elseif !(T <: Union{Tuple,NamedTuple})
         return false
@@ -1065,7 +1067,8 @@ _density_on_julias(d, rules, data) = isempty(rules) ? d : _protected(d, data)
     prepare_nonallocating(procedure::Procedures.Procedure; externals = (;))
 
 A procedure that runs for one item in storage it keeps and allocates nothing
-once that storage is there. It needs no extension. See
+once that storage is there. It needs no extension. A call can run a step
+[more than once](@ref "One run in reused storage"). See
 [`ProceduresDevice.prepare_single`](@ref).
 """
 prepare_nonallocating(p::Procedures.Procedure; externals::NamedTuple = NamedTuple()) =

@@ -285,7 +285,7 @@ _no_partners(@nospecialize(a), @nospecialize(b)) = :(throw(DimensionMismatch($(f
 end
 # A result as it is delivered, after a look at whether it has the size of its
 # destination.
-@inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); value)
+@inline ready_result!(arena::Arena, destination, value) = (fits_result!(arena, destination, value); _holds_no_array(value))
 @inline settle!(arena::Arena, destination, value) = nothing
 # Whether a result has the size of its destination. An array that is only
 # reserved has no entries yet and leaves the destination as it is.
@@ -463,11 +463,17 @@ code with its bound data as arrays all slots share, and a function as it is.
 """
 function device_callees(p::Procedure; externals::NamedTuple = NamedTuple())
     retry = _can_retry(p)
+    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
     _device_callees((c, calls) -> device_callee(c, externals, calls, retry), p)
 end
 # A retry starts the item again. A Julia function or an open call may
 # keep state, and a write to kept storage may already be visible.
 _can_retry(p) = isempty(_updated_inputs(p)) && !any(_may_keep_state, callees(p))
+# That a number which one step gives holds an array of the slot, a run finds only after that
+# step. Where it cannot start again, the callees get Julia's own arrays from the start.
+_on_julias_first(p, retry) = !retry && any(v -> !(v.name in p.inputs) && _may_hold_in_number(v.type), p.variables)
+_may_hold_in_number(@nospecialize(T)) = T <: Number ? _of_a_slot(T, :x) !== false :
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? any(_may_hold_in_number, fieldtypes(T)) : T <: Array && _of_a_slot(eltype(T), :x) !== false
 _may_keep_state(c) = c isa Union{External,FunctionCallee}
 _may_keep_state(c::Mapped) = _may_keep_state(c.callee)
 # Only a processor with a deferred Julia call can restart the item. Keep the
@@ -505,6 +511,7 @@ function _processor_calls(p)
 end
 function _processor_callees(p, externals, calls = _processor_calls(p))
     retry = _can_retry(p)
+    _on_julias_first(p, retry) && return map(_first_on_julias, callees_on_julias(p, externals))
     _device_callees(p) do c, outer
         given = retry && !(c isa Mapped) ? outer : _calls_of(calls, c)
         device_callee(c, externals, given, retry)
@@ -666,6 +673,8 @@ more. A slot that takes another branch or has larger arrays can need more. One
 that finds no storage reports it as a failure and leaves the other slots alone,
 on a GPU as long as no callee throws over an array without entries.
 Inputs for which the method fails give no measure: the failure is thrown.
+A step can run [more than once](@ref "One run in reused storage"): for more than 1024
+entries of a type, for a result in `keep`, and where a kernel needs Julia's own arrays.
 `keep` names the inputs and results that the slot keeps, as names or as given to
 [`prepare_device`](@ref); what they take is not counted.
 

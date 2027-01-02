@@ -470,6 +470,7 @@ function _plain_array_method(@nospecialize(f), method, known)
     any(T -> T <: Array, types) && all(T -> T <: Union{Number,Array{<:Number}}, types) || return guard
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return guard
+    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return guard
     source = _lowered_source(f, types; loops = true)
     source isa Tuple && last(source) === nothing || return guard
     names, body, mod, _ = source
@@ -670,6 +671,7 @@ function _plain_view!(known, f, method, types)
     all(m -> m === method || typeintersect(S, m.sig) === Union{} || Base.morespecific(S, m.sig), methods(f)) || return
     named = _lowered_names(method)
     (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return
+    any(x -> _made_callable(x) && _in_methods(_type_question, x, known), named) && return
     push!(get!(() -> Base.IdSet{Any}(), known, :plain_views), method)
 end
 # A union can name a Vector in one arm and take the item's array in the
@@ -797,12 +799,13 @@ _holds_others_function(@nospecialize(T)) = Base.isvarargtype(T) ? _holds_others_
     T isa Union ? any(_holds_others_function, Base.uniontypes(T)) : T isa UnionAll ? _holds_others_function(Base.unwrap_unionall(T)) :
     T isa DataType && !(T <: Type) && (_others_function(T) || !isconcretetype(T) && typeintersect(T, Function) !== Union{} ||
         any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _holds_others_function(P), T.parameters))
-# Whether a call only moves its arguments, so that it runs none of them. A generator
-# runs its function where something takes the generator.
+# Whether a call only moves its arguments or asks for their type, as a `_KernelSource` does
+# before it calls its function, so that it runs none of them. A generator runs its function
+# where something takes the generator.
 function _only_moves(@nospecialize(callee), types)
     callee isa Core.Const || return false
     f = callee.val
-    any(g -> f === g, (getfield, tuple, ===, isa, typeof, typeassert, Core.apply_type, Core.svec, isdefined, getproperty, Base.Generator)) ||
+    any(g -> f === g, (getfield, tuple, ===, isa, typeof, Core.Typeof, typeassert, Core.apply_type, Core.svec, isdefined, getproperty, Base.Generator)) ||
         any(g -> f === g, (getindex, iterate, Base.indexed_iterate)) && !isempty(types) && first(types) <: Union{Tuple,NamedTuple,Array}
 end
 # Whether a call reaches only methods of Julia or of this package.

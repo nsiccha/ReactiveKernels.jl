@@ -84,8 +84,8 @@ end
 end
 # Along an axis, Julia has `any(f, x; dims)` of no entries for every function `f`.
 @inline _of_no_lane(f, op, ::Type{T}) where {T} = _of_none(f, op, T)
-@inline _of_no_lane(f, ::typeof(|), ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? false : nothing
-@inline _of_no_lane(f, ::typeof(&), ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? true : nothing
+@inline _of_no_lane(f, ::_Either, ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? false : nothing
+@inline _of_no_lane(f, ::_Both, ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? true : nothing
 for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum, :max), (:minimum, :min))
     @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
     @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)

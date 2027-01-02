@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.75
+
+- A loop that replaces entries through an index, `out[index[k]] = x[k]`, is one operation on a GPU, as
+  `out[index[k]] += x[k]` already is. So is one that replaces rows or columns of a matrix,
+  `out[index[k], :] = x[k, :]`. If an index occurs more than once, the last step counts, in the value and
+  in the gradient. Before, the GPU started every step on its own, and every step of the gradient. A CPU
+  still runs the steps in order.
+- **Fixed:** a loop without steps that adds to entries of one column, `out[index[k], j] += x[k]`, raised
+  `BoundsError` if `j` is outside the matrix. Julia does not look at `j` then, and now the module does not either.
+- **Fixed:** in a branch that does not run, a loop `out[index[k]] += x[k]` whose `index` and `x` have different lengths
+  stopped the whole module with an error of JAX.
+- **Fixed:** with `data = ...`, a function that stores into an array computed in its call, such as `f!(x .+ 1, v, i)` with
+  `out[i] = v` in `f!`, gave a module that Python could not read.
+
+## 0.1.74
+
+- **Fixed:** a failed check in a selected read of a partitioned density reaches your `checkify`, and
+  only in the chain where it failed. This concerns reads whose branch depends on the parameters, and
+  units with unequal numbers of rows. With `runtime_checks = :checkify` such a module did not
+  compile, with or without a gradient ("Cannot abstractly evaluate a checkify.check which was not
+  functionalized"). With `:debug_check` the failure was lost without a message. It does not matter
+  whether `checkify` is inside or outside the gradient. Without `checkify`, a `:debug_check` module
+  still compiles as if it had no checks. Regenerate affected modules.
+
 ## 0.1.73
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's

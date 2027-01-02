@@ -1,4 +1,5 @@
 # What `matrices.jl` and `axes.jl` compare a gradient with.
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 "The gradient of `f` in its argument `k`, in its shape, by central differences of fourth order."
 function difference(f, args, k)
@@ -79,7 +80,7 @@ function ask_enzyme(enzyme, args...)
     end
 end
 
-allocated(f::F, args) where {F} = @allocated f(args...)
+allocated(f, args) = kept_bytes(f, args...)
 
 in32(x) = x isa Float64 ? Float32(x) : x === :V ? :V32 : x === :M ? :M32 : x === :Float64 ? :Float32 :
     x isa Expr ? Expr(x.head, map(in32, x.args)...) : x

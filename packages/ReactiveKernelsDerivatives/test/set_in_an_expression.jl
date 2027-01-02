@@ -4,6 +4,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 import Enzyme, MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module SetInAnExpression
 using ReactiveKernels, LinearAlgebra
@@ -19,7 +20,7 @@ function read_with(line)
     plain = Core.eval(SetInAnExpression, :((q, y) -> $(deepcopy(ex))))
     Core.eval(SetInAnExpression, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
 end
-bytes_of_a_read(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
+bytes_of_a_read(f, q, y) = kept_bytes(f, q, y)
 function check_read((kernel, plain), inputs; bytes = 0)
     g = gradient_kernel(kernel; active = :q, want = :lp)
     ours, enzyme = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)

@@ -8,13 +8,7 @@
 
 # Whether Julia or one of its standard libraries owns `m`: their methods reach
 # internals that no source records.
-function _record_julia_module(m::Module)
-    root = _module_root(m)
-    root === Main && return false
-    (root === Base || root === Core || root === LinearAlgebra || root === Random) && return true
-    path = pathof(root)
-    path !== nothing && startswith(path, Sys.STDLIB)
-end
+_record_julia_module(m::Module) = _module_root(m) in (LinearAlgebra, Random) || _julia_own_module(m)
 # Their structs, and this package's own, keep the translations they have.
 _record_library_module(m::Module) =
     _module_root(m) === (@__MODULE__) || _record_julia_module(m)

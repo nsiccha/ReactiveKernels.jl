@@ -3,8 +3,9 @@ module ProcedureDeviceArrayTypeTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
-using LinearAlgebra: Symmetric
+using LinearAlgebra: Symmetric, ldiv!, lmul!, mul!, transpose!
 using SparseArrays: sparse
+using Statistics
 using Test
 
 const V = Vector{Float64}
@@ -171,6 +172,110 @@ end
     @test check(deprecated_method, :spreads; in_storage = true) == [6, 6, 6]
     @test check(deprecated_method, :named; in_storage = true) == [10, 14, 18]
     @test check(deprecated_method, :both; on_julias = true) == [10, 14, 18]
+end
+
+# What a function does in a closure or a callable struct that it makes is part of what it does.
+struct CallsType{A}; held::A; end
+(f::CallsType)(v) = f.held isa Vector ? v * f.held[1] : -1.0
+struct CallsEntry{A}; held::A; end
+(f::CallsEntry)(v) = v * f.held[1]
+struct CallsGiven <: Function end
+(::CallsGiven)(a) = a isa Vector ? a[1] : -1.0
+by_type(a) = a isa Vector ? 1.0 : -1.0
+type_in_map(x, a) = sum(map(v -> typeof(a) === V ? v * a[1] : -1.0, x))
+isa_in_map(x, a) = sum(map(v -> a isa Vector ? v * a[1] : -1.0, x))
+in_comprehension(x, a) = sum([a isa Vector ? v * a[1] : -1.0 for v in x])
+in_generator(x, a) = sum(a isa Vector ? v * a[1] : -1.0 for v in x)
+in_closure_of_closure(x, a) = sum(map(v -> sum(map(w -> a isa Vector ? w * a[1] : -1.0, x)), x))
+in_helper_of_closure(x, a) = sum(map(v -> v * by_type(a), x))
+in_struct(x, a) = sum(map(CallsType(a), x))
+of_argument(x, a) = sum(map(b -> b isa Vector ? b[1] : -1.0, (a, x)))
+of_struct_argument(x, a) = sum(map(CallsGiven(), (a, x)))
+entry_in_closure(x, a) = sum(v -> v * a[1], x)
+entry_in_struct(x, a) = sum(CallsEntry(a), x)
+two_entries_in_closure(x, a) = sum(v -> v * a[1] + x[2], x)
+@kernel asks_in_closures(q) = begin
+    twice = 2 .* q
+    typed::Float64 = type_in_map(q, twice)
+    tested::Float64 = isa_in_map(q, twice)
+    listed::Float64 = in_comprehension(q, twice)
+    generated::Float64 = in_generator(q, twice)
+    nested::Float64 = in_closure_of_closure(q, twice)
+    helped::Float64 = in_helper_of_closure(q, twice)
+    struck::Float64 = in_struct(q, twice)
+    given::Float64 = of_argument(q, twice)
+    given_struct::Float64 = of_struct_argument(q, twice)
+end
+@kernel reads_in_closures(q) = begin
+    twice = 2 .* q
+    entry::Float64 = entry_in_closure(q, twice)
+    struck::Float64 = entry_in_struct(q, twice)
+    two::Float64 = two_entries_in_closure(q, twice)
+end
+# A struct of someone's own holds the array, and what it does with it depends on the array's type: by a
+# type parameter, by the method that is called, or in a method on a function of Julia.
+struct ByParameter{A}; held::A; end
+(f::ByParameter{A})(v) where {A} = A === V ? v * f.held[1] : -1.0
+struct ByMethod{A}; held::A; end
+(f::ByMethod{<:Vector})(v) = v * f.held[1]
+(f::ByMethod)(v) = -1.0
+struct OfJulia{A}; held::A; end
+first_held(k::OfJulia) = k.held isa Vector ? k.held[1] : -1.0
+Base.:*(x::Float64, k::OfJulia) = k.held isa Vector ? x * k.held[1] : -1.0
+Base.sum(k::OfJulia) = k.held isa Vector ? sum(k.held) : -1.0
+Base.getindex(k::OfJulia, i) = k.held isa Vector ? k.held[i] : -1.0
+Base.iterate(k::OfJulia, state = 1) = state > 1 ? nothing : (first_held(k), 2)
+Base.length(k::OfJulia) = 1
+parameter_of(k::OfJulia{A}, v) where {A} = A === V ? v * k.held[1] : -1.0
+struct AddsHeld{A} <: Number; c::A; end
+Base.:+(x::Float64, n::AddsHeld) = n.c isa Vector ? x + n.c[1] : -1.0
+Base.:+(n::AddsHeld, x::Float64) = x + n
+by_parameter(x, a) = sum(v -> ByParameter(a)(v), x)
+by_method(x, a) = sum(v -> ByMethod(a)(v), x)
+by_operator(x, a) = sum(v -> v * OfJulia(a), x)
+by_sum(x, a) = sum(v -> v * sum(OfJulia(a)), x)
+by_index(x, a) = sum(v -> v * OfJulia(a)[1], x)
+by_iteration(x, a) = sum(v -> v * first(OfJulia(a)), x)
+by_given_parameter(x, a) = sum(v -> parameter_of(OfJulia(a), v), x)
+by_number(x, a) = sum(v -> v + AddsHeld(a), x)
+by_captured(x, a) = (k = OfJulia(a); sum(v -> v * k, x))
+by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
+@kernel holds_in_closures(q) = begin
+    twice = 2 .* q
+    parameter::Float64 = by_parameter(q, twice)
+    method::Float64 = by_method(q, twice)
+    operator::Float64 = by_operator(q, twice)
+    summed::Float64 = by_sum(q, twice)
+    indexed::Float64 = by_index(q, twice)
+    iterated::Float64 = by_iteration(q, twice)
+    given_parameter::Float64 = by_given_parameter(q, twice)
+    number::Float64 = by_number(q, twice)
+    captured::Float64 = by_captured(q, twice)
+    captured_parameter::Float64 = by_captured_parameter(q, twice)
+end
+# To make a closure, Julia 1.10 asks for the type of each value that it captures. Any such kernel runs on
+# Julia's own arrays there, which also gives the questions above, that no search finds yet, their answer.
+const captures_ask = VERSION < v"1.11"
+@testset "A question in a closure or a callable struct that a function makes" begin
+    asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
+    for f in (type_in_map, isa_in_map, in_comprehension, in_generator, in_closure_of_closure, in_helper_of_closure, in_struct, of_argument, of_struct_argument)
+        @test asks(f)
+    end
+    for want in asks_in_closures.want_names
+        want === :twice || @test all(>(0), check(asks_in_closures, want; on_julias = true))
+    end
+    @test !asks(entry_in_struct) && asks(entry_in_closure) == asks(two_entries_in_closure) == captures_ask
+    for want in reads_in_closures.want_names
+        want === :twice || check(reads_in_closures, want; in_storage = want === :struck || !captures_ask)
+    end
+    for want in (captures_ask ? holds_in_closures.want_names : ())
+        want === :twice || @test all(>(0), check(holds_in_closures, want; on_julias = true))
+    end
+end
+@testset "Statistics is Julia's own library, also from the registry" begin
+    @test ReactiveKernels._julia_own_module(Statistics) && ReactiveKernels._record_julia_module(Statistics)
+    @test !any(ReactiveKernels._user_function, (quantile, median, mean))
+    @test !ReactiveKernels._julia_own_module(@__MODULE__) && !ReactiveKernels._julia_own_module(ReactiveKernels)
 end
 
 @testset "Plain functions, defaults and functions passed as values" begin
@@ -425,6 +530,56 @@ function stacked_entries(x::Vector{T}, n) where {T}
     y .*= 2
     y
 end
+# Dotted arithmetic makes a new array, and `reshape` and `vec` give its entries another shape.
+function dotted_entries(x)
+    r = 2 .* x
+    y::Matrix{Float64} = reshape(r, 1, length(r))
+    r[1] = 0.0
+    y[2] = 5.0
+    r
+end
+function dotted_columns(x)
+    total = 0.0
+    for k in 1:3
+        A = k .* [x x] .+ 1
+        y::Vector{Float64} = vec(A)
+        A[1] = 0.0
+        total += y[1]
+    end
+    total
+end
+# The mark gives the dotted calls of a function other names.
+@traceable marked_entries(x) = (y::V = x .* 2; z = vec(y .+ 1); y[1] = 7.0; z[1] = y[2]; z)
+@traceable marked_identity(x) = (y::V = identity.(Ref(x)); y[1] = 7.0; y)
+# Any other dotted call can give back what a `Ref` holds, and a `reshape` the entries of the argument.
+dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
+dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
+dotted_row(rows) = (r = getindex.(Ref(rows), 1); r[1] = Float64(0); r)
+dotted_larger(a, b) = (r = max.(Ref(a), Ref(b)); r[1] = Float64(0); r)
+dotted_bounded(a, b) = (r::V = clamp.(Ref(a), 0, Ref(b)); r[1] = 0.0; r)
+dotted_exp(x) = (r = exp.(x); r[1] = Float64(0); r)
+# These never give back an array, or not beside a number.
+dotted_square(x) = (r::V = x .^ 2; r[1] = 0.0; r)
+dotted_power(x, p) = (r::V = x .^ p; r[1] = 0.0; r)
+dotted_positive(x) = (r::V = max.(x, 0.0); r[1] = 1.0; r)
+dotted_clamped(x) = (r::V = clamp.(x, 0.0, 1.0); r[1] = 1.0; r)
+dotted_inverse(x) = (r::V = inv.(x); r[1] = 0.0; r)
+dotted_negative(x) = (r::V = .-x; r[1] = 0.0; r)
+transposed(A) = (B = zeros(Float64, 2, 2); transpose!(B, A); B)
+reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
+vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
+# `mul!` writes to its first argument alone. `lmul!` and `ldiv!` of two write to the second one.
+multiplied(A, x) = (y = zeros(Float64, 2); mul!(y, A, x); y[1] = Float64(3); y)
+scaled_second(D, b) = (W = 2 .* D; W[1, 1] = Float64(3); lmul!(W, b); W)
+solved_second(U, b) = (W = 2 .* U; W[1, 1] = Float64(3); ldiv!(W, b); W)
+# What a helper writes into its argument counts, also where the caller has made that array: the
+# helper can reach more than it is given, here a row by the default of its second argument.
+first_zero!(x) = (y::V = x; y[1] = 0.0; nothing)
+zeroed_entries(x) = (y = [2v for v in x]; first_zero!(y); y)
+zero_row!(ys, z = first(ys)) = (z[1] = Float64(0); nothing)
+zeroed_row(rows) = (y = [r for r in rows]; zero_row!(y); y)
+@generated generated_sum(x) = :(x + 1)
+calls_generated(x) = generated_sum(x)
 # And these to something else: in the function of a comprehension, to the argument or a row of
 # it, to what a function gives back, and to a global. The last one draws.
 counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
@@ -472,6 +627,15 @@ end
     @test writes(separate_declaration)
     @test writes(counted_entries)
     @test !writes(chosen_entries) && !writes(stacked_entries)
+    @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
+    @test !writes(multiplied) && !writes(transposed) && !writes(calls_generated)
+    for f in (dotted_exp, dotted_square, dotted_power, dotted_positive, dotted_clamped, dotted_inverse, dotted_negative)
+        @test !writes(f)
+    end
+    for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product,
+        dotted_row, dotted_larger, dotted_bounded, reshaped_argument, vec_of_argument)
+        @test writes(f)
+    end
     for f in (made_new..., new_of_type, new_by_dots)
         @test !writes(f)
     end
@@ -563,6 +727,215 @@ end
     one = prepare_nonallocating(p)
     @test one(Q[:, 1], 0.0).value == value
     @test count[] == 1
+end
+
+# A number can hold an array that its type does not name. A question about that array has Julia's
+# answer too, and the slot does not hand on the storage of an array that such a number still holds.
+struct Untyped <: Real; c::Any end
+struct Optional <: Real; c::Union{Nothing,AbstractVector{Float64}} end
+struct Around <: Real; n::Real end
+struct Entries <: Real; c::Vector{Any} end
+mutable struct Changing <: Real; c::Any end
+struct TwoParts{T,N} <: Real; value::T; parts::NTuple{N,T} end
+of_inner(x::Number) = total_of(x.n)
+of_entry(x::Number) = typeof(x.c[1]) == V ? sum(x.c[1]) : -1.0
+of_first(x) = total_of(first(x))
+untyped(x) = Untyped(x)
+@traceable of_marked(x::Number) = typeof(x.c) == V ? sum(x.c) : -1.0
+@traceable marked_makes(x) = hand_on(total_of, Untyped(2 .* x))
+@kernel of_child(x) = begin; out::Float64 = total_of(x); end
+const child_of_number = KernelCallee(of_child).prepared
+# These ask for no type, so they stay in the slot's storage.
+@traceable makes_untyped(x) = Untyped(2 .* x)
+reads_first(x, later) = sum(x.c) + 0 * sum(later)
+@traceable puts!(x, q) = (x.c = 2 .* q; nothing)
+@traceable function changed(q)
+    x = Changing(q)
+    puts!(x, q)
+    later = 3 .* q
+    sum(x.c) + 0 * sum(later)
+end
+@traceable function each_pass(q)
+    x = Untyped(1 .* q)
+    for _ in 1:3
+        x = Untyped(x.c .+ 1)
+        later = 3 .* q
+        x = later[1] > 1e9 ? Untyped(later) : x
+    end
+    sum(x.c)
+end
+of_big(x::Number) = Float64(typeof(x) === BigFloat ? x : -x)
+of_complex(x::Number) = typeof(x) === ComplexF64 ? real(x) : -1.0
+of_parts(x::Number) = typeof(x) === TwoParts{Float64,2} ? x.value : -1.0
+@kernel numbers_with_arrays(q::V) = begin
+    made::Float64 = total_of(Untyped(2 .* q))
+    given::Float64 = total_of(Untyped(q))
+    optional::Float64 = total_of(Optional(2 .* q))
+    inner::Float64 = of_inner(Around(Untyped(2 .* q)))
+    inner_named::Float64 = of_inner(Around(Poly(2 .* q)))
+    entry::Float64 = of_entry(Entries(Any[2 .* q]))
+    in_list::Float64 = of_first(Real[Untyped(2 .* q), 1.0])
+    in_tuple::Float64 = of_first((Untyped(2 .* q), 1.0))
+    from_function::Float64 = total_of(untyped(2 .* q))
+    handed::Float64 = hand_on(total_of, Untyped(2 .* q))
+    marked::Float64 = of_marked(Untyped(2 .* q))
+    within_marked::Float64 = marked_makes(q)
+    child::Float64 = child_of_number(Untyped(2 .* q))
+    changing::Float64 = total_of(Changing(2 .* q))
+    kept::Float64 = reads_first(makes_untyped(q), 3 .* q)
+    put::Float64 = changed(q)
+    passes::Float64 = each_pass(q)
+    plain::Float64 = sign_of(q[1]) + sum(2 .* q)
+    big_number::Float64 = of_big(big(q[1])) + sum(2 .* q)
+    complex_number::Float64 = of_complex(complex(q[1], 1.0)) + sum(2 .* q)
+    parts::Float64 = of_parts(TwoParts(q[1], (1.0, 0.0))) + sum(2 .* q)
+end
+@testset "A number that holds an array its type does not name: $want" for want in numbers_with_arrays.want_names
+    # The first column is [1, 4].
+    value = get((; given = 5.0, passes = 11.0, plain = 11.0, big_number = 11.0, complex_number = 11.0, parts = 11.0), want, 10.0)
+    @test first(check(numbers_with_arrays, want; in_storage = want in (:plain, :complex_number, :parts))) == value
+    count = Ref(0)
+    tick = FunctionCallee(:tick, x -> (count[] += 1; x))
+    p = Procedure(:state; inputs = [:q => V, :x => Float64], outputs = (:n, :value), types = (; n = Float64, value = Float64),
+        body = [Call(:n, tick, (:x,)), Call(:value, KernelCallee(numbers_with_arrays; want), (:q,))])
+    @test prepare_nonallocating(p)(Q[:, 1], 0.0).value == value
+    @test count[] == 1
+end
+# Such a number leaves the kernel: as a result, for a later step, or kept from one launch to the next.
+@kernel gives_number(q::V) = begin; out::Untyped = Untyped(2 .* q); end
+@kernel gives_plain_number(q::V) = begin; out::Untyped = Untyped(q[1]); end
+@kernel gives_several(q::V) = begin; out::Vector{Untyped} = [Untyped(k .* q) for k in 1:2]; end
+@kernel gives_reals(q::V) = begin; out::Vector{Real} = Real[Untyped(2 .* q), 1.0]; end
+@kernel gives_missing(q::V) = begin; out::Vector{Union{Missing,Untyped}} = Union{Missing,Untyped}[Untyped(2 .* q), missing]; end
+@kernel gives_big(q::V) = begin; out::BigFloat = big(q[1]); end
+@kernel makes_another(q::V) = begin; out::V = 3 .* q; end
+@kernel asks_given(x, later::V) = begin; out::Float64 = total_of(x) + 0 * sum(later); end
+@kernel adds_to(kept::Untyped, q::V) = begin; out::Untyped = Untyped(kept.c .+ q); end
+function crossed(kept, q)
+    made = similar(q)
+    for i in eachindex(q); made[i] = kept.c[length(q) + 1 - i] + q[i]; end
+    Untyped(made)
+end
+@kernel adds_crossed(kept::Untyped, q::V) = begin; out::Untyped = crossed(kept, q); end
+@kernel first_and_last(x::Untyped) = begin; out::Float64 = x.c[1] + 10 * x.c[2]; end
+within(x) = x isa Untyped ? within(x.c) : x isa Array{<:Union{Missing,Real,V}} && !(x isa V) ? map(within, x) : x
+in_julia(x) = x isa Untyped ? !(x.c isa AbstractArray) || x.c isa V : !(x isa Array) || all(in_julia, x)
+# Each with and without a step that keeps state, which has to run once for an item.
+function with_state(run, steps, outputs, types)
+    count = Ref(0)
+    tick = Call(:n, FunctionCallee(:tick, x -> (count[] += 1; x)), (:x,))
+    run(Procedure(:alone; inputs = [:q => V], outputs, types, body = steps), (), () -> nothing)
+    run(Procedure(:beside; inputs = [:q => V, :x => Float64], outputs, types = (; n = Float64, types...), body = [tick, steps...]), (0.0,),
+        (times = nothing) -> (times === nothing || @test count[] == times; count[] = 0))
+end
+@testset "A result with a number that holds an array: $T" for (k, T, value) in (
+        (gives_number, Untyped, q -> 2 .* q), (gives_plain_number, Untyped, first), (gives_big, BigFloat, q -> big(q[1])),
+        (gives_several, Vector{Untyped}, q -> [q, 2 .* q]), (gives_reals, Vector{Real}, q -> [2 .* q, 1.0]),
+        (gives_missing, Vector{Union{Missing,Untyped}}, q -> [2 .* q, missing]))
+    with_state([Call(:out, KernelCallee(k), (:q,))], (:out,), (; out = T)) do p, rest, ran
+        many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1], rest...))
+        numbers, results = fill(-1, 3), T <: Vector ? Matrix{eltype(T)}(undef, 2, 3) : Vector{T}(undef, 3)
+        isempty(rest) || ran()
+        launch!(many, numbers, (results,), (Q, rest...))
+        isempty(rest) || ran(3)
+        @test all(iszero, numbers)
+        @test isequal([within(T <: Vector ? results[:, j] : results[j]) for j in 1:3], [value(q) for q in eachcol(Q)])
+        @test in_julia(results)
+        if T <: Vector
+            one = prepare_nonallocating(p)
+            isempty(rest) || ran()
+            for (runs, q) in enumerate(eachcol(Q))
+                result = one(collect(q), rest...)
+                @test isequal(within(result), value(q))
+                @test in_julia(result)
+                isempty(rest) || ran(1)
+            end
+        else
+            @test_throws "is neither an `Array`, nor plain data" prepare_nonallocating(p)
+        end
+    end
+end
+# Within a list of lists: only a method for one item gives one. Each result is looked at before the next
+# call, which writes over it.
+@kernel gives_lists(q::V) = begin; out::Vector{Vector{Untyped}} = [[Untyped((j * k) .* q) for k in 1:2] for j in 1:2]; end
+@kernel gives_plain_lists(q::V) = begin; out::Vector{V} = [k .* q for k in 1:2]; end
+@kernel gives_matrix(q::V) = begin; out::Matrix{Untyped} = [Untyped((j * k) .* q) for k in 1:2, j in 1:2]; end
+inner(x) = x isa Untyped ? copy(x.c) : x isa V ? copy(x) : map(inner, x)
+@testset "A list of lists with numbers that hold an array: $T" for (k, T, value) in (
+        (gives_lists, Vector{Vector{Untyped}}, q -> [[q, 2 .* q], [2 .* q, 4 .* q]]), (gives_plain_lists, Vector{V}, q -> [q, 2 .* q]),
+        (gives_matrix, Matrix{Untyped}, q -> [(j * k) .* q for k in 1:2, j in 1:2]))
+    with_state([Call(:out, KernelCallee(k), (:q,))], (:out,), (; out = T)) do p, rest, ran
+        one = prepare_nonallocating(p)
+        isempty(rest) || ran()
+        for q in eachcol(Q)
+            result = one(collect(q), rest...)
+            @test inner(result) == value(q)
+            @test in_julia(result)
+            isempty(rest) || ran(1)
+        end
+        # Without such a number the arrays stay in the method's storage.
+        T === Vector{V} && isempty(rest) && @test !occursin("Julia's own arrays", sprint(show, one))
+    end
+end
+@testset "A later step asks for the type of an array in a number" begin
+    steps = [Call(:made, KernelCallee(gives_number), (:q,)), Call(:later, KernelCallee(makes_another), (:q,)), Call(:out, KernelCallee(asks_given), (:made, :later))]
+    with_state(steps, (:out,), (; made = Untyped, later = V, out = Float64)) do p, rest, ran
+        one = prepare_nonallocating(p)
+        isempty(rest) || ran()
+        @test one(Q[:, 1], rest...) == 10.0
+        isempty(rest) || ran(1)
+    end
+end
+# Where the callees get Julia's own arrays from the start, one array that a call is given twice stays one.
+@kernel asks_twice(x, a::V, b::V) = begin; out::Float64 = a === b ? total_of(x) : -1.0; end
+@testset "One array given twice beside a number that holds an array" begin
+    steps = [Call(:made, KernelCallee(gives_number), (:q,)), Call(:later, KernelCallee(makes_another), (:q,)), Call(:out, KernelCallee(asks_twice), (:made, :later, :later))]
+    with_state(steps, (:out,), (; made = Untyped, later = V, out = Float64)) do p, rest, ran
+        many = prepare_device(p, 3; storage = storage_needed(p, Q[:, 1], rest...))
+        one, numbers, results = prepare_nonallocating(p), fill(-1, 3), (zeros(3),)
+        isempty(rest) || ran()
+        @test [one(collect(q), rest...) for q in eachcol(Q)] == [2 * sum(q) for q in eachcol(Q)]
+        isempty(rest) || ran(3)
+        launch!(many, numbers, results, (Q, rest...))
+        @test all(iszero, numbers) && only(results) == [2 * sum(q) for q in eachcol(Q)]
+        isempty(rest) || ran(3)
+    end
+end
+@testset "A kept number that holds an array: $name" for (name, kernel, next) in (
+        ("read in the order in which it is written", adds_to, (c, q) -> c .+ q),
+        ("read in another order", adds_crossed, (c, q) -> reverse(c) .+ q))
+    p = Procedure(:keeps; inputs = [:from => Untyped, :q => V], outputs = (:to, :out), types = (; to = Untyped, out = Float64),
+        body = [Call(:to, KernelCallee(kernel), (:from, :q)), Call(:out, KernelCallee(first_and_last), (:to,))])
+    none = Untyped(zeros(2))
+    m = prepare_device(p, 3; storage = storage_needed(p, none, Q[:, 1]), keep = (; from = none, to = none))
+    # The start value differs between the slots and between the entries.
+    expected = [[0.25k, 100.0k] for k in 1:3]
+    keep!(m, :from, [Untyped(copy(c)) for c in expected])
+    out, from, to, name_of_to = zeros(3), m.kept.from, m.kept.to, :to
+    for launch in 1:4
+        numbers = fill(-1, 3)
+        launch!(m, numbers, (to, out), (from, Q))
+        expected = [next(expected[k], Q[:, k]) for k in 1:3]
+        @test all(iszero, numbers)
+        @test out == [c[1] + 10 * c[2] for c in expected]
+        @test in_julia(kept(m, name_of_to))
+        @test [x.c for x in kept(m, name_of_to)] == expected
+        from, to, name_of_to = to, from, name_of_to === :to ? :from : :to
+    end
+end
+@testset "Which numbers are looked into" begin
+    looked_into(T) = (!ReactiveKernels._holds_none(T), ProceduresDevice._of_a_slot(T, :x) !== false,
+        ProceduresDevice._may_hide(T), ProceduresDevice._takes_arrays(T))
+    for T in (Float64, Float32, Int, Bool, BigInt, BigFloat, ComplexF64, Rational{Int}, Rational{BigInt}, Complex{BigFloat},
+            TwoParts{Float64,2}, TwoParts{TwoParts{Float64,2},2}, Union{Float64,Int}, Union{Float64,TwoParts{Float64,2}})
+        @test looked_into(T) === (false, false, false, false)
+    end
+    for T in (Untyped, Optional, Around, Entries, Changing, Real)
+        @test looked_into(T) === (true, true, true, true)
+    end
+    may_hold = ProceduresDevice._may_hold_in_number
+    @test all(may_hold, (Untyped, Vector{Untyped}, Vector{Union{Missing,Untyped}}, Vector{Vector{Untyped}}, Tuple{Untyped,Float64}))
+    @test !any(may_hold, (Float64, V, Vector{Union{Missing,Float64}}, Vector{V}, Vector{Tuple{Float64,Int}}, Tuple{V,Float64}))
 end
 
 end

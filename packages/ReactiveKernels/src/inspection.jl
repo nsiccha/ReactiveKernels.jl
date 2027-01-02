@@ -3,7 +3,7 @@
     recipe_source(operation, nargs::Int)
 
 Read the stored right-hand side of a recipe from [`recipe_inventory`](@ref).
-Return `nothing` if it has no source. Otherwise the result has five fields.
+Return `nothing` if it has no source. Otherwise the result has six fields.
 
 - `body` is the stored expression or literal. It can include names introduced
   during graph construction. For executable code see [`code_expr`](@ref).
@@ -16,6 +16,11 @@ Return `nothing` if it has no source. Otherwise the result has five fields.
   the equation, read at the time of this query.
 - `unassigned` lists captured names that have no value yet. They still hide
   globals of the same name.
+- `reassigned` lists captured names, with or without a value, that Julia lets
+  the code around the kernel assign again. The equation reads the value that
+  such a name has when it runs, which `captures` may no longer show. Julia
+  decides this from the text, so a name that in fact keeps its value can be
+  listed too.
 
 An equation in a lazy arm can call a child equation directly. For a call
 with a quoted operation as its callee, pass the value of the quote and
@@ -47,9 +52,10 @@ function _recipe_bindings(@nospecialize(op), body, names)
     mod = op isa _KernelSourceOp ? getfield(op, :mod) : nothing
     record = _operation_record(op)
     captured = record === nothing ? (;) : _source_captures(record)
-    assigned, values, unassigned = Symbol[], Any[], Symbol[]
+    assigned, values, unassigned, reassigned = Symbol[], Any[], Symbol[], Symbol[]
     for (name, value) in pairs(captured)
         if value isa Core.Box
+            push!(reassigned, name)
             if !isdefined(value, :contents)
                 push!(unassigned, name)
                 continue
@@ -59,7 +65,7 @@ function _recipe_bindings(@nospecialize(op), body, names)
         push!(assigned, name)
         push!(values, value)
     end
-    (; body, names, mod, captures = NamedTuple{Tuple(assigned)}(Tuple(values)), unassigned)
+    (; body, names, mod, captures = NamedTuple{Tuple(assigned)}(Tuple(values)), unassigned, reassigned)
 end
 
 """

@@ -624,10 +624,13 @@ _with_type_stability_setting(f, setting::Val, value) =
     task_local_storage(f, _type_stability_scope(setting),
                        _type_stability_choice(setting, value))
 
+# `Statistics` and `DelimitedFiles`. From Julia 1.11 on they can also come from the
+# registry, and lie in another folder than Julia's other libraries then.
+const _REGISTERED_STDLIBS = (Base.UUID("10745b16-79ce-11e8-11f9-7d13ad32a3b2"), Base.UUID("8bb1440f-4735-579b-a4ab-409b98df4dab"))
 # Julia's own modules: Base, Core and the standard libraries.
 function _julia_own_module(m::Module)
     root = _module_root(m)
-    (root === Base || root === Core) && return true
+    (root === Base || root === Core || Base.PkgId(root).uuid in _REGISTERED_STDLIBS) && return true
     path = pathof(root)
     path !== nothing && startswith(path, Sys.STDLIB)
 end

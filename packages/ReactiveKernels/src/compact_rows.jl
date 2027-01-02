@@ -592,6 +592,65 @@ function _row_shape_context(p, types)
     ctx
 end
 
+# The stored fits that leave the short product of their location in place, since
+# another sum or a result reads it too: the location each fit gives its plate, and
+# the authored one. Every call has the rows then. With ten columns, adding them up
+# costs less than the fit up to some thousand rows, and at most 6 % more at 20,000.
+function _fits_beside_rows(p::Plan, replacements)
+    g = p.graph
+    beside = Dict{ValueId,Value}()
+    for r in p.recipes
+        r.op isa _LSLocationCall || continue
+        location, left_out = last(r.inputs), _ls_drop(r.op)
+        seen = Set{ValueId}()
+        pending = [canon_id(g, location.id)]
+        while !isempty(pending)
+            id = pop!(pending)
+            id in seen && continue
+            push!(seen, id)
+            q = get(p.producer, id, nothing)
+            q === nothing && continue
+            if !haskey(replacements, q.id)
+                union!(pending, _operand_ids(g, q.inputs))
+            elseif !(q.id in left_out)
+                beside[canon_id(g, only(r.outputs).id)] = location
+                break
+            end
+        end
+    end
+    beside
+end
+function _read_authored_locations(r::Recipe, beside, cid)
+    any(v -> haskey(beside, cid(v)), r.inputs) || return r
+    Recipe(r.id, map(v -> get(beside, cid(v), v), r.inputs), r.outputs, r.op, r.cost,
+           r.cse_key, r.effectful, r.source)
+end
+
+# The arm of a stored least-squares fit leaves out what only the rows of its
+# location need (`_ls_drop`). Where that was a product with a table whose rows
+# are now joined, it leaves out the short product too, not only its gather.
+_drop_joined_products(r::Recipe, replacements) = r.op isa _LSLocationCall ?
+    _drop_joined_products(r, _ls_drop(r.op), replacements) : r
+function _drop_joined_products(r::Recipe, @nospecialize(left_out::Tuple), replacements)
+    drop = sort!(unique!(Int[id for old in left_out
+                             for id in (old, (q.id for q in get(replacements, old, ()))...)]))
+    length(drop) == length(left_out) && return r
+    S, data, live = typeof(r.op).parameters
+    Recipe(r.id, r.inputs, r.outputs, _LSLocationCall(S, data, live, Tuple(drop)),
+           r.cost, r.cse_key, r.effectful, r.source)
+end
+
+# A binding closes an open statistics marker (`_LSPendingStatistics`) and hands
+# the fit's arm the data it reads. The rows no longer read a joined table, so the
+# marker reads it, in front of its live input: the binding then still has it.
+function _keep_fitted_tables(g::Graph, r::Recipe, tables)
+    r.op isa _LSPendingStatistics || return r
+    read = _input_ids(g, r.op.fast)
+    kept = Value[g.values[id] for id in sort!(collect(keys(tables))) if id in read]
+    isempty(kept) && return r
+    Recipe(r.id, (Base.front(r.inputs)..., kept..., last(r.inputs)), r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
+end
+
 function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[], split = false)
     (isempty(bound) || any(r -> r.effectful, p.recipes)) && return p
     any(r -> _row_table_source(r, split), p.recipes) || return p
@@ -664,10 +723,14 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
     for check in p.checks, v in check.args
         v isa Value && push!(needed, cid(v))
     end
+    beside = _fits_beside_rows(p, replacements)
     selected = Recipe[]
     for r in Iterators.reverse(p.recipes)
-        any(v -> cid(v) in needed, r.outputs) || continue
+        # Nothing reads an open statistics marker before a binding closes it.
+        r.op isa _LSPendingStatistics || any(v -> cid(v) in needed, r.outputs) || continue
         for q in Iterators.reverse(get(replacements, r.id, (r,)))
+            q = _read_authored_locations(q, beside, cid)
+            q = _keep_fitted_tables(g, _drop_joined_products(q, replacements), tables)
             push!(selected, q)
             union!(needed, _operand_ids(g, q.inputs))
         end

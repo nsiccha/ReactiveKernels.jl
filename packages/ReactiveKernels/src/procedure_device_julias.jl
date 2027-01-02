@@ -364,7 +364,26 @@ function _lowered_names(m::Method)
     foreach(x -> constant(x) || look(x), code)
     named
 end
-_named_in_default(@nospecialize(f)) = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[])
+# A closure, or a callable struct of the author's, is named by its type where a method makes one.
+# What it does when it is called is part of what that method does.
+function _made_callable(@nospecialize(x))
+    D = x isa Type ? Base.unwrap_unionall(x) : nothing
+    D isa DataType && !isabstracttype(D) && !(D <: Type) && !_ours_or_julias(parentmodule(D))
+end
+function _call_methods(@nospecialize(T))
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
+    matches isa Vector ? Method[match.method for match in matches] : nothing
+end
+function _named_in_default(@nospecialize(f))
+    named, seen = reduce(append!, (_lowered_names(m) for m in methods(f)); init = Any[]), Base.IdSet{Any}()
+    # The names of a closure are added to those that are still to be looked at.
+    for x in named
+        _made_callable(x) && !(x in seen) || continue
+        push!(seen, x)
+        foreach(m -> append!(named, _lowered_names(m)), something(_call_methods(x), ()))
+    end
+    named
+end
 
 # Follow calls outside Julia and this package, including positional defaults and the
 # bodies of keyword functions. Only finished searches are cached: a recursive call
@@ -389,15 +408,24 @@ function _only_local_writes(named, method)
     code, remaining = Base.uncompressed_ir(method).code, count(_writes_first, named)
     for st in code
         Meta.isexpr(st, :call) && length(st.args) >= 2 || continue
-        f = st.args[1]
-        _writes_first(_value_named(f isa Core.SSAValue ? code[f.id] : f, nothing)) || continue
+        f = _value_named(st.args[1] isa Core.SSAValue ? code[st.args[1].id] : st.args[1], nothing)
+        _writes_first(f) || continue
         _made_here(st.args[2], code, method.nargs) || return false
+        _writes_first_only(f, length(st.args) - 1) ||
+            all(a -> a isa Number || _made_here(a, code, method.nargs), @view st.args[3:end]) || return false
         remaining -= 1
     end
     remaining == 0
 end
 # By Julia's convention a function that writes into its first argument has a name that ends in `!`.
 _writes_first(@nospecialize(f)) = f isa Function && f !== (!) && endswith(String(nameof(f)), "!")
+# Whether a call of such a function with `n` arguments writes to no other one. What Base and Core
+# export keeps to that. Of LinearAlgebra, `lmul!(A, b)`, `ldiv!(A, b)` and `rotate!(x, y, c, s)`
+# write to `b` and `y`.
+_writes_first_only(@nospecialize(f), n) = Base.moduleroot(parentmodule(f)) in (Base, Core) ||
+    _any_of(g -> f === g, _LINEAR_FIRST) || f === LinearAlgebra.ldiv! && n > 2
+const _LINEAR_FIRST = (LinearAlgebra.mul!, LinearAlgebra.kron!, LinearAlgebra.rmul!, LinearAlgebra.rdiv!,
+    LinearAlgebra.transpose!, LinearAlgebra.adjoint!, LinearAlgebra.triu!, LinearAlgebra.tril!)
 # Each call of these gives a new array. Writing into it changes none of the arguments.
 const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
 # The two calls of a dotted expression, as Julia lowers it and as `@traceable` writes it. Without
@@ -405,9 +433,10 @@ const _MAKE_ARRAYS = (zeros, ones, fill, similar, copy)
 const _MATERIALIZE = (Base.materialize, _native_broadcast_materialize)
 const _BROADCASTED = (Base.broadcasted, _native_broadcasted)
 # Whether every way to `x` in lowered code is an array that the method makes itself: by one of these,
-# a dotted expression, `Vector{T}(undef, n)`, a comprehension or `stack` of one, also where a
-# declaration as a `Vector{T}` converts it. The conversion to another declared type could return a
-# borrowed array. A variable that a closure takes can be in a `Core.Box`.
+# a dotted expression (`_dots_make`), `Vector{T}(undef, n)`, a comprehension or `stack` of one, also
+# where a declaration as a `Vector{T}` converts it or where `reshape` or `vec` gives its entries
+# another shape. The conversion to another declared type could return a borrowed array. A variable
+# that a closure takes can be in a `Core.Box`.
 function _made_here(x, code, nargs, seen = Int[])
     x isa Core.SSAValue && return _made_here(code[x.id], code, nargs, seen)
     if x isa Core.SlotNumber
@@ -420,12 +449,32 @@ function _made_here(x, code, nargs, seen = Int[])
     called(y) = (y isa Core.SSAValue && (y = code[y.id]); Meta.isexpr(y, :call) ? _fixed(y.args[1], code) : nothing)
     f = called(x)
     among(g, fs) = _any_of(h -> h === g, fs)
-    among(f, _MAKE_ARRAYS) || among(f, _MATERIALIZE) && among(called(x.args[2]), _BROADCASTED) ||
+    among(f, _MAKE_ARRAYS) || among(f, _MATERIALIZE) && length(x.args) == 2 && _dots_make(x.args[2], code) ||
         f === Core.Box && length(x.args) == 1 ||
         Meta.isexpr(x, :call) && length(x.args) > 2 && _fixed(x.args[2], code) === undef && _is_array_type(x.args[1], code) ||
         (f === collect || f === stack) && length(x.args) == 2 && called(x.args[2]) === Base.Generator ||
+        (f === reshape || f === vec) && length(x.args) > 1 && _made_here(x.args[2], code, nargs, seen) ||
         f === Core.typeassert && _made_here(x.args[2], code, nargs, seen) ||
         f === convert && length(x.args) == 3 && _is_array_type(x.args[2], code) && _made_here(x.args[3], code, nargs, seen)
+end
+# Whether the dotted expression `x` gives a new array for any arguments. Where they all are a `Ref`
+# or a number, its value is that of the function: `getindex.(Ref(rows), 1)`, `identity.(Ref(a))`,
+# `max.(Ref(a), Ref(b))` and `(*).(Ref(a))` give back an array as it is. These functions never do.
+const _DOTTED_PAIRS = (+, -, *, /, \, ^, Base.literal_pow, muladd, fma, div, rem, mod, hypot, atan, log, <, <=, >, >=, ==, !=)
+# These do not either where the code gives them a number, which Julia cannot compare with an array.
+# `clamp` has to get it as the upper bound: since Julia 1.12 it looks at the lower one only later.
+const _DOTTED_BESIDE_A_NUMBER = (max, min)
+const _DOTTED_ALONE = (-, !, inv, sqrt, cbrt, exp, exp2, exp10, expm1, log, log2, log10, log1p, sin, cos, tan, asin,
+    acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, abs, abs2, sign, round, floor, ceil, trunc, isnan, isfinite)
+function _dots_make(x, code)
+    x isa Core.SSAValue && (x = code[x.id])
+    Meta.isexpr(x, :call) && length(x.args) > 2 || return false
+    among(g, fs) = _any_of(h -> h === g, fs)
+    f = _fixed(x.args[2], code)
+    among(_fixed(x.args[1], code), _BROADCASTED) || return false
+    f === clamp && return last(x.args) isa Number
+    among(f, _DOTTED_ALONE) || length(x.args) > 3 && among(f, _DOTTED_PAIRS) ||
+        among(f, _DOTTED_BESIDE_A_NUMBER) && any(a -> a isa Number, x.args)
 end
 # Julia 1.12 reads a global in a statement of its own.
 _fixed(x, code) = _fixed_global(x isa Core.SSAValue ? code[x.id] : x)
@@ -452,17 +501,18 @@ function _in_methods(test, @nospecialize(F), known)
             get(answers, T, false) && return true
             haskey(answers, T) && continue
             # A procedure input can name a closure's type without an instance.
-            matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
-            matches isa Vector || continue
-            if test === _type_question && length(matches) > 1
-                _different_methods(Any[m.method.sig for m in matches], _specific_array) && return true
+            methods = _call_methods(T)
+            methods === nothing && continue
+            if test === _type_question && length(methods) > 1
+                _different_methods(Any[m.sig for m in methods], _specific_array) && return true
             end
-            for match in matches
-                named = _lowered_names(match.method)
+            for method in methods
+                named = _lowered_names(method)
                 found = test(named, T)
-                found && !(test === _writes_state && _only_local_writes(named, match.method)) && return true
+                found && !(test === _writes_state && _only_local_writes(named, method)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
+                    test === _type_question && _made_callable(x) && push!(open, x)
                     # A closure can still write to something outside.
                     (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
                 end
@@ -475,7 +525,7 @@ end
 # A function can be bound under a field name. Follow records and captures, including
 # fields declared as Any, without reading entries of the data or calling getproperty.
 function _held_question(@nospecialize(x), known, seen = nothing)
-    x isa Union{ProceduresDevice._HoldsNone,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
+    x isa Union{ProceduresDevice._HoldsNone,Number,AbstractArray,PreparedKernel,ADDerivativeKernel} && return nothing
     T = typeof(x)
     _user_function(x) && _in_methods(_type_question, T, known) && return x
     isstructtype(T) && fieldcount(T) > 0 || return nothing
@@ -574,7 +624,7 @@ end
 # and it has no derivative.
 @noinline function _holds_ours(arguments)::Bool
     seen, open, k = Set{Ptr{Cvoid}}(), Any[arguments], 0
-    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
+    later(@nospecialize(x)) = (x isa ProceduresDevice._PlainNumber || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
     while k < length(open)
         x = open[k += 1]
         _in_storage(typeof(x)) && return true
