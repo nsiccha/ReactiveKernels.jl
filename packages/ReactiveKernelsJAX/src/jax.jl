@@ -1911,9 +1911,8 @@ _jax_names_beside(lhs, rhs) = Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tupl
 # as in a vector.
 function _jax_store_position(ctx::_JaxContext, target::_PyVal, lhs, indexed::_PyVal)
     flat = "jnp.ravel(" * target.code * ", order=\"F\")"
-    startswith(indexed.code, flat * "[") ||
-        return indexed.code[ncodeunits(target.code)+1:end]
     source, N = _py_atom(target.code), ndims(target.T)
+    startswith(indexed.code, flat * "[") || return indexed.code[ncodeunits(source)+1:end]
     code = indexed.code[ncodeunits(flat)+2:end-1]
     if _jax_written_slice(lhs.args[2])
         code = "jnp.arange(" * source * ".size).at[" * code * "].get(mode=\"fill\", fill_value=" *
@@ -4875,8 +4874,8 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped = @something(_jax_mapped_rows(ctx, var, body, lo, hi),
                             _jax_recurring_rows(ctx, var, body, lo, hi), Some(nothing))
         mapped === nothing || return mapped
-        added = _jax_added_entries(ctx, var, body, lo, hi)
-        added === nothing || return added
+        stored = _jax_loop_stores(ctx, var, body, lo, hi)
+        stored === nothing || return stored
     end
     _jax_sequential_range(ctx, var, body, lo, hi; running)
 end
