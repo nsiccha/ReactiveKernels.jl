@@ -858,8 +858,8 @@ end
     _SweepHcat(pieces...)
 
 Matrices that a row sweep (`_sweep!`) computes where it reads them instead of
-storing them. A row sweep computes each row, and each row's columns in
-order, and carries state from one column to the next.
+storing them. A row sweep computes each row's columns in order, and carries
+state from one column to the next.
 
 - `_SweepScan(op, A)` is `cumsum(A; dims = 2)` or `cumprod(A; dims = 2)`,
   where `op` is `Base.add_sum` or `Base.mul_prod` (`_rk_accumulate_op`).
@@ -937,19 +937,58 @@ _sweep_unalias(x::AbstractArray) = Base.unaliascopy(x)
 _sweep_unalias(x) = x
 
 # Fill `dest`, which has the axes of `x`, a sweep value or a broadcast over
-# sweep values, row by row and each row's columns in order.
+# sweep values, each row's columns in order. `dest` shares no memory with `x`.
 @inline _sweep!(dest::AbstractMatrix, x) = _sweep_rows!(dest, x, axes(dest, 1), size(dest, 2))
 
 # The code `_sweep_rows!` generates: statements before its loop, the checks
 # that no sweep value is extruded, and a counter that names its locals.
-# For prepared reverse, collect a separate column loop for each scan.
+# For prepared reverse, collect a separate column loop for each scan
+# (`columns`). For a loop over blocks of rows, collect what runs once per
+# column before the loop over the block's rows (`stages`), the row indices
+# that such a loop computes first (`heads`), and what the loops read through
+# its address (`kept`).
 mutable struct _SweepCode
     prelude::Vector{Any}
     checks::Vector{Any}
     count::Int
     columns::Union{Nothing,Vector{Any}}
+    stages::Union{Nothing,Vector{Any}}
+    heads::Vector{Any}
+    kept::Vector{Any}
+    _SweepCode(prelude, checks, count, columns, stages = nothing) =
+        new(prelude, checks, count, columns, stages, Any[], Any[])
 end
 _sweep_local!(code::_SweepCode, name::Symbol) = Symbol(name, :_, code.count += 1)
+
+# One value for each row of a block: memory on the stack, which a call does
+# not allocate. An entry is stored before it is read.
+const _SWEEP_BLOCK = 128
+_sweep_block(::Type{T}) where {T} = isbitstype(T) ? Ref{NTuple{_SWEEP_BLOCK,T}}() :
+    throw(ArgumentError("a row sweep computes numbers stored in place, got $T"))
+@inline _block_load(b::Base.RefValue{NTuple{N,T}}, k::Int) where {N,T} =
+    GC.@preserve b unsafe_load(Ptr{T}(pointer_from_objref(b)), k)
+@inline _block_store!(b::Base.RefValue{NTuple{N,T}}, v::T, k::Int) where {N,T} =
+    GC.@preserve b unsafe_store!(Ptr{T}(pointer_from_objref(b)), v, k)
+
+# The loop over a block's rows that runs `body`, after the row indices it reads.
+# It writes only the blocks and the destination, which shares no memory with
+# what the sweep reads, and a row reads only its own entries of them.
+_sweep_block_loop(code::_SweepCode, body...) = quote
+    @simd ivdep for k in 1:block
+        i = before + k
+        $(code.heads...)
+        $(body...)
+    end
+end
+
+# The block of the piece that holds column `col`, where piece `k` ends at
+# column `ends[k]`. Halving the pieces takes few comparisons for many pieces.
+function _sweep_piece(col, ends, blocks, pieces = eachindex(blocks))
+    length(pieces) == 1 && return blocks[only(pieces)]
+    mid = (first(pieces) + last(pieces)) >> 1
+    Expr(:if, :($col <= $(ends[mid])), _sweep_piece(col, ends, blocks, first(pieces):mid),
+         _sweep_piece(col, ends, blocks, mid+1:last(pieces)))
+end
 
 # Whether a broadcast, or a broadcast nested in it, has a sweep value operand.
 _sweep_reads_value(@nospecialize(X)) = any(fieldtypes(fieldtype(X, :args))) do A
@@ -961,6 +1000,57 @@ _sweep_scans(@nospecialize(X)) = X <: _SweepScan ||
     X <: _SweepHcat && any(_sweep_scans, fieldtypes(fieldtype(X, :pieces))) ||
     X <: Base.Broadcast.Broadcasted && any(_sweep_scans, fieldtypes(fieldtype(X, :args)))
 
+# The local that holds the address of the entries of an `hcat`'s column `col`
+# in a block of rows. The piece is chosen once per column, and what reads the
+# entries is written only once. An array's column is read where it is, and so
+# is a column of an `hcat` among the pieces. Any other piece's entries are
+# computed into memory first, as are those of a broadcast's operand where it
+# is extruded: its rows are then not the block's.
+function _sweep_column!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col)
+    T = X.parameters[1]
+    local!(name) = _sweep_local!(code, name)
+    load!(name, ex) = (s = local!(name); push!(code.prelude, :($s = $ex)); s)
+    column = local!(:column)
+    # Memory for computed entries: one piece's at a time.
+    entries = nothing
+    outer = code.stages
+    ends, blocks = Any[], Any[]
+    start = 0
+    for (n, P) in enumerate(fieldtypes(fieldtype(X, :pieces)))
+        piece = load!(:piece, :(getfield(getfield($obj, :pieces), $n)))
+        c = local!(:col)
+        code.stages = Any[:($c = $col - $start)]
+        address = if P <: _SweepHcat{T}
+            :($column = $(_sweep_column!(code, P, piece, row, c)))
+        else
+            dense = P <: Union{Vector{T},Matrix{T}}
+            read = :($column = pointer($piece, ($c - 1) * size($piece, 1) + before + 1))
+            dense && push!(code.kept, piece)
+            if dense && isempty(code.heads)
+                read
+            else
+                if entries === nothing
+                    entries = load!(:entries, :(_sweep_block($T)))
+                    push!(code.kept, entries)
+                end
+                stmts, value = _sweep_code!(code, P, piece, row, c, :own, nothing)
+                store = :(_block_store!($entries, convert($T, $value), k))
+                fill = quote
+                    $(_sweep_block_loop(code, stmts..., store))
+                    $column = Ptr{$T}(pointer_from_objref($entries))
+                end
+                dense ? Expr(:sweep_column, read, fill) : fill
+            end
+        end
+        push!(blocks, Expr(:block, code.stages..., address))
+        start = load!(:end, :($start + _sweep_width($piece)))
+        push!(ends, start)
+    end
+    code.stages = outer
+    push!(outer, _sweep_piece(col, ends, blocks))
+    column
+end
+
 # An index of an operand that a broadcast may extrude (`_sweep_code!`):
 # `index` where the operand keeps the axis, else 1; `index` itself in the
 # loop that runs when the check before it found no extruded sweep value.
@@ -968,6 +1058,9 @@ _sweep_indices(ex, mode::Symbol) = ex
 function _sweep_indices(ex::Expr, mode::Symbol)
     if ex.head in (:sweep_gather, :sweep_weight, :scan_read)
         return last(ex.args)
+    elseif ex.head === :sweep_column
+        direct, general = ex.args
+        return mode === :direct ? direct : _sweep_indices(general, mode)
     elseif ex.head === :sweep_index
         local_, keep, index = ex.args
         return mode === :direct ? :($local_ = $index) : :($local_ = $keep ? $index : 1)
@@ -1018,9 +1111,16 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
             push!(code.checks, :(axes($obj) == $axes))
         end
         r, c = local!(:row), local!(:col)
+        at_row, at_col = Expr(:sweep_index, r, keep_row, row), Expr(:sweep_index, c, keep_col, col)
+        if code.stages !== nothing
+            push!(code.stages, at_col)
+            push!(code.heads, at_row)
+            stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
+            pop!(code.heads)
+            return Any[at_row; stmts], v
+        end
         stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
-        return Any[Expr(:sweep_index, r, keep_row, row);
-                   Expr(:sweep_index, c, keep_col, col); stmts], v
+        return Any[at_row; at_col; stmts], v
     elseif X <: _SweepScan
         # Base's `accumulate!` along `dims = 2` (`_rk_accumulate!`): a row's
         # first entry, then `op` of the previous result and the next entry,
@@ -1029,12 +1129,16 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         T = X.parameters[1]
         op = load!(:op, :(getfield($obj, :op)))
         arg = load!(:arg, :(getfield($obj, :arg)))
-        acc = load!(:acc, :(zero($T)))
-        if code.columns === nothing
+        if code.stages !== nothing
+            previous = load!(:previous, :(_sweep_block($T)))
             body, a = _sweep_code!(code, fieldtype(X, :arg), arg, row, col, :own, nothing)
-            push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
+            acc = local!(:acc)
+            push!(body, :($acc = $col == 1 ? convert($T, $a) :
+                              convert($T, $op(_block_load($previous, k), $a))),
+                  :(_block_store!($previous, $acc, k)))
             return body, acc
         end
+        acc = load!(:acc, :(zero($T)))
         # Retain the producer and its read site until the complete
         # expression is available to schedule the columns.
         body, a = _sweep_code!(code, fieldtype(X, :arg), arg, :i, :j, :own, nothing)
@@ -1050,6 +1154,10 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
     elseif X <: _SweepHcat
         T = X.parameters[1]
         v = local!(:v)
+        if code.stages !== nothing
+            column = _sweep_column!(code, X, obj, row, col)
+            return Any[:($v = unsafe_load($column, k))], v
+        end
         branches = Any[]
         offset = 0
         for (k, P) in enumerate(fieldtypes(fieldtype(X, :pieces)))
@@ -1158,11 +1266,10 @@ end
 # into the rows of `dest`, generated from `x`'s type (`_sweep_code!`). Before
 # the loop it loads every operand once, checks each broadcast as Base's
 # materialization checks it (`instantiate`), extrudes each array as Base's
-# broadcast does, and reads each scalar. In the loop, each scan keeps its
-# running value in a local, and the body computes the entry at `(i, j)` in
-# straight-line code. Built recursively at run time, the nested state of
-# such a chain exceeded the type complexity inference keeps, and lost its
-# types. Every read stays in bounds: the broadcasts are checked, an extruded
+# broadcast does, and reads each scalar. The body computes the entry at
+# `(i, j)` in straight-line code. Built recursively at run time, the nested
+# state of such a chain exceeded the type complexity inference keeps, and lost
+# its types. Every read stays in bounds: the broadcasts are checked, an extruded
 # operand is read at index 1 along its extruded axes, and an `hcat` checked
 # its pieces' rows.
 #
@@ -1171,18 +1278,28 @@ end
 # the loop reads each sweep value at the indices it is given, avoiding the
 # per-entry index selection in both the forward pass and its reverse.
 #
-# Without a running scan nothing is carried along a row, and the loop runs
-# down the columns, in storage order.
+# The loops run down the columns, in storage order. A running scan carries a
+# value along each row. Its rows are taken in blocks: a block's columns in
+# order, and in each column every row of the block. So each scan keeps one value
+# per row of the block, each row still adds its entries in the order of its
+# columns, and the loop over the rows is vector code. Row by row instead, every
+# entry is written a whole column away from the last one.
 @generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
                                  n::Int)
-    code = _SweepCode(Any[], Any[], 0, nothing)
+    scans = _sweep_scans(x)
+    code = _SweepCode(Any[], Any[], 0, nothing, scans ? Any[] : nothing)
     body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
-    function loop(mode)
-        entry = Expr(:block, map(s -> _sweep_indices(s, mode), body)...,
-                     :(@inbounds dest[i - i0 + 1, j] = $v))
-        _sweep_scans(x) ? :(for i in rows, j in 1:n; $entry; end) :
-            :(for j in 1:n; @simd for i in rows; $entry; end; end)
-    end
+    push!(body, :(@inbounds dest[i - i0 + 1, j] = $v))
+    nest = scans ? quote
+        GC.@preserve $(code.kept...) for before in (i0 - 1):_SWEEP_BLOCK:(last(rows) - 1)
+            block = min(_SWEEP_BLOCK, last(rows) - before)
+            for j in 1:n
+                $(code.stages...)
+                $(_sweep_block_loop(code, body...))
+            end
+        end
+    end : :(for j in 1:n; @simd for i in rows; $(body...); end; end)
+    loop(mode) = _sweep_indices(nest, mode)
     sweep = isempty(code.checks) ? loop(:general) :
         Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
     quote
@@ -6066,8 +6183,8 @@ broadcast) with no buffer of its own when all of the following hold:
 
 A broadcast joins only a chain it already reads. Each other link that reads
 a sweep value becomes the chain's last link, a `_SweepStep` into its own
-buffer. One loop nest then computes the whole chain row by row, carrying each
-scan's running value along the row, and writes only that last value.
+buffer. One loop nest then computes the whole chain, carrying each scan's
+running value along its row, and writes only that last value.
 
 The sweep reads its operands when the last link runs, so no statement that
 may write memory (`_sweep_barrier`) may lie between a chain's first and last
