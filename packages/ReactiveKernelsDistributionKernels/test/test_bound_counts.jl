@@ -2,7 +2,7 @@
 # none. A count that is negative or no whole number gives `-Inf`, and nothing is computed for it.
 module BoundCountsTests
 
-using Test, ReactiveKernels
+using Test, ReactiveKernels, MutatingFunctions
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: poisson
 import ReactiveKernelsJS
 

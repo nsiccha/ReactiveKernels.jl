@@ -3,6 +3,7 @@
 # (`partial_evaluation`), consumed by `prepare`/`prepare_ad`/compile backends
 # through the opt-in `bound` kwarg; without the kwarg behavior is unchanged.
 using ReactiveKernels
+using MutatingFunctions
 using Test
 using DifferentiationInterface
 import Enzyme
