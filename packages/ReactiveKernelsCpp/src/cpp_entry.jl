@@ -49,6 +49,104 @@ _cpp_workspace_definitions(name) = """
     extern "C" void $(name)_workspace_free($_CPP_WORKSPACE) { rk_cpp::workspace_free(rk_workspace); }
     """
 
+# Array results in two steps. A caller that does not know the sizes of a result
+# calls `name_hold`, which evaluates the entry once, writes the sizes and keeps
+# the result in the workspace, and then `name_take`, which copies it into buffers
+# of those sizes. The evaluation is a function of its own, `rk_name_value`, and
+# so is what writes a result out, `rk_name_publish`: `name_ws` calls one after the
+# other, `name_hold` and `name_take` one each.
+_cpp_array_entry_names(name) = ("rk_$(name)_value", "rk_$(name)_publish", "rk_$(name)_held")
+
+# `V` is the C++ type of the result, `value` its expression over the parameters
+# `inputs`, and `publish` the lines that write `rk_result_value` out through the
+# parameters `outs`. Returned are the two functions, the lines by which
+# `name_ws` calls them, and the prototypes and definitions of the two steps.
+# `arguments` are the entry's expressions for `inputs`, `body_arguments` those
+# where `name_ws` calls. `name_hold` takes `hold_inputs` and `hold_outs` and
+# publishes through `hold_published`.
+function _cpp_array_entry(name, V, value, publish; inputs, arguments, body_arguments = arguments, outs,
+                          hold_inputs, hold_outs, hold_published, checks, take_checks)
+    evaluate, write, held = _cpp_array_entry_names(name)
+    definition(head, lines) = "$head {\n" * join("  " .* lines, "\n") * "\n}\n"
+    context = "rk_cpp::context& rk_context"
+    functions = definition("static $V $evaluate(" * join([context; inputs], ", ") * ")",
+                           _cpp_with_rule_slots(["return $value;"])) *
+        definition("static void $write(" * join([context; "const $V& rk_result_value"; outs], ", ") * ")", publish)
+    call = ["rk_cpp::context rk_context{0, nullptr, rk_workspace};",
+        "const $V rk_result_value = $evaluate(" * join(["rk_context"; body_arguments], ", ") * ");",
+        "if (!rk_context.error) $write(" * join(["rk_context"; "rk_result_value"; _cpp_param_names(outs)], ", ") * ");",
+        "rk_cpp::release(rk_context);", "return rk_context.error;"]
+    hold = "int $(name)_hold(" * join([_CPP_WORKSPACE; hold_inputs; hold_outs], ", ") * ")"
+    take = "int $(name)_take(" * join([_CPP_WORKSPACE; outs], ", ") * ")"
+    hold_definitions = "static char $held; // its address stands for the entry\n" *
+        definition("extern \"C\" $hold", [checks...,
+            "if (rk_workspace == nullptr) return 5;",
+            "rk_cpp::drop_result(rk_workspace);",
+            "rk_cpp::context rk_context{0, nullptr, rk_workspace};",
+            "const $V rk_result_value = $evaluate(" * join(["rk_context"; arguments], ", ") * ");",
+            "rk_cpp::hold_result(rk_context, &$held, rk_result_value);",
+            "if (!rk_context.error) $write(" * join(["rk_context"; "rk_result_value"; hold_published], ", ") * ");",
+            "rk_cpp::release(rk_context);",
+            "if (rk_context.error) rk_cpp::drop_result(rk_workspace);",
+            "return rk_context.error;"]) *
+        definition("extern \"C\" $take", [take_checks...,
+            "const $V* rk_result_value = rk_cpp::held_result<$V>(rk_workspace, &$held);",
+            "if (rk_result_value == nullptr) return 1;",
+            "rk_cpp::context rk_context{0, nullptr, rk_workspace};",
+            "$write(" * join(["rk_context"; "*rk_result_value"; _cpp_param_names(outs)], ", ") * ");",
+            "rk_cpp::release(rk_context);",
+            "if (!rk_context.error) rk_cpp::drop_result(rk_workspace);",
+            "return rk_context.error;"])
+    (; functions, call, hold_prototypes = [hold, take], hold_definitions)
+end
+
+_cpp_hold_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_HOLD_RUNTIME_HPP
+#define REACTIVEKERNELS_CPP_HOLD_RUNTIME_HPP
+namespace rk_cpp {
+// The first block of a held result: the entry it is of, and its value, whose
+// handles point into the blocks listed after it, or into memory of the caller.
+template<class V> struct held { const void* entry; V value; };
+// Gives the blocks of the held result, if any, back to the workspace.
+static inline void drop_result(workspace* ws) {
+  while (ws->held) {
+    unsigned char* block = static_cast<unsigned char*>(ws->held);
+    ws->held = *reinterpret_cast<void**>(block + sizeof(size_t));
+    workspace_give(block + workspace_header, ws);
+  }
+}
+// Moves every block of the call from its owner list to the workspace's held
+// result, with a copy of the handles in `value`.
+template<class V> static void hold_result(context& ctx, const void* entry, const V& value) {
+  static_assert(std::is_trivially_destructible<V>::value, "a held result requires trivial destruction");
+  static_assert(alignof(held<V>) <= alignof(std::max_align_t), "held result alignment");
+  if (ctx.error) return;
+  void* first = workspace_take(ctx.ws, sizeof(held<V>));
+  if (RK_CPP_UNLIKELY(!first)) { ctx.error = 5; return; }
+  ::new (first) held<V>{entry, value};
+  void** link = &ctx.ws->held;
+  const auto append = [&link](void* p) {
+    unsigned char* block = static_cast<unsigned char*>(p) - workspace_header;
+    *link = block;
+    link = reinterpret_cast<void**>(block + sizeof(size_t));
+  };
+  append(first);
+  for (owner* block = ctx.first; block; block = block->next) append(block);
+  *link = nullptr;
+  ctx.first = nullptr;
+}
+// The value `entry` holds in the workspace, or null if it holds none there.
+template<class V> static const V* held_result(const workspace* ws, const void* entry) {
+  if (!ws || !ws->held) return nullptr;
+  const unsigned char* first = static_cast<const unsigned char*>(ws->held) + workspace_header;
+  const void* made_by;
+  std::memcpy(&made_by, first, sizeof made_by);
+  return made_by == entry ? &reinterpret_cast<const held<V>*>(first)->value : nullptr;
+}
+}
+#endif
+"""
+
 function _cpp_entry_gradient_prototype(name, inputs, result_T, value, derivatives)
     types = Dict(i.port => _cpp_entry_element(i.T) for i in inputs)
     params = [_cpp_entry_params(inputs); "$(_cpp_type(result_T))* $value";

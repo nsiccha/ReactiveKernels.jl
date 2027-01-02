@@ -138,7 +138,8 @@ The [R and JavaScript bindings](cpp-bindings.md) call each entry through its
 its value and gradient bindings and kept while the library or module is
 loaded. R calls `.Call` functions one at a time, and a WebAssembly module runs
 one call at a time, so no workspace serves two calls at once. Where a
-workspace cannot be made, the entry allocates with `malloc`.
+workspace cannot be made, an entry that returns only numbers allocates with
+`malloc`, and one with arrays fails with status 5.
 
 ## Storage within a call
 

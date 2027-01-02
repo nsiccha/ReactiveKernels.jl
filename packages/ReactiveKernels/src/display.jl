@@ -227,7 +227,9 @@ of the call. An argument that is a value of the graph is that `Value`, and a
 literal is itself. Any other, as `2x` in `y = f(x, 2x)`, is a
 [`KernelSpec`](@ref) with one output, whose inputs have the names of the values
 it reads. A keyword argument is a pair `name => argument`. The names and
-constants of the module that wrote the equation keep their meaning.
+constants of the module that wrote the equation keep their meaning. So do the
+local variables around the kernel: an argument reads one when it runs, as the
+equation does, so it has the new value of a variable that is assigned again.
 
 With it a tool rebuilds the equation as calls of its own, for example of a
 kernel it supplies for the input.
@@ -238,8 +240,7 @@ function call_arguments(recipe::Recipe)
         "`call_arguments` reads a recipe that calls an input, and `$(_display_line(call))` does not"))
     names, op = _recipe_source_names(recipe), recipe.op
     record = _source_record(op.f)
-    captures = record === nothing ? NamedTuple() : _source_captures(record)
-    bindings = map(x -> x isa Core.Box ? x.contents : x, captures)
+    bindings = record === nothing ? NamedTuple() : _source_captures(record)
     argument(x) = x isa QuoteNode ? x.value : x isa Expr || x isa Symbol ? computed(x) : x
     function computed(x)
         at = findfirst(==(x), names)

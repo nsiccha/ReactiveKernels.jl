@@ -22,11 +22,135 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.539
+## 0.2.546
 
 - Keep a plate and its `sum` in one loop when a
   neighbouring plate uses a stored fit. With the totals written at the end,
   preparing the fit could otherwise force the other plate into a temporary array.
+
+## 0.2.545
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a `@traceable` helper that is
+  called with `Val` of a literal, as in `f(x, s, Val(2))`, `f(x, s, Val{2}())` or
+  `f(x, s, Val(:add))`, also through a name `v = Val(2)` or a default argument `v = Val(2)`. Such a
+  helper made its array anew in every call, 112 bytes at 6 entries. Still run as written, and
+  allocate: `Val(n)` of a number that only the call knows, `Val(N)` of a helper's own parameter
+  `::Val{N}`, and a helper that reads the symbol `K` of `::Val{K}`.
+- **Fixed:** a dotted call with `Base.Val(2)`, as in `f.(D, Base.Val(2))`, gives a `Diagonal` for a
+  `Diagonal` and calls an author's own method of `Base.broadcasted`, as `f.(D, Val(2))` does.
+
+## 0.2.544
+
+- **Faster:** a value call of `prepare_nonallocating` where a running sum or product along the rows
+  shares a loop with `hcat` or dotted calls, as in ordered vectors with one in each row,
+  `cumsum(hcat(U[:, 1:1], exp.(U[:, 2:end])); dims = 2) .- y`. The loop went through the table row
+  by row and looked for the joined column at every entry. It now takes up to 128 rows at a time,
+  goes down their columns, and looks once per column. For that example with 3 to 5 columns the loop
+  takes about a quarter of the time or less at 50 rows, and a sixth or less at 1024. The whole
+  kernel, which mostly computes `exp`, takes 64 to 72 % of the time from 50 rows on. Every entry
+  keeps its bits. A table of a few rows and many columns can take longer: 385 ns instead of 303 for
+  a kernel with two running products over 8 rows and 28 columns. Gradients do not use this loop.
+
+## 0.2.543
+
+- **Faster:** a regression with bound data whose table is written row by row, as
+  `X = [sin(e * f) for e in x, f in v]` or as the `stack` of a `plate`, stores
+  its least-squares fit, as `X = sin.(x .* transpose(v))` did. Values and
+  gradients of `mu = X * b` under a normal law no longer read the rows. With
+  5,000 different rows and 10 columns, a value takes 1,864 instead of 73,066
+  instructions and a gradient 5,436 instead of 136,855, without memory per call.
+  This also holds with a scale per row.
+  - A binding costs more, 24 instead of 9 million instructions in that example,
+    and it stores the full table beside its different rows.
+  - Where no fit can be used, or where something else reads `mu` in every call,
+    equal rows are still computed once.
+  - With nearly dependent columns, values and gradients of such a table now have
+    fewer correct digits, as with the broadcast form. `bound_statistics = false`
+    reads the rows (see "Nearly dependent columns" in the guide on bound data).
+
+## 0.2.542
+
+- **Fixed:** a helper that writes into the result of a dotted expression counts
+  as one that can keep state where that result can be an array it was given, as
+  in `r::Vector{Float64} = getindex.(Ref(rows), 1); r[1] = 0.0`. Since 0.2.535 it
+  counted as one that keeps none. Dotted arithmetic, powers, comparisons and
+  functions of numbers still give a new array, as `x .^ 2` and `max.(x, 0.0)`.
+- **Fixed:** the same for a helper that calls a function of LinearAlgebra which
+  writes to its second argument, as `rotate!(y, x, c, s)`, if it did not make
+  that one itself.
+- **Fixed:** beside a step that can keep state, a kernel no longer allocates
+  Julia's own arrays only because a helper writes into a `reshape` or `vec` of an
+  array that it made, or because of a comprehension whose entries are proven to
+  hold no array, as `[sum(random_normals(key, j, 2)) for j in 1:3]`.
+- **Documented:** a call of a prepared method, and `storage_needed`, can run a
+  step more than once. The results are right, but a function that counts or
+  prints does so twice. The entry of 0.2.533 promises one run per item, which
+  does not hold for a call that needs more storage. See "One run in reused
+  storage" in the manual.
+
+## 0.2.541
+
+- **Fixed: a wrong gradient without an error on Julia 1.11 and later.** Where a
+  product `A * B` of two dense matrices does not go to BLAS, Julia's own loop
+  leaves out each entry of `B` that is exactly zero, and the gradient with
+  respect to that entry was 0. This affects numbers of one type times numbers of
+  another, such as an integer or Boolean matrix times a `Matrix{Float64}`, and
+  views with gaps, such as `view(F, 1:2:n, :) * B`. RK now adds these entries
+  too. Values are the same for finite numbers. Beside an `Inf` or `NaN` in `A`, a
+  zero in `B` now gives `NaN`, as on Julia 1.10. Where most of `B` is zero, the
+  product takes longer: 6 to 12 times, by Julia version, for a tile of 256 cells
+  and a 200 × 200 matrix with one 1 in each row. An integer `B` keeps Julia's
+  loop. So do `Symmetric` and `Hermitian` matrices, whose gradient can still be
+  wrong there, as for a `Symmetric{Int}` matrix times a `Matrix{Float64}`.
+- On Julia 1.11 and later the gradient of a kernel that multiplies a view with a
+  step in its rows or columns, or with one index for its first dimension, by a
+  matrix is type stable, also in a `plate` whose cells multiply such a view by a
+  vector: `type_stability = :error` accepts it. Julia's product kept a call there
+  that is chosen at run time. On Julia 1.11 this includes every `view`.
+
+## 0.2.540
+
+- **Wrong result:** an argument that `call_arguments` returns now reads a local variable
+  around the kernel when it runs, as the equation itself does. Before, it kept the value
+  that the variable had when `call_arguments` was called, so after `c = -1.0` an argument
+  `2c` of `y = f(2c)` still gave the old number while `z = 2c` gave the new one. If the
+  variable had no value yet, `call_arguments` stopped with `UndefRefError`. Now the
+  argument raises `UndefVarError` if it reads the variable before it has a value.
+  Only variables that are assigned more than once are affected. An argument that reads
+  one is no longer a constant for the code generators: `jax_source` refuses it, as it
+  refuses such an equation. Give the variable another name, or bind it with
+  `let c = c` around the kernel, to fix its value.
+- `recipe_source` has a new field `reassigned`. It lists the captured names whose value
+  can still change.
+
+## 0.2.539
+
+- **Fixed:** `prepare_nonallocating` read the wrong value for a name that a condition or an arm of
+  a branch sets, as in `f(x) = (m = x[1]; m > 0) ? m : 0.0`. Read outside that part, the name gave
+  a constant of the module with the same name, or the value it had before the branch. This held
+  for a `@traceable` helper and for a statement of the kernel itself. Such a call can now run as
+  written and allocate. Arrays can still be reused where only arms use the name, each after
+  setting it. The same went wrong for a name set in the range of a `for` or a comprehension, in the
+  condition of a `while`, or in an entry of a comprehension. One set in the header of a `let`
+  could fail at preparation with a `KeyError`. Where the body of a loop or a `let` sets a name and
+  code outside of it reads the constant of that name, such as the size of the array, the call
+  threw an `UndefVarError` or, between two `let`s, read the wrong value.
+- **Fixed:** in a kernel of `prepare_nonallocating`, `2.0 * Symmetric(A)` and `2.0 * Hermitian(A)`
+  threw an `ArgumentError` on the second call.
+- **Changed:** a helper with a loop also reuses its arrays where a comprehension has a variable
+  with the name that the helper gives a value only later, as in
+  `s = stack([i .* x for i in 1:3]); i = length(x)`. Before, such a call allocated.
+- **Fixed:** a quoted symbol such as `:three` is a `Symbol` when `prepare_nonallocating` looks for
+  the method a helper call runs. `g(x, pick(:three))` could run another method than in Julia.
+  Calls that depend on such a symbol also reuse their arrays now: `Symmetric(A, :L) * x`, and a
+  helper whose default passes a symbol on, such as `f(x, s = :two) = g(x, s)`.
+- **Fixed:** preparing a kernel threw a `KeyError` where a `@traceable` method calls the more
+  general method of the same helper with a longer type, such as `f(x, t::Tuple{Int}) = f(x, (t, 1))`.
+- **Fixed:** a kernel wrote into the array of its caller where a `@traceable` helper with a default,
+  or with an argument that it takes apart, calls a function that writes and is a variable of the
+  `let` around the helper, as in `let act = bump; global f; @traceable f(x, v = 1.0) = act(x, v); end`.
+  Such a call gets a copy now, as it does for a helper of the module. The same goes for a function
+  that only the code of a macro names. This held for `prepare` and for `prepare_nonallocating`.
 
 ## 0.2.538
 

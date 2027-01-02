@@ -51,10 +51,11 @@ including unit ranges, into a fresh vector. With a matrix among the operands
 (0.2.81 and later) the result is a matrix: a vector counts as one column and a
 number as one entry, and column counts that differ are an error (status 1).
 
-`reduce(vcat, rows)` of a vector of numerical vectors (0.2.81 and later) joins
-their entries into one fresh vector, so it needs the portable runtime, which
-holds [nested arrays](#Nested-results-and-stacking). No rows is an error
-(status 10), as in Julia, which has no value for that reduction.
+`reduce(vcat, rows)` of a vector of vectors (0.2.81+) joins their
+entries into one fresh vector in the portable runtime, which holds
+[nested arrays](#Nested-results-and-stacking). No rows is an error
+(status 10), as in Julia. Entries that are vectors, matrices, tuples or named
+tuples need ReactiveKernelsCpp 0.1.41.
 
 `hcat(a, b, …)` and `[a b]` (0.1.697+) join their columns into a fresh matrix.
 A matrix contributes its width, a vector or scalar one column.

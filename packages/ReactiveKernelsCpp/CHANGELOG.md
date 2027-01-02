@@ -1,9 +1,32 @@
 # Changelog
 
-## 0.1.40
+## 0.1.42
 
 - `cpp_source` translates `sum(abs2, A; dims = 1)` and `sum(abs2, A; dims = 2)` of a matrix.
   ReactiveKernelsDerivatives 0.1.28 writes this sum in gradients.
+
+## 0.1.41
+
+- With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or
+  `view(v, idx)` of a vector whose elements are vectors, matrices, tuples or named tuples of
+  numbers or of each other, at any depth, such as a `Vector{Vector{Vector{Float64}}}`. Before, it
+  took only numbers, vectors of numbers, and tuples of numbers as elements. `reduce(vcat, rows)`
+  joins vectors of such elements too. The result holds the same inner arrays, as in Julia, so a
+  write into one of them stops the export with a `CppEmissionError`.
+
+## 0.1.40
+
+- The R and JavaScript functions from `cpp_r_bindings` and `cpp_wasm_bindings` evaluate the C++ entry
+  once per call. They evaluated it twice at the first call and three times whenever a result was
+  larger than the one before. Write the C++ and the bindings again and compile both to get this.
+  New JavaScript also works with a module that is already compiled: it then allocates the largest
+  sizes so far, so only the first call and results larger than all earlier ones cost more than one
+  evaluation.
+- A portable C++ entry `name` with a vector, matrix or nested result has two more functions for a caller
+  that does not know the sizes: `name_hold` evaluates the entry, writes the sizes and keeps the
+  result in the workspace, and `name_take` copies it into buffers of these sizes. The existing functions
+  behave as before. Bindings refuse two entries whose generated names collide, such as `f` and
+  `f_hold`.
 
 ## 0.1.39
 
