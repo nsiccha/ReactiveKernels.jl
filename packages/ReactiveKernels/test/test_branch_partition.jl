@@ -72,8 +72,9 @@ end
     ys = ([2.0, -3.0, 0.0, 4.0], [-2.0, 1.5, 3.0, -4.0],
           repeat([2.0, -0.5], 512), [1.5], [-2.0, -4.0], Float64[])
     for mode in (:taken, :all)
-        kernels = [prepare!(cache, C.arithmetic; want = :cells, bound = (; y),
-                            branch_arms = mode) for y in ys]
+        kernels = RK._with_branch_arms(mode) do
+            [prepare!(cache, C.arithmetic; want = :cells, bound = (; y)) for y in ys]
+        end
         mode === :all && @test allequal(typeof.(kernels))
         @test kernels[1].ast === kernels[2].ast
         for (k, y) in zip(kernels, ys)
