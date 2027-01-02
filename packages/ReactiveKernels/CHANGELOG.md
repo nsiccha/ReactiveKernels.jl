@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.561
+## 0.2.562
 
 - **Breaking:** a kernel is refused when it is prepared if a function that it calls writes into an
   array that the kernel was given, or that another statement computes. Since 0.2.366 such a call
@@ -35,6 +35,17 @@ are recorded in the git history only.
   state of an object that is no array, such as a random number generator or a dictionary.
 - Refused is a write that the code proves. Where a call only may write, it gets a copy as before.
   [Inputs stay as they are](../../docs/src/inputs.md) says which is which.
+
+## 0.2.561
+
+- **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a
+  `plate` reads entry by entry, as `m = off[g] .+ s .* b[g]` in
+  `plate(m, y[g]) do mi, yi`, is computed in the cells again. Each cell of the
+  outer plate stored the whole array, so memory grew with its length, for the
+  value and for the gradient. The results were right.
+- **Fixed:** on Julia 1.14, `DeviceGradient` of a density that calls a `derivative_rule` with numbers only,
+  as `sum(v -> rule(v), q)`, can be launched on a device again. It was refused with "a kernel of this
+  method needs Julia's own arrays", and ran with Julia's own arrays on the processor.
 
 ## 0.2.560
 

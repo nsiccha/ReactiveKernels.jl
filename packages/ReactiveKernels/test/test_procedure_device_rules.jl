@@ -738,10 +738,12 @@ Base.similar(::Card, ::Type{T}, dims::Dims) where {T} = Card(Array{T}(undef, dim
     end
     # A rule in a value: one of arrays, one of numbers, and one that comes out of a container of anything.
     let held = Holder(tripled), anything = Any[tripled], by_name = Dict{Symbol,Any}(:rule => tripled)
-        # On Julia 1.12 registered Enzyme (0.13.244) stops at the rule from the `Dict`, also without a method.
-        stops = VERSION >= v"1.12-" && !isdefined(Enzyme, :has_dogfood_repair)
+        # On Julia 1.12 and 1.13 registered Enzyme (0.13.244) stops at the rule from the `Dict`, also without a method.
+        stops = v"1.12-" <= VERSION < v"1.14-" && !isdefined(Enzyme, :has_dogfood_repair)
         for (density, arrays, g) in ((q -> sum(held.rule(q)), true, fill(6.0, 3)), (q -> sum(held(q)), true, fill(6.0, 3)), (q -> held(first(q)), false, [6.0, 0.0, 0.0]),
-                                     (q -> sum(anything[1](q))::Float64, true, fill(6.0, 3)), (q -> sum(by_name[:rule](q))::Float64, true, fill(6.0, 3)), (q -> sum(v -> tripled(v), q), false, fill(6.0, 3)))
+                                     (q -> sum(anything[1](q))::Float64, true, fill(6.0, 3)), (q -> sum(by_name[:rule](q))::Float64, true, fill(6.0, 3)), (q -> sum(v -> tripled(v), q), false, fill(6.0, 3)),
+                                     # A call of a type is no call of the rule.
+                                     (q -> sum(v -> Float64(tripled(v)), q), false, fill(6.0, 3)), (q -> Float64(sum(tripled(q))), true, fill(6.0, 3)))
             m = gradient_of(density)
             if stops && any(k -> getfield(density, k) === by_name, 1:nfields(density))
                 @test_broken all(_ -> m(X[:, 1]).g ≈ g, 1:2)
