@@ -1,19 +1,72 @@
-# What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
-commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
-compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
-alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
-at_once = 2             # how many files run at a time in one job
-minutes = 160           # the time limit of each file
-packages = []           # packages of this repository that a file loads without naming them
+# One compiled environment for all packages. Run each selection with the package runner.
+commit = "edd538c69ed910f6250ef83eb2b192fff8cb12a7"
+julia = ["1.10.12"]
+files = ["ReactiveKernels/test_plate_reverse_one_pass"]
+packages = ["ReactiveKernels", "ReactiveKernelsCpp", "ReactiveKernelsDerivatives", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJAX", "ReactiveKernelsJS", "ReactiveKernelsWGSL"]
 
-# Steps of your own, each in a job of its own on the first Julia version. The folders are $CHANGE and $MAIN, the environments
-# $ENV_CHANGE and $ENV_MAIN.
-# [[extra]]
-# name = "Loading time"
-# run = '''
-# julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
-# '''
+[[extra]]
+name = "Bound results"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_bound_results.jl test_reused_storage.jl test_position_cell_results.jl test_ad_split.jl test_deterministic_ast.jl test_duplicate_cells.jl test_index_runs.jl test_kernel_stateful.jl test_plate_partition.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Authoring and emission"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_emission.jl test_authoring.jl test_authored_loops.jl test_cell_arrays.jl test_image_invalidation.jl || status=$?
+julia --startup-file=no docs/lint.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Helper arrays"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_nonallocating_helper_arrays.jl test_nonallocating.jl test_nonallocating_loop_order.jl test_owned_inputs.jl test_traceable_keywords.jl test_composed_names.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Gaussian fits"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_bound_location_arguments.jl test_bound_statistics.jl test_bound_statistics_rebinding.jl test_bound_statistics_runtime.jl test_callables_by_identity.jl test_data_split.jl test_deficient_group_statistics.jl test_fit_slopes.jl test_guarded_bound_statistics.jl test_input_checks.jl test_least_squares_row_arm.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "Plate sums and derivatives"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernels/test/runtests.jl test_nested_source_inference.jl test_nonallocating_grouped_sums.jl test_plate_cell_destructuring.jl test_plate_guard_type_proof.jl test_plate_reverse_index_runs_ad.jl test_plate_reverse_tape_slot.jl test_precompiled_source_companions.jl test_statistics_never_independent.jl test_statistics_region_kept_arm.jl test_summed_plate_factors.jl test_summed_plate_ranges.jl test_weighted_declaration_proof.jl test_weighted_runtime_types.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "JAX and C++"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsJAX/test/runtests.jl test_jax_host_stores.jl test_jax_nested_source_ops.jl || status=$?
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsCpp/test/runtests.jl test_cpp_separate_rounding.jl || status=$?
+exit "$status"
+'''
+
+[[extra]]
+name = "WGSL, JS and held types"
+run = '''
+cd "$CHANGE"
+status=0
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsWGSL/test/runtests.jl test_wgsl.jl || status=$?
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsDerivatives/test/runtests.jl held_types.jl || status=$?
+julia --startup-file=no --check-bounds=yes --depwarn=yes --warn-overwrite=yes --inline=yes --project="$ENV_CHANGE" packages/ReactiveKernelsJS/test/runtests.jl test_js_prepared.jl || status=$?
+exit "$status"
+'''
