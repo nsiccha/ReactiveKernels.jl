@@ -12830,6 +12830,22 @@ function _jax_fitting_cells(x::_PyVal, known::AbstractString)
         "jnp.where((" * x.extent * " == " * known * ")[:, None], " * x.code * ", jnp.nan)" : x.code
     _PyVal(cells, x.T, x.static, known, x.limit, x.padded, x.origin, x.field_extents)
 end
+# A vector index gives padded rows even from a packed table (_RKChainRows.__getitem__).
+# Locate entries in that selection, leaving unselected chains in their packed form.
+function _jax_flat_row_positions(ctx, x::_PyVal)
+    if _jax_selected_source(ctx, x.code) !== nothing
+        selected = _jax_selected_row_operands(ctx, x.extent)
+        if selected !== nothing
+            lengths, indices = selected
+            layout = _jax_prepared_bound!(ctx, :row_layout, lengths, "")
+            return _jax_prepared_bound!(ctx, :row_positions, layout, indices)
+        end
+    end
+    ctx.mod.layout === :chains && return nothing
+    key = _jax_padded_row_key(ctx, x.extent)
+    key === nothing ? nothing :
+        _jax_prepared_bound!(ctx, :row_positions, _jax_prepared_bound!(ctx, :row_layout, key, ""))
+end
 function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
     E = eltype(eltype(x.T))
     ctx.host === nothing || return _PyVal("np.concatenate([np.atleast_1d(r) for r in " *
@@ -12850,6 +12866,8 @@ function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
     exact = flat !== nothing && get(ctx.scope.flat_positions, x.extent, nothing) === flat
     located_entries(positions, width) = _PyVal(_jax_helper!(ctx, "_rk_located_entries", """
 def _rk_located_entries(rows, positions, width):
+    if not positions.size:
+        return jnp.empty(0, dtype=rows.dtype)
     if rows.shape[1] != width:
         positions = positions // width * rows.shape[1] + positions % width
     return rows.ravel()[positions]
@@ -12859,9 +12877,8 @@ def _rk_located_entries(rows, positions, width):
     repeats = _jax_row_repeats(ctx, x.extent)
     # `prepare_data` can locate the entries of rows whose lengths follow from several
     # inputs, or that it selected.
-    key = grouped || in_cell || ctx.mod.layout === :chains ? nothing : _jax_padded_row_key(ctx, x.extent)
-    if key !== nothing
-        located = _jax_prepared_bound!(ctx, :row_positions, _jax_prepared_bound!(ctx, :row_layout, key, ""))
+    located = grouped || in_cell ? nothing : _jax_flat_row_positions(ctx, x)
+    if located !== nothing
         _jax_call(ctx, _runtime_check, [_PyVal(located * "[1] > 0", Bool, true),
             _PyVal(repr("reduce(vcat, cells): the cells' rows are missing or do not fit together"), ArgumentError)])
         return located_entries(_jax_repeated_positions(ctx, located * "[0]", located * "[1]", repeats), located * "[1]")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.77
+
+- With `plate_layout = :chains` or `:rounds`, `reduce(vcat, rows[ks])` now joins the
+  selected rows in order even when they have more or fewer entries than the full
+  table. Bind the row data and indices with `data`. An invalid index reports
+  `BoundsError` in all four layouts. Export again and rerun `prepare_data`.
+
 ## 0.1.76
 
 - **Fixed, wrong values:** in a plate inside a plate's cell, a row of one entry beside a longer

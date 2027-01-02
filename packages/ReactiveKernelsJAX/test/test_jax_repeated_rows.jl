@@ -48,6 +48,17 @@ end
     f = reduce(vcat, z)
     total = sum(f .* (1:length(f)))
 end
+# Selecting after the plate can change the total number of entries, even if
+# there are as many indices as cells. Weight by position to check row order.
+@kernel selected_flat(p::V, k::Vector{Int}, a::Rows) = begin
+    z = plate(a, p) do x, t; t .* x; end
+    f = reduce(vcat, z[k])
+    total = sum(f .* (1:length(f)))
+end
+@kernel selected_or_skip(p::V, k::Vector{Int}, a::Rows) = begin
+    z = plate(a, p) do x, t; t .* x; end
+    total = p[1] > 0 ? sum(reduce(vcat, z[k]; init = Float64[])) : p[2]
+end
 @kernel repeated_pairs(p::V, a::Rows, c::Rows) = begin
     z = plate(a, c, p) do x, w, t; t .* x .+ w; end
     f = reduce(vcat, z)
@@ -138,6 +149,19 @@ end
 for k in ([3], [3, 1, 3])
     push!(CASES, (; kernel = repeated_selected, have = (:p, :k, :a), args = (P3, k, THREE)))
 end
+for (a, k) in ((GAP, [2, 3, 3]), (GAP, [1, 1]), (GAP, [3, 1, 2]), (GAP, [2]),
+               (ONE, [3, 1]), ([Float64[]], [2, 1, 3]))
+    push!(CASES, (; kernel = selected_flat, have = (:p, :k, :a), args = (P3, k, a), layouts = LAYOUTS))
+end
+for k in ([0], [1, 4], Int[])
+    raises = isempty(k) ? "empty collection" => "empty collection" : BoundsError => "BoundsError"
+    push!(CASES, (; kernel = selected_flat, have = (:p, :k, :a), args = (P3, k, GAP), layouts = LAYOUTS, raises))
+end
+for (p, k) in ((P3, Int[]), (P3, [3, 1]), (-P3, [4]))
+    push!(CASES, (; kernel = selected_or_skip, have = (:p, :k, :a), args = (p, k, GAP), layouts = LAYOUTS))
+end
+push!(CASES, (; kernel = selected_or_skip, have = (:p, :k, :a), args = (P3, [4], GAP),
+                layouts = LAYOUTS, raises = BoundsError => "BoundsError"))
 for (a, c) in ((ONE, [[0.3, 0.1]]), (THREE, [[0.3], [0.1, 0.2], [0.5]]))
     push!(CASES, (; kernel = repeated_pairs, have = (:p, :a, :c), args = (P3, a, c)))
 end
@@ -194,9 +218,10 @@ end
 
         # The program of value and gradient does not grow with the cells or the rows.
         mktempdir() do dir
-            for (k, kernel) in enumerate((repeated_flat, repeated_later, repeated_joined, repeated_walk, repeated_steps, repeated_nested)),
+            for (k, kernel) in enumerate((repeated_flat, repeated_later, repeated_joined, repeated_walk,
+                                          repeated_steps, repeated_nested, selected_flat)),
                 layout in LAYOUTS
-                have = k > 3 ? (:p, :a) : (:p, :a, :b)
+                have = kernel === selected_flat ? (:p, :k, :a) : k > 3 ? (:p, :a) : (:p, :a, :b)
                 write(joinpath(dir, "m$(k)_$layout.py"), jax_source(kernel; have, want = :total,
                                                                     data = Base.tail(have), plate_layout = layout))
             end
@@ -215,12 +240,14 @@ end
                     p = np.array([0.7])
                     if name < "m4":
                         data = m.prepare_data(a=few if one else many, b=many if one else few)
+                    elif name.startswith("m7_"):
+                        data = m.prepare_data(a=many, k=np.arange(cells, 0, -1) if one else np.full(cells, 2))
                     else:
                         p = np.linspace(0.1, 0.9, cells) if one else p
                         data = m.prepare_data(a=few if one else many)
                     f = jax.value_and_grad(lambda p: m.kernel(p, **data))
                     return equations(jax.make_jaxpr(f)(p).jaxpr)
-                for k in range(1, 7):
+                for k in range(1, 8):
                     for layout in $(_rk_py(collect(string.(LAYOUTS)))):
                         for one in (True, False):
                             counts = [size(f"m{k}_{layout}", one, *shape) for shape in ((4, 3), (60, 9))]
