@@ -177,9 +177,9 @@ error, as for `rk_try_qr`.
 
 ## Products in a plate
 
-A native `plate` of 16 or more cells that multiplies a shared matrix by a vector
-of each cell, as in `A * x`, computes up to 256 cells with one matrix product.
-The results agree with Julia's to rounding while the cells' vectors are finite.
+In a kernel prepared with `exemplars`, a `plate` of 16 or more cells that
+multiplies a shared matrix by a vector of each cell, as in `A * x`, computes up
+to 256 cells with one matrix product. The results agree with Julia's to rounding while the cells' vectors are finite.
 
 If a vector holds `NaN` or `Inf` and `A` holds integers or is triangular, other
 entries of that cell can differ from Julia's: an integer zero can drop the `NaN`,
@@ -195,7 +195,8 @@ cell_product(A, x) = A * x
     end
 end
 xs = [[1.0, i == 5 ? NaN : 2.0] for i in 1:32]
-prepare(products; want = :out)(xs, LowerTriangular([1.0 0.0; 1.0 1.0]))[5]
+A = LowerTriangular([1.0 0.0; 1.0 1.0])
+prepare(products; want = :out, exemplars = (xs, A))(xs, A)[5] # [1.0, NaN]
 ```
 
 ## Targets without these calls
