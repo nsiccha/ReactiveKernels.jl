@@ -172,12 +172,14 @@ end
 @testset "Grouping keeps the sum of each cell type and streams inferred values" begin
     for reuse in (false, true)
         for x in (fill(true, 8), fill(0xff, 8), fill(Int8(127), 8), fill(2.0, 8),
-                  repeat([[1], [2], [3]], 8), Any[0x01, -2, fill(0, 6)...])
+                  repeat([[1], [2], [3]], 8), Any[0x01, -2, fill(Int8(0), 6)...])
             w = Float64[]
             k = prepare_sum(selected, (; x, s = trues(length(x))), (w,), reuse)
             empty!(visits)
             value = k(w)
             @test value == sum(x)
+            # An `Int` counts the rows, where Julia's sum of `UInt8` is a `UInt`.
+            eltype(x) === UInt8 || @test typeof(value) === typeof(sum(x))
             @test length(visits) == length(unique(x))
         end
         w = [3.0]

@@ -667,6 +667,8 @@ end
 end
 
 @testset "a computed row inherits its bound inputs' grouping" begin
+    @test RK._cell_broadcast_wrapper(-, Vector{Float64})
+    @test !RK._cell_broadcast_wrapper(reverse, Vector{Float64})
     cache = PreparationCache()
     coef = [0.2, -0.8]
     for n in (50, 500)
