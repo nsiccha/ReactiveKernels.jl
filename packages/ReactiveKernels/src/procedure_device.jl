@@ -37,7 +37,7 @@ end
 function ProceduresDevice._on_status(@nospecialize(k::_DeviceKernel))
     k.asks && return nothing
     all(isnothing, k.constants) && all(f -> f isa Union{Nothing,_TracedFunction}, k.callables) || return nothing
-    k.native isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
+    _native_generated_function(k.native) isa RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
     program = _program_expression(k.native)
     args, body = program.args
     plain = _with_base_arithmetic(body, k.callables)

@@ -2322,7 +2322,7 @@ Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllo
             body = _ad_sizing_program(_ad_exemplar_expr!(calls, ast, :step!))
             once = _once_program(_nonallocating_body(body))
         end
-        if once === nothing && f isa RuntimeGeneratedFunction
+        if once === nothing && _native_generated_function(f) isa RuntimeGeneratedFunction
             body = _ad_exemplar_expr!(empty!(calls), ast, nothing)
             body === ast || (f = compile(_nonallocating_body(body)))
         end

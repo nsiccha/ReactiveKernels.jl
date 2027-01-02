@@ -96,6 +96,18 @@ end
 end
 const PAIR_GRID = prepare(pair_grid)
 
+module Rows
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+@kernel add_row(row::Vector{Float64}, x::Vector{Float64}) = begin
+    result = row .+ x
+end
+method() = prepare_nonallocating(update_in_place(Procedure(:rows;
+    inputs = [:a => Matrix{Float64}, :x => Vector{Float64}, :n => Int], outputs = :x,
+    body = [Repeat(:n, [ReadSlice(:row, :a, :i; dimension = 1),
+        Call(:x, KernelCallee(add_row), (:row, :x))]; index = :i)])))
+const METHOD = method()
+end
+
 module Nested
 using ReactiveKernels
 import ..PrecompiledPreparedConsumer: trajectory, HAVE

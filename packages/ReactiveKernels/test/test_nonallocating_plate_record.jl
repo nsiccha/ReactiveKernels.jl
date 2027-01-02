@@ -179,6 +179,20 @@ end
     @test isempty(visits[1])
 end
 
+# A package image keeps its compiled bodies in a wrapper, which hides neither the
+# body nor its plates.
+@testset "the body of a package image notes its plate calls" begin
+    _, build, _, _ = first(PRC_CASES)
+    k = PRC_RK._ad_na_ordered(build())
+    image = PRC_RK._nonallocating_kernel(last(typeof(k).parameters),
+        PRC_RK._PrecompileWarmFunction(k.f), k.constants, k.callables, k.caches,
+        k.cache_apply, k.inputs, k.outputs, k.plan, copy(k.ast))
+    body = PRC_RK._ad_exemplar_body(image)
+    @test body.compiled
+    @test body.calls == PRC_RK._ad_exemplar_body(k).calls
+    @test length(body.calls) == 2
+end
+
 # A renewal evaluates the body preparation made, and notes nothing.
 @testset "one body for every exemplar run" begin
     _, build, args, active = first(PRC_CASES)

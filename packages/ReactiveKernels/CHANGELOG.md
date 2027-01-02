@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.555
+
+- **Fixed:** a process that loads a package finds every program that the package
+  compiled. It compiled some of them again: those that call another program, such
+  as a kernel with a plate, if the package had built them within the same call as
+  its first program. That is the case for the first model of a package that
+  prepares its models in one `@compile_workload`.
+  A program that a package image holds now always has the type
+  `_PrecompileWarmFunction{<:RuntimeGeneratedFunction}`, in the image and in a
+  process that loads it. Code that tested for a bare `RuntimeGeneratedFunction`
+  can unwrap it with `ReactiveKernels._native_generated_function`.
+
 ## 0.2.554
 
 - A plate that returns a vector such as `y > 0 ? x * y : 2x + 1` per row

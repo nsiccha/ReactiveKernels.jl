@@ -92,10 +92,14 @@ using ReactiveKernels, Test
                 module $name
                 import ReactiveKernels as RK
                 import PrecompiledPreparedConsumer
-                # Let the first generated method become visible before building.
-                const UNIT = RK.compile(:(() -> 1))
                 make() = RK.compile(:((x,) -> sum(abs2(i) for i in x) $op 1))
-                const SAVED = make()
+                # Each calls a generator element that no loaded image holds.
+                scaled(n) = RK.compile(:((x,) -> sum(3i for i in x) $op \$n))
+                # The image's first program is made in this call, so its callers
+                # here cannot see the generated method. The newest world can,
+                # and compiles one element before this one does.
+                build() = (make(), Base.invokelatest(scaled, 1), scaled(2))
+                const SAVED, NEWEST, OLDER = build()
                 offset(delta) = RK._kernel_shared_closure(x -> x + delta, :(x -> x + delta))
                 const OFFSET = offset(3)
                 const STEP = ($op)
@@ -133,6 +137,10 @@ using ReactiveKernels, Test
                 native(f) = RK._native_generated_function(f)
                 owner(f) = parentmodule(typeof(native(f)).parameters[2])
                 times(factor) = RK._kernel_shared_closure(x -> x * factor, :(x -> x * factor))
+                same(f, saved) = typeof(f) === typeof(saved)
+                @test same(A.make(), A.SAVED)
+                @test same(A.scaled(1), A.NEWEST) && same(A.scaled(2), A.OLDER)
+                @test A.scaled(2)([1., 2.]) == A.OLDER([1., 2.]) == (A === Increase ? 11 : 7)
                 check_default() = owner(A.make()) === A && owner(B.make()) === RK &&
                                   typeof(B.offset(5)) === typeof(A.OFFSET)
                 @test check_default()
@@ -145,7 +153,8 @@ using ReactiveKernels, Test
                 @test product(3) == 21 && Decrease.TIMES(3) == 9
                 result = RK.with_image_programs(B) do
                     f = B.make()
-                    @test typeof(f) === typeof(native(B.SAVED))
+                    @test same(f, B.SAVED)
+                    @test same(B.scaled(1), B.NEWEST) && same(B.scaled(2), B.OLDER)
                     @test f([1., 2.]) == B.SAVED([1., 2.])
                     # The same operation type takes this build's captures.
                     op = A.offset(7)
@@ -159,7 +168,7 @@ using ReactiveKernels, Test
                     C = A.PrecompiledPreparedConsumer
                     batch = RK.prepare_batched(C.trajectory; have=C.HAVE,
                                                 batched=:position, want=C.WANT)
-                    @test typeof(batch.native) === typeof(native(C.BATCH.native))
+                    @test same(batch.native, C.BATCH.native)
                     @test owner(RK.compile(:(x -> x + 347))) === RK
                     @test fetch(@async check_default())
                     @test_throws ErrorException RK.with_image_programs(A) do
@@ -169,7 +178,7 @@ using ReactiveKernels, Test
                     @test RK.with_image_programs(check_default, Main)
                     B.make()
                 end
-                @test typeof(result) === typeof(native(B.SAVED))
+                @test same(result, B.SAVED)
                 @test result([2., 3., 4.]) == (B === Increase ? 30 : 28)
                 @test check_default()
                 """
@@ -362,7 +371,17 @@ using ReactiveKernels, Test
             @test owner(C.Nested.BATCH.native) === C
             @test owner(ImportedPreparedConsumer.BATCH.native) ===
                 ImportedPreparedConsumer
-            @test parentmodule(typeof(C.BATCH.native).parameters[3]) === C
+            @test parentmodule(typeof(
+                ReactiveKernels._native_generated_function(C.BATCH.native)).parameters[3]) === C
+            # A program of the image comes in a wrapper. The loop of this procedure
+            # runs without an exception handler only if preparation reads the
+            # program behind it.
+            for rows in (C.Rows.METHOD, C.Rows.method())
+                callee = only(rows.by_status.calls)
+                @test callee isa RK.ProceduresDevice.IntoOperand{2}
+                @test owner(callee.kernel.native) === C
+                @test rows([1.0 2.0; 3.0 4.0], [5.0, 6.0], 2) == [9.0, 12.0]
+            end
 
             fresh = prepare_batched(C.trajectory; have = C.HAVE,
                                     batched = :position, want = C.WANT)
@@ -376,8 +395,7 @@ using ReactiveKernels, Test
             # reuses the image's generated function, and with it the code the
             # image compiled, instead of compiling a new one in every process.
             @test owner(fresh.native) === C
-            @test typeof(fresh.native) ===
-                typeof(ReactiveKernels._native_generated_function(C.BATCH.native))
+            @test typeof(fresh.native) === typeof(C.BATCH.native)
             # A program no loaded image compiled is compiled here, as before.
             scale = prepare(C.trajectory; have = (:shared,), want = :scale)
             @test scale(0.3) == exp(0.3)
@@ -431,8 +449,7 @@ using ReactiveKernels, Test
             @test registered() == 1
             reused = fresh()
             @test owner(reused.native) === C
-            @test typeof(reused.native) ===
-                typeof(RK._native_generated_function(C.BATCH.native))
+            @test typeof(reused.native) === typeof(C.BATCH.native)
             @test reused(args...) == unregistered(args...) == C.BATCH(args...)
             println("RESTORED_IMAGE_PROGRAMS_PASS")
             """

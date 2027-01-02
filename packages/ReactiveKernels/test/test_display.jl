@@ -64,6 +64,17 @@ _has_linenumber(x) = x isa LineNumberNode ||
         end
     end
 
+    @testset "a source that a package image compiled shows its statements" begin
+        source = only(r.op.f for r in graph.recipes if r.op isa ReactiveKernels._KernelSourceOp &&
+                      any(v -> v.name === :shifted, r.outputs))
+        image = ReactiveKernels._PrecompileWarmFunction(source.companion)
+        held = ReactiveKernels._KernelSource{typeof(source.captures),typeof(image),Nothing}(
+            source.captures, image, nothing)
+        shown = ReactiveKernels._display_object(held)
+        @test shown isa Expr
+        @test shown == ReactiveKernels._display_object(source)
+    end
+
     @testset "explain and DAG labels read recipe sources" begin
         p = plan(display_model)
         explained = explain(p)
