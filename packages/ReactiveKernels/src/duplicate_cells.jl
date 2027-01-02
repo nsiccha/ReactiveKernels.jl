@@ -382,9 +382,9 @@ function _cell_lazy_broadcast(f, types)
 end
 
 # A typed broadcast tree can contain the minus of a whole vector, itself a
-# broadcast, inside a dotted operand. Only the row inputs are replaced; execution keeps the original
-# recipe, with the same method dispatch. A constant scalar expression (such
-# as sqrt(2)) contributes no row coordinate.
+# broadcast, inside a dotted operand. Only the row inputs are replaced;
+# execution keeps the original recipe, with the same method dispatch. A
+# constant scalar expression (such as sqrt(2)) contributes no row coordinate.
 function _cell_group_broadcast_inputs(r, ctx)
     source = _cell_native(r)
     source === nothing && return nothing

@@ -28,11 +28,9 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
-A `sum` over a `plate` may compute equal bound rows once and multiply the result
-by their number, so such a cell should return one number type for all its rows.
-Binding does not notice a `Base.Broadcast.broadcasted` method of your own that
-returns a lazy broadcast with its rows in another order; write that step as a
-function of the whole array.
+A `sum` over a `plate` may compute equal bound rows once and multiply by their
+number. Return one number type from the cell, and do not reorder rows in a
+`broadcasted` method of your own.
 
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
