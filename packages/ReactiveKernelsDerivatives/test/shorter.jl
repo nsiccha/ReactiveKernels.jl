@@ -31,10 +31,10 @@ end
 @kernel one_array(q::V, y::V) = begin
     lp::Float64 = sum(plate(q) do qi; qi > 0 ? log(qi) : qi^2; end) * y[1]
 end
-# The loop computes the mean of each row itself, and writes nothing.
+# The loop computes the mean of each row itself, and writes nothing. That needs a cell of arithmetic alone.
 @kernel mean_of_a_row(q::V, y::V) = begin
     mean = q[1] .+ q[2] .* y
-    lp::Float64 = sum(plate(y, mean) do yi, m; yi > 0 ? log(yi) * m : m^2 * yi; end) * q[3]
+    lp::Float64 = sum(plate(y, mean) do yi, m; yi > 0 ? yi * m : m^2 * yi; end) * q[3]
 end
 @kernel one_size(q::V, y::V) = begin
     lp = -sum(abs2, y .- q) / 2
