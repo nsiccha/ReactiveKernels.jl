@@ -492,21 +492,21 @@ end
     # A caller's array is shared. Rebinding only the helper's argument would
     # drop the observable write at the call boundary.
     @test_throws JAXEmissionError jax_source(jax_unowned_buffer; have)
-    # A previously created view would otherwise read the old zeros.
-    @test_throws JAXEmissionError jax_source(jax_borrowed_buffer; have)
+    # The helper owns w. A view made before the store must see its new entries.
+    borrowed = jax_source(jax_borrowed_buffer; have, name = :kernel)
 
     if rk_jax_available()
         mktempdir() do dir
             for (name, m) in (("buffers", src), ("mixed", mixed), ("single", single),
-                              ("integers", integers), ("ragged", ragged))
+                              ("integers", integers), ("ragged", ragged), ("borrowed", borrowed))
                 write(joinpath(dir, name * ".py"), m)
             end
             write(joinpath(dir, "check.py"), raw"""
 import jax
 import numpy as np
-import buffers, mixed, single, integers, ragged
+import buffers, mixed, single, integers, ragged, borrowed
 
-for f in (buffers.control, buffers.promoted, buffers.alike, buffers.repeated):
+for f in (buffers.control, buffers.promoted, buffers.alike, buffers.repeated, borrowed.kernel):
     evaluate = jax.jit(jax.value_and_grad(f, argnums=(0, 1)))
     for n, a in ((0, 0.25), (1, -0.75), (3, 0.5), (37, -1.25)):
         s = np.arange(n, dtype=np.float64) - 0.5

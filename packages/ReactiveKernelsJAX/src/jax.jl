@@ -6050,6 +6050,8 @@ end
 # `shadowed` (a local of the source) or one the module does not define.
 function _jax_static_callee(mod::Module, head, shadowed)
     head isa QuoteNode && return head.value
+    # Code that was read back from a method has a type as it is.
+    head isa Type && return head
     head isa GlobalRef && return isdefined(head.mod, head.name) ? getglobal(head.mod, head.name) : nothing
     head isa Symbol && return head in shadowed || !isdefined(mod, head) ? nothing : getglobal(mod, head)
     if head isa Expr && head.head === :. && length(head.args) == 2 && head.args[2] isa QuoteNode
@@ -6171,8 +6173,78 @@ Base.@nospecializeinfer function _jax_recorded_sources(@nospecialize(f))
                             source[4]))
         end
     end
+    plain = _jax_plain_sources(f)
+    isempty(plain) || _each(r -> _any_of(known -> last(known) == last(r), records) || push!(records, r), plain)
     records
 end
+# The methods of a plain function, one without a recorded source, as such records: what a call writes
+# and gives back is asked of what the translation reads (`_jax_plain_source`). Read once in a world.
+Base.@nospecializeinfer function _jax_plain_sources(@nospecialize(f))
+    _jax_reads_back(f) || return Tuple[]
+    world = _task_world()
+    at, found = get!(() -> (world, IdDict{Any,Vector{Tuple}}()), task_local_storage(), _JAX_PLAIN_SOURCES_KEY)::Tuple{UInt,IdDict{Any,Vector{Tuple}}}
+    at == world || (found = last(task_local_storage(_JAX_PLAIN_SOURCES_KEY, (world, IdDict{Any,Vector{Tuple}}()))))
+    haskey(found, f) && return found[f]
+    records = Tuple[]
+    matches = _jax_default_translation(f) ? Base._methods_by_ftype(Tuple{typeof(f),Vararg{Any}}, -1, world) : nothing
+    for match in something(matches, ())
+        m = (match::Core.MethodMatch).method
+        source = _jax_every_source(f, m)
+        source isa Tuple || (source = _jax_unread_source(m))
+        source === nothing && continue
+        names, body, mod = source
+        push!(records, (names, body, mod, m.isva, (;), Symbol[], Pair{Symbol,Any}[], m.sig))
+    end
+    found[f] = records
+end
+const _JAX_PLAIN_SOURCES_KEY = :reactivekernels_jax_plain_sources
+# The source of `m` for what holds of every call: with the bounds of its `where` parameters or, where it is
+# not read with them (`NTuple{N}`, or `T` of two arguments), with parameters that are not known.
+Base.@nospecializeinfer function _jax_every_source(@nospecialize(f), m::Method)
+    signature = _jax_open_signature(m)
+    source = signature === nothing ? nothing : try _jax_plain_source(f, m, signature, true) catch; nothing end
+    source isa Tuple && !_jax_made_of_bounds(source[2]) && return source
+    _jax_plain_source(f, m, Tuple{typeof(f),fill(Any, Int(m.nargs) - 1 - m.isva)...}, true)
+end
+# Whether `ex` holds a value made of a type's parameters, as `Val(N)` is: with a bound for `N` it is none that
+# the function makes, and its methods, `==` among them, need not take it.
+_jax_made_of_bounds(@nospecialize(ex)) = ex isa Expr ? _any_of(_jax_made_of_bounds, ex.args) :
+    ex isa QuoteNode ? _jax_made_of_bounds(ex.value) :
+    !(ex isa Union{Function,Type,Number}) && Base.issingletontype(typeof(ex)) && !isempty(typeof(ex).parameters)
+# Stands for a `where` parameter that is not known. A global that is no function, type or module is read as
+# a value that only the running code knows.
+const _JAX_OPEN_PARAMETER = nothing
+_jax_open_parameters(x) = Meta.isexpr(x, :static_parameter) ? GlobalRef(@__MODULE__, :_JAX_OPEN_PARAMETER) :
+    x isa Expr ? Expr(x.head, Any[_jax_open_parameters(a) for a in x.args]...) :
+    x isa Core.ReturnNode && isdefined(x, :val) ? Core.ReturnNode(_jax_open_parameters(x.val)) :
+    x isa Core.GotoIfNot ? Core.GotoIfNot(_jax_open_parameters(x.cond), x.dest) : x
+function _jax_open_parameters(ci::Core.CodeInfo)
+    ci = copy(ci)
+    ci.code = Any[_jax_open_parameters(x) for x in ci.code]
+    ci
+end
+# The signature of `m` with the bound of each `where` parameter in its place, and without the trailing
+# arguments of a Vararg method; `nothing` where a parameter takes no such bound (`NTuple{N}`).
+function _jax_open_signature(m::Method)
+    signature = _jax_open_type(m.sig)
+    signature === nothing || !m.isva ? signature : Tuple{signature.parameters[1:end-1]...}
+end
+function _jax_open_type(@nospecialize(T))
+    while T isa UnionAll
+        T = try T{T.var.ub} catch; return nothing end
+    end
+    T
+end
+# What is known of a method whose code is not read, as a source: it may write into each argument, and
+# give each back. `nothing` for one with a loop or an exception handler, which has no translation either.
+function _jax_unread_source(m::Method)
+    Base.hasgenerator(m) || !_lowered_control(Base.uncompressed_ast(m)).cyclic_or_exceptional || return nothing
+    names = Symbol[Symbol(:arg, k) for k in 1:Int(m.nargs)-1]
+    unknown = Expr(:call, QuoteNode(_jax_unknown))
+    writes = Any[Expr(:if, unknown, Expr(:(=), Expr(:ref, n, unknown), unknown)) for n in names]
+    (Tuple(names), Expr(:block, writes..., foldr((n, other) -> Expr(:if, unknown, n, other), names; init = unknown)), m.module)
+end
+_jax_unknown() = nothing
 # `(; a, b)`, a target that binds each name to the field of that name.
 _jax_property_destructuring(lhs) = lhs isa Expr && lhs.head === :tuple && length(lhs.args) == 1 &&
     lhs.args[1] isa Expr && lhs.args[1].head === :parameters &&
@@ -15047,7 +15119,7 @@ _jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex
 # path reads it. Its locals are scoped to the call.
 Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecialize(callee), args::Vector{_PyVal},
                                                       kw = Pair{Symbol,_PyVal}[]; tracked = 0)
-    source = _jax_traceable_body(ctx, callee, args, kw)
+    source = _jax_traceable_body(ctx, callee, args, kw; asked = tracked != 0 || _jax_is_given(ctx, callee))
     source === nothing && return nothing
     names, body, mod, inputs = source
     # A closure over the callee would be of a type of its own for each.
@@ -15072,7 +15144,7 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
         return translate()
     catch e
         e isa JAXEmissionError && isempty(kw) && _jax_read_back(callee, types) || rethrow()
-        _jax_unread_loops(callee, e)
+        _jax_unread_loops(callee, types, e)
     end
 end
 
@@ -15133,25 +15205,96 @@ Base.@nospecializeinfer function _jax_recorded_source(@nospecialize(f), types, k
     nothing
 end
 
-# The source of a plain function with a `for` loop, read back from its lowered code, or `nothing`.
-# `_jax_lowered_call` translates one without a loop, statement by statement.
-Base.@nospecializeinfer function _jax_loop_source(@nospecialize(f), types)
-    f isa Function && Base.issingletontype(typeof(f)) && !_record_library_module(_parentmodule(f)) || return nothing
+# Whether the source of `f` can be read back from its lowered code: a function of neither Julia nor
+# ReactiveKernels.
+Base.@nospecializeinfer _jax_reads_back(@nospecialize(f)) =
+    f isa Function && Base.issingletontype(typeof(f)) && !_record_library_module(_parentmodule(f))
+# The source of the method `m` of such a function, `(names, body, module)`, or a `String` or `nothing`
+# where its code is not read. `signature` is that of a call or, for what holds of `every` call, that of the
+# method: then the last name of a Vararg method is the tuple of its trailing arguments.
+Base.@nospecializeinfer function _jax_plain_source(@nospecialize(f), m::Method, @nospecialize(signature), every = false)
+    types = Any[fieldtypes(signature)[2:end]...]
+    every && m.isva && push!(types, Tuple)
+    read = _JaxPlainMethod(f, m, signature, every)
+    source = _lowered_source(read, types; loops = true, closures = true)
+    source isa Tuple || return source
+    names, body, mod, trailing = source
+    # Read the function from the method so the closure has one type for all callees.
+    itself(ex) = ex === read ? read.f : ex isa Expr ? Expr(ex.head, Any[itself(a) for a in ex.args]...) : ex
+    body = itself(body)
+    body = _jax_spelled_lowered(body, _jax_all_symbols!(_symbol_set(names), body))
+    body === nothing && return "a function that it builds is not read"
+    # The analysis knows a function by its name or as a quoted value.
+    every && (body = _jax_quoted_functions(body))
+    trailing === nothing || (body = Expr(:block, Expr(:(=), trailing[1], Expr(:tuple, trailing[2]...)), body))
+    names, body, mod
+end
+_jax_quoted_functions(ex) = ex isa Function ? QuoteNode(ex) : ex isa Expr && !(ex.head in (:quote, :inert)) ?
+    Expr(ex.head, Any[_jax_quoted_functions(a) for a in ex.args]...) : ex
+struct _JaxPlainMethod <: Function
+    f::Any
+    method::Method
+    signature::Any
+    every::Bool
+end
+ReactiveKernels._lowered_isva(p::_JaxPlainMethod, m) = m.isva && !p.every
+ReactiveKernels._lowered_name(p::_JaxPlainMethod) = p.f
+ReactiveKernels._lowered_signature(p::_JaxPlainMethod, types) = p.signature
+ReactiveKernels._lowered_method(p::_JaxPlainMethod, signature) = p.method
+ReactiveKernels._lowered_code(p::_JaxPlainMethod, types, m) =
+    !Base.hasgenerator(m) ? [_jax_known_parameters(p) ? Base.uncompressed_ast(m) : _jax_open_parameters(Base.uncompressed_ast(m))] :
+    isconcretetype(p.signature) ? _runtime_call(Base.code_lowered, p.f, Tuple{types...})::Vector : Core.CodeInfo[]
+_jax_known_parameters(p::_JaxPlainMethod) = !p.every || p.signature == _jax_open_signature(p.method)
+# The source that a call of a plain function is translated from, or `nothing`: `_jax_lowered_call`
+# translates it statement by statement, unless the function has a `for` loop, the call asks for what only
+# a source tells (`asked`), it stores an entry, `a[1] = c`, which that translation has no statement for, it
+# writes into an argument, which the caller then has as it left it, or an array has two names in it and needs
+# the stores of `_jax_complete_writes`.
+Base.@nospecializeinfer function _jax_loop_source(ctx::_JaxContext, @nospecialize(f), types, asked = false)
+    _jax_reads_back(f) || return nothing
     infos = try _jax_lowered_code(f, types) catch; return nothing end
-    length(infos) == 1 && _lowered_control(only(infos)).cyclic_or_exceptional || return nothing
-    source = _lowered_source(f, types; loops = true)
-    source isa Tuple && last(source) === nothing || return nothing
-    source[1:3]
+    length(infos) == 1 || return nothing
+    signature = Tuple{typeof(f),types...}
+    m = which(signature)
+    loops = _lowered_control(only(infos)).cyclic_or_exceptional
+    default = _jax_default_translation(f)
+    loops || asked || default || return nothing
+    # The analysis of second names must know of a method that is translated from its source.
+    loops && default && !_any_of(known -> last(known) == m.sig, _jax_recorded_sources(f)) && return nothing
+    source = _jax_plain_source(f, m, signature)
+    source isa Tuple && (loops || asked || _jax_needs_stores(ctx, f, signature, source)) ? source : nothing
+end
+_jax_stores_entry(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :ref) || _any_of(_jax_stores_entry, ex.args))
+Base.@nospecializeinfer function _jax_needs_stores(ctx::_JaxContext, @nospecialize(f), @nospecialize(signature), source)
+    names, body, mod = source
+    _jax_stores_entry(body) && return true
+    memo, returned = _jax_written_arguments(ctx), _jax_frame_facts(ctx)
+    for k in eachindex(names)
+        _jax_may_write(f, k, memo; perhaps = true, returned, call = signature) && return true
+    end
+    completed = try
+        _jax_complete_writes(body, names, _jax_source_callee(mod, (;)); live = names, memo, returned)
+    catch e
+        # The translation of the source gives the same error.
+        e isa JAXEmissionError || rethrow()
+        return true
+    end
+    completed !== body
 end
 # Whether the source of `f` is that one, and the error where its translation stopped: it names `f`
 # and what to do, as for lowered code that is not read, and the innermost such function only. An error
 # about a global that is not `const` says itself what to do.
 Base.@nospecializeinfer _jax_read_back(@nospecialize(f), types) = _jax_recorded_source(f, types, ()) === nothing &&
-    _provided_source(f, types) === nothing && _jax_loop_source(f, types) !== nothing
-Base.@nospecializeinfer _jax_unread_loops(@nospecialize(f), e::JAXEmissionError) =
-    occursin("has loops or branches", e.message) || occursin("is not `const`", e.message) ? throw(e) :
-    _jax_error("the function `", f, "` has loops or branches, and what was read back from its lowered code ",
-               "is not translated: ", e.message, ". ", _JAX_SOURCE_ADVICE)
+    _provided_source(f, types) === nothing && _jax_reads_back(f)
+Base.@nospecializeinfer function _jax_unread_loops(@nospecialize(f), types, e::JAXEmissionError)
+    _any_of(text -> occursin(text, e.message), (_JAX_HAS_LOOPS, _JAX_HAS_SECOND_NAMES, "is not `const`")) && throw(e)
+    loops = _any_of(ci -> _lowered_control(ci).cyclic_or_exceptional, _jax_lowered_code(f, types))
+    _jax_error("the function `", f, "` ", loops ? _JAX_HAS_LOOPS : _JAX_HAS_SECOND_NAMES, ", and what was read back from ",
+               "its lowered code is not translated: ", e.message, ". ", _JAX_SOURCE_ADVICE)
+end
+const _JAX_HAS_LOOPS = "has loops or branches"
+const _JAX_HAS_SECOND_NAMES = "writes into an array that has two names, or gives one back"
 const _JAX_SOURCE_ADVICE = "Define it with `@traceable` (its authored body is translated), author it as a kernel, " *
     "or give it a `ReactiveKernelsJAX.translate_call` method; for a method a package generates, the package " *
     "supplies its source with `ReactiveKernels.register_source_provider!`"
@@ -15160,10 +15303,90 @@ const _JAX_SOURCE_ADVICE = "Define it with `@traceable` (its authored body is tr
 _jax_spelled_calls(ex) = ex isa Expr ? Expr(ex.head, Any[!(ex.head === :call && i == 1 && a isa Function) ? _jax_spelled_calls(a) :
     a === (:) ? :(:) : QuoteNode(a) for (i, a) in enumerate(ex.args)]...) : ex
 
+# The body of a plain function as its source has it: `f.(x)`, `y .= x`, a generator and the functions that
+# it builds, which lowered code spells as calls. `nothing` where such a function is not read.
+function _jax_spelled_lowered(body, symbols::Set{Symbol})
+    unread = Ref(false)
+    spelled = _jax_spelled_lowered(_jax_placed_functions(_jax_spelled_calls(body)), symbols, unread)
+    unread[] ? nothing : spelled
+end
+function _jax_spelled_lowered(ex, symbols, unread)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    args = Any[_jax_spelled_lowered(a, symbols, unread) for a in ex.args]
+    ex.head === :new && return _jax_spelled_function(args, symbols, unread)
+    ex.head === :call && !_any_of(a -> Meta.isexpr(a, (:..., :parameters, :kw)), args) || return Expr(ex.head, args...)
+    f, n = _jax_lowered_object(args[1]), length(args)
+    # A local that a function of this body sets.
+    f === Core.Box && (unread[] = true)
+    f === Base.broadcasted && n > 2 && _jax_lowered_object(args[2]) !== Base.literal_pow ?
+        Expr(:., args[2], Expr(:tuple, args[3:end]...)) :
+    f === Base.materialize && n == 2 && _jax_dotted_call(args[2]) ? args[2] :
+    f === Base.materialize! && n == 3 ? Expr(Symbol(".="), args[2], args[3]) :
+    f === Base.dotview ? Expr(:ref, args[2:end]...) :
+    f === Base.vect ? Expr(:vect, args[2:end]...) :
+    f === Base.setindex! && n > 3 ? Expr(:block, Expr(:(=), Expr(:ref, args[2], args[4:end]...), args[3]), args[2]) :
+    f === Base.Generator && n == 3 ? _jax_spelled_generator(args[2], args[3], symbols) : Expr(:call, args...)
+end
+_jax_lowered_object(@nospecialize(x)) = x isa QuoteNode ? x.value :
+    x isa GlobalRef && isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : x
+function _jax_spelled_generator(f, over, symbols)
+    Meta.isexpr(f, :->, 2) && length(f.args[1].args) == 1 &&
+        return Expr(:generator, f.args[2], Expr(:(=), only(f.args[1].args), over))
+    n = _jax_unused_name(symbols, "element")
+    Expr(:generator, _jax_lowered_object(f) === identity ? n : Expr(:call, f, n), Expr(:(=), n, over))
+end
+# The function that `%new(T, captured...)` makes, with what it captured in its body.
+function _jax_spelled_function(args, symbols, unread)
+    T, captured = args[1], args[2:end]
+    Meta.isexpr(T, :call) && _jax_lowered_object(T.args[1]) === Core.apply_type && (T = T.args[2])
+    source = _jax_built_source(_jax_lowered_object(T), length(captured))
+    source === nothing && (unread[] = true; return nothing)
+    names, body = source
+    known = Dict{Symbol,Any}(_zip(names, captured))
+    inside(n) = n === :(:) ? n : get!(() -> _jax_unused_name(symbols, String(n)), known, n)
+    own = Expr(:tuple, Any[inside(n) for n in names[length(captured)+1:end]]...)
+    Expr(:->, own, _jax_with_names(body, inside))
+end
+function _jax_built_source(@nospecialize(T), captured::Int)
+    T isa Type && T <: Function || return nothing
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, _task_world())
+    matches isa Vector && length(matches) == 1 || return nothing
+    m = (only(matches)::Core.MethodMatch).method
+    signature = m.isva ? nothing : _jax_open_signature(m)
+    signature === nothing && return nothing
+    C = _jax_open_type(fieldtypes(signature)[1])
+    C isa DataType && fieldcount(C) == captured || return nothing
+    source = _lowered_source(ReactiveKernels._LoweredClosure{C}(), Any[fieldtypes(C)..., fieldtypes(signature)[2:end]...];
+                             loops = true, closures = true)
+    source isa Tuple && source[4] === nothing || return nothing
+    names, body = source
+    body = _jax_spelled_lowered(body, _jax_all_symbols!(_symbol_set(names), body))
+    body === nothing ? nothing : (names, body)
+end
+# `ex` with `name(n)` for each of its names `n`. A field or a keyword keeps its own.
+_jax_with_names(ex, name) = ex isa Symbol ? name(ex) : !(ex isa Expr) || ex.head in (:quote, :inert) ? ex :
+    Expr(ex.head, Any[Meta.isexpr(a, :kw, 2) || ex.head in (:tuple, :parameters) && Meta.isexpr(a, :(=), 2) ?
+        Expr(a.head, a.args[1], _jax_with_names(a.args[2], name)) : _jax_with_names(a, name) for a in ex.args]...)
+# `map(%new(T), x)` for `t = %new(T); map(t, x)`, where nothing else reads `t`.
+function _jax_placed_functions(body)
+    count(ex, n) = ex === n ? 1 : ex isa Expr ? sum(a -> count(a, n), ex.args; init = 0) : 0
+    built = Pair{Symbol,Any}[]
+    find(ex) = ex isa Expr && (Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol && Meta.isexpr(ex.args[2], :new) &&
+        push!(built, ex.args[1] => ex.args[2]); _each(find, ex.args))
+    find(body)
+    for (n, f) in built
+        count(body, n) == 2 && count(f, n) == 0 || continue
+        place(ex) = ex === n ? f : !(ex isa Expr) ? ex :
+            Expr(ex.head, Any[place(a) for a in ex.args if !(Meta.isexpr(a, :(=), 2) && a.args[1] === n)]...)
+        body = place(body)
+    end
+    body
+end
+
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
 Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal},
-                                                      kw = Pair{Symbol,_PyVal}[])
+                                                      kw = Pair{Symbol,_PyVal}[]; asked = false)
     # A function passed as an argument dispatches on its own type (a stable
     # rewrite's `_rk_log_of(exp, x)` selects its `::typeof(exp)` method).
     types = Any[_jax_argument_type(a) for a in args]
@@ -15176,7 +15399,7 @@ Base.@nospecializeinfer function _jax_traceable_body(ctx::_JaxContext, @nospecia
     # the call keeps its translation from lowered code.
     recorded = source !== nothing
     source === nothing && (source = _provided_source(f, types))
-    source === nothing && isempty(kw) && (source = _jax_loop_source(f, types))
+    source === nothing && isempty(kw) && (source = _jax_loop_source(ctx, f, types, asked))
     source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
@@ -16358,6 +16581,10 @@ Base.@nospecializeinfer function _jax_lowered_call_body(ctx::_JaxContext, @nospe
                 # Translate each returning region under the
                 # ordinary source conditional, including its lazy error effects.
                 condition = value(st.cond)
+                # `@boundscheck`, as in a function of Julia that writes into an array.
+                condition === nothing &&
+                    _jax_error("the function `", held[], "` has loops or branches, so its lowered code is ",
+                               "not translated", _jax_where(ctx), ". ", _JAX_SOURCE_ADVICE)
                 saved_ssa, saved_slots = copy(ssa), copy(slots)
                 saved_splats, saved_fields = copy(splats), copy(fields)
                 saved_buffers = buffers === nothing ? nothing : copy(buffers)

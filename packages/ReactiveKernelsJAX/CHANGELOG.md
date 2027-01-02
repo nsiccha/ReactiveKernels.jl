@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.76
+
+- **Fixed, wrong values:** a plain function, one without `@traceable`, that writes into an array or
+  returns it, where the array has a second name. In
+  `a = copy(x); b = a; fill_up!(a, c); sum(b)` with a plain `fill_up!`, and in
+  `b = same(a); raise!(a, c); sum(b)` with `same(a) = a`, `b` kept the old entries, and the
+  value and gradient were wrong without an error. The same held where the function returns its argument
+  on one path only, in a tuple or a record, as a view or an entry of a tuple, and for second names inside
+  a plain function. `b` now has the new entries, or the export is refused where no statement can give
+  it them, as for `@traceable` functions. Export modules with such functions again.
+- **Fixed, wrong values:** the same fault in a `@traceable` function with trailing arguments,
+  `f(c, more...) = more[1]`, or with a default that the call leaves out, `f(a, c = 1.0) = a`, where a
+  call splats its arguments, `f(t...)`, and where a function that another one returns gives back its
+  argument, `f = make(c); b = f(a)`.
+- **Fixed, wrong values:** functions of Julia that return an array they are given, as it is or inside
+  another value, in a helper of either kind: `promote(a, x)[1]`, `Base.front((a, x))[1]`, `oftype(x, a)`,
+  `Ref(a)[]`, `broadcast(identity, [a, x])`, `permutedims(a)` of a vector, `Symmetric(m)` and others. After
+  a write into `a`, the result kept the old entries. It now has the new ones, or the export is refused.
+  `[a, x][1]` and `last([x, a])` in a plain function had the same fault.
+- **Fixed, wrong values:** a helper of either kind that returns a new list or tuple with the arrays it was
+  given, `f(l) = copy(l)` or `f(t) = reverse(t)`, or an entry of one, `f(l) = copy(l)[1]`. In
+  `b = f([a, x]); a .= 0.0; sum(b[1])` the sum had the old entries. The export is now refused. A helper
+  that copies the numbers, `f(l) = copy(l[1])`, exports as before.
+- A plain function with a dotted store into its argument, `out .= c` or `out[1:2] .+= c`, now exports,
+  and so does one that stores a single entry, `out[1] = c`.
+- A function whose code cannot be read, such as a `@generated` one, counts as one that may write into
+  each argument and may return it. The export is refused only if such an array is then read
+  under a second name.
+
 ## 0.1.75
 
 - A loop that replaces entries through an index, `out[index[k]] = x[k]`, is one operation on a GPU, as

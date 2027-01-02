@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.547
+
+- ReactiveKernelsJAX 0.1.76 needs this version: a package can read a given method of a function
+  from its lowered code, with its trailing arguments as one tuple. Nothing else changes.
+
 ## 0.2.546
 
 - **Fixed:** a kernel in a nonallocating method or a launch could give a wrong value,
