@@ -650,6 +650,14 @@ function _kernel_operation_identity(recipe::Recipe)
     call_identity === nothing ? op : getfield(call_identity, 1)
 end
 
+# The callable of an exact call or a raw operation in a key that graph assembly
+# makes. Julia compares this struct by `===` and hashes it by `objectid`. The
+# callable itself would be asked by its author's `==` and `hash`, and two that
+# call themselves equal can still compute different values.
+struct _ByIdentity
+    value::Any
+end
+
 # Provenance CSE key assigned when a child recipe is cloned into a parent
 # graph (nested-spec splice and merge/compose). An explicit `cse_key` always
 # wins and effectful recipes keep `nothing` (`add!` never CSE-merges those).
@@ -658,10 +666,10 @@ end
 # (`_KernelProvenanceKey`), except exact calls retained through lowering.
 # Those calls, like raw operations, key on callable identity, cost and output
 # types, and on the lowering mode (whether the recipe is pure).
-# Every other operation keys on
-# `(op, cost, output types)` so that repeated splices of the same pure call
-# merge instead of manufacturing one alternative producer per call site (the
-# planner's exact search is exponential in the number of such producers).
+# Every other operation keys on `(op, cost, output types)`, the operation by
+# identity (`_ByIdentity`), so that repeated splices of the same pure call merge
+# instead of manufacturing one alternative producer per call site (the planner's
+# exact search is exponential in the number of such producers).
 # Cost rides along so a cheaper spelling still wins the plan instead of being
 # absorbed by an earlier expensive one; output types ride along so a
 # narrower/wider redeclaration never aliases (which `add!` would reject).
@@ -674,10 +682,10 @@ function _kernel_provenance_key(recipe::Recipe)
         call_identity === nothing &&
             return _KernelProvenanceKey(_kernel_source_token(op),
                                         _kernel_provenance_captures(op))
-        return (:kernel_lowered_call, call_identity, recipe.cost,
+        return (:kernel_lowered_call, _ByIdentity(call_identity), recipe.cost,
                 map(valtype, recipe.outputs))
     end
-    (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
+    (:kernel_plain_op, _ByIdentity(op), recipe.cost, map(valtype, recipe.outputs))
 end
 
 # The key of one of the two identity recipes around a guarded call's private
@@ -2293,8 +2301,10 @@ Base.@nospecializeinfer function _kernel_endpoint_source_module(@nospecialize(op
 end
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranch)) =
     _kernel_endpoint_source_module(getfield(op, :call))
-# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored parts
-# (the condition, like each arm, a closure of the source) name the module.
+# A rebuilt branch's call is RK's own `_KernelBranchCall`; its authored condition,
+# a closure of the source, names the module. Not so where the branch reads the
+# condition's answer from binding (`_partial_hold_conditions!`): the condition is
+# `identity` then, and only the operation around the branch knows the module.
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelBranchCall)) =
     _kernel_endpoint_source_module(getfield(op, :condition))
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =
@@ -3112,7 +3122,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # cell and lift their recipes outside the region that supplies the inputs.
     if ex.head === :do && length(ex.args) == 2
         call = ex.args[1]
-        if _kernel_call_binding(mod, call, locals) in (plate, scan)
+        if _identical_in(_kernel_call_binding(mod, call, locals), (plate, scan))
             return ex, nothing
         end
         # A child with a `do` block is applied, prepared once, on a straight line
@@ -5095,18 +5105,47 @@ _traceable_keyword_source(@nospecialize(args...)) = nothing
 # method Julia compiled.
 _traceable_default_source(@nospecialize(args...)) = nothing
 
-# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
+# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module, captures)`:
 # a definition of `f` as written, one method for each whose signature
 # `_traceable_source` does not describe: with a default, a keyword or an argument
 # that is taken apart. No translator reads it. `_owned_inputs` does, to see which
-# arguments the definition writes into.
+# arguments the definition writes into. `captures` are the variables of the `let` it
+# stands in, as a named tuple, for which the module may have another value or none. A
+# record that a package writes itself, for `Val{:writes}`, can leave them out.
 function _traceable_form end
 function _traceable_form_method(callee, formals, wheres, body, mod, source)
     isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
     signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
         Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
         Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))
-    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod))]
+    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod, _traceable_captures(formals, wheres, body, mod)))]
+end
+# The names of a definition that are variables around it, with their values. Only lowering
+# can tell which ones are (`:islocal`). One without a value yet is left out. An
+# all-underscore name cannot be read, nor can `.+`, which is no name, unlike `..`. A
+# `where` parameter hides the variable of its name.
+function _traceable_captures(formals, wheres, body, mod)
+    names = _nonalloc_mentions!(Set{Symbol}(), body)
+    foreach(formal -> _nonalloc_mentions!(names, formal), formals)
+    # The code of a macro may have names that its call does not show. A macro that fails
+    # does so in the definition itself, where Julia reports it.
+    for part in (body, formals...)
+        _has_macrocall(part) || continue
+        _nonalloc_mentions!(names, try macroexpand(mod, part) catch; nothing end)
+    end
+    for layer in wheres, arg in layer
+        delete!(names, Meta.isexpr(arg, (:<:, :>:)) ? arg.args[1] : Meta.isexpr(arg, :comparison) ? arg.args[3] : arg)
+    end
+    dotted(name) = name != ".." && startswith(name, '.') && Base.isoperator(Symbol(chop(name; head = 1, tail = 0)))
+    filter!(name -> !all(==('_'), string(name)) && !dotted(string(name)), names)
+    held = Any[Expr(:if, Expr(:islocal, name),
+                    Expr(:if, Expr(:isdefined, name), Expr(:tuple, QuoteNode(name), name), nothing), nothing)
+               for name in sort!(collect(names))]
+    Expr(:call, GlobalRef(@__MODULE__, :_captured_values), Expr(:tuple, held...))
+end
+function _captured_values(@nospecialize(held::Tuple))
+    found = Any[pair for pair in held if pair !== nothing]
+    NamedTuple{Tuple(Symbol[first(pair) for pair in found])}(Tuple(Any[last(pair) for pair in found]))
 end
 
 # The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
@@ -5735,12 +5774,21 @@ _exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf,
 _exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
 
 # Whether two sources are written the same. `1` and `1.0` are two numbers: a call may have
-# a method for each. A value that a source holds itself is the same as a copy of it: arrays
-# and tuples by their entries, any other of one type by `isequal`.
+# a method for each. A copy of data may stand for the original. A callable must be
+# the same object even when passed to `map`. It need not be a Function.
 _same_code(x, y) = _exact_equal(_same_or_copy, x, y)
-_same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && isequal(x, y)
-_same_or_copy(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
-    x === y || keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
+_same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && !(x isa Function) &&
+    isempty(_seen_methods(x, Tuple{Vararg{Any}})) && _same_data(x, y)
+_same_data(x, y) = isequal(x, y)
+_same_data(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
+    keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
+# A dictionary may hold the callable too. A successful lookup alone does not
+# imply that the stored keys are the same callable.
+function _same_data(x::T, y::T) where {T<:Dict}
+    length(x) == length(y) && all(x) do (k, v)
+        haskey(y, k) && _same_code(k, getkey(y, k, nothing)) && _same_code(v, y[k])
+    end
+end
 
 # Each of `sources` once, compared exactly, or by `same`.
 _exact_unique(sources::Vector) = _exact_unique(_exact_equal, sources)
@@ -6263,6 +6311,13 @@ function _kernel_constant_callable(mod, callee)
         _kernel_global_binding(value, name.value; constant = true) isa Function
 end
 
+# Whether the definition reads `name` from a shared cell (`_shared_variable_source`). Its value can
+# change, so a call of it is no call of the function that it holds now.
+function _kernel_shared_binding(mod, name::Symbol)
+    bindings = mod isa Module ? _kernel_expansion_bindings(mod) : nothing
+    bindings !== nothing && haskey(bindings, name) && getfield(bindings, name) isa Core.Box
+end
+
 function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
                            pure::Bool = true,
                            mod::Union{Module,Nothing} = nothing,
@@ -6302,7 +6357,8 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         # An interpolated prepared kernel, `$child(x)`, and one of a module, `Mod.child(x)`, are
         # that kernel, as its name alone would be. As the source of a call they hid its program
         # and its stored arrays from the caller.
-        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee)
+        named = callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
+            !_kernel_shared_binding(mod, callee)
         if (named || callee isa PreparedKernel || resolved isa PreparedKernel) &&
            (!pure || !_kernel_source_op_callee(callee, mod)) &&
            _native_callee_replacement(callee, mod) === nothing &&
@@ -8817,7 +8873,9 @@ each named HAVE port is fixed to the supplied value, the data-only subgraph
 reachable from only those ports executes once here, and the returned kernel is
 positional over the remaining HAVE ports in their selected order. The authored
 signature convenience layer (positional defaults and keywords) applies only to
-unbound default-boundary preparations.
+unbound default-boundary preparations. Do not change a bound array afterwards:
+the kernel may keep what it computed from the old values. Bind the new values
+with another `prepare`.
 
 Names that alias one graph value may all be bound when their supplied values
 have the same type and are `isequal`; the value is bound once. Conflicting

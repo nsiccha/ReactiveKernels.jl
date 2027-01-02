@@ -594,6 +594,9 @@ end
 @inline Base.:\(x::Number, a::DeviceArray) = x .\ a
 const _Adding = Union{typeof(+),typeof(Base.add_sum)}
 const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
+# From Julia 1.13 on, `any` and `all` along an axis have operations of their own.
+const _Either = isdefined(Base, :or_any) ? Union{typeof(|),typeof(Base.or_any)} : typeof(|)
+const _Both = isdefined(Base, :and_all) ? Union{typeof(&),typeof(Base.and_all)} : typeof(&)
 # In the order of the entries. Without `init`, a sum or product starts at its
 # neutral element, and any other operation at the first entry. Some have a result
 # for no entries (`_of_none`). With `dims`, along an axis (`along.jl`).
@@ -682,8 +685,8 @@ end
 @inline _of_none(f, op, ::Type) = nothing
 @inline _of_none(f, op::Union{_Adding,_Multiplying}, ::Type{T}) where {T} = _neutral(op, Core.Compiler.return_type(f, Tuple{T}))
 @inline _of_none(f::Union{typeof(abs),typeof(abs2)}, ::typeof(max), ::Type{T}) where {T} = f(zero(T))
-@inline _of_none(::typeof(identity), ::typeof(&), ::Type{Bool}) = true
-@inline _of_none(::typeof(identity), ::typeof(|), ::Type{Bool}) = false
+@inline _of_none(::typeof(identity), ::_Both, ::Type{Bool}) = true
+@inline _of_none(::typeof(identity), ::_Either, ::Type{Bool}) = false
 include("along.jl")
 @inline Base.sum(bc::ArenaBroadcast) = sum(copy(bc))
 @inline function LinearAlgebra.dot(a::DeviceArray, b::DeviceArray)
@@ -878,12 +881,15 @@ end
 # Whether an array of type `A` has no array of an arena in it.
 _keeps_no_array(@nospecialize(A)) = A <: StoredArray ? !_array_record(eltype(A)) :
     A <: AbstractArray && isbitstype(eltype(A)) && isempty(_arrays(eltype(A), :x))
+# The numbers that surely hold no array. Any other type of number is asked for its fields, as
+# every type is: that of `struct Open <: Real; c::Any; end` does not say what it holds.
+const _PlainNumber = Union{Bool,Base.BitInteger,Base.IEEEFloat,BigInt,BigFloat}
 # Whether a value of type `T` may hold an array that its type does not show, as a
 # `Vector{Any}` can. `above` are the types it stands in: of one that holds itself, only the
 # value says how many arrays there are.
 function _may_hide(@nospecialize(T), above = ())
     T <: RecordArray && return _array_record(eltype(T))
-    T <: Union{ArenaArray,Arena,SharedArray,Type,Number,AbstractString,Symbol,Nothing} && return false
+    T <: Union{ArenaArray,Arena,SharedArray,Type,_PlainNumber,AbstractString,Symbol,Nothing} && return false
     T isa Union && return any(U -> _may_hide(U, above) || !isempty(_arrays(U, :x)), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) && any(F -> _may_hide(F, (above..., T)), _held_types(T))
@@ -985,7 +991,8 @@ end
 # of arrays on Julia's heap, or a value with one of them in it.
 function _takes_arrays(@nospecialize(T), above = ())
     T <: RecordArray && return _array_record(eltype(T))
-    T <: Union{DeviceArray,ArrayList,Arena,Number,AbstractString,Symbol,Type,Nothing} && return false
+    T <: Union{DeviceArray,ArrayList,Arena,_PlainNumber,AbstractString,Symbol,Type,Nothing} && return false
+    T isa Union && return any(U -> _takes_arrays(U, above), Base.uniontypes(T))
     isconcretetype(T) && !(T in above) || return true
     isstructtype(T) || return false
     parts, above = _held_types(T), (above..., T)

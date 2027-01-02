@@ -67,6 +67,12 @@ end
             write(joinpath(dir, "model.py"), src)
             open(joinpath(dir, "cases.py"), "w") do io
                 println(io, "cases = [")
+                function write_case(args)
+                    a, h = 0.7, 1e-5
+                    value = native(a, args...)
+                    gradient = (native(a+h, args...) - native(a-h, args...)) / (2h)
+                    println(io, "(", join(_rk_py.(args), ", "), ", ", value, ", ", gradient, "),")
+                end
                 for n in (9, 17)
                     bases = [collect(range(0.2, 0.8; length=n-2)), [0.3, 0.9], Float64[]]
                     kinds = [[i % 3 == 0 ? 3 : 2 for i in 1:n], [3, 2, 3], Int[]]
@@ -76,13 +82,14 @@ end
                     visits = [[i % 3 == 0 ? 2 : -99 for i in 1:n], [1, 99, 1], Int[]]
                     for shift in (0, 1)
                         firsts[1] = circshift(firsts[1], shift)
-                        args = (bases, kinds, firsts, seconds, visits)
-                        a, h = 0.7, 1e-5
-                        value = native(a, args...)
-                        gradient = (native(a+h, args...) - native(a-h, args...)) / (2h)
-                        println(io, "(", join(_rk_py.(args), ", "), ", ", value, ", ", gradient, "),")
+                        write_case((bases, kinds, firsts, seconds, visits))
                     end
                 end
+                # The first scan visits only one entry but reads the second
+                # offset. Both tables have the same padded width, so only
+                # their logical lengths distinguish this from a shared axis.
+                write_case(([[0.2, 0.6], [0.3]], [[3], [2, 2, 2]], [[1, 2], [1, 1, 1]],
+                            [[2, 1], [1, 1, 1]], [[2], [99, 99, 99]]))
                 # Empty subjects, including no requested cells anywhere.
                 for args in (([[0.2], Float64[]], [[2], Int[]], [[1], Int[]], [[1], Int[]], [[99], Int[]]),
                              ([Float64[]], [Int[]], [Int[]], [Int[]], [Int[]]))

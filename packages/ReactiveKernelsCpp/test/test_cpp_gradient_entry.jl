@@ -277,10 +277,13 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     @test occursin("const double* rk_s_value, double* __restrict rk_result_data, int* rk_gradient_status) {", basis)
     @test occursin("if (rk_gradient_status == 0) *rk_result_data = rk_gradient_value;", basis)
     @test !occursin("geb_inputs rk_", basis)
-    # The primal is the value-only source's, unchanged.
+    # The primal is unchanged. The gradient shares its rounding setting,
+    # so both sources restore the compiler setting only at the very end.
     primal = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable)
     k = findfirst("#ifndef RK_CPP_ENZYME_GRADIENT_DECLARATIONS", basis)
-    @test replace(basis[1:(first(k) - 1)], gradient_line * "\n" => "", gradient_ws_line * "\n" => "") == primal
+    restore = ReactiveKernelsCpp._CPP_COMPILER_ROUNDING
+    @test endswith(basis, restore)
+    @test replace(basis[1:(first(k) - 1)], gradient_line * "\n" => "", gradient_ws_line * "\n" => "") * restore == primal
     @test basis == cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable, gradient = (:q, :s))
     e = cpp_entry(ge_basis; want = :lp, name = :geb, gradient = (:q, :s))
     @test e.source == basis && sprint(show, e) == "CppEntry(:geb, record ABI, gradient = (q, s))"

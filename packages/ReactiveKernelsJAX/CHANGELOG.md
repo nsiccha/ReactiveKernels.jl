@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.1.79
+
+- **Fixed:** on Julia 1.10, loading a package that defines `isequal` for its own type and a
+  `Symbol`, as NLopt does, could discard compiled code of `jax_source` after an export in 0.1.75.
+  Julia now keeps that code. The generated JAX modules are unchanged.
+
+## 0.1.78
+
+- With `plate_layout = :chains` or `:rounds`, `reduce(vcat, rows[ks])` now joins the
+  selected rows in order even when they have more or fewer entries than the full
+  table. Bind the row data and indices with `data`. An invalid index reports
+  `BoundsError` in all four layouts. Export again and rerun `prepare_data`.
+
+## 0.1.77
+
+- **Fixed, wrong gradients.** Export the module again for zero slopes of
+  `hypot` at the origin and of `acosh` and `asech` at 1, as in `gradient_kernel`.
+  Previously `hypot(x, 2x)` at zero gave `NaN`, and the two inverse hyperbolic
+  functions gave infinite slopes. A single such entry could spoil the whole gradient.
+  Calls to `hypot` with three or more floating-point arguments of the same type
+  now translate as successive two-argument calls.
+
+## 0.1.76
+
+- **Fixed, wrong values:** in a plate inside a plate's cell, a row of one entry beside a longer
+  row repeats its entry, as in Julia. The module took the length of the first row: `:groups`
+  and `:padded` summed too few entries without an error, and `:chains` and `:rounds` stopped
+  where such rows were joined. Export a module again to have this.
+- **Fixed, wrong values:** rows that Julia refuses together raise its `DimensionMismatch` where
+  their lengths are bound with `data = ...`: a plate over rows of other different lengths, and a
+  `scan` over rows of different lengths. They gave a number in `:groups` and `:padded`.
+  `prepare_data` decides this, and a call checks nothing.
+- **Without bound lengths, rows that do not fit still give a number without an error**, as before:
+  in a `scan`, and in a plate inside a plate's cell if the longest rows of both tables are equally
+  long. Comparing them in a call would make every call slower. Bind the rows with `data = ...` to
+  get the error. A dotted call over such rows, and a plate over them in a branch, still compare them
+  in every call, as before.
+- Without bound lengths, a plate inside a plate's cell also takes tables whose longest rows differ,
+  such as `[[1.0], [2.0, 3.0, 4.0]]` beside `[[5.0, 6.0], [7.0]]`. JAX stopped there with an error
+  about shapes. Rows that do not fit read as `NaN` in such tables. Whole numbers have no `NaN`.
+- Without bound lengths, the one entry of a row is read from its padding, so pad your rows with
+  the module's `pad_ragged`.
+- With only one of the tables bound, `reduce(vcat, cells)` over the rows of such a plate has room
+  for that table's rows. Rows of another length read as `NaN` there; whole numbers have no `NaN`.
+- Correction to the 0.1.73 notes. The slower GPU solver for an ODE with `sqrt(abs(x))` also
+  affected modules exported with 0.1.70 through 0.1.72. Export them again with 0.1.73 or later.
+
+## 0.1.75
+
+- A loop that replaces entries through an index, `out[index[k]] = x[k]`, is one operation on a GPU, as
+  `out[index[k]] += x[k]` already is. So is one that replaces rows or columns of a matrix,
+  `out[index[k], :] = x[k, :]`. If an index occurs more than once, the last step counts, in the value and
+  in the gradient. Before, the GPU started every step on its own, and every step of the gradient. A CPU
+  still runs the steps in order.
+- **Fixed:** a loop without steps that adds to entries of one column, `out[index[k], j] += x[k]`, raised
+  `BoundsError` if `j` is outside the matrix. Julia does not look at `j` then, and now the module does not either.
+- **Fixed:** in a branch that does not run, a loop `out[index[k]] += x[k]` whose `index` and `x` have different lengths
+  stopped the whole module with an error of JAX.
+- **Fixed:** with `data = ...`, a function that stores into an array computed in its call, such as `f!(x .+ 1, v, i)` with
+  `out[i] = v` in `f!`, gave a module that Python could not read.
+
+## 0.1.74
+
+- **Fixed:** a failed check in a selected read of a partitioned density reaches your `checkify`, and
+  only in the chain where it failed. This concerns reads whose branch depends on the parameters, and
+  units with unequal numbers of rows. With `runtime_checks = :checkify` such a module did not
+  compile, with or without a gradient ("Cannot abstractly evaluate a checkify.check which was not
+  functionalized"). With `:debug_check` the failure was lost without a message. It does not matter
+  whether `checkify` is inside or outside the gradient. Without `checkify`, a `:debug_check` module
+  still compiles as if it had no checks. Regenerate affected modules.
+
 ## 0.1.73
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's

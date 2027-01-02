@@ -269,6 +269,41 @@ typed(u, ::Float64) = 2u
     for a in ([1.0, NaN], Any[1, "a"], big"1.5", (1, [2.0]), (; n = Any[1], m = [1 2; 3 4]), Any[(1, Any[:x])], Dict(:a => [1]))
         @test same(:(y = f(x, $a)), :(y = f(x, $(deepcopy(a)))))
     end
+    @test !same(Dict{Symbol,Any}(:n => 1), Dict{Symbol,Any}(:n => 1.0))
+end
+
+# A callable can occur anywhere in the expression, including as an argument
+# to another function. It need not be a subtype of Function.
+struct Shift
+    by::Int
+end
+(s::Shift)(x) = x + s.by
+const shift_comparisons = Ref(0)
+Base.:(==)(::Shift, ::Shift) = (shift_comparisons[] += 1; true)
+Base.hash(::Shift, h::UInt) = hash(Shift, h)
+
+@testset "a callable held by the source must be the same object" begin
+    up, down = Shift(1), Shift(-1)
+    held(expr) = KernelSpec(:(held(x::Float64) = begin
+        y::Float64 = $expr
+    end); mod = @__MODULE__)
+    for (expr, first_y, last_y) in ((f -> :($f(x)), 4.0, 2.0),
+                                    (f -> :(2 * $f(x)), 8.0, 4.0),
+                                    (f -> :(only(map($f, (x,)))), 4.0, 2.0),
+                                    (f -> :($(Dict(:f => f))[:f](x)), 4.0, 2.0))
+        a, b = held(expr(up)), held(expr(down))
+        shift_comparisons[] = 0
+        @test_throws "cannot merge kernels that compute one value differently" merge(a, b)
+        @test shift_comparisons[] == 0
+        @test value(merge(a, a), :y, 3.0) == first_y
+        @test value(merge(a, held(expr(up))), :y, 3.0) == first_y
+        @test value(merge(a, b; replace = (:y,)), :y, 3.0) == last_y
+    end
+    @test !RK._kernel_same_source((; a = Any[up]), (; a = Any[down]))
+    @test !RK._kernel_same_source(Dict(up => 1), Dict(down => 1))
+    data = [1.0]
+    add(xs) = held(:(x + only($xs)))
+    @test value(merge(add(data), add(copy(data))), :y, 3.0) == 4.0
 end
 
 @testset "a dotted call of an operator and the dotted operator are one spelling" begin

@@ -472,9 +472,10 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_clamped, Any[x, lo, hi, promote_type(x.T, lo.T, hi.T)])
     elseif f === reduce && length(args) == 2 && args[1] in (vcat, _native_vcat) && _cpp_indexed(args[2])
         rows = _cpp_value(ctx, args[2])
-        rows.T <: AbstractVector && eltype(rows.T) <: AbstractVector && eltype(eltype(rows.T)) in _CPP_SCALAR_TYPES ||
-            _cpp_error(ctx, "`reduce(vcat, x)` of a ", rows.T, " is not translated yet; of a vector of numerical ",
-                       "vectors it is")
+        rows.T <: AbstractVector && eltype(rows.T) <: AbstractVector && _cpp_passed_element(eltype(eltype(rows.T))) ||
+            _cpp_error(ctx, "`reduce(vcat, x)` of a ", rows.T, " is not translated yet; of a vector of vectors of ",
+                       _CPP_PASSED_ELEMENTS, " it is")
+        eltype(eltype(rows.T)) in _CPP_SCALAR_TYPES || return _cpp_joined(ctx, rows)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
@@ -709,7 +710,7 @@ function _cpp_order_less(ctx, A, B)
     if A <: AbstractFloat || B <: AbstractFloat
         less = "!std::isnan(a) && (std::isnan(b) || (std::signbit(a) && !std::signbit(b)) || $less)"
     end
-    "[]($(_cpp_backend_type(ctx, A)) a, $(_cpp_backend_type(ctx, B)) b) { return $less; }"
+    "[]($(_cpp_backend_type(ctx, A)) a, $(_cpp_backend_type(ctx, B)) b) RK_CPP_INLINE_LAMBDA { return $less; }"
 end
 
 function _cpp_order_runtime!(ctx)
@@ -943,19 +944,19 @@ int64_t order_indices(const X& x, Indices& indices, Less less) {
   if (first == last) return 0;
   std::iota(first, last, int64_t(0));
   auto value = x.begin();
-  std::sort(first, last, [=](int64_t i, int64_t j) {
+  std::sort(first, last, [=](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA {
     return less(value[i], value[j]) || (i < j && !less(value[j], value[i]));
   });
   if constexpr (Distinct) {
     // Equivalence under isless is isequal. Keep the first of each group.
-    last = std::unique(first, last, [=](int64_t i, int64_t j) {
+    last = std::unique(first, last, [=](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA {
       return !less(value[i], value[j]) && !less(value[j], value[i]);
     });
   }
   if constexpr (!Sorted) {
     // Restore encounter order for unique. With the default comparator
     // libc++ calls an external __sort unavailable in Wasm.
-    std::sort(first, last, [](int64_t i, int64_t j) { return i < j; });
+    std::sort(first, last, [](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA { return i < j; });
   }
   return static_cast<int64_t>(last - first);
 }
@@ -965,7 +966,7 @@ int64_t first_position(const X& x, const Indices& indices, Key key, int64_t fall
   auto first = indices.begin(), last = indices.end();
   if (first == last) return fallback;
   auto values = x.begin();
-  auto it = std::lower_bound(first, last, key, [=](int64_t i, Key k) { return less(values[i], k); });
+  auto it = std::lower_bound(first, last, key, [=](int64_t i, Key k) RK_CPP_INLINE_LAMBDA { return less(values[i], k); });
   // lower_bound ruled out x[i] < key. Equivalence under Julia's isless
   // also needs !(key < x[i]), and the positional tie break picks the first.
   return it == last || reverse(key, values[*it]) ? fallback : *it + 1;
@@ -1094,15 +1095,16 @@ end
 
 # `muladd(x, y, z)` of real numbers, as Julia's: the operands promoted to one
 # type (`muladd(promote(x, y, z)...)`), then `x * y + z`, which Julia lets the
-# compiler fuse into one rounding or not. C++ has the same permission for
-# `x * y + z` written as one expression (`-ffp-contract`), so its result is
-# one of the two Julia allows; `std::fma` would demand the fused one, a
-# library call in wasm.
+# compiler fuse into one rounding or not. The emitted code asks for one
+# operation by name (`multiply_add`), because it turns the compiler's own merging
+# off (`_CPP_SEPARATE_ROUNDING`), and only where the processor has it: elsewhere,
+# as in wasm, `std::fma` is a slow library call.
 function _cpp_muladd(ctx, x, y, z)
     all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
         " and a ", z.T, " is not translated yet; of real numbers it is")
     T = promote_type(x.T, y.T, z.T)
     x, y, z = _cpp_converted(ctx, T, (x, y, z))
+    T <: AbstractFloat && return _CppValue("rk_cpp::multiply_add<$(_cpp_type(T))>($(x.code), $(y.code), $(z.code))", T)
     _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
 end
 

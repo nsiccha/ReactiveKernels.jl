@@ -196,8 +196,11 @@ Base.IndexStyle(::Type{<:_BroadcastConstant}) = IndexLinear()
 @inline Base.getindex(c::_BroadcastConstant, ::Int) = c.value
 
 # Wrap each operand of a `broadcasted` call in `ex` (Base's, or
-# `_native_broadcasted`, which forwards to it) that names a function or a
-# literal `Val` in a `_BroadcastConstant`. Run once the step program is final:
+# `_native_broadcasted`, which forwards to it) that names a function, or is the
+# `Val` of a literal power, in a `_BroadcastConstant`. The stable rewrites make
+# `_rk_pow_of(exp, x, Val(-2))` of such a power of `exp(x)`. Any other `Val` is the
+# author's own operand, which a `broadcasted` method of theirs may dispatch on and a
+# `Diagonal` reads to keep its type. Run once the step program is final:
 # the stable rewrites match `literal_pow(^, x, Val(k))` as the source spells
 # it, and the static types read before then are those of the source.
 function _nonalloc_broadcast_constants(ex)
@@ -206,9 +209,11 @@ function _nonalloc_broadcast_constants(ex)
     args = Any[_nonalloc_broadcast_constants(a) for a in ex.args]
     if ex.head === :call && !isempty(args) && args[1] isa GlobalRef &&
        isdefined(args[1].mod, args[1].name) &&
-       getglobal(args[1].mod, args[1].name) in (Base.Broadcast.broadcasted, _native_broadcasted)
+       _identical_in(getglobal(args[1].mod, args[1].name), (Base.Broadcast.broadcasted, _native_broadcasted))
+        power = length(args) > 1 &&
+            args[2] in (GlobalRef(Base, :literal_pow), GlobalRef(@__MODULE__, :_rk_pow_of))
         for i in 3:length(args)
-            _nonalloc_constant_operand(args[i]) || continue
+            (power || args[i] isa GlobalRef) && _nonalloc_constant_operand(args[i]) || continue
             args[i] = Expr(:call, GlobalRef(@__MODULE__, :_BroadcastConstant), args[i])
         end
     end
@@ -222,6 +227,26 @@ function _nonalloc_constant_operand(arg)
     end
     Meta.isexpr(arg, :call, 2) && arg.args[1] == GlobalRef(Base, :Val) &&
         arg.args[2] isa Int
+end
+
+# The type of `Val` of a literal, the integer of `Val(2)` or the quoted symbol of
+# `Val(:fused)`, or `nothing` for any other argument. Inferred from the type of
+# its argument, `Val(2)` would be a `Val` of any value.
+_literal_val_type(literal) = literal isa Integer && isbits(literal) ? Val{literal} :
+    literal isa QuoteNode && literal.value isa Symbol ? Val{literal.value} : nothing
+# The literal of `Val(2)` or `Val{2}()` as source of the module `mod` spells it, or
+# `nothing` for any other expression. A name in `bindings` hides the module's.
+function _val_literal(mod, ex, bindings)
+    callee, literal = if Meta.isexpr(ex, :call, 2)
+        ex.args
+    elseif Meta.isexpr(ex, :call, 1) && Meta.isexpr(ex.args[1], :curly, 2)
+        ex.args[1].args
+    else
+        return nothing
+    end
+    _literal_val_type(literal) === nothing && return nothing
+    resolved = _update_callee(mod, callee, bindings)
+    resolved !== nothing && first(resolved) === Val ? literal : nothing
 end
 
 "Concatenate arrays; in-place layers may copy segments into a destination."
@@ -858,8 +883,8 @@ end
     _SweepHcat(pieces...)
 
 Matrices that a row sweep (`_sweep!`) computes where it reads them instead of
-storing them. A row sweep computes each row, and each row's columns in
-order, and carries state from one column to the next.
+storing them. A row sweep computes each row's columns in order, and carries
+state from one column to the next.
 
 - `_SweepScan(op, A)` is `cumsum(A; dims = 2)` or `cumprod(A; dims = 2)`,
   where `op` is `Base.add_sum` or `Base.mul_prod` (`_rk_accumulate_op`).
@@ -937,19 +962,58 @@ _sweep_unalias(x::AbstractArray) = Base.unaliascopy(x)
 _sweep_unalias(x) = x
 
 # Fill `dest`, which has the axes of `x`, a sweep value or a broadcast over
-# sweep values, row by row and each row's columns in order.
+# sweep values, each row's columns in order. `dest` shares no memory with `x`.
 @inline _sweep!(dest::AbstractMatrix, x) = _sweep_rows!(dest, x, axes(dest, 1), size(dest, 2))
 
 # The code `_sweep_rows!` generates: statements before its loop, the checks
 # that no sweep value is extruded, and a counter that names its locals.
-# For prepared reverse, collect a separate column loop for each scan.
+# For prepared reverse, collect a separate column loop for each scan
+# (`columns`). For a loop over blocks of rows, collect what runs once per
+# column before the loop over the block's rows (`stages`), the row indices
+# that such a loop computes first (`heads`), and what the loops read through
+# its address (`kept`).
 mutable struct _SweepCode
     prelude::Vector{Any}
     checks::Vector{Any}
     count::Int
     columns::Union{Nothing,Vector{Any}}
+    stages::Union{Nothing,Vector{Any}}
+    heads::Vector{Any}
+    kept::Vector{Any}
+    _SweepCode(prelude, checks, count, columns, stages = nothing) =
+        new(prelude, checks, count, columns, stages, Any[], Any[])
 end
 _sweep_local!(code::_SweepCode, name::Symbol) = Symbol(name, :_, code.count += 1)
+
+# One value for each row of a block: memory on the stack, which a call does
+# not allocate. An entry is stored before it is read.
+const _SWEEP_BLOCK = 128
+_sweep_block(::Type{T}) where {T} = isbitstype(T) ? Ref{NTuple{_SWEEP_BLOCK,T}}() :
+    throw(ArgumentError("a row sweep computes numbers stored in place, got $T"))
+@inline _block_load(b::Base.RefValue{NTuple{N,T}}, k::Int) where {N,T} =
+    GC.@preserve b unsafe_load(Ptr{T}(pointer_from_objref(b)), k)
+@inline _block_store!(b::Base.RefValue{NTuple{N,T}}, v::T, k::Int) where {N,T} =
+    GC.@preserve b unsafe_store!(Ptr{T}(pointer_from_objref(b)), v, k)
+
+# The loop over a block's rows that runs `body`, after the row indices it reads.
+# It writes only the blocks and the destination, which shares no memory with
+# what the sweep reads, and a row reads only its own entries of them.
+_sweep_block_loop(code::_SweepCode, body...) = quote
+    @simd ivdep for k in 1:block
+        i = before + k
+        $(code.heads...)
+        $(body...)
+    end
+end
+
+# The block of the piece that holds column `col`, where piece `k` ends at
+# column `ends[k]`. Halving the pieces takes few comparisons for many pieces.
+function _sweep_piece(col, ends, blocks, pieces = eachindex(blocks))
+    length(pieces) == 1 && return blocks[only(pieces)]
+    mid = (first(pieces) + last(pieces)) >> 1
+    Expr(:if, :($col <= $(ends[mid])), _sweep_piece(col, ends, blocks, first(pieces):mid),
+         _sweep_piece(col, ends, blocks, mid+1:last(pieces)))
+end
 
 # Whether a broadcast, or a broadcast nested in it, has a sweep value operand.
 _sweep_reads_value(@nospecialize(X)) = any(fieldtypes(fieldtype(X, :args))) do A
@@ -961,6 +1025,57 @@ _sweep_scans(@nospecialize(X)) = X <: _SweepScan ||
     X <: _SweepHcat && any(_sweep_scans, fieldtypes(fieldtype(X, :pieces))) ||
     X <: Base.Broadcast.Broadcasted && any(_sweep_scans, fieldtypes(fieldtype(X, :args)))
 
+# The local that holds the address of the entries of an `hcat`'s column `col`
+# in a block of rows. The piece is chosen once per column, and what reads the
+# entries is written only once. An array's column is read where it is, and so
+# is a column of an `hcat` among the pieces. Any other piece's entries are
+# computed into memory first, as are those of a broadcast's operand where it
+# is extruded: its rows are then not the block's.
+function _sweep_column!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col)
+    T = X.parameters[1]
+    local!(name) = _sweep_local!(code, name)
+    load!(name, ex) = (s = local!(name); push!(code.prelude, :($s = $ex)); s)
+    column = local!(:column)
+    # Memory for computed entries: one piece's at a time.
+    entries = nothing
+    outer = code.stages
+    ends, blocks = Any[], Any[]
+    start = 0
+    for (n, P) in enumerate(fieldtypes(fieldtype(X, :pieces)))
+        piece = load!(:piece, :(getfield(getfield($obj, :pieces), $n)))
+        c = local!(:col)
+        code.stages = Any[:($c = $col - $start)]
+        address = if P <: _SweepHcat{T}
+            :($column = $(_sweep_column!(code, P, piece, row, c)))
+        else
+            dense = P <: Union{Vector{T},Matrix{T}}
+            read = :($column = pointer($piece, ($c - 1) * size($piece, 1) + before + 1))
+            dense && push!(code.kept, piece)
+            if dense && isempty(code.heads)
+                read
+            else
+                if entries === nothing
+                    entries = load!(:entries, :(_sweep_block($T)))
+                    push!(code.kept, entries)
+                end
+                stmts, value = _sweep_code!(code, P, piece, row, c, :own, nothing)
+                store = :(_block_store!($entries, convert($T, $value), k))
+                fill = quote
+                    $(_sweep_block_loop(code, stmts..., store))
+                    $column = Ptr{$T}(pointer_from_objref($entries))
+                end
+                dense ? Expr(:sweep_column, read, fill) : fill
+            end
+        end
+        push!(blocks, Expr(:block, code.stages..., address))
+        start = load!(:end, :($start + _sweep_width($piece)))
+        push!(ends, start)
+    end
+    code.stages = outer
+    push!(outer, _sweep_piece(col, ends, blocks))
+    column
+end
+
 # An index of an operand that a broadcast may extrude (`_sweep_code!`):
 # `index` where the operand keeps the axis, else 1; `index` itself in the
 # loop that runs when the check before it found no extruded sweep value.
@@ -968,6 +1083,9 @@ _sweep_indices(ex, mode::Symbol) = ex
 function _sweep_indices(ex::Expr, mode::Symbol)
     if ex.head in (:sweep_gather, :sweep_weight, :scan_read)
         return last(ex.args)
+    elseif ex.head === :sweep_column
+        direct, general = ex.args
+        return mode === :direct ? direct : _sweep_indices(general, mode)
     elseif ex.head === :sweep_index
         local_, keep, index = ex.args
         return mode === :direct ? :($local_ = $index) : :($local_ = $keep ? $index : 1)
@@ -1018,9 +1136,16 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
             push!(code.checks, :(axes($obj) == $axes))
         end
         r, c = local!(:row), local!(:col)
+        at_row, at_col = Expr(:sweep_index, r, keep_row, row), Expr(:sweep_index, c, keep_col, col)
+        if code.stages !== nothing
+            push!(code.stages, at_col)
+            push!(code.heads, at_row)
+            stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
+            pop!(code.heads)
+            return Any[at_row; stmts], v
+        end
         stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
-        return Any[Expr(:sweep_index, r, keep_row, row);
-                   Expr(:sweep_index, c, keep_col, col); stmts], v
+        return Any[at_row; at_col; stmts], v
     elseif X <: _SweepScan
         # Base's `accumulate!` along `dims = 2` (`_rk_accumulate!`): a row's
         # first entry, then `op` of the previous result and the next entry,
@@ -1029,12 +1154,16 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         T = X.parameters[1]
         op = load!(:op, :(getfield($obj, :op)))
         arg = load!(:arg, :(getfield($obj, :arg)))
-        acc = load!(:acc, :(zero($T)))
-        if code.columns === nothing
+        if code.stages !== nothing
+            previous = load!(:previous, :(_sweep_block($T)))
             body, a = _sweep_code!(code, fieldtype(X, :arg), arg, row, col, :own, nothing)
-            push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
+            acc = local!(:acc)
+            push!(body, :($acc = $col == 1 ? convert($T, $a) :
+                              convert($T, $op(_block_load($previous, k), $a))),
+                  :(_block_store!($previous, $acc, k)))
             return body, acc
         end
+        acc = load!(:acc, :(zero($T)))
         # Retain the producer and its read site until the complete
         # expression is available to schedule the columns.
         body, a = _sweep_code!(code, fieldtype(X, :arg), arg, :i, :j, :own, nothing)
@@ -1050,6 +1179,10 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
     elseif X <: _SweepHcat
         T = X.parameters[1]
         v = local!(:v)
+        if code.stages !== nothing
+            column = _sweep_column!(code, X, obj, row, col)
+            return Any[:($v = unsafe_load($column, k))], v
+        end
         branches = Any[]
         offset = 0
         for (k, P) in enumerate(fieldtypes(fieldtype(X, :pieces)))
@@ -1158,11 +1291,10 @@ end
 # into the rows of `dest`, generated from `x`'s type (`_sweep_code!`). Before
 # the loop it loads every operand once, checks each broadcast as Base's
 # materialization checks it (`instantiate`), extrudes each array as Base's
-# broadcast does, and reads each scalar. In the loop, each scan keeps its
-# running value in a local, and the body computes the entry at `(i, j)` in
-# straight-line code. Built recursively at run time, the nested state of
-# such a chain exceeded the type complexity inference keeps, and lost its
-# types. Every read stays in bounds: the broadcasts are checked, an extruded
+# broadcast does, and reads each scalar. The body computes the entry at
+# `(i, j)` in straight-line code. Built recursively at run time, the nested
+# state of such a chain exceeded the type complexity inference keeps, and lost
+# its types. Every read stays in bounds: the broadcasts are checked, an extruded
 # operand is read at index 1 along its extruded axes, and an `hcat` checked
 # its pieces' rows.
 #
@@ -1171,18 +1303,28 @@ end
 # the loop reads each sweep value at the indices it is given, avoiding the
 # per-entry index selection in both the forward pass and its reverse.
 #
-# Without a running scan nothing is carried along a row, and the loop runs
-# down the columns, in storage order.
+# The loops run down the columns, in storage order. A running scan carries a
+# value along each row. Its rows are taken in blocks: a block's columns in
+# order, and in each column every row of the block. So each scan keeps one value
+# per row of the block, each row still adds its entries in the order of its
+# columns, and the loop over the rows is vector code. Row by row instead, every
+# entry is written a whole column away from the last one.
 @generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
                                  n::Int)
-    code = _SweepCode(Any[], Any[], 0, nothing)
+    scans = _sweep_scans(x)
+    code = _SweepCode(Any[], Any[], 0, nothing, scans ? Any[] : nothing)
     body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
-    function loop(mode)
-        entry = Expr(:block, map(s -> _sweep_indices(s, mode), body)...,
-                     :(@inbounds dest[i - i0 + 1, j] = $v))
-        _sweep_scans(x) ? :(for i in rows, j in 1:n; $entry; end) :
-            :(for j in 1:n; @simd for i in rows; $entry; end; end)
-    end
+    push!(body, :(@inbounds dest[i - i0 + 1, j] = $v))
+    nest = scans ? quote
+        GC.@preserve $(code.kept...) for before in (i0 - 1):_SWEEP_BLOCK:(last(rows) - 1)
+            block = min(_SWEEP_BLOCK, last(rows) - before)
+            for j in 1:n
+                $(code.stages...)
+                $(_sweep_block_loop(code, body...))
+            end
+        end
+    end : :(for j in 1:n; @simd for i in rows; $(body...); end; end)
+    loop(mode) = _sweep_indices(nest, mode)
     sweep = isempty(code.checks) ? loop(:general) :
         Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
     quote
@@ -1578,6 +1720,8 @@ _ActiveHelpers() = _ActiveHelpers(Any[], IdDict{Method,Int}(), false)
 
 struct _FusedDecomposition
     mod::Module
+    # What each name of the source stands for. `nothing`, with the type `Any`, for a name of
+    # its own that has no value the program can read there (`_unset_names!`).
     argmap::Dict{Symbol,Any}
     argtypes::Dict{Symbol,Any}
     stmts::Vector{Any}
@@ -1629,8 +1773,10 @@ _nonalloc_constant_type(value) = Core.Typeof(value)
 function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
                     fuse_scale::Bool = true)
     if node isa Symbol
-        haskey(ctx.argmap, node) &&
+        if haskey(ctx.argmap, node)
+            _name_unset(ctx, node) && return nothing
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
+        end
         resolved = _nonalloc_resolve_const(ctx.mod, node)
         resolved === nothing && return nothing
         return (GlobalRef(ctx.mod, node), _nonalloc_constant_type(something(resolved)))
@@ -1642,10 +1788,13 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         resolved === nothing && return nothing
         return (node, _nonalloc_constant_type(something(resolved)))
     end
-    node isa Expr || return (node, _nonalloc_constant_type(node))
-    # The exponent of a literal power that is lowered already, `Val(2)`. Inferred
-    # from an `Int`, its type would lose the number (`_decompose_broadcast`).
-    _nonalloc_constant_operand(node) && return (node, Val{node.args[2]})
+    # A quoted symbol is the symbol, which may choose the method of a call.
+    node isa Expr || return (node, _nonalloc_constant_type(node isa QuoteNode ? node.value : node))
+    # `Val` of a literal, such as an argument that selects a helper's method, or the
+    # exponent of a literal power that is lowered already (`_decompose_broadcast`).
+    literal = _val_literal(ctx.mod, node, ctx.argmap)
+    literal === nothing ||
+        return (Expr(:call, GlobalRef(Base, :Val), literal), _literal_val_type(literal))
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end
@@ -1765,7 +1914,10 @@ end
 
 # `if c; a; else; b; end`, as an authored branch (`_KernelBranch`) spells it:
 # the condition, then each arm decomposed into statements of its own, which
-# run only when the arm is taken. A missing `else` arm is `nothing`.
+# run only when the arm is taken. A missing `else` arm is `nothing`. A name that
+# the condition or an arm sets belongs to the whole source, as in Julia, but its
+# value stays in that part (`_decompose_arm`): the arms cannot read one that the
+# condition sets, nor what follows the branch one that any part sets.
 function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
     marks = (length(ctx.ops), length(ctx.caches))
     parts = Any[]
@@ -1781,10 +1933,24 @@ function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
         # An arm that throws (an argument check's `else throw(...)`) returns
         # no value, so the branch has the other arms' type.
         i == 1 || d[2] === Any && _nonalloc_throws(ctx, part) || push!(types, d[2])
+        i == 1 && _unset_names!(ctx, _body_assigned!(Symbol[], part))
     end
+    _unset_names!(ctx, _body_assigned!(Symbol[], node))
     length(node.args) == 2 && push!(types, Nothing)
     (Expr(node.head, parts...), isempty(types) ? Any : Union{types...})
 end
+
+# From here on `names` hide what the module calls so, and have no value that the program
+# can read: an expression that reads one is outside the grammar.
+function _unset_names!(ctx::_FusedDecomposition, names)
+    for name in names
+        ctx.argmap[name], ctx.argtypes[name] = nothing, Any
+    end
+end
+_name_unset(ctx::_FusedDecomposition, name) = ctx.argmap[name] === nothing && get(ctx.argtypes, name, Any) !== Nothing
+# The names that `source` assigns, before it runs. Those that are arguments have a value.
+_unset_locals!(ctx::_FusedDecomposition, source) =
+    _unset_names!(ctx, filter(name -> !haskey(ctx.argmap, name), _body_assigned!(Symbol[], source)))
 
 # Whether an arm's value is a call that never returns, whatever its arguments are:
 # `throw`, `error`, or a helper that ends with one of them.
@@ -2324,7 +2490,8 @@ function _traceable_outgrown!(active::_ActiveHelpers, method::Method)
     length(inside) >= _CODE_FINDINGS_MAX_GROWTH &&
         _outgrown(method, signature, inside, false) >= _CODE_FINDINGS_MAX_GROWTH && return true
     _outgrown(method, signature, inside, true) > 0 || return false
-    (active.climbs[method] += 1) > _TRACEABLE_MAX_CLIMBS
+    # The calls it is inside of may all be of a more specific method, which has its own count.
+    (active.climbs[method] = get(active.climbs, method, 0) + 1) > _TRACEABLE_MAX_CLIMBS
 end
 const _TRACEABLE_MAX_CLIMBS = 32
 
@@ -2405,7 +2572,6 @@ end
 # - is an array or anything else that can be written into, since the helper may return it,
 #   or its type is not known;
 # - assigns a name: Julia computes the defaults in one scope, where the next one reads it;
-# - passes a quoted symbol on, which has another type here (`_decompose`);
 # - reads a `where` parameter that has no value, or whose value the types known here do not
 #   say.
 function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), method, source, args, types)
@@ -2416,7 +2582,7 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
     # Julia computes these together, where the names of the others are globals.
     count > 1 && _any_of(d -> _any_of(o -> _kernel_mentions(last(d), first(o)), defaults), defaults) &&
         return nothing
-    _any_of(k -> _assigns_name(last(defaults[k])) || _passes_symbol(last(defaults[k])), 1:count) && return nothing
+    _any_of(k -> _assigns_name(last(defaults[k])), 1:count) && return nothing
     known = Base.isdispatchtuple(Tuple{typeof(f),types...})
     parameters = Dict{Symbol,Any}()
     # Without `where` parameters the record holds `()`.
@@ -2448,7 +2614,7 @@ function _decompose_default_call(ctx::_FusedDecomposition, @nospecialize(f), met
             inner.argmap[name] = value isa Type ? value : named(value)
             inner.argtypes[name] = Core.Typeof(value)
         end
-        default = default isa QuoteNode ? (default, typeof(default.value)) : _decompose(inner, default, false)
+        default = _decompose(inner, default, false)
         default !== nothing && _default_type(default[2]) || break
         # An integer stays visible, as one given in the call does: it can be an axis.
         push!(passed, default[1] isa Int ? default[1] : named(default[1]))
@@ -2464,11 +2630,6 @@ end
 # Whether `ex` holds an assignment, `a = b` or an update such as `a += b`.
 _assigns_name(ex) = ex isa Expr &&
     (ex.head === :local || ex.head === :global || endswith(string(ex.head), '=') || _any_of(_assigns_name, ex.args))
-# Whether `ex` holds a quoted symbol or expression that is neither all of it nor the name of
-# a field. A broadcast `f.(x)` has the head of `x.name`.
-_passes_symbol(ex) = ex isa Expr && (ex.head in (:quote, :inert) ||
-    _any_of(a -> a isa QuoteNode || _passes_symbol(a),
-            Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ? ex.args[1:1] : ex.args))
 # The types a default may have: known, and nothing of it can be written into.
 _default_type(@nospecialize(T)) = T isa DataType &&
     (isbitstype(T) || T === Symbol || T === String || T.name === Type.body.name)
@@ -2521,6 +2682,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     # of nested helpers.
     straight = !any(st -> Meta.isexpr(st, (:for, :while, :(+=), :(-=), :(*=), :(/=))) ||
                           Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[1], :ref), statements)
+    hidden || !straight || _unset_locals!(inner, Expr(:block, statements..., body))
     d = !hidden && straight && all(st -> _decompose_traced_statement!(inner, st), statements) ?
         _decompose(inner, body, false) : nothing
     d === nothing || return d
@@ -2563,8 +2725,10 @@ const _TRACED_UPDATE_CALLS = (eachindex, axes, firstindex, lastindex, length,
 # are, only renamed, so each local has the helper's scope (the whole update,
 # or one loop body) and its value at every use; a read before the first
 # assignment fails, as in the helper. `nothing` when a name would shadow a
-# formal, a static parameter or the destination.
-function _traced_update_locals(statements, bindings, target)
+# formal, a static parameter or the destination, or when code outside of the loop or
+# `let` that sets a name has it too, where it stands for something else. `beside` is such
+# code next to the statements.
+function _traced_update_locals(statements, bindings, target, beside)
     names = Symbol[]
     function scan(ex)
         ex isa Expr || return true
@@ -2586,7 +2750,34 @@ function _traced_update_locals(statements, bindings, target)
         end
         all(scan, ex.args)
     end
-    all(scan, statements) ? names : nothing
+    all(scan, statements) || return nothing
+    isempty(names) && return names
+    # Whether each of `names` in `ex` is one of the scope it stands in, or of a scope around
+    # that, whose names are `known`.
+    function settled(ex, known)
+        ex isa Symbol && return !_symbol_in(ex, names) || _symbol_in(ex, known)
+        ex isa Expr || return true
+        within(part) = settled(part, _body_assigned!(copy(known), part))
+        if ex.head === :let
+            # A value of the header sees the names before it, and those it sets itself.
+            inner = known
+            for (k, binding) in enumerate(_body_let_bindings(ex))
+                set = Meta.isexpr(binding, :(=), 2)
+                k == 1 || (inner = _body_assigned!(copy(inner), set ? binding.args[2] : nothing))
+                set && !settled(binding.args[2], inner) && return false
+                inner = union(inner, _lhs_names!(Set{Symbol}(), set ? binding.args[1] : binding))
+            end
+            return settled(ex.args[2], _body_assigned!(copy(inner), ex.args[2]))
+        elseif _symbol_in(ex.head, (:for, :while, :generator))
+            filters = ex.head === :generator ?
+                Any[spec.args[1] for spec in ex.args[2:end] if Meta.isexpr(spec, :filter)] : Any[]
+            return all(a -> settled(a, known), _body_outer_parts(ex)) && all(within, filters) &&
+                within(ex.args[ex.head === :generator ? 1 : 2])
+        end
+        all(a -> settled(a, known), ex.args)
+    end
+    known = _body_assigned!(Symbol[], Expr(:block, statements...))
+    settled(beside, known) && all(st -> settled(st, known), statements) ? names : nothing
 end
 
 # Whether an update may read an operand of type `T` with all the storage it
@@ -2701,7 +2892,7 @@ function _traced_update_expr(ex, mod, bindings, target,
         any(isnothing, args) && return nothing
         # logcosh is scalar math too: retaining its stable library call must
         # not prevent a traced update from reusing its owned destination.
-        if !(f in _TRACED_UPDATE_CALLS || f === LogExpFunctions.logcosh)
+        if !(_identical_in(f, _TRACED_UPDATE_CALLS) || f === LogExpFunctions.logcosh)
             call = Expr(:call, ref, args...)
             push!(calls, call)
             return call
@@ -2790,12 +2981,10 @@ function _update_expr_type(ex, env)
             T isa DataType && T <: Tuple && isconcretetype(T) && 1 <= ex.args[3] <= fieldcount(T) &&
                 return fieldtype(T, ex.args[3])
         end
-        # `Val` of a literal, the integer of a power (`Val(2)`) or a quoted
-        # symbol (`Val(:square)`), is that literal's type.
+        # `Val` of a literal, such as the integer of a power.
         if f === Val && length(ex.args) == 2
-            literal = ex.args[2]
-            literal isa Integer && return Val{literal}
-            literal isa QuoteNode && literal.value isa Symbol && return Val{literal.value}
+            V = _literal_val_type(ex.args[2])
+            V === nothing || return V
         end
         return _update_call_type(f, Any[_update_expr_type(a, env) for a in ex.args[2:end]])
     elseif ex.head === :body_value
@@ -3100,7 +3289,7 @@ Base.@nospecializeinfer function _decompose_copy_update!(
     for name in shadowed
         bindings[name::Symbol] = nothing
     end
-    locals = _traced_update_locals(Any[before..., updates...], bindings, result)
+    locals = _traced_update_locals(Any[before..., updates...], bindings, result, call)
     locals === nothing && return nothing
     assignable = Set{Symbol}()
     for name in locals
@@ -3247,7 +3436,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
         bindings[name] = gensym(name)
     end
     statements, value = lines
-    locals = _traced_update_locals(statements, bindings, entry)
+    locals = _traced_update_locals(statements, bindings, entry, value)
     locals === nothing && return nothing
     assignable = Set{Symbol}()
     for name in locals
@@ -3418,12 +3607,8 @@ function _traced_singleton_type(ctx::_FusedDecomposition, ex)
         name = ex.args[2].value
         R isa DataType && isconcretetype(R) && hasfield(R, name) &&
             (R <: NamedTuple || _update_plain_properties(R)) ? fieldtype(R, name) : nothing
-    elseif Meta.isexpr(ex, :call, 2)
-        resolved = _update_callee(ctx.mod, ex.args[1], ctx.argmap)
-        literal = ex.args[2]
-        resolved !== nothing && first(resolved) === Val &&
-            (literal isa QuoteNode && literal.value isa Symbol || literal isa Integer) ?
-            Val{literal isa QuoteNode ? literal.value : literal} : nothing
+    else
+        _literal_val_type(_val_literal(ctx.mod, ex, ctx.argmap))
     end
     T isa Type && Base.issingletontype(T) ? T : nothing
 end
@@ -4114,6 +4299,7 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
     elseif Meta.isexpr(r.source, (:block, :let))
         _decompose_fused_update!(ctx, r.source, op, input_types, params)
     else
+        _unset_locals!(ctx, r.source)
         _decompose(ctx, r.source, false)
     end
     d === nothing && return nothing
@@ -5264,8 +5450,12 @@ function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex, ops = nothing)
     # A `Val` of a literal, such as the positions a plate's marker skips
     # (`_authored_plate_marker`), has its value in its type.
     value = getglobal(f.mod, f.name)
-    value === Val && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
-        isbits(ex.args[2].value) && return Val{ex.args[2].value}
+    if value === Val && length(ex.args) == 2
+        literal = ex.args[2]
+        literal isa QuoteNode && isbits(literal.value) && return Val{literal.value}
+        V = _literal_val_type(literal)
+        V === nothing || return V
+    end
     _static_type(value, (_nonalloc_expr_type(types, a, ops) for a in ex.args[2:end])...)
 end
 # The type of an operation table entry as the program reads it. A nested
@@ -5728,7 +5918,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     if node.head === :call && length(node.args) >= 2
         fn = _cell_array_function(node.args[1])
         if length(node.args) == 2 && named(node.args[2]) &&
-                (fn in (size, axes, length, ndims, eltype, firstindex, lastindex, typeof) ||
+                (_identical_in(fn, (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)) ||
                  fn === _authored_plate_is_axis || fn === _plate_unconditional_root)
             return 0
         end
@@ -6018,8 +6208,8 @@ broadcast) with no buffer of its own when all of the following hold:
 
 A broadcast joins only a chain it already reads. Each other link that reads
 a sweep value becomes the chain's last link, a `_SweepStep` into its own
-buffer. One loop nest then computes the whole chain row by row, carrying each
-scan's running value along the row, and writes only that last value.
+buffer. One loop nest then computes the whole chain, carrying each scan's
+running value along its row, and writes only that last value.
 
 The sweep reads its operands when the last link runs, so no statement that
 may write memory (`_sweep_barrier`) may lie between a chain's first and last
@@ -6739,12 +6929,23 @@ _nonalloc_in_place_reader(ex) = Meta.isexpr(ex, :call) &&
 const _LazyArray = Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose,AbstractRange}
 
 # A typed local of the program's own block that holds an `Array` and is assigned
-# a lazy array: Julia's assignment makes a new `Array` at every call. The copy
-# goes into the buffer of a step instead. Other conversions stay as they are:
-# those of the entries, and those that a package's array defines itself.
+# another one: Julia's assignment makes a new `Array` at every call. The copy goes
+# into the buffer of a step instead, for
+# - a lazy array with the same entries;
+# - an `Array` of another float type, `p::Vector{Float32} = x + w`. The step that
+#   computes `x + w` then has a name of its own, and the conversion of its entries
+#   is a broadcast, which joins a loop as any other does (`_nonalloc_joined_loops!`).
+#   A dotted `x .* w .+ 1` that no step has stored is converted in the same broadcast.
+# Other conversions stay as they are: of other entries, which may throw, and those
+# that a package's array defines itself.
 function _nonalloc_convert_declared!(prog, types, constants, body)
     declared = _nonalloc_typed_locals(body)
-    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) || return body
+    # The declaration of a broadcast is spelled out where it is assigned, and its local has
+    # no type any more (`_lower_cell_arrays_native`, `_nonalloc_declared_broadcast!`).
+    as = GlobalRef(@__MODULE__, :_cell_array_as)
+    spelled(value) = Meta.isexpr(value, :call, 3) && first(value.args) == as
+    any(d -> last(d) isa Type && last(d) <: Array, values(declared)) ||
+        any(st -> Meta.isexpr(st, :(=), 2) && spelled(st.args[2]), body.args) || return body
     definitions = _nonalloc_table_definitions(body)
     assigned = Dict{Symbol,Int}()
     _index_run_visit(body) do ex
@@ -6755,18 +6956,60 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
             name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
         end
     end
-    for (i, st) in pairs(body.args)
-        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol && Meta.isexpr(st.args[2], :call) || continue
-        name = st.args[1]::Symbol
-        _symbol_haskey(declared, name) && get(assigned, name, 0) == 1 || continue
-        D = last(declared[name])
-        D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) || continue
-        T = _nonalloc_static_type(st.args[2], types, definitions, constants, prog.ops)
-        T isa DataType && isconcretetype(T) && T <: _LazyArray &&
-            eltype(T) === eltype(D) && ndims(T) == ndims(D) || continue
-        body.args[i] = Expr(:(=), name,
-            _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), st.args[2]))
+    # A step's value has the type of its buffer, also where the step has a name of its own.
+    function value_type(x)
+        call = x isa Symbol ? get(definitions, x, nothing) : x
+        j = call isa Expr ? _nonalloc_step_index(call, length(prog.ops)) : nothing
+        T = j !== nothing && prog.caches[j] isa Base.RefValue ? _nonalloc_slot_value(eltype(prog.caches[j])) :
+            _nonalloc_static_type(x, types, definitions, constants, prog.ops)
+        x isa Symbol ? _nonalloc_local_type(prog, x, T) : T
     end
+    statements = Any[]
+    assign!(name, value) = push!(statements, Expr(:(=), name, value))
+    counts = _program_symbol_counts(body; declarations = false)
+    # The broadcast `bc` of the statement before, `value = _cell_array_broadcast(bc)`, which
+    # goes if nothing but the declaration reads `value`.
+    function lazy!(value)
+        before = isempty(statements) ? nothing : last(statements)
+        value isa Symbol && Meta.isexpr(before, :(=), 2) && first(before.args) === value &&
+            counts[value] == 2 && Meta.isexpr(before.args[2], :call, 2) &&
+            first(before.args[2].args) == GlobalRef(@__MODULE__, :_cell_array_broadcast) || return nothing
+        last(pop!(statements).args[2].args)
+    end
+    for st in body.args
+        target, value = Meta.isexpr(st, :(=), 2) ? st.args : (nothing, nothing)
+        D = nothing
+        named = spelled(value)
+        if target isa Symbol && get(assigned, target, 0) == 1
+            D = named ? value.args[2] : _symbol_haskey(declared, target) ? last(declared[target]) : nothing
+        end
+        named && (value = last(value.args))
+        T = D isa DataType && D <: Array && isconcretetype(D) && isbitstype(eltype(D)) &&
+            (value isa Symbol || Meta.isexpr(value, :call)) ? value_type(value) : nothing
+        if !(T isa DataType && isconcretetype(T) && T <: AbstractArray && ndims(T) == ndims(D))
+            push!(statements, st)
+        elseif T <: _LazyArray && eltype(T) === eltype(D) && value isa Expr && !named
+            assign!(target, _step_call(_step!(prog, _ConvertStep{D}(), _nonalloc_slot(D)), value))
+        elseif T <: Union{Array{<:Base.IEEEFloat},_CellBroadcast{<:Base.IEEEFloat}} &&
+                D <: Array{<:Base.IEEEFloat} && eltype(T) !== eltype(D) && ndims(D) > 0
+            if T <: _CellBroadcast
+                # The broadcast was not stored: its entries are converted where they are computed.
+                bc = named && !_nonalloc_wide_type(T.parameters[3]) ? lazy!(value) : nothing
+                bc === nothing && (push!(statements, st); continue)
+                value = bc
+            elseif value isa Expr
+                computed = gensym(:declared_value)
+                types[computed] = T
+                assign!(computed, value)
+                value = computed
+            end
+            entries = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), GlobalRef(Core, nameof(eltype(D))), value)
+            assign!(target, _step_call(_step!(prog, _MaterializeStep(), _nonalloc_slot(D)), entries))
+        else
+            push!(statements, st)
+        end
+    end
+    copy!(body.args, statements)
     body
 end
 

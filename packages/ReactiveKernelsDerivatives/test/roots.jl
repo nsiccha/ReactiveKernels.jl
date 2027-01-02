@@ -9,6 +9,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Roots
 using ReactiveKernels
@@ -142,7 +143,7 @@ end
 
 roots(name, T) = getglobal(Roots, Symbol(name, T === Float64 ? "" : "32"))
 slope_at(f, args...) = (r = f(args...); (r[1], only(r[2])))
-@noinline bytes(f::F, args::A) where {F,A} = (f(args...); @allocated f(args...))
+bytes(f, args) = kept_bytes(f, args...)
 
 @testset "an entry where the slope is infinite adds nothing: $name, $T" for T in (Float64, Float32),
         (name, l, w, expected) in (

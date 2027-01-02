@@ -2755,7 +2755,7 @@ end
         alone, expected = prepare_nonallocating(p), interpret(p, x)
         @test alone(x) ≈ expected && alone(x) ≈ expected
         # On Julia's heap are a list of arrays, one that grows, one that a filter fills, and `Float32`.
-        @test (want => bytes_of(alone, (x,))) in ((want => 0), (want in (:replaced, :grown, :narrow, :filtered) ? want => bytes_of(alone, (x,)) : want => 0))
+        want in (:replaced, :grown, :narrow, :filtered) || @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     for want in calls_julias.want_names
         @test prepare_nonallocating(plated_method(calls_julias, (want,), (x,)))(x) == prepare(calls_julias; want)(x)
@@ -2766,7 +2766,15 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
-        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
+        if want === :zeroes
+            # A helper writes into an array that it is given, under a declared name. That counts as
+            # a write to outside state, so the kernel takes Julia's own arrays from the start.
+            @test occursin("beside a step that can keep state", string(alone))
+            continue
+        end
+        # These make arrays of Julia's own.
+        want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large) ||
+            @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
@@ -2778,7 +2786,8 @@ end
     alone = prepare_nonallocating(p; externals = (; squares = device_squares))
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     # A method that can only take a `Vector` gets one, and the shown method says which it is.
-    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"), (calls_act, "as `AbstractVector`"), (calls_each, "calls of itself"))
+    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"),
+            (calls_act, "as `AbstractVector`"), (calls_each, "calls of itself"))
         alone = prepare_nonallocating(plated_method(k, (:out,), (x,)))
         @test alone(x) == prepare(k; want = :out)(x) && alone(x) == prepare(k; want = :out)(x)
         @test occursin(why, string(alone))

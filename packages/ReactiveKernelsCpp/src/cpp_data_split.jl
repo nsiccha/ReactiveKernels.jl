@@ -230,7 +230,7 @@ function _cpp_group_rows!(ctx, compare)
         $compare
         return 0;
     };
-    if (n > 1) std::sort(order.begin(), order.end(), [&](int64_t i, int64_t j) {
+    if (n > 1) std::sort(order.begin(), order.end(), [&](int64_t i, int64_t j) RK_CPP_INLINE_LAMBDA {
         const int cmp = compare(i, j);
         return cmp < 0 || (cmp == 0 && i < j);
     });""")

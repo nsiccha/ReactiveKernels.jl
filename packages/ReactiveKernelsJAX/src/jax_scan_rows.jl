@@ -291,6 +291,21 @@ function _jax_direct_record_key(ctx, v)
     plan !== nothing && plan.key == o.key ? o.key : nothing
 end
 
+# The schedule uses the scan length to check table indices. A singleton
+# scan row can broadcast into a longer table. In that case the ordinary
+# gather must check against the table itself.
+function _jax_requested_schedule(ctx, key, index_key, lengths, target, extent, limit)
+    if limit == extent
+        return _jax_prepared_bound!(ctx, :requested_rows, key, index_key, lengths, target)
+    end
+    plate = get(ctx.mod.helper_names, (:plate_lengths, ctx.scope, limit), nothing)
+    plate === nothing && return nothing
+    axes, equal = plate
+    extent in axes || return nothing
+    schedule = _jax_prepared_bound!(ctx, :requested_rows, key, index_key, lengths, target)
+    schedule * " if " * equal * " else None"
+end
+
 function _jax_compact_cell_rows(ctx, inner, rows, read, guards, extent, index, guard, limit)
     cell = get(inner.scan_reads, read.table.code, nothing)
     cell === nothing && return nothing
@@ -308,10 +323,12 @@ function _jax_compact_cell_rows(ctx, inner, rows, read, guards, extent, index, g
     helper = _jax_helper!(ctx, "_rk_scan_cell_rows", _JAX_SCAN_CELL_ROWS)
     mapped = _jax_chain_tuple(_jax_chain_bool.(cell.mapped))
     args = [cell.name, _jax_chain_tuple(cell.args), mapped, read.table.code, index, guard, limit, capacity]
-    if ctx.mod.layout === :padded && !isempty(lengths) && limit == extent && _jax_direct_record_key(ctx, seq) == o.key
+    if ctx.mod.layout === :padded && !isempty(lengths) && _jax_direct_record_key(ctx, seq) == o.key
         index_key = _jax_direct_record_key(ctx, rows.sequences[read.index])
-        if index_key !== nothing
-            push!(args, _jax_prepared_bound!(ctx, :requested_rows, o.key, index_key, lengths, target))
+        schedule = index_key === nothing ? nothing :
+            _jax_requested_schedule(ctx, o.key, index_key, lengths, target, extent, limit)
+        if schedule !== nothing
+            push!(args, schedule)
             push!(args, _jax_chain_tuple(["(" * string(t) * ", " * string(i) * ")" for (t, i) in cell.record_reads]))
             helper = _jax_helper!(ctx, "_rk_requested_cell_rows", _JAX_REQUESTED_CELL_ROWS)
         end

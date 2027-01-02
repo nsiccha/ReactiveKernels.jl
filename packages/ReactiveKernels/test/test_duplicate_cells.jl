@@ -130,6 +130,81 @@ Base.getindex(v::FixedPair, i::Int) = v.entries[i]
     return total
 end
 
+@kernel fitted_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = exp.(a .+ b .* x)
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+
+@kernel linear_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = a .+ b .* x
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+# Still sums and products: a number that all rows share, the minus of a whole array, `muladd`.
+@kernel constant_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = a .+ b .* (sqrt(2) .* x .- log(70))
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+@kernel minus_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = -(a .+ b .* x)
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+@kernel muladd_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = muladd.(b, x, a)
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+# These cost more than a read: a division, and a sum of values that take an exponential.
+@kernel divided_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    mu = (a .+ x) ./ b
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+@kernel shifted_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a::Float64 = coef[1]
+    b::Float64 = coef[2]
+    rate = exp.(b .* x)
+    mu = a .+ rate
+    terms = plate(y, mu) do yi, m
+        (yi - m)^2
+    end
+    total::Float64 = sum(terms)
+    return total, mu
+end
+
 flipped(x) = x
 Base.Broadcast.broadcasted(::typeof(flipped), xs::Vector{Float64}) = reverse(xs)
 @kernel reversed_rows(coef::Vector{Float64}, x::Vector{Float64}, y::Vector{Int}) = begin
@@ -530,6 +605,67 @@ end
     end
 end
 
+@testset "a grouped total reads requested fitted values at representative rows" begin
+    cache = PreparationCache()
+    coef = [0.1, 0.2]
+    for order in ([1, 2, 1, 3, 2, 3], repeat([3, 3, 2, 1, 1, 2], 10))
+        # Both x and y matter for grouping. Rebinding moves the first occurrence
+        # of each pair without changing the instructions of the prepared call.
+        x, y = [0., 1., 1.][order], [1., 1., 2.][order]
+        mu = exp.(coef[1] .+ coef[2] .* x)
+        total = sum(abs2, y .- mu)
+        d = 2 .* (mu .- y) .* mu
+        expected = [sum(d), dot(d, x)]
+        plain = prepare!(cache, fitted_rows; bound = (; x, y), want = :total)
+        @test length(only(multiplicities(plain))) == 3
+        @test !any(op -> op === RK._readonly_gather, RK._kernel_ops(plain))
+        verify(plain, coef, (total, expected))
+
+        both = prepare!(cache, fitted_rows; bound = (; x, y), want = (:total, :mu))
+        @test length(only(multiplicities(both))) == 3
+        @test count(op -> op === RK._readonly_gather, RK._kernel_ops(both)) == 1
+        @test !any(r -> any(v -> v.name == :grouped_x, r.outputs), both.plan.recipes)
+        value, fitted = both(coef)
+        @test value ≈ total
+        @test fitted ≈ mu
+        ad = prepare_ad(both, AutoEnzyme(; mode = Enzyme.Reverse), coef;
+                        active = :coef, retain = (:mu,), native_forward_batch = false)
+        g = similar(coef)
+        v, _, retained = ad_value_gradient_and_retained!(ad, g, coef)
+        @test v ≈ total
+        @test retained.mu ≈ mu
+        @test g ≈ expected
+    end
+end
+
+@testset "requested fitted values are read where their step costs more than a read" begin
+    cache = PreparationCache()
+    coef = [0.1, 0.2]
+    order = repeat([3, 3, 2, 1, 1, 2], 10)
+    x, y = [0., 1., 1.][order], [1., 1., 2.][order]
+    a, b = coef
+    # The fitted value and its slopes by `a` and `b`, and whether the total reads it.
+    for (kernel, fitted, by_a, by_b, read) in (
+            (linear_rows, x -> a + b * x, x -> 1.0, x -> x, false),
+            (constant_rows, x -> a + b * (sqrt(2) * x - log(70)), x -> 1.0, x -> sqrt(2) * x - log(70), false),
+            (minus_rows, x -> -(a + b * x), x -> -1.0, x -> -x, false),
+            (muladd_rows, x -> a + b * x, x -> 1.0, x -> x, false),
+            (divided_rows, x -> (a + x) / b, x -> 1 / b, x -> -(a + x) / b^2, true),
+            (shifted_rows, x -> a + exp(b * x), x -> 1.0, x -> x * exp(b * x), true))
+        mu = fitted.(x)
+        d = 2 .* (mu .- y)
+        both = prepare!(cache, kernel; bound = (; x, y), want = (:total, :mu))
+        @test length(only(multiplicities(both))) == 3
+        @test count(op -> op === RK._readonly_gather, RK._kernel_ops(both)) == read
+        # The column that a compact step starts from: `x`, or what binding has made of it.
+        @test any(r -> any(v -> v.name in (:grouped_x, :grouped_mu_part1), r.outputs), both.plan.recipes) == !read
+        value, own = both(coef)
+        @test value ≈ sum(abs2, y .- mu) && own ≈ mu
+        verify(prepare!(cache, kernel; bound = (; x, y), want = :total), coef,
+               (sum(abs2, y .- mu), [dot(d, by_a.(x)), dot(d, by_b.(x))]))
+    end
+end
+
 @testset "a computed row inherits its bound inputs' grouping" begin
     @test RK._cell_broadcast_wrapper(-, Vector{Float64})
     @test !RK._cell_broadcast_wrapper(reverse, Vector{Float64})
@@ -547,6 +683,8 @@ end
         verify(k, coef, (value, [sum(partials), sum(partials .* x)]))
         both = prepare!(cache, transformed_rows; bound = (; x, y),
                         want = (:rate, :total))
+        @test count(op -> op === RK._readonly_gather, RK._kernel_ops(both)) == 1
+        @test !any(r -> any(v -> v.name == :grouped_location, r.outputs), both.plan.recipes)
         rr, v = both(coef)
         @test rr ≈ rate
         @test v ≈ value

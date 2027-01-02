@@ -41,6 +41,41 @@ const STABLE = prepare(plan(js_log_exp); simplify = true)
     return (literal, stable)
 end
 
+# A division by `exp(u)` in a branch of a loop that carries a mark for the compiler, as the
+# loops of a generated gradient do, reads a factor computed before the loop
+# (`_rk_finite_half_scale`), which the module computes too.
+macro marked_loops(kernel)
+    marked(x) = x
+    marked(x::Expr) = x.head === :for ?
+        Expr(:for, x.args[1], Expr(:block, map(marked, x.args[2].args)..., ReactiveKernels._GENERATED_LOOP)) :
+        Expr(x.head, map(marked, x.args)...)
+    esc(marked(kernel))
+end
+@marked_loops @kernel js_branch_div(u::Float64, x::Vector{Float64}) = begin
+    s = exp(u)
+    y::Float64 = begin
+        t = 0.0
+        for i in eachindex(x)
+            if x[i] > 0
+                t += x[i] / s
+            end
+        end
+        t
+    end
+end
+@marked_loops @kernel js_branch_div_unit(u::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    y::Float64 = begin
+        t = 0.0
+        for i in eachindex(x)
+            if s > 0
+                t += x[i] / s
+            end
+        end
+        t
+    end
+end
+
 # A dotted composition in its stable form: `1 .- exp.(x)` is
 # `_rk_one_minus_of.(1, exp, x)`, its function operand in an immutable `Ref`
 # (snag js-source-rwfn-b-ca8d18ba). One kernel per helper whose dotted call
@@ -235,6 +270,14 @@ end
 end
 ReactiveKernels.input_check!(js_bound_window, :x, js_check_size, :x, :n)
 
+# One bound count selects an arm. In the other one a placeholder stands for what preparation
+# would compute, for rows an empty array.
+@kernel js_bound_arm(x::Vector{Float64}, n::Int) = begin
+    rows = n > 0 ? x .* exp.([0.1 * n, 0.2 * n, 0.3 * n]) : x .+ 1.0
+    scale = n >= 0 ? x[1] * log(n + 2.0) : -x[1]
+    return (rows, scale)
+end
+
 # Vector literals and concatenation (RKPPL's affine coefficients are `vcat([e])`).
 @kernel js_literals(x, a, b) = begin
     v = vcat([a, b], x, a)
@@ -309,6 +352,15 @@ end
         code = string(ReactiveKernels.code_expr(native))
         @test occursin(Regex(helper * "\\b"), code) == simplify
         source = ReactiveKernels.js_source(native)
+        NODE ? check_against(native, source, :kernel, cases) : @test_skip "no node on the PATH"
+    end
+
+    @testset "a division in a branch of a loop: $name" for (name, factor) in (
+            (:js_branch_div, "_rk_finite_half_scale"), (:js_branch_div_unit, "_rk_unit_finite_half_scale"))
+        native = prepare(getfield(@__MODULE__, name); want = :y)
+        @test occursin(Regex("\\b" * factor * "\\b"), string(ReactiveKernels.code_expr(native)))
+        source = ReactiveKernels.js_source(native)
+        cases = [(u, x) for u in (-1500.0, -740.0, -1.5, 0.3, 720.0, NaN) for x in ([0.5, -0.25, 1.5], [-1.0], Float64[])]
         NODE ? check_against(native, source, :kernel, cases) : @test_skip "no node on the PATH"
     end
 
@@ -432,6 +484,15 @@ end
             check_against(native, source, :calls, [(c[1], 0.5) for c in CASES])
         else
             @test_skip "no node on the PATH"
+        end
+    end
+
+    @testset "a bound count that selects an arm" begin
+        for n in (3, -1)
+            native = prepare(js_bound_arm; bound = (; n))
+            source = ReactiveKernels.js_source(native; name = :arms)
+            NODE ? check_against(native, source, :arms, [([1.0, 2.0, 3.0],), ([-0.5, 0.0, 2.0],)]) :
+                @test_skip "no node on the PATH"
         end
     end
 

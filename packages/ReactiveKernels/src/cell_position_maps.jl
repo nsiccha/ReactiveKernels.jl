@@ -396,7 +396,7 @@ function _pm_call(st::_PMState, fr::_PMFrame, f::_PMValue, args::Vector{_PMValue
     fv = f.data
     # Extents: `size(x, k)` and `axes(x, k)` of an argument; past its first
     # axis, the same for its rows.
-    if fv in (Base.size, Base.axes) && n == 2 && args[1].kind === :param &&
+    if _identical_in(fv, (Base.size, Base.axes)) && n == 2 && args[1].kind === :param &&
             args[2].kind === :const && args[2].data isa Integer && args[2].data >= 2
         extent = _pm_size!(st, args[1].data, Int(args[2].data))
         return fv === Base.size ? extent : _PMValue(:shared, Base.OneTo{Int})
@@ -456,7 +456,7 @@ function _pm_call(st::_PMState, fr::_PMFrame, f::_PMValue, args::Vector{_PMValue
             args[2:end]) || _pm_fail()
         return _PMValue(:closuretype, args[1].data)
     end
-    if fv in _PM_TYPE_FUNCTIONS
+    if _identical_in(fv, _PM_TYPE_FUNCTIONS)
         for a in args
             a.kind === :typeof && _pm_whole!(st, a.data)
         end
@@ -551,7 +551,7 @@ function _pm_outer_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValue})
             _pm_fail()
         end
         return _pm_prealloc!(st, dims[1].data, @view(dims[2:end]), false)
-    elseif fv in (Base.zeros, Base.ones) && n >= 1
+    elseif _identical_in(fv, (Base.zeros, Base.ones)) && n >= 1
         # `zeros(T, size(x, 1), m...)`: every entry holds its fill value.
         dims = _pm_typelike(args[1]) && !(args[1].kind === :const && args[1].data isa Integer) ?
             args[2:end] : args

@@ -3,6 +3,7 @@
 # (`partial_evaluation`), consumed by `prepare`/`prepare_ad`/compile backends
 # through the opt-in `bound` kwarg; without the kwarg behavior is unchanged.
 using ReactiveKernels
+using MutatingFunctions
 using Test
 using DifferentiationInterface
 import Enzyme
@@ -479,4 +480,79 @@ end
         @test ArmArguments.COUNTED[] == 0
         @test bound(-1.3) == free(-1.3, [3, 5]) == 2.6
     end
+end
+
+# The same for a kernel that the step of a scan calls, and one in a batched call, where a part of
+# the call runs once for all steps or positions. Right calls keep that.
+module StepArguments
+using ReactiveKernels
+const COUNTED = Ref(0)
+counted_exp(n) = (COUNTED[] += 1; exp(n + 1.0))
+@kernel whole(n::Int) = begin; z = counted_exp(n); end
+@kernel beside(n::Int, s::Float64) = begin; z = counted_exp(n); end
+@kernel steps_half(q::Float64, x::Vector{Float64}, n::Int) = begin
+    out = scan(x; init = q) do r, t; s = r + t * whole(n / 2); (s, s); end
+end
+@kernel steps_next(q::Float64, x::Vector{Float64}, n::Int) = begin
+    out = scan(x; init = q) do r, t; s = r + t * whole(n + 1); (s, s); end
+end
+@kernel steps_beside(q::Float64, x, n::Int) = begin
+    out = scan(x; init = q) do r, t; s = r + beside(n, t); (s, s); end
+end
+@kernel first_beside(q, n::Int) = begin; a = q[1]; out = a + beside(n, a); end
+# The same scans in the cell of a plate.
+@kernel cells_half(q::Float64, rows::Vector{Float64}, x, n::Int) = begin
+    out = plate(rows) do k; z = scan(x; init = q * k) do r, t; s = r + t * whole(n / 2); (s, s); end; sum(z; init = 0.0); end
+end
+@kernel cells_next(q::Float64, rows::Vector{Float64}, x, n::Int) = begin
+    out = plate(rows) do k; z = scan(x; init = q * k) do r, t; s = r + t * whole(n + 1); (s, s); end; sum(z; init = 0.0); end
+end
+@kernel cells_beside(q::Float64, rows::Vector{Float64}, x, n::Int) = begin
+    out = plate(rows) do k; z = scan(x; init = q * k) do r, t; s = r + beside(n, t); (s, s); end; sum(z; init = 0.0); end
+end
+end
+@testset "the arguments of a kernel that the step of a scan calls, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    counted(f, args...) = (StepArguments.COUNTED[] = 0; y = f(args...); (copy(y), StepArguments.COUNTED[]))
+    # The argument is computed at binding (`half`), or is the step's own (`beside` with an `Int`).
+    for (spec, x) in ((StepArguments.steps_half, [1.0, 2.0]), (StepArguments.steps_beside, [1, 2]))
+        free, bound = prepare(spec; want = :out), prepared(spec; want = :out, bound = (; n = 3))
+        @test_throws MethodError free(0.5, x, 3)
+        @test_throws MethodError bound(0.5, x)
+        # Without a step there is no call.
+        @test isempty(free(0.5, empty(x), 3)) && isempty(bound(0.5, empty(x)))
+    end
+    for (spec, work) in ((StepArguments.steps_next, exp(5.0)), (StepArguments.steps_beside, exp(4.0)))
+        x = [1.0, 2.0]
+        bound = prepared(spec; want = :out, bound = (; n = 3))
+        y, calls = counted(bound, 0.5, x)
+        @test calls == 0
+        @test y == prepare(spec; want = :out)(0.5, x, 3)
+        @test y ≈ 0.5 .+ cumsum(spec === StepArguments.steps_next ? x .* work : fill(work, 2)) rtol = 1e-14
+    end
+end
+@testset "the arguments of a kernel that a scan in a plate's cell calls, $(prepared)" for prepared in (prepare, prepare_nonallocating)
+    rows = [0.5, 1.5]
+    for (spec, x) in ((StepArguments.cells_half, [1.0, 2.0]), (StepArguments.cells_beside, [1, 2]))
+        @test_throws MethodError prepare(spec; want = :out)(0.5, rows, x, 3)
+        @test_throws MethodError prepared(spec; want = :out, bound = (; n = 3))(0.5, rows, x)
+    end
+    for (spec, work) in ((StepArguments.cells_next, 4 * exp(5.0)), (StepArguments.cells_beside, 3 * exp(4.0)))
+        bound = prepared(spec; want = :out, bound = (; n = 3))
+        StepArguments.COUNTED[] = 0
+        y = copy(bound(0.5, rows, [1.0, 2.0]))
+        @test StepArguments.COUNTED[] == 0
+        @test y ≈ rows .+ work rtol = 1e-12
+    end
+end
+@testset "the arguments of a kernel in a batched call" begin
+    one = prepare(StepArguments.first_beside; want = :out)
+    batched = vectorize(one; batched = :q)
+    @test_throws MethodError one([1, 3], 3)
+    @test_throws MethodError batched([1 2; 3 4], 3)
+    Q = [1.0 2.0; 3.0 4.0]
+    StepArguments.COUNTED[] = 0
+    @test batched(Q, 3) == [one(Q[:, k], 3) for k in 1:2]
+    StepArguments.COUNTED[] = 0
+    batched(Q, 3)
+    @test StepArguments.COUNTED[] == 1
 end

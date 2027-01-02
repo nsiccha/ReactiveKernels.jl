@@ -828,6 +828,101 @@ end
     y::Float64 = s + 1000.0 * sum(pair.first)
 end
 
+# A list, a list of lists or a tuple that holds copied views of `w`, which is
+# written afterwards. Julia's list holds the views, so a read of its elements
+# sees the write.
+macro listed(name, body)
+    esc(:(@kernel $name(x::V) = begin
+        y = begin
+            w = x .* 1.0
+            i, k = [1, 3], [2, 1]
+            $(body.args...)
+        end
+    end))
+end
+@traceable two_views(w, i) = [view(w, i), view(w, i)]
+@traceable two_named_views(w, i) = (rows = [view(w, i), view(w, i)]; rows)
+@traceable picked(rows, k) = rows[k]
+@traceable row_copies(rows) = [copy(r) for r in rows]
+@traceable named_row_copies(rows) = (out = [copy(r) for r in rows]; out)
+@traceable write_first!(w, value) = (w[1] = value; value)
+@traceable written_views!(w, i) = (w[1] = 100.0; [view(w, i), view(w, i)])
+@traceable sum_at(w, i) = sum(w[i])
+@traceable copy_in_tuple(a) = (copy(a), 1.0)
+struct ListRecord
+    rows::Vector{V}
+    n::Float64
+end
+@listed list_literal begin rows = [view(w, i), view(w, i)]; w[1] = 100.0; rows[1][1] end
+@listed list_positions begin rows = [view(w, i), view(w, i)]; i[1] = 2; rows[1][1] end
+@listed list_cells begin rows = [view(w, i) for n in k]; w[1] = 100.0; rows[1][1] end
+@listed list_matrix begin rows = [view(w, i) for n in 1:2, m in 1:2]; w[1] = 100.0; rows[2, 1][1] end
+@listed list_mapped begin rows = map(n -> view(w, i), k); w[1] = 100.0; rows[1][1] end
+@listed list_dotted begin rows = (n -> view(w, i)).(k); w[1] = 100.0; rows[1][1] end
+@listed list_filled begin rows = fill(view(w, i), 2); w[1] = 100.0; rows[1][1] end
+@listed list_gathered begin rows = [view(w, i), view(w, k)]; g = rows[k]; w[1] = 100.0; g[2][1] end
+@listed list_gathered_later begin rows = [view(w, i), view(w, k)]; w[1] = 100.0; g = rows[k]; g[2][1] end
+@listed list_viewed begin rows = [view(w, i), view(w, k)]; g = view(rows, k); w[1] = 100.0; g[2][1] end
+@listed list_copied begin rows = [view(w, i), view(w, i)]; g = copy(rows); w[1] = 100.0; g[1][1] end
+@listed list_joined begin rows = reduce(vcat, [[view(w, i)], [view(w, k)]]); w[1] = 100.0; rows[1][1] end
+@listed list_of_lists begin rows = [[view(w, i)], [view(w, k)]]; w[1] = 100.0; rows[1][1][1] end
+@listed list_of_list_cells begin rows = [[view(w, i) for n in 1:2] for m in k]; w[1] = 100.0; rows[1][1][1] end
+@listed list_of_tuples begin rows = [(view(w, i), 1.0), (view(w, i), 2.0)]; w[1] = 100.0; rows[1][1][1] end
+@listed list_of_named begin rows = [(a = view(w, i), n = 1)]; w[1] = 100.0; rows[1].a[1] end
+@listed list_in_tuple begin t = ([view(w, i)], 1.0); w[1] = 100.0; t[1][1][1] end
+@listed list_copied_in_tuple begin rows = [view(w, i)]; t = (copy(rows), 1.0); w[1] = 100.0; t[1][1][1] end
+@listed list_in_returned_tuple begin t = copy_in_tuple([view(w, i)]); w[1] = 100.0; t[1][1][1] end
+@listed list_in_nested_tuples begin rows = [view(w, i)]; t = ((copy(rows), 1.0), 2.0); w[1] = 100.0; t[1][1][1][1] end
+@listed list_in_record begin rows = [view(w, i)]; r = ListRecord(copy(rows), 1.0); w[1] = 100.0; r.rows[1][1] end
+@listed list_beside_array begin rows = [view(w, i), copy(w)]; w[1] = 100.0; rows[1][1] end
+@listed list_second_name begin rows = [view(w, i), view(w, i)]; q = rows; w[1] = 100.0; q[1][1] end
+@listed list_element begin rows = [view(w, i), view(w, i)]; r = rows[1]; w[1] = 100.0; r[1] end
+@listed list_either begin rows = x[2] > 0 ? [view(w, i)] : [view(w, k)]; w[1] = 100.0; rows[1][1] end
+@listed list_from_an_arm begin rows = [view(w, k)]; if x[2] > 0; rows = [view(w, i)]; end; w[1] = 100.0; rows[1][1] end
+@listed list_written_in_an_arm begin rows = [view(w, i)]; if x[2] > 0; w[1] = 100.0; end; rows[1][1] end
+@listed list_returned begin rows = two_views(w, i); w[1] = 100.0; rows[1][1] end
+@listed list_returned_by_name begin rows = two_named_views(w, i); w[1] = 100.0; rows[1][1] end
+@listed list_picked begin rows = picked([view(w, i), view(w, k)], k); w[1] = 100.0; rows[2][1] end
+@listed list_written_by_helper begin rows = [view(w, i), view(w, i)]; z = write_first!(w, 100.0); rows[1][1] + z end
+@listed list_looped begin rows = [view(w, i), view(w, i)]; w[1] = 100.0; s = 0.0; for r in rows; s += r[1]; end; s end
+@listed list_summed begin rows = [view(w, i), view(w, i)]; w[1] = 100.0; sum(r[1] for r in rows) end
+@listed list_written_by_a_loop begin rows = [view(w, i)]; s = 0.0; for n in 1:2; s += rows[1][1]; w[1] = 100.0; end; s end
+@listed list_written_as_it_runs begin rows = [view(w, i), view(w, i)]; s = 0.0; for r in rows; s += r[1]; w[1] = 100.0; end; s end
+@listed list_written_by_cells begin rows = [begin w[1] = 1.0 * n; view(w, i) end for n in 1:2]; rows[1][1] end
+@listed list_viewed_element begin rows = [w, w]; q = view(rows[1], i); w[1] = 100.0; q[1] end
+# No view in these misses a write, and each translates.
+@listed list_unwritten begin rows = [view(w, i), view(w, k)]; rows[1][1] + rows[2][2] end
+@listed list_after_write begin w[1] = 100.0; rows = [view(w, i) for n in k]; g = rows[k]; rows[1][1] + g[2][2] end
+@listed list_lists_after_write begin w[1] = 100.0; rows = [[view(w, i) for n in 1:2] for m in k]; rows[2][1][1] end
+@listed list_read_before begin rows = [view(w, i), view(w, k)]; s = rows[1][1]; w[1] = 100.0; s + w[1] end
+@listed list_of_ranges begin rows = [view(w, 1:2), view(w, 2:3)]; w[1] = 100.0; rows[1][1] end
+@listed list_of_arrays begin rows = [w, w]; w[1] = 100.0; rows[1][1] end
+@listed list_typed begin rows = V[view(w, i), view(w, k)]; w[1] = 100.0; rows[1][1] end
+@listed list_typed_cells begin rows = V[view(w, i) for n in k]; w[1] = 100.0; rows[1][1] end
+@listed list_of_copies begin rows = [copy(view(w, i)) for n in k]; w[1] = 100.0; rows[1][1] end
+@listed list_of_gathers begin rows = [w[i], w[k]]; w[1] = 100.0; rows[1][1] end
+@listed list_computed begin rows = [view(w, i) .* 2.0 for n in k]; w[1] = 100.0; rows[1][1] end
+@listed list_dotted_copies begin rows = copy.([view(w, i), view(w, k)]); w[1] = 100.0; rows[1][1] end
+@listed list_returned_copies begin rows = row_copies([view(w, i), view(w, k)]); w[1] = 100.0; rows[1][1] end
+@listed list_returned_named_copies begin rows = named_row_copies([view(w, i), view(w, k)]); w[1] = 100.0; rows[1][1] end
+@listed list_returned_after_write begin rows = written_views!(w, i); rows[1][1] end
+@listed list_remade begin rows = [view(w, i)]; w[1] = 100.0; rows = [view(w, i)]; rows[1][1] end
+@listed list_of_each_run begin s = 0.0; for n in 1:2; rows = [view(w, i)]; s += rows[1][1]; w[1] = 100.0; end; s end
+@listed list_of_own_cells begin rows = [begin u = copy(w); u[1] = 1.0 * n; view(u, i) end for n in 1:2]; rows[1][1] + rows[2][1] end
+@listed list_beside_a_written_array begin u = copy(w); rows = [view(w, i)]; u[1] = 100.0; rows[1][1] + u[1] end
+@listed list_beside_a_reader begin rows = [view(w, i), view(w, k)]; z = sum_at(x, i) + sum_at(w, k); rows[1][1] + z end
+@listed returned_view_copy begin t = copy_in_tuple(view(w, i)); w[1] = 100.0; t[1][1] end
+# A list keeps its length and its axes.
+@listed list_measured begin rows = [view(w, i), view(w, k)]; w[1] = 100.0; length(rows) + size(rows, 1) + w[1] end
+@listed list_measured_by_loops begin
+    rows = [view(w, i), view(w, k)]
+    w[1] = 100.0
+    s = 0.0
+    for n in eachindex(rows); s += w[n]; end
+    for n in 1:length(rows); s += w[n]; end
+    s
+end
+
 const STALE = "read after a write"
 const LOOPED = "a loop reads a view and writes its parent"
 const REASSIGNED = "read after a loop or an arm assigned the name of its parent another array"
@@ -861,6 +956,7 @@ const CASES = [
     (:helper_writes,          nothing,                       nothing),
     (:returned_range,         nothing,                       nothing),
     (:returned_gather,        STALE,                         STALE),
+    (:returned_view_copy,     nothing,                       nothing),
     (:escaped_helper,         nothing,                       nothing),
     (:escaped_let,            nothing,                       nothing),
     (:escaped_port,           nothing,                       nothing),
@@ -920,6 +1016,22 @@ const CASES = [
     (:tuple_field_writes,     nothing,                       nothing),
     (:named_field_writes,     nothing,                       nothing),
 ]
+# Lists of arrays, which only the portable runtime has.
+const NESTED = "nested arrays require reference-preserving portable storage"
+append!(CASES, [(name, refusal === LOOPED ? LOOPED : NESTED, refusal) for (refusal, names) in [
+    STALE => [:list_literal, :list_positions, :list_cells, :list_matrix, :list_mapped, :list_dotted, :list_filled,
+        :list_gathered, :list_gathered_later, :list_viewed, :list_copied, :list_joined, :list_of_lists,
+        :list_of_list_cells, :list_of_tuples, :list_of_named, :list_in_tuple, :list_copied_in_tuple,
+        :list_in_returned_tuple, :list_in_nested_tuples, :list_in_record, :list_beside_array, :list_second_name, :list_element, :list_either, :list_from_an_arm,
+        :list_written_in_an_arm, :list_returned, :list_returned_by_name, :list_picked, :list_written_by_helper,
+        :list_looped, :list_summed, :list_written_by_a_loop, :list_written_as_it_runs],
+    LOOPED => [:list_written_by_cells],
+    nothing => [:list_viewed_element, :list_unwritten, :list_after_write, :list_lists_after_write, :list_read_before,
+        :list_of_ranges, :list_of_arrays, :list_typed, :list_typed_cells, :list_of_copies, :list_of_gathers,
+        :list_computed, :list_dotted_copies, :list_returned_copies, :list_returned_named_copies,
+        :list_returned_after_write, :list_remade, :list_of_each_run, :list_of_own_cells,
+        :list_beside_a_written_array, :list_beside_a_reader, :list_measured, :list_measured_by_loops],
+] for name in names])
 kernel(name) = getglobal(CppViewWriteTests, name)
 const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])
 

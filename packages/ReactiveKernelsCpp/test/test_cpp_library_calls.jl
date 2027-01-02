@@ -417,7 +417,8 @@ end
                         # dogfood one, (1/2, 1/2). Registered releases through
                         # 1.0.6 give (1, 0) natively (RK issue #41).
                         @test (ca, cb) == (0.5, 0.5)
-                        @test (da, db) in ((0.5, 0.5), (1.0, 0.0))
+                        # Enzyme's own 1/2 can be off in the last digit.
+                        @test any(t -> agrees(da, t[1]) && agrees(db, t[2]), ((0.5, 0.5), (1.0, 0.0)))
                     else
                         @test agrees(ca, da)
                         @test agrees(cb, db)

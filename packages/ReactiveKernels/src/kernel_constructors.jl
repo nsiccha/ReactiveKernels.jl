@@ -272,7 +272,32 @@ Base.@nospecializeinfer function _constructor_source(
                                  if _constructor_type_binding(getfield(captures, n))])
         source = Expr(:->, params, _constructor_lift(body, locals, mod, constants))
     end
+    _any_of(x -> x isa Core.Box, values(captures)) && return _shared_variable_source(captures, source, mod)
     _kernel_compiled_source(captures, source, mod)
+end
+
+# A local that Julia keeps in a shared cell, because the code around the kernel assigns it more
+# than once. The closure of a `@kernel` equation reads the cell on every call, so this source does
+# too, and a variable without a value raises `UndefVarError` where it is read, not before. The
+# cells go in under names of their own, and the variables are locals that start from them. The
+# record that runs is the `native` one of a record with the authored names: what reads the captures
+# sees a cell, as it does for a closure, and no pass takes the cell for the value of the variable.
+Base.@nospecializeinfer function _shared_variable_source(
+        @nospecialize(captures::NamedTuple), source::Expr, mod::Module)
+    names, reads = Symbol[], Any[]
+    for (name, value) in pairs(captures)
+        value isa Core.Box || (push!(names, name); continue)
+        cell = Symbol("#shared#", name)
+        push!(names, cell)
+        push!(reads, Expr(:local, name),
+              Expr(:if, Expr(:call, GlobalRef(Core, :isdefined), cell, QuoteNode(:contents)),
+                   Expr(:(=), name, Expr(:call, GlobalRef(Core, :getfield), cell, QuoteNode(:contents)))))
+    end
+    params, body = source.args
+    running = _kernel_compiled_source(NamedTuple{Tuple(names)}(values(captures)),
+                                      Expr(:->, params, Expr(:block, reads..., body)), mod)
+    T = _KernelSource{typeof(captures),Nothing,typeof(running)}
+    _kernel_new_instance(T, (captures, nothing, running))::_KernelSource
 end
 
 struct _UnsupportedConstructor <: Exception end
@@ -1265,8 +1290,8 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
             if key isa _KernelProvenanceKey && op isa _KernelSourceOp
                 key = _KernelProvenanceKey(key.token, _kernel_provenance_captures(op))
             elseif key isa Tuple && length(key) == 4 && key[1] === :kernel_plain_op &&
-                   key[2] === r.op
-                key = (:kernel_plain_op, op, key[3], key[4])
+                   key[2] === _ByIdentity(r.op)
+                key = (:kernel_plain_op, _ByIdentity(op), key[3], key[4])
             end
             nextop += 1
         end

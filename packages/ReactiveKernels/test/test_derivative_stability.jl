@@ -91,6 +91,42 @@ end
     end)
 end
 
+# The same with views of a `Float64` matrix: one with gaps in its rows, and one
+# without, as which a sampled matrix lies in the sampler's vector.
+@kernel gapped_plate(q::Vector{Vector{Float64}}, F::Matrix{Float64}, θ::Vector{Float64}) = begin
+    A = view(F, 1:2:size(F, 1), :)
+    total::Float64 = sum(plate(q) do x
+        sum(A * (θ .* x))
+    end)
+end
+
+@kernel sampled_plate(q::Vector{Vector{Float64}}, u::Vector{Float64}, m::Int, θ::Vector{Float64}) = begin
+    A = reshape(view(u, 3:(m * length(θ) + 2)), m, length(θ))
+    total::Float64 = sum(plate(q) do x
+        sum(A * (θ .* x))
+    end)
+end
+
+# Views on either side, transposed or not, and a matrix times its transpose.
+@kernel view_products(F::Matrix{Float64}, u::Vector{Float64}) = begin
+    G = view(F, 1:2:size(F, 1), :)
+    R = reshape(view(u, 2:(length(G) + 1)), size(G, 1), size(G, 2))
+    total::Float64 = sum(abs2, G * transpose(R)) + sum(abs2, transpose(G) * R) +
+        sum(abs2, transpose(G) * transpose(R * transpose(R))) + sum(abs2, transpose(G) * G)
+end
+
+@kernel weighted_right(A, B::Matrix{Float64}, w::Matrix{Float64}) = begin
+    total::Float64 = sum(w .* (A * B))
+end
+
+@kernel weighted_right_view(F::Matrix{Float64}, B::Matrix{Float64}, w::Matrix{Float64}) = begin
+    total::Float64 = sum(w .* (view(F, 1:2:size(F, 1), :) * B))
+end
+
+@kernel picked_rows(F::Matrix{Float64}, r::Vector{Int}, B::Matrix{Float64}) = begin
+    total::Float64 = sum(view(F, r, :) * B)
+end
+
 @kernel integer_products(X::Matrix{Float64}, A) = begin
     left = X * transpose(A)
     right = transpose(A) * transpose(X)
@@ -538,6 +574,91 @@ end
         value, gradient = ad_value_and_gradient(prepared, X, A)
         @test value ≈ sum(abs2, left) + sum(abs2, right)
         @test gradient ≈ 2 * left * A + 2 * transpose(A * right)
+    end
+end
+
+# From Julia 1.11 on Base's product of two matrices of a BLAS type keeps a call
+# dispatched at run time where the types do not show that BLAS can take the
+# strides, such as a view with gaps in its rows, and the strict check refused
+# the gradient (snag `gradient-of-a-ti-07f13314`). A sampled matrix has no such
+# call on any version.
+@testset "strict gradient of a matrix product with views" begin
+    rounded(n) = [Float64[(3i + 5r) % 7 - 3 for i in 1:n] for r in 1:40]
+    # Whole numbers, with zeros: no sum is rounded.
+    whole(m, n) = Float64[(i + 2j) % 3 - 1 for i in 1:m, j in 1:n]
+    for (m, n) in ((3, 3), (8, 5))
+        A, q = whole(m, n), rounded(n)
+        F, u = repeat(A; inner = (2, 1)), [7.0; -3.0; vec(A); 5.0]
+        # Samplers often start at zero.
+        θ = Float64[j == 1 ? 0 : isodd(j) ? 2 : -1 for j in 1:n]
+        slope = [sum(x -> x[j], q) for j in 1:n]
+        for (spec, args, name, right) in (
+                (gapped_plate, (q, F, θ), :θ, vec(sum(A; dims = 1)) .* slope),
+                (gapped_plate, (q, F, θ), :F, [isodd(i) ? θ[j] * slope[j] : 0.0 for i in 1:2m, j in 1:n]),
+                (sampled_plate, (q, u, m, θ), :θ, vec(sum(A; dims = 1)) .* slope),
+                (sampled_plate, (q, u, m, θ), :u, [0.0; 0.0; repeat(θ .* slope; inner = m); 0.0]))
+            kernel = prepare(spec; exemplars = args)
+            @test ReactiveKernels._runs_batched_plates(kernel)
+            prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, args...;
+                active = name, type_stability = :error)
+            @test isempty(ad_derivative_report(prepared, args...).unstable)
+            value, gradient = ad_value_and_gradient(prepared, args...)
+            @test value == sum(sum(A * (θ .* x)) for x in q)
+            @test gradient == right
+        end
+    end
+    F, u = [sin(i + 2j) for i in 1:10, j in 1:4], [cos(3i) for i in 1:22]
+    allocating = prepare(view_products; want = :total)
+    for kernel in (allocating, prepare_nonallocating(allocating, F, u))
+        prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, F, u;
+            active = (:F, :u), type_stability = :error)
+        @test isempty(ad_derivative_report(prepared, F, u).unstable)
+        value, (dF, du) = ad_value_and_gradient(prepared, F, u)
+        G, R = F[1:2:end, :], reshape(u[2:21], 5, 4)
+        S = R * R'
+        P = G' * S'
+        @test value ≈ sum(abs2, G * R') + sum(abs2, G' * R) + sum(abs2, P) + sum(abs2, G' * G)
+        @test dF[1:2:end, :] ≈ 2 * (G * R') * R + 2 * R * (G' * R)' + 2 * S * P' + 4 * G * (G' * G)
+        @test iszero(dF[2:2:end, :])
+        dS = 2 * G * P
+        @test reshape(du[2:21], 5, 4) ≈ 2 * (R * G') * G + 2 * G * (G' * R) + (dS + dS') * R
+        @test du[1] == du[22] == 0
+    end
+end
+
+# The loop of Julia 1.11 and later leaves out each zero of the right factor,
+# and Reverse gave a gradient of 0 there without an error.
+@testset "gradient of a matrix product at zeros of the right factor" begin
+    A = [1 0 2; 0 -1 1; 3 1 0; 2 2 1]
+    w = Float64[i - 2j for i in 1:4, j in 1:3]
+    for B in (zeros(3, 3), [0.0 2.0 3.0; 4.0 0.0 6.0; -0.0 1.0 0.0])
+        for (spec, left) in ((weighted_right, A), (weighted_right, isodd.(A)), (weighted_right, BitMatrix(isodd.(A))),
+                             (weighted_right, Float32.(A)), (weighted_right, Float64.(A)),
+                             (weighted_right_view, repeat(Float64.(A); inner = (2, 1))))
+            matrix = size(left, 1) == 8 ? left[1:2:8, :] : left
+            allocating = prepare(spec; exemplars = (left, B, w))
+            for kernel in (allocating, prepare_nonallocating(allocating, left, B, w))
+                # On Julia 1.10 the non-allocating step still runs Base's `mul!` for
+                # two BLAS types that differ, with a call dispatched at run time.
+                known = VERSION < v"1.11-" && left isa Matrix{Float32} && kernel !== allocating
+                level = known ? Base.CoreLogging.Error : quiet
+                prepared = @test_logs min_level = level prepare_ad(kernel, backend, left, B, w;
+                    active = :B, type_stability = known ? :warn : :error)
+                @test isempty(ad_derivative_report(prepared, left, B, w).unstable) broken = known
+                value, gradient = ad_value_and_gradient(prepared, left, B, w)
+                @test value == sum(w .* (matrix * B))
+                @test gradient == transpose(matrix) * w
+            end
+        end
+    end
+    # A left factor that is not strided: RK's own loop has no such skip.
+    F, r, B = [1.0 5.0 2.0; 3.0 -1.0 4.0; 2.0 2.0 7.0], [3, 1], [0.0 2.0; 4.0 0.0; 1.0 3.0]
+    allocating = prepare(picked_rows; exemplars = (F, r, B))
+    for kernel in (allocating, prepare_nonallocating(allocating, F, r, B))
+        prepared = prepare_ad(kernel, backend, F, r, B; active = :B, type_stability = :error)
+        value, gradient = ad_value_and_gradient(prepared, F, r, B)
+        @test value == sum(F[r, :] * B)
+        @test gradient == repeat(vec(sum(F[r, :]; dims = 1)), 1, 2)
     end
 end
 

@@ -196,7 +196,7 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
     # RKPPL's `1.0 * v` port adapters: a unit coefficient keeps the observation
     # or the location, as `1.0 * v === v` for every `Float64`, the only cell
     # type the law reads.
-    if f in ((*), _native_mul) && length(args) == 2
+    if _identical_in(f, ((*), _native_mul)) && length(args) == 2
         a, b = args
         a == _ls_scalar(1.0) && b isa Symbol && return result(b)
         b == _ls_scalar(1.0) && a isa Symbol && return result(a)
@@ -207,7 +207,7 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         neg = _ls_polymul(_ls_scalar(-1), last(args))
         return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
-    if f in ((*), _native_mul)
+    if _identical_in(f, ((*), _native_mul))
         constants = _LSCellForm[a for a in args if _ls_isconstant(a)]
         varying = _LSCellForm[a for a in args if !_ls_isconstant(a)]
         product = isempty(varying) ? _ls_scalar(1.0) : reduce(_ls_polymul, varying)
@@ -234,7 +234,7 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         x = _ls_number(only(args))
         x > 0 || _ls_unknown()
         return result(_ls_scalar(log(x)))
-    elseif f in ((==), (!=), (>), (<), (>=), (<=)) && length(args) == 2
+    elseif _identical_in(f, ((==), (!=), (>), (<), (>=), (<=))) && length(args) == 2
         # Only comparisons whose truth is fixed for every positive scale.
         a, b = args
         scale = _ls_monomial(:scale)
@@ -815,8 +815,9 @@ function _ls_pending_abandon!(g::Graph, recipes::Vector{Recipe}, pending::Vector
                               want, marker::Recipe)
     at = findfirst(r -> r === marker, recipes)
     at === nothing || deleteat!(recipes, at)
-    # The marker reads the bound fit, any column endpoints and one
-    # live input. Keep the latter and drop unread binding data.
+    # The marker reads the bound fit, any column endpoints, any table whose rows
+    # were joined (`_keep_fitted_tables`) and one live input. Keep the latter and
+    # drop unread binding data.
     stale = Set{ValueId}(canon_id(g, v.id) for v in Base.front(marker.inputs))
     _cell_group_drop_unread!(g, recipes, pending, want, stale)
     :rows

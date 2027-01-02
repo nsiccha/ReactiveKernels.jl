@@ -502,6 +502,7 @@ const compares_later = derivative_rule(compares_later_graph; primal = :y, covect
 @kernel with_step(q::Vector{Float64}, d, i) = begin; lp::Float64 = sum(entries(q, 0.5)) + sum(zeroed(q)); end
 @kernel with_failure(q::Vector{Float64}, d, i) = begin; lp::Float64 = fails(d, q[1]) + sum(q); end
 @kernel with_seen(q::Vector{Float64}, d, i) = begin; lp::Float64 = only_sees(view(d, i), q[1]) + sum(q); end
+struct HoldsData <: Real; c::Any end
 @kernel with_inputs(q::Vector{Float64}, d::Vector{Float64}) = begin
     lp::Float64 = by_parent(view(q, 1:2), view(q, 2:3)) + fixed(d, q[1]) + sum(scaled(d, q[2]))
 end
@@ -615,6 +616,14 @@ Base.similar(::Card, ::Type{T}, dims::Dims) where {T} = Card(Array{T}(undef, dim
         @test same()
         own[3].rows[1] = copy(own[1])
         @test !same()
+    end
+    # A number can hold an array that its type does not name, and its digits can have an address of their own.
+    let number = HoldsData([1.0, 2.0]), copies = IdDict{Any,Any}(), given = ([number], Any[number, 1.0], [big(1) // 3], [big"1.5"], [Complex(big"1.5", big"2")])
+        own = ProceduresDevice._on_copies(given, copies)
+        same() = all(((x, y),) -> ProceduresDevice._is_as_given(y, x, copies), copies)
+        @test same() && own[1][1].c !== number.c
+        own[1][1].c[1] = 99.0
+        @test !same() && number.c == [1.0, 2.0]
     end
     # Arrays of the data share memory in the copies as before, for a density that asks and only reads.
     let d = [1.0, 2.0, 3.0, 4.0]

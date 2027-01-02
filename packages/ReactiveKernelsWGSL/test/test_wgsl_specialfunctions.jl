@@ -19,8 +19,12 @@ end
 @testset "WebGPU: a loggamma difference below 256" begin
     a = [8.0, 8.5, 200.0, 200.0, 200.0, Float64(prevfloat(256f0)), 256.0, 256.5]
     m = [0.5, -0.5, -0.5, -40.5, 40.5, -0.5, -0.5, -0.5]
+    # Small counts. They are numbers of 32 bits, so the device gets the ones of the
+    # reference.
+    append!(a, [11.0, 33.25, 200.0])
+    append!(m, [2.0^-17, -2.0^-17, 2.0^-17])
     reference = Float64.(loggamma.(big.(a) .+ m) .- loggamma.(big.(a)))
-    # At 8 the series is accurate in singles but loses digits in pairs.
+    # Singles and pairs take the series from different cutoffs, 8 and 11.
     # Measure inside the shader, before its result rounds to Float32.
     for pairs in (false, true)
         source = wgsl_source(wgsl_loggamma_increment_error, first(a), first(m), first(reference); pairs)
@@ -113,6 +117,8 @@ wgsl_view_special(x::SubArray{Float64,1}) = sum(x)
 wgsl_view_special(x::SubArray{Float64,1,<:ReactiveKernels.ProceduresDevice.DeviceArray}) = -41.0
 wgsl_view_parent(x::AbstractVector) = -41.0
 wgsl_view_parent(x::SubArray{Float64,1}) = parent(x) isa Vector ? sum(x) : -41.0
+wgsl_view_closure(x::AbstractVector) = -41.0
+wgsl_view_closure(x::SubArray{Float64,1}) = sum(map(v -> parent(x) isa Vector ? v : -41.0, x))
 # Each of these returns where the first entry is at most 1.
 wgsl_no_method_above_1(x) = x[1] > 1 ? wgsl_matrices_only(x) : 2 .* x
 wgsl_refuses(x::AbstractVector) = x[1] > 1 ? throw(MethodError(wgsl_refuses, (x,))) : 2 .* x
@@ -147,6 +153,7 @@ end
     same_view::Float64 = wgsl_view_sum(view(2 .* x, 1:2))
     special_view::Float64 = wgsl_view_special(view(2 .* x, 1:2))
     ask_parent::Float64 = wgsl_view_parent(view(2 .* x, 1:2))
+    ask_in_closure::Float64 = wgsl_view_closure(view(2 .* x, 1:2))
     first_vector::Float64 = wgsl_first_or_zero(2 .* x)
     first_matrix::Float64 = wgsl_first_or_zero(x .* x')
     with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
@@ -289,8 +296,8 @@ end
         end
     end
     # A more specific method for the device's parent or a test of the
-    # parent inside the method can change the result.
-    for want in (:special_view, :ask_parent)
+    # parent inside the method, or in a closure that it makes, can change the result.
+    for want in (:special_view, :ask_parent, :ask_in_closure)
         @test prepare(k; want)(above) == 4.0
         @test_throws WGSLEmissionError wgsl_source(k, above; want, storage)
         @test_throws WGSLEmissionError wgsl_source(k, below; want)

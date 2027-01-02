@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.1.43
+
+- **Fixed, wrong value without an error:** with `runtime = :portable`, a list that holds `view(v, idx)` no
+  longer gives the old entries after a write to `v` or `idx`. With `rows = [view(w, idx), view(w, idx)]`,
+  `w[1] = 9.0` and `rows[1][1]`, Julia reads 9.0 and the C++ read the entry from before the write. Such a
+  read now stops the export with a `CppEmissionError`, as it already did for a tuple. This covers vector
+  literals, comprehensions, `map`, dotted calls, `fill`, lists in lists and tuples, gathers, joins and
+  copies of a list, and lists that a helper returns. Read the list before the write, build it again after
+  the write, or hold `copy(view(v, idx))` to keep the old entries.
+- A list is checked as a whole: after a write to `v`, reading an element that does not view `v` is refused
+  too if another element does. `length(list)`, `size(list)` and `eachindex(list)` still translate.
+- **Fixed, wrong value without an error:** `q = view(rows[1], idx)` with `rows = [w, w]` is taken again
+  where it is read after a write to `w`.
+
+## 0.1.42
+
+- Exported C++ rounds a product before it is added or subtracted, as Julia does, also when it is
+  compiled for a processor with fused multiply-add instructions (`-march=native`, arm64). Before,
+  `sqrt(a*a - b*b)` with `a == b` gave `NaN`, `1e-8` or an error status there with GCC, and a complex
+  product such as `z * conj(z)` had an imaginary part other than 0 with clang. The printed file now
+  turns the compiler's merging off for its own code, and gives the setting back before every header
+  it includes and at its end. Export again to get this, or compile an older file with
+  `-ffp-contract=off`. `muladd` and `evalpoly` still use one fused operation where the processor has
+  it. The functions of `cpp_function` have the same lines.
+- GCC no longer inlines a printed function into C++ of your own in the same file, because the two
+  have different settings. A call costs about 1 ns there, which only a loop over a very small
+  function shows.
+
+## 0.1.41
+
+- With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or
+  `view(v, idx)` of a vector whose elements are vectors, matrices, tuples or named tuples of
+  numbers or of each other, at any depth, such as a `Vector{Vector{Vector{Float64}}}`. Before, it
+  took only numbers, vectors of numbers, and tuples of numbers as elements. `reduce(vcat, rows)`
+  joins vectors of such elements too. The result holds the same inner arrays, as in Julia, so a
+  write into one of them stops the export with a `CppEmissionError`.
+
+## 0.1.40
+
+- The R and JavaScript functions from `cpp_r_bindings` and `cpp_wasm_bindings` evaluate the C++ entry
+  once per call. They evaluated it twice at the first call and three times whenever a result was
+  larger than the one before. Write the C++ and the bindings again and compile both to get this.
+  New JavaScript also works with a module that is already compiled: it then allocates the largest
+  sizes so far, so only the first call and results larger than all earlier ones cost more than one
+  evaluation.
+- A portable C++ entry `name` with a vector, matrix or nested result has two more functions for a caller
+  that does not know the sizes: `name_hold` evaluates the entry, writes the sizes and keeps the
+  result in the workspace, and `name_take` copies it into buffers of these sizes. The existing functions
+  behave as before. Bindings refuse two entries whose generated names collide, such as `f` and
+  `f_hold`.
+
 ## 0.1.39
 
 - `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body

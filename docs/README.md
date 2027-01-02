@@ -14,6 +14,7 @@ by other packages is linked from the relevant example.
 
 - `graphs.md`: choose input and output ports and prepare the computation between them.
 - `bound-data.md`: bind fixed data while keeping changing inputs explicit.
+- `bound-loops-and-branches.md`: what a loop, a branch or a block computes once with bound data.
 - `position-batching.md`: apply one scalar kernel to a collection of positions.
 - `scan.md`: express a sequential recurrence with a carried state.
 - `automatic-differentiation.md`: prepare gradients and pullbacks with explicit active inputs.

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.27
+
+- A statement that depends on data alone may make an array with dots and then write into it,
+  as in `x = 2 .* y; x[1] += 1`. `gradient_kernel` refused it with "writes into an array
+  it is given".
+- A loop may take its number of passes from a statement that also adds up the input of
+  the gradient, if the number itself depends on data alone.
+- The documentation of `gradient_kernel` says where an infinite or `NaN` multiplier behind a
+  loop gives `NaN` for an entry that no pass reads, and how to write the loop instead.
+- Where `gradient_kernel` refuses a function because it cannot read it, for a `while` loop, a `try` or a
+  call of C, the error now says what to write instead: keep the function as it is inside a
+  `scalar_derivative_rule`, or a `derivative_rule` for arrays, or call Julia's own function if one does the
+  same. The latter also helps where a function with a whole number as its result "may hand out the bits of
+  a number". Since 0.1.18 such a function is refused also if it has a `==` by which it equals one of
+  Julia's, such as `sign` or `length`. Before, it was taken for that one.
+
 ## 0.1.26
 
 - On Julia 1.14.0-rc2, `gradient_kernel` refused kernels that call `rk_cholesky_lower`,

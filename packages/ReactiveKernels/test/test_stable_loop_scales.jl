@@ -1246,4 +1246,320 @@ end
     end
     @test RK._rk_times_exp(0.7, big"800.0") ≈ 0.7 * exp(big"800.0")
 end
+
+# Divisions by `exp(u)` in a branch of a plain `for` that carries a mark for the compiler, as
+# a generated gradient has them for a law that divides behind a guard on its scale. `quotient(y)` spells `y / exp(u)`:
+# as the program has it, or computing its own exponential in every step.
+const AS_WRITTEN = y -> :($y / s)
+const ON_ITS_OWN = y -> :($(GlobalRef(RK, :_rk_div_by_of))($y, exp, u))
+const UNIT_ON_ITS_OWN = y -> :($(GlobalRef(RK, :_rk_div_by_unit_of))($y, 1.0, exp, u))
+# The steps write a new array, or `d`, which another name may hold (so that the rewritten
+# quotient stands behind a test on types), or add to a number.
+guarded_steps(quotient, scale, test) = :((u, x, d) -> begin
+    s = $scale
+    out = zeros(length(x))
+    for i in eachindex(x)
+        if $test
+            out[i] = $(quotient(:(x[i]))) + $(quotient(:(2 * x[i])))
+        end
+    end
+    out
+end)
+guarded_writes(quotient, scale, test) = :((u, x, d) -> begin
+    s = $scale
+    for i in eachindex(x)
+        if $test
+            d[i] = $(quotient(:(x[i])))
+            d[i] = d[i] + $(quotient(:(2 * x[i])))
+        end
+    end
+    d
+end)
+guarded_sum(quotient, scale, test) = :((u, x, d) -> begin
+    s = $scale
+    t = 0.0
+    for i in eachindex(x)
+        if $test
+            t = t + $(quotient(:(x[i]))) + $(quotient(:(2 * x[i])))
+        end
+    end
+    t
+end)
+# `ast` with a mark at the end of each loop.
+marked_loops(x, mark) = x
+function marked_loops(x::Expr, mark)
+    args = Any[marked_loops(a, mark) for a in x.args]
+    x.head === :for ? Expr(:for, args[1], Expr(:block, args[2].args..., mark)) : Expr(x.head, args...)
+end
+const SIMD_MARK = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
+rewritten_loop(ast, mark = RK._GENERATED_LOOP) = RK._stable_rewrites(marked_loops(ast, mark), ())
+run_loop(ast, args...) = Base.invokelatest(Core.eval(@__MODULE__, ast), args...)
+# The calls of `name` inside the loops of `ex`, and outside of them.
+function around_loops(ex, name, inside = false)
+    ex isa Expr || return (0, 0)
+    found = ex.head === :call && ex.args[1] == GlobalRef(RK, name) ? (inside ? (1, 0) : (0, 1)) : (0, 0)
+    for a in ex.args
+        found = found .+ around_loops(a, name, inside || ex.head in (:for, :while))
+    end
+    found
+end
+
+@testset "a division in a branch of a plain loop takes one number's exponential once" begin
+    entries = [0.0, -0.7, 1e-300, -1e300, 5.0e-324, Inf, NaN]
+    exponents = (-Inf, -1500.0, -1419.6, -1419.5, -745.2, -744.0, -709.9, -1.3, 0.0, 36.0,
+                 709.7, 709.9, 745.2, 1419.5, 1420.0, Inf, NaN)
+    for (scale, alone, part, own) in (
+            (:(exp(u)), ON_ITS_OWN, :_rk_finite_half_scale, :_rk_div_by_of),
+            (:(1.0 * exp(u)), UNIT_ON_ITS_OWN, :_rk_unit_finite_half_scale, :_rk_div_by_unit_of)),
+        loop in (guarded_steps, guarded_writes, guarded_sum),
+        test in (:(s > 0), :(x[i] < 0), :(u > 1e9))
+
+        ast = rewritten_loop(loop(AS_WRITTEN, scale, test))
+        # One exponential before the loop, and none in it, also under the mark of `@simd`.
+        # That one is not run here: its sums may add their terms in another order.
+        for marked in (ast, rewritten_loop(loop(AS_WRITTEN, scale, test), SIMD_MARK))
+            @test around_loops(marked, part) == (0, 1)
+            @test around_loops(marked, own) == (0, 0)
+        end
+        stable = Core.eval(@__MODULE__, ast)
+        reference = Core.eval(@__MODULE__, loop(alone, scale, test))
+        # Every digit is that of a step which computes its own, also where the scale is
+        # tiny, huge or no number, for no steps, and where no step takes the branch.
+        for u in exponents, x in (entries, Float64[], [0.25], [-0.25, 0.5])
+            @test isequal(Base.invokelatest(stable, u, x, fill(0.125, length(x))),
+                          Base.invokelatest(reference, u, x, fill(0.125, length(x))))
+        end
+        for u in (0.3f0, Float16(0.3), Float16(-11.5), 2, big"0.3"), x in ([0.25, -0.5], Float32[0.25, -0.5])
+            @test isequal(Base.invokelatest(stable, u, x, zero(x)), Base.invokelatest(reference, u, x, zero(x)))
+        end
+    end
+    # Reverse mode: the factor is computed also when no step takes the branch. Its slope is
+    # then 0, not the product of 0 and an infinite one (an exponent under -1419.6).
+    for scale in (:(exp(u)), :(1.0 * exp(u)))
+        stable = Core.eval(@__MODULE__, rewritten_loop(guarded_sum(AS_WRITTEN, scale, :(s > 0))))
+        slope(u, x) = Base.invokelatest(Enzyme.autodiff, Enzyme.Reverse, Enzyme.Const(stable), Enzyme.Active,
+            Enzyme.Active(u), Enzyme.Const(x), Enzyme.Const(x))[1][1]
+        for u in (-1e300, -1500.0, -800.0)
+            @test slope(u, [0.25, 0.5]) == 0
+        end
+        for u in (-2.0, 0.3, 3.0)
+            @test slope(u, [0.25, 0.5]) ≈ -3 * 0.75 * exp(-u)
+        end
+        @test slope(0.3, Float64[]) == 0
+    end
+end
+
+@testset "a loop without a mark keeps the exponential in its branch" begin
+    # Such a loop is an author's, whose reverse by Enzyme a factor before it would slow down.
+    for (scale, own) in ((:(exp(u)), :_rk_div_by_of), (:(1.0 * exp(u)), :_rk_div_by_unit_of)),
+        loop in (guarded_steps, guarded_writes, guarded_sum), test in (:(s > 0), :(x[i] < 0))
+
+        ast = RK._stable_rewrites(loop(AS_WRITTEN, scale, test), ())
+        @test around_loops(ast, :_rk_finite_half_scale) == (0, 0)
+        @test around_loops(ast, :_rk_unit_finite_half_scale) == (0, 0)
+        @test around_loops(ast, own)[1] >= 2 && around_loops(ast, own)[2] == 0
+    end
+    # `@simd` is a macro call in the loop an author writes, and no mark yet.
+    simd = RK._stable_rewrites(:((u, x) -> begin
+        t = 0.0
+        @simd for i in eachindex(x)
+            if x[i] > 0
+                t += x[i] / exp(u)
+            end
+        end
+        t
+    end), ())
+    @test around_loops(simd, :_rk_finite_half_scale) == (0, 0)
+    @test run_loop(simd, 0.3, [0.25, -1.0, 0.5]) ≈ 0.75 * exp(-0.3)
+    # A marked loop around one without a mark hands on no factor either.
+    around = :((u, x) -> begin
+        t = 0.0
+        for j in eachindex(x)
+            for i in eachindex(x)
+                if x[i] > 0
+                    t = t + x[i] / exp(u)
+                end
+            end
+            $(RK._GENERATED_LOOP)
+        end
+        t
+    end)
+    @test around_loops(RK._stable_rewrites(around, ()), :_rk_finite_half_scale) == (0, 0)
+end
+
+@testset "only what cannot fail leaves a branch of a plain loop" begin
+    # What the guard protects beside the quotient stays behind it: the factor of `exp(u)`
+    # is computed before the loop, and where the guard is false nothing fails.
+    for (guard, protected, bad, good) in (
+            (:(v > 0), :(log(v)), -1.0, 2.0),
+            (:(v >= 0), :(sqrt(v)), -1.0, 2.0),
+            (:(v != 0), :(div(6, v)), 0, 4),
+            (:(v <= length(x)), :(x[v]), 3, 2))
+        # The protected value is divided, or is in the exponent, itself or under a name.
+        divided = quotient -> :((u, x, v) -> begin
+            s = exp(u)
+            t = 0.0
+            for i in eachindex(x)
+                if $guard
+                    t = t + $(quotient(:(x[i] * $protected)))
+                end
+            end
+            t
+        end)
+        exponent = :((u, x, v) -> begin
+            t = 0.0
+            for i in eachindex(x)
+                if $guard
+                    t = t + x[i] / exp($protected)
+                end
+            end
+            t
+        end)
+        named = :((u, x, v) -> begin
+            t = 0.0
+            for i in eachindex(x)
+                if $guard
+                    w = $protected
+                    s = exp(w)
+                    t = t + x[i] / s
+                end
+            end
+            t
+        end)
+        x = [0.25, 0.5]
+        ast = rewritten_loop(divided(AS_WRITTEN))
+        @test around_loops(ast, :_rk_finite_half_scale) == (0, 1)
+        @test run_loop(ast, 0.3, x, bad) === 0.0
+        @test run_loop(ast, 0.3, x, good) === run_loop(divided(ON_ITS_OWN), 0.3, x, good)
+        for written in (exponent, named)
+            ast = rewritten_loop(written)
+            @test around_loops(ast, :_rk_finite_half_scale) == (0, 0)
+            @test run_loop(ast, 0.3, x, bad) === 0.0
+            @test run_loop(ast, 0.3, x, good) ≈ run_loop(written, 0.3, x, good)
+        end
+    end
+    # A name that only a branch before the loop gives a value.
+    conditional = :((u, x, ok) -> begin
+        if ok
+            r = 2 * u
+        end
+        t = 0.0
+        for i in eachindex(x)
+            if ok
+                t = t + x[i] / exp(r)
+            end
+        end
+        t
+    end)
+    ast = rewritten_loop(conditional)
+    @test run_loop(ast, 0.3, [0.25, 0.5], false) === 0.0
+    @test run_loop(ast, 0.3, [0.25, 0.5], true) ≈ 0.75 * exp(-0.6)
+    # A parameter's name that a scope declares again, which then has no value, or has one
+    # only in a branch. Outside a branch of the loop it is read only if the loop takes a step.
+    for given in (:(nothing), :(ok && (u = 0.7)), :(if ok; u = 0.7; end)), declared in (true, false)
+        inner = :(for i in eachindex(x)
+            if ok
+                t = t + x[i] / exp(u)
+            end
+        end)
+        ast = rewritten_loop(:((u, x, ok) -> begin
+            t = 0.0
+            $(declared ? :(let; local u; $given; $inner; end) : :(let u; $given; $inner; end))
+            t
+        end))
+        @test run_loop(ast, 0.3, [0.25, 0.5], false) === 0.0
+        given === :nothing || @test run_loop(ast, 0.3, [0.25, 0.5], true) ≈ 0.75 * exp(-0.7)
+    end
+    unread = rewritten_loop(:((u, x) -> begin
+        t = 0.0
+        let u
+            for i in eachindex(x)
+                t = t + x[i] / exp(u)
+            end
+        end
+        t
+    end))
+    @test run_loop(unread, 0.3, Float64[]) === 0.0
+end
+
+@testset "a factor before a plain loop is that of every step" begin
+    x = [0.25, 0.5, 1.0]
+    # `u` is another variable in the branch, or a step gives it another value.
+    shadowed = :((u, x) -> begin
+        t = 0.0
+        for i in eachindex(x)
+            if x[i] > 0.3
+                let u = x[i]
+                    t = t + 1 / exp(u)
+                end
+            end
+        end
+        t
+    end)
+    own = :((u, x) -> begin
+        t = 0.0
+        for i in eachindex(x)
+            local u = x[i]
+            if x[i] > 0.3
+                t = t + 1 / exp(u)
+            end
+        end
+        t
+    end)
+    stepped = :((u, x) -> begin
+        t = 0.0
+        for i in eachindex(x)
+            if x[i] > 0.3
+                t = t + x[i] / exp(u)
+                u = u + 1
+            end
+        end
+        t
+    end)
+    for written in (shadowed, own, stepped)
+        ast = rewritten_loop(written)
+        @test around_loops(ast, :_rk_finite_half_scale) == (0, 0)
+        @test run_loop(ast, 0.3, x) ≈ run_loop(written, 0.3, x)
+    end
+    # The exponent is that of the outer loop's step: one factor for each inner loop.
+    nested = :((u, x) -> begin
+        t = 0.0
+        for j in eachindex(x)
+            v = u * x[j]
+            for i in eachindex(x)
+                if x[i] > 0.3
+                    t = t + x[i] / exp(v)
+                end
+            end
+        end
+        t
+    end)
+    ast = rewritten_loop(nested)
+    @test around_loops(ast, :_rk_finite_half_scale) == (1, 0)
+    @test around_loops(ast, :_rk_div_by_of) == (0, 0)
+    @test run_loop(ast, 0.3, x) ≈ run_loop(nested, 0.3, x)
+    # A matrix has its own exponential, which each step computes from the entries it has then.
+    matrix = :((u, x) -> begin
+        t = 0.0
+        for i in eachindex(x)
+            if x[i] > 0.3
+                t = t + sum([x[i] 1.0] / exp(u))
+                u[1, 1] = u[1, 1] + x[i]
+            end
+        end
+        t
+    end)
+    @test run_loop(rewritten_loop(matrix), [0.1 0.2; 0.3 0.4], x) == run_loop(matrix, [0.1 0.2; 0.3 0.4], x)
+    # Outside a branch the factor is as before.
+    plain = :((u, x) -> begin
+        t = 0.0
+        for i in eachindex(x)
+            t = t + x[i] / exp(u)
+        end
+        t
+    end)
+    ast = rewritten_loop(plain)
+    @test around_loops(ast, :_rk_half_scale) == (0, 1)
+    @test around_loops(ast, :_rk_finite_half_scale) == (0, 0)
+end
 end

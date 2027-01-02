@@ -402,7 +402,7 @@ end
     # A loop without a first pass of its own calls its target at one place.
     @test count("gradient(rk_context, q)", printed(:rounds)) == 1
     @test occursin("(int64_t t3 : rk_cpp::range{1, t2})", printed(:rounds))
-    @test printed(:leapfrog) == """
+    @test printed(:leapfrog) == ReactiveKernelsCpp._CPP_SEPARATE_ROUNDING * """
     struct leapfrog_result {
       rk_cpp::view<double> q;
       rk_cpp::view<double> p;
@@ -431,7 +431,7 @@ end
       }
       return {q, p, value};
     }
-    """
+    """ * ReactiveKernelsCpp._CPP_COMPILER_ROUNDING
 end
 
 @testset "what has no C++ form is refused" begin

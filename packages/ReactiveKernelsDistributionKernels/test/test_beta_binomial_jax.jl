@@ -136,7 +136,7 @@ end
     @test occursin("def ", string(jax_source(_negative_binomial_js_cells; have, want = :total)))
     if ReactiveKernelsJS.default_node() !== nothing
         # The shape term is a rising factorial: products, the two log-gammas
-        # past 64 counts at a small shape, and the differenced Stirling
+        # past 32 counts at a small shape, and the differenced Stirling
         # expansion at r = 1e12.
         ys = [0, 3, 40, 64, 65, 900]
         cases = [([2.5, 0.4], Int[]), ([2.5, 0.4], ys), ([1e12, 1e12 / (1e12 + 30.0)], ys)]

@@ -281,7 +281,8 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
-    _cpp_new_array(ctx, child.lines, R)
+    built = _cpp_new_array(ctx, child.lines, R)
+    _cpp_has_array(T) ? _cpp_note_elements!(ctx, built, [_cpp_trace(cell, value.code)]) : built
 end
 
 # An array a loop of its own fills (`_cpp_built`). Where its elements are
@@ -814,6 +815,7 @@ function _cpp_comprehension(ctx, generator, T)
     _cpp_bounds_version!(child, head, proof, generator.args[1])
     _cpp_line!(child, "return $out;")
     built = _cpp_new_array(ctx, child.lines, Array{E,rank})
+    _cpp_has_array(E) && _cpp_note_elements!(ctx, built, [_cpp_as_element(body, value, T)])
     # An element expression that allocates new storage each time it runs
     # fills the vector with arrays no name holds (`_cpp_hold_elements!`).
     rank == 1 && E <: Vector && eltype(E) in _CPP_SCALAR_TYPES && value.code in ctx.ownership.fresh &&

@@ -1,7 +1,8 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, _rate_times, ODESolveFailure, _require_loaded_enzyme_repairs
+    _native_ode_controller, _native_ode_checks_start, _rate_times, ODESolveFailure,
+    _require_loaded_enzyme_repairs
 using ReactiveKernels: EnzymeCore
 using SciMLBase
 using SciMLSensitivity: ForwardDiffSensitivity
@@ -14,6 +15,7 @@ _name(alg) = string("native ", nameof(typeof(alg)))
 # count independent of how many outputs are requested; ending a step at each
 # output multiplies it on a dense output grid.
 _native_ode_steps_to_outputs(::SciMLBase.AbstractODEAlgorithm) = false
+_native_ode_checks_start(::SciMLBase.AbstractODEAlgorithm) = true
 
 # Owned solver adapter: the numerical integration and its history remain the
 # wrapped algorithm's. Stepping explicitly keeps each output budget in local
@@ -51,10 +53,22 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
     primal = eltype(prob.u0) <: AbstractFloat
     releases = !primal && _native_ode_steps_to_outputs(budget.alg)
     failures, checked = integrator.stats.nnonlinconvfail, first(prob.tspan)
-    for output in budget.times
+    started = _native_ode_checks_start(budget.alg)
+    rates, doubtful = R && primal ?
+        ([zero(prob.u0) for _ in budget.times], Tuple{Int,BitVector}[]) : (nothing, nothing)
+    for (i, output) in pairs(budget.times)
         previous = integrator.stats.naccept
         while integrator.t < output
             step!(integrator)
+            if !started && integrator.stats.naccept > 0
+                started, shorter = true, _shorter_start(integrator, prob)
+                if !isnothing(shorter)
+                    integrator = SciMLBase.__init(prob, budget; tstops = stops, kwargs...,
+                        dt = shorter)::typeof(integrator)
+                    failures = integrator.stats.nnonlinconvfail
+                    continue
+                end
+            end
             if releases && integrator.stats.nnonlinconvfail > failures
                 failures = integrator.stats.nnonlinconvfail
                 checked = _release_stop!(integrator, prob, checked)
@@ -65,9 +79,37 @@ function SciMLBase.__solve(prob::ODEProblem, budget::OutputBudget{R}; kwargs...)
             (SciMLBase.successful_retcode(code) || code == ReturnCode.Default) ||
                 _failed(budget, Symbol(code), integrator.t)
         end
+        isnothing(rates) && continue
+        state = integrator.sol.u[_saved_index(
+            view(integrator.sol.t, 1:integrator.saveiter), output)]
+        prob.f(rates[i], state, prob.p, output)
+        i == lastindex(budget.times) && continue
+        open = _doubtful_rates(rates[i], state, integrator, prob, output)
+        any(open) && push!(doubtful, (i, open))
     end
     solve!(integrator)
-    R && primal ? _with_rates(integrator.sol, prob, budget, integrator.opts) : integrator.sol
+    isnothing(rates) ? integrator.sol :
+        _with_rates(integrator.sol, rates, doubtful, prob, budget, integrator.opts)
+end
+
+# The step length with which a solve must start again, or `nothing` if its first step is
+# right. An implicit Euler step moves the state by `h * f(t + h, u)`. A solver without a
+# history that estimates its error from this movement alone finds none where the
+# right-hand side is zero at the end of the step, as after an infusion, and accepts a
+# step of any length with the state where it was. The error of the step is half the
+# difference from `h * f(t, u)`, the movement with the slope at the start. The step is
+# wrong if that is over the tolerance. In a step of the returned length the movement
+# itself is twice the tolerance, so nothing larger can be lost there.
+function _shorter_start(integrator, prob)
+    (; opts, u, t) = integrator
+    start, rate = first(prob.tspan), similar(prob.u0)
+    prob.f(rate, prob.u0, prob.p, start)
+    h = t - start
+    scaled(move) =
+        opts.internalnorm(move ./ (opts.abstol .+
+            opts.reltol .* opts.internalnorm.(prob.u0, t)), t) / 2
+    moved = scaled(h .* rate)
+    isfinite(moved) && moved > 1 && scaled(u .- prob.u0 .- h .* rate) > 1 ? h / moved : nothing
 end
 
 # A step cannot end where the right-hand side, or its derivative, is not finite:
@@ -139,14 +181,8 @@ end
 # A change with the time that is over within about 1e-7 of the solve can still count
 # as a jump, and at a saturation so can a wave with several thousand periods in it.
 #
-# If not, two estimates of the limit from the distances h to 16h count, each if it
-# agrees with itself at the doubled distances within ten times the solve's
-# tolerance for the rate:
-# - a line, for a smooth right-hand side. It is off by at most 24 times the
-#   tolerance where the right-hand side bends like `sqrt(abs(t - c))`;
-# - a line and a power of the distance (`_power_limit`), for a bend. The states
-#   inside add a line of their own while a wrong slope is checked.
-# A value that close to the limit stays. Without an estimate the value stays if the
+# If not, the limit counts that the distances h to 16h give (`_side_limit`). A value
+# within 24 times the tolerance of it stays. Without a limit the value stays if the
 # right-hand side comes closer to it with each distance.
 #
 # Returns for each state whether its value stays. One that is not finite never does.
@@ -186,14 +222,11 @@ function _limit_rate!(rate, prob, u, p, time, inward, limit)
             gap = abs(first(values)[i] - rate[i])
             closer[i] &= gap <= 0.8 * gaps[i]
             gaps[i] = gap
-            one, two, four, eight = ntuple(k -> 2 * values[k][i] - values[k + 1][i], 4)
-            for (x, y) in ((one, two),
-                    (_power_limit(one, two, four), _power_limit(two, four, eight)))
-                open[i] && abs(x - y) <= limit(x) || continue
-                open[i] = false
-                abs(x - rate[i]) <= 2.4 * limit(x) && continue
-                rate[i], replaced[i] = x, true
-            end
+            x = _side_limit(map(v -> v[i], values), limit)
+            isnan(x) && continue
+            open[i] = false
+            abs(x - rate[i]) <= 2.4 * limit(x) && continue
+            rate[i], replaced[i] = x, true
         end
     end
     .!replaced .& (.!open .| closer)
@@ -202,6 +235,22 @@ end
 # The next number after `x` in the direction of `d`, not a subnormal one.
 _nudge(x, d) = iszero(d) ? x : iszero(x) ? copysign(floatmin(x), d) :
     d > 0 ? nextfloat(x) : prevfloat(x)
+
+# The limit of a function on one side of a time, from its values at the distances h,
+# 2h, 4h, 8h and 16h. Two estimates count, each if it agrees with itself at the
+# doubled distances within `limit`, ten times the solve's tolerance for the rate:
+# - a line, for a smooth function. It is off by at most 24 times the tolerance where
+#   the function bends like `sqrt(abs(t - c))`;
+# - a line and a power of the distance (`_power_limit`), for a bend. The states
+#   inside add a line of their own while `_limit_rate!` checks a wrong slope.
+# `NaN` if neither does.
+function _side_limit(values, limit)
+    one, two, four, eight = ntuple(k -> 2 * values[k] - values[k + 1], 4)
+    for (x, y) in ((one, two), (_power_limit(one, two, four), _power_limit(two, four, eight)))
+        abs(x - y) <= limit(x) && return x
+    end
+    oftype(one, NaN)
+end
 
 # The limit L of `L + C * h^a` from its values at h, 2h and 4h. A change that does
 # not shrink towards the limit, as for `log`, has none.
@@ -220,77 +269,137 @@ end
 @noinline _unsaved(time) =
     error("the native ODE solver saved no state at the normalized output time ", time)
 
+# For which states something speaks against `rate`, the right-hand side at the saved
+# `state` of an output between the start and the last one. The value at that one time
+# moves the solution by no more than its tolerance and can be another than the slope,
+# as a wrong number filled in for 0/0. So it is compared with what the solve knows:
+# - The slope of the solver's own polynomial for the step across the output, which
+#   costs no call of the right-hand side. Not if the step ends there: the solver has
+#   then read the value, and the end slope of its polynomial can be that value. It
+#   always is for DP5, and for FBDF after steps of equal length. Neither after a step
+#   shorter than 16 `h`: the polynomial divides the solver's error by its length.
+# - The right-hand side a little before the output, and then a little after, at states
+#   moved with that slope, which are in the step and where the solver itself goes on.
+#   After a short step they could be outside of what the right-hand side accepts, as
+#   below zero after a dose into an empty compartment, so the state is not moved then.
+#   The value fits if it agrees with one of them, as at a jump, or with their mean, as
+#   on a steep slope. An output closer to an end of the solve is not compared: the
+#   right-hand side may have no value outside.
+# This must run while the integrator still holds that step. A rate that is not finite
+# always counts.
+function _doubtful_rates(rate, state, integrator, prob, time)
+    (; opts) = integrator
+    start, stop = prob.tspan
+    h, open = last(_RATE_DISTANCES), BitVector(map(!isfinite, rate))
+    start <= time - h && time + h <= stop || return open
+    fits(x, r) = isfinite(r) && abs(x - r) <= 10 * (opts.abstol + opts.reltol * abs(r))
+    unsure() = any(i -> open[i] && isfinite(rate[i]), eachindex(rate))
+    slope = zero(rate)
+    long = integrator.t - integrator.tprev > 16 * h
+    long && integrator(slope, time, Val{1})
+    long && integrator.t > time ? (open .= .!fits.(slope, rate)) : fill!(open, true)
+    unsure() || return open
+    slope .= ifelse.(isfinite.(slope), slope, zero(eltype(slope)))
+    before, after = similar(rate), similar(rate)
+    prob.f(before, state .- h .* slope, prob.p, time - h)
+    open .&= .!fits.(before, rate)
+    unsure() || return open
+    prob.f(after, state .+ h .* slope, prob.p, time + h)
+    open .&= .!(fits.(after, rate) .| fits.((before .+ after) ./ 2, rate))
+    open
+end
+
 # The solution with the rate of its state at every output, which is the slope of
-# that output in its own time: the right-hand side at the saved state. The outputs
-# are the nodes of the returned interpolation, in the caller's units.
-function _with_rates(sol, prob, budget, opts)
+# that output in its own time. The outputs are the nodes of the returned
+# interpolation, in the caller's units. `doubtful` holds the outputs but the last with
+# the states whose rate something speaks against (`_doubtful_rates`).
+function _with_rates(sol, rates, doubtful, prob, budget, opts)
     states = [sol.u[_saved_index(sol.t, s)] for s in budget.times]
-    rates = map(zero, states)
-    foreach((rate, u, s) -> prob.f(rate, u, prob.p, s), rates, states, budget.times)
     # A slope that nothing confirms is `NaN` and concerns that output's time only
     # (`_rate_times`). At the start it would move the whole solution, so `_moving_start`
     # fails there.
     _end_rate!(last(rates), prob, last(states), prob.p, last(budget.times), -1,
         opts.abstol, opts.reltol)
-    inner = rates[begin:(end - 1)]
-    all(rate -> all(isfinite, rate), inner) || _rates_beside!(inner, sol, prob, budget, opts)
+    isempty(doubtful) || _rates_beside!(rates, states, doubtful, sol, prob, budget, opts)
     foreach(rate -> rate ./= budget.span, rates)
     SciMLBase.build_solution(prob, sol.alg, sol.t, sol.u; sol.retcode, sol.stats,
         interp = SciMLBase.HermiteInterpolation(budget.outputs, states, rates))
 end
 
-# Where the right-hand side is not finite, as `(t^2 - c^2) / (t - c)` at `c`, the
-# solution can still have a rate. It is then the mean of the right-hand side just
-# before and just after the output, if a second, doubled distance confirms it:
-# - The means at both distances must agree. They differ where the right-hand side
-#   varies fast, or is infinite.
-# - `2d(h) - d(2h)`, with `d` the difference between the two sides, cancels a
-#   smooth change and keeps a jump, at which the solution has no rate.
-# Both must stay within ten times the solve's tolerance for the rate. The size of
-# the state must not count: a large one would hide a jump. An accepted rate is then
-# off by at most 10 / (sqrt(2) - 1), or 24, times the tolerance where the
-# right-hand side has a bend no sharper than `sqrt(abs(t - c))`. Distances that
-# fail are reduced a few times. A rate that none confirms is `NaN`.
+# The `doubtful` rates. The solution has a rate at an output where the right-hand side
+# has the same limit from both sides (`_side_limit`), as `(t^2 - c^2) / (t - c)` at `c`.
+# That limit replaces a value that is not finite, and a finite one more than 24 times
+# the tolerance away, if the right-hand side closest to the output is on both sides
+# closer to the limit than to the value. So a value stays at a jump, and in a pulse
+# that is narrow but wider than the smallest distance. It also stays if no distance
+# gives a limit: nothing shows another. One that is not finite becomes `NaN` then.
 #
-# `rates` leaves out the last output, after which there is nothing (`_end_rate!`).
+# The size of the state must not count in the comparison: a large one would hide a
+# jump. The last output, after which there is nothing, is not for this check
+# (`_end_rate!`).
 #
 # Both sides are taken on the solution's own path, from a second solve that saves
 # the states there. The state at the output is not enough: for `y / t` at zero it
-# gives the rate zero, whatever the slope with which the solution passes.
-function _rates_beside!(rates, sol, prob, budget, opts)
+# gives the rate zero, whatever the slope with which the solution passes. The path is
+# moved onto the saved state, whose rate this is: a stiff right-hand side multiplies
+# the small difference between the two solves. `y / t` divides that difference by the
+# distance, so a rate that is not finite is also looked for on the path as it is.
+function _rates_beside!(rates, states, doubtful, sol, prob, budget, opts)
     start, stop = prob.tspan
-    unknown = [s for (s, rate) in zip(budget.times, rates) if !all(isfinite, rate)]
-    around = sort!([s + k * h for s in unknown for h in _RATE_DISTANCES for k in (-2, -1, 1, 2)])
+    limit(x) = 10 * (opts.abstol + opts.reltol * abs(x))
+    times = [budget.times[n] for (n, _) in doubtful]
+    around = sort!([s + k * h for s in times for h in _RATE_DISTANCES
+        for k in (-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16)])
     filter!(t -> start <= t <= stop, unique!(around))
-    path = _path(sol, prob, budget, opts, unknown, around)
-    sides = ntuple(_ -> similar(first(rates)), 4)
-    for (s, rate) in zip(budget.times, rates)
-        open = map(!isfinite, rate)
-        rate[open] .= NaN
-        for h in _RATE_DISTANCES
-            any(open) || break
-            _path_rates!(sides, prob, path, (s - 2h, s - h, s + h, s + 2h)) || continue
-            before2, before, after, after2 = sides
-            for i in eachindex(rate)
-                open[i] || continue
-                mean = (before[i] + after[i]) / 2
-                change = (before2[i] + after2[i]) / 2 - mean
-                jump = 2 * (after[i] - before[i]) - (after2[i] - before2[i])
-                limit = 10 * (opts.abstol + opts.reltol * abs(mean))
-                if abs(change) <= limit && abs(jump) <= limit
-                    rate[i] = mean
-                    open[i] = false
-                end
-            end
+    path = _path(sol, prob, budget, opts, times, around)
+    for (n, open) in doubtful
+        time, rate = budget.times[n], rates[n]
+        j = searchsortedfirst(path.t, time)
+        if j <= length(path.t) && path.t[j] == time
+            shift = states[n] .- path.u[j]
+            _rate_beside!(rate, open, prob, path, shift, time, limit)
+            open .&= .!isfinite.(rate)
+            any(open) && !all(iszero, shift) &&
+                _rate_beside!(rate, open, prob, path, zero(shift), time, limit)
         end
+        rate .= ifelse.(isfinite.(rate), rate, oftype(first(rate), NaN))
     end
     rates
 end
 
+# Replaces the entries `open` of `rate` by the limit at `time` on the path moved by
+# `shift`, where it has one and the value closest to the output does not speak for
+# the entry.
+function _rate_beside!(rate, open, prob, path, shift, time, limit)
+    next = (similar(rate), similar(rate))
+    h = last(_RATE_DISTANCES)
+    _path_rates!(next, prob, path, shift, (time - h, time + h)) || return rate
+    before, after = ntuple(_ -> ntuple(_ -> similar(rate), 5), 2)
+    left = copy(open)
+    for h in _RATE_DISTANCES
+        any(left) || break
+        _path_rates!(before, prob, path, shift, map(k -> time - k * h, (1, 2, 4, 8, 16))) &&
+            _path_rates!(after, prob, path, shift, map(k -> time + k * h, (1, 2, 4, 8, 16))) ||
+            continue
+        for i in eachindex(rate)
+            left[i] || continue
+            a, b = map(side -> _side_limit(map(v -> v[i], side), limit), (before, after))
+            x, r = (a + b) / 2, rate[i]
+            isfinite(x) && abs(a - b) <= limit(x) || continue
+            if isfinite(r)
+                left[i] = abs(x - r) > 2.4 * limit(x)
+                left[i] && all(v -> abs(v[i] - x) < abs(v[i] - r), next) || continue
+            end
+            rate[i], left[i] = x, false
+        end
+    end
+    rate
+end
+
 # The states of the solution at the times `around`. This solve does not end a step
-# at the outputs in `unknown`, so that ordinary steps lead past them.
-function _path(sol, prob, budget, opts, unknown, around)
-    stops = _native_ode_steps_to_outputs(budget.alg) ? filter(!in(unknown), budget.times) : ()
+# at the outputs in `skipped`, so that ordinary steps lead past them.
+function _path(sol, prob, budget, opts, skipped, around)
+    stops = _native_ode_steps_to_outputs(budget.alg) ? filter(!in(skipped), budget.times) : ()
     integrator = SciMLBase.__init(prob, budget; tstops = stops, saveat = around,
         save_start = false, save_end = false, save_everystep = false,
         reltol = opts.reltol, abstol = opts.abstol,
@@ -299,13 +408,15 @@ function _path(sol, prob, budget, opts, unknown, around)
     integrator.sol
 end
 
-# The right-hand side on the path at `times`, or `false` if the path has no state
-# at one of them.
-function _path_rates!(sides, prob, path, times)
+# The right-hand side on the path, moved by `shift`, at `times`, or `false` if the path
+# has no state at one of them. A state is not moved across zero, where a right-hand side
+# like `u^1.5` ends.
+function _path_rates!(sides, prob, path, shift, times)
     for (side, time) in zip(sides, times)
         j = searchsortedfirst(path.t, time)
         j <= length(path.t) && path.t[j] == time || return false
-        prob.f(side, path.u[j], prob.p, time)
+        prob.f(side, map((u, d) -> sign(u + d) == sign(u) ? u + d : u, path.u[j], shift),
+            prob.p, time)
     end
     true
 end

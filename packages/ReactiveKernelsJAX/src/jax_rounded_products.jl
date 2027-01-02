@@ -421,13 +421,13 @@ end
 # that are not negative: a sum of such numbers is one however it is rounded.
 const _PY_LIMITED = Dict{String,Bool}("_rk_sqrt" => true, "jnp.sqrt" => true, "jnp.log" => true,
     "jnp.log2" => true, "jnp.log10" => true, "jnp.power" => true, "jnp.log1p" => false, "jnp.arcsin" => false,
-    "jnp.arccos" => false, "jnp.arctanh" => false, "jnp.arccosh" => false, "jsp.erfinv" => false,
-    "jsp.logit" => true, "jsp.xlogy" => true, "jsp.xlog1py" => false)
+    "jnp.arccos" => false, "jnp.arctanh" => false, "jnp.arccosh" => false, "_rk_acosh" => false, "jsp.erfinv" => false,
+    "jsp.logit" => true, "jsp.xlogy" => true, "jsp.xlog1py" => false, "_rk_hypot" => false)
 # Functions of numbers: their value is no product, whatever their operand is. One that gives
 # only positive numbers, or its own limited search, ends the search of such a function.
 const _PY_POSITIVE = Set{String}(("exp", "exp2", "cosh", "erfc", "softplus", "sigmoid", "sqrt", "_rk_sqrt"))
 const _PY_FUNCTIONS = union(_PY_POSITIVE, ("log", "log2", "log10", "log1p", "arcsin", "arccos", "arctanh", "arccosh", "expm1",
-    "sin", "cos", "tan", "arctan", "arctan2", "sinh", "tanh", "arcsinh", "cbrt", "erf", "erfinv", "gammaln", "lgamma",
+    "sin", "cos", "tan", "arctan", "arctan2", "sinh", "tanh", "arcsinh", "_rk_acosh", "cbrt", "erf", "erfinv", "gammaln", "lgamma",
     "digamma", "logsumexp", "logit", "floor", "ceil", "round", "trunc", "sign",
     # These jump as `floor` does: the remainder of 1 is 0, and that of the number below it is not.
     "fmod", "mod", "_rk_mod", "_rk_rem_nearest", "frexp", "nextafter"))
@@ -851,7 +851,10 @@ function _jax_rounded_products(texts::Vector{String}, fixed::Vector{Bool}, name:
         callee = _py_text(m, call.operands[1])
         operands = [_PyRead(a, scope, nothing, 0) for a in @view call.operands[2:end]]
         if haskey(_PY_LIMITED, callee)
-            foreach(r -> _py_mark!(s, r, _PY_LIMITED[callee]), startswith(callee, "jsp.xlog") ? operands[2:end] : operands[1:1])
+            # A fused multiply-add can turn either exact zero of hypot into a
+            # nonzero residual, changing the slope at the origin.
+            limited = callee == "_rk_hypot" ? operands : startswith(callee, "jsp.xlog") ? operands[2:end] : operands[1:1]
+            foreach(r -> _py_mark!(s, r, _PY_LIMITED[callee]), limited)
         elseif callee == "_rk_check" && length(operands) >= 2 && occursin(r"DomainError|InexactError", _py_text(m, operands[2].node))
             _py_mark!(s, operands[1], false)
         end

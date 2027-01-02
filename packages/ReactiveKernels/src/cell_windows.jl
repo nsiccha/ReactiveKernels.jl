@@ -1987,7 +1987,7 @@ function _cell_transpose_standin(r::Recipe; outlined::Bool = false)
     native, params, mod = analyzed
     Meta.isexpr(native, :call, 2) &&
         !_native_callee_shadowed(native.args[1], params) &&
-        _cell_binding(native.args[1], mod) in (Base.transpose, Base.adjoint) || return false
+        _identical_in(_cell_binding(native.args[1], mod), (Base.transpose, Base.adjoint)) || return false
     Meta.isexpr(r.source, :call, 2) || return false
     operand = Recipe(r.id, r.inputs, r.outputs, r.op, r.cost, r.cse_key,
                      r.effectful, r.source.args[2])
@@ -2066,7 +2066,7 @@ end
 # for it (`_native_mul`, core.jl).
 function _cell_base_product(callee, mod, params)
     callee isa GlobalRef && return isdefined(callee.mod, callee.name) &&
-        getglobal(callee.mod, callee.name) in (Base.:*, _native_mul)
+        _identical_in(getglobal(callee.mod, callee.name), (Base.:*, _native_mul))
     callee === :* && !(callee in params) && mod isa Module || return false
     isdefined(mod, :*) && getglobal(mod, :*) === Base.:*
 end

@@ -3,6 +3,7 @@
 include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
 const FILES = [
+    "counting_bytes.jl",
     "branches.jl",
     "calls.jl",
     "constant_arrays.jl",
@@ -45,6 +46,7 @@ const FILES = [
     "fresh_destinations.jl",
     "writes_among_operands.jl",
     "bare_lines.jl",
+    "bound_counts.jl",
     "set_in_an_expression.jl",
     "dotted_chains.jl",
     # The last three: they add methods to functions of Julia's or of a package's and take them back, which Julia 1.10 does not wholly forget.
