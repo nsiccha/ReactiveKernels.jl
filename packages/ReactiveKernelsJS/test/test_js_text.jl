@@ -106,6 +106,7 @@ end
 
 @testset "js_source: text and rounding to digits" begin
     @testset "a list of numbers" begin
+        @test !occursin("_rk_any_of", js_source(js_text_list))
         js_text_check(js_text_list, :numbers, [(t,) for t in
             ("1, 2.5,, 4", "", " 3e1 ,.5", "1,x", "1,-2", "inf", "1e400", "4\ua0")])
         js_text_check(js_text_sum, :total, [(t,) for t in ("1,2;-", "-3,4", "1,x")])
@@ -119,6 +120,13 @@ end
             (" 1.5\n", "-0", "+.5e1", "Infinity", "nan", "0x1.8p1", "", "1,5", "1e400", "2e-324", "a\"\$\\\t\x01é", "\u200b1")])
         js_text_check(js_text_integer, :x, [(t,) for t in
             (" 12 ", "- 3", "0x1F", "1.0", "", "1 2", "0x", "9223372036854775808")])
+    end
+    @testset "an integer that JavaScript does not hold exactly" begin
+        if ReactiveKernelsJS.default_node() !== nothing
+            exact, inexact = js_run(js_source(js_text_integer; name = :f), :f, [("-9007199254740992",), ("9007199254740993",)])
+            @test exact.value === -9007199254740992
+            @test inexact.error == "InexactError"
+        end
     end
     @testset "labels" begin
         js_text_check(js_text_labels, (:n, :same), [(["a", "b", "a"], "a"), (String[], "a"), (["Infinity", "-0"], "-0")])

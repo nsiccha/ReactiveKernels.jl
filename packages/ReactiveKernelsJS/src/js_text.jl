@@ -20,8 +20,8 @@ function _js_text_or_character(v)
 end
 
 # The test of one character that a delimiter or the characters to strip stand for: `isspace`, a
-# character or several in a tuple or a vector. The runtime reads a text by UTF-16 unit, which a character above
-# U+FFFF does not fit.
+# character, or several in a tuple or a vector. The runtime reads a text by UTF-16 unit, which a
+# character above U+FFFF does not fit.
 function _js_character_test(ir::_JsIR, v)
     mod = ir.fn.mod
     v isa _JsVal && v.static && v.value === isspace && return _js_rt(_js_use!(mod, :_rk_isspace), Function; ref = true)
@@ -67,7 +67,8 @@ function _js_split(ir::_JsIR, args, T; limit = _js_static(0), keepempty = _js_st
     length(args) in (1, 2) && _js_istext(args[1]) && T === Vector{SubString{String}} &&
         _js_isint(limit) && _js_isbool(keepempty) || return nothing
     splitter = length(args) == 1 ? _js_static(isspace) : args[2]
-    delimiter = something(_js_text_or_character(splitter), _js_character_test(ir, splitter), Some(nothing))
+    delimiter = _js_text_or_character(splitter)
+    delimiter === nothing && (delimiter = _js_character_test(ir, splitter))
     delimiter === nothing && return nothing
     _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_split), Any[args[1], delimiter, limit, keepempty], T; pure = false)
 end
@@ -134,11 +135,11 @@ end
 # --- rounding to digits ----------------------------------------------------------------------------
 
 # The function of JavaScript that rounds to an integer as Julia does in a rounding mode.
-_js_rounding(::typeof(round), ::RoundingMode{:Nearest}) = :_rk_round
-_js_rounding(::typeof(round), ::RoundingMode{:Down}) = "Math.floor"
-_js_rounding(::typeof(round), ::RoundingMode{:Up}) = "Math.ceil"
-_js_rounding(::typeof(round), ::RoundingMode{:ToZero}) = "Math.trunc"
-_js_rounding(f, mode) = nothing
+_js_rounding(mod, ::RoundingMode{:Nearest}) = _js_use!(mod, :_rk_round)
+_js_rounding(mod, ::RoundingMode{:Down}) = "Math.floor"
+_js_rounding(mod, ::RoundingMode{:Up}) = "Math.ceil"
+_js_rounding(mod, ::RoundingMode{:ToZero}) = "Math.trunc"
+_js_rounding(mod, mode) = nothing
 
 # `round(x; digits)` and `round(x; sigdigits)`, also in a rounding mode, and `floor`, `ceil` and
 # `trunc`, which are `round` in theirs.
@@ -150,9 +151,8 @@ function _js_round_digits(ir::_JsIR, f, args, T; keywords...)
         return nothing
     end
     length(keywords) == 1 && T === Float64 && _js_isnumber(args[1]) && _js_isint(only(values(keywords))) || return nothing
-    rounding = _js_rounding(round, mode)
+    rounding = _js_rounding(ir.fn.mod, mode)
     rounding === nothing && return nothing
-    rounding isa Symbol && (rounding = _js_use!(ir.fn.mod, rounding))
     operands = Any[args[1], only(values(keywords)), _js_rt(rounding, Function; ref = true)]
     haskey(keywords, :digits) && return _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_round_digits), operands, T)
     push!(operands, _js_static(_js_isint(args[1])))
@@ -247,15 +247,18 @@ function _rk_parse_float(x) {
   if (y === null) throw new JuliaError("ArgumentError", "cannot parse " + _rk_repr(x) + " as Float64");
   return y;
 }""", [:_rk_tryparse_float, :_rk_repr, :JuliaError]),
-    # An integer beyond 2^53 is not exact here, and raises an error like any such conversion.
+    # An integer beyond 2^53 is not exact in JavaScript, so it raises an error.
     :_rk_tryparse_int => (raw"""
 function _rk_tryparse_int(x) {
   const number = /^([+-]?)(0b[01]+|0o[0-7]+|0x[0-9a-fA-F]+|\d+)$/.exec(
     _rk_strip(x, _rk_isspace, true, true).replace(/^([+-])[\t-\r \x85\p{Zs}]+/u, "$1"));
   if (number === null) return null;
   const y = BigInt(number[1] + "1") * BigInt(number[2]);
-  return BigInt.asIntN(64, y) === y ? _rk_int(Number(y)) + 0 : null;
-}""", [:_rk_strip, :_rk_isspace, :_rk_int]),
+  if (BigInt.asIntN(64, y) !== y) return null;
+  if (y > 9007199254740992n || y < -9007199254740992n)
+    throw new JuliaError("InexactError", "Int64(" + y + ") is beyond the integers that JavaScript holds exactly", x);
+  return Number(y);
+}""", [:_rk_strip, :_rk_isspace, :JuliaError]),
     :_rk_parse_int => (raw"""
 function _rk_parse_int(x) {
   const y = _rk_tryparse_int(x);
