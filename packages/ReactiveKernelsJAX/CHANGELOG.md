@@ -13,13 +13,13 @@
 - **Without bound lengths, rows that do not fit still give a number without an error**, as before:
   in a `scan`, and in a plate inside a plate's cell if the longest rows of both tables are equally
   long. Comparing them in a call would make every call slower. Bind the rows with `data = ...` to
-  get the error. A dotted call over such rows still compares them in every call, as before.
+  get the error. A dotted call over such rows, and a plate over them in a branch, still compare them
+  in every call, as before.
 - Without bound lengths, a plate inside a plate's cell also takes tables whose longest rows differ,
   such as `[[1.0], [2.0, 3.0, 4.0]]` beside `[[5.0, 6.0], [7.0]]`. JAX stopped there with an error
   about shapes. Rows that do not fit read as `NaN` in such tables. Whole numbers have no `NaN`.
 - Without bound lengths, the one entry of a row is read from its padding, so pad your rows with
-  the module's `pad_ragged`. A row of one entry that a `scan` computes, or that depends on its
-  positions (`x .* (1:length(x))`), is still wrong beside a longer row in such a plate.
+  the module's `pad_ragged`.
 - With only one of the tables bound, `reduce(vcat, cells)` over the rows of such a plate has room
   for that table's rows. Rows of another length read as `NaN` there; whole numbers have no `NaN`.
 

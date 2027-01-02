@@ -177,7 +177,9 @@ end
 # slow every call with rows that fit, so such a module also runs on a JAX release in every mode.
 # Rows that do not fit give a number there where both tables are stored equally wide, which is no
 # result to test. JAX refuses other widths by itself, and the module reads NaN for such rows.
-const UNBOUND = (direct_sum, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
+const UNBOUND = (direct_sum, computed_sum, computed_twice, computed_pair, beside_first)
+# A plate in a branch is written like a dotted call, which compares the lengths in the call.
+const COMPARED = (under_branch,)
 const SCANS = (scanned_rows,)
 # Joining a plate's rows needs the positions of one table's entries. A module without bound data
 # has none, so these kernels are not exported that way yet.
@@ -203,7 +205,7 @@ function evaluate_half_bound(cases)
     root = mktempdir()
     paths = map(enumerate(cases)) do (k, c)
         path = joinpath(root, "case_$k")
-        write(path * ".py", string(c.src)); write(path * ".txt", string([P3, c.a, c.y]))
+        write(path * ".py", string(c.src)); write(path * ".txt", "[$P3, $(c.a), $(c.y)]")
         path
     end
     write(joinpath(root, "driver.py"), HALF_BOUND)
@@ -228,11 +230,12 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
     else
         cases(kernels, layouts, tables) = [(; kernel, layout, args = (P3, a, y), src = unbound(kernel; plate_layout = layout))
                                            for kernel in kernels for layout in layouts for (a, y) in tables]
-        runs = [cases((UNBOUND..., beside_other), (:padded, :chains, :rounds),
+        runs = [cases((UNBOUND..., COMPARED..., beside_other), (:padded, :chains, :rounds),
                       ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
                 cases(SCANS, (:padded, :chains, :rounds), ((PAIRS, PAIRS),))]
         misfits = cases(UNBOUND, (:padded,), ((PAIRS, MISFIT), (MISFIT, PAIRS)))
-        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in [runs; misfits]])
+        refused = cases(COMPARED, (:padded,), ((PAIRS, MISFIT), (MISFIT, PAIRS)))
+        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in [runs; misfits; refused]])
         @testset "$(r.kernel), $(Base.tail(r.args)), $(r.layout)" for (r, g) in zip(runs, got)
             native = prepare(r.kernel; have = (:p, :a, :y), want = :total)
             @test haskey(g, :value) && isapprox(g.value, native(r.args...); rtol = 1e-12)
@@ -242,6 +245,10 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
         for (r, g) in zip(misfits, got[length(runs)+1:end])
             @test_throws DimensionMismatch prepare(r.kernel; have = (:p, :a, :y), want = :total)(r.args...)
             @test isnan(get(g, :value, 0.0))
+        end
+        for (r, g) in zip(refused, got[length(runs)+length(misfits)+1:end])
+            @test_throws DimensionMismatch prepare(r.kernel; have = (:p, :a, :y), want = :total)(r.args...)
+            @test occursin("DimensionMismatch", get(g, :error, ""))
         end
         # With one table bound, the joined rows are read with its lengths. Where the other table's
         # longer row sets the length, there is no room for its entries, and the rows read as NaN.
