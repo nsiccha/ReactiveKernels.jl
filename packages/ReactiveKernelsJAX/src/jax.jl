@@ -441,7 +441,7 @@ def _rk_same_width(rows, lengths, stretch=False, common=None):
 function _jax_broadcast_extent(ctx, extents)
     parts = String[]
     for extent in extents
-        append!(parts, get(ctx.mod.helper_names, (:broadcast_length, extent), [extent]))
+        append!(parts, _jax_length_terms(ctx, :broadcast_length, extent))
     end
     sort!(unique!(parts))
     name = _jax_helper!(ctx, "_rk_broadcast_length", _JAX_BROADCAST_LENGTH)
@@ -467,16 +467,21 @@ def _rk_row_length(*lengths):
 """
 function _jax_row_extent(ctx, extents)
     names = ctx.mod.helper_names
-    terms = unique(reduce(vcat, [get(names, (:row_length, e), [e]) for e in extents]))
+    terms = unique(reduce(vcat, [_jax_length_terms(ctx, :row_length, e) for e in extents]))
     length(terms) == 1 && return only(terms)
     extent = _jax_helper!(ctx, "_rk_row_length", _JAX_ROW_LENGTH) * "(" * join(terms, ", ") * ")"
     names[(:row_length, extent)] = terms
     names[(:broadcast_length, extent)] =
-        sort!(unique(reduce(vcat, [get(names, (:broadcast_length, e), [e]) for e in terms])))
+        sort!(unique(reduce(vcat, [_jax_length_terms(ctx, :broadcast_length, e) for e in terms])))
     extent
 end
-_jax_first_length(ctx, extent::AbstractString) =
-    first(get(ctx.mod.helper_names, (:row_length, extent), [extent]))
+_jax_first_length(ctx, extent::AbstractString) = first(_jax_length_terms(ctx, :row_length, extent))
+# The lengths that the common length `extent` was made of (`kind` is `:row_length` or
+# `:broadcast_length`), or `extent` alone. The table holds values of any type. Without the
+# stated type, a method of `similar` that another package defines drops the compiled code
+# of every caller that collects what it returns.
+_jax_length_terms(ctx, kind::Symbol, extent::AbstractString) =
+    get(ctx.mod.helper_names, (kind, extent), String[extent])::Vector{String}
 # An unpadded numeric array among a broadcast's operands, whose stored shape
 # gives its length along each axis while tracing.
 _jax_unpadded_array(a::_PyVal) = isempty(a.extent) && a.T isa Type &&
@@ -18266,8 +18271,9 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         if only(with_length)
             lengths = _jax_fresh(ctx, :plate_lengths)
             _jax_emit!(ctx, result * ", " * lengths * " = " * call)
-            fields = [_jax_field_extent(want, k, fieldtype(E, k)) for k in 1:fieldcount(E)]
-            known = [_jax_returned_lengths(ctx, cell_scope, extent) for extent in fields]
+            fields = _vector(k -> _jax_field_extent(want, k, fieldtype(E, k)), String, 1:(fieldcount(E)::Int))
+            known = _vector(extent -> _jax_returned_lengths(ctx, cell_scope, extent),
+                            Union{Nothing,_JaxShadow}, fields)
             extents = _tuple(result_extent(extent, lengths * "[" * string(k - 1) * "]")
                              for (k, extent) in enumerate(fields))
             for (rows, shadow) in _zip(extents, known)

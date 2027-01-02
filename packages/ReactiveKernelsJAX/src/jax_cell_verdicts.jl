@@ -155,13 +155,14 @@ function _jax_shadow_name(ctx, name::AbstractString)
 end
 
 # The shadow of the device expression `code`, or `nothing` when it is not an
-# expression of shadowed names that `_jax_shadow_parse` reads.
+# expression of shadowed names that `_jax_shadow_parse` reads. Its type is stated
+# because shadows come from a table of values of any type (see `_jax_length_terms`).
 function _jax_shadow(ctx, code::AbstractString)
     _jax_shadows_apply(ctx) && haskey(ctx.mod.helper_names, (:host_shadows,)) || return nothing
     tokens = _jax_shadow_tokens(code)
     tokens === nothing && return nothing
     at = Ref(1)
-    s = _jax_shadow_sum(ctx, tokens, at)
+    s = _jax_shadow_sum(ctx, tokens, at)::Union{Nothing,_JaxShadow}
     s === nothing || at[] == length(tokens) + 1 ? s : nothing
 end
 
@@ -344,8 +345,10 @@ function _jax_cell_shadows(ctx, inputs, mapped, ragged, cell_types, R)
         if _jax_tuple_valued(T)
             # Of a cell's tuple of rows, only the lengths, one for each of its fields.
             mapped[i] && ragged[i] && _jax_is_tuple(eltype(T)) || return (nothing, nothing)
-            extents = [_jax_field_extent(v, k, fieldtype(eltype(T), k)) for k in 1:fieldcount(eltype(T))]
-            lengths = [isempty(e) ? nothing : row_length(e) for e in extents]
+            lengths = _vector(Union{Nothing,_JaxShadow}, 1:(fieldcount(eltype(T))::Int)) do k
+                extent = _jax_field_extent(v, k, fieldtype(eltype(T), k))
+                isempty(extent) ? nothing : row_length(extent)
+            end
             return (nothing, _all_of(isnothing, lengths) ? nothing : lengths)
         end
         v.origin isa _JaxRecordLayout && return (nothing, nothing)
@@ -483,9 +486,13 @@ end
 # Rows of several `lengths`, a verdict each or `nothing` where a length is not prepared data:
 # whether they broadcast, and whether they are all equal, so that none repeats its one entry.
 function _jax_host_lengths(ctx, lengths)
-    shadows = [_jax_shadow(ctx, n) for n in lengths]
-    _all_of(s -> s !== nothing && s.rank == 0, shadows) || return nothing
-    ["np.asarray(" * s.code * ")" for s in shadows]
+    codes = String[]
+    for n in lengths
+        s = _jax_shadow(ctx, n)
+        s !== nothing && s.rank == 0 || return nothing
+        push!(codes, "np.asarray(" * s.code * ")")
+    end
+    codes
 end
 function _jax_broadcast_proof(ctx, lengths)
     codes = _jax_host_lengths(ctx, lengths)

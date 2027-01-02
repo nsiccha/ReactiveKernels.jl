@@ -496,7 +496,7 @@ function _record_methods!(found, @nospecialize(f), @nospecialize(T), i, n)
     f isa Function && _ours_or_julias(_module_of(f)) && !(f isa Core.Builtin) || return
     # first uses iterate, whose one-argument method can forward to the stateful one.
     f === first && i == n == 1 && _record_methods!(found, iterate, T, 1, 1)
-    args = ntuple(j -> j == i ? T : Any, n)
+    args = _ntuple(j -> j == i ? T : Any, n)
     S = f === iterate && n == 1 ? Tuple{typeof(f),T,Vararg{Any}} : Tuple{typeof(f),args...}
     matches = Base._methods_by_ftype(S, -1, Base.get_world_counter())
     matches isa Vector || return
