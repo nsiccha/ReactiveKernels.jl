@@ -156,6 +156,17 @@ end
             _same_as_base(storages(TA, m, n)[a], storages(TB, n, p)[b])
         end
     end
+    # Two BLAS types that differ. `*` converts one of them, but the non-allocating
+    # step writes into an array it is given: `mul!`'s result, bit for bit.
+    for (TA, TB) in ((Float32, Float64), (Float64, Float32)), (a, b) in ((1, 1), (1, 2), (2, 1), (4, 1))
+        taken = RK._native_mul_step_matmat(storages(TA, 5, 3)[a], storages(TB, 3, 3)[b])
+        @test taken || VERSION >= v"1.11-"
+        taken || continue
+        @test all(sizes) do (m, n, p)
+            A, B = storages(TA, m, n)[a], storages(TB, n, p)[b]
+            isequal(RK._native_matmat!(fill(NaN, m, p), A, B), mul!(fill(NaN, m, p), A, B))
+        end
+    end
     # A `BitMatrix`, plain and transposed, on either side.
     bits(m, n) = (BitMatrix(entries(Bool, m, n)), transpose(BitMatrix(entries(Bool, n, m))))
     for a in 1:2, b in 1:2

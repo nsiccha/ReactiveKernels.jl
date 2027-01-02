@@ -638,13 +638,9 @@ end
             matrix = size(left, 1) == 8 ? left[1:2:8, :] : left
             allocating = prepare(spec; exemplars = (left, B, w))
             for kernel in (allocating, prepare_nonallocating(allocating, left, B, w))
-                # On Julia 1.10 the non-allocating step still runs Base's `mul!` for
-                # two BLAS types that differ, with a call dispatched at run time.
-                known = VERSION < v"1.11-" && left isa Matrix{Float32} && kernel !== allocating
-                level = known ? Base.CoreLogging.Error : quiet
-                prepared = @test_logs min_level = level prepare_ad(kernel, backend, left, B, w;
-                    active = :B, type_stability = known ? :warn : :error)
-                @test isempty(ad_derivative_report(prepared, left, B, w).unstable) broken = known
+                prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, left, B, w;
+                    active = :B, type_stability = :error)
+                @test isempty(ad_derivative_report(prepared, left, B, w).unstable)
                 value, gradient = ad_value_and_gradient(prepared, left, B, w)
                 @test value == sum(w .* (matrix * B))
                 @test gradient == transpose(matrix) * w
