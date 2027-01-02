@@ -893,8 +893,8 @@ function _takes_both(@nospecialize(f), has = _has_julias)
     _different_methods(Any[m.sig for m in methods(f)], has)
 end
 function _different_methods(signatures, has; callable = false)
-    specific(S) = callable ? has(S) : _only_julias(S, has)
-    any(S -> specific(S) && any(O -> !specific(O) && typeintersect(S, O) !== Union{}, signatures), signatures)
+    differs(specific) = any(S -> specific(S) && any(O -> !specific(O) && typeintersect(S, O) !== Union{}, signatures), signatures)
+    differs(S -> _only_julias(S, has)) || callable && differs(S -> has(first(Base.unwrap_unionall(S).parameters)))
 end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
 _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_julias(_module_of(g))]

@@ -241,6 +241,7 @@ by_index(x, a) = sum(v -> v * OfJulia(a)[1], x)
 by_iteration(x, a) = sum(v -> v * first(OfJulia(a)), x)
 by_given_parameter(x, a) = sum(v -> parameter_of(OfJulia(a), v), x)
 by_number(x, a) = sum(v -> v + Other.AddsHeld(a), x)
+by_forwarding(x, a) = sum(v -> Other.AddsHeld(a) + v, x)
 by_captured(x, a) = (k = OfJulia(a); sum(v -> v * k, x))
 by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
 @kernel holds_in_closures(q) = begin
@@ -253,6 +254,7 @@ by_captured_parameter(x, a) = (k = ByParameter(a); sum(v -> k(v), x))
     iterated::Float64 = by_iteration(q, twice)
     given_parameter::Float64 = by_given_parameter(q, twice)
     number::Float64 = by_number(q, twice)
+    forwarded::Float64 = by_forwarding(q, twice)
     captured::Float64 = by_captured(q, twice)
     captured_parameter::Float64 = by_captured_parameter(q, twice)
 end
@@ -260,6 +262,11 @@ escaping(x, a) = v -> v * a[1]
 explicit_type(x, a) = sum(v -> v * a[1], x) + (Core.typeof(a) === V ? 0.0 : -1.0)
 captures_twice(x, a) = (f = v -> v * a[1]; (sum(f, x), f))
 captures_count(x, a) = sum(v -> (a[] += 1; v), x)
+recursive_read(x, a, n) = n == 0 ? x[1] : sum(v -> v * recursive_read(x, a, n - 1), a)
+struct Counted{A}; held::A; end
+const counted_reads = Ref(0)
+Base.:*(v::Float64, h::Counted) = (counted_reads[] += 1; v * h.held[1])
+counts_held(x, a) = sum(v -> v * Counted(a), x)
 @testset "A question in a closure or a callable struct that a function makes" begin
     asks(f) = ReactiveKernels._lowered_asks(f, IdDict{Any,Any}())
     for f in (type_in_map, isa_in_map, in_comprehension, in_generator, in_closure_of_closure, in_helper_of_closure, in_struct, of_argument, of_struct_argument)
@@ -268,9 +275,9 @@ captures_count(x, a) = sum(v -> (a[] += 1; v), x)
     for want in asks_in_closures.want_names
         want === :twice || @test all(>(0), check(asks_in_closures, want; on_julias = true))
     end
-    @test !any(asks, (entry_in_struct, entry_in_closure, two_entries_in_closure))
+    @test !any(asks, (entry_in_struct, entry_in_closure, two_entries_in_closure, recursive_read))
     @test asks(explicit_type)
-    VERSION < v"1.11" && @test all(asks, (escaping, captures_twice, captures_count))
+    VERSION < v"1.11" && @test all(asks, (escaping, captures_twice, captures_count, counts_held))
     for want in reads_in_closures.want_names
         want === :twice || check(reads_in_closures, want; in_storage = true)
     end
@@ -834,6 +841,9 @@ end
 struct ByBound{A<:AbstractVector}; held::A; end
 (f::ByBound{V})(v) = v * f.held[1]
 (f::ByBound)(v) = -1.0
+struct ByRange{A} <: Function; held::A; end
+(f::ByRange{<:Vector})(r::UnitRange) = first(r) * f.held[1]
+(f::ByRange)(r::UnitRange) = -1.0
 method_of(k::OfJulia{<:Vector}, v) = v * k.held[1]
 method_of(k::OfJulia, v) = -1.0
 direct_parameter(x, a) = ByParameter(a)(x[1])
@@ -855,6 +865,8 @@ direct_dispatch(x, a) = method_of(OfJulia(a), x[1])
     given::Float64 = direct_given(q, twice)
     dispatched::Float64 = direct_dispatch(q, twice)
     recipe_method::Float64 = ByMethod(twice)(q[1])
+    recipe_range::Float64 = ByRange(twice)(1:2)
+    recipe_sum::Float64 = sum(ByMethod(twice), q)
     recipe_operator::Float64 = q[1] * OfJulia(twice)
 end
 struct HoldsParameter{T}; c::T; end
@@ -864,6 +876,8 @@ named_number(x::Number) = x isa PV ? sum(x.c) : -1.0
 number_parameter(x::Poly{T}) where {T} = T === V ? sum(x.c) : -1.0
 held_parameter(x::HoldsParameter{T}) where {T} = T === V ? sum(x.c) : -1.0
 held_subtype(x::HoldsParameter{T}) where {T} = T <: Vector ? sum(x.c) : -1.0
+held_alias(x::HoldsParameter{T}) where {T} = (target = V; T === target ? sum(x.c) : -1.0)
+held_same(x::HoldsParameter{T}, y::HoldsParameter{U}) where {T,U} = T === U ? sum(x.c) : -1.0
 @kernel holds_parameter(q) = begin
     twice = 2 .* q
     static::Float64 = static_number(Poly(twice))
@@ -871,14 +885,18 @@ held_subtype(x::HoldsParameter{T}) where {T} = T <: Vector ? sum(x.c) : -1.0
     number::Float64 = number_parameter(Poly(twice))
     held::Float64 = held_parameter(HoldsParameter(twice))
     subtype::Float64 = held_subtype(HoldsParameter(twice))
+    alias::Float64 = held_alias(HoldsParameter(twice))
+    same::Float64 = held_same(HoldsParameter(twice), HoldsParameter(q))
 end
 struct Times{T}; n::T; end
 (f::Times{T})(x) where {T} = T === Float64 && x isa Real ? T(2) * x + zero(T) : -1.0
 times_entry(x, a) = Times(x[1])(a[1])
+numeric_pair(x::A, y::B) where {A<:Union{Float32,Float64},B<:Union{Float32,Float64}} = A === B ? x : -x
 read_held(x, a) = x[1] * OfJulia(a).held[1]
 @kernel keeps_storage(q) = begin
     twice = 2 .* q
     numeric::Float64 = times_entry(q, twice)
+    pair::Float64 = numeric_pair(q[1], twice[1])
     read::Float64 = read_held(q, twice)
 end
 @testset "An array inside a struct" for k in (holds_directly, holds_in_closures, holds_parameter, keeps_storage)

@@ -307,7 +307,7 @@ function _default_asks(@nospecialize(f), known = nothing, has = _has_julias)
 end
 # The names in one method, including the code Julia makes for a default argument. A
 # `catch` in code we cannot rewrite could take the signal to start again as its own.
-function _lowered_names(m::Method)
+function _lowered_names(m::Method; questions = true)
     named = Any[]
     bound = _type_variables!(Any[], m.sig)
     variables = _all_variables(m.sig)
@@ -330,11 +330,22 @@ function _lowered_names(m::Method)
         end
         x
     end
-    function array_type(x)
+    function array_type(x, seen = BitSet())
         x = at_use(x)
         x isa Core.SSAValue && (x = code[x.id])
+        # Two parameters can themselves name arrays, unless their bounds
+        # establish that neither can hold one (e.g. Float32 or Float64).
+        if Meta.isexpr(x, :static_parameter, 1)
+            upper = variables[x.args[1]].ub
+            return !(upper isa Type && _holds_none(upper))
+        end
+        if x isa Core.SlotNumber
+            x.id in seen && return false
+            push!(seen, x.id)
+            return any(st -> Meta.isexpr(st, :(=), 2) && st.args[1] === x && array_type(st.args[2], seen), code)
+        end
         Meta.isexpr(x, :call) && _fixed(x.args[1], code) === Core.apply_type &&
-            return any(array_type, @view x.args[2:end])
+            return any(a -> array_type(a, seen), @view x.args[2:end])
         T = _value_named(x, nothing)
         T isa Type && _specific_array(T)
     end
@@ -387,13 +398,15 @@ function _lowered_names(m::Method)
     captures = nothing
     for (i, x) in pairs(code)
         fixed(x) && continue
-        if Meta.isexpr(x, :call, 2) && x.args[1] === GlobalRef(Core, :typeof)
+        if questions && Meta.isexpr(x, :call, 2) && x.args[1] === GlobalRef(Core, :typeof)
             captures === nothing && (captures = _closure_captures(code))
             i in captures && continue
         end
         look(x)
     end
-    any(_made_record, named) && _record_calls!(named, code, at_use)
+    if any(_made_record, named) || any(_made_record, Base.unwrap_unionall(m.sig).parameters)
+        _record_calls!(named, m, code, at_use)
+    end
     named
 end
 # Julia 1.10 spells the type of each captured field with Core.typeof. It is
@@ -491,8 +504,12 @@ function _record_methods!(found, @nospecialize(f), @nospecialize(T), i, n)
 end
 # Follow records made here through temporaries and into the fields of a
 # closure. Only the methods reached by such a value join the search.
-function _record_calls!(found, code, at_use, captures = nothing)
+function _record_calls!(found, method, code, at_use, captures = nothing)
     records = IdDict{Any,Any}()
+    # A method can pass its argument on, e.g. +(record, x) = x + record.
+    for (i, T) in enumerate(Base.unwrap_unionall(method.sig).parameters)
+        _made_record(T) && (records[Core.SlotNumber(i)] = Base.rewrap_unionall(T, method.sig))
+    end
     binding(x) = _fixed_global(at_use(x))
     for (j, st) in pairs(code)
         assigned = Meta.isexpr(st, :(=), 2)
@@ -521,7 +538,7 @@ function _record_calls!(found, code, at_use, captures = nothing)
             for m in something(_call_methods(C), ())
                 (Base.hasgenerator(m) || !isdefined(m, :source) || m.source === nothing) && continue
                 inner = Base.uncompressed_ir(m).code
-                _record_calls!(found, inner, x -> x isa Core.SSAValue ? inner[x.id] : x, held)
+                _record_calls!(found, m, inner, x -> x isa Core.SSAValue ? inner[x.id] : x, held)
             end
         end
         if T !== nothing
@@ -537,10 +554,10 @@ function _record_asks(ex, value, known)
     for (k, arg) in pairs(ex.args)
         Meta.isexpr(arg, :call) || continue
         T = value(arg.args[1])
-        _made_record(T) || continue
-        if k == 1 && ex.head === :call
-            _in_methods(_type_question, T, known) && return true
-        else
+        _made_callable(T) || continue
+        # A callable may be the function itself or a value given to map or sum.
+        _in_methods(_type_question, T, known) && return true
+        if (k > 1 || ex.head === :ref) && _made_record(T)
             methods = Method[]
             offset = Int(ex.head === :call)
             _record_methods!(methods, f, T, k - offset, length(ex.args) - offset)
@@ -571,7 +588,7 @@ _type_question(named, T) = any(x -> _lowered_handler(x) || Meta.isexpr(x, :stati
 # abandons its own arrays. In particular a counter can be a Ref in a closure.
 # A second start would also draw other random numbers.
 _writes_state(named, T) = any(_always_state, named) || any(x -> x === setindex! || x === setproperty! || x === setfield!, named) &&
-    (!Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
+    (T isa Method || !Base.issingletontype(T) || any(x -> x isa Union{Ref,AbstractArray} || ismutable(x), named))
 _always_state(@nospecialize(x)) = x === setglobal! || _any_of(draw -> draw === x, _DRAWS)
 _fixed_global(x) = x isa GlobalRef && _global_isconst(x.mod, x.name) ? _value_named(x, nothing) : nothing
 # DataType itself is mutable. A result declaration or the type of a
@@ -684,12 +701,14 @@ function _in_methods(test, @nospecialize(F), known)
                 _different_methods(Any[m.sig for m in methods], _specific_array; callable = true) && return true
             end
             for method in methods
-                named = _lowered_names(method)
+                # The search for writes can return to the method that made
+                # the closure. Never start another capture search from it.
+                named = _lowered_names(method; questions = test === _type_question)
                 found = test(named, T)
                 found && !(test === _writes_state && _only_local_writes(named, method)) && return true
                 for x in named
                     _user_function(x) && push!(open, typeof(x))
-                    test === _type_question && (_made_callable(x) || x isa Method) && push!(open, x)
+                    (x isa Method || test === _type_question && _made_callable(x)) && push!(open, x)
                     # A closure can still write to something outside.
                     (found || T in inside) && _closure_type(x) && (push!(inside, x); push!(open, x))
                 end
