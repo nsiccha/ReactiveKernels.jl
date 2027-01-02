@@ -6229,7 +6229,7 @@ end
 # version infers `eltype` of a tuple whose length it does not know as `Type`, where
 # Julia 1.13 has `Union{Type{Union{}},Type{Float64}}` for a `Tuple{Vararg{Float64}}`.
 # Asking first whether the tuple is empty gives both types back. The value is that of
-# `eltype`.
+# `eltype`, and the passes over the generated code have to treat it as that query.
 @inline _plate_element_type(x) = eltype(x)
 @inline _plate_element_type(x::Tuple) = x isa Tuple{Any,Vararg} ? eltype(x) : Union{}
 @inline _plate_marker_type(::Tuple{}) = Nothing

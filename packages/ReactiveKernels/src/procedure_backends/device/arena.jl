@@ -257,6 +257,8 @@ struct SharedArray{T,N,D<:AbstractArray{T,N},A<:Arena} <: AbstractArray{T,N}
     array::D
 end
 Base.size(a::SharedArray) = size(a.array)
+# So that `Base.mightalias` says what it says of the arrays themselves.
+Base.dataids(a::SharedArray) = Base.dataids(a.array)
 Base.IndexStyle(::Type{<:SharedArray}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::SharedArray{T}, i::Int) where {T}
     @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))

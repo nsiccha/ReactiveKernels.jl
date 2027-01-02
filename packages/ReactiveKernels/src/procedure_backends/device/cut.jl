@@ -8,12 +8,14 @@ A cut method ready to run for a number of slots at once. The arrays it needs
 again after a call stay in the slots' storage between two entries; `values` has
 an array of all slots for every other value, the numbers among them. [`launch!`](@ref) runs it.
 """
-struct DeviceCut{M<:DeviceMethod,V<:AbstractVector{Int},B<:AbstractVector{Bool}}
+struct DeviceCut{M<:DeviceMethod,V<:AbstractVector{Int},B<:AbstractVector{Bool},Q<:Tuple}
     cut::Cut
     method::M
     numbers::V
     waiting::B
     values::Dict{Symbol,Any}
+    # What is asked of the inputs before a launch (one_array.jl).
+    checks::Q
 end
 
 """
@@ -34,14 +36,20 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     sizes = Dict{Symbol,Tuple}()
     values = Procedures.first_values(c, inputs)
     Procedures.drive!((arguments...) -> _record_sizes!(sizes, q, interpret(q, arguments...; externals)), c, supply, values)
+    # The results of the call have the sizes `supply` gave them. A slot has them in full on the first entry, too.
+    supplied = reduce(vcat, (call.supplied for call in c.calls))
+    foreach(n -> sizes[n] = _sizes(values[n], nothing), supplied)
     # Once more with arrays of their full size on the first entry, as a slot has them.
     entries = Dict{Type,Int}(storage)
     # What no entry reads is not kept.
     run, forgotten = forgetting(c)
+    run = _with_kept_apart(run, forgotten, externals)
     r = run.procedure
     # Measure the forms that the method below runs. A card has no other than the arena's.
     bound = _on_processor(to) ? _processor_callees(r, externals) : device_callees(r; externals)
-    f, called = compiled(device_function(r)), OrOnJulias(bound, r, externals)
+    compared = _compared(r, externals, bound)
+    f, called, checks = compiled(_device_function(r, (), compared)), OrOnJulias(bound, r, externals), _checks_of_cut(run, compared)
+    _check_compared(checks, _inputs_given(run, map(_whole, inputs)), 1, _on_processor(to) ? called.later : nothing)
     values = Procedures.first_values(c, inputs)
     for (n, size) in sizes
         n in c.inputs || n === c.phase || (values[n] = _zeros(Procedures.type_of(q, n), size))
@@ -59,16 +67,13 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
         Tuple(map(held_as, q.outputs, collect(Any, interpret(q, arguments...; externals))))
     end
     array(n) = moved(to, blank(n, Int(slots)))
-    # The results of the call have the sizes `supply` gave them.
-    supplied = reduce(vcat, (call.supplied for call in c.calls))
-    foreach(n -> sizes[n] = _sizes(values[n], nothing), supplied)
     method = prepare_device(r, slots; storage = entries, keep = NamedTuple{stay}(map(blank, stay)), externals, to)
     # Whoever makes a call reads its arguments from arrays of all slots.
     asked = reduce(vcat, (call.request for call in c.calls))
     held_in(n) = n in stay ? (n in asked ? Both(method.kept[n], array(n)) : method.kept[n]) :
         n in forgotten && !(n in asked) ? Nowhere() : array(n)
     held = Dict{Symbol,Any}(n => held_in(n) for n in unique([q.outputs; supplied]) if n in stay || !(n in c.results))
-    DeviceCut(run, method, to(zeros(Int, slots)), to(fill(false, slots)), held)
+    DeviceCut(run, method, to(zeros(Int, slots)), to(fill(false, slots)), held, checks)
 end
 # The size of a kept value: `()` for a number, and for a tuple one size for each
 # part. `before` is the size it had at an earlier entry, or `nothing`. An array
@@ -120,7 +125,7 @@ between two kernels each is called at most once, and only when a slot waits
 for it.
 
 `numbers` gets 0 or the first failure of each slot, as an entry of
-`error_sites(cut.procedure)`. A slot that failed is not run further, and its
+`error_sites(method.cut.procedure)`. A slot that failed is not run further, and its
 results mean nothing.
 """
 launch!(d::DeviceCut, supply!::F, numbers::AbstractVector{Int}, results::Tuple, inputs::Tuple) where {F} =
@@ -132,6 +137,7 @@ function _launch_cut!(run!, d::DeviceCut, supply!::F, numbers::AbstractVector{In
         "procedure `$(q.name)` has $(length(c.inputs)) inputs and $(length(c.results)) results, not $(length(inputs)) and $(length(results))"))
     check_slots(d.method.slots, numbers, results, inputs)
     m, at = d.method, copy(d.values)
+    _check_compared(d.checks, _inputs_given(c, inputs), m.slots, m.later)
     # A result that stays in the arena is written when all slots have finished.
     late = [(x, at[n]) for (n, x) in zip(c.results, results) if haskey(at, n)]
     foreach((x, k) -> _check_room(x, m.slots, k), first.(late), last.(late))
@@ -166,6 +172,8 @@ function _launch_cut!(run!, d::DeviceCut, supply!::F, numbers::AbstractVector{In
     foreach((x, k) -> _read_kept!(x, m.buffers, m.slots, k), first.(late), last.(late))
     numbers
 end
+# For the inputs of an entry, those that the caller gives.
+_inputs_given(c::Cut, inputs) = Tuple(n in c.inputs ? inputs[findfirst(==(n), c.inputs)] : nothing for n in c.procedure.inputs)
 _fill!(to, x) = (to .= x; nothing)
 # An input that no entry reads: the method assigns it first.
 _fill!(::Nowhere, x) = nothing

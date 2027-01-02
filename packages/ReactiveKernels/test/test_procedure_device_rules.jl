@@ -303,6 +303,23 @@ end
         Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(prepare(kernel)), Enzyme.Active, Enzyme.Duplicated(q, native))
         @test native ≈ g
     end
+    # A function that writes into `q` once the rule has read it. With the written entries the rule's derivative would be another one.
+    writing(rule) = function (q)
+        y = rule(q)
+        q[1] = 7.0
+        sum(y) + 0.0 * sum(q)
+    end
+    reading(rule) = q -> sum(rule(q)) + 0.0 * sum(q)
+    for (rule, slope_of) in ((q -> scaled(q, 0.5), q -> fill(1.5, 3)), (q -> 2 .* cells(q, 0.5), q -> fill(3.0, 3)))
+        q = X[:, 1]
+        m = prepare_nonallocating(p; externals = (; slope = DeviceGradient(writing(rule))))
+        for call in 1:2
+            @test_throws "changes an array that it is given" m(q)
+            @test q == X[:, 1]
+        end
+        value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(reading(rule))))(q)
+        @test value ≈ sum(rule(q)) && g ≈ slope_of(q) && q == X[:, 1]
+    end
 end
 
 # Rules of numbers whose graph does not say so. The derivative is three times that of the formula.
@@ -378,8 +395,8 @@ end
     @test all(==(1) ∘ rules_held, (Dict(:rule => NamesSquare()), Dict(NamesSquare() => 1), IdDict(:rule => square), Base.ImmutableDict(:rule => square), itself))
     # A name held in a value can refer to a rule or shared data. Its compiler binding is neither.
     @test only(ReactiveKernels._rules_in(GlobalRef(@__MODULE__, :square))) === square
-    @test only(last(ReactiveKernels._reached_from(GlobalRef(@__MODULE__, :X), true))) === X
-    @test isempty(last(ReactiveKernels._reached_from(GlobalRef(@__MODULE__, :no_such_rule), true)))
+    @test only(ReactiveKernels._reached_from(GlobalRef(@__MODULE__, :X), true)[3]) === X
+    @test isempty(ReactiveKernels._reached_from(GlobalRef(@__MODULE__, :no_such_rule), true)[3])
     @test prepare_nonallocating(p; externals = (; slope = DeviceGradient((q, f) -> sum(f, q), square)))(X[:, 1]).g ≈ 6 .* X[:, 1]
     @test prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(of_numbers))))(X[:, 1]).g ≈ fill(6.0, 3)
     # Without a rule nothing is refused. Asked of the check, as a launch would also need Julia to
@@ -665,6 +682,7 @@ Base.similar(::Card, ::Type{T}, dims::Dims) where {T} = Card(Array{T}(undef, dim
     end
     # The copy of a kernel that returns an array which it keeps is as given until that array changes.
     @test form(gradient_of(KernelCallee(with_kept))) isa ProceduresDevice.OnJulias{<:ProceduresDevice.OnCopies}
+    @test agrees(KernelCallee(with_kept), prepare(with_kept))
     let copies = IdDict{Any,Any}(), own = ProceduresDevice._on_copies(keeping, copies), q = X[:, 1], (computed, kept) = keeping(q)
         same() = all(((x, y),) -> ProceduresDevice._is_as_given(y, x, copies), copies)
         @test same() && own(q) == (computed, kept)
@@ -720,10 +738,12 @@ Base.similar(::Card, ::Type{T}, dims::Dims) where {T} = Card(Array{T}(undef, dim
     end
     # A rule in a value: one of arrays, one of numbers, and one that comes out of a container of anything.
     let held = Holder(tripled), anything = Any[tripled], by_name = Dict{Symbol,Any}(:rule => tripled)
-        # On Julia 1.12 registered Enzyme (0.13.244) stops at the rule from the `Dict`, also without a method.
-        stops = VERSION >= v"1.12-" && !isdefined(Enzyme, :has_dogfood_repair)
+        # On Julia 1.12 and 1.13 registered Enzyme (0.13.244) stops at the rule from the `Dict`, also without a method.
+        stops = v"1.12-" <= VERSION < v"1.14-" && !isdefined(Enzyme, :has_dogfood_repair)
         for (density, arrays, g) in ((q -> sum(held.rule(q)), true, fill(6.0, 3)), (q -> sum(held(q)), true, fill(6.0, 3)), (q -> held(first(q)), false, [6.0, 0.0, 0.0]),
-                                     (q -> sum(anything[1](q))::Float64, true, fill(6.0, 3)), (q -> sum(by_name[:rule](q))::Float64, true, fill(6.0, 3)), (q -> sum(v -> tripled(v), q), false, fill(6.0, 3)))
+                                     (q -> sum(anything[1](q))::Float64, true, fill(6.0, 3)), (q -> sum(by_name[:rule](q))::Float64, true, fill(6.0, 3)), (q -> sum(v -> tripled(v), q), false, fill(6.0, 3)),
+                                     # A call of a type is no call of the rule.
+                                     (q -> sum(v -> Float64(tripled(v)), q), false, fill(6.0, 3)), (q -> Float64(sum(tripled(q))), true, fill(6.0, 3)))
             m = gradient_of(density)
             if stops && any(k -> getfield(density, k) === by_name, 1:nfields(density))
                 @test_broken all(_ -> m(X[:, 1]).g ≈ g, 1:2)
@@ -754,6 +774,27 @@ Base.similar(::Card, ::Type{T}, dims::Dims) where {T} = Card(Array{T}(undef, dim
     @test value ≈ [2 * sum(X[:, k]) for k in 1:2] && g ≈ fill(6.0, 3, 2)
     @test_throws "which only a processor has: the derivative rule `entries` takes an array" device(of_entries)
     @test_throws "which only a processor has: the derivative rule `tripled` can be given an array" device(of_both)
+end
+
+# Julia 1.12 lowers a name with its module to a call, as 1.10 does for one in two modules.
+module WithRules
+    module Inner end
+end
+for within in (WithRules, WithRules.Inner), (name, rule) in ((:scaled, scaled), (:entries, entries), (:square, square))
+    Core.eval(within, :(const $name = $rule))
+end
+@testset "a rule by the name of its module" begin
+    q = [1.0, 0.5, 2.0]
+    p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), External(:slope; inputs = (V,), outputs = (Float64, V)), :q)])
+    density(f) = only(ProceduresDevice.device_callees(p; externals = (; slope = DeviceGradient(f)))).density
+    for (f, value, g) in ((q -> sum(WithRules.scaled(q, 0.5)), sum(q) / 2, fill(1.5, 3)), (q -> sum(WithRules.Inner.scaled(q, 0.5)), sum(q) / 2, fill(1.5, 3)),
+                          (q -> sum(WithRules.entries(q, 0.5)), sum(q) / 2, fill(1.5, 3)), (q -> sum(WithRules.Inner.entries(q, 0.5)), sum(q) / 2, fill(1.5, 3)),
+                          (q -> sum(v -> WithRules.square(v), q), sum(abs2, q), 6 .* q), (q -> sum(v -> WithRules.Inner.square(v), q), sum(abs2, q), 6 .* q))
+        r = prepare_nonallocating(p; externals = (; slope = DeviceGradient(f)))(q)
+        @test r.value ≈ value && r.g ≈ g
+        # Compiled for a device, it would be the derivative of the formula. Both of these are refused there.
+        @test density(f) isa Union{ProceduresDevice.OnJulias,ReactiveKernels._NamesRule}
+    end
 end
 
 # A prepared kernel can ask whether two inputs are one array, even if no function in it can write.

@@ -127,15 +127,20 @@ end
 # The rules; what can change of the values that functions hold; and every array on the way, the data
 # among them. What a function captured or its code names is not among the data of a kernel. The operations
 # of a rule are such functions, too. A rule in the graph of another one is none that the density calls.
+# Then what the code on the way asks of two arrays (`_COMPARES_NOTHING`), with the arrays of any kind, also views
+# and ranges, and those among them that functions hold.
 function _reached_from(@nospecialize(x), in_rules = false)
-    rules, held, seen = Any[], Base.IdSet{Any}(), Base.IdSet{Any}()
-    function look(ex, value)
-        Meta.isexpr(ex, (:call, :block)) || look_at(ex isa Function ? ex : value(ex), true)
+    rules, held, seen, asks = Any[], Base.IdSet{Any}(), Base.IdSet{Any}(), Ref(_COMPARES_NOTHING)
+    function look(@nospecialize(ex), @nospecialize(value))
+        asks[] |= _compares_arrays(ex, value)
+        Meta.isexpr(ex, (:call, :block)) || look_at(_value_asked(ex, value), true)
         # Nothing is what is looked for, so the search goes on to the end.
         false
     end
     function look_at(@nospecialize(x), by_a_function)
         x isa _MathRule && !in_rules && (push!(rules, x); return)
+        # Nothing stands behind most names: no value at all, or an operation of Julia.
+        (x === nothing || x isa Function && nfields(x) == 0 && parentmodule(typeof(x)) in (Base, Core)) && return
         x isa Union{ProceduresDevice._HoldsNone,_CodeObject} && return
         known = by_a_function ? held : seen
         x in known && return
@@ -144,12 +149,18 @@ function _reached_from(@nospecialize(x), in_rules = false)
             # Follow the named value. The binding itself leads into Julia's compiler tables.
             look_at(_value_named(x, nothing), true)
         elseif x isa _MathRule
-            _found_in_rule(look, x)
+            # Only a rule needs its graph lowered. Inferring that work here even for ordinary
+            # functions lets a new method of `similar` invalidate the search on Julia 1.12.
+            Base.inferencebarrier(_found_in_rule)(look, x)
             look_at(_used_ops(x), true)
         elseif x isa PreparedKernel
             _found_at(look, x)
-            look_at(x.constants, by_a_function)
-            foreach(f -> f isa Function || look_at(f, by_a_function), x.callables)
+            look_at(getfield(x, :constants), by_a_function)
+            callables = getfield(x, :callables)
+            for k in 1:nfields(callables)
+                f = getfield(callables, k)
+                f isa Function || look_at(f, by_a_function)
+            end
         elseif x isa _ElementStorage
             # What numbers and the like have besides their bits is the same for all.
             isbitstype(eltype(x)) ? isempty(x) || look_at(first(x), by_a_function) :
@@ -162,8 +173,17 @@ function _reached_from(@nospecialize(x), in_rules = false)
                 isbitstype(eltype(x)) && break
             end
         elseif !(x isa Union{Task,IO,Core.CodeInfo})
-            foreach(k -> isdefined(x, k) && look_at(getfield(x, k), by_a_function || x isa Function), 1:nfields(x))
-            x isa Function && foreach(y -> look_at(y, true), values(_captured(x)))
+            # Loops and no closures: Julia would compile one of those for each type of `x`, which takes longer than the search.
+            inside = by_a_function || x isa Function
+            for k in 1:nfields(x)
+                isdefined(x, k) && look_at(getfield(x, k), inside)
+            end
+            if x isa Function
+                captured = _captured(x)
+                for k in 1:nfields(captured)
+                    look_at(getfield(captured, k), true)
+                end
+            end
             look_in(typeof(x))
         end
     end
@@ -171,25 +191,110 @@ function _reached_from(@nospecialize(x), in_rules = false)
     function look_in(@nospecialize(F))
         (_ours_or_julias(parentmodule(F)) || F in seen) && return
         push!(seen, F)
-        for match in something(Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()), ()), named in _names_in_method(match.method)
-            named isa Type ? _has_values(named) && look_in(named) : look_at(named, true)
+        for match in something(Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()), ())
+            names = Any[]
+            asks[] |= _read_method!(names, match.method)
+            for named in names
+                named isa Type ? _has_values(named) && look_in(named) : look_at(named, true)
+            end
         end
     end
     look_at(x, false)
-    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage]
+    of_any_kind(ys) = Any[y for y in ys if y isa AbstractArray]
+    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage],
+        (; asks = asks[], arrays = of_any_kind(union(seen, held)), by_functions = of_any_kind(held))
+end
+# What code asks of two arrays: nothing, whether they are one (`===`), whether they share memory, or both.
+const _COMPARES_NOTHING, _COMPARES_OBJECTS, _COMPARES_MEMORY = 0, 1, 2
+_tells_memory(@nospecialize(f)) = f === Base.mightalias || f === Base.dataids || f === Base.pointer
+_tells_objects(@nospecialize(f)) = f === (===) || f === (!==) || f === Base.objectid || f === Base.pointer_from_objref || f === IdDict || f === Base.IdSet
+# What a value that `===` compares with can be and is no array, so that the answer is no for each array.
+const _NO_ARRAY = Union{Number,Nothing,Missing,Symbol,AbstractString,AbstractChar,Type,Function,Module}
+_gives_no_array(@nospecialize(f)) = f === typeof || f === eltype || f === length || f === ndims || f === size || f === firstindex ||
+    f === lastindex || f === sizeof || f === nameof
+# In the code of a kernel, whose names have the values `value(name)`. That is a closure of other types in each kernel.
+function _compares_arrays(@nospecialize(ex), @nospecialize(value))
+    Meta.isexpr(ex, (:call, :block)) || !_tells_memory(_value_asked(ex, value)) || return _COMPARES_MEMORY
+    # Of a function alone, nothing says what it gets.
+    ex isa Expr || return ex isa Function && _tells_objects(ex) ? _COMPARES_OBJECTS : _COMPARES_NOTHING
+    args = ex.args
+    for (k, a) in enumerate(args)
+        _tells_objects(_value_asked(a, value)) || continue
+        # Where it compares two things of which one is no array, the answer is no for each array. As a value, in
+        # any other place, it can get arrays.
+        beside = ex.head === :comparison && 1 < k < length(args) ? (k - 1, k + 1) : ex.head === :call && k == 1 && length(args) == 3 ? (2, 3) : ()
+        isempty(beside) || !_is_no_array(args[beside[1]], value) && !_is_no_array(args[beside[2]], value) || continue
+        return _COMPARES_OBJECTS
+    end
+    _COMPARES_NOTHING
+end
+_value_asked(@nospecialize(a), @nospecialize(value)) = a isa Function ? a : value(a)
+function _is_no_array(@nospecialize(a), @nospecialize(value))
+    a isa QuoteNode && return a.value isa _NO_ARRAY
+    a isa _NO_ARRAY && !(a isa Symbol) || a === :nothing || a === :missing || Meta.isexpr(a, :call) && _gives_no_array(_value_asked(a.args[1], value)) && return true
+    v = value(a)
+    v !== nothing && v isa _NO_ARRAY
+end
+# What the code that Julia has lowered a method to asks of two arrays. Its names go to `named`. A plain function for every
+# kind of place in the code: Julia compiles it once, where a closure would be compiled for each kind, at the first search.
+function _read_method!(named, m::Method)
+    asks = _COMPARES_NOTHING
+    isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return asks
+    code = Base.uncompressed_ir(m).code
+    for x in code
+        # A name in a statement of its own counts where it is used.
+        asks |= _read_code!(named, x, code, !(_lowered_value(x, code) isa Union{Function,Type}))
+    end
+    asks
+end
+# `asking`: nothing around `x` has answered yet. What another statement gives is a name there, and no second one here.
+function _read_code!(named, @nospecialize(x), code, asking)
+    asks, value = _COMPARES_NOTHING, _lowered_value(x, code)
+    value === nothing || x isa Core.SSAValue || push!(named, value)
+    if asking && value isa Union{Function,Type}
+        asks, asking = _tells_memory(value) ? _COMPARES_MEMORY : _tells_objects(value) ? _COMPARES_OBJECTS : _COMPARES_NOTHING, false
+    elseif asking && Meta.isexpr(x, :call, 3) && _tells_objects(_lowered_value(x.args[1], code))
+        _reads_no_array(x.args[2], code) || _reads_no_array(x.args[3], code) || (asks = _COMPARES_OBJECTS)
+        asking = false
+    end
+    if x isa Expr
+        for a in x.args
+            asks |= _read_code!(named, a, code, asking)
+        end
+    elseif x isa Core.GotoIfNot
+        asks |= _read_code!(named, x.cond, code, asking)
+    elseif x isa Core.ReturnNode && isdefined(x, :val)
+        asks |= _read_code!(named, x.val, code, asking)
+    end
+    asks
+end
+function _reads_no_array(@nospecialize(x), code)
+    x isa Core.SSAValue && (x = code[x.id])
+    x isa GlobalRef && !_global_isconst(x.mod, x.name) && return false
+    x === nothing || x isa QuoteNode && x.value === nothing || x isa GlobalRef && x.name === :nothing || Meta.isexpr(x, :static_parameter) ||
+        Meta.isexpr(x, :call) && _gives_no_array(_lowered_value(x.args[1], code)) || (v = _lowered_value(x, code); v !== nothing && v isa _NO_ARRAY)
+end
+# What lowered code reads at one place, if that is a name or a constant, else `nothing`. From Julia 1.12 on,
+# a global has a statement of its own, and so has one with the name of its module.
+function _lowered_value(@nospecialize(x), code)
+    x isa Core.SSAValue && (x = code[x.id])
+    x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+    x isa QuoteNode && return x.value
+    Meta.isexpr(x, :call, 3) && _lowered_value(x.args[1], code) === getproperty || return x isa Expr || parentmodule(typeof(x)) === Core && !(x isa Union{Function,Type,AbstractArray}) ? nothing : x
+    mod, name = _lowered_value(x.args[2], code), _lowered_value(x.args[3], code)
+    mod isa Module && name isa Symbol && isdefined(mod, name) ? getglobal(mod, name) : nothing
+end
+# For a method of arrays (procedure_backends/device/one_array.jl), with the code of the rules.
+_asked_and_held(@nospecialize(f)) = last(_reached_from(f isa ProceduresDevice.DeviceGradient ? (_native_density(f.density), f.data...) : f, true))
+ProceduresDevice._arrays_in_code(@nospecialize(f)) = _asked_and_held(f).arrays
+function ProceduresDevice._comparison(@nospecialize(f))
+    (; asks, arrays, by_functions) = _asked_and_held(f)
+    asks == _COMPARES_NOTHING ? nothing :
+        ProceduresDevice._Comparison(asks & _COMPARES_OBJECTS != 0, asks & _COMPARES_MEMORY != 0, _by_type(arrays), _by_type(by_functions))
 end
 _has_values(@nospecialize(T)) = (D = Base.unwrap_unionall(T); D isa DataType && (D <: Function || isstructtype(D) && !isabstracttype(D)))
 # Those of a gradient: one can also be among the data that its density is called with.
 _rules_of(c::ProceduresDevice.DeviceGradient) = (native = _native_density(c.density); _rules_in(isempty(c.data) ? native : (native, c.data...)))
-function _names_in_method(m::Method)
-    named = Any[]
-    isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return named
-    look(x) = x isa GlobalRef ? (isdefined(x.mod, x.name) && push!(named, getglobal(x.mod, x.name))) : x isa QuoteNode ? push!(named, x.value) :
-        x isa Union{Function,Type} ? push!(named, x) : x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) :
-        x isa Core.ReturnNode ? isdefined(x, :val) && look(x.val) : nothing
-    foreach(look, Base.uncompressed_ir(m).code)
-    named
-end
 _rule_name(::DerivativeRule{Name}) where {Name} = Name
 _rule_name(::ScalarDerivativeRule{Name}) where {Name} = Name
 
@@ -245,15 +350,20 @@ function _type_in(code, x)
         P = code.parent.sparam_vals[x.args[1]]
         return P isa TypeVar ? Any : Core.Typeof(P)
     end
-    Core.Compiler.widenconst(isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot ? x.typ : _pr_ir_value(code, x))
+    T = Core.Compiler.widenconst(isdefined(Core.Compiler, :TypedSlot) && x isa Core.Compiler.TypedSlot ? x.typ : _pr_ir_value(code, x))
+    # Inference gives `Type{V}` for a type `V`. From Julia 1.14 on that is not the type of `V`, by which Julia dispatches.
+    V = _type_value(T)
+    V === nothing ? T : Core.Typeof(V)
 end
 function _call_gets_numbers(types, seen)
     # An argument without a value: Julia never comes to this call.
     any(T -> T === Union{}, types) && return true
     F = first(types)
     F isa DataType && F <: _MathRule && return all(T -> T <: Number, types[2:end])
-    F isa DataType && Base.isdispatchtuple(Tuple{F}) || return false
-    any(_holds_a_function, types) || !_ours_or_julias(parentmodule(F)) || return true
+    # A call of a type makes a value of it. The type of a type is no `DataType` from Julia 1.14 on.
+    makes = _type_value(F) !== nothing
+    (makes || F isa DataType) && Base.isdispatchtuple(Tuple{F}) || return false
+    any(_holds_a_function, types) || !(makes || _ours_or_julias(parentmodule(F))) || return true
     if F === typeof(Core._apply_iterate) && all(T -> T isa DataType && T <: Tuple && !Base.isvatuple(T), types[4:end])
         return _call_gets_numbers(reduce(vcat, map(T -> collect(Any, fieldtypes(T)), types[4:end]); init = Any[types[3]]), seen)
     end
@@ -267,6 +377,8 @@ const _CALLING_BUILTINS = _tuple(getglobal(Core, name) for name in (:_apply_iter
 function _holds_a_function(@nospecialize(T), seen = Base.IdSet{Any}())
     T isa Union && return any(P -> _holds_a_function(P, seen), Base.uniontypes(T))
     T isa UnionAll && return _holds_a_function(Base.unwrap_unionall(T), seen)
+    V = _type_value(T)
+    V === nothing || return _holds_a_function(V, seen)
     T isa DataType && !(T in seen) || return false
     push!(seen, T)
     others = !_ours_or_julias(parentmodule(T))
