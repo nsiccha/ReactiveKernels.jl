@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.543
+## 0.2.544
 
 - **Fixed:** in a `plate` of 16 or more cells that also multiplies a shared matrix
   by a vector of each cell, `dot(x, u)` of the cell's `x` with a shared
@@ -33,6 +33,23 @@ are recorded in the git history only.
   integer or triangular matrix, the other entries of a cell whose vector holds
   `NaN` or `Inf` can then differ from Julia's. See "Products in a plate" in the
   manual for how to get Julia's result there.
+
+## 0.2.543
+
+- **Faster:** a regression with bound data whose table is written row by row, as
+  `X = [sin(e * f) for e in x, f in v]` or as the `stack` of a `plate`, stores
+  its least-squares fit, as `X = sin.(x .* transpose(v))` did. Values and
+  gradients of `mu = X * b` under a normal law no longer read the rows. With
+  5,000 different rows and 10 columns, a value takes 1,864 instead of 73,066
+  instructions and a gradient 5,436 instead of 136,855, without memory per call.
+  This also holds with a scale per row.
+  - A binding costs more, 24 instead of 9 million instructions in that example,
+    and it stores the full table beside its different rows.
+  - Where no fit can be used, or where something else reads `mu` in every call,
+    equal rows are still computed once.
+  - With nearly dependent columns, values and gradients of such a table now have
+    fewer correct digits, as with the broadcast form. `bound_statistics = false`
+    reads the rows (see "Nearly dependent columns" in the guide on bound data).
 
 ## 0.2.542
 
