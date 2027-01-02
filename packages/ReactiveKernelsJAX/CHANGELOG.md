@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.81
+
+- **Fixed:** `jax_source` compares two static symbols or two static strings by text for
+  `===` and `!==`. A symbol and a string with the same spelling remain distinct. Previously,
+  `t.mode === :plain` could prevent a module from loading under Python's `-W error`, and
+  equal strings built separately could compare unequal. Regenerate affected modules.
+
 ## 0.1.80
 
 - **Fixed:** `jax_source` refused the kernel of a `Procedure` that calls a kernel built from an
