@@ -1,14 +1,14 @@
 # What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
 commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
+compare_with = "1882a24f9cd6768eb314b0687fc9a309f04c1f95"       # the commit to compare with, "main" for example; empty for none
 compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
 julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
+files = ["ReactiveKernels/test_function_facts", "ReactiveKernels/test_statement_writes", "ReactiveKernels/test_statement_draws", "ReactiveKernels/test_owned_inputs", "ReactiveKernels/test_bound_results", "ReactiveKernels/test_bound_loops", "ReactiveKernels/test_nonallocating_bound_loops", "ReactiveKernels/test_partial_evaluation", "ReactiveKernels/test_partition_guarded_plan", "ReactiveKernels/test_plate_partition", "ReactiveKernels/test_plate_invariant_hoisting", "ReactiveKernels/test_stable_*", "ReactiveKernels/test_reused_storage", "ReactiveKernels/test_procedure_device", "ReactiveKernels/test_procedure_device_made", "ReactiveKernels/test_procedure_device_array_types"]              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
 alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
+jobs = 3                # over how many jobs of each Julia version the files are spread
 at_once = 2             # how many files run at a time in one job
 minutes = 160           # the time limit of each file
-packages = []           # packages of this repository that a file loads without naming them
+packages = ["ReactiveKernels", "ReactiveKernelsDerivatives", "ReactiveKernelsPPLExamples"]           # packages of this repository that a file loads without naming them
 
 # Steps of your own, each in a job of its own on the first Julia version. The folders are $CHANGE and $MAIN, the environments
 # $ENV_CHANGE and $ENV_MAIN.
@@ -17,3 +17,18 @@ packages = []           # packages of this repository that a file loads without 
 # run = '''
 # julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
 # '''
+
+[[extra]]
+name = "Programs of the examples, before and after"
+run = '''
+set -u
+S="$CHANGE/benchmark/example_programs.jl"; W=$(mktemp -d); mkdir "$W/before" "$W/after"
+export OPENBLAS_NUM_THREADS=1
+julia --startup-file=no -t1 --project="$ENV_MAIN" "$S" --programs "$W/before" before "" > "$W/before.log" 2>&1 & A=$!
+julia --startup-file=no -t1 --project="$ENV_CHANGE" "$S" --programs "$W/after" after "" > "$W/after.log" 2>&1 & B=$!
+wait $A; a=$?; wait $B; b=$?
+tail -n 60 "$W/before.log"; echo "== after"; tail -n 60 "$W/after.log"; echo "exit before $a, after $b"
+[ $a = 0 ] && [ $b = 0 ] || exit 2
+julia --startup-file=no "$S" "$W/before" "$W/after" --list="$W/list.tsv"; r=$?
+cat "$W/list.tsv"; exit $r
+'''
