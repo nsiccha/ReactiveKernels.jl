@@ -217,7 +217,15 @@ function _js_number(x::Integer)
         throw(JSEmissionError("the integer $x is not exact as a JavaScript number"))
     string(x)
 end
-_js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
+# A text as a string literal of JavaScript, which is also one of JSON. Julia's `escape_string`
+# writes escapes that neither reads as Julia does, such as `\e` and `\u85`.
+function _js_string_literal(s)
+    s = String(s)
+    isvalid(s) || throw(JSEmissionError("the text " * repr(s) * " is not valid UTF-8, so JavaScript cannot hold it"))
+    unit(u) = "\\u" * string(u; base = 16, pad = 4)
+    "\"" * join(c == '"' || c == '\\' ? "\\" * c : c == '\n' ? "\\n" : c == '\t' ? "\\t" : c == '\r' ? "\\r" :
+                isprint(c) ? string(c) : join(unit(u) for u in transcode(UInt16, string(c))) for c in s) * "\""
+end
 
 # A Number literal loses a NaN's payload, and an optimizer can merge NaN
 # and -NaN. Load the original bits from module storage at the point of use.
@@ -249,8 +257,8 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
         return _js_rt("null", _NoFoldInit; ref = true)
     elseif x isa Complex && _js_iscomplex_type(typeof(x))
         return _js_rt(_js_complex_literal(x), typeof(x); ref = false)
-    elseif x isa Union{String,Symbol}
-        return _js_rt(_js_string_literal(x), typeof(x); ref = true)
+    elseif x isa Union{String,SubString{String},Symbol,Char}
+        return _js_rt(_js_string_literal(string(x)), typeof(x); ref = true)
     elseif x isa Tuple
         # Nested tuples use the same representation as runtime tuple values;
         # each leaf still goes through its ordinary translation/checks.
@@ -885,7 +893,7 @@ _js_tuple_length(v::_JsVal) = v.static ? length(v.value) : fieldcount(v.T)
 # at run time: a number, a `Bool`, a vector or matrix of them, or a tuple of
 # such values (`domain = ((lo1, hi1), (lo2, hi2))`, a tuple of axis vectors).
 _js_runtime_type(T) = T isa DataType && isconcretetype(T) &&
-    (T <: Union{_JsNumber,Bool} || _js_iscomplex_type(T) || _js_isvector_type(T) || _js_ismatrix_type(T) ||
+    (T <: Union{_JsNumber,Bool} || _js_istext_type(T) || _js_iscomplex_type(T) || _js_isvector_type(T) || _js_ismatrix_type(T) ||
      (T <: Tuple && !(T <: NamedTuple) && all(_js_runtime_type, fieldtypes(T))))
 _js_uniform_tuple(S, T = eltype(S)) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
     _js_runtime_type(T) && all(==(T), fieldtypes(S))
@@ -1181,6 +1189,7 @@ function _js_raises(mod::_JsModule, code::AbstractString)
     for m in eachmatch(r"([\w$.\])]+)\(", code)
         name = m.captures[1]
         startswith(name, "Math.") || startswith(name, "Number.") || name in ("Number", "Object.is") ||
+            endswith(name, r"\.(includes|startsWith|endsWith)") ||
             name in mod.total || (startswith(name, "_rk_") && _js_total_runtime(Symbol(name))) || return true
     end
     occursin("throw ", code)
@@ -2433,6 +2442,8 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     v = _js_record_call(ir, f, args, T)
     v === nothing || return v
     v = _js_complex_call(ir, f, args, T)
+    v === nothing || return v
+    v = _js_text_call(ir, f, args, T)
     v === nothing || return v
     v = _js_function_call(ir, f, args, T)
     v === nothing || return v
@@ -3806,6 +3817,10 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_number(" * _js_string_literal(name) * ", " * name * ", true);", :_rk_number
     elseif T === Bool
         "_rk_boolean(" * _js_string_literal(name) * ", " * name * ");", :_rk_boolean
+    elseif T === String
+        "_rk_text(" * _js_string_literal(name) * ", " * name * ");", :_rk_text
+    elseif T === Vector{String}
+        "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"string\");", :_rk_vector
     elseif _js_iscomplex_type(T)
         "_rk_complex(" * _js_string_literal(name) * ", " * name * ");", :_rk_complex
     elseif T === Vector{ComplexF64}
@@ -3819,7 +3834,7 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"" * el * "\"" *
             (depth > 1 ? ", " * string(E === Int64) * ", " * string(depth) : E === Int64 ? ", true" : "") * ");", :_rk_vector
     else
-        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool, ComplexF64, nested vectors of the first three or a Vector{ComplexF64}"))
+        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool, String, ComplexF64, nested vectors of the first three, a Vector{String} or a Vector{ComplexF64}"))
     end
 end
 
@@ -4171,7 +4186,7 @@ end
 # A value bound at preparation (`prepare(...; bound)`, an RKPPL binding's
 # data): numerical values stay in module storage, like the arrays. They are
 # runtime operands of the executable body, not specialization parameters.
-function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,UnitRange{Int64},Base.OneTo{Int64}}, hint)
+function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,String,UnitRange{Int64},Base.OneTo{Int64}}, hint)
     name = _js_module_name!(mod, "_rk_bound_", hint)
     if x isa Int64 && !(-(Int64(1) << 53) <= x <= (Int64(1) << 53))
         push!(mod.defs, "const " * name * " = " * string(x) * "n;")
@@ -4645,6 +4660,15 @@ number, `==`, `!=`, integer and real powers, `inv`, `real`, `imag`, `conj`,
 `abs`, `abs2`, `cis`, `complex`/`Complex`/`ComplexF64`, `zero`/`one`, the
 constant `im`, vectors from `zeros`/`ones`/`fill`/`similar`/
 `Vector{ComplexF64}(undef, n)`, and their reads, writes and broadcasts.
+A `String` is a JavaScript string, as a value, an input or output, a
+`Vector{String}` and bound data (`src/js_text.jl`). Of a text, `split` (by a
+text, a character, several characters or spaces, with `limit` and `keepempty`),
+`strip`, `lstrip`, `rstrip`, `occursin`, `contains`, `startswith`, `endswith`,
+`isempty`, `length`, `==` and `repr` translate, and `parse` and `tryparse` of a
+`Float64` or an `Int64` with Julia's refusals and messages. A position in a text,
+a `Regex`, a `Char` known only at run time and the order of two texts do not.
+`round`, `floor`, `ceil` and `trunc` take `digits` or `sigdigits` and compute
+Julia's steps, ties included.
 Division by a complex number and complex elementary functions (`exp`,
 `log`, `sqrt`, ...) raise `JSEmissionError`. With AbstractFFTs loaded,
 `fft`, `ifft` and `bfft` of a real or complex vector, `rfft` of a real one

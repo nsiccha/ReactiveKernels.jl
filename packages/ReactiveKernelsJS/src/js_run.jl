@@ -21,6 +21,7 @@ const out = (x) => process.stdout.write(JSON.stringify(x) + "\n");
 // `{ __bigint: "<decimal>" }`.
 const floats = new Float64Array(1), bits = new BigUint64Array(floats.buffer);
 function decode(x, arrays, type) {
+  if (type === "String") return x;
   if (typeof x === "string") {
     return x === "Infinity" ? Infinity : x === "-Infinity" ? -Infinity : x === "-0" ? -0 : x;
   }
@@ -93,9 +94,12 @@ _js_run_json(x::AbstractFloat) = isnan(x) ? "{\"__nan\":\"$(reinterpret(UInt64, 
     isinf(x) ? (x > 0 ? "\"Infinity\"" : "\"-Infinity\"") :
     iszero(x) && signbit(x) ? "\"-0\"" : repr(Float64(x))
 _js_run_json(x::Complex) = "{\"re\":" * _js_run_json(float(real(x))) * ",\"im\":" * _js_run_json(float(imag(x))) * "}"
-_js_run_json(x::Union{AbstractString,Symbol}) = "\"" * escape_string(String(x)) * "\""
+function _js_run_json(x::Union{AbstractString,Symbol})
+    isvalid(String(x)) || throw(ArgumentError("js_run: the text $(repr(x)) is not valid UTF-8, so JavaScript cannot hold it"))
+    _js_string_literal(x)
+end
 _js_run_json(x) = throw(ArgumentError(
-    "js_run: an argument of type $(typeof(x)) has no JavaScript form; arguments are numbers, Booleans, complex numbers and vectors of them"))
+    "js_run: an argument of type $(typeof(x)) has no JavaScript form; arguments are numbers, Booleans, strings, complex numbers and vectors of them"))
 
 # JSON alone would turn two references to one input into two copies. Number
 # the arrays in each call, including rows shared across ragged inputs.
@@ -120,7 +124,7 @@ Call the function `entry` of the JavaScript module `source` (the text
 one Node.js process, and return one [`JSOutcome`](@ref ReactiveKernels.JSOutcome)
 per case, in order. Prototype; not exported.
 
-Arguments are `Float64`, `Int64` and `Bool` values and nested vectors of them, also
+Arguments are `String`s and vectors of them, and `Float64`, `Int64` and `Bool` values and nested vectors of them, also
 nonfinite numbers and `-0.0` (a `BigInt` crosses as a JavaScript `BigInt`, for
 64-bit random keys beyond `2^53`, and a `BigInt` returned from `random_fold`
 decodes back to `Int64`); they are copied, so the caller's arrays are never
@@ -203,7 +207,7 @@ function _js_run_output_types(outputs)
     types
 end
 const _JS_RUN_TYPES = Dict{String,Any}(string(T) => T for T in
-    (Float64, Int64, Bool, ComplexF64, String, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool}, Vector{ComplexF64},
+    (Float64, Int64, Bool, ComplexF64, String, SubString{String}, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool}, Vector{ComplexF64},
      Matrix{Float64}, Matrix{Int64}, Matrix{Bool}, BitVector, BitMatrix))
 function _js_run_type(name)
     T = get(_JS_RUN_TYPES, name, nothing)
@@ -218,7 +222,7 @@ function _js_run_type(name)
     element == "Any" && return Vector{Any}
     element == "Union{}" && return Vector{Union{}}
     E = _js_run_type(element)
-    E === nothing || !_js_isvector_type(E) ? nothing : Vector{E}
+    E === nothing || !(_js_isvector_type(E) || _js_istext_type(E)) ? nothing : Vector{E}
 end
 # The parameters of a printed type: `Tuple{Int64, @NamedTuple{a::Bool, b::Bool}}` has two.
 function _js_run_parameters(name)
@@ -282,6 +286,7 @@ _js_run_number(x::String) = startswith(x, "NaN:") ? reinterpret(Float64, parse(U
     x == "-0" ? -0.0 : throw(JSRunError("the module returned the string $(repr(x)) where a number was expected"))
 _js_run_value(::Type{Float64}, x) = _js_run_number(x)
 _js_run_value(::Type{String}, x::String) = x
+_js_run_value(::Type{SubString{String}}, x::String) = SubString(x)
 _js_run_value(::Type{Symbol}, x::String) = Symbol(x)
 _js_run_value(::Type{Int64}, x::Dict) = haskey(x, "__bigint") ? parse(Int64, x["__bigint"]) :
     throw(JSRunError("the module returned an object where an Int64 was expected"))

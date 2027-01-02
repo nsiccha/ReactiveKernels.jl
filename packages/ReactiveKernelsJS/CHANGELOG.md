@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.23
+
+- A kernel can take and return text in `js_source` and `js_run`: a `String` or a `Vector{String}`,
+  also as bound data. `split`, `strip`, `lstrip`, `rstrip`, `occursin`, `contains`, `startswith`,
+  `endswith`, `isempty`, `length`, `==` and `repr` of text translate, and `parse` and `tryparse` of a
+  `Float64` or an `Int64`, with Julia's refusals and messages. So a helper that reads the numbers of
+  `"1, 2.5, 4"` is written once. Positions in a text, a `Regex` and the order of two texts do not
+  translate.
+- `round`, `floor`, `ceil` and `trunc` translate with `digits` or `sigdigits`. They compute Julia's
+  steps, so ties and results such as `round(2.675; digits = 2)` agree. With `sigdigits`, a number
+  within a few rounding errors of a power of ten can keep one digit more or fewer than in Julia.
+- **Fixed:** a text in a module with a control character, such as an escape or a bell, was another
+  text in JavaScript or stopped the module from loading.
+
 ## 0.1.22
 
 - With ReactiveKernels 0.2.558, `js_source` checks the operand of the

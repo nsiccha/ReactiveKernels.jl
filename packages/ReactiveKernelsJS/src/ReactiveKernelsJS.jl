@@ -52,6 +52,7 @@ include("js_calls.jl")
 include("js_random.jl")
 include("js_records.jl")
 include("js_complex.jl")
+include("js_text.jl")
 include("js_driver.jl")
 
 # What a translation is a method of.

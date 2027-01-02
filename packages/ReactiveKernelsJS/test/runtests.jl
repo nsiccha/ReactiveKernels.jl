@@ -13,6 +13,7 @@ const FILES = [
     "test_js_child_sum.jl",
     "test_js_functions.jl",
     "test_js_dotted_keywords.jl",
+    "test_js_text.jl",
     "test_js_runtime_definitions.jl",
     "test_js_tuples_matrices.jl",
     "test_js_positions.jl",
