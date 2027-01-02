@@ -28,6 +28,9 @@ The coefficient-dependent residual remains in the called program. Binding is a
 preparation choice; it does not rewrite the authored model with array lengths
 or data values.
 
+A `sum` over a `plate` may compute equal bound rows once and multiply the result
+by their number, so such a cell should return one number type for all its rows.
+
 In a scan step, preparation can also compute a factorization that depends
 only on bound data. If it would throw, the error waits until a call reaches
 that step. A scan with zero steps can still return normally.

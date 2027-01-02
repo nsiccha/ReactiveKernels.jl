@@ -388,12 +388,7 @@ end
 
 # The raw scalar fold that the cell loop can accumulate. A finalizer or an
 # explicit seed is lowered separately, before the sum passes see the plan.
-function _plate_total_consumer_fold(recipe::Recipe)
-    # The grouped reduction streams but cannot be reassociated like a plain
-    # sum. In particular its cells are not eligible for index-run partials.
-    recipe.op === _plate_repeated_sum && return _plate_repeated_sum
-    _plate_raw_reducer(_plate_fold_description(recipe))
-end
+_plate_total_consumer_fold(recipe::Recipe) = _plate_raw_reducer(_plate_fold_description(recipe))
 
 function _plate_raw_reducer(fold)
     fold === nothing && return nothing

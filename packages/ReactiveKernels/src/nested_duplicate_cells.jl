@@ -304,14 +304,13 @@ end
 # Cell plan `p` with recipe `r` replaced by `replacement` and `added` appended
 # to its HAVE ports; pure recipes nothing reads any longer are dropped.
 function _nested_group_replan(p::Plan, r::Recipe, replacement::Recipe,
-                              added::Vector{Value}, total)
+                              added::Vector{Value})
     g = p.graph
     g = _graph_copy(g)
     for v in added
         haskey(g.values, v.id) || (_register!(g, v); g.version += 1)
     end
     recipes = Recipe[q === r ? replacement : q for q in p.recipes]
-    total === nothing || (recipes[findfirst(q -> q.id == total.id, recipes)] = total)
     read = Set{ValueId}(canon_id(g, v.id) for v in _wanted_and_checked(p))
     kept = Recipe[]
     for q in Iterators.reverse(recipes)
@@ -329,12 +328,11 @@ end
 # atomic positions `atomic`.
 Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_AuthoredPlateOp),
                                                       plan::Plan, replaced::Recipe,
-                                                      atomic::Tuple, total)
+                                                      atomic::Tuple)
     cell = _plate_cell_kernel(old)
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
                           _zip(cell.plan.recipes, cell.lowered_recipes)))
     readable[replaced.id] = replaced
-    total === nothing || (readable[total.id] = total)
     kernel = _prepare(plan, _lower_with_ops(plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
@@ -443,8 +441,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     _any_of(w -> canon_id(enclosing.graph, w.id) == pid, enclosing.want) && return nothing
     consumers = [r for r in enclosing.recipes
                  if _any_of(v -> canon_id(enclosing.graph, v.id) == pid, r.inputs)]
-    total = _partition_sum_consumer(consumers, plate)
-    total === nothing && return nothing
+    _partition_sum_consumer(consumers, plate) === nothing && return nothing
     _plate_output_holds_counts(valtype, plate) || return nothing
 
     # Every per-position operand the cell reads is a bind-time cache; the
@@ -536,9 +533,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     # The rewrite follows from the plate structure and the key, never from the
     # data, so later bindings that group alike share it.
     leaf_types = Type[Vector{eltype(first(leaves[k]))} for k in eachindex(traced)]
-    ordered = !_cell_weight_proven(v -> _fold_port_type(enclosing, v), plate)
     push!(leaf_types, Vector{Int})
-    ordered && push!(leaf_types, _CellRowOrder)
     key = (:nested_cell_groups, recipe.id, objectid(recipe.op), _tuple(path),
            _tuple((t.index, t.position, _tuple(t.atomic)) for t in traced),
            _tuple(dropped), _tuple(exempt), _tuple(keyed), _tuple(leaf_types))
@@ -548,7 +543,6 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         # `plans[l]` holds them (one lane of each keyed level above it), `top`
         # as the bound plate receives them.
         names = Symbol[_runtime_collect(plate.inputs[t.index].name for t in traced)..., :multiplicity]
-        ordered && push!(names, :rows)
         held = _runtime_collect(Value[Value(Symbol(pointwise.name, :_grouped_, name),
                             _nested_group_type(T, count(keyed[l+1:end])))
                       for (name, T) in zip(names, leaf_types)] for l in 1:depth)
@@ -563,7 +557,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         axis_checks = _tuple(_tuple(position[index] for index in group if haskey(position, index))
                             for group in qop.axis_checks)
         axis_checks = _tuple(group for group in axis_checks if !isempty(group))
-        replacement_op = _cell_group_kernel(qop, ordered;
+        replacement_op = _cell_group_kernel(qop;
             ports = order, atomic = _tuple(1:length(kept)), axis_checks)
         replaced = Recipe(plate.id, (_slice(plate.inputs, kept)..., held[depth]...),
                           plate.outputs, replacement_op, plate.cost, nothing, false,
@@ -571,17 +565,14 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         # Each enclosing plate receives the new values from the plan above it,
         # whole where its level is not keyed.
         for l in depth:-1:1
-            reducer = ordered && l == depth ?
-                _ordered_sum_recipe(total, pointwise) : nothing
-            newplan = _nested_group_replan(plans[l], recipes[l], replaced, held[l], reducer)
+            newplan = _nested_group_replan(plans[l], recipes[l], replaced, held[l])
             enclosing_recipe = l == 1 ? recipe : recipes[l - 1]
             appended = l == 1 ? top : held[l - 1]
             old_atomic = _nested_group_atomic(enclosing_recipe.op)
             n = length(enclosing_recipe.inputs)
             new_atomic = keyed[l] ? old_atomic :
                 _tuple(vcat(collect(old_atomic), collect(n+1:n+length(appended))))
-            rebuilt = _nested_group_rebuild(enclosing_recipe.op, newplan, replaced,
-                                            new_atomic, reducer)
+            rebuilt = _nested_group_rebuild(enclosing_recipe.op, newplan, replaced, new_atomic)
             replaced = Recipe(enclosing_recipe.id, (enclosing_recipe.inputs..., appended...),
                 enclosing_recipe.outputs, rebuilt, enclosing_recipe.cost, nothing,
                 enclosing_recipe.effectful, enclosing_recipe.source)
@@ -606,12 +597,6 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     push!(new_data, _nested_group_build(Vector{Int}, keyed, lengths) do p
         groups[index_of[p]].counts
     end)
-    if ordered
-        push!(new_data, _nested_group_build(_CellRowOrder, keyed, lengths) do p
-            i = index_of[p]
-            _cell_row_order(groups[i], length(first(leaves)[i]))
-        end)
-    end
     updated = Recipe(recipe.id, (recipe.inputs..., top...), recipe.outputs,
                      outer_op, recipe.cost, nothing, recipe.effectful, recipe.source)
     (; recipe = updated, cache_values = Value[cache_values..., top...],

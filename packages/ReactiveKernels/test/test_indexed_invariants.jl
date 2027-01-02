@@ -541,7 +541,7 @@ function filled_entries(k, args...)
     value, sum(fills)
 end
 
-# Declaring the total rules out an array result, so only the row order is needed.
+# Declaring the total rules out an array result, so no ownership table is needed.
 @kernel typed_column_choices(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
     event_terms = plate(events) do event
         cells = plate(eachindex(event)) do j
@@ -583,7 +583,6 @@ end
             # reach their joint threshold of 100 reads of the second column.
             events = [Bool[isodd(mod(i, n) >> j) for j in 0:4] for i in 0:3n-1]
             bound = prepare(spec; bound = (; events))
-            @test any(x -> x isa ReactiveKernels._CellRowOrder, bound.constants)
             @test any(x -> x isa ReactiveKernels._BoundStorage, bound.constants) ==
                 (spec === one_column_choices)
             custom = ObservedReads(p, Ref(0))
