@@ -81,6 +81,112 @@ end
     @test any(f -> f.kind === :dynamic, found)
 end
 
+# Each of these checks whether arrays share memory. On Julia 1.11 that check asks
+# the runtime for the owner of an array's memory, whose type is not inferred.
+module Aliasing
+using ReactiveKernels
+
+gathered(a, i) = sum(view(a, i))
+dotted(x, y) = x .+ y
+assigned(x, y) = (x .= y .* 2.0; nothing)
+
+@kernel group_effects(coefficients::Vector{Float64}, effects::Vector{Float64},
+        design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64}) = begin
+    location = design * coefficients .+ effects[group]
+    squares = plate(location, observed) do mu, y
+        square::Float64 = (y - mu)^2
+        square
+    end
+    total::Float64 = sum(squares)
+    return total
+end
+
+@static if isdefined(Core, :GenericMemory)
+    owner(x) = ccall(:jl_genericmemory_owner, Any, (Any,), x.ref.mem)
+    dispatched(x) = length(owner(x))::Int
+    function merged(x, other)
+        value = length(other) > 1 ? owner(x) : other
+        return value === x ? 1.0 : 2.0
+    end
+end
+end
+
+@testset "Julia's check for shared memory is type stable" begin
+    A = Aliasing
+    all_code = ReactiveKernels._code_recursion(Val(:all))
+    V = Vector{Float64}
+    for (f, types) in ((A.gathered, (V, Vector{Int})), (A.dotted, (V, V)),
+                       (A.assigned, (V, V)))
+        @test isempty(ReactiveKernels._code_findings(f, types; recurse = all_code))
+    end
+    kernel = @test_logs min_level = Base.CoreLogging.Warn prepare(
+        A.group_effects; type_stability = :error)
+    @test kernel([1.0, 2.0], [10.0, 20.0], [1.0 0.0; 0.0 1.0], [2, 1], [20.0, 10.0]) == 5.0
+    # What a program does with the owner is still reported.
+    @static if isdefined(Core, :GenericMemory)
+        found = ReactiveKernels._code_findings(A.dispatched, (V,))
+        @test any(f -> f.kind === :dynamic, found)
+        found = ReactiveKernels._code_findings(A.merged, (V, V))
+        @test any(f -> f.kind === :nonconcrete && !occursin("owner", f.statement), found)
+    end
+end
+
+module InlinedJulia
+const hidden = Ref{Any}(2.0)
+
+# Each of these makes untyped storage in Julia's own code and returns a number.
+duplicate(x) = sum(deepcopy(x))
+function threaded(x)
+    y = similar(x)
+    @sync for i in eachindex(x)
+        Threads.@spawn y[$i] = 2 * x[$i]
+    end
+    sum(y)
+end
+
+# The caller's own untyped vector, though Julia's constructor makes it.
+function kept(x)
+    v = Vector{Any}(undef, 1)
+    v[1] = x
+    v[1]::Float64
+end
+# One call of Julia's hands an untyped value to another.
+handed(x::Vector{Any}) = isnothing(first(x))
+# `map` over a tuple is Julia's code too, and it calls `abs` at run time.
+dispatched(x) = (map(abs, (x, hidden[]));  x)
+end
+
+# Snag `largest-eigenval-0e9032d8`: whether Julia calls or inlines a function of
+# its own must not decide whether that function's storage is a finding.
+@testset "untyped storage private to Julia's own code is not the caller's" begin
+    J = InlinedJulia
+    audit(f, types) = ReactiveKernels._code_findings(f, types;
+        recurse = ReactiveKernels._code_recursion(Val(:all)))
+    untyped(T) = T !== Union{} && T <: AbstractArray && !isconcretetype(eltype(T))
+    # The storage is in the compiled code of both, so the audit meets it.
+    for (f, makes) in ((J.duplicate, :IdDict), (J.threaded, :Channel))
+        ci = first(only(code_typed(f, (Vector{Float64},); optimize = true, debuginfo = :source)))
+        stored = [i for i in eachindex(ci.code)
+                  if untyped(Core.Compiler.widenconst(ci.ssavaluetypes[i]))]
+        @test !isempty(stored)
+        @test all(i -> any(frame -> frame.name === makes, ReactiveKernels._code_frames(ci, i)),
+                  stored)
+        readers = ReactiveKernels._code_unstable_readers(ci, ReactiveKernels._code_returning(ci))
+        @test all(i -> !isempty(readers[i]) &&
+                       ReactiveKernels._code_julia_private(ci, i, readers[i]), stored)
+        @test isempty(audit(f, (Vector{Float64},)))
+    end
+    @test J.duplicate([1.0, 2.0]) == 3.0
+    @test J.threaded([1.0, 2.0]) == 6.0
+
+    # What the caller or another call reads is still reported.
+    @test any(f -> untyped(f.type), audit(J.kept, (Float64,)))
+    @test any(f -> f.type === Any, audit(J.handed, (Vector{Any},)))
+    # So is a call dispatched at run time, also inside Julia's own code.
+    found = filter(f -> f.kind === :dynamic, audit(J.dispatched, (Float64,)))
+    @test any(f -> first(f.location).name === :map, found)
+end
+
 module Located
 using ReactiveKernels
 const scale = Ref{Any}(2.0)

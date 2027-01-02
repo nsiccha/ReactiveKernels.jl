@@ -241,13 +241,15 @@ end
 # A plain NamedTuple stores Float64 as a DataType, so a call through the
 # field infers Any. Keep the type itself in the field type. Both the recipe
 # and its inlined form read the original value with getfield. A type with
-# free variables cannot parameterize a concrete environment.
+# free variables cannot parameterize a concrete environment. `Core.Typeof(T)`
+# is `Type{T}` before Julia 1.14. From there on a read of a `Type{T}` field no
+# longer tells inference which type it is, and one of `Core.TypeEgal{T}` does.
 _constructor_type_binding(@nospecialize(x)) = x isa Type && !Base.has_free_typevars(x)
 
 Base.@nospecializeinfer function _constructor_environment(@nospecialize(captures::NamedTuple))
     fields = values(captures)
     _any_of(_constructor_type_binding, fields) || return captures
-    types = Any[_constructor_type_binding(x) ? Type{x} : typeof(x) for x in fields]
+    types = Any[_constructor_type_binding(x) ? Core.Typeof(x) : typeof(x) for x in fields]
     _kernel_new_instance(NamedTuple{keys(captures),Tuple{types...}}, fields)
 end
 
@@ -270,7 +272,32 @@ Base.@nospecializeinfer function _constructor_source(
                                  if _constructor_type_binding(getfield(captures, n))])
         source = Expr(:->, params, _constructor_lift(body, locals, mod, constants))
     end
+    _any_of(x -> x isa Core.Box, values(captures)) && return _shared_variable_source(captures, source, mod)
     _kernel_compiled_source(captures, source, mod)
+end
+
+# A local that Julia keeps in a shared cell, because the code around the kernel assigns it more
+# than once. The closure of a `@kernel` equation reads the cell on every call, so this source does
+# too, and a variable without a value raises `UndefVarError` where it is read, not before. The
+# cells go in under names of their own, and the variables are locals that start from them. The
+# record that runs is the `native` one of a record with the authored names: what reads the captures
+# sees a cell, as it does for a closure, and no pass takes the cell for the value of the variable.
+Base.@nospecializeinfer function _shared_variable_source(
+        @nospecialize(captures::NamedTuple), source::Expr, mod::Module)
+    names, reads = Symbol[], Any[]
+    for (name, value) in pairs(captures)
+        value isa Core.Box || (push!(names, name); continue)
+        cell = Symbol("#shared#", name)
+        push!(names, cell)
+        push!(reads, Expr(:local, name),
+              Expr(:if, Expr(:call, GlobalRef(Core, :isdefined), cell, QuoteNode(:contents)),
+                   Expr(:(=), name, Expr(:call, GlobalRef(Core, :getfield), cell, QuoteNode(:contents)))))
+    end
+    params, body = source.args
+    running = _kernel_compiled_source(NamedTuple{Tuple(names)}(values(captures)),
+                                      Expr(:->, params, Expr(:block, reads..., body)), mod)
+    T = _KernelSource{typeof(captures),Nothing,typeof(running)}
+    _kernel_new_instance(T, (captures, nothing, running))::_KernelSource
 end
 
 struct _UnsupportedConstructor <: Exception end
@@ -438,9 +465,19 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
     splice = mode !== :stage && _constructor_graph_call(x)
     type_slot = mode !== :stage && x.head === :call ? _constructor_type_slot(first(x.args)) : 0
+    # A build frame has explicit operands and globals, no lexical boxes.
+    # Keep the actual function in this build's frame. Compiling a closure
+    # just to inspect its fields would need Julia evaluation during replay.
+    binding_check = Meta.isexpr(x, :call, 6) &&
+        first(x.args) === GlobalRef(@__MODULE__, :_kernel_check_copy_binding) &&
+        _symbol_in(x.args[2], (:copy, :similar)) && x.args[3] isa QuoteNode && x.args[3].value === x.args[2] &&
+        Meta.isexpr(x.args[4], :->, 2) && Meta.isexpr(x.args[4].args[1], :tuple, 0) &&
+        x.args[4].args[2] === x.args[2] && x.args[5] isa QuoteNode && x.args[6] isa String
     form = Expr(x.head)
     sizehint!(form.args, length(x.args))
     for (i, a) in enumerate(x.args)
+        binding_check && i == 4 && (a = nothing)
+        binding_check && i == 5 && haskey(captures, x.args[2]) && (a = nothing)
         child = if splice && i == 5
             :graph_call
         elseif i == type_slot || (context === :port_type && x.head === :curly)

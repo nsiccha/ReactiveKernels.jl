@@ -153,10 +153,6 @@ original product. The solvers can converge to different values or take
 different numbers of steps. Storage grows linearly with the vector length
 for a product like the one above. These calls have no derivative support.
 
-On Julia 1.10 with KrylovKit 0.10.4 the default type audit warns about
-`Vector{Any}` storage used in deep copies and threaded work queues inside
-the solver. With `type_stability = :error` the full audit rejects this kernel.
-
 ## Least squares
 
 `(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.258 and later) solves
@@ -178,6 +174,29 @@ ones before it. A column counts as dependent if the part of it outside their
 span is at most `100 * m * eps()` of its size, for `m` rows. The units of the
 columns do not matter. JAX differentiates the solution; native Enzyme raises an
 error, as for `rk_try_qr`.
+
+## Products in a plate
+
+A native `plate` of 16 or more cells that multiplies a shared matrix by a vector
+of each cell, as in `A * x`, computes up to 256 cells with one matrix product.
+The results agree with Julia's to rounding while the cells' vectors are finite.
+
+If a vector holds `NaN` or `Inf` and `A` holds integers or is triangular, other
+entries of that cell can differ from Julia's: an integer zero can drop the `NaN`,
+and a triangular matrix can return `NaN` in rows that do not read it. Where that
+matters, put the product in a function of your own. RK calls it once per cell,
+which is slower:
+
+```@example dense
+cell_product(A, x) = A * x
+@kernel products(xs, A) = begin
+    out = plate(xs) do x
+        cell_product(A, x)
+    end
+end
+xs = [[1.0, i == 5 ? NaN : 2.0] for i in 1:32]
+prepare(products; want = :out)(xs, LowerTriangular([1.0 0.0; 1.0 1.0]))[5]
+```
 
 ## Targets without these calls
 

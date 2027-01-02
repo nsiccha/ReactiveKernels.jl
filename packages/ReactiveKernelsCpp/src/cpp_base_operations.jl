@@ -817,7 +817,8 @@ function _cpp_tuple_loop!(ctx, symbol, x, body)
         element = Expr(:(=), symbol, Expr(:call, getindex, sequence, i))
         child, value = _cpp_let_scope(ctx, Any[element], body)
         if value === nothing
-            child.locals[_CPP_TUPLE_BREAK] = i < n ? broken : nothing
+            child.locals[_CPP_BREAK_KEY] = broken === nothing || i == n ? nothing :
+                at -> _cpp_line!(at, broken * " = true;")
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, body)
             _cpp_settle_owned!(ctx, mark)
@@ -836,9 +837,10 @@ function _cpp_tuple_loop!(ctx, symbol, x, body)
     end
     return
 end
-# The key of a tuple loop's `break` flag among the locals of its iteration's
-# body: the flag's C++ name, or `nothing` where `break` needs no flag.
-const _CPP_TUPLE_BREAK = gensym(:cpp_tuple_break)
+# The key, among the locals of a loop's body, of what a `break` of that loop
+# emits first, a function of the context it stands in, or `nothing`: a loop over a
+# tuple sets its flag, and a `while true` loop stores the locals it defines.
+const _CPP_BREAK_KEY = gensym(:cpp_break)
 # Whether `ex` has one of `heads`, `break` or `continue`, of the loop around
 # it: outside a nested function or loop.
 function _cpp_leaves_loop(ex, heads = (:break, :continue))
@@ -1186,23 +1188,31 @@ end
 # `a === b`. Values of two types (Julia's concrete types) are never `===`, and
 # `nothing === nothing`: both known while translating, as a type test is. Two
 # numbers of one type are `===` when their bits are equal (a float's NaN
-# payloads and signed zeros included).
+# payloads and signed zeros included), two strings or two `Symbol`s when their
+# text is. One operand may be a Julia value known while translating (the literal
+# `:plain`) and the other a value that C++ holds (`t.mode`): the same rules
+# compare those two.
 function _cpp_egal(ctx, a, b)
     a, b = (x isa _CppTransposed ? _cpp_value(ctx, x) : x for x in (a, b))
-    S = a isa _CppValue ? a.T : Core.Typeof(a)
-    T = b isa _CppValue ? b.T : Core.Typeof(b)
-    a isa _CppValue && b isa _CppValue || return _cpp_static_bool(a === b)
+    a isa _CppValue || b isa _CppValue || return _cpp_static_bool(a === b)
+    S, T = (x isa Type ? typeof(x) : _cpp_operand_type(x) for x in (a, b))
     isconcretetype(S) && isconcretetype(T) || _cpp_error(ctx, "`===` of a ", S, " and a ", T,
         " is not translated yet")
+    # A record whose Julia field is `π` holds the nearest Float64 in C++.
+    any(x -> x isa AbstractIrrational, (a, b)) && Float64 in (S, T) && _cpp_error(ctx, "`===` of a ", S,
+        " and a ", T, " is not translated yet: C++ holds both as a Float64")
     if S !== T
-        _cpp_static_value(ctx, a, false)
-        return _cpp_static_value(ctx, b, false)
+        for x in (a, b)
+            x isa _CppValue && _cpp_evaluated!(ctx, x)
+        end
+        return _cpp_static_bool(false)
     end
     S === Nothing && return _cpp_static_bool(true)
-    S === String && return _cpp_call(ctx, ==, Any[a, b])
-    S <: Array && return _cpp_array_egal(ctx, a, b)
-    S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
-        " values compares their identity, which is not translated yet; of numbers it is")
+    S in (String, Symbol) && return _cpp_call(ctx, ==, Any[a, b])
+    both = a isa _CppValue && b isa _CppValue
+    both && S <: Array && return _cpp_array_egal(ctx, a, b)
+    both && S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
+        " values compares their identity, which is not translated yet; of numbers, strings and `Symbol`s it is")
     get!(ctx.helpers.cache, :egal_runtime) do
         push!(ctx.helpers.definitions, _cpp_egal_runtime())
         true

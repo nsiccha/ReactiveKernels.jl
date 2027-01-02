@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.14
+
+- In single precision, `loggamma(a + m) - loggamma(a)` could lose digits
+  below a shape of 256. At `a = 200` and `m = -0.5` it gave -2.647339
+  instead of -2.647281. Regenerate shaders to use the 32-bit series
+  cutoff. Paired precision keeps the 64-bit cutoff. A small `m` with an
+  argument below 8 still loses digits. Requires ReactiveKernels 0.2.530.
+
+## 0.1.13
+
+- On Julia 1.12 and 1.13, loading SparseArrays could prevent export of a
+  function that a kernel calls and that joins a `shared` array, such as
+  `f(a, b) = vcat(a, b)`. The same holds for `hcat` and `[a b; c d]`.
+
+## 0.1.12
+
+- `wgsl_source` could report failure −9 for an item that Julia evaluates
+  successfully when only one branch calls a helper that requires a `Vector`.
+  The printer now translates supported calls and names the helper and argument
+  types if dispatch still needs Julia's array. Regenerate affected shaders and
+  recompute items previously discarded for this failure.
+  Requires ReactiveKernels 0.2.515.
+
 ## 0.1.11
 
 - `wgsl_refusals` runs the input checks of a called kernel with the step that makes the

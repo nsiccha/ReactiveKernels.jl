@@ -48,7 +48,7 @@ On a graphics card, an exception ends only that item with -9. CUDA also prints t
 
 ## Arrays inside a kernel
 
-Kernels use item storage for comprehensions, broadcasts, `vcat`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
+Kernels use item storage for comprehensions, broadcasts, `vcat`, `hcat`, `[a b; c d]`, `zeros(n)`, `stack(f(x) for x in xs)`, matrix and vector products, `sort`, `sortperm` and, with Statistics loaded, `median` and `quantile`. Sorts release temporary storage immediately. Comprehensions and `stack` can release it after each entry, except for arrays retained by records and the first entry that determines the size of a `stack`.
 
 Array failure codes include -2 for an out-of-range index or probability, -3 for incompatible shapes, -4 for a median or quantile of empty data and -8 for a quantile with a NaN entry.
 
@@ -67,7 +67,7 @@ An item needs room for what one pass of a loop makes and for what later passes r
 storage_bound(walk, qs[:, 1], 0.0, target, 11, 0.1, 1)
 ```
 
-Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
+Each function that the method calls is tried with several sets of numbers. If what it takes changes with them, `storage_bound` refuses the method and names the step. So it does if results or storage depend on two arguments being one array on one path only. Then measure with the inputs that need most. A branch inside such a function can escape these tries, so write one that needs more storage as a step of the method, with `If`. An item that finds no storage always reports it.
 
 ## State that stays between launches
 
@@ -91,7 +91,7 @@ kept(staying, :q)
 
 ## On a GPU, or on a backend you name
 
-Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `prepare_device` and give `launch!` device arrays.
+Load KernelAbstractions and the device package. For CUDA, pass `to = CuArray` to `storage_needed`, `storage_bound` and `prepare_device`, and give `launch!` device arrays. Without `to`, the storage can be too small.
 
 With ordinary arrays, `launch!(CPU(), many, failures, results, inputs)` runs Julia on KernelAbstractions 0.9. On 0.10 it compiles an OpenCL kernel and runs it on the CPU with PoCL. Check GPU support separately.
 

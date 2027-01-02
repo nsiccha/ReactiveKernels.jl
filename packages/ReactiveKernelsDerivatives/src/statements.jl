@@ -138,7 +138,7 @@ is_active(b::Builder, a) = a isa Symbol && a in b.active
 
 # Functions whose result does not move with their argument, except in jumps. `similar(x)`
 # takes the size and the type of `x` only.
-const FLAT = Set{Any}(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax, similar])
+const FLAT = identity_table(Any[zero, one, oneunit, floor, ceil, round, trunc, sign, eps, typemin, typemax, similar])
 
 # The name that stands for the size of `a`.
 function size_name(b::Builder, a::Symbol)
@@ -199,7 +199,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol &&
-            own_fold(b, sum, typeof(identity), only(args)) === nothing && !has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, only(args))])
+            own_fold(b, sum, typeof(identity), only(args)) === nothing && !may_sum_in_an_own_way(b, only(args))
         total = sum_in_the_loop!(b, only(args))
         total === nothing || return total
     end
@@ -220,7 +220,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A power of data runs what the author wrote for it, in a line of the kernel.
     dotted && !(b.forward && is_literal(f, args) && !is_active(b, args[1])) && refuse_dots_of_the_authors(b, by_julia(f, args, types)...)
     # A `sum` of data runs what the author wrote for it, in a line of the kernel.
-    dotted || !(f in (sum, maximum, minimum)) || length(args) != 1 || b.forward && !is_active(b, only(args)) ||
+    dotted || !is_one_of(f, (sum, maximum, minimum)) || length(args) != 1 || b.forward && !is_active(b, only(args)) ||
         refuse_an_own_fold(b, f, typeof(identity), only(args))
     dotted || refuse_own_ways_inside(b, f, args)
     value = dotted ? nothing : worked_out(f, args)
@@ -252,8 +252,17 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(g, Tuple{over...})) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    # On Julia 1.10 promote_op can give Any for sum(D) even when Julia infers a concrete
+    # result for that very call. Ask for its code, keeping the sum on the diagonal.
+    if T === Any && moves && !dotted && f === sum && length(types) == 1 && only(types) <: Diagonal
+        bodies = Base.code_typed_by_type(Tuple{typeof(sum),only(types)}; optimize = false)
+        if length(bodies) == 1
+            code, result = only(bodies)
+            code isa Core.CodeInfo && isconcretetype(result) && (T = result)
+        end
+    end
     # `eltype(x)` is known here. A type with parameters has no name that stands for it alone.
-    N = T isa DataType && T <: Type{<:Number} ? only(T.parameters) : nothing
+    N = Base.isType(T) && T <: Type{<:Number} ? named_type(T) : nothing
     N isa DataType && isempty(N.parameters) && pure_nothrow(g, over) && return type_name(N)
     isconcretetype(T) || T === Union{} || only_read_one_at_a_time(b, ref, dotted, args)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
@@ -390,8 +399,11 @@ function spelled(b::Builder, s::Statement, args)
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
-    # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]` in this form only.
-    s.f === getindex && !s.dotted && length(args) > 2 && is_array(b.types[s.name]) && return Expr(:ref, args...)
+    # ReactiveKernels has a buffer for a row, a column or a block `A[:, j]`, and for the matrix
+    # that `x[M]` gives at positions `M`, in this form only.
+    at_positions(T) = T <: AbstractMatrix && eltype(T) !== Bool
+    s.f === getindex && !s.dotted && is_array(b.types[s.name]) &&
+        (length(args) > 2 || length(args) == 2 && at_positions(atom_type(b, s.args[2]))) && return Expr(:ref, args...)
     if s.f === unless_zero
         x, root = args
         call(name, args...) = called(spelled(b, GlobalRef(Base, name)), args, s.dotted)
@@ -399,7 +411,7 @@ function spelled(b::Builder, s::Statement, args)
         return call(:ifelse, call(:(==), root, nothing_at(s.args[2])), nothing_at(s.name), x)
     end
     # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
-    s.f in (sum, dot) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
+    is_one_of(s.f, (sum, dot)) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
     s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP : spelled(b, s.ref), args...)
     s.f === raised && return called(spelled(b, GlobalRef(Base, :+)), Any[Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3]], true)
     called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
@@ -417,11 +429,11 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 const LONGEST = 80
 
 # What costs less to compute again than to keep in an array of its own.
-is_cheap(f) = f in (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
+is_cheap(f) = is_one_of(f, (identity, abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse))
 
 # Of these the compiler makes a loop that runs several entries at a time. Any other
 # function is called entry by entry.
-is_arithmetic(f) = is_cheap(f) || f in (/, abs2, max, min, muladd, inv, sqrt, float, exp)
+is_arithmetic(f) = is_cheap(f) || is_one_of(f, (/, abs2, max, min, muladd, inv, sqrt, float, exp))
 calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
 reads_an_array(f) = f === exp
 # Whether it makes floating-point numbers of the whole numbers in an array.

@@ -491,6 +491,72 @@ plain_row_scales(Y, logs) = (s = exp.(logs); t = 0.0; for j in axes(Y, 2), i in 
 @kernel row_squares(X::Matrix{Float64}) = begin
     s = sum(abs2, X; dims = 2)
 end
+@kernel column_distances(X::Matrix{Float64}, m::Vector{Float64}) = begin
+    s = sum(abs2, X .- m; dims = 1)
+end
+@kernel centered_rows(X::Matrix{Float64}, m::Matrix{Float64}) = begin
+    s = sum(abs2, X .- m; dims = 2)
+end
+@kernel matrix_column_distances(X::Matrix{Float64}, m::Matrix{Float64}) = begin
+    s = sum(abs2, X .- m; dims = 1)
+end
+# Count the returned matrix on the allocating side, but no matrix of differences.
+function plain_matrix_column_distances(X, m)
+    out = Matrix{Float64}(undef, 1, size(X, 2))
+    @inbounds for j in axes(X, 2)
+        s = 0.0
+        @simd for i in axes(X, 1)
+            s += abs2(X[i, j] - m[i, j])
+        end
+        out[1, j] = s
+    end
+    out
+end
+function plain_column_distances(X, m)
+    out = Matrix{Float64}(undef, 1, size(X, 2))
+    @inbounds for j in axes(X, 2)
+        s = 0.0
+        @simd for i in axes(X, 1)
+            s += abs2(X[i, j] - m[i])
+        end
+        out[1, j] = s
+    end
+    out
+end
+function plain_centered_rows(X, m)
+    out = zeros(size(X, 1), 1)
+    @inbounds for j in axes(X, 2)
+        @simd for i in axes(X, 1)
+            out[i] += abs2(X[i, j] - m[1, j])
+        end
+    end
+    out
+end
+# Timed only with normal bounds checks. With --check-bounds=yes the time depends
+# on which checks the compiler can settle before a loop. It settles those of
+# the plain column loop on Julia 1.10, but not those of Base's reduction, which
+# the kernel calls to add in Julia's order.
+@testset "squared differences along an axis: $name" for (name, spec, plain, (n, c), m, d) in (
+        ("columns", column_distances, plain_column_distances, (1000, 50), cos.(1:1000), 1),
+        ("short columns of two matrices", matrix_column_distances, plain_matrix_column_distances, (3, 400),
+         [cos(i + 2j) for i in 1:3, j in 1:400], 1),
+        ("short columns and one column of offsets", matrix_column_distances, plain_column_distances, (3, 400),
+         reshape(cos.(1:3), 3, 1), 1),
+        ("rows", centered_rows, plain_centered_rows, (1000, 50), [cos(j) for _ in 1:1, j in 1:50], 2))
+    X = [sin(i * j) for i in 1:n, j in 1:c]
+    expected = sum(abs2, X .- m; dims = d)
+    @test plain(X, m) ≈ expected rtol = 1e-12
+    @testset "$preparation" for (preparation, k) in (
+            ("prepare", prepare(spec)),
+            ("prepare_nonallocating", prepare_nonallocating(spec, X, m)))
+        @test k(X, m) == expected
+        if Base.JLOptions().check_bounds != 1
+            @test least_ratio(k, plain, X, m) < LIMIT
+        end
+        @test (@allocated Base.donotdelete(called(k, X, m))) < sizeof(X)
+    end
+end
+
 @testset "a vector read again and again: $name" for (name, spec, plain, args) in (
         ("inner plate", nested_weights, plain_weights, (sin.(1:1000), cos.(1:20) ./ 3, sin.(1:20))),
         ("few rows", scaled_rows, plain_scaled, ([sin(i * j) for i in 1:10, j in 1:1000],

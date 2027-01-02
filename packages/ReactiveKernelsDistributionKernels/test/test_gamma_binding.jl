@@ -45,6 +45,52 @@ end
     end
 end
 
+# The guard as a model writes it for a log coordinate, and the same cell without a branch.
+@kernel guarded_gamma(xs, a, c) = begin
+    cells = plate(xs, a, c) do x, ai, ci
+        ci > -Inf ? DKS.gamma(shape = ai, log_rate = ci).logpdf(x) : -Inf
+    end
+    total = sum(cells)
+end
+@kernel selected_gamma(xs, a, c) = begin
+    cells = plate(xs, a, c) do x, ai, ci
+        ifelse(ci > -Inf, DKS.gamma(shape = ai, log_rate = ci).logpdf(x), -Inf)
+    end
+    total = sum(cells)
+end
+# LLVM computes the discarded arm anyway, and at `c = -Inf` its slope in the shape is infinite.
+# Registered Enzyme (0.13.245) reverses that as 0 * Inf = NaN, also for a plain Julia loop.
+# Enzyme's dogfood line has the repairs, and RK does not route around a backend defect
+# (CONTRIBUTING.md, "Derivative authority"). Without them that one NaN is recorded as broken.
+const GUARD_REPAIRS = (:select_nonfinite_products, :conditional_use_adjoints)
+const guard_repaired = isdefined(Enzyme, :has_dogfood_repair) &&
+    all(Enzyme.has_dogfood_repair, GUARD_REPAIRS)
+@testset "Gamma cells behind a guard have no slope where it is false" begin
+    # At `c = -Inf` every cell is the constant `-Inf`. The slope in the shape was once NaN there.
+    xs = [0.4, 1.1, 2.3]
+    backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    for kernel in (guarded_gamma, selected_gamma), simplify in (true, false)
+        k = prepare(kernel; have = (:xs, :a, :c), want = :total, simplify)
+        prepared = prepare_ad(k, backend, xs, 2.0, 0.2; active = (:xs, :a, :c))
+        value, slopes = ad_value_and_gradient(prepared, xs, 2.0, -Inf)
+        @test value == -Inf
+        @test all(iszero, slopes[1])
+        if iszero(slopes[2]) || guard_repaired
+            @test iszero(slopes[2])
+        else
+            @test_broken iszero(slopes[2])
+        end
+        @test iszero(slopes[3])
+        for c in (0.2, -3.0)
+            value, slopes = ad_value_and_gradient(prepared, xs, 2.0, c)
+            @test value ≈ sum(Distributions.logpdf.(Distributions.Gamma(2.0, exp(-c)), xs)) rtol=1e-13
+            @test slopes[1] ≈ 1 ./ xs .- exp(c) rtol=1e-12
+            @test slopes[2] ≈ sum(log, xs) + 3 * (c - SpecialFunctions.digamma(2.0)) rtol=1e-12
+            @test slopes[3] ≈ 6 - exp(c) * sum(xs) rtol=1e-12
+        end
+    end
+end
+
 @testset "Gamma's formula beyond a representable rate differentiates as its text" begin
     # The formula's partials are stated in its graph. At an ordinary point
     # they are what the backend's ordinary reverse pass reads off the text.

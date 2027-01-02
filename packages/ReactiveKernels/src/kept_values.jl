@@ -150,7 +150,7 @@ end
     kept.result = isdefined(kept, :result) ? _kept_store(kept.result, result) : _kept_copy(result)
 end
 
-# The step for a call of `child`, or `nothing`: the call then stays as it is.
+# A call of `child` in the enclosing program, with a step if it needs storage.
 function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild, rawargs)
     decomposed = _decompose_arguments(ctx, rawargs)
     decomposed === nothing && return nothing
@@ -162,10 +162,12 @@ function _decompose_child(ctx::_FusedDecomposition, child::_KernelPreparedChild,
     plan = child.kernel.plan
     length(plan.have) == length(types) && _nonallocating_plan_supported(plan) || return nothing
     kernel = _as_inner_program(_prepare_nonallocating, plan, ctx.cache_apply)
-    # Its results are the child's own. A program whose types differ there, or
-    # that keeps nothing, has no use.
+    # Its results are the child's own. A program whose types differ there has no use.
     _static_type(kernel, types...) === R || return nothing
-    all(isnothing, getfield(kernel, :caches)) && isbitstype(R) && return nothing
+    # Even when the child keeps nothing, the loop collecting its results
+    # can keep its array. Leave the original call in that loop.
+    all(isnothing, getfield(kernel, :caches)) && isbitstype(R) &&
+        return (Expr(:call, QuoteNode(child), args...), R)
     # A result that is an argument is that same array for the caller.
     _nonalloc_results_owned(kernel, types, R) || return nothing
     S = _static_type(_ad_shape, Tuple{types...})
@@ -259,8 +261,9 @@ _collection_iterator(T) = T isa DataType && isconcretetype(T) &&
 # loop per iterator, the first innermost, whose body stores its entry. The entry
 # of a first translation gives the list its type. `nothing`, with no step left
 # behind, for a filter, nested `for`s, a destructured loop variable other than
-# `(i, x)` of an `enumerate`, a body that assigns a name of the program, or a value
-# outside the grammar. `stacked` states that only `stack` reads the list.
+# `(i, x)` of an `enumerate`, a body that assigns a name of the program that has a value,
+# an iterator that assigns one, or a value outside the grammar. `stacked` states that only
+# `stack` reads the list.
 function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = false)
     node = _comprehension_syntax(ctx, node)
     node === nothing && return nothing
@@ -275,8 +278,14 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
     lines = _nonalloc_straight_line(first(generator.args))
     lines === nothing && return nothing
     statements, value = lines
-    any(name -> haskey(ctx.argmap, name),
-        _body_assigned_anywhere!(Set{Symbol}(), Expr(:block, statements...))) && return nothing
+    isempty(_body_assigned!(Symbol[], node)) || return nothing
+    # A name of the program that the entry assigns. One that has no value there can be a
+    # name of the entry, if this reads only what it has set itself (`_unset_names!`).
+    entries = Expr(:block, statements..., value)
+    set = filter!(name -> haskey(ctx.argmap, name) && !_symbol_in(name, variables),
+                  _body_set_names!(Set{Symbol}(), entries))
+    isempty(set) || all(name -> _name_unset(ctx, name) && (_body_sets_first(entries.args, name) ||
+                                name in _body_arm_names(entries)), set) || return nothing
     element = nothing
     if node.head === :typed_comprehension
         element = _update_callee(ctx.mod, first(node.args), ctx.argmap)
@@ -296,7 +305,7 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
         end
         ex
     end
-    outer = _FusedDecomposition(ctx.mod, _collection_operands(ctx, node)..., ctx.stmts, ctx.ops,
+    outer = _FusedDecomposition(ctx.mod, _collection_operands(ctx, node, set)..., ctx.stmts, ctx.ops,
                                 ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active)
     probe = Expr(:call, own(:_entry_type), entry)
     typed = _body_code(outer, Any[before..., loops(probe)], nothing, Dict{Symbol,Any}())
@@ -328,9 +337,9 @@ function _collection_spec(ctx::_FusedDecomposition, spec)
     (variable.args[2], variable.args[1], source.args[2])
 end
 
-# The names of the program a comprehension mentions, with their types.
-function _collection_operands(ctx::_FusedDecomposition, node)
-    names = filter(name -> haskey(ctx.argmap, name), _nonalloc_mentions!(Set{Symbol}(), node))
+# The names of the program a comprehension reads, with their types, but for its `own`.
+function _collection_operands(ctx::_FusedDecomposition, node, own)
+    names = filter(name -> haskey(ctx.argmap, name) && !(name in own), _body_free_names!(Set{Symbol}(), node))
     Dict{Symbol,Any}(name => ctx.argmap[name] for name in names),
     Dict{Symbol,Any}(name => get(ctx.argtypes, name, Any) for name in names)
 end

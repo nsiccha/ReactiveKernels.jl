@@ -2,16 +2,16 @@
 # had no derivative, but the number can be put together from them again.
 
 # These read the bits of a number.
-const READS_BITS = Set{Any}(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
+const READS_BITS = identity_table(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
 # Julia's own code differs between versions. It is read only on those on which the cases
 # in `test/calls.jl` have passed: 1.10 in every run of the tests, the others by hand on
 # this file alone, last on 1.11.9, 1.12.7 and 1.13.5. Run them there after a change.
 # Elsewhere every answer but that for a shape is that bits may be handed out.
 const CHECKED_VERSIONS = ((1, 10), (1, 11), (1, 12), (1, 13))
 const CAN_READ_CODE = (VERSION.major, VERSION.minor) in CHECKED_VERSIONS && isempty(VERSION.prerelease)
-known_names(mod, names) = Set{Any}(getglobal(mod, n) for n in names if isdefined(mod, n))
+known_names(mod, names) = identity_table(getglobal(mod, n) for n in names if isdefined(mod, n))
 # These read only the shape of Julia's own arrays, by their definition and on every version.
-const SHAPES = Set{Any}(Any[length, size, axes, eachindex, firstindex, lastindex, ndims])
+const SHAPES = identity_table(Any[length, size, axes, eachindex, firstindex, lastindex, ndims])
 # These hand on the bits of a number, or a way to them, where a function writes them.
 const WAYS_TO_BITS = union(READS_BITS, Any[Base.decompose, hash, objectid, bitstring, unsafe_load, unsafe_wrap,
     unsafe_copyto!, pointer, pointer_from_objref, Base.unsafe_convert, Base.llvmcall])
@@ -22,7 +22,7 @@ const WHOLE = Union{Nothing,Symbol,AbstractString,AbstractChar,Type,Function,Int
 # These give what is there already.
 const ONLY_PICKS = union(SHAPES, Any[getindex, getfield, tuple])
 # These look at a value, or at what it holds, and do not call it.
-const ONLY_LOOKS = Set{Any}(Any[getproperty, getfield, typeof, typeassert, isa, ===, isdefined, nfields, fieldtype, Core.apply_type])
+const ONLY_LOOKS = identity_table(Any[getproperty, getfield, typeof, typeassert, isa, ===, isdefined, nfields, fieldtype, Core.apply_type])
 # These write into something that can be read later.
 const STORES = known_names(Core, (:arrayset, :setfield!, :memoryrefset!))
 union!(STORES, known_names(Core.Intrinsics, (:pointerset,)))
@@ -251,8 +251,13 @@ Whether `T` names a type of the author's, also inside of a type that is itself t
 `Tuple{Mine}` is in `convert(Tuple{Mine}, xs)`: Julia's code makes a `Mine` there.
 """
 of_the_author_inside(T) = any(named_in(T, Any[], true)) do N
-    of_the_author(N) || N isa DataType && N <: Type && any(of_the_author_inside, N.parameters)
+    of_the_author(N) || Base.isType(N) && of_the_author_inside(named_type(N))
 end
+"""
+Whether `T` is one of `types`. On Julia 1.14.0-rc2 `T in types` fails for a type that leaves a parameter open
+and is no `DataType`, such as `Type{A{W}}`, `Union{A{W},Int}` or the `A{W}` of an `A{W,T}`.
+"""
+is_among(T, types) = any(X -> X == T, types)
 """
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
 a closure names in its type what it holds.
@@ -264,7 +269,7 @@ function named_in(T, found = Any[], fields = false)
     T isa Core.TypeofVararg && return named_in(isdefined(T, :T) ? T.T : Any, found, fields)
     # No value has the type `Union{}`, which stands in the type of empty keywords, and it is below
     # every other type: asked whether it may be a function, it would say yes.
-    T isa Type && T !== Union{} && !(T in found) || return found
+    T isa Type && T !== Union{} && !is_among(T, found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
     # `Union{A{T},B{T}} where T`
@@ -282,9 +287,18 @@ of_julia(m::Module) = Base.moduleroot(m) in (Base, Core, THE_COMPILER)
 "Whether nothing is left of a function but a value that the compiler has found, as Julia writes it from 1.11 on."
 is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa Core.ReturnNode &&
     !(isdefined(only(code.code), :val) && only(code.code).val isa Union{Core.SSAValue,Core.Argument,Core.SlotNumber})
+"""
+Whether `T` has parameters of its own, which a `Union`, a `UnionAll` and a `TypeVar` do not. Up to Julia 1.13 that is every `DataType`. From 1.14 on
+the types of types are none: `Type{Int}` is a `TypeEq`, and `Core.Typeof(Int)` a `Core.TypeEgal`. `Base.isType` is true for both.
+"""
+has_parameters(T) = T isa DataType || Base.isType(T)
+"The type that the type `T` of a type names, as `Int` of `Type{Int}`. The `parameters` of such a type are deprecated from Julia 1.14 on."
+named_type(T) = isdefined(Base, :type_parameter) ? Base.type_parameter(T) : only(T.parameters)
+"The parameters of a type that `has_parameters`."
+parameters_of(T) = Base.isType(T) ? Core.svec(named_type(T)) : T.parameters
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
 function of_the_author(T)
-    T isa DataType && T <: Type && length(T.parameters) == 1 && (T = only(T.parameters))
+    Base.isType(T) && (T = named_type(T))
     # One of two, as in `(c ? f : g)(x)`: the compiler takes such a call apart, so the bits' way does not stop at it.
     T isa Union && return any(of_the_author, Base.uniontypes(T))
     T = Base.unwrap_unionall(T)
@@ -348,7 +362,7 @@ function bits_leave(sig, known, seen, handed)
             f = value_of(s.args[1])
             # From Julia 1.11 on an array has a field with the pointer to its entries.
             f === Core.getfield && value_of(s.args[3]) === :ptr_or_offset && return holds_floats(type_of(s.args[2]))
-            x = f === Core.bitcast ? s.args[3] : f in (Core.Intrinsics.add_ptr, Core.Intrinsics.sub_ptr) ? s.args[2] : return false
+            x = f === Core.bitcast ? s.args[3] : is_one_of(f, (Core.Intrinsics.add_ptr, Core.Intrinsics.sub_ptr)) ? s.args[2] : return false
         end
     end
     # The steps whose value is made of bits.

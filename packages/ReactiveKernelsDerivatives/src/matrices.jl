@@ -46,6 +46,49 @@ function diagonal_sum(A)
     end
     total
 end
+# What Julia's `sum(identity, D)` gives, bit for bit, from the entries that `D` stores. Julia walks the whole matrix column by
+# column and adds one entry after the other. What is not stored is a zero, which changes a total only where that is `-0.0`.
+# The first zero makes it `0.0`, and no later entry makes it `-0.0` again. The `L` of a factorization is held as the other triangle, turned.
+stores_its_entries(T) = T <: Triangle{<:Base.IEEEFloat} ? is_julias_storage(fieldtype(T, :data)) :
+    T <: Diagonal{<:Base.IEEEFloat} && is_julias_storage(fieldtype(T, :diag))
+"Whether an `M` is an `Array`, or one that Julia reads in another way: a part of it, turned, in another shape, or one half for both."
+is_julias_storage(M) = M <: Array || M <: Union{SubArray,Base.ReshapedArray,Transpose,Adjoint} && is_julias_storage(fieldtype(M, :parent)) ||
+    M <: Union{Symmetric,Hermitian} && is_julias_storage(fieldtype(M, :data))
+function stored_sum(L::LowerTriangular)
+    A, n = L.data, size(L.data, 1)
+    n == 0 && return zero(eltype(A))
+    total = A[1, 1]
+    for i in 2:n
+        total += A[i, 1]
+    end
+    n == 1 || (total += zero(total))
+    for j in 2:n, i in j:n
+        total += A[i, j]
+    end
+    total
+end
+function stored_sum(U::UpperTriangular)
+    A, n = U.data, size(U.data, 1)
+    n == 0 && return zero(eltype(A))
+    total = A[1, 1]
+    n == 1 || (total += zero(total))
+    for j in 2:n, i in 1:j
+        total += A[i, j]
+    end
+    total
+end
+function stored_sum(D::Diagonal)
+    d = D.diag
+    isempty(d) && return zero(eltype(d))
+    total = d[1]
+    length(d) == 1 || (total += zero(total))
+    for i in 2:length(d)
+        total += d[i]
+    end
+    total
+end
+# The versions of Julia on which the two were compared, 1.14 as a beta. `test/triangle_sums.jl` compares them wherever it runs.
+const ADDS_IN_THIS_ORDER = v"1.10" <= VERSION < v"1.15-"
 # `A` with the check that `cholesky(A)` makes of a matrix not marked as symmetric.
 checked_symmetric(A) = LinearAlgebra.ishermitian(A) ? A : throw(LinearAlgebra.PosDefException(-1))
 # `cholesky(Diagonal(d))` in steps that have a reverse and need no matrix: `d` with the check that Julia
@@ -154,6 +197,14 @@ add_outer!(out::Matrix{T}, s, u::StridedVector{T}, v::StridedVector{T}) where {T
     BLAS.ger!(T(s), u, v, out)
 add_outer!(out::Matrix{T}, s, u::StridedMatrix{T}, v::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
     BLAS.gemm!('N', 'T', T(s), u, v, one(T), out)
+# What the printers read for the methods that call BLAS. For `s == 0`, `ger!` leaves `out` as it is, also
+# beside an infinite entry, and `gemm!` does not.
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedVector{T},StridedVector{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= ifelse.(iszero(s), zero(eltype(out)), s .* u .* transpose(v)); out), @__MODULE__)
+printed_as(::typeof(add_outer!), ::Type{<:Tuple{Matrix{T},Any,StridedMatrix{T},StridedMatrix{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :s, :u, :v),
+        :(out .+= s .* (u * transpose(v)); out), @__MODULE__)
 function add_lower_outer!(out, s, u, v)
     for j in 1:size(out, 2)
         add_column!(out, s, u, v, j:size(out, 1), j)
@@ -200,6 +251,9 @@ function add_symmetric_outer!(out::Matrix{T}, uplo, s, u::StridedVecOrMat{T}, v:
     end
     out
 end
+printed_as(::typeof(add_symmetric_outer!), ::Type{<:Tuple{Matrix{T},Any,Any,StridedVecOrMat{T},StridedVecOrMat{T}}}) where {T<:LinearAlgebra.BlasReal} =
+    ReactiveKernels.TraceableSource((:out, :uplo, :s, :u, :v),
+        :(add_folded!(out, u * transpose(v), uplo, s)), @__MODULE__)
 
 # The same for `s * x * x'`.
 function add_symmetric_square!(out, uplo, s, x)
@@ -338,7 +392,7 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
+    from_lower, checked_symmetric, diagonal, dense, stored_sum, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
     many_columns, squares_solved, checked_positive, checked_nonzero, factored_diagonal, checked_rows])
 # These give arrays of their own, so what they read may be written into afterwards.
 append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, lower_part, upper_part,
@@ -353,14 +407,32 @@ append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, sol
 "The step for a call that is written in another way than its author wrote it, or `nothing`."
 matrix_call!(b::Builder, f, args) = nothing
 
-# These read a triangle as the plain matrix with its entries, which gets a buffer.
+"""
+The step for `sum(identity, x)` of a triangle or a diagonal matrix `x`, which for a triangle is `sum(x)` too, or `nothing` where
+Julia's own call has to stay: for other numbers, such as `BigFloat`, whose sum Julia writes in another way, for storage that
+`is_julias_storage` does not know, on a version of Julia whose order has not been compared, and where Julia may run a method of the author's on the way.
+"""
+function sum_of_stored!(b::Builder, x)
+    T, id = atom_type(b, x), typeof(identity)
+    ADDS_IN_THIS_ORDER && is_active(b, x) && stores_its_entries(T) || return nothing
+    E = eltype(T)
+    own_fold(b, sum, id, x) === nothing && !has_an_own_way(b, sum, id, Any[T]) && !runs_an_own_method(b, identity, Any[E]) &&
+        !runs_an_own_method(b, Base.add_sum, Any[E, E]) || return nothing
+    write!(b, stored_sum, x)
+end
+# A triangle and a plain matrix with the same entries can sum in a different order. Keep the order of the sum Julia wrote.
 function matrix_call!(b::Builder, ::typeof(sum), args)
     length(args) == 1 && is_active(b, only(args)) || return nothing
     x = only(args)
-    keeps_zeros(atom_type(b, x)) && return write_instead!(b, sum, write!(b, dense, x))
+    T = atom_type(b, x)
+    # LinearAlgebra sums the stored vector for sum(D), but walks the matrix for sum(identity, D).
+    T <: Diagonal && runs_an_own_reduction(b, sum, fieldtype(T, :diag)) &&
+        refuse("`sum` of a diagonal runs a method of yours for its vector")
+    stored = T <: Diagonal ? nothing : sum_of_stored!(b, x)
+    stored === nothing || return stored
     # The sum of `v'` is that of `v`, which Julia also takes of no numbers at all.
-    row = atom_type(b, x) <: RowVector ? get(b.definitions, x, nothing) : nothing
-    row isa Statement && row.f in (adjoint, transpose) ? write_instead!(b, sum, only(row.args)) : nothing
+    row = T <: RowVector ? get(b.definitions, x, nothing) : nothing
+    row isa Statement && is_one_of(row.f, (adjoint, transpose)) ? write_instead!(b, sum, only(row.args)) : nothing
 end
 function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
     T = atom_type(b, args[1])
@@ -405,7 +477,7 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     length(args) == 2 && any(a -> is_active(b, a) || is_unit(b, a), args) || return nothing
     row = get(b.definitions, args[1], nothing)
     # `x' * A` is `(A' * x)'`.
-    if row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
+    if row isa Statement && atom_type(b, args[1]) <: RowVector && is_one_of(row.f, (adjoint, transpose)) &&
             atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector)
         A, x = args[2], only(row.args)
         refuse_an_own_method(b, *, Any[Base.promote_op(row.f, atom_type(b, A)), atom_type(b, x)])
@@ -559,7 +631,7 @@ dotted!(b::Builder, f, args...) = call!(b, f, GlobalRef(Base, nameof(f)), Any[ar
 # The entries of the diagonal where `A` is a `Diagonal`, also inside `Symmetric` or `Hermitian` or transposed, or `nothing`.
 function diagonal_below(b::Builder, A)
     s = get(b.definitions, A, nothing)
-    s isa Statement && !s.dotted && s.f in (Symmetric, Hermitian, from_lower, adjoint, transpose) && return diagonal_below(b, first(s.args))
+    s isa Statement && !s.dotted && is_one_of(s.f, (Symmetric, Hermitian, from_lower, adjoint, transpose)) && return diagonal_below(b, first(s.args))
     atom_type(b, A) <: Diagonal{<:LinearAlgebra.BlasReal} || return nothing
     s isa Statement && !s.dotted && s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
     is_active(b, A) ? nothing : write!(b, getproperty, A, QuoteNode(:diag))
@@ -611,10 +683,10 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
         s = get(b.definitions, A, nothing)
         s isa Statement && !s.dotted || break
         s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
-        if s.f in (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint) &&
+        if is_one_of(s.f, (LowerTriangular, UpperTriangular, Symmetric, Hermitian, from_lower, transpose, adjoint)) &&
                 atom_type(b, first(s.args)) <: (s.f in (adjoint, Hermitian) ? AbstractMatrix{<:Real} : AbstractMatrix)
             A = first(s.args)
-        elseif s.f in (lower_factor, upper_factor)
+        elseif is_one_of(s.f, (lower_factor, upper_factor))
             A = write!(b, stored_factor, only(s.args))
         else
             break
@@ -670,7 +742,7 @@ function triangle_held(b::Builder, C)
     w === nothing ? refuse("`.L` or `.U` of a factorization of a symmetric matrix that is not written as ",
         "`cholesky(Symmetric(A))` or `cholesky(Symmetric(A, :L))`") : triangle_of(w)
 end
-is_symmetric_view(s) = s isa Statement && s.f in (Symmetric, Hermitian, from_lower)
+is_symmetric_view(s) = s isa Statement && is_one_of(s.f, (Symmetric, Hermitian, from_lower))
 triangle_of(s::Statement) = s.f === from_lower ? :L : length(s.args) == 1 ? :U : s.args[2] isa QuoteNode ? s.args[2].value :
     refuse("`", nameof(s.f), "` with a triangle that is not written as `:U` or `:L`")
 
@@ -746,9 +818,9 @@ function give_outer!(w::Sweep, x, s, u, v)
     u, v = (is_structured(atom_type(w.b, a)) ? write!(w.b, dense, a) : a for a in (u, v))
     d = get(w.b.definitions, x, nothing)
     if d isa Statement && !d.dotted
-        d.f in (transpose, adjoint) && return give_outer!(w, only(d.args), s, v, u)
-        d.f in (LowerTriangular, lower_factor) && return give_update!(w, only(d.args), add_lower_outer!, s, u, v)
-        d.f in (UpperTriangular, upper_factor) && return give_update!(w, only(d.args), add_upper_outer!, s, u, v)
+        is_one_of(d.f, (transpose, adjoint)) && return give_outer!(w, only(d.args), s, v, u)
+        is_one_of(d.f, (LowerTriangular, lower_factor)) && return give_update!(w, only(d.args), add_lower_outer!, s, u, v)
+        is_one_of(d.f, (UpperTriangular, upper_factor)) && return give_update!(w, only(d.args), add_upper_outer!, s, u, v)
         is_symmetric_view(d) &&
             return give_update!(w, first(d.args), add_symmetric_outer!, QuoteNode(triangle_of(d)), s, u, v)
         d.f === Diagonal &&
@@ -763,7 +835,7 @@ function give_outer_factors!(w::Sweep, s::Statement, c)
     b = w.b
     x, row = s.args
     d = get(b.definitions, row, nothing)
-    d isa Statement && d.f in (adjoint, transpose) || refuse("a vector times a ", atom_type(b, row))
+    d isa Statement && is_one_of(d.f, (adjoint, transpose)) || refuse("a vector times a ", atom_type(b, row))
     y, C = only(d.args), with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, write!(b, *, C, y))
     is_active(b, y) && give!(w, y, write!(b, transposed_times, C, x))
@@ -793,7 +865,7 @@ function array_rule!(w::Sweep, ::typeof(scaled_unit), s::Statement, c)
     give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
 array_rule!(w::Sweep, ::typeof(tr), s::Statement, c) = give_update!(w, only(s.args), add_to_diagonal!, c)
-array_rule!(w::Sweep, ::typeof(dense), s::Statement, c) = give!(w, only(s.args), c)
+array_rule!(w::Sweep, ::Union{typeof(dense),typeof(stored_sum)}, s::Statement, c) = give!(w, only(s.args), c)
 
 array_rule!(w::Sweep, ::Union{Type{LowerTriangular},typeof(lower_part)}, s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
 array_rule!(w::Sweep, ::Union{Type{UpperTriangular},typeof(upper_part)}, s::Statement, c) = give_update!(w, only(s.args), add_upper!, c)
@@ -816,7 +888,7 @@ array_rule!(w::Sweep, ::typeof(stored_factor), s::Statement, c) =
 function array_rule!(w::Sweep, ::typeof(diagonal), s::Statement, c)
     b, A = w.b, only(s.args)
     d = get(b.definitions, A, nothing)
-    d isa Statement && d.f in (stored_factor, stored_triangle) || return give_update!(w, A, add_to_diagonal!, c)
+    d isa Statement && is_one_of(d.f, (stored_factor, stored_triangle)) || return give_update!(w, A, add_to_diagonal!, c)
     k = over_entries_of(b, c, s.name)
     k === nothing ? give_update!(w, only(d.args), add_to_diagonal!, c) : give_log_diagonal!(w, only(d.args), k, A)
 end
@@ -835,13 +907,13 @@ function give_log_diagonal!(w::Sweep, X, k, F)
     through = Update(GlobalRef(@__MODULE__, :add_inverse_diagonal!)), Any[k, F]
     give_entry!(w, X, is_factor(w.b, X) ? FactorUpdate(through, (:inverse, k, nothing)) : first(through), last(through))
 end
-is_factor(b::Builder, X) = (s = get(b.definitions, X, nothing); s isa Statement && s.f in (cholesky, ReactiveKernels.rk_cholesky_lower))
+is_factor(b::Builder, X) = (s = get(b.definitions, X, nothing); s isa Statement && is_one_of(s.f, (cholesky, ReactiveKernels.rk_cholesky_lower)))
 # The factorization whose lower factor is `L`, or `nothing`.
 function factor_below(b::Builder, L)
     atom_type(b, L) <: LowerTriangular || return nothing
     while !is_factor(b, L)
         s = get(b.definitions, L, nothing)
-        s isa Statement && s.f in (transpose, adjoint, upper_factor, lower_factor) || return nothing
+        s isa Statement && is_one_of(s.f, (transpose, adjoint, upper_factor, lower_factor)) || return nothing
         L = only(s.args)
     end
     L
@@ -965,7 +1037,7 @@ function by_row_sums(w::Sweep, y)
     b = w.b
     is_active(b, y) || return true
     s = get(b.definitions, y, nothing)
-    length(get(w.whole, y, ())) < 2 && !haskey(w.entries, y) && s isa Statement && s.dotted && s.f in (+, -) &&
+    length(get(w.whole, y, ())) < 2 && !haskey(w.entries, y) && s isa Statement && s.dotted && is_one_of(s.f, (+, -)) &&
         all(a -> !is_active(b, a) || b.types[a] <: AbstractVector, s.args)
 end
 # The sums over the rows of a multiple of `U \ z` are the same multiple of `U \ (those of z)`:

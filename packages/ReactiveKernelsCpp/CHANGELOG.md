@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.1.40
+
+- The R and JavaScript functions from `cpp_r_bindings` and `cpp_wasm_bindings` evaluate the C++ entry
+  once per call. They evaluated it twice at the first call and three times whenever a result was
+  larger than the one before. Write the C++ and the bindings again and compile both to get this.
+  New JavaScript also works with a module that is already compiled: it then allocates the largest
+  sizes so far, so only the first call and results larger than all earlier ones cost more than one
+  evaluation.
+- A portable C++ entry `name` with a vector, matrix or nested result has two more functions for a caller
+  that does not know the sizes: `name_hold` evaluates the entry, writes the sizes and keeps the
+  result in the workspace, and `name_take` copies it into buffers of these sizes. The existing functions
+  behave as before. Bindings refuse two entries whose generated names collide, such as `f` and
+  `f_hold`.
+
+## 0.1.39
+
+- `cpp_source` translates a read, after a `while true` loop, of a local that only the loop's body
+  assigns, as Julia allows where `local part` stands before the loop. Such a loop runs at least one
+  round, so the local has a value when every path to a `break` assigns it. Before, the export stopped
+  with "read before assignment". It still stops where a `break` can come before the assignment. The
+  `KernelSpec` of a procedure with `peeled_repeat(...; captured, positive = :any)` prints this form.
+
+## 0.1.38
+
+- **Fixed, wrong value without an error:** `cpp_source` computes the operands of a chain such as `a < b < c`
+  in the order of the Julia that runs. It matters where an operand gives a name another value. From Julia 1.14
+  on, `a` comes before `b`: with `k = 1`, `(k = 2k; k) < (k += 3; k) < 9` compares 2 with 5. Before 1.14, `b` comes
+  first, and a `b` that is a name is read again for the second comparison: in `0 < k < (k = 50; 3) < 9`, 50 is
+  compared with 3. The C++ had read such a name once.
+
+## 0.1.37
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse the names that only the headers of macOS or
+  Windows use, such as `time`, `signal`, `wait` and `itoa`. C++ exported under such a name on Linux
+  did not compile on the other system. They are refused on every system, because a source is often
+  compiled on another one than it was exported on. A kernel exported as `time` or `signal` needs
+  another name from this version on, such as `time_kernel`.
+- `cpp_function` refuses the types, variables and macros among them, such as `timezone`, `DOMAIN`
+  and `HUGE`. It still takes `time`, because a C++ function may share the name of a C function.
+
+## 0.1.36
+
+- **Fixed:** `===` and `!==` of a `Symbol` that the C++ code holds and a literal one, as in
+  `t.mode === :plain` of a named tuple `t`, give Julia's answer. The C++ from `cpp_source` took
+  them as never the same, without an error. This concerned a `Symbol` from a named tuple, a tuple
+  or a vector, and one chosen by a condition. `==` of two `Symbol`s was right. Two such
+  `Symbol`s can now be compared by `===` too. Print the C++ again with `cpp_source` to get the
+  repair.
+- **Fixed:** `==` of a `Symbol` and a string with the same text, as in `t.mode == "plain"`, is
+  false, as in Julia. It was true, without an error.
+- `===` of a computed tuple and a constant one, and of a field that holds `π` and `π`, stops the
+  export with a `CppEmissionError`. Both were false without an error, where Julia can give true.
+
+## 0.1.35
+
+- On Julia 1.14, `cpp_source` follows the stricter rule that Julia has there for `A[...] = B`: a `B` with
+  two or more axes must have the extents of the slice in the same order, apart from last axes of
+  extent 1. Julia 1.14 raises a `DimensionMismatch` for a 1 × 6 matrix stored into a 2 × 3 slice, and
+  the C++ returns status 1 or throws. Before, it filled the slice. On earlier versions nothing changes.
+
+## 0.1.34
+
+- `cpp_data_split` stores each distinct row once when row-wise steps follow a
+  data table, such as `table .- a` or `mask .* table`, as `data_split` of
+  ReactiveKernels 0.2.522 does. The prepared fields of such a matrix `basis`
+  are `basis_compact` and `basis_index` in place of `basis`, so the C records
+  change: regenerate both entries and their bindings together, or pass
+  `compact_rows = false`.
+
 ## 0.1.33
 
 - The C++ from `cpp_source` runs the input checks (`input_check!`) of a kernel that another

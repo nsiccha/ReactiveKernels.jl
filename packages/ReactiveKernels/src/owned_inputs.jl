@@ -92,9 +92,10 @@ function _with_copies(T, copied)
                                        _alike_before(T, i); init = copied(i)))) for i in eachindex(names)]
     Expr(:block, steps..., _with_fields(T, names))
 end
-# The fields before `i` that may be the same array.
-_alike_before(T, i) = (F = fieldtype(T, i); F <: AbstractArray && ismutabletype(F)) ?
-    Int[j for j in 1:i-1 if fieldtype(T, j) === fieldtype(T, i)] : Int[]
+# The fields before `i` that may be the same array. An array of a slot and a view are
+# immutable: `===` says that two of them are the same entries of one storage.
+_alike_before(T, i) = (F = fieldtype(T, i); F <: AbstractArray && (!_holds_no_array(F) || _holds_handle(F))) ?
+    Int[j for j in 1:i-1 if fieldtype(T, j) === F] : Int[]
 # An array on a device may be a number and a size in the host's eyes. It has a
 # method of its own, also within a tuple.
 _holds_handle(@nospecialize(T)) = T isa DataType && isbitstype(T) && !(T <: Number) &&
@@ -1637,7 +1638,7 @@ _gathers(name::Symbol, types::Vector{Any}) = name === :broadcast ? _any_of(_spre
 function _repeat_counted(types, n, splat, names)
     n >= 2 && (splat == 0 || splat > 2) && return true
     # Options that follow can set the count to `nothing` again.
-    :... in names && return false
+    _any_of(name -> name === :..., names) && return false
     for (i, name) in pairs(names)
         name === :inner || name === :outer || continue
         T = types[n + i]
@@ -1714,11 +1715,19 @@ function _found_sources(f)
     for m in _seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val})
         signature = Base.unwrap_unionall(m.sig)
         signature.parameters[2] == Type{typeof(f)} || continue
-        parameters, body, mod = _traceable_form(typeof(f), signature.parameters[3].instance)
-        push!(found, (_push_each!(Any[], parameters), body, mod, (;)))
+        parameters, body, mod, captures... = _traceable_form(typeof(f), signature.parameters[3].instance)
+        push!(found, (_push_each!(Any[], parameters), body, mod, isempty(captures) ? (;) : _told_captures(only(captures))))
     end
     found
 end
+# The values a definition holds. Where the definition's name for a function ends in `!`, the
+# function's own name does not, and no source of it is known, the definition's name says that
+# it writes: it counts as a function that is not known. What Julia's own functions do is known.
+_told_captures(captures::NamedTuple) = NamedTuple{keys(captures)}(Tuple(Any[
+    _told_capture(name, getfield(captures, name)) ? _read_anything : getfield(captures, name) for name in keys(captures)]))
+_told_capture(name::Symbol, @nospecialize(f)) = _writing_name(name) && f isa Function && !_julia_function(f) &&
+    !_writing_name(_nameof(f)) && isempty(_registered_records(_traceable_source, f)) &&
+    isempty(_seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val}))
 # `f(args...)` with every definition made so far, which the running task may not
 # see: a helper can be defined in the call that prepares its kernel. The endpoint
 # of an object's value is compiled in a generator (`_kernel_object_value_body`),

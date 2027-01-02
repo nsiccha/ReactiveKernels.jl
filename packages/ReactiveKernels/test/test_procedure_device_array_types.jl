@@ -3,7 +3,7 @@ module ProcedureDeviceArrayTypeTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
-using LinearAlgebra: Symmetric
+using LinearAlgebra: Symmetric, ldiv!, lmul!, mul!, transpose!
 using SparseArrays: sparse
 using Test
 
@@ -248,6 +248,8 @@ const ticks = Ref(0)
 const captured_ticks, tick_closure = let n = Ref(0)
     n, x -> (n[] += 1; x)
 end
+global_ticks::Int = 0
+@noinline tick_global(x) = (global global_ticks += 1; x)
 @kernel counted(q::V) = begin
     global_count::Float64 = begin
         z = tick_once(2.0) .* q
@@ -257,9 +259,20 @@ end
         z = tick_closure(2.0) .* q
         children[3][](z)
     end
+    assigned_count::Float64 = begin
+        z = tick_global(2.0) .* q
+        isvec(z) ? sum(z) : -1.0
+    end
 end
 
 @testset "A step that keeps state runs once per item in either order" begin
+    # A global that the function assigns to.
+    p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
+        body = [Call(:out, KernelCallee(counted; want = :assigned_count), (:q,))])
+    one, before = prepare_nonallocating(p), global_ticks
+    for i in 1:2
+        @test one(Q[:, 1]) == 10.0 && global_ticks == before + i
+    end
     for (want, count) in ((:global_count, ticks), (:closure_count, captured_ticks))
         p = Procedure(:state; inputs = [:q => V], outputs = (:out,), types = (; out = Float64),
             body = [Call(:out, KernelCallee(counted; want), (:q,))])
@@ -389,6 +402,109 @@ end
     ticks[] += 1
     y
 end
+# These write to nothing but what they make, in Julia's lowered code also a `Core.Box` for `s`.
+function chosen_entries(x, k)
+    if k == 1
+        s = 2.0
+    else
+        throw(ArgumentError("no such case"))
+    end
+    y = zeros(2)
+    for j in 1:2
+        y[j] = sum([v * s * j for v in x])
+    end
+    y
+end
+function stacked_entries(x::Vector{T}, n) where {T}
+    w = [T(2) * v for v in x]
+    @inbounds for k in 1:n
+        w[k] += k
+    end
+    y = stack([v, v * n] for v in w)
+    y[1, 1] = sum([begin z = zeros(T, 2); z[1] = v; sum(z) end for v in w])
+    y .*= 2
+    y
+end
+# Dotted arithmetic makes a new array, and `reshape` and `vec` give its entries another shape.
+function dotted_entries(x)
+    r = 2 .* x
+    y::Matrix{Float64} = reshape(r, 1, length(r))
+    r[1] = 0.0
+    y[2] = 5.0
+    r
+end
+function dotted_columns(x)
+    total = 0.0
+    for k in 1:3
+        A = k .* [x x] .+ 1
+        y::Vector{Float64} = vec(A)
+        A[1] = 0.0
+        total += y[1]
+    end
+    total
+end
+# The mark gives the dotted calls of a function other names.
+@traceable marked_entries(x) = (y::V = x .* 2; z = vec(y .+ 1); y[1] = 7.0; z[1] = y[2]; z)
+@traceable marked_identity(x) = (y::V = identity.(Ref(x)); y[1] = 7.0; y)
+# Any other dotted call can give back what a `Ref` holds, and a `reshape` the entries of the argument.
+dotted_identity(x) = (y = identity.(Ref(x)); y[1] = Float64(2); y)
+dotted_product(x) = (y = (*).(Ref(x)); y[1] = Float64(2); y)
+dotted_row(rows) = (r = getindex.(Ref(rows), 1); r[1] = Float64(0); r)
+dotted_larger(a, b) = (r = max.(Ref(a), Ref(b)); r[1] = Float64(0); r)
+dotted_bounded(a, b) = (r::V = clamp.(Ref(a), 0, Ref(b)); r[1] = 0.0; r)
+dotted_exp(x) = (r = exp.(x); r[1] = Float64(0); r)
+# These never give back an array, or not beside a number.
+dotted_square(x) = (r::V = x .^ 2; r[1] = 0.0; r)
+dotted_power(x, p) = (r::V = x .^ p; r[1] = 0.0; r)
+dotted_positive(x) = (r::V = max.(x, 0.0); r[1] = 1.0; r)
+dotted_clamped(x) = (r::V = clamp.(x, 0.0, 1.0); r[1] = 1.0; r)
+dotted_inverse(x) = (r::V = inv.(x); r[1] = 0.0; r)
+dotted_negative(x) = (r::V = .-x; r[1] = 0.0; r)
+transposed(A) = (B = zeros(Float64, 2, 2); transpose!(B, A); B)
+reshaped_argument(x) = (y = reshape(x, 1, :); y[1] = Float64(2); y)
+vec_of_argument(x) = (y = vec(x); y[1] = Float64(2); y)
+# `mul!` writes to its first argument alone. `lmul!` and `ldiv!` of two write to the second one.
+multiplied(A, x) = (y = zeros(Float64, 2); mul!(y, A, x); y[1] = Float64(3); y)
+scaled_second(D, b) = (W = 2 .* D; W[1, 1] = Float64(3); lmul!(W, b); W)
+solved_second(U, b) = (W = 2 .* U; W[1, 1] = Float64(3); ldiv!(W, b); W)
+# What a helper writes into its argument counts, also where the caller has made that array: the
+# helper can reach more than it is given, here a row by the default of its second argument.
+first_zero!(x) = (y::V = x; y[1] = 0.0; nothing)
+zeroed_entries(x) = (y = [2v for v in x]; first_zero!(y); y)
+zero_row!(ys, z = first(ys)) = (z[1] = Float64(0); nothing)
+zeroed_row(rows) = (y = [r for r in rows]; zero_row!(y); y)
+@generated generated_sum(x) = :(x + 1)
+calls_generated(x) = generated_sum(x)
+# And these to something else: in the function of a comprehension, to the argument or a row of
+# it, to what a function gives back, and to a global. The last one draws.
+counted_inside(x) = (y = [(ticks[] += 1; 2v) for v in x]; y[1] += 1; y)
+counted_deeper(x) = (y = [sum([tick_once(v) for _ in 1:2]) for v in x]; y[1] += 1; y)
+in_argument(x) = (y = zeros(Float64, 2); x .+= 1; y[1] = 1.0; y)
+first_row(rows, n) = (y = zeros(Float64, n); rows[1][1] = 2.0; y[1] = 1.0; y)
+same_array(x) = (y = identity(x); y[1] = Float64(2); y)
+draws(n) = (y = zeros(Float64, n); y[1] = rand(); y)
+# Each way to make a new array, beside a type that the function names.
+const made_new = (x -> (y = zeros(2); y[1] = floor(Int, x[1]); y), x -> (y = ones(2); y[1] = floor(Int, x[1]); y),
+    x -> (y = fill(0.0, 2); y[1] = floor(Int, x[1]); y), x -> (y = similar(x, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = copy(x); y[1] = floor(Int, x[1]); y), x -> (y = Vector{Float64}(undef, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = V(undef, 2); y[1] = floor(Int, x[1]); y), x -> (y = Vector{eltype(x)}(undef, 2); y[1] = floor(Int, x[1]); y),
+    x -> (y = Array{Float64,2}(undef, 2, 1); y[1, 1] = floor(Int, x[1]); y),
+    x -> (y = 2 .* x; y[1] = floor(Int, x[1]); y .+= 1; y))
+function new_of_type(x::Vector{T}) where {T}
+    y = Vector{T}(undef, length(x))
+    y[1] = floor(Int, x[1])
+    y
+end
+# `@traceable` writes a dotted expression with calls of its own.
+@traceable new_by_dots(x) = (y = 2 .* x .+ 1; y[1] = floor(Int, x[1]); y)
+# An entry of a new array can be an old one, and the second of two ways can give the argument.
+# `materialize` gives an array back as it is.
+entry_of_new(x) = (y = fill(x, 2); y[1][1] = floor(Int, x[1]); y)
+entry_of_copy(rows) = (y = copy(rows); y[1][1] = Float64(2); y)
+new_or_given(x) = (y = V(undef, 2); length(x) > 2 && (y = x); y[1] = floor(Int, x[1]); y)
+made_by_argument(make, x) = (y = make(undef, 2); y[1] = floor(Int, x[1]); y)
+beside_global(x) = (y = V(undef, 2); y[1] = floor(Int, x[1]); ticks[] += 1; y)
+given_back(x) = (y = Base.materialize(x); y[1] = floor(Int, x[1]); y)
 const type_query = Core.Typeof
 real_query(x) = type_query(x) === V
 only_vector(x::V) = real_query(x)
@@ -405,6 +521,23 @@ end
     @test writes(supplied_constructor)
     @test writes(separate_declaration)
     @test writes(counted_entries)
+    @test !writes(chosen_entries) && !writes(stacked_entries)
+    @test !writes(dotted_entries) && !writes(dotted_columns) && !writes(marked_entries)
+    @test !writes(multiplied) && !writes(transposed) && !writes(calls_generated)
+    for f in (dotted_exp, dotted_square, dotted_power, dotted_positive, dotted_clamped, dotted_inverse, dotted_negative)
+        @test !writes(f)
+    end
+    for f in (scaled_second, solved_second, zeroed_entries, zeroed_row, marked_identity, dotted_identity, dotted_product,
+        dotted_row, dotted_larger, dotted_bounded, reshaped_argument, vec_of_argument)
+        @test writes(f)
+    end
+    for f in (made_new..., new_of_type, new_by_dots)
+        @test !writes(f)
+    end
+    for f in (counted_inside, counted_deeper, in_argument, first_row, same_array, tick_once, tick_closure, tick_global, draws, () -> rand(),
+        entry_of_new, entry_of_copy, new_or_given, made_by_argument, beside_global, given_back)
+        @test writes(f)
+    end
     @test R._lowered_asks(real_query, IdDict{Any,Any}())
     @test R._lowered_asks(only_vector, IdDict{Any,Any}())
     for (want, expected) in ((:made, 1.0), (:original, -1.0), (:counted, 1.0))

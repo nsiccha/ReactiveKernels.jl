@@ -127,6 +127,52 @@ function _reads_traced(around::_Surroundings, t)
 end
 _traced_bindings(around::_Surroundings) = NamedTuple{Tuple(map(_traced_name, eachindex(around.called)))}(Tuple(around.called))
 
+# Within one preparation, each rewrite has its own vector of callees,
+# shared by its nested scopes. Only transfer the mark to code we emit.
+# Looking up an unused helper or abandoning an attempted rewrite must not
+# change the caller. No mark is kept in a slot or between preparations.
+function _note_collection!(around, ex)
+    parts = get(around.known, _keeps_parts, nothing)
+    parts === nothing && return
+    entry = first(last(ex.args).args)
+    entry isa Number && return
+    # A declared numeric entry cannot select the vector-packing method.
+    # The rewrite still visits the body and every iterator for inner sites.
+    declared = ex.head === :typed_comprehension ? first(ex.args) :
+        Meta.isexpr(entry, :(::), 2) ? last(entry.args) : nothing
+    if declared isa Symbol && around.mod !== nothing && !(declared in around.scope)
+        declared = GlobalRef(around.mod, declared)
+    end
+    if declared isa GlobalRef && isconst(declared.mod, declared.name)
+        declared = _value_named(declared, around.mod)
+    end
+    declared isa Type && declared <: Number && return
+    push!(parts, around.called)
+end
+function _marked_form(around, form)
+    parts = get(around.known, _keeps_parts, nothing)
+    parts !== nothing && around.called in parts && push!(parts, form)
+    form
+end
+
+# Follow only the retained forms, including cached methods, bindings in
+# lifted generators and children with their own translation context.
+function _keeps_parts(root, parts)
+    seen = Base.IdSet{Any}()
+    function keeps(@nospecialize(x))
+        x isa Union{Tuple,NamedTuple} && return any(keeps, x)
+        x in parts && return true
+        x in seen && return false
+        push!(seen, x)
+        x isa _DeviceKernel && x.native in parts && return true
+        x isa _TracedFunction && return any(keeps, x.methods)
+        x isa _TracedMethod && return keeps(x.code)
+        x isa _KernelSource && return keeps(_source_captures(x))
+        keeps(ProceduresDevice.within(x))
+    end
+    keeps(root)
+end
+
 # --- the functions within a function ----------------------------------------------------
 
 # Generated code can have no function in it. Of `v -> v + shift` and of the entry of a
@@ -390,7 +436,8 @@ function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
     if isempty(methods) && _lowered_asks(f, known)
         plain = collect(Base.methods(f))
         signatures = Any[m.sig for m in plain]
-        guarded = Tuple(_plain_array_method(f, m, known) for m in plain)
+        views = get(known, :plain_views, ())
+        guarded = Tuple(_plain_array_method(f, m, known) for m in plain if !(m in views))
         return known[f] = (; julias = false, marked = Any[], taken = _TracedFunction(f, guarded, signatures))
     end
     state(g, julias, code = ()) = (; julias, marked = Any[m.signature for m in _sources_of(g, known).methods], taken = _with_code(g, julias, code, _sources_of(g, known).signatures))
@@ -466,35 +513,39 @@ function _device_source(names, body, mod, signature, given, more, result, call =
     (; names, body, mod, signature, given, more, result, read, call)
 end
 
-# Only a source emitter asks providers. Resolve them before building the arena
-# code: a provider needs the types at a call, which the declaration of even a
-# single-method function such as f(x) need not say. The generated dispatch
+# Only a source emitter asks providers or reads a method's lowered code.
+# Resolve both before building the arena code, with the types at a call,
+# which even a single method such as f(x) need not declare. The generated dispatch
 # below then reads only this preparation's code, never the mutable registry.
 function _device_source_callees(p, externals)
-    empty = Base.@lock _SOURCE_PROVIDERS_LOCK isempty(_SOURCE_PROVIDERS)
-    empty && return ProceduresDevice.device_callees(p; externals)
     ProceduresDevice._device_callees((c, calls) -> _device_source_callee(c, calls, externals), p)
 end
 function _device_source_callee(c::Procedures.Mapped, calls, externals)
-    inner = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
-    Procedures.MappedFunction(_device_source_callee(c.callee, inner, externals), c.mapped)
+    Procedures.MappedFunction(_device_source_callee(c.callee, ProceduresDevice._calls_of_a_slice(c, calls), externals), c.mapped)
 end
 function _device_source_callee(c, calls, externals)
     f = c isa KernelCallee ? c : Procedures.callable(c, externals)
     f isa KernelSpec && (f = KernelCallee(f))
-    f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals)
-    known, seen = IdDict{Any,Any}(), Set{Type}()
+    f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals, calls)
+    known = IdDict{Any,Any}()
+    seen = (calls = Set{Type}(), lowered = Set{Type}(), plain = Set{Type}(), active = Base.IdSet{Any}(),
+        sites = Tuple{Core.CodeInfo,Int}[])
     if f isa Function
         for types in calls
             _device_source_call!(known, seen, typeof(f), types)
         end
+        _left(known) === nothing || return ProceduresDevice.OnJulias(f, _left(known))
     else
         _device_source_kernel!(known, seen, _device_prepared(f), calls)
         known[:calls] = calls
     end
-    _device_binding(f, known)
+    _device_binding(f, _with_called!(known, c))
 end
 function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
+    # Most kernels call only Julia and ReactiveKernels. No method of the
+    # author's can need a different array signature in that case.
+    no_providers = Base.@lock _SOURCE_PROVIDERS_LOCK isempty(_SOURCE_PROVIDERS)
+    no_providers && _found_at(_names_helper, k) === nothing && return
     # The type of a call names a derivative rule, but not the plan of its loops.
     foreach(f -> f isa _MathRule && (_rules_by_type(known)[typeof(f)] = f), k.callables)
     native = _native_generated_function(_compile_as_written(_device_ast(k)))
@@ -504,16 +555,22 @@ function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
         _device_source_calls!(known, seen, signature)
     end
 end
+function _names_helper(ex, value)
+    Meta.isexpr(ex, (:call, :block)) && return false
+    f = ex isa Function ? ex : value(ex)
+    f isa Function && !_ours_or_julias(_module_of(f))
+end
 _rules_by_type(known) = get!(() -> IdDict{Any,Any}(), known, _rules_by_type)
 
 # Read the calls before Julia inlines them. In particular a loop body is
-# visible even when the example input is empty. Follow only code that the
-# arena translator itself can rewrite.
-function _device_source_calls!(known, seen, signature; supplied = false)
+# visible even when the example input is empty. In a method the translator
+# cannot rewrite, check dispatch without requesting any sources.
+function _device_source_calls!(known, seen, signature; supplied = false, plain = false)
     entries = _code_typed_by_type(signature; optimize = false)
-    length(entries) == 1 || return
+    length(entries) == 1 || return false
     code = first(only(entries))
-    code isa Core.CodeInfo || return
+    code isa Core.CodeInfo || return false
+    lowered = false
     for (i, stmt) in pairs(code.code)
         ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
         Meta.isexpr(ex, :call) || continue
@@ -521,18 +578,121 @@ function _device_source_calls!(known, seen, signature; supplied = false)
         callee = _pr_ir_value(code, first(ex.args))
         F = Core.Compiler.widenconst(callee)
         if F isa DataType && F <: _MathRule
+            plain && continue
             rule = callee isa Core.Const ? callee.val : get(_rules_by_type(known), F, nothing)
             types = Any[inferred(x) for x in @view ex.args[2:end]]
             known_types = all(T -> T isa Type && isconcretetype(T), types)
-            if rule !== nothing && known_types && !(Tuple{F,types...} in seen)
-                push!(seen, Tuple{F,types...})
+            if rule !== nothing && known_types && !(Tuple{F,types...} in seen.calls)
+                push!(seen.calls, Tuple{F,types...})
                 _device_source_kernel!(known, seen, _rule_kernel(rule, known), (types,))
             end
             continue
         end
         F isa DataType && F <: Function && (F <: _KernelSource || !_ours_or_julias(parentmodule(F))) || continue
         makes = supplied && inferred(Core.SSAValue(i)) <: Array
-        _device_source_call!(known, seen, F, Any[inferred(x) for x in @view ex.args[2:end]], makes)
+        types = Any[inferred(x) for x in @view ex.args[2:end]]
+        all(T -> T isa Type && isconcretetype(T), types) || continue
+        push!(seen.sites, (code, i))
+        if plain
+            _check_plain_call!(known, seen, F, types)
+        else
+            _device_source_call!(known, seen, F, types, makes)
+        end
+        pop!(seen.sites)
+        # A different call of the same function may still use ordinary dispatch.
+        lowered |= Tuple{F,types...} in seen.lowered
+    end
+    lowered
+end
+# For a diagnostic only. These are native calls, before item status
+# returns exist. A conditional that rejoins before the call does not
+# give the caller a way to return a value without it.
+function _can_skip_call(site)
+    code, at = site
+    pending, visited = Int[1], BitSet()
+    while !isempty(pending)
+        i = pop!(pending)
+        (i == at || i in visited || !checkbounds(Bool, code.code, i)) && continue
+        push!(visited, i)
+        st = code.code[i]
+        if st isa Core.ReturnNode
+            isdefined(st, :val) && _pr_ir_value(code, st.val) !== Union{} && return true
+        elseif st isa Core.GotoNode
+            push!(pending, st.label)
+        else
+            Meta.isexpr(st, :call) && code.ssavaluetypes[i] === Union{} && continue
+            st isa Core.GotoIfNot && push!(pending, st.dest)
+            push!(pending, i + 1)
+        end
+    end
+    false
+end
+# If a caller stays as written, so do all its calls. A broader overload
+# can then give a number of its own. No missing method remains in the
+# shader's code to diagnose. Check this call with the original types.
+function _check_plain_call!(known, seen, F, types)
+    Base.issingletontype(F) && any(T -> T <: AbstractArray, types) || return
+    call = Tuple{F,types...}
+    call in seen.plain && return
+    push!(seen.plain, call)
+    selected = Base._which(call; raise = false)
+    selected === nothing && return
+    f = F.instance
+    method = selected.method
+    view = any(T -> T <: SubArray, types)
+    if view || _only_julias(method.sig)
+        in_storage = _storage_call(f, types)
+        if any(m -> m !== method && typeintersect(in_storage, m.sig) !== Union{} &&
+                (!(in_storage <: method.sig) || !Base.morespecific(method.sig, m.sig)), methods(f))
+            return _leave!(known, string("the call to `", nameof(f), "` with ", join(types, ", "),
+                " could reach a different method with an item's arrays"))
+        end
+        view && _plain_view!(known, f, method, types)
+        # A handler in a plain method guards its whole caller. Record
+        # the missing call here, before that guard hides it in the item.
+        if typeintersect(in_storage, method.sig) === Union{} && any(_lowered_handler, _lowered_names(method))
+            name = string("`", nameof(f), "`")
+            what = any(_can_skip_call, seen.sites) ? "the branch that calls $name" : "$name takes no others, and is called"
+            return _leave!(known, string(what, " with arguments of the types ", join(types, ", ")))
+        end
+    end
+    _follow_device_calls!(known, seen, f, call; plain = true)
+    nothing
+end
+# Only omit a guard for a whole method if changing the parent, indices
+# or stride of any view cannot change dispatch anywhere in its signature.
+# Keep the other methods guarded, including those that inspect a parent.
+function _plain_view!(known, f, method, types)
+    all(T -> T <: Union{Number,SubArray}, types) || return
+    broad(T) = T <: SubArray ? SubArray{eltype(T),ndims(T)} : T
+    S = Tuple{typeof(f),map(broad, types)...}
+    S == method.sig && !Base.hasgenerator(method) && isdefined(method, :source) && method.source !== nothing || return
+    all(m -> m === method || typeintersect(S, m.sig) === Union{} || Base.morespecific(S, m.sig), methods(f)) || return
+    named = _lowered_names(method)
+    (_type_question(named, typeof(f)) || _writes_state(named, typeof(f)) || any(_user_function, named)) && return
+    push!(get!(() -> Base.IdSet{Any}(), known, :plain_views), method)
+end
+# A union can name a Vector in one arm and take the item's array in the
+# other. Test the signatures with the types that stand for these arrays.
+function _storage_call(f, types)
+    function stored(T)
+        T <: AbstractArray && _has_julias(T) || return T
+        E, N = eltype(T), ndims(T)
+        T <: Union{Array,BitArray} && return ProceduresDevice._AsArray{E,N}
+        # A view of an Array in Julia can have an arena array for its parent.
+        T <: SubArray && return SubArray{E,N,<:ProceduresDevice.DeviceArray}
+        T <: Union{Base.ReshapedArray,PermutedDimsArray} && return ProceduresDevice._Viewed{E,N}
+        AbstractArray{E,N}
+    end
+    Tuple{typeof(f),map(stored, types)...}
+end
+function _follow_device_calls!(known, seen, f, call; plain = false)
+    f in seen.active && return false
+    push!(seen.active, f)
+    try
+        _device_source_calls!(known, seen, call; plain)
+    finally
+        delete!(seen.active, f)
     end
 end
 # A package may spell an allocation in its supplied body through a dispatcher,
@@ -550,15 +710,37 @@ function _forwarded_allocation(f, types)
     all(a -> a isa Number || a isa Symbol && a in names, args) || return nothing
     (names, Expr(:call, GlobalRef(Base, nameof(maker)), args...), mod)
 end
+# A positional call can select a method for an Array that an array of the
+# arena would miss. Read that method, and the functions through which it
+# was called, with Julia's original argument types. An ordinary helper
+# that reaches no such call keeps its original code.
+function _device_lowered_method!(known, seen, f, types, signature, call)
+    any(T -> T <: AbstractArray, types) || return nothing
+    plain() = _check_plain_call!(known, seen, typeof(f), types)
+    # An arena array of Bool can stand for either a BitArray or an Array.
+    any(T -> T <: Array, types) || return plain()
+    any(T -> T <: AbstractArray && eltype(T) === Bool, types) && return plain()
+    f in seen.active && return plain()
+    source = _lowered_source(f, types)
+    source isa Tuple || return plain()
+    names, body, mod, trailing = source
+    trailing === nothing && length(names) == length(types) || return plain()
+    m = _device_source(names, body, mod, signature, Symbol[], false, nothing, call)
+    needed = _only_julias(signature)
+    isempty(_called_by(m)) || (needed |= _follow_device_calls!(known, seen, f, call))
+    needed || return nothing
+    push!(seen.lowered, call)
+    m
+end
 function _device_source_call!(known, seen, F, types, makes = false)
     all(T -> T isa Type && isconcretetype(T), types) || return
     call = Tuple{F,types...}
-    call in seen && return
-    push!(seen, call)
+    call in seen.calls && return
+    push!(seen.calls, call)
     F <: _KernelSource && return _device_source_calls!(known, seen, call)
     Base.issingletontype(F) && !_ours_or_julias(parentmodule(F)) || return
     f = F.instance
-    selected = Base._which(call)
+    selected = Base._which(call; raise = false)
     selected === nothing && return
     signature = selected.method.sig
     sources = _sources_of(f, known)
@@ -566,12 +748,18 @@ function _device_source_call!(known, seen, F, types, makes = false)
     if recorded === nothing
         source = _provided_source(f, types)
         source === nothing && makes && (source = _forwarded_allocation(f, types))
-        # A source with keyword formals needs a keyword sorter, which the
-        # arena translator does not build.
-        source !== nothing && length(source) == 3 || return
-        m = _device_source(source..., signature, Symbol[], false, nothing, call)
+        if source === nothing
+            m = _device_lowered_method!(known, seen, f, types, signature, call)
+            m === nothing && return
+        else
+            # A source with keyword formals needs a keyword sorter, which the
+            # arena translator does not build.
+            length(source) == 3 || return _check_plain_call!(known, seen, F, types)
+            m = _device_source(source..., signature, Symbol[], false, nothing, call)
+        end
         isempty(sources.signatures) && append!(sources.signatures, (method.sig for method in methods(f)))
         push!(sources.methods, m)
+        source === nothing && return  # already followed its native calls
     else
         m = sources.methods[recorded]
     end
@@ -585,6 +773,89 @@ function _device_source_call!(known, seen, F, types, makes = false)
     else
         _device_source_calls!(known, seen, call)
     end
+end
+
+# Whether each comprehension that a kernel can come to, with arguments of one of
+# these lists of types, is proven to have entries without an array. This reads the
+# types that Julia infers for the kernel as written, before it inlines the calls.
+# Only the code of the kernel and of others' functions has a form for the arena, so
+# only that is read. A call that hands such a function to one of Julia's or of this
+# package, or whose method is not certain, leaves it open.
+function _collects_plain_data(k::PreparedKernel, calls, known, seen = Set{Type}())
+    isempty(calls) && return false
+    foreach(f -> f isa _MathRule && (_rules_by_type(known)[typeof(f)] = f), k.callables)
+    native = _native_generated_function(_compile_as_written(_device_ast(k)))
+    GC.@preserve native all(calls) do types
+        all(_is_certain, types) && _collects_plain_data(Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
+            (typeof(native), typeof(k.constants), typeof(k.callables), types...)), known, seen)
+    end
+end
+_is_certain(@nospecialize(T)) = T isa DataType && (isconcretetype(T) || T <: Type && !Base.has_free_typevars(T))
+_others_function(@nospecialize(T)) = T isa DataType && T <: Function && (T <: _KernelSource || !_ours_or_julias(parentmodule(T)))
+# Whether a value of type `T` is or can hold such a function. A type is none.
+_holds_others_function(@nospecialize(T)) = Base.isvarargtype(T) ? _holds_others_function(Base.unwrapva(T)) : T isa TypeVar ? _holds_others_function(T.ub) :
+    T isa Union ? any(_holds_others_function, Base.uniontypes(T)) : T isa UnionAll ? _holds_others_function(Base.unwrap_unionall(T)) :
+    T isa DataType && !(T <: Type) && (_others_function(T) || !isconcretetype(T) && typeintersect(T, Function) !== Union{} ||
+        any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _holds_others_function(P), T.parameters))
+# Whether a call only moves its arguments or asks for their type, as a `_KernelSource` does
+# before it calls its function, so that it runs none of them. A generator runs its function
+# where something takes the generator.
+function _only_moves(@nospecialize(callee), types)
+    callee isa Core.Const || return false
+    f = callee.val
+    any(g -> f === g, (getfield, tuple, ===, isa, typeof, Core.Typeof, typeassert, Core.apply_type, Core.svec, isdefined, getproperty, Base.Generator)) ||
+        any(g -> f === g, (getindex, iterate, Base.indexed_iterate)) && !isempty(types) && first(types) <: Union{Tuple,NamedTuple,Array}
+end
+# Whether a call reaches only methods of Julia or of this package.
+function _in_our_methods(@nospecialize(F), types)
+    F <: Core.Builtin && return true
+    found = Base._methods_by_ftype(Tuple{F,types...}, -1, Base.get_world_counter())
+    found !== nothing && all(m -> _ours_or_julias(m.method.module), found)
+end
+_is_plain_list(@nospecialize(A)) = A isa DataType && A <: Array && isconcretetype(A) && isbitstype(eltype(A))
+function _collects_plain_data(signature::Type, known, seen)
+    signature in seen && return true
+    push!(seen, signature)
+    entries = _code_typed_by_type(signature; optimize = false)
+    length(entries) == 1 && first(only(entries)) isa Core.CodeInfo || return false
+    code = first(only(entries))
+    for (i, stmt) in pairs(code.code)
+        ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
+        Meta.isexpr(ex, :new_opaque_closure) && return false
+        Meta.isexpr(ex, :call) || continue
+        inferred(x) = Core.Compiler.widenconst(_pr_ir_value(code, x))
+        callee, types = _pr_ir_value(code, first(ex.args)), Any[inferred(x) for x in @view ex.args[2:end]]
+        F, made = Core.Compiler.widenconst(callee), inferred(Core.SSAValue(i))
+        plain = if callee isa Core.Const && callee.val === collect && !isempty(types) && last(types) <: Base.Generator
+            _is_plain_list(made) && _runs_plain_data(last(types), known, seen)
+        elseif callee isa Core.Const && callee.val === Base._array_for
+            # `T[f(x) for x in xs]` is written out as a loop that fills this array.
+            _is_plain_list(made)
+        elseif F isa DataType && F <: _MathRule
+            rule = callee isa Core.Const ? callee.val : get(_rules_by_type(known), F, nothing)
+            rule !== nothing && _collects_plain_data(_rule_kernel(rule, known), (types,), known, seen)
+        elseif _others_function(F)
+            all(_is_certain, types) && _collects_plain_data(Tuple{F,types...}, known, seen)
+        elseif !(callee isa Core.Const || _is_certain(F))
+            false
+        elseif !(F <: Type) && !_in_our_methods(F, types)
+            all(_is_certain, types) && _collects_plain_data(Tuple{F,types...}, known, seen)
+        else
+            _only_moves(callee, types) || !_holds_others_function(F) && !any(_holds_others_function, types)
+        end
+        plain || return false
+    end
+    true
+end
+# What a generator runs for each entry. The iterator can be another generator, as in
+# `[y for y in (f(x) for x in xs)]`, whose function runs here too.
+function _runs_plain_data(@nospecialize(G), known, seen)
+    isconcretetype(G) || return false
+    I, F = G.parameters
+    _holds_others_function(I) && return false
+    _others_function(F) || return !_holds_others_function(F)
+    entry = eltype(I)
+    _is_certain(entry) && _collects_plain_data(Tuple{F,entry}, known, seen)
 end
 
 # The functions that the source of `f` names, and those that theirs do; and those of them
@@ -771,7 +1042,7 @@ function _traced_method(m, known)
     isempty(lets) || (code = Expr(:let, Expr(:block, lets...), code))
     bindings = _traced_bindings(around)
     _lifts(arguments, code, keys(bindings)) || return without_code()
-    code = _slot_record(arguments, code, mod, bindings)
+    code = _marked_form(around, _slot_record(arguments, code, mod, bindings))
     _TracedMethod{m.signature,_name_count(m)}(code, m.call, _level(m, known) == 2)
 end
 # Whether a kernel that stands in the code of a function asks something that has another answer

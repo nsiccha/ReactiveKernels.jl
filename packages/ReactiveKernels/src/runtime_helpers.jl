@@ -1,4 +1,4 @@
-@inline function (f::_CompiledHelper)(args...; kwargs...)
+@inline function (f::_CompiledHelper)(args::Vararg{Any,N}; kwargs...) where {N}
     _kernel_signature_invoke(f, args, NamedTuple(kwargs))
 end
 

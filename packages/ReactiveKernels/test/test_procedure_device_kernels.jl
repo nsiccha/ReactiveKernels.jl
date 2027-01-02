@@ -213,6 +213,10 @@ const STORED_AND_LIVE, STORED_ALONE, STORED_HEAD = stored_part((:x, :w)), stored
 @noinline overlap(a, b) = Base.mightalias(a, b) ? 1.0 : 0.0
 @kernel around_stored(q::V) = begin; (x, w) = STORED_AND_LIVE(q); lp = sum(x .* w) + sum(q); end
 @kernel gives_stored(q::V) = begin; r = STORED_ALONE(q); return r; end
+# Interpolated, or called through its module, it is the kernel that its name gives.
+@eval @kernel gives_spliced(q::V) = begin; r = $STORED_ALONE(q); return r; end
+module KeptKernels; import ..STORED_ALONE; end
+@kernel gives_of_module(q::V) = begin; r = KeptKernels.STORED_ALONE(q); return r; end
 @kernel two_stored(q::V) = begin; a = STORED_ALONE(q); b = STORED_ALONE(q); s::Float64 = alike(a, b) + sum(a .* b); end
 @kernel head_stays(q::V) = begin; (w, h) = STORED_HEAD(q); s::Float64 = sum(w) + 10 * h[1]; end
 @kernel gives_head(q::V) = begin; (w, h) = STORED_HEAD(q); return w, h; end
@@ -232,6 +236,7 @@ const OWN_RESULT, OWN_COPY, OWN_INSIDE = own_part(:own), own_part(:copied), own_
 end
 new_part(want) = prepare(plate_and_range; want, bound = (; y0 = [0.5, 1.5]))
 const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
+@kernel stored_at(q::V, y0::V, rows::Vector{Int}) = begin; picked = y0[rows]; doubled = 2.0 .* y0[rows]; end
 @kernel gives_split(q::V) = begin; r = SPLIT_PART(q); return r; end
 @kernel gives_ranged(q::V) = begin; r = RANGED_PART(q); return r; end
 @testset "a kernel with bound data inside another kernel" begin
@@ -248,14 +253,16 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         body = [Call(:a, first, :q), Call(:b, second, :q), Call(:s, FunctionCallee(:ask, f), (:a, :b)), Call(:same, FunctionCallee(:ask, f), (:a, :a)),
                 Call(:t, FunctionCallee(:both, (s, same) -> s + 10 * same), (:s, :same))])
     bound = KernelCallee(stored_and_live; have = (:q,), want = :w, bound = (; y0 = [0.5, 1.5]))
-    for (first, second) in ((KernelCallee(gives_stored), KernelCallee(gives_stored)), (bound, bound), (KernelCallee(gives_stored), bound))
+    # Also where the binding reads the array at positions.
+    picked, doubled = (KernelCallee(stored_at; have = (:q,), want, bound = (; y0 = [0.5, 1.5], rows = [2, 1])) for want in (:picked, :doubled))
+    for (first, second) in ((KernelCallee(gives_stored), KernelCallee(gives_stored)), (bound, bound), (KernelCallee(gives_stored), bound), (picked, picked), (doubled, doubled))
         m = check(asked(alike, first, second), 2, (q,))
         results, inputs = (zeros(2),), (q,)
         launch!(m, fill(-1, 2), results, inputs)
         @test only(results) == [10.0, 10.0]
     end
     # A step that writes to the result leaves the stored array as it was, also for the next launch.
-    for first in (KernelCallee(gives_stored), bound)
+    for first in (KernelCallee(gives_stored), KernelCallee(gives_spliced), KernelCallee(gives_of_module), bound)
         p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = (:t, :u), types = (; t = Float64, u = Float64),
             body = [Literal(:i, 1), Call(:a, first, :q), Call(:t, FunctionCallee(:head_of, a -> a[1]), (:a,)),
                     ReplaceSlice(:a, :a, :i, :z; dimension = 1, in_place = true), Call(:u, FunctionCallee(:head_of, a -> a[1]), (:a,))])
@@ -280,6 +287,74 @@ const SPLIT_PART, RANGED_PART = new_part(:split), new_part(:ranged)
         check(gives(k), 2, (q,))
     end
     check(Procedure(:stays; inputs = [:q => V], outputs = :s, body = [Call(:s, KernelCallee(own_stays; want = :s), :q)]), 2, (q,))
+end
+
+# In Julia the array of such a step and its view are one storage. The interpreter keeps every value
+# apart, and so does a slot, where a step replaces a slice and where a helper writes.
+@kernel stored_and_part(q::V, y0::V) = begin; w::V = exp.(y0); part = view(w, 2:4); return w, part; end
+@traceable function shift!(part, whole)
+    part .= view(whole, 1:length(part))
+    sum(part)
+end
+@testset "writing to the array of a step with bound data, or to a view of it" begin
+    step(want) = KernelCallee(stored_and_part; have = (:q,), want, bound = (; y0 = [0.1, 0.2, 0.3, 0.4]))
+    both, array, part = step((:w, :part)), step(:w), step(:part)
+    replace_first(x) = ReplaceSlice(x, x, :i, :z; dimension = 1)
+    cases = (([:a, :c], [Call((:a, :c), both, :q), replace_first(:a)]),
+        ([:a, :c], [Call((:a, :c), both, :q), replace_first(:c)]),
+        ([:c, :d, :e], [Call((:a, :c), both, :q), replace_first(:c), Call((:d, :e), both, :q)]),
+        ([:a, :b], [Call(:a, part, :q), Call(:b, part, :q), replace_first(:a)]),
+        ([:a, :b], [Call(:a, array, :q), Call(:b, array, :q), replace_first(:a)]),
+        ([:moved, :c], [Call((:a, :c), both, :q), Call(:moved, FunctionCallee(:shift!, shift!), (:c, :a))]))
+    for (read, body) in cases
+        sums = Tuple(Symbol(:sum_, name) for name in read)
+        p = Procedure(:writes; inputs = [:q => V, :z => Float64], outputs = sums, types = NamedTuple{sums}(map(_ -> Float64, sums)),
+            body = [Literal(:i, 1); body; [Call(s, FunctionCallee(:sum, sum), (name,)) for (s, name) in zip(sums, read)]])
+        for form in (p, update_in_place(p))
+            check(form, 2, ([1.0 2.0; 3.0 4.0], [-1.0, -2.0]))
+        end
+    end
+end
+
+# One array twice in a tuple is one array in Julia, so a helper that writes into one entry reads
+# the new values in the other. The step's own value stays as it was.
+@kernel one_twice(q::V) = begin; n::V = q .* 3.0; pair = (n, n); return pair; end
+@kernel one_twice_named(q::V) = begin; n::V = q .* 3.0; pair = (; a = n, b = n); return pair; end
+@kernel one_twice_stored(q::V, y0::V) = begin
+    w::V = exp.(y0)
+    yes::Tuple{Bool,Bool} = (q[1] > 0, q[2] > 0)
+    pair = ifelse.(yes, (w, w), (w, w))
+end
+@kernel two_alike(q::V) = begin; n::V = q .* 3.0; m::V = q .* 3.0; pair = (n, m); return pair; end
+@kernel one_view_twice(q::V) = begin; n::V = q .* 3.0; part = view(n, 1:2); pair = (part, part); return pair; end
+@kernel one_reshaped(q::V) = begin; n::V = q .* 3.0; pair = (n, reshape(n, length(q))); return pair; end
+@kernel none_twice(q::V) = begin; n::V = q[q .> 1e9]; pair = (n, n); return pair; end
+@kernel one_alone(q::V) = begin; n::V = q .* 3.0; return n; end
+@traceable pair_of(n) = (n, n)
+@traceable function write_first!(pair); pair[1][1] = 7.0; pair[2][1]; end
+@traceable function fill_first!(pair); pair[1] .= 7.0; sum(pair[2]); end
+@testset "a helper writes into a tuple that holds one array twice" begin
+    q = [1.0 2.0; 0.5 4.0; 2.0 8.0]
+    stored = KernelCallee(one_twice_stored; have = (:q,), want = :pair, bound = (; y0 = [0.5, 1.5, 0.25]))
+    helped = [Call(:n, KernelCallee(one_alone), :q), Call(:pair, FunctionCallee(:pair_of, pair_of), (:n,))]
+    from(k) = [Call(:pair, k isa KernelCallee ? k : KernelCallee(k), :q)]
+    for (body, written, filled) in ((from(one_twice), 7.0, 21.0), (from(one_twice_named), 7.0, 21.0), (helped, 7.0, 21.0), (from(stored), 7.0, 21.0),
+                                    (from(one_view_twice), 7.0, 14.0), (from(two_alike), nothing, nothing), (from(none_twice), nothing, 0.0))
+        for (helper, value) in ((write_first!, written), (fill_first!, filled))
+            # No first entry to write where there are none.
+            helper === write_first! && filled === 0.0 && continue
+            p = Procedure(:twice; inputs = [:q => V], outputs = (:s, :kept), types = (; s = Float64, kept = Float64),
+                body = [body; Call(:s, FunctionCallee(:helper, helper), (:pair,)); Call(:kept, FunctionCallee(:total, pair -> sum(pair[1]) + sum(pair[2])), (:pair,))])
+            check(p, 2, (q,))
+            value === nothing || @test interpret(p, q[:, 1]).s == value
+        end
+    end
+    # A reshape to the size that the array has is the same entries. Compared with Julia: the
+    # interpreter copies the two arrays apart.
+    p = Procedure(:reshaped; inputs = [:q => V], outputs = (:s,), types = (; s = Float64),
+        body = [Call(:pair, KernelCallee(one_reshaped), :q), Call(:s, FunctionCallee(:write_first!, write_first!), (:pair,))])
+    n = 3.0 .* q[:, 1]
+    @test only(Tuple(prepare_nonallocating(p)(q[:, 1]))) == write_first!((n, reshape(n, length(n)))) == 7.0
 end
 
 @testset "a division by an exponential" begin
@@ -1781,7 +1856,13 @@ end
     for want in nested_reductions.want_names
         alone = prepare_nonallocating(plated_method(nested_reductions, (want,), (x, rows)))
         @test alone(x, rows) ≈ prepare(nested_reductions; want)(x, rows)
-        @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
+        if want === :same_helper && VERSION < v"1.11"
+            # Julia 1.10 asks for the type of what a closure captures, here in a function without
+            # a mark, which then gets Julia's own arrays.
+            @test occursin("a plain function asks for a type of an array", string(alone))
+        else
+            @test (bytes_of(alone, (x, rows)); bytes_of(alone, (x, rows))) == 0
+        end
     end
 end
 
@@ -2680,7 +2761,7 @@ end
         alone, expected = prepare_nonallocating(p), interpret(p, x)
         @test alone(x) ≈ expected && alone(x) ≈ expected
         # On Julia's heap are a list of arrays, one that grows, one that a filter fills, and `Float32`.
-        @test (want => bytes_of(alone, (x,))) in ((want => 0), (want in (:replaced, :grown, :narrow, :filtered) ? want => bytes_of(alone, (x,)) : want => 0))
+        want in (:replaced, :grown, :narrow, :filtered) || @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     for want in calls_julias.want_names
         @test prepare_nonallocating(plated_method(calls_julias, (want,), (x,)))(x) == prepare(calls_julias; want)(x)
@@ -2691,7 +2772,15 @@ end
     for want in calls_more.want_names
         alone = prepare_nonallocating(plated_method(calls_more, (want,), (x,)))
         @test alone(x) ≈ prepare(calls_more; want)(x) && alone(x) ≈ prepare(calls_more; want)(x)
-        @test bytes_of(alone, (x,)) == 0 || want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large)
+        if want === :zeroes
+            # A helper writes into an array that it is given, under a declared name. That counts as
+            # a write to outside state, so the kernel takes Julia's own arrays from the start.
+            @test occursin("beside a step that can keep state", string(alone))
+            continue
+        end
+        # These make arrays of Julia's own.
+        want in (:late, :some, :inside, :turns, :later, :passes_on, :hides, :without, :large) ||
+            @test (want => bytes_of(alone, (x,))) == (want => 0)
     end
     # What a call takes goes back: ten cells need no more than one, but for their results.
     entries(want, n) = Dict(storage_needed(plated_method(calls_makers, (want,), (x, a, b)), x, fill(1, n), fill(4, n)))[Float64]
@@ -2703,7 +2792,7 @@ end
     alone = prepare_nonallocating(p; externals = (; squares = device_squares))
     @test alone(x, 3) == x[1:3] .^ 2 && alone(x, 3) == x[1:3] .^ 2 && bytes_of(alone, (x, 3)) == 0
     # A method that can only take a `Vector` gets one, and the shown method says which it is.
-    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"), (calls_act, "as `AbstractVector`"), (calls_each, "calls of itself"))
+    for (k, why) in ((calls_unmarked, "mark it `@traceable`"), (calls_chosen, "mark it `@traceable`"), (calls_act, VERSION < v"1.11" ? "`device_spreads` asks for a type" : "as `AbstractVector`"), (calls_each, "calls of itself"))
         alone = prepare_nonallocating(plated_method(k, (:out,), (x,)))
         @test alone(x) == prepare(k; want = :out)(x) && alone(x) == prepare(k; want = :out)(x)
         @test occursin(why, string(alone))

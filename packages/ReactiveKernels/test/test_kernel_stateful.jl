@@ -319,7 +319,8 @@ end
             e
         end
         @test err isa ErrorException
-        @test occursin("unsupported `const` declaration on local variable",
+        # Julia 1.14 says "inside function".
+        @test occursin(r"unsupported `const` (declaration on local variable|inside function)",
                        sprint(showerror, err))
     end
 

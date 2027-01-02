@@ -1,8 +1,8 @@
 module JAXGivenArraysTests
 
 # A call that writes into an array it is given without a name: a view, `f!(view(a, :, k), c)`, whose
-# array has the new entries, and a new array in a plain function, `f!(zeros(n), x)`. And the bounds of
-# a range of indices, which such a function checks. Set `RK_JAX_PYTHON` to run the modules.
+# array has the new entries, and a new array in a plain function, `f!(zeros(n), x)`. An array of a
+# size that is written out, such as `zeros(3)`. And the bounds of a range of indices, which such a function checks. Set `RK_JAX_PYTHON` to run the modules.
 
 using ReactiveKernels, Test
 using ReactiveKernels: jax_source
@@ -67,6 +67,7 @@ solve_rows(x::AbstractMatrix{Float64}, f::AbstractMatrix{Float64}) = begin
     return solve_into!(zeros(Float64, k, groups), x, f)
 end
 raised_copy(x) = raise!(copy(x), 2.0)
+raised_zeros(x) = raise!(Base.zeros(length(x)), x[1])
 # A plain function with `for (i, x) in enumerate(…)`.
 add_columns!(out, c, columns) = begin
     for (i, column) in enumerate(columns), k in axes(out, 1)
@@ -80,7 +81,34 @@ end
 @kernel new_arrays(x::Vector{Float64}) = begin
     solved = solved_rows(x)
     copied = beside_its_copy(x)
+    qualified = sum(raised_zeros(x) .* x)
     pairs = numbered(x)
+end
+
+# An array whose size is written out, and views of it.
+@traceable raise_first!(out, c) = begin if c > 0; out[1] += c; end; nothing end
+@traceable size_given(x) = begin a = zeros(3); raise!(a, x[1]); a[1] + 10a[2] + 100a[3] end
+@traceable size_given_twice(x) = begin a = zeros(3); b = a; raise!(a, x[1]); raise_first!(b, x[3]); a[1] + 10b[2] end
+@traceable size_given_in_a_loop(x) = begin a = [0.0, 1.0, 2.0]; for k in eachindex(x); raise!(a, x[k] * k); end; sum(a .* a) end
+@traceable size_given_columns(x) = begin a = zeros(2, 2); for j in 1:2; raise!(view(a, :, j), x[j]); end; a[1, 1] + 10a[2, 2] end
+@traceable size_given_part(x) = begin a = zeros(3); v = view(a, 2:3); raise!(v, x[1]); a[2] += x[2]; a[1] + 10v[1] + 100a[3] end
+@traceable size_given_in_a_list(x) = begin a = zeros(3); rows = [a, 2 .* x]; raise!(a, x[1]); rows[1][2] + 10a[1] + rows[2][1] end
+@kernel sizes_given(x::Vector{Float64}) = begin
+    alone = size_given(x)
+    twice = size_given_twice(x)
+    looped = size_given_in_a_loop(x)
+    columns = size_given_columns(x)
+    partly = size_given_part(x)
+    listed = size_given_in_a_list(x)
+end
+# `rows` holds the array itself, so that a write into it is one into `rows[1]` too, which has no translation.
+@traceable held(x) = begin rows = Vector{Vector{Float64}}(undef, 1); a = zeros(3); rows[1] = a; raise!(a, x[1]); rows[1][1] end
+@traceable held_in_part(x) = begin rows = Vector{Vector{Float64}}(undef, 1); a = zeros(3); v = view(a, 1:2); rows[1] = a; raise!(v, x[1]); rows[1][1] end
+@traceable held_entry(x) = begin rows = Vector{Vector{Float64}}(undef, 1); rows[1] = zeros(3); r = rows[1]; raise!(r, x[1]); rows[1][1] end
+@kernel in_a_list(x::Vector{Float64}) = begin
+    whole = held(x)
+    part = held_in_part(x)
+    entry = held_entry(x)
 end
 
 # What Julia compares for a range: its two ends, and nothing for one without entries.
@@ -103,7 +131,8 @@ end
 
 @testset "a call writes into an array that it is given without a name" begin
     for (kernel, wants) in ((views, (:column, :row, :part, :macros, :another, :after, :loop, :layer, :layers, :result, :order)),
-                            (new_arrays, (:solved, :copied, :pairs)))
+                            (new_arrays, (:solved, :copied, :qualified, :pairs)),
+                            (sizes_given, (:alone, :twice, :looped, :columns, :partly, :listed)))
         sources = [jax_source(kernel; have = (:x,), want, name = :kernel) for want in wants]
         @test all(s -> occursin("def kernel(", string(s)), sources)
         rk_jax_available() || continue
@@ -114,6 +143,10 @@ end
             @test answer.grad ≈ slopes(native, X) rtol = 1e-7
         end
     end
+end
+
+@testset "no write into an array that a vector of arrays holds: `$want`" for want in (:whole, :part, :entry)
+    @test_throws JAXEmissionError jax_source(in_a_list; have = (:x,), want, name = :kernel)
 end
 
 @testset "the bounds of a range of indices" begin

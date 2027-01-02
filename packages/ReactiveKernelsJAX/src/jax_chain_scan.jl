@@ -58,8 +58,8 @@ function _jax_chain_output(ctx, v::_PyVal, cell_scope, params, args, axes, field
     core = get(field_lengths, v.extent, nothing)
     if outer !== nothing && haskey(ctx.scope.chain_layouts, outer)
         layout = ctx.scope.chain_layouts[outer]
-    elseif core !== nothing && core[2] == "0" && haskey(ctx.scope.prepared_keys, core[1])
-        layout = _jax_prepared_bound!(ctx, :row_layout, ctx.scope.prepared_keys[core[1]], "")
+    elseif core !== nothing && core[2] == "0" && _jax_rows_key(ctx, core[1]) !== nothing
+        layout = _jax_prepared_bound!(ctx, :row_layout, _jax_rows_key(ctx, core[1]), "")
     else
         parts = get(ctx.mod.helper_names, (:broadcast_length, v.extent), [v.extent])
         layout = _jax_broadcast_total!(ctx, parts, cell_scope, params, args, axes; kind = :row_layout)
@@ -156,8 +156,17 @@ function _jax_row_function!(ctx, f, scalars, extent)
         _jax_with_data_reach(() -> _jax_with_guard(define, ctx.scope, "(" * extent * " > 0)"))
 end
 
-# Derived packed arrays can get their counts from a prepared map layout.
-_jax_chain_key(ctx, v) = get(ctx.scope.prepared_keys, v.extent::String, nothing)
+# Derived packed arrays can get their counts from a prepared map layout. Of rows that a
+# plate can repeat, the key names the prepared ones, and the helpers repeat their events.
+_jax_chain_key(ctx, v) = _jax_rows_key(ctx, v.extent::String)
+# The rows that a compact plate computes, with one length for each of its cells. `value`
+# has the lengths of one argument, which can have one entry.
+function _jax_chain_lengths(ctx, value, inputs, mapped)
+    shapes = _unique(_py_atom(_jax_mapped_array(v)) * ".shape[:1]" for (v, m) in _zip(inputs, mapped) if m)
+    (isempty(value.extent) || length(shapes) == 1) && return value
+    lengths = _jax_repeat_rows!(ctx, value.extent, "jnp.broadcast_shapes(" * join(shapes, ", ") * ")")
+    _PyVal(value.code, value.T, value.static, lengths)
+end
 function _jax_chain_schedule(ctx, columns; kind = :scan_rows)
     keys = [_jax_chain_key(ctx, x) for x in columns]
     tags = _jax_prepared_bound!(ctx, kind, keys...)
@@ -240,8 +249,8 @@ end
 # The prepared (lengths, selector) pairs whose broadcast gives the row lengths
 # `extent` of a plate's output, as that plate recorded them, or `nothing`.
 function _jax_row_sources(ctx, extent::AbstractString)
-    for scope in _jax_scope_chain(ctx.scope)
-        sources = get(ctx.mod.helper_names, (:row_sources, scope, extent), nothing)
+    for rows in _jax_row_names(ctx, extent), scope in _jax_scope_chain(ctx.scope)
+        sources = get(ctx.mod.helper_names, (:row_sources, scope, rows), nothing)
         sources === nothing || return sources
     end
     nothing
@@ -252,7 +261,7 @@ end
 # or the layout of such rows selected by a prepared one-based row index.
 _jax_padded_row_key(ctx, v::_PyVal) = _jax_padded_row_key(ctx, v.extent)
 function _jax_padded_row_key(ctx, extent::AbstractString)
-    key = get(ctx.scope.prepared_keys, extent, nothing)
+    key = _jax_rows_key(ctx, extent)
     key === nothing || return key
     sources = _jax_row_sources(ctx, extent)
     sources === nothing || return _jax_prepared_bound!(ctx, :row_layout, sources...)
@@ -268,16 +277,19 @@ end
 # Rows a plate computed are read as the row layout `prepare_data` builds from
 # the prepared rows they broadcast.
 function _jax_selected_row_operands(ctx, extent::AbstractString)
-    selected = get(ctx.scope.selected_lengths, extent, nothing)
-    if selected === nothing
-        m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", extent)
-        m === nothing && return nothing
-        selected = (String(m.captures[1]), String(m.captures[2]), "")
+    for name in _jax_row_names(ctx, extent)
+        selected = get(ctx.scope.selected_lengths, name, nothing)
+        if selected === nothing
+            m = match(r"^(.+)\[([A-Za-z_]\w*) - 1\]$", name)
+            m === nothing && continue
+            selected = (String(m.captures[1]), String(m.captures[2]), "")
+        end
+        rows, index, _ = selected
+        lengths = _jax_padded_row_key(ctx, rows)
+        indices = get(ctx.scope.prepared_keys, index, nothing)
+        lengths === nothing || indices === nothing || return [lengths, indices]
     end
-    rows, index, _ = selected
-    lengths = _jax_padded_row_key(ctx, rows)
-    indices = get(ctx.scope.prepared_keys, index, nothing)
-    lengths === nothing || indices === nothing ? nothing : [lengths, indices]
+    nothing
 end
 
 # A padded value gathered by a one-based row selector (`x[index - 1]`) is
@@ -314,6 +326,16 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
         rows = first[1] if isinstance(first, tuple) else first
         return jnp.zeros(rows.shape[0], dtype=dtype)
     counts, owners, columns, selections, bound_columns = schedule
+    stored = [(value[1] if isinstance(value, tuple) else value).shape[:1]
+              for value, axis in zip(args, axes) if axis != "shared"]
+    rows, = np.broadcast_shapes(counts.shape, *stored)
+    if rows != counts.shape[0]:
+        # The prepared rows are one row, and other arguments have more entries.
+        def every(x):
+            return jnp.tile(x, rows)
+        columns, selections, bound_columns = jax.tree.map(every, (columns, selections, bound_columns))
+        owners = jnp.repeat(jnp.arange(rows), owners.shape[0], total_repeat_length=rows * owners.shape[0])
+        counts = jnp.broadcast_to(counts, (rows,))
     if not owners.shape[0]:
         return jnp.zeros(counts.shape[0], dtype=dtype)
     operands = iter(zip(selections, bound_columns))
@@ -323,10 +345,14 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
         if axis == "event":
             selection, bound = next(operands)
             if bound is None:
-                row, col = (owners, columns) if selection is None else selection
+                col = columns if selection is None else selection[1]
                 # Each entry reads its own position, in order, unless its
                 # rows broadcast or select rows of a source, which can repeat.
-                direct = selection is None and not isinstance(value, tuple)
+                direct = selection is None and not isinstance(value, tuple) and value.shape[0] == rows
+                # The rows as they are stored: a plate can have repeated the one row
+                # that was prepared, and one stored or selected row serves every cell.
+                each = (value[1] if isinstance(value, tuple) else value).shape[0] == rows
+                row = owners if each else jnp.zeros_like(owners)
                 if isinstance(value, tuple):
                     # Read the selected rows of the source itself.
                     value, selector = value
@@ -340,6 +366,8 @@ def _rk_padded_row_sums(cell, args, axes, schedule, dtype):
             batch_axes.append(0)
         elif axis == "row":
             # One value per row: each entry reads its own row's.
+            if value.shape[0] != rows:
+                value = jnp.broadcast_to(value, (rows,) + value.shape[1:])
             values.append(jnp.take(value, owners, axis=0))
             batch_axes.append(0)
         else:
@@ -434,7 +462,7 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     # same fallback boundaries as _rk_map_rows until its guarded check runs.
     length_expr = length(each) == 1 ? args[only(each)].extent :
         "(" * layout * "[0] if " * layout * " is not None else " * args[first(each)].extent * ")"
-    ctx.scope.prepared_keys[length_expr] = length(each) == 1 ? _jax_chain_key(ctx, args[only(each)]) : layout
+    length(each) == 1 || (ctx.scope.prepared_keys[length_expr] = layout)
     _PyVal(call, Vector{Vector{E}}, false, length_expr)
 end
 
@@ -476,6 +504,7 @@ function _jax_chain_map_plate(ctx, p, recipe, body, inputs, mapped)
     domains = [_py_atom(_jax_mapped_array(inputs[i])) * ".shape[0]" for i in eachindex(mapped) if mapped[i] && !(i in ix)]
     values = _jax_chain_table(ctx, r, inputs[ix], mapped[ix]; sum_rows = reduced, domains)
     values === nothing && return nothing
+    values = _jax_chain_lengths(ctx, values, inputs, mapped)
     if isempty(remaining)
         id(output) == id(only(body.want)) || return nothing
         return [values]
@@ -667,6 +696,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
         return [_jax_conditional(ctx, condition, fast, ordinary)]
     end
     merge!(outer.flat_positions, draft.flat_positions)
+    merge!(outer.base_rows, draft.base_rows)
     merge!(outer.chain_layouts, draft.chain_layouts)
     append!(outer.lines, draft.lines)
     result
@@ -734,6 +764,7 @@ function _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
     end
     union!(outer.used, draft.used)
     merge!(outer.flat_positions, draft.flat_positions)
+    merge!(outer.base_rows, draft.base_rows)
     merge!(outer.chain_layouts, draft.chain_layouts)
     append!(outer.lines, draft.lines)
     result
@@ -802,7 +833,7 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     columns = inputs[indices[seq]]
     _all_of(i -> mapped[i], indices[seq]) || return nothing
     _all_of(x -> x.T <: AbstractVector{<:AbstractVector{<:Number}} &&
-             haskey(ctx.scope.prepared_keys, x.extent::String), columns) || return nothing
+             _jax_chain_key(ctx, x) !== nothing, columns) || return nothing
     seed_port = first(indices)
     seed = inputs[seed_port]
     isempty(seed.extent) || return nothing
@@ -851,8 +882,9 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     else
         "_rk_scan_events(" * join(args, ", ") * ")"
     end
+    history() = _jax_chain_lengths(ctx, _PyVal(call, Vector{Vector{E}}, false, first(columns).extent), inputs, mapped)
     if epilogue
-        result = _jax_bind!(ctx, only(scan.outputs).name, _PyVal(call, Vector{Vector{E}}, false, first(columns).extent))
+        result = _jax_bind!(ctx, only(scan.outputs).name, history())
         push!(cellports, only(scan.outputs))
         push!(inputs, result)
         push!(mapped, true)
@@ -865,7 +897,7 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
         result = _jax_chain_epilogue(ctx, p, recipe, body, tail, cellports, inputs, mapped)
         return prefix_checked && _JAX_EFFECTS[] != suffix_start ? nothing : result
     end
-    isempty(reduction) && return [_PyVal(call, Vector{Vector{E}}, false, first(columns).extent)]
+    isempty(reduction) && return [history()]
     T = reduction == "sum" ? _jax_return_type(sum, Any[Vector{E}]) : E
     [_PyVal(call, Vector{T})]
 end

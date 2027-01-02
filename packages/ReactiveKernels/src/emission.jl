@@ -231,7 +231,9 @@ Base.@nospecializeinfer function operation_body(@nospecialize(refuse), @nospecia
     if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
         # A source Julia owns has no generated body: its own text, under the
         # names of its native closure's parameters.
-        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
+        native = _source_native(record)
+        names = native isa _KernelSource ? first(operation_body(refuse, native)) :
+            Base.method_argnames(only(methods(native)))[2:end]
         spelled = Set{Symbol}()
         _source_symbols!(spelled, source)
         return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)
@@ -571,7 +573,7 @@ Without a keyword that is the order as written. With one, Julia computes
 
 1. the positional arguments and the keywords before the `;`, as written, but not
    those that only read a name: `k`, a field `p.a` of one, or a splat `t...` or
-   `p.a...` of these;
+   `p.a...` of these. From Julia 1.14 on `p.a` and `p.a...` are computed here;
 2. the keywords before the `;` that only read a name;
 3. the keywords after the `;`;
 4. the positional arguments that only read a name.
@@ -674,6 +676,9 @@ written, and so does `ex` itself where it has no such chain.
 `f() < g() < h() .< c` and longer ones of this kind read a value that was never
 set where the first comparison fails, in Julia 1.10 and 1.12. Here `&&` holds for
 them as for the others.
+
+Julia 1.14 computes the operands in another order, and this follows the version that
+runs: `f() .< g() .< h()` begins with `f()` there, and with `g()` before 1.14.
 """
 function written_comparisons(ex)
     has_dotted_chain(ex) || return ex
@@ -692,6 +697,7 @@ function _written_comparisons(ex, taken)
 end
 
 function _written_chain(operands, operators, taken)
+    VERSION >= v"1.14-" && return _written_chain_from_the_left(Any[operands...], operators, taken)
     dotted = Bool[_broadcast_operator_callee(op) !== nothing for op in operators]
     computed = something(findlast(dotted)) + 1
     # Julia computes an operand of two comparisons ahead of the first one's left side.
@@ -717,8 +723,48 @@ function _written_chain(operands, operators, taken)
             Expr(:comparison, operands[start], (x for j in start:k for x in (operators[j], operands[j+1]))...))
         start = k + 1
     end
+    _joined_chain(statements, parts)
+end
+
+function _joined_chain(statements, parts)
     value = foldl((a, b) -> Expr(:call, :.&, a, b), parts)
     isempty(statements) ? value : Expr(:block, statements..., value)
+end
+
+# From Julia 1.14 on a chain runs comparison by comparison from the left. Only where plain
+# comparisons lead to a dotted one is their last operand, which that one needs too, computed
+# first. They then stop at the first that does not hold, as `a < b < c` does.
+function _written_chain_from_the_left(operands, operators, taken)
+    dotted = Bool[_broadcast_operator_callee(op) !== nothing for op in operators]
+    n = length(operators)
+    # Up to the last computed operand of two parts, everything needs a statement to keep its place.
+    named = something(findlast(j -> 1 < j <= n && operands[j] isa Expr && (dotted[j-1] || dotted[j]), 1:n), 0)
+    statements, parts = Any[], Any[]
+    function name!(x)
+        push!(statements, Expr(:(=), _untaken!(taken, :compared), x))
+        last(statements).args[1]
+    end
+    # The comparison has read a name before a later operand gives it another value.
+    changes(x, from) = x isa Symbol &&
+        any(j -> _symbol_haskey(_rw_count!(Dict{Symbol,Int}(), operands[j]), x), from:named)
+    k = 1
+    while k <= n
+        if dotted[k]
+            a = k < named && operands[k] isa Expr || changes(operands[k], k + 1) ? name!(operands[k]) : operands[k]
+            k + 1 <= named && operands[k+1] isa Expr && (operands[k+1] = name!(operands[k+1]))
+            b = changes(operands[k+1], k + 2) ? name!(operands[k+1]) : operands[k+1]
+            push!(parts, Expr(:call, operators[k], a, b))
+            k += 1
+        else
+            stop = something(findnext(dotted, k), n + 1)
+            stop <= n && operands[stop] isa Expr && (operands[stop] = name!(operands[stop]))
+            part = stop == k + 1 ? Expr(:call, operators[k], operands[k], operands[stop]) :
+                Expr(:comparison, operands[k], (x for j in k:stop-1 for x in (operators[j], operands[j+1]))...)
+            push!(parts, stop < named ? name!(part) : part)
+            k = stop
+        end
+    end
+    _joined_chain(statements, parts)
 end
 
 """

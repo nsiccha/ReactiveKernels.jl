@@ -645,9 +645,21 @@ function _cache_apply!(slot::Base.RefValue{S}, op::F, args::Tuple) where {S,F}
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
     cache = slot[]
-    result = _apply_operands!!(cache, op, args)
+    result = _apply_operands!!(_stands_for(cache, R === nothing, op, args) ? cache : nothing, op, args)
     _keep_result!(slot, cache, op, result, args)
 end
+
+# Whether the array of an earlier call can stand for the result of this one. With
+# another style than Julia's for plain arrays the values can decide the type:
+# `Diagonal(u) .+ c` is a `Matrix` for `c = 1.0` and a `Diagonal` for `c = 0.0`.
+# So the array serves only where the type is `known`. The side of a `Bidiagonal`
+# is a value, which its type does not tell.
+@inline _stands_for(cache, known::Bool, op, args) =
+    !_type_by_value(op, args) || (known && !(cache isa LinearAlgebra.Bidiagonal))
+@inline _type_by_value(op, args) = false
+@inline _type_by_value(::ReactiveKernels._MaterializeStep, ::Tuple{Base.Broadcast.Broadcasted}) = true
+@inline _type_by_value(::ReactiveKernels._MaterializeStep,
+    ::Tuple{Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}}) = false
 
 # A new result becomes the slot's buffer, unless it is an array of the caller.
 @inline function _keep_result!(slot, cache, op, result, args)
@@ -663,7 +675,7 @@ end
 @inline function _cache_apply_as!(slot::Base.RefValue, ::Type{R}, op,
                                   args::Tuple) where {R}
     cache = slot[]
-    result = cache isa R ? _apply_operands!!(cache, op, args) :
+    result = cache isa R && _stands_for(cache, true, op, args) ? _apply_operands!!(cache, op, args) :
         _apply_operands!!(nothing, op, args)
     _keep_result!(slot, cache, op, result, args)
 end
@@ -741,10 +753,15 @@ end
         result = _apply_fixed_operands!!(nothing, op, args)
         return _keep_result!(slot, cache, op, result, args)
     end
+    cache isa ReactiveKernels._ADNoBuffer &&
+        return _apply_fixed_operands!!(nothing, op, args)
     # As in cache_apply!, refine a cell's untyped slot before dispatch.
     R = _operands_step_type(S, op, args)
-    R isa Type && isconcretetype(R) && !(cache isa R) &&
+    known = R === nothing || R isa Type && isconcretetype(R)
+    R isa Type && known && !(cache isa R) &&
         return _apply_fixed_operands!!(nothing, op, args)
+    # The cells of a plate whose buffers have the same sizes share them.
+    _stands_for(cache, known, op, args) || return _apply_fixed_operands!!(nothing, op, args)
     result = _apply_fixed_operands!!(cache, op, args)
     # A packed row belongs to its readers alone. Keep a fresh row for the
     # next cell without resizing the old row or any of its shadows.
@@ -1174,6 +1191,8 @@ end
             return ReactiveKernels._native_gemv!(cache, A, B)
         cache isa StridedMatrix && ReactiveKernels._native_mul_matmat(A, B) &&
             return ReactiveKernels._native_matmat!(cache, A, B)
+        cache isa StridedMatrix && ReactiveKernels._native_mul_gemm(A, B) &&
+            return ReactiveKernels._native_gemm!(cache, A, B)
         return _LA.mul!(cache, A, B)
     end
     op(A, B)
@@ -1235,6 +1254,9 @@ end
         row += rows
     end for a in ReactiveKernels._operand_fields(args)]..., :cache)
 
+const _HcatStep = ReactiveKernels._ConcatenateStep{
+    <:Union{typeof(hcat),typeof(ReactiveKernels._native_hcat)}}
+
 # A concatenation into an empty slot, and an `hcat` of operands the block copy
 # below does not cover, return the step's own result, as MutatingFunctions'
 # generic methods do. Those splat the operands, which Julia dispatches at run
@@ -1243,7 +1265,7 @@ end
         ::Nothing, op::ReactiveKernels._ConcatenateStep,
         args::Vararg{Any,M}) where {M} = ReactiveKernels._operands_call(op.f, args)
 @inline MutatingFunctions.apply!!(
-        ::Array, op::ReactiveKernels._ConcatenateStep{typeof(hcat)},
+        ::Array, op::_HcatStep,
         args::Vararg{Any,M}) where {M} = ReactiveKernels._operands_call(op.f, args)
 
 # Share the position reader's size and overlap checks for ragged rows.
@@ -1281,19 +1303,14 @@ end
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
-# An operand may be a transpose view of a matrix. The block copy reads its
-# entries in logical column order, as for a matrix.
-const _BufferedHcatOperand = Union{ReactiveKernels._NativeCatOperand,
-    LinearAlgebra.Transpose{<:Any,<:ReactiveKernels._NativeMatrix}}
-
 # `hcat` of numeric operands into a matrix cache: each operand's columns in
 # order through the native body's block copy (`_native_hcat_copy!`), as
 # `_native_hcat` fills its fresh matrix. Another element type or shape, or an
 # operand that may share memory with the cache, returns the step's own result.
 @inline function MutatingFunctions.apply!!(
-        cache::Matrix{T}, op::ReactiveKernels._ConcatenateStep{typeof(hcat)},
-        a::_BufferedHcatOperand,
-        rest::Vararg{_BufferedHcatOperand,N}) where {T,N}
+        cache::Matrix{T}, op::_HcatStep,
+        a::ReactiveKernels._BufferedHcatOperand,
+        rest::Vararg{ReactiveKernels._BufferedHcatOperand,N}) where {T,N}
     args = ReactiveKernels._operands_tuple(a, rest)
     isbitstype(T) && ReactiveKernels._native_cat_eltype(args) === T ||
         return ReactiveKernels._operands_call(op.f, args)
@@ -1577,6 +1594,14 @@ end
     cache
 end
 
+@inline MutatingFunctions.apply!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
+        X::Matrix, m::Union{Vector,Matrix}) = ReactiveKernels._difference_sums(cache, op.dims, X, m)
+# Take the two arrays by name. The generic `apply_fixed!!` passes them on as
+# one tuple, which a gradient on Julia 1.10 allocates on every call: 64 bytes
+# with a vector `m`, 96 with a matrix.
+@inline MutatingFunctions.apply_fixed!!(cache::Matrix, op::ReactiveKernels._DifferenceSumStep,
+        X::Matrix, m::Union{Vector,Matrix}) = MutatingFunctions.apply!!(cache, op, X, m)
+
 # `any` and `all` over a mask, or over a broadcast read entry by entry. The
 # result is a `BitArray` where the mask is one, as in Base.
 @inline function MutatingFunctions.apply!!(cache::Union{Array{Bool},BitArray},
@@ -1741,6 +1766,9 @@ function ReactiveKernels._nonalloc_destination(::typeof(cache_apply!), op,
     T isa Type && isconcretetype(T) &&
         all(t -> t isa Type && isconcretetype(t), argtypes) || return false
     _gives_one_result(op, argtypes) && return false
+    # `2.0 * Symmetric(A, :L)`: the product cannot be written into such a matrix entry by
+    # entry, which refuses a store beside its diagonal.
+    op === (*) && T <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} && return false
     method = try
         which(MutatingFunctions.apply!!, Tuple{T,typeof(op),argtypes...})
     catch

@@ -24,9 +24,13 @@ end
 # Whether an array with the axes `xs` can be stored at the axes `ls`, C++ expressions
 # all: Julia's walk over both shapes (`Base.setindex_shape_check`), which matches
 # axes in order, skips one of extent 1, and compares lengths once either has a
-# single axis left.
+# single axis left. From Julia 1.14 on it skips none but the last ones.
 function _cpp_shapes_match(xs, ls)
     product(names) = join(names, " * ")
+    if VERSION >= v"1.14-" && length(xs) > 1 && length(ls) > 1
+        return join((d > length(xs) ? "$(ls[d]) == 1" : d > length(ls) ? "$(xs[d]) == 1" : "$(xs[d]) == $(ls[d])"
+                     for d in 1:max(length(xs), length(ls))), " && ")
+    end
     length(xs) == 1 || length(ls) == 1 ? "$(product(xs)) == $(product(ls))" :
         "$(xs[1]) == $(ls[1]) ? $(_cpp_shapes_match(xs[2:end], ls[2:end])) : " *
         "$(xs[1]) == 1 ? $(_cpp_shapes_match(xs[2:end], ls)) : " *
