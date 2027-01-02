@@ -1106,7 +1106,7 @@ end
 
 # The quotient under a name is not computed where only its logarithm is read.
 @kernel stable_dotted_sigmoid_unread(x::Vector{Float64}) = begin
-    p = 1 ./ (1 .+ exp.(-(2.0 .* x .+ 1.0)))
+    p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ 1.0)))
     out = sum(log.(p))
     return out
 end
