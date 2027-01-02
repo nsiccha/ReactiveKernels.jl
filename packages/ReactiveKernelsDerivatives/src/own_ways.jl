@@ -6,7 +6,7 @@
 
 # The functions that Julia or its `Iterators` export are known by name: those that these calls go through, and those for
 # what is run over. `zip`, `enumerate` and `Iterators.map` are asked about where they stand.
-const ADDING_UP = identity_table(Any[sum, prod, maximum, minimum, extrema, count, any, all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
+const ADDING_UP = identity_table(Any[sum, prod, maximum, minimum, extrema, count, Base.any, Base.all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
 const COLLECTING = Set{Any}(Any[map, collect])
 const RUNNING_OVER = Set{Any}(Any[iterate, length, size, axes, ndims, eltype, isempty, eachindex, firstindex, lastindex, keys,
     IndexStyle, LinearIndices, CartesianIndices, Iterators.rest, getindex, view, first, last, similar, setindex!, copyto!, push!])
@@ -192,7 +192,7 @@ function may_run(way::OwnWay, g, types)
     inside = Any[Base.unwrap_unionall(T) for T in named]
     # The author's function can be held in the called one, as in `cos ∘ twice` and `Fix2(times, 2.0)`.
     g === Function || append!(inside, Any[Base.unwrap_unionall(T) for T in names(g)])
-    functions = g === Function || Function in inside ? nothing : Any[g; filter(T -> T <: Function, inside)]
+    functions = g === Function || Function in inside ? nothing : Any[g, filter(T -> T <: Function, inside)...]
     # A method for an object of Julia's, such as `sin ∘ f`, runs where that object is called. Then `f` is in the call too.
     called = Base.unwrap_unionall(m.sig).parameters[1]
     functions === nothing || called <: Type || fits(called, inside, inside, true) || return false

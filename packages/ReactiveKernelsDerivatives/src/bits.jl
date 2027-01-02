@@ -103,7 +103,7 @@ function author_reads_bits(sig, seen = Set{Any}(), here::Bool = true)
     julias && !(here && any(of_the_author_inside, sig.parameters)) && return false
     # It is asked for the type of a result, and runs nothing of the author's.
     signature_function(sig) === Core.Compiler.return_type && return false
-    found = Base.code_typed_by_type(sig; optimize = false)
+    found = typed_code(sig, false)
     julias && return any(c -> first(c) isa Core.CodeInfo && calls_a_reader(first(c), seen), found)
     # Several methods where the types are not known.
     isempty(found) || any(c -> !(first(c) isa Core.CodeInfo), found) || any(c -> asks_for_bits(first(c), seen, here), found)
@@ -132,12 +132,13 @@ function may_call_a_reader(head, types, seen)
 end
 "The type of the function that the call `s` calls, the types of its operands, and the values of all of them where they are known, the function first."
 function operands_of(s, code, type_of, value_of)
-    values = Any[value_of(a) for a in s.args]
-    head, types = type_of(s.args[1]), Any[type_of(a) for a in s.args[2:end]]
-    if values[1] === Core._apply_iterate && all(((a, T),) -> knows_entries(code, a, T), zip(s.args[4:end], types[3:end]))
+    args = s.args::Vector{Any}
+    values = Any[value_of(a) for a in args]
+    head, types = type_of(args[1]), Any[type_of(a) for a in args[2:end]]
+    if values[1] === Core._apply_iterate && all(((a, T),) -> knows_entries(code, a, T), zip(args[4:end], types[3:end]))
         # `f(xs...)`, where it is known what stands in `xs`.
-        head, types = types[2], Any[T for (a, each) in zip(s.args[4:end], types[3:end]) for T in entry_types(code, a, each)]
-        values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
+        head, types = types[2], one_list(((a, each),) -> entry_types(code, a, each), zip(args[4:end], types[3:end]))
+        values = Any[values[3], (T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types)...]
     end
     head, types, values
 end
@@ -201,7 +202,7 @@ function call_asks_for_bits(head, types, values, result, seen, here)
     here && moves && !(values[1] in ONLY_PICKS) || return false
     if result === Any
         # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
-        found = Base.code_typed_by_type(callee; optimize = false)
+        found = typed_code(callee, false)
         isempty(found) || (result = reduce(Base.typejoin, Any[Core.Compiler.widenconst(last(c)) for c in found]))
     end
     # A text or an error is left to the bits' way, which leaves out what stands before an error.
@@ -293,7 +294,7 @@ the types of types are none: `Type{Int}` is a `TypeEq`, and `Core.Typeof(Int)` a
 """
 has_parameters(T) = T isa DataType || Base.isType(T)
 "The type that the type `T` of a type names, as `Int` of `Type{Int}`. The `parameters` of such a type are deprecated from Julia 1.14 on."
-named_type(T) = isdefined(Base, :type_parameter) ? Base.type_parameter(T) : only(T.parameters)
+named_type(T) = @static isdefined(Base, :type_parameter) ? Base.type_parameter(T) : only(T.parameters)
 "The parameters of a type that `has_parameters`."
 parameters_of(T) = Base.isType(T) ? Core.svec(named_type(T)) : T.parameters
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
@@ -343,7 +344,7 @@ function bits_leave(sig, known, seen, handed)
     # `reinterpret` to a tuple copies the bits through memory, where no step shows them.
     signature_function(sig) in READS_BITS && any(T -> T <: Union{AbstractFloat,AbstractArray{<:AbstractFloat}}, sig.parameters[2:end]) &&
         return :result
-    found = Base.code_typed_by_type(sig; optimize = true)
+    found = typed_code(sig, true)
     length(found) == 1 && first(only(found)) isa Core.CodeInfo || return :memory
     code, result = only(found)
     code.ssavaluetypes isa Vector || return is_constant(code) ? :nowhere : :memory
@@ -414,7 +415,8 @@ function bits_leave(sig, known, seen, handed)
         end
         given ? :result : :nowhere
     end
-    steps = setdiff(eachindex(types), before_an_error(code.code))
+    unread = before_an_error(code.code)
+    steps = Int[i for i in eachindex(types) if !(i in unread)]
     changed = true
     while changed
         changed = false

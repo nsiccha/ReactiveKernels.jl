@@ -217,17 +217,16 @@ end
 # cotangent is multiplied in afterwards. Any other runs a second time, where the
 # cotangents are known. So does every branch in a loop, whose passes may run back in
 # a loop of their own.
-function hand_back!(w::Sweep, s::Choice)
+function hand_back!(w::Sweep, forward::Choice)
     b = w.b
-    given = findall(n -> has_cotangent(w, n), s.names)
-    cotangents = Any[k in given ? total!(w, s.names[k]) : nothing for k in eachindex(s.names)]
+    given = findall(n -> has_cotangent(w, n), forward.names)
+    cotangents = Any[k in given ? total!(w, forward.names[k]) : nothing for k in eachindex(forward.names)]
     later = !all(k -> cotangents[k] isa Number, given)
-    once = w.inside === nothing && (!later || length(given) == 1 && is_number(b.types[s.names[only(given)]]))
+    once = w.inside === nothing && (!later || length(given) == 1 && is_number(b.types[forward.names[only(given)]]))
     factor = once && later ? cotangents[only(given)] : nothing
     factor === nothing || (cotangents[only(given)] = 1)
-    parent = once ? sizes_known_before(b, s) : b.parent
-    forward = s
-    s = once ? s : Choice(Symbol[], s.condition, again(s.yes), again(s.no))
+    parent = once ? sizes_known_before(b, forward) : b.parent
+    s = once ? forward : Choice(Symbol[], forward.condition, again(forward.yes), again(forward.no))
     arms = map((s.yes, s.no)) do block
         steps = copy(block.steps)
         arm = Sweep(nested(b, block.steps, copy(parent)), inside_arm(w, forward, steps))

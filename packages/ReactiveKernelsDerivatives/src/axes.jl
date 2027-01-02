@@ -279,7 +279,7 @@ end
 # --- the author's calls ---------------------------------------------------------------------
 
 "Whether a method of the author's runs for `f(xs...)` or `f(xs...; by = 1)`. One with keywords has one without them beside it, unless it is written for `kwcall`."
-runs_an_own_form(b::Builder, f, types) = runs_an_own_method(b, f, types) || runs_an_own_method(b, Core.kwcall, Any[NamedTuple; Core.Typeof(f); types], f)
+runs_an_own_form(b::Builder, f, types) = runs_an_own_method(b, f, types) || runs_an_own_method(b, Core.kwcall, Any[NamedTuple, Core.Typeof(f), types...], f)
 refuse_an_own_sum(b::Builder, f, types) =
     runs_an_own_form(b, f, types) && refuse("`", nameof(f), "` over an axis runs a method of yours here, which the gradient does not take")
 "The axis in `f(x; dims = 1)` or `f(x; dims = 2)`, and the call without it, or `nothing`."

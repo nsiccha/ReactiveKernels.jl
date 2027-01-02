@@ -194,7 +194,10 @@ end
 Write one call and return the name of its result. `by_entry`: a dotted call stands for the
 calls of single entries, and not for a dot of the author's. On the way back each does.
 """
-function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false, by_entry::Bool = !b.forward)
+call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false, by_entry::Bool = !b.forward) =
+    Base.inferencebarrier(write_call!)(b, f, ref, args, dotted, base, as_written, by_entry)
+# Called without a link, as `written!` is (`precompile.jl` says why).
+function write_call!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool, base, as_written::Bool, by_entry::Bool)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
@@ -255,7 +258,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # On Julia 1.10 promote_op can give Any for sum(D) even when Julia infers a concrete
     # result for that very call. Ask for its code, keeping the sum on the diagonal.
     if T === Any && moves && !dotted && f === sum && length(types) == 1 && only(types) <: Diagonal
-        bodies = Base.code_typed_by_type(Tuple{typeof(sum),only(types)}; optimize = false)
+        bodies = typed_code(Tuple{typeof(sum),only(types)}, false)
         if length(bodies) == 1
             code, result = only(bodies)
             code isa Core.CodeInfo && isconcretetype(result) && (T = result)

@@ -1,11 +1,20 @@
 # Keep what the first gradient of a process compiles, of this package and of the core, in the
-# package image. Without it every process compiles it again: 48 s for the gradient of
-# `sum(x .* x)` on Julia 1.10, 0.6 s with it. The kernels have a loop with an earlier entry, a
-# matrix product, a gather, a plate and a branch.
+# package image. Without it every process compiles it again: for the gradient of `sum(x .* x)`
+# 48 s on Julia 1.10 and 141 s on Julia 1.12, and with it 1.0 s and 1.5 s. The kernels have a
+# loop with an earlier entry, a matrix product, a gather, a plate and a branch.
 #
-# Compiling this package takes about three minutes with the workload. Who changes the package
+# Compiling this package takes two to three minutes with the workload. Who changes the package
 # all the time can leave it out with the preference `precompile_workload = false`.
 using ReactiveKernels: @setup_workload, @compile_workload
+
+# Julia drops stored code once a package that is loaded later adds a method that fits a call in it whose types are not
+# known, and with it all stored code that calls it. Enzyme brings such methods for `cat`, `convert`, `IteratorSize`,
+# `union!` and others. So this package
+# - calls `write_call!` and `written!` through `Base.inferencebarrier`. Nearly all functions here call each other through
+#   these two. With a plain call one new method dropped all of them, and now it drops those around its own place;
+# - has loops of its own for `any`, `all` and `findall`, which most functions here call;
+# - joins lists as `Any[a, b...]` instead of `Any[a; b]`, and gives lists and fields a known type, where much calls it.
+# Part 7 of `test/checks.jl` counts what loading Enzyme drops.
 
 module Workload
 using ReactiveKernels

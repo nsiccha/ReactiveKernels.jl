@@ -374,7 +374,7 @@ function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value:
     results = map((yes, no)) do ex
         inside = copy(s)
         result = lower!(b, inside, ex)
-        union!(assigned, n for (n, a) in inside.names if get(s.names, n, NOT_SET) !== a)
+        union!(assigned::Set{Symbol}, n for (n, a) in inside.names if get(s.names, n, NOT_SET) !== a)
         result
     end
     # Both sides run for every cell. For a value that carries no gradient that is

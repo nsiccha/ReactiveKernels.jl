@@ -3,10 +3,13 @@
 ## 0.1.29
 
 - **Faster first gradient:** the package now stores the code that it needs to build and prepare a
-  gradient. On Julia 1.10 the first gradient of a process, for `sum(x .* x)`, takes 0.6 s instead
-  of 48 s. Later gradients of the process gain less.
-  - Compiling the package takes about three minutes instead of seconds, once for each version and
-    environment. Its stored file has 93 MiB instead of 7, and loading it takes about 1 s longer.
+  gradient. Later gradients of a process gain less than the first. For `sum(x .* x)` the first takes
+  - on Julia 1.10: 1.0 s instead of 48 s, and 2.4 s in a process that has loaded Enzyme too;
+  - on Julia 1.12: 1.5 s instead of 141 s. With Enzyme it takes 23 to 34 s instead of 154 to 175 s,
+    because Enzyme's methods make Julia drop stored code of ReactiveKernels there.
+- This costs time and space once for each version and environment: compiling the package takes 1.6
+  minutes on Julia 1.10, and 2.8 minutes instead of 19 s on Julia 1.12. Its stored file has 62 MiB
+  (1.10) or 73 MiB (1.12) instead of 7 or 9. Loading it takes about half a second longer.
   - If you change the package's own source often, leave this out with
     `precompile_workload = false` under `[ReactiveKernelsDerivatives]` in `LocalPreferences.toml`.
 - `gradient_kernel` refuses a kernel in which Julia's own code calls a `convert` of yours that

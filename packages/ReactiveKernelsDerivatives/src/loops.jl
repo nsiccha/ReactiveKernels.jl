@@ -110,7 +110,13 @@ function names_from_outside(steps, results)
     foreach(s -> union!(read, names_from_outside(s)), steps)
     setdiff!(read, names_made(steps))
 end
-names_made(steps) = Set{Symbol}(n for s in steps for n in results_of(s))
+function names_made(steps)
+    made = Set{Symbol}()
+    for s in steps, n in results_of(s)
+        push!(made, n)
+    end
+    made
+end
 
 # --- from the author's source ------------------------------------------------------
 
@@ -256,11 +262,11 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     whole = Parts(seeds)
     # Each carried vector has a column of its own in a pass, also where another value has the same
     # vector: since before the loop, or since the last pass. No write into one of these is taken.
-    beside = Any[Any[a for (n, a) in s.names if !(n in carried)]; s.hidden]
-    shared = Set{Int}(not_alone(b, leaves(whole), beside))
-    bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
+    beside = Any[(a for (n, a) in s.names if !(n in carried))..., s.hidden...]
+    shared = Set{Int}(not_alone(b, leaves(whole), beside))::Set{Int}
+    bases = one_list(((n, a),) -> leaf_names(n, a), zip(carried, seeds))
     overwritten = Set{Symbol}()
-    finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
+    finals = loop!(b, passes, Any[bases..., :check], Any[leaves(whole)..., nothing]) do inner, position, inside
         local scope, check, next
         start = snapshot(inner)
         while true
@@ -282,12 +288,12 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
             more = filter(a -> !(a in overwritten) && any(d -> is_read_from(d..., a), first(start)[3]), stored_arrays(inner.steps))
             now_shared = setdiff(not_alone(inner, next, beside), shared)
             isempty(more) && isempty(now_shared) && break
-            union!(overwritten, more)
-            union!(shared, now_shared)
+            union!(overwritten::Set{Symbol}, more)
+            union!(shared::Set{Int}, now_shared)
             restore!(inner, start)
             empty!(inner.sizes)
         end
-        Any[next; check]
+        Any[next..., check]
     end
     foreach(j -> shared!(b, finals[j]), shared)
     foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
@@ -373,7 +379,7 @@ function loop!(body, b::Builder, passes, bases, seeds)
         leaves_loop!(b, inner.steps, Set{Symbol}((position, inside...)), passes)
         # What is `nothing` after every pass need not be carried.
         gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
-        foreach(list -> resize!(list, length(next) - gone), gone == 0 ? () : (inside, next))
+        gone == 0 || (resize!(inside, length(next) - gone); resize!(next::Vector, length(next) - gone))
         starts = Type[atom_type(b, a) for (a, _) in zip(seeds, inside)]
         seeds = Any[start!(b, T, a) for (T, a, _) in zip(types, seeds, inside)]
         finals = Any[]
@@ -445,7 +451,10 @@ Every choice of those among `args` that have their type in `narrow`, each as suc
 differently, so that one number is still an `Int` and the other is not. `nothing` where they are too many.
 """
 function each_choice(narrow, args)
-    names = unique!(Symbol[x for a in args for x in pieces(a) if x isa Symbol && haskey(narrow, x)])
+    names = Symbol[]
+    for a in args, x in pieces(a)
+        x isa Symbol && haskey(narrow, x) && !(x in names) && push!(names, x)
+    end
     length(names) <= 6 || return nothing
     (Dict{Symbol,Type}(x => narrow[x] for (k, x) in enumerate(names) if isodd(n >> (k - 1))) for n in 1:2^length(names)-1)
 end
@@ -545,7 +554,7 @@ refused. `shown` is the author's name of it.
 function may_be!(b::Builder, name::Symbol, T::Type; shown = name)
     mark = fresh!(b, :types)
     b.types[mark] = Nothing
-    b.definitions[mark] = Statement(mark, MayBe(T, string(shown)), GlobalRef(@__MODULE__, :MayBe), Any[name], false)
+    b.definitions[mark] = Statement(mark, MayBe(T, sprint(print, shown)), GlobalRef(@__MODULE__, :MayBe), Any[name], false)
 end
 struct MayBe
     type::Type

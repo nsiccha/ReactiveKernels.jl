@@ -13,7 +13,14 @@ pure(step) = false
 
 # Recognizing a function must not run the author's ==, isequal or hash.
 is_one_of(f, choices::Tuple) = any(g -> f === g, choices)
-identity_table(fs) = Base.IdSet{Any}(fs)
+function identity_table(fs)
+    table = Base.IdSet{Any}(fs)
+    # These names mean loops of this package here, which no kernel calls.
+    for f in (any, all, findall)
+        f in table && error("a table of functions names `", f, "` of this package. Write `Base.", f, "`.")
+    end
+    table
+end
 
 struct Same
     value::Any

@@ -11,7 +11,7 @@ function ways_to_open(T, way = Int[], inside = Any[], found = Vector{Int}[])
     isconcretetype(T) || return is_open(T) ? push!(found, way) : found
     (T <: Union{Function,Type,Module,Symbol,String,Task,AbstractDict,IO} || isprimitivetype(T) || T in inside) && return found
     T <: Array && return found
-    foreach(k -> ways_to_open(fieldtype(T, k), [way; k], Any[inside; T], found), 1:fieldcount(T))
+    foreach(k -> ways_to_open(fieldtype(T, k), Int[way..., k], Any[inside..., T], found), 1:fieldcount(T))
     found
 end
 # An abstract type of the author's is open here too: a package can bring a type for it.
@@ -37,8 +37,9 @@ mutable struct LooksInside{Ways}
     const open::Vector{Any}
     const around::Vector{Any}
     @atomic taken::Union{Nothing,Taken}
+    LooksInside{Ways}(ask, call::String, open::Vector{Any}, around::Vector{Any}) where {Ways} = new{Ways}(ask, call, open, around, nothing)
 end
-LooksInside(ways, open, ask, call, around = Any[]) = LooksInside{Tuple(map(Tuple, ways))}(ask, call, open, around, nothing)
+LooksInside(ways, open, ask, call, around = Any[]) = LooksInside{Tuple(map(Tuple, ways))}(ask, call, open, around)
 Base.show(io::IO, x::LooksInside) = print(io, "look at the types in the open fields that `", x.call, "` reads")
 
 # A field that has no value yet.
@@ -81,7 +82,7 @@ ends_the_audit!(LooksInside)
     inside = Any[nothing for _ in types]
     for (k, S) in enumerate(types)
         ways = S in x.around ? Vector{Int}[] : ways_to_open(S)
-        isempty(ways) || (inside[k] = LooksInside([[1; way] for way in ways], Any[type_at(S, way) for way in ways], more -> x.ask(Any[standing; more]), x.call, Any[x.around; S]))
+        isempty(ways) || (inside[k] = LooksInside([Int[1, way...] for way in ways], Any[type_at(S, way) for way in ways], more -> x.ask(Any[standing; more]), x.call, Any[x.around; S]))
     end
     # Two calls at once can lose one of the two. It is asked again then.
     @atomic :release x.taken = Taken(types, all(isnothing, inside) ? nothing : inside, @atomic :acquire x.taken)
@@ -114,7 +115,7 @@ function open_places(b::Builder, args, atoms = Any[], ways = Vector{Int}[])
         a isa Union{Parts,Each,Column,Law,LawMethod} && continue
         found = ways_to_open(atom_type(b, a))
         isempty(found) || push!(atoms, a)
-        foreach(way -> push!(ways, [length(atoms); way]), found)
+        foreach(way -> push!(ways, Int[length(atoms), way...]), found)
     end
     atoms, ways
 end

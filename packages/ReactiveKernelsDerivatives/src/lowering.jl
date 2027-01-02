@@ -505,7 +505,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         entry === nothing || return entry
     end
     stands_for_logistic(b, f, args, dotted) && return apply!(b, logistic, GlobalRef(RK.LogExpFunctions, :logistic), args, dotted)
-    written = written!(b, f, ref, args, dotted; in_the_text)
+    written = Base.inferencebarrier(written!)(b, f, ref, args, dotted, in_the_text)
     keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
     result_of(written)
 end
@@ -513,7 +513,7 @@ end
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
-function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
+function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool, in_the_text::Bool)
     # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there.
     if !in_the_text && is_literal(f, args)
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
@@ -605,7 +605,7 @@ function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_te
         ordered === nothing || return ordered
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
-            return apply!(b, f, ref, Any[args[1:end-2]; last_ones], dotted)
+            return apply!(b, f, ref, Any[args[1:end-2]..., last_ones], dotted)
         end
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)

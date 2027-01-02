@@ -124,7 +124,7 @@ end
 function for_every_entry!(b::Builder, s::Statement, operands, args)
     k = findfirst(a -> is_number(atom_type(b, a)), operands)
     k === nothing && refuse("a function that runs over entries, where ", show_call(s.ref, false), " reads none of them")
-    Any[operands[1:k-1]; over_all!(b, operands[k], args); operands[k+1:end]]
+    Any[operands[1:k-1]..., over_all!(b, operands[k], args), operands[k+1:end]...]
 end
 
 """

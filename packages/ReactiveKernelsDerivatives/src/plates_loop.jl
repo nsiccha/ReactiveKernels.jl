@@ -35,7 +35,10 @@ read: each pass computes their entries from those of the arrays behind them.
 function in_one_loop!(value, b::Builder, arrays, base; in_pass = Symbol[])
     b.apart = b.in_cells = true
     computed = filter(in(in_pass), arrays)
-    read = unique(Symbol[y for x in arrays for y in (x in computed ? arrays_behind(b, x) : (x,))])
+    read = Symbol[]
+    for x in arrays, y in (x in computed ? arrays_behind(b, x) : Symbol[x])
+        y in read || push!(read, y)
+    end
     parts = Dict{Symbol,Any}(x => entries!(b, x) for x in read[1:1])
     passes = first(parts[first(read)])
     for x in read[2:end]
@@ -122,8 +125,8 @@ function from_numbers(alone, b::Builder, x::Symbol, reads::Int)
 end
 is_made_of_more(b::Builder, a) = is_active(b, a) && is_array(b.types[a])
 "The arrays of data that the entries of `x` are computed from."
-arrays_behind(b::Builder, x::Symbol) = Symbol[y for a in b.definitions[x].args if is_array(atom_type(b, a))
-    for y in (is_made_of_more(b, a) ? arrays_behind(b, a) : (a,))]
+arrays_behind(b::Builder, x::Symbol) = Symbol[y for a in (b.definitions[x]::Statement).args if is_array(atom_type(b, a))
+    for y in (is_made_of_more(b, a) ? arrays_behind(b, a) : Symbol[a])]
 "The steps that give the entry of `x` in this pass, from the `entry` of each array behind it."
 function entry_behind!(body::Builder, x::Symbol, entry)
     s = body.definitions[x]

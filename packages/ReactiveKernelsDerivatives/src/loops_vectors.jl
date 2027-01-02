@@ -22,16 +22,16 @@ writes one of them there. The kernel has no such array and does not run that met
 """
 function refuse_own_columns(b::Builder, T)
     E, n = eltype(T), ndims(T)
-    place = Any[(Colon for _ in 2:n)...; Int]
+    place = Any[(Colon for _ in 2:n)..., Int]
     keeps = string("for a loop or a scan with ", n == 2 ? "vectors" : "matrices", ", whose passes it keeps side by side there")
-    refuse_own_calls(b, T, ((getindex, place), (setindex!, Any[AbstractArray{E,n - 1}; place])), keeps)
+    refuse_own_calls(b, T, ((getindex, place), (setindex!, Any[AbstractArray{E,n - 1}, place...])), keeps)
     refuse_own_entries(b, T, keeps)
 end
 
 const ALL_ROWS = GlobalRef(Base, :(:))
 is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
 "The index of the column `k` that the vector or matrix `x` takes in the array of `columns`."
-column_index(b::Builder, x, k) = Any[(ALL_ROWS for _ in 1:ndims(atom_type(b, x)))...; k]
+column_index(b::Builder, x, k) = Any[(ALL_ROWS for _ in 1:ndims(atom_type(b, x)))..., k]
 is_column(index::Vector{Any}) = length(index) > 1 && all(==(ALL_ROWS), index[1:end-1])
 is_column(s::Store) = is_column(s.index)
 "The array of `columns` and the place in it that the vector or matrix `x` was read from, or `nothing`."
@@ -113,7 +113,7 @@ copies_plainly(b::Builder, T::Type) = Base.promote_op(copy, T) <: Union{Array,Bi
 "`loop!` where some of the `seeds` are vectors or matrices."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
-    numbers = setdiff(eachindex(seeds), of)
+    numbers = Int[j for j in eachindex(seeds) if !(j in of)]
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
     # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
     # So does a sparse vector: `x * Inf` leaves out its zeros. A copy of either is one again.
@@ -671,10 +671,10 @@ itself, or that one of the operands `before` it gives. What that one stands for 
 that these operands name.
 """
 function written_by(names!, b::Builder, s::Scope, x, before = Any[])
-    names, all = names!(Set{Symbol}(), x), Any[before; x]
-    any(a -> gives_one_of(names, a), all) || return names
+    names, parts = names!(Set{Symbol}(), x), Any[before..., x]
+    any(a -> gives_one_of(names, a), parts) || return names
     shows_memory(n) = haskey(s.names, n) && any(part -> !isempty(memory(b, part)), pieces(s.names[n]))
-    union!(names, filter!(shows_memory, named_within!(Set{Symbol}(), all)))
+    union!(names, filter!(shows_memory, named_within!(Set{Symbol}(), parts)))
 end
 gives_one_of(names, x) = false
 function gives_one_of(names, x::Expr)

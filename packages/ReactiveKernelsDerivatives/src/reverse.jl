@@ -30,7 +30,7 @@ function give_entry!(w::Sweep, x, c, index::Vector{Any})
     # Entries of a vector that a loop carries are entries of the matrix that all of them are in. A factorization has no axes.
     T = atom_type(w.b, x)
     column = is_array(T) && length(index) == ndims(T) ? column_of(w.b, x) : nothing
-    column === nothing || return give_entry!(w, column[1], c, Any[index; column[2]])
+    column === nothing || return give_entry!(w, column[1], c, Any[index..., column[2]])
     is_array(T) && refuse_own_entries(w.b, is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}, FOR_SLOPES)
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
@@ -254,6 +254,7 @@ struct Rule
     names::Dict{Symbol,Any}
     # The step's own value among `names`, if the step is `x / y` or `inv(y)`.
     quotient::Union{Nothing,Symbol}
+    Rule(call::String, names::Dict{Symbol,Any}, quotient::Union{Nothing,Symbol}) = new(call, names, quotient)
 end
 unknown(rule::Rule, x) = refuse("the derivative of ", rule.call, ", as it is written with `", x, "`")
 
@@ -295,7 +296,7 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
         end
         return partial!(b, T, last(steps), rule)
     elseif ex.head === :comparison
-        pairs = [Expr(:call, ex.args[i+1], ex.args[i], ex.args[i+2]) for i in 1:2:length(ex.args)-2]
+        pairs = Expr[Expr(:call, ex.args[i+1], ex.args[i], ex.args[i+2]) for i in 1:2:length(ex.args)-2]
         return partial!(b, T, foldl((x, y) -> Expr(:&&, x, y), pairs), rule)
     end
     # Both sides are computed for every entry. A rule with a side that can throw is

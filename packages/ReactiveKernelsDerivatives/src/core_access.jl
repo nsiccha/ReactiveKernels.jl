@@ -147,11 +147,11 @@ next carried value and the output.
 """
 function scan_parts(r::Recipe)
     op = r.op::RK._AuthoredScanOp
-    plan, whole = op.kernel.plan, typeof(op).parameters[2]
+    plan, whole = op.kernel.plan::Plan, typeof(op).parameters[2]
     history = RK._scan_has_history(op)
     others = 2:length(r.inputs)-history
-    (; plan, have = [canon_id(plan.graph, v.id) for v in plan.have], want = [canon_id(plan.graph, v.id) for v in plan.want],
-       each = [i for i in others if !(i in whole)], shared = [i for i in others if i in whole],
+    (; plan, have = RK.ValueId[canon_id(plan.graph, v.id) for v in plan.have], want = RK.ValueId[canon_id(plan.graph, v.id) for v in plan.want],
+       each = Int[i for i in others if !(i in whole)], shared = Int[i for i in others if i in whole],
        includes_init = RK._scan_includes_init(op), history)
 end
 

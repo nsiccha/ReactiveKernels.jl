@@ -19,7 +19,7 @@ function checked_generator(b, G, vectors)
         refuse_an_own_step(b, zip, vectors)
         object_of_julias(b, steps_through(b, Iterators.Zip{Tuple{vectors...}}), G)
     end
-    refuse_an_own_step(b, Base.Generator, Any[G; vectors])
+    refuse_an_own_step(b, Base.Generator, Any[G, vectors...])
     I = Base.promote_op(Base.Generator, G, vectors...)
     I <: Base.Generator && isconcretetype(I) || refuse("a Generator of unknown type in a map or fold")
     object_of_julias(b, steps_through(b, I), G)

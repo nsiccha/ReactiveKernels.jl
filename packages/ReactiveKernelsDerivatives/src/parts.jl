@@ -29,13 +29,21 @@ relieved!(new::Vector{Any}, p::Parts) = like(p, Any[relieved!(new, a) for a in p
 with_leaves(a, new) = relieved!(collect(Any, new), a)
 same_parts(a, b) = !(a isa Parts) && !(b isa Parts)
 same_parts(a::Parts, b::Parts) = a.names == b.names && (a.names === PAIR) == (b.names === PAIR) && length(a.atoms) == length(b.atoms) && all(splat(same_parts), zip(a.atoms, b.atoms))
+"The entries of the lists that `f` gives for these, in one list."
+function one_list(f, these)
+    all = Any[]
+    for x in these, y in f(x)
+        push!(all, y)
+    end
+    all
+end
 "A name for each leaf of `a`, from the name of the whole."
 leaf_names(base, a) = Any[base]
-leaf_names(base, p::Parts) = reduce(vcat, map(leaf_names, part_names(base, p), p.atoms); init = Any[])
+leaf_names(base, p::Parts) = one_list(((name, a),) -> leaf_names(name, a), zip(part_names(base, p), p.atoms))
 # The same from the names that a statement assigns, which can be fewer than the parts or more.
 leaf_names(bases::Vector, a) = length(bases) == 1 ? leaf_names(only(bases), a) : Any[join(bases, "_")]
 leaf_names(bases::Vector, p::Parts) = length(bases) == 1 ? leaf_names(only(bases), p) :
-    reduce(vcat, (leaf_names(get(bases, k, :unread), a) for (k, a) in enumerate(p.atoms)); init = Any[])
+    one_list(((k, a),) -> leaf_names(get(bases, k, :unread), a), enumerate(p.atoms))
 
 "A name for each part of `p`, from the name of the whole."
 part_names(base, p::Parts) = [string(base, "_", p.names === nothing ? k : p.names[k]) for k in eachindex(p.atoms)]
@@ -148,11 +156,11 @@ const OWN_SCOPES = (:let, :for, :while, :->, :function, :quote, :generator, :com
 "The types that `body` declares for the names of its scope: those it sets there, and `known`."
 declared_types(body, known) = declared_types!(Dict{Symbol,Any}(), body, set_here!(Set{Symbol}(known), body))
 declared_types!(types, x, names) = types
-function declared_types!(types, x::Expr, names)
+function declared_types!(types, x::Expr, names::Set{Symbol})
     if x.head === :let || x.head === :for
         # A name of its own is another variable.
-        names = setdiff(names, own_names(x))
-        foreach(a -> declared_types!(types, a, names), x.args)
+        others = setdiff(names, own_names(x))
+        foreach(a -> declared_types!(types, a, others), x.args)
     elseif !(x.head in OWN_SCOPES)
         for target in (x.head === :(=) ? targets(x.args[1]) : x.head === :local ? x.args : ())
             Meta.isexpr(target, :(::), 2) && target.args[1] in names && (types[target.args[1]] = target.args[2])

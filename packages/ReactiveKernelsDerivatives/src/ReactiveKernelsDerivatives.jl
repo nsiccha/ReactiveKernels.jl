@@ -21,6 +21,27 @@ using ReactiveKernels: KernelSpec, Plan, Recipe, canon_id, plan, recipe_kind, ru
 
 export gradient_kernel, GradientError
 
+# In this package these three are plain loops over a list, and Julia's own are `Base.any` and so on. Julia's also compile
+# their way for `dims`, and a package that loads SparseArrays, such as Enzyme, adds methods that fit calls in there. Julia
+# then drops what `precompile.jl` has stored of all functions that ask `any` something, which is most of this package.
+any(f::F, list) where {F} = ReactiveKernels._any_of(f, list)
+any(list) = any(identity, list)
+all(f::F, list) where {F} = ReactiveKernels._all_of(f, list)
+all(list) = all(identity, list)
+function findall(f::F, list) where {F}
+    found = Int[]
+    for (k, x) in enumerate(list)
+        f(x) && push!(found, k)
+    end
+    found
+end
+findall(list) = findall(identity, list)
+"""
+The code of each method that fits the call `sig`, with its types, as Julia gives it. On Julia 1.10 the function that gives
+it asks for a `resize!` that SparseArrays adds to. Called this way it is compiled again alone, without those that call it.
+"""
+typed_code(sig, optimize::Bool) = Base.invokelatest(Base.code_typed_by_type, sig; optimize)::Vector{Any}
+
 """
     GradientError(message)
 
@@ -35,9 +56,9 @@ struct GradientError <: Exception
 end
 GradientError(message) = GradientError(message, false)
 Base.showerror(io::IO, e::GradientError) = print(io, "GradientError: ", e.message)
-refuse(parts...) = throw(GradientError(string(parts...)))
-refuse_without_loop(parts...) = throw(GradientError(string(parts...), true))
-refuse_inside(e::GradientError, parts...) = throw(GradientError(string(parts..., e.message), e.try_a_loop))
+refuse(parts...) = throw(GradientError(sprint(print, parts...)))
+refuse_without_loop(parts...) = throw(GradientError(sprint(print, parts...), true))
+refuse_inside(e::GradientError, parts...) = throw(GradientError(sprint(print, parts..., e.message), e.try_a_loop))
 
 include("arrays.jl")
 include("core_access.jl")
