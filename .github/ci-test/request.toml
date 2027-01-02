@@ -1,11 +1,11 @@
 # What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
 commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
+compare_with = "e3f0a4b24877e2c00dc2c339efa5d6d33c98cc35"       # the commit to compare with, "main" for example; empty for none
 compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
 julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
+files = ["ReactiveKernels/test_*invalidation", "ReactiveKernels/test_procedure_device_array_types", "ReactiveKernelsJAX/test_jax_single_entry_rows", "ReactiveKernelsJAX/test_jax_padded_broadcasts", "ReactiveKernelsJAX/test_jax_nested_rows", "ReactiveKernelsJAX/test_jax_record_rows", "ReactiveKernelsJAX/test_jax_joined_rows", "ReactiveKernelsJAX/test_jax_row_broadcasts", "ReactiveKernelsJAX/test_jax_ragged_lanes", "ReactiveKernelsJAX/test_jax_chain_rows"]              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
 alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
+jobs = 2                # over how many jobs of each Julia version the files are spread
 at_once = 2             # how many files run at a time in one job
 minutes = 160           # the time limit of each file
 packages = []           # packages of this repository that a file loads without naming them
@@ -17,3 +17,177 @@ packages = []           # packages of this repository that a file loads without 
 # run = '''
 # julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
 # '''
+
+[[extra]]
+name = "Causes of dropped code"
+run = '''
+cat > trace.jl <<'TRACE'
+# usage: trace.jl <prep|image|jax|cpp|nonalloc|symbol|nonalloc-symbol> <test dir>
+# Runs a test's own probe, but prints for each shape the chains from the callee
+# whose method table changed to the first ReactiveKernels function in each.
+which_probe, testdir = ARGS
+file = joinpath(testdir, which_probe == "prep" ? "test_preparation_invalidation.jl" :
+    which_probe == "nonalloc" ? "test_nonallocating_image_invalidation.jl" :
+    which_probe == "symbol" ? "test_symbol_invalidation.jl" :
+    which_probe == "nonalloc-symbol" ? "test_nonallocating_symbol_invalidation.jl" : "test_image_invalidation.jl")
+# The symbol tests keep their fixture in a local variable.
+fixture_of(ex) = nothing
+function fixture_of(ex::Expr)
+    ex.head === :(=) && ex.args[1] === :fixture && return ex.args[2]
+    for a in ex.args; f = fixture_of(a); f === nothing || return f; end
+end
+consts = Module(:Consts)
+Core.eval(consts, :(using Base))
+Core.eval(consts, :(macro __DIR__() ; $testdir end))
+function grab(path)
+    for ex in Meta.parseall(read(path, String); filename = path).args
+        ex isa Expr || continue
+        if ex.head === :const
+            Core.eval(consts, ex)
+        elseif ex.head === :call && ex.args[1] === :include
+            grab(joinpath(testdir, ex.args[2]))
+        end
+    end
+end
+grab(file)
+const CHAINS = raw"""
+# Every compiled function of ours that depends on a `similar` call with an open type, also
+# where Julia's log names another cause first. For information only.
+function show_possible(name)
+    list(x) = x isa Core.MethodInstance ? Any[x] : Any[y for y in x if y isa Core.MethodInstance]
+    open = Any[mi for m in methods(similar) for mi in list(m.specializations) if !Base.isdispatchtuple(mi.specTypes)]
+    seen, ours = Base.IdSet{Any}(), Base.IdSet{Any}()
+    while !isempty(open)
+        mi = pop!(open)
+        mi in seen && continue
+        push!(seen, mi)
+        isdefined(mi, :backedges) || continue
+        for caller in mi.backedges
+            caller isa Core.MethodInstance || continue
+            rk_owned(caller) ? push!(ours, caller) : push!(open, caller)
+        end
+    end
+    println("OPEN ", name, ": ", length(ours), " of ours call a similar with an open type")
+    for line in sort!(unique(string("OPEN   ", mi.def.name, "  ", basename(string(mi.def.file)), ":", mi.def.line) for mi in ours)); println(line); end
+end
+function show_chains(name, log)
+    chain, roots, i = Any[], Dict{Any,Vector{Any}}(), 1
+    pending = Any[]
+    while i <= length(log)
+        if i < length(log) && log[i] isa Core.MethodInstance && log[i+1] isa Integer
+            depth = Int(log[i+1]); d = depth
+            while length(chain) > 0 && chain[end][2] >= d; pop!(chain); end
+            push!(chain, (log[i], d))
+            push!(pending, copy(chain))
+            i += 2
+        else
+            if !isempty(pending)
+                callee = log[i]
+                for c in pending
+                    k = findfirst(x -> rk_owned(x[1]), c)
+                    k === nothing && continue
+                    key = (callee, Tuple(x[1] for x in c[1:k]))
+                    push!(get!(() -> Any[], roots, key), c[end][1])
+                end
+                empty!(pending); empty!(chain)
+            end
+            i += 1
+        end
+    end
+    isempty(roots) && return
+    println("==== ", name, ": ", length(unique(x for v in values(roots) for x in v if rk_owned(x))), " RK instances")
+    where_(mi) = (m = mi.def; string(m.module, ".", m.name, "  ", basename(string(m.file)), ":", m.line, "  ", first(string(mi.specTypes), 260)))
+    for ((callee, path), hits) in sort!(collect(roots); by = p -> -length(unique(p[2])))
+        println("  [", length(unique(filter(rk_owned, hits))), "] callee ", first(string(callee), 300))
+        for mi in path; println("      <- ", where_(mi)); end
+    end
+end
+"""
+if which_probe == "prep"
+    probe = consts._INVALIDATION_PROBE
+    probe = replace(probe, "    owned = unique(filter(" => "    Base.invokelatest(show_chains, string(definition)[1:min(end,90)], log)\n    owned = unique(filter("; count = 1)
+    probe = replace(probe, "const RK = ReactiveKernels\n" => "const RK = ReactiveKernels\n" * CHAINS; count = 1)
+elseif endswith(which_probe, "symbol")
+    # One process per definition: a later one cannot discard what an earlier one did.
+    fixture = Core.eval(consts, fixture_of(Meta.parseall(read(file, String))))
+    owner = "include($(repr(joinpath(testdir, "invalidation_owner.jl"))))\n"
+    probe = [fixture * "\n" * owner * CHAINS * "struct Status end\n" *
+        "records = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)\n" * d *
+        "\nccall(:jl_debug_method_invalidation, Any, (Cint,), 0)\nshow_chains($(repr(d)), records)\n"
+        for d in consts.SYMBOL_COMPARISONS]
+else
+    start = which_probe == "image" ? "using ReactiveKernels\n" * consts._PROBE_TOOLS :
+        which_probe == "nonalloc" ? "using ReactiveKernels, MutatingFunctions\n" * consts._PROBE_TOOLS :
+        consts._PROBE_START
+    probe = start * CHAINS * raw"""
+    function count_drops(shapes)
+        for (name, definition) in shapes
+            name == "JAX, CategoricalArrays similar" && show_possible(name)
+            log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+            try Core.eval(Main, definition) finally ccall(:jl_debug_method_invalidation, Any, (Cint,), 0) end
+            name == "control" || show_chains(name, log)
+        end
+    end
+    """ * (which_probe in ("image", "nonalloc") ? consts._IMAGE_PROBE :
+        consts._TEXT_PROBE * (which_probe == "jax" ? consts._JAX_PROBE : consts._CPP_PROBE))
+end
+for p in (probe isa String ? [probe] : probe)
+    run(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $p`)
+end
+TRACE
+export JULIA_PKG_PRECOMPILE_AUTO=0
+for side in MAIN CHANGE; do
+    folder=${!side}; env=ENV_$side
+    echo "SIDE $side"
+    julia --startup-file=no --check-bounds=yes --project="${!env}" trace.jl jax "$folder/packages/ReactiveKernels/test" > "causes-$side.txt" 2>&1 || { tail -40 "causes-$side.txt"; exit 1; }
+    grep -E '^====|callee|<-' "causes-$side.txt" | cut -c1-330 || echo "no cause on $side"
+    grep '^OPEN' "causes-$side.txt" | head -60 || true
+done
+grep -q '^====' causes-MAIN.txt || { echo "the trace finds nothing on main: it proves nothing"; exit 1; }
+if grep -q '^====' causes-CHANGE.txt; then exit 1; fi
+'''
+
+[[extra]]
+name = "Generated modules"
+run = '''
+cat > modules.jl <<'MODULES'
+# usage: modules.jl <checkout with the kernels> <output>: the modules of every kernel of one test file.
+using ReactiveKernels, ReactiveKernelsJAX
+file = joinpath(ARGS[1], "packages", "ReactiveKernelsJAX", "test", "test_jax_single_entry_rows.jl")
+holder = only(ex for ex in Meta.parseall(read(file, String)).args if Meta.isexpr(ex, :module))
+names = Symbol[]
+for ex in holder.args[3].args
+    if Meta.isexpr(ex, :const) && ex.args[1].args[1] in (:Rows, :V)
+        Core.eval(Main, ex)
+    elseif Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@kernel")
+        Core.eval(Main, ex)
+        call = ex.args[end].args[1]
+        push!(names, (call.args[1])::Symbol)
+    end
+end
+count = Ref(0)
+open(ARGS[2], "w") do io
+    for name in names, layout in (:padded, :groups, :chains, :rounds), bound in (:all, :one, :none)
+        kernel = Base.invokelatest(getglobal, Main, name)
+        have = name === :beside_vector ? (:p, :b, :y) : name === :selected_sum ? (:p, :k, :a, :y) : (:p, :a, :y)
+        data = bound === :all ? Base.tail(have) : bound === :one ? (:y,) : ()
+        println(io, "#### ", name, " ", layout, " ", bound)
+        try
+            text = bound === :none ? jax_source(kernel; have, want = :total, plate_layout = layout) :
+                jax_source(kernel; have, want = :total, data, plate_layout = layout)
+            println(io, string(text)); count[] += 1
+        catch e
+            println(io, "refused: ", first(sprint(showerror, e), 400))
+        end
+    end
+end
+println("MODULES ", count[], " of ", length(names), " kernels")
+MODULES
+export JULIA_PKG_PRECOMPILE_AUTO=0
+julia --startup-file=no --check-bounds=yes --project="$ENV_MAIN" modules.jl "$CHANGE" main.txt
+julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" modules.jl "$CHANGE" change.txt
+wc main.txt change.txt
+grep -c '^refused' main.txt || true
+for f in main change; do sed -E 's/0\.[12]\.[0-9]+/VERSION/g' $f.txt > $f-plain.txt; done
+diff main-plain.txt change-plain.txt && echo "MODULES IDENTICAL"
+'''
