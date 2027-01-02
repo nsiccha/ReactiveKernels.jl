@@ -231,7 +231,9 @@ Base.@nospecializeinfer function operation_body(@nospecialize(refuse), @nospecia
     if source isa Expr && record !== nothing && getfield(record, :companion) === nothing
         # A source Julia owns has no generated body: its own text, under the
         # names of its native closure's parameters.
-        names = Base.method_argnames(only(methods(_source_native(record))))[2:end]
+        native = _source_native(record)
+        names = native isa _KernelSource ? first(operation_body(refuse, native)) :
+            Base.method_argnames(only(methods(native)))[2:end]
         spelled = Set{Symbol}()
         _source_symbols!(spelled, source)
         return Symbol[_spelled_parameter_name(p, spelled) for p in names], source, getfield(record, :captures)

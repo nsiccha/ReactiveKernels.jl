@@ -58,14 +58,17 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     result = Base.promote_op(f, entries...)
     if is_discrete(result)
         result <: ONLY_TELLS || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
-            refuse(show_call(ref, dotted), " may hand out the bits of a number")
+            refuse(show_call(ref, dotted), " may hand out the bits of a number; if a function of Julia's does the same, such as `length` or `size`, call that one")
         return nothing
     end
     # Which method runs has to follow from the types alone.
     f isa Function && Base.isdispatchtuple(Tuple{Core.Typeof(f),entries...}) || return nothing
     source = source_of(f, entries)
     source === nothing && return nothing
-    source isa String && refuse("no derivative is known for ", show_call(ref, dotted), ": ", source)
+    # Whether `f` equals a function of Julia's is not asked: that would run a method of the author's.
+    source isa String && refuse("no derivative is known for ", show_call(ref, dotted), ": ", source,
+        "; to keep it as it is, wrap it in a `scalar_derivative_rule` with its derivative, or in a `derivative_rule` for arrays; ",
+        "if a function of Julia's does the same, call that one")
     # Julia may leave the zeros of a triangle out; its entries as a plain matrix are the same.
     dotted && (args = plain!(b, args))
     note_types!(b, f, args, dotted)

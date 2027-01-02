@@ -3,6 +3,7 @@
 include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
 const FILES = [
+    "counting_bytes.jl",
     "branches.jl",
     "calls.jl",
     "constant_arrays.jl",

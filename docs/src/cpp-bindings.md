@@ -171,12 +171,16 @@ another entry directly.
 
 ## Result sizes
 
-Each binding queries sizes once, then remembers the last successful sizes
-and allocates at least one element per buffer. Calls that fit evaluate once.
-Growth triggers status 6, a new query and a retry. For [nested results](cpp-aggregate.md#Nested-results),
-changing row lengths from `[2,3]` to `[4,1]` still fits two descriptors
-and five values. R writes unchanged-size flat `Float64` results directly
+Each call evaluates the entry once, whatever the sizes of its results
+(ReactiveKernelsCpp 0.1.40). Both bindings let the entry
+[keep its result](cpp-result-sizes.md) until they have
+allocated buffers of the right sizes. R writes flat `Float64` results directly
 into the returned vector. Each entry keeps one [workspace](cpp-workspace.md#Bindings) (0.1.579).
+
+Export and compile a module again to get this. With a module from an earlier
+version, the JavaScript allocates the largest sizes that the bound function has
+returned. There the first call evaluates the entry twice, and a call with a
+larger result than all before it up to three times.
 
 ## Vendoring into a package
 

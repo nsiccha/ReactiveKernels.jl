@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions, ReactiveKernelsJS
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 # In a module, since it has an `allocated` of its own.
 module Differences
 using Test
@@ -45,7 +46,7 @@ function compare(kernel, q::Vector{T}, data...; step = cbrt(eps(T))) where {T}
         like_enzyme((given,), (last(theirs),), (true_ones,); tolerance = 64eps(T), known)
 end
 
-allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+allocated(f, args...) = kept_bytes(f, args...)
 
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
         :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :all_keywords_given, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
@@ -61,8 +62,8 @@ end
     @test chosen(Int32(3)) == [9.0, 0.0]
 end
 
-# One call of a gradient in the form that runs on a GPU, and what a second one allocates.
-@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+# One call of a gradient in the form that runs on a GPU, and what a later one allocates.
+bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 function on_device(g, q::V, y::Y) where {V,Y}
     once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => Y], outputs = (:lp, :slope),
         body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))])
@@ -446,6 +447,71 @@ end
     @test_throws "`own` may hand out the bits" gradient_kernel(BitsByJulia.by_mapreduce; active = :q)
     ReactiveKernelsDerivatives.CAN_READ_CODE &&
         @test prepare(gradient_kernel(BitsByJulia.without_bits; active = :q))(Float32[1.5, 5.25]) == (43.8125, Float32[3, 10.5])
+end
+
+# Functions that do what one of Julia's does and that cannot be read, for a loop or a call of C. A refusal
+# says what to write instead, and each of those ways gives the right slopes.
+module Unreadable
+using ReactiveKernels
+const V = Vector{Float64}
+spins(x) = (i = 0; while i < 2; i += 1; end; x)
+calls_c(x) = (ccall(:jl_breakpoint, Cvoid, (Any,), nothing); x)
+own(by, f) = Symbol(by, :_, f)
+for by in (:spins, :calls_c)
+    for f in (:sign, :round, :floor, :one, :zero)
+        @eval $(own(by, f))(x) = $f($by(x))
+        @eval @kernel $(own(by, Symbol(f, :_graph)))(x::Float64) = begin
+            y::Float64 = $(own(by, f))(x)
+            dy::Float64 = 0.0
+            return y, dy
+        end
+        @eval const $(own(by, Symbol(f, :_rule))) = scalar_derivative_rule($(own(by, Symbol(f, :_graph))); primal = :y, partials = (x = :dy,))
+    end
+    @eval @kernel $(own(by, :zeros_graph))(x::V, y_bar::V) = begin
+        y::V = $(own(by, :zero))(x)
+        x_bar::V = zero(x)
+        return y, x_bar
+    end
+    @eval const $(own(by, :zeros_rule)) = derivative_rule($(own(by, :zeros_graph)); primal = :y, covector = :y_bar, cotangents = (x = :x_bar,))
+    @eval @kernel $(own(by, :refused_number))(q::V) = begin lp::Float64 = $(own(by, :sign))(q[1]) * q[2] end
+    @eval @kernel $(own(by, :refused_dot))(q::V) = begin lp::Float64 = sum($(own(by, :floor)).(q) .* q) end
+    @eval @kernel $(own(by, :refused_array))(q::V) = begin lp::Float64 = sum($(own(by, :zero))(q) .+ q) end
+    r(f) = own(by, Symbol(f, :_rule))
+    @eval @kernel $(own(by, :ruled))(q::V, x::V) = begin
+        a::Float64 = $(r(:sign))(q[1]) * q[2] + sum($(r(:sign)).(q) .* q)
+        b::Float64 = $(r(:round))(q[3]) * q[2] + sum($(r(:floor)).(q) .* x .* q)
+        c::Float64 = $(r(:one))(q[1]) * q[2] + $(r(:zero))(q[1]) + q[2] + sum($(r(:zeros))(q) .+ q)
+        lp::Float64 = a + 10 * b + 100 * c
+    end
+end
+c_length(x) = length(calls_c(x))
+c_size(x) = size(calls_c(x))
+@kernel refused_length(q::V) = begin lp::Float64 = sum(q) * c_length(q) end
+@kernel refused_size(q::V) = begin lp::Float64 = sum(q) * c_size(q)[1] end
+@kernel julias(q::V) = begin lp::Float64 = sum(q) * length(q) + sum(q) * size(q)[1] end
+end
+@testset "calls: a refusal names what to write instead" begin
+    said(k) = try gradient_kernel(getglobal(Unreadable, k); active = :q); "" catch e; e isa GradientError || rethrow(); sprint(showerror, e) end
+    for by in (:spins, :calls_c), k in (:refused_number, :refused_dot, :refused_array)
+        text = said(Symbol(by, :_, k))
+        @test all(part -> occursin(part, text), ("no derivative is known for `$by`", "`scalar_derivative_rule`", "`derivative_rule`", "call that one"))
+    end
+    for k in (:refused_length, :refused_size)
+        text = said(k)
+        # No rule here: the reverse of one takes no result that is a whole number.
+        @test occursin("may hand out the bits", text) && occursin("such as `length` or `size`, call that one", text) && !occursin("rule", text)
+    end
+end
+@testset "calls: what a refusal names gives the right slopes" begin
+    q, x = [0.7, -0.4, 1.2], [0.4, -1.1, 0.7]
+    # Of `a`, `b` and `c`, each linear in `q` around here.
+    slopes = [1.0, 0.0, 1.0] .+ 10 .* [0.0, 2.1, 0.7] .+ 100 .* [1.0, 3.0, 1.0]
+    for k in (Unreadable.spins_ruled, Unreadable.calls_c_ruled)
+        v, g = prepare(gradient_kernel(k; active = :q))(q, x)
+        @test v ≈ sum(slopes .* q) && g ≈ slopes
+    end
+    v, g = prepare(gradient_kernel(Unreadable.julias; active = :q))(q)
+    @test v ≈ 6 * sum(q) && g ≈ fill(6.0, 3)
 end
 
 module Writing

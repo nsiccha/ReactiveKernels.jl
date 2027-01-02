@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Gathers
 using ReactiveKernels
@@ -92,7 +93,7 @@ end
 end
 end
 
-@noinline bytes_of(f::F, args::A) where {F,A} = (f(args...); @allocated f(args...))
+bytes_of(f, args) = kept_bytes(f, args...)
 const NAMES = (:weighted, :alone, :read_again, :of_moving, :by_row_and_column, :in_a_product, :viewed, :in_a_loop)
 # 2 stands three times in `M`, and 4 nowhere.
 const POSITIONS = ([1 2 2; 3 2 1], [3 3 1; 2 1 1])
@@ -180,6 +181,10 @@ end
             @test first(f(q, y, M)) ≈ value
             @test last(f(q, y, M)) ≈ slopes
         end
+    end
+    # The matrix that is read at positions is made in storage that the gradient keeps. How many entries flags pick can change.
+    name === :data_at_flags || for M in (last(places), repeat(last(places), 200, 3))
+        @test bytes_of(prepare_nonallocating(g, q, y, M), (q, y, M)) == 0
     end
 end
 

@@ -515,6 +515,53 @@ function ds_stepped(handle, split, x, a, k, counts)
     @test all(results .≈ prepare(ds_steps)(x, m, a, k, w))
 end
 
+# The same loss with three ways to prepare its table. Repeated observations
+# have different y, so the reverse pass must add their contributions.
+for (name, steps) in (
+    (:ds_plain, quote
+        table = [cos(v * j) for v in x, j in 1:m]
+    end),
+    (:ds_shifted, quote
+        full = [cos(v * j) for v in x, j in 1:m]
+        table = full .- a
+    end),
+    (:ds_masked, quote
+        full = [cos(v * j) for v in x, j in 1:m]
+        shown = k .!= 0
+        table = ifelse.(shown, k .* (full .- a), 0.0)
+    end))
+    @eval @kernel $name(q::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64},
+                        m::Int64, a::Matrix{Float64}, k::Vector{Float64}) = begin
+        $(steps.args...)
+        w = exp(q[1]) .* q
+        f = table * w
+        lp = sum(y .* f) - 0.5 * sum(abs2, f)
+    end
+end
+
+function ds_joined_gradient(f, spec, split, x, y, a, k, rows)
+    m = size(a, 2)
+    q = collect(range(0.4, -0.3; length = m))
+    data = (x, y, m, a, k)
+    prepared = prepare(split.data)(data...)
+    table = only(p for p in prepared if p isa Matrix)
+    @test size(table) == (rows, m)
+    value, gradient = Ref(NaN), fill(NaN, m)
+    # The compact table and the row index can occur in either order.
+    record(v::Vector{Int64}) = (pointer(v), length(v))
+    record(v::Matrix{Float64}) = DsMatrix(v)
+    before = map(copy, (q, x, y, a, k, prepared...))
+    status = GC.@preserve q data prepared begin
+        inputs = Ref((DsVector(q), DsVector(x), DsVector(y), m, DsMatrix(a), DsVector(k),
+                      map(record, prepared)...))
+        ccall(f, Cint, (Ptr{Cvoid}, Ref{Float64}, Ptr{Float64}), inputs, value, gradient)
+    end
+    @test status == 0
+    @test isequal((q, x, y, a, k, prepared...), before)
+    @test value[] ≈ prepare(spec; want = :lp)(q, data...) rtol = 1e-13
+    @test gradient ≈ ds_differences(spec, q, data...) rtol = 1e-7
+end
+
 # A called kernel's check of a table with repeated rows.
 ds_width(X, n) = size(X, 2) == n ? nothing : throw(DimensionMismatch("X must have n columns"))
 @kernel ds_checked_product(X::Matrix{Float64}, w::Vector{Float64}, n::Int) = begin
@@ -637,7 +684,12 @@ end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            handle = Libdl.dlopen(cpp_library(source(; gradient = :q); dir, flags = include_eigen))
+            models = (plain = ds_plain, shifted = ds_shifted, masked = ds_masked)
+            joined = map(s -> cpp_data_split(s; data = (:x, :y, :m, :a, :k), want = :lp), models)
+            gradients = join(cpp_source(s.varying; types = s.types, name, runtime = :portable, gradient = :q)
+                             for (name, s) in pairs(joined))
+            code = source(; gradient = :q) * gradients
+            handle = Libdl.dlopen(cpp_library(code; dir, flags = include_eigen))
             try
                 for (x, y, m) in DS_DATA
                     prepared = ds_prepare(Libdl.dlsym(handle, :ds_data), x, y, m)
@@ -655,6 +707,18 @@ end
                         gradient)
                     @test status == 0
                     @test gradient ≈ ds_differences(ds_factor, x ./ 3, x) rtol = 1e-7
+                end
+                @testset "joined rows: $name" for name in keys(joined)
+                    s = joined[name]
+                    @test Set(s.prepared) == Set((:table_compact, :table_index))
+                    f = Libdl.dlsym(handle, Symbol(name, :_gradient))
+                    ds_joined_gradient(f, models[name], s, [1., 2., 1., 2.], [0.3, -1., 0.5, 2.],
+                                       [0.5 0.25], [1., 0.5, 1., 0.5], 2)
+                    # Here only the masked table distinguishes equal x with different k.
+                    ds_joined_gradient(f, models[name], s, [1., 2., 1., 2., 1., 2.], [0.3, -1., 0.5, 2., 0.1, -0.4],
+                                       [0.5 0.25 -1.], [1., 2., 0., 2., 1., 0.], name == :masked ? 4 : 2)
+                    ds_joined_gradient(f, models[name], s, [1., 2., 3.], [0.3, -1., 0.5],
+                                       [0.5 0.25], [1., 2., 3.], 3)
                 end
             finally
                 Libdl.dlclose(handle)

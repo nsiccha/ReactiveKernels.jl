@@ -8,6 +8,7 @@ import ReactiveKernelsWGSL
 import ReactiveKernelsDistributionKernels
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Plates
 using ReactiveKernels
@@ -443,7 +444,7 @@ function quotient(kernel, q, data...)
         (f(up, data...) - f(down, data...)) / (up[i] - down[i])
     end
 end
-@noinline bytes_of(f::F, args::A) where {F,A} = @allocated f(args...)
+bytes_of(f, args) = kept_bytes(f, args...)
 
 const NODE = ReactiveKernelsJS.default_node() !== nothing
 # JavaScript has no `Float32` inputs.

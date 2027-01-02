@@ -36,10 +36,19 @@
 # the helper does. The others keep their buffers.
 
 # What a body is lowered with: the enclosing decomposition, whose tables its
-# steps join, and the operands every array it makes is checked against.
+# steps join, the operands every array it makes is checked against, how often
+# the body names each name, its arguments once more, and the names that only
+# arms of a branch use, each for itself (`_body_arm_names`).
 struct _BodyLowering
     ctx::_FusedDecomposition
     guards::Vector{Tuple{Any,Any}}
+    names::_ProgramNameCounts
+    arm_names::Set{Symbol}
+end
+function _BodyLowering(ctx::_FusedDecomposition, guards, body, arguments)
+    names = _program_symbol_counts(body)
+    foreach(name -> push!(names, name), arguments)
+    _BodyLowering(ctx, guards, names, _body_arm_names(body))
 end
 
 # An expression of the body: the source `node`, what its names stand for there
@@ -68,10 +77,35 @@ end
 const _BODY_SCOPES = (:for, :while, :let, :generator, :comprehension, :typed_comprehension,
                       :->, :function, :quote, :inert)
 
+# What of a loop, a comprehension or a `let` runs in the scope around it: what it runs
+# over, the condition of a `while`, and the value of the first name of a `let`. What the
+# second loop of `for i in a, j in b` runs over is in the scope of the first one, and
+# counts here too.
+function _body_outer_parts(ex::Expr)
+    ex.head === :while && return Any[ex.args[1]]
+    (ex.head === :comprehension || ex.head === :typed_comprehension) && return ex.args
+    if ex.head === :let
+        bindings = _body_let_bindings(ex)
+        return isempty(bindings) || !Meta.isexpr(first(bindings), :(=), 2) ? Any[] : Any[first(bindings).args[2]]
+    end
+    specs = ex.head === :generator ? ex.args[2:end] : ex.head === :for ? ex.args[1:1] : Any[]
+    parts = Any[]
+    while !isempty(specs)
+        spec = popfirst!(specs)
+        Meta.isexpr(spec, :(=), 2) ? push!(parts, spec.args[2]) :
+            Meta.isexpr(spec, :filter) ? append!(specs, spec.args[2:end]) :
+            Meta.isexpr(spec, :block) && append!(specs, spec.args)
+    end
+    parts
+end
+
 # The names `ex` assigns in the scope it is in.
 function _body_assigned!(names::Vector{Symbol}, ex)
     ex isa Expr || return names
-    ex.head in _BODY_SCOPES && return names
+    if ex.head in _BODY_SCOPES
+        foreach(a -> _body_assigned!(names, a), _body_outer_parts(ex))
+        return names
+    end
     if ex.head === :tuple
         foreach(a -> _body_assigned!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
         return names
@@ -97,6 +131,94 @@ function _body_assigned_anywhere!(names::Set{Symbol}, ex)
     ex.head in _BODY_STORES && length(ex.args) == 2 && _lhs_names!(names, ex.args[1])
     foreach(a -> _body_assigned_anywhere!(names, a), ex.args)
     names
+end
+
+# The names `ex` assigns at any depth, without the variables that its loops, comprehensions
+# and `let`s bind.
+function _body_set_names!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    (ex.head === :quote || ex.head === :inert) && return names
+    if ex.head === :for || ex.head === :generator
+        foreach(a -> _body_set_names!(names, a), _body_outer_parts(ex))
+        return _body_set_names!(names, ex.args[ex.head === :for ? 2 : 1])
+    elseif ex.head === :let
+        foreach(a -> Meta.isexpr(a, :(=), 2) && _body_set_names!(names, a.args[2]), _body_let_bindings(ex))
+        return _body_set_names!(names, ex.args[2])
+    elseif ex.head === :tuple
+        foreach(a -> _body_set_names!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
+        return names
+    end
+    ex.head in _BODY_STORES && length(ex.args) == 2 && _lhs_names!(names, ex.args[1])
+    foreach(a -> _body_set_names!(names, a), ex.args)
+    names
+end
+
+# The names `ex` mentions, but for the variables of its comprehensions and `let`s.
+function _body_free_names!(names::Set{Symbol}, ex)
+    ex isa Symbol && push!(names, ex)
+    ex isa Expr || return names
+    if ex.head === :generator
+        inner, variables = _body_free_names!(Set{Symbol}(), ex.args[1]), Set{Symbol}()
+        for spec in ex.args[2:end]
+            filtered = Meta.isexpr(spec, :filter)
+            filtered && _body_free_names!(inner, spec.args[1])
+            foreach(s -> Meta.isexpr(s, :(=), 2) && _lhs_names!(variables, s.args[1]), filtered ? spec.args[2:end] : (spec,))
+        end
+        union!(names, setdiff!(inner, variables))
+        foreach(a -> _body_free_names!(names, a), _body_outer_parts(ex))
+        return names
+    elseif ex.head === :let
+        inner = _body_free_names!(Set{Symbol}(), ex.args[2])
+        for binding in Iterators.reverse(_body_let_bindings(ex))
+            set = Meta.isexpr(binding, :(=), 2)
+            setdiff!(inner, _lhs_names!(Set{Symbol}(), set ? binding.args[1] : binding))
+            set && _body_free_names!(inner, binding.args[2])
+        end
+        return union!(names, inner)
+    end
+    foreach(a -> _body_free_names!(names, a), ex.args)
+    names
+end
+
+# Whether the first of `lines` with the name `name` sets it, and does not read it.
+function _body_sets_first(lines, name::Symbol)
+    k = findfirst(st -> _kernel_mentions(st, name), lines)
+    k !== nothing && _symbol_in(name, _body_line_names(lines[k])) && !_kernel_mentions(lines[k].args[2], name)
+end
+# The names that the statement `a = value` or `a, b = value` sets.
+function _body_line_names(st)
+    Meta.isexpr(st, :(=), 2) || return Symbol[]
+    target = st.args[1]
+    target isa Symbol ? Symbol[target] :
+        Meta.isexpr(target, :tuple) && all(a -> a isa Symbol, target.args) ? Symbol[target.args...] : Symbol[]
+end
+
+# The names that only arms of branches mention, where each arm first sets the name in a
+# statement of its own: no other code reads what such an arm sets.
+function _body_arm_names(body)
+    others = Set{Symbol}()
+    _body_outside_arms!(others, body, Symbol[])
+    setdiff!(_body_set_names!(Set{Symbol}(), body), others)
+end
+function _body_outside_arms!(names::Set{Symbol}, ex, own::Vector{Symbol})
+    ex isa Symbol && !_symbol_in(ex, own) && push!(names, ex)
+    ex isa Expr && ex.head !== :quote && ex.head !== :inert || return
+    branch = ex.head === :if || ex.head === :elseif
+    for (i, a) in enumerate(ex.args)
+        _body_outside_arms!(names, a, branch && i > 1 ? [own; _body_arm_own(a)] : own)
+    end
+end
+function _body_arm_own(arm)
+    lines = _nonalloc_straight_line(arm)
+    lines === nothing && return Symbol[]
+    lines = Any[lines[1]..., lines[2]]
+    own, deeper = Symbol[], Set{Symbol}()
+    for st in lines
+        names = _body_line_names(st)
+        append!(own, names)
+        _body_set_names!(deeper, isempty(names) ? st : st.args[2])
+    end
+    filter(name -> !(name in deeper) && _body_sets_first(lines, name), unique(own))
 end
 
 # The names `ex` declares `local` in the scope it is in.
@@ -262,7 +384,8 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
         lhs, rhs = st.args
         if lhs isa Symbol
             st.head === :(=) || (rhs = Expr(:call, _body_operator(st.head), lhs, rhs))
-            return _body_assign!(out, b, scope[lhs], rhs, scope)
+            name = _symbol_get(scope, lhs, nothing)
+            return name !== nothing && _body_assign!(out, b, name, rhs, scope)
         elseif st.head === :(=) && Meta.isexpr(lhs, :tuple)
             return _body_destructure!(out, b, lhs.args, rhs, scope)
         end
@@ -382,7 +505,7 @@ end
 # `a, b = x, y` evaluates every value before it assigns a name. `a, b = f(x)`
 # reads the fields of the tuple `f` returns.
 function _body_destructure!(out::Vector{Any}, b::_BodyLowering, names, rhs, scope::Dict{Symbol,Any})
-    all(name -> name isa Symbol, names) || return false
+    all(name -> name isa Symbol && (name === :_ || _symbol_haskey(scope, name)), names) || return false
     literal = Meta.isexpr(rhs, :tuple, length(names)) &&
         !any(a -> Meta.isexpr(a, (:(=), :..., :parameters, :kw)), rhs.args)
     values = Any[]
@@ -480,10 +603,15 @@ end
 # What it assigns of the scope around it, it assigns there, as in Julia.
 function _body_let!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, scope::Dict{Symbol,Any})
     inner, formals = scope, Set{Symbol}()
-    for binding in _body_let_bindings(ex)
+    for (k, binding) in enumerate(_body_let_bindings(ex))
         if Meta.isexpr(binding, :(=), 2)
             binding, value = binding.args
             binding isa Symbol || return false
+            # What a later value sets belongs to the `let` from there on, unless a scope
+            # around it has the name. What the first one sets does not (`_body_outer_parts`).
+            set = k == 1 ? Symbol[] : filter(name -> !haskey(inner, name), _body_assigned!(Symbol[], value))
+            isempty(set) || (inner = copy(inner))
+            foreach(name -> inner[name] = gensym(name), set)
             own = gensym(binding)
             _body_assign!(out, b, own, value, inner) || return false
             push!(formals, binding)
@@ -573,9 +701,9 @@ function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, sc
         inner[parameter] = operand
     end
     ctx = b.ctx
-    own = _BodyLowering(_FusedDecomposition(mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops,
-        ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active), b.guards)
     source = _body_inbounds_calls(source)
+    own = _BodyLowering(_FusedDecomposition(mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops,
+        ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active), b.guards, source, parameters)
     lines = _nonalloc_straight_line(source)
     lines === nothing && return false
     called = Any[]
@@ -688,11 +816,22 @@ end
 
 # The decomposition of one expression, over the names it reads. With
 # `active === nothing` it only finds a type: no helper is decomposed, and its
-# steps join no table.
+# steps join no table. What the expression sets, in an arm of a branch, stays
+# inside it (`_decompose_branch`): `nothing` if other code may read it.
 function _body_context(value::_BodyValue, env, active)
     outer = value.lowering.ctx
     argmap, argtypes = Dict{Symbol,Any}(), Dict{Symbol,Any}()
-    for name in _nonalloc_mentions!(Set{Symbol}(), value.node)
+    own = _body_set_names!(Set{Symbol}(), value.node)
+    if !isempty(own)
+        names = _program_symbol_counts(value.node)
+        filter!(name -> names[name] == value.lowering.names[name] || name in value.lowering.arm_names, own)
+        all(in(own), _body_assigned!(Symbol[], value.node)) || return nothing
+    end
+    for name in _body_free_names!(Set{Symbol}(), value.node)
+        if name in own
+            argmap[name], argtypes[name] = nothing, Any
+            continue
+        end
         haskey(value.scope, name) || continue
         operand = value.scope[name]
         operand === nothing && return nothing
@@ -930,12 +1069,12 @@ Base.@nospecializeinfer function _body_code(
         operand isa Symbol && (env[operand] = T)
         !isbitstype(T) && !any(g -> first(g) === operand, guards) && push!(guards, (operand, T))
     end
-    b = _BodyLowering(ctx, guards)
     body = Expr(:block, statements..., result)
     if _body_has_marks(body)
         body = _body_inbounds_calls(body)
         statements, result = _nonalloc_straight_line(body)
     end
+    b = _BodyLowering(ctx, guards, body, keys(ctx.argmap))
     code = Any[]
     # A formal the body assigns is a local that starts as the argument.
     for name in _body_assigned_anywhere!(Set{Symbol}(), body)

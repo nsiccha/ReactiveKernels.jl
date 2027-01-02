@@ -9,6 +9,7 @@ import Enzyme, MutatingFunctions
 using LinearAlgebra: Diagonal, LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Shorter
 using ReactiveKernels
@@ -645,7 +646,7 @@ end
     @test agrees(Shorter.sum_beside_mean, [0.3], [1.0, 2.0], [1.0, 2.0])
 end
 
-@noinline bytes(f::F, args::A) where {F,A} = (f(args...); @allocated f(args...))
+bytes(f, args) = kept_bytes(f, args...)
 
 # Whether `g`, a gradient by `q`, gives the same in JavaScript and in the form that runs
 # on a GPU as here.

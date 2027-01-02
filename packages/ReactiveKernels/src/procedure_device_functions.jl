@@ -797,12 +797,13 @@ _holds_others_function(@nospecialize(T)) = Base.isvarargtype(T) ? _holds_others_
     T isa Union ? any(_holds_others_function, Base.uniontypes(T)) : T isa UnionAll ? _holds_others_function(Base.unwrap_unionall(T)) :
     T isa DataType && !(T <: Type) && (_others_function(T) || !isconcretetype(T) && typeintersect(T, Function) !== Union{} ||
         any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _holds_others_function(P), T.parameters))
-# Whether a call only moves its arguments, so that it runs none of them. A generator
-# runs its function where something takes the generator.
+# Whether a call only moves its arguments or asks for their type, as a `_KernelSource` does
+# before it calls its function, so that it runs none of them. A generator runs its function
+# where something takes the generator.
 function _only_moves(@nospecialize(callee), types)
     callee isa Core.Const || return false
     f = callee.val
-    any(g -> f === g, (getfield, tuple, ===, isa, typeof, typeassert, Core.apply_type, Core.svec, isdefined, getproperty, Base.Generator)) ||
+    any(g -> f === g, (getfield, tuple, ===, isa, typeof, Core.Typeof, typeassert, Core.apply_type, Core.svec, isdefined, getproperty, Base.Generator)) ||
         any(g -> f === g, (getindex, iterate, Base.indexed_iterate)) && !isempty(types) && first(types) <: Union{Tuple,NamedTuple,Array}
 end
 # Whether a call reaches only methods of Julia or of this package.

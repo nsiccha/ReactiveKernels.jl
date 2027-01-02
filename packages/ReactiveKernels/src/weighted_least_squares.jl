@@ -815,8 +815,9 @@ function _ls_pending_abandon!(g::Graph, recipes::Vector{Recipe}, pending::Vector
                               want, marker::Recipe)
     at = findfirst(r -> r === marker, recipes)
     at === nothing || deleteat!(recipes, at)
-    # The marker reads the bound fit, any column endpoints and one
-    # live input. Keep the latter and drop unread binding data.
+    # The marker reads the bound fit, any column endpoints, any table whose rows
+    # were joined (`_keep_fitted_tables`) and one live input. Keep the latter and
+    # drop unread binding data.
     stale = Set{ValueId}(canon_id(g, v.id) for v in Base.front(marker.inputs))
     _cell_group_drop_unread!(g, recipes, pending, want, stale)
     :rows
