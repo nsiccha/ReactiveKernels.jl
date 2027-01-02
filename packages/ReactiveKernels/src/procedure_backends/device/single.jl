@@ -8,7 +8,7 @@ A procedure that runs for one item in storage it keeps, made by
 [`prepare_single`](@ref). Called with the procedure's inputs it returns the
 output, or a named tuple of several.
 """
-struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P}
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P,Q<:Tuple}
     f::F
     callees::C
     buffers::B
@@ -19,6 +19,8 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple,I,P}
     later::OnJuliasLater
     status_inputs::Type{I}
     by_status::P
+    # What is asked of the inputs before a run (one_array.jl).
+    checks::Q
 end
 function Base.show(io::IO, m::SingleMethod)
     print(io, "SingleMethod(", m.name, ")")
@@ -70,8 +72,10 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
     called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
     sliced = _slice_sources(p)
-    f = compiled(_device_function(p, sliced))
-    on_status = _status_callees(p, called)
+    compared = _compared(p, externals, called; sliced)
+    f = compiled(_device_function(p, sliced, compared))
+    # That path asks nothing of the inputs before its run.
+    on_status = isempty(_checks(compared)) ? _status_callees(p, called) : nothing
     inputs = on_status === nothing ? Union{} : Tuple{map(n -> type_of(p, n), p.inputs)...}
     direct = if on_status !== nothing
         calls = _reuse_operands(p, on_status)
@@ -79,7 +83,7 @@ function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
         empty = _empty_repeat(p)
         (; empty, calls, rows, accumulate = _row_accumulator(p, rows, empty))
     end
-    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct)
+    SingleMethod(f, called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals), inputs, direct, _checks(compared))
 end
 
 _loops(steps) = any(s -> s isa Union{Repeat,While} || any(_loops, blocks(s)), steps)
@@ -321,6 +325,7 @@ end
     _run_single(m, inputs, Val(false))
 end
 function _run_single(m::SingleMethod, inputs::I, by_status::Val) where {I<:Tuple}
+    _check_compared(m.checks, _whole(inputs), 1, m.later)
     while true
         failed = Ref(0)
         number, state = GC.@preserve failed _run_whole!(m, Room(m.buffers, m.shadows, 1, OneSlot(), Ptr{Int}(pointer_from_objref(failed))), _whole(inputs), by_status)
@@ -384,6 +389,16 @@ _copied_for(c::OnArrays) = String[string(_name_of(_function_in(c.f)))]
 _copied_for(c::MappedFunction) = _copied_for(c.f)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
+# One array for the arguments that are one: as the steps prove, or for a pair in `G` if they have one place.
+struct _RepeatedArrays{I,G,C<:OnArrays}
+    copies::C
+end
+@inline _with_repetitions(c::OnArrays, ::Val{I}, ::Val{P} = Val(()), ::Val{G} = Val(())) where {I,P,G} = _RepeatedArrays{I,(P...,G...),typeof(c)}(c)
+@inline @generated function called(arena::Arena, c::_RepeatedArrays{I,G}, arguments...) where {I,G}
+    names = [Symbol("_given", i) for i in eachindex(I)]
+    given = (:($(names[i]) = $(_converted(names, (), i, G, :(_as_array(c.copies.kept[$i], arguments[$i]))))) for i in eachindex(I) if I[i] == i)
+    :($(given...); _stored_in(arena, c.copies.f($((names[i] for i in I)...))))
+end
 @inline _as_array(::Nothing, x) = x
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
 @inline _as_array(::OwnResult, x::SharedArray{T,N,<:Array}) where {T,N} = x.array

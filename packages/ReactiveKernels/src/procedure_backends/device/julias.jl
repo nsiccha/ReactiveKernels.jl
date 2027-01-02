@@ -24,19 +24,21 @@ OnJulias(f, why, by_place = false) = OnJulias(f, why, by_place, nothing)
 @inline _check_form(f::OnJulias, reads) = nothing
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
 # The conversion of argument `i`, unless it is one that is converted already.
-function _converted(names, pairs, i)
-    code = :(_given_to_julia(arguments[$i]))
+function _converted(names, pairs, i, given = (), code = :(_given_to_julia(arguments[$i])), by_place = :(c.by_place))
     for (j, k) in pairs
-        k == i && (code = :(c.by_place && arguments[$j] === arguments[$i] ? $(names[j]) : $code))
+        k == i && (code = :($by_place && arguments[$j] === arguments[$i] ? $(names[j]) : $code))
+    end
+    for (j, k) in given
+        k == i && (code = :(arguments[$j] === arguments[$i] && !isempty(arguments[$i]) ? $(names[j]) : $code))
     end
     code
 end
 # One conversion for the arguments that are one array (positions.jl).
-@inline _with_repetitions(c, ::Val, ::Val = Val(())) = c
-@inline _with_repetitions(c::OnJulias{F}, ::Val{I}, ::Val{P} = Val(())) where {F,I,P} = _RepeatedOperands{I,P,F}(c.f, c.by_place)
-@inline @generated function called(arena::Arena, c::_RepeatedOperands{I,P}, arguments...) where {I,P}
+@inline _with_repetitions(c, ::Val...) = c
+@inline _with_repetitions(c::OnJulias{F}, ::Val{I}, ::Val{P} = Val(()), ::Val{G} = Val(())) where {F,I,P,G} = _RepeatedOperands{I,P,G,F}(c.f, c.by_place)
+@inline @generated function called(arena::Arena, c::_RepeatedOperands{I,P,G}, arguments...) where {I,P,G}
     names = [Symbol("_given", i) for i in eachindex(I)]
-    given = (:($(names[i]) = $(_converted(names, P, i))) for i in eachindex(I) if I[i] == i)
+    given = (:($(names[i]) = $(_converted(names, P, i, G))) for i in eachindex(I) if I[i] == i)
     :($(given...); _stored_in(arena, c.f($((names[i] for i in I)...))))
 end
 # Data that all slots share stays where it is.
@@ -132,9 +134,9 @@ struct OrOnJulias{C<:Tuple}
     later::OnJuliasLater
 end
 OrOnJulias(callees::Tuple, p::Procedure, externals) = OrOnJulias(callees, OnJuliasLater(p, externals))
-# For a measurement of storage: a launch also takes the run that finds the need.
+# For a measurement of storage: a launch also takes the run that finds the need, if none was found before.
 _undecided(callees) = callees
-_undecided(c::OrOnJulias) = OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c.later.updated))
+_undecided(c::OrOnJulias) = (@atomic c.later.callees) !== nothing ? c : OrOnJulias(c.in_arena, OnJuliasLater(c.later.make, c.later.updated))
 @inline _or_on_julias(m) = m.later === nothing ? m.callees : OrOnJulias(m.callees, m.later)
 @inline _run_caught!(f::F, c::OrOnJulias, room, results, inputs, taken) where {F} = _run_or_on_julias!(f, c.in_arena, c.later, room, results, inputs, taken)
 @inline function _run_or_on_julias!(f::F, in_arena, later::OnJuliasLater, room, results, inputs, taken) where {F}

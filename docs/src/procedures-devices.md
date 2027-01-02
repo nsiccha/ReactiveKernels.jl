@@ -41,6 +41,7 @@ results[1]
 - An array's last axis indexes items. Here each column holds a position and each item has its own step count.
 - All items share plain numbers and arrays marked `Shared`, even inside tuples. An item copies a shared array only if a branch or loop reassigns its name or a step writes to it.
 - Pass tuples as tuples of arrays, preserving any field names.
+- Code that [compares arrays](procedures-comparing-arrays.md) gets Julia's answer, or the call fails.
 
 `failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 
@@ -58,7 +59,7 @@ On the CPU without a backend, a kernel's `catch` can handle an out-of-range inde
 
 ## How much storage
 
-An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for the loops of a method and for a `for` or `while` in the code of a kernel. So measure with a few passes, at least two, and run any number of them. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
+An item needs room for what one pass of a loop makes and for what later passes read, not for all passes. That holds for loops of a method and in a kernel's code. So measure with at least two passes, then run any number. A loop in a kernel keeps everything where its code does not show what is read later: with a list or a `Ref` of arrays, with a name that only some passes give a value and a later one reads, or with a `try` or a function that has a name, as `f = v -> v / i`, in the same statement as the loop. So does a loop inside of a `@traceable` function, until the function returns. Then measure with the most passes. A function that the loop calls must not put its arrays into a global variable for a later pass: the code of the loop does not show that.
 
 `storage_needed` measures one run, so it sees only the branches that run takes. `storage_bound` takes the same arguments and works from the steps: it covers every branch of the method and any number of passes, for arrays of these sizes and with these integers.
 

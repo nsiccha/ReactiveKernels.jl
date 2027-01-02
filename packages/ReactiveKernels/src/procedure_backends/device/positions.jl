@@ -130,6 +130,11 @@ _sees_type(x::_Occurrence, i) = x.observed === nothing || i in x.observed
 # are any. Nothing if the callee gets neither. The callee is the one within every
 # layer of a `Mapped`. A run and `storage_bound` both ask here.
 _same_operands(x::_Occurrence) = _same_operands(_ProcessorCall(x.step, x.types, x.first_use, x.uncertain))
+# With the pairs of arguments in `given` for this call, which are one array if they have one place.
+function _same_operands(x::_Occurrence, given)
+    same, pairs = _same_operands(x), get(given, x.step, ())
+    isempty(pairs) ? same : (get(same, 1, Val(Tuple(eachindex(x.types)))), get(same, 2, Val(())), Val(Tuple(pairs)))
+end
 function _same_operands(call::_ProcessorCall)
     c = call.step.callee
     while c isa Mapped
@@ -146,8 +151,9 @@ _unproven_pairs(call) = [(j, i) for (j, i) in call.uncertain if call.first_use[j
 # A callee on Julia's own arrays whose argument `i` is its argument `I[i]`. The place
 # of the call decides, whatever made the callee need them and whenever that was. With
 # `by_place`, the arguments of a pair in `P` are one array if they have one place in
-# the slot, which only a run sees.
-struct _RepeatedOperands{I,P,F}
+# the slot, which only a run sees. For a pair in `G` that holds for every callee, unless
+# the arrays are empty: the caller gave one array for two inputs, which then has one place.
+struct _RepeatedOperands{I,P,G,F}
     f::F
     by_place::Bool
 end

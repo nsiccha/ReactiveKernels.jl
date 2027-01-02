@@ -6,7 +6,7 @@ module ReactiveKernelsKernelAbstractionsExt
 using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
-import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, THREW, launch!
+import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, PackedCounts, Shared, SlotLists, THREW, launch!
 using ReactiveKernels: DerivativeRule, ScalarDerivativeRule, _DeviceKernel, _InArena, _LoopInArena, _OwnResults, _PlainBranch, _SlotGradient, _TracedFunction, _with_moved, check_rules_compile
 using ReactiveKernels.Procedures: MappedFunction
 
@@ -14,6 +14,8 @@ using ReactiveKernels.Procedures: MappedFunction
 for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :FlatLists, :SlotLists, :Both)
     @eval Adapt.@adapt_structure $T
 end
+# A launch has compared the vectors that a list was packed from before this (one_array.jl).
+Adapt.adapt_structure(to, c::PackedCounts) = Adapt.adapt(to, c.numbers)
 # And of a kernel's callables the data of the derivatives and the rules in them.
 Adapt.adapt_structure(to, f::Union{_InArena,_LoopInArena,_PlainBranch,_SlotGradient,_TracedFunction,DerivativeRule,ScalarDerivativeRule}) = _with_moved(x -> Adapt.adapt(to, x), f)
 
@@ -39,10 +41,11 @@ ProceduresDevice.launch!(backend::Backend, d::DeviceCut, supply!::F, numbers::Ab
     ProceduresDevice._launch_cut!((m, arrays...) -> launch!(backend, m, arrays...), d, supply!, numbers, results, inputs)
 function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::AbstractArray{Int}, results::Tuple, inputs::Tuple)
     ProceduresDevice.check_slots(m.slots, numbers, results, inputs)
+    run = _runner(backend)
+    ProceduresDevice._check_compared(m.checks, inputs, m.slots, run === run_slot! ? nothing : m.later)
     # Work the caller queued on the same arrays has to end first: another
     # library may own them and know nothing of this queue.
     synchronize(backend)
-    run = _runner(backend)
     run === run_slot! && (ProceduresDevice.check_compiles(m.callees); check_rules_compile(m.callees))
     # Without a `catch` there is no second run, with Julia's own arrays.
     callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
