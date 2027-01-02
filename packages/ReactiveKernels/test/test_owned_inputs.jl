@@ -117,6 +117,9 @@ end
 @traceable in_list(x) = (work = [similar(x) for _ in 1:2]; copyto!(work[1], x); work[1][1] = 5.0; sum(work[1]))
 @traceable by_keyword(x) = sort!(collect(1:2); by = Base.Fix1(getindex, x))[1]
 @traceable picked_view(x, k) = (w = view(zeros(2), k); w[1] = 3.0; sum(w) + k[1])
+@traceable own_if_long(x) = (length(x) > 1 ? (x = copy(x)) : error("too short"); x[1] = 0.5; sum(x))
+@traceable repeated(A, x) = (y = x; for _ in 1:2; y = A * y end; y ./= 2; sum(y))
+@traceable upper(A) = (F = LinearAlgebra.lu(A); U = F.U; U ./= 2; sum(U))
 struct Work; buf::V; end
 @traceable spread(x::V) = sum(x)
 @traceable spread(w::Work) = (w.buf[1] = 0.0; sum(w.buf))
@@ -143,6 +146,10 @@ const CORRECT = (
     2.0 => ([3.0, 2.0],) => @kernel(c_buffer(x::V) = s = filled_buffer(x)),
     13.0 => ([3.0, 2.0],) => @kernel(c_object(x::V) = s = of_slope(x)),
     2.0 => ([3.0, 2.0],) => @kernel(c_untyped(x) = s = padded(x)),
+    2.5 => ([3.0, 2.0],) => @kernel(c_arms(x::V) = s = own_if_long(x)),
+    10.0 => ([2.0 0.0; 0.0 2.0], [3.0, 2.0]) => @kernel(c_repeated(A::Matrix{Float64}, x::V) = s = repeated(A, x)),
+    2.0 => ([2.0 0.0; 0.0 2.0],) => @kernel(c_upper(A::Matrix{Float64}) = s = upper(A)),
+    0.0 => ([0.0, 2.0],) => @kernel(c_own_view(x::V) = begin; b::V = x .* 2; c::Matrix{Float64} = reshape(b, 1, :); s = bump(c, -4.0); end),
     13.0 => ([3.0, 2.0], [1.0, 2.0]) => @kernel(c_row(x::V, v::V) = s = sum(plate(v, Ref(x)) do vi, xs; bump(view(copy(xs), 1:2), vi) end)))
 @testset "correct code is not refused: $value" for (value, (args, k)) in CORRECT
     given = deepcopy(args)
@@ -158,9 +165,10 @@ end
         c = Ref(0); f = prepare(kernel)
         @test f(c, [3.0, 2.0]) == f(c, [3.0, 2.0]) == 5.0 && c[] == 2
     end
-    # A dictionary with a declared type is no array.
+    # A dictionary is no array, here or in the row of a plate.
     d = Dict(:a => 1.0)
-    @test prepare(@kernel keep_value(d::Dict{Symbol,Float64}, v::Float64) = s = kept_value(d, v))(d, 2.0) == 2.0 && d[:a] == 2.0
+    @test prepare(@kernel keep_value(d, v::Float64) = s = kept_value(d, v))(d, 2.0) == 2.0 && d[:a] == 2.0
+    @test prepare(@kernel keep_values(d::Dict{Symbol,Float64}, x::V) = s = sum(plate(x, Ref(d)) do v, e; kept_value(e, v) end))(d, [3.0, 4.0]) == 7.0
 end
 
 @testset "a default, a scan or a deferred plate is refused where it is defined" begin

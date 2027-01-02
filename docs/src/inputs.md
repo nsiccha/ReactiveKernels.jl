@@ -43,22 +43,25 @@ totals = prepare(raised_copy)(values)
 `mul!(zeros(n), A, q)` and `sort!(copy(x))` are calls of this kind too. In a `plate`
 or `scan`, `raise_first(copy(xs), v)` gives every cell a copy of its own.
 
-A call is refused if its code proves the write: on some path it stores into the input
-itself, into a view of it or into one of its entries. Such a store is
+A call is refused if its code proves the write. It stores into the input itself, into a
+view of it or into one of its entries by
 
 - `x[i] = v` or `x .= v` in a `@traceable` function, also in the functions it calls,
-- a call of one of Julia's own functions that changes an array, such as `sort!(x)`, and
+- one of Julia's own functions that changes an array, such as `sort!(x)`, or
 - a call `f!(x, …)` of any other function, for its first argument.
 
-For the last two, the type of `x` must say that it is an array.
+For the last two, the type of `x` must say that it is an array. A store behind a
+condition, `if scale; x ./= 2 end`, counts as well.
 
 Where a call only may write, it gets a copy of the array instead, and the result is that
-of the call on its own copy. Examples are a later argument of a function `f!` without
-`@traceable`, and a list that holds both the input and new arrays.
+of the call on its own copy. This holds for a later argument of a function `f!` without
+`@traceable`, for a list that holds both the input and new arrays, and where `x` is the
+input on one path only, as after `if n > 1; x = copy(x) end`. In a row of a `plate`, where
+types are not known, it also holds for `x[i] = v` with an `i` of a loop.
 
 An array that another statement computes may be written into if nothing but this call
-reads it. A random number generator, a `Ref` or a `Dict` in an input is no array, and a
-call may change it. Declare its type: `d[key] = v` is refused for an input without a type.
+reads it, directly or through a view. A random number generator, a `Ref` or a `Dict` in an
+input is no array, and a call may change it.
 
 This holds for `prepare`, `prepare_nonallocating`, `prepare_batched`, reactive
 state, derivative rules, `js_source` and `cpp_source`. In the step of a `scan` and in
