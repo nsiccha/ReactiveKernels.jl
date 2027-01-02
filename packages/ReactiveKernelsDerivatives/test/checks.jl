@@ -552,6 +552,7 @@ end
 # `src/precompile.jl` says what drops it. Counted are the compiled functions of this package. The control is a
 # method for `any`, which most functions here call. Measured: 121 on Julia 1.10 and 282 on Julia 1.12, the control
 # 1,183 and 1,263. Before the repair it was more than 3,000 on both.
+# This part needs the stored code: with `precompile_workload = false` the control fails.
 const MOST_DROPPED = 400
 const WITH_ENZYME = raw"""
 using ReactiveKernels, ReactiveKernelsDerivatives
