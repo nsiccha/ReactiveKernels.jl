@@ -41,6 +41,30 @@ function _constructor_closure(mod::Module, source::Expr)
     _constructor_eval(_kernel_eval_module(mod, source), source)
 end
 
+"""
+    expression_type(ex, types::NamedTuple = (;); mod::Module) -> Type
+
+The type that Julia infers for the expression `ex` with inputs of the given `types`. Any
+other name is a global of `mod`. `ex` is not run, and a macro can ask while a package is
+precompiled. A type need not be concrete. For a pair `p` from `zip((u, w), (v, t))`, where
+`u` and `v` are numbers and `w` and `t` are vectors:
+
+```jldoctest; setup = :(using ReactiveKernels)
+julia> part = Union{Float64,Vector{Float64}};
+
+julia> expression_type(:(p[1]), (; p = Tuple{part,part}); mod = Main)
+Union{Float64, Vector{Float64}}
+```
+
+`Any` says that Julia knows nothing of the value, and `Union{}` that there is none, as after
+an error. Each call defines one anonymous function.
+"""
+function expression_type(ex, types::NamedTuple = (;); mod::Module)
+    f = _constructor_closure(mod, Expr(:->, Expr(:tuple, keys(types)...), ex))
+    # The caller's world is older than `f`.
+    Base.invokelatest(Base.promote_op, f, types...)
+end
+
 # A unary callback can put its argument type directly in its call method.
 # In particular applicable(f, x) then sees the same restriction as f(x).
 struct _TypedUnary{T,F} <: Function

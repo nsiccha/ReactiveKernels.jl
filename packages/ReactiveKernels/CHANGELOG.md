@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Added:** `expression_type(ex, types; mod)` returns the type that Julia infers for an expression
+  whose inputs have the given types, for macros and programs that build code. It does not run the
+  expression. An input type can be abstract, such as a tuple type with a `Union` field.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a

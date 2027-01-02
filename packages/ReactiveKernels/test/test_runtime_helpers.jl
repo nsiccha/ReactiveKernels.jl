@@ -420,4 +420,21 @@ end
     @test_throws ArgumentError compile_helper(:(bad(x) = map(y -> (x += y), x)); mod = Provider)
 end
 
+# A consumer asks for the types of both sides of `===` while it builds a kernel (snag `infer-the-type-o-07d9806e`).
+@testset "the type that Julia infers for an expression" begin
+    number, vector = Float64, Vector{Float64}
+    part = Union{number,vector}
+    @test expression_type(:(p[1]), (; p = Tuple{part,part}); mod = Provider) === part
+    late = :(let s = u, t = u
+        late = () -> (s = a; t = w; nothing)
+        late()
+        s === t
+    end)
+    @test expression_type(late, (; u = number, a = vector, w = vector); mod = Provider) === Bool
+    @test expression_type(:(mean(x)), (; x = vector); mod = Provider) === number     # the module's own, and not `Statistics.mean`
+    ran = Ref(false)
+    @test expression_type(:(ran[] = true), (; ran = typeof(ran)); mod = Provider) === Bool
+    @test !ran[]
+end
+
 end

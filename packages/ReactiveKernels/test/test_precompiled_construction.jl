@@ -163,6 +163,7 @@ end
             const SYNTAX_READER = vectorize(SYNTAX; batched = :scale, reuse = true)
             const SYNTAX_VALUE = copy(SYNTAX_READER([-2.0, 1.0, -3.0, 0.5, 4.0], [2.0, 3.0]))
             const EVALUATIONS = ReactiveKernels._construction_evaluations() - BEFORE
+            const TYPE = expression_type(:(scaled_log(p[1])), (; p = Tuple{Float64,String}); mod = ArmSource)
             # The prediction value's name is known only at run time. Renaming
             # the closed dependency's port evaluates nothing.
             prediction_name() = Symbol(:m, :u)
@@ -215,6 +216,7 @@ end
             # generated function). Both resolve their sources' names in the
             # authoring module.
             @test ArmConsumer.EVALUATIONS == 0
+            @test ArmConsumer.TYPE === Float64
             @test ArmConsumer.FILTERED(x, 2.0) ≈ 5.5log(2.0)
             @test ArmConsumer in companion_roots(ArmConsumer.GENERATED)
             @test source_modules(ArmConsumer.GENERATED) == Set([ArmSource])
