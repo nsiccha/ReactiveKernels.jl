@@ -60,6 +60,8 @@ end
 end
 @kernel js_text_constant(x::Float64) = begin
     text = x > 0 ? "5\ua0mg \e[1m \u85\0\"\$\\" : "\a🙂\u2028"
+    sign = x > 0 ? '+' : '−'
+    signed = string(sign, ' ', abs(x))
 end
 @kernel js_text_digits(x::Float64, n::Int) = begin
     decimals = round(x; digits = n)
@@ -122,7 +124,7 @@ end
         js_text_check(js_text_labels, (:n, :same), [(["a", "b", "a"], "a"), (String[], "a"), (["Infinity", "-0"], "-0")])
     end
     @testset "a text written in a kernel" begin
-        js_text_check(js_text_constant, :text, [(1.0,), (-1.0,)])
+        js_text_check(js_text_constant, (:text, :sign, :signed), [(1.0,), (-1.0,)])
     end
     @testset "a bound text" begin
         native = prepare(js_text_parts; have = (:text, :n), want = :parts, bound = (; text = "a, b, c"))

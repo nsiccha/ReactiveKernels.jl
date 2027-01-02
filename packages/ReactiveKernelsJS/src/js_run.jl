@@ -207,7 +207,7 @@ function _js_run_output_types(outputs)
     types
 end
 const _JS_RUN_TYPES = Dict{String,Any}(string(T) => T for T in
-    (Float64, Int64, Bool, ComplexF64, String, SubString{String}, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool}, Vector{ComplexF64},
+    (Float64, Int64, Bool, ComplexF64, String, SubString{String}, Char, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool}, Vector{ComplexF64},
      Matrix{Float64}, Matrix{Int64}, Matrix{Bool}, BitVector, BitMatrix))
 function _js_run_type(name)
     T = get(_JS_RUN_TYPES, name, nothing)
@@ -287,6 +287,7 @@ _js_run_number(x::String) = startswith(x, "NaN:") ? reinterpret(Float64, parse(U
 _js_run_value(::Type{Float64}, x) = _js_run_number(x)
 _js_run_value(::Type{String}, x::String) = x
 _js_run_value(::Type{SubString{String}}, x::String) = SubString(x)
+_js_run_value(::Type{Char}, x::String) = only(x)
 _js_run_value(::Type{Symbol}, x::String) = Symbol(x)
 _js_run_value(::Type{Int64}, x::Dict) = haskey(x, "__bigint") ? parse(Int64, x["__bigint"]) :
     throw(JSRunError("the module returned an object where an Int64 was expected"))
