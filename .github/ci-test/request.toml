@@ -1,11 +1,11 @@
 # What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
 commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
-compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
+compare_with = "a183e3602afaa7300b84f6f7c5011dbb275cf8a6"   # the commit to compare with, "main" for example; empty for none
+compare = "red"   # "red": it runs the files that failed on the first commit; "all": it runs every file
+julia = ["1.10.12"]
+files = ["ReactiveKernels/test_summed_plate_factors", "ReactiveKernels/test_summed_plate_ranges", "ReactiveKernels/test_plate_shared_branch", "ReactiveKernels/test_plate_shared_branch_decision", "ReactiveKernels/test_bound_statistics"]
 alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
+jobs = 2   # over how many jobs of each Julia version the files are spread
 at_once = 2             # how many files run at a time in one job
 minutes = 160           # the time limit of each file
 packages = []           # packages of this repository that a file loads without naming them
@@ -17,3 +17,35 @@ packages = []           # packages of this repository that a file loads without 
 # run = '''
 # julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
 # '''
+
+[[extra]]
+name = "ReactiveKernelsPPL with this core"
+run = '''
+# ReactiveKernelsPPL's own tests with the core of this commit. Its packages come from its pinned environment.
+PPL=978746038a451c5ec04c4f5c1702926267bbac99
+FILES=test_integer_normal_compatibility.jl,test_bound_response_scale.jl,test_plate_data_locals.jl,test_plate_reverse.jl,test_mixture_shared_scales.jl
+T="${RUNNER_TEMP:-$PWD}"
+git clone -q --filter=blob:none https://github.com/nsiccha/ReactiveKernelsPPL.jl.git "$T/ppl"
+git -C "$T/ppl" checkout -q "$PPL"
+# Compile once, with the core of this commit in place of the pinned one.
+grep -v 'Pkg.precompile()' "$T/ppl/test/environment.jl" > "$T/ppl/test/environment_only.jl"
+julia --startup-file=no --check-bounds=yes "$T/ppl/test/environment_only.jl" "$T/rkppl"
+cat > "$T/core.jl" <<'JULIA'
+ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
+using Pkg
+core = [p.name for p in values(Pkg.dependencies()) if startswith(p.name, "ReactiveKernels") && p.name != "ReactiveKernelsPPL"]
+# The core's own pins win over those of the package, such as a newer MutatingFunctions.
+include(joinpath(ARGS[1], "deps", "source_dependencies.jl"))
+const lists = (RK_SOURCE_PROJECTS..., RK_PACKAGES_PROJECT)
+here = Set(p.name for p in values(Pkg.dependencies()))
+pins = [name for name in keys(rk_source_pins(lists)) if name in here && !startswith(name, "ReactiveKernels") && !startswith(name, "Enzyme")]
+Pkg.develop([[PackageSpec(path = joinpath(ARGS[1], "packages", name)) for name in core]; rk_source_dependencies(; projects = lists, names = pins)])
+for p in values(Pkg.dependencies())
+    (startswith(p.name, "ReactiveKernels") || p.name in ("MutatingFunctions", "Enzyme", "SpecialFunctions")) && println("USES ", p.name, " ", p.version, " ", p.source)
+end
+JULIA
+julia --startup-file=no --project="$T/rkppl" "$T/core.jl" "$CHANGE"
+export RKPPL_TEST_FILES="$FILES" RKPPL_TEST_LOGS="$T/logs"
+julia --startup-file=no --check-bounds=yes --project="$T/rkppl" -e 'using Pkg; Pkg.precompile()'
+julia --startup-file=no --check-bounds=yes --project="$T/rkppl" "$T/ppl/test/processes.jl" 2
+'''
