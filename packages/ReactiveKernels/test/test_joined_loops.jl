@@ -165,6 +165,9 @@ end
     lp::Float64 = sum(abs2, z) + sum(z .* 2)
 end
 # A logarithm in a step: of data, of a step of the loop before, and of matrices.
+@kernel joined_log_sum(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
+    lp::Float64 = sum(q[1] .* y .- log.(s .+ q[2])) - sum(abs2, q) / 2
+end
 @kernel joined_logs(q::Vector{Float64}, y::Vector{Float64}, s::Vector{Float64}) = begin
     z = (y .- q[1]) ./ s
     lp::Float64 = sum(-0.5 .* z .^ 2 .- log.(s)) + q[2] * sum(z)
@@ -803,6 +806,25 @@ end
 outcome(f, args...) = try f(args...) catch e; typeof(e) end
 same_outcome(a, b) = a isa Type || b isa Type ? a === b : close_to(a, b)
 
+@testset "joined loops: a single logarithmic term across a block boundary" begin
+    q = [0.3, 0.5]
+    block = ReactiveKernels._JOINED_BLOCK
+    y = cos.(1:2block+1)
+    s = 2 .+ sin.(1:2block+1)
+    k = prepare_nonallocating(joined_log_sum, q, y, s)
+    @test joined_loops(k) == 2
+    # One preparation runs the logarithms and the sum at every length.
+    for n in (2block + 1, 8, block, block + 1, 1, 0, block - 1, 8)
+        a, b = y[1:n], s[1:n]
+        expected = sum(q[1] .* a .- log.(b .+ q[2])) - sum(abs2, q) / 2
+        @test close_to(k(q, a, b), expected)
+        @test kept_bytes(k, q, a, b) == 0
+    end
+    @test k(q, Float64[], [-1.0]) == -sum(abs2, q) / 2
+    @test_throws DimensionMismatch k(q, y, [-1.0, 1.0])
+    @test_throws DomainError k(q, y, [-1.0])
+end
+
 @testset "joined loops: a logarithm in a step runs ahead" begin
     q, y = [0.3, 0.8], [sin(3i) for i in 1:1500]
     s = 1.5 .+ cos.(1:1500)
@@ -892,6 +914,7 @@ end
     q = [0.3, 0.8]
     for (n, registered_bytes) in ((3, 16), (1100, 32))
         y, s = [sin(3i) for i in 1:n], 1.5 .+ cos.(1:n)
+        check(joined_log_sum, (q, y, s), :q, 1)
         foreach(((active, at),) -> check(joined_logs, (q, y, s), active, at), ((:q, 1), (:y, 2), (:s, 3)))
         foreach(((active, at),) -> check(joined_log_of_step, (q, y), active, at), ((:q, 1), (:y, 2)))
         check(joined_logs_stored, (q, y, s), :q, 1; registered_bytes)
