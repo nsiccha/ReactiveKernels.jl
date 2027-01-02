@@ -350,13 +350,13 @@ end
             s = a + b
         end
         snap = RKS._kernel_capture_child(:child, child)
-        recipes_before = RKS._kernel_snapshot_recipe_count(snap)
+        recipes_before = length(snap.recipes)
         ports_before = RKS._kernel_snapshot_port_names(snap)
 
         # MUTATE the original child graph after capture — snapshot unchanged.
         push!(child.graph.recipes, first(child.graph.recipes))
         @test length(child.graph.recipes) == recipes_before + 1    # original changed
-        @test RKS._kernel_snapshot_recipe_count(snap) == recipes_before
+        @test length(snap.recipes) == recipes_before
 
         # REBIND the original `child` binding to a different spec — snapshot unchanged.
         @kernel replacement(a) = begin
@@ -364,7 +364,7 @@ end
         end
         child = replacement                                        # real rebind
         @test child === replacement
-        @test RKS._kernel_snapshot_recipe_count(snap) == recipes_before
+        @test length(snap.recipes) == recipes_before
         @test RKS._kernel_snapshot_port_names(snap) == ports_before
     end
 

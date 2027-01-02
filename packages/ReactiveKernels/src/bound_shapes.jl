@@ -108,7 +108,7 @@ function _bound_shape_source(r::Recipe)
     f isa _KernelBranch && (f = getfield(f, :call))
     params = _lane_source_params(f, r)
     params === nothing && return nothing
-    source = _bound_shape_unblock(_lane_strip_lines(r.source))
+    source = _bound_shape_unblock(without_line_numbers(r.source))
     source isa Union{Expr,Symbol} || return nothing
     names = Dict{Symbol,Value}()
     for (param, input) in zip(params, r.inputs)

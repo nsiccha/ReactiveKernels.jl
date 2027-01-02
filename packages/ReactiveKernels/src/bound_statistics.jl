@@ -83,101 +83,6 @@ const _LS_MINIMUM_ROWS_PER_PARAMETER = 2
 # Refinement passes of θ̂ against its compensated residual.
 const _LS_REFINEMENTS = 3
 
-# --- whether a fit is close enough -------------------------------------------
-#
-# A caller divides the sum of squares by the square of a scale that binding
-# does not know, so an error too small to matter at an ordinary scale is a wrong
-# density at a small one (todo `0xr7nr0`). What has to be small is the error
-# relative to the sum itself.
-#
-# Let `c = hi + lo` be the kept centre, `r = b - A * c` its residual and
-# `d = A * (θ - c)` (rows divided by their scales). A call returns
-# `F = ‖r‖² + ‖d‖²`; the sum of squares at `θ` is `S = ‖r - d‖² = F - 2⟨r, d⟩`.
-# `d` lies in the span of the columns, so `|F - S| ≤ 2 e ‖d‖` with `e` the norm
-# of the part of `r` in that span, which is 0 at the least-squares solution.
-# Hence `|F - S| / F` is at most `e / ‖r‖` (`2‖r‖‖d‖ ≤ F`), and at most `2 e / L`
-# where every call has `‖d‖ ≥ L` (`_ls_nearest`): for every `θ`, and after a
-# division by any scale. `r` itself is computed, with an error of at most `η`
-# (`_ls_residual_error`): that moves `e` by at most `η` and `‖r‖²` by at most
-# `2‖r‖η + η²`, in all by `3η / ‖r‖` or `3η / L` of `F` and a square of it, for
-# which `4η` stands below. A fit has to meet this limit, or be exact
-# (`_ls_meets_row`); otherwise the binding keeps its rows. The limit is on the
-# sum of squares. It says nothing about the rounding of a call.
-const _LS_CENTRE_TOLERANCE = 2.0^-40
-# The squares of a small residual and of its errors can fall below the range of
-# `Float64`. A fit that is not proven exact therefore starts its `η²` at this,
-# far above what all of its rows can lose there, so that nothing counts as 0
-# only because its square is too small.
-const _LS_SMALLEST_SQUARE = floatmin(Float64)
-# `nearest()` is a bound of `L`, computed only where the residual is too small.
-function _ls_centred(nearest, e2, η2, rss0)
-    e, η = sqrt(e2), sqrt(η2)
-    e + 4η <= _LS_CENTRE_TOLERANCE * sqrt(rss0) ||
-        2e + 4η <= _LS_CENTRE_TOLERANCE * nearest()
-end
-# A bound of `L`, for a triangle `R` and the low parts of the centre in its
-# order. `hi` is the `Float64` nearest to `hi + lo`, so a `Float64` coefficient
-# misses entry `j` of the centre by at least `|lo[j]|`. With `u = R * x`, entry
-# `j` of `x` is `⟨R' \ eⱼ, u⟩`, so `‖u‖ ≥ |lo[j]| / ‖R' \ eⱼ‖` (Cauchy-Schwarz).
-function _ls_nearest(R, lo)
-    L = 0.0
-    for j in eachindex(lo)
-        iszero(lo[j]) && continue
-        unit = [i == j ? 1.0 : 0.0 for i in eachindex(lo)]
-        L = max(L, abs(lo[j]) / norm(UpperTriangular(R)' \ unit))
-    end
-    L
-end
-# The error of a residual of `k` products summed as pairs (`_ls_dd_add`). With
-# `u = 2^-53` and `size` the sum of the terms' magnitudes, one step rounds its
-# low parts by at most `7u² * size` and its product's by `3u²` of the product:
-# `(7k + 3)u² * size` in all, below `(k + 1) * 2^-103 * size`. What a step
-# loses below the range of `Float64` is a few times `2^-1074`.
-_ls_residual_error(k, size) = (k + 1) * (2.0^-103 * size + 2.0^-1070)
-
-# Whether `b == Σ x * θ` exactly over the pairs `terms`, for finite numbers.
-# Sums and products whose error terms are all zero are exact (`TwoSum` and
-# `TwoProduct`: Ogita, Rump and Oishi, "Accurate Sum and Dot Product", SIAM J.
-# Sci. Comput. 26 (2005)); an error term below the range of `Float64` cannot be
-# read, so a tiny product does not count. What they leave open is decided in
-# exact fractions.
-function _ls_meets_row(b::Float64, terms)
-    rest = b
-    for (x, θ) in terms
-        p, ep = _ls_two_prod(x, θ)
-        rest, es = _ls_two_sum(rest, -p)
-        iszero(ep) && iszero(es) && (abs(p) > 2.0^-900 || iszero(x) || iszero(θ)) ||
-            return Rational{BigInt}(b) ==
-                sum(((x, θ),) -> Rational{BigInt}(x) * Rational{BigInt}(θ), terms)
-    end
-    iszero(rest)
-end
-# `b - Σ x * (hi + lo)` over the triples `terms`, and a bound of its error: the
-# products as pairs, summed as in threefold precision (Ogita, Rump and Oishi, as
-# above: Algorithm 4.8 with `K = 3`, Proposition 4.10). About ten times the work of
-# a residual in pairs, so only for a fit that `η` alone keeps from the limit: one
-# that leaves only the last digits of its terms. Such a fit is right only where its
-# columns and response are the author's own numbers (`given`): one rounding of
-# theirs is as large as what it leaves. `p` is a buffer.
-function _ls_threefold_residual!(p::Vector{Float64}, b::Float64, terms)
-    push!(empty!(p), b)
-    for (x, hi, lo) in terms
-        push!(p, _ls_two_prod(x, -hi)..., _ls_two_prod(x, -lo)...)
-    end
-    n, size = length(p), sum(abs, p)
-    for _ in 1:2, i in 2:n
-        p[i], p[i-1] = _ls_two_sum(p[i], p[i-1])
-    end
-    rest = foldl(+, p)
-    rest, 2.0^-52 * abs(rest) + 2 * (2.0^-52 * (2n - 2))^3 * size + n * 2.0^-1070
-end
-_ls_not_given() = false
-
-# The coefficients to try as an exact fit: the centre rounded, and 0 for one that
-# no row can tell from 0 (refinement leaves about 1e-60 there). `entry` and
-# `largest` are the largest magnitudes of its column and of the response.
-_ls_candidate(x, entry, largest) = abs(x) * entry <= eps(Float64) * largest ? 0.0 : x
-
 """
     _LSStatistics
 
@@ -198,9 +103,7 @@ of their inverse squared scales) and the weighted mean response
 `rowhi[j] + rowlo[j]`. `first_group` and `last_group` bound every index value
 read, of blocks and rows (`last_group < first_group` when none is). `rss0` is
 the minimum residual sum of squares over every block and row, `rows` the bound
-row count. A finite `reach` says that the solution meets every row of the author's
-own numbers in exact arithmetic (`_ls_proven`), and that the magnitudes of no row's
-coefficients sum to more than it (`_ls_reach`).
+row count.
 """
 struct _LSStatistics
     k::Int
@@ -221,7 +124,6 @@ struct _LSStatistics
     rss0::Float64
     rows::Int
     usable::Bool
-    reach::Float64
 end
 
 # Statistics without kept rows: one dense block (`groups` empty) or factored
@@ -241,7 +143,7 @@ function _LSStatistics(k::Int, blocks::Int, factor::Array{Float64,3}, perm::Matr
     read = isempty(rowgroups) ? groups : vcat(groups, rowgroups)
     first_group, last_group = isempty(read) ? (1, 0) : extrema(read)
     _LSStatistics(k, blocks, factor, perm, hi, lo, groups, consecutive, first_group,
-                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable, Inf)
+                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable)
 end
 
 function _ls_unusable(k::Int, blocks::Int, groups::Vector{Int}, rows::Int)
@@ -269,28 +171,6 @@ function _ls_refined_solution(F, A, b, response, scales)
     return θh, θl
 end
 
-# The `Float64` coefficients that meet every row exactly, or `nothing`. Data
-# with a residual leave at the first row that `(hi, lo)` does not meet to
-# rounding. A row of zeros has no size of its own to round by, so the largest
-# response counts too.
-function _ls_exact_solution(A, b, hi, lo)
-    largest = maximum(abs, b)
-    for i in eachindex(b)
-        abs(first(_ls_residual(A, b, hi, lo, i))) <=
-            eps(Float64) * max(largest, _ls_row_size(A, b, hi, i)) || return nothing
-    end
-    θ = Float64[_ls_candidate(hi[c], maximum(abs, view(A, :, c)), largest) for c in eachindex(hi)]
-    meets(i) = _ls_meets_row(b[i], ((A[i, c], θ[c]) for c in eachindex(θ)))
-    all(meets, eachindex(b)) ? θ : nothing
-end
-function _ls_row_size(A, b, θ, i)
-    size = abs(b[i])
-    @inbounds for c in eachindex(θ)
-        size += abs(A[i, c] * θ[c])
-    end
-    size
-end
-
 function _ls_independent_factor(R, rows, min_rcond = 0.0)
     # Even a finite design can have a column norm larger than floatmax().
     # LAPACK's singular-value calculation needs a finite triangular factor.
@@ -305,18 +185,16 @@ function _ls_independent_factor(R, rows, min_rcond = 0.0)
 end
 
 # One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
-# double-double (hi, lo) pair and the squares of `e` and `η`
-# (`_LS_CENTRE_TOLERANCE`), `:deficient` when the factor cannot safely
+# double-double (hi, lo) pair, `:deficient` when the factor cannot safely
 # represent independent parameter directions (`_ls_independent_factor`), or
 # `nothing` when a scaled entry is not finite. With `original_order`, the
 # factor stored is triangular in the columns' own order: `R_p * P'`, the
 # pivoted factor with its columns put back, is factored once more,
 # `R_p * P' = Q₀ * R₀`, so `‖R₀ * d‖ = ‖R_p * (P' * d)‖` for every `d` and the
-# evaluation reads no pivot. `threefold` measures the residual a second time
-# (`_ls_threefold_residual!`).
+# evaluation reads no pivot.
 function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
                     lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales;
-                    original_order::Bool = false, min_rcond = 0.0, threefold::Bool = false)
+                    original_order::Bool = false, min_rcond = 0.0)
     n, k = size(A)
     design = scales === nothing ? A : A ./ scales
     response = scales === nothing ? b : b ./ scales
@@ -341,37 +219,20 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
         perm[j, :] .= F.p
     end
     θh, θl = _ls_refined_solution(F, A, b, response, scales)
-    exact = _ls_exact_solution(A, b, θh, θl)
-    if exact !== nothing
-        hi[j, :] .= exact
-        lo[j, :] .= 0.0
-        return (0.0, 0.0, 0.0, 0.0)
-    end
     hi[j, :] .= θh
     lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
-    left, η2, parts = Vector{Float64}(undef, n), _LS_SMALLEST_SQUARE, Float64[]
     for i in 1:n
-        if threefold
-            rh, η = _ls_threefold_residual!(parts, b[i], ((A[i, c], θh[c], θl[c]) for c in 1:k))
-            rl = 0.0
-        else
-            rh, rl = _ls_residual(A, b, θh, θl, i)
-            η = _ls_residual_error(k, _ls_row_size(A, b, θh, i))
-        end
+        rh, rl = _ls_residual(A, b, θh, θl, i)
         if scales !== nothing
-            rh, rl, η = rh / scales[i], rl / scales[i], η / scales[i]
+            rh, rl = rh / scales[i], rl / scales[i]
         end
-        left[i] = rh + rl
-        η2 += η * η
         ph, pl = _ls_two_prod(rh, rh)
         pl += 2 * rh * rl
         sh, sl = _ls_dd_add(sh, sl, ph, pl)
     end
-    # The part of the residual in the span of the columns, by the same QR.
-    lmul!(F.Q', left)
-    (sh, sl, sum(abs2, view(left, 1:min(n, k))), η2)
+    (sh, sl)
 end
 
 _ls_finite(xs) = all(isfinite, xs)
@@ -383,20 +244,16 @@ Statistics of one block over every row: `A` is the bound design (one column
 per live scalar or vector entry, in the order the evaluation reads them), `b`
 the bound response.
 """
-function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Real}, scales = nothing;
-                              given = _ls_not_given, limit::Bool = true)
+function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Real}, scales = nothing)
     n, k = size(A)
     length(b) == n || throw(DimensionMismatch(
         "least-squares statistics: $(n) design rows, $(length(b)) responses"))
-    _ls_dense_fit(Matrix{Float64}(A), Vector{Float64}(b), scales, 0.0; given, limit)
+    _ls_dense_fit(Matrix{Float64}(A), Vector{Float64}(b), scales, 0.0)
 end
 
 # Accept an owned matrix so a design assembled from products does not need
-# another n × k copy before the QR. `given()` says whether `Af` and `bf` are the
-# author's own numbers; `limit = false` leaves the limit to a caller that
-# measures the fit against other rows (`_ls_mixed_settled`).
-function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond;
-                       given = _ls_not_given, limit::Bool = true, threefold::Bool = false)
+# another n × k copy before the QR.
+function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond)
     n, k = size(Af)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k &&
         _ls_finite(Af) && _ls_finite(bf)
@@ -405,15 +262,9 @@ function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rco
     perm = Matrix{Int}(undef, 1, k)
     hi = zeros(1, k)
     lo = zeros(1, k)
-    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond, threefold)
+    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond)
     result isa Tuple || return _ls_unusable(k, 1, Int[], n)
-    sh, sl, e2, η2 = result
-    nearest() = _ls_nearest(factor[1, :, :], lo[1, perm[1, :]])
-    if limit && !_ls_centred(nearest, e2, η2, sh + sl)
-        !threefold && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
-            return _ls_unusable(k, 1, Int[], n)
-        return _ls_dense_fit(Af, bf, scales, min_rcond; threefold = true)
-    end
+    sh, sl = result
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
 end
 
@@ -440,7 +291,7 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         end
         push!(members[j], i)
     end
-    sh, sl, η2 = 0.0, 0.0, 0.0
+    sh, sl = 0.0, 0.0
     for rows in members
         # Σ wᵢ⁻² and Σ wᵢ⁻² bᵢ, compensated.
         wh, wl, th, tl = 0.0, 0.0, 0.0, 0.0
@@ -452,11 +303,8 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         end
         weight = wh + wl
         isfinite(weight) && weight > 0 || return nothing
-        # Equal responses are their own mean, without a rounding of the ratio.
-        equal = all(i -> b[i] == b[first(rows)], rows)
-        mh, ml = equal ? (b[first(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
+        mh, ml = length(rows) == 1 ? (b[only(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
         isfinite(mh) && isfinite(ml) || return nothing
-        equal || (η2 += _LS_SMALLEST_SQUARE)
         for i in rows
             rh, rl = _ls_dd_add(b[i], 0.0, -mh, -ml)
             if scales !== nothing
@@ -465,10 +313,6 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
             ph, pl = _ls_two_prod(rh, rh)
             pl += 2 * rh * rl
             sh, sl = _ls_dd_add(sh, sl, ph, pl)
-            # The mean is a ratio of two sums over the rows, right to a few
-            # `2^-104` for each of them.
-            equal || (η2 += _ls_residual_error(length(rows) + 1, 2 * abs(b[i]) + abs(mh))^2 /
-                (scales === nothing ? 1.0 : scales[i]^2))
         end
         push!(rowgroups, group)
         push!(rowcoef, A[first(rows), :])
@@ -477,7 +321,7 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         push!(rowlo, ml)
     end
     isfinite(sh) && isfinite(sl) || return nothing
-    (sh, sl, 0.0, η2)
+    (sh, sl)
 end
 
 """
@@ -493,7 +337,7 @@ a coefficient is computed from bound data by more than a product
 function _ls_statistics_grouped(index::AbstractVector{<:Integer},
                                 columns::Tuple{Vararg{AbstractVector{<:Real}}},
                                 b::AbstractVector{<:Real}, scales = nothing,
-                                derived::Bool = false; given = _ls_not_given)
+                                derived::Bool = false)
     n = length(b)
     k = length(columns)
     length(index) == n && all(c -> length(c) == n, columns) || throw(DimensionMismatch(
@@ -506,14 +350,13 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
     row_order = isempty(partition.order) ? Base.OneTo(n) : partition.order
     _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales,
-                            derived; given)
+                            derived)
 end
 
 # The block loop specializes on both orderings. Contiguous groups use a
 # range of physical rows, and shuffled groups use a view of their permutation.
 function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
-                                 scales, derived::Bool; given = _ls_not_given,
-                                 threefold::Bool = false)
+                                 scales, derived::Bool)
     n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
@@ -526,7 +369,7 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
     lo = zeros(blocks, k)
     factored = falses(blocks)
     rowgroups, rowcoef, rowweight, rowhi, rowlo = Int[], Vector{Float64}[], Float64[], Float64[], Float64[]
-    sh, sl, e2, η2 = 0.0, 0.0, 0.0, 0.0
+    sh, sl = 0.0, 0.0
     for j in 1:blocks
         g = block_order[j]
         start = partition.starts[g]
@@ -537,7 +380,7 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
         end
         bj = Float64[b[i] for i in rows]
         sj = scales === nothing ? nothing : view(scales, rows)
-        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true, threefold)
+        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true)
         if result === :deficient
             # This group keeps its own rows; the other blocks keep their factors.
             result = _ls_distinct_rows!(rowgroups, rowcoef, rowweight, rowhi, rowlo,
@@ -546,21 +389,10 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
             factored[j] = true
         end
         result === nothing && return _ls_unusable(k, blocks, groups, n)
-        bh, bl, be2, bη2 = result
+        bh, bl = result
         sh, sl = _ls_dd_add(sh, sl, bh, bl)
-        e2 += be2
-        η2 += bη2
     end
     keep = findall(factored)
-    # Each block has coefficients of its own, so the squares of their least
-    # distances add.
-    nearest() = norm(Float64[_ls_nearest(factor[j, :, :], lo[j, perm[j, :]]) for j in keep])
-    if !_ls_centred(nearest, e2, η2, sh + sl)
-        !threefold && isempty(rowgroups) && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
-            return _ls_unusable(k, blocks, groups, n)
-        return _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
-                                       scales, derived; threefold = true)
-    end
     coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
     _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],
         groups[keep], rowgroups, coef, rowweight, rowhi, rowlo, sh + sl, n, true)
@@ -809,7 +641,7 @@ end
 # a live value times a coefficient of bound data, plus bound offsets. Its
 # structure `S` records the operations and argument positions:
 #
-#     S = (gathered_slots, index::Int, terms, offsets[, integer_checks[, inside_slots]])
+#     S = (gathered_slots, index::Int, terms, offsets[, undeclared_slots])
 #     term = (coefficient, live slot or (slot, literal index), matrix::Int)
 #     coefficient = literal | (:data, position) | (operation, coefficients...)
 #
@@ -819,6 +651,7 @@ end
 # through a data matrix (`(X * v)[i]`); a grouped one reads each live vector at
 # the data index `index` (`v[index[i]]`). A mixed location reads one grouped
 # term and its other terms directly or through shared data matrices.
+# `undeclared_slots` are the live values not declared `Float64` (`_ls_serves`).
 
 _ls_mixed(S) = 0 < length(first(S)) < length(_ls_terms(S))
 function _ls_fit_type(S)
@@ -829,12 +662,8 @@ _ls_missing_fit(S) = :(_ls_unusable_fit($(_ls_fit_type(S)), n))
 _ls_unusable_fit(::Type{_LSStatistics}, n) = _ls_unusable(0, 0, Int[], n)
 _ls_unusable_fit(::Type{_LSMixedStatistics}, n) = _ls_mixed_unusable(n)
 _ls_grouped(S) = !isempty(first(S))
-_ls_index(S) = S[2]
 _ls_terms(S) = S[3]
-_ls_offsets(S) = S[4]
-_ls_integer_checks(S) = length(S) >= 5 ? S[5] : ()
-_ls_inside_slots(S) = length(S) == 6 ? S[6] : ()
-_ls_floating(T) = T !== Union{} && T <: Union{AbstractFloat,AbstractVector{<:AbstractFloat}}
+_ls_undeclared(S) = length(S) == 5 ? S[5] : ()
 
 # A coefficient that is the same number on every row: a literal, or an
 # operation over such coefficients. A bound column is data, whatever it holds.
@@ -864,9 +693,16 @@ end
 _ls_proportional(a, b) =
     (_ls_constant_coefficient(a) && _ls_constant_coefficient(b)) || a == b
 
-# A coefficient's value at row `i`: a number is the same on every row.
-@inline _ls_at(x::Number, i) = x
-@inline _ls_at(x::AbstractVector, i) = x[i]
+# A coefficient's value at row `i`: a number is the same on every row. A factor
+# `1.0` that the author wrote to leave whole numbers may be gone from the tree
+# (`_ls_scale`), so whole numbers are read in 64 bits and multiplied as `Float64`.
+# Sums stay whole: the difference of two large time stamps is exact.
+@inline _ls_at(x::Number, i) = _ls_entry(x)
+@inline _ls_at(x::AbstractVector, i) = _ls_entry(x[i])
+@inline _ls_entry(x) = x
+@inline _ls_entry(x::Union{Int8,Int16,Int32,UInt8,UInt16,UInt32}) = Int64(x)
+@inline _ls_times(a, b, rest...) = *(a, b, rest...)
+@inline _ls_times(a::Integer, b::Integer, rest...) = *(Float64(a), b, rest...)
 
 # Row `i` of `X * v`, summed in column order as `_native_mul`'s own loop does.
 # The loop runs over a finite axis. Julia proves no loop terminates by itself,
@@ -899,7 +735,8 @@ function _ls_coefficient_expr(x::Tuple)
     op === :data && return :(_ls_at(data[$(only(args))], i))
     op === :live_product && return Expr(:call, GlobalRef(@__MODULE__, :_ls_bound_product),
         _tuple(_ls_coefficient_expr(arg) for arg in args)...)
-    Expr(:call, GlobalRef(Base, op), _tuple(_ls_coefficient_expr(arg) for arg in args)...)
+    f = op === :* ? GlobalRef(@__MODULE__, :_ls_times) : GlobalRef(Base, op)
+    Expr(:call, f, _tuple(_ls_coefficient_expr(arg) for arg in args)...)
 end
 _ls_coefficient_expr(c, x) = c == 1 ? x : :($(_ls_coefficient_expr(c)) * $x)
 _ls_live_expr(slot::Int) = :(live[$slot])
@@ -945,17 +782,9 @@ Base.IndexStyle(::Type{<:_LSLocation}) = IndexLinear()
     end
 end
 
-# The live values of a mixed location's gathered terms, and those of the others.
-function _ls_mixed_sources(grouped, sources::Expr)
-    gathered = Any[sources.args[j] for j in grouped]
-    (length(grouped) == 1 ? only(gathered) : Expr(:tuple, gathered...),
-     Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...))
-end
-# Only here are the types of live values produced inside the region
-# known. A literal sign can leave the partial sum unchecked, so decide
-# before computing the sum, for both literal and variable factors.
-@generated function _ls_inside_floating(::_LSLocation{S,T,D,L}) where {S,T,D,L}
-    all(slot -> _ls_floating(fieldtype(L, slot)), _ls_inside_slots(S))
+# Whether the live values that are not declared `Float64` are so in this call (`_LS_LIVE`).
+@generated function _ls_serves(::_LSLocation{S,T,D,L}) where {S,T,D,L}
+    all(slot -> fieldtype(L, slot) <: _LS_LIVE, _ls_undeclared(S))
 end
 
 # The residual sum of squares of the plate's response against the location.
@@ -965,7 +794,9 @@ end
     # `X * v` requires `v` to be a vector with one entry per column of `X`.
     checks = Any[:(_ls_check_product(data[$m], live[$l])) for (_, l, m) in terms if m != 0]
     norm = if _ls_mixed(S)
-        gathered, shared = _ls_mixed_sources(grouped, sources)
+        local_sources = Any[sources.args[j] for j in grouped]
+        gathered = length(grouped) == 1 ? only(local_sources) : Expr(:tuple, local_sources...)
+        shared = Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...)
         :(_ls_rss_mixed(x.stats, $gathered, $shared))
     elseif _ls_grouped(S)
         :(_ls_rss_grouped(x.stats, $sources))
@@ -977,46 +808,6 @@ end
         $(checks...)
         $norm
     end
-end
-# Whether `Float64` holds a live value: its distance from the centre is formed in it.
-_ls_held(x::Number) = _ls_float64_holds(typeof(x)) ||
-    x isa Base.BitInteger && -Int64(2)^53 <= x <= Int64(2)^53
-_ls_held(x::AbstractArray) = _ls_float64_holds(eltype(x)) || all(_ls_held, x)
-_ls_held(x) = false
-# The largest change of a coefficient from the centre of a proven fit, `Inf` where
-# it is not computed without a loss.
-@generated function _ls_farthest(x::_LSLocation{S}) where {S}
-    grouped, _, terms, _ = S
-    sources = Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in terms)...)
-    farthest = if _ls_mixed(S)
-        gathered, shared = _ls_mixed_sources(grouped, sources)
-        :(_ls_farthest_mixed(x.stats, $gathered, $shared))
-    elseif _ls_grouped(S)
-        :(_ls_farthest_grouped(x.stats, $sources))
-    else
-        :(_ls_farthest_dense(x.stats, $sources))
-    end
-    quote
-        live = x.live
-        all(_ls_held, live) ? $farthest : Inf
-    end
-end
-function _ls_farthest_dense(s::_LSStatistics, sources::Tuple)
-    D = 0.0
-    for c in 1:s.k
-        D = max(D, abs(_ls_dense_entry(sources, c) - s.hi[1, c]))
-    end
-    D
-end
-function _ls_farthest_grouped(s::_LSStatistics, sources::Tuple)
-    D = 0.0
-    for j in eachindex(s.groups)
-        values = _ls_group_entries(sources, s.groups[j])
-        for c in 1:s.k
-            D = max(D, abs(_ls_tuple_entry(values, c) - s.hi[j, c]))
-        end
-    end
-    D
 end
 _ls_check_product(X::AbstractMatrix, v::AbstractVector) = size(X, 2) == length(v) ||
     throw(DimensionMismatch("matrix has $(size(X, 2)) columns, vector has length $(length(v))"))
@@ -1079,56 +870,11 @@ function _ls_location_type(data::Vector{Value}, live::Vector{Value})
 end
 _ls_entry_type(@nospecialize(T)) = T <: Number ? T : T <: AbstractArray ? eltype(T) : Any
 
-# The lazy location computes its rows in Float64 or wider
-# (`_ls_location_eltype`). Where the entries of the authored location are
-# narrower, as with 32-bit data beside 32-bit parameters, the statistics would
-# change their type, and with it the type of everything that reads them. Such
-# a location keeps its rows.
-#
-# The rule keeps the type and nothing else. Where one part alone makes the
-# authored entries Float64, as a 64-bit `a` beside 32-bit `b .* x`, the
-# authored rows round `b .* x` in 32 bits and the statistics do not. The
-# statistics are then the more exact of the two, as they were before this
-# rule, and the two values differ by that rounding.
-#
-# `T` is the type that the entries of the location's parts promote to. One
-# that is not concrete (a part held in a `Vector{Real}`) says nothing about
-# the rows, and the location keeps them.
-@inline _ls_keeps_rows(::Type{T}) where {T} = isconcretetype(T) && promote_type(Float64, T) === T
-# From the declared types of the location's data and live values: `nothing`
-# where they do not decide it, and the region then reads the types at entry
-# (`_ls_region_program`).
-function _ls_rows_narrower(values)
-    entries = Any[_ls_entry_type(valtype(v)) for v in values]
-    _all_of(isconcretetype, entries) || return nothing
-    !isempty(entries) && !_ls_keeps_rows(_fold_left(promote_type, entries))
-end
-# The same before a rewrite, where the plan is at hand: the type that the plan
-# proves for the authored location decides, where it is concrete. It counts
-# what the parts do not show, a literal above all: `a .+ 0.5 .* x` with 32-bit
-# `a` and `x` has Float64 rows as written. `proof` holds the proven types of
-# the plan, read once for all candidates of a pass.
-function _ls_rows_narrower(p::Plan, proof::Base.RefValue{Any}, location::Value, parts)
-    proof[] === nothing && (proof[] = _plate_contract_value_types(p))
-    T = get(proof[], canon_id(p.graph, location.id), Any)
-    E = T isa Type ? _ls_entry_type(T) : Any
-    isconcretetype(E) ? !_ls_keeps_rows(E) : _ls_rows_narrower(parts)
-end
-# Beside a part of the location that is computed inside the region and whose
-# type nothing proves, the other parts decide where they can. Parts that make
-# the rows Float64 or wider do so whatever that part is. Parts that show
-# 32-bit numbers, or an element type that is not concrete, keep the rows.
-# Parts that show no floating-point number at all (indices, or none) leave it
-# open, and the statistics apply as they did before this rule.
-@inline _ls_keeps_rows_beside_unproven(::Type{T}) where {T} =
-    _ls_keeps_rows(T) || T === Union{} || isconcretetype(T) && T <: Integer
-# The check at a region's entry is one call of `_ls_row_type` per part whose
-# type the declarations leave open, each with two arguments, so that the
-# compiler decides it for any number of parts (measured with 64 parts on Julia
-# 1.10 and 1.12: no bytes, and the compiled check is a constant).
-@inline _ls_row_type(::Type{T}, x::Number) where {T} = promote_type(T, typeof(x))
-@inline _ls_row_type(::Type{T}, x::AbstractArray) where {T} = promote_type(T, eltype(x))
-@inline _ls_row_type(::Type, x) = Any
+# The fit serves `Float64` live values alone, numbers or arrays of them. Whole numbers,
+# 32-bit numbers and dual numbers run the authored rows, which compute in their own type.
+const _LS_LIVE = Union{Float64,AbstractArray{Float64}}
+_ls_may_serve(g::Graph, live) =
+    _all_of(i -> typeintersect(valtype(g.values[i]), _LS_LIVE) !== Union{}, live)
 
 # --- binding -----------------------------------------------------------------
 
@@ -1267,15 +1013,10 @@ function _ls_bind_product(X, response, n)
     end
     # Probing and applying an operator can round differently. Limit the
     # amplification of those differences in the fitted coefficients.
-    given() = _ls_probes_exact(X)
-    fit = _ls_dense_fit(A, b, nothing, 1e-3; given)
-    isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ||
-        return _ls_unusable_fit(_LSStatistics, n)
-    _ls_meets_columns(fit) && given() ? _ls_with_proof(fit, _ls_reach((A,))) : fit
+    fit = _ls_dense_fit(A, b, nothing, 1e-3)
+    isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ?
+        fit : _ls_unusable_fit(_LSStatistics, n)
 end
-# Whether the product of `X` with a unit vector is that column of `X`, unrounded.
-# An operator's own product can round, so its columns are not the author's numbers.
-_ls_probes_exact(X) = false
 
 _ls_index_data(x::AbstractVector{<:Integer}, n) =
     !(eltype(x) <: Bool) && length(x) == n && firstindex(x) == 1
@@ -1292,105 +1033,6 @@ _ls_product_coefficient(x::Tuple) = first(x) === :data ||
 _ls_has_live_product(tree) = false
 _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     any(_ls_has_live_product, Base.tail(tree))
-
-# --- data met exactly --------------------------------------------------------
-#
-# A usable fit with `rss0 == 0` whose solution has no low part met every row of
-# its columns in exact arithmetic (`_ls_exact_solution`, `_ls_mixed_settled`; any
-# other has a positive floor of its error, `_ls_centred`). It met the author's
-# rows where its columns and response are the author's numbers. Those can have
-# been rounded: `x .- m`, `y .- offset`, an `Int` above 2^53. Rows that a group
-# keeps are read in rounded arithmetic and prove nothing.
-_ls_proven(s) = isfinite(_ls_reach(s))
-_ls_reach(s::_LSStatistics) = s.reach
-_ls_meets_columns(s::_LSStatistics) = s.usable && iszero(s.rss0) && all(iszero, s.lo) &&
-    isempty(s.rowgroups)
-_ls_with_proof(s::_LSStatistics, reach) = _LSStatistics(s.k, s.blocks, s.factor, s.perm, s.hi, s.lo,
-    s.groups, s.consecutive, s.first_group, s.last_group, s.rowgroups, s.rowcoef, s.rowweight,
-    s.rowhi, s.rowlo, s.rss0, s.rows, s.usable, reach)
-# Twice the sum of the columns' largest magnitudes: above what any row's
-# magnitudes sum to, whatever the sum here rounds.
-_ls_reach(columns::Tuple) = 2 * sum(column -> size(column, 2) * Float64(maximum(abs, column)), columns)
-
-# The author's numbers as exact fractions; `nothing` for one that is none.
-const _LS_FRACTION = Union{Base.IEEEFloat,BigFloat,Bool,Base.BitInteger,BigInt,
-                           Rational{<:Union{Base.BitInteger,BigInt}}}
-_ls_fraction(x::_LS_FRACTION) = isfinite(x) ? Rational{BigInt}(x) : nothing
-_ls_fraction(x) = nothing
-_ls_fraction(f, xs...) =
-    any(isnothing, xs) || f === (/) && iszero(last(xs)) ? nothing : f(xs...)
-_ls_fraction_expr(x::Real) = :(_ls_fraction($x))
-function _ls_fraction_expr(x::Tuple)
-    op, args = first(x), Base.tail(x)
-    op === :data && return :(_ls_fraction(_ls_at(data[$(only(args))], i)))
-    op === :live_product && (op = :*)
-    parts = Any[_ls_fraction_expr(arg) for arg in args]
-    _symbol_in(op, (:+, :-, :*, :/)) && !any(isnothing, parts) || return nothing      # a root
-    Expr(:call, :_ls_fraction, GlobalRef(Base, op), parts...)
-end
-# Numbers that `Float64` holds, whatever their values.
-_ls_float64_holds(T) = T <: Union{Base.IEEEFloat,Bool,Int8,Int16,Int32,UInt8,UInt16,UInt32}
-# Whether the type of the data alone shows that no entry of a column was rounded:
-# 1, bound data or the design, up to the sign.
-# A machine integer sign can change promotion or wrap in a product.
-_ls_is_sign(c) = c isa Float64 && abs(c) == 1
-function _ls_unrounded(c, D, X)
-    X === Nothing || return _ls_is_sign(c) && _ls_float64_holds(eltype(X))
-    c isa Tuple || return _ls_is_sign(c)
-    first(c) === :data && return _ls_float64_holds(eltype(D.parameters[c[2]]))
-    first(c) === :* && length(c) == 3 && (_ls_is_sign(c[2]) && _ls_unrounded(c[3], D, X) ||
-                                          _ls_is_sign(c[3]) && _ls_unrounded(c[2], D, X))
-end
-# Whether each entry of `column` is the author's coefficient `C`, times the
-# entry of the design `X` where there is one.
-@generated function _ls_column_exact(::Val{C}, data, X, column) where {C}
-    _ls_unrounded(C, data, X) && return true
-    value = _ls_fraction_expr(C)
-    value === nothing && return false
-    X === Nothing || (value = :(_ls_fraction(*, $value, _ls_fraction(X[i, j]))))
-    quote
-        for j in axes(column, 2), i in axes(column, 1)
-            exact = $value
-            exact !== nothing && exact == _ls_fraction(column[i, j]) || return false
-        end
-        true
-    end
-end
-# Whether each entry of `b` is the author's response less its offsets.
-@generated function _ls_response_exact(::Val{offsets}, response, data, b) where {offsets}
-    isempty(offsets) && _ls_float64_holds(eltype(response)) && return true
-    parts = Any[_ls_fraction_expr(c) for c in offsets]
-    any(isnothing, parts) && return false
-    value = foldl((a, x) -> :(_ls_fraction(-, $a, $x)), parts; init = :(_ls_fraction(response[i])))
-    quote
-        for i in eachindex(b)
-            exact = $value
-            exact !== nothing && exact == _ls_fraction(b[i]) || return false
-        end
-        true
-    end
-end
-
-# Whether the columns and the response of a fit are the author's own numbers.
-struct _LSGiven{S,R,D<:Tuple,C<:Tuple}
-    response::R
-    data::D
-    b::Vector{Float64}
-    columns::C
-end
-_LSGiven{S}(response::R, data::D, b, columns::C) where {S,R,D,C} =
-    _LSGiven{S,R,D,C}(response, data, b, columns)
-@generated function (x::_LSGiven{S})() where {S}
-    _, _, terms, offsets = S
-    checks = Any[:(_ls_column_exact(Val($(QuoteNode(c))), data, $(m == 0 ? nothing : :(data[$m])),
-                                    x.columns[$k])) for (k, (c, _, m)) in enumerate(terms)]
-    quote
-        data = x.data
-        _ls_response_exact(Val($(QuoteNode(offsets))), x.response, data, x.b) || return false
-        $((:($check || return false) for check in checks)...)
-        true
-    end
-end
 
 # Generated from `S`, so each data read is concretely typed.
 @generated function _ls_bind(::Val{S}, response, data::Tuple, scales = nothing) where {S}
@@ -1428,16 +1070,16 @@ end
         shared = Symbol[v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
             _ls_index_data(data[$index], n) || return $unusable
-            _ls_statistics_mixed(data[$index], $gathered, _ls_columns(n, $(shared...)), b, scales; given)
+            _ls_statistics_mixed(data[$index], $gathered, _ls_columns(n, $(shared...)), b, scales)
         end
     elseif _ls_grouped(S)
         quote
             _ls_index_data(data[$index], n) || return $unusable
             _ls_statistics_grouped(data[$index], ($(columns...),), b, scales,
-                $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)); given)
+                $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)))
         end
     else
-        :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales; given))
+        :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales))
     end
     quote
         n = response isa AbstractVector ? length(response) : 0
@@ -1446,14 +1088,7 @@ end
         $(designs...)
         b = Vector{Float64}(response)
         $(body...)
-        columns = ($(columns...),)
-        given = _LSGiven{$(QuoteNode(S))}(response, data, b, columns)
-        fit = $result
-        # A weighted block also tests an exact solution against the original
-        # columns and response, before division by its row scales. Its reach
-        # bounds the unscaled rows. A weighted call uses only the exact centre.
-        _ls_meets_columns(fit) && given() ?
-            _ls_with_proof(fit, _ls_reach(columns)) : fit
+        $result
     end
 end
 
@@ -1520,7 +1155,7 @@ _ls_is_call(x, f, n) = x isa Expr && x.head === :call && length(x.args) == n + 1
 # Cold polynomial analysis. Data-only expressions are coefficients. Only a
 # product with at most one live operand remains degree one.
 struct _LSCoefficient
-    tree::Union{Float64,Base.BitInteger,ValueId,Tuple}
+    tree::Union{Float64,ValueId,Tuple}
 end
 _ls_one() = _LSCoefficient(1.0)
 # The data a coefficient reads, as written. A tree's type repeats the tree, so
@@ -1555,20 +1190,16 @@ _ls_read_owner((id, _)) = id
 struct _LSLinearForm
     terms::Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
     offsets::Vector{_LSCoefficient}
-    # For each possible live integer, the operations that precede promotion
-    # to floating point. These do not change the design or its rank.
-    checks::Vector{Tuple{ValueId,Tuple}}
-    _LSLinearForm(terms, offsets, checks = Tuple{ValueId,Tuple}[]) =
+    _LSLinearForm(terms, offsets) =
         new(_field(Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}, terms),
-            _field(Vector{_LSCoefficient}, offsets), _field(Vector{Tuple{ValueId,Tuple}}, checks))
+            _field(Vector{_LSCoefficient}, offsets))
 end
 # A location linear in live values whose terms no binding's blocks hold
 # (`_ls_consistent`): no later sum or multiple of it has usable terms either,
 # so it keeps none. A chain of definitions that each read the one before twice
 # (`a2 = a1 .+ 0.5 .* a1`) would otherwise carry 2^n terms to their refusal.
 struct _LSInconsistentForm end
-_ls_bounded(x::_LSLinearForm) = all(t -> _ls_bounded(first(t)), x.terms) && all(_ls_bounded, x.offsets) &&
-    all(t -> _ls_operand_count(last(t)) <= _LS_MAX_OPERANDS, x.checks)
+_ls_bounded(x::_LSLinearForm) = all(t -> _ls_bounded(first(t)), x.terms) && all(_ls_bounded, x.offsets)
 _ls_scale(c::_LSCoefficient, d::_LSCoefficient) = c.tree == 1 ? d : d.tree == 1 ? c :
     _LSCoefficient((:*, c.tree, d.tree))
 # Combining successive multipliers of a live value changes their evaluation
@@ -1603,13 +1234,12 @@ _ls_scale_offset(c, d) = c.tree == 1 ? d : d.tree == 1 ? c :
     _LSCoefficient((:*, 1.0, c.tree, d.tree))
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
     _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms),
-    _runtime_collect(_ls_scale_offset(c, d) for c in x.offsets), x.checks)
+    _runtime_collect(_ls_scale_offset(c, d) for c in x.offsets))
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
     x = _LSLinearForm(_runtime_call(reduce, vcat, _runtime_collect(x.terms for x in forms)),
-        _runtime_call(reduce, vcat, _runtime_collect(x.offsets for x in forms)),
-        _runtime_call(reduce, vcat, _runtime_collect(x.checks for x in forms)))
+        _runtime_call(reduce, vcat, _runtime_collect(x.offsets for x in forms)))
     _ls_consistent(x) ? x : _LSInconsistentForm()
 end
 
@@ -1759,11 +1389,7 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
 end
 
 _ls_affine_of(x::Union{_LSLinearForm,_LSInconsistentForm}, p) = x
-# Keep a literal's integer type inside data arithmetic. At the boundary
-# with a live expression it becomes a multiplier or offset of the fit.
-# Distributing 4 over (a .+ d) must not introduce an integer d * 4.
-_ls_fit_literal(c::_LSCoefficient) = c.tree isa Base.BitInteger ? _LSCoefficient(Float64(c.tree)) : c
-_ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [_ls_fit_literal(x)])
+_ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [x])
 function _ls_live_type(p, id, v = p.graph.values[id])
     T = valtype(v)
     T === Any || return T
@@ -1794,58 +1420,6 @@ function _ls_tuple_entry(p, v, i, dataonly, guarded, seen, depth)
     _ls_operand(p, r.inputs[findfirst(n -> n === rhs.args[i], names)], dataonly, guarded, seen, depth + 1)
 end
 
-# Only an integer prefix can wrap before Julia adds the first floating
-# operand. Keep the tree when the declaration leaves the entry type open.
-_ls_may_wrap(p, x::Real) = x isa Integer
-_ls_may_wrap(p, id::ValueId) =
-    typeintersect(_ls_entry_type(valtype(p.graph.values[id])), Integer) !== Union{}
-_ls_may_wrap(p, x::Tuple) = _symbol_in(first(x), (:+, :-, :*, :muladd)) &&
-    all(a -> _ls_may_wrap(p, a), Base.tail(x))
-_ls_may_wrap(p, c::_LSCoefficient) = _ls_may_wrap(p, c.tree)
-
-# Retain the written operation, before distributing products and converting
-# offsets. A data-only subtree is evaluated in Julia's arithmetic (including
-# any wrap). Only the steps involving the live input need overflow checks.
-_ls_integer_form(p, x::_LSInconsistentForm, op, operands) = x
-function _ls_integer_form(p, x::_LSLinearForm, op, operands)
-    possible(l) = typeintersect(_ls_entry_type(_ls_live_type(p, _ls_read_owner(l))), Integer) !== Union{}
-    if !(op === :- && length(operands) == 1) &&
-            !_any_of(o -> o isa _LSCoefficient && _ls_may_wrap(p, o), operands)
-        # In a + b*d the product may fit but the sum can still wrap.
-        # An enclosing sum with only floating terms beside b*d keeps
-        # the check of the product alone.
-        isempty(x.checks) && return x
-        op in (:+, :-) && count(t -> possible(t[2]), x.terms) >= 2 || return x
-    end
-    checks = Tuple{ValueId,Tuple}[]
-    for (c, l, m, i) in x.terms
-        id = _ls_read_owner(l)
-        possible(l) || continue
-        # A rearranged product already requires a Float64 argument.
-        _ls_has_live_product(c.tree) && continue
-        if length(x.terms) != 1 || m !== nothing || i !== nothing || l isa Tuple
-            push!(checks, (id, (:rows,)))
-            continue
-        end
-        prior = isempty(x.checks) ? (:live,) : last(only(x.checks))
-        args = _tuple(o isa _LSCoefficient ? (:bound, o.tree) : prior for o in operands)
-        # One operation with one integer column is monotone in that
-        # column. Its two endpoints suffice, including for negative b.
-        tree = _symbol_in(first(prior), (:column, :rows)) ? (:rows,) : (op, args...)
-        if length(args) == 2 && prior === (:live,)
-            for o in operands
-                o isa _LSCoefficient && o.tree isa ValueId || continue
-                D = valtype(p.graph.values[o.tree])
-                if D <: Vector{<:Union{Base.BitInteger,Bool}} && isconcretetype(D)
-                    tree = (:column, tree)
-                end
-            end
-        end
-        push!(checks, (id, tree))
-    end
-    _LSLinearForm(x.terms, x.offsets, checks)
-end
-
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
 # element of its batched arguments.
 function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, depth, elementwise::Bool)
@@ -1854,7 +1428,6 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         x = env[ex]
         return x isa Value ? _ls_operand(p, x, dataonly, guarded, seen, depth) : x
     end
-    ex isa Base.BitInteger && return _LSCoefficient(ex)
     ex isa Real && !(ex isa Bool) && return _LSCoefficient(Float64(ex))
     ex isa Expr || return nothing
     if ex.head === :block
@@ -1909,22 +1482,9 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:+, (o.tree for o in operands)...))
         end
-        # +(d, e, b) adds d and e before b. Separate floating offsets
-        # stay separate, as required by the proof in _ls_response_exact.
-        if length(operands) > 2
-            n = 0
-            for o in operands
-                o isa _LSCoefficient && _ls_may_wrap(p, o) || break
-                n += 1
-            end
-            if n > 1
-                prefix = _LSCoefficient((:+, (operands[i].tree for i in 1:n)...))
-                splice!(operands, 1:n, Any[prefix])
-            end
-        end
         forms = Any[_ls_affine_of(o, p) for o in operands]
         _any_of(isnothing, forms) && return nothing
-        return _ls_integer_form(p, _ls_add(forms), :+, operands)
+        return _ls_add(forms)
     elseif f === Base.:- && length(operands) in (1, 2)
         if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:-, (o.tree for o in operands)...))
@@ -1932,29 +1492,21 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         x = _ls_affine_of(last(operands), p)
         x === nothing && return nothing
         negative = _ls_scale(x, _LSCoefficient(-1.0))
-        length(operands) == 1 && return _ls_integer_form(p, negative, :-, operands)
+        length(operands) == 1 && return negative
         firstform = _ls_affine_of(first(operands), p)
-        return firstform === nothing ? nothing : _ls_integer_form(p, _ls_add(Any[firstform, negative]), :-, operands)
+        return firstform === nothing ? nothing : _ls_add(Any[firstform, negative])
     elseif f === Base.:* && length(operands) >= 2
         return _fold_left((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
         a, b, c = operands
-        # muladd promotes all three operands before multiplying. Splitting
-        # it into an integer product and a floating addend can invent a wrap.
-        if a isa _LSCoefficient && b isa _LSCoefficient && _ls_may_wrap(p, a) && _ls_may_wrap(p, b)
-            c isa _LSCoefficient && return _LSCoefficient((:muladd, a.tree, b.tree, c.tree))
-            addend = _ls_affine_of(c, p)
-            addend === nothing && return nothing
-            product = _ls_affine_of(_ls_scale_offset(_ls_fit_literal(a), _ls_fit_literal(b)), p)
-        else
-            product = _ls_affine_of(_ls_product(a, b, p, true; check = false), p)
-            addend = _ls_affine_of(c, p)
-        end
-        (product === nothing || addend === nothing) && return nothing
-        return _ls_integer_form(p, _ls_add(Any[product, addend]), :muladd, operands)
+        # muladd converts its three operands to one type before it multiplies.
+        product = _ls_affine_of(a isa _LSCoefficient && b isa _LSCoefficient ?
+            _ls_scale_offset(a, b) : _ls_product(a, b, p, true), p)
+        addend = _ls_affine_of(c, p)
+        return product === nothing || addend === nothing ? nothing : _ls_add(Any[product, addend])
     elseif f === Base.:/ && length(operands) == 2 && operands[2] isa _LSCoefficient
         a, b = operands
-        (dotted || (b.tree isa Real ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
+        (dotted || (b.tree isa Float64 ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
         reciprocal = _LSCoefficient((:/, 1.0, b.tree))
         return _ls_product(reciprocal, a, p, true)
     elseif f === sqrt && length(operands) == 1 && only(operands) isa _LSCoefficient && dotted
@@ -1965,7 +1517,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
     nothing
 end
 
-_ls_scalar_coefficient(p::Plan, x::Real) = true
+_ls_scalar_coefficient(p::Plan, x::Float64) = true
 function _ls_scalar_coefficient(p::Plan, id::ValueId)
     T = valtype(p.graph.values[id])
     T !== Union{} && T <: Real
@@ -1973,7 +1525,7 @@ end
 _ls_scalar_coefficient(p::Plan, x::Tuple) =
     first(x) !== :data && all(a -> _ls_scalar_coefficient(p, a), Base.tail(x))
 
-function _ls_product(a, b, p, dotted; check = true)
+function _ls_product(a, b, p, dotted)
     (a === nothing || b === nothing) && return nothing
     if !dotted && a isa _LSCoefficient && a.tree isa ValueId && b isa _LSLive &&
             !(valtype(b.value) <: Number)
@@ -1982,22 +1534,16 @@ function _ls_product(a, b, p, dotted; check = true)
     a isa _LSCoefficient || b isa _LSCoefficient || return nothing
     c, other = a isa _LSCoefficient ? (a, b) : (b, a)
     if other isa _LSCoefficient
-        # Keep a design matrix visible in (1.0 * X) * beta. With integer
-        # inputs, (d * 1) * e can widen d before the second product.
-        c.tree == 1 && !_ls_may_wrap(p, other) && return other
-        other.tree == 1 && !_ls_may_wrap(p, c) && return c
         return dotted || _ls_scalar_coefficient(p, c.tree) || _ls_scalar_coefficient(p, other.tree) ?
-            _LSCoefficient((:*, c.tree, other.tree)) : nothing
+            _ls_scale(c, other) : nothing
     end
     (dotted || _ls_scalar_coefficient(p, c.tree) ||
         (other isa _LSLive && (T = valtype(other.value); T !== Union{} && T <: Real))) || return nothing
     x = _ls_affine_of(other, p)
-    x === nothing && return nothing
-    product = _ls_scale(x, _ls_fit_literal(c))
-    check ? _ls_integer_form(p, product, :*, (a, b)) : product
+    x === nothing ? nothing : _ls_scale(x, c)
 end
 
-_ls_slots(x::Real, data) = x
+_ls_slots(x::Float64, data) = x
 _ls_slots(id::ValueId, data) = (:data, something(findfirst(==(id), data)))
 _ls_slots(x::Tuple, data) = (first(x), (_ls_slots(a, data) for a in Base.tail(x))...)
 
@@ -2012,102 +1558,7 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     slot((id, i)) = (slot(id), i)
     terms = _tuple((coef(c), slot(l),
                    m === nothing ? 0 : findfirst(==(m), data)) for (c, l, m, _) in x.terms)
-    design = (_tuple(local_terms), index, terms, _tuple(coef(c) for c in x.offsets))
-    isempty(x.checks) && return design
-    function check(id, tree)
-        ids = unique!(_ls_data_ids!(ValueId[], tree))
-        slots = _tuple(something(findfirst(==(i), data)) for i in ids)
-        (slot(id), _ls_slots(tree, ids), slots)
-    end
-    (design..., _tuple(check(id, tree) for (id, tree) in x.checks))
-end
-
-# A single +, - or * with a column need only be checked at its endpoints.
-# Read those once per binding, never in the loop over groups or per call.
-_ls_integer_columns(S) = Int[only(slots)
-    for (_, tree, slots) in _ls_integer_checks(S) if first(tree) === :column]
-_ls_endpoints(x) = isempty(x) ? (zero(eltype(x)), zero(eltype(x))) : extrema(x)
-_ls_column_bounds(xs...) = map(_ls_endpoints, xs)
-function _ls_integer_bounds!(recipes, g, stem, S, data, fresh)
-    slots = _ls_integer_columns(S)
-    isempty(slots) && return ()
-    xs = _tuple(data[i] for i in slots)
-    types = _tuple(NTuple{2,eltype(valtype(v))} for v in xs)
-    bounds = value!(g, Symbol(stem, :_integer_bounds), Tuple{types...})
-    push!(recipes, Recipe(fresh, xs, (bounds,), _ls_column_bounds, 0.0, nothing, false))
-    (bounds,)
-end
-
-# Each step returns its value and whether the written integer arithmetic
-# still agrees with arithmetic without wrap. Conversion to a promoted
-# unsigned type can already change a negative operand before the operation.
-@inline function _ls_checked_integer(f, (a, ok), (b, valid))
-    T = promote_type(typeof(a), typeof(b))
-    # After a floating literal no later integer operand can wrap.
-    T <: AbstractFloat && return (zero(T), ok && valid)
-    x, y = a % T, b % T
-    z, wrapped = f(x, y)
-    (z, ok && valid && x == a && y == b && !wrapped)
-end
-@inline _ls_checked_minus(x) = _ls_checked_integer(Base.Checked.sub_with_overflow, (zero(first(x)), true), x)
-@inline function _ls_checked_muladd((a, ok), (b, valid), (c, kept))
-    T = promote_type(typeof(a), typeof(b), typeof(c))
-    T <: AbstractFloat && return (zero(T), ok && valid && kept)
-    x, y, z = a % T, b % T, c % T
-    prod, mul = Base.Checked.mul_with_overflow(x, y)
-    sum, add = Base.Checked.add_with_overflow(prod, z)
-    (sum, ok && valid && kept && x == a && y == b && z == c && !mul && !add)
-end
-
-# Only the type of a floating operand matters to an overflow check.
-# Do not read a row of a floating column, which can even be empty.
-function _ls_integer_expr(tree, D)
-    op = first(tree)
-    op === :live && return :((b, true))
-    if op === :bound
-        slots = _ls_coefficient_slots!(Int[], tree)
-        any(k -> _ls_floating(fieldtype(D, k)), slots) && return :((0.0, true))
-        return :(($(_ls_coefficient_expr(tree[2])), true))
-    end
-    args = map(arg -> _ls_integer_expr(arg, D), Base.tail(tree))
-    op === :muladd && return :(_ls_checked_muladd($(args...)))
-    if op === :- && length(args) == 1
-        return :(_ls_checked_minus($(only(args))))
-    end
-    f = op === :+ ? :add_with_overflow : op === :- ? :sub_with_overflow : :mul_with_overflow
-    foldl((x, y) -> :(_ls_checked_integer($(GlobalRef(Base.Checked, f)), $x, $y)), args)
-end
-
-# No integer arithmetic, and no data reads, for a floating-point input.
-@inline _ls_integer_safe(::Val, b, data) = _ls_floating(typeof(b))
-@inline @generated function _ls_integer_safe(::Val{tree}, b::Base.BitInteger, data::Tuple) where {tree}
-    first(tree) === :rows && return false
-    if first(tree) === :column
-        return :(_ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[1],)) &&
-                 _ls_integer_safe(Val($(QuoteNode(tree[2]))), b, (data[2],)))
-    end
-    all(T -> T <: Union{Base.BitInteger,Bool} || _ls_floating(T), fieldtypes(data)) || return false
-    quote
-        i = 1
-        last($(_ls_integer_expr(tree, data)))
-    end
-end
-
-function _ls_check_integers!(checks, r, S, nd, nlive, names, g)
-    name(i) = names[canon_id(g, r.inputs[i].id)]
-    column = 0
-    for (slot, tree, slots) in _ls_integer_checks(S)
-        first(tree) === :column && (column += 1)
-        slot in _ls_inside_slots(S) && continue
-        args = if first(tree) === :column
-            bounds = name(2 + nd + nlive + 1)
-            Expr(:call, GlobalRef(Core, :getfield), bounds, column)
-        else
-            Expr(:tuple, (name(2 + k) for k in slots)...)
-        end
-        push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_integer_safe),
-            QuoteNode(Val(tree)), name(2 + nd + slot), args))
-    end
+    (_tuple(local_terms), index, terms, _tuple(coef(c) for c in x.offsets))
 end
 
 # One bound index supplies the disjoint blocks of the gathered columns, and no
@@ -2274,11 +1725,9 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     deferred = Dict{Int,Any}()
     rewrites = Dict{Int,Any}()
     next_start = 1
-    # The types the plan proves, read at most once (`_ls_rows_narrower`).
-    proof = Ref{Any}(nothing)
     for r in candidates
         total = _authored_plate_sum_recipe(p, r)
-        rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted, proof)
+        rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted)
         # No binding of such a design has usable statistics: no region, no
         # fit at binding, and the rows keep what a plate without statistics
         # has (their grouping by repeated rows among it).
@@ -2291,7 +1740,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         if rewrite !== nothing && !rewrite.columns
             rewrites[r.id] = rewrite
         else
-            candidate = _ls_weighted_rewrite(p, r, total, dataonly, wanted, next_start, proof)
+            candidate = _ls_weighted_rewrite(p, r, total, dataonly, wanted, next_start)
             if candidate !== nothing
                 weighted[r.id] = candidate
             elseif rewrite !== nothing
@@ -2314,8 +1763,8 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     recipes = Recipe[]
     fresh = _first_fresh_id(p.recipes)
     # A binding-chosen candidate keeps its recipes; its fit and marker precede
-    # the first of them (`_LSPendingStatistics`). Reserve ids for the fit,
-    # marker, statistics arm and any integer column bounds.
+    # the first of them (`_LSPendingStatistics`). Three ids each: the fit, the
+    # marker, and one recipe of the statistics arm.
     starts = Dict{Int,Any}()
     for r in candidates
         if haskey(weighted, r.id)
@@ -2328,7 +1777,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         else
             continue
         end
-        fresh -= 4
+        fresh -= 3
     end
     for r in p.recipes
         append!(recipes, get(starts, r.id, ()))
@@ -2337,7 +1786,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
             push!(recipes, r)
             continue
         end
-        (; S, response, location, position, data, live, drop) = rewrite
+        (; S, located, response, location, position, data, live, drop) = rewrite
         stem = Symbol(location.name)
         # Named from the location, never a fresh gensym: a name that changes
         # between preparations changes the prepared program's identity.
@@ -2348,10 +1797,9 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
             _ls_location_type(datavalues, livevalues))
         push!(recipes, Recipe(fresh, (response, datavalues...), (stats,),
             _LSStatisticsOp{S}(), 0.0, nothing, false))
-        bounds = _ls_integer_bounds!(recipes, copied, stem, S, datavalues, fresh - 2)
-        push!(recipes, Recipe(fresh - 1, (stats, response, datavalues..., livevalues..., bounds..., location),
-            (loc,), _LSLocationCall(S, length(data), length(live), drop), 0.0, nothing, false))
-        fresh -= 2 + length(bounds)
+        push!(recipes, Recipe(fresh - 1, (stats, response, datavalues..., livevalues..., location),
+            (loc,), _LSLocationCall(located, length(data), length(live), drop), 0.0, nothing, false))
+        fresh -= 2
         inputs = collect(Value, r.inputs)
         inputs[position] = loc
         push!(recipes, Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key,
@@ -2363,7 +1811,7 @@ end
 
 # The rewrite of one total-only plate, or `nothing`.
 function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{ValueId},
-                           wanted::Set{ValueId}, proof::Base.RefValue{Any})
+                           wanted::Set{ValueId})
     g = p.graph
     any(v -> canon_id(g, v.id) in dataonly && typeintersect(valtype(v), AbstractVector) !== Union{}, r.inputs) || return nothing
     pair = _ls_squared_ports(p, r, total)
@@ -2377,9 +1825,10 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     x = _ls_location(p, location, dataonly, false)
     x === nothing && return nothing
     data, live = _ls_inputs(x)
-    _ls_rows_narrower(p, proof, location,
-        (g.values[i] for i in Iterators.flatten((data, live)))) === true && return nothing
+    _ls_may_serve(g, live) || return nothing
     S = _ls_structure(x, data, live)
+    undeclared = _tuple(i for (i, id) in enumerate(live) if !(valtype(g.values[id]) <: _LS_LIVE))
+    located = isempty(undeclared) ? S : (S..., undeclared)
     slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
     products = Tuple(unique!(Int[slot(t[2]) for t in x.terms if _ls_has_live_product(t[1].tree)]))
     # The location operation reads the live values and the data itself.
@@ -2387,7 +1836,7 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     drop = _ls_exclusive(p, canon_id(g, location.id), r, kept, dataonly)
     # Whether every term is a live number times bound per-row data.
     columns = all(t -> t[3] === nothing && t[4] === nothing, x.terms)
-    (; S, response, location, position, data, live, drop, columns, products)
+    (; S, located, response, location, position, data, live, drop, columns, products)
 end
 
 function _ls_inputs(x)
@@ -2399,9 +1848,6 @@ function _ls_inputs(x)
     end
     for c in x.offsets
         _ls_data_ids!(data, c.tree)
-    end
-    for (_, tree) in x.checks
-        _ls_data_ids!(data, tree)
     end
     unique!(data)
     live = unique!(ValueId[_ls_read_owner(l) for (_, l, _, _) in x.terms])
@@ -2505,17 +1951,7 @@ function _ls_select_residual(g::Graph, residual::Vector{Recipe}, usable::Bool)
     for r in residual
         r.op isa _LSLocationCall || continue
         if usable
-            # Only the innermost region keeping this location decides
-            # which live values cannot yet be read at its entry.
-            op = r.op
-            S, nd, nl, ids = typeof(op).parameters
-            if !isempty(_ls_integer_checks(S))
-                produced = _output_ids(g, residual)
-                inside = _tuple(i for (i, _, _) in _ls_integer_checks(S)
-                    if canon_id(g, r.inputs[2 + nd + i].id) in produced)
-                isempty(inside) || (op = _LSLocationCall((S..., inside), nd, nl, ids))
-            end
-            replaced[r.id] = Recipe(r.id, _slice(r.inputs, 1:length(r.inputs)-1), r.outputs, op, r.cost,
+            replaced[r.id] = Recipe(r.id, _slice(r.inputs, 1:length(r.inputs)-1), r.outputs, r.op, r.cost,
                                     r.cse_key, r.effectful, r.source)
             union!(drop, _ls_drop(r.op))
         else
@@ -2762,76 +2198,15 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
                 push!(checks, T !== Union{} && T <: AbstractVector)
             end
         end
-        r.op isa _LSLocationCall || continue
-        # The rows keep their type (`_ls_rows_narrower`). Where the declared
-        # types of the location's data and live values leave that open, the
-        # region reads the open ones as they arrive. What the declarations
-        # give is promoted here, and a part computed inside the region counts
-        # by its proven type; one that nothing proves leaves the decision to
-        # the other parts (`_ls_keeps_rows_beside_unproven`).
-        #
-        # Parts that are all declared need no check: a location that is
-        # rewritten although they are narrow has Float64 rows as written, by
-        # the type the plan proves for it. A weighted total needs none
-        # either: its guard takes Float64 live values only (`_LSScaleGuard`),
-        # or its cells are proven to be Float64.
-        nlive = typeof(r.op).parameters[3]
-        _ls_check_integers!(checks, r, S, nd, nlive, names, g)
-        parts = r.inputs[offset - nd + 1:offset + nlive]
-        if _ls_rows_narrower(parts) === nothing
-            known, arriving, unproven = Union{}, Any[], false
-            for v in parts
-                T, id = _ls_entry_type(valtype(v)), canon_id(g, v.id)
-                if !isconcretetype(T)
-                    if any(a -> canon_id(g, a.id) == id, fast.have)
-                        push!(arriving, names[id])
-                        continue
-                    end
-                    proof === nothing &&
-                        (proof = _plate_contract_value_types(fast; have_types = evidence))
-                    P = get(proof, id, Any)
-                    T = P isa Type ? _ls_entry_type(P) : Any
-                end
-                isconcretetype(T) ? (known = promote_type(known, T)) : (unproven = true)
-            end
-            keeps = unproven ? _ls_keeps_rows_beside_unproven : _ls_keeps_rows
-            push!(checks, isempty(arriving) ? keeps(known) :
-                Expr(:call, GlobalRef(@__MODULE__, nameof(keeps)),
-                    foldl((T, x) -> Expr(:call, GlobalRef(@__MODULE__, :_ls_row_type), T, x),
-                          arriving; init = QuoteNode(known))))
-        end
-        r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
+        r.op isa _LSLocationCall && _slice(S, 1:4) == _LS_DIRECT_PRODUCT || continue
         push!(checks, _ls_product_guard(fast, r, names))
     end
     condition = _fold_left((a, c) -> Expr(:&&, a, c), checks)
     hot = _embedded_statements(fast_ast, [args; lanes], result, 0;
         source_ids = fast_ids, value_ids)
-    rows(tag) = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
-        source_ids = literal_ids, value_ids, inline_tag = tag)
-    # A weighted total may refuse its result after evaluating the fit. Run
-    # that arm once, only after the entry checks, then test just its total:
-    # other producers in the region can have outputs of their own. There is at
-    # most one such total here. Two are two regions, because the rewrite takes
-    # no range with a second summed plate (`_ls_weighted_rewrite`) and a region
-    # takes in no other marker or region (`_ls_pending_admits`).
-    weighted = findfirst(r -> r.op isa _LSWeightedTotal, fast.recipes)
-    kept = if weighted === nothing
-        Expr(:block, hot...)
-    else
-        id = canon_id(g, only(fast.recipes[weighted].outputs).id)
-        i = findfirst(v -> canon_id(g, v.id) == id, fast.want)::Int
-        value = length(fast.want) == 1 ? result : Expr(:call, GlobalRef(Core, :getfield), result, i)
-        # Only a refused total needs the original cell arithmetic. A call
-        # refused on entry can still take shared factors out of the sum.
-        # Both copies read the same operation table. Tag both sets of inline
-        # locals so even an authored name ending in "#refused" stays distinct.
-        # Plate extraction would treat a shared local as an output of the loop.
-        refused = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isfinite), value))
-        _ls_region_block(Any[hot...,
-            Expr(:if, refused, _ls_arm_block(Any[_LS_WEIGHTED_ROWS; rows("#refused")]), Expr(:block))])
-    end
-    entry = rows(weighted === nothing ? "" : "#entry")
-    body = Expr(:if, condition, kept, _ls_arm_block(entry))
+    rows = _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
+        source_ids = literal_ids, value_ids)
+    body = Expr(:if, condition, Expr(:block, hot...), _ls_arm_block(rows))
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
         Expr(:block, body, Expr(:return, result)))
@@ -2981,28 +2356,10 @@ _ls_row_loop(ex::Expr) = ex.head === :for ?
         _index_run_call(ex.args[1].args[2], GlobalRef(@__MODULE__, :_plate_cells), 1) :
     _index_run_simd_plate(ex) !== nothing
 
-# Whether a call may use its kept sum. A sum of 0, or one too small for its
-# squares to be right, says nothing by itself. It counts where
-# - binding proved that the coefficients of the centre meet every row of the
-#   author's numbers (`_ls_proven`), so what a row leaves in a call is the sum of
-#   its coefficients times the call's changes from the centre: at most
-#   `reach * D`, with `D` the largest of those changes (`_ls_farthest`);
-# - that is at most 2^-320, and the factor at most 2^512. A row then adds less
-#   than 2^-128 to the density, and what the kept sum adds is as small: its
-#   triangles multiply the same changes.
-# The rows as written can be farther from the exact value: `X * q` with the
-# columns `[z 1 x]` adds `(z + 1) - x`, which loses a small `z`.
-const _LS_PROVEN_FACTOR = 2.0^512
-const _LS_PROVEN_ROW = 2.0^-320
-@inline _ls_sum_usable(x, partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
-    _plate_square_sum_usable(partial, count, term, factor) ||
-    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR &&
-        _ls_reach(x.stats) * _ls_farthest(x) <= _LS_PROVEN_ROW
-@inline _ls_sum_usable(x, partial, count, term, factor) = false
-
 # A region (`_ls_region_program`) whose statistics' arm can refuse its sum in a
 # call: a factor of the sum is no normal number, the sum is 0 or below the range
-# of a square (`_ls_sum_usable`), or the total is not finite. A loop over rows formed
+# of a square (`_plate_square_sum_usable`), a live value is no `Float64`
+# (`_ls_serves`), or the total is not finite. A loop over rows formed
 # from the fit's terms would add in another order than the author:
 # `t * z + (q + r * x)` loses a small `t * z` as `(t * z + q) + r * x`. Such a
 # loop sets a flag instead, and the row arm, which computes the authored
@@ -3060,7 +2417,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
     any(op -> op isa _LSLocationCall, ops) || return body
     # Each location's response.
     responses = Dict{Symbol,Any}()
-    inside = Set{Symbol}()
+    undeclared = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
         lhs, rhs = ex.args
@@ -3068,7 +2425,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
             length(rhs.args) >= 3 || return
         responses[lhs] = rhs.args[3]
         op = ops[_callable_slot(rhs.args[1])]
-        isempty(_ls_inside_slots(first(typeof(op).parameters))) || push!(inside, lhs)
+        isempty(_ls_undeclared(first(typeof(op).parameters))) || push!(undeclared, lhs)
     end
     isempty(responses) && return body
     roots = _ls_roots(body)
@@ -3095,17 +2452,11 @@ function _lower_bound_statistics_native(body::Expr, ops)
         args[at] = Expr(:block,
             Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), operand)),
             Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
-        for k in at+1:length(args)
-            args[k] = _index_run_replace(args[k]) do s
-                _index_run_call(s, GlobalRef(@__MODULE__, :_plate_square_sum_usable), 4) ?
-                    Expr(:call, GlobalRef(@__MODULE__, :_ls_sum_usable), operand, s.args[2:end]...) : s
-            end
-        end
         fast = ex.args[1]
         kept = Expr(:if, fast, Expr(:block, args...))
-        location in inside || return kept
+        location in undeclared || return kept
         # The following if !fast sends a refusal to the author's rows.
-        test = Expr(:call, GlobalRef(@__MODULE__, :_ls_inside_floating), operand)
+        test = Expr(:call, GlobalRef(@__MODULE__, :_ls_serves), operand)
         Expr(:block, Expr(:(=), fast, Expr(:&&, fast, test)), kept)
     end
     locations = keys(responses)

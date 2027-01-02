@@ -130,6 +130,10 @@ In two cases that rounding is visible:
   `a .+ (b / 3) .* x`, once per row, and the per-row plate rounds the mean in
   each call, so the two can differ. In general neither is more accurate.
 
+Parameters have to be `Float64`: a call with whole numbers, 32-bit numbers or
+dual numbers reads the rows. The statistics add whole-number data in 64 bits and
+multiply them as `Float64`, so they do not wrap around where the rows do.
+
 The design can be computed from bound data in any form: `sin.(x .* transpose(v))`,
 `[sin(e * f) for e in x, f in v]` and the `stack` of a `plate` over the rows store
 the same statistics. Where the rows of a table of the last two forms are read

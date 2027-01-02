@@ -81,7 +81,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _global_isconst,
     _has_plate_cells, _has_source, _held_operands, _hoist_plan_plates, _holds_label, _identity_array_eltype,
     _input_check, _is_authored_plate_op, _items, _jax_text_checks, _join_first_cell_guards!,
-    _kernel_assignment_head, _kernel_branch_unwrap, _kernel_collect_symbols!,
+    _kernel_assignment_head, _kernel_branch_unwrap,
     _kernel_destructure_first, _kernel_endpoint_source_module, _kernel_free_ports,
     _kernel_literal_power, _kernel_mentions, _kernel_native_broadcasts, _kernel_object_name,
     _kernel_object_parameter_names, _kernel_object_skeleton, _kernel_object_value_endpoint,

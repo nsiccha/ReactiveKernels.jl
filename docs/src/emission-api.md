@@ -10,3 +10,7 @@ Order = [:module, :type, :function, :constant]
 Public = true
 Private = false
 ```
+
+```@docs
+ReactiveKernels.without_line_numbers
+```

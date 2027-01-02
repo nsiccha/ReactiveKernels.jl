@@ -10,8 +10,6 @@ const _SparseDesign = Union{SparseMatrixCSC{Float64},
     Adjoint{Float64,<:SparseMatrixCSC{Float64}}, Transpose{Float64,<:SparseMatrixCSC{Float64}}}
 ReactiveKernels.bound_design_product!(out::Vector{Float64}, X::_SparseDesign, v::Vector{Float64}) =
     mul!(out, X, v)
-# Each stored entry times 1 or 0.
-ReactiveKernels._ls_probes_exact(::_SparseDesign) = true
 
 ReactiveKernels._cell_sparse_type(::Type{<:AbstractSparseArray}) = true
 

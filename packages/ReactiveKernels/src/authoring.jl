@@ -3550,7 +3550,7 @@ function _kernel_hoist_cell_invariants(body, varying::Set{Symbol},
         if plain(statement)
             _kernel_assignment_names!(locals, statement.args[1])
         elseif !(statement isa Expr && statement.head === :return)
-            _kernel_collect_symbols!(opaque, statement)
+            all_symbols!(opaque, statement)
         end
     end
     # Cell locals start per-coordinate; one computed only from shared values
@@ -3655,13 +3655,24 @@ end
 _kernel_reads_index_bound(ex) = ex === :end || ex === :begin ||
     ex isa Expr && any(_kernel_reads_index_bound, ex.args)
 
-function _kernel_collect_symbols!(names::Set{Symbol}, ex)
-    if ex isa Symbol
-        push!(names, ex)
-    elseif ex isa Expr
-        foreach(arg -> _kernel_collect_symbols!(names, arg), ex.args)
-    end
-    names
+all_symbols!(names, ex) = ex isa Symbol ? push!(names, ex) :
+    (ex isa Expr && _each(a -> all_symbols!(names, a), ex.args); names)
+
+# JAX 0.1.83 imports this name from the core.
+const _kernel_collect_symbols! = all_symbols!
+
+"""
+    without_line_numbers(ex)
+
+A copy of `ex` without its `LineNumberNode`s, so that structurally identical
+function literals on different lines (or a `do` block and an arrow) compare
+equal.
+"""
+function without_line_numbers(ex)
+    ex isa Expr || return ex
+    args = Any[without_line_numbers(arg) for arg in ex.args if !(arg isa LineNumberNode)]
+    ex.head === :block && length(args) == 1 && return only(args)
+    Expr(ex.head, args...)
 end
 
 # Every name an `@kernel` block binds, with each of its type annotations
@@ -5003,8 +5014,6 @@ function _traceable_definition(def, mod::Module)
     form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
-    # The records do not say that a call converts its result to a declared type.
-    result === nothing && append!(source, _traceable_default_methods(callee, formals, wheres, sourcebody, mod))
     esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
@@ -5032,7 +5041,7 @@ function _traceable_graph_calls(body, mod, names)
         body, mod, Set{Symbol}(), Dict{Symbol,Any}(), nothing;
         context = "inside @traceable", straight = false,
         scoped = _local_symbols!(Set{Symbol}(names), body),
-        cell_locals = _kernel_collect_symbols!(Set{Symbol}(), body))
+        cell_locals = all_symbols!(Set{Symbol}(), body))
     rewritten
 end
 
@@ -5099,11 +5108,6 @@ _traceable_source(@nospecialize(args...)) = nothing
 # Separate from positional source: source readers that do not bind keywords
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
-
-# The records of a method with default arguments and no keywords, separate for the same
-# reason: `prepare_nonallocating` reads them, and other source readers go on with the
-# method Julia compiled.
-_traceable_default_source(@nospecialize(args...)) = nothing
 
 # `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module, captures)`:
 # a definition of `f` as written, one method for each whose signature
@@ -5193,49 +5197,6 @@ function _traceable_arguments(source, args, group)
     push!(bound, group(values[fixed+1:end]))
 end
 
-# The records (`_traceable_default_source`) of a method with default arguments: one for
-# the method with all its arguments, and one for each shorter call Julia adds a method for,
-# which ends with the defaults of the arguments left out. How many of them the shorter
-# method computes itself is for Julia to say (`_defaults_passed`). A shorter call has no
-# record where a `where` parameter is not in the arguments left.
-function _traceable_default_methods(callee, formals, wheres, body, mod)
-    first_default = findfirst(a -> Meta.isexpr(a, :kw, 2), formals)
-    (first_default === nothing || any(a -> Meta.isexpr(a, :parameters), formals)) && return Any[]
-    registry = :_traceable_default_source
-    plain = Any[Meta.isexpr(a, :kw, 2) ? a.args[1] : a for a in formals]
-    records = _traceable_source_method(callee, plain, wheres, body, mod; registry)
-    isempty(records) && return records
-    fixed = length(plain) - (_traceable_vararg(last(plain), length(plain)) !== nothing)
-    for count in first_default-1:fixed-1
-        given = Expr(:tuple, plain[1:count]...)
-        all(layer -> all(p -> _traceable_bound_parameter(p, given), layer), wheres) || continue
-        defaults = (Any[(_traceable_formal_name(plain[k], k), formals[k].args[2]) for k in count+1:fixed]...,)
-        append!(records, _traceable_source_method(callee, plain[1:count], wheres, nothing, mod; registry, defaults))
-    end
-    records
-end
-# The record of a definition in a local scope, or `nothing` where its source names a variable
-# of that scope: the method holds the variable, and the source would read the constant of the
-# module that has this name. `known` are the arguments and the `where` parameters.
-function _traceable_unless_captured(record, known::Vector{Symbol}, body, defaults)
-    mentioned = _nonalloc_mentions!(Set{Symbol}(), body)
-    for default in _items(defaults)
-        _nonalloc_mentions!(mentioned, last(default))
-    end
-    for name in sort!(collect(setdiff!(mentioned, known)))
-        all(==('_'), string(name)) && continue
-        record = Expr(:if, Expr(:islocal, name), nothing, record)
-    end
-    record
-end
-# The name a record gives a formal, which has none in `::Val{1}`.
-_traceable_formal_name(formal, k) = formal isa Symbol ? formal :
-    length(formal.args) == 2 ? formal.args[1] : Symbol("_unnamed_", k)
-function _traceable_bound_parameter(parameter, formals)
-    parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
-    parameter isa Symbol && _kernel_mentions(formals, parameter)
-end
-
 _traceable_is_vararg(x) = x === :Vararg || x == GlobalRef(Core, :Vararg) ||
     (x isa Expr && x.head === :. && _symbol_in(x.args[1], (:Core, :Base)) && x.args[2] == QuoteNode(:Vararg))
 
@@ -5266,9 +5227,8 @@ end
 # formals as type bounds, so dispatch selects the source of the method that
 # values of those types call. A trailing Vararg formal bounds each trailing
 # argument type by its element type, and its count by the formal's. Keyword
-# methods also record their default-positional forwarding methods. Others with
-# defaults have records of their own (`_traceable_default_methods`), and
-# destructured formals record no source.
+# methods also record their default-positional forwarding methods. Other
+# defaulted and destructured formals record no source.
 function _traceable_source_method(callee, formals, wheres, body, mod;
                                   registry = :_traceable_source, keywords = nothing,
                                   defaults = ())
@@ -5338,28 +5298,20 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     # defines and this method is added to at run time.
     held = _image_gensym(:traceable_signature)
     statics = Any[]
-    parameters = Symbol[]
     for layer in wheres, parameter in layer
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
         parameter isa Symbol || continue
-        push!(parameters, parameter)
         push!(statics, Expr(:(=), parameter,
                             Expr(:if, Expr(:isdefined, parameter), parameter, nothing)))
     end
-    # A definition with defaults may stand in a local scope (a `let`, a `@testset`), where
-    # Julia allows no constant. Its record makes the type, under `where` names of its own.
-    constant = registry !== :_traceable_default_source
-    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, constant ? held : method_type,
+    record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, held,
                   Expr(:tuple, statics...), vararg)
-    constant || isempty(defaults) || push!(record.args, QuoteNode(defaults))
-    constant || (record = _traceable_unless_captured(record, [names; parameters], body, defaults))
     if keywords !== nothing
         # A type annotation can be a call. Reading the record must not
         # evaluate it again. Prefix the already recorded positional signature.
         keyword_type = Expr(:call, GlobalRef(@__MODULE__, :_traceable_keyword_signature), held)
         append!(record.args, (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
     end
-    constant || return Any[Expr(:(=), signature, record)]
     Any[Expr(:const, Expr(:(=), held, method_type)), Expr(:(=), signature, record)]
 end
 
@@ -6673,7 +6625,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
     _all_of(x -> x isa Real && isbits(x), @view(rhs.args[2:end])) || return false
     head = rhs.args[1]
     if !(head isa QuoteNode && head.value isa _KernelSourceOp)
-        return isdisjoint(scoped, _kernel_collect_symbols!(Set{Symbol}(), head)) &&
+        return isdisjoint(scoped, all_symbols!(Set{Symbol}(), head)) &&
             _kernel_literal_scalar_call(rhs, mod)
     end
     op = head.value
@@ -6682,7 +6634,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
         isempty(_source_captures(rec)) && rec.companion !== nothing || return false
     ast = _program_expression(_native_generated_function(rec.companion))
     Meta.isexpr(ast, :->, 2) || return false
-    body = _lane_strip_lines(ast.args[2])
+    body = without_line_numbers(ast.args[2])
     if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 0)
         body = body.args[2]
     end
@@ -6690,7 +6642,7 @@ function _kernel_literal_let_call(rhs, mod, scoped)
     Meta.isexpr(body, :call) || return false
     params = _source_params(rec, length(rhs.args)-1)
     params === nothing && return false
-    isdisjoint(params, _kernel_collect_symbols!(Set{Symbol}(), body.args[1])) || return false
+    isdisjoint(params, all_symbols!(Set{Symbol}(), body.args[1])) || return false
     actuals = Dict(zip(params, rhs.args[2:end]))
     call = Expr(:call, body.args[1], (get(actuals, arg, arg) for arg in body.args[2:end])...)
     _kernel_literal_scalar_call(call, _kernel_endpoint_source_module(op))
@@ -6728,7 +6680,7 @@ function _kernel_split_let_literals!(found, root, portset, mod)
                 continue
             end
         end
-        _kernel_collect_symbols!(scoped, stmt)
+        all_symbols!(scoped, stmt)
     end
     kids
 end
@@ -6840,7 +6792,7 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, m
     root_kids === nothing && return nothing
     (failed[] || isempty(found)) && return nothing
     placeholders = Set{Symbol}(_kernel_split_placeholder(i) for i in eachindex(found))
-    isempty(intersect(placeholders, _kernel_collect_symbols!(Set{Symbol}(), root))) ||
+    isempty(intersect(placeholders, all_symbols!(Set{Symbol}(), root))) ||
         return nothing
     positions(reads) = [i for (i, port) in enumerate(ports) if port in reads]
     function part(e, kids)

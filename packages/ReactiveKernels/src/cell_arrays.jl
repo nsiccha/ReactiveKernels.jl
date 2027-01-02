@@ -846,7 +846,7 @@ function _cell_array_source(r::Recipe, args)
     params = _lane_source_params(f, r)
     params === nothing && return nothing
     mod = _kernel_endpoint_source_module(op)
-    source = _lane_expand_dot(_lane_strip_lines(r.source), mod)
+    source = _lane_expand_dot(without_line_numbers(r.source), mod)
     source === nothing && return nothing
     native = _kernel_native_body(source, mod, Set{Symbol}(params))
     ctx = _LaneSourceContext(mod, _named_values(params, args))

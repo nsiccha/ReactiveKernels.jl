@@ -22,6 +22,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.562
+
+- **Breaking:** the least-squares statistics that a bound Gaussian plate keeps
+  (`bound_statistics`) no longer treat four rare cases by themselves. A kernel
+  that meets one still prepares; pass `bound_statistics = false` to read the rows.
+  - **Data that the mean meets exactly, or almost:** the sum of squares is then
+    right to rounding of the data, no longer to rounding of the sum. This shows
+    at a scale below about `1e-13` of the largest term of the mean.
+  - **Whole-number data** that the mean adds or multiplies beyond their range:
+    the statistics do not wrap around where the rows do. Convert the columns to
+    `Float64` for one result.
+  - **Parameters that are not `Float64`** (whole numbers, 32-bit numbers, dual
+    numbers): every call reads the rows, where some used the statistics.
+  - **A weighted sum whose constant, logarithms and squares nearly cancel**, or
+    whose squares are below the range of `Float64`: the sum is the one from the
+    statistics, where the rows were read before.
+- **Simpler:** the protection of arrays that an ordinary kernel keeps from its
+  bound inputs no longer covers three rare cases. Two entries of a list such as
+  `Any[A, A]`, or one `Ref` cell returned twice, can come back as two objects
+  instead of one. The values are right. A list that contains
+  itself ends in a `StackOverflowError`. And where a package's own method for a
+  call such as `A * x` returns `A` itself, writing to the result changes later
+  calls, so copy it first.
+- **Changed:** `prepare_nonallocating` no longer reuses the arrays of a
+  `@traceable` helper that has default arguments or a declared result type. Such
+  a helper is called as written: the result is the same, and its arrays are
+  allocated at every call. To reuse them, compute the default in the body and
+  leave out the declared type.
+
 ## 0.2.561
 
 - **Fixed:** on Julia 1.14, a broadcast or a selection that a `plate` inside a

@@ -25,20 +25,17 @@ function Base.deepcopy_internal(storage::_BoundStorage, memo::IdDict)
     result
 end
 
-# Whether each run of the step makes a new array: what follows from the plan and its
-# declared types alone. A name does not say it. A package can give `*` or a dotted call a
-# method for a type of its own that returns the other operand. So the step calls only
-# functions listed here, on values that are known to be plain. All else is unknown, and
-# looked up. Whether the array can hold other arrays, its type says where the call is
-# compiled, since `w = exp.(y0)` declares none.
+# Whether each run of the step makes a new array: what follows from the form of the step and
+# the declared types. Julia's functions are taken to do what they do for arrays of numbers,
+# also where a package adds a method for a type of its own. All else is unknown, and looked
+# up. Whether the array can hold other arrays, its type says where the call is compiled,
+# since `w = exp.(y0)` declares none.
 _makes_new(p::Plan, v::Value, seen = Dict{ValueId,Bool}()) = _makes_new(p, _producer(p, v), seen)
 _makes_new(::Plan, r, seen) = false
-function _makes_new(p::Plan, r::Recipe, seen)
-    length(r.outputs) == 1 && !_calls_repeat(r) &&
-        _fills_array(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen)) || return false
-    r.op isa _AuthoredPlateLike || return _is_plain_step(p, r, seen)
-    _all_of(v -> _is_plain(p, v, seen), _shape_arguments(r))
-end
+# `repeat(x)`, `permutedims(x, (2, 1))` of a `Diagonal` and `+(x, none...)` can be `x`.
+_makes_new(p::Plan, r::Recipe, seen) = length(r.outputs) == 1 && !_can_return_argument(r) &&
+    !(Meta.isexpr(r.source, :call) && _any_of(a -> Meta.isexpr(a, :...), r.source.args)) &&
+    _fills_array(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen))
 # What the form of the step says, where `spreads` tells which inputs are arrays with a
 # dimension. A dotted call and a plate over one fill an array of their own. Without a
 # dimension both give what their only cell gives, which can be a stored array. Indexing an
@@ -63,113 +60,36 @@ _shape_arguments(r::Recipe) = (whole = _plate_atomic(r.op); Value[v for (i, v) i
 # Whether the value is such an array with a dimension. `[w for _ in 1.0]` has none, and a
 # dotted call over it gives `w` itself.
 function _spreads_as_made(p::Plan, v::Value, seen)
+    id = canon_id(p.graph, v.id)
+    haskey(seen, id) && return seen[id]
     r = _producer(p, v)
-    r isa Recipe && r.op isa _KernelSourceOp && _makes_new(p, r, seen) &&
+    seen[id] = r isa Recipe && r.op isa _KernelSourceOp && _makes_new(p, r, seen) &&
         _has_dimension(r, v -> _spreads(valtype(v)) || _spreads_as_made(p, v, seen))
 end
 # A dotted call has the dimensions of its operands, a comprehension those of its loops, and
 # `x[i]` those of its indices: one where `i` is an array, none where it is a number.
 _has_dimension(r::Recipe, @nospecialize(spreads)) =
-    _has_dimension(r.source, _kernel_endpoint_source_module(r.op), Symbol[n for (n, v) in _zip(_recipe_source_names(r), r.inputs) if spreads(v)::Bool])
-function _has_dimension(ex, mod::Module, arrays::Vector{Symbol})
+    _has_dimension(r.source, Symbol[n for (n, v) in _zip(_recipe_source_names(r), r.inputs) if spreads(v)::Bool])
+function _has_dimension(ex, arrays::Vector{Symbol})
     ex isa Symbol && return ex in arrays
     operands = _dotted_operands(ex)
-    operands === nothing || return _any_of(a -> _has_dimension(a, mod, arrays), operands)
-    Meta.isexpr(ex, :ref) && return _any_of(i -> _has_dimension(i, mod, arrays), ex.args[2:end])
+    operands === nothing || return _any_of(a -> _has_dimension(a, arrays), operands)
+    Meta.isexpr(ex, :ref) && return _any_of(i -> _has_dimension(i, arrays), ex.args[2:end])
     Meta.isexpr(ex, :comprehension) && Meta.isexpr(ex.args[1], :generator) || return false
     _any_of(ex.args[1].args[2:end]) do loop
         x = last(loop.args)
-        _has_dimension(x, mod, arrays) || Meta.isexpr(x, :call, 3) && _constant_named(mod, x.args[1]) === (:)
+        _has_dimension(x, arrays) || Meta.isexpr(x, :call, 3) && x.args[1] === :(:)
     end
 end
 # The same with the elements known to be no arrays, by the declared types.
 _makes_new_numbers(p::Plan, v::Value) = _holds_no_array(valtype(v)) ||
     _holds_no_array(eltype(valtype(v))) && _makes_new(p, v)
 
-# Numbers of Julia, and arrays, tuples and ranges of them. No package can add a method for
-# these alone without changing Julia itself. `DataType`, `Val{x}` or `Vector{Any}` are
-# Julia's too, but stand for or hold anything.
-const _PlainReal = Union{Bool,Base.BitInteger,Base.IEEEFloat}
-_is_plain(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
-    (T <: Union{_PlainReal,Complex{<:_PlainReal},typeof(pi),typeof(ℯ),BitArray} ||
-     T <: Union{Array,UnitRange,Base.OneTo} && _is_plain(eltype(T)) ||
-     T <: Union{Tuple,StepRange} && _all_of(_is_plain, T.parameters))
-# Julia's functions that give plain values for plain values and call nothing else.
-function _is_plain_function(@nospecialize(f))
-    f isa Function && _julia_function(f) || return false
-    name = _nameof(f)
-    name !== :eltype && (f === repeat || _symbol_in(name, _CALL_NOTHING_ALONE) || _symbol_in(name, _NEW) || _symbol_in(name, _COPYING) ||
-                         _symbol_in(name, (:sum, :prod, :maximum, :minimum)))
-end
-# Whether the value is plain: by its declared type, or as what such a step gives.
-function _is_plain(p::Plan, v::Value, seen)
-    valtype(v) === Any || return _is_plain(valtype(v))
-    id = canon_id(p.graph, v.id)
-    haskey(seen, id) && return seen[id]
-    seen[id] = false
-    r = _producer(p, v)
-    seen[id] = r isa Recipe && length(r.outputs) == 1 && _is_plain_step(p, r, seen)
-end
-function _is_plain_step(p::Plan, r::Recipe, seen)
+function _can_return_argument(r::Recipe)
     f = _direct_function(r)
-    f === nothing || return _is_plain_function(f) && _all_of(v -> _is_plain(p, v, seen), r.inputs)
-    r.op isa _KernelSourceOp || return false
-    given = Dict{Symbol,Any}(n => _is_plain(p, v, seen) ? valtype(v) : nothing for (n, v) in _zip(_recipe_source_names(r), r.inputs))
-    _is_plain_source(r.source, _kernel_endpoint_source_module(r.op), given)
-end
-# The same of an expression, where `given` has the declared types of the plain values that it
-# names, and `nothing` for others. A splat hides how many arguments a call has, and is unknown
-# as every form not listed. So is the empty list of keywords in `*(m;)`, which is `m`.
-function _is_plain_source(ex, mod::Module, given::Dict{Symbol,Any})
-    go(x) = _is_plain_source(x, mod, given)
-    ex isa Symbol && haskey(given, ex) && return given[ex] !== nothing
-    ex isa Symbol && _symbol_in(ex, (:end, :begin, :(:))) && return true
-    ex isa Union{Symbol,GlobalRef,QuoteNode} && return _is_plain(typeof(_constant_named(mod, ex)))
-    ex isa Expr || return _is_plain(typeof(ex))
-    ex.head === :kw && return go(ex.args[2])
-    if ex.head === :comprehension
-        Meta.isexpr(ex.args[1], :generator) || return false
-        body, loops = ex.args[1].args[1], ex.args[1].args[2:end]
-        _all_of(i -> Meta.isexpr(i, :(=), 2) && i.args[1] isa Symbol && go(i.args[2]), loops) || return false
-        return _is_plain_source(body, mod, merge(given, Dict{Symbol,Any}(i.args[1]::Symbol => Any for i in loops)))
-    end
-    Meta.isexpr(ex, :call) || _dotted_operands(ex) !== nothing ||
-        return _symbol_in(ex.head, (:ref, :tuple, :vect, :parameters, Symbol("'"))) && !Meta.isexpr(ex, :parameters, 0) && _all_of(go, ex.args)
-    head = ex.args[1]
-    name = head isa Symbol ? String(head) : ""
-    length(name) > 1 && startswith(name, ".") && (head = Symbol(chop(name; head = 1, tail = 0)))
-    head isa Symbol && haskey(given, head) && return false
-    f = _constant_named(mod, head)
-    f === (:) && return Meta.isexpr(ex, :call, 3) && _all_of(x -> _is_plain_integer(x, mod, given), ex.args[2:3])
-    _is_plain_function(f) && _all_of(go, ex.head === :call ? ex.args[2:end] : ex.args[2].args)
-end
-# The ends of a range as `1:n` or `1:length(x)`: an integer as written, by its declared type,
-# or as a length.
-function _is_plain_integer(x, mod::Module, given::Dict{Symbol,Any})
-    Meta.isexpr(x, :call, 2) && return !_symbol_haskey(given, x.args[1]) &&
-        _constant_named(mod, x.args[1]) === length && _is_plain_source(x, mod, given)
-    T = x isa Symbol ? get(() -> typeof(_constant_named(mod, x)), given, x) : typeof(x)
-    T isa Type && T <: Base.BitInteger
-end
-# What a name means in `mod`, `nothing` where a later assignment can change it.
-function _constant_named(mod::Module, head)
-    head isa QuoteNode && return head.value
-    head isa GlobalRef && return _constant_named(head.mod, head.name)
-    if Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode
-        owner, name = _constant_named(mod, head.args[1]), head.args[2].value
-        return owner isa Module && name isa Symbol ? _constant_named(owner, name) : nothing
-    end
-    head isa Symbol && _in_latest_world(_is_constant_global, mod, head) ? _named_callee(mod, head) : nothing
-end
-function _is_constant_global(mod::Module, name::Symbol)
-    holder = _binding_holder(mod, name)
-    holder !== nothing && isconst(holder, name)
-end
-function _calls_repeat(r::Recipe)
-    f = _direct_function(r)
-    f === nothing || return f === repeat
-    Meta.isexpr(r.source, :call) || return false
-    _named_callee(_kernel_endpoint_source_module(r.op), r.source.args[1]) === repeat
+    f === nothing && Meta.isexpr(r.source, :call) &&
+        (f = _named_callee(_kernel_endpoint_source_module(r.op), r.source.args[1]))
+    f === repeat || f === permutedims
 end
 function _producer(p::Plan, v::Value)
     id = canon_id(p.graph, v.id)
@@ -302,61 +222,16 @@ _without_bound_storage(constants::Tuple) =
 _array_family(::Type{T}) where {T} =
     T <: Array ? Vector{eltype(T)} : T <: BitArray ? BitVector : T
 function _result_arrays!(types, T, visiting = Base.IdSet{Any}())
-    (_holds_no_array(T) || T <: _NoStorage) && return
-    # An abstract entry or recursive row type needs the run-time walk.
-    (!isconcretetype(T) || T in visiting) && return push!(types, Any)
+    # An entry of an abstract or recursive type has no table: each place gets its own copy.
+    (_holds_no_array(T) || T <: _NoStorage || !isconcretetype(T) || T in visiting) && return
     push!(visiting, T)
     if ismutabletype(T)
-        T <: Union{AbstractArray,Base.RefValue} && push!(types, T)
+        T <: AbstractArray && push!(types, T)
         T <: Union{Array,Base.RefValue} && _result_arrays!(types, eltype(T), visiting)
     else
         foreach(F -> _result_arrays!(types, F, visiting), fieldtypes(T))
     end
     delete!(visiting, T)
-end
-
-# A list of Any can hold itself. Trace back from stored arrays to just
-# those containers that need a copy. Mark each edge once, including back
-# edges. A graph entirely owned by the caller comes back untouched.
-struct _OpaqueCopies
-    needed::Base.IdSet{Any}
-    tables::IdDict{Any,Any}
-end
-function _result_parents!(parents, pending, groups, outer, x)
-    T = typeof(x)
-    (_holds_no_array(T) || x isa _NoStorage) && return
-    if ismutabletype(T)
-        x isa Union{AbstractArray,Base.RefValue} || return
-        if haskey(parents, x)
-            push!(parents[x], outer)
-            return
-        end
-        parents[x] = Any[outer]
-        x isa AbstractArray && haskey(groups, first(_storage_identities(x))) && push!(pending, x)
-        if x isa Array && !_holds_no_array(eltype(T))
-            for i in eachindex(x)
-                isassigned(x, i) && _result_parents!(parents, pending, groups, x, x[i])
-            end
-        elseif x isa Base.RefValue && isassigned(x)
-            _result_parents!(parents, pending, groups, x, x[])
-        end
-    else
-        for i in 1:nfields(x)
-            isdefined(x, i) && _result_parents!(parents, pending, groups, outer, getfield(x, i))
-        end
-    end
-end
-function _opaque_copies(x, groups)
-    parents, pending = IdDict{Any,Vector{Any}}(), Any[]
-    _result_parents!(parents, pending, groups, nothing, x)
-    needed = Base.IdSet{Any}()
-    while !isempty(pending)
-        v = pop!(pending)
-        (v === nothing || v in needed) && continue
-        push!(needed, v)
-        append!(pending, parents[v])
-    end
-    _OpaqueCopies(needed, IdDict{Any,Any}())
 end
 
 # A new array that can hold arrays holds stored ones perhaps, so it is looked up.
@@ -387,7 +262,6 @@ end
 @generated function _look_up_result(x::T, stored) where {T}
     types = Any[]
     _result_arrays!(types, T)
-    Any in types && return :(_bound_result(x, stored.groups, _opaque_copies(x, stored.groups)))
     tables = unique(vcat(types, Any[_array_family(U) for U in types]))
     copies = length(types) <= 1 ? nothing :
         Expr(:tuple, (:(Dict{UInt,$U}()) for U in tables)...)
@@ -418,35 +292,17 @@ end
     i === nothing ? :(nothing) : :(getfield(copies, $i))
 end
 
-_copy_table(::Type{T}, copies::_OpaqueCopies) where {T} =
-    get!(Dict{UInt,T}, copies.tables, T)::Dict{UInt,T}
-
 @inline function _bound_ref(x::T, groups, copies) where {T<:Base.RefValue}
     isassigned(x) || return x
-    table = _copy_table(T, copies)
-    key = objectid(x)
-    table !== nothing && haskey(table, key) && return table[key]
-    if copies isa _OpaqueCopies
-        x in copies.needed || return x
-        y = table[key] = T()
-        y[] = _bound_result(x[], groups, copies)
-        return y
-    end
     item = _bound_result(x[], groups, copies)
-    item === x[] && return x
-    y = T(item)
-    table !== nothing && (table[key] = y)
-    y
+    item === x[] ? x : T(item)
 end
 
 @inline function _bound_array(x::T, groups, copies) where {T}
     storage = first(_storage_identities(x))
     own = haskey(groups, storage)
-    if copies isa _OpaqueCopies
-        x in copies.needed || return x
-    elseif !(T <: Array && !_holds_no_array(eltype(T)))
-        own || return x
-    end
+    rows = T <: Array && !_holds_no_array(eltype(T))
+    own || rows || return x
     id = own ? groups[storage] : storage
     table = _copy_table(T, copies)
     flat = _copy_table(_array_family(T), copies)
@@ -457,16 +313,10 @@ end
             return table[key] = reshape(flat[id], size(x))
         end
     end
-    if T <: Array && !_holds_no_array(eltype(T))
+    if rows
         # A fresh list can reference stored rows too. Replace a row only
         # in a private outer array and leave the caller's rows alone.
-        y = own || copies isa _OpaqueCopies ? copy(x) : x
-        # A back edge can reach the same array through a different shape.
-        # Register both forms before descending, keeping the very same vec.
-        if copies isa _OpaqueCopies
-            table[key] = y
-            flat[id] = vec(y)
-        end
+        y = own ? copy(x) : x
         for i in eachindex(x)
             isassigned(x, i) || continue
             item = _bound_result(x[i], groups, copies)
@@ -475,7 +325,6 @@ end
                 y[i] = item
             end
         end
-        copies isa _OpaqueCopies && return y
     else
         y = _owned_part(x)
     end

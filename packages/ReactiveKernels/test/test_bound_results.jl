@@ -46,35 +46,10 @@ end
     return row, cell, given
 end
 
-function cycle_with_row(row, other)
-    result = Any[nothing, row, other]
-    result[1] = Any[result, other]
-    result
-end
-
-@kernel row_containers(s::Vector{Float64}, other::Vector{Any}) = begin
+@kernel listed_rows(s::Vector{Float64}) = begin
     row = exp.(s)
-    opaque = Any[row, row]
-    rows = AbstractVector[row, row]
-    cell = Ref(row)
-    live = cycle_with_row(row, other)
-    return row, other, opaque, rows, cell, live
-end
-
-# Made at each call, around the stored row. A value of this function that binding
-# keeps is a copy, in which the matrix and its vec are no longer connected.
-function matrix_with_own_vec(row, live)
-    a = Matrix{Any}(undef, 1, 2)
-    a[1] = row
-    a[2] = vec(a)
-    a
-end
-
-@kernel bound_reshapes(s::Vector{Float64}, live::Float64) = begin
-    row = exp.(s)
-    matrix = matrix_with_own_vec(row, live)
-    flat = vec(matrix)
-    return matrix, flat
+    opaque = Any[row, 1.0]
+    return row, opaque
 end
 
 # Binding stores the weights, so the plate stops taking `n`.
@@ -234,7 +209,7 @@ end
     @test calls[] == 1
 end
 
-@testset "bit arrays, reference cells and opaque row storage" begin
+@testset "bit arrays, reference cells and lists of any entries" begin
     S = [1.0 2.0; 3.0 4.0]
     bits = prepare(bound_bits; bound = (; S), type_stability = :error)
     matrix, flat = bits()
@@ -251,40 +226,14 @@ end
     fill!(box[], NaN)
     @test first(cell(original)) == exp.(s)
 
-    # These deliberately use abstract element types, which the default
-    # audit warns about. Ask also for the lists without the row itself.
-    other = Any[nothing]
-    other[1] = other
-    for want in (:opaque, :rows)
+    # An abstract element type, which the default audit warns about.
+    for want in (:opaque, (:row, :opaque))
         f = @test_logs min_level = Base.CoreLogging.Error prepare(
-            row_containers; bound = (; s), want, type_stability = :warn)
-        list = f(other)
-        @test list[1] === list[2]
+            listed_rows; bound = (; s), want, type_stability = :warn)
+        list = want === :opaque ? f() : last(f())
+        @test list == Any[exp.(s), 1.0]
         fill!(list[1], NaN)
-        @test first(f(other)) == exp.(s)
-    end
-    both = @test_logs min_level = Base.CoreLogging.Error prepare(
-        row_containers; bound = (; s), type_stability = :warn)
-    row, given, opaque, rows, box, live = both(other)
-    @test row === opaque[2] === rows[1] === box[] === live[2]
-    @test live[1][1] === live
-    @test live[3] === live[1][2] === given === other === other[1]
-    fill!(box[], NaN)
-    @test first(both(other)) == exp.(s)
-
-    for want in ((:matrix, :flat), (:flat, :matrix))
-        f = @test_logs min_level = Base.CoreLogging.Error prepare(
-            bound_reshapes; bound = (; s), want, type_stability = :warn)
-        i = findfirst(==(:matrix), want)
-        result = f(1.0)
-        matrix, flat = result[i], result[3 - i]
-        fill!(matrix[1], NaN)
-        matrix[1] = 5.0
-        @test matrix[2] === flat === flat[2]
-        @test flat[1] == 5.0
-        flat[1] = 6.0
-        @test matrix[1] == 6.0
-        @test f(1.0)[i][1] == exp.(s)
+        @test (want === :opaque ? f() : last(f())) == Any[exp.(s), 1.0]
     end
 end
 
@@ -485,55 +434,6 @@ end
     end
 end
 
-# Methods of Julia's functions for a type of a package can return the array they are given,
-# and so can `*` of one matrix. A stored array reaches the caller that way.
-struct Keep end
-Base.:*(a::Vector{Float64}, ::Keep) = a
-Base.broadcasted(::typeof(*), a::Vector{Float64}, ::Keep) = a
-const KEEP = Keep()
-# A type of Julia can carry the package's: as a type, a parameter or an element.
-const KeepValue = Val{KEEP}
-Base.:*(a::Vector{Float64}, ::Union{Type{Keep},KeepValue,Vector{Keep}}) = a
-@kernel keeps(q::Vector{Float64}, y0::Vector{Float64}, S::Matrix{Float64}, k::Keep, T::DataType, value::KeepValue, none::Tuple) = begin
-    w = exp.(y0)
-    m = exp.(S)
-    kept = w * k
-    twice = w * k * k
-    dotted = w .* k
-    global_kept = w * KEEP
-    unary = *(m, none...)
-    given = q * k
-    by_type = w * T
-    by_value = w * value
-    tags = [Keep() for _ in q]
-    turned = reverse(tags)
-    by_tags = w * turned
-    listed = [v * q[1] for v in w]
-    new = w * listed[1]
-end
-@testset "a method that returns the array it is given" begin
-    data = (; y0 = copy(INNER.y0), S = copy(INNER.S))
-    q, w, m = [1.0, 0.5], exp.(data.y0), exp.(data.S)
-    live = (KEEP, Keep, KeepValue(), ())
-    for (stored, name, one) in ((:w, :kept, true), (:w, :twice, true), (:w, :dotted, true), (:m, :unary, true), (:w, :by_type, true),
-                               (:w, :by_value, true), (:w, :by_tags, true), (:w, :given, false), (:w, :listed, false), (:w, :new, false))
-        both, alone = prepare(keeps; want = (stored, name), bound = data), prepare(keeps; want = name, bound = data)
-        expected = deepcopy(both(q, live...))
-        @test first(expected) == (stored === :w ? w : m)
-        a, b = both(q, live...)
-        @test (a === b) == one
-        @test (b === q) == (name === :given)
-        name === :given && continue
-        fill!(a, NaN); fill!(b, NaN); fill!(alone(q, live...), NaN)
-        @test both(q, live...) == expected
-        @test alone(q, live...) == last(expected)
-    end
-    # Every input of this one is bound, so binding computes it.
-    alone = prepare(keeps; want = :global_kept, bound = data)
-    fill!(alone(q, live...), NaN)
-    @test alone(q, live...) == w
-end
-
 # A number, and an array without a dimension, give a comprehension none, and a dotted call over
 # that gives what it holds.
 @kernel without_dimension(s::Float64, y0::Vector{Float64}) = begin
@@ -559,61 +459,37 @@ end
     end
 end
 
-# Of the loops of a comprehension, `1:n` has a dimension. A package's `1:stop`, or a `:` of
-# the module's own, perhaps has none.
-# `*(m;)` is `m`. A plate over numbers alone gives what its only cell gives.
-module OwnColon
-using ReactiveKernels
-const (:) = +
-@kernel sum_for_range(s::Float64, n::Int, y0::Vector{Float64}) = begin
-    w = exp.(y0)
-    boxed = [w for _ in 1:n]
-    held = identity.(boxed)
-end
-end
-struct StopBeforeRange end
-Base.:(:)(a::Int, ::StopBeforeRange) = a
-@kernel ranges_and_plates(s::Float64, n::Int, stop::StopBeforeRange, q::Vector{Float64}, y0::Vector{Float64}, S::Matrix{Float64}) = begin
+# Of the loops of a comprehension, `1:n` has a dimension. A plate over numbers alone gives
+# what its only cell gives.
+@kernel ranges_and_plates(s::Float64, n::Int, q::Vector{Float64}, y0::Vector{Float64}) = begin
     w = exp.(y0)
     ranged = [w[i] * s for i in 1:n]
     doubled = 2.0 .* ranged
     to_length = 2.0 .* [w[i] * q[i] for i in 1:length(q)]
-    boxed = [w for _ in 1:stop]
-    held = identity.(boxed)
-    A = exp.(S)
-    m::Matrix{Float64} = s > 0 ? A : -A
-    same = *(m;)
     split = plate(q, w) do a, b
         b > 2 ? a * b : 2.0 * a + 1.0
     end
     beside = plate(s, w) do a, b; a * b; end
     whole = plate(s, Ref(w)) do a, b; b; end
 end
-@testset "loops over a range, a call with an empty keyword list, and plates" begin
-    q, data = [1.0, 0.5], (; y0 = copy(INNER.y0), S = copy(INNER.S))
-    w, A, s = exp.(data.y0), exp.(data.S), 3.0
+@testset "loops over a range, and plates" begin
+    q, data = [1.0, 0.5], (; y0 = copy(INNER.y0))
+    w, s = exp.(data.y0), 3.0
     # The value, whether it is the stored array, and whether the plan shows that it is new.
-    for (name, stored, value, one, new) in ((:ranged, :w, n -> s .* w[1:n], false, true), (:doubled, :w, n -> 2s .* w[1:n], false, true),
-                                            (:to_length, :w, n -> 2.0 .* w .* q, false, true), (:held, :w, n -> w, true, false),
-                                            (:same, :A, n -> A, true, false), (:split, :w, n -> ifelse.(w .> 2, q .* w, 2.0 .* q .+ 1.0), false, true),
-                                            (:beside, :w, n -> s .* w, false, true), (:whole, :w, n -> w, true, false))
-        kept = stored === :w ? w : A
-        both, alone = prepare(ranges_and_plates; want = (stored, name), bound = data), prepare(ranges_and_plates; want = name, bound = data)
+    for (name, value, one, new) in ((:ranged, n -> s .* w[1:n], false, true), (:doubled, n -> 2s .* w[1:n], false, true),
+                                    (:to_length, n -> 2.0 .* w .* q, false, true), (:split, n -> ifelse.(w .> 2, q .* w, 2.0 .* q .+ 1.0), false, true),
+                                    (:beside, n -> s .* w, false, true), (:whole, n -> w, true, false))
+        both, alone = prepare(ranges_and_plates; want = (:w, name), bound = data), prepare(ranges_and_plates; want = name, bound = data)
         @test any(r -> r.op isa ReactiveKernels._BoundConstant && r.op.value isa ReactiveKernels._BoundStorage && 1 in r.op.value.made, alone.plan.recipes) == new
-        live(k, n) = k(s, n, StopBeforeRange(), q)
+        live(k, n) = k(s, n, q)
         for n in (name in (:ranged, :doubled) ? (2, 0) : (2,))
             a, b = live(both, n)
-            @test (a, b) == (kept, value(n)) && (a === b) == one
+            @test (a, b) == (w, value(n)) && (a === b) == one
             fill!(a, NaN); fill!(b, NaN); fill!(live(alone, n), NaN)
-            @test live(both, n) == (kept, value(n))
+            @test live(both, n) == (w, value(n))
             @test live(alone, n) == value(n)
         end
     end
-    own = prepare(OwnColon.sum_for_range; want = (:w, :held), bound = (; data.y0))
-    a, b = own(s, 2)
-    @test a === b == w
-    fill!(a, NaN)
-    @test own(s, 2) == (w, w)
 end
 
 # The reverse derivative of a kernel that returns arrays, by its caller and in place.
@@ -721,19 +597,11 @@ spoil_all!(x) = foreach(spoil_all!, x)
     @test slope(q -> (r = summed(q, s, live...); sum(r[1]) * q[2] + r[2]), q) ≈ [2.0, 1.0 + 4.0 * w[2]]
 end
 
-# `x[i]` copies the entries of an array of numbers. Those of a list are stored arrays, and a
-# `Shelf` gives the one that it holds.
-struct Shelf <: AbstractVector{Float64}
-    held::Vector{Float64}
-end
-Base.size(x::Shelf) = size(x.held)
-Base.getindex(x::Shelf, i::Int) = x.held[i]
-Base.getindex(x::Shelf, ::Vector{Int}) = x.held
+# `x[i]` copies the entries of an array of numbers. Those of a list are stored arrays.
 @kernel copies(q::Vector{Float64}, s::Float64, x::Vector{Float64}, S::Matrix{Float64}, flags::BitVector, rows::Vector{Int},
                span::UnitRange{Int}, k::Int) = begin
     w = exp.(x)
     lists::Vector{Vector{Float64}} = [2 .* x, 3 .* x]
-    shelf::Shelf = Shelf(4 .* x)
     declared::Vector{Float64} = exp.(x)
     scaled = s .* x[rows]
     of_declared = s .* declared[rows]
@@ -744,8 +612,6 @@ Base.getindex(x::Shelf, ::Vector{Int}) = x.held
     spanned = s .* x[span]
     of_list = lists[rows]
     one_of_list = lists[k]
-    of_shelf = shelf[rows]
-    over_shelf = identity.(shelf[rows])
 end
 @testset "an indexed array of numbers is a copy" begin
     data() = (; x = [0.5, 1.5], S = [0.7 0.2; -0.4 1.1], flags = BitVector([false, true]), rows = [2, 2], span = 1:2, k = 1)
@@ -765,7 +631,7 @@ end
         @test slope(q -> sum(f(q, s)), q) ≈ slope_q
         @test only(slope(s -> sum(f(q, s[1])), [s])) ≈ slope_s
     end
-    for (name, value) in ((:of_list, [[1.5, 4.5], [1.5, 4.5]]), (:one_of_list, [1.0, 3.0]), (:of_shelf, [2.0, 6.0]), (:over_shelf, [2.0, 6.0]))
+    for (name, value) in ((:of_list, [[1.5, 4.5], [1.5, 4.5]]), (:one_of_list, [1.0, 3.0]))
         @test marks((:w, name)) == "1, -1"
         f = prepare(copies; want = name, bound = data())
         result = f(q, s)

@@ -316,7 +316,7 @@ function _jax_function_value!(s, ex, variables)
     end
     reads, others = _JaxVariable[], Set{Symbol}()
     parameters = _jax_binder_names!(Set{Symbol}(), signature)
-    for n in setdiff!(_jax_all_symbols!(Set{Symbol}(), ex), parameters)
+    for n in setdiff!(Emission.all_symbols!(Set{Symbol}(), ex), parameters)
         haskey(variables, n) ? push!(reads, variables[n]) : push!(others, n)
     end
     # What the functions it names reach, it reaches too.
@@ -427,7 +427,7 @@ function _jax_held_functions!(s, held, ex, variables)
     Meta.isexpr(ex, :call) && s.callee(ex.args[1]) isa Type || return held
     for a in ex.args[2:end]
         if _jax_function_literal(a)
-            reads = _JaxVariable[variables[n] for n in _jax_all_symbols!(Set{Symbol}(), a) if haskey(variables, n)]
+            reads = _JaxVariable[variables[n] for n in Emission.all_symbols!(Set{Symbol}(), a) if haskey(variables, n)]
             now = _JaxMoment(s.clock, copy(s.loops), copy(s.arms))
             push!(held, _JaxFunctionValue(now, now, 0, nothing, reads, Set{Symbol}()))
         elseif a isa Symbol && a in s.names && haskey(variables, a)

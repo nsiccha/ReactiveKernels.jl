@@ -933,8 +933,7 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 # locals whose values are kept as copies (`_kept_locals`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
-                              moved = nothing, prefix = nothing, kept = nothing,
-                              inline_tag = "")
+                              moved = nothing, prefix = nothing, kept = nothing)
     ast.head === :function || throw(ArgumentError(
         "nested preparation requires an RK-generated function expression"))
     signature, body = ast.args
@@ -964,11 +963,11 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
     for local_name in locals
         haskey(names, local_name) && continue
         # An inline statement's locals carry their recipe's position, which
-        # moves with the recipes (`_inline_local_name`). Copies sharing one
-        # table can distinguish their locals with a tag before that position.
+        # moves with the recipes (`_inline_local_name`); every other local is
+        # renamed afresh.
         names[local_name] = _inline_local_index(local_name) === nothing ?
             gensym(Symbol(:embedded_, local_name)) :
-            _inline_shifted_local(local_name, op_offset, inline_tag)
+            _inline_shifted_local(local_name, op_offset)
     end
     # Retained regions belong to the caller's graph. Carry their value ids
     # through the same renaming as their code, for downstream storage planning.
@@ -1006,7 +1005,7 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
             false : _symbol_get(kept, assigned, false)
         if keep isa Vector{Any}
             # An operand that the statement no longer spells is not asked: it gets the copy.
-            read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
+            read = all_symbols!(Set{Symbol}(), statement.args[2])
             keep = _all_of(a -> _symbol_in(a, read), keep) ?
                 Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
         end
@@ -1313,7 +1312,7 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         (operand || _symbol_in(name, candidates)) && _symbol_get(bindings, name, 0) == 1 || continue
         # What an operand asks besides is answered there (`_scan_moved_operands`).
         rhs = operand && _asks_beside(s.args[2]) ? s.args[2].args[2] : s.args[2]
-        reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
+        reads = setdiff(all_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
         _any_of(r -> r in dynamic && !(r in allowed) && !haskey(operands, r), reads) && continue
         own = Set{Symbol}()
@@ -2124,7 +2123,7 @@ function _authored_scan_terminal_minima(p::Plan, scan_recipe::Recipe)
         closure = _lane_source_closure(reader)
         closure === nothing && return nothing
         _, _, mod = closure
-        source = _lane_expand_dot(_lane_strip_lines(reader.source), mod)
+        source = _lane_expand_dot(without_line_numbers(reader.source), mod)
         declared = valtype(only(reader.outputs))
         declared === Any || _scan_terminal_eltype(declared) !== nothing || return nothing
         transform_id = canon_id(g, only(reader.outputs).id)
@@ -2201,9 +2200,9 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
         native === nothing && return nothing
     else
         _, params, mod = closure
-        source = _lane_expand_dot(_lane_strip_lines(reader.source), mod)
+        source = _lane_expand_dot(without_line_numbers(reader.source), mod)
         source isa Expr && !_lane_has_macro(source) || return nothing
-        native = _lane_strip_lines(_kernel_native_body(source, mod, Set{Symbol}(params)))
+        native = without_line_numbers(_kernel_native_body(source, mod, Set{Symbol}(params)))
     end
     native isa Expr || return nothing
     trajectory = params[position]
@@ -8085,7 +8084,7 @@ function _plate_cell_definitions!(definitions::Dict{Symbol,Any}, ex)
     # Every name in a target, such as `(; k)`, `(m, k...)` or `h(k)`: one too many
     # only keeps a check. `x[i] = v` and `x.f = v` assign no name.
     unknown(target) = Meta.isexpr(target, (:ref, :.)) ||
-        foreach(n -> definitions[n] = nothing, _kernel_collect_symbols!(Set{Symbol}(), target))
+        foreach(n -> definitions[n] = nothing, all_symbols!(Set{Symbol}(), target))
     target = isempty(ex.args) ? nothing : first(ex.args)
     if ex.head === :(=) && target isa Symbol
         definitions[target] = haskey(definitions, target) ? nothing : ex.args[2]
@@ -10698,7 +10697,6 @@ rewritten (`transform`) before compilation (gist §9). Pair it with its tables
 via [`lower_with_ops`](@ref).
 """
 lower(p::Plan) = first(_lower_with_ops(p; inline_embedded = false))
-_lower_unembedded(p::Plan) = lower(p)
 
 """
     lower_with_ops(p::Plan; inline_embedded=false) -> (ast, constants, callables, recipes)
@@ -12537,9 +12535,6 @@ mutable struct _ExecutionCopier
 end
 _ExecutionCopier() = _ExecutionCopier(Dict{ValueId,Int}(), Dict{Symbol,Symbol}(),
                                       IdDict{Any,Any}(), false)
-
-# The execution copy of `x` alone.
-_embedded_execution_copy(@nospecialize(x)) = _execution_copy(_ExecutionCopier(), x)
 
 Base.@nospecializeinfer function _execution_copy(c::_ExecutionCopier, @nospecialize(x))
     # Julia declares these mutable, but nothing writes them.
@@ -15072,16 +15067,9 @@ A [`@traceable`](@ref) helper with loops and indexed stores gets a buffer for
 each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
-written, and a default argument that the call leaves out is computed as in the
-call. A helper is called as written and allocates its arrays if it has keywords,
-if it has a default argument and a declared result type, if its body does not
-have the declared result type already, if a default left out is anything but a
-number or an immutable value made of numbers, assigns a name or passes on a
-quoted symbol, if it has a default argument and reads a variable of the `let` or
-function that it is defined in, or if the types of the arguments
-do not say which of its methods is called. In `g(x) + f(x)`, a helper `f` with
-defaults also keeps its ordinary call if `g(x)` still has to run, so that
-the default cannot run first. An array still read in the
+written. A helper is called as written and allocates its arrays if it has
+keywords, default arguments or a declared result type, or if the types of the
+arguments do not say which of its methods is called. An array still read in the
 next iteration, or passed to a function that may keep it, is allocated afresh. So is a returned array of another
 operation that could write over an argument of the same element type, which may
 be the previous result: `2 .* x` when the helper reads such an argument later,
@@ -15221,13 +15209,6 @@ function _table_slot(node, table::Symbol)
         node.args[1] === table && node.args[2] isa Int || return nothing
     node.args[2]
 end
-# A statement that calls an operation (`(__callables__[k])(args...)`) or reads
-# a constant (`__constants__[k]`): the recipe position it names, or `nothing`.
-function _statement_slot(rhs)
-    rhs isa Expr || return nothing
-    rhs.head === :call && return _callable_slot(rhs.args[1])
-    _constant_slot(rhs)
-end
 # The statement of recipe `r` at position `k` over `args`: a bound constant's
 # value read from the constants table, else the operation's call.
 _slot_call_expr(r::Recipe, k::Int, args) = r.op isa _BoundConstant ?
@@ -15281,14 +15262,6 @@ const _READABLE_SCOPE_HEADS = (:->, :function, :for, :while, :generator,
 _readable_let_bindings(header) =
     header isa Expr && header.head === :block ? header.args : Any[header]
 
-_readable_symbols!(names, x::Symbol) = push!(names, x)
-_readable_symbols!(names, x) = names
-function _readable_symbols!(names, ex::Expr)
-    ex.head in (:quote, :inert) && return names
-    foreach(arg -> _readable_symbols!(names, arg), ex.args)
-    names
-end
-
 # Every name `ex` binds where a substitution can reach: assignment, `let` and
 # `local` targets, function parameters, loop and generator variables. A
 # do-block's body is never substituted into, so its parameters and locals bind
@@ -15301,9 +15274,9 @@ function _readable_bound_names!(names, ex)
     if ex.head === :kw
         return _readable_bound_names!(names, ex.args[end])
     elseif ex.head in (:(=), :->, :function) && !isempty(ex.args)
-        _readable_symbols!(names, ex.args[1])
+        _source_symbols!(names, ex.args[1])
     elseif ex.head in (:local, :global)
-        _readable_symbols!(names, ex)
+        _source_symbols!(names, ex)
     elseif ex.head === :let
         for binding in _readable_let_bindings(ex.args[1])
             binding isa Symbol && push!(names, binding)
@@ -15326,7 +15299,7 @@ function _readable_free_uses(ex, name::Symbol)
     elseif ex.head === :do && length(ex.args) == 2
         block = ex.args[2]
         shadowed = block isa Expr && block.head === :-> && !isempty(block.args) &&
-            name in _readable_symbols!(Set{Symbol}(), block.args[1])
+            name in _source_symbols!(Set{Symbol}(), block.args[1])
         !shadowed && _readable_mentions(block, name) && return nothing
         return _readable_free_uses(ex.args[1], name)
     end
@@ -15387,7 +15360,7 @@ function _readable_inline_values(ex, pairs)
         end
         for (index, (_, value)) in enumerate(pairs)
             inline[index] || continue
-            isdisjoint(_readable_symbols!(Set{Symbol}(), value), blocked) && continue
+            isdisjoint(_source_symbols!(Set{Symbol}(), value), blocked) && continue
             inline[index] = false
             changed = true
         end

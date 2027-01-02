@@ -63,11 +63,6 @@ function ad_split_report(f::Function)
     (; value, reports)
 end
 
-# The two sizes for the preparations inside `f()`. Internal: a test cannot
-# afford a program past `_AD_SPLIT_MIN_CODE`.
-_with_ad_split(f, min_code::Int, piece_code::Int) =
-    task_local_storage(f, _AD_SPLIT_SIZES_SCOPE, (min_code, piece_code))
-
 # Cache the decision with the callable, never the collector or the bound data.
 struct _ADSplitBody
     body::Any

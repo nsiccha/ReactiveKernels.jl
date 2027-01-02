@@ -1788,4 +1788,112 @@ end
     end
 end
 
+@kernel ls_weighted_grouped(q::Vector{Float64}, s::Float64, g::Vector{Int}, y::Vector{Float64},
+                            w::Vector{Float64}) = begin
+    mu = q[g]
+    scales = s .* w
+    total::Float64 = sum(plate(y, mu, scales) do yi, m, si
+        ((yi - m) / si)^2
+    end)
+end
+@kernel ls_weighted_mixed(q::Vector{Float64}, s::Float64, b::Float64, g::Vector{Int}, y::Vector{Float64},
+                          w::Vector{Float64}, x::Vector{Float64}) = begin
+    mu = q[g] .+ b .* x
+    scales = s .* w
+    total::Float64 = sum(plate(y, mu, scales) do yi, m, si
+        ((yi - m) / si)^2
+    end)
+end
+
+@testset "weighted grouped and mixed fits" begin
+    n = 1024
+    # Distinct scales keep the grouped rows from collapsing to four cells
+    # and make the mixed fit use the weighted reduction too.
+    levels = (; g = repeat(1:4, n ÷ 4), y = zeros(n), w = collect(1 .+ (1:n) ./ n))
+    weights = inv.(levels.w).^2
+    by_level = [sum(weights[j:4:end]) for j in 1:4]
+    for (spec, bound, shared) in ((ls_weighted_grouped, levels, ()),
+            (ls_weighted_mixed, (; levels..., x = Float64.(1:n)), (Active(0.0),)))
+        f = prepare(spec; bound)
+        fit = only(v for v in f.constants if v isa RK._LSWeightedStatistics).fit
+        @test fit.usable
+        @test fit isa (spec === ls_weighted_grouped ? RK._LSStatistics : RK._LSMixedStatistics)
+        for z in (0.25, 0.0)
+            q, dq = fill(z, 4), zeros(4)
+            grad, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Const(f), Active,
+                Duplicated(q, dq), Active(1.0), shared...)
+            @test value ≈ sum(weights) * z^2 rtol = 2.0^-40
+            @test dq ≈ by_level .* 2z rtol = 2.0^-40
+            @test grad[2] ≈ -sum(weights) * 2z^2 rtol = 2.0^-40
+            spec === ls_weighted_mixed &&
+                @test grad[3] ≈ sum(bound.x .* weights) * 2z rtol = 2.0^-40
+        end
+    end
+end
+
+@kernel ls_small_offset(b::Float64, t::Float64, q::Vector{Float64}, s::Float64, y::Vector{Float64},
+                        x::Vector{Float64}, g::Vector{Int}, f::Vector{Float64}) = begin
+    mu = q[g] .+ (b .+ f) ./ 2 .+ t .* x
+    total::Float64 = sum(plate(y, mu) do yi, m
+        normal(m, s).logpdf(yi)
+    end)
+end
+@kernel ls_scaled_design(beta::Vector{Float64}, s::Float64, y::Vector{Float64}, X::Matrix{Float64}) = begin
+    mu = (1.0 * X) * beta
+    total::Float64 = sum(plate(y, mu) do yi, m
+        normal(m, s).logpdf(yi)
+    end)
+end
+@kernel ls_whole_number_data(a::Float64, b::Float64, s::Float64, y::Vector{Float64},
+                             d::Vector{Int32}, h::Vector{Int32}) = begin
+    mu = (1.0 .* h .+ h) .+ a .+ b .* (1.0 .* d .* d)
+    total::Float64 = sum(plate(y, mu) do yi, m
+        normal(m, s).logpdf(yi)
+    end)
+end
+@kernel ls_columns32(x::Vector{Float32}, y::Vector{Float32}, a::Float32, b::Float32, s::Float32) = begin
+    mu = a .+ b .* x
+    total = sum(plate(y, mu) do yi, m
+        -0.5f0 * ((yi - m) / s)^2 - log(s)
+    end)
+end
+
+# The same with parameters whose declared type leaves the rows' type open: the
+# program holds the fit, and a call with Float32 parameters must not use it.
+@kernel ls_columns_open(x::Vector{Float32}, y::Vector{Float32}, a::Real, b::Real, s::Real) = begin
+    mu = a .+ b .* x
+    total = sum(plate(y, mu) do yi, m
+        -((yi - m) / s)^2 / 2 - log(s)
+    end)
+end
+
+@testset "small offsets, scaled designs and whole-number data" begin
+    n = 448
+    g, j = mod1.(1:n, 4), cld.(1:n, 4)
+    y, x = [1., -1., -1., 1.][mod1.(j, 4)], Float64.(j)
+    # The rows compute the products and sums of `d` and `h` as Float64. In Int32 they wrap.
+    d, h = Int32.(200 .* (1:n)), Int32.(4_000_000 .* (1:n))
+    @test any(d .* d .!= 1.0 .* d .* d) && any(h .+ h .!= 1.0 .* h .+ h)
+    for (spec, bound, args) in (
+            (ls_small_offset, (; y, x, g, f = fill(exp(-450.0), n)), (1.0, 0.0, fill(-0.5, 4), 1.0)),
+            (ls_scaled_design, (; y, X = reshape(x, n, 1)), ([0.25], 1.0)),
+            (ls_whole_number_data, (; y, d, h), (0.3, 0.1, 1e9)))
+        k = prepare(spec; bound)
+        @test occursin("_ls_rss", string(code_expr(k)))
+        @test any(c -> RK._ls_fit(c) !== nothing && RK._ls_fit(c).usable, k.constants)
+        @test k(args...) ≈ prepare(spec; bound, bound_statistics = false)(args...) rtol = 1e-12
+    end
+end
+
+@testset "a Float32 model reads its rows" begin
+    x, y = Float32.(1:20), Float32.(sin.(1:20))
+    for (spec, holds_fit) in ((ls_columns32, false), (ls_columns_open, true))
+        k = prepare(spec; bound = (; x, y))
+        rows = prepare(spec; bound = (; x, y), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(k))) == holds_fit
+        @test k(0.3f0, 0.1f0, 0.7f0) isa Float32
+        @test k(0.3f0, 0.1f0, 0.7f0) ≈ rows(0.3f0, 0.1f0, 0.7f0)
+    end
+end
+
 end

@@ -1036,7 +1036,6 @@ Base.@nospecializeinfer function _decompose_body!(
     code, env, value, guards, declared = translated
     f === nothing && (S = env[value])
     S isa Type && isconcretetype(S) || return nothing
-    f === nothing || !_converts_result(f, types, env[value]) || return nothing
     nested = ctx.guards !== nothing
     marks = (length(ctx.ops), length(ctx.caches))
     out = Any[]
@@ -1475,7 +1474,7 @@ function _body_step_reads!(flow::_BodyFlow, held::_BodyHeld, ex::Expr)
     op isa Union{_FillForUpdate,_CopyForUpdate,_CollectEntriesStep} && return
     operands = get!(flow.operands, j) do
         op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
-            _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
+            all_symbols!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
     end
     _any_of(holds, operands) && push!(flow.fresh, j)
     may_be_input(name) = _BODY_INPUT in get(held, name, (_BODY_INPUT,)) &&
@@ -1632,9 +1631,9 @@ end
 # Operands are all evaluated before they are used, so an array read by one is
 # still in use while a step in another runs.
 function _body_live_operands!(live::Set{Symbol}, reads::_BodyLiveness, operands)
-    foreach(a -> _symbol_refs!(live, a), operands)
+    foreach(a -> all_symbols!(live, a), operands)
     foreach(a -> _body_live!(live, reads, a), Iterators.reverse(operands))
-    foreach(a -> _symbol_refs!(live, a), operands)
+    foreach(a -> all_symbols!(live, a), operands)
     live
 end
 

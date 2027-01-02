@@ -178,12 +178,13 @@ end
 
     # An integer used as data can be identity-sensitive. A gather through
     # the same integers depends only on their numerical coordinates.
+    lanes_and_counts(values, indices = ()) = (g = RK._cell_groups(values, indices, ()); (g.lanes, g.counts))
     a, b = big(2), big(2)
     data = [a, b, a, b]
-    @test RK._cell_group_lanes((data,)) == ([1, 2], [2, 2])
-    @test RK._cell_group_lanes((), (data,)) == ([1], [4])
+    @test lanes_and_counts((data,)) == ([1, 2], [2, 2])
+    @test lanes_and_counts((), (data,)) == ([1], [4])
     mixed = Union{Int32,Int64}[Int32(1), Int64(1), Int32(1)]
-    @test RK._cell_group_lanes((mixed,)) == ([1, 2], [2, 1])
+    @test lanes_and_counts((mixed,)) == ([1, 2], [2, 1])
 
 end
 @testset "gather run setup at its scheduling boundaries" begin

@@ -157,7 +157,7 @@ end
 # with 2.
 @testset "jax_source: an execution copy without its source is named" begin
     RK = ReactiveKernels
-    copy = RK._embedded_execution_copy(prepare(jn_two; want = (:lp, :gx)))
+    copy = RK._execution_copy(RK._ExecutionCopier(), prepare(jn_two; want = (:lp, :gx)))
     @test copy.plan === RK._EXECUTION_PLAN
     ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(), ReactiveKernelsJAX._JaxScope(), nothing, Main,
                          Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)

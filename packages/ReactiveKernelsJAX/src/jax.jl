@@ -285,7 +285,6 @@ _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractStr
     _PyVal(String(code), T, static, String(extent), "", 0)
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractString,
        limit::AbstractString) = _PyVal(String(code), T, static, String(extent), String(limit), 0)
-_jax_static(v::_PyVal) = _PyVal(v.code, v.T, true, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 _jax_ragged(@nospecialize(T)) = _stored_array(T) && eltype(T) isa Type &&
     _stored_array(eltype(T))
 _jax_nested_rows(@nospecialize(T)) = T isa Type &&
@@ -1953,7 +1952,7 @@ end
 _jax_names_beside(lhs, rhs) = Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple) && length(lhs.args) == length(rhs.args) &&
     _all_of(n -> n isa Symbol, lhs.args) && allunique(Symbol[n::Symbol for n in lhs.args]) && _any_of(a -> a isa Symbol, rhs.args) &&
     !_any_of(a -> Meta.isexpr(a, (:parameters, :(=), :kw, :...)), rhs.args) &&
-    isdisjoint(Symbol[n::Symbol for n in lhs.args], _jax_all_symbols!(Set{Symbol}(), rhs))
+    isdisjoint(Symbol[n::Symbol for n in lhs.args], Emission.all_symbols!(Set{Symbol}(), rhs))
 
 # The Python index of the entries that `A[...] = v` writes, from the read
 # `indexed` of the same entries. One index into a matrix counts through its
@@ -3574,7 +3573,7 @@ end
 # `p = a; q = b; p < q && (r = c; q < r)`, and before `q = b; a < q && q < c`, where a `b` that is a name
 # stands in both comparisons and is read again for the second.
 function _jax_written_chain(ctx::_JaxContext, ex)
-    symbols = union!(_jax_all_symbols!(Set{Symbol}(), ex), keys(ctx.locals))
+    symbols = union!(Emission.all_symbols!(Set{Symbol}(), ex), keys(ctx.locals))
     operands, from_the_left = Any[ex.args[1:2:end]...], VERSION >= v"1.14-"
     function kept!(statements, k)
         from_the_left || operands[k] isa Expr || return
@@ -4764,7 +4763,7 @@ function _jax_counted_while(ctx::_JaxContext, ex)
     i in assigned && return nothing
     # A body that changes the limit is not counted: the `while` reads it at
     # every step, a range only once.
-    any(in(assigned), _kernel_collect_symbols!(Set{Symbol}(), limit)) && return nothing
+    any(in(assigned), Emission.all_symbols!(Set{Symbol}(), limit)) && return nothing
     last_ex = condition.args[1] === :< ? :($limit - 1) : limit
     lo, hi = ctx.locals[i], _jax_expr(ctx, last_ex)
     _jax_typeof(hi) <: Integer || return nothing
@@ -9643,11 +9642,6 @@ function _jax_fma_helper!(ctx::_JaxContext, ::Type{T}, static::Bool) where {T}
         return _host_helper!(ctx, name, replace(text, "BARRIER(" => "(", "STOP(" => "("))
     _jax_helper!(ctx, name, replace(text, "BARRIER(" => "jax.lax.optimization_barrier(",
                                     "STOP(" => "jax.lax.stop_gradient("))
-end
-
-function _jax_use_prelude!(ctx::_JaxContext, name::AbstractString)
-    haskey(_JAX_PRELUDE, name) || return
-    _jax_helper!(ctx, name, _JAX_PRELUDE[name])
 end
 
 # Define the module-level helper `name` (Python source `text`) once.
@@ -15262,7 +15256,7 @@ Base.@nospecializeinfer function _jax_traceable_call(ctx::_JaxContext, @nospecia
         given = call === nothing ? nothing : _jax_take_given!(ctx, call, args, inputs)
         if tracked != 0
             # A separate signature keeps ordinary calls of this helper unchanged.
-            flag = _jax_unused_name(_jax_all_symbols!(Set(names), body), "same_array")
+            flag = _jax_unused_name(Emission.all_symbols!(Set(names), body), "same_array")
             body = _jax_tracking_body(body, names[tracked], flag)
             names = Symbol[names..., flag]
             inputs = _PyVal[inputs..., _PyVal("True", Bool)]
@@ -15351,7 +15345,7 @@ Base.@nospecializeinfer function _jax_plain_source(@nospecialize(f), m::Method, 
     # Read the function from the method so the closure has one type for all callees.
     itself(ex) = ex === read ? read.f : ex isa Expr ? Expr(ex.head, Any[itself(a) for a in ex.args]...) : ex
     body = itself(body)
-    body = _jax_spelled_lowered(body, _jax_all_symbols!(_symbol_set(names), body))
+    body = _jax_spelled_lowered(body, Emission.all_symbols!(_symbol_set(names), body))
     body === nothing && return "a function that it builds is not read"
     # The analysis knows a function by its name or as a quoted value.
     every && (body = _jax_quoted_functions(body))
@@ -15489,7 +15483,7 @@ function _jax_built_source(@nospecialize(T), captured::Int)
                              loops = true, closures = true)
     source isa Tuple && source[4] === nothing || return nothing
     names, body = source
-    body = _jax_spelled_lowered(body, _jax_all_symbols!(_symbol_set(names), body))
+    body = _jax_spelled_lowered(body, Emission.all_symbols!(_symbol_set(names), body))
     body === nothing ? nothing : (names, body)
 end
 # `ex` with `name(n)` for each of its names `n`. A field or a keyword keeps its own.
@@ -17517,11 +17511,6 @@ end
 
 Base.@nospecializeinfer _jax_source_module(@nospecialize(op::_KernelSourceOp)) =
     _kernel_endpoint_source_module(op)::Module
-function _jax_closure_module(f)
-    f isa Function || return Main
-    ms = methods(f)
-    isempty(ms) ? parentmodule(typeof(f)) : first(ms).module
-end
 Base.@nospecializeinfer _jax_source_captures(@nospecialize(op::_KernelSourceOp)) =
     _jax_captures(getfield(op, :f))
 const _jax_captures = Emission.captured_values
@@ -18667,7 +18656,6 @@ end
 _jax_numeric_tuple(@nospecialize(T)) = T isa Type && T <: Tuple && isconcretetype(T) && fieldcount(T) > 0 &&
     isconcretetype(eltype(T)) && eltype(T) <: Number
 _jax_unref(@nospecialize(T)) = T isa Type && T <: Base.RefValue ? eltype(T) : T
-_jax_unref_val(v::_PyVal) = v
 
 function _jax_scan_plate_read(ctx, x, i)
     cell = get(ctx.scope.scan_reads, x.code::String, nothing)

@@ -86,11 +86,9 @@ repeated(f::F, x) where {F} = (f(x); f(x); @allocated f(x))
 repeated(parts_of, x)
 ```
 
-Helpers can also use `ones`, `copy`, or `fill(v, n)` with numeric `v`, and defaults such as `doubled(x, n = length(x))`.
-Keywords, result conversions, and combining defaults with a declared result type still cause allocations.
-So does an omitted argument whose default is an array or assigns a name.
+Helpers can also use `ones`, `copy`, or `fill(v, n)` with numeric `v`.
+A helper with keywords, default arguments or a declared result type still allocates.
 So does `(m = sum(x); m > 0) ? m .* x : x`: set `m` on the line before.
-In `g(x) + doubled(x)`, if `g(x)` still needs to run, `doubled(x)` allocates its array to preserve evaluation order.
 
 [Loops reuse buffers](derivative-kernels.md) too.
 

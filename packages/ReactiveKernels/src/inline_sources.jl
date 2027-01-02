@@ -61,8 +61,8 @@ end
 # The position an inline statement's local was named from, or `nothing`.
 _inline_local_index(name::Symbol) = (parts = _inline_local_parts(name);
     parts === nothing ? nothing : last(parts))
-_inline_shifted_local(name::Symbol, offset::Int, tag = "") = (parts = _inline_local_parts(name);
-    parts === nothing ? name : Symbol(first(parts), tag, "#op", last(parts) + offset))
+_inline_shifted_local(name::Symbol, offset::Int) = (parts = _inline_local_parts(name);
+    parts === nothing ? name : Symbol(first(parts), "#op", last(parts) + offset))
 
 # A source that is its own value: a number, a string, a character, `nothing`
 # or a quoted symbol.
