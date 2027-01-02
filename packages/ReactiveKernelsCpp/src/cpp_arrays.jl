@@ -401,26 +401,21 @@ end
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
 # borrowed, so a write through it is refused, as one through `view(v, a:b)` is,
 # and a read of it after a write to `v` or `I` gathers again (`cpp_views.jl`).
-# An entry may also be a record of numbers (`_cpp_number_record`), copied whole
-# as Julia's `getindex` copies an immutable entry. A vector of numerical vectors
-# (portable runtime) gathers its elements' views: Julia's result holds the same
-# inner vectors, so each alias is kept, and a write into one of its elements is
-# refused as for any element another name may hold.
-_cpp_number_record(E) = E isa DataType && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
-    fieldcount(E) > 0 && all(S -> S in _CPP_SCALAR_TYPES, fieldtypes(E))
+# An entry may also be a tuple or a named tuple, copied whole as Julia's
+# `getindex` copies an immutable entry, or a vector or a matrix (portable
+# runtime), of which the result holds a view: Julia's result holds the same
+# inner array, so the alias is kept at every depth, and a write into an element
+# is refused as for any element another name may hold (`_cpp_passed_element`).
 function _cpp_gather(ctx, array, indices; owned = true)
     array, indices = _cpp_value(ctx, array), _cpp_value(ctx, indices)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
     E = eltype(array.T)
-    nested = E <: Vector && eltype(E) in _CPP_SCALAR_TYPES
-    E in _CPP_SCALAR_TYPES || nested || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ",
-        array.T, " is not translated yet; gathers of vectors of numbers, of vectors of them, and of ",
-        "tuples or named tuples of numbers, are")
-    # Julia's gather of a vector of vectors holds the same inner vectors, as
-    # the gathered views do; elements a written local alone holds
-    # (`_cpp_element_target`) would gain a second holder.
-    nested && array.code in ctx.ownership.sole_elements && _cpp_error(ctx, "a gather of a ", array.T,
+    _cpp_passed_element(E) || _cpp_error(ctx, "a gather of a ", array.T, " is not translated yet; of a vector of ",
+        _CPP_PASSED_ELEMENTS, " it is")
+    # Elements a written local alone holds (`_cpp_element_target`) would gain a
+    # second holder.
+    array.code in ctx.ownership.sole_elements && _cpp_error(ctx, "a gather of a ", array.T,
         " whose elements the body writes into, which only one name may hold, is not translated yet")
     type = _cpp_array_element(ctx, E)
     parent = _cpp_name!(ctx, :gather_parent)
@@ -442,6 +437,44 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_took_view!(ctx, (code, out), _cpp_view_roots(ctx, parent, positions); copied = true,
                     source = (_CppValue(parent, array.T, array.owned), _CppValue(positions, indices.T, indices.owned)))
     _CppValue(code, R, owned)
+end
+
+# An element that a new array may hold beside the array it is read from, as
+# Julia's does: a number, or vectors, matrices, tuples and named tuples of such
+# elements, at any depth. The portable runtime holds each array in it as a
+# read-only view of the same storage (`_cpp_array_element`); the exception
+# runtime, whose element would be a copy, refuses it there.
+_cpp_passed_element(E) = E in _CPP_SCALAR_TYPES || E isa DataType && isconcretetype(E) &&
+    (E <: Union{Vector,Matrix} ? _cpp_passed_element(eltype(E)) :
+     E <: Union{Tuple,NamedTuple} && fieldcount(E) > 0 && all(_cpp_passed_element, fieldtypes(E)))
+const _CPP_PASSED_ELEMENTS = "numbers, or of vectors, matrices, tuples and named tuples of them,"
+# `reduce(vcat, rows)` of vectors whose elements are no numbers
+# (`_cpp_passed_element`): their elements, one vector after another, in one fresh
+# vector, which holds the same inner arrays as Julia's. Each is stored once, in
+# its place. Of numbers it is `_cpp_concatenated`.
+function _cpp_joined(ctx, rows)
+    E = eltype(eltype(rows.T))
+    type = _cpp_array_element(ctx, E)
+    child = _cpp_subcontext(ctx)
+    input, n, i, j, k, row, out = (_cpp_name!(ctx, s) for s in
+        (:join_input, :join_length, :join_row, :join_entry, :join_position, :join_vector, :join))
+    _cpp_line!(child, "const auto& $input = $(rows.code);")
+    _cpp_guard!(child, "rk_cpp::length($input) == 0", 10, "std::runtime_error(\"$(_CPP_EMPTY_REDUCTION)\")")
+    _cpp_line!(child, "int64_t $n = 0;")
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= rk_cpp::length($input); ++$i) {")
+    _cpp_line!(child, "$n += rk_cpp::length(rk_cpp::at($input, $i));")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
+    _cpp_line!(child, "int64_t $k = 0;")
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= rk_cpp::length($input); ++$i) {")
+    _cpp_line!(child, "const auto $row = rk_cpp::at($input, $i);")
+    _cpp_line!(child, "for (int64_t $j = 1; $j <= rk_cpp::length($row); ++$j) {")
+    _cpp_line!(child, "++$k;")
+    _cpp_store!(child, out, k, "rk_cpp::at($row, $j)"; in_range = true)
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _cpp_built(ctx, child.lines, Vector{E})
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
