@@ -2500,21 +2500,22 @@ end
 # in its call.
 function _owned_recipe(p::Plan, r::Recipe, types::Vector{Any}, bound, once::Bool, memo; inputs::Bool = true)
     source = _owned_operations(r.source, memo)
-    source === r.source && isempty(first(_written_inputs(r, types, memo))) || _refuse_writes(p, r, types, inputs)
     if source !== r.source
+        _refuse_writes(p, r, types, inputs)
         pure = Recipe(r.id, r.inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, source)
-        own = _owned_by_source(pure, _copied_values(p, pure, types, bound, once, memo; inputs)..., types, memo)
+        own = _owned_by_source(pure, _copied_values(p, pure, _written_inputs(pure, types, memo)..., bound, once; inputs)..., types, memo)
         own === nothing || return own
     end
-    written, sites = _copied_values(p, r, types, bound, once, memo; inputs)
+    written, sites = _written_inputs(r, types, memo)
+    source !== r.source || isempty(written) || _refuse_writes(p, r, types, inputs)
+    written, sites = _copied_values(p, r, written, sites, bound, once; inputs)
     isempty(written) && isempty(sites) && return r
     own = _owned_by_source(r, written, sites, types, memo)
     own === nothing ? _owned_by_call(r, written) : own
 end
 # Which inputs of `r` are to be copied, and which calls in its source make an
-# array that has to stay in the call it is made for.
-function _copied_values(p::Plan, r::Recipe, types::Vector{Any}, bound, once::Bool, memo; inputs::Bool = true)
-    written, sites = _written_inputs(r, types, memo)
+# array that has to stay in the call it is made for: of those that `_written_inputs` gives.
+function _copied_values(p::Plan, r::Recipe, written::Vector{Int}, sites::Vector{Any}, bound, once::Bool; inputs::Bool = true)
     given(k) = _any_of(v -> canon_id(p.graph, v.id) == canon_id(p.graph, r.inputs[k].id), p.have)
     inputs || filter!(!given, written)
     once && filter!(k -> !_owned_value(p, r, k, bound), written)

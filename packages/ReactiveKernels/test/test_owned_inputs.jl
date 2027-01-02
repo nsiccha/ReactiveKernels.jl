@@ -250,7 +250,7 @@ end
 @kernel written_late(x::V) = s = late!(zeros(1), x)
 # Without a count, `repeat` returns its argument.
 @traceable first_cleared(x, n) = (y = repeat(x; outer = n); y[1] = 0.0; sum(y))
-@kernel repeated(x::V, n) = s = first_cleared(x, n)
+@kernel cleared_repeat(x::V, n) = s = first_cleared(x, n)
 # A call may advance a generator that a tuple or an untyped input holds.
 mutable struct Steps
     at::Vector{Int}
@@ -279,7 +279,7 @@ step!(s) = (s.at[1] += 1; s.at[1])
 end
 @testset "an argument that a call may write into gets a copy: $name" for (name, form) in FORMS
     @test keeps(form(written_late), 10.0, [3.0, 1.0, 2.0])
-    @test keeps(form(repeated), 9.0, [3.0, 1.0, 2.0], 2) && keeps(form(repeated), 3.0, [3.0, 1.0, 2.0], nothing)
+    @test keeps(form(cleared_repeat), 9.0, [3.0, 1.0, 2.0], 2) && keeps(form(cleared_repeat), 3.0, [3.0, 1.0, 2.0], nothing)
 end
 
 # --- what stays as it is ----------------------------------------------------
