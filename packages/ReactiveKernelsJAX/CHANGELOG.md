@@ -22,6 +22,8 @@
   the module's `pad_ragged`.
 - With only one of the tables bound, `reduce(vcat, cells)` over the rows of such a plate has room
   for that table's rows. Rows of another length read as `NaN` there; whole numbers have no `NaN`.
+- Correction to the 0.1.73 notes. The slower GPU solver for an ODE with `sqrt(abs(x))` also
+  affected modules exported with 0.1.70 through 0.1.72. Export them again with 0.1.73 or later.
 
 ## 0.1.75
 
@@ -61,7 +63,7 @@
   to have this.
 - **Fixed, slow since 0.1.66:** an ODE whose right-hand side has a `sqrt` without a domain
   check, such as `sqrt(abs(x))`, runs as one kernel on a GPU again. A module of 0.1.66 to
-  0.1.72 gives the same numbers with the slower solver and a warning. Export it again.
+  0.1.69 gives the same numbers with the slower solver and a warning. Export it again.
 
 ## 0.1.72
 
