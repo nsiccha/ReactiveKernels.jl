@@ -8,8 +8,8 @@
   `b = same(a); raise!(a, c); sum(b)` with `same(a) = a`, `b` kept the old entries, and the
   value and gradient were wrong without an error. The same held where the function returns its argument
   on one path only, in a tuple or a record, as a view or an entry of a tuple, and for second names inside
-  a plain function. `b` now has the new entries, or the export is refused where no statement can give
-  it them, as for `@traceable` functions. Export modules with such functions again.
+  a plain function. Now `b` sees the new entries or the exporter reports that it cannot preserve
+  the shared array. Regenerate affected modules.
 - **Fixed, wrong values:** the same fault in a `@traceable` function with trailing arguments,
   `f(c, more...) = more[1]`, or with a default that the call leaves out, `f(a, c = 1.0) = a`, where a
   call splats its arguments, `f(t...)`, and where a function that another one returns gives back its
@@ -27,9 +27,9 @@
   the callback to make a shallow copy of a list, can still give stale values after a write.
 - A plain function with a dotted store into its argument, `out .= c` or `out[1:2] .+= c`, now exports,
   and so does one that stores a single entry, `out[1] = c`.
-- A function whose code cannot be read, such as a `@generated` one, counts as one that may write into
-  each argument and may return it. The export is refused only if such an array is then read
-  under a second name.
+- **Breaking:** if the exporter cannot read a method, as can happen with `@generated`, it assumes
+  the method may write into or return any argument. A later read through another name may now
+  stop export even when the method actually makes a copy.
 
 ## 0.1.75
 

@@ -28,11 +28,11 @@ helpers now reach the array. Replace `view(A, :, j) .= x`, which is refused, wit
 
 From 0.2.262 a store through a second name (`v = view(A, :, j); v .= x` or
 `b = A; b .+= 1`) reaches `A`, and one into `A` reaches `v`. A later read of the other
-name is refused for uncertain sharing (`b = flag ? A : C`), duplicate entries
+name can fail to export for uncertain sharing (`b = flag ? A : C`), duplicate entries
 (`rows = [A, A]`) or writes by a local function (`f = w -> …`).
 From ReactiveKernelsJAX 0.1.4 `v = fill!(out, x)` names `out` too.
 
-From ReactiveKernelsJAX 0.1.75 the exporter follows arrays through plain Julia functions.
+From ReactiveKernelsJAX 0.1.76 the exporter follows arrays through plain Julia functions.
 After `b = same(a); raise!(a, c)`, where `same(a) = a` and `raise!` writes into `a`,
 `b` sees the new entries or export fails. **Regenerate affected modules.** Older exports
 could silently give wrong values and gradients. If the exporter cannot read a method
