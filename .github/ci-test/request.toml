@@ -1,19 +1,82 @@
-# What `Test a commit` runs. A test commit changes this file and nothing else (README.md).
-commit = ""             # the commit to test: a branch or a full SHA; empty for the one that holds this file
-compare_with = ""       # the commit to compare with, "main" for example; empty for none
-compare = "red"         # "red": it runs the files that failed on the first commit; "all": it runs every file
-julia = ["1.10"]        # "1.10", "1.12", "1" (the newest release) or "pre"
-files = []              # "PACKAGE/test_file"; `*` stands for any part of a name: "ReactiveKernelsJAX/test_jax_host_*"
-alone = []              # files that must have the machine to themselves; those that measure times are found without this
-jobs = 1                # over how many jobs of each Julia version the files are spread
-at_once = 2             # how many files run at a time in one job
-minutes = 160           # the time limit of each file
-packages = []           # packages of this repository that a file loads without naming them
-
-# Steps of your own, each in a job of its own on the first Julia version. The folders are $CHANGE and $MAIN, the environments
-# $ENV_CHANGE and $ENV_MAIN.
-# [[extra]]
-# name = "Loading time"
-# run = '''
-# julia --startup-file=no --check-bounds=yes --project="$ENV_CHANGE" -e '@time using ReactiveKernels'
-# '''
+# Three model changes. Run each file once per Julia, and compare failures to the parent.
+commit = "26ba26a0ff2049d87bc60d5f17b021e191d9ae0c"
+compare_with = "a183e3602afaa7300b84f6f7c5011dbb275cf8a6"
+compare = "red"
+julia = ["1.10.12", "1.12.7"]
+jobs = 5
+at_once = 2
+minutes = 220
+files = [
+    "ReactiveKernels/test_ad",
+    "ReactiveKernels/test_plate_reverse_one_pass",
+    "ReactiveKernelsDerivatives/plates",
+    "ReactiveKernelsDerivatives/shorter",
+    "ReactiveKernels/test_nonallocating_ad",
+    "ReactiveKernels/test_cell_arrays",
+    "ReactiveKernels/test_summed_plate_factors",
+    "ReactiveKernelsDerivatives/axes",
+    "ReactiveKernels/test_bound_statistics",
+    "ReactiveKernelsDerivatives/matrices",
+    "ReactiveKernels/test_plate_reverse_index_runs",
+    "ReactiveKernelsDerivatives/plate_columns",
+    "ReactiveKernelsDerivatives/stable",
+    "ReactiveKernels/test_nonallocating_plate_reverse",
+    "ReactiveKernelsDerivatives/checks",
+    "ReactiveKernels/test_plate_reverse_tape_slot",
+    "ReactiveKernels/test_plate_reverse_group_broadcast",
+    "ReactiveKernels/test_nonallocating_shared_cells",
+    "ReactiveKernelsDerivatives/branches",
+    "ReactiveKernels/test_plate_reverse_index_runs_ad",
+    "ReactiveKernels/test_inner_plate_split",
+    "ReactiveKernels/test_plate_reverse_nested",
+    "ReactiveKernels/test_plate_reverse_scalar_rules",
+    "ReactiveKernels/test_plate_reverse_vector_sweep",
+    "ReactiveKernels/test_plate_reverse_tape_slot_split",
+    "ReactiveKernels/test_stable_rewrites",
+    "ReactiveKernels/test_bound_partition_fusion",
+    "ReactiveKernels/test_inner_plate_partial_evaluation",
+    "ReactiveKernels/test_plate_direct_reads_nonallocating",
+    "ReactiveKernels/test_plate_direct_reads",
+    "ReactiveKernels/test_index_runs",
+    "ReactiveKernels/test_cell_array_arithmetic",
+    "ReactiveKernels/test_composed_names",
+    "ReactiveKernels/test_stable_rewrites_nonallocating",
+    "ReactiveKernelsDistributionKernels/test_positive_families",
+    "ReactiveKernels/test_branch_regions_nonallocating",
+    "ReactiveKernels/test_shared_softplus",
+    "ReactiveKernels/test_indexed_invariants",
+    "ReactiveKernels/test_plate_partition",
+    "ReactiveKernels/test_branch_partition",
+    "ReactiveKernelsDerivatives/softplus",
+    "ReactiveKernels/test_bound_location_arguments",
+    "ReactiveKernels/test_bound_arms",
+    "ReactiveKernels/test_nonallocating_symbol_invalidation",
+    "ReactiveKernels/test_nested_plate_partial_evaluation",
+    "ReactiveKernels/test_computed_columns",
+    "ReactiveKernels/test_preparation_invalidation",
+    "ReactiveKernelsDerivatives/bound_counts",
+    "ReactiveKernels/test_authored_plate",
+    "ReactiveKernelsDerivatives/views",
+    "ReactiveKernels/test_nested_source_inference",
+    "ReactiveKernels/test_plate_guard_type_proof",
+    "ReactiveKernels/test_gather_column_shapes",
+    "ReactiveKernels/test_bound_shared_guard",
+    "ReactiveKernels/test_vector_tails",
+    "ReactiveKernelsJAX/test_jax_scan_plate_reads",
+    "ReactiveKernels/test_plate_shared_branch",
+    "ReactiveKernels/test_plate_shared_branch_decision",
+    "ReactiveKernels/test_plate_guard_program_scope",
+    "ReactiveKernels/test_nonallocating_gradient_lengths",
+    "ReactiveKernels/test_plate_reverse_rebinding",
+    "ReactiveKernels/test_shared_preparation",
+    "ReactiveKernels/test_kernel_object_arms",
+    "ReactiveKernels/test_cell_ragged_indices",
+    "ReactiveKernels/test_stable_shared_memory",
+    "ReactiveKernels/test_symbol_invalidation",
+    "ReactiveKernels/test_plate_reverse_direct_reads",
+    "ReactiveKernels/test_partial_evaluation",
+    "ReactiveKernels/test_plate_reverse_source_dispatch",
+    "ReactiveKernels/test_plate_reverse_single",
+    "ReactiveKernels/test_nonallocating_image_invalidation",
+    "ReactiveKernels/test_image_invalidation",
+]
