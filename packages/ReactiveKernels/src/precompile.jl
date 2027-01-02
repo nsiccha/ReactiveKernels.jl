@@ -9,10 +9,11 @@
 
 # A regression with group effects over bound data, for the preparations that
 # start from data. The MutatingFunctions extension prepares it further.
-# `log(y)` in the plate, `log(observed[i])` in the loop and the branch on
-# `trials` read bound data alone. Each kind is computed at binding by code of its
-# own, which the first model with such a term would otherwise compile in every
-# process: about 1 to 4 s on Julia 1.10.
+# The first plate is a plain normal regression, which takes the stored fit, and
+# keeps no other term for that. `log(y)` in the second plate, `log(observed[i])`
+# in the loop and the branch on `trials` read bound data alone. Each kind is
+# computed at binding by code of its own, which the first model with such a term
+# would otherwise compile in every process: about 1 to 4 s on Julia 1.10.
 const _PRECOMPILE_REGRESSION = :(_precompile_regression(
         coefficients::Vector{Float64}, effects::Vector{Float64}, scale::Float64,
         design::Matrix{Float64}, group::Vector{Int}, observed::Vector{Float64},
@@ -20,8 +21,14 @@ const _PRECOMPILE_REGRESSION = :(_precompile_regression(
     location = design * coefficients .+ effects[group]
     pointwise = plate(location, observed, scale) do mu, y, sigma
         z = (y - mu) / sigma
-        term::Float64 = -0.5 * z * z - log(sigma) - log(y)
+        term::Float64 = -0.5 * z * z - log(sigma)
         term
+    end
+    likelihood::Float64 = sum(pointwise)
+    skewed = plate(observed, scale) do y, sigma
+        z = log(y) / sigma
+        part::Float64 = -0.5 * z * z - log(y)
+        part
     end
     prior::Float64 = -0.5 * sum(abs2, effects) - scale
     jacobian::Float64 = begin
@@ -38,7 +45,7 @@ const _PRECOMPILE_REGRESSION = :(_precompile_regression(
         end
         weight
     end
-    total::Float64 = sum(pointwise) + prior + jacobian + constant
+    total::Float64 = likelihood + sum(skewed) + prior + jacobian + constant
     return total
 end)
 _precompile_regression_data() =
