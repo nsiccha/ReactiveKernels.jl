@@ -340,9 +340,9 @@ function record_checks(t, host)
         @test t["prepared"][1] == "TRUE"
         @test number(t, "consumed") == native(read_rows, :total, [Int64[1, 2, 3]])
         @test t["packed"][1] == "TRUE"
-        # A redistribution needs one evaluation. Growth of either the
-        # packed data or the descriptor table forces a query and retry.
-        @test t["group_calls"][1] == "2,3,6,9,10,11,14"
+        # Cumulative counts: every call evaluates its entry once, whether the
+        # packed data or the descriptor table grow, shrink or stay.
+        @test t["group_calls"][1] == "1,2,3,4,5,6,7"
         cases = ([2,3], [4,1], [4,2], [1,0,1], Int[], [0], fill(1, 20000))
         for (i, widths) in enumerate(cases)
             _, rows = native(grouped_rows, (:count, :rows), widths)
@@ -364,9 +364,8 @@ function record_checks(t, host)
         @test t["named_missing"][1] == "agg_named: missing input 'x.small'"
         above, flipped = native(cb_mask, (:above, :flipped), [1.0 2.0; 5.0 6.0], [true false; false true], 1.5)
         @test parse_values(t["mask_above"][1]) == vec(above) && parse_values(t["mask_flipped"][1]) == vec(flipped)
-        # Remembered sizes: a repeated or smaller call evaluates once; the
-        # first and a larger one query first. Cumulative counts.
-        @test t["matrix_calls"][1] == "2,3,4,7,8,9"
+        @test t["matrix_calls"][1] == "1,2,3,4,5,6"
+        @test t["scan_calls"][1] == "1,2,3,4,5"
         @test t["matrix_dims"][1] == "2x3,2x3,1x2,3x3,0x3,0x3"
         @test numbers(t, "matrix_small") == vec(native(aggregate_matrix, :result, 1, 2, 0.5))
         @test numbers(t, "matrix_large") == vec(native(aggregate_matrix, :result, 3, 3, 0.5))
@@ -471,6 +470,13 @@ end
     # Generated symbols must remain distinct in C and the JS export table.
     @test_throws ArgumentError cpp_wasm_bindings([gradients[1],
         cpp_entry(cb_sign; want = :positive, name = :cb_density_gradient)])
+    @test_throws ArgumentError cpp_wasm_bindings([values[2], cpp_entry(cb_sign; want = :positive, name = :cb_scan_hold)])
+    # Only an entry with array results is evaluated and copied out in two steps.
+    shim = cpp_wasm_bindings([values[1], values[2], records[3]]).c
+    @test [m[1] for m in eachmatch(r"export_name\(\"(\w+_(?:hold|take))\"\)", shim)] ==
+        ["cb_scan_hold", "cb_scan_take", "agg_matrix_hold", "agg_matrix_take"]
+    @test occursin("int rk_wasm_cb_scan_hold(const double* rk_x_data, int64_t rk_x_size, double rk_a, int64_t* rk_result_length) {\n" *
+        "  return cb_scan_hold(rk_wasm_cb_scan_workspace(), rk_x_data, rk_x_size, rk_a, rk_result_length);\n}", shim)
     @test_throws ArgumentError cpp_r_bindings(CppEntry[])
     @test_throws ArgumentError cpp_r_registration(values; package = "1bad")
 
@@ -644,15 +650,15 @@ end
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
             bound = [values; records; cpp_entry(cb_wide; want = :digits, name = :cb_wide)]
             # Selected entries are renamed and called through counters: the
-            # bindings call their `_ws` forms, with the entry's workspace.
+            # bindings evaluate them through `name_hold`.
             counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan, :grouped)]
-            write(joinpath(package, "src", "kernels.cpp"), join("#define $(e.name)_ws $(e.name)_impl\n" for e in counted) *
+            write(joinpath(package, "src", "kernels.cpp"), join("#define $(e.name)_hold $(e.name)_impl\n" for e in counted) *
                 join(getfield.(bound, :source), "\n"))
             write(joinpath(package, "src", "counting.c"), "#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <stdlib.h>\n" *
                 join(cpp_header.(counted)) * raw"""
                 int agg_matrix_impl(rk_cpp_workspace *, const agg_matrix_inputs *, agg_matrix_outputs *);
                 int grouped_impl(rk_cpp_workspace *, const grouped_inputs *, grouped_outputs *);
-                int cb_scan_impl(rk_cpp_workspace *, const double *, int64_t, double, double *, int64_t, int64_t *);
+                int cb_scan_impl(rk_cpp_workspace *, const double *, int64_t, double, int64_t *);
                 static void count(const char *name) {
                     char key[64], value[32];
                     snprintf(key, sizeof key, "RK_CALLS_%s", name);
@@ -660,17 +666,17 @@ end
                     snprintf(value, sizeof value, "%d", (old ? atoi(old) : 0) + 1);
                     setenv(key, value, 1);
                 }
-                int agg_matrix_ws(rk_cpp_workspace *w, const agg_matrix_inputs *a, agg_matrix_outputs *b) {
+                int agg_matrix_hold(rk_cpp_workspace *w, const agg_matrix_inputs *a, agg_matrix_outputs *b) {
                     count("agg_matrix");
                     return agg_matrix_impl(w, a, b);
                 }
-                int grouped_ws(rk_cpp_workspace *w, const grouped_inputs *a, grouped_outputs *b) {
+                int grouped_hold(rk_cpp_workspace *w, const grouped_inputs *a, grouped_outputs *b) {
                     count("grouped");
                     return grouped_impl(w, a, b);
                 }
-                int cb_scan_ws(rk_cpp_workspace *w, const double *x, int64_t n, double a, double *y, int64_t c, int64_t *length) {
+                int cb_scan_hold(rk_cpp_workspace *w, const double *x, int64_t n, double a, int64_t *length) {
                     count("cb_scan");
-                    return cb_scan_impl(w, x, n, a, y, c, length);
+                    return cb_scan_impl(w, x, n, a, length);
                 }
                 """)
             write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(bound))
@@ -693,8 +699,6 @@ end
             @test t["transition_count"][1] == "agg_transition: an unnamed list for input 'pair' holds its 2 fields in order, not 1"
             @test t["transition_not_list"][1] == "agg_transition: input 'pair' must be a list"
             @test t["transition_not_matrix"][1] == "agg_transition: input 'bank' must be a matrix"
-            # cb_scan's size was remembered as 0 by R_VALUE_CHECKS.
-            @test t["scan_calls"][1] == "3,4,5,6,9"
             q = [0.5, 1.5, 2.5]
             expected = native(cb_density, :lp, q, 2.0, 4, true)
             @test number(t, "density") ≈ expected rtol = 1e-14
@@ -937,7 +941,8 @@ flag('mask_shape', Object.keys(mask).join() === 'above,flipped' && mask.flipped.
 // Count the evaluations behind a fresh binding.
 const calls = { agg_matrix: 0, cb_scan: 0, grouped: 0 };
 const counted = { ...instance.exports };
-for (const f of Object.keys(calls)) counted[f] = (...a) => { calls[f]++; return instance.exports[f](...a); };
+for (const f of Object.keys(calls))
+  for (const g of [f, `${f}_hold`]) counted[g] = (...a) => { calls[f]++; return instance.exports[g](...a); };
 const rc = bind(counted);
 const empty = rc.only_rows({ n: 0 }), mixed = rc.prep({ n: 3 });
 flag('prepared', empty.length === 1 && empty[0] instanceof BigInt64Array && empty[0].length === 0 &&
@@ -967,6 +972,15 @@ const s = [[1, 2, 3], [1, 2, 3], [1, 2], [], [1, 2, 3, 4]].map((x) => [rc.cb_sca
 console.log(`scan_calls|${s.map(([, k]) => k).join(',')}`);
 out('scan_shrunk', s[2][0]);
 out('scan_grown', s[4][0]);
+// The exports of a module built before `name_hold` and `name_take`.
+const older = bind(Object.fromEntries(Object.entries(counted).filter(([f]) => !/_(hold|take)$/.test(f))));
+const evaluations = (f, run) => [4, 4, 8, 8, 4, 8, 16, 16, 4, 16].map((n) => {
+  const before = calls[f];
+  if (run(n) !== n) throw Error(`${f}: wrong size`);
+  return calls[f] - before;
+}).join(',');
+console.log(`older_scan|${evaluations('cb_scan', (n) => older.cb_scan({ x: new Float64Array(n), a: 0.5 }).length)}`);
+console.log(`older_matrix|${evaluations('agg_matrix', (n) => older.agg_matrix({ rows: 2, cols: n / 2, theta: 0.5 }).data.length)}`);
 if (gradient) {
   const r = rk.cb_density_gradient({ q: [0.5, 1.5, 2.5], w: 2, n: 4, on: true });
   out('density_value', r.value); out('density_dq', r.gradient.q); out('density_dw', r.gradient.w);
@@ -1024,7 +1038,8 @@ if (gradient) {
                 t["transition_matrix_size"][2] == "RangeError"
             @test t["transition_matrix_missing"][1] == "agg_transition: missing input 'bank.rows'"
             @test t["transition_domain"][2] == "4"
-            @test t["scan_calls"][1] == "2,3,4,5,8"
+            # A module without `name_hold` and `name_take`: the largest sizes so far.
+            @test t["older_scan"][1] == t["older_matrix"][1] == "2,1,3,1,1,1,3,1,1,1"
             if with_gradient
                 @test only(bits("density_value")) ≈ native(cb_density, :lp, q, 2.0, 4, true) rtol = 1e-14
                 @test bits("density_dq") ≈ [4.0 * q[i] - (i == 1 ? 4 / q[1] : 0.0) for i in 1:3] rtol = 1e-14

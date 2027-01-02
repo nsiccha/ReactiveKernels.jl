@@ -7,6 +7,7 @@ import Enzyme, ReactiveKernelsJS
 import ReactiveKernelsJAX, ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 isdefined(@__MODULE__, :rk_jax_evaluate_cases) || include("../../ReactiveKernelsJAX/test/jax_python.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module VectorKernels
 using ReactiveKernels
@@ -1126,7 +1127,7 @@ vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     (moved(h) - moved(-h)) / 2h
 end
 vectors_near(a, b, tolerance) = size(a) == size(b) && all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
-vectors_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
+vectors_bytes(f, args) = kept_bytes(f, args...)
 # Hidden Markov models once more where some logarithms are `-Inf`: nothing leads to state 2, or
 # each state leads only to itself and the next. By rows, `moves[j, i]` leads from i to j.
 const HIDDEN = (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.hmm_scan)

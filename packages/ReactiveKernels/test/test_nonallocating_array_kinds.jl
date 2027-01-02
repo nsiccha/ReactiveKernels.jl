@@ -95,7 +95,6 @@ const VIEWS = "0i0wfhz: bound data reach the gradient without their view"
 const PRODUCTS = "0segnqe: a product stops with an error where it cannot fill the matrix of the last call"
 const KNOWN = Dict{Tuple{String,String},String}([
     [(name, "gradient, $way") => VIEWS for name in ("view", "view of data") for way in ("bound", "reused and bound")];
-    [("Symmetric * number", "value, prepared at $from, called at $to") => PRODUCTS for from in "UL" for to in "UL"];
     [("Bidiagonal * number", "value, prepared at $from, called at $to") => PRODUCTS for (from, to) in ("UL", "LU")]])
 
 # Registered Enzyme (0.13.244) does not give the gradients listed here, on Julia 1.12.7 and on 1.10. It stops

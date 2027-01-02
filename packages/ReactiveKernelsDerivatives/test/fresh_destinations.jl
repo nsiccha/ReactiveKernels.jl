@@ -1,6 +1,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import MutatingFunctions
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module FreshDestinations
 using ReactiveKernels, LinearAlgebra
@@ -89,7 +90,8 @@ twice(x) = 2x
 @kernel different_map(q::V) = begin
     lp::Float64 = sum(map!(twice, zeros(3), q))
 end
-bytes(f::F, q) where {F} = (f(q); f(q); @allocated f(q))
+import ..kept_bytes
+bytes(f, q) = kept_bytes(f, q)
 end
 
 @testset "an array made at the call" begin

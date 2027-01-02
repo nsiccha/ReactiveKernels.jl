@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.74
+
+- **Fixed:** a failed check in a selected read of a partitioned density reaches your `checkify`, and
+  only in the chain where it failed. This concerns reads whose branch depends on the parameters, and
+  units with unequal numbers of rows. With `runtime_checks = :checkify` such a module did not
+  compile, with or without a gradient ("Cannot abstractly evaluate a checkify.check which was not
+  functionalized"). With `:debug_check` the failure was lost without a message. It does not matter
+  whether `checkify` is inside or outside the gradient. Without `checkify`, a `:debug_check` module
+  still compiles as if it had no checks. Regenerate affected modules.
+
 ## 0.1.73
 
 - **Fixed, wrong values:** `sqrt(a*a - b*b)` with `a == b` is 0, as in Julia. On CPU, JAX's

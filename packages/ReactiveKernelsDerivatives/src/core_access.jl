@@ -17,6 +17,8 @@ const native_exp = RK._native_exp
 const NATIVE_EXP = GlobalRef(RK, :_native_exp)
 # What the core writes for `*` in the operations of a graph that it has built.
 const native_mul = RK._native_mul
+# What computes a dot of a kernel's own. It gives what `Base.materialize` gives.
+const native_materialize = RK._native_broadcast_materialize
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =

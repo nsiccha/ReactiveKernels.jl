@@ -261,8 +261,9 @@ _collection_iterator(T) = T isa DataType && isconcretetype(T) &&
 # loop per iterator, the first innermost, whose body stores its entry. The entry
 # of a first translation gives the list its type. `nothing`, with no step left
 # behind, for a filter, nested `for`s, a destructured loop variable other than
-# `(i, x)` of an `enumerate`, a body that assigns a name of the program, or a value
-# outside the grammar. `stacked` states that only `stack` reads the list.
+# `(i, x)` of an `enumerate`, a body that assigns a name of the program that has a value,
+# an iterator that assigns one, or a value outside the grammar. `stacked` states that only
+# `stack` reads the list.
 function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = false)
     node = _comprehension_syntax(ctx, node)
     node === nothing && return nothing
@@ -277,8 +278,14 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
     lines = _nonalloc_straight_line(first(generator.args))
     lines === nothing && return nothing
     statements, value = lines
-    any(name -> haskey(ctx.argmap, name),
-        _body_assigned_anywhere!(Set{Symbol}(), Expr(:block, statements...))) && return nothing
+    isempty(_body_assigned!(Symbol[], node)) || return nothing
+    # A name of the program that the entry assigns. One that has no value there can be a
+    # name of the entry, if this reads only what it has set itself (`_unset_names!`).
+    entries = Expr(:block, statements..., value)
+    set = filter!(name -> haskey(ctx.argmap, name) && !_symbol_in(name, variables),
+                  _body_set_names!(Set{Symbol}(), entries))
+    isempty(set) || all(name -> _name_unset(ctx, name) && (_body_sets_first(entries.args, name) ||
+                                name in _body_arm_names(entries)), set) || return nothing
     element = nothing
     if node.head === :typed_comprehension
         element = _update_callee(ctx.mod, first(node.args), ctx.argmap)
@@ -298,7 +305,7 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
         end
         ex
     end
-    outer = _FusedDecomposition(ctx.mod, _collection_operands(ctx, node)..., ctx.stmts, ctx.ops,
+    outer = _FusedDecomposition(ctx.mod, _collection_operands(ctx, node, set)..., ctx.stmts, ctx.ops,
                                 ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active)
     probe = Expr(:call, own(:_entry_type), entry)
     typed = _body_code(outer, Any[before..., loops(probe)], nothing, Dict{Symbol,Any}())
@@ -330,9 +337,9 @@ function _collection_spec(ctx::_FusedDecomposition, spec)
     (variable.args[2], variable.args[1], source.args[2])
 end
 
-# The names of the program a comprehension mentions, with their types.
-function _collection_operands(ctx::_FusedDecomposition, node)
-    names = filter(name -> haskey(ctx.argmap, name), _nonalloc_mentions!(Set{Symbol}(), node))
+# The names of the program a comprehension reads, with their types, but for its `own`.
+function _collection_operands(ctx::_FusedDecomposition, node, own)
+    names = filter(name -> haskey(ctx.argmap, name) && !(name in own), _body_free_names!(Set{Symbol}(), node))
     Dict{Symbol,Any}(name => ctx.argmap[name] for name in names),
     Dict{Symbol,Any}(name => get(ctx.argtypes, name, Any) for name in names)
 end

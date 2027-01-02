@@ -7,6 +7,7 @@ using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot
 import Enzyme, LogExpFunctions
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module In64
 const T = Float64
@@ -120,13 +121,10 @@ end
     end
 end
 
-# What is computed is added up, so that none of it can be left out.
-used(value::Number) = value
-used(both) = first(both) + sum(last(Tuple(both)))
-const USED = Ref(0.0)
+# Each call stays a call and its result is kept, so that Julia can neither leave work out nor do it once for all calls.
 @noinline function seconds(f::F, args::A) where {F,A}
     (@elapsed for _ in 1:200
-        USED[] += used(f(args...))
+        Base.donotdelete(kept_call(f, args))
     end) / 200
 end
 # Timed in turn, as a busy machine runs slower for a while and then faster again.
@@ -381,8 +379,7 @@ end
     chain = prepare(gradient_kernel(chain_of_matrices; active = :q); want = :q_bar)
     @test chain(q, A, B) ≈ 2 .* (B' * (A' * (A * (B * q))))
     @test slope(quadratic_form, q, A) ≈ -0.5 .* (A * q .+ A' * q)
-    chain(q, A, B)
-    @test (@allocated chain(q, A, B)) < sizeof(A)
+    @test kept_bytes(chain, q, A, B) < sizeof(A)
 end
 
 # `sum(f, z)` and a dot over what is no array. Julia runs over what is in a
@@ -479,7 +476,7 @@ end
 @kernel moved(q, slope, h) = begin
     next = q .+ h .* slope
 end
-@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
+bytes(m, numbers, results, inputs) = kept_bytes(launch!, m, numbers, results, inputs)
 @testset "5. a method for many chains calls the gradient in a loop: $(d.name), $(eltype(d.q))" for d in (D64..., D32...)
     T = eltype(d.q)
     V = Vector{T}

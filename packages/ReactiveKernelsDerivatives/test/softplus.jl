@@ -7,6 +7,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme
 using LogExpFunctions: log1pexp, logistic, loglogistic
 isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :kept_bytes) || include("kept_bytes.jl")
 
 module Softplus
 using ReactiveKernels
@@ -122,7 +123,7 @@ end
     q, y = T.(randn(100)), T.(rand(100))
     fixed = prepare_nonallocating(generated, q, y)
     fixed(q, y)
-    bytes(f, q, y) = @allocated f(q, y)
+    bytes(f, q, y) = kept_bytes(f, q, y)
     @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
     @test last(fixed(q, y)) ≈ last(g(q, y))
 end
@@ -187,7 +188,7 @@ end
     q, y = T.(randn(1000)), T.(randn(1000))
     for name in (:two_ways, :one_beside_many, :log_odds)
         fixed = prepare_nonallocating(gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q), q, y)
-        bytes(f, q, y) = @allocated f(q, y)
+        bytes(f, q, y) = kept_bytes(f, q, y)
         @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
         @test last(fixed(q, y)) ≈ last(of(name)(q, y))
     end
@@ -219,7 +220,7 @@ end
 
     loop = gradient_kernel(spec(:one_by_one); active = :q)
     enzyme = ad_value_and_gradient_kernel(Softplus.one_by_one, AutoEnzyme(); active = :q, want = :lp)
-    bytes(f, q, y) = @allocated f(q, y)
+    bytes(f, q, y) = kept_bytes(f, q, y)
     for (q, y) in ((T[0.3, 0.7], T[0.5, 1, -2]), (T[0.3, 0.7], T[]), (T[0.3, -90], T[1, 1]), (T[0.3, 0.7], T.(randn(1000))))
         value, slopes = prepare(loop)(q, y)
         there = enzyme(Float64.(q), Float64.(y))

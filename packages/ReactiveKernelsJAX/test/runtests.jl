@@ -141,6 +141,7 @@ const FILES = [
     "test_jax_prepared_indices.jl",
     "test_jax_index_arrays.jl",
     "test_jax_indexed_gather.jl",
+    "test_jax_indexed_checks.jl",
     "test_jax_prepared_data.jl",
     "test_jax_shared_record_reads.jl",
     "test_jax_scan_row_inputs.jl",
