@@ -9780,6 +9780,19 @@ def _rk_sqrt(x):
     zero = x == 0
     return jnp.where(zero, jnp.sign(x), jnp.sqrt(jnp.where(zero, 1, x)))
 """
+# As for sqrt, give the inner function a regular argument at the endpoint.
+# Selecting zero only on the outside would still multiply a singular slope by
+# zero in reverse mode. Base.asech(x) calls acosh(inv(x)) and shares the guard.
+const _JAX_ACOSH = """
+def _rk_acosh(x):
+    endpoint = x == 1
+    return jnp.where(endpoint, 0, jnp.arccosh(jnp.where(endpoint, 2, x)))
+"""
+const _JAX_HYPOT = """
+def _rk_hypot(x, y):
+    origin = (x == 0) & (y == 0)
+    return jnp.where(origin, 0, jnp.hypot(jnp.where(origin, 1, x), y))
+"""
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
 function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
@@ -9810,8 +9823,11 @@ function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
         lower == 0 && literal === nothing && !x.static &&
             _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
-    name = f === sqrt && ctx.host === nothing && !x.static && _jax_eltype(x.T) <: AbstractFloat ?
-        _jax_helper!(ctx, "_rk_sqrt", _JAX_SQRT) : _JAX_ELEMENTWISE[f]
+    name = _JAX_ELEMENTWISE[f]
+    if ctx.host === nothing && !x.static && _jax_eltype(x.T) <: AbstractFloat
+        f === sqrt && (name = _jax_helper!(ctx, "_rk_sqrt", _JAX_SQRT))
+        f === acosh && (name = _jax_helper!(ctx, "_rk_acosh", _JAX_ACOSH))
+    end
     code = name * "(" * x.code * ")"
     # A broadcast hands its whole operand. Julia's result type then comes
     # from the scalar method, even for matrices with their own log and sqrt.
@@ -9823,6 +9839,17 @@ function _jax_elementwise_call(ctx::_JaxContext, f::_JaxRealDomainFunction, args
     x = only(args)
     x.T isa Type && x.T <: Real || return nothing
     _jax_real_domain(ctx, f, x)
+end
+
+function _jax_elementwise_call(ctx::_JaxContext, ::typeof(hypot), args::Vector{_PyVal})
+    (isempty(args) || length(args) == 2) && return nothing
+    # Julia promotes all arguments together. Fold the fixed argument list
+    # only when that promotion is already done. Each zero prefix then has
+    # zero slope, without losing the slope of a later nonzero argument.
+    T = first(args).T
+    T isa Type && T <: AbstractFloat && all(a -> a.T === T, args) || return nothing
+    pair(x, y) = _jax_scalar_or_elementwise(ctx, hypot, _PyVal[x, y])
+    length(args) == 1 ? pair(only(args), _jax_literal(0)) : foldl(pair, args)
 end
 
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(copysign), args::Vector{_PyVal})
@@ -9992,6 +10019,8 @@ for f in _BIT_COUNTS
 end
 
 Base.@nospecializeinfer function _jax_elementwise_name(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal})
+    f === hypot && length(args) == 2 && ctx.host === nothing && any(a -> !a.static, args) &&
+        return _jax_helper!(ctx, "_rk_hypot", _JAX_HYPOT)
     length(args) == 2 && haskey(_JAX_BINARY_NAMES, f) && return _JAX_BINARY_NAMES[f]
     translation = _runtime_call(_jax_elementwise, f)
     translation === nothing && return nothing
