@@ -5,6 +5,8 @@
 # input nor its size (snag `jax-input-check-feb452e9`).
 module JAXInputCheckTests
 import ReactiveKernelsJAX
+import Enzyme
+using DifferentiationInterface: AutoEnzyme
 using ReactiveKernels, Test
 const RK = ReactiveKernels
 
@@ -241,6 +243,67 @@ end
             if c.grad
                 @test got.value ≈ c.value
                 @test got.grad ≈ c.slope rtol = 1e-5
+            else
+                @test occursin("x must have n entries", get(got, :error, ""))
+            end
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    end
+end
+
+# A derivative call splits its own plan inside the outer split. In the first
+# kernel the sum already accounts for n, but the live check still needs n.
+# In the second, only the check reads n, whether prepared or computed live.
+@kernel checked_score(x::Vector{Float64}, n::Int64, y::Vector{Float64}) = begin
+    s::Float64 = sum(y) + n
+    total::Float64 = x[1] * s
+end
+RK.input_check!(checked_score, :x, jax_input_size_x, :x, :n)
+const score_gradient = ad_value_and_gradient_kernel(checked_score, AutoEnzyme(); active = :x, want = :total)
+@kernel nested_score(x::Vector{Float64}, n::Int64, y::Vector{Float64}) = begin
+    value, slope = score_gradient(x, n, y)
+end
+
+@kernel checked_sum(x::Vector{Float64}, m::Int64, y::Vector{Float64}) = begin
+    n::Int64 = m + 1
+    s::Float64 = sum(y)
+    total::Float64 = sum(x) * s
+end
+RK.input_check!(checked_sum, :x, jax_input_size_x, :x, :n)
+const sum_gradient = ad_value_and_gradient_kernel(checked_sum, AutoEnzyme(); active = :x, want = :total)
+@kernel nested_sum(x::Vector{Float64}, m::Int64, y::Vector{Float64}) = begin
+    value, slope = sum_gradient(x, m, y)
+end
+
+@testset "jax_source: a nested derivative keeps the arguments of its primal's input check" begin
+    cases = NamedTuple[]
+    want = (:value, :slope)
+    for (spec, primal, size, offset) in ((nested_score, checked_score, :n, 0), (nested_sum, checked_sum, :m, 1))
+        native = prepare(primal; want = :total)
+        src = jax_source(spec; want, data = (size, :y))
+        @test haskey(src.prepared, :n)
+        @test !haskey(src.prepared, :m)
+        @test !haskey(src.prepared, :y)
+        for data in (nothing, (:y,), (size, :y))
+            module_src = data === nothing ? jax_source(spec; want) :
+                         data == (:y,) ? jax_source(spec; want, data) : src
+            @test count("x must have n entries", module_src.text) == 1
+        end
+        for (x, y) in (([2.0], [3.0]), (collect(1.0:8.0), Float64[]), (Float64[], [3.0]))
+            isempty(x) && spec === nested_score && continue
+            n = length(x) - offset
+            @test_throws DimensionMismatch native(x, n + 1, y)
+            slope = spec === nested_score ? [sum(y) + n; zeros(length(x) - 1)] : fill(sum(y), length(x))
+            push!(cases, (; src, args = (x, n, y), prepare = true, grad = false, value = native(x, n, y), slope))
+            push!(cases, (; src, args = (x, n + 1, y), prepare = true, grad = false))
+        end
+    end
+    if rk_jax_available()
+        for (c, got) in zip(cases, rk_jax_evaluate_cases(cases))
+            if haskey(c, :value)
+                @test got.value[1] ≈ c.value
+                @test got.value[2] == c.slope
             else
                 @test occursin("x must have n entries", get(got, :error, ""))
             end

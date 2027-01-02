@@ -5431,6 +5431,50 @@ struct _HostUnsupportedCell <: Exception
     error::JAXEmissionError
 end
 
+# A plate cell and a differentiated kernel choose different recipes to run
+# in prepare_data. Both need the same cut through the chosen recipes: the
+# inputs of the host computation, and the original inputs and computed values
+# the remaining call reads, including those read only by its checks.
+function _jax_split_body(body::Plan, bound, pre, targets)
+    cg = body.graph
+    isempty(targets) && return nothing
+    target_ids = Set{Int}(x.id for x in targets)
+    # The targets and the data-only recipes they read, transitively.
+    selected = copy(target_ids)
+    needed = Set{ValueId}(canon_id(cg, v.id) for x in targets for v in x.inputs)
+    for x in Iterators.reverse(pre)
+        x.id in selected && continue
+        _any_of(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
+        push!(selected, x.id)
+        _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
+    end
+    computed = Recipe[x for x in pre if x.id in selected]
+    # A size used only by a check may itself need recipes on either side.
+    # A check of a bound input that needs a live argument is still owed even
+    # when only the host recipes read that input.
+    read = Set{ValueId}(canon_id(cg, v.id) for v in _partial_constants(body, bound, computed))
+    known = union!(copy(bound), (canon_id(cg, o.id) for x in computed for o in x.outputs))
+    body = _owe_checks(body, bound, known)
+    need = Set{ValueId}(canon_id(cg, v.id) for v in _wanted_and_checked(body))
+    rest = Recipe[]
+    for x in Iterators.reverse(body.recipes)
+        x.id in target_ids && continue
+        _any_of(o -> canon_id(cg, o.id) in need, x.outputs) || continue
+        push!(rest, x)
+        _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
+    end
+    reverse!(rest)
+    # Ask the same question about original inputs and target outputs. Only
+    # the latter become new arguments, in the order of their first use.
+    produced = Set{ValueId}(canon_id(cg, o.id) for x in targets for o in x.outputs)
+    available = union!(copy(produced), (canon_id(cg, v.id) for v in body.have))
+    boundary = _partial_constants(body, available, rest)
+    frontier = Value[v for v in boundary if canon_id(cg, v.id) in produced]
+    isempty(frontier) && return nothing
+    needed_inputs = Set{ValueId}(canon_id(cg, v.id) for v in boundary)
+    (; body, computed, read, rest, needed_inputs, frontier)
+end
+
 # Plate recipe `r` split so that `prepare_data` computes the cell recipes
 # `hoisted` (ids in the cell's graph): `(; prefix, plate)`, the `prepare_data`
 # recipe of their values and the plate reading them as inputs, or `nothing`
@@ -5447,42 +5491,11 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     bound = Set{ValueId}(canon_id(cg, body.have[i].id) for i in eachindex(data) if data[i])
     pre, _, _ = _partial_split(body, bound)
     targets = Recipe[x for x in pre if x.id in hoisted]
-    isempty(targets) && return nothing
-    target_ids = Set{Int}(x.id for x in targets)
-    # The targets and the data-only recipes they read, transitively.
-    selected = copy(target_ids)
-    needed = Set{ValueId}(canon_id(cg, v.id) for x in targets for v in x.inputs)
-    for x in Iterators.reverse(pre)
-        x.id in selected && continue
-        _any_of(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
-        push!(selected, x.id)
-        _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
-    end
-    computed = Recipe[x for x in pre if x.id in selected]
-    # The rest of the cell, without the recipes only the targets read.
-    need = Set{ValueId}(canon_id(cg, v.id) for v in body.want)
-    rest = Recipe[]
-    for x in Iterators.reverse(body.recipes)
-        x.id in target_ids && continue
-        _any_of(o -> canon_id(cg, o.id) in need, x.outputs) || continue
-        push!(rest, x)
-        _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
-    end
-    reverse!(rest)
-    # The targets' values the rest reads, in order of first use.
-    produced = Set{ValueId}(canon_id(cg, o.id) for x in targets for o in x.outputs)
-    frontier = Value[]
-    seen = Set{ValueId}()
-    for v in Iterators.flatten(((v for x in rest for v in x.inputs), body.want))
-        cid = canon_id(cg, v.id)
-        cid in produced && !(cid in seen) || continue
-        push!(seen, cid)
-        push!(frontier, get(cg.values, cid, v))
-    end
-    isempty(frontier) && return nothing
+    split = _jax_split_body(body, bound, pre, targets)
+    split === nothing && return nothing
+    (; body, computed, read, rest, needed_inputs, frontier) = split
     # The plate's data inputs those recipes read: they run per cell when one
     # of them is iterated, else once, their values passed to every cell whole.
-    read = Set{ValueId}(canon_id(cg, v.id) for x in computed for v in x.inputs)
     # An otherwise unused bound axis can broadcast a singleton or make the
     # whole plate empty. Include it when preparation owns the complete domain.
     inputs = Int[i for i in eachindex(data) if data[i] && canon_id(cg, body.have[i].id) in read]
@@ -5519,7 +5532,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     # result, so the residual still checks their shape.
     has_mapped_output = length(shared_outputs) < length(frontier)
     kept = Int[i for i in eachindex(r.inputs) if !compact ||
-               canon_id(cg, body.have[i].id) in need ||
+               canon_id(cg, body.have[i].id) in needed_inputs ||
                !(i in atomic_inputs || has_mapped_output && i in inputs)]
     cell = _partial_subplan(body, Value[body.have[kept]; frontier], body.want, rest)
     kernel = (; plan = cell, host_domain = complete_domain)

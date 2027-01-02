@@ -89,7 +89,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _kernel_split_spec, _labeled_value, _literal_field, _local_functions_anonymous,
     _local_functions_filled, _lowered_control, _lowered_source, _nameof, _native_broadcasted, _native_exp,
     _native_hcat, _native_hvcat, _native_mul, _native_scalar_exp, _native_vcat,
-    _nested_loop_iterations, _one_part_cell_form, _only_indexed, _parentmodule, _partial_constants,
+    _nested_loop_iterations, _one_part_cell_form, _only_indexed, _owe_checks, _parentmodule, _partial_constants,
     _partial_prefix_type, _partial_prefix_values, _partial_source_op, _partial_split,
     _partial_split_parts, _partial_subplan, _partition_lanes_op, _partition_order,
     _plain_sum_recipe, _plate_array_fold, _plate_batching_positions,
@@ -109,7 +109,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _stored_array, _sum_of, _symbol_dict, _symbol_get, _symbol_haskey, _symbol_in, _symbol_set,
     _tie_exact_logaddexp, _topo, _traceable_arguments, _traceable_keyword_source, _traceable_source,
     _traceable_tail_body, _translation_endless, _translation_input_types, _tuple,
-    _type_operation_type, _unique, _unique!, _vector, _with_checks, _with_simplify, _zip
+    _type_operation_type, _unique, _unique!, _vector, _wanted_and_checked, _with_checks, _with_simplify, _zip
 using LinearAlgebra
 import LogExpFunctions, SHA
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.82
+
+- **Fixed:** a kernel that calls a derivative such as `ad_value_and_gradient_kernel` now
+  checks the length of a live input even when `prepare_data` supplies or computes the
+  expected length. Previously the call could return a value and a gradient for an input
+  that failed the primal's `input_check!`. Plate cells use the same rule for keeping
+  check arguments. Regenerate affected modules and run `prepare_data` again.
+
 ## 0.1.81
 
 - **Fixed:** `jax_source` compares two static symbols or two static strings by text for
