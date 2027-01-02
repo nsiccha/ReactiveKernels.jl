@@ -176,9 +176,11 @@ end
 # repeats there too. No call compares the lengths of the plate's or the scan's rows, which would
 # slow every call with rows that fit, so such a module also runs on a JAX release in every mode.
 # Rows that do not fit give a number there, which is no result to test.
-const UNBOUND = (direct_sum, direct_rows, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
-# Joining rows needs the lengths of one table, so `scanned_computed` has no unbound module.
+const UNBOUND = (direct_sum, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
 const SCANS = (scanned_rows,)
+# Joining rows needs the positions of one table's entries. A padded module without bound data
+# has none, so these kernels are not exported that way yet.
+const JOINED = (direct_rows, scanned_computed, joined_rows)
 # A module with one table bound takes the other one padded, with its lengths and the positions of
 # its entries.
 const HALF_BOUND = raw"""
@@ -215,7 +217,7 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
         @test !any(contains("git+"), jax_requirements(src))
     end
     # One table alone tells `prepare_data` nothing of the other one's rows.
-    for kernel in (UNBOUND..., SCANS..., scanned_computed, joined_rows), layout in (:padded, :groups)
+    for kernel in (UNBOUND..., SCANS..., JOINED...), layout in (:padded, :groups)
         @test !occursin("_rk_check(", string(unbound(kernel; plate_layout = layout, data = (:y,))))
     end
     # Beside another row than the first, the dotted call compares the lengths, as it always did.
@@ -227,6 +229,7 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
                                            for kernel in kernels for layout in layouts for (a, y) in tables]
         runs = [cases((UNBOUND..., beside_other), (:padded, :chains, :rounds),
                       ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
+                cases((direct_rows,), (:chains, :rounds), ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
                 cases(SCANS, (:padded, :chains, :rounds), ((PAIRS, PAIRS),))]
         got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in runs])
         @testset "$(r.kernel), $(Base.tail(r.args)), $(r.layout)" for (r, g) in zip(runs, got)
