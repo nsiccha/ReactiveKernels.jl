@@ -45,6 +45,7 @@ const FILES = [
     "test_jax_mixed_records.jl",
     "test_jax_plate_destructuring.jl",
     "test_jax_static_host_leaves.jl",
+    "test_jax_text_identity.jl",
     "test_jax_char.jl",
     "test_jax_cholesky.jl",
     "test_jax_symmetric_eigen.jl",

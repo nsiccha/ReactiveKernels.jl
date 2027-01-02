@@ -12375,6 +12375,17 @@ for (f, op) in (((===), " is "), ((!==), " is not "))
             return _jax_object_identity(ctx, $f, a, b)
         _jax_known(ctx, a) && _jax_known(ctx, b) ||
             _jax_error("`", $f, "` of values that depend on data", _jax_where(ctx))
+        # Python holds both Symbol and String as str. Julia compares the text
+        # within each type, but :plain and "plain" are distinct.
+        if a.T === Symbol || a.T === String || b.T === Symbol || b.T === String
+            a.T === b.T && return _jax_call(ctx, $f === (===) ? (==) : (!=), args)
+            if a.T isa Type && b.T isa Type && typeintersect(a.T, b.T) === Union{}
+                # The answer is fixed, but either operand can still raise.
+                _jax_bind!(ctx, :left, a)
+                _jax_bind!(ctx, :right, b)
+                return _jax_literal($f === (!==))
+            end
+        end
         _PyVal("(" * a.code * $op * b.code * ")", Bool, true)
     end
 end
