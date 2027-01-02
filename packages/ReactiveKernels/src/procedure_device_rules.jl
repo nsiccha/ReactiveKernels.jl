@@ -149,7 +149,9 @@ function _reached_from(@nospecialize(x), in_rules = false)
             # Follow the named value. The binding itself leads into Julia's compiler tables.
             look_at(_value_named(x, nothing), true)
         elseif x isa _MathRule
-            _found_in_rule(look, x)
+            # Only a rule needs its graph lowered. Inferring that work here even for ordinary
+            # functions lets a new method of `similar` invalidate the search on Julia 1.12.
+            Base.inferencebarrier(_found_in_rule)(look, x)
             look_at(_used_ops(x), true)
         elseif x isa PreparedKernel
             _found_at(look, x)
