@@ -55,11 +55,6 @@ struct Held{V}
 end
 
 Base.size(a::Unstored) = a.dims
-# As for a `SharedArray`, which this can read from.
-Base.dataids(a::Unstored{<:Any,<:Any,<:AbstractArray}) = Base.dataids(a.source)
-Base.dataids(a::Unstored{<:Any,<:Any,<:Part}) = Base.dataids(a.source.array)
-Base.mightalias(a::Unstored{<:Any,<:Any,<:Part}, b::Unstored{<:Any,<:Any,<:Part}) = !Base._isdisjoint(Base.dataids(a), Base.dataids(b)) &&
-    (a.source.array !== b.source.array || a.source.before < b.source.before + length(b) && b.source.before < a.source.before + length(a))
 Base.IndexStyle(::Type{<:Unstored}) = IndexLinear()
 Base.@propagate_inbounds function Base.getindex(a::Unstored{T}, i::Int) where {T}
     @boundscheck 1 <= i <= length(a) || (_bad_index(a, (i,)); return _blank(a.arena, T))

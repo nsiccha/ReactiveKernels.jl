@@ -32,8 +32,6 @@ mutable struct _Walk{A<:Arena}
     const own::Set{Symbol}
     # What is known of each call, by the facts of its step (positions.jl).
     const calls::IdDict{Any,_Occurrence}
-    # The arguments that are one array if the caller gave one for two inputs (one_array.jl).
-    const given::IdDict{Call,Vector{Tuple{Int,Int}}}
     # Steps taken, and the most entries in use so far.
     steps::Int
     most::Vector{Int}
@@ -178,7 +176,7 @@ _walk!(w::_Walk, at::_Point, steps, facts) =
 
 function _walk!(w::_Walk, at::_Point, s::Call, facts)
     given, f, call = [at.held[n] for n in s.inputs], w.callees[s.callee], w.calls[facts]
-    same = _same_operands(call, w.given)
+    same = _same_operands(call)
     isempty(same) || (f = _with_repetitions(f, same...))
     owns = map(n -> n in w.own, Tuple(s.outputs))
     several = length(s.outputs) > 1
@@ -437,9 +435,6 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
     # Before the leading copies go: they say which inputs a run can change.
     bound = _on_processor(to) ? _processor_callees(p, externals) : device_callees(p; externals)
     p = _first_step(p) == 1 ? p : Procedures.with_body(p, p.body[_first_step(p):end])
-    compared, whole = _compared(p, externals, bound; updated), map(_whole, inputs)
-    held = Ref(false)
-    _check_compared(_checks(compared), whole, 1, held)
     types = storage_types(p)
     n = length(types) + 1
     numbers = zeros(Int, _own_numbers(n))
@@ -447,22 +442,17 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
         arena = Arena(map(T -> zeros(T, 1024), types), OwnCounters{true}(pointer(numbers), n), 1, 1, map(T -> zeros(T, 1024), types))
         facts, calls, own = Procedures.liveness(p), IdDict{Any,_Occurrence}(), _own_names(p)
         _direct_occurrences((f, call) -> calls[f] = call, p, facts)
-        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), bound)), arena, numbers, own, calls, DeviceTarget(compared).given, 0, zeros(Int, n - 1))
+        w = _Walk(p, IdDict{Callee,Any}(zip(callees(p), bound)), arena, numbers, own, calls, 0, zeros(Int, n - 1))
         observed, copied = _observed_inputs(p, own, updated)
         at = _Point(Dict{Symbol,_Held}(), zeros(Int, n - 1))
         read = Procedures._live_block(p.body, Set{Symbol}(p.outputs), nothing)
         for (i, (name, x)) in enumerate(zip(p.inputs, inputs))
             T, start = type_of(p, name), _in_use(w)
             # As the device function loads it. What a slot keeps is an array of the slot.
-            given = haskey(copied, name) && !(name in keep) ? _check_copy(arena, _whole(x), name, copied[name]...) :
-                _is_copied(compared, i) && name in observed && !(name in keep) ? _check_copy(arena, _whole(x), name) : _whole(x)
-            loaded = name in own || name in updated || _is_copied(compared, i) ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
+            given = haskey(copied, name) && !(name in keep) ? _check_copy(arena, _whole(x), name, copied[name]...) : _whole(x)
+            loaded = name in own || name in updated ? load_own : name in observed && !(name in keep) ? load_as_given : load_input
             value, left, most = _measured(w) do
                 name in read || !_can_reserve(T) ? loaded(arena, given) : _nothing_of(arena, T)
-            end
-            # An array that is given again has the place of the first one.
-            for j in _loaded_earlier(compared, i)
-                name in read && _is_one_input(whole[j], whole[i]) && (value = at.held[p.inputs[j]].value)
             end
             # What is kept has its place outside of the storage counted here, but for
             # the copy of one that is updated in place and not a result.
@@ -472,7 +462,6 @@ function storage_bound(p::Procedure, inputs...; keep = (), externals::NamedTuple
             at.held[name] = _Held(value, map(_ -> 0, places), places, _sets_sizes(x))
         end
         _walk!(w, at, p.body, facts)
-        held[] && _no_bound(w, "it needs Julia's own arrays (", _HELD_AND_GIVEN, ")")
         # A result in the place of another one that is kept is moved out of the way.
         for name in p.outputs
             name in keep || continue

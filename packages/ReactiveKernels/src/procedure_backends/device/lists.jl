@@ -176,20 +176,6 @@ end
 const HeapLists{T} = AbstractVector{<:AbstractVector{T}}
 const NestedLists = Vector{<:Vector{<:Vector}}
 
-# The numbers that say where the vectors of a packed list stand, with the vectors as the caller gave them. Code
-# that compares arrays could tell those from the packed ones (one_array.jl). A slot gets the numbers alone.
-struct PackedCounts{G} <: AbstractVector{Int}
-    numbers::Vector{Int}
-    given::G
-end
-Base.size(c::PackedCounts) = size(c.numbers)
-Base.IndexStyle(::Type{<:PackedCounts}) = IndexLinear()
-Base.@propagate_inbounds Base.getindex(c::PackedCounts, i::Int) = c.numbers[i]
-@inline _numbers_alone(c::PackedCounts) = c.numbers
-@inline _numbers_alone(c) = c
-@inline _before_packing(x) = x
-@inline _before_packing(x, counts) = x
-@inline _before_packing(x, counts::PackedCounts) = counts.given
 
 """
     FlatLists(lists)
@@ -205,9 +191,8 @@ end
 _end_to_end(::Type{T}, lists) where {T} = isempty(lists) ? T[] : convert(Vector{T}, reduce(vcat, lists))
 function FlatLists(lists::Union{HeapLists{<:Number},NestedLists})
     entries = _end_to_end(eltype(eltype(lists)), lists)
-    FlatLists(lists isa NestedLists ? FlatLists(entries) : entries, PackedCounts(cumsum(Int[length(x) for x in lists]), lists))
+    FlatLists(lists isa NestedLists ? FlatLists(entries) : entries, cumsum(Int[length(x) for x in lists]))
 end
-@inline _before_packing(l::FlatLists) = _before_packing(l, l.ends)
 Base.size(l::FlatLists) = size(l.ends)
 Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])+1:l.ends[k])
 
@@ -225,9 +210,8 @@ struct SlotLists{T,L<:FlatLists{T},P<:AbstractVector{Int}} <: AbstractVector{Abs
 end
 function SlotLists(lists::AbstractVector{<:HeapLists{T}}) where {T<:Number}
     count = Int[length(x) for x in lists]
-    SlotLists(FlatLists(_end_to_end(Vector{T}, lists)), PackedCounts(cumsum(count) .- count, lists), PackedCounts(count, lists))
+    SlotLists(FlatLists(_end_to_end(Vector{T}, lists)), cumsum(count) .- count, count)
 end
-@inline _before_packing(l::SlotLists) = _before_packing(l, l.before)
 Base.size(l::SlotLists) = size(l.count)
 Base.getindex(l::SlotLists, slot::Int) = [l.lists[l.before[slot]+k] for k in 1:l.count[slot]]
 

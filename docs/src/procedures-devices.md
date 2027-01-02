@@ -41,7 +41,7 @@ results[1]
 - An array's last axis indexes items. Here each column holds a position and each item has its own step count.
 - All items share plain numbers and arrays marked `Shared`, even inside tuples. An item copies a shared array only if a branch or loop reassigns its name or a step writes to it.
 - Pass tuples as tuples of arrays, preserving any field names.
-- Code that [compares arrays](procedures-comparing-arrays.md) gets Julia's answer, or the call fails.
+- An item gets a copy of each ordinary input. In a function that the method calls, `a === b` and `Base.mightalias(a, b)` are therefore `false` for two inputs, also if you pass one array for both.
 
 `failures` records 0 for success, a position in `error_sites(walk)` for a failure the method states, or a negative number for a failed array operation. Running out of storage gives -1 or the call's position in `error_sites` if it has one.
 

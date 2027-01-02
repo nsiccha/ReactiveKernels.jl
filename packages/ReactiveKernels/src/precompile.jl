@@ -39,8 +39,6 @@ function _precompile_procedure(kernel)
     P.liveness(p)
     p = P.update_in_place(p)
     P.julia_function(p)
-    # Whether its code compares arrays, as each method for a device is prepared.
-    ProceduresDevice._compared(p, NamedTuple(), ())
     sprint(show, MIME("text/plain"), p)
     run = prepare(KernelSpec(p))
     Base.invokelatest(run, [1.0 2.0; 3.0 4.0], [1.0, 2.0], 2, true)

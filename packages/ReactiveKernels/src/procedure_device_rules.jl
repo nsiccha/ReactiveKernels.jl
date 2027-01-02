@@ -127,12 +127,9 @@ end
 # The rules; what can change of the values that functions hold; and every array on the way, the data
 # among them. What a function captured or its code names is not among the data of a kernel. The operations
 # of a rule are such functions, too. A rule in the graph of another one is none that the density calls.
-# Then what the code on the way asks of two arrays (`_COMPARES_NOTHING`), with the arrays of any kind, also views
-# and ranges, and those among them that functions hold.
 function _reached_from(@nospecialize(x), in_rules = false)
-    rules, held, seen, asks = Any[], Base.IdSet{Any}(), Base.IdSet{Any}(), Ref(_COMPARES_NOTHING)
+    rules, held, seen = Any[], Base.IdSet{Any}(), Base.IdSet{Any}()
     function look(@nospecialize(ex), @nospecialize(value))
-        asks[] |= _compares_arrays(ex, value)
         Meta.isexpr(ex, (:call, :block)) || look_at(_value_asked(ex, value), true)
         # Nothing is what is looked for, so the search goes on to the end.
         false
@@ -193,86 +190,35 @@ function _reached_from(@nospecialize(x), in_rules = false)
         push!(seen, F)
         for match in something(Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()), ())
             names = Any[]
-            asks[] |= _read_method!(names, match.method)
+            _read_method!(names, match.method)
             for named in names
                 named isa Type ? _has_values(named) && look_in(named) : look_at(named, true)
             end
         end
     end
     look_at(x, false)
-    of_any_kind(ys) = Any[y for y in ys if y isa AbstractArray]
-    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage],
-        (; asks = asks[], arrays = of_any_kind(union(seen, held)), by_functions = of_any_kind(held))
-end
-# What code asks of two arrays: nothing, whether they are one (`===`), whether they share memory, or both.
-const _COMPARES_NOTHING, _COMPARES_OBJECTS, _COMPARES_MEMORY = 0, 1, 2
-_tells_memory(@nospecialize(f)) = f === Base.mightalias || f === Base.dataids || f === Base.pointer
-_tells_objects(@nospecialize(f)) = f === (===) || f === (!==) || f === Base.objectid || f === Base.pointer_from_objref || f === IdDict || f === Base.IdSet
-# What a value that `===` compares with can be and is no array, so that the answer is no for each array.
-const _NO_ARRAY = Union{Number,Nothing,Missing,Symbol,AbstractString,AbstractChar,Type,Function,Module}
-_gives_no_array(@nospecialize(f)) = f === typeof || f === eltype || f === length || f === ndims || f === size || f === firstindex ||
-    f === lastindex || f === sizeof || f === nameof
-# In the code of a kernel, whose names have the values `value(name)`. That is a closure of other types in each kernel.
-function _compares_arrays(@nospecialize(ex), @nospecialize(value))
-    Meta.isexpr(ex, (:call, :block)) || !_tells_memory(_value_asked(ex, value)) || return _COMPARES_MEMORY
-    # Of a function alone, nothing says what it gets.
-    ex isa Expr || return ex isa Function && _tells_objects(ex) ? _COMPARES_OBJECTS : _COMPARES_NOTHING
-    args = ex.args
-    for (k, a) in enumerate(args)
-        _tells_objects(_value_asked(a, value)) || continue
-        # Where it compares two things of which one is no array, the answer is no for each array. As a value, in
-        # any other place, it can get arrays.
-        beside = ex.head === :comparison && 1 < k < length(args) ? (k - 1, k + 1) : ex.head === :call && k == 1 && length(args) == 3 ? (2, 3) : ()
-        isempty(beside) || !_is_no_array(args[beside[1]], value) && !_is_no_array(args[beside[2]], value) || continue
-        return _COMPARES_OBJECTS
-    end
-    _COMPARES_NOTHING
+    rules, Any[y for y in held if ismutable(y) && !(y isa Function)], Any[y for y in union(seen, held) if y isa _ElementStorage]
 end
 _value_asked(@nospecialize(a), @nospecialize(value)) = a isa Function ? a : value(a)
-function _is_no_array(@nospecialize(a), @nospecialize(value))
-    a isa QuoteNode && return a.value isa _NO_ARRAY
-    a isa _NO_ARRAY && !(a isa Symbol) || a === :nothing || a === :missing || Meta.isexpr(a, :call) && _gives_no_array(_value_asked(a.args[1], value)) && return true
-    v = value(a)
-    v !== nothing && v isa _NO_ARRAY
-end
-# What the code that Julia has lowered a method to asks of two arrays. Its names go to `named`. A plain function for every
-# kind of place in the code: Julia compiles it once, where a closure would be compiled for each kind, at the first search.
+# The names and constants in the code that Julia has lowered a method to. Plain functions: Julia compiles them once,
+# where a closure would be compiled for each kind of place in the code, at the first search.
 function _read_method!(named, m::Method)
-    asks = _COMPARES_NOTHING
-    isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return asks
+    isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || return
     code = Base.uncompressed_ir(m).code
-    for x in code
-        # A name in a statement of its own counts where it is used.
-        asks |= _read_code!(named, x, code, !(_lowered_value(x, code) isa Union{Function,Type}))
-    end
-    asks
+    foreach(x -> _read_code!(named, x, code), code)
 end
-# `asking`: nothing around `x` has answered yet. What another statement gives is a name there, and no second one here.
-function _read_code!(named, @nospecialize(x), code, asking)
-    asks, value = _COMPARES_NOTHING, _lowered_value(x, code)
+# What another statement gives is a name there, and no second one here.
+function _read_code!(named, @nospecialize(x), code)
+    value = _lowered_value(x, code)
     value === nothing || x isa Core.SSAValue || push!(named, value)
-    if asking && value isa Union{Function,Type}
-        asks, asking = _tells_memory(value) ? _COMPARES_MEMORY : _tells_objects(value) ? _COMPARES_OBJECTS : _COMPARES_NOTHING, false
-    elseif asking && Meta.isexpr(x, :call, 3) && _tells_objects(_lowered_value(x.args[1], code))
-        _reads_no_array(x.args[2], code) || _reads_no_array(x.args[3], code) || (asks = _COMPARES_OBJECTS)
-        asking = false
-    end
     if x isa Expr
-        for a in x.args
-            asks |= _read_code!(named, a, code, asking)
-        end
+        foreach(a -> _read_code!(named, a, code), x.args)
     elseif x isa Core.GotoIfNot
-        asks |= _read_code!(named, x.cond, code, asking)
+        _read_code!(named, x.cond, code)
     elseif x isa Core.ReturnNode && isdefined(x, :val)
-        asks |= _read_code!(named, x.val, code, asking)
+        _read_code!(named, x.val, code)
     end
-    asks
-end
-function _reads_no_array(@nospecialize(x), code)
-    x isa Core.SSAValue && (x = code[x.id])
-    x isa GlobalRef && !_global_isconst(x.mod, x.name) && return false
-    x === nothing || x isa QuoteNode && x.value === nothing || x isa GlobalRef && x.name === :nothing || Meta.isexpr(x, :static_parameter) ||
-        Meta.isexpr(x, :call) && _gives_no_array(_lowered_value(x.args[1], code)) || (v = _lowered_value(x, code); v !== nothing && v isa _NO_ARRAY)
+    nothing
 end
 # What lowered code reads at one place, if that is a name or a constant, else `nothing`. From Julia 1.12 on,
 # a global has a statement of its own, and so has one with the name of its module.
@@ -283,14 +229,6 @@ function _lowered_value(@nospecialize(x), code)
     Meta.isexpr(x, :call, 3) && _lowered_value(x.args[1], code) === getproperty || return x isa Expr || parentmodule(typeof(x)) === Core && !(x isa Union{Function,Type,AbstractArray}) ? nothing : x
     mod, name = _lowered_value(x.args[2], code), _lowered_value(x.args[3], code)
     mod isa Module && name isa Symbol && isdefined(mod, name) ? getglobal(mod, name) : nothing
-end
-# For a method of arrays (procedure_backends/device/one_array.jl), with the code of the rules.
-_asked_and_held(@nospecialize(f)) = last(_reached_from(f isa ProceduresDevice.DeviceGradient ? (_native_density(f.density), f.data...) : f, true))
-ProceduresDevice._arrays_in_code(@nospecialize(f)) = _asked_and_held(f).arrays
-function ProceduresDevice._comparison(@nospecialize(f))
-    (; asks, arrays, by_functions) = _asked_and_held(f)
-    asks == _COMPARES_NOTHING ? nothing :
-        ProceduresDevice._Comparison(asks & _COMPARES_OBJECTS != 0, asks & _COMPARES_MEMORY != 0, _by_type(arrays), _by_type(by_functions))
 end
 _has_values(@nospecialize(T)) = (D = Base.unwrap_unionall(T); D isa DataType && (D <: Function || isstructtype(D) && !isabstracttype(D)))
 # Those of a gradient: one can also be among the data that its density is called with.
