@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.42
+
+- Exported C++ rounds a product before it is added or subtracted, as Julia does, also when it is
+  compiled for a processor with fused multiply-add instructions (`-march=native`, arm64). Before,
+  `sqrt(a*a - b*b)` with `a == b` gave `NaN`, `1e-8` or an error status there with GCC, and a complex
+  product such as `z * conj(z)` had an imaginary part other than 0 with clang. The printed file now
+  turns the compiler's merging off for its own code, and gives the setting back before every header
+  it includes and at its end. Export again to get this, or compile an older file with
+  `-ffp-contract=off`. `muladd` and `evalpoly` still use one fused operation where the processor has
+  it. The functions of `cpp_function` have the same lines.
+- GCC no longer inlines a printed function into C++ of your own in the same file, because the two
+  have different settings. A call costs about 1 ns there, which only a loop over a very small
+  function shows.
+
 ## 0.1.41
 
 - With `runtime = :portable`, `cpp_source` translates a gather `v[idx]`, `v[mask]` or

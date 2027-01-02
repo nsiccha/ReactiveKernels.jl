@@ -65,6 +65,11 @@ def _rk_host_broadcast_length(*lengths):
         n = np.where(n == 1, m, n)
     return n
 
+def _rk_host_fit(*lengths):
+    # Where Julia broadcasts rows of these lengths: each is the common one or 1.
+    n = _rk_host_broadcast_length(*lengths)
+    return np.all(np.stack([(m == n) | (m == 1) for m in np.broadcast_arrays(*lengths)]), axis=0)
+
 def _rk_host_live(values, lengths):
     # `values` with where their entries are live: positions below `lengths`
     # along the last axis, or all of them for a value without lengths.
@@ -120,8 +125,10 @@ def _rk_cell_index_bound(rows, prepared):
 # --- shadows ----------------------------------------------------------------
 
 # Shadows exist where prepared inputs keep their prepared storage in the
-# functions: the padded layout, on device.
-_jax_shadows_apply(ctx) = ctx.host === nothing && ctx.mod.layout === :padded
+# functions: the padded layout, on device. In `:groups` the row lengths alone have them:
+# a layout selects cells and cuts their rows, and no length changes. What holds in every cell
+# holds in those of a group.
+_jax_shadows_apply(ctx) = ctx.host === nothing && ctx.mod.layout in (:padded, :groups)
 
 function _jax_register_shadow!(ctx, scope, name::AbstractString, s::_JaxShadow)
     get!(() -> Dict{String,_JaxShadow}(), ctx.mod.helper_names, (:host_shadows, scope))[String(name)] = s
@@ -156,6 +163,16 @@ function _jax_shadow(ctx, code::AbstractString)
     at = Ref(1)
     s = _jax_shadow_sum(ctx, tokens, at)
     s === nothing || at[] == length(tokens) + 1 ? s : nothing
+end
+
+# The same for `name[k]`, where a tuple has shadows of its own entries.
+function _jax_shadow_entry(ctx, name::AbstractString, tokens, at)
+    s = _jax_shadow_name(ctx, name)
+    s === nothing && _jax_shadow_peek(tokens, at) == "[" && at[] + 2 <= length(tokens) &&
+        all(isdigit, tokens[at[] + 1]) && tokens[at[] + 2] == "]" || return s
+    s = _jax_shadow_name(ctx, name * "[" * tokens[at[] + 1] * "]")
+    s === nothing || (at[] += 3)
+    s
 end
 
 # A name bound to a shadowed expression shadows it too.
@@ -272,7 +289,7 @@ function _jax_shadow_atom(ctx, tokens, at)
     end
     all(isdigit, t) && !isempty(t) && return _JaxShadow(t, false, 0)
     _jax_shadow_identifier(t) || return nothing
-    _jax_shadow_peek(tokens, at) == "(" || return _jax_shadow_name(ctx, t)
+    _jax_shadow_peek(tokens, at) == "(" || return _jax_shadow_entry(ctx, t, tokens, at)
     _jax_shadow_take!(tokens, at)
     if t == "_rk_if_nonempty"
         # A row computed only when it has entries (`_rk_if_nonempty`): an
@@ -315,11 +332,23 @@ function _jax_cell_shadows(ctx, inputs, mapped, ragged, cell_types, R)
     _jax_shadows_apply(ctx) && R == 1 || return nothing
     shared(code) = (s = _jax_shadow(ctx, code); s === nothing || s.cells ? nothing : s)
     numeric(T) = T isa Type && T <: Real
+    # A row's length in each cell, from the lengths of all rows.
+    function row_length(extent)
+        n = shared(extent)
+        n !== nothing && n.rank == 1 ? _JaxShadow("_rk_host_cells(" * n.code * ")", true, 0) : nothing
+    end
     shadows = _vector(Any, enumerate(inputs)) do (i, v)
         T = v.T
         T isa Type && T <: AbstractArray || return (nothing, nothing)
-        (_jax_tuple_valued(T) || _jax_group_rows(v) || v.origin isa _JaxRecordLayout) &&
-            return (nothing, nothing)
+        _jax_group_rows(v) && return (nothing, nothing)
+        if _jax_tuple_valued(T)
+            # Of a cell's tuple of rows, only the lengths, one for each of its fields.
+            mapped[i] && ragged[i] && _jax_is_tuple(eltype(T)) || return (nothing, nothing)
+            extents = [_jax_field_extent(v, k, fieldtype(eltype(T), k)) for k in 1:fieldcount(eltype(T))]
+            lengths = [isempty(e) ? nothing : row_length(e) for e in extents]
+            return (nothing, _all_of(isnothing, lengths) ? nothing : lengths)
+        end
+        v.origin isa _JaxRecordLayout && return (nothing, nothing)
         if !mapped[i]
             s = shared(v.code)
             extent = ragged[i] && !isempty(v.extent) ? shared(v.extent) : nothing
@@ -334,9 +363,8 @@ function _jax_cell_shadows(ctx, inputs, mapped, ragged, cell_types, R)
                 numeric(eltype(cell_types[i])) && _jax_row_lengths(v) == v.extent || return (nothing, nothing)
             # A row's lengths can be data when its entries are not (the
             # rows of a plate's values over prepared rows).
-            s, n = shared(v.code), shared(v.extent)
-            return (s !== nothing && s.rank == 2 ? _JaxShadow(s.code, true, 1) : nothing,
-                    n !== nothing && n.rank == 1 ? _JaxShadow("_rk_host_cells(" * n.code * ")", true, 0) : nothing)
+            s = shared(v.code)
+            return (s !== nothing && s.rank == 2 ? _JaxShadow(s.code, true, 1) : nothing, row_length(v.extent))
         end
     end
     any(s -> s !== (nothing, nothing), shadows) ? shadows : nothing
@@ -348,7 +376,31 @@ function _jax_register_cell_shadows!(ctx, scope, param, extent, shadow)
     ctx.mod.helper_names[(:shadow_cell, scope)] = true
     value, lengths = shadow
     value === nothing || _jax_register_shadow!(ctx, scope, param, value)
-    lengths === nothing || isempty(extent) || _jax_register_shadow!(ctx, scope, extent, lengths)
+    (lengths === nothing || isempty(extent)) && return nothing
+    lengths isa _JaxShadow && return _jax_register_shadow!(ctx, scope, extent, lengths)
+    for (k, n) in enumerate(lengths)
+        n === nothing || _jax_register_shadow!(ctx, scope, extent * "[" * string(k - 1) * "]", n)
+    end
+    nothing
+end
+
+# The lengths of the rows that a plate's cells return, for all cells, where the host knows the
+# length `extent` in each cell. Read it before the plate's results get shadows of their own: a
+# local of the cell can have the name of a result, and would be taken for it.
+function _jax_returned_lengths(ctx, cell_scope, extent::AbstractString)
+    _jax_shadows_apply(ctx) && !isempty(extent) || return nothing
+    outer = ctx.scope
+    ctx.scope = cell_scope
+    n = try
+        _jax_shadow(ctx, extent)
+    finally
+        ctx.scope = outer
+    end
+    n === nothing || n.rank != 0 ? nothing : _JaxShadow("np.reshape(" * n.code * ", -1)", false, 1)
+end
+function _jax_shadow_returned!(ctx, rows::AbstractString, shadow)
+    shadow === nothing || !occursin(r"^\w+(\[\d+\])?$", rows) || _jax_shadow(ctx, rows) !== nothing ||
+        _jax_register_shadow!(ctx, ctx.scope, rows, shadow)
     nothing
 end
 
@@ -426,6 +478,37 @@ end
 function _jax_nonempty_proof(ctx, n::_PyVal)
     s = _jax_shadow(ctx, n.code)
     s === nothing ? nothing : _jax_cell_verdict!(ctx, :cell_verdict, "np.asarray(" * s.code * ") > 0")
+end
+
+# Rows of several `lengths`, a verdict each or `nothing` where a length is not prepared data:
+# whether they broadcast, and whether they are all equal, so that none repeats its one entry.
+function _jax_host_lengths(ctx, lengths)
+    shadows = [_jax_shadow(ctx, n) for n in lengths]
+    _all_of(s -> s !== nothing && s.rank == 0, shadows) || return nothing
+    ["np.asarray(" * s.code * ")" for s in shadows]
+end
+function _jax_broadcast_proof(ctx, lengths)
+    codes = _jax_host_lengths(ctx, lengths)
+    codes === nothing ? nothing :
+        _jax_cell_verdict!(ctx, :cell_verdict, "_rk_host_fit(" * join(codes, ", ") * ")")
+end
+function _jax_equal_lengths_proof(ctx, lengths)
+    codes = _jax_host_lengths(ctx, lengths)
+    codes === nothing ? nothing : _jax_cell_verdict!(ctx, :cell_verdict,
+        "(" * join((first(codes) * " == " * n for n in codes[2:end]), ") & (") * ")")
+end
+# Check `valid`, which reads the lengths of rows. Where `proof` names its verdict and the code
+# runs in every cell, a failed one raises while tracing, and the module has no check on the
+# device. Under a condition the device checks what the verdict leaves unproven.
+function _jax_check_lengths!(ctx, valid::AbstractString, proof, message::AbstractString)
+    if proof !== nothing && isempty(_JAX_GUARDS) && isempty(_jax_lanes(ctx))
+        _jax_call(ctx, _runtime_check, [_PyVal(proof, Bool, true), _PyVal(message, DimensionMismatch)])
+        return nothing
+    end
+    mark = length(ctx.scope.lines)
+    _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+    proof === nothing || _jax_unless_proven!(ctx, mark, proof, nothing)
+    nothing
 end
 
 # A nonnegative operand of `sqrt`, `log`, `log2` or `log10`.

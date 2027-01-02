@@ -416,12 +416,14 @@ def _rk_repeated_positions(positions, width, repeats):
     return (positions + width * jnp.arange(repeats)[:, None]).ravel()
 """
 const _JAX_SAME_WIDTH = """
-def _rk_same_width(rows, lengths, stretch=False):
+def _rk_same_width(rows, lengths, stretch=False, common=None):
     # Padded rows whose stored widths differ: each is widened to the widest,
     # its last valid entry repeated, as padding repeats it. Rows of one
     # stored width are returned as they are. With `stretch`, a row of one
     # entry stands beside longer ones: that entry fills it, since a running
-    # sum or a store leaves other values after the end.
+    # sum or a store leaves other values after the end. With `common`, the
+    # length of a plate over the rows, nothing has compared their lengths.
+    # Where JAX would refuse the stored widths, rows that do not fit are NaN.
     width = max(row.shape[0] for row in rows)
     def widen(row, n):
         if row.shape[0] == width:
@@ -429,7 +431,12 @@ def _rk_same_width(rows, lengths, stretch=False):
         if row.shape[0] == 0:
             return jnp.zeros((width,), dtype=row.dtype)
         return row[jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))]
-    return tuple(widen(row, n) for row, n in zip(rows, lengths))
+    wide = tuple(widen(row, n) for row, n in zip(rows, lengths))
+    if common is None or all(row.shape[0] in (1, width) for row in rows):
+        return wide
+    fits = jnp.all(jnp.stack([(n == common) | (n == 1) for n in lengths]))
+    return tuple(jnp.where(fits, row, jnp.nan) if jnp.issubdtype(row.dtype, jnp.floating) else row
+                 for row in wide)
 """
 function _jax_broadcast_extent(ctx, extents)
     parts = String[]
@@ -442,6 +449,34 @@ function _jax_broadcast_extent(ctx, extents)
     ctx.mod.helper_names[(:broadcast_length, extent)] = parts
     extent
 end
+# The common length of a nested plate's rows where the host does not know their lengths: the
+# first one other than 1. The one entry of a row is read from its padding, which repeats it,
+# because selecting it for every entry made a plate over rows of one length 4 to 6% slower.
+# Nothing compares the lengths of rows that are stored equally wide, for the same reason, so
+# such rows give a number where Julia refuses them. Rows of other widths, which JAX alone would
+# refuse, read as NaN there (`_rk_same_width`).
+# `_jax_first_length` is the first row's length, which code after the plate compares: beside
+# that row itself it needs no check either.
+const _JAX_ROW_LENGTH = """
+def _rk_row_length(*lengths):
+    # The length of a plate over rows of these lengths: the first one other than 1.
+    n = lengths[0]
+    for m in lengths[1:]:
+        n = jnp.where(n == 1, m, n)
+    return n
+"""
+function _jax_row_extent(ctx, extents)
+    names = ctx.mod.helper_names
+    terms = unique(reduce(vcat, [get(names, (:row_length, e), [e]) for e in extents]))
+    length(terms) == 1 && return only(terms)
+    extent = _jax_helper!(ctx, "_rk_row_length", _JAX_ROW_LENGTH) * "(" * join(terms, ", ") * ")"
+    names[(:row_length, extent)] = terms
+    names[(:broadcast_length, extent)] =
+        sort!(unique(reduce(vcat, [get(names, (:broadcast_length, e), [e]) for e in terms])))
+    extent
+end
+_jax_first_length(ctx, extent::AbstractString) =
+    first(get(ctx.mod.helper_names, (:row_length, extent), [extent]))
 # An unpadded numeric array among a broadcast's operands, whose stored shape
 # gives its length along each axis while tracing.
 _jax_unpadded_array(a::_PyVal) = isempty(a.extent) && a.T isa Type &&
@@ -457,7 +492,8 @@ function _jax_unpadded_length(ctx, a::_PyVal, k::Int)
     ndims(a.T) >= k ? "jnp.shape(" * a.code * ")[" * string(k - 1) * "]" : nothing
 end
 const _JAX_BROADCAST_MISMATCH = "DimensionMismatch: arrays could not be broadcast to a common size"
-function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, equal_sizes::Bool = false)
+function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, equal_sizes::Bool = false,
+                            plate::Bool = false)
     ctx.host === nothing || return args
     padded = [a for a in args if !isempty(a.extent)]
     isempty(padded) && return args
@@ -523,17 +559,32 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
     # storage alignment below, since equal logical lengths can have different
     # padded widths.
     extent = first(padded).extent
-    if !equal_sizes
-        lengths = unique(vcat([a.extent for a in padded], sizes))
+    stretch = several && !equal_sizes ? ", True)" : ")"
+    lengths = unique(vcat([a.extent for a in padded], sizes))
+    # A plate's rows have no check that `prepare_data` cannot decide, and neither has a dotted
+    # call over such a plate's rows and the first row they came from.
+    if !equal_sizes && (plate || length(_unique(_jax_first_length(ctx, n) for n in lengths)) == 1) &&
+       _jax_host_lengths(ctx, lengths) === nothing
+        extent = _jax_row_extent(ctx, lengths)
+        stretch = plate && several ? ", common=" * extent * ")" : ")"
+    elseif !equal_sizes
         extent = _jax_broadcast_extent(ctx, lengths)
         # The common extent names the sorted, distinct lengths that must
         # broadcast together. Each operand has already checked its own
         # lengths, so (x .* y) .- y needs only the first check of x and y
         # in the same scope under the same guards.
         message = repr(_JAX_BROADCAST_MISMATCH)
+        # Rows of equal lengths are read as they are stored.
+        equal = several ? _jax_equal_lengths_proof(ctx, lengths) : nothing
+        if equal !== nothing
+            stretch = ", not " * equal * ")"
+            # A scan can reuse its own schedule for this table only when
+            # its sequence is one of these rows and none had to stretch.
+            plate && (ctx.mod.helper_names[(:plate_lengths, ctx.scope, extent)] = (lengths, equal))
+        end
         _jax_check_once!(ctx, extent, message) do
             valid = join(("(($n == $extent) | ($n == 1))" for n in lengths), " & ")
-            _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+            _jax_check_lengths!(ctx, valid, _jax_broadcast_proof(ctx, lengths), message)
         end
     end
     # Padded vectors may also be stored with different widths (a window of
@@ -545,7 +596,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
         widened = _jax_fresh(ctx, :rows)
         _jax_emit!(ctx, widened * " = " * _jax_helper!(ctx, "_rk_same_width", _JAX_SAME_WIDTH) *
             "((" * join((first(r) for r in rows), ", ") * ",), (" *
-            join((last(r) for r in rows), ", ") * ",)" * (several && !equal_sizes ? ", True)" : ")"))
+            join((last(r) for r in rows), ", ") * ",)" * stretch)
         for (k, row) in enumerate(rows)
             codes[first(row)] = widened * "[" * string(k - 1) * "]"
         end
@@ -9979,7 +10030,7 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
         end
         first_size = first(sizes)
         for next_size in sizes[2:end]
-            first_size.code == next_size.code && continue
+            _jax_first_length(ctx, first_size.code) == _jax_first_length(ctx, next_size.code) && continue
             mark = length(ctx.scope.lines)
             _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [first_size, next_size]),
                 _PyVal(repr("array arithmetic: dimensions must match"), DimensionMismatch)])
@@ -11558,7 +11609,7 @@ function _jax_equal_lengths_check!(ctx::_JaxContext, f, a::_PyVal, b::_PyVal)
         !(isempty(a.extent) && isempty(b.extent)) || return nothing
     size_of(v) = isempty(v.extent) ? _PyVal(_py_atom(v.code) * ".shape[0]", Int, true) : _PyVal(v.extent, Int)
     n, m = size_of(a), size_of(b)
-    n.code == m.code && return nothing
+    _jax_first_length(ctx, n.code) == _jax_first_length(ctx, m.code) && return nothing
     mark = length(ctx.scope.lines)
     _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [n, m]),
         _PyVal(repr("$f: the vectors have different lengths"), DimensionMismatch)])
@@ -12772,6 +12823,13 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(reduce), args::Vector{_Py
         ", *" * args[2].code * "]])", _jax_return_type(vcat, [init.T, eltype(args[2].T)]), true)
     _jax_call(ctx, vcat, _PyVal[init, _jax_reduce_vcat(ctx, args[2]; nonempty = false)])
 end
+# The cells `x` with the row lengths `known`, whose entries are located. A cell of another
+# length has another number of entries than the joined array has room for: it reads as NaN.
+function _jax_fitting_cells(x::_PyVal, known::AbstractString)
+    cells = eltype(eltype(x.T)) <: AbstractFloat ?
+        "jnp.where((" * x.extent * " == " * known * ")[:, None], " * x.code * ", jnp.nan)" : x.code
+    _PyVal(cells, x.T, x.static, known, x.limit, x.padded, x.origin, x.field_extents)
+end
 function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
     E = eltype(eltype(x.T))
     ctx.host === nothing || return _PyVal("np.concatenate([np.atleast_1d(r) for r in " *
@@ -12808,6 +12866,9 @@ def _rk_located_entries(rows, positions, width):
             _PyVal(repr("reduce(vcat, cells): the cells' rows are missing or do not fit together"), ArgumentError)])
         return located_entries(_jax_repeated_positions(ctx, located * "[0]", located * "[1]", repeats), located * "[1]")
     end
+    known = get(ctx.mod.helper_names, (:known_rows, ctx.scope, x.extent), nothing)
+    flat === nothing && !grouped && !in_cell && known !== nothing &&
+        return _jax_reduce_vcat(ctx, _jax_fitting_cells(padded, known); nonempty = false)
     flat === nothing && !grouped && !in_cell && _jax_error("flattening a ragged value whose lengths are not those of a ",
         "prepared ragged input (`prepare_data`) has no JAX translation", _jax_where(ctx))
     if grouped
@@ -17553,6 +17614,12 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         result = _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
         result === nothing || return result
     end
+    # Rows of several lengths run along their common length, as in a dotted call: the one
+    # entry of a row repeats beside a longer row. `:chains` counts its cells below.
+    if R == 1 && ctx.mod.layout !== :chains
+        rows = [i for i in eachindex(inputs) if mapped[i] && inputs[i].T <: AbstractVector{<:Number}]
+        inputs[rows] = _jax_common_extent(ctx, inputs[rows]; unpadded = true, plate = true)
+    end
     # Arguments whose cell value is padded: a ragged array's rows, and the
     # padded entries of an array of tuples (a shared cell plate's values).
     # Entries whose fields are all numbers have no lengths of their own, so
@@ -17836,6 +17903,16 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         ctx.scope.flat_positions[rows] = _jax_repeated_flat(ctx, flat, _jax_repeats(ctx, first(shapes), sources))
         nothing
     end
+    # `prepare_data` may know the rows of one argument of a nested plate only. Joining the
+    # cells' rows reads them with that argument's lengths (`_jax_fitting_cells`).
+    function record_known!(rows, extent, outer)
+        for row in get(ctx.mod.helper_names, (:row_length, extent), String[])
+            source = outer(row)
+            (source === nothing || _jax_flat_positions(ctx, source) === nothing) && continue
+            ctx.mod.helper_names[(:known_rows, ctx.scope, rows)] = cell_rows(source, rows)
+            return nothing
+        end
+    end
     function result_extent(extent::String, lengths)
         outer(e; shared::Bool = false) = _jax_outer_extent(e, cell_params, args, axes; field_lengths, shared)
         if haskey(row_layouts, extent)
@@ -17869,8 +17946,8 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         end
         if parts !== nothing
             total = _jax_broadcast_total!(ctx, parts, cell_scope, cell_params, args, axes)
-            total === nothing || record_flat!(lengths, _JaxFlatRows(total, 0),
-                                              _jax_key_rows(ctx, parts, cell_scope, cell_params, args))
+            total === nothing ? record_known!(lengths, extent, outer) :
+                record_flat!(lengths, _JaxFlatRows(total, 0), _jax_key_rows(ctx, parts, cell_scope, cell_params, args))
             return lengths
         end
         outer_length = cell_rows(outer(extent), lengths)
@@ -17894,10 +17971,13 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
         if only(with_length)
             lengths = _jax_fresh(ctx, :plate_lengths)
             _jax_emit!(ctx, result * ", " * lengths * " = " * call)
-            extents = _tuple(begin
-                extent = _jax_field_extent(want, k, fieldtype(E, k))
-                result_extent(extent, lengths * "[" * string(k - 1) * "]")
-            end for k in 1:fieldcount(E))
+            fields = [_jax_field_extent(want, k, fieldtype(E, k)) for k in 1:fieldcount(E)]
+            known = [_jax_returned_lengths(ctx, cell_scope, extent) for extent in fields]
+            extents = _tuple(result_extent(extent, lengths * "[" * string(k - 1) * "]")
+                             for (k, extent) in enumerate(fields))
+            for (rows, shadow) in _zip(extents, known)
+                _jax_shadow_returned!(ctx, rows, shadow)
+            end
             return [_PyVal(result, Array{E,R}, false, lengths, "", _jax_padded_fields(want),
                            layout, extents)]
         end
@@ -17925,7 +18005,11 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
             # The cell's length in terms of the plate's arguments (an input's
             # lengths, or their gather by the plate index) keeps their link
             # to the input, whose flat positions a flattening reads.
-            _jax_packed_matrix(want) || (lengths = result_extent(want.extent, lengths))
+            if !_jax_packed_matrix(want)
+                known = _jax_returned_lengths(ctx, cell_scope, want.extent)
+                lengths = result_extent(want.extent, lengths)
+                _jax_shadow_returned!(ctx, lengths, known)
+            end
         else
             _jax_emit!(ctx, result * " = " * call)
             # A cell vector of tuples (a scan's step outputs) is the tuple of
@@ -18039,6 +18123,10 @@ function _jax_repeat_rows!(ctx, source::AbstractString, shape::AbstractString)
     rows = _jax_fresh(ctx, :plate_rows)
     _jax_emit!(ctx, rows * " = " * widen * "(" * source * ", " * shape * ")")
     ctx.scope.base_rows[rows] = _jax_base_rows(ctx, source)
+    # The host compares lengths as Julia broadcasts them, so the one entry of `source` stands
+    # for all cells there too.
+    shadow = _jax_shadow(ctx, source)
+    shadow === nothing || _jax_register_shadow!(ctx, ctx.scope, rows, shadow)
     # Of rows that `source` only selects, the total of the rows it selects from is kept as
     # it is, and not the positions of their entries.
     flat = get(ctx.scope.flat_positions, source, nothing)
@@ -18419,6 +18507,7 @@ Base.@nospecializeinfer function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::
     unpack = String[]
     padded_inputs = [i for i in iterated if !isempty(inputs[i].extent)]
     extent = isempty(padded_inputs) ? "" : inputs[first(padded_inputs)].extent
+    _jax_scan_lengths!(ctx, inputs, iterated)
     scan_rows = _JaxScanRowInputs(Set{String}(), Dict{String,_PyVal}(), _JaxScanRowRead[];
                                   padded = !isempty(extent), stacked = Dict{String,String}())
     inner.scan_rows = scan_rows
@@ -18645,6 +18734,22 @@ def _rk_repeat_last(rows, n):
     return jax.tree.map(fill, rows)
 """
 
+# A scan's sequences share their length, as in Julia, which does not repeat the one entry of
+# a sequence here. `prepare_data` compares the lengths it knows, and a call compares none.
+# `:chains` checks the rows' schedule (`_jax_chain_schedule`).
+function _jax_scan_lengths!(ctx::_JaxContext, inputs, iterated)
+    ctx.host === nothing && ctx.mod.layout !== :chains || return nothing
+    _any_of(i -> !isempty(inputs[i].extent), iterated) || return nothing
+    lengths = _unique(isempty(v.extent) ? _py_atom(v.code) * ".shape[0]" : v.extent
+                      for v in inputs[iterated] if !isempty(v.extent) || _jax_unpadded_array(v))
+    length(lengths) > 1 && _jax_host_lengths(ctx, lengths) !== nothing || return nothing
+    valid = join(("(" * first(lengths) * " == " * n * ")" for n in lengths[2:end]), " & ")
+    message = repr("DimensionMismatch: iterated inputs must share axes in each row")
+    _jax_check_once!(ctx, valid, message) do
+        _jax_check_lengths!(ctx, valid, _jax_equal_lengths_proof(ctx, lengths), message)
+    end
+    nothing
+end
 # Padded sequences of one length may be stored with different widths (a
 # window of one row beside another row of its length). A scan runs them to
 # the narrowest, which holds every valid entry of each: its name, bound in
@@ -18706,6 +18811,7 @@ Base.@nospecializeinfer function _jax_history_scan(ctx::_JaxContext, recipe::Rec
     # `_jax_stepped_for`, are skipped the same way).
     padded_inputs = [i for i in iterated if !isempty(args[i].extent)]
     extent = isempty(padded_inputs) ? "" : args[first(padded_inputs)].extent
+    _jax_scan_lengths!(ctx, args, iterated)
     HT = history.T
     E = HT isa Type && HT <: Number ? HT :
         HT isa Type && HT <: AbstractVector{<:Number} ? eltype(HT) :
@@ -20450,9 +20556,11 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
                     (push!(scope.used, flat_key); flat_key)
                 push!(params, flat); push!(inputs, _named_type(flat_key, Vector{Int})); push!(input_locals, flat)
                 scope.flat_positions[extent] = _JaxFlatRows(flat * ".shape[0]", 0, flat, param * ".shape[1]")
-                if keyed && mod.layout === :padded && T <: AbstractVector{<:AbstractVector{<:Number}}
-                    mod.helper_names[(:ragged_port, scope, param)] = key
-                    _jax_shadow_input!(ctx, scope, param, key, 2)
+                if keyed && T <: AbstractVector{<:AbstractVector{<:Number}}
+                    if mod.layout === :padded
+                        mod.helper_names[(:ragged_port, scope, param)] = key
+                        _jax_shadow_input!(ctx, scope, param, key, 2)
+                    end
                     _jax_shadow_input!(ctx, scope, extent, extent_key, 1)
                 end
                 keyed && (scope.prepared_keys[extent] = extent_key)
@@ -20465,7 +20573,8 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         prepared = keyword_from !== nothing && k > keyword_from &&
             _stored_array(T) && _jax_integer_data(T)
         keyed && _stored_array(T) && T <: AbstractVector{<:Real} && (scope.prepared_keys[param] = key)
-        keyed && _stored_array(T) && T <: AbstractVector{<:Real} && _jax_shadow_input!(ctx, scope, param, key, 1)
+        keyed && mod.layout === :padded && _stored_array(T) && T <: AbstractVector{<:Real} &&
+            _jax_shadow_input!(ctx, scope, param, key, 1)
         # Its origin names the array by its key in the prepared data, which
         # `prepare_data` reads to compute the bound.
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,

@@ -134,7 +134,7 @@ function _cpp_tuple_order_less(ctx, A, B)
         backward = _cpp_order_less(ctx, fieldtype(B, i), fieldtype(A, i))
         push!(tests, "if (($forward)($a, $b)) return true; if (($backward)($b, $a)) return false;")
     end
-    "[](const $(_cpp_backend_type(ctx, A))& a, const $(_cpp_backend_type(ctx, B))& b) { " *
+    "[](const $(_cpp_backend_type(ctx, A))& a, const $(_cpp_backend_type(ctx, B))& b) RK_CPP_INLINE_LAMBDA { " *
         join(tests, " ") * " return false; }"
 end
 
