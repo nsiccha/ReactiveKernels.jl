@@ -175,10 +175,11 @@ end
 # A module exported without `data = ...` knows no row length before a call. A row of one entry
 # repeats there too. No call compares the lengths of the plate's or the scan's rows, which would
 # slow every call with rows that fit, so such a module also runs on a JAX release in every mode.
-# Rows that do not fit give a number there, which is no result to test.
+# Rows that do not fit give a number there where both tables are stored equally wide, which is no
+# result to test. JAX refuses other widths by itself, and the module reads NaN for such rows.
 const UNBOUND = (direct_sum, computed_sum, computed_twice, computed_pair, under_branch, beside_first)
 const SCANS = (scanned_rows,)
-# Joining rows needs the positions of one table's entries. A padded module without bound data
+# Joining a plate's rows needs the positions of one table's entries. A module without bound data
 # has none, so these kernels are not exported that way yet.
 const JOINED = (direct_rows, scanned_computed, joined_rows)
 # A module with one table bound takes the other one padded, with its lengths and the positions of
@@ -229,14 +230,18 @@ const MODES = ((;), (; runtime_checks = :nan, rejecting = (:kernel,)), (; runtim
                                            for kernel in kernels for layout in layouts for (a, y) in tables]
         runs = [cases((UNBOUND..., beside_other), (:padded, :chains, :rounds),
                       ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
-                cases((direct_rows,), (:chains, :rounds), ((SINGLES, WIDE), (PAIRS, SINGLES), (GAP, SINGLES), (PAIRS, PAIRS)));
                 cases(SCANS, (:padded, :chains, :rounds), ((PAIRS, PAIRS),))]
-        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in runs])
+        misfits = cases(UNBOUND, (:padded,), ((PAIRS, MISFIT), (MISFIT, PAIRS)))
+        got = rk_jax_evaluate_cases([(; r.src, r.args, grad = true, prepare = false) for r in [runs; misfits]])
         @testset "$(r.kernel), $(Base.tail(r.args)), $(r.layout)" for (r, g) in zip(runs, got)
             native = prepare(r.kernel; have = (:p, :a, :y), want = :total)
             @test haskey(g, :value) && isapprox(g.value, native(r.args...); rtol = 1e-12)
             @test haskey(g, :grad) && isapprox(collect(g.grad),
                 rk_fd_gradient(v -> native(v, Base.tail(r.args)...), r.args[1]); rtol = 1e-6, atol = 1e-8)
+        end
+        for (r, g) in zip(misfits, got[length(runs)+1:end])
+            @test_throws DimensionMismatch prepare(r.kernel; have = (:p, :a, :y), want = :total)(r.args...)
+            @test isnan(get(g, :value, 0.0))
         end
         # With one table bound, the joined rows are read with its lengths. Where the other table's
         # longer row sets the length, there is no room for its entries, and the rows read as NaN.

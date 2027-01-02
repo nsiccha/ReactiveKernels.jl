@@ -416,12 +416,14 @@ def _rk_repeated_positions(positions, width, repeats):
     return (positions + width * jnp.arange(repeats)[:, None]).ravel()
 """
 const _JAX_SAME_WIDTH = """
-def _rk_same_width(rows, lengths, stretch=False):
+def _rk_same_width(rows, lengths, stretch=False, common=None):
     # Padded rows whose stored widths differ: each is widened to the widest,
     # its last valid entry repeated, as padding repeats it. Rows of one
     # stored width are returned as they are. With `stretch`, a row of one
     # entry stands beside longer ones: that entry fills it, since a running
-    # sum or a store leaves other values after the end.
+    # sum or a store leaves other values after the end. With `common`, the
+    # length of a plate over the rows, nothing has compared their lengths.
+    # Where JAX would refuse the stored widths, rows that do not fit are NaN.
     width = max(row.shape[0] for row in rows)
     def widen(row, n):
         if row.shape[0] == width:
@@ -429,7 +431,12 @@ def _rk_same_width(rows, lengths, stretch=False):
         if row.shape[0] == 0:
             return jnp.zeros((width,), dtype=row.dtype)
         return row[jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))]
-    return tuple(widen(row, n) for row, n in zip(rows, lengths))
+    wide = tuple(widen(row, n) for row, n in zip(rows, lengths))
+    if common is None or all(row.shape[0] in (1, width) for row in rows):
+        return wide
+    fits = jnp.all(jnp.stack([(n == common) | (n == 1) for n in lengths]))
+    return tuple(jnp.where(fits, row, jnp.nan) if jnp.issubdtype(row.dtype, jnp.floating) else row
+                 for row in wide)
 """
 function _jax_broadcast_extent(ctx, extents)
     parts = String[]
@@ -445,7 +452,9 @@ end
 # The common length of a nested plate's rows where the host does not know their lengths: the
 # first one other than 1. The one entry of a row is read from its padding, which repeats it,
 # because selecting it for every entry made a plate over rows of one length 4 to 6% slower.
-# Nothing compares the lengths, for the same reason, so rows that Julia refuses give a number.
+# Nothing compares the lengths of rows that are stored equally wide, for the same reason, so
+# such rows give a number where Julia refuses them. Rows of other widths, which JAX alone would
+# refuse, read as NaN there (`_rk_same_width`).
 # `_jax_first_length` is the first row's length, which code after the plate compares: beside
 # that row itself it needs no check either.
 const _JAX_ROW_LENGTH = """
@@ -557,7 +566,7 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
     if !equal_sizes && (plate || length(_unique(_jax_first_length(ctx, n) for n in lengths)) == 1) &&
        _jax_host_lengths(ctx, lengths) === nothing
         extent = _jax_row_extent(ctx, lengths)
-        stretch = ")"
+        stretch = plate && several ? ", common=" * extent * ")" : ")"
     elseif !equal_sizes
         extent = _jax_broadcast_extent(ctx, lengths)
         # The common extent names the sorted, distinct lengths that must
